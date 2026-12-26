@@ -96,11 +96,10 @@ pub(crate) struct FrameTelemetry {
 }
 
 impl FrameTelemetry {
-    pub(crate) fn record(&mut self, presented: bool, paused: bool, ticks: u32, phases: &FramePhases) {
-        if !presented {
-            self.skipped += 1;
-            return;
-        }
+    /// Records one presented frame with its phase split (plan 62 M1): every
+    /// attempt goes through the same completion path, skipped ones only
+    /// increment [`FrameTelemetrySummary::skipped`].
+    pub(crate) fn record_presented(&mut self, paused: bool, ticks: u32, phases: &FramePhases) {
         self.presented += 1;
         if paused {
             self.paused += 1;
@@ -109,6 +108,22 @@ impl FrameTelemetry {
         self.ticks[group] += 1;
         self.groups[group].add(phases);
         self.all.add(phases);
+    }
+
+    /// Records one attempt that did not present (missed acquire / outdated
+    /// surface / interrupted present, plan 62 M1). Skipped attempts are part
+    /// of the same series as presented ones.
+    pub(crate) fn record_skipped(&mut self) {
+        self.skipped += 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record(&mut self, presented: bool, paused: bool, ticks: u32, phases: &FramePhases) {
+        if !presented {
+            self.record_skipped();
+            return;
+        }
+        self.record_presented(paused, ticks, phases);
     }
 
     pub(crate) fn summary(&self) -> FrameTelemetrySummary {
@@ -144,7 +159,7 @@ pub(crate) fn fmt_phases(p: &FramePhases) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame_pace::{FrameAttempt, FrameStats, SkipReason};
+    use crate::frame_pace::{FrameAttempt, FrameStats, GpuTimingSource, SkipReason};
     use std::time::{Duration, Instant};
 
     fn phases(pre: f64, acq: f64, enc: f64, sub: f64, pres: f64, lim: f64, auto: f64) -> FramePhases {
@@ -170,7 +185,9 @@ mod tests {
             tick_start: 0,
             tick_end: u64::from(ticks),
             snapshot: None,
-            input_ms: 0.0,
+            gpu_source: GpuTimingSource::None,
+            input_arrived_ms: None,
+            input_consumed_ms: None,
         }
     }
 

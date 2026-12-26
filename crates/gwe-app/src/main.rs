@@ -65,8 +65,9 @@ use gwe_assets_xray::{dds_cube_atlas, DdsCubeAtlas};
 use gwe_render::{
     animate_default_views, animate_views, effective_profile, resolve_clouds, CloudMode,
     CloudOverrides, CloudPreset, CloudProfileKind, CloudProfiles, CloudQuality, CloudSettings,
-    RainSettings, RenderPreset, Renderer, RendererConfig, ShadowSettings, SkySettings, SkyTextures,
-    ThunderboltSettings, TonemapMode, TonemapSettings, ViewFocus, ViewId, WaterMode, Weather,
+    FrameReport, RainSettings, RenderPreset, Renderer, RendererConfig, ShadowSettings, SkySettings,
+    SkyTextures, ThunderboltSettings, TonemapMode, TonemapSettings, ViewFocus, ViewId, WaterMode,
+    Weather,
     WeatherDay, WeatherFxMode, WeatherFxSettings, WorldTexture, WorldTextureFormat,
 };
 use gwe_rhi as rhi;
@@ -3600,6 +3601,10 @@ struct WindowedState {
     frame_pacer: frame_pace::FramePacer,
     /// Sequential frame attempts of the windowed loop (plan 53 §2 M2 item 1).
     frame_attempts: u64,
+    /// Wall time (ms since app start) of the latest gameplay input event
+    /// arrival, stamped in the platform event handler only while the profiler
+    /// collects metrics (`--profile metrics`; plan 62 M1). `None` when off.
+    input_event_ms: Option<f64>,
     /// Whether gameplay wants the cursor captured (play / free-cam): re-applied
     /// when the window regains focus or the console closes, released while the
     /// console is open. Cleared by Escape / a play+ui_lua menu.
@@ -3622,6 +3627,128 @@ struct WindowedState {
     /// Weather integration runtime (plan 38 §2 remaining phase): dynamic
     /// transitions, weather visuals and hourly-cycle texture/cloud reloads.
     weather: weather_app::WeatherRuntime,
+}
+
+/// One windowed frame attempt in progress (plan 62 M1): created at the entry
+/// of `RedrawRequested`, completed on every exit path (presented, skipped
+/// acquire, interrupted present, abort). All clocks and the history entry are
+/// touched only when the profiler collects metrics (`--profile metrics`); the
+/// default path pays only the `Option` / `bool` checks.
+struct FrameAttemptGuard {
+    tele: bool,
+    attempt: frame_pace::FrameAttempt,
+    phases: frame_pace::FramePhases,
+    /// Wall time the attempt started (`None` while metrics are off).
+    started: Option<Instant>,
+}
+
+impl FrameAttemptGuard {
+    fn new(tele: bool, attempt_no: u64, tick_start: u64, input_arrived_ms: Option<f64>) -> Self {
+        Self {
+            tele,
+            attempt: frame_pace::FrameAttempt {
+                attempt: attempt_no,
+                tick_start,
+                input_arrived_ms,
+                ..frame_pace::FrameAttempt::default()
+            },
+            phases: frame_pace::FramePhases::default(),
+            started: if tele { Some(Instant::now()) } else { None },
+        }
+    }
+
+    /// Marks the wall time the world consumed the pending input event (player
+    /// or free-cam step of this frame) when the attempt carries an arrival
+    /// stamp (plan 62 M1).
+    fn mark_input_consumed(&mut self, start: Instant) {
+        if self.tele
+            && self.attempt.input_arrived_ms.is_some()
+            && self.attempt.input_consumed_ms.is_none()
+        {
+            self.attempt.input_consumed_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    /// Records the presented frame's `FrameReport` metadata: the rendered
+    /// frame / snapshot index (`FrameReport::frame_index`, not the already
+    /// incremented `Renderer::frame_index()`), the GPU timing source and the
+    /// CPU phase split (plan 62 M1).
+    fn record_presented(
+        &mut self,
+        report: &FrameReport,
+        gpu_timers: bool,
+        tick_end: u64,
+        pre_acquire_ms: f64,
+        acquire_ms: f64,
+        autosave_ms: f64,
+    ) {
+        if !self.tele {
+            return;
+        }
+        self.attempt.presented = true;
+        self.attempt.rendered = true;
+        self.attempt.skip = None;
+        self.attempt.tick_end = tick_end;
+        self.attempt.ticks = tick_end
+            .saturating_sub(self.attempt.tick_start)
+            .min(u64::from(u32::MAX)) as u32;
+        self.attempt.snapshot = Some(report.frame_index);
+        self.attempt.gpu_source = if gpu_timers {
+            frame_pace::GpuTimingSource::Timers
+        } else {
+            frame_pace::GpuTimingSource::None
+        };
+        self.phases.pre_acquire_ms = pre_acquire_ms;
+        self.phases.acquire_ms = acquire_ms;
+        self.phases.encode_ms = report.encode_cpu_ms;
+        self.phases.submit_ms = report.submit_ms;
+        self.phases.present_ms = report.present_ms;
+        self.phases.autosave_ms = autosave_ms;
+    }
+
+    /// Completes the attempt on any exit path (plan 62 M1): fills the outcome
+    /// and the limiter part, then records the attempt, feeds the distribution
+    /// and only then slices the report window. A no-op (no clock read, no
+    /// allocation) while metrics are off. `present_return` is the wall time
+    /// `Renderer::frame` returned for a presented frame (the physical pixel
+    /// appearance on screen is not measured by it).
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &self,
+        stats: &mut frame_pace::FrameStats,
+        skip: Option<frame_pace::SkipReason>,
+        paused: Option<bool>,
+        tick_end: u64,
+        present_return: Option<Instant>,
+        limiter_ms: f64,
+        cpu_ms: f32,
+    ) -> Option<frame_pace::FrameStatsReport> {
+        if !self.tele {
+            return None;
+        }
+        let mut attempt = self.attempt;
+        let mut phases = self.phases;
+        phases.limiter_ms = limiter_ms;
+        if let Some(reason) = skip {
+            attempt.presented = false;
+            attempt.rendered = false;
+            attempt.skip = Some(reason);
+            attempt.tick_end = tick_end;
+            attempt.ticks = tick_end
+                .saturating_sub(attempt.tick_start)
+                .min(u64::from(u32::MAX)) as u32;
+        }
+        if let Some(paused) = paused {
+            attempt.paused = paused;
+        }
+        let now = Instant::now();
+        let timing = frame_pace::AttemptTiming {
+            attempt_start: self.started.unwrap_or(now),
+            present_return,
+            cpu_ms,
+        };
+        stats.complete_attempt(&attempt, &phases, &timing, now)
+    }
 }
 
 fn run_windowed(
@@ -3894,6 +4021,22 @@ fn run_windowed(
             // closed only Backquote / F10 (open) and the toggle keys return a
             // non-`None` action. `Escape` / the same key close it.
             if let PlatformEvent::Input(ev) = &event {
+                // Plan 62 M1: input event arrival timestamp (ms since app
+                // start), stamped when the platform event arrives — not in
+                // `RedrawRequested`. Only while metrics are collected.
+                if matches!(
+                    ev,
+                    InputEvent::Key { .. }
+                        | InputEvent::MouseButton { .. }
+                        | InputEvent::MouseDelta { .. }
+                        | InputEvent::MouseWheel { .. }
+                ) {
+                    if let Some(st) = state.as_mut() {
+                        if gwe_profiler::mode().collects_metrics() {
+                            st.input_event_ms = Some(st.start.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                }
                 if let Some(st) = state.as_mut() {
                     let was_closed = !st.console.visible();
                     let action = {
@@ -4099,11 +4242,12 @@ fn run_windowed(
                         } else {
                             None
                         };
+                        let started_at = Instant::now();
                         Ok(WindowedState {
                             surface,
                             device,
                             renderer,
-                            start: Instant::now(),
+                            start: started_at,
                             frames_done: 0,
                             focus,
                             npcs,
@@ -4111,7 +4255,7 @@ fn run_windowed(
                             weapon,
                             offhand,
                             body,
-                            last_frame: Instant::now(),
+                            last_frame: started_at,
                             sim,
                             sim_view,
                             player,
@@ -4130,9 +4274,10 @@ fn run_windowed(
                             camera_override: cfg.camera,
                             stats_sampler: stats_app::StatsSampler::new(),
                             stats_summary: stats_for_handler.clone(),
-                            frame_stats: frame_pace::FrameStats::new(),
+                            frame_stats: frame_pace::FrameStats::new_at(started_at),
                             frame_pacer: frame_pace::FramePacer::new(),
                             frame_attempts: 0,
+                            input_event_ms: None,
                             cursor_capture_wanted: false,
                             router: ui_router::WindowInputRouter::new(),
                             applied_window_mode: cfg.window_mode,
@@ -4735,15 +4880,24 @@ fn run_windowed(
                     let Some(st) = state.as_mut() else {
                         return Flow::Continue;
                     };
-                    // Plan 53 §2 M2: frame attempt identity (attempt number,
-                    // tick range, input timestamp). Phase clocks are only read
+                    // Plan 62 M1: one attempt object per `RedrawRequested`,
+                    // completed on every exit path. Phase clocks are only read
                     // while metrics are collected; the default path skips them.
                     let tele_metrics = gwe_profiler::mode().collects_metrics();
-                    let t_frame0 = if tele_metrics { Some(Instant::now()) } else { None };
-                    let input_ms = st.start.elapsed().as_secs_f64() * 1000.0;
                     let tick_start = st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
                     st.frame_attempts += 1;
                     let attempt_no = st.frame_attempts;
+                    let input_arrived_ms = if tele_metrics {
+                        st.input_event_ms.take()
+                    } else {
+                        None
+                    };
+                    let mut attempt = FrameAttemptGuard::new(
+                        tele_metrics,
+                        attempt_no,
+                        tick_start,
+                        input_arrived_ms,
+                    );
                     // Real frame delta, clamped so hitches do not jump the clips.
                     let now = Instant::now();
                     let dt_raw = (now - st.last_frame).as_secs_f32();
@@ -4795,6 +4949,7 @@ fn run_windowed(
                     } else {
                         playing && (st.input.paused || !st.input.captured)
                     };
+                    attempt.attempt.paused = paused;
                     // Network session poll (wave 21C): non-blocking socket drain +
                     // app handshake / ping-pong / status; a fatal error ends the run.
                     if let Some(session) = st.net.as_mut() {
@@ -4802,6 +4957,16 @@ fn run_windowed(
                         if let Some(err) = session.take_fatal() {
                             log::error!("{err}");
                             *error.borrow_mut() = Some(err);
+                            let tick_end = st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
+                            let _ = attempt.finish(
+                                &mut st.frame_stats,
+                                Some(frame_pace::SkipReason::Aborted),
+                                Some(paused),
+                                tick_end,
+                                None,
+                                0.0,
+                                0.0,
+                            );
                             return finish(&mut state, wref);
                         }
                     }
@@ -4896,6 +5061,9 @@ fn run_windowed(
                                 }
                             }
                             _ => {}
+                        }
+                        if !paused {
+                            attempt.mark_input_consumed(st.start);
                         }
                     }
                     // 1b) pickup (`Interact` / E): nearest world item within
@@ -5295,16 +5463,22 @@ fn run_windowed(
                             .map(|pl| body_app::BodyInput::from_player(pl, crouch));
                         b.update(&mut st.renderer, input.as_ref(), dt);
                     }
-                    // Plan 53 §2 M2: phase clocks (metrics only) and the
-                    // pending attempt recorded once the frame is presented.
-                    let pre_acquire_ms = t_frame0
+                    // Plan 62 M1: phase clocks (metrics only); the single
+                    // attempt object is completed after the pacer wait (or on
+                    // exit right after present), before the report slice.
+                    let pre_acquire_ms = attempt
+                        .started
                         .map(|t| t.elapsed().as_secs_f64() * 1000.0)
                         .unwrap_or(0.0);
                     let autosave_t0 = if tele_metrics { Some(Instant::now()) } else { None };
                     let mut autosave_ms = 0.0f64;
                     let mut acquire_ms = 0.0f64;
-                    let mut pending_attempt: Option<frame_pace::FrameAttempt> = None;
-                    let mut pending_phases: Option<frame_pace::FramePhases> = None;
+                    let mut presented_cpu_ms = 0.0f32;
+                    let mut presented_gpu_ms = 0.0f32;
+                    let mut presented_draws = 0u32;
+                    let mut presented_sim_ratio = 1.0f32;
+                    let mut presented_tick_end = tick_start;
+                    let mut presented_at: Option<Instant> = None;
                     let frame = {
                     // Autosave (44D): tick-interval driven (`save_autosave` cvar
                     // via the runtime cvar layer; 0 = off — one float compare).
@@ -5340,26 +5514,20 @@ fn run_windowed(
                             }
                             Err(RhiError::SurfaceUnavailable) => {
                                 // Window occluded/minimized: skip frame and retry
-                                // (the skipped attempt is still counted).
+                                // (the skipped attempt is completed and counted).
                                 let tick_end =
                                     st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
-                                let attempt = frame_pace::FrameAttempt {
-                                    attempt: attempt_no,
-                                    presented: false,
-                                    rendered: false,
-                                    skip: Some(frame_pace::SkipReason::AcquireUnavailable),
-                                    paused,
-                                    ticks: tick_end
-                                        .saturating_sub(tick_start)
-                                        .min(u64::from(u32::MAX))
-                                        as u32,
-                                    tick_start,
+                                if let Some(dist) = attempt.finish(
+                                    &mut st.frame_stats,
+                                    Some(frame_pace::SkipReason::AcquireUnavailable),
+                                    Some(paused),
                                     tick_end,
-                                    snapshot: None,
-                                    input_ms,
-                                };
-                                if tele_metrics {
-                                    st.frame_stats.record_attempt(&attempt);
+                                    None,
+                                    0.0,
+                                    0.0,
+                                ) {
+                                    let line = dist.line(0.0, 0, 1.0);
+                                    log::info!("{line}");
                                 }
                                 wref.request_redraw();
                                 return Flow::Continue;
@@ -5367,23 +5535,17 @@ fn run_windowed(
                             Err(RhiError::SurfaceOutdated) => {
                                 let tick_end =
                                     st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
-                                let attempt = frame_pace::FrameAttempt {
-                                    attempt: attempt_no,
-                                    presented: false,
-                                    rendered: false,
-                                    skip: Some(frame_pace::SkipReason::SurfaceOutdated),
-                                    paused,
-                                    ticks: tick_end
-                                        .saturating_sub(tick_start)
-                                        .min(u64::from(u32::MAX))
-                                        as u32,
-                                    tick_start,
+                                if let Some(dist) = attempt.finish(
+                                    &mut st.frame_stats,
+                                    Some(frame_pace::SkipReason::SurfaceOutdated),
+                                    Some(paused),
                                     tick_end,
-                                    snapshot: None,
-                                    input_ms,
-                                };
-                                if tele_metrics {
-                                    st.frame_stats.record_attempt(&attempt);
+                                    None,
+                                    0.0,
+                                    0.0,
+                                ) {
+                                    let line = dist.line(0.0, 0, 1.0);
+                                    log::info!("{line}");
                                 }
                                 let (w, h) = wref.inner_size();
                                 if let Err(e) =
@@ -5397,46 +5559,44 @@ fn run_windowed(
                             Err(e) => {
                                 log::error!("acquire_frame failed: {e}");
                                 *error.borrow_mut() = Some(e.to_string());
+                                let tick_end =
+                                    st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
+                                let _ = attempt.finish(
+                                    &mut st.frame_stats,
+                                    Some(frame_pace::SkipReason::AcquireFailed),
+                                    Some(paused),
+                                    tick_end,
+                                    None,
+                                    0.0,
+                                    0.0,
+                                );
                                 return finish(&mut state, wref);
                             }
                         }
                     };
                     match st.renderer.frame(Some(frame)) {
                         Ok(report) => {
+                            let present_return =
+                                if tele_metrics { Some(Instant::now()) } else { None };
                             st.frames_done += 1;
-                            // Plan 53 §2 M2: attempt ↔ ticks ↔ snapshot ↔
-                            // input stamp, plus the CPU phase split (the
-                            // limiter part is filled after the pacer wait).
-                            // Recorded only while metrics are collected, so
-                            // the default path has no new per-frame work.
-                            if tele_metrics {
-                                let tick_end =
-                                    st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
-                                pending_attempt = Some(frame_pace::FrameAttempt {
-                                attempt: attempt_no,
-                                presented: true,
-                                rendered: true,
-                                skip: None,
-                                paused,
-                                ticks: tick_end
-                                    .saturating_sub(tick_start)
-                                    .min(u64::from(u32::MAX))
-                                    as u32,
-                                tick_start,
+                            // Plan 62 M1: the presented attempt metadata is
+                            // taken from `FrameReport::frame_index` (the
+                            // rendered frame/snapshot, not the already bumped
+                            // `Renderer::frame_index()`) and the GPU timing
+                            // source; the attempt is completed after the
+                            // limiter wait (or right below on exit).
+                            let tick_end = st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
+                            presented_tick_end = tick_end;
+                            presented_at = present_return;
+                            presented_cpu_ms = report.cpu_ms as f32;
+                            attempt.record_presented(
+                                &report,
+                                st.renderer.gpu_timers_enabled(),
                                 tick_end,
-                                snapshot: Some(st.renderer.frame_index()),
-                                input_ms,
-                            });
-                            pending_phases = Some(frame_pace::FramePhases {
                                 pre_acquire_ms,
                                 acquire_ms,
-                                encode_ms: report.encode_cpu_ms,
-                                submit_ms: report.submit_ms,
-                                present_ms: report.present_ms,
-                                    limiter_ms: 0.0,
-                                    autosave_ms,
-                                });
-                            }
+                                autosave_ms,
+                            );
                             // Statistics sample (plan 40 §4): one Copy struct,
                             // no allocation; the overlay re-formats its text
                             // at most 4 Hz while on and does nothing while off.
@@ -5491,22 +5651,32 @@ fn run_windowed(
                             // Frame-time distribution line every ~300 frames
                             // (INFO): avg/p95/p99/max wall ms, FPS over the
                             // window, renderer frame CPU, GPU ms, draw calls
-                            // and the sim/real ratio.
-                            st.frame_stats.push(frame_ms, report.cpu_ms as f32);
-                            if let Some(dist) = st.frame_stats.report(Instant::now()) {
-                                let line = dist.line(
-                                    report.gpu_frame_ms as f32,
-                                    report.draw_calls,
-                                    sample.sim_ratio,
-                                );
-                                log::info!("{line}");
-                            }
+                            // and the sim/real ratio. Completed after the
+                            // limiter wait below (or right here on exit), so
+                            // the just-finished attempt and limiter belong to
+                            // the window they close (plan 62 M1).
+                            presented_gpu_ms = report.gpu_frame_ms as f32;
+                            presented_draws = report.draw_calls;
+                            presented_sim_ratio = sample.sim_ratio;
                             gwe_profiler::frame_mark!();
                             if cfg.frames > 0 && st.frames_done >= cfg.frames {
-                                if let (Some(a), Some(p)) =
-                                    (pending_attempt.take(), pending_phases.take())
-                                {
-                                    st.frame_stats.record_attempt_with_phases(&a, &p);
+                                // Exit right after present: complete the
+                                // attempt (limiter skipped) before leaving.
+                                if let Some(dist) = attempt.finish(
+                                    &mut st.frame_stats,
+                                    None,
+                                    Some(paused),
+                                    tick_end,
+                                    present_return,
+                                    0.0,
+                                    report.cpu_ms as f32,
+                                ) {
+                                    let line = dist.line(
+                                        report.gpu_frame_ms as f32,
+                                        report.draw_calls,
+                                        sample.sim_ratio,
+                                    );
+                                    log::info!("{line}");
                                 }
                                 return finish(&mut state, wref);
                             }
@@ -5514,6 +5684,16 @@ fn run_windowed(
                         Err(e) => {
                             log::error!("frame failed: {e}");
                             *error.borrow_mut() = Some(e.to_string());
+                            let tick_end = st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
+                            let _ = attempt.finish(
+                                &mut st.frame_stats,
+                                Some(frame_pace::SkipReason::PresentInterrupted),
+                                Some(paused),
+                                tick_end,
+                                None,
+                                0.0,
+                                0.0,
+                            );
                             return finish(&mut state, wref);
                         }
                     }
@@ -5533,15 +5713,25 @@ fn run_windowed(
                                 .unwrap_or(0),
                         )
                     };
-                    let lim_t0 = if tele_metrics { Some(Instant::now()) } else { None };
-                    st.frame_pacer.wait(fps_cap);
-                    if let (Some(a), Some(mut p)) =
-                        (pending_attempt.take(), pending_phases.take())
-                    {
-                        if let Some(t) = lim_t0 {
-                            p.limiter_ms = t.elapsed().as_secs_f64() * 1000.0;
-                        }
-                        st.frame_stats.record_attempt_with_phases(&a, &p);
+                    let limiter_ms = if tele_metrics {
+                        let lim_t0 = Instant::now();
+                        st.frame_pacer.wait(fps_cap);
+                        lim_t0.elapsed().as_secs_f64() * 1000.0
+                    } else {
+                        st.frame_pacer.wait(fps_cap);
+                        0.0
+                    };
+                    if let Some(dist) = attempt.finish(
+                        &mut st.frame_stats,
+                        None,
+                        Some(paused),
+                        presented_tick_end,
+                        presented_at,
+                        limiter_ms,
+                        presented_cpu_ms,
+                    ) {
+                        let line = dist.line(presented_gpu_ms, presented_draws, presented_sim_ratio);
+                        log::info!("{line}");
                     }
                     // Live video options (`r_window_mode`, `r_resolution`):
                     // switch presentation mode and resize the client area.

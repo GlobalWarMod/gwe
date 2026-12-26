@@ -58,6 +58,27 @@ MISMATCH_STDOUT = OLD_STDOUT + (
     "nav_processed=0 | in_combat=0 moved=500 | unique_agents=1200 unique_planned_ever=1200\n"
 )
 
+# Plan 62 M2 workload line: real planning participants, no-goal rejections,
+# external-order plans and the agreed eligible denominator.
+M2_STDOUT = OLD_STDOUT + (
+    "workload : tick=300 | agents=1000 alive=998 online=998 bodies=998 | planned_ever=990 "
+    "with_plan=989 plan_processed=32 plan_solved=30 plan_failed=2 plan_no_goal=4 "
+    "plan_external=3 plan_eligible=990 plan_backlog=0 plan_age_max=0 | nav_waiting=3 "
+    "nav_age_max=5 nav_processed=4 | in_combat=0 moved=894 | unique_agents=998 "
+    "unique_planned_ever=1000\n"
+)
+
+# A dead slot that still holds a plan: old `planned_ever >= alive` passed, the
+# plan 62 M2 eligible criterion (`plan_eligible` includes the unprocessed live
+# agent, excludes the dead one) correctly reports the first pass incomplete.
+M2_DEAD_SLOT_STDOUT = OLD_STDOUT + (
+    "workload : tick=300 | agents=1000 alive=999 online=999 bodies=999 | planned_ever=999 "
+    "with_plan=500 plan_processed=1 plan_solved=0 plan_failed=1 plan_no_goal=0 "
+    "plan_external=1 plan_eligible=1000 plan_backlog=0 plan_age_max=0 | nav_waiting=0 "
+    "nav_age_max=0 nav_processed=0 | in_combat=0 moved=500 | unique_agents=1000 "
+    "unique_planned_ever=999\n"
+)
+
 
 def make_run(mode="world", level="factory", agents=1000, threads=24, repeat=0, warmup=None,
              ticks=120, tick_avg=1.2, planned_ever=1000, alive=1000, with_plan=900, ok=True,
@@ -169,6 +190,42 @@ class ParseTests(unittest.TestCase):
         self.assertIsNone(pb.active_plan_share_pct({"with_plan": 5, "alive": 0, "agents": 0}))
         self.assertIsNone(pb.active_plan_share_pct({}))
         self.assertEqual(pb.active_plan_share_pct({"with_plan": 5, "alive": 0, "agents": 10}), 50.0)
+
+    def test_m2_workload_fields_and_eligible_criterion(self):
+        info = pb.parse_stdout(M2_STDOUT)
+        wl = pb.normalize_workload(info["workload"])
+        self.assertEqual(wl["plan_solved"], 30)
+        self.assertEqual(wl["plan_failed"], 2)
+        self.assertEqual(wl["plan_no_goal"], 4)
+        self.assertEqual(wl["plan_external"], 3)
+        self.assertEqual(wl["plan_eligible"], 990)
+        self.assertEqual(wl["plan_processed"], 32)
+        self.assertEqual(wl["planned_ever"], 990)
+        self.assertEqual(pb.first_pass_basis(wl), "eligible")
+        self.assertTrue(pb.first_pass_complete(wl))
+        self.assertEqual(pb.workload_mismatch(info["header"], info["workload"]), [])
+
+    def test_legacy_logs_report_alive_basis(self):
+        info = pb.parse_stdout(NEW_STDOUT)
+        basis = pb.first_pass_basis(info["workload"])
+        self.assertEqual(basis, "alive-legacy")
+        self.assertTrue(pb.first_pass_complete(info["workload"]))
+        # Old log without the M2 keys normalizes them to absent/null.
+        wl = pb.normalize_workload(info["workload"])
+        for field in ("plan_solved", "plan_failed", "plan_no_goal", "plan_external", "plan_eligible"):
+            self.assertIsNone(wl[field], field)
+        self.assertIsNone(pb.first_pass_basis({}))
+
+    def test_dead_slot_or_external_plan_does_not_satisfy_first_pass(self):
+        info = pb.parse_stdout(M2_DEAD_SLOT_STDOUT)
+        wl = pb.normalize_workload(info["workload"])
+        self.assertEqual(pb.first_pass_basis(wl), "eligible")
+        # alive=999, planned_ever=999 would pass the legacy `planned >= alive`,
+        # but one live agent is still owed planning (plan_eligible=1000).
+        self.assertFalse(pb.first_pass_complete(wl))
+        self.assertEqual(pb.first_pass_basis({"planned_ever": 1000, "alive": 998}), "alive-legacy")
+        # Dead slots are excluded from planned_ever: alive=0 is never complete.
+        self.assertFalse(pb.first_pass_complete({"planned_ever": 0, "alive": 0, "plan_eligible": 0}))
 
 
 class ScheduleTests(unittest.TestCase):

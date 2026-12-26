@@ -9,6 +9,7 @@
 //!   every [`FRAME_STATS_EVERY`] frames, produces one distribution snapshot
 //!   (avg / p95 / p99 / max, windowed FPS) for the INFO log line.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::frame_telemetry::{fmt_phases, FrameTelemetry};
@@ -20,6 +21,8 @@ pub const MAX_FPS_CAP: u32 = 1000;
 pub const FRAME_STATS_EVERY: u32 = 300;
 /// Samples kept for the distribution (bounded ring per series).
 pub const FRAME_RING: usize = 4096;
+/// Completed attempts kept in the bounded attempt history (plan 62 M1).
+pub const FRAME_HISTORY: usize = 256;
 
 /// Clamps a registry value into the supported FPS cap domain
 /// (`0` = uncapped, `1..=MAX_FPS_CAP` = frame rate limit).
@@ -231,7 +234,7 @@ impl FramePacer {
     }
 }
 
-/// Why a frame attempt did not present (plan 53 §2 M2 item 1).
+/// Why a frame attempt did not present (plan 53 §2 M2 item 1, plan 62 M1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkipReason {
     /// `acquire_frame` returned `SurfaceUnavailable` (window hidden /
@@ -240,6 +243,13 @@ pub enum SkipReason {
     /// `acquire_frame` returned `SurfaceOutdated`: the surface was
     /// reconfigured and the attempt presented nothing.
     SurfaceOutdated,
+    /// `acquire_frame` failed with another RHI error.
+    AcquireFailed,
+    /// `renderer.frame` failed before the frame was presented (interrupted
+    /// send, plan 62 M1).
+    PresentInterrupted,
+    /// The session/frame loop exited before acquire (fatal error / exit).
+    Aborted,
 }
 
 impl SkipReason {
@@ -248,13 +258,42 @@ impl SkipReason {
         match self {
             SkipReason::AcquireUnavailable => "acquire-unavailable",
             SkipReason::SurfaceOutdated => "surface-outdated",
+            SkipReason::AcquireFailed => "acquire-failed",
+            SkipReason::PresentInterrupted => "present-interrupted",
+            SkipReason::Aborted => "aborted",
         }
     }
 }
 
-/// Association of one frame attempt (plan 53 §2 M2 item 1): attempt number,
-/// present outcome, simulation tick range, renderer snapshot used and the
-/// input timestamp of the frame.
+/// Where the GPU frame time reported for a presented frame came from
+/// (`FrameReport::gpu_frame_ms`). Timestamps are harvested from the deferred
+/// GPU mark ring; `None` means GPU timers were off for this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuTimingSource {
+    /// No GPU timing available for the frame.
+    #[default]
+    None,
+    /// Deferred GPU timestamp marks (`Renderer::gpu_timers_enabled`).
+    Timers,
+    /// The renderer drew without a swapchain present (offscreen / headless).
+    Offscreen,
+}
+
+impl GpuTimingSource {
+    /// Stable short name for logs and tests.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GpuTimingSource::None => "none",
+            GpuTimingSource::Timers => "timers",
+            GpuTimingSource::Offscreen => "offscreen",
+        }
+    }
+}
+
+/// Association of one frame attempt (plan 53 §2 M2 item 1, plan 62 M1):
+/// attempt number, present outcome, simulation tick range, the renderer frame
+/// index (`FrameReport::frame_index`) used by the frame, GPU timing source and
+/// the separate input event arrival / world consumption timestamps.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameAttempt {
     /// Sequential attempt number (1-based; includes attempts that did not
@@ -275,11 +314,62 @@ pub struct FrameAttempt {
     pub tick_start: u64,
     /// Simulation tick after the interval (exclusive).
     pub tick_end: u64,
-    /// Renderer frame index / world snapshot used by the frame (`None` when
-    /// nothing was rendered).
+    /// Renderer snapshot / frame index used by the frame
+    /// (`FrameReport::frame_index`; `None` when nothing was rendered). The
+    /// pre-62 code read `Renderer::frame_index()` after `Renderer::frame` had
+    /// already incremented it (the *next* frame index).
     pub snapshot: Option<u64>,
-    /// Timestamp of the input applied in this frame (ms since app start).
-    pub input_ms: f64,
+    /// GPU timing source of the frame's `FrameReport::gpu_frame_ms`.
+    pub gpu_source: GpuTimingSource,
+    /// Wall time (ms since app start) when the latest applied input event
+    /// arrived at the window (plan 62 M1: stamped on arrival, not in
+    /// `RedrawRequested`).
+    pub input_arrived_ms: Option<f64>,
+    /// Wall time (ms since app start) when the world consumed that input
+    /// (player step / simulation step of the frame).
+    pub input_consumed_ms: Option<f64>,
+}
+
+/// Wall-clock times of one completed attempt (plan 62 M1): attempt start,
+/// present return (inside `Renderer::frame`; the physical pixel appearance on
+/// screen is *not* this timestamp) and renderer CPU time.
+#[derive(Clone, Copy, Debug)]
+pub struct AttemptTiming {
+    /// Time the attempt started (entry of `RedrawRequested`).
+    pub attempt_start: Instant,
+    /// Time `Renderer::frame` returned (`None` for a skipped/failed attempt).
+    pub present_return: Option<Instant>,
+    /// `FrameReport::cpu_ms` of the presented frame (`0` for skipped).
+    pub cpu_ms: f32,
+}
+
+/// One completed attempt in the bounded history with its separate times.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameAttemptRecord {
+    /// Attempt identity, outcome, snapshot and input timestamps.
+    pub attempt: FrameAttempt,
+    /// Attempt start in ms since the series origin (`0` when unknown).
+    pub started_ms: f64,
+    /// Present return in ms since the series origin (`None` when not presented).
+    pub present_ms: Option<f64>,
+    /// Interval since the previous successful present in ms (the distribution
+    /// sample; skipped attempts in between are included).
+    pub interval_ms: f64,
+    /// Renderer frame CPU time (ms).
+    pub cpu_ms: f32,
+    /// Limiter wait after present (ms, from `FramePhases::limiter_ms`).
+    pub limiter_ms: f64,
+}
+
+/// Series totals since the stats object was created (never reset by the
+/// distribution windows; plan 62 M1: the sum of the emitted report windows
+/// equals these counters).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameStatsTotals {
+    pub attempts: u64,
+    pub presented: u64,
+    pub skipped: u64,
+    pub frames: u64,
 }
 
 
@@ -343,9 +433,11 @@ impl FrameStatsReport {
 }
 
 /// Bounded frame-time distribution of the windowed loop: rings of the last
-/// [`FRAME_RING`] frame wall times and renderer frame CPU times (ms) plus the
+/// [`FRAME_RING`] frame wall times and renderer frame CPU times (ms), the
 /// window counters that produce one [`FrameStatsReport`] every
-/// [`FRAME_STATS_EVERY`] frames.
+/// [`FRAME_STATS_EVERY`] frames, the series totals and a bounded history of
+/// the last [`FRAME_HISTORY`] completed attempts with their separate times
+/// (plan 62 M1).
 #[derive(Clone, Debug)]
 pub struct FrameStats {
     ring: Vec<f32>,
@@ -362,6 +454,21 @@ pub struct FrameStats {
     /// window; reported once at exit by `telemetry_line`).
     telemetry: FrameTelemetry,
     window_start: Option<Instant>,
+    /// Series origin (creation time of the measure; `None` for [`Self::new`]).
+    origin: Option<Instant>,
+    /// Wall time `Renderer::frame` returned for the last presented attempt:
+    /// the anchor of the next frame-time sample (skipped attempts never move
+    /// it, so the next presented sample includes the whole gap).
+    last_present: Option<Instant>,
+    /// Wall time the last attempt started.
+    last_attempt_start: Option<Instant>,
+    attempts_total: u64,
+    presented_total: u64,
+    skipped_total: u64,
+    frames_total: u64,
+    /// Bounded attempt history (allocated lazily on the first completed
+    /// attempt: zero allocation while metrics are off).
+    history: VecDeque<FrameAttemptRecord>,
 }
 
 impl Default for FrameStats {
@@ -415,33 +522,129 @@ impl FrameStats {
             skipped: 0,
             telemetry: FrameTelemetry::default(),
             window_start: None,
+            origin: None,
+            last_present: None,
+            last_attempt_start: None,
+            attempts_total: 0,
+            presented_total: 0,
+            skipped_total: 0,
+            frames_total: 0,
+            history: VecDeque::new(),
         }
+    }
+
+    /// Frame stats anchored at `origin` (the window state creation time): the
+    /// first presented attempt's frame-time sample is measured from `origin`
+    /// and the first report window starts at `origin` (plan 62 M1 controlled
+    /// clock tests).
+    pub fn new_at(origin: Instant) -> Self {
+        let mut stats = Self::new();
+        stats.origin = Some(origin);
+        stats.window_start = Some(origin);
+        stats
     }
 
     /// Associates one frame attempt with the window counters (plan 53 §2 M2):
     /// every attempt is counted, presented attempts are counted separately
     /// and skipped attempts (missed acquire / outdated surface) are counted
-    /// as `skipped`. The distribution rings are fed by [`Self::push`] only,
-    /// so a skipped attempt does not add a frame-time sample.
+    /// as `skipped` and in the phase telemetry as well (plan 62 M1: the old
+    /// code let them bypass `FrameTelemetry::record`, so the phase summary
+    /// could show zero skips). The distribution rings are fed by
+    /// [`Self::push`] / [`Self::complete_attempt`] only.
     pub fn record_attempt(&mut self, attempt: &FrameAttempt) {
         self.attempts += 1;
+        self.attempts_total += 1;
         if attempt.presented {
             self.presented += 1;
-        } else if attempt.skip.is_some() {
+            self.presented_total += 1;
+            self.telemetry
+                .record_presented(attempt.paused, attempt.ticks, &FramePhases::default());
+        } else {
             self.skipped += 1;
+            self.skipped_total += 1;
+            self.telemetry.record_skipped();
         }
     }
 
     /// Records a frame attempt together with its phase split (plan 53 §2 M2).
     /// Presented frames feed the phase sums and the 0 / 1 / 2+ tick buckets;
-    /// a skipped attempt only increments `skipped`.
+    /// a skipped attempt only increments `skipped` (in both the window
+    /// counters and the since-start telemetry).
     pub fn record_attempt_with_phases(&mut self, attempt: &FrameAttempt, phases: &FramePhases) {
-        self.record_attempt(attempt);
-        self.telemetry
-            .record(attempt.presented, attempt.paused, attempt.ticks, phases);
+        self.attempts += 1;
+        self.attempts_total += 1;
+        if attempt.presented {
+            self.presented += 1;
+            self.presented_total += 1;
+            self.telemetry
+                .record_presented(attempt.paused, attempt.ticks, phases);
+        } else {
+            self.skipped += 1;
+            self.skipped_total += 1;
+            self.telemetry.record_skipped();
+        }
+    }
+
+    /// Completes one frame attempt on every exit (plan 62 M1): accounts the
+    /// attempt and its phases, appends it to the bounded history, feeds the
+    /// frame-time distribution for presented frames (the sample is the
+    /// interval since the previous successful present, so skipped attempts in
+    /// between are included) and only then slices the report window, so the
+    /// just-completed attempt and its limiter wait belong to the report it
+    /// closes. Returns the window report when it filled up.
+    pub fn complete_attempt(
+        &mut self,
+        attempt: &FrameAttempt,
+        phases: &FramePhases,
+        timing: &AttemptTiming,
+        now: Instant,
+    ) -> Option<FrameStatsReport> {
+        self.last_attempt_start = Some(timing.attempt_start);
+        self.attempts += 1;
+        self.attempts_total += 1;
+        let started_ms = self.rel_ms(timing.attempt_start);
+        let mut record = FrameAttemptRecord {
+            attempt: *attempt,
+            started_ms,
+            present_ms: None,
+            interval_ms: 0.0,
+            cpu_ms: timing.cpu_ms,
+            limiter_ms: phases.limiter_ms,
+        };
+        if attempt.presented {
+            self.presented += 1;
+            self.presented_total += 1;
+            self.telemetry
+                .record_presented(attempt.paused, attempt.ticks, phases);
+            let present_at = timing.present_return.unwrap_or(now);
+            let baseline = self.last_present.or(self.origin);
+            let interval_ms = baseline
+                .map(|b| present_at.saturating_duration_since(b).as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            record.present_ms = Some(self.rel_ms(present_at));
+            record.interval_ms = interval_ms;
+            self.last_present = Some(present_at);
+            self.push_sample(interval_ms as f32, timing.cpu_ms);
+        } else {
+            self.skipped += 1;
+            self.skipped_total += 1;
+            self.telemetry.record_skipped();
+        }
+        if self.history.len() >= FRAME_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(record);
+        self.report(now)
+    }
+
+    fn rel_ms(&self, t: Instant) -> f64 {
+        self.origin
+            .map(|o| t.saturating_duration_since(o).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0)
     }
 
     /// Phase summary of the frame telemetry since start.
+    #[allow(dead_code)]
     pub fn telemetry_summary(&self) -> FrameTelemetrySummary {
         self.telemetry.summary()
     }
@@ -468,9 +671,15 @@ impl FrameStats {
         ))
     }
 
-    /// Records one frame: `frame_ms` is the wall time since the previous
-    /// frame, `cpu_ms` the renderer's frame CPU time (`FrameReport::cpu_ms`).
+    /// Records one frame sample directly: `frame_ms` is the wall time since
+    /// the previous presented frame, `cpu_ms` the renderer's frame CPU time
+    /// (`FrameReport::cpu_ms`).
+    #[allow(dead_code)]
     pub fn push(&mut self, frame_ms: f32, cpu_ms: f32) {
+        self.push_sample(frame_ms, cpu_ms);
+    }
+
+    fn push_sample(&mut self, frame_ms: f32, cpu_ms: f32) {
         let v = if frame_ms.is_finite() {
             frame_ms.max(0.0)
         } else {
@@ -488,6 +697,7 @@ impl FrameStats {
         self.cpu_ring[self.next] = c;
         self.next = (self.next + 1) % self.ring.len();
         self.frames += 1;
+        self.frames_total += 1;
     }
 
     /// Number of samples held in the ring (`<= FRAME_RING`).
@@ -502,11 +712,43 @@ impl FrameStats {
         self.frames
     }
 
+    /// Series totals since creation (the sum of every emitted report window
+    /// plus the not yet reported window; plan 62 M1).
+    #[allow(dead_code)]
+    pub fn totals(&self) -> FrameStatsTotals {
+        FrameStatsTotals {
+            attempts: self.attempts_total,
+            presented: self.presented_total,
+            skipped: self.skipped_total,
+            frames: self.frames_total,
+        }
+    }
+
+    /// Last [`FRAME_HISTORY`] completed attempts with their separate times
+    /// (oldest first).
+    #[allow(dead_code)]
+    pub fn attempt_history(&self) -> &VecDeque<FrameAttemptRecord> {
+        &self.history
+    }
+
+    /// Present return time of the last presented attempt.
+    #[allow(dead_code)]
+    pub fn last_present_at(&self) -> Option<Instant> {
+        self.last_present
+    }
+
+    /// Start time of the last completed attempt.
+    #[allow(dead_code)]
+    pub fn last_attempt_start(&self) -> Option<Instant> {
+        self.last_attempt_start
+    }
+
     /// Returns the distribution snapshot when the window is full
     /// (`FRAME_STATS_EVERY` frames) and starts a new window; `None` otherwise.
     pub fn report(&mut self, now: Instant) -> Option<FrameStatsReport> {
-        // The window starts at the first `report` call (when the sampler is
-        // empty) and is moved to `now` whenever a full window is emitted.
+        // The window starts at the series origin (or the first `report` call
+        // when the sampler was created without one) and is moved to `now`
+        // whenever a full window is emitted.
         let start = *self.window_start.get_or_insert(now);
         if self.frames < FRAME_STATS_EVERY {
             return None;
@@ -786,7 +1028,9 @@ mod tests {
                 tick_start: u64::from(i),
                 tick_end: u64::from(i) + 1,
                 snapshot: Some(u64::from(i)),
-                input_ms: 12.5,
+                gpu_source: GpuTimingSource::None,
+                input_arrived_ms: Some(12.5),
+                input_consumed_ms: Some(12.5),
             };
             stats.record_attempt(&attempt);
             stats.push(10.0, 1.0);
@@ -854,5 +1098,365 @@ mod tests {
         // Skip reason names are stable for the telemetry report.
         assert_eq!(SkipReason::AcquireUnavailable.as_str(), "acquire-unavailable");
         assert_eq!(SkipReason::SurfaceOutdated.as_str(), "surface-outdated");
+        assert_eq!(SkipReason::PresentInterrupted.as_str(), "present-interrupted");
+        assert_eq!(SkipReason::AcquireFailed.as_str(), "acquire-failed");
+        assert_eq!(SkipReason::Aborted.as_str(), "aborted");
+    }
+
+    // ---- Plan 62 M1: controlled-clock attempt completion tests --------------
+
+    fn attempt_presented(no: u64, ticks: u32, paused: bool, snapshot: u64) -> FrameAttempt {
+        FrameAttempt {
+            attempt: no,
+            presented: true,
+            rendered: true,
+            skip: None,
+            paused,
+            ticks,
+            tick_start: 0,
+            tick_end: u64::from(ticks),
+            snapshot: Some(snapshot),
+            gpu_source: GpuTimingSource::Timers,
+            input_arrived_ms: Some(1.0),
+            input_consumed_ms: Some(2.0),
+        }
+    }
+
+    fn attempt_skipped(no: u64, reason: SkipReason) -> FrameAttempt {
+        FrameAttempt {
+            attempt: no,
+            presented: false,
+            rendered: false,
+            skip: Some(reason),
+            ..FrameAttempt::default()
+        }
+    }
+
+    fn complete_at(
+        stats: &mut FrameStats,
+        t0: Instant,
+        attempt: FrameAttempt,
+        at_ms: u64,
+        limiter_ms: f64,
+        cpu_ms: f32,
+    ) -> Option<FrameStatsReport> {
+        let at = t0 + Duration::from_millis(at_ms);
+        let timing = AttemptTiming {
+            attempt_start: at,
+            present_return: attempt.presented.then_some(at),
+            cpu_ms,
+        };
+        let phases = FramePhases {
+            limiter_ms,
+            ..FramePhases::default()
+        };
+        stats.complete_attempt(&attempt, &phases, &timing, at)
+    }
+
+    #[test]
+    fn m1_300_successes_close_one_exact_report_before_slicing() {
+        let t0 = Instant::now();
+        let mut stats = FrameStats::new_at(t0);
+        let mut reports = Vec::new();
+        for k in 1..=300u64 {
+            // Presented attempts every 10 ms, limiter wait recorded.
+            if let Some(r) = complete_at(
+                &mut stats,
+                t0,
+                attempt_presented(k, 1, false, k),
+                k * 10,
+                1.5,
+                1.0,
+            ) {
+                reports.push(r);
+            }
+        }
+        // The 300th attempt and its limiter wait belong to the report it
+        // closes (the pre-62 code reported 299 attempts / let the 300th slip
+        // into the next window).
+        assert_eq!(reports.len(), 1, "exactly one window report");
+        let r = reports[0];
+        assert_eq!(r.frames, 300);
+        assert_eq!(r.attempts, 300);
+        assert_eq!(r.presented, 300);
+        assert_eq!(r.skipped, 0);
+        assert!((r.window_secs - 3.0).abs() < 1e-9, "window {}", r.window_secs);
+        assert!((r.fps - 100.0).abs() < 1e-3, "fps {}", r.fps);
+        assert!((r.avg_ms - 10.0).abs() < 1e-3, "avg {}", r.avg_ms);
+        assert_eq!(
+            stats.totals(),
+            FrameStatsTotals {
+                attempts: 300,
+                presented: 300,
+                skipped: 0,
+                frames: 300,
+            }
+        );
+        // Telemetry saw every presented frame and no skips.
+        let s = stats.telemetry_summary();
+        assert_eq!(s.presented, 300);
+        assert_eq!(s.skipped, 0);
+        assert_eq!(s.ticks, [0, 300, 0]);
+        // History is bounded: keeps the newest FRAME_HISTORY attempts with
+        // the separate times and the rendered frame index.
+        let h = stats.attempt_history();
+        assert_eq!(h.len(), FRAME_HISTORY);
+        let last = h.back().expect("history");
+        assert_eq!(last.attempt.snapshot, Some(300), "report.frame_index");
+        assert_eq!(last.attempt.gpu_source, GpuTimingSource::Timers);
+        assert!((last.started_ms - 3000.0).abs() < 1e-9);
+        assert!((last.present_ms.unwrap() - 3000.0).abs() < 1e-9);
+        assert!((last.interval_ms - 10.0).abs() < 1e-9);
+        assert!((last.limiter_ms - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn m1_skip_on_the_window_boundary_stays_in_the_window_and_widens_the_gap() {
+        let t0 = Instant::now();
+        let mut stats = FrameStats::new_at(t0);
+        for k in 1..=299u64 {
+            assert!(complete_at(
+                &mut stats,
+                t0,
+                attempt_presented(k, 1, false, k),
+                k * 10,
+                0.0,
+                1.0
+            )
+            .is_none());
+        }
+        // Attempt 300 is skipped (missed acquire) exactly at the boundary; it
+        // neither feeds the distribution nor starts the next window.
+        assert!(complete_at(
+            &mut stats,
+            t0,
+            attempt_skipped(300, SkipReason::AcquireUnavailable),
+            3000,
+            0.0,
+            0.0
+        )
+        .is_none());
+        assert_eq!(stats.window_frames(), 299);
+        let r = complete_at(
+            &mut stats,
+            t0,
+            attempt_presented(301, 1, false, 301),
+            3010,
+            0.0,
+            1.0,
+        )
+        .expect("the 300th presented frame closes the window");
+        assert_eq!(r.frames, 300);
+        assert_eq!(r.attempts, 301, "the boundary skip belongs to this window");
+        assert_eq!(r.presented, 300);
+        assert_eq!(r.skipped, 1);
+        assert!((r.window_secs - 3.010).abs() < 1e-9, "window {}", r.window_secs);
+        // The skipped attempt widened the interval sample to 20 ms.
+        assert!((r.max_ms - 20.0).abs() < 1e-4, "max {}", r.max_ms);
+        let expected_avg = (299.0 * 10.0 + 20.0) / 300.0;
+        assert!((r.avg_ms - expected_avg).abs() < 1e-3, "avg {}", r.avg_ms);
+        assert_eq!(stats.telemetry_summary().skipped, 1);
+    }
+
+    #[test]
+    fn m1_100_consecutive_refusals_gap_and_recovery_sum_to_totals() {
+        let t0 = Instant::now();
+        let mut stats = FrameStats::new_at(t0);
+        let mut reports = Vec::new();
+        // 100 refused acquires in a row: no frame sample, no report, counted.
+        for k in 1..=100u64 {
+            assert!(complete_at(
+                &mut stats,
+                t0,
+                attempt_skipped(k, SkipReason::AcquireUnavailable),
+                k * 10,
+                0.0,
+                0.0
+            )
+            .is_none());
+        }
+        assert_eq!(
+            stats.totals(),
+            FrameStatsTotals {
+                attempts: 100,
+                presented: 0,
+                skipped: 100,
+                frames: 0,
+            }
+        );
+        assert_eq!(stats.telemetry_summary().skipped, 100);
+        assert_eq!(stats.telemetry_summary().presented, 0);
+        assert!(stats.telemetry_line().is_none(), "nothing presented yet");
+        // Recovery: the next presented frame sample includes the whole gap
+        // since the last success (origin here): present at 1010 ms.
+        for k in 1..=300u64 {
+            let at = 1000 + k * 10;
+            if let Some(r) = complete_at(
+                &mut stats,
+                t0,
+                attempt_presented(100 + k, 1, false, 100 + k),
+                at,
+                0.0,
+                1.0,
+            ) {
+                reports.push(r);
+            }
+        }
+        assert_eq!(reports.len(), 1);
+        let r = reports[0];
+        assert_eq!(r.attempts, 400);
+        assert_eq!(r.presented, 300);
+        assert_eq!(r.skipped, 100);
+        assert_eq!(r.frames, 300);
+        assert!((r.window_secs - 4.0).abs() < 1e-9, "window {}", r.window_secs);
+        // Interval samples: 1010 ms (after the 100 refusals) + 299 x 10 ms.
+        assert!((r.max_ms - 1010.0).abs() < 1e-3, "max {}", r.max_ms);
+        assert!((r.avg_ms - 4000.0 / 300.0).abs() < 1e-2, "avg {}", r.avg_ms);
+        // Bounded history: at most FRAME_HISTORY entries.
+        assert_eq!(stats.attempt_history().len(), FRAME_HISTORY);
+        // Second window after recovery: clean 300-frame window.
+        for k in 1..=300u64 {
+            let at = 4000 + k * 10;
+            if let Some(r) = complete_at(
+                &mut stats,
+                t0,
+                attempt_presented(400 + k, 1, false, 400 + k),
+                at,
+                0.0,
+                1.0,
+            ) {
+                reports.push(r);
+            }
+        }
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[1].attempts, 300);
+        assert_eq!(reports[1].skipped, 0);
+        // Sum of the emitted report windows equals the series totals (the
+        // last window leaves no pending counters here).
+        let sum_attempts: u32 = reports.iter().map(|r| r.attempts).sum();
+        let sum_presented: u32 = reports.iter().map(|r| r.presented).sum();
+        let sum_skipped: u32 = reports.iter().map(|r| r.skipped).sum();
+        let sum_frames: u32 = reports.iter().map(|r| r.frames).sum();
+        let totals = stats.totals();
+        assert_eq!(u64::from(sum_attempts), totals.attempts);
+        assert_eq!(u64::from(sum_presented), totals.presented);
+        assert_eq!(u64::from(sum_skipped), totals.skipped);
+        assert_eq!(u64::from(sum_frames), totals.frames);
+        assert_eq!(stats.telemetry_summary().presented, 600);
+        assert_eq!(stats.telemetry_summary().skipped, 100);
+    }
+
+    #[test]
+    fn m1_pause_interrupted_present_and_exit_after_present() {
+        let t0 = Instant::now();
+        let mut stats = FrameStats::new_at(t0);
+        // Paused window (ticks == 0): 300 paused presented frames.
+        let mut paused_report = None;
+        for k in 1..=300u64 {
+            paused_report = complete_at(
+                &mut stats,
+                t0,
+                attempt_presented(k, 0, true, k),
+                k * 10,
+                0.0,
+                1.0,
+            )
+            .or(paused_report);
+        }
+        let r = paused_report.expect("paused window report");
+        assert_eq!(r.presented, 300);
+        let s = stats.telemetry_summary();
+        assert_eq!(s.paused, 300);
+        assert_eq!(s.ticks, [300, 0, 0]);
+
+        // Interrupted present: `renderer.frame` failed before present; the
+        // attempt is counted as skipped, never as a sample.
+        let t1 = Instant::now();
+        let mut stats = FrameStats::new_at(t1);
+        assert!(complete_at(
+            &mut stats,
+            t1,
+            attempt_skipped(1, SkipReason::PresentInterrupted),
+            10,
+            0.0,
+            0.0
+        )
+        .is_none());
+        assert_eq!(stats.totals().attempts, 1);
+        assert_eq!(stats.totals().skipped, 1);
+        assert_eq!(stats.totals().frames, 0);
+        assert_eq!(stats.telemetry_summary().skipped, 1);
+        // Recovery success: sample includes the interrupted gap from origin.
+        let r = complete_at(
+            &mut stats,
+            t1,
+            attempt_presented(2, 1, false, 7),
+            25,
+            0.0,
+            1.0,
+        );
+        assert!(r.is_none());
+        let last = stats.attempt_history().back().copied().expect("history");
+        assert_eq!(last.attempt.snapshot, Some(7));
+        assert!((last.interval_ms - 25.0).abs() < 1e-9);
+        // Exit immediately after present: the attempt completes with limiter
+        // 0 and is recorded before the exit (no lost last frame).
+        let t2 = Instant::now();
+        let mut stats = FrameStats::new_at(t2);
+        assert!(complete_at(
+            &mut stats,
+            t2,
+            attempt_presented(1, 1, false, 42),
+            16,
+            0.0,
+            2.0
+        )
+        .is_none());
+        assert_eq!(stats.totals().attempts, 1);
+        assert_eq!(stats.totals().presented, 1);
+        assert_eq!(stats.totals().frames, 1);
+        let last = stats.attempt_history().back().copied().expect("history");
+        assert_eq!(last.limiter_ms, 0.0);
+        assert!((last.interval_ms - 16.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn m1_series_totals_equal_the_sum_of_reports_for_mixed_attempts() {
+        // 1000 mixed attempts (presented, paused, skipped) span three full
+        // 300-frame distribution windows plus a pending tail.
+        let t0 = Instant::now();
+        let mut stats = FrameStats::new_at(t0);
+        let mut reports = Vec::new();
+        let mut t_ms = 0u64;
+        for k in 1..=1000u64 {
+            t_ms += 10;
+            let (attempt, lim) = match k % 17 {
+                0 => (attempt_skipped(k, SkipReason::SurfaceOutdated), 0.0),
+                1 => (attempt_presented(k, 0, true, k), 0.0),
+                _ => (attempt_presented(k, 1, false, k), 0.5),
+            };
+            if let Some(r) = complete_at(&mut stats, t0, attempt, t_ms, lim, 1.0) {
+                reports.push(r);
+            }
+        }
+        assert_eq!(reports.len(), 3, "900 presented frames close three windows");
+        let totals = stats.totals();
+        let sum = |f: fn(&FrameStatsReport) -> u32| -> u32 { reports.iter().map(f).sum() };
+        assert_eq!(sum(|r| r.presented), 900);
+        assert_eq!(sum(|r| r.frames), 900);
+        assert_eq!(
+            sum(|r| r.attempts),
+            sum(|r| r.presented) + sum(|r| r.skipped),
+            "every reported attempt is presented or skipped"
+        );
+        assert!(sum(|r| r.skipped) > 0, "mixed series must contain skips");
+        // The tail after the last report is only in the totals, not a report.
+        assert!(totals.attempts > u64::from(sum(|r| r.attempts)));
+        assert!(totals.frames > u64::from(sum(|r| r.frames)));
+        assert_eq!(totals.frames, totals.presented);
+        // Telemetry since start matches the series totals exactly.
+        let tele = stats.telemetry_summary();
+        assert_eq!(u64::from(tele.skipped), totals.skipped);
+        assert_eq!(u64::from(tele.presented), totals.presented);
     }
 }

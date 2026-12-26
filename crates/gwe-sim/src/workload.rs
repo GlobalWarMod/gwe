@@ -61,13 +61,35 @@ pub struct Workload {
     /// Live agents whose physics character capsule exists in the physics world.
     pub active_bodies: u64,
     // --- GOAP / planning ------------------------------------------------------
-    /// Live agents whose current generation got at least one planning attempt
-    /// (first-pass progress; cumulative, not reset by `reset_stats`).
+    /// Live alive agents whose current generation got at least one real
+    /// planning attempt (`plan_batch` participation; first-pass progress;
+    /// cumulative, not reset by `reset_stats`). Dead or removed slots are not
+    /// counted; external-order plans never mark an attempt (plan 62 M2).
     pub planned_ever: u64,
     /// Live agents with a valid (non-empty) current plan.
     pub with_plan: u64,
-    /// Planning attempts submitted this tick (`BrainSet::plan_tick` report).
+    /// Planning attempts submitted to `plan_batch` this tick (real
+    /// participants classified by the pre/post brain state, plan 62 M2).
     pub plan_processed: u64,
+    /// Real planning attempts this tick that produced a plan (`solved`).
+    pub plan_solved: u64,
+    /// Real planning attempts this tick that returned `PlanResult::Failed`
+    /// (after 58/Q3 the failed attempt clears the goal; it is still a real
+    /// attempt, plan 62 M2).
+    pub plan_failed: u64,
+    /// Dirty agents inspected this tick that had no available goal
+    /// (`TickReport::no_goal`; not a planning attempt, plan 62 M2).
+    pub plan_no_goal: u64,
+    /// Live agents whose current goal/plan did not come from a planning
+    /// attempt of the current generation (external order or restored state;
+    /// never counted in `planned_ever`, plan 62 M2).
+    pub plan_external: u64,
+    /// Agreed set of live agents that are owed GOAP planning (stabilization
+    /// denominator, plan 62 M2): alive, online, not `Tier::Offline`, not
+    /// holding an external plan, dirty or holding a GOAP goal/plan. Agents
+    /// without any available goal (`plan_no_goal`) and offline/dead slots are
+    /// excluded.
+    pub plan_eligible: u64,
     /// Dirty live agents still waiting for planning after this tick's planning phase.
     pub plan_backlog: u64,
     /// Ticks the oldest waiting agent has been dirty (`0` when nobody waits).
@@ -88,8 +110,9 @@ pub struct Workload {
     // --- unique by (id, generation) -------------------------------------------
     /// Distinct `(id, generation)` identities among the live agents.
     pub unique_agents: u64,
-    /// Distinct `(id, generation)` identities that ever got a planning attempt
-    /// since the world was built (monotonic, not reset by `reset_stats`).
+    /// Distinct `(id, generation)` identities that ever got a real planning
+    /// attempt since the world was built (accumulated generations; monotonic,
+    /// not reset by `reset_stats`).
     pub unique_planned_ever: u64,
     // --- physics query participation (plan 55, M1) ---------------------------
     /// Character move requests actually submitted to `move_characters_batch`

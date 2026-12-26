@@ -1106,9 +1106,12 @@ fn save_snapshot_file(sim: &WorldSim, path: &str) -> Result<(), String> {
 /// World-sim mode: real level physics + GOAP planning + a fixed 60 Hz tick.
 
 
-/// Plan 55 M1: sum of every recorded phase of a tick, including the ones the
-/// legacy `phases` line's `sum` omits (`schemes` and the combat phases).
-fn phases_all_ms(ph: &gwe_headless::sim::PhaseTimes, combat: (f64, f64)) -> f64 {
+/// Plan 55 M1 + plan 62 M2: sum of every recorded non-overlapping phase of a
+/// tick: the legacy [`PhaseTimes`] fields plus the extra detail phases
+/// (combat sensors/fire, shots, order arbiter, workload collection, the
+/// contacts external frame and logic publication). The whole tick wall time and
+/// the explicitly reported residual live in [`PhaseDetail`].
+fn phases_all_ms(ph: &gwe_headless::sim::PhaseTimes, detail: &gwe_headless::sim::PhaseDetail) -> f64 {
     ph.sensors_ms
         + ph.planning_ms
         + ph.nav_request_ms
@@ -1121,8 +1124,7 @@ fn phases_all_ms(ph: &gwe_headless::sim::PhaseTimes, combat: (f64, f64)) -> f64 
         + ph.alife_ms
         + ph.lua_ms
         + ph.schemes_ms
-        + combat.0
-        + combat.1
+        + detail.accounted_ms()
 }
 
 fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
@@ -1326,12 +1328,20 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     }
 
     let mut samples = Vec::with_capacity(config.ticks);
+    let mut service_ms_total = 0.0f64;
     let total_start = Instant::now();
     for i in 0..config.ticks {
+        // Plan 62 M2: `samples` measures the simulation tick itself; the outer
+        // iteration adds the service work around it (`frame_mark` profiler
+        // flush, sample bookkeeping, snapshot saves) measured separately so the
+        // tick time no longer ends before `frame_mark` unnoticed.
+        let frame_start = Instant::now();
         let tick_start = Instant::now();
         sim.tick();
         let tick_elapsed = tick_start.elapsed();
         gwe_profiler::frame_mark!();
+        let outer_elapsed = frame_start.elapsed();
+        service_ms_total += outer_elapsed.saturating_sub(tick_elapsed).as_secs_f64() * 1e3;
         samples.push(tick_elapsed.as_secs_f64() * 1e3);
         if !snapshot_saved && i + 1 == save_at {
             if let Some(path) = config.save_snapshot.as_deref() {
@@ -1373,6 +1383,7 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         if total.as_secs_f64() > 0.0 { config.ticks as f64 / total.as_secs_f64() } else { 0.0 }
     );
     let ph = sim.avg_phase_times();
+    let detail = sim.avg_phase_detail();
     println!(
         "phases (avg ms/tick): sensors {:.3} | planning {:.3} | nav_request {:.3} | nav_paths {:.3} | nav_follow {:.3} | moves {:.3} | move_batch {:.3} | world_step {:.3} | commit {:.3} | alife {:.3} | lua {:.3} | sum {:.3}",
         ph.sensors_ms,
@@ -1398,6 +1409,15 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
             + ph.alife_ms
             + ph.lua_ms
     );
+    // Plan 62 M2: outer tick-frame accounting in headless: `tick time` above
+    // measures `sim.tick` only; the loop around it adds profiler `frame_mark`
+    // and sample bookkeeping, reported separately here.
+    println!(
+        "tick-frame (ms/tick): tick avg {:.3} | service avg {:.3} | outer avg {:.3}",
+        stats.avg,
+        service_ms_total / ticks,
+        stats.avg + service_ms_total / ticks
+    );
     if sim.combat_enabled() {
         let (c_sens_ms, c_fire_ms) = sim.combat_phase_avg_ms();
         println!(
@@ -1405,9 +1425,12 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
             c_sens_ms, c_fire_ms
         );
     }
-    // Plan 55 M1: the legacy `phases` line and its `sum` omit `schemes` and the
-    // combat phases; this line adds them so the printed total covers every
-    // recorded phase of the tick. Own prefix, existing regexes untouched.
+    // Plan 55 M1 + plan 62 M2: the legacy `phases` line and its `sum` omit
+    // `schemes`, the combat phases, shots, the order arbiter, workload
+    // collection, the contacts external frame and logic publication; this line
+    // totals every recorded non-overlapping phase of the tick and prints the
+    // whole tick wall time and the explicit residual (tick - phases). Own
+    // prefix, existing regexes untouched.
     {
         let combat_avg = if sim.combat_enabled() {
             sim.combat_phase_avg_ms()
@@ -1415,11 +1438,21 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
             (0.0, 0.0)
         };
         println!(
-            "phases-total (avg ms/tick): schemes {:.3} | combat_sensors {:.3} | combat_fire {:.3} | all {:.3}",
+            "phases-total (avg ms/tick): schemes {:.3} | combat_sensors {:.3} | combat_fire {:.3} | shots {:.3} | orders {:.3} | workload {:.3} | contacts {:.3} | contacts_collect {:.3} | contacts_resolve {:.3} | contacts_apply {:.3} | publish {:.3} | all {:.3} | tick {:.3} | residual {:.3}",
             ph.schemes_ms,
             combat_avg.0,
             combat_avg.1,
-            phases_all_ms(&ph, combat_avg)
+            detail.shots_ms,
+            detail.orders_ms,
+            detail.workload_ms,
+            detail.contacts_ms,
+            detail.contacts_collect_ms,
+            detail.contacts_resolve_ms,
+            detail.contacts_apply_ms,
+            detail.publish_ms,
+            phases_all_ms(&ph, &detail),
+            detail.tick_ms,
+            detail.residual_ms
         );
     }
     println!(
@@ -1489,7 +1522,7 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     // `^goap`, `^nav-path`, `^counters`) keep parsing the other lines unchanged.
     let w = sim.workload();
     println!(
-        "workload : tick={} | agents={} alive={} online={} bodies={} | planned_ever={} with_plan={} plan_processed={} plan_backlog={} plan_age_max={} | nav_waiting={} nav_age_max={} nav_processed={} | in_combat={} moved={} | unique_agents={} unique_planned_ever={} | bodies_requested={} bodies_moved_physics={} bodies_grounded={} bodies_collisions={} bodies_colliding={} ecs_writes={}",
+        "workload : tick={} | agents={} alive={} online={} bodies={} | planned_ever={} with_plan={} plan_processed={} plan_solved={} plan_failed={} plan_no_goal={} plan_external={} plan_eligible={} plan_backlog={} plan_age_max={} | nav_waiting={} nav_age_max={} nav_processed={} | in_combat={} moved={} | unique_agents={} unique_planned_ever={} | bodies_requested={} bodies_moved_physics={} bodies_grounded={} bodies_collisions={} bodies_colliding={} ecs_writes={}",
         w.tick,
         w.agents_total,
         w.agents_alive,
@@ -1498,6 +1531,11 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         w.planned_ever,
         w.with_plan,
         w.plan_processed,
+        w.plan_solved,
+        w.plan_failed,
+        w.plan_no_goal,
+        w.plan_external,
+        w.plan_eligible,
         w.plan_backlog,
         w.plan_backlog_age_max,
         w.nav_waiting,
@@ -1765,7 +1803,7 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     {
         let ct = sim.contact_totals();
         println!(
-            "contacts : candidates={} pairs_colliding={} crossing={} max_pen_before={:.3} max_pen_after={:.4} corrections={} wall_rejected={} ground_rejected={} wall_checks={} residual_pairs={} | avg/tick candidates={:.1} pairs_colliding={:.2} corrections={:.2} | {:.3} ms/tick",
+            "contacts : candidates={} pairs_colliding={} crossing={} max_pen_before={:.3} max_pen_after={:.4} corrections={} wall_rejected={} ground_rejected={} wall_checks={} residual_pairs={} | avg/tick candidates={:.1} pairs_colliding={:.2} corrections={:.2} | {:.3} ms/tick | frame {:.3} ms/tick (collect {:.3} / resolve {:.3} / apply {:.3})",
             ct.candidates,
             ct.colliding,
             ct.crossing,
@@ -1779,7 +1817,11 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
             ct.candidates as f64 / ticks,
             ct.colliding as f64 / ticks,
             ct.corrections as f64 / ticks,
-            ct.ms_total / ticks
+            ct.ms_total / ticks,
+            detail.contacts_ms,
+            detail.contacts_collect_ms,
+            detail.contacts_resolve_ms,
+            detail.contacts_apply_ms
         );
     }
     report_metrics(config);
@@ -1897,7 +1939,24 @@ mod tests {
             lua_ms: 0.6,
             schemes_ms: 0.7,
         };
-        let total = phases_all_ms(&ph, (0.8, 0.9));
+        // Plan 62 M2: the detail phases (combat, shots, orders, workload,
+        // contacts external frame, publish) are part of the total; the
+        // contacts sub-zones and the whole tick/residual are not summed twice.
+        let detail = gwe_headless::sim::PhaseDetail {
+            combat_sensors_ms: 0.8,
+            combat_fire_ms: 0.9,
+            shots_ms: 0.05,
+            orders_ms: 0.02,
+            workload_ms: 0.11,
+            contacts_ms: 0.3,
+            contacts_collect_ms: 0.1,
+            contacts_resolve_ms: 0.15,
+            contacts_apply_ms: 0.05,
+            publish_ms: 0.07,
+            tick_ms: 20.0,
+            residual_ms: 3.8,
+        };
+        let total = phases_all_ms(&ph, &detail);
         let expect = 1.0
             + 2.0
             + 0.5
@@ -1911,10 +1970,67 @@ mod tests {
             + 0.6
             + 0.7
             + 0.8
-            + 0.9;
+            + 0.9
+            + 0.05
+            + 0.02
+            + 0.11
+            + 0.3
+            + 0.07;
         assert!((total - expect).abs() < 1e-9, "total {total} expect {expect}");
         // Without combat the combat phases add nothing.
-        assert!((phases_all_ms(&ph, (0.0, 0.0)) - (expect - 1.7)).abs() < 1e-9);
+        let mut no_combat = detail;
+        no_combat.combat_sensors_ms = 0.0;
+        no_combat.combat_fire_ms = 0.0;
+        assert!((phases_all_ms(&ph, &no_combat) - (expect - 1.7)).abs() < 1e-9);
+        // The contacts sub-zones are not double counted (contacts_ms already
+        // covers them) and tick/residual are report-only fields.
+        assert!((detail.accounted_ms() - (0.8 + 0.9 + 0.05 + 0.02 + 0.11 + 0.3 + 0.07)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn phases_and_residual_equal_the_whole_tick() {
+        let ph = gwe_headless::sim::PhaseTimes {
+            sensors_ms: 0.5,
+            planning_ms: 0.4,
+            moves_ms: 0.1,
+            move_batch_ms: 0.3,
+            world_step_ms: 0.2,
+            commit_ms: 0.2,
+            nav_request_ms: 0.1,
+            nav_paths_ms: 0.1,
+            nav_follow_ms: 0.1,
+            alife_ms: 0.0,
+            lua_ms: 0.1,
+            schemes_ms: 0.1,
+        };
+        let mut detail = gwe_headless::sim::PhaseDetail {
+            combat_sensors_ms: 0.2,
+            combat_fire_ms: 0.3,
+            shots_ms: 0.1,
+            orders_ms: 0.05,
+            workload_ms: 0.2,
+            contacts_ms: 0.4,
+            contacts_collect_ms: 0.1,
+            contacts_resolve_ms: 0.2,
+            contacts_apply_ms: 0.05,
+            publish_ms: 0.05,
+            tick_ms: 0.0,
+            residual_ms: 0.0,
+        };
+        let accounted = phases_all_ms(&ph, &detail);
+        // The explicit residual is whatever the whole tick had beyond every
+        // non-overlapping phase (plan 62 M2: phases + residual == tick).
+        detail.residual_ms = 0.35;
+        detail.tick_ms = accounted + detail.residual_ms;
+        assert!(
+            (phases_all_ms(&ph, &detail) + detail.residual_ms - detail.tick_ms).abs() < 1e-9
+        );
+        // Sub-zones are not summed twice: dropping them must not change the total.
+        let mut no_subzones = detail;
+        no_subzones.contacts_collect_ms = 0.0;
+        no_subzones.contacts_resolve_ms = 0.0;
+        no_subzones.contacts_apply_ms = 0.0;
+        assert!((phases_all_ms(&ph, &no_subzones) - accounted).abs() < 1e-9);
     }
 
     /// Plan 55 N1: `--sim-allow-overlap-spawn` parses and defaults to false.

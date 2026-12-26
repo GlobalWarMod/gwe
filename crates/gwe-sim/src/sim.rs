@@ -37,7 +37,7 @@ use gwe_assets_xray::{
 };
 use gwe_core::{EntityId, Vec3 as CVec3};
 use gwe_goap::sim::npc;
-use gwe_goap::{Context, PlanLimits};
+use gwe_goap::{Context, GoalId, GoalSelector, PlanLimits};
 use gwe_nav::{NavGraph, NodeFilter, NodeId, PathLimits, PathOptions, PathResult, SteepThreshold};
 use gwe_physics::{
     BodyDesc, CharacterControllerDesc, CharacterId, CharacterMoveOutcome, CharacterMoveRequest,
@@ -589,6 +589,102 @@ impl PhaseTimes {
             schemes_ms: self.schemes_ms * factor,
         }
     }
+}
+
+/// Extra phase timings not stored in [`PhaseTimes`] (plan 62 M2): contacts
+/// external frame and its sub-zones, shots, order arbitration, workload
+/// collection, logic snapshot publication, the whole tick wall time and the
+/// explicitly reported residual. Kept separate from [`PhaseTimes`] so the
+/// snapshot `Counters` block layout (owned by the snapshot module) stays
+/// unchanged.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PhaseDetail {
+    /// Combat sensor phase (`sim/combat_sensors`, `--combat` only).
+    pub combat_sensors_ms: f64,
+    /// Combat fire phase (`sim/combat_fire`, `--combat` only).
+    pub combat_fire_ms: f64,
+    /// Shot/bullet manager phase (`sim/shots`).
+    pub shots_ms: f64,
+    /// Order arbiter at the tick boundary.
+    pub orders_ms: f64,
+    /// Workload counter passes (before/after planning and the post-commit sample).
+    pub workload_ms: f64,
+    /// External frame of inter-character contact resolution: collect + resolve
+    /// + apply corrections (the `ContactTotals::ms_total` only covers the
+    /// inner resolver call).
+    pub contacts_ms: f64,
+    /// Sub-zone of `contacts_ms`: building the contact input buffers.
+    pub contacts_collect_ms: f64,
+    /// Sub-zone of `contacts_ms`: the contact resolver call itself.
+    pub contacts_resolve_ms: f64,
+    /// Sub-zone of `contacts_ms`: applying the corrected positions.
+    pub contacts_apply_ms: f64,
+    /// Logic snapshot publication (`publish_logic_snapshot`).
+    pub publish_ms: f64,
+    /// Whole tick wall time (external frame of `WorldSim::tick`).
+    pub tick_ms: f64,
+    /// Whole tick minus the sum of every non-overlapping phase above
+    /// (`>= 0`; timers/construction/counters flush/lua publication overhead).
+    pub residual_ms: f64,
+}
+
+impl PhaseDetail {
+    fn add(&mut self, o: &PhaseDetail) {
+        self.combat_sensors_ms += o.combat_sensors_ms;
+        self.combat_fire_ms += o.combat_fire_ms;
+        self.shots_ms += o.shots_ms;
+        self.orders_ms += o.orders_ms;
+        self.workload_ms += o.workload_ms;
+        self.contacts_ms += o.contacts_ms;
+        self.contacts_collect_ms += o.contacts_collect_ms;
+        self.contacts_resolve_ms += o.contacts_resolve_ms;
+        self.contacts_apply_ms += o.contacts_apply_ms;
+        self.publish_ms += o.publish_ms;
+        self.tick_ms += o.tick_ms;
+        self.residual_ms += o.residual_ms;
+    }
+
+    fn scaled(&self, factor: f64) -> PhaseDetail {
+        PhaseDetail {
+            combat_sensors_ms: self.combat_sensors_ms * factor,
+            combat_fire_ms: self.combat_fire_ms * factor,
+            shots_ms: self.shots_ms * factor,
+            orders_ms: self.orders_ms * factor,
+            workload_ms: self.workload_ms * factor,
+            contacts_ms: self.contacts_ms * factor,
+            contacts_collect_ms: self.contacts_collect_ms * factor,
+            contacts_resolve_ms: self.contacts_resolve_ms * factor,
+            contacts_apply_ms: self.contacts_apply_ms * factor,
+            publish_ms: self.publish_ms * factor,
+            tick_ms: self.tick_ms * factor,
+            residual_ms: self.residual_ms * factor,
+        }
+    }
+
+    /// Sum of the non-overlapping phases of this detail (excludes the
+    /// sub-zones of `contacts_ms`, the whole `tick_ms` and the residual).
+    pub fn accounted_ms(&self) -> f64 {
+        self.combat_sensors_ms
+            + self.combat_fire_ms
+            + self.shots_ms
+            + self.orders_ms
+            + self.workload_ms
+            + self.contacts_ms
+            + self.publish_ms
+    }
+}
+
+/// Outcome of the planning phase classified by real `plan_batch`
+/// participation (plan 62 M2): solved / failed are real attempts, `no_goal`
+/// are inspected dirty agents rejected before planning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PlanTick {
+    processed: u64,
+    solved: u64,
+    failed: u64,
+    no_goal: u64,
+    backlog: u64,
+    age_max: u64,
 }
 
 /// Per-tick (or accumulated) simulation counters.
@@ -1515,12 +1611,26 @@ pub struct WorldSim {
     /// passes no longer match; wraps with a table reset).
     workload_stamp: u64,
     /// One bit per slot: the agent of the current generation got at least one
-    /// GOAP planning attempt (cleared for a slot by `remove_agent` /
-    /// `respawn_agent`, never by `reset_stats`).
+    /// real `plan_batch` attempt (cleared for a slot by `remove_agent` /
+    /// `respawn_agent`, never by `reset_stats`; plan 62 M2: external orders
+    /// and restored plans never set it).
     planned_once: BitSet,
     /// Scratch bitset: brains that were dirty before the planning phase of the
     /// current tick (reused, cleared every tick).
     dirty_before: BitSet,
+    /// Pre-phase goal of every slot for the planning participant
+    /// classification (`None` when the brain was clean or had no goal; plan
+    /// 62 M2).
+    plan_goal_before: Vec<Option<GoalId>>,
+    /// Classified result of the planning phase of the current tick.
+    plan_tick: PlanTick,
+    /// Extra phase timings since the last [`WorldSim::reset_stats`] (plan 62
+    /// M2): contacts frame/sub-zones, shots, orders, workload, publish, whole
+    /// tick and residual.
+    phase_detail: PhaseDetail,
+    /// Contact resolution external frame of the current tick in nanoseconds:
+    /// `[total, collect, resolve, apply]`.
+    contact_frame_ns: [u64; 4],
     /// Distinct `(id, generation)` identities that ever got a planning attempt
     /// since the world was built (monotonic; see [`Workload::unique_planned_ever`]).
     unique_planned_ever: u64,
@@ -2124,6 +2234,10 @@ impl WorldSim {
             workload: Workload::default(),
             planned_once: BitSet::new(config.agents),
             dirty_before: BitSet::new(config.agents),
+            plan_goal_before: vec![None; config.agents],
+            plan_tick: PlanTick::default(),
+            phase_detail: PhaseDetail::default(),
+            contact_frame_ns: [0; 4],
             unique_planned_ever: 0,
             moved_this_tick: 0,
             seen_stamp: vec![0u64; config.agents],
@@ -2145,7 +2259,7 @@ impl WorldSim {
         // commit phase and refreshed after a snapshot restore).
         sim.pull_positions();
         // First workload snapshot (before the first tick: nothing planned or moved yet).
-        let w = sim.workload_sample(0, (0, 0, 0), 0);
+        let w = sim.workload_sample(0, PlanTick::default(), 0);
         sim.workload = w;
         Ok(sim)
     }
@@ -2202,10 +2316,15 @@ impl WorldSim {
         (self.aabb_min, self.aabb_max)
     }
 
-    /// Resets the accumulated counters and phase times.
+    /// Resets the accumulated counters and phase times (plan 62 M2 also resets
+    /// the contact measurement accumulators and the extra phase detail, so a
+    /// measurement window after a warm-up is not inflated by the warm-up's
+    /// contact work; the motion history of the agents is not touched).
     pub fn reset_stats(&mut self) {
         self.counters = TickCounters::default();
         self.times = PhaseTimes::default();
+        self.phase_detail = PhaseDetail::default();
+        self.contact_totals = agent_contacts::ContactTotals::default();
         self.measured_ticks = 0;
         self.combat.reset_times();
         self.shots.reset_phase_times();
@@ -2217,6 +2336,17 @@ impl WorldSim {
             return PhaseTimes::default();
         }
         self.times.scaled(1.0 / self.measured_ticks as f64)
+    }
+
+    /// Average of the extra phase detail measured since
+    /// [`WorldSim::reset_stats`] (plan 62 M2): contacts external frame and
+    /// sub-zones, shots, orders, workload collection, logic publication, whole
+    /// tick wall time and the explicit residual (`tick - sum(phases)`).
+    pub fn avg_phase_detail(&self) -> PhaseDetail {
+        if self.measured_ticks == 0 {
+            return PhaseDetail::default();
+        }
+        self.phase_detail.scaled(1.0 / self.measured_ticks as f64)
     }
 
     /// ECS position of agent `index`.
@@ -2639,89 +2769,113 @@ impl WorldSim {
         true
     }
 
-    /// Captures the planning queue state before the planning phase (plan 53, M3).
-    ///
-    /// Records which brains are dirty (for the attempt detection after
-    /// `plan_tick`), stamps every newly waiting agent with the current tick and
-    /// re-seeds `planned_ever` for agents whose brain is already clean with a
-    /// goal or a plan (a state a snapshot restore can bring back without the
-    /// per-tick bitset).
+    /// Captures the planning queue state before the planning phase (plan 53,
+    /// M3; plan 62 M2): records the dirty mask, the pre-phase goal of every
+    /// dirty agent (for the participant classification after `plan_tick`) and
+    /// stamps newly waiting agents with the current tick. It no longer seeds
+    /// `planned_ever` from clean brains holding a goal or a plan: that used to
+    /// count external orders and restored states as planning attempts.
     fn workload_before_planning(&mut self, tick: u64) {
         self.dirty_before.clear();
         for i in 0..self.agents.len() {
             if self.agents[i].removed {
+                self.plan_goal_before[i] = None;
                 continue;
             }
             let Some(brain) = self.brains.brain(i) else {
+                self.plan_goal_before[i] = None;
                 continue;
             };
-            let dirty = brain.dirty;
-            let planned_state = brain.has_plan() || brain.goal.is_some();
-            if dirty {
+            if brain.dirty {
                 self.dirty_before.set(i);
+                self.plan_goal_before[i] = brain.goal;
                 if self.agents[i].plan_wait_since == u64::MAX {
                     self.agents[i].plan_wait_since = tick;
                 }
             } else {
+                self.plan_goal_before[i] = None;
                 self.agents[i].plan_wait_since = u64::MAX;
-                if planned_state && self.planned_once.set(i) {
-                    self.unique_planned_ever += 1;
-                }
             }
         }
     }
 
-    /// Finishes the planning-phase workload counters after `BrainSet::plan_tick`.
-    ///
-    /// An agent got a planning attempt when its brain was dirty before the
-    /// phase and is clean after it with a goal or a plan: `plan_tick` installs
-    /// the goal on both the solved and the failed branch, while a brain that
-    /// only ran the goal selector has no goal and is not counted. Returns
-    /// `(processed, backlog, backlog_age_max)` of this tick.
-    fn workload_after_planning(&mut self, tick: u64, processed: u64) -> (u64, u64, u64) {
-        let mut backlog = 0u64;
-        let mut age_max = 0u64;
+    /// Finishes the planning-phase workload counters after `BrainSet::plan_tick`
+    /// (plan 62 M2): every dirty-before agent that was inspected is classified
+    /// by the pre/post brain state into a real `plan_batch` participant
+    /// (`solved` / `failed`), a `no_goal` rejection (no valid goal existed; not
+    /// an attempt) or left in the backlog (still dirty: budget/cooldown). Only
+    /// real participants mark `planned_once` and `unique_planned_ever`; a
+    /// failed attempt counts even though 58/Q3 clears the goal (`processed =
+    /// solved + failed`).
+    fn workload_after_planning(&mut self, tick: u64) -> PlanTick {
+        let mut plan = PlanTick::default();
         for i in 0..self.agents.len() {
-            if self.agents[i].removed {
+            if self.agents[i].removed || !self.dirty_before.get(i) {
                 continue;
             }
-            let Some(brain) = self.brains.brain(i) else {
-                continue;
+            let (dirty, has_plan, goal) = match self.brains.brain(i) {
+                Some(brain) => (brain.dirty, brain.has_plan(), brain.goal),
+                None => (true, false, None),
             };
-            let was_dirty = self.dirty_before.get(i);
-            if brain.dirty {
-                backlog += 1;
+            if dirty {
+                // Budget / cooldown left the agent waiting: not an attempt.
+                plan.backlog += 1;
                 let since = self.agents[i].plan_wait_since;
                 if since != u64::MAX {
-                    age_max = age_max.max(tick.saturating_sub(since));
+                    plan.age_max = plan.age_max.max(tick.saturating_sub(since));
                 }
+                continue;
+            }
+            self.agents[i].plan_wait_since = u64::MAX;
+            let pre_goal = self.plan_goal_before[i].take();
+            let was_solved = has_plan || goal.is_some();
+            let had_goal = if was_solved {
+                true
             } else {
-                self.agents[i].plan_wait_since = u64::MAX;
-                if was_dirty
-                    && (brain.has_plan() || brain.goal.is_some())
-                    && self.planned_once.set(i)
-                {
-                    self.unique_planned_ever += 1;
+                match pre_goal {
+                    Some(g) => self.domain.goal(g).is_some(),
+                    None => match (self.brains.brain(i), self.brains.ctx(i)) {
+                        (Some(brain), Some(ctx)) => {
+                            GoalSelector::default()
+                                .select(&self.domain, &brain.ws, ctx)
+                                .is_some()
+                        }
+                        _ => false,
+                    },
                 }
+            };
+            if !had_goal {
+                // Inspected dirty agent rejected as no_goal (not planned).
+                plan.no_goal += 1;
+                continue;
+            }
+            plan.processed += 1;
+            if was_solved {
+                plan.solved += 1;
+            } else {
+                plan.failed += 1;
+            }
+            if self.planned_once.set(i) {
+                self.unique_planned_ever += 1;
             }
         }
-        (processed, backlog, age_max)
+        plan
     }
 
     /// Builds the per-tick workload snapshot from the state after the commit
-    /// phase (plan 53, M3). One pass over the agent slots, no allocation: the
-    /// `(id, generation)` dedup uses the reusable stamp arrays.
-    fn workload_sample(
-        &mut self,
-        tick: u64,
-        plan: (u64, u64, u64),
-        nav_processed: u64,
-    ) -> Workload {
+    /// phase (plan 53, M3; plan 62 M2: real planning participants, external
+    /// plans, eligible denominator and live-only `planned_ever`). One pass
+    /// over the agent slots, no allocation: the `(id, generation)` dedup uses
+    /// the reusable stamp arrays.
+    fn workload_sample(&mut self, tick: u64, plan: PlanTick, nav_processed: u64) -> Workload {
         let mut w = Workload {
             tick,
-            plan_processed: plan.0,
-            plan_backlog: plan.1,
-            plan_backlog_age_max: plan.2,
+            plan_processed: plan.processed,
+            plan_solved: plan.solved,
+            plan_failed: plan.failed,
+            plan_no_goal: plan.no_goal,
+            plan_backlog: plan.backlog,
+            plan_backlog_age_max: plan.age_max,
             nav_processed,
             moved: self.moved_this_tick,
             unique_planned_ever: self.unique_planned_ever,
@@ -2764,24 +2918,40 @@ impl WorldSim {
             w.agents_total += 1;
             let entity = agent.entity;
             let hp = self.world.get::<Agent>(entity).map(|a| a.hp);
-            if matches!(hp, Some(hp) if hp > 0.0) && agent.combat.alive {
+            let alive = matches!(hp, Some(hp) if hp > 0.0) && agent.combat.alive;
+            if alive {
                 w.agents_alive += 1;
             }
             if self.physics.character_position(agent.character).is_some() {
                 w.active_bodies += 1;
             }
-            if !alife_on || agent.squad.is_some() {
+            let online = !alife_on || agent.squad.is_some();
+            if online {
                 w.agents_online += 1;
             }
-            if self.planned_once.get(i) {
+            let (has_plan, goal, dirty, offline) = match self.brains.brain(i) {
+                Some(brain) => (
+                    brain.has_plan(),
+                    brain.goal,
+                    brain.dirty,
+                    matches!(self.brains.tier(i), Some(Tier::Offline)),
+                ),
+                None => (false, None, false, true),
+            };
+            let planned = self.planned_once.get(i);
+            if alive && planned {
                 w.planned_ever += 1;
             }
-            let (has_plan, goal) = match self.brains.brain(i) {
-                Some(brain) => (brain.has_plan(), brain.goal),
-                None => (false, None),
-            };
             if has_plan {
                 w.with_plan += 1;
+            }
+            let goal_plan = has_plan || goal.is_some();
+            let external = goal_plan && !planned;
+            if alive && external {
+                w.plan_external += 1;
+            }
+            if alive && online && !offline && !external && (dirty || goal_plan) {
+                w.plan_eligible += 1;
             }
             if agent.combat.target.is_some() || goal == Some(npc::GOAL_COMBAT) {
                 w.in_combat += 1;
@@ -2806,6 +2976,7 @@ impl WorldSim {
     /// [`WorldSim::counters`]).
     pub fn tick(&mut self) -> TickCounters {
         let _z = gwe_profiler::zone!("sim/tick");
+        let tick_t0 = Instant::now();
         let tick = self.tick;
         let dt = self.dt;
         let mut counters = TickCounters::default();
@@ -2827,26 +2998,33 @@ impl WorldSim {
         let sensors_ns = t.elapsed().as_nanos() as u64;
 
         // a2) real combat phases (`--combat` only; near-zero cost when disabled) ------------
+        let mut combat_sensors_ns = 0u64;
+        let mut combat_fire_ns = 0u64;
         if self.combat.enabled {
             let t = Instant::now();
             {
                 let _z = gwe_profiler::zone!("sim/combat_sensors");
                 self.combat_sensors(tick, &mut counters);
             }
-            let combat_sensors_ns = t.elapsed().as_nanos() as u64;
+            combat_sensors_ns = t.elapsed().as_nanos() as u64;
             let t = Instant::now();
             {
                 let _z = gwe_profiler::zone!("sim/combat_fire");
                 self.combat_fire(tick, &mut counters);
             }
-            let combat_fire_ns = t.elapsed().as_nanos() as u64;
+            combat_fire_ns = t.elapsed().as_nanos() as u64;
             self.combat.record_times(combat_sensors_ns, combat_fire_ns);
         }
 
         // a2b) shot/bullet manager (only while commands or reloads are pending) -----
+        let mut shots_ns = 0u64;
         if self.shots.active() {
-            let _z = gwe_profiler::zone!("sim/shots");
-            self.shots_phase(tick, &mut counters);
+            let t = Instant::now();
+            {
+                let _z = gwe_profiler::zone!("sim/shots");
+                self.shots_phase(tick, &mut counters);
+            }
+            shots_ns = t.elapsed().as_nanos() as u64;
         }
 
         // a3) scheme/selector logic (budgeted X-Ray-style logic layer) --------------------
@@ -2859,13 +3037,18 @@ impl WorldSim {
 
         // a4) order arbiter (plan 58, D1): pause/resume explicit orders around
         // critical actions (healing / combat) at the tick boundary.
+        let t = Instant::now();
         self.arbitrate_orders(tick, &mut counters);
+        let orders_ns = t.elapsed().as_nanos() as u64;
 
         // b) planning (budgeted GOAP) ------------------------------------------------------
-        // Workload counters (plan 53, M3): the dirty mask and the queue stamps
-        // are captured before the planning phase, the attempts and the backlog
-        // are classified right after it.
+        // Workload counters (plan 53, M3; plan 62 M2): the dirty mask, pre-phase
+        // goals and queue stamps are captured before the planning phase, the real
+        // `plan_batch` participants (solved / failed), the no_goal rejections and
+        // the backlog are classified right after it.
+        let t = Instant::now();
         self.workload_before_planning(tick);
+        let mut workload_ns = t.elapsed().as_nanos() as u64;
         let t = Instant::now();
         let report = {
             let _z = gwe_profiler::zone!("sim/planning");
@@ -2879,7 +3062,10 @@ impl WorldSim {
         counters.no_goal = report.no_goal as u64;
         counters.expansions = report.batch.total_expansions;
         let planning_ns = t.elapsed().as_nanos() as u64;
-        let plan_phase = self.workload_after_planning(tick, report.planned as u64);
+        let t = Instant::now();
+        let plan_phase = self.workload_after_planning(tick);
+        workload_ns += t.elapsed().as_nanos() as u64;
+        self.plan_tick = plan_phase;
 
         // c) navigation: collect path requests and solve them in budgeted A* batches -----
         let mut nav_request_ns = 0u64;
@@ -3010,16 +3196,20 @@ impl WorldSim {
         };
         self.times.add(&times);
         counters.moving_last = self.moving_count() as u64;
-        // Workload snapshot of this tick (plan 53, M3): roster, GOAP coverage,
-        // planning/navigation queue state and real movement after the commit phase.
+        // Workload snapshot of this tick (plan 53, M3; plan 62 M2): roster,
+        // GOAP coverage/participants/eligible set, planning/navigation queue
+        // state and real movement after the commit phase.
         let nav_processed = counters.nav_queries;
+        let t = Instant::now();
         let w = self.workload_sample(tick, plan_phase, nav_processed);
+        workload_ns += t.elapsed().as_nanos() as u64;
         self.workload = w;
         self.counters.add(&counters);
         // Publish after the counters absorbed this tick's scheme switches /
         // evaluations / arrivals, so the Lua snapshot never lags by one tick.
+        let t = Instant::now();
         self.publish_logic_snapshot(tick);
-        self.measured_ticks += 1;
+        let publish_ns = t.elapsed().as_nanos() as u64;
         // Plan 55 N1: capsule-centre checkpoints of the spawn diagnostics. Only
         // positions are copied here (no rays), so the measured tick time is not
         // polluted; `spawn_diagnostics` evaluates them on demand.
@@ -3028,7 +3218,47 @@ impl WorldSim {
         } else if tick == 29 {
             self.spawn_checks.t30 = Some(self.live_positions());
         }
+        self.measured_ticks += 1;
         self.tick += 1;
+        // Plan 62 M2: whole tick wall time (external frame) against the sum of
+        // every non-overlapping phase; the remainder is reported explicitly.
+        let tick_ns = tick_t0.elapsed().as_nanos() as u64;
+        let contact_ns = self.contact_frame_ns;
+        let mut detail = PhaseDetail {
+            combat_sensors_ms: combat_sensors_ns as f64 / 1e6,
+            combat_fire_ms: combat_fire_ns as f64 / 1e6,
+            shots_ms: shots_ns as f64 / 1e6,
+            orders_ms: orders_ns as f64 / 1e6,
+            workload_ms: workload_ns as f64 / 1e6,
+            contacts_ms: contact_ns[0] as f64 / 1e6,
+            contacts_collect_ms: contact_ns[1] as f64 / 1e6,
+            contacts_resolve_ms: contact_ns[2] as f64 / 1e6,
+            contacts_apply_ms: contact_ns[3] as f64 / 1e6,
+            publish_ms: publish_ns as f64 / 1e6,
+            tick_ms: tick_ns as f64 / 1e6,
+            residual_ms: 0.0,
+        };
+        let accounted_ns = sensors_ns
+            + combat_sensors_ns
+            + combat_fire_ns
+            + shots_ns
+            + schemes_ns
+            + orders_ns
+            + planning_ns
+            + workload_ns
+            + nav_request_ns
+            + nav_paths_ns
+            + nav_follow_ns
+            + moves_ns
+            + move_batch_ns
+            + contact_ns[0]
+            + world_step_ns
+            + commit_ns
+            + alife_ns
+            + lua_ns
+            + publish_ns;
+        detail.residual_ms = tick_ns.saturating_sub(accounted_ns) as f64 / 1e6;
+        self.phase_detail.add(&detail);
         counters
     }
     /// Pulls the ECS `Position` of every agent into the reused dense buffer.
@@ -3375,6 +3605,10 @@ impl WorldSim {
     /// rewritten so the commit phase and the workload counters see the real
     /// displacement of the tick.
     fn resolve_agent_contacts(&mut self, outcomes: &mut [CharacterMoveOutcome], dt: f32) {
+        // Plan 62 M2: the external frame of the phase plus its sub-zones
+        // (collect / resolve / apply); `ContactTotals::ms_total` only covers
+        // the inner resolver call.
+        let frame_t0 = Instant::now();
         let n = self.agents.len().min(outcomes.len());
         self.contact_agents.clear();
         self.contact_positions.clear();
@@ -3399,15 +3633,18 @@ impl WorldSim {
             });
             self.contact_positions.push(out.position);
         }
+        let collect_ns = frame_t0.elapsed().as_nanos() as u64;
         let t = Instant::now();
         let report = self.contacts.resolve(
             &self.physics,
             &self.contact_agents,
             &mut self.contact_positions,
         );
-        let elapsed_ms = ms(t);
+        let resolve_ns = t.elapsed().as_nanos() as u64;
+        let elapsed_ms = resolve_ns as f64 / 1e6;
         self.contact_totals.add(&report, elapsed_ms);
         self.contact_last = report;
+        let apply_t0 = Instant::now();
         for (k, ca) in self.contact_agents.iter().enumerate() {
             let new_pos = self.contact_positions[k];
             let out = &mut outcomes[ca.agent];
@@ -3422,6 +3659,13 @@ impl WorldSim {
             out.velocity = out.translation / dt;
             let _ = self.physics.translate_character(ca.character, new_pos);
         }
+        let apply_ns = apply_t0.elapsed().as_nanos() as u64;
+        self.contact_frame_ns = [
+            frame_t0.elapsed().as_nanos() as u64,
+            collect_ns,
+            resolve_ns,
+            apply_ns,
+        ];
     }
 
     /// Writes physics outcomes into the ECS world and runs the native plan-step executor.
@@ -9054,6 +9298,203 @@ return mod
         assert_eq!(w.plan_processed, c.planned);
         assert!(w.planned_ever >= before.planned_ever);
         assert!(w.unique_planned_ever >= before.unique_planned_ever);
+    }
+
+    #[test]
+    fn workload_failed_first_attempt_is_real_attempt_and_recovers() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(8, 8);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        // Force `PlanResult::Failed` for the very first attempt (0 expansions).
+        let limits = sim.limits;
+        sim.limits.max_expansions = 0;
+        let c = sim.tick();
+        assert!(c.failed > 0, "zero expansions must fail the attempt");
+        assert_eq!(c.solved, 0);
+        let w = sim.workload();
+        assert_eq!(w.plan_processed, c.planned, "failed participants are processed");
+        assert_eq!(w.plan_solved, 0);
+        assert_eq!(w.plan_failed, c.failed);
+        assert_eq!(w.plan_no_goal, 0);
+        assert_eq!(
+            w.planned_ever, c.planned,
+            "a failed attempt is still a real plan_batch participant"
+        );
+        assert_eq!(w.unique_planned_ever, c.planned);
+        assert_eq!(w.with_plan, 0, "58/Q3 clears the goal on failure");
+        // Failed brains are clean without goal/plan: not eligible, not external.
+        assert_eq!(w.plan_eligible, 0);
+        assert_eq!(w.plan_external, 0);
+        // Recovery: restore the limits, dirty the agents and plan again.
+        sim.limits = limits;
+        for i in 0..sim.agent_count() {
+            if let Some(brain) = sim.brains.brain_mut(i) {
+                brain.mark_dirty();
+            }
+        }
+        let c2 = sim.tick();
+        assert!(c2.solved > 0, "the recovered attempt must solve");
+        let w2 = sim.workload();
+        assert_eq!(w2.plan_processed, c2.planned);
+        assert_eq!(w2.plan_solved, c2.solved);
+        assert_eq!(w2.plan_failed, 0);
+        assert_eq!(w2.planned_ever, 8, "same generation is not counted twice");
+        assert_eq!(w2.unique_planned_ever, 8);
+        assert!(w2.with_plan > 0);
+        assert!(w2.plan_eligible >= 8);
+        assert!(w2.planned_ever >= w2.plan_eligible);
+    }
+
+    #[test]
+    fn workload_no_goal_agents_are_excluded_from_the_eligible_set() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(8, 8);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        // Selector-none branch: patrol goal already satisfied (F_AT_POINT set,
+        // no point fact) and no other goal has a positive priority.
+        for i in 0..4 {
+            let brain = sim.brains.brain_mut(i).unwrap();
+            brain.goal = None;
+            brain.plan.clear();
+            brain.step = 0;
+            brain.ws.set_fact(npc::F_AT_POINT);
+            brain.dirty = true;
+        }
+        let c = sim.tick();
+        assert_eq!(c.no_goal, 4, "four agents had no available goal");
+        let w = sim.workload();
+        assert_eq!(w.plan_no_goal, 4);
+        assert_eq!(w.plan_processed, 4, "only agents with a goal were planned");
+        assert_eq!(w.plan_solved, 4);
+        assert_eq!(w.plan_failed, 0);
+        assert_eq!(w.plan_external, 0);
+        assert_eq!(w.planned_ever, 4);
+        assert_eq!(w.plan_eligible, 4, "no-goal agents are not owed planning");
+        assert_eq!(w.unique_planned_ever, 4);
+    }
+
+    #[test]
+    fn workload_external_order_plan_is_not_a_planning_attempt() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(8, 8);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        // Install an explicit Lua order on agent 0 before any planning tick:
+        // it sets the brain goal + direct plan outside `plan_batch`.
+        let target = sim.agents[0].point;
+        let point = target + Vec3::new(5.0, 0.0, 0.0);
+        let outcome = sim.install_order(
+            0,
+            target,
+            point,
+            None,
+            OrderSource::Lua,
+            None,
+            ARRIVE_RADIUS,
+            u64::MAX,
+            false,
+        );
+        assert!(matches!(outcome, OrderOutcome::Applied));
+        let c = sim.tick();
+        let w = sim.workload();
+        assert_eq!(w.plan_external, 1, "external order plan is counted separately");
+        assert_eq!(w.plan_processed, c.planned);
+        assert_eq!(w.planned_ever, 7, "external plan must not inflate planned_ever");
+        assert_eq!(w.plan_eligible, 7, "external-order agent is not owed planning");
+        assert_eq!(w.unique_planned_ever, 7);
+        assert!(w.planned_ever >= w.plan_eligible);
+    }
+
+    #[test]
+    fn workload_dead_and_offline_slots_do_not_satisfy_the_eligible_set() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(8, 8);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..2 {
+            sim.tick();
+        }
+        let before = sim.workload();
+        assert_eq!(before.planned_ever, 8);
+        assert_eq!(before.plan_eligible, 8);
+        // Kill agent 1: it leaves alive and planned_ever, not the denominator.
+        assert!(sim.apply_net_damage(1, 1000.0).map_or(false, |o| o.killed));
+        let c = sim.tick();
+        assert!(c.deaths == 0, "the kill happened before this tick");
+        let w = sim.workload();
+        assert_eq!(w.agents_alive, before.agents_alive - 1);
+        assert_eq!(w.planned_ever, before.planned_ever - 1);
+        assert_eq!(w.plan_eligible, before.plan_eligible - 1);
+        assert!(w.planned_ever >= w.plan_eligible);
+        assert_eq!(w.unique_planned_ever, 8, "the dead identity stays accumulated");
+        // Tier::Offline (outside the online bubble) is not owed planning either.
+        assert!(sim.brains.set_tier(2, Tier::Offline));
+        let _ = sim.tick();
+        let w = sim.workload();
+        assert_eq!(w.plan_eligible, 6);
+        assert!(w.planned_ever >= w.plan_eligible);
+        assert_eq!(sim.counters.move_errors, 0);
+    }
+
+    #[test]
+    fn phase_detail_accounts_for_the_whole_tick_and_stats_reset_clears_contacts() {
+        if !level_available() {
+            return;
+        }
+        let mut config = small_config(64, 32);
+        config.plan_budget = 32;
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        // Warm-up accumulates contact measurements; reset_stats must clear the
+        // measurement accumulators (plan 62 M2: 900 warm-up + 300 window would
+        // otherwise inflate contacts 4x) without touching motion history.
+        for _ in 0..30 {
+            sim.tick();
+        }
+        sim.reset_stats();
+        assert_eq!(sim.measured_ticks, 0);
+        let cleared = sim.contact_totals();
+        assert_eq!(cleared.candidates, 0, "contact accumulator reset");
+        assert_eq!(cleared.ms_total, 0.0, "contact time accumulator reset");
+        for _ in 0..30 {
+            sim.tick();
+        }
+        let ph = sim.avg_phase_times();
+        let d = sim.avg_phase_detail();
+        assert!(d.tick_ms > 0.0, "tick frame must be measured");
+        assert!(d.residual_ms >= 0.0, "residual {} must be >= 0", d.residual_ms);
+        assert!(
+            d.contacts_ms + 1e-9 >= d.contacts_collect_ms + d.contacts_resolve_ms + d.contacts_apply_ms,
+            "contacts sub-zones ({}/{}/{}) exceed the external frame {}",
+            d.contacts_collect_ms,
+            d.contacts_resolve_ms,
+            d.contacts_apply_ms,
+            d.contacts_ms
+        );
+        let legacy = ph.sensors_ms
+            + ph.planning_ms
+            + ph.moves_ms
+            + ph.move_batch_ms
+            + ph.world_step_ms
+            + ph.commit_ms
+            + ph.nav_request_ms
+            + ph.nav_paths_ms
+            + ph.nav_follow_ms
+            + ph.alife_ms
+            + ph.lua_ms
+            + ph.schemes_ms;
+        let total = legacy + d.accounted_ms() + d.residual_ms;
+        assert!(
+            (total - d.tick_ms).abs() < 1e-3,
+            "phases {total} + residual {} must equal the whole tick {}",
+            d.residual_ms,
+            d.tick_ms
+        );
     }
 
     /// Real game asset root: the default `D:\Games\GlobalWarRust` when present,

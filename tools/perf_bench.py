@@ -170,7 +170,7 @@ RE_NAV_BUDGET = re.compile(r"nav budget\s+(\d+)\s+paths\s*/\s*(\d+)\s*us per tic
 
 NUM_RE = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?$")
 
-# Fields of the `workload : ...` line, in print order (plan 53 M3).
+# Fields of the `workload : ...` line, in print order (plan 53 M3, plan 62 M2).
 WORKLOAD_FIELDS = (
     "tick",
     "agents",
@@ -180,6 +180,14 @@ WORKLOAD_FIELDS = (
     "planned_ever",
     "with_plan",
     "plan_processed",
+    # Plan 62 M2 (optional in older logs: `None`): real planning participants
+    # and their outcome, no-goal rejections, external-order plans and the
+    # agreed eligible denominator (`planned_ever >= plan_eligible`).
+    "plan_solved",
+    "plan_failed",
+    "plan_no_goal",
+    "plan_external",
+    "plan_eligible",
     "plan_backlog",
     "plan_age_max",
     "nav_waiting",
@@ -365,14 +373,40 @@ def active_plan_share_pct(workload):
     return float(with_plan) / float(denom) * 100.0
 
 
+def first_pass_basis(workload):
+    """Which denominator the first-pass criterion uses for this workload line
+    (plan 62 M2): `"eligible"` when the binary printed `plan_eligible`
+    (`planned_ever >= plan_eligible`, the agreed live set owed planning —
+    dead/offline/no-goal/external-order agents excluded), `"alive-legacy"`
+    for older logs without it (`planned_ever >= alive`, includes dead and
+    external-order slots) or `None` when the line is missing."""
+    if not workload:
+        return None
+    if workload.get("plan_eligible") is not None:
+        return "eligible"
+    if workload.get("planned_ever") is not None and workload.get("alive") is not None:
+        return "alive-legacy"
+    return None
+
+
 def first_pass_complete(workload):
-    """True when every live agent already had a planning attempt
-    (`planned_ever >= alive > 0`); `None` when the workload line is missing."""
+    """True when every live agent owed planning already had a real planning
+    attempt. New logs (plan 62 M2): `planned_ever >= plan_eligible` with
+    `alive > 0` (`plan_eligible` excludes dead, offline, no-goal and
+    external-order agents); legacy logs without `plan_eligible`:
+    `planned_ever >= alive > 0`. `None` when the workload line or the needed
+    numbers are missing. See [`first_pass_basis`] for the provenance."""
     if not workload:
         return None
     planned = workload.get("planned_ever")
     alive = workload.get("alive")
-    if planned is None or alive is None:
+    if planned is None:
+        return None
+    if workload.get("plan_eligible") is not None:
+        if alive is not None and alive <= 0:
+            return False
+        return bool(planned >= workload.get("plan_eligible"))
+    if alive is None:
         return None
     return bool(alive > 0 and planned >= alive)
 
@@ -400,6 +434,12 @@ def workload_mismatch(header, workload):
     with_plan, planned_ever = workload.get("with_plan"), workload.get("planned_ever")
     if with_plan is not None and planned_ever is not None and with_plan > planned_ever:
         notes.append("workload with_plan={} > planned_ever={}".format(with_plan, planned_ever))
+    eligible = workload.get("plan_eligible")
+    if alive is not None and eligible is not None and eligible > alive:
+        notes.append("workload plan_eligible={} > alive={}".format(eligible, alive))
+    external = workload.get("plan_external")
+    if alive is not None and external is not None and external > alive:
+        notes.append("workload plan_external={} > alive={}".format(external, alive))
     return notes
 
 
@@ -1113,6 +1153,7 @@ def window_metrics(rec):
         "ticks_per_s": total.get("ticks_per_s"),
         "active_plan_share_pct": rnd(active_plan_share_pct(wl), 2),
         "first_pass_complete": first_pass_complete(wl),
+        "first_pass_basis": first_pass_basis(wl),
         "workload_mismatch": list(rec.get("workload_mismatch") or []),
         "stdout": (rec.get("files") or {}).get("stdout"),
     }
@@ -1600,9 +1641,10 @@ def build_markdown(meta, groups, scaling_rows, amdahl, failures, steady_groups=N
              "with_plan", "plan_processed", "plan_backlog", "plan_age_max", "nav_waiting", "nav_age_max",
              "nav_processed", "in_combat", "moved", "active-plan share %"], rows))
         lines.append("")
-        lines.append("`workload : ...` describes the **last measured tick** of a run (plan 53 M3); values are means "
-                     "over repeats (range in brackets when repeats differ). `active-plan share %` = "
-                     "`with_plan / alive * 100`. `—` = no workload line (old binary or demo mode).")
+        lines.append("`workload : ...` describes the **last measured tick** of a run (plan 53 M3 + plan 62 M2: " +
+                     "`plan_solved / plan_failed / plan_no_goal / plan_external / plan_eligible` are optional in " +
+                     "old logs); values are means over repeats (range in brackets when repeats differ). " +
+                     "`active-plan share %` = `with_plan / alive * 100`. `—` = no workload line (old binary or demo mode).")
         lines.append("")
 
     if steady_groups:
@@ -1612,7 +1654,9 @@ def build_markdown(meta, groups, scaling_rows, amdahl, failures, steady_groups=N
                      "ticks `W+1..W+window` and the `workload` line is the world state after the last measured "
                      "tick (`tick=` printed 0-based, `W+window-1`). Steady "
                      "condition: an adjacent pair `(x, x+window]` / `(x+window, x+2*window]` in which the first GOAP "
-                     "pass is complete (`planned_ever >= alive > 0`) in both windows and "
+                     "pass is complete in both windows (`planned_ever >= plan_eligible` with `alive > 0` on plan 62 M2 "
+                     "logs; legacy logs without `plan_eligible` fall back to `planned_ever >= alive > 0` — the "
+                     "`first_pass_basis` field records `eligible` or `alive-legacy`) and "
                      "`|Δ active-plan share| <= tol` percentage points.")
         lines.append("")
         lines.append("### 8.1 Start vs steady window (tick time)")
