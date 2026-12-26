@@ -1924,6 +1924,7 @@ impl NetSession {
                     ));
                     self.host_broadcast_players();
                 } else if self.pending.remove(&peer).is_some() {
+                    self.host_forget_pending_resume(peer);
                     log::warn!(
                         "net: client handshake dropped (peer {}, {})",
                         peer.raw(),
@@ -1993,47 +1994,75 @@ impl NetSession {
                             return;
                         }
                         self.pending.remove(&peer);
-                        let resumed_token = if resumed {
-                            self.host_perform_resume(peer, now)
-                        } else {
-                            self.host_release_colliding_grace(peer);
-                            self.join_count += 1;
-                            self.clients
-                                .push(JoinedClient { peer, name: client_name.clone() });
-                            self.host_rep.client_joined(peer);
-                            self.wave22c.authority.peer_joined(peer);
-                            if let Some(server) = self.server_players.as_mut() {
-                                if let Err(error) = server.add_peer(peer) {
-                                    log::warn!(
-                                        "net: host player spawn for peer {} failed: {error}",
-                                        peer.raw()
+                        if resumed {
+                            // Plan 66 C1: the resume is performed atomically; a refused
+                            // relocation keeps both sessions and does not confirm the resume.
+                            match self.host_perform_resume(peer, now) {
+                                Ok((old_peer, token)) => {
+                                    self.rtt_ms.entry(peer).or_insert(0.0);
+                                    self.send_welcome(peer);
+                                    self.host_send_resume_confirmation(peer, token, old_peer);
+                                    self.send_ping(peer, now);
+                                    self.host_broadcast_players();
+                                }
+                                Err(error) => {
+                                    let reject = ServerReject::new(
+                                        RejectCode::Other,
+                                        format!("session resume failed: {error}"),
                                     );
+                                    self.reject_client(peer, &client_name, reject, now);
                                 }
                             }
-                            None
-                        };
+                            return;
+                        }
+                        // Plan 66 C1: held sessions still keyed by this (reused) peer id are
+                        // parked atomically; a refusal keeps them and refuses the fresh join.
+                        if let Err(error) = self.host_release_colliding_grace(peer) {
+                            let reject = ServerReject::new(
+                                RejectCode::Other,
+                                format!("cannot keep held session for reused peer id: {error}"),
+                            );
+                            self.reject_client(peer, &client_name, reject, now);
+                            return;
+                        }
+                        // Plan 66 C4: the authoritative player is prepared before the join is
+                        // confirmed; when the capsule cannot be placed no client record,
+                        // reservation or Welcome is published and the client gets the reason.
+                        if let Some(server) = self.server_players.as_mut() {
+                            if let Err(error) = server.add_peer(peer) {
+                                log::warn!(
+                                    "net: host player spawn for peer {} refused: {error}",
+                                    peer.raw()
+                                );
+                                let reject = ServerReject::new(
+                                    RejectCode::Other,
+                                    format!("cannot prepare player: {error}"),
+                                );
+                                self.reject_client(peer, &client_name, reject, now);
+                                return;
+                            }
+                        }
+                        self.join_count += 1;
+                        self.clients
+                            .push(JoinedClient { peer, name: client_name.clone() });
+                        self.host_rep.client_joined(peer);
+                        self.wave22c.authority.peer_joined(peer);
                         self.rtt_ms.entry(peer).or_insert(0.0);
                         self.send_welcome(peer);
-                        if let Some((old_peer, token)) = resumed_token {
-                            self.host_send_resume_confirmation(peer, token, old_peer);
-                        } else {
-                            self.host_fresh_join_token(peer);
-                        }
-                        if !resumed {
-                            self.emit_info(&format!(
-                                "net: client '{}' joined (peer {})",
-                                client_name,
-                                peer.raw()
-                            ));
-                            log::info!(
-                                "net: client '{}' hello: protocol {}, level '{}', name '{}' (peer {})",
-                                client_name,
-                                hello.protocol,
-                                hello.level,
-                                client_name,
-                                peer.raw()
-                            );
-                        }
+                        self.host_fresh_join_token(peer);
+                        self.emit_info(&format!(
+                            "net: client '{}' joined (peer {})",
+                            client_name,
+                            peer.raw()
+                        ));
+                        log::info!(
+                            "net: client '{}' hello: protocol {}, level '{}', name '{}' (peer {})",
+                            client_name,
+                            hello.protocol,
+                            hello.level,
+                            client_name,
+                            peer.raw()
+                        );
                         self.send_ping(peer, now);
                         self.host_broadcast_players();
                     }
@@ -2140,6 +2169,8 @@ impl NetSession {
 
     fn reject_client(&mut self, peer: PeerId, client_name: &str, reject: ServerReject, now: Instant) {
         self.pending.remove(&peer);
+        // A refused handshake never keeps a recorded resume intent for the peer id.
+        self.host_forget_pending_resume(peer);
         self.reject_count += 1;
         self.send_server_reject(peer, &reject);
         self.emit_info(&format!(
@@ -2175,6 +2206,7 @@ impl NetSession {
             .collect();
         for peer in stale {
             self.pending.remove(&peer);
+            self.host_forget_pending_resume(peer);
             self.emit_info(&format!(
                 "net: client handshake timeout (peer {})",
                 peer.raw()

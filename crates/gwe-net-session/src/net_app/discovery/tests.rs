@@ -38,18 +38,21 @@ fn beacon_encode_decode_roundtrip_and_typical_size() {
     let bytes = beacon.encode();
     assert_eq!(
         bytes.len(),
-        51,
-        "typical beacon size: 29 header + 1+13 name + 1+7 level"
+        55,
+        "typical v2 beacon size: 33 header + 1+13 name + 1+7 level"
     );
     assert!(bytes.len() <= MAX_BEACON_BYTES);
     assert_eq!(&bytes[0..4], b"GWE1");
     assert_eq!(bytes[4], BEACON_VERSION);
+    assert_eq!(BEACON_VERSION, 2, "beacon v2 carries reserved/available slots");
     let decoded = Beacon::decode(&bytes).expect("decode");
     assert_eq!(decoded, beacon);
     assert_eq!(decoded.protocol, PROTOCOL_VERSION as u16);
     assert_eq!(decoded.port, 27160);
     assert_eq!(decoded.max_clients, 8);
     assert_eq!(decoded.players, 2);
+    assert_eq!(decoded.reserved, 0);
+    assert_eq!(decoded.available(), 6, "8 - 2 joined - 0 reserved");
     assert_eq!(decoded.level_hash, 0x0123_4567_89ab_cdef);
     assert_eq!(decoded.instance, 0xfeed_face_cafe_beef);
     assert_eq!(decoded.name, "gwe-dedicated");
@@ -62,6 +65,65 @@ fn beacon_encode_decode_roundtrip_and_typical_size() {
     assert_eq!(decoded.name, "Сервер №1");
     assert_eq!(decoded.max_clients, MAX_BEACON_CLIENTS);
     assert_eq!(decoded.players, MAX_BEACON_CLIENTS);
+    assert_eq!(decoded.reserved, 0);
+    assert_eq!(decoded.available(), 0);
+}
+
+#[test]
+fn beacon_v2_reports_reserved_and_available_slots_and_still_decodes_v1() {
+    // Plan 66 C4 LAN: 7 joined of 8 with one held reconnect session -> 0 joinable even
+    // though `players < max_clients` (admission counts the held slot).
+    let mut beacon = Beacon::new(27160, 8, 0, 11, 22, "gwe-dedicated", "factory");
+    beacon.set_slots(7, 1);
+    assert_eq!(beacon.players, 7);
+    assert_eq!(beacon.reserved, 1);
+    assert_eq!(beacon.available(), 0, "no slot for a fresh join");
+    let bytes = beacon.encode();
+    assert_eq!(bytes.len(), 55);
+    // Wire fields: max at 9, players at 11, reserved at 13, available at 15.
+    assert_eq!(u16::from_le_bytes([bytes[9], bytes[10]]), 8);
+    assert_eq!(u16::from_le_bytes([bytes[11], bytes[12]]), 7);
+    assert_eq!(u16::from_le_bytes([bytes[13], bytes[14]]), 1);
+    assert_eq!(u16::from_le_bytes([bytes[15], bytes[16]]), 0);
+    let decoded = Beacon::decode(&bytes).expect("decode v2 slots");
+    assert_eq!(decoded, beacon);
+    assert_eq!(decoded.available(), 0);
+
+    // After the grace expires the reservation is released and the slot is joinable again.
+    beacon.set_slots(7, 0);
+    assert_eq!(beacon.available(), 1);
+    let decoded = Beacon::decode(&beacon.encode()).expect("decode released slot");
+    assert_eq!(decoded.available(), 1);
+    assert_eq!(decoded.reserved, 0);
+    // Reserved slots are clamped into the configured capacity and stay consistent.
+    beacon.set_slots(9, 5);
+    assert_eq!((beacon.players, beacon.reserved, beacon.available()), (8, 0, 0));
+
+    // A legacy v1 beacon (joined count only) is still decoded: reserved = 0, available
+    // derived from the remaining slots.
+    let mut v1 = Vec::new();
+    v1.extend_from_slice(b"GWE1");
+    v1.push(BEACON_VERSION_V1);
+    v1.extend_from_slice(&(PROTOCOL_VERSION as u16).to_le_bytes());
+    v1.extend_from_slice(&27160u16.to_le_bytes());
+    v1.extend_from_slice(&8u16.to_le_bytes()); // max_clients
+    v1.extend_from_slice(&7u16.to_le_bytes()); // players
+    v1.extend_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+    v1.extend_from_slice(&0xfeed_face_cafe_beefu64.to_le_bytes());
+    v1.push(1);
+    v1.push(b'h');
+    v1.push(7);
+    v1.extend_from_slice(b"factory");
+    assert_eq!(v1.len(), 39, "legacy v1 layout: 29 header + (1+1) name + (1+7) level");
+    let decoded = Beacon::decode(&v1).expect("decode v1");
+    assert_eq!(decoded.players, 7);
+    assert_eq!(decoded.reserved, 0);
+    assert_eq!(decoded.available(), 1);
+    assert_eq!(decoded.name, "h");
+    assert_eq!(decoded.level, "factory");
+    // The decoded v1 entry is re-encoded as v2 with the same slot accounting.
+    let upgraded = Beacon::decode(&decoded.encode()).expect("re-encode as v2");
+    assert_eq!((upgraded.players, upgraded.reserved, upgraded.available()), (7, 0, 1));
 }
 
 #[test]
@@ -110,8 +172,22 @@ fn beacon_rejects_hostile_truncated_and_trailing_packets() {
         Beacon::decode(&players_over),
         Err(BeaconError::PlayersExceedClients)
     );
+    // v2 slot fields: reserved + players must fit the capacity and available must agree
+    // with `max_clients - players - reserved`.
+    let mut reserved_over = bytes.clone();
+    reserved_over[13] = 7; // players 2 + reserved 7 > max 8
+    assert_eq!(
+        Beacon::decode(&reserved_over),
+        Err(BeaconError::PlayersExceedClients)
+    );
+    let mut bad_available = bytes.clone();
+    bad_available[15] = 7; // max 8 - players 2 - reserved 0 = 6
+    assert_eq!(
+        Beacon::decode(&bad_available),
+        Err(BeaconError::SlotsInconsistent)
+    );
     // Text length field out of range / control character / empty.
-    let name_len_offset = 29usize;
+    let name_len_offset = 33usize;
     let mut zero_len = bytes.clone();
     zero_len[name_len_offset] = 0;
     assert!(matches!(

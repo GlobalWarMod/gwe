@@ -33,7 +33,7 @@ use gwe_net::{
     GameEvent, Intent, IntentKind, IntentRejectCode, InteractContext, PeerId, Tick,
 };
 
-use super::players::ServerPlayers;
+use super::players::{seq_after, ServerPlayers};
 use super::replication::{HostReplication, KIND_ITEM, KIND_NPC};
 
 /// Replication key base of world items (NPC agent keys are `0..`; item keys are
@@ -196,6 +196,22 @@ impl ServerItems {
                 item.taken_by = Some(new);
             }
         }
+    }
+
+    /// Plan 66 C1: `true` when the item store can re-key `old` to `new` without mixing
+    /// two owners (no inventory or taken item already belongs to `new`).
+    pub fn can_rename_peer(&self, old: PeerId, new: PeerId) -> bool {
+        if old == new {
+            return true;
+        }
+        if self
+            .inventories
+            .get(&new)
+            .map_or(false, |entries| !entries.is_empty())
+        {
+            return false;
+        }
+        !self.items.iter().any(|item| item.taken_by == Some(new))
     }
 
     /// Marks the item with `key` as taken by `peer` and records it in the peer inventory.
@@ -393,12 +409,15 @@ impl ServerAuthority {
     /// resume, keeping ammo/reload timer/rate tokens and the last accepted intent `seq`
     /// (so replayed or late packets of the old session are still rejected as duplicates).
     /// Items picked up by `old` are re-assigned to `new`.
+    ///
+    /// Plan 66 C1: every mapping is validated before any state changes; a refusal leaves
+    /// both peers exactly as they were (atomic re-key).
     pub fn resume_peer(&mut self, old: PeerId, new: PeerId) -> bool {
-        if old == new {
-            return self.peers.contains_key(&old);
-        }
-        if self.peers.contains_key(&new) {
+        if self.can_resume_peer(old, new).is_err() {
             return false;
+        }
+        if old == new {
+            return true;
         }
         let Some(actions) = self.peers.remove(&old) else {
             return false;
@@ -406,6 +425,41 @@ impl ServerAuthority {
         self.peers.insert(new, actions);
         self.items.rename_peer(old, new);
         true
+    }
+
+    /// Plan 66 C1: `true`/`Err(reason)` when [`Self::resume_peer`] can re-key `old` to
+    /// `new` without colliding with an existing peer or mixing two item owners.
+    pub fn can_resume_peer(&self, old: PeerId, new: PeerId) -> Result<(), String> {
+        if new == PeerId::NONE || new == PeerId::SERVER {
+            return Err(format!("peer {} cannot hold client action state", new.raw()));
+        }
+        if !self.peers.contains_key(&old) {
+            return Err(format!(
+                "no held intent authority state for peer {}",
+                old.raw()
+            ));
+        }
+        if old != new && self.peers.contains_key(&new) {
+            return Err(format!(
+                "intent authority state for peer {} already exists",
+                new.raw()
+            ));
+        }
+        if !self.items.can_rename_peer(old, new) {
+            return Err(format!(
+                "peer {} already owns items (cannot take over peer {})",
+                new.raw(),
+                old.raw()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Plan 66 C2: last gameplay intent sequence number accepted for `peer` (`None` before
+    /// the first intent). Kept across a session resume, so a returning client continues
+    /// its intent stream above this boundary instead of replaying old numbers.
+    pub fn peer_intent_boundary(&self, peer: PeerId) -> Option<u32> {
+        self.peers.get(&peer).and_then(|actions| actions.last_seq)
     }
 
     /// `true` when `peer` is a joined peer of the authority.
@@ -637,7 +691,7 @@ impl ServerAuthority {
                 .expect("peer checked above");
             actions.finish_reload(now_ms);
             if let Some(last) = actions.last_seq {
-                if intent.seq <= last {
+                if !seq_after(intent.seq, last) {
                     self.stats.note_reject(IntentRejectCode::Duplicate);
                     return Err(IntentRejection::new(
                         IntentRejectCode::Duplicate,

@@ -25,6 +25,27 @@
 //! a token that is still active on a joined peer is rejected (`ServerReject`, code `Other`).
 //! Because the last intent `seq` and input watermark are kept, duplicate or late packets
 //! from the old session are rejected/stale after the resume.
+//!
+//! Plan 66 C1 (atomic return with reused transport ids): transport peer ids are handed out
+//! from the lowest free number, so a returning client can be assigned an id that still names
+//! another held session. Every mapping of a session (player simulation: controller, capsule,
+//! spawn reservation; intent authority: actions, inventory, item ownership; telemetry) is
+//! therefore checked first and re-keyed atomically (`NetSession::host_perform_resume`,
+//! `NetSession::host_release_colliding_grace`): a colliding held session is parked under a
+//! free high id (its record keeps its token, name and grace deadline), and a refusal leaves
+//! both sessions exactly as they were, does not confirm the resume and does not move the
+//! counters. Each grace record carries a monotonic `generation`; delayed work (expiry,
+//! parking, publishing) names the record by generation and never by the transport peer id,
+//! so a delayed deadline can never delete a live player that reused the number.
+//!
+//! Plan 66 C2 (input stream continuation): a resume discards the accepted-but-unapplied
+//! commands of the broken connection (`ServerPlayers::resume_input_stream`), so the
+//! accepted boundary equals the applied boundary the host announces in the authoritative
+//! `PlayerState.acked_seq`; the returning client continues its numbering at `acked_seq + 1`
+//! (`ClientPredictor::try_sync`) and sequence comparisons are wrap-safe around `u32::MAX`.
+//! The intent boundary (`ServerAuthority::peer_intent_boundary`) is kept across the resume
+//! for the same reason; no protocol v5 message carries it to the client, so the caller that
+//! owns the intent counter continues it (replays of old numbers stay duplicate).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -49,8 +70,27 @@ pub struct ReconnectStats {
     pub expired: u64,
     /// Resume attempts rejected (duplicate/active token).
     pub rejected: u64,
+    /// Plan 66 C1: resume/parking relocations refused before any state changed.
+    pub relocation_failures: u64,
     /// Grace entries currently held (disconnected, awaiting resume).
     pub active_grace: usize,
+}
+
+/// Plan 66 C4: client-slot accounting of a host at one instant (admission and LAN beacon).
+///
+/// A joined client and a held reconnect session both occupy a slot: admission refuses a
+/// fresh join when `joined + reserved >= max_clients`, so the advertised player count
+/// alone never guarantees that a new player can join.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotAvailability {
+    /// Configured client slots (`--max-clients`).
+    pub max_clients: usize,
+    /// Joined clients right now.
+    pub joined: usize,
+    /// Slots reserved for reconnect (held grace sessions; not joinable by anyone else).
+    pub reserved: usize,
+    /// Slots a fresh join can take right now (`max_clients - joined - reserved`).
+    pub available: usize,
 }
 
 /// A disconnected client whose player/authority state is held for a reconnect.
@@ -59,6 +99,10 @@ pub(super) struct GraceEntry {
     pub(super) token: u64,
     pub(super) name: String,
     pub(super) peer: PeerId,
+    /// Plan 66 C1: generation of this record. Delayed work (expiry, relocation, parking)
+    /// names the record by generation, so a transport peer id reused by another player can
+    /// never make it act on a different session.
+    pub(super) generation: u64,
     pub(super) disconnected_at: Instant,
     pub(super) deadline: Instant,
 }
@@ -97,6 +141,8 @@ pub struct ReconnectState {
     client_tokens: HashMap<PeerId, u64>,
     /// Host: disconnected peers held for resume.
     pub(super) grace_entries: Vec<GraceEntry>,
+    /// Host: generation assigned to the next [`GraceEntry`] (`0` is never used).
+    next_generation: u64,
     /// Host: token generator (SplitMix64 seeded from time/pid).
     rng: gwe_net::SplitMix64,
     /// Host: reconnect counters.
@@ -124,6 +170,7 @@ impl Default for ReconnectState {
             pending_resume: HashMap::new(),
             client_tokens: HashMap::new(),
             grace_entries: Vec::new(),
+            next_generation: 1,
             rng: gwe_net::SplitMix64::new(seed),
             stats: ReconnectStats::default(),
             enabled: false,
@@ -149,6 +196,13 @@ impl ReconnectState {
         self.grace_entries
             .iter()
             .position(|entry| entry.token == token)
+    }
+
+    /// Host: allocates a fresh non-zero record generation.
+    fn next_generation(&mut self) -> u64 {
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        generation
     }
 }
 
@@ -177,6 +231,22 @@ impl NetSession {
     /// Host: session token of a joined client (`None` for a client without resume support).
     pub fn peer_session_token(&self, peer: PeerId) -> Option<u64> {
         self.reconnect.client_tokens.get(&peer).copied()
+    }
+
+    /// Plan 66 C4: client-slot accounting of this host: joined clients, slots temporarily
+    /// reserved by held reconnect sessions and the slots a fresh join can take right now.
+    /// The LAN beacon and admission both use these numbers (the advertised player count
+    /// alone does not guarantee admission).
+    pub fn slot_availability(&self) -> SlotAvailability {
+        let max_clients = self.max_clients;
+        let joined = self.clients.len();
+        let reserved = self.reconnect.grace_entries.len();
+        SlotAvailability {
+            max_clients,
+            joined,
+            reserved,
+            available: max_clients.saturating_sub(joined.saturating_add(reserved)),
+        }
     }
 
     /// Wave 44E: held reconnect sessions to persist in a server save: every held grace entry
@@ -246,10 +316,27 @@ impl NetSession {
             {
                 continue;
             }
+            // Plan 66 C1: a restored record never shares its peer id with a live client or
+            // another held record (the saved player state would be ambiguous).
+            if self.host_peer_joined(peer)
+                || self
+                    .reconnect
+                    .grace_entries
+                    .iter()
+                    .any(|other| other.peer == peer)
+            {
+                log::warn!(
+                    "net: restored grace token {token:#018x} skipped: peer {} is already in use",
+                    peer.raw()
+                );
+                continue;
+            }
+            let generation = self.reconnect.next_generation();
             self.reconnect.grace_entries.push(GraceEntry {
                 token,
                 name,
                 peer,
+                generation,
                 disconnected_at: now,
                 deadline: now + Duration::from_millis(remaining_ms),
             });
@@ -333,7 +420,8 @@ impl NetSession {
             return JoinDecision::Fresh;
         };
         if self.reconnect.grace_entries[index].deadline <= now {
-            self.host_finalize_grace(index, "reconnect grace expired");
+            let generation = self.reconnect.grace_entries[index].generation;
+            self.host_finalize_grace(generation, "reconnect grace expired");
             log::info!(
                 "net: peer {} presented expired resume token {:#018x}; joining as a new client",
                 peer.raw(),
@@ -344,40 +432,264 @@ impl NetSession {
         JoinDecision::Resumed
     }
 
-    /// Host: performs the resume for `peer`: moves authoritative player and intent state
-    /// from the previous peer id, re-adds the joined client and forces a full snapshot.
-    /// Returns `(previous_peer, token)`; the caller sends `ServerWelcome` and then
-    /// [`NetSession::host_send_resume_confirmation`].
+    /// Host: `true` when `peer` is a currently joined client.
+    fn host_peer_joined(&self, peer: PeerId) -> bool {
+        self.clients.iter().any(|client| client.peer == peer)
+    }
+
+    /// Host: drops a recorded `ResumeHello` intent (pending/rejected handshake cleanup).
+    pub(super) fn host_forget_pending_resume(&mut self, peer: PeerId) {
+        self.reconnect.pending_resume.remove(&peer);
+    }
+
+    /// Host: validates that the authoritative state of `old` can be re-keyed to `new`
+    /// across the player simulation (controller, capsule, spawn reservation) and the
+    /// intent authority (actions, inventory, item ownership) without touching any other
+    /// live client or held session. Plan 66 C1: nothing is changed here, so a refusal
+    /// leaves both sessions exactly as they were.
+    fn host_relocation_available(&self, old: PeerId, new: PeerId) -> Result<(), String> {
+        if new == PeerId::NONE || new == PeerId::SERVER {
+            return Err(format!("peer {} cannot hold client session state", new.raw()));
+        }
+        if old == new {
+            if let Some(server) = self.server_players.as_ref() {
+                if !server.has_peer(old) {
+                    return Err(format!(
+                        "no held player simulation state for peer {}",
+                        old.raw()
+                    ));
+                }
+            }
+            return self.wave22c.authority.can_resume_peer(old, new);
+        }
+        if self.host_peer_joined(new) {
+            return Err(format!(
+                "peer {} is an active joined client (cannot take held state of peer {})",
+                new.raw(),
+                old.raw()
+            ));
+        }
+        if self.reconnect.grace_entries.iter().any(|entry| entry.peer == new) {
+            return Err(format!(
+                "peer {} still holds another held session (cannot take over peer {})",
+                new.raw(),
+                old.raw()
+            ));
+        }
+        if let Some(server) = self.server_players.as_ref() {
+            if !server.has_peer(old) {
+                return Err(format!(
+                    "no held player simulation state for peer {}",
+                    old.raw()
+                ));
+            }
+            if server.has_peer(new) {
+                return Err(format!(
+                    "player simulation state for peer {} already exists",
+                    new.raw()
+                ));
+            }
+        }
+        self.wave22c.authority.can_resume_peer(old, new)?;
+        Ok(())
+    }
+
+    /// Host: atomically re-keys the authoritative session state of `old` to `new`
+    /// (player controller/capsule/spawn reservation and intent authority actions,
+    /// inventory, item ownership) plus the per-connection RTT telemetry. Every mapping is
+    /// checked before any mutation and a partial move is rolled back, so a failure keeps
+    /// both sessions intact. Plan 66 C1.
+    fn host_relocate_session_state(&mut self, old: PeerId, new: PeerId) -> Result<(), String> {
+        self.host_relocation_available(old, new)?;
+        if old == new {
+            return Ok(());
+        }
+        let moved_players = match self.server_players.as_mut() {
+            Some(server) => {
+                if !server.move_peer(old, new) {
+                    return Err(format!(
+                        "could not move player simulation state peer {} -> {}",
+                        old.raw(),
+                        new.raw()
+                    ));
+                }
+                true
+            }
+            None => false,
+        };
+        if !self.wave22c.authority.resume_peer(old, new) {
+            if moved_players {
+                if let Some(server) = self.server_players.as_mut() {
+                    let _ = server.move_peer(new, old);
+                }
+            }
+            return Err(format!(
+                "could not move intent authority state peer {} -> {}",
+                old.raw(),
+                new.raw()
+            ));
+        }
+        if let Some(rtt) = self.rtt_ms.remove(&old) {
+            self.rtt_ms.insert(new, rtt);
+        }
+        if let Some(rtt) = self.wave22c.rtt_last_ms.remove(&old) {
+            self.wave22c.rtt_last_ms.insert(new, rtt);
+        }
+        Ok(())
+    }
+
+    /// Host: registers a failure of a relocation without changing any session state.
+    fn host_note_relocation_failure(&mut self, what: &str, peer: PeerId, error: &str) {
+        self.reconnect.stats.relocation_failures += 1;
+        log::warn!(
+            "net: {what} refused for peer {}: {error}; both sessions kept as they were",
+            peer.raw()
+        );
+    }
+
+    /// Host: performs the resume for `peer`: checks every mapping and the destination
+    /// first, parks a held session that still owns the destination peer id, atomically
+    /// re-keys the player simulation, intent authority (actions, items, inventory),
+    /// capsule reservation and telemetry, resets the resumed input stream boundary and
+    /// only then publishes the join (client record, full resync, token, counters).
+    ///
+    /// Returns `Err(reason)` without confirming the resume and with both sessions kept
+    /// when any step is refused (plan 66 C1). The caller rejects the handshake.
     pub(super) fn host_perform_resume(
         &mut self,
         peer: PeerId,
         now: Instant,
-    ) -> Option<(PeerId, u64)> {
-        let token = self.reconnect.pending_resume.remove(&peer)?;
-        let index = self.reconnect.find_grace(token)?;
-        let entry = self.reconnect.grace_entries.remove(index);
+    ) -> Result<(PeerId, u64), String> {
+        let Some(&token) = self.reconnect.pending_resume.get(&peer) else {
+            return Err(format!(
+                "peer {} has no recorded resume request",
+                peer.raw()
+            ));
+        };
+        let Some(index) = self.reconnect.find_grace(token) else {
+            return Err(format!(
+                "resume token {token:#018x} has no held session"
+            ));
+        };
+        let entry = self.reconnect.grace_entries[index].clone();
+        let generation = entry.generation;
+        if entry.deadline <= now {
+            self.host_finalize_grace(generation, "reconnect grace expired");
+            return Err(format!(
+                "resume token {token:#018x} expired before the resume completed"
+            ));
+        }
         let old_peer = entry.peer;
         let held_for = now.duration_since(entry.disconnected_at);
         if old_peer != peer {
-            if let Some(server) = self.server_players.as_mut() {
-                if !server.move_peer(old_peer, peer) {
-                    log::warn!(
-                        "net: resume could not move player state peer {} -> {}",
-                        old_peer.raw(),
-                        peer.raw()
+            // A held session may still be keyed by the peer id the transport reassigned
+            // to the returning client: park it first so its state survives the reuse.
+            if let Some(collider) = self
+                .reconnect
+                .grace_entries
+                .iter()
+                .position(|other| other.peer == peer)
+            {
+                let collider_generation = self.reconnect.grace_entries[collider].generation;
+                let collider_peer = self.reconnect.grace_entries[collider].peer;
+                let Some(parked) = self.find_parked_peer_id() else {
+                    let error = format!(
+                        "no free parked peer id for held session peer {} (generation {collider_generation})",
+                        collider_peer.raw()
                     );
+                    self.host_note_relocation_failure("resume", peer, &error);
+                    return Err(error);
+                };
+                if let Err(error) = self.host_relocate_session_state(collider_peer, parked) {
+                    self.host_note_relocation_failure("resume/ parking", peer, &error);
+                    return Err(error);
                 }
-            }
-            if !self.wave22c.authority.resume_peer(old_peer, peer) {
-                log::warn!(
-                    "net: resume could not move authority state peer {} -> {}",
-                    old_peer.raw(),
+                if let Some(record) = self
+                    .reconnect
+                    .grace_entries
+                    .iter_mut()
+                    .find(|other| other.generation == collider_generation)
+                {
+                    record.peer = parked;
+                } else {
+                    let _ = self.host_relocate_session_state(parked, collider_peer);
+                    let error = format!(
+                        "held session record (generation {collider_generation}) vanished while parking"
+                    );
+                    self.host_note_relocation_failure("resume/ parking", peer, &error);
+                    return Err(error);
+                }
+                log::debug!(
+                    "net: parked held session peer {} -> {} (generation {}) for resume of peer {}",
+                    collider_peer.raw(),
+                    parked.raw(),
+                    collider_generation,
                     peer.raw()
                 );
+                if let Err(error) = self.host_relocate_session_state(old_peer, peer) {
+                    // Roll the parked state back first (the collision record still names the
+                    // parked id during the move), then restore the record's original peer id.
+                    let _ = self.host_relocate_session_state(parked, collider_peer);
+                    if let Some(record) = self
+                        .reconnect
+                        .grace_entries
+                        .iter_mut()
+                        .find(|other| other.generation == collider_generation)
+                    {
+                        record.peer = collider_peer;
+                    }
+                    self.host_note_relocation_failure("resume", peer, &error);
+                    return Err(error);
+                }
+            } else if let Err(error) = self.host_relocate_session_state(old_peer, peer) {
+                self.host_note_relocation_failure("resume", peer, &error);
+                return Err(error);
             }
-            self.rtt_ms.remove(&old_peer);
-            self.wave22c.rtt_last_ms.remove(&old_peer);
+        } else {
+            if let Some(server) = self.server_players.as_ref() {
+                if !server.has_peer(old_peer) {
+                    let error = format!(
+                        "no held player simulation state for peer {}",
+                        old_peer.raw()
+                    );
+                    self.host_note_relocation_failure("resume", peer, &error);
+                    return Err(error);
+                }
+            }
+            if let Err(error) = self.wave22c.authority.can_resume_peer(old_peer, peer) {
+                self.host_note_relocation_failure("resume", peer, &error);
+                return Err(error);
+            }
         }
+        // The record must still be the same one (generation, not just the peer id).
+        let Some(index) = self
+            .reconnect
+            .grace_entries
+            .iter()
+            .position(|other| other.generation == generation)
+        else {
+            let error = format!("resume record {token:#018x} vanished during relocation");
+            self.host_note_relocation_failure("resume", peer, &error);
+            return Err(error);
+        };
+        let entry = self.reconnect.grace_entries.remove(index);
+        // Plan 66 C2: the unapplied commands accepted for the broken connection are
+        // discarded, so the accepted boundary coincides with the applied boundary the
+        // client receives in its authoritative state and continues numbering from there.
+        if let Some(server) = self.server_players.as_mut() {
+            if let Some(boundary) = server.resume_input_stream(peer) {
+                log::info!(
+                    "net: resume of peer {}: input stream applied seq {}, accepted seq {} ({} queued command(s) discarded); next input seq {}",
+                    peer.raw(),
+                    boundary.applied_seq,
+                    boundary.accepted_seq,
+                    boundary.dropped_queued,
+                    super::players::seq_next(boundary.applied_seq)
+                );
+            }
+        }
+        let intent_boundary = self.wave22c.authority.peer_intent_boundary(peer);
+        self.reconnect.pending_resume.remove(&peer);
         self.clients.push(super::JoinedClient {
             peer,
             name: entry.name.clone(),
@@ -388,14 +700,15 @@ impl NetSession {
         self.reconnect.client_tokens.insert(peer, token);
         self.reconnect.stats.resumed += 1;
         emit_resume_info(&format!(
-            "net: client '{}' resumed (peer {} -> {}, token {:#018x}, held {:.2} s, full resync)",
+            "net: client '{}' resumed (peer {} -> {}, token {:#018x}, held {:.2} s, intent boundary {}, full resync)",
             entry.name,
             old_peer.raw(),
             peer.raw(),
             token,
-            held_for.as_secs_f64()
+            held_for.as_secs_f64(),
+            intent_boundary.map_or_else(|| "none".to_owned(), |seq| seq.to_string())
         ));
-        Some((old_peer, token))
+        Ok((old_peer, token))
     }
 
     /// Host: sends the resume confirmation `SessionToken` after `ServerWelcome`.
@@ -448,11 +761,15 @@ impl NetSession {
     }
 
     /// Host: parks held grace entries whose stored peer id collides with a fresh join
-    /// (transport peer ids are allocated from the lowest free id and can be reused): the
-    /// held player/authority state is moved to a free high peer id so the fresh client can
-    /// use the reused id without touching the held session. Non-joined (parked) peers are
+    /// (transport peer ids are allocated from the lowest free id and can be reused): every
+    /// mapping of the held player/authority state (controller, capsule, spawn reservation,
+    /// actions, inventory, items) is checked and moved atomically to a free high peer id so
+    /// the fresh client can use the reused id without touching the held session.
+    ///
+    /// Plan 66 C1: a refusal leaves the held session exactly as it was (its record, token
+    /// and state are kept, nothing is finalized on failure). Non-joined (parked) peers are
     /// not broadcast in `PlayerStates`, so clients never see them.
-    pub(super) fn host_release_colliding_grace(&mut self, peer: PeerId) {
+    pub(super) fn host_release_colliding_grace(&mut self, peer: PeerId) -> Result<(), String> {
         let mut index = 0;
         while index < self.reconnect.grace_entries.len() {
             if self.reconnect.grace_entries[index].peer != peer {
@@ -460,28 +777,43 @@ impl NetSession {
                 continue;
             }
             let old = peer;
-            let parked = self.find_parked_peer_id();
-            let Some(parked) = parked else {
-                self.host_finalize_grace(index, "no free parked peer id for grace state");
-                continue;
-            };
-            let moved_players = match self.server_players.as_mut() {
-                Some(server) => server.move_peer(old, parked),
-                None => true,
-            };
-            let moved_authority = self.wave22c.authority.resume_peer(old, parked);
-            if moved_players && moved_authority {
-                self.reconnect.grace_entries[index].peer = parked;
-                log::debug!(
-                    "net: parked held session of peer {} under peer {} (id reused by a fresh join)",
-                    old.raw(),
-                    parked.raw()
+            let generation = self.reconnect.grace_entries[index].generation;
+            let Some(parked) = self.find_parked_peer_id() else {
+                let error = format!(
+                    "no free parked peer id for held session (peer {}, generation {generation})",
+                    old.raw()
                 );
-                index += 1;
-            } else {
-                self.host_finalize_grace(index, "could not park grace state for reused peer id");
+                self.host_note_relocation_failure("fresh-join parking", peer, &error);
+                return Err(error);
+            };
+            if let Err(error) = self.host_relocate_session_state(old, parked) {
+                self.host_note_relocation_failure("fresh-join parking", peer, &error);
+                return Err(error);
             }
+            let Some(record) = self
+                .reconnect
+                .grace_entries
+                .iter_mut()
+                .find(|entry| entry.generation == generation)
+            else {
+                let _ = self.host_relocate_session_state(parked, old);
+                let error = format!(
+                    "held session record (peer {}, generation {generation}) vanished while parking",
+                    old.raw()
+                );
+                self.host_note_relocation_failure("fresh-join parking", peer, &error);
+                return Err(error);
+            };
+            record.peer = parked;
+            log::debug!(
+                "net: parked held session of peer {} under peer {} (generation {}; id reused by a fresh join)",
+                old.raw(),
+                parked.raw(),
+                generation
+            );
+            index += 1;
         }
+        Ok(())
     }
 
     /// Host: finds an unused high peer id for parking held grace state (`0xFFFE` downwards).
@@ -495,7 +827,12 @@ impl NetSession {
                 .grace_entries
                 .iter()
                 .any(|entry| entry.peer == candidate);
-            if !joined && !held {
+            let simulated = self
+                .server_players
+                .as_ref()
+                .map_or(false, |server| server.has_peer(candidate));
+            let has_authority = self.wave22c.authority.has_peer(candidate);
+            if !joined && !held && !simulated && !has_authority {
                 return Some(candidate);
             }
             raw -= 1;
@@ -519,15 +856,17 @@ impl NetSession {
             return false;
         };
         self.reconnect.pending_resume.remove(&peer);
+        let generation = self.reconnect.next_generation();
         self.reconnect.grace_entries.push(GraceEntry {
             token,
             name: name.to_owned(),
             peer,
+            generation,
             disconnected_at: now,
             deadline: now + self.reconnect.grace,
         });
         log::info!(
-            "net: client '{}' disconnected (peer {}, {}); holding session for {:.0} s (token {:#018x})",
+            "net: client '{}' disconnected (peer {}, {}); holding session for {:.0} s (token {:#018x}, generation {generation})",
             name,
             peer.raw(),
             reason,
@@ -545,28 +884,48 @@ impl NetSession {
         true
     }
 
-    /// Host: timer hook; finalizes every grace entry past its deadline.
+    /// Host: timer hook; finalizes every grace entry past its deadline. The due records are
+    /// collected as generations first: expiry names the record, never just the peer id.
     pub(super) fn host_expire_grace(&mut self, now: Instant) {
         if self.reconnect.grace_entries.is_empty() || self.closed {
             return;
         }
-        let mut index = 0;
-        while index < self.reconnect.grace_entries.len() {
-            if self.reconnect.grace_entries[index].deadline <= now {
-                self.host_finalize_grace(index, "reconnect grace expired");
-            } else {
-                index += 1;
-            }
+        let due: Vec<u64> = self
+            .reconnect
+            .grace_entries
+            .iter()
+            .filter(|entry| entry.deadline <= now)
+            .map(|entry| entry.generation)
+            .collect();
+        for generation in due {
+            self.host_finalize_grace(generation, "reconnect grace expired");
         }
     }
 
-    /// Host: drops the grace entry at `index` and runs the normal leave cleanup for its
+    /// Host: drops the grace record `generation` and runs the normal leave cleanup for its
     /// peer (despawn of its player state on the next `PlayerStates`, `leave_count`).
-    fn host_finalize_grace(&mut self, index: usize, reason: &str) {
-        if index >= self.reconnect.grace_entries.len() {
+    ///
+    /// Plan 66 C1: the delayed expiry is bound to the record generation; a record whose
+    /// peer id now belongs to a joined client only drops itself and never deletes the
+    /// active client's state.
+    fn host_finalize_grace(&mut self, generation: u64, reason: &str) {
+        let Some(index) = self
+            .reconnect
+            .grace_entries
+            .iter()
+            .position(|entry| entry.generation == generation)
+        else {
+            return;
+        };
+        let entry = self.reconnect.grace_entries.remove(index);
+        if self.host_peer_joined(entry.peer) {
+            log::warn!(
+                "net: dropped stale grace record of '{}' (generation {generation}, peer {} is an active client)",
+                entry.name,
+                entry.peer.raw()
+            );
             return;
         }
-        let entry = self.reconnect.grace_entries.remove(index);
         self.reconnect.stats.expired += 1;
         self.leave_count += 1;
         self.wave22c.authority.peer_left(entry.peer);
@@ -577,7 +936,7 @@ impl NetSession {
             server.remove_peer(entry.peer);
         }
         log::info!(
-            "net: client '{}' left (peer {}, {})",
+            "net: client '{}' left (peer {}, {}, generation {generation})",
             entry.name,
             entry.peer.raw(),
             reason

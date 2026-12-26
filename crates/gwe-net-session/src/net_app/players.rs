@@ -80,6 +80,27 @@ pub const PLAYER_FLAG_ALIVE: u32 = 1 << 0;
 /// `PlayerState::flags` bit: the capsule is grounded.
 pub const PLAYER_FLAG_GROUNDED: u32 = 1 << 1;
 
+/// Plan 66 C2: wrapping-aware ordering of 32-bit input sequence numbers.
+///
+/// The client numbers its commands continuously across a session resume and skips `0`
+/// at the wrap (`u32::MAX -> 1`), so a plain `<` comparison rejects every command after
+/// `u32::MAX`. A sequence is newer than `last` when the wrapping difference lies in the
+/// upper half-space (`1..=0x7FFF_FFFF`).
+pub fn seq_after(seq: u32, last: u32) -> bool {
+    let diff = seq.wrapping_sub(last);
+    diff != 0 && diff < 0x8000_0000
+}
+
+/// Plan 66 C2: `seq` is the same as `last` or older (`!seq_after`).
+pub fn seq_at_or_before(seq: u32, last: u32) -> bool {
+    !seq_after(seq, last)
+}
+
+/// Next sequence number after `last` (`0` is never used; wraps `u32::MAX -> 1`).
+pub fn seq_next(last: u32) -> u32 {
+    last.wrapping_add(1).max(1)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Conversion helpers
 // ---------------------------------------------------------------------------------------------
@@ -212,6 +233,24 @@ impl ServerPlayerStats {
             self.step_seconds * 1e6 / self.ticks as f64
         }
     }
+}
+
+/// Plan 66 C2: the server-side input-stream boundary of one peer at a session resume.
+///
+/// The accepted boundary (last accepted command, applied ones plus the queue) cannot be
+/// derived from the applied ACK alone, so the host reports the fate of the unapplied
+/// queue together with both numbers: a resume discards the commands accepted for the
+/// broken connection, which makes the accepted boundary equal the applied one the client
+/// receives in its authoritative `PlayerState.acked_seq`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputBoundary {
+    /// Last command sequence applied to the authoritative player (`PlayerState.acked_seq`).
+    pub applied_seq: u32,
+    /// Last command sequence accepted before the resume (`applied_seq + queue`, including
+    /// commands dropped earlier when the queue was full).
+    pub accepted_seq: u32,
+    /// Accepted-but-unapplied commands discarded with the broken connection.
+    pub dropped_queued: usize,
 }
 
 /// Authoritative host-side player simulation (see the [module docs](self)).
@@ -393,7 +432,7 @@ impl ServerPlayers {
             let command = raw.sanitized();
             self.stats.inputs_received += 1;
             if let Some(last) = peer_state.last_accepted_seq {
-                if command.seq <= last {
+                if !seq_after(command.seq, last) {
                     self.stats.inputs_stale += 1;
                     continue;
                 }
@@ -455,6 +494,39 @@ impl ServerPlayers {
         if elapsed > self.stats.worst_tick_seconds {
             self.stats.worst_tick_seconds = elapsed;
         }
+    }
+
+    /// Plan 66 C2: prepares the input stream of `peer` for a resumed connection.
+    ///
+    /// Commands accepted for the previous connection but not applied yet are discarded
+    /// (their sender is gone and the client will resynchronise from the authoritative
+    /// state), which moves the accepted boundary back onto the applied boundary
+    /// (`PlayerState.acked_seq`). Returns both boundaries and the number of dropped
+    /// queued commands; `None` for an unknown peer.
+    pub fn resume_input_stream(&mut self, peer: PeerId) -> Option<InputBoundary> {
+        let entry = self.peers.get_mut(&peer)?;
+        let applied_seq = entry.last_applied_seq;
+        let accepted_seq = entry.last_accepted_seq.unwrap_or(applied_seq);
+        let dropped_queued = entry.queue.len();
+        entry.queue.clear();
+        entry.last_accepted_seq = if entry.last_accepted_seq.is_some() {
+            Some(applied_seq)
+        } else {
+            None
+        };
+        // Announce exactly the applied boundary in the next authoritative state: the client
+        // continues its numbering from `acked_seq + 1`.
+        entry.last_state.acked_seq = applied_seq;
+        Some(InputBoundary {
+            applied_seq,
+            accepted_seq,
+            dropped_queued,
+        })
+    }
+
+    /// Last input sequence accepted for `peer` (`None` before the first command).
+    pub fn accepted_seq(&self, peer: PeerId) -> Option<u32> {
+        self.peers.get(&peer).and_then(|entry| entry.last_accepted_seq)
     }
 
     /// Runs `ticks` server player ticks (tests: deterministic stepping without wall clock).
@@ -714,6 +786,11 @@ impl ClientPredictor {
         self.next_seq
     }
 
+    /// Plan 66 C2: last authoritative sequence acknowledged by the host.
+    pub fn last_ack(&self) -> u32 {
+        self.last_ack
+    }
+
     /// Number of unacknowledged commands retained.
     pub fn pending_len(&self) -> usize {
         self.pending.len()
@@ -745,11 +822,14 @@ impl ClientPredictor {
             return;
         };
         if let Some(current) = self.auth {
-            if state.acked_seq < current.acked_seq {
+            if seq_after(current.acked_seq, state.acked_seq) {
                 return;
             }
         }
-        if state.acked_seq < self.last_ack {
+        // Before the first sync `last_ack` is only a placeholder (`0`): the first
+        // authoritative state of a resumed session may carry any boundary, including one
+        // near the wrap (`u32::MAX`), which the wrap-aware order would call older than 0.
+        if self.synced && seq_after(self.last_ack, state.acked_seq) {
             return;
         }
         self.auth = Some(*state);
@@ -772,6 +852,11 @@ impl ClientPredictor {
         self.synced = true;
         self.correction = Vec3::ZERO;
         self.last_ack = auth.acked_seq;
+        // Plan 66 C2: the first command of this connection continues after the boundary the
+        // host acknowledged in the authoritative state (a resumed session keeps its stream
+        // numbering; a fresh session starts at 1 because `acked_seq == 0`). Before the first
+        // valid command the client sends nothing (`step_frame` returns 0 until `synced`).
+        self.next_seq = seq_next(auth.acked_seq);
         self.pending.clear();
         self.history.clear();
         self.history.push_back(PredictedSample {
@@ -894,7 +979,7 @@ impl ClientPredictor {
             self.prune_acked_pending(None);
             return Ok(());
         };
-        if auth.acked_seq < self.last_ack {
+        if seq_after(self.last_ack, auth.acked_seq) {
             return Ok(());
         }
         let started = std::time::Instant::now();
@@ -1001,7 +1086,7 @@ impl ClientPredictor {
                 while self
                     .pending
                     .front()
-                    .map_or(false, |command| command.seq <= ack)
+                    .map_or(false, |command| seq_at_or_before(command.seq, ack))
                 {
                     self.pending.pop_front();
                 }
@@ -1019,7 +1104,7 @@ impl ClientPredictor {
         while self
             .history
             .front()
-            .map_or(false, |sample| sample.seq < ack)
+            .map_or(false, |sample| seq_after(ack, sample.seq))
         {
             self.history.pop_front();
         }
@@ -2537,5 +2622,171 @@ mod tests {
             .restore_state(&saved)
             .expect_err("an overlapping saved pose must be reported");
         assert!(err.contains("overlaps"), "unexpected error: {err}");
+    }
+
+    // ---- plan 66 C2: input stream continuation and u32 wrap -----------------------------
+
+    #[test]
+    fn seq_ordering_is_wrap_safe() {
+        assert!(seq_after(2, 1));
+        assert!(!seq_after(1, 1));
+        assert!(!seq_after(1, 2));
+        // Crossing u32::MAX: 1 is newer than u32::MAX (0 is skipped by `seq_next`).
+        assert_eq!(seq_next(u32::MAX), 1);
+        assert!(seq_after(1, u32::MAX));
+        assert!(seq_after(0x7FFF_FFFE, u32::MAX));
+        assert!(!seq_after(0x8000_0000, u32::MAX));
+        assert!(!seq_after(u32::MAX, 1));
+        assert!(seq_at_or_before(u32::MAX, u32::MAX));
+        assert!(seq_at_or_before(5, 6));
+        assert!(!seq_at_or_before(7, 6));
+        let mut last = u32::MAX - 2;
+        for _ in 0..6 {
+            let next = seq_next(last);
+            assert!(seq_after(next, last), "{next} after {last}");
+            last = next;
+        }
+        assert_eq!(last, 4, "u32::MAX-2 + 6 commands wraps through 0 to 4");
+    }
+
+    fn commands_packet(seqs: impl IntoIterator<Item = u32>) -> InputPacket {
+        InputPacket::new(seqs.into_iter().map(|seq| wire_cmd(seq, 1.0, 0.0, false)).collect())
+    }
+
+    #[test]
+    fn resume_input_stream_discards_the_unapplied_queue_and_reports_boundaries() {
+        let mut server = server_players();
+        let peer = PeerId::new(1);
+        server.add_peer(peer).unwrap();
+        // 3600 commands accepted over the connection (redundant resend: repeats are stale).
+        let mut accepted = 0usize;
+        for chunk in (1..=3600u32).collect::<Vec<_>>().chunks(32) {
+            accepted += server.handle_input(peer, &commands_packet(chunk.iter().copied()));
+        }
+        assert_eq!(accepted, 3600);
+        assert_eq!(server.accepted_seq(peer), Some(3600));
+        // Apply 10 ticks: applied boundary moves, the rest stays queued.
+        server.step_n(10);
+        let applied = server.acked_seq(peer);
+        assert_eq!(applied, 3537 + 9, "queue holds the newest 64 commands (3537..=3600)");
+        let queued = server.queued_commands(peer);
+        assert_eq!(queued, MAX_INPUT_QUEUE - 10, "bounded queue keeps the unapplied tail");
+
+        let boundary = server.resume_input_stream(peer).expect("known peer");
+        assert_eq!(boundary.applied_seq, applied);
+        assert_eq!(boundary.accepted_seq, 3600);
+        assert_eq!(boundary.dropped_queued, queued);
+        assert_eq!(server.queued_commands(peer), 0, "queue discarded on resume");
+        // The accepted boundary now equals the applied boundary reported in PlayerState.
+        assert_eq!(server.accepted_seq(peer), Some(applied));
+        assert_eq!(server.state_of(peer).unwrap().acked_seq, applied);
+        // Only the first commands after the boundary are accepted; older numbers are stale.
+        assert_eq!(
+            server.handle_input(peer, &commands_packet([applied + 1, applied + 2])),
+            2
+        );
+        assert_eq!(
+            server.handle_input(peer, &commands_packet([applied, applied + 1, 5])),
+            0
+        );
+        assert_eq!(server.stats().inputs_stale, 3, "only the three replays are stale");
+        // The first new command is the one executed by the next authoritative tick.
+        server.step();
+        assert_eq!(server.acked_seq(peer), applied + 1);
+        assert_eq!(server.queued_commands(peer), 1);
+    }
+
+    #[test]
+    fn resume_input_stream_after_thousands_of_commands_lets_the_first_new_command_run() {
+        let mut server = server_players();
+        let peer = PeerId::new(1);
+        server.add_peer(peer).unwrap();
+        // Simulate thousands of already applied commands: feed and step 3600 commands.
+        let mut applied = 0u32;
+        for seq in 1..=3600u32 {
+            assert_eq!(
+                server.handle_input(peer, &commands_packet([seq])),
+                1,
+                "command {seq} accepted before the resume"
+            );
+            server.step();
+            applied = seq;
+        }
+        assert_eq!(applied, 3600);
+        assert_eq!(server.acked_seq(peer), 3600);
+        assert_eq!(server.accepted_seq(peer), Some(3600));
+        let boundary = server.resume_input_stream(peer).expect("known peer");
+        assert_eq!((boundary.applied_seq, boundary.accepted_seq, boundary.dropped_queued), (3600, 3600, 0));
+        // The old numbering cannot be replayed (stale), the continued one runs.
+        assert_eq!(server.handle_input(peer, &commands_packet([1, 100, 3600])), 0);
+        assert_eq!(server.handle_input(peer, &commands_packet([3601])), 1);
+        server.step();
+        assert_eq!(server.acked_seq(peer), 3601, "first new command applied after sync");
+    }
+
+    #[test]
+    fn resumed_client_predictor_continues_next_seq_from_the_acknowledged_boundary() {
+        let peer = PeerId::new(7);
+        // A brand new predictor (returning client) synced against the resumed session:
+        // the authoritative state carries the applied boundary (3600).
+        for (boundary, expected_next) in [(0u32, 1u32), (3600, 3601), (u32::MAX - 1, u32::MAX), (u32::MAX, 1)] {
+            let mut world = flat_world();
+            let mut player = client_system(&mut world);
+            let state = state_from_player(peer, boundary, &player, &world);
+            let mut predictor = ClientPredictor::new();
+            assert!(!predictor.is_synced());
+            predictor.on_states(&PlayerStatesPacket::new(Tick::new(0), vec![state]), peer);
+            let synced = predictor.try_sync(&mut player, Some(&mut world));
+            assert!(
+                matches!(synced, Ok(true)),
+                "boundary {boundary}: {synced:?}"
+            );
+            assert_eq!(predictor.next_seq(), expected_next, "boundary {boundary}");
+            assert_eq!(predictor.last_ack(), boundary);
+            let steps = predictor
+                .step_frame(&input(1.0, 0.0, false, false), PLAYER_DT, false, &mut player, Some(&mut world))
+                .unwrap();
+            assert_eq!(steps, 1);
+            let packet = predictor.input_packet(0).expect("new input packet");
+            assert_eq!(
+                packet.commands.iter().map(|c| c.seq).collect::<Vec<_>>(),
+                vec![expected_next],
+                "first command after sync uses the continued number (boundary {boundary})"
+            );
+        }
+    }
+
+    #[test]
+    fn resumed_client_command_is_accepted_and_an_old_replay_is_dropped_after_wrap() {
+        // Host stream crossed u32::MAX: last applied command is u32::MAX-1, the resumed
+        // client continues at u32::MAX and then 1 (0 is skipped).
+        let mut server = server_players();
+        let peer = PeerId::new(1);
+        server.add_peer(peer).unwrap();
+        for seq in [u32::MAX - 2, u32::MAX - 1] {
+            assert_eq!(server.handle_input(peer, &commands_packet([seq])), 1);
+            server.step();
+        }
+        assert_eq!(server.acked_seq(peer), u32::MAX - 1);
+        let boundary = server.resume_input_stream(peer).expect("known peer");
+        assert_eq!(boundary.applied_seq, u32::MAX - 1);
+        // Stale numbering before the boundary is refused (half-space comparison).
+        assert_eq!(
+            server.handle_input(peer, &commands_packet([u32::MAX - 3, u32::MAX - 2, u32::MAX - 1])),
+            0
+        );
+        // Continuation across the wrap is accepted and applied.
+        let next = seq_next(boundary.applied_seq);
+        assert_eq!(next, u32::MAX);
+        assert_eq!(server.handle_input(peer, &commands_packet([next])), 1);
+        server.step();
+        assert_eq!(server.acked_seq(peer), u32::MAX);
+        let next = seq_next(u32::MAX);
+        assert_eq!(next, 1);
+        assert_eq!(server.handle_input(peer, &commands_packet([next])), 1);
+        assert_eq!(server.handle_input(peer, &commands_packet([u32::MAX])), 0);
+        server.step();
+        assert_eq!(server.acked_seq(peer), 1);
+        assert_eq!(server.stats().inputs_applied, 4);
     }
 }

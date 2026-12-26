@@ -6,17 +6,28 @@
 //! | offset | size | field |
 //! |---|---|---|
 //! | 0 | 4 | magic `GWE1` |
-//! | 4 | 1 | beacon format version ([`BEACON_VERSION`] = 1) |
+//! | 4 | 1 | beacon format version ([`BEACON_VERSION`] = 2; 1 still decoded) |
 //! | 5 | 2 | wire protocol ([`gwe_net::PROTOCOL_VERSION`]) |
 //! | 7 | 2 | game UDP port of the server (`1..=65535`) |
 //! | 9 | 2 | max clients (`1..=64`) |
 //! | 11 | 2 | joined players (`0..=max_clients`) |
-//! | 13 | 8 | combined level fingerprint hash (`LevelIdentity::combined_hash`) |
-//! | 21 | 8 | server instance id (dedup key across interfaces) |
-//! | 29 | 1 + n | server name length + UTF-8 (`1..=128` bytes, no control chars) |
-//! | .. | 1 + m | level name length + UTF-8 (`1..=128` bytes, no control chars/path separators) |
+//! | 13 | 2 | v2: reserved slots (held reconnect sessions, `0..=max_clients - players`) |
+//! | 15 | 2 | v2: slots a fresh join can take right now (`max_clients - players - reserved`) |
+//! | 17 | 8 | v2: combined level fingerprint hash (`LevelIdentity::combined_hash`) |
+//! | 25 | 8 | v2: server instance id (dedup key across interfaces) |
+//! | 33 | 1 + n | v2: server name length + UTF-8 (`1..=128` bytes, no control chars) |
+//! | .. | 1 + m | v2: level name length + UTF-8 (`1..=128` bytes, no control chars/path separators) |
 //!
-//! A typical beacon is ~51 bytes (`gwe-dedicated` / `factory`); sent once per
+//! Version 1 ([`BEACON_VERSION_V1`]) is the original 29-byte header: it carries only the
+//! joined count (`players`, hash at offset 13), without reserved/available slots. It is
+//! still accepted on decode (`reserved = 0`, `available = max_clients - players`).
+//!
+//! Plan 66 C4: admission counts held reconnect sessions as occupied slots (joined +
+//! reserved), so the advertised joined count alone never guarantees that a new player can
+//! join: [`Beacon::reserved`] and [`Beacon::available`] are transmitted separately from
+//! [`Beacon::players`] and [`LanServer::joinable`] exposes the joinable count.
+//!
+//! A typical beacon is ~55 bytes (`gwe-dedicated` / `factory`); sent once per
 //! [`DEFAULT_BEACON_INTERVAL_MS`] (1 Hz) to `255.255.255.255:<lan_port>` and to
 //! `127.0.0.1:<lan_port>` (loopback delivery for same-machine discovery). When the beacon is
 //! disabled (`[server] lan_beacon = false`, the default) no socket is created and no timer
@@ -37,8 +48,10 @@ use gwe_net::{NetReader, NetWriter, PROTOCOL_VERSION};
 
 /// Beacon magic prefix (`GWE1`).
 pub const BEACON_MAGIC: [u8; 4] = *b"GWE1";
-/// Beacon format version.
-pub const BEACON_VERSION: u8 = 1;
+/// Current beacon format version (`2`: joined, reserved and available slots).
+pub const BEACON_VERSION: u8 = 2;
+/// Legacy beacon format version (`1`: joined count only; still decoded).
+pub const BEACON_VERSION_V1: u8 = 1;
 /// Default LAN beacon/discovery UDP port (`[server] lan_port`).
 pub const DEFAULT_LAN_PORT: u16 = 27016;
 /// Default beacon interval (1 Hz).
@@ -81,8 +94,10 @@ pub enum BeaconError {
     InvalidPort,
     /// `max_clients` outside `1..=64`.
     InvalidClients,
-    /// `players > max_clients`.
+    /// `players > max_clients` (or `players + reserved > max_clients`).
     PlayersExceedClients,
+    /// v2: the advertised available slots do not match `max_clients - players - reserved`.
+    SlotsInconsistent,
 }
 
 impl std::fmt::Display for BeaconError {
@@ -100,6 +115,9 @@ impl std::fmt::Display for BeaconError {
             BeaconError::PlayersExceedClients => {
                 f.write_str("beacon players exceed max_clients")
             }
+            BeaconError::SlotsInconsistent => {
+                f.write_str("beacon available slots contradict players/reserved")
+            }
         }
     }
 }
@@ -115,6 +133,9 @@ pub struct Beacon {
     pub max_clients: u16,
     /// Joined clients right now.
     pub players: u16,
+    /// Plan 66 C4: slots temporarily reserved for reconnect (held grace sessions). Not
+    /// joinable by anyone else; admission counts them as occupied.
+    pub reserved: u16,
     /// Combined level fingerprint hash ([`crate::net_app::LevelIdentity::combined_hash`]).
     pub level_hash: u64,
     /// Server instance id (dedup key; changes on restart).
@@ -126,7 +147,8 @@ pub struct Beacon {
 }
 
 impl Beacon {
-    /// Builds a beacon for `PROTOCOL_VERSION` with the given server fields.
+    /// Builds a beacon for `PROTOCOL_VERSION` with the given server fields (no reserved
+    /// slots; use [`Self::set_slots`] to advertise held reconnect sessions).
     pub fn new(
         port: u16,
         max_clients: usize,
@@ -136,12 +158,14 @@ impl Beacon {
         name: &str,
         level: &str,
     ) -> Self {
+        let max_clients = max_clients
+            .clamp(MIN_BEACON_CLIENTS as usize, MAX_BEACON_CLIENTS as usize);
         Self {
             protocol: PROTOCOL_VERSION as u16,
             port,
-            max_clients: max_clients.clamp(MIN_BEACON_CLIENTS as usize, MAX_BEACON_CLIENTS as usize)
-                as u16,
-            players: players.min(MAX_BEACON_CLIENTS as usize) as u16,
+            max_clients: max_clients as u16,
+            players: players.min(max_clients) as u16,
+            reserved: 0,
             level_hash,
             instance,
             name: name.to_owned(),
@@ -149,21 +173,51 @@ impl Beacon {
         }
     }
 
+    /// Plan 66 C4: sets the slot accounting of the advertised host from a
+    /// [`NetSession::slot_availability`](crate::net_app::NetSession::slot_availability):
+    /// joined clients and slots temporarily reserved for reconnect. The joinable count
+    /// ([`Self::available`]) is derived and transmitted as its own field.
+    pub fn set_slots(&mut self, joined: usize, reserved: usize) {
+        let max = self
+            .max_clients
+            .clamp(MIN_BEACON_CLIENTS, MAX_BEACON_CLIENTS) as usize;
+        let joined = joined.min(max);
+        let reserved = reserved.min(max - joined);
+        self.players = joined as u16;
+        self.reserved = reserved as u16;
+    }
+
+    /// Slots a fresh join can take right now (`max_clients - players - reserved`).
+    /// A zero value means a new client would be refused even if `players < max_clients`.
+    pub fn available(&self) -> u16 {
+        let max = self
+            .max_clients
+            .clamp(MIN_BEACON_CLIENTS, MAX_BEACON_CLIENTS);
+        let players = self.players.min(max);
+        let reserved = self.reserved.min(max - players);
+        max - players - reserved
+    }
+
     /// Serialises the beacon (validates the text fields; invalid fields are truncated to a
     /// safe placeholder so a running server always advertises a parseable beacon).
     pub fn encode(&self) -> Vec<u8> {
         let name = sanitize_text(&self.name, false);
         let level = sanitize_text(&self.level, true);
+        let max_clients = self
+            .max_clients
+            .clamp(MIN_BEACON_CLIENTS, MAX_BEACON_CLIENTS);
+        let players = self.players.min(max_clients);
+        let reserved = self.reserved.min(max_clients - players);
+        let available = max_clients - players - reserved;
         let mut w = NetWriter::with_capacity(64);
         w.write_raw(&BEACON_MAGIC);
         w.write_u8(BEACON_VERSION);
         w.write_u16_le(self.protocol);
         w.write_u16_le(self.port);
-        w.write_u16_le(
-            self.max_clients
-                .clamp(MIN_BEACON_CLIENTS, MAX_BEACON_CLIENTS),
-        );
-        w.write_u16_le(self.players.min(self.max_clients.max(1)));
+        w.write_u16_le(max_clients);
+        w.write_u16_le(players);
+        w.write_u16_le(reserved);
+        w.write_u16_le(available);
         w.write_u64_le(self.level_hash);
         w.write_u64_le(self.instance);
         w.write_bytes(name.as_bytes());
@@ -172,22 +226,28 @@ impl Beacon {
     }
 
     /// Parses and strictly validates a beacon datagram (fuzz-safe: no allocation based on
-    /// unchecked counts, bounded text fields, exact length check).
+    /// unchecked counts, bounded text fields, exact length check). Version 1 beacons are
+    /// still accepted: they carry no reserved slots (`reserved = 0`, `available` derived).
     pub fn decode(bytes: &[u8]) -> Result<Beacon, BeaconError> {
         if bytes.len() > MAX_BEACON_BYTES {
             return Err(BeaconError::TooLarge);
         }
-        // 4 magic + 1 version + 2 protocol + 2 port + 2 max + 2 players + 8 hash + 8 instance
-        const HEADER: usize = 29;
-        if bytes.len() < HEADER + 2 {
+        // 4 magic + 1 version (+ 2 protocol + 2 port + 2 max + 2 players [+ 2 reserved + 2
+        // available]) + 8 hash + 8 instance
+        const HEADER_V1: usize = 29;
+        const HEADER_V2: usize = 33;
+        if bytes.len() < HEADER_V1 + 2 {
             return Err(BeaconError::TooShort);
         }
         if bytes[0..4] != BEACON_MAGIC {
             return Err(BeaconError::BadMagic);
         }
         let version = bytes[4];
-        if version != BEACON_VERSION {
+        if version != BEACON_VERSION && version != BEACON_VERSION_V1 {
             return Err(BeaconError::UnsupportedVersion(version));
+        }
+        if version == BEACON_VERSION && bytes.len() < HEADER_V2 + 2 {
+            return Err(BeaconError::TooShort);
         }
         let mut r = NetReader::new(&bytes[5..]);
         let protocol = r.read_u16_le().map_err(|_| BeaconError::Truncated)?;
@@ -203,6 +263,19 @@ impl Beacon {
         if players > max_clients {
             return Err(BeaconError::PlayersExceedClients);
         }
+        let (reserved, available) = if version == BEACON_VERSION {
+            let reserved = r.read_u16_le().map_err(|_| BeaconError::Truncated)?;
+            if u32::from(players) + u32::from(reserved) > u32::from(max_clients) {
+                return Err(BeaconError::PlayersExceedClients);
+            }
+            let available = r.read_u16_le().map_err(|_| BeaconError::Truncated)?;
+            if available != max_clients - players - reserved {
+                return Err(BeaconError::SlotsInconsistent);
+            }
+            (reserved, Some(available))
+        } else {
+            (0, None)
+        };
         let level_hash = r.read_u64_le().map_err(|_| BeaconError::Truncated)?;
         let instance = r.read_u64_le().map_err(|_| BeaconError::Truncated)?;
         let name = read_text(&mut r, "server name", false)?;
@@ -210,16 +283,21 @@ impl Beacon {
         if !r.is_empty() {
             return Err(BeaconError::Trailing);
         }
-        Ok(Beacon {
+        let beacon = Beacon {
             protocol,
             port,
             max_clients,
             players,
+            reserved,
             level_hash,
             instance,
             name,
             level,
-        })
+        };
+        if let Some(available) = available {
+            debug_assert_eq!(beacon.available(), available);
+        }
+        Ok(beacon)
     }
 }
 
@@ -398,6 +476,13 @@ impl LanServer {
     /// Age of the last beacon at `now_ms` (saturating).
     pub fn age_ms(&self, now_ms: u64) -> u64 {
         now_ms.saturating_sub(self.last_seen_ms)
+    }
+
+    /// Plan 66 C4: slots a fresh join can take right now according to the last beacon
+    /// (`0` = admission would refuse even when `beacon.players < beacon.max_clients`:
+    /// the remaining slots are held for reconnect).
+    pub fn joinable(&self) -> u16 {
+        self.beacon.available()
     }
 }
 

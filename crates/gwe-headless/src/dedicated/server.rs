@@ -600,12 +600,14 @@ impl DedicatedServer {
     /// Zero cost when `[server] lan_beacon` is off (`lan` is `None`: one branch per tick).
     fn tick_lan_beacon(&mut self) {
         let now_ms = self.started.elapsed().as_millis() as u64;
-        let joined = self.session.joined_count();
-        let max_clients = self.settings.max_clients;
+        // Plan 66B C4: the LAN beacon advertises joined and held (reserved) slots
+        // separately so a fresh client is not told there is room when a grace
+        // session holds it.
+        let slots = self.session.slot_availability();
         let Some(lan) = self.lan.as_mut() else {
             return;
         };
-        lan.beacon.players = joined.min(max_clients) as u16;
+        lan.beacon.set_slots(slots.joined, slots.reserved);
         let before_sent = lan.sender.sent();
         let before_errors = lan.sender.errors();
         match lan.sender.tick(&lan.beacon, now_ms, lan.interval_ms) {
