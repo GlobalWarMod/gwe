@@ -34,7 +34,9 @@
 use std::time::Instant;
 
 use gwe_assets::AssetRoot;
-use gwe_assets_xray::CformMesh;
+use gwe_assets_xray::{
+    build_cform_trimesh, classify_cform_detailed, CformMesh, GameMaterials, MaterialTable,
+};
 use gwe_physics::{
     BodyDesc, CharacterControllerDesc, CharacterId, CharacterMoveRequest, ColliderShape,
     ControllerMode, PhysicsWorld, Vec3,
@@ -231,6 +233,225 @@ impl Mode {
     }
 }
 
+/// Plan 55 M1: which geometry the bench physics trimesh is built from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GeometryMode {
+    /// Raw CFORM faces (every face, no material classification) — the pre-M1
+    /// bench scene.
+    Raw,
+    /// Game geometry: foliage cards removed with the same `gamemtl.xr`
+    /// classification as the game loader (`gwe_sim` / `gwe_assets_xray`).
+    Game,
+}
+
+impl GeometryMode {
+    fn label(self) -> &'static str {
+        match self {
+            GeometryMode::Raw => "raw",
+            GeometryMode::Game => "game",
+        }
+    }
+
+    /// Mode tag of the geometry revision (`1` = game, same as `gwe_sim`).
+    fn revision_tag(self) -> u8 {
+        match self {
+            GeometryMode::Raw => 0,
+            GeometryMode::Game => 1,
+        }
+    }
+}
+
+/// Geometry revision: FNV-1a 64 over the mode tag, triangle count, vertex
+/// count, vertex coordinates and triangle indices. `gwe_sim::sim::geometry_revision`
+/// computes the same value for the `game` mode, so the graphical profile,
+/// `WorldSim` and `level_bench` report one label for one level.
+fn geometry_revision(mode: GeometryMode, verts: &[Vec3], indices: &[[u32; 3]]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    fn mix(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(FNV_PRIME);
+        }
+    }
+    let mut h = FNV_OFFSET;
+    mix(&mut h, &[mode.revision_tag()]);
+    mix(&mut h, &(verts.len() as u64).to_le_bytes());
+    mix(&mut h, &(indices.len() as u64).to_le_bytes());
+    for v in verts {
+        mix(&mut h, &v.x.to_bits().to_le_bytes());
+        mix(&mut h, &v.y.to_bits().to_le_bytes());
+        mix(&mut h, &v.z.to_bits().to_le_bytes());
+    }
+    for t in indices {
+        mix(&mut h, &t[0].to_le_bytes());
+        mix(&mut h, &t[1].to_le_bytes());
+        mix(&mut h, &t[2].to_le_bytes());
+    }
+    h
+}
+
+/// Result of the geometry build of one bench run.
+struct GeometryBuild {
+    verts: Vec<Vec3>,
+    indices: Vec<[u32; 3]>,
+    /// Faces of the source mesh classified as foliage (game mode only).
+    foliage_faces: usize,
+    /// Faces kept in the trimesh before rejection (game mode: solid faces;
+    /// raw mode: all faces minus the stride drop).
+    solid_faces: usize,
+    /// Foliage classification source (`table`, `table-no-foliage`,
+    /// `fallback-no-table`, `fallback-table-error`; `raw` for the raw mode).
+    source: &'static str,
+    /// Game material table state (`parsed`, `absent`, `unreadable`, `raw`).
+    gamemtl: &'static str,
+    stride: usize,
+    dropped_by_stride: usize,
+    skipped_invalid: usize,
+    revision: u64,
+}
+
+/// Builds the physics trimesh of the bench for `mode` (plan 55 M1).
+///
+/// * [`GeometryMode::Raw`]: the pre-M1 loop over every CFORM face (uniform
+///   stride subsample with `limit_faces`, invalid faces skipped, no material
+///   classification);
+/// * [`GeometryMode::Game`]: `classify_cform_detailed` with the `gamemtl.xr`
+///   table (exactly the game loader's classification) and
+///   `build_cform_trimesh` over the solid faces, the stride applied to the
+///   solid face list.
+fn build_geometry(
+    mesh: &CformMesh,
+    mode: GeometryMode,
+    table: MaterialTable<'_>,
+    limit_faces: Option<usize>,
+) -> Result<GeometryBuild, String> {
+    let total_verts = mesh.vertices.len();
+    let total_faces = mesh.faces.len();
+    if total_verts == 0 || total_faces == 0 {
+        return Err(format!(
+            "cform has no geometry (vertices={total_verts}, faces={total_faces})"
+        ));
+    }
+    match mode {
+        GeometryMode::Raw => {
+            let (stride, _limit_active) = match limit_faces {
+                Some(limit) if limit < total_faces => (total_faces.div_ceil(limit), true),
+                _ => (1usize, false),
+            };
+            let mut remap = vec![u32::MAX; total_verts];
+            let mut verts: Vec<Vec3> = Vec::with_capacity(total_verts / stride + 16);
+            let mut indices: Vec<[u32; 3]> = Vec::with_capacity(total_faces / stride + 16);
+            let mut skipped_invalid: usize = 0;
+            let mut dropped_by_stride: usize = 0;
+            for (fi, face) in mesh.faces.iter().enumerate() {
+                if stride > 1 && fi % stride != 0 {
+                    dropped_by_stride += 1;
+                    continue;
+                }
+                let mut tri = [0u32; 3];
+                let mut ok = true;
+                for (k, &vi) in face.v.iter().enumerate() {
+                    let Some(src) = mesh.vertices.get(vi as usize) else {
+                        ok = false;
+                        break;
+                    };
+                    if !src[0].is_finite() || !src[1].is_finite() || !src[2].is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    let slot = &mut remap[vi as usize];
+                    if *slot == u32::MAX {
+                        *slot = verts.len() as u32;
+                        verts.push(Vec3::new(src[0], src[1], src[2]));
+                    }
+                    tri[k] = *slot;
+                }
+                if !ok {
+                    skipped_invalid += 1;
+                    continue;
+                }
+                indices.push(tri);
+            }
+            if indices.is_empty() {
+                return Err("no valid cform triangles left to build a trimesh from".into());
+            }
+            let revision = geometry_revision(mode, &verts, &indices);
+            Ok(GeometryBuild {
+                verts,
+                indices,
+                foliage_faces: 0,
+                solid_faces: total_faces - dropped_by_stride,
+                source: "raw",
+                gamemtl: "raw",
+                stride,
+                dropped_by_stride,
+                skipped_invalid,
+                revision,
+            })
+        }
+        GeometryMode::Game => {
+            let veg = classify_cform_detailed(mesh, table);
+            let solid_total = veg.solid_faces.len();
+            let (stride, _limit_active) = match limit_faces {
+                Some(limit) if limit < solid_total => (solid_total.div_ceil(limit), true),
+                _ => (1usize, false),
+            };
+            let picked: Vec<u32> = if stride > 1 {
+                veg.solid_faces
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| i % stride == 0)
+                    .map(|(_, &fi)| fi)
+                    .collect()
+            } else {
+                veg.solid_faces.clone()
+            };
+            let dropped_by_stride = solid_total - picked.len();
+            let trimesh = build_cform_trimesh(mesh, &picked);
+            let skipped_invalid = trimesh.rejected.total();
+            let verts: Vec<Vec3> = trimesh
+                .vertices
+                .iter()
+                .map(|v| Vec3::new(v[0], v[1], v[2]))
+                .collect();
+            let indices = trimesh.indices;
+            if indices.is_empty() {
+                return Err("no valid cform triangles left to build a trimesh from".into());
+            }
+            let source = if veg.source.table_error() {
+                "fallback-table-error"
+            } else if veg.source.table_present() {
+                if veg.foliage_ids.is_empty() {
+                    "table-no-foliage"
+                } else {
+                    "table"
+                }
+            } else {
+                "fallback-no-table"
+            };
+            let gamemtl = match table {
+                MaterialTable::Parsed(_) => "parsed",
+                MaterialTable::Unreadable => "unreadable",
+                MaterialTable::Absent => "absent",
+            };
+            let revision = geometry_revision(mode, &verts, &indices);
+            Ok(GeometryBuild {
+                verts,
+                indices,
+                foliage_faces: veg.foliage_faces.len(),
+                solid_faces: solid_total,
+                source,
+                gamemtl,
+                stride,
+                dropped_by_stride,
+                skipped_invalid,
+                revision,
+            })
+        }
+    }
+}
+
 struct Args {
     root: String,
     level: String,
@@ -246,13 +467,15 @@ struct Args {
     profile: ProfileMode,
     /// Where the profiler JSON snapshot is written (`--metrics-out`).
     metrics_out: Option<String>,
+    /// Plan 55 M1: geometry mode (`--geometry raw|game`, default `game`).
+    geometry: GeometryMode,
 }
 
 const USAGE: &str = "usage: level_bench [--root DIR] [--level NAME] [--bodies N] [--rays N] \
 [--steps M] [--hz HZ] [--limit-faces K] [--warmup W] \
 [--mode full|fast|batch-full|batch-fast|all] [--threads N] \
-[--profile off|metrics|tracy|all] [--metrics-out PATH]";
-
+[--mode full|fast|batch-full|batch-fast|all] [--threads N] \
+[--geometry raw|game] [--profile off|metrics|tracy|all] [--metrics-out PATH]";
 /// `GWE_PROFILE` as the default profiling mode (`off` when unset/empty).
 fn profile_from_env() -> Result<ProfileMode, String> {
     match std::env::var("GWE_PROFILE") {
@@ -278,6 +501,7 @@ impl Args {
             threads: None,
             profile: profile_from_env()?,
             metrics_out: None,
+            geometry: GeometryMode::Game,
         };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -329,6 +553,14 @@ impl Args {
                         other => return Err(format!("unknown mode: {other}")),
                     };
                 }
+                "--geometry" => {
+                    let v = take("--geometry")?;
+                    a.geometry = match v.as_str() {
+                        "raw" => GeometryMode::Raw,
+                        "game" => GeometryMode::Game,
+                        other => return Err(format!("unknown geometry: {other}")),
+                    };
+                }
                 "--threads" => {
                     let v: usize = take("--threads")?
                         .parse()
@@ -377,12 +609,54 @@ struct Char {
     total_travel: f32,
     /// Previous capsule-centre y (diagnostic: falling vs hovering while not grounded).
     last_y: f32,
-    /// Current/longest run of consecutive airborne ticks (diagnostic).
+    /// Current open run of consecutive airborne ticks.
     fall_run: u32,
+    /// Longest closed airborne episode (ticks).
+    fall_run_max: u32,
+    /// Closed airborne episodes.
     fall_runs: u32,
+    /// Total airborne ticks of every episode (closed + open).
     fall_ticks: u32,
+    /// Per-character RNG stream (plan 55 M1): identical single and batch runs
+    /// because each character consumes only its own stream in a fixed order.
+    rng: Rng,
 }
 
+/// Yaw wander of one tick (consumes one value of the character's own stream).
+#[inline]
+fn wander_delta(rng: &mut Rng) -> f32 {
+    rng.range(-0.08, 0.08)
+}
+
+/// Sharp turn away from an obstacle (consumes two values of the character's stream).
+#[inline]
+fn blocked_turn(rng: &mut Rng) -> f32 {
+    rng.sign() * rng.range(0.8, 2.6)
+}
+
+/// Plan 55 M1: airborne episode accounting. `closed` are the finished episode
+/// lengths, `open` is the still-running episode. Returns
+/// `(closed_episodes, airborne_ticks_sum, max_episode)`; the open episode is
+/// counted in `airborne_ticks_sum` and in `max_episode`, so a run that ends
+/// mid-fall (or a character removed mid-fall) is accounted consistently.
+#[cfg(test)]
+fn fall_episode_stats(closed: &[u32], open: u32) -> (u64, u32, u32) {
+    let completed = closed.len() as u64;
+    let sum: u32 = closed.iter().sum::<u32>() + open;
+    let max = closed.iter().copied().max().unwrap_or(0).max(open);
+    (completed, sum, max)
+}
+/// Closes the open airborne episode of `ch` (grounded again, fell out of the
+/// world or was removed mid-fall): the episode is counted in `fall_runs` and
+/// in `fall_run_max`, so it stays accounted consistently.
+#[inline]
+fn close_open_fall(ch: &mut Char) {
+    if ch.fall_run > 0 {
+        ch.fall_run_max = ch.fall_run_max.max(ch.fall_run);
+        ch.fall_runs += 1;
+        ch.fall_run = 0;
+    }
+}
 /// Horizontal forward vector for a yaw angle (unit length, in the XZ plane).
 #[inline]
 fn forward(yaw: f32) -> Vec3 {
@@ -402,6 +676,10 @@ struct LevelData {
     aabb_min: Vec3,
     aabb_max: Vec3,
     total_verts: usize,
+    /// Plan 55 M1: geometry mode label (`raw` / `game`).
+    geometry_mode: &'static str,
+    /// Plan 55 M1: geometry revision of the physics trimesh.
+    geometry_revision: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -410,6 +688,9 @@ struct LevelData {
 
 struct Report {
     mode: &'static str,
+    /// Plan 55 M1: geometry mode and revision of the physics trimesh.
+    geometry_mode: &'static str,
+    geometry_revision: u64,
     created: usize,
     total: Stats,
     chars: Stats,
@@ -423,9 +704,21 @@ struct Report {
     /// Non-grounded samples where the capsule did not descend (standing over a gap or the
     /// ground probe found nothing within the snap range).
     ng_hover_pct: f64,
-    /// Airborne episodes (grounded -> airborne transitions) and the longest one in ticks.
+    /// Closed airborne episodes (grounded again, or closed by a fall-out /
+    /// removal); plan 55 M1: a 2-tick and a 3-tick fall give `2` episodes.
     fall_runs: u64,
+    /// Longest airborne episode in ticks over the closed **and** the open
+    /// episodes (`2 + 3` ticks -> `3`).
     max_fall_run: u32,
+    /// Airborne ticks of the still-open episode at the end of the run.
+    fall_open: u32,
+    /// Total airborne ticks over every episode (closed + open; `2 + 3` -> `5`).
+    fall_ticks_sum: u32,
+    /// Eye rays (cast from inside the own capsule) that hit the owner: must be
+    /// 0 with the owner excluded.
+    eye_self_hits: u64,
+    /// Eye rays cast with the owner excluded.
+    eye_rays: u64,
     collisions_per_step: f64,
     level_collisions_per_step: f64,
     char_collisions_per_step: f64,
@@ -578,60 +871,53 @@ fn main() {
         ));
     }
 
-    // --- 2) Build the trimesh shape (optional uniform stride subsample) ---------------
+    // --- 2) Build the trimesh shape (plan 55 M1: explicit geometry mode) ---------------
     let t_prep = Instant::now();
-    let (stride, limit_active) = match args.limit_faces {
-        Some(limit) if limit < total_faces => (total_faces.div_ceil(limit), true),
-        _ => (1usize, false),
+    // `gamemtl.xr` table, read and classified exactly like the game loader
+    // (`gwe_sim`): foliage cards are kept out of the physics trimesh in the
+    // `game` geometry mode.
+    let gm_read = root.read("gamemtl.xr");
+    let gm_parsed = match &gm_read {
+        Ok(bytes) => match GameMaterials::parse(bytes) {
+            Ok(gm) => Some(gm),
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot parse 'gamemtl.xr': {e}; using the geometric foliage fallback"
+                );
+                None
+            }
+        },
+        Err(_) => None,
     };
-    let mut remap = vec![u32::MAX; total_verts];
-    let mut verts: Vec<Vec3> = Vec::with_capacity(total_verts / stride + 16);
-    let mut indices: Vec<[u32; 3]> = Vec::with_capacity(total_faces / stride + 16);
-    let mut skipped_invalid: usize = 0;
-    let mut dropped_by_stride: usize = 0;
-    for (fi, face) in mesh.faces.iter().enumerate() {
-        if stride > 1 && fi % stride != 0 {
-            dropped_by_stride += 1;
-            continue;
-        }
-        let mut tri = [0u32; 3];
-        let mut ok = true;
-        for (k, &vi) in face.v.iter().enumerate() {
-            let Some(src) = mesh.vertices.get(vi as usize) else {
-                ok = false;
-                break;
-            };
-            if !src[0].is_finite() || !src[1].is_finite() || !src[2].is_finite() {
-                ok = false;
-                break;
-            }
-            let slot = &mut remap[vi as usize];
-            if *slot == u32::MAX {
-                *slot = verts.len() as u32;
-                verts.push(Vec3::new(src[0], src[1], src[2]));
-            }
-            tri[k] = *slot;
-        }
-        if !ok {
-            skipped_invalid += 1;
-            continue;
-        }
-        indices.push(tri);
-    }
+    let gm_table = match (&gm_parsed, &gm_read) {
+        (Some(gm), _) => MaterialTable::Parsed(gm),
+        (None, Ok(_)) => MaterialTable::Unreadable,
+        (None, Err(_)) => MaterialTable::Absent,
+    };
+    let built = match build_geometry(&mesh, args.geometry, gm_table, args.limit_faces) {
+        Ok(b) => b,
+        Err(e) => fail(e),
+    };
     let prep_ms = elapsed_ms(t_prep);
+    let limit_active = args.limit_faces.is_some_and(|l| l < total_faces);
     mesh.faces = Vec::new();
-    drop(remap);
-    if indices.is_empty() {
-        fail("no valid cform triangles left to build a trimesh from");
-    }
+    println!(
+        "geometry         : mode={} gamemtl={} classification={} foliage_faces={} solid_faces={} revision=0x{:016x}",
+        args.geometry.label(),
+        built.gamemtl,
+        built.source,
+        built.foliage_faces,
+        built.solid_faces,
+        built.revision
+    );
     println!(
         "mesh             : tris_used={} verts_used={} stride={} limit_active={} dropped_by_stride={} invalid_skipped={} prep={:.1} ms",
-        indices.len(),
-        verts.len(),
-        stride,
+        built.indices.len(),
+        built.verts.len(),
+        built.stride,
         limit_active,
-        dropped_by_stride,
-        skipped_invalid,
+        built.dropped_by_stride,
+        built.skipped_invalid,
         prep_ms
     );
     println!(
@@ -643,13 +929,15 @@ fn main() {
     );
 
     let level = LevelData {
-        verts,
-        indices,
+        verts: built.verts,
+        indices: built.indices,
         raw_verts: mesh.vertices,
         aabb,
         aabb_min,
         aabb_max,
         total_verts,
+        geometry_mode: args.geometry.label(),
+        geometry_revision: built.revision,
     };
 
     // --- 3) Run every requested mode ---------------------------------------------------
@@ -747,7 +1035,9 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
 
     let want = args.bodies.min(spawns.len());
     let mut chars: Vec<Char> = Vec::with_capacity(want);
-    let mut sim_rng = Rng(0xDEAD_BEEF_CAFE_F00D);
+    // Plan 55 M1: no shared movement RNG — every character owns its stream
+    // (seeded by its index), so single and batch mode consume identical random
+    // numbers in identical order per character.
     for (i, pos) in spawns.iter().take(want).enumerate() {
         let mut desc = CharacterControllerDesc::human(*pos);
         desc.max_step_height = 0.35;
@@ -764,8 +1054,11 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
                 total_travel: 0.0,
                 last_y: pos.y,
                 fall_run: 0,
+                fall_run_max: 0,
                 fall_runs: 0,
                 fall_ticks: 0,
+                rng: Rng(0xDEAD_BEEF_CAFE_F00D
+                    ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             }),
             Err(e) => eprintln!("warning: create_character {i} failed: {e}"),
         }
@@ -806,6 +1099,8 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
     let mut chars_ms = Vec::with_capacity(args.steps);
     let mut step_ms = Vec::with_capacity(args.steps);
     let mut rays_ms = Vec::with_capacity(args.steps);
+    let mut eye_rays: u64 = 0;
+    let mut eye_self_hits: u64 = 0;
 
     let mut grounded_count: u64 = 0;
     let mut char_samples: u64 = 0;
@@ -843,7 +1138,7 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
                 if ch.fell {
                     continue;
                 }
-                ch.yaw += sim_rng.range(-0.08, 0.08);
+                ch.yaw += wander_delta(&mut ch.rng);
                 let vel = forward(ch.yaw) * ch.speed;
                 requests.push(CharacterMoveRequest::new(ch.id, vel));
                 active.push(i);
@@ -857,6 +1152,7 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
                 if let Some(err) = out.error {
                     let _ = err;
                     move_errors += 1;
+                    close_open_fall(ch);
                     ch.fell = true;
                     fell_events += 1;
                     continue;
@@ -878,7 +1174,7 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
                 if horiz < 0.35 * expected {
                     ch.blocked_steps += 1;
                     blocked_events += 1;
-                    ch.yaw += sim_rng.sign() * sim_rng.range(0.8, 2.6);
+                    ch.yaw += blocked_turn(&mut ch.rng);
                 }
                 let pos = out.position;
                 if !out.grounded {
@@ -889,12 +1185,12 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
                     } else {
                         ng_hover += 1;
                     }
-                } else if ch.fall_run > 0 {
-                    ch.fall_runs += 1;
-                    ch.fall_run = 0;
+                } else {
+                    close_open_fall(ch);
                 }
                 ch.last_y = pos.y;
                 if !pos.is_finite() || pos.y < fall_limit_y {
+                    close_open_fall(ch);
                     ch.fell = true;
                     fell_events += 1;
                 }
@@ -905,12 +1201,13 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
                     continue;
                 }
                 // Gentle wander so paths are not perfectly straight.
-                ch.yaw += sim_rng.range(-0.08, 0.08);
+                ch.yaw += wander_delta(&mut ch.rng);
                 let vel = forward(ch.yaw) * ch.speed;
                 let res = match world.move_character(ch.id, vel, dt) {
                     Ok(r) => r,
                     Err(_) => {
                         move_errors += 1;
+                        close_open_fall(ch);
                         ch.fell = true;
                         fell_events += 1;
                         continue;
@@ -934,7 +1231,7 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
                     ch.blocked_steps += 1;
                     blocked_events += 1;
                     // Turn sharply away from the obstacle.
-                    ch.yaw += sim_rng.sign() * sim_rng.range(0.8, 2.6);
+                    ch.yaw += blocked_turn(&mut ch.rng);
                 }
                 if let Some(pos) = world.character_position(ch.id) {
                     if !res.grounded {
@@ -945,16 +1242,17 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
                         } else {
                             ng_hover += 1;
                         }
-                    } else if ch.fall_run > 0 {
-                        ch.fall_runs += 1;
-                        ch.fall_run = 0;
+                    } else {
+                        close_open_fall(ch);
                     }
                     ch.last_y = pos.y;
                     if !pos.is_finite() || pos.y < fall_limit_y {
+                        close_open_fall(ch);
                         ch.fell = true;
                         fell_events += 1;
                     }
                 } else {
+                    close_open_fall(ch);
                     ch.fell = true;
                     fell_events += 1;
                 }
@@ -991,12 +1289,20 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
                 1 => {
                     let ch = &chars[(ray_rng.next_u64() % chars.len() as u64) as usize];
                     let pos = world.character_position(ch.id).unwrap_or(ch.spawn);
+                    // Plan 55 M1: the eye sits inside the own capsule (centre +
+                    // 0.6 m; capsule half height 0.55 m). The owner collider is
+                    // excluded so the ray never self-hits at distance 0.
                     let eye = Vec3::new(pos.x, pos.y + 0.6, pos.z);
                     let yaw = ch.yaw + ray_rng.range(-0.5, 0.5);
                     let pitch = ray_rng.range(-0.55, 0.15);
                     let cp = pitch.cos();
                     let dir = Vec3::new(yaw.sin() * cp, pitch.sin(), yaw.cos() * cp);
-                    world.cast_ray(eye, dir, 60.0)
+                    let res = world.cast_ray_excluding(eye, dir, 60.0, None, Some(ch.id));
+                    eye_rays += 1;
+                    if res.character == Some(ch.id) {
+                        eye_self_hits += 1;
+                    }
+                    res
                 }
                 _ => {
                     let origin = Vec3::new(
@@ -1084,9 +1390,24 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
         0.0
     };
     let steps = args.steps as f64;
+    // Plan 55 M1: airborne episode accounting — closed episodes, total ticks
+    // (closed + open), longest episode (closed or open) and the open episode.
+    let mut fall_closed: u64 = 0;
+    let mut fall_sum: u32 = 0;
+    let mut fall_max: u32 = 0;
+    let mut fall_open: u32 = 0;
+    for ch in &chars {
+        fall_closed += ch.fall_runs as u64;
+        fall_sum += ch.fall_ticks;
+        fall_max = fall_max.max(ch.fall_run_max).max(ch.fall_run);
+        fall_open += ch.fall_run;
+    }
+
 
     Report {
         mode: mode.label(),
+        geometry_mode: level.geometry_mode,
+        geometry_revision: level.geometry_revision,
         created: chars.len(),
         total,
         chars: chars_st,
@@ -1131,8 +1452,12 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
         fell_chars,
         valid_final,
         stuck_chars,
-        fall_runs: chars.iter().map(|c| c.fall_runs as u64).sum::<u64>(),
-        max_fall_run: chars.iter().map(|c| c.fall_run.max(c.fall_ticks)).max().unwrap_or(0),
+        fall_runs: fall_closed,
+        max_fall_run: fall_max,
+        fall_open,
+        fall_ticks_sum: fall_sum,
+        eye_self_hits,
+        eye_rays,
         blocked_char_steps: chars.iter().map(|c| c.blocked_steps).sum::<u64>(),
         move_errors,
         fell_events,
@@ -1152,8 +1477,17 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
 fn print_report(args: &Args, r: &Report) {
     let dt = 1.0 / args.hz;
     println!(
-        "scenario         : mode={} bodies={} (created {}) rays/step={} steps={} hz={:.0} dt={:.5}s warmup={}",
-        r.mode, args.bodies, r.created, args.rays, args.steps, args.hz, dt, args.warmup
+        "scenario         : mode={} geometry={} rev=0x{:016x} bodies={} (created {} capsules) rays/step={} steps={} hz={:.0} dt={:.5}s warmup={}",
+        r.mode,
+        r.geometry_mode,
+        r.geometry_revision,
+        args.bodies,
+        r.created,
+        args.rays,
+        args.steps,
+        args.hz,
+        dt,
+        args.warmup
     );
     println!(
         "world stats      : colliders={} characters={} steps={} trimesh_build={:.1} ms",
@@ -1203,8 +1537,13 @@ fn print_report(args: &Args, r: &Report) {
         r.blocked_per_step
     );
     println!(
-        "grounded detail  : not_grounded_falling={:.1}%  not_grounded_over_gap={:.1}%  airborne_episodes={}  longest_airborne_ticks={}",
-        r.ng_falling_pct, r.ng_hover_pct, r.fall_runs, r.max_fall_run
+        "grounded detail  : not_grounded_falling={:.1}%  not_grounded_over_gap={:.1}%  airborne_episodes={}  longest_airborne_ticks={}  open_airborne_ticks={}  airborne_ticks_sum={}",
+        r.ng_falling_pct,
+        r.ng_hover_pct,
+        r.fall_runs,
+        r.max_fall_run,
+        r.fall_open,
+        r.fall_ticks_sum
     );
     println!(
         "final state      : finite={} fell={} valid_final={} stuck(<1m travel)={} blocked_char_steps={} move_errors={} fell_events={}",
@@ -1222,9 +1561,18 @@ fn print_report(args: &Args, r: &Report) {
         r.avg_final_dist,
         CharacterControllerDesc::human(Vec3::ZERO).total_height()
     );
-    println!("ray casts        : hits={} ({:.1}%)", r.ray_hits, if r.total_rays > 0 { r.ray_hits as f64 / r.total_rays as f64 * 100.0 } else { 0.0 });
+    println!(
+        "ray casts        : hits={} ({:.1}%) | eye_rays={} eye_self_hits={} (owner excluded, must be 0)",
+        r.ray_hits,
+        if r.total_rays > 0 {
+            r.ray_hits as f64 / r.total_rays as f64 * 100.0
+        } else {
+            0.0
+        },
+        r.eye_rays,
+        r.eye_self_hits
+    );
 }
-
 fn print_table(args: &Args, reports: &[Report]) {
     println!();
     println!("=== comparison ({} steps, {} rays/step, hz={:.0}) ===", args.steps, args.rays, args.hz);
@@ -1261,4 +1609,279 @@ fn print_table(args: &Args, reports: &[Report]) {
     println!(
         "(coll/step counts every collision reported by the batch outcome; level/char split and blocked_events are in the per-mode detail blocks)"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gwe_assets_xray::{CformFace, GameMaterial};
+
+    fn flat_world() -> RapierPhysicsWorld {
+        let mut world = RapierPhysicsWorld::new();
+        let verts = vec![
+            Vec3::new(-8.0, 0.0, -8.0),
+            Vec3::new(8.0, 0.0, -8.0),
+            Vec3::new(8.0, 0.0, 8.0),
+            Vec3::new(-8.0, 0.0, 8.0),
+        ];
+        let indices = vec![[0u32, 2, 1], [0, 3, 2]];
+        world
+            .add_body(&BodyDesc::static_body(ColliderShape::trimesh(verts, indices)))
+            .expect("floor");
+        world.step(1.0 / 60.0);
+        world
+    }
+
+    fn test_char(i: usize, pos: Vec3, mode: ControllerMode) -> Option<Char> {
+        let mut desc = CharacterControllerDesc::human(pos);
+        desc.max_step_height = 0.35;
+        desc.snap_to_ground = 0.25;
+        desc.mode = mode;
+        let mut world = flat_world();
+        let id = world.create_character(&desc).ok()?;
+        Some(Char {
+            id,
+            spawn: pos,
+            yaw: (i as f32) * 0.618_034 * std::f32::consts::TAU,
+            speed: 3.2,
+            fell: false,
+            blocked_steps: 0,
+            total_travel: 0.0,
+            last_y: pos.y,
+            fall_run: 0,
+            fall_run_max: 0,
+            fall_runs: 0,
+            fall_ticks: 0,
+            rng: Rng(0xDEAD_BEEF_CAFE_F00D
+                ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+        })
+    }
+
+    /// Plan 55 M1: a 2-tick and a 3-tick fall give max 3 and sum 5; an open
+    /// episode is counted in the sum and in the max.
+    #[test]
+    fn fall_episode_stats_max_and_sum_fixture() {
+        assert_eq!(fall_episode_stats(&[2, 3], 0), (2, 5, 3));
+        assert_eq!(fall_episode_stats(&[2, 3], 4), (2, 9, 4));
+        assert_eq!(fall_episode_stats(&[2, 3], 1), (2, 6, 3));
+        assert_eq!(fall_episode_stats(&[], 2), (0, 2, 2));
+        assert_eq!(fall_episode_stats(&[5], 0), (1, 5, 5));
+        assert_eq!(fall_episode_stats(&[], 0), (0, 0, 0));
+    }
+
+    /// Plan 55 M1: the eye ray starts inside the own capsule (centre + 0.6 m);
+    /// without exclusion it self-hits, with exclusion it never hits the owner.
+    #[test]
+    fn eye_rays_exclude_owner_zero_self_hits() {
+        let mut world = flat_world();
+        let pos = Vec3::new(0.0, 0.96, 0.0);
+        let mut desc = CharacterControllerDesc::human(pos);
+        desc.mode = ControllerMode::Fast;
+        let id = world.create_character(&desc).expect("character");
+        world.step(1.0 / 60.0);
+        let eye = Vec3::new(pos.x, pos.y + 0.6, pos.z);
+        // Baseline: the raw ray starts inside the own capsule and hits the owner.
+        let raw = world.cast_ray(eye, Vec3::new(0.0, -1.0, 0.0), 60.0);
+        assert_eq!(raw.character, Some(id), "raw eye ray must self-hit the owner");
+        // With the owner excluded no direction hits the owner.
+        for k in 0..16 {
+            let a = k as f32 * std::f32::consts::TAU / 16.0;
+            for pitch in [-0.55f32, -0.2, 0.0, 0.15] {
+                let cp = pitch.cos();
+                let dir = Vec3::new(a.sin() * cp, pitch.sin(), a.cos() * cp);
+                let res = world.cast_ray_excluding(eye, dir, 60.0, None, Some(id));
+                assert_ne!(
+                    res.character,
+                    Some(id),
+                    "excluded eye ray must not hit the owner (dir {dir:?})"
+                );
+            }
+        }
+    }
+
+    /// Plan 55 M1: single and batch mode consume the same per-character RNG
+    /// streams in the same order, so the runs stay identical.
+    #[test]
+    fn single_and_batch_same_results_on_same_tape() {
+        let dt = 1.0 / 60.0;
+        let make = |batch: bool| {
+            let mut world = flat_world();
+            let mut chars = Vec::new();
+            for i in 0..6usize {
+                let pos = Vec3::new(-4.0 + i as f32 * 1.6, 0.96, 0.0);
+                let mut desc = CharacterControllerDesc::human(pos);
+                desc.max_step_height = 0.35;
+                desc.snap_to_ground = 0.25;
+                desc.mode = ControllerMode::Fast;
+                let id = world.create_character(&desc).expect("character");
+                chars.push(Char {
+                    id,
+                    spawn: pos,
+                    yaw: (i as f32) * 0.618_034 * std::f32::consts::TAU,
+                    speed: 3.2,
+                    fell: false,
+                    blocked_steps: 0,
+                    total_travel: 0.0,
+                    last_y: pos.y,
+                    fall_run: 0,
+                    fall_run_max: 0,
+                    fall_runs: 0,
+                    fall_ticks: 0,
+                    rng: Rng(0xDEAD_BEEF_CAFE_F00D
+                        ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                });
+            }
+            let mut requests: Vec<CharacterMoveRequest> = Vec::new();
+            for _ in 0..15 {
+                if batch {
+                    requests.clear();
+                    for ch in &mut chars {
+                        ch.yaw += wander_delta(&mut ch.rng);
+                        let vel = forward(ch.yaw) * ch.speed;
+                        requests.push(CharacterMoveRequest::new(ch.id, vel));
+                    }
+                    let outcomes = world.move_characters_batch(&requests, dt).expect("batch");
+                    for (k, out) in outcomes.iter().enumerate() {
+                        let ch = &mut chars[k];
+                        let horiz =
+                            Vec3::new(out.translation.x, 0.0, out.translation.z).length();
+                        ch.total_travel += horiz;
+                        if horiz < 0.35 * ch.speed * dt {
+                            ch.yaw += blocked_turn(&mut ch.rng);
+                        }
+                    }
+                } else {
+                    for ch in &mut chars {
+                        ch.yaw += wander_delta(&mut ch.rng);
+                        let vel = forward(ch.yaw) * ch.speed;
+                        let res = world.move_character(ch.id, vel, dt).expect("single");
+                        let horiz = Vec3::new(res.translation.x, 0.0, res.translation.z).length();
+                        ch.total_travel += horiz;
+                        if horiz < 0.35 * ch.speed * dt {
+                            ch.yaw += blocked_turn(&mut ch.rng);
+                        }
+                    }
+                }
+                world.step(dt);
+            }
+            let positions: Vec<Vec3> = chars
+                .iter()
+                .map(|c| world.character_position(c.id).unwrap_or(c.spawn))
+                .collect();
+            (chars, positions)
+        };
+        let (single_chars, single_pos) = make(false);
+        let (batch_chars, batch_pos) = make(true);
+        for i in 0..single_chars.len() {
+            assert_eq!(single_chars[i].yaw, batch_chars[i].yaw, "char {i} yaw");
+            assert_eq!(
+                single_chars[i].total_travel, batch_chars[i].total_travel,
+                "char {i} travel"
+            );
+            let d = single_pos[i] - batch_pos[i];
+            assert!(
+                d.length() < 1e-5,
+                "char {i} position differs: {:?} vs {:?}",
+                single_pos[i],
+                batch_pos[i]
+            );
+        }
+    }
+
+    /// Plan 55 M1: the geometry modes differ exactly by the foliage faces the
+    /// game loader removes; the raw mode keeps every face.
+    #[test]
+    fn geometry_modes_counts_on_synthetic_fixture() {
+        // Floor quad (material 1) + vertical bush card quad (material 5).
+        let vertices = vec![
+            [-2.0, 0.0, -2.0],
+            [2.0, 0.0, -2.0],
+            [2.0, 0.0, 2.0],
+            [-2.0, 0.0, 2.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        let face = |v: [u32; 3], material: u16| CformFace {
+            v,
+            material,
+            ..CformFace::default()
+        };
+        let faces = vec![
+            face([0, 2, 1], 1),
+            face([0, 3, 2], 1),
+            face([4, 5, 6], 5),
+            face([4, 6, 7], 5),
+        ];
+        let mesh = CformMesh {
+            version: 4,
+            declared_verts: vertices.len() as u32,
+            declared_faces: faces.len() as u32,
+            aabb: [-2.0, 0.0, -2.0, 2.0, 2.0, 2.0],
+            vertices,
+            faces,
+            trailing_bytes: 0,
+        };
+        let gm = GameMaterials {
+            materials: vec![
+                GameMaterial {
+                    id: 1,
+                    name: "materials\\metal".to_owned(),
+                    flags: 0,
+                },
+                GameMaterial {
+                    id: 5,
+                    name: "materials\\bush".to_owned(),
+                    flags: 0,
+                },
+            ],
+        };
+        let raw = build_geometry(&mesh, GeometryMode::Raw, MaterialTable::Parsed(&gm), None)
+            .expect("raw geometry");
+        assert_eq!(raw.indices.len(), 4, "raw keeps every face");
+        assert_eq!(raw.foliage_faces, 0);
+        assert_eq!(raw.source, "raw");
+
+        let game = build_geometry(&mesh, GeometryMode::Game, MaterialTable::Parsed(&gm), None)
+            .expect("game geometry");
+        assert_eq!(game.foliage_faces, 2, "bush card faces removed");
+        assert_eq!(game.solid_faces, 2);
+        assert_eq!(game.indices.len(), 2, "only the floor faces stay solid");
+        assert_eq!(game.source, "table");
+        assert_eq!(game.gamemtl, "parsed");
+        assert_ne!(
+            raw.revision, game.revision,
+            "raw and game geometry have different revisions"
+        );
+
+        // Stride applies to the solid face list in the game mode.
+        let limited =
+            build_geometry(&mesh, GeometryMode::Game, MaterialTable::Parsed(&gm), Some(1))
+                .expect("limited geometry");
+        assert_eq!(limited.stride, 2);
+        assert_eq!(limited.dropped_by_stride, 1);
+        assert_eq!(limited.indices.len(), 1);
+
+        // A table without foliage names keeps every face solid (no fallback).
+        let plain = GameMaterials {
+            materials: vec![GameMaterial {
+                id: 5,
+                name: "materials\\metal".to_owned(),
+                flags: 0,
+            }],
+        };
+        let no_foliage =
+            build_geometry(&mesh, GeometryMode::Game, MaterialTable::Parsed(&plain), None)
+                .expect("table-no-foliage geometry");
+        assert_eq!(no_foliage.foliage_faces, 0);
+        assert_eq!(no_foliage.indices.len(), 4);
+        assert_eq!(no_foliage.source, "table-no-foliage");
+    }
+
+    /// Helper used only to keep the fixture builder above warning-free.
+    #[allow(dead_code)]
+    fn _unused_test_char() -> Option<Char> {
+        test_char(0, Vec3::new(0.0, 0.96, 0.0), ControllerMode::Fast)
+    }
 }

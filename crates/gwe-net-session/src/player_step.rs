@@ -529,7 +529,7 @@ mod tests {
     use super::*;
     use crate::player::{
         horizontal_part, player_character_desc, wish_velocity, MoveOutcome, PlayerConfig,
-        PlayerController, PlayerInput, RapierPlayerPhysics, PLAYER_CONTROLLER_OFFSET,
+        PlayerController, PlayerInput, PlayerPhysics, RapierPlayerPhysics, PLAYER_CONTROLLER_OFFSET,
     };
     use gwe_physics::{BodyDesc, CharacterId, ColliderShape, PhysicsWorld, Vec3 as PVec3};
     use gwe_physics_rapier::RapierPhysicsWorld;
@@ -1721,6 +1721,454 @@ mod tests {
             assert!(v.max_up <= 0.06 && v.max_down <= 0.06, "oblique stairs run={run}: up {:.3} down {:.3}", v.max_up, v.max_down);
             assert!(v.reversals <= 1, "oblique stairs run={run}: reversals {}", v.reversals);
             let _ = grounded_frac;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Plan 55/C1: the step assist validates the full capsule volume
+    // -----------------------------------------------------------------------
+    //
+    // The assist repositions the capsule without the kinematic controller, so
+    // every segment it adds (rise, forward move, descent and the final resting
+    // placement) is checked against the full capsule volume before it is
+    // accepted. The scenes below are the ones the single upward ray from the
+    // current head could not see: an obstacle beside the capsule, a rail below
+    // the head, a protrusion between the profile lines, a lintel over the
+    // front edge only and another character's capsule.
+
+    /// Per-tick invariants of a checked run (plan 55/C1 acceptance): after
+    /// every tick the final player capsule must not intersect any solid
+    /// collider (or another character capsule), and the capsule swept from the
+    /// previous centre to the new one must touch nothing — the "path along the
+    /// moved segments is clear" requirement.
+    struct CheckedRun {
+        end: Vec3,
+        vertical: Vertical,
+        /// Largest per-tick capsule-centre displacement (m).
+        max_step: f32,
+    }
+
+    fn run_checked(
+        world: &mut RapierPhysicsWorld,
+        cfg: &PlayerConfig,
+        ctrl: &mut PlayerController,
+        ch: CharacterId,
+        input: &PlayerInput,
+        ticks: usize,
+    ) -> CheckedRun {
+        let offset = cfg.capsule_center_offset();
+        let to_p = |v: Vec3| PVec3::new(v.x, v.y, v.z);
+        let start = ctrl.player.position;
+        let mut prev = start + Vec3::new(0.0, offset, 0.0);
+        let mut vertical = Vertical::new(start.y);
+        let mut max_step = 0.0f32;
+        for i in 0..ticks {
+            tick(ctrl, world, ch, input);
+            let feet = ctrl.player.position;
+            let center = feet + Vec3::new(0.0, offset, 0.0);
+            if let Some(hit) = world.capsule_sweep(
+                to_p(center),
+                PVec3::ZERO,
+                cfg.capsule_half_height,
+                cfg.capsule_radius,
+                Some(ch),
+            ) {
+                panic!(
+                    "tick {i}: player capsule at feet ({:.3}, {:.3}, {:.3}) intersects geometry \
+                     (character {:?}, toi {:.3})",
+                    feet.x, feet.y, feet.z, hit.character, hit.toi
+                );
+            }
+            let motion = center - prev;
+            if let Some(hit) = world.capsule_sweep(
+                to_p(prev),
+                to_p(motion),
+                cfg.capsule_half_height,
+                cfg.capsule_radius,
+                Some(ch),
+            ) {
+                panic!(
+                    "tick {i}: capsule path ({:.3}, {:.3}, {:.3}) -> ({:.3}, {:.3}, {:.3}) touches \
+                     geometry (character {:?}) at toi {:.3}",
+                    prev.x, prev.y, prev.z, center.x, center.y, center.z, hit.character, hit.toi
+                );
+            }
+            max_step = max_step.max(motion.length());
+            vertical.push(feet.y);
+            prev = center;
+        }
+        CheckedRun {
+            end: ctrl.player.position,
+            vertical,
+            max_step,
+        }
+    }
+
+    /// World with the flat floor, a `height` curb at `face_x` and extra static
+    /// boxes `(centre, half_extents)`.
+    fn step_scene(face_x: f32, height: f32, boxes: &[(Vec3, Vec3)]) -> RapierPhysicsWorld {
+        let mut world = world_with_ground();
+        add_profile(&mut world, &curb_profile(face_x, height));
+        for &(center, half) in boxes {
+            add_box(&mut world, center, half);
+        }
+        world
+    }
+
+    /// Static box from `min` to `max`.
+    fn box_between(min: Vec3, max: Vec3) -> (Vec3, Vec3) {
+        ((min + max) * 0.5, (max - min) * 0.5)
+    }
+
+    /// Runs `input` from a settled start at `spawn` in `world` (walk and run)
+    /// and asserts the per-tick capsule invariants.
+    fn checked_walk(
+        world: &mut RapierPhysicsWorld,
+        cfg: &PlayerConfig,
+        spawn: Vec3,
+        yaw: f32,
+        input: PlayerInput,
+        ticks: usize,
+    ) -> CheckedRun {
+        let (mut ctrl, ch) = player_at_pos(world, cfg, spawn, yaw);
+        settle(&mut ctrl, world, ch);
+        run_checked(world, cfg, &mut ctrl, ch, &input, ticks)
+    }
+
+    /// [`PlayerPhysics`] wrapper that counts the queries the step assist issues
+    /// (plan 55/C1): full-volume clearance sweeps, profile rays and capsule
+    /// repositions.
+    struct CountingPhysics<'a> {
+        inner: RapierPlayerPhysics<'a>,
+        clears: usize,
+        rays: usize,
+        places: usize,
+    }
+
+    impl PlayerPhysics for CountingPhysics<'_> {
+        fn move_character(
+            &mut self,
+            desired_velocity: Vec3,
+            dt: f32,
+        ) -> Result<MoveOutcome, String> {
+            self.inner.move_character(desired_velocity, dt)
+        }
+
+        fn jump(&mut self) -> Result<bool, String> {
+            self.inner.jump()
+        }
+
+        fn surface_below(&mut self, origin: Vec3, max_distance: f32) -> Option<f32> {
+            self.rays += 1;
+            self.inner.surface_below(origin, max_distance)
+        }
+
+        fn obstacle_above(&mut self, origin: Vec3, max_distance: f32) -> Option<f32> {
+            self.rays += 1;
+            self.inner.obstacle_above(origin, max_distance)
+        }
+
+        fn place_center(&mut self, center: Vec3, grounded: bool) -> Result<(), String> {
+            self.places += 1;
+            self.inner.place_center(center, grounded)
+        }
+
+        fn set_grounded(&mut self, grounded: bool) {
+            self.inner.set_grounded(grounded)
+        }
+
+        fn capsule_clear(
+            &mut self,
+            center: Vec3,
+            motion: Vec3,
+            half_height: f32,
+            radius: f32,
+        ) -> bool {
+            self.clears += 1;
+            self.inner
+                .capsule_clear(center, motion, half_height, radius)
+        }
+    }
+
+    /// Cost of the full-volume validation (plan 55/C1): how many
+    /// `capsule_clear` sweeps, profile rays and capsule repositions one tick
+    /// costs on flat ground, at a curb and on a staircase.
+    #[test]
+    fn step_assist_volume_query_cost_per_tick() {
+        let cfg = PlayerConfig::default();
+        let cases: [(&str, Option<Vec<(f32, f32)>>, f32); 3] = [
+            ("flat", None, 0.0),
+            ("curb 0.18", Some(curb_profile(4.0, 0.18)), 0.0),
+            ("stairs 0.18/0.28", Some(stairs_profile(0.18, 0.28, 8)), -1.5),
+        ];
+        const TICKS: usize = 150;
+        for (label, profile, spawn_x) in cases {
+            let mut world = world_with_ground();
+            if let Some(p) = &profile {
+                add_profile(&mut world, p);
+            }
+            let (mut ctrl, ch) = player_at(&mut world, spawn_x);
+            settle(&mut ctrl, &mut world, ch);
+            let input = right(false);
+            let (mut total, mut peak) = ((0usize, 0usize, 0usize), (0usize, 0usize, 0usize));
+            let mut active = 0usize;
+            for _ in 0..TICKS {
+                let (c, r, p) = {
+                    let mut counting = CountingPhysics {
+                        inner: RapierPlayerPhysics {
+                            world: &mut world,
+                            character: ch,
+                        },
+                        clears: 0,
+                        rays: 0,
+                        places: 0,
+                    };
+                    ctrl.apply(&input, DT, &mut counting).unwrap();
+                    (counting.clears, counting.rays, counting.places)
+                };
+                world.step(DT);
+                total = (total.0 + c, total.1 + r, total.2 + p);
+                peak = (peak.0.max(c), peak.1.max(r), peak.2.max(p));
+                if c > 0 {
+                    active += 1;
+                }
+            }
+            println!(
+                "cost {label}: capsule_clear {}/tick total={} peak/tick={} (ticks with a sweep {}/{}) | \
+                 profile rays total={} peak/tick={} | place_center total={} peak/tick={}",
+                total.0 as f32 / TICKS as f32,
+                total.0,
+                peak.0,
+                active,
+                TICKS,
+                total.1,
+                peak.1,
+                total.2,
+                peak.2
+            );
+            assert!(
+                peak.0 <= 6,
+                "{label}: {} clearance sweeps in one tick",
+                peak.0
+            );
+        }
+    }
+    /// A narrow jamb (door post) standing on the step edge right next to the
+    /// movement line: the capsule is pushed around the post while the assist
+    /// lifts it onto the step, and must never enter the post.
+    #[test]
+    fn narrow_jamb_at_the_step_is_not_entered() {
+        const H: f32 = 0.18;
+        let offset = PLAYER_CONTROLLER_OFFSET;
+        // Post on the step: x in [4.0, 4.3], z in [0.30, 1.0] (0.30 m lateral).
+        let jamb = box_between(Vec3::new(4.0, 0.0, 0.30), Vec3::new(4.3, 3.0, 1.0));
+        for (label, speed, run) in [("walk", 4.4f32, false), ("run", 7.2, true)] {
+            let cfg = gait_cfg(speed);
+            let mut world = step_scene(4.0, H, &[jamb]);
+            let r = checked_walk(
+                &mut world,
+                &cfg,
+                Vec3::new(0.0, 0.0, 0.0),
+                0.0,
+                right(run),
+                150,
+            );
+            println!(
+                "jamb {label}: end=({:.2},{:.3},{:.2}) max_up={:.3} max_down={:.3} rev={}",
+                r.end.x, r.end.y, r.end.z, r.vertical.max_up, r.vertical.max_down, r.vertical.reversals
+            );
+            assert!(
+                r.end.x > 4.6,
+                "jamb {label}: the capsule did not get past the post (x {:.2})",
+                r.end.x
+            );
+            assert!(
+                approx(r.end.y, H + offset, 0.05),
+                "jamb {label}: feet {:.3}, expected on the step top",
+                r.end.y
+            );
+            assert!(
+                r.vertical.max_up <= 0.06 && r.vertical.max_down <= 0.04,
+                "jamb {label}: up {:.3} down {:.3}",
+                r.vertical.max_up,
+                r.vertical.max_down
+            );
+        }
+    }
+
+    /// Protrusion beside the path at head height (a bracket over the step
+    /// edge, 0.20 m to the side): the head ray misses it, the capsule volume
+    /// does not.
+    #[test]
+    fn side_protrusion_at_head_height_is_not_entered() {
+        const H: f32 = 0.18;
+        let bracket = box_between(Vec3::new(4.0, 1.45, 0.20), Vec3::new(4.6, 1.85, 0.48));
+        for (label, speed, run) in [("walk", 4.4f32, false), ("run", 7.2, true)] {
+            let cfg = gait_cfg(speed);
+            let mut world = step_scene(4.0, H, &[bracket]);
+            let r = checked_walk(
+                &mut world,
+                &cfg,
+                Vec3::new(0.0, 0.0, 0.0),
+                0.0,
+                right(run),
+                150,
+            );
+            println!(
+                "head bracket {label}: end=({:.2},{:.3},{:.2}) max_up={:.3} rev={}",
+                r.end.x, r.end.y, r.end.z, r.vertical.max_up, r.vertical.reversals
+            );
+            // The bracket is a real obstacle: the capsule stays before it (or
+            // slides around it), it never enters it (checked every tick).
+            assert!(
+                r.end.x > 3.5,
+                "head bracket {label}: capsule went backwards (x {:.2})",
+                r.end.x
+            );
+        }
+    }
+
+    /// Waist-high rail across the path right at the step edge: the profile
+    /// probe (from 0.40 m above the feet) never sees it, so the assist offers
+    /// a step — the capsule volume must refuse it instead of entering the rail.
+    #[test]
+    fn waist_high_rail_blocks_the_step_assist() {
+        const H: f32 = 0.18;
+        let offset = PLAYER_CONTROLLER_OFFSET;
+        let rail = box_between(Vec3::new(4.0, 0.98, -0.60), Vec3::new(4.1, 1.02, 0.60));
+        for (label, speed, run) in [("walk", 4.4f32, false), ("run", 7.2, true)] {
+            let cfg = gait_cfg(speed);
+            let mut world = step_scene(4.0, H, &[rail]);
+            let r = checked_walk(
+                &mut world,
+                &cfg,
+                Vec3::new(0.0, 0.0, 0.0),
+                0.0,
+                right(run),
+                150,
+            );
+            println!(
+                "rail {label}: end=({:.3},{:.3},{:.2}) max_up={:.3} rev={}",
+                r.end.x, r.end.y, r.end.z, r.vertical.max_up, r.vertical.reversals
+            );
+            assert!(
+                r.end.x < 3.70,
+                "rail {label}: capsule passed the rail (x {:.3})",
+                r.end.x
+            );
+            assert!(
+                r.end.y < H + offset + 0.05,
+                "rail {label}: capsule climbed over the rail (feet {:.3})",
+                r.end.y
+            );
+        }
+    }
+
+    /// Low lintel over the front edge of the step only (it starts 0.20 m ahead
+    /// of the blocked capsule): the upward ray from the head never hits it,
+    /// the rising capsule's shoulder does.
+    #[test]
+    fn low_lintel_over_the_front_edge_is_not_entered() {
+        const H: f32 = 0.18;
+        let lintel = box_between(Vec3::new(3.83, 1.86, -2.0), Vec3::new(6.0, 2.20, 2.0));
+        for (label, speed, run) in [("walk", 4.4f32, false), ("run", 7.2, true)] {
+            let cfg = gait_cfg(speed);
+            let mut world = step_scene(4.0, H, &[lintel]);
+            let r = checked_walk(
+                &mut world,
+                &cfg,
+                Vec3::new(0.0, 0.0, 0.0),
+                0.0,
+                right(run),
+                150,
+            );
+            println!(
+                "lintel {label}: end=({:.3},{:.3},{:.2}) max_up={:.3} rev={}",
+                r.end.x, r.end.y, r.end.z, r.vertical.max_up, r.vertical.reversals
+            );
+            assert!(
+                r.end.x < 3.80,
+                "lintel {label}: capsule passed the lintel (x {:.3})",
+                r.end.x
+            );
+        }
+    }
+
+    /// Post standing on the floor at the step face between two lateral profile
+    /// lines (`v = 0.11` and `v = 0.22`): the sampled profile never sees it, so
+    /// the assist offers the step and its blocked-move fallback would place the
+    /// capsule over the post — the capsule volume refuses it.
+    #[test]
+    fn protrusion_between_profile_lines_is_not_entered() {
+        const H: f32 = 0.18;
+        let offset = PLAYER_CONTROLLER_OFFSET;
+        let bollard = box_between(Vec3::new(3.98, 0.0, 0.15), Vec3::new(4.06, 0.60, 0.19));
+        for (label, speed, run) in [("walk", 4.4f32, false), ("run", 7.2, true)] {
+            let cfg = gait_cfg(speed);
+            let mut world = step_scene(4.0, H, &[bollard]);
+            let r = checked_walk(
+                &mut world,
+                &cfg,
+                Vec3::new(0.0, 0.0, 0.0),
+                0.0,
+                right(run),
+                150,
+            );
+            println!(
+                "bollard {label}: end=({:.3},{:.3},{:.2}) max_up={:.3} rev={}",
+                r.end.x, r.end.y, r.end.z, r.vertical.max_up, r.vertical.reversals
+            );
+            // The post is a real obstacle: the capsule slides around it or stays
+            // before it, it never intersects it (checked every tick).
+            assert!(
+                r.end.x > 3.5,
+                "bollard {label}: capsule went backwards (x {:.3})",
+                r.end.x
+            );
+            let _ = (offset, H);
+        }
+    }
+
+    /// Another character's capsule standing on the step right in front of the
+    /// player: the blocked-move fallback must not push the player's capsule
+    /// into the other capsule.
+    #[test]
+    fn oncoming_character_capsule_is_not_entered() {
+        const H: f32 = 0.18;
+        for (label, speed, run) in [("walk", 4.4f32, false), ("run", 7.2, true)] {
+            let cfg = gait_cfg(speed);
+            let mut world = step_scene(4.0, H, &[]);
+            // Standing character on the step top, 0.72 m ahead of the blocked
+            // player position (its capsule surface is 0.02 m away).
+            let other = {
+                let feet = Vec3::new(4.35, H + 0.02, 0.0);
+                let center = feet + Vec3::new(0.0, cfg.capsule_center_offset(), 0.0);
+                let desc = player_character_desc(
+                    &cfg,
+                    PVec3::new(center.x, center.y, center.z),
+                );
+                let ch = world.create_character(&desc).unwrap();
+                world.step(DT);
+                ch
+            };
+            let r = checked_walk(
+                &mut world,
+                &cfg,
+                Vec3::new(0.0, 0.0, 0.0),
+                0.0,
+                right(run),
+                150,
+            );
+            let _ = world.remove_character(other);
+            println!(
+                "character {label}: end=({:.3},{:.3},{:.2}) max_up={:.3} rev={}",
+                r.end.x, r.end.y, r.end.z, r.vertical.max_up, r.vertical.reversals
+            );
+            assert!(
+                r.end.x < 3.80,
+                "character {label}: capsule passed through the other capsule (x {:.3})",
+                r.end.x
+            );
         }
     }
 

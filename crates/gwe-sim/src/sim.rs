@@ -47,6 +47,8 @@ use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_world::{Agent, Goal, Position, Velocity};
 use crate::alife_bridge::{AlifeBridge, OnlineSquad};
 use crate::lua_bridge::{CommandKind, LuaBridge, SimNamedEvent};
+use crate::spawn_layout;
+pub use crate::spawn_layout::{SpawnCheckPhase, SpawnDiagnostics};
 use gwe_lua_api::{AgentLogicView, GweCommand, LogicCommand, ScriptValue, Vector as LuaVector};
 
 /// Capsule-center height above the ground for the 1.8 m human capsule.
@@ -272,10 +274,6 @@ const NAV_RETRY_TICKS: u64 = 8;
 const NAV_STUCK_TICKS: u32 = 90;
 /// Consecutive blocked ticks after which a followed path is dropped and re-routed.
 const NAV_BLOCKED_TICKS: u32 = 30;
-/// Free horizontal radius required around a spawn point (capsule radius + margin, m).
-const SPAWN_CLEARANCE: f32 = 0.5;
-/// Probe distance the clearance rays start from (must exceed [`SPAWN_CLEARANCE`]).
-const SPAWN_CLEARANCE_PROBE: f32 = 0.8;
 /// Maximum heading turn rate of a follower (rad/s).
 const NAV_TURN_RATE: f32 = 12.0;
 /// A* expansion cap of one agent path request.
@@ -381,6 +379,12 @@ pub struct SimConfig {
     pub combat_damage: f32,
     /// `hp < heal_threshold` triggers the heal goal (default 40, domain limit 40).
     pub heal_threshold: f32,
+    /// Plan 55 N1: explicit overlap stress mode (`--sim-allow-overlap-spawn`).
+    /// `false` (default): non-overlapping placement — the level places fewer
+    /// agents than requested rather than overlapping capsules. `true`: the
+    /// pre-N1 placement with the ring fallback, which is known to overlap and
+    /// is reported separately.
+    pub allow_overlap_spawn: bool,
 }
 
 impl Default for SimConfig {
@@ -412,6 +416,7 @@ impl Default for SimConfig {
             combat_range: 0.0,
             combat_damage: 0.0,
             heal_threshold: npc::HEAL_THRESHOLD,
+            allow_overlap_spawn: false,
         }
     }
 }
@@ -465,7 +470,30 @@ pub struct BuildReport {
     /// `free_stand_run_forward` or the fallback constant).
     pub travel_speed: f32,
     /// Source of [`Self::travel_speed`] (`m_stalker.ltx` or `fallback`).
+    /// Source of [`Self::travel_speed`] (`m_stalker.ltx` or `fallback`).
     pub speed_source: &'static str,
+    /// Plan 55 N1: agents requested by the config (`--agents`).
+    pub spawn_requested: usize,
+    /// Plan 55 N1: valid non-overlapping places found (equals [`Self::spawned`]).
+    pub spawn_capacity: usize,
+    /// Plan 55 N1: candidates added by the deterministic supplementation.
+    pub spawn_supplemented: usize,
+    /// Plan 55 N1: `true` when the opt-in overlap stress mode produced the spawn.
+    pub spawn_overlap_mode: bool,
+    /// Plan 55 N1: placed centres dropped by the final validation (0 expected).
+    pub spawn_invalid_final: usize,
+    /// Plan 55 G5/M1: geometry mode of the physics trimesh (`game` = foliage
+    /// cards removed with `gamemtl.xr`, same classification as the game loader).
+    pub geometry_mode: &'static str,
+    /// Plan 55 G5/M1: geometry revision (FNV-1a 64 over the physics trimesh).
+    pub geometry_revision: u64,
+    /// Faces classified as foliage cards (kept out of the physics trimesh).
+    pub foliage_faces: usize,
+    /// Faces kept in the physics trimesh before degenerate-face rejection.
+    pub solid_faces: usize,
+    /// Foliage classification source (`table`, `table-no-foliage`,
+    /// `fallback-no-table`, `fallback-table-error`).
+    pub foliage_source: &'static str,
 }
 
 /// Average wall time per phase of one tick (milliseconds).
@@ -639,6 +667,8 @@ pub struct TickCounters {
     pub scheme_switches: u64,
     /// Destination arrivals reached while a non-walker scheme was active.
     pub scheme_arrivals: u64,
+    /// ECS `Position` components written by the commit phase (dirty ECS rows).
+    pub ecs_writes: u64,
 }
 
 impl TickCounters {
@@ -695,6 +725,7 @@ impl TickCounters {
         self.scheme_eval += other.scheme_eval;
         self.scheme_switches += other.scheme_switches;
         self.scheme_arrivals += other.scheme_arrivals;
+        self.ecs_writes += other.ecs_writes;
     }
 }
 
@@ -746,27 +777,6 @@ fn smooth_heading(hx: f32, hz: f32, dx: f32, dz: f32, max_angle: f32) -> (f32, f
     } else {
         (dx, dz)
     }
-}
-
-/// Returns whether the 1.8 m capsule at `center` has at least [`SPAWN_CLEARANCE`] of free
-/// space in eight horizontal directions at three heights: spawn points jammed into a wall
-/// or clutter would pin the character controller forever.
-fn capsule_fits(physics: &RapierPhysicsWorld, center: Vec3) -> bool {
-    let probe = SPAWN_CLEARANCE_PROBE;
-    let blocked = probe - SPAWN_CLEARANCE;
-    for k in 0..8 {
-        let angle = k as f32 * std::f32::consts::TAU / 8.0;
-        let dx = angle.cos();
-        let dz = angle.sin();
-        for dy in [-0.45f32, 0.0, 0.45] {
-            let origin = Vec3::new(center.x + dx * probe, center.y + dy, center.z + dz * probe);
-            let hit = physics.cast_ray(origin, Vec3::new(-dx, 0.0, -dz), probe);
-            if hit.hit && hit.distance > blocked {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 /// One queued navigation path request.
@@ -870,6 +880,35 @@ struct LuaSelectorCacheEntry {
     valid: bool,
 }
 
+/// Physics query participation of one tick (plan 55, M1): what the character
+/// batch actually did, not just how many capsule slots exist.
+#[derive(Clone, Copy, Debug, Default)]
+struct PhysicsTick {
+    /// Character move requests submitted to `move_characters_batch`.
+    requested: u64,
+    /// Outcomes that moved the capsule by more than `MOVE_EPSILON_M`.
+    moved: u64,
+    /// Outcomes reported grounded after the move.
+    grounded: u64,
+    /// Collisions reported by the character controllers (sum over outcomes).
+    collisions: u64,
+    /// Outcomes with at least one collision.
+    colliding: u64,
+    /// ECS `Position` components written by the commit phase.
+    ecs_writes: u64,
+}
+
+/// Capsule-centre snapshots of the spawn diagnostics checkpoints (plan 55, N1).
+///
+/// Positions are copied cheaply at the checkpoint (no rays during the tick);
+/// [`WorldSim::spawn_diagnostics`] evaluates them on demand against the static
+/// level, so the measured tick time never includes the diagnostic rays.
+#[derive(Clone, Debug, Default)]
+struct SpawnCheckpoints {
+    t0: Vec<Vec3>,
+    t1: Option<Vec<Vec3>>,
+    t30: Option<Vec<Vec3>>,
+}
 /// One simulated world: ECS agents, physics world and GOAP brains.
 pub struct WorldSim {
     /// ECS world holding `Position`, `Velocity`, `Goal`, `Agent` and [`PhysCharacter`].
@@ -1011,6 +1050,10 @@ pub struct WorldSim {
     seen_stamp: Vec<u64>,
     /// Generation stored with [`Self::seen_stamp`] (the second half of the key).
     seen_generation: Vec<u32>,
+    /// Plan 55 N1: capsule-centre checkpoints of the spawn diagnostics.
+    spawn_checks: SpawnCheckpoints,
+    /// Plan 55 M1: physics query participation of the current tick.
+    phys_tick: PhysicsTick,
 }
 
 /// Wall time in milliseconds since `start`.
@@ -1041,49 +1084,37 @@ fn cv(v: Vec3) -> CVec3 {
     CVec3::new(v.x, v.y, v.z)
 }
 
-/// Small spatial hash used to keep sampled points apart.
-struct SepGrid {
-    cell: f32,
-    points: HashMap<(i32, i32), Vec<(f32, f32)>>,
-}
-
-impl SepGrid {
-    fn new(separation: f32) -> Self {
-        Self {
-            cell: separation.max(0.25),
-            points: HashMap::new(),
+/// Plan 55 G5/M1: geometry revision of the physics trimesh (FNV-1a 64 over the
+/// triangle count, vertex count, vertex coordinates and triangle indices).
+/// `gwe-physics-rapier`'s `level_bench` computes the same revision in its
+/// `game` geometry mode, so both report one label for one level.
+pub(crate) fn geometry_revision(verts: &[Vec3], indices: &[[u32; 3]]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    fn mix(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(FNV_PRIME);
         }
     }
-
-    #[inline]
-    fn key(&self, x: f32, z: f32) -> (i32, i32) {
-        ((x / self.cell).floor() as i32, (z / self.cell).floor() as i32)
+    let mut h = FNV_OFFSET;
+    // Mode tag `1` = game geometry (foliage removed), see `level_bench`.
+    mix(&mut h, &[1u8]);
+    mix(&mut h, &(verts.len() as u64).to_le_bytes());
+    mix(&mut h, &(indices.len() as u64).to_le_bytes());
+    for v in verts {
+        mix(&mut h, &v.x.to_bits().to_le_bytes());
+        mix(&mut h, &v.y.to_bits().to_le_bytes());
+        mix(&mut h, &v.z.to_bits().to_le_bytes());
     }
-
-    /// Returns whether `(x, z)` is at least `separation` away from every stored point.
-    fn is_free(&self, x: f32, z: f32, separation: f32) -> bool {
-        let (kx, kz) = self.key(x, z);
-        for dx in -1..=1 {
-            for dz in -1..=1 {
-                if let Some(cell) = self.points.get(&(kx + dx, kz + dz)) {
-                    for &(px, pz) in cell {
-                        let ddx = px - x;
-                        let ddz = pz - z;
-                        if ddx * ddx + ddz * ddz < separation * separation {
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
-        true
+    for t in indices {
+        mix(&mut h, &t[0].to_le_bytes());
+        mix(&mut h, &t[1].to_le_bytes());
+        mix(&mut h, &t[2].to_le_bytes());
     }
-
-    fn insert(&mut self, x: f32, z: f32) {
-        let key = self.key(x, z);
-        self.points.entry(key).or_default().push((x, z));
-    }
+    h
 }
+
 /// Per-chunk accumulators of the parallel sensor pass (merged in chunk order).
 #[derive(Default)]
 struct SensorChunk {
@@ -1225,6 +1256,19 @@ impl WorldSim {
                     veg.foliage_ids
                 );
             }
+            build.foliage_faces = veg.foliage_faces.len();
+            build.solid_faces = veg.solid_faces.len();
+            build.foliage_source = if veg.source.table_error() {
+                "fallback-table-error"
+            } else if veg.source.table_present() {
+                if veg.foliage_ids.is_empty() {
+                    "table-no-foliage"
+                } else {
+                    "table"
+                }
+            } else {
+                "fallback-no-table"
+            };
             let trimesh = build_cform_trimesh(&mesh, &veg.solid_faces);
             if !trimesh.rejected.is_empty() {
                 eprintln!(
@@ -1245,6 +1289,8 @@ impl WorldSim {
                 .map(|v| Vec3::new(v[0], v[1], v[2]))
                 .collect();
             let field = FoliageField::from_cform(&mesh, &veg.foliage_faces, FOLIAGE_MARGIN);
+            build.geometry_mode = "game";
+            build.geometry_revision = geometry_revision(&verts, &tris);
             build.trimesh_prep_ms = ms(t);
             (verts, tris, field)
         };
@@ -1267,11 +1313,8 @@ impl WorldSim {
         // One step so that the broad-phase BVH sees the new terrain.
         physics.step(dt);
 
-        // --- 4) walkable points + spawn positions ---------------------------------------
+        // --- 4) walkable points + spawn positions (plan 55 N1) ---------------------------
         let t = Instant::now();
-        let raw_verts = &mesh.vertices;
-        let total_verts = raw_verts.len();
-        let mut rng = 0x1234_5678_9ABC_DEF1u64;
         let want_points = config
             .agents
             .checked_mul(8)
@@ -1280,39 +1323,21 @@ impl WorldSim {
         let max_probes = 200_000usize
             .saturating_add(config.agents.saturating_mul(100))
             .min(600_000);
-        let mut candidates: Vec<Vec3> = Vec::with_capacity(want_points);
-        let mut grid = SepGrid::new(WAYPOINT_SEPARATION);
-        let mut probes = 0usize;
-        while candidates.len() < want_points && probes < max_probes {
-            probes += 1;
-            let vi = (next_u64(&mut rng) % total_verts as u64) as usize;
-            let v = raw_verts[vi];
-            if !(v[0].is_finite() && v[1].is_finite() && v[2].is_finite()) {
-                continue;
-            }
-            let origin = Vec3::new(v[0], v[1] + 2.0, v[2]);
-            let hit = physics.cast_ray(origin, Vec3::new(0.0, -1.0, 0.0), 30.0);
-            if !hit.hit || hit.normal.y < 0.7 {
-                continue;
-            }
-            let center = Vec3::new(hit.point.x, hit.point.y + CAPSULE_CENTER + 0.06, hit.point.z);
-            let head = physics.cast_ray(
-                center + Vec3::new(0.0, CAPSULE_CENTER - 0.15, 0.0),
-                Vec3::new(0.0, 1.0, 0.0),
-                0.6,
-            );
-            if head.hit {
-                continue;
-            }
-            if grid.is_free(center.x, center.z, WAYPOINT_SEPARATION) && capsule_fits(&physics, center)
-            {
-                grid.insert(center.x, center.z);
-                candidates.push(center);
-            }
-        }
+        let sampled = spawn_layout::sample_walkable(
+            &physics,
+            &mesh.vertices,
+            &spawn_layout::SampleSpec {
+                want_points,
+                max_probes,
+                seed: 0x1234_5678_9ABC_DEF1,
+                separation: WAYPOINT_SEPARATION,
+            },
+        );
+        let mut rng = sampled.rng;
+        let mut candidates = sampled.candidates;
         build.walkable = candidates.len();
         // With a navigation graph, drop walkable points that lie off the AI graph so that
-        // agents spawn where routes exist (the dense-crowd fallback still fills the rest).
+        // agents spawn where routes exist (the deterministic supplementation fills the rest).
         if let Some(graph) = nav.as_ref() {
             let on_graph: Vec<Vec3> = candidates
                 .iter()
@@ -1323,63 +1348,43 @@ impl WorldSim {
                 candidates = on_graph;
             }
         }
-        build.waypoints = candidates.len();
         if candidates.is_empty() {
             return Err("no walkable surface found on the level".to_owned());
         }
         let fallback_point = candidates[0];
-
-        // Pick spawn points with a decreasing separation schedule.
-        let mut order: Vec<usize> = (0..candidates.len()).collect();
-        for i in (1..order.len()).rev() {
-            let j = (next_u64(&mut rng) % (i as u64 + 1)) as usize;
-            order.swap(i, j);
-        }
-        let mut spawns: Vec<Vec3> = Vec::with_capacity(config.agents);
-        // Decreasing separation schedule; the last stage drops the separation and reuses
-        // points (small deterministic offsets) for dense crowds on small levels.
-        for &sep in &[2.0f32, 1.2, 0.8, 0.6, 0.4, 0.25, 0.0] {
-            let mut sep_grid = SepGrid::new(sep.max(0.25));
-            for p in &spawns {
-                sep_grid.insert(p.x, p.z);
-            }
-            for &ci in &order {
-                if spawns.len() >= config.agents {
-                    break;
-                }
-                let p = candidates[ci];
-                if sep > 0.0 && !sep_grid.is_free(p.x, p.z, sep) {
-                    continue;
-                }
-                sep_grid.insert(p.x, p.z);
-                spawns.push(p);
-            }
-            if spawns.len() >= config.agents {
-                break;
-            }
-        }
-        // Dense crowd: reuse waypoints with small deterministic offsets.
-        let mut cursor = 0usize;
-        while spawns.len() < config.agents {
-            let base = candidates[cursor % candidates.len()];
-            let ring = (cursor / candidates.len()) as f32;
-            let angle = (spawns.len() as f32) * 2.399_963; // golden angle
-            let radius = 0.25 * (ring + 1.0);
-            spawns.push(Vec3::new(
-                base.x + radius * angle.cos(),
-                base.y,
-                base.z + radius * angle.sin(),
-            ));
-            cursor += 1;
-        }
-        if spawns.len() < config.agents {
-            return Err(format!(
-                "only {} of {} spawn points found on '{}'",
-                spawns.len(),
+        // Non-overlapping placement by default; `--sim-allow-overlap-spawn` keeps the
+        // pre-N1 overlapping stress placement.
+        let placement = spawn_layout::place_spawns(
+            &physics,
+            &mut candidates,
+            nav.as_ref(),
+            config.agents,
+            config.allow_overlap_spawn,
+            &mut rng,
+        )?;
+        build.waypoints = candidates.len();
+        build.spawn_requested = config.agents;
+        build.spawn_capacity = placement.capacity;
+        build.spawn_supplemented = placement.supplemented;
+        build.spawn_overlap_mode = placement.overlapped;
+        build.spawn_invalid_final = placement.invalid_final;
+        if placement.spawns.len() < config.agents {
+            eprintln!(
+                "warning: spawn placement placed {} of {} agents on '{}' (capacity {} valid non-overlapping positions, supplemented {}); the run continues with {} agents",
+                placement.spawns.len(),
                 config.agents,
-                config.level
-            ));
+                config.level,
+                placement.capacity,
+                placement.supplemented,
+                placement.spawns.len()
+            );
         }
+        if placement.overlapped {
+            eprintln!(
+                "warning: --sim-allow-overlap-spawn stress mode: the pre-N1 overlapping placement is used, overlaps are expected and reported separately"
+            );
+        }
+        let spawns = placement.spawns;
         // --- 4b) navigation height calibration -------------------------------------------
         // Graph nodes sit at a fixed height above the floor; the offset maps a node to the
         // capsule center so that arrival checks and steering targets share the same frame.
@@ -1582,6 +1587,12 @@ impl WorldSim {
             moved_this_tick: 0,
             seen_stamp: vec![0u64; config.agents],
             seen_generation: vec![0u32; config.agents],
+            spawn_checks: SpawnCheckpoints {
+                t0: spawns.clone(),
+                t1: None,
+                t30: None,
+            },
+            phys_tick: PhysicsTick::default(),
             workload_stamp: 0,
         };
         // Prime the dense position mirror read by the tick phases (kept in sync by the
@@ -1597,6 +1608,46 @@ impl WorldSim {
     #[inline]
     pub fn agent_count(&self) -> usize {
         self.agents.len()
+    }
+
+    /// Capsule centres of the live (not removed) agents, read from the ECS.
+    fn live_positions(&self) -> Vec<Vec3> {
+        let mut out = Vec::with_capacity(self.agents.len());
+        for agent in &self.agents {
+            if agent.removed {
+                continue;
+            }
+            if let Some(p) = self.world.get::<Position>(agent.entity) {
+                out.push(Vec3::new(p.0.x, p.0.y, p.0.z));
+            }
+        }
+        out
+    }
+
+    /// Plan 55 N1: overlap / support diagnostics of the capsule centres at a
+    /// checkpoint: `T0` right after the build, `T1` after 1 tick, `T30` after
+    /// 30 ticks, `End` at the current state.
+    ///
+    /// The `T1` / `T30` positions were copied at the checkpoint without any
+    /// physics query; the rays run here, on demand, against the static level.
+    /// A checkpoint that was never reached (a run shorter than 30 ticks for
+    /// `T30`) reports `agents == 0`.
+    pub fn spawn_diagnostics(&self, phase: SpawnCheckPhase) -> SpawnDiagnostics {
+        match phase {
+            SpawnCheckPhase::T0 => spawn_layout::diagnose(&self.physics, &self.spawn_checks.t0),
+            SpawnCheckPhase::T1 => spawn_layout::diagnose(
+                &self.physics,
+                self.spawn_checks.t1.as_deref().unwrap_or(&[]),
+            ),
+            SpawnCheckPhase::T30 => spawn_layout::diagnose(
+                &self.physics,
+                self.spawn_checks.t30.as_deref().unwrap_or(&[]),
+            ),
+            SpawnCheckPhase::End => {
+                let centres = self.live_positions();
+                spawn_layout::diagnose(&self.physics, &centres)
+            }
+        }
     }
 
     /// Level bounds used for diagnostics.
@@ -1976,6 +2027,12 @@ impl WorldSim {
             nav_processed,
             moved: self.moved_this_tick,
             unique_planned_ever: self.unique_planned_ever,
+            bodies_requested: self.phys_tick.requested,
+            bodies_moved_physics: self.phys_tick.moved,
+            bodies_grounded: self.phys_tick.grounded,
+            bodies_collisions: self.phys_tick.collisions,
+            bodies_colliding: self.phys_tick.colliding,
+            ecs_writes: self.phys_tick.ecs_writes,
             ..Workload::default()
         };
         self.workload_stamp = self.workload_stamp.wrapping_add(1);
@@ -2170,6 +2227,32 @@ impl WorldSim {
             }
         };
         let move_batch_ns = t.elapsed().as_nanos() as u64;
+        // Plan 55 M1: actual query participation of this tick (what the batch
+        // really did, not how many capsule slots exist in the world).
+        {
+            let mut pt = PhysicsTick {
+                requested: self.requests.len() as u64,
+                ..PhysicsTick::default()
+            };
+            for out in &outcomes {
+                if out.error.is_some() {
+                    continue;
+                }
+                let tr = out.translation;
+                let dist = (tr.x * tr.x + tr.y * tr.y + tr.z * tr.z).sqrt();
+                if dist > MOVE_EPSILON_M {
+                    pt.moved += 1;
+                }
+                if out.grounded {
+                    pt.grounded += 1;
+                }
+                pt.collisions += out.collision_count as u64;
+                if out.collision_count > 0 {
+                    pt.colliding += 1;
+                }
+            }
+            self.phys_tick = pt;
+        }
 
         // e) world step -------------------------------------------------------------------
         let t = Instant::now();
@@ -2197,6 +2280,7 @@ impl WorldSim {
             self.step_alife();
         }
         let alife_ns = t.elapsed().as_nanos() as u64;
+        self.phys_tick.ecs_writes = counters.ecs_writes;
 
         // h) Lua mod layer: events, dispatch, commands ----------------------------------
         let t = Instant::now();
@@ -2229,6 +2313,14 @@ impl WorldSim {
         // evaluations / arrivals, so the Lua snapshot never lags by one tick.
         self.publish_logic_snapshot(tick);
         self.measured_ticks += 1;
+        // Plan 55 N1: capsule-centre checkpoints of the spawn diagnostics. Only
+        // positions are copied here (no rays), so the measured tick time is not
+        // polluted; `spawn_diagnostics` evaluates them on demand.
+        if tick == 0 {
+            self.spawn_checks.t1 = Some(self.live_positions());
+        } else if tick == 29 {
+            self.spawn_checks.t30 = Some(self.live_positions());
+        }
         self.tick += 1;
         counters
     }
@@ -2596,6 +2688,7 @@ impl WorldSim {
                     self.moved_this_tick += 1;
                 }
                 position.0 = cv(pos);
+                counters.ecs_writes += 1;
                 if i < self.pos_buf.len() {
                     self.pos_buf[i] = cv(pos);
                     self.pos_valid[i] = 1;
@@ -4624,6 +4717,7 @@ mod tests {
             combat_range: 0.0,
             combat_damage: 0.0,
             heal_threshold: npc::HEAL_THRESHOLD,
+            allow_overlap_spawn: false,
         }
     }
 
@@ -6845,5 +6939,144 @@ return mod
         assert_eq!(w.plan_processed, c.planned);
         assert!(w.planned_ever >= before.planned_ever);
         assert!(w.unique_planned_ever >= before.unique_planned_ever);
+    }
+
+    /// Real game asset root: the default `D:\Games\GlobalWarRust` when present,
+    /// else the workspace game tree `C:\Games\stalker\GW\GlobalWar` (contains
+    /// `gamedata/levels/<level>/level.cform`). `None` when neither exists.
+    fn real_root(level: &str) -> Option<String> {
+        for root in [ROOT, r"C:\Games\stalker\GW\GlobalWar"] {
+            if Path::new(root)
+                .join("gamedata")
+                .join("levels")
+                .join(level)
+                .join("level.cform")
+                .exists()
+            {
+                return Some(root.to_owned());
+            }
+        }
+        None
+    }
+
+    fn level_config(root: &str, level: &str, agents: usize) -> SimConfig {
+        SimConfig {
+            root: root.to_owned(),
+            level: level.to_owned(),
+            agents,
+            hz: 60,
+            plan_budget: 32,
+            plan_budget_us: 0,
+            nav_budget: 32,
+            nav_budget_us: 0,
+            ..SimConfig::default()
+        }
+    }
+
+    /// Plan 55 N1: labx8 with 5 000 / 10 000 agents (more than the 3 656
+    /// primary sampled XZ cells) places non-overlapping capsules in the
+    /// default mode: zero overlapping pairs, zero unsupported and zero
+    /// inside-static capsules at T0 and after 1 tick; T30 / end counters are
+    /// reported (walking pushes capsules together: movement issues N2-N5).
+    #[test]
+    fn labx8_default_spawn_has_no_overlaps() {
+        let Some(root) = real_root("labx8") else {
+            eprintln!("skipping: no labx8 level.cform on this machine");
+            return;
+        };
+        for agents in [5000usize, 10_000] {
+            let config = level_config(&root, "labx8", agents);
+            let mut sim = WorldSim::new(&config).expect("labx8 world sim must build");
+            let placed = sim.agent_count();
+            assert!(placed > 0);
+            assert!(
+                placed <= agents,
+                "placed {placed} must not exceed the requested {agents}"
+            );
+            assert_eq!(sim.build.spawn_requested, agents);
+            assert_eq!(sim.build.spawn_capacity, placed);
+            assert!(!sim.build.spawn_overlap_mode, "default mode is non-overlap");
+            let t0 = sim.spawn_diagnostics(SpawnCheckPhase::T0);
+            assert_eq!(t0.agents, placed);
+            assert_eq!(
+                t0.unique_centres, placed,
+                "labx8 {agents}: every placed centre must be unique"
+            );
+            assert_eq!(t0.overlapping_pairs, 0, "labx8 {agents}: T0 overlaps");
+            assert_eq!(t0.max_penetration, 0.0);
+            assert_eq!(t0.no_support, 0, "labx8 {agents}: T0 capsules without support");
+            assert_eq!(t0.inside_static, 0, "labx8 {agents}: T0 capsules inside static");
+            assert!(
+                sim.build.spawn_supplemented > 0,
+                "labx8 {agents}: the candidate set must be supplemented"
+            );
+            eprintln!(
+                "labx8 {agents}: placed={placed} capacity={} supplemented={} spawn_ms={:.1} T0={t0:?}",
+                sim.build.spawn_capacity, sim.build.spawn_supplemented, sim.build.spawn_ms
+            );
+            sim.tick();
+            let t1 = sim.spawn_diagnostics(SpawnCheckPhase::T1);
+            assert_eq!(t1.overlapping_pairs, 0, "labx8 {agents}: T1 overlaps: {t1:?}");
+            for _ in 0..29 {
+                sim.tick();
+            }
+            let t30 = sim.spawn_diagnostics(SpawnCheckPhase::T30);
+            let end = sim.spawn_diagnostics(SpawnCheckPhase::End);
+            // After 30 ticks of walking the Fast controller may press capsules
+            // into each other or into static geometry (movement issues N2-N5,
+            // not the spawn placement); the counters are reported, and the
+            // spawn itself is still overlap-free at T1.
+            assert_eq!(
+                t30.agents, placed,
+                "labx8 {agents}: no agent is removed in 30 ticks"
+            );
+            assert_eq!(end.agents, placed);
+            assert_eq!(
+                t30.unique_centres, placed,
+                "labx8 {agents}: walking agents keep unique centres: {t30:?}"
+            );
+            eprintln!("labx8 {agents}: T1={t1:?} T30={t30:?} end={end:?}");
+        }
+    }
+
+    /// Plan 55 N1: fake_start (52 cform vertices, 36 XZ cells) cannot host 200
+    /// capsules: the default mode places fewer agents without any overlap and
+    /// reports the shortfall, the opt-in stress mode fills the request with
+    /// overlapping capsules and is reported separately.
+    #[test]
+    fn fake_start_overload_places_fewer_and_stress_mode_overlaps() {
+        let Some(root) = real_root("fake_start") else {
+            eprintln!("skipping: no fake_start level.cform on this machine");
+            return;
+        };
+        // 2 000 capsules: far beyond the 36 primary XZ cells of the level
+        // (the deterministic grid supplementation still fills hundreds of
+        // places across the floor, but not 2 000).
+        let config = level_config(&root, "fake_start", 2000);
+        let sim = WorldSim::new(&config).expect("fake_start world sim must build");
+        let placed = sim.agent_count();
+        assert!(placed > 0 && placed < 2000, "fake_start placed {placed} of 2000");
+        assert_eq!(sim.build.spawn_requested, 2000);
+        assert_eq!(sim.build.spawn_capacity, placed);
+        assert!(!sim.build.spawn_overlap_mode);
+        let t0 = sim.spawn_diagnostics(SpawnCheckPhase::T0);
+        assert_eq!(t0.overlapping_pairs, 0, "no silent overlap: {t0:?}");
+        assert_eq!(t0.max_penetration, 0.0);
+        assert_eq!(t0.no_support, 0);
+        assert_eq!(t0.inside_static, 0);
+        eprintln!("fake_start default: placed={placed} T0={t0:?}");
+
+        let mut stress = level_config(&root, "fake_start", 2000);
+        stress.allow_overlap_spawn = true;
+        let sim = WorldSim::new(&stress).expect("fake_start stress world must build");
+        assert_eq!(sim.agent_count(), 2000, "stress mode fills the request");
+        assert!(sim.build.spawn_overlap_mode);
+        let t0 = sim.spawn_diagnostics(SpawnCheckPhase::T0);
+        assert!(
+            t0.overlapping_pairs > 0,
+            "stress mode must report its overlaps: {t0:?}"
+        );
+        assert!(t0.max_penetration > 0.0);
+        eprintln!("fake_start stress: T0={t0:?}");
     }
 }

@@ -15,7 +15,8 @@
 //! * profiling zones through `gwe-profiler` (a single branch per zone when the profiler is
 //!   off): `phys/step`, `phys/build_trimesh` (trimesh collider construction in `add_body`),
 //!   `phys/character_move`, `phys/characters_batch` (the whole batch, not per character),
-//!   `phys/raycast` (one per ray cast) and `phys/overlap`.
+//!   `phys/raycast` (one per ray cast), `phys/overlap` and `phys/capsule_sweep`
+//!   (the additive player-capsule clearance query of the step assist).
 //!
 //! Coordinates: every [`PhysicsWorld`] method takes/returns [`gwe_physics`] value types;
 //! the adapter converts to/from rapier's glam-based `Vector`/`Rotation`/`Pose`.
@@ -34,7 +35,7 @@ use gwe_physics::{
     Velocity, WorldStats, BATCH_MAX_COLLISIONS,
 };
 use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
-use rapier3d::parry::query::{QueryDispatcher, Ray, RayIntersection};
+use rapier3d::parry::query::{QueryDispatcher, Ray, RayIntersection, ShapeCastOptions};
 use rapier3d::prelude::{
     Ball, BroadPhaseBvh, CCDSolver, Capsule, Collider, ColliderBuilder, ColliderHandle,
     ColliderSet, FixedJointBuilder, ImpulseJointSet, IntegrationParameters, IslandManager,
@@ -1213,6 +1214,18 @@ fn cast_ray_skipping(
     None
 }
 
+/// Collider touched by [`RapierPhysicsWorld::capsule_sweep`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CapsuleContact {
+    /// Fraction (`0..=1`) of the swept motion at which the capsule touches the
+    /// collider (`0` for an overlap at the start pose).
+    pub toi: f32,
+    /// Rigid body the hit collider belongs to (`None` for a character capsule).
+    pub body: Option<BodyId>,
+    /// Character whose capsule was hit, `None` for world geometry.
+    pub character: Option<CharacterId>,
+}
+
 /// Rigid-body physics world backed by Rapier 3D.
 pub struct RapierPhysicsWorld {
     gravity: Vector,
@@ -1483,6 +1496,75 @@ impl RapierPhysicsWorld {
             }
             None => RaycastResult::miss(),
         }
+    }
+
+    /// Sweeps the upright player capsule (`half_height`, `radius`, centred at
+    /// `center`) along `motion` and reports the first collider it touches, or
+    /// `None` when the whole swept volume stays clear.
+    ///
+    /// Additive helper for the player step assist (plan 55/C1): the assist
+    /// repositions the capsule without the kinematic controller, so it has to
+    /// validate every segment it adds. The query tests the same colliders the
+    /// `ControllerMode::Full` controller collides with — static and dynamic
+    /// bodies and the other characters' capsules — skipping the character
+    /// `exclude_character` itself (its own capsule) and sensor colliders.
+    ///
+    /// A zero `motion` is an overlap test at `center`; any other motion is a
+    /// shape cast of the capsule with `stop_at_penetration`, so a pose that
+    /// already overlaps is reported at `toi = 0`. `toi` is the fraction
+    /// (`0..=1`) of `motion` at which the capsule first touches.
+    ///
+    /// Degenerate arguments (non-finite, `radius <= 0`, `half_height < 0`)
+    /// report no obstacle.
+    pub fn capsule_sweep(
+        &self,
+        center: Vec3,
+        motion: Vec3,
+        half_height: f32,
+        radius: f32,
+        exclude_character: Option<CharacterId>,
+    ) -> Option<CapsuleContact> {
+        if !center.is_finite()
+            || !motion.is_finite()
+            || !radius.is_finite()
+            || !half_height.is_finite()
+            || radius <= 0.0
+            || half_height < 0.0
+        {
+            return None;
+        }
+        let _zone = gwe_profiler::zone!("phys/capsule_sweep");
+        let shape = Capsule::new_y(half_height, radius);
+        // Same masks as the Full controller: only the own capsule is excluded;
+        // sensors are not obstacles.
+        let mut filter = QueryFilter::default();
+        if let Some(id) = exclude_character {
+            if let Some(ch) = self.character(id) {
+                filter = filter.exclude_rigid_body(ch.body);
+            }
+        }
+        let solid = |_: ColliderHandle, collider: &Collider| !collider.is_sensor();
+        let queries = self.query_pipeline(filter.predicate(&solid));
+        let contact = |handle: ColliderHandle, toi: f32| CapsuleContact {
+            toi,
+            body: self.collider_body.get(&handle).copied(),
+            character: self.collider_character.get(&handle).copied(),
+        };
+        let pose = Pose::from_translation(to_vec(center));
+        if motion.length_squared() <= 1.0e-12 {
+            // Zero motion: a shape cast cannot resolve a stationary overlap
+            // (its ray has no length), so test the pose directly.
+            let (handle, _) = queries.intersect_shape(pose, &shape).next()?;
+            return Some(contact(handle, 0.0));
+        }
+        let options = ShapeCastOptions {
+            max_time_of_impact: 1.0,
+            target_distance: 0.0,
+            stop_at_penetration: true,
+            compute_impact_geometry_on_penetration: false,
+        };
+        let (handle, hit) = queries.cast_shape(&pose, to_vec(motion), &shape, options)?;
+        Some(contact(handle, hit.time_of_impact))
     }
 
     /// Removes a body entry and its Rapier objects; shared by `remove_body` and `remove_character`.

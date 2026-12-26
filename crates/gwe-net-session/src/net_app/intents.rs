@@ -17,7 +17,7 @@
 //! | `Fire` | rate, seq, alive, armed, reloading, ammo > 0, 250 ms fire cooldown; `target != 0`: object is a replicated NPC, target alive, distance ≤ 120 m, line of sight, world has the agent | ammo −1; 20 damage applied to the agent (`WorldSim::apply_net_damage`, lethal hit kills); `Damage`, `Death` on kill, `Sound` (gunshot) |
 //! | `Interact` | rate, seq; `context` dialog/trade only for the host owner (`PeerId::SERVER`); target exists; distance ≤ 4 m | `AnimEvent` |
 //! | `Use` | rate, seq; target exists; distance ≤ 3 m | `AnimEvent` |
-//! | `Pickup` | rate, seq; target is an existing, untaken item; distance ≤ 4 m | item marked taken and added to the peer inventory; `ItemPicked` broadcast; next snapshot despawns the item; picked static visuals returned for host culling |
+//! | `Pickup` | rate, seq; target is an existing, untaken item; horizontal distance ≤ 2 m and vertical offset ≤ 2 m from the picking player's eye, line of sight to the item's centre through the level statics (plan 55 B5) | item marked taken and added to the peer inventory; `ItemPicked` broadcast; next snapshot despawns the item; picked static visuals returned for host culling |
 //!
 //! Rejections are typed ([`IntentRejectCode`]) and never mutate the world (no ammo spent, no item
 //! taken, no damage dealt). Per-peer limits: 10 intent tokens (burst 10, refill 10/s), strict
@@ -28,6 +28,7 @@ use std::time::Instant;
 
 use gwe_sim::sim::WorldSim;
 use gwe_items::WorldItem;
+use gwe_physics::{BodyId, PhysicsWorld, Vec3 as PhysVec3};
 use gwe_net::{
     GameEvent, Intent, IntentKind, IntentRejectCode, InteractContext, PeerId, Tick,
 };
@@ -54,8 +55,19 @@ pub const MAX_FIRE_RANGE: f32 = 120.0;
 pub const MAX_INTERACT_RANGE: f32 = 4.0;
 /// Maximum `Use` distance (metres).
 pub const MAX_USE_RANGE: f32 = 3.0;
-/// Maximum pickup distance (metres).
-pub const MAX_PICKUP_RANGE: f32 = 4.0;
+/// Maximum pickup distance (metres): horizontal distance from the picking player's eye.
+/// Same rule as the local pick (`items_app::PICKUP_RADIUS`, plan 55 B5).
+pub const MAX_PICKUP_RANGE: f32 = 2.0;
+/// Pickup vertical tolerance (metres): |item.y − eye.y|. Mirrors the local pick
+/// (`items_app::PICKUP_VERTICAL_TOLERANCE`).
+pub const PICKUP_VERTICAL_TOLERANCE: f32 = 2.0;
+/// Eye height above the authoritative feet position used for the pickup reach ray
+/// (metres; the local player's `eye_height` default).
+const PICKUP_EYE_HEIGHT: f32 = crate::player::EYE_HEIGHT;
+/// Endpoint tolerance of the pickup reach ray (metres): a hit closer than this to the
+/// item's centre (the floor under it) does not block. Mirrors the local pick
+/// (`items_app::PICKUP_LOS_ENDPOINT_TOLERANCE`) and the combat LOS rule.
+pub const PICKUP_LOS_ENDPOINT_TOLERANCE: f32 = 0.05;
 /// Magazine size restored by a completed reload.
 pub const MAX_AMMO: u32 = 30;
 /// Cap of intents buffered between `poll` and `service_world` per poll.
@@ -1026,17 +1038,37 @@ impl ServerAuthority {
                 )
             })?;
         let dx = item.position[0] - peer_pos[0];
-        let dy = item.position[1] - peer_pos[1];
+        let dy = item.position[1] - (peer_pos[1] + PICKUP_EYE_HEIGHT);
         let dz = item.position[2] - peer_pos[2];
-        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
-        if !distance.is_finite() || distance > MAX_PICKUP_RANGE {
+        let horizontal = (dx * dx + dz * dz).sqrt();
+        if !(horizontal.is_finite() && dy.is_finite())
+            || horizontal > MAX_PICKUP_RANGE
+            || dy.abs() > PICKUP_VERTICAL_TOLERANCE
+        {
             return Err(IntentRejection::new(
                 IntentRejectCode::OutOfRange,
                 format!(
-                    "item '{}' is {distance:.1} m away (max {MAX_PICKUP_RANGE:.1} m)",
+                    "item '{}' is {horizontal:.1} m away from the eye (max {MAX_PICKUP_RANGE:.1} m, vertical +/-{PICKUP_VERTICAL_TOLERANCE:.1} m, vertical offset {dy:.1} m)",
                     item.section
                 ),
             ));
+        }
+        // Plan 55 B5: the item's accessible point (its centre; items have no
+        // container representation and no physics collider in the server world
+        // today) must be visible from the eye. `cast_ray_world` ignores every
+        // character capsule — including the picking peer's own — while static
+        // level geometry and movable bodies (a closed door) block the reach.
+        let eye = [peer_pos[0], peer_pos[1] + PICKUP_EYE_HEIGHT, peer_pos[2]];
+        if let Some(physics) = players.map(|players| players.world() as &dyn PhysicsWorld) {
+            if !pickup_line_clear(physics, eye, item.position, None) {
+                return Err(IntentRejection::new(
+                    IntentRejectCode::Blocked,
+                    format!(
+                        "no line of sight to item '{}' ({horizontal:.1} m away)",
+                        item.section
+                    ),
+                ));
+            }
         }
         let Some(taken) = self.items.pickup(key, peer) else {
             return Err(IntentRejection::new(
@@ -1054,6 +1086,45 @@ impl ServerAuthority {
             picked_visual_ids: taken.visual_ids,
         })
     }
+}
+
+/// `true` when the straight segment from `from` (the picking player's eye) to `to`
+/// (the item's accessible point, its centre) hits no obstacle in `physics` (plan 55
+/// B5). The ray uses [`PhysicsWorld::cast_ray_world`], which skips every character
+/// capsule (the picking peer and all NPCs) while static level geometry and movable
+/// bodies (a closed door) stay solid. `own_body` is the item's own collider when the
+/// item has one: a hit on it is the item itself, not an obstacle. A hit within
+/// [`PICKUP_LOS_ENDPOINT_TOLERANCE`] of `to` (the floor under the item) does not
+/// block. Mirrors the local pick (`gwe-app/src/items_app.rs::pickup_line_clear`).
+fn pickup_line_clear(
+    physics: &dyn PhysicsWorld,
+    from: [f32; 3],
+    to: [f32; 3],
+    own_body: Option<BodyId>,
+) -> bool {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let dz = to[2] - from[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !dist_sq.is_finite() {
+        return false;
+    }
+    let dist = dist_sq.sqrt();
+    if dist <= 1.0e-3 {
+        return true;
+    }
+    let hit = physics.cast_ray_world(
+        PhysVec3::new(from[0], from[1], from[2]),
+        PhysVec3::new(dx, dy, dz),
+        dist,
+    );
+    if !hit.hit {
+        return true;
+    }
+    if own_body.is_some() && hit.body == own_body {
+        return true;
+    }
+    hit.distance >= dist - PICKUP_LOS_ENDPOINT_TOLERANCE
 }
 
 /// Distance from the peer feet position to the target object (NPC chest or item position).
@@ -1429,6 +1500,40 @@ mod tests {
                     .with_material(0.9, 0.0),
             )
             .unwrap();
+        world.step(1.0 / 60.0);
+        let focus = ViewFocus {
+            center: glam::Vec3::new(0.0, 1.2, 0.0),
+            radius: 3.0,
+        };
+        ServerPlayers::from_world(world, cfg, focus, FoliageField::empty(), WaterField::default())
+    }
+
+    /// Plan 55 B5: flat floor world plus static boxes `(centre, half_extents)` behind
+    /// a `ServerPlayers` (no peers spawned yet). Mirrors [`flat_players`].
+    fn players_with_boxes(boxes: &[([f32; 3], [f32; 3])]) -> ServerPlayers {
+        use crate::player::PlayerConfig;
+        use crate::water_field::WaterField;
+        use gwe_assets_xray::FoliageField;
+        use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as PVec3};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+        use gwe_render::ViewFocus;
+        let cfg = PlayerConfig::default();
+        let mut world = RapierPhysicsWorld::with_gravity(PVec3::new(0.0, cfg.gravity, 0.0));
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(80.0, 0.5, 80.0))
+                    .at(PVec3::new(0.0, -0.5, 0.0))
+                    .with_material(0.9, 0.0),
+            )
+            .unwrap();
+        for &(center, half) in boxes {
+            world
+                .add_body(
+                    &BodyDesc::static_body(ColliderShape::cuboid(half[0], half[1], half[2]))
+                        .at(PVec3::new(center[0], center[1], center[2])),
+                )
+                .unwrap();
+        }
         world.step(1.0 / 60.0);
         let focus = ViewFocus {
             center: glam::Vec3::new(0.0, 1.2, 0.0),
@@ -2132,6 +2237,155 @@ mod tests {
         auth.peer_left(peer1);
         assert_eq!(auth.items().peer_inventory(peer1), &[]);
         assert_eq!(auth.items().item(key7).unwrap().taken_by, Some(peer1));
+    }
+
+    #[test]
+    fn authority_pickup_checks_line_of_sight_and_aligned_range() {
+        let mut auth = ServerAuthority::new();
+        let mut items = ServerItems::default();
+        // Peer feet at [0, 0, 0] -> eye at [0, 1.7, 0]; a narrow wall stands at
+        // z = -0.5 covering x in [-0.15, 0.15] (plan 55 B5).
+        let key_hidden = items.add_item(7, "medkit", 2, [0.0, 1.4, -1.0]);
+        let key_visible = items.add_item(8, "bandage", 1, [0.9, 1.4, -1.0]);
+        let key_floor = items.add_item(9, "bread", 1, [0.9, 4.0, -1.0]);
+        let key_edge_in = items.add_item(10, "ammo_9x18_fmj", 1, [1.99, 1.4, 0.0]);
+        let key_edge_out = items.add_item(11, "ammo_9x18_fmj", 1, [2.01, 1.4, 0.0]);
+        auth.items = items;
+        let rep = replication_with(&[
+            (key_hidden, KIND_ITEM),
+            (key_visible, KIND_ITEM),
+            (key_floor, KIND_ITEM),
+            (key_edge_in, KIND_ITEM),
+            (key_edge_out, KIND_ITEM),
+        ]);
+        let id_of = |key: u64| rep.object_id_of_key(key).unwrap();
+        let peer = PeerId::new(1);
+        auth.peer_joined(peer);
+        let mut players =
+            players_with_boxes(&[([0.0, 1.6, -0.5], [0.15, 1.0, 0.05])]);
+        players.add_peer(peer).unwrap();
+        // The spawned peer capsule stays where `add_peer` put it (the eye is inside
+        // it); the reach ray skips every character capsule, so it cannot block.
+        players.set_peer_state(peer, peer_state(peer, [0.0, 0.0, 0.0]));
+        let mut seq = 0u32;
+        let mut now = 70_000u64;
+        let mut pickup = |auth: &mut ServerAuthority, target: u32| {
+            seq += 1;
+            now += 1000;
+            auth.handle_intent(
+                peer,
+                Intent::pickup(seq, Tick::new(u64::from(seq)), target),
+                now,
+                &rep,
+                Some(&players),
+                None,
+            )
+        };
+
+        // 1) Item behind the thin wall: rejected, nothing mutated.
+        let err = pickup(&mut auth, id_of(key_hidden)).unwrap_err();
+        assert_eq!(err.code, IntentRejectCode::Blocked, "{}", err.reason);
+        assert!(err.reason.contains("line of sight"), "{}", err.reason);
+        assert_eq!(auth.items().item(key_hidden).unwrap().taken_by, None);
+        assert_eq!(auth.items().peer_inventory(peer), &[] as &[(String, u32)]);
+        assert_eq!(auth.stats().pickup, 0);
+
+        // 2) Item on another floor (> 2 m vertically from the eye): out of range.
+        let err = pickup(&mut auth, id_of(key_floor)).unwrap_err();
+        assert_eq!(err.code, IntentRejectCode::OutOfRange, "{}", err.reason);
+        assert!(err.reason.contains("max"), "{}", err.reason);
+
+        // 3) Range boundary: 1.99 m is accepted, 2.01 m is out of range.
+        let err = pickup(&mut auth, id_of(key_edge_out)).unwrap_err();
+        assert_eq!(err.code, IntentRejectCode::OutOfRange, "{}", err.reason);
+        let accepted = pickup(&mut auth, id_of(key_edge_in)).unwrap();
+        assert_eq!(accepted.kind, IntentKind::Pickup);
+        assert_eq!(
+            auth.items().item(key_edge_in).unwrap().taken_by,
+            Some(peer)
+        );
+        // Repeat pickup of the same item is rejected without a second inventory entry.
+        let err = pickup(&mut auth, id_of(key_edge_in)).unwrap_err();
+        assert_eq!(err.code, IntentRejectCode::Unavailable, "{}", err.reason);
+        assert!(err.reason.contains("already picked up"), "{}", err.reason);
+
+        // 4) The item beside the wall is visible and picked.
+        let accepted = pickup(&mut auth, id_of(key_visible)).unwrap();
+        assert_eq!(accepted.kind, IntentKind::Pickup);
+        assert_eq!(auth.items().item(key_visible).unwrap().taken_by, Some(peer));
+        assert_eq!(auth.items().peer_inventory(peer).len(), 2);
+        assert_eq!(auth.stats().pickup, 2);
+    }
+
+    #[test]
+    fn authority_pickup_door_closed_blocks_open_allows() {
+        let run = |boxes: &[([f32; 3], [f32; 3])]| -> Result<AcceptedIntent, IntentRejection> {
+            let mut auth = ServerAuthority::new();
+            let mut items = ServerItems::default();
+            let key = items.add_item(7, "medkit", 1, [0.0, 1.4, -1.0]);
+            auth.items = items;
+            let rep = replication_with(&[(key, KIND_ITEM)]);
+            let item_id = rep.object_id_of_key(key).unwrap();
+            let peer = PeerId::new(1);
+            auth.peer_joined(peer);
+            let mut players = players_with_boxes(boxes);
+            players.add_peer(peer).unwrap();
+            players.set_peer_state(peer, peer_state(peer, [0.0, 0.0, 0.0]));
+            let result = auth.handle_intent(
+                peer,
+                Intent::pickup(1, Tick::new(1), item_id),
+                80_000,
+                &rep,
+                Some(&players),
+                None,
+            );
+            // Rejected: the item is still in the world, nobody owns it.
+            if result.is_err() {
+                assert_eq!(auth.items().item(key).unwrap().taken_by, None);
+                assert_eq!(auth.stats().pickup, 0);
+            }
+            result
+        };
+        // Closed door (a static body between the eye and the item) blocks the pick.
+        let err = run(&[([0.0, 1.5, -0.5], [1.0, 1.5, 0.05])]).unwrap_err();
+        assert_eq!(err.code, IntentRejectCode::Blocked, "{}", err.reason);
+        // Open door (removed body, same world layout without it) allows the pick.
+        let accepted = run(&[]).unwrap();
+        assert_eq!(accepted.kind, IntentKind::Pickup);
+    }
+
+    #[test]
+    fn pickup_line_clear_ignores_own_collider_and_open_door() {
+        use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as PVec3};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+        let eye = [0.0, 1.6, 0.0];
+        let item = [0.0, 1.4, -1.2];
+        let mut world = RapierPhysicsWorld::new();
+        // Closed door between the eye and the item.
+        let door = world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(1.0, 1.5, 0.05)).at(PVec3::new(
+                    0.0, 1.5, -0.5,
+                )),
+            )
+            .unwrap();
+        world.step(1.0 / 60.0);
+        assert!(!pickup_line_clear(&world, eye, item, None));
+        // Open door: the body is removed from the world.
+        world.remove_body(door).unwrap();
+        world.step(1.0 / 60.0);
+        assert!(pickup_line_clear(&world, eye, item, None));
+        // The item's own collider blocks only when it is not declared as `own_body`.
+        let own = world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(0.25, 0.25, 0.25)).at(
+                    PVec3::new(item[0], item[1], item[2]),
+                ),
+            )
+            .unwrap();
+        world.step(1.0 / 60.0);
+        assert!(!pickup_line_clear(&world, eye, item, None));
+        assert!(pickup_line_clear(&world, eye, item, Some(own)));
     }
 
     #[test]

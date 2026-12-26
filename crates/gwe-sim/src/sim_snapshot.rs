@@ -512,6 +512,7 @@ fn decode_counters(data: &[u8]) -> Result<(TickCounters, PhaseTimes, u64), Snaps
         scheme_eval: 0,
         scheme_switches: 0,
         scheme_arrivals: 0,
+        ecs_writes: 0,
         planned: words[0],
         solved: words[1],
         failed: words[2],

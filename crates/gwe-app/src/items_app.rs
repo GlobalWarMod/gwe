@@ -10,6 +10,14 @@
 //!   nearest un-taken item within 2 m in a ±60° cone in front of the player:
 //!   adds it to the inventory, marks it taken, collects its visual ids to hide
 //!   in the culler (`CullContext::hide_visuals`) and logs the `pickup:` line.
+//!   [`ItemsApp::try_pickup_in_world`] additionally verifies that the straight
+//!   segment from the eye to the item's centre is not blocked by the static
+//!   level geometry (plan 55 B5: no picking through walls/doors); candidates
+//!   are tried nearest first, so a hidden item never shields a visible one.
+//!   Without a physics world (`try_pickup`, `selftest_pickup`) the cone/range
+//!   rule alone applies (no obstacle data available). World items have no
+//!   container representation in the runtime: every item is reachable directly
+//!   at its own position.
 //! * Picked-up visuals are hidden by filtering them out of the cull draw list;
 //!   the world GPU buffers are never rebuilt.
 
@@ -21,11 +29,20 @@ use std::time::Instant;
 use gwe_alife::spawn::SpawnFile;
 use gwe_items::{items_from_spawn, ItemRegistry, WorldItem};
 use gwe_lua_api::{ActorState, SharedActor, SharedInventory, SharedItems};
+use gwe_physics::{BodyId, PhysicsWorld, Vec3 as PhysVec3};
 
 /// Pickup radius in metres (horizontal distance from the player's eye).
 pub const PICKUP_RADIUS: f32 = 2.0;
+/// Vertical pickup tolerance in metres (|item.y − eye.y|). Mirrored by the server
+/// (`intents::PICKUP_VERTICAL_TOLERANCE`).
+pub const PICKUP_VERTICAL_TOLERANCE: f32 = 2.0;
 /// Pickup cone half-angle in degrees (±60° in front of the player).
 pub const PICKUP_HALF_ANGLE_DEG: f32 = 60.0;
+/// Endpoint tolerance of the pickup reach ray (metres): a hit closer than this to the
+/// item's centre does not block the pick (the floor the item rests on / its own surface).
+/// Same 5 cm rule as the combat LOS (`gwe-sim/src/combat.rs`); mirrored by the server
+/// (`intents::PICKUP_LOS_ENDPOINT_TOLERANCE`).
+pub const PICKUP_LOS_ENDPOINT_TOLERANCE: f32 = 0.05;
 
 /// Result of one successful pickup.
 #[derive(Clone, Debug)]
@@ -268,10 +285,37 @@ impl ItemsApp {
     /// `(-sin yaw, 0, -cos yaw)`). Adds it to the inventory, hides its static
     /// visuals and logs `pickup: <section> (+N) | money M | weight W kg |
     /// taken T/M`. Returns `None` when nothing is in reach.
+    ///
+    /// Range/cone only: no obstacle check (there is no physics world in this
+    /// call — self test and legacy callers). `--play` uses
+    /// [`Self::try_pickup_in_world`].
     pub fn try_pickup(&mut self, eye: [f32; 3], yaw: f32) -> Option<Pickup> {
+        self.try_pickup_in_world(eye, yaw, None, None)
+    }
+
+    /// Like [`Self::try_pickup`], and verifies the reach through the player's
+    /// physics world (plan 55 B5): the straight segment from `eye` to the
+    /// item's accessible point (its centre `item.position`) must not hit static
+    /// level geometry or a movable body (a closed door blocks, an open/removed
+    /// door does not). Character capsules — the picking player and any NPC — are
+    /// ignored by the query, and `own_body` names the item's own collider (if
+    /// the item has a physics body) so it never blocks its own pickup.
+    ///
+    /// Candidates inside the cone/range are tried nearest first; a hidden item
+    /// never shields a reachable one behind it. `physics == None` keeps the
+    /// cone/range-only rule of [`Self::try_pickup`]. World items have no
+    /// container representation today: an item's position is always its
+    /// accessible point.
+    pub fn try_pickup_in_world(
+        &mut self,
+        eye: [f32; 3],
+        yaw: f32,
+        physics: Option<&dyn PhysicsWorld>,
+        own_body: Option<BodyId>,
+    ) -> Option<Pickup> {
         let forward = [-yaw.sin(), -yaw.cos()];
         let min_dot = PICKUP_HALF_ANGLE_DEG.to_radians().cos();
-        let mut best: Option<(f32, usize)> = None;
+        let mut candidates: Vec<(f32, usize)> = Vec::new();
         for (idx, item) in self.world.iter().enumerate() {
             if item.taken {
                 continue;
@@ -282,7 +326,7 @@ impl ItemsApp {
             if !(dx.is_finite() && dy.is_finite() && dz.is_finite()) {
                 continue;
             }
-            if dy.abs() > PICKUP_RADIUS {
+            if dy.abs() > PICKUP_VERTICAL_TOLERANCE {
                 continue;
             }
             let horiz2 = dx * dx + dz * dz;
@@ -296,11 +340,22 @@ impl ItemsApp {
                     continue;
                 }
             }
-            if best.map_or(true, |(best_dist, _)| dist < best_dist) {
-                best = Some((dist, idx));
-            }
+            candidates.push((dist, idx));
         }
-        let (_, idx) = best?;
+        // Nearest first, spawn order breaks ties; reachability is checked in
+        // this order so the closest *reachable* item wins.
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let idx = candidates.into_iter().find_map(|(_, idx)| {
+            let item = &self.world[idx];
+            match physics {
+                Some(physics)
+                    if !pickup_line_clear(physics, eye, item.position, own_body) =>
+                {
+                    None
+                }
+                _ => Some(idx),
+            }
+        })?;
         let item = &mut self.world[idx];
         item.taken = true;
         let spawn_id = item.spawn_id;
@@ -359,6 +414,47 @@ impl ItemsApp {
         app.spawn_with_visuals = app.world.iter().filter(|w| w.visual_index.is_some()).count();
         app
     }
+}
+
+/// `true` when the straight segment from `from` (the player's eye) to `to` (the
+/// item's accessible point, its centre) hits no obstacle in `physics` (plan 55
+/// B5). The ray uses [`PhysicsWorld::cast_ray_world`], which skips every
+/// character capsule (the picking player and all NPCs), so the picking
+/// player's own capsule never blocks the reach while static geometry and
+/// movable bodies (a closed door) do. `own_body` is the item's own collider
+/// when it has one: a hit on it is the item itself, not an obstacle. A hit
+/// within [`PICKUP_LOS_ENDPOINT_TOLERANCE`] of `to` (the floor the item rests
+/// on, its own surface) does not block either. Mirrored by the server
+/// (`net_app::intents::pickup_line_clear`).
+fn pickup_line_clear(
+    physics: &dyn PhysicsWorld,
+    from: [f32; 3],
+    to: [f32; 3],
+    own_body: Option<BodyId>,
+) -> bool {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let dz = to[2] - from[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !dist_sq.is_finite() {
+        return false;
+    }
+    let dist = dist_sq.sqrt();
+    if dist <= 1.0e-3 {
+        return true;
+    }
+    let hit = physics.cast_ray_world(
+        PhysVec3::new(from[0], from[1], from[2]),
+        PhysVec3::new(dx, dy, dz),
+        dist,
+    );
+    if !hit.hit {
+        return true;
+    }
+    if own_body.is_some() && hit.body == own_body {
+        return true;
+    }
+    hit.distance >= dist - PICKUP_LOS_ENDPOINT_TOLERANCE
 }
 
 impl ItemsApp {
@@ -707,6 +803,189 @@ mod tests {
         assert!(app.spawn_warning().is_some());
         let mut app = app;
         assert!(app.try_pickup([0.0; 3], 0.0).is_none());
+    }
+
+    // ---- Plan 55 B5: pickup reach through the physics world ---------------------------
+
+    use gwe_physics::{BodyDesc, CharacterControllerDesc, ColliderShape};
+    use gwe_physics_rapier::RapierPhysicsWorld;
+
+    fn add_box(
+        world: &mut RapierPhysicsWorld,
+        center: [f32; 3],
+        half: [f32; 3],
+    ) -> gwe_physics::BodyId {
+        let body = world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(half[0], half[1], half[2]))
+                    .at(PhysVec3::new(center[0], center[1], center[2])),
+            )
+            .expect("static box");
+        world.step(1.0 / 60.0);
+        body
+    }
+
+    #[test]
+    fn pickup_rejects_item_behind_thin_wall_and_keeps_it_untaken() {
+        if !has_configs() {
+            eprintln!("skip: no test root {ROOT}");
+            return;
+        }
+        let registry = ItemRegistry::load(Path::new(ROOT));
+        // Eye at (0, 1.6, 0) looking down -Z; item 1.5 m ahead, thin wall at 0.75 m.
+        let mut app = ItemsApp::from_parts(
+            registry,
+            vec![world_item(30, "medkit", [0.0, 1.5, -1.5])],
+            &[(30, 300)],
+        );
+        let mut world = RapierPhysicsWorld::new();
+        let wall = add_box(&mut world, [0.0, 1.5, -0.75], [1.0, 1.5, 0.05]);
+        assert!(app
+            .try_pickup_in_world([0.0, 1.6, 0.0], 0.0, Some(&world), None)
+            .is_none());
+        assert!(!app.world()[0].taken, "hidden item must stay in the world");
+        assert_eq!(app.taken(), 0);
+        assert_eq!(app.inventory().count("medkit"), 0);
+        assert!(app.hidden_visuals().is_empty());
+        // Removing the wall (an opened door) makes the same item reachable.
+        world.remove_body(wall).expect("remove wall");
+        world.step(1.0 / 60.0);
+        let pickup = app
+            .try_pickup_in_world([0.0, 1.6, 0.0], 0.0, Some(&world), None)
+            .expect("item in the open");
+        assert_eq!(pickup.section, "medkit");
+        assert_eq!(pickup.visual_ids, vec![300]);
+        assert!(app.world()[0].taken);
+    }
+
+    #[test]
+    fn pickup_accepts_item_in_front_of_wall_and_skips_hidden_near_item() {
+        if !has_configs() {
+            eprintln!("skip: no test root {ROOT}");
+            return;
+        }
+        let registry = ItemRegistry::load(Path::new(ROOT));
+        // Item 1.0 m ahead, wall right behind it at 1.5 m: reachable.
+        let mut front = ItemsApp::from_parts(
+            registry,
+            vec![world_item(31, "bread", [0.0, 1.5, -1.0])],
+            &[],
+        );
+        let mut world = RapierPhysicsWorld::new();
+        add_box(&mut world, [0.0, 1.5, -1.5], [1.0, 1.5, 0.05]);
+        assert!(front
+            .try_pickup_in_world([0.0, 1.6, 0.0], 0.0, Some(&world), None)
+            .is_some());
+
+        // Near item (1.0 m) hidden by a narrow wall, far item (1.55 m, ~23° off
+        // the view axis) visible beside it: the hidden item must not shield the
+        // visible one.
+        let registry = ItemRegistry::load(Path::new(ROOT));
+        let mut app = ItemsApp::from_parts(
+            registry,
+            vec![
+                world_item(32, "medkit", [0.0, 1.5, -1.0]),
+                world_item(33, "bread", [0.6, 1.5, -1.4]),
+            ],
+            &[],
+        );
+        let mut world = RapierPhysicsWorld::new();
+        add_box(&mut world, [0.0, 1.6, -0.5], [0.15, 1.0, 0.05]);
+        let pickup = app
+            .try_pickup_in_world([0.0, 1.6, 0.0], 0.0, Some(&world), None)
+            .expect("visible far item");
+        assert_eq!(pickup.section, "bread");
+        assert!(!app.world()[0].taken, "hidden near item stays");
+        assert!(app.world()[1].taken);
+        // Without the wall the near item is reachable again and wins as the nearest.
+        let pickup = app
+            .try_pickup_in_world([0.0, 1.6, 0.0], 0.0, None, None)
+            .expect("nearest without obstacles");
+        assert_eq!(pickup.section, "medkit");
+    }
+
+    #[test]
+    fn pickup_ignores_player_capsule_and_item_own_collider() {
+        if !has_configs() {
+            eprintln!("skip: no test root {ROOT}");
+            return;
+        }
+        let registry = ItemRegistry::load(Path::new(ROOT));
+        let mut app = ItemsApp::from_parts(
+            registry,
+            vec![world_item(34, "medkit", [0.0, 1.5, -1.0])],
+            &[],
+        );
+        let mut world = RapierPhysicsWorld::new();
+        // The picking player's capsule: the eye (0, 1.6, 0) sits inside it. The
+        // reach query skips character capsules, so it never blocks its own pick.
+        world
+            .create_character(&CharacterControllerDesc::human(PhysVec3::new(
+                0.0, 0.9, 0.0,
+            )))
+            .expect("player capsule");
+        world.step(1.0 / 60.0);
+        // The item's own collider (once items get physics bodies) is not an obstacle.
+        let own = add_box(&mut world, [0.0, 1.5, -1.0], [0.25, 0.25, 0.25]);
+        // Without naming the item's body the ray hits it;
+        assert!(app
+            .try_pickup_in_world([0.0, 1.6, 0.0], 0.0, Some(&world), None)
+            .is_none());
+        assert!(!app.world()[0].taken);
+        // with `own_body` the item is reachable and the player capsule is ignored.
+        let pickup = app
+            .try_pickup_in_world([0.0, 1.6, 0.0], 0.0, Some(&world), Some(own))
+            .expect("own collider ignored");
+        assert_eq!(pickup.section, "medkit");
+    }
+
+    #[test]
+    fn pickup_respects_vertical_tolerance_range_boundary_and_table() {
+        if !has_configs() {
+            eprintln!("skip: no test root {ROOT}");
+            return;
+        }
+        let empty = RapierPhysicsWorld::new();
+        let eye = [0.0, 1.6, 0.0];
+        // Item on another floor: horizontal 1.0 m, but 2.6 m below the eye (> 2 m).
+        let mut app = ItemsApp::from_parts(
+            ItemRegistry::load(Path::new(ROOT)),
+            vec![world_item(35, "bread", [0.0, -1.0, -1.0])],
+            &[],
+        );
+        assert!(app
+            .try_pickup_in_world(eye, 0.0, Some(&empty), None)
+            .is_none());
+        // Range boundary: 1.99 m is in reach, 2.01 m is not.
+        let mut near = ItemsApp::from_parts(
+            ItemRegistry::load(Path::new(ROOT)),
+            vec![world_item(36, "bread", [0.0, 1.5, -1.99])],
+            &[],
+        );
+        assert!(near
+            .try_pickup_in_world(eye, 0.0, Some(&empty), None)
+            .is_some());
+        let mut over = ItemsApp::from_parts(
+            ItemRegistry::load(Path::new(ROOT)),
+            vec![world_item(37, "bread", [0.0, 1.5, -2.01])],
+            &[],
+        );
+        assert!(over
+            .try_pickup_in_world(eye, 0.0, Some(&empty), None)
+            .is_none());
+        // Item resting on a table (top at y = 0.8, item centre y = 0.95): the ray
+        // from the eye stays above the table top and the pick succeeds.
+        let mut table_world = RapierPhysicsWorld::new();
+        add_box(&mut table_world, [0.0, 0.4, -1.1], [1.0, 0.4, 0.5]);
+        let mut on_table = ItemsApp::from_parts(
+            ItemRegistry::load(Path::new(ROOT)),
+            vec![world_item(38, "medkit", [0.0, 0.95, -1.2])],
+            &[],
+        );
+        let pickup = on_table
+            .try_pickup_in_world(eye, 0.0, Some(&table_world), None)
+            .expect("item on table");
+        assert_eq!(pickup.section, "medkit");
     }
 }
 

@@ -91,6 +91,20 @@ pub struct Workload {
     /// Distinct `(id, generation)` identities that ever got a planning attempt
     /// since the world was built (monotonic, not reset by `reset_stats`).
     pub unique_planned_ever: u64,
+    // --- physics query participation (plan 55, M1) ---------------------------
+    /// Character move requests actually submitted to `move_characters_batch`
+    /// this tick (real participation, not just the capsule array presence).
+    pub bodies_requested: u64,
+    /// Outcomes whose capsule moved by more than [`MOVE_EPSILON_M`] metres.
+    pub bodies_moved_physics: u64,
+    /// Outcomes reported grounded after the move.
+    pub bodies_grounded: u64,
+    /// Collisions reported by the character controllers (sum over outcomes).
+    pub bodies_collisions: u64,
+    /// Outcomes with at least one reported collision.
+    pub bodies_colliding: u64,
+    /// ECS `Position` components written by the commit phase (dirty ECS rows).
+    pub ecs_writes: u64,
 }
 
 /// Compact bitset over agent slots (grow-only, reused across ticks: no

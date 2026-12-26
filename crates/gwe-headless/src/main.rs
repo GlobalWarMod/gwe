@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use gwe_core::logging;
-use gwe_headless::sim::{SimConfig, WorldSim, SIM_ACCEL};
+use gwe_headless::sim::{SimConfig, SpawnCheckPhase, SpawnDiagnostics, WorldSim, SIM_ACCEL};
 use gwe_profiler::ProfileMode;
 use gwe_world::demo;
 use gwe_world::init_task_pool;
@@ -116,6 +116,8 @@ struct Config {
     combat_damage: f32,
     /// `hp < heal_threshold` triggers the heal goal (`--heal-threshold`, default 40).
     heal_threshold: f32,
+    /// Plan 55 N1: explicit overlap stress mode (`--sim-allow-overlap-spawn`).
+    sim_allow_overlap_spawn: bool,
     /// `--cvar name=value` arguments (repeatable, applied with `set_from_cli`).
     cvars: Vec<String>,
     /// `--exec <cmd>` / `--exec <file>`: console lines run at start-up (same
@@ -187,6 +189,7 @@ impl Default for Config {
             combat_range: 0.0,
             combat_damage: 0.0,
             heal_threshold: DEFAULT_HEAL_THRESHOLD,
+            sim_allow_overlap_spawn: false,
             cvars: Vec::new(),
             exec: Vec::new(),
             lua_tick_interval: DEFAULT_LUA_TICK_INTERVAL,
@@ -240,6 +243,7 @@ fn usage() -> String {
          \x20 --nav-pick-cheap      World sim: cheap destination picker (default: random annulus point + filtered snap)\n\
          \x20 --nav-pick-ring       World sim: ring-scan destination picker (choose_ring_node)\n\
          \x20 --no-nav            World sim: disable level.ai navigation (straight-line goals, wave-4 behaviour)\n\
+        \x20 --sim-allow-overlap-spawn World sim: pre-N1 overlapping spawn stress mode (default: non-overlapping placement)\n\
          \x20 --combat            World sim: enable real combat (hp/damage/perception/shooting/healing/death, off by default)\n\
          \x20 --combat-range <M>  World sim: fixed weapon range override in metres, 0 = per-agent 30-40 (default 0)\n\
          \x20 --combat-damage <D> World sim: fixed weapon damage override, 0 = per-agent 12-20 (default 0)\n\
@@ -384,6 +388,9 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
             }
             "--nav-pick-ring" => {
                 config.nav_pick_cheap = false;
+            }
+            "--sim-allow-overlap-spawn" => {
+                config.sim_allow_overlap_spawn = true;
             }
             "--no-nav" => {
                 config.no_nav = true;
@@ -1099,6 +1106,25 @@ fn save_snapshot_file(sim: &WorldSim, path: &str) -> Result<(), String> {
 /// World-sim mode: real level physics + GOAP planning + a fixed 60 Hz tick.
 
 
+/// Plan 55 M1: sum of every recorded phase of a tick, including the ones the
+/// legacy `phases` line's `sum` omits (`schemes` and the combat phases).
+fn phases_all_ms(ph: &gwe_headless::sim::PhaseTimes, combat: (f64, f64)) -> f64 {
+    ph.sensors_ms
+        + ph.planning_ms
+        + ph.nav_request_ms
+        + ph.nav_paths_ms
+        + ph.nav_follow_ms
+        + ph.moves_ms
+        + ph.move_batch_ms
+        + ph.world_step_ms
+        + ph.commit_ms
+        + ph.alife_ms
+        + ph.lua_ms
+        + ph.schemes_ms
+        + combat.0
+        + combat.1
+}
+
 fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     let level = config.level.as_deref().unwrap_or("factory");
     let sim_config = SimConfig {
@@ -1125,6 +1151,7 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         combat: config.combat,
         combat_range: config.combat_range,
         combat_damage: config.combat_damage,
+        allow_overlap_spawn: config.sim_allow_overlap_spawn,
         heal_threshold: config.heal_threshold,
     };
     let mut sim = match WorldSim::new(&sim_config) {
@@ -1168,8 +1195,20 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         build.spawn_ms
     );
     println!(
-        "spawn    : agents={} walkable_points={} waypoints={}",
-        build.spawned, build.walkable, build.waypoints
+        "spawn    : agents={} walkable_points={} waypoints={} requested={} capacity={} supplemented={} invalid_final={} overlap_mode={} geometry={} rev=0x{:016x} foliage_faces={} solid_faces={} foliage_source={}",
+        build.spawned,
+        build.walkable,
+        build.waypoints,
+        build.spawn_requested,
+        build.spawn_capacity,
+        build.spawn_supplemented,
+        build.spawn_invalid_final,
+        if build.spawn_overlap_mode { "overlap-stress" } else { "non-overlap" },
+        build.geometry_mode,
+        build.geometry_revision,
+        build.foliage_faces,
+        build.solid_faces,
+        build.foliage_source
     );
     {
         let sp = sim.movement_speeds();
@@ -1366,6 +1405,23 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
             c_sens_ms, c_fire_ms
         );
     }
+    // Plan 55 M1: the legacy `phases` line and its `sum` omit `schemes` and the
+    // combat phases; this line adds them so the printed total covers every
+    // recorded phase of the tick. Own prefix, existing regexes untouched.
+    {
+        let combat_avg = if sim.combat_enabled() {
+            sim.combat_phase_avg_ms()
+        } else {
+            (0.0, 0.0)
+        };
+        println!(
+            "phases-total (avg ms/tick): schemes {:.3} | combat_sensors {:.3} | combat_fire {:.3} | all {:.3}",
+            ph.schemes_ms,
+            combat_avg.0,
+            combat_avg.1,
+            phases_all_ms(&ph, combat_avg)
+        );
+    }
     println!(
         "budget: {:.3} ms/tick at {} Hz -> avg {:.1}% (headroom {:.1}x), p95 {:.1}%, max {:.1}%",
         budget_ms,
@@ -1433,7 +1489,7 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     // `^goap`, `^nav-path`, `^counters`) keep parsing the other lines unchanged.
     let w = sim.workload();
     println!(
-        "workload : tick={} | agents={} alive={} online={} bodies={} | planned_ever={} with_plan={} plan_processed={} plan_backlog={} plan_age_max={} | nav_waiting={} nav_age_max={} nav_processed={} | in_combat={} moved={} | unique_agents={} unique_planned_ever={}",
+        "workload : tick={} | agents={} alive={} online={} bodies={} | planned_ever={} with_plan={} plan_processed={} plan_backlog={} plan_age_max={} | nav_waiting={} nav_age_max={} nav_processed={} | in_combat={} moved={} | unique_agents={} unique_planned_ever={} | bodies_requested={} bodies_moved_physics={} bodies_grounded={} bodies_collisions={} bodies_colliding={} ecs_writes={}",
         w.tick,
         w.agents_total,
         w.agents_alive,
@@ -1450,7 +1506,13 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         w.in_combat,
         w.moved,
         w.unique_agents,
-        w.unique_planned_ever
+        w.unique_planned_ever,
+        w.bodies_requested,
+        w.bodies_moved_physics,
+        w.bodies_grounded,
+        w.bodies_collisions,
+        w.bodies_colliding,
+        w.ecs_writes
     );
     println!(
         "events: alerts {} | wounds {} | heals {} | kills {} | raycasts/tick {:.1} (hit {:.1}%) | collisions/move {:.2} | move errors {}",
@@ -1619,7 +1681,7 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     );
     let c = sim.counters;
     println!(
-        "counters : planned={} solved={} failed={} executed={} reached={} starts={} arrivals={} stuck={} alerts={} wounds={} heals={} kills={} raycasts={} ray_hits={} collisions={} samples={} grounded={} resnapped={} moving_last={} nav_requests={} nav_queries={} nav_solved={} nav_failed={} nav_fallback={} nav_reroutes={} nav_path_nodes={} nav_stuck_path={} nav_stuck_wait={} nav_stuck_plain={} nav_path_steep={} move_errors={}",
+        "counters : planned={} solved={} failed={} executed={} reached={} starts={} arrivals={} stuck={} alerts={} wounds={} heals={} kills={} raycasts={} ray_hits={} collisions={} samples={} grounded={} resnapped={} moving_last={} nav_requests={} nav_queries={} nav_solved={} nav_failed={} nav_fallback={} nav_reroutes={} nav_path_nodes={} nav_stuck_path={} nav_stuck_wait={} nav_stuck_plain={} nav_path_steep={} move_errors={} ecs_writes={}",
         c.planned,
         c.solved,
         c.failed,
@@ -1650,8 +1712,52 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         c.nav_stuck_wait,
         c.nav_stuck_plain,
         c.nav_path_steep,
-        c.move_errors
+        c.move_errors,
+        c.ecs_writes
     );
+    // Plan 55 N1: overlap / support diagnostics at T0, after 1 tick and after
+    // 30 ticks of the measured run. Own line with a distinct prefix so the
+    // `tools/perf_bench.py` regexes keep parsing the other lines. The T1/T30
+    // positions were copied at the checkpoint (no physics query inside the
+    // measured tick); a run shorter than 30 ticks reports `agents=0` for T30.
+    {
+        let t0 = sim.spawn_diagnostics(SpawnCheckPhase::T0);
+        let t1 = sim.spawn_diagnostics(SpawnCheckPhase::T1);
+        let t30 = sim.spawn_diagnostics(SpawnCheckPhase::T30);
+        let fmt = |d: &SpawnDiagnostics| {
+            format!(
+                "agents={} unique={} overlap_pairs={} max_pen={:.3} no_support={} inside_static={}",
+                d.agents,
+                d.unique_centres,
+                d.overlapping_pairs,
+                d.max_penetration,
+                d.no_support,
+                d.inside_static
+            )
+        };
+        println!(
+            "spawn-check : mode={} | T0: {} | T1: {} | T30: {}",
+            if build.spawn_overlap_mode { "overlap-stress" } else { "non-overlap" },
+            fmt(&t0),
+            fmt(&t1),
+            fmt(&t30)
+        );
+    }
+    // Plan 55 N1: overlap / support diagnostics at the end of the measured run
+    // (the same fields as the T0/T1/T30 checkpoints of the `spawn-check` line).
+    {
+        let end = sim.spawn_diagnostics(SpawnCheckPhase::End);
+        println!(
+            "spawn-end : mode={} | agents={} unique={} overlap_pairs={} max_pen={:.3} no_support={} inside_static={}",
+            if build.spawn_overlap_mode { "overlap-stress" } else { "non-overlap" },
+            end.agents,
+            end.unique_centres,
+            end.overlapping_pairs,
+            end.max_penetration,
+            end.no_support,
+            end.inside_static
+        );
+    }
     report_metrics(config);
     ExitCode::SUCCESS
 }
@@ -1749,6 +1855,52 @@ mod tests {
         list.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    /// Plan 55 M1: the `phases-total` sum covers every recorded phase,
+    /// including `schemes` and the combat phases the legacy `sum` omitted.
+    #[test]
+    fn phases_total_includes_schemes_and_combat() {
+        let ph = gwe_headless::sim::PhaseTimes {
+            sensors_ms: 1.0,
+            planning_ms: 2.0,
+            moves_ms: 0.5,
+            move_batch_ms: 3.0,
+            world_step_ms: 4.0,
+            commit_ms: 1.5,
+            nav_request_ms: 0.1,
+            nav_paths_ms: 0.2,
+            nav_follow_ms: 0.3,
+            alife_ms: 0.4,
+            lua_ms: 0.6,
+            schemes_ms: 0.7,
+        };
+        let total = phases_all_ms(&ph, (0.8, 0.9));
+        let expect = 1.0
+            + 2.0
+            + 0.5
+            + 3.0
+            + 4.0
+            + 1.5
+            + 0.1
+            + 0.2
+            + 0.3
+            + 0.4
+            + 0.6
+            + 0.7
+            + 0.8
+            + 0.9;
+        assert!((total - expect).abs() < 1e-9, "total {total} expect {expect}");
+        // Without combat the combat phases add nothing.
+        assert!((phases_all_ms(&ph, (0.0, 0.0)) - (expect - 1.7)).abs() < 1e-9);
+    }
+
+    /// Plan 55 N1: `--sim-allow-overlap-spawn` parses and defaults to false.
+    #[test]
+    fn overlap_spawn_flag_parses() {
+        assert!(!Config::default().sim_allow_overlap_spawn);
+        let config = parse_args(&args(&["--sim-allow-overlap-spawn"])).unwrap().unwrap();
+        assert!(config.sim_allow_overlap_spawn);
+    }
+
     #[test]
     fn defaults_match_benchmark_spec() {
         let config = Config::default();
@@ -1802,6 +1954,7 @@ mod tests {
                 combat_range: 0.0,
                 combat_damage: 0.0,
                 heal_threshold: DEFAULT_HEAL_THRESHOLD,
+                sim_allow_overlap_spawn: false,
                 cvars: Vec::new(),
                 exec: Vec::new(),
                 save_snapshot: None,

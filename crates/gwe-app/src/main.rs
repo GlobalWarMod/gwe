@@ -4902,10 +4902,22 @@ fn run_windowed(
                     // reach in front of the player; hides its static visuals
                     // in the culler and dispatches `item_picked` to Lua.
                     if !paused && playing && st.input.just_pressed(ActionId::Interact) {
+                        // The reach is verified against the player's physics world
+                        // (plan 55 B5): a wall or closed door between the eye and the
+                        // item rejects the pick; characters are ignored.
+                        let shared = st.sim.as_ref().map(|rt| &rt.sim.physics);
                         let picked = match (st.player.as_ref(), st.items.as_mut()) {
                             (Some(pl), Some(app)) => {
                                 let eye = pl.controller.eye().to_array();
-                                app.try_pickup(eye, pl.controller.player.yaw)
+                                let physics = pl
+                                    .physics_world(shared)
+                                    .map(|world| world as &dyn gwe_physics::PhysicsWorld);
+                                app.try_pickup_in_world(
+                                    eye,
+                                    pl.controller.player.yaw,
+                                    physics,
+                                    None,
+                                )
                             }
                             _ => None,
                         };

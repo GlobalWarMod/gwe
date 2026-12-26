@@ -142,6 +142,7 @@ impl DedicatedServer {
             combat_range: options.sim.combat_range,
             combat_damage: options.sim.combat_damage,
             heal_threshold: options.sim.heal_threshold,
+            allow_overlap_spawn: false,
         };
         let mut sim = WorldSim::new(&sim_cfg).map_err(|e| format!("world init: {e}"))?;
         emit(&format!(

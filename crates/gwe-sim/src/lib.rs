@@ -16,3 +16,5 @@ pub mod alife_bridge;
 pub mod lua_bridge;
 /// Plan 50 §3.5: deterministic `db.storage[id]` index + mirror fields (hybrid C+D).
 pub mod script_store;
+/// Plan 55 N1: non-overlapping spawn placement and overlap diagnostics.
+pub mod spawn_layout;

@@ -110,6 +110,13 @@ pub const PLAY_VIEW_FAR_M: f32 = 700.0;
 /// trimesh seams.
 pub const PLAYER_CONTROLLER_OFFSET: f32 = 0.02;
 
+/// Minimum horizontal speed the previous tick actually applied (m/s) for the
+/// step assist to pre-lift the capsule before the controller move. Below it the
+/// capsule is pressed against an obstacle: a lift would be snapped straight
+/// back down on the next tick (a per-tick vertical bob at the obstacle), and
+/// the blocked-move fallback handles creeping up a step from a standstill.
+pub const MIN_PRELIFT_SPEED: f32 = 0.05;
+
 /// Tuning of the player controller.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerConfig {
@@ -533,6 +540,24 @@ pub trait PlayerPhysics {
         Err("step assist is not supported by this physics backend".to_string())
     }
 
+    /// Full-volume clearance test of the player capsule (plan 55/C1): `true`
+    /// when the upright capsule (`half_height`, `radius`) swept from `center`
+    /// along `motion` touches no solid collider and no other character capsule,
+    /// ignoring the player's own capsule. A zero `motion` is an overlap test at
+    /// `center`.
+    ///
+    /// The step assist repositions the capsule without the kinematic
+    /// controller, so it validates every segment it adds — the rise, the
+    /// forward move, the descent and the final resting placement — with this
+    /// query before accepting it. The default is conservative (`false`): a
+    /// backend without a shape query refuses every step-assist placement
+    /// instead of placing the capsule inside geometry; backends with a shape
+    /// query override it.
+    fn capsule_clear(&mut self, center: Vec3, motion: Vec3, half_height: f32, radius: f32) -> bool {
+        let _ = (center, motion, half_height, radius);
+        false
+    }
+
     /// Updates only the backend's grounded flag of the character state (no
     /// position or velocity change). The controller uses it to keep the
     /// backend flag identical to [`Player::grounded`] — the single agreed
@@ -692,6 +717,11 @@ impl PlayerController {
             speed_scale,
         ));
         let mut hv = horizontal_part(self.player.horizontal_velocity);
+        // Horizontal speed the previous tick actually applied: a capsule pressed
+        // against an obstacle has (almost) none, and the step assist must not
+        // pre-lift it then (the controller would snap it straight back down on
+        // the next tick — a per-tick vertical bob at the obstacle).
+        let applied_hv = hv.length();
         if was_grounded {
             hv = if wish.length_squared() > 1.0e-8 {
                 accelerate_toward(hv, wish, self.cfg.ground_accel, dt)
@@ -734,6 +764,8 @@ impl PlayerController {
             }
         }
         let offset = self.cfg.capsule_center_offset();
+        let half_height = self.cfg.capsule_half_height;
+        let radius = self.cfg.capsule_radius;
         self.prev_position = self.player.position;
         let before_center = self.player.position + Vec3::new(0.0, offset, 0.0);
         let adv = hv.length() * dt;
@@ -772,9 +804,26 @@ impl PlayerController {
                 max_drop = a.max_drop;
                 supported = a.supported;
                 step_ahead = a.step;
-                if a.lift > 1.0e-4 {
+                // The pre-lift is only applied while the capsule is actually
+                // advancing: pressed against an obstacle (the previous tick's
+                // controller move was blocked) a lift would only be dropped
+                // again on the next tick — a per-tick vertical bob at the
+                // obstacle. The blocked-move fallback below still creeps the
+                // capsule up a step from a standstill.
+                if a.lift > 1.0e-4 && applied_hv > MIN_PRELIFT_SPEED {
                     let lifted = before_center + Vec3::new(0.0, a.lift, 0.0);
-                    if physics.place_center(lifted, true).is_ok() {
+                    // Full-volume check of the added rise segment (plan 55/C1):
+                    // the assist repositions the capsule without the controller,
+                    // so the swept capsule must stay clear of geometry and of the
+                    // other character capsules. On refusal the capsule keeps its
+                    // last valid pose and the controller move runs without a lift.
+                    if physics.capsule_clear(
+                        before_center,
+                        lifted - before_center,
+                        half_height,
+                        radius,
+                    ) && physics.place_center(lifted, true).is_ok()
+                    {
                         pre_lift = a.lift;
                         start_center = lifted;
                     }
@@ -790,7 +839,13 @@ impl PlayerController {
         if pre_lift > 0.0 && outcome.position.y < start_center.y {
             let mut kept = outcome.position;
             kept.y = start_center.y;
-            if physics.place_center(kept, outcome.grounded).is_ok() {
+            if physics.capsule_clear(
+                outcome.position,
+                kept - outcome.position,
+                half_height,
+                radius,
+            ) && physics.place_center(kept, outcome.grounded).is_ok()
+            {
                 outcome = MoveOutcome {
                     position: kept,
                     velocity: (kept - before_center) / dt,
@@ -824,7 +879,18 @@ impl PlayerController {
                 };
                 if let Some(move_vec) = player_step::step_translation(physics, &query) {
                     let center_new = center_after + move_vec;
-                    if physics.place_center(center_new, true).is_ok() {
+                    // Full-volume check of the added move (plan 55/C1): the
+                    // fallback repositions the capsule directly, so validate the
+                    // rise first, then the forward move at the raised height, and
+                    // the final resting placement. A blocked move leaves the last
+                    // valid pose (the controller outcome) in place.
+                    let lift_vec = Vec3::new(0.0, move_vec.y, 0.0);
+                    let forward_vec = move_vec - lift_vec;
+                    let raised = center_after + lift_vec;
+                    if physics.capsule_clear(center_after, lift_vec, half_height, radius)
+                        && physics.capsule_clear(raised, forward_vec, half_height, radius)
+                        && physics.place_center(center_new, true).is_ok()
+                    {
                         outcome = MoveOutcome {
                             position: center_new,
                             velocity: (center_new - before_center) / dt,
@@ -843,12 +909,62 @@ impl PlayerController {
         {
             let mut c = outcome.position;
             c.y = before_center.y + rise_budget;
-            if physics.place_center(c, true).is_ok() {
-                outcome = MoveOutcome {
-                    position: c,
-                    velocity: (c - before_center) / dt,
-                    grounded: outcome.grounded,
-                };
+            // Lowering the controller's rise is a reposition too: only accept it
+            // when the swept capsule stays clear. The controller's own corner
+            // slide can leave the capsule resting on a step edge, where a pure
+            // vertical drop would enter the edge (plan 55/C1): then slide back
+            // along the movement direction to the nearest clear pose at the
+            // clamped height, so the rise stays smooth without ever placing the
+            // capsule inside geometry. When even the full roll-back is blocked
+            // the controller pose is kept as it is.
+            let mut target = if physics.capsule_clear(
+                outcome.position,
+                c - outcome.position,
+                half_height,
+                radius,
+            ) {
+                Some(c)
+            } else {
+                None
+            };
+            if target.is_none() {
+                let back_max = horizontal_part(outcome.position - start_center)
+                    .dot(dir)
+                    .max(0.0);
+                let back_at = |s: f32| Vec3::new(c.x - dir.x * s, c.y, c.z - dir.z * s);
+                if back_max > 1.0e-4
+                    && physics.capsule_clear(
+                        outcome.position,
+                        back_at(back_max) - outcome.position,
+                        half_height,
+                        radius,
+                    )
+                {
+                    let (mut lo, mut hi) = (0.0f32, back_max);
+                    for _ in 0..8 {
+                        let mid = 0.5 * (lo + hi);
+                        if physics.capsule_clear(
+                            outcome.position,
+                            back_at(mid) - outcome.position,
+                            half_height,
+                            radius,
+                        ) {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    target = Some(back_at(hi));
+                }
+            }
+            if let Some(c) = target {
+                if physics.place_center(c, true).is_ok() {
+                    outcome = MoveOutcome {
+                        position: c,
+                        velocity: (c - before_center) / dt,
+                        grounded: outcome.grounded,
+                    };
+                }
             }
         }
         // ---- smooth step-down ------------------------------------------------
@@ -893,7 +1009,15 @@ impl PlayerController {
                 }
             }
             if moved {
-                if physics.place_center(center, true).is_ok() {
+                // The descent is a reposition: validate the swept capsule down
+                // to the resting pose before accepting it (plan 55/C1).
+                if physics.capsule_clear(
+                    outcome.position,
+                    center - outcome.position,
+                    half_height,
+                    radius,
+                ) && physics.place_center(center, true).is_ok()
+                {
                     outcome = MoveOutcome {
                         position: center,
                         velocity: (center - before_center) / dt,
@@ -1103,6 +1227,21 @@ impl PlayerPhysics for RapierPlayerPhysics<'_> {
                 let _ = self.world.set_character_state(self.character, &state);
             }
         }
+    }
+
+    fn capsule_clear(&mut self, center: Vec3, motion: Vec3, half_height: f32, radius: f32) -> bool {
+        // Same colliders the `ControllerMode::Full` controller collides with:
+        // world geometry, dynamic bodies and the other characters' capsules;
+        // the player's own capsule and sensor colliders are skipped.
+        self.world
+            .capsule_sweep(
+                to_p(center),
+                to_p(motion),
+                half_height,
+                radius,
+                Some(self.character),
+            )
+            .is_none()
     }
 }
 
@@ -4402,6 +4541,18 @@ jump_speed = 1\n";
             self.vy = 0.0;
             self.grounded = grounded;
             Ok(())
+        }
+
+        fn capsule_clear(
+            &mut self,
+            _center: Vec3,
+            _motion: Vec3,
+            _half_height: f32,
+            _radius: f32,
+        ) -> bool {
+            // Synthetic world without solids: every swept segment is clear
+            // (the mock only models one flat floor surface for the descent).
+            true
         }
 
         fn set_grounded(&mut self, grounded: bool) {
