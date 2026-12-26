@@ -15,6 +15,9 @@
 //!   [`NavGraph::node_links`], [`NavGraph::node_cover`], [`NavGraph::stats`].
 //! * [`NavGraph::nearest_node`] — closest vertex to a world point inside a
 //!   radius, through a CSR grid over the xz plane (ring search, `O(1)` typical).
+//!   A point whose distance to the node bounding box already exceeds the
+//!   radius is rejected before the walk (`O(1)` for far queries, plan 58 G6);
+//!   [`NavGraph::nearest_node_with_stats`] also reports the cells visited.
 //! * [`NavGraph::find_path`] / [`NavGraph::find_path_in`] — A* between node
 //!   ids with [`PathLimits`] (expansion budget, path length cap, heuristic
 //!   weight) and an optional X-Ray style per-node access mask
@@ -25,10 +28,12 @@
 //!   configurable [`SteepThreshold`] (default `|dy| > 0.8 m` or slope `> 45°`,
 //!   precomputed at parse time as a per-node bitmask).
 //! * [`NodeFilter`] — floor/height band (levels are stacked by height: no
-//!   floor id exists in `level.ai`), geometry plane, weak connected component
-//!   and steep policy for [`NavGraph::nearest_node_filtered`],
-//!   [`NavGraph::nearest_node_in_ring`], [`NavGraph::choose_ring_node`],
-//!   [`NavGraph::ring_nodes`] and [`NavGraph::find_path_points_filtered`].
+//!   floor id exists in `level.ai`), geometry normal code (`plane` is a
+//!   compressed surface normal, [`decode_plane_normal`], not a floor id), weak
+//!   connected component and steep policy for
+//!   [`NavGraph::nearest_node_filtered`], [`NavGraph::nearest_node_in_ring`],
+//!   [`NavGraph::choose_ring_node`], [`NavGraph::ring_nodes`] and
+//!   [`NavGraph::find_path_points_filtered`].
 //! * [`NavGraph::find_path_points`] — nearest node snapping plus A*.
 //! * [`SearchContext`] — reusable per-node scratch (one per thread); the
 //!   context-less entry points use a thread-local one.
@@ -36,16 +41,27 @@
 //!   rayon-parallel batches with a deterministic result order (plus the
 //!   `*_with_options` variants).
 //! * [`NavGraph::weak_component`] / [`NavGraph::strong_component`] — connected
-//!   components built once (`O(V + E)`); different strong components make an
-//!   A* query return [`crate::PathResult::Unreachable`] in `O(1)`.
+//!   components built once (`O(V + E)`); [`NavGraph::can_reach`] answers
+//!   directed reachability on the condensation DAG in `O(1)`.
+//!   [`NavGraph::can_reach_with_options`] does the same for the effective link
+//!   policy of a query (the forbid-steep profile has its own cached component
+//!   index, invalidated when the profile changes), and
+//!   [`NavGraph::can_reach_masked`] adds a bounded reachability search with a
+//!   short failure cache for dynamic access masks (plan 58 G2).
 //!
 //! # Format
 //!
 //! `level.ai` is `hdrNODES8` (`xray-16/src/Common/LevelStructure.hpp`) followed
 //! by a flat vertex array; one record per vertex, 21..25 bytes depending on the
 //! `xrAI_Versions` value (8..=13, GW ships version 10). A record holds four
-//! packed link ids, the cover nibbles, the plane id and the packed xz/y
+//! packed link ids, the cover nibbles, the plane code and the packed xz/y
 //! position. The file carries no access masks — X-Ray keeps those at runtime.
+//! The parser rejects a vertex count above the addressable range of the
+//! concrete layout (the 23-bit link ids of versions 8..=10 cap the graph at
+//! 8 388 607 vertices), an inverted AABB, a packed xz outside the header grid
+//! and non-finite decoded coordinates; a link id that is not the empty-slot
+//! sentinel but points past the vertex array is counted as a lost reference
+//! (`NavGraphStats::links_broken`).
 //!
 //! # Example
 //!
@@ -75,8 +91,12 @@
 //!   [`NavGraph::nearest_node_filtered`].
 //! * The graph is directed: only outgoing links are followed. Some real levels
 //!   are not fully connected (isolated islands, one-way links, doors,
-//!   teleports); [`NavGraph::strong_component`] exposes that split and lets the
+//!   teleports); [`NavGraph::strong_component`] exposes that split and
+//!   [`NavGraph::can_reach`] / [`NavGraph::can_reach_with_options`] let the
 //!   A* reject unreachable pairs in `O(1)`.
+//! * The `plane` field of a vertex is a compressed surface normal
+//!   ([`decode_plane_normal`]), not a floor id; [`NodeFilter::plane`] matches
+//!   the code exactly.
 //!
 //! [`NavGraph::parse_level_ai`] builds the spatial grid, the steep bitmask and
 //! the component indices eagerly (a few ms on the 223k-node `factory` graph);
@@ -91,10 +111,12 @@ pub mod registry;
 mod search;
 
 pub use error::NavError;
-pub use filter::{LinkInfo, NodeFilter, SteepStats, SteepThreshold};
+pub use filter::{
+    decode_plane_normal, plane_slope_deg, LinkInfo, NodeFilter, SteepStats, SteepThreshold,
+};
 pub use graph::{
-    GridInfo, NavGraph, NavGraphStats, NavHeader, NodeCover, NodeDef, NodeId, HEADER_SIZE,
-    INVALID_NODE, MAX_LINKS,
+    GridInfo, NavGraph, NavGraphStats, NavHeader, NearestStats, NodeCover, NodeDef, NodeId,
+    HEADER_SIZE, INVALID_NODE, MAX_LINKS,
 };
 pub use search::{
     Path, PathLimits, PathOptions, PathResult, SearchContext, DEFAULT_MAX_EXPANSIONS,

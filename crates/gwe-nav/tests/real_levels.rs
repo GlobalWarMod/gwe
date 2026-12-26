@@ -1,23 +1,63 @@
 ﻿//! The two real `level.ai` files of the project: `factory` (223 370 nodes,
 //! version 10) and `labx8` (6 781 nodes). The tests skip themselves when the
-//! game data is not available on the machine.
+//! game data is not available on the machine — unless `GWE_NAV_STRICT_LEVELS`
+//! is set (non-empty and not `0`): in strict mode a missing file or a load
+//! error fails the test instead of turning into a silent pass (plan 58, G7).
+//!
+//! The level root is `GWE_NAV_LEVELS_ROOT` when set, then the two project
+//! checkouts (`D:\Games\GlobalWarRust\gamedata\levels`,
+//! `C:\Games\stalker\GW\GlobalWar\gamedata\levels`).
 
-use gwe_nav::{NavGraph, NodeFilter, PathLimits, PathResult, SteepThreshold, HEADER_SIZE};
+use gwe_nav::{
+    decode_plane_normal, plane_slope_deg, NavGraph, NearestStats, NodeFilter, PathLimits,
+    PathOptions, PathResult, SteepThreshold, HEADER_SIZE,
+};
 
-const LEVELS_ROOT: &str = "D:\\Games\\GlobalWarRust\\gamedata\\levels";
+const LEVEL_ROOTS: [&str; 2] = [
+    "D:\\Games\\GlobalWarRust\\gamedata\\levels",
+    "C:\\Games\\stalker\\GW\\GlobalWar\\gamedata\\levels",
+];
+
+/// Strict mode: a missing level file must fail the test instead of skipping.
+fn strict_levels() -> bool {
+    std::env::var("GWE_NAV_STRICT_LEVELS")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false)
+}
 
 fn load(level: &str) -> Option<(NavGraph, usize)> {
-    let path = format!("{LEVELS_ROOT}\\{level}\\level.ai");
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("skipping {level}: cannot read {path}: {e}");
-            return None;
+    let mut roots: Vec<String> = Vec::new();
+    if let Ok(root) = std::env::var("GWE_NAV_LEVELS_ROOT") {
+        if !root.is_empty() {
+            roots.push(root);
         }
-    };
-    let len = bytes.len();
-    let graph = NavGraph::parse_level_ai(&bytes).unwrap_or_else(|e| panic!("{level}: {e}"));
-    Some((graph, len))
+    }
+    roots.extend(LEVEL_ROOTS.iter().map(|s| s.to_string()));
+    let mut tried = Vec::new();
+    for root in &roots {
+        let path = format!("{root}\\{level}\\level.ai");
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let len = bytes.len();
+                // A file that exists but does not parse is always a failure.
+                let graph = NavGraph::parse_level_ai(&bytes)
+                    .unwrap_or_else(|e| panic!("{level}: cannot parse {path}: {e}"));
+                return Some((graph, len));
+            }
+            Err(e) => tried.push(format!("{path} ({e})")),
+        }
+    }
+    if strict_levels() {
+        panic!(
+            "{level}: level.ai is required (GWE_NAV_STRICT_LEVELS is set) but was not loaded; tried: {}",
+            tried.join("; ")
+        );
+    }
+    eprintln!(
+        "skipping {level}: cannot read level.ai; tried: {}",
+        tried.join("; ")
+    );
+    None
 }
 
 fn rng(seed: u64) -> impl FnMut() -> u64 {
@@ -385,5 +425,241 @@ fn factory_components_steep_stats_and_fast_fail() {
     assert!(
         graph.find_path(8288, 8287, limits).is_found(),
         "8288 -> 8287 is a cross-SCC path (plan 58, G3)"
+    );
+}
+// --- plan 58B: strict profile (G2), far queries (G6), plane code (G7) --------
+
+#[test]
+fn labx8_strict_profile_rejects_the_steep_separated_pair_without_expansions() {
+    let Some((graph, _)) = load("labx8") else {
+        return;
+    };
+    let default = PathOptions::default();
+    let forbid = PathOptions::new().forbid_steep();
+    let limits = PathLimits::default();
+
+    // The whole level is one SCC; the 8 steep links split it into 5 SCCs when
+    // they are forbidden (plan 58, G2).
+    assert_eq!(graph.strong_component_count(), 1);
+    let builds_before = graph.profile_index_builds();
+    assert_eq!(graph.strong_component_count_with_options(&forbid), 5);
+    assert_eq!(
+        graph.profile_index_builds(),
+        builds_before + 1,
+        "the restricted index is built once per policy"
+    );
+    assert_ne!(
+        graph.strong_component_with_options(5206, &forbid),
+        graph.strong_component_with_options(3464, &forbid)
+    );
+
+    // Default profile: the pair is reachable in both directions.
+    assert_eq!(graph.can_reach_with_options(5206, 3464, &default), Some(true));
+    assert_eq!(graph.can_reach_with_options(3464, 5206, &default), Some(true));
+    assert!(graph.find_path(5206, 3464, limits).is_found());
+    assert!(graph.find_path(3464, 5206, limits).is_found());
+
+    // Strict profile: no directed path either way, rejected before any
+    // expansion. Before the cache the strict A* spent 5 485 expansions on
+    // 5206 -> 3464 and answered `Unreachable`; with one expansion allowed an
+    // A* that ran would answer `LimitReached { expansions: 1, .. }`.
+    for (a, b) in [(5206u32, 3464u32), (3464, 5206)] {
+        assert_eq!(
+            graph.can_reach_with_options(a, b, &forbid),
+            Some(false),
+            "{a} -> {b}"
+        );
+        assert_eq!(
+            graph.find_path_with_options(a, b, limits, &forbid),
+            PathResult::Unreachable,
+            "{a} -> {b}"
+        );
+        assert_eq!(
+            graph.find_path_with_options(a, b, limits.max_expansions(1), &forbid),
+            PathResult::Unreachable,
+            "{a} -> {b} must cost zero expansions"
+        );
+    }
+    // A pair inside one strict SCC still routes without steep links.
+    let path = graph
+        .find_path_with_options(5206, 5289, limits, &forbid)
+        .path()
+        .expect("flat neighbour inside the same strict SCC");
+    assert_eq!(path.nodes[0], 5206);
+    assert_eq!(*path.nodes.last().unwrap(), 5289);
+    assert_eq!(path.steep_link_count(&graph, &SteepThreshold::DEFAULT), 0);
+    // Repeated queries reuse the cached index.
+    let builds = graph.profile_index_builds();
+    for _ in 0..8 {
+        assert_eq!(graph.can_reach_with_options(5206, 3464, &forbid), Some(false));
+    }
+    assert_eq!(graph.profile_index_builds(), builds);
+}
+
+#[test]
+fn factory_strict_profile_rejects_steep_separated_pair_without_expansions() {
+    let Some((graph, _)) = load("factory") else {
+        return;
+    };
+    let forbid = PathOptions::new().forbid_steep();
+    let limits = PathLimits::default();
+
+    // 109 SCCs with every link, 307 without the steep ones.
+    assert_eq!(graph.strong_component_count(), 109);
+    assert_eq!(graph.strong_component_count_with_options(&forbid), 307);
+
+    // 6210 -> 3223: a default path exists; the strict profile separates it.
+    assert!(graph.find_path(6210, 3223, limits).is_found());
+    assert_eq!(graph.can_reach_with_options(6210, 3223, &forbid), Some(false));
+    assert_eq!(
+        graph.find_path_with_options(6210, 3223, limits, &forbid),
+        PathResult::Unreachable
+    );
+    // Before the cache the strict A* hit the 15 000 expansion limit on this
+    // pair (plan 58, G2); `Unreachable` with one expansion allowed proves the
+    // pair is now rejected before the search.
+    assert_eq!(
+        graph.find_path_with_options(6210, 3223, limits.max_expansions(1), &forbid),
+        PathResult::Unreachable
+    );
+    // The reverse direction stays reachable under the strict profile: the
+    // check is directed reachability, not component inequality.
+    assert_eq!(graph.can_reach_with_options(3223, 6210, &forbid), Some(true));
+    let path = graph
+        .find_path_with_options(3223, 6210, limits, &forbid)
+        .path()
+        .expect("reverse strict path");
+    assert_eq!(path.steep_link_count(&graph, &SteepThreshold::DEFAULT), 0);
+}
+
+#[test]
+fn factory_far_nearest_queries_do_not_walk_the_grid() {
+    let Some((graph, _)) = load("factory") else {
+        return;
+    };
+    let info = graph.grid_info();
+    // The reference numbers below assume the 242 x 232 grid of the level.
+    assert_eq!((info.cells_x, info.cells_z), (242, 232), "{info:?}");
+    // Before the fix a far point was clamped to the corner cell and the ring
+    // walk probed 1 + 8 * sum(1..=241) = 233 289 cell slots (all 56 144 cells,
+    // 223 370 node checks) because the lower bound stayed zero.
+    let max_ring = info.cells_x.max(info.cells_z) as u64 - 1;
+    let old_cell_slots = 1 + 8 * (max_ring * (max_ring + 1) / 2);
+    assert_eq!(old_cell_slots, 233_289);
+
+    let box_bounds = info.xz_bounds();
+    let far = [box_bounds[1][0] + 1.0e6, 0.0, box_bounds[1][1] + 1.0e6];
+    // Far XZ with a finite snap radius: rejected by the box check, 0 cells.
+    let (id, stats) = graph.nearest_node_with_stats(far, 3.0);
+    assert_eq!(id, None);
+    assert_eq!(
+        stats,
+        NearestStats::default(),
+        "a far query must not touch the grid (was 233 289 cell slots)"
+    );
+    let (id, stats) = graph.nearest_node_filtered_with_stats(far, 3.0, &NodeFilter::floor(0.0, 2.0));
+    assert_eq!(id, None);
+    assert_eq!(stats, NearestStats::default());
+    // Unreachable height with a finite radius: 0 cells as well.
+    let (id, stats) = graph.nearest_node_with_stats([0.0, 1.0e5, 0.0], 3.0);
+    assert_eq!(id, None);
+    assert_eq!(stats.cells_scanned, 0);
+
+    // Unlimited radius still finds the true nearest node, but scans only a
+    // corner of the grid instead of every cell.
+    let (id, stats) = graph.nearest_node_with_stats(far, 0.0);
+    let id = id.expect("nearest node");
+    assert!(
+        stats.cells_scanned < info.cell_count() / 8,
+        "unlimited far query scanned {stats:?} of {} cells",
+        info.cell_count()
+    );
+    let mut best = (f32::INFINITY, u32::MAX);
+    for n in 0..graph.node_count() as u32 {
+        let p = graph.node_position(n);
+        let dx = p[0] - far[0];
+        let dy = p[1] - far[1];
+        let dz = p[2] - far[2];
+        let d = dx * dx + dy * dy + dz * dz;
+        if d < best.0 || (d == best.0 && n < best.1) {
+            best = (d, n);
+        }
+    }
+    assert_eq!(id, best.1, "the unlimited far query must return the brute-force nearest node");
+
+    // A query right on a node still costs a single cell.
+    let node_pos = graph.node_position(100_000);
+    let (found, stats) = graph.nearest_node_with_stats(node_pos, 3.0);
+    assert_eq!(found, Some(100_000));
+    assert_eq!(stats.cells_scanned, 1, "{stats:?}");
+}
+
+#[test]
+fn labx8_plane_code_is_a_normal_not_a_floor_id() {
+    let Some((graph, _)) = load("labx8") else {
+        return;
+    };
+    // 1 280 nodes share plane code 126 while spanning ~29 m of height: the code
+    // is the flat-floor normal (0, 1, 0), not a floor identifier (plan 58, G7).
+    let mut count = 0usize;
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    let mut low_node = None;
+    let mut high_node = None;
+    for id in 0..graph.node_count() as u32 {
+        if graph.node_plane(id) == Some(126) {
+            count += 1;
+            let y = graph.node_position(id)[1];
+            lo = lo.min(y);
+            hi = hi.max(y);
+            if y < -30.0 && low_node.is_none() {
+                low_node = Some(id);
+            }
+            if y > -12.0 && high_node.is_none() {
+                high_node = Some(id);
+            }
+        }
+    }
+    assert_eq!(count, 1_280, "plane 126 node count changed");
+    assert!((lo - (-36.72)).abs() < 0.05, "lowest plane 126 node at {lo}");
+    assert!((hi - (-7.90)).abs() < 0.05, "highest plane 126 node at {hi}");
+    assert!(hi - lo > 20.0, "one plane code spans {:.2} m of height", hi - lo);
+
+    let flat = decode_plane_normal(126);
+    assert!(
+        flat[0].abs() < 1e-4 && (flat[1] - 1.0).abs() < 1e-4 && flat[2].abs() < 1e-4,
+        "{flat:?}"
+    );
+    assert!(plane_slope_deg(126) < 0.01, "{}", plane_slope_deg(126));
+    // A ramp/wall code is not vertical.
+    assert!(plane_slope_deg(0x1FBF) > 44.0 && plane_slope_deg(0x1FBF) < 46.0);
+
+    // The exact-equality filter matches both parallel "platforms": the same
+    // code is accepted at two heights ~29 m apart.
+    let low = low_node.expect("low plane-126 node");
+    let high = high_node.expect("high plane-126 node");
+    for id in [low, high] {
+        let p = graph.node_position(id);
+        let hit = graph
+            .nearest_node_filtered(p, 3.0, &NodeFilter::new().plane(126))
+            .expect("plane 126 node at its own position");
+        assert_eq!(graph.node_plane(hit), Some(126));
+        assert_eq!(graph.node_plane_normal(id), Some(flat));
+    }
+    assert!(graph.node_position(high)[1] - graph.node_position(low)[1] > 20.0);
+
+    // The height band is what separates the storeys: the plane filter alone
+    // keeps matching the other platform's code, the band rejects it.
+    let high_pos = graph.node_position(high);
+    let same_floor = NodeFilter::floor(high_pos[1], 2.0).plane(126);
+    let hit = graph
+        .nearest_node_filtered(high_pos, 5.0, &same_floor)
+        .expect("plane 126 node on the same floor band");
+    assert!((graph.node_position(hit)[1] - high_pos[1]).abs() <= 2.0 + 1e-3);
+    let wrong_floor = NodeFilter::floor(graph.node_position(low)[1], 2.0).plane(126);
+    assert_eq!(
+        graph.nearest_node_filtered(high_pos, 5.0, &wrong_floor),
+        None,
+        "the low floor band cannot reach the high platform"
     );
 }

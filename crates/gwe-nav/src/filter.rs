@@ -1,12 +1,22 @@
 //! Node filters (floor/height band, plane, connected component, steep policy)
 //! and steep-link thresholds of the `level.ai` graph.
 //!
-//! `level.ai` stores a 16-bit world height per node and a geometry `plane` id,
-//! but no explicit floor/level id: levels are stacked by height. A floor is
-//! therefore expressed as a height band relative to a reference point
+//! `level.ai` stores a 16-bit world height per node and a geometry `plane`
+//! code, but no explicit floor/level id: levels are stacked by height. A floor
+//! is therefore expressed as a height band relative to a reference point
 //! ([`NodeFilter::floor`]) or as an absolute `[y_min, y_max]` range, optionally
 //! narrowed to one connected component ([`NodeFilter::component`]) or one
-//! geometry plane ([`NodeFilter::plane`]).
+//! geometry normal code ([`NodeFilter::plane`]).
+//!
+//! The `plane` field is **not** a floor or sector identifier: it is a
+//! compressed surface normal of the ground triangle under the node
+//! ([`decode_plane_normal`], the `pvCompress`/`pvDecompress` of
+//! `xrCore/_compressed_normal.cpp`). Two parallel platforms, two storeys or a
+//! ramp and a floor can share the same code, and one code can span many
+//! metres of height (on `labx8` the 1 280 nodes with code 126 lie between
+//! −36.72 m and −7.90 m). [`NodeFilter::plane`] therefore stays an exact
+//! equality filter on the code; a floor test must use the height band and a
+//! slope test must decode the normal ([`plane_slope_deg`]).
 //!
 //! Steep links are links with a large height step or a steep slope
 //! ([`SteepThreshold`], default: `|dy| > 0.8 m` or slope `> 45°`). The default
@@ -15,6 +25,54 @@
 //! geometry.
 
 use crate::graph::{NavGraph, NodeId};
+
+/// Decodes a `level.ai` geometry `plane` code into its unit surface normal.
+///
+/// The 16-bit code is a compressed vector (`pvCompress` / `pvDecompress` of
+/// `xrCore/_compressed_normal.cpp`): the upper three bits carry the signs of
+/// `x`/`y`/`z`, the next six bits hold the projective `x` coordinate and the
+/// low seven bits the `y` coordinate of the normal projected onto the
+/// `(1,0,0)-(0,1,0)-(0,0,1)` triangle and normalized back onto the unit
+/// sphere. `126` decodes to the flat-floor normal `(0, 1, 0)`, `125` to
+/// `(0, 0.99997, 0.008)`, `0x1FBF` to the 45° normal `(0.7071, 0.7071, 0)` and
+/// `0x1FFF` to the wall normal `(0.718, 0, 0.696)`. The degenerate code `0`
+/// decodes to `(0, 0, 1)`; the folded triangle always has a non-zero norm, so
+/// no code yields `NaN`.
+pub fn decode_plane_normal(code: u16) -> [f32; 3] {
+    let xbits_raw = ((code & 0x1F80) >> 7) as i32;
+    let ybits_raw = (code & 0x007F) as i32;
+    let (xbits, ybits) = if xbits_raw + ybits_raw >= 127 {
+        (127 - xbits_raw, 127 - ybits_raw)
+    } else {
+        (xbits_raw, ybits_raw)
+    };
+    let x = xbits as f32;
+    let y = ybits as f32;
+    let z = (126 - xbits - ybits) as f32;
+    let norm = (x * x + y * y + z * z).sqrt();
+    if norm == 0.0 || !norm.is_finite() {
+        return [0.0, 0.0, 0.0];
+    }
+    let inv = 1.0 / norm;
+    let mut normal = [x * inv, y * inv, z * inv];
+    if code & 0x8000 != 0 {
+        normal[0] = -normal[0];
+    }
+    if code & 0x4000 != 0 {
+        normal[1] = -normal[1];
+    }
+    if code & 0x2000 != 0 {
+        normal[2] = -normal[2];
+    }
+    normal
+}
+
+/// Slope in degrees of a `plane` code: the angle between its decoded normal
+/// and the world up axis (`0` = flat floor, `45` = 45° ramp, `90` = wall).
+pub fn plane_slope_deg(code: u16) -> f32 {
+    let normal = decode_plane_normal(code);
+    normal[1].clamp(-1.0, 1.0).acos().to_degrees()
+}
 
 /// Height/slope thresholds that make a graph link "steep".
 ///
@@ -189,7 +247,14 @@ pub struct NodeFilter {
     pub reference_y: Option<f32>,
     /// Allowed `|node.y - reference_y|` distance in metres; `None` = `0.0`.
     pub y_tolerance: Option<f32>,
-    /// Only nodes of this geometry `plane` id (`NodeCompressed::plane`).
+    /// Only nodes whose geometry normal code (`NodeCompressed::plane`) equals
+    /// this value exactly.
+    ///
+    /// The code is a compressed surface normal ([`decode_plane_normal`]), not
+    /// a floor identifier: two parallel platforms or two storeys share it and
+    /// one code can cover a large height range (on `labx8` code 126 spans
+    /// −36.72 m … −7.90 m). Combine it with a height band for a floor test;
+    /// compare [`plane_slope_deg`] for a slope test.
     pub plane: Option<u16>,
     /// Only nodes of this weak (undirected) connected component, see
     /// [`NavGraph::weak_component`].

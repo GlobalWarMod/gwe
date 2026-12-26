@@ -14,6 +14,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
+use crate::components::{mask_fingerprint, ProfileKey, SteepFilter, MASK_REACH_BUDGET};
 use crate::filter::{NodeFilter, PreparedSteep, SteepThreshold};
 use crate::graph::{dist, NavGraph, NodeId, INVALID_NODE};
 
@@ -267,6 +268,9 @@ pub struct SearchContext {
     /// search state is `(node, depth)`, so a cheap deep label can never shadow
     /// a shallower admissible path (plan 58, G4).
     depth: DepthScratch,
+    /// Stack of the bounded masked-reachability search (plan 58, G2); grows to
+    /// at most [`MASK_REACH_BUDGET`] entries once and is reused afterwards.
+    mask_stack: Vec<NodeId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -390,6 +394,7 @@ impl SearchContext {
             open: BinaryHeap::new(),
             generation: 0,
             depth: DepthScratch::default(),
+            mask_stack: Vec::new(),
         }
     }
 
@@ -407,6 +412,7 @@ impl SearchContext {
             + self.open.capacity() * std::mem::size_of::<OpenEntry>()
             + self.depth.labels.capacity() * std::mem::size_of::<DepthLabel>()
             + self.depth.open.capacity() * std::mem::size_of::<DepthOpenEntry>()
+            + self.mask_stack.capacity() * std::mem::size_of::<NodeId>()
     }
 
     fn prepare(&mut self, node_count: usize) {
@@ -542,11 +548,14 @@ impl NavGraph {
     /// A* path between two node ids with explicit context, access mask and
     /// link options ([`PathOptions`]).
     ///
-    /// When the condensation DAG proves that `to` is unreachable from `from`
-    /// (no directed path exists at all), the query is rejected in `O(1)` before
-    /// any expansion. Distinct strong components can still be reachable in one
-    /// direction, so the check is directed reachability, not component
-    /// equality.
+    /// When the condensation DAG of the effective link policy proves that `to`
+    /// is unreachable from `from` (no directed path exists at all), the query
+    /// is rejected in `O(1)` before any expansion. Distinct strong components
+    /// can still be reachable in one direction, so the check is directed
+    /// reachability, not component equality. For `allow_steep = false` the
+    /// reachability is computed on the graph without the steep links (cached
+    /// per policy, plan 58 G2), and for an access mask a bounded search with a
+    /// short failure cache proves the impossible pairs (plan 58 G2).
     pub fn search_with_options(
         &self,
         ctx: &mut SearchContext,
@@ -565,6 +574,150 @@ impl NavGraph {
         } else {
             self.search_inner::<true>(ctx, from, to, limits, blocked, opts)
         }
+    }
+
+    /// Safe negative reachability check of a query with an access mask.
+    ///
+    /// `Some(false)` proves that no path exists under the effective link policy
+    /// of `opts` and the mask, `Some(true)` that a path exists (the A* will
+    /// find one), `None` when the check is inconclusive (invalid id, too many
+    /// strong components for the precomputed bitsets, or the bounded masked
+    /// search ran out of budget) — the A* then runs normally.
+    ///
+    /// The negative answer of the unmasked policy graph is sound for any mask
+    /// (removing nodes cannot create a path). The masked case runs a bounded
+    /// search (at most `MASK_REACH_BUDGET` nodes) and caches proven failures in
+    /// a short ring keyed by the mask fingerprint, so a changed mask never
+    /// reuses an old failure (plan 58, G2).
+    pub fn can_reach_masked(
+        &self,
+        from: NodeId,
+        to: NodeId,
+        blocked: Option<&[bool]>,
+        opts: &PathOptions,
+    ) -> Option<bool> {
+        with_thread_context(|ctx| self.reach_check(ctx, from, to, blocked, opts))
+    }
+
+    /// [`NavGraph::can_reach_masked`] with an explicit [`SearchContext`].
+    pub fn can_reach_masked_in(
+        &self,
+        ctx: &mut SearchContext,
+        from: NodeId,
+        to: NodeId,
+        blocked: Option<&[bool]>,
+        opts: &PathOptions,
+    ) -> Option<bool> {
+        self.reach_check(ctx, from, to, blocked, opts)
+    }
+
+    /// Reachability check shared by the A* entry points and the public
+    /// `can_reach_*` queries (plan 58, G2).
+    pub(crate) fn reach_check(
+        &self,
+        ctx: &mut SearchContext,
+        from: NodeId,
+        to: NodeId,
+        blocked: Option<&[bool]>,
+        opts: &PathOptions,
+    ) -> Option<bool> {
+        let n = self.node_count();
+        if from as usize >= n || to as usize >= n {
+            return None;
+        }
+        let key = ProfileKey::from_options(opts);
+        let profile = self.can_reach_profile(key, from, to);
+        // A negative answer of the unmasked policy graph is sound for any
+        // mask: blocking nodes cannot create a path.
+        if profile == Some(false) {
+            return Some(false);
+        }
+        let Some(blocked) = blocked else {
+            return profile;
+        };
+        if from == to {
+            return Some(true);
+        }
+        let mask_hash = mask_fingerprint(blocked);
+        if self.mask_failure_cached(from, to, mask_hash, key) {
+            return Some(false);
+        }
+        let result = self.bounded_reach(ctx, from, to, blocked, key);
+        if result == Some(false) {
+            self.mask_failure_store(from, to, mask_hash, key);
+        }
+        result
+    }
+
+    /// Bounded reachability search over the allowed edges of `key` with the
+    /// nodes blocked by `blocked` removed.
+    ///
+    /// `Some(true)` — a path was found, `Some(false)` — the reachable set was
+    /// exhausted within the budget (a proof of unreachability), `None` — the
+    /// budget ran out and the A* must decide. Uses the context stamps and stack
+    /// (no allocation after the first query) and is deterministic (visit order
+    /// does not change the answer).
+    fn bounded_reach(
+        &self,
+        ctx: &mut SearchContext,
+        from: NodeId,
+        to: NodeId,
+        blocked: &[bool],
+        key: ProfileKey,
+    ) -> Option<bool> {
+        let n = self.node_count();
+        let is_blocked = |id: NodeId| -> bool { blocked.get(id as usize).copied().unwrap_or(false) };
+        if is_blocked(from) || is_blocked(to) {
+            return Some(false);
+        }
+        if from == to {
+            return Some(true);
+        }
+        ctx.prepare(n);
+        let gen = ctx.next_generation();
+        let filter = key.steep_filter();
+        ctx.mask_stack.clear();
+        ctx.mask_stack.push(from);
+        ctx.states[from as usize].stamp = gen;
+        let mut budget = MASK_REACH_BUDGET;
+        while let Some(id) = ctx.mask_stack.pop() {
+            if budget == 0 {
+                return None;
+            }
+            budget -= 1;
+            let node = &self.nodes[id as usize];
+            let degree = node.degree as usize;
+            let steep_mask = match filter {
+                Some(SteepFilter::DefaultMask) => node.steep_mask,
+                _ => 0,
+            };
+            for (slot, &next) in node.links[..degree].iter().enumerate() {
+                if is_blocked(next) {
+                    continue;
+                }
+                if let Some(f) = filter {
+                    let steep = match f {
+                        SteepFilter::DefaultMask => (steep_mask >> slot) & 1 != 0,
+                        SteepFilter::Prepared(prepared) => {
+                            prepared.is_steep_pos(node.pos, self.nodes[next as usize].pos)
+                        }
+                    };
+                    if steep {
+                        continue;
+                    }
+                }
+                if next == to {
+                    return Some(true);
+                }
+                let state = &mut ctx.states[next as usize];
+                if (state.stamp & GEN_MASK) == gen {
+                    continue;
+                }
+                state.stamp = gen;
+                ctx.mask_stack.push(next);
+            }
+        }
+        Some(false)
     }
 
     fn search_inner<const OPTIONS: bool>(
@@ -601,9 +754,9 @@ impl NavGraph {
             });
         }
 
-        // No directed path on the condensation DAG: reject in O(1) instead of
-        // exhausting the A* search space.
-        if self.can_reach(from, to) == Some(false) {
+        // No directed path under the effective link policy (and access mask):
+        // reject before the A* instead of exhausting the search space.
+        if self.reach_check(ctx, from, to, blocked, opts) == Some(false) {
             return PathResult::Unreachable;
         }
         let weight = if limits.heuristic_weight.is_finite() && limits.heuristic_weight > 0.0 {
@@ -623,7 +776,7 @@ impl NavGraph {
         let penalty = opts.effective_penalty();
         let steep_prepared = PreparedSteep::new(&opts.steep);
         let steep_default = opts.steep == SteepThreshold::DEFAULT;
-        ctx.prepare(n as usize);
+        ctx.prepare(n);
         let gen = ctx.next_generation();
 
         let target = self.node_position(to);
