@@ -226,12 +226,17 @@ pub fn encode_items_section(saved: &SavedItems) -> Result<Vec<u8>, String> {
         for id in &item.visual_ids {
             w.u32(*id);
         }
-        match item.taken_by {
-            Some(peer) => {
-                w.u8(1);
-                w.u16(peer.raw());
-            }
-            None => w.u8(0),
+        // Plan 69 C1: taken flag (0 = in the world, 1 = taken by a live session owner,
+        // 2 = taken with no owner after the owner left for good). Still payload version 1:
+        // earlier builds wrote only 0/1 and are read unchanged; they reject flag 2 with a
+        // readable "invalid taken flag" error instead of silently misreading an item.
+        if !item.taken {
+            w.u8(0);
+        } else if let Some(peer) = item.taken_by {
+            w.u8(1);
+            w.u16(peer.raw());
+        } else {
+            w.u8(2);
         }
     }
     w.u32(saved.inventories.len() as u32);
@@ -285,9 +290,13 @@ pub fn decode_items_section(bytes: &[u8]) -> Result<SavedItems, String> {
                     .map_err(|e| format!("{what}.visuals[{slot}]: {e}"))?,
             );
         }
-        let taken_by = match r.u8().map_err(|e| format!("{what}: {e}"))? {
-            0 => None,
-            1 => Some(PeerId::new(r.u16().map_err(|e| format!("{what}: {e}"))?)),
+        let (taken, taken_by) = match r.u8().map_err(|e| format!("{what}: {e}"))? {
+            0 => (false, None),
+            1 => (
+                true,
+                Some(PeerId::new(r.u16().map_err(|e| format!("{what}: {e}"))?)),
+            ),
+            2 => (true, None),
             other => return Err(format!("{what}: invalid taken flag {other}")),
         };
         items.push(ServerItem {
@@ -297,6 +306,7 @@ pub fn decode_items_section(bytes: &[u8]) -> Result<SavedItems, String> {
             count,
             position,
             visual_ids,
+            taken,
             taken_by,
         });
     }

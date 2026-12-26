@@ -510,7 +510,9 @@ fn dedicated_save_load_without_grace_drops_players_but_keeps_items() {
         .items()
         .item(demo_key)
         .expect("item restored");
-    assert_eq!(item.taken_by, Some(peer), "taken state persists");
+    // Plan 69 C1: the dropped owner leaves no binding; the item stays taken.
+    assert!(item.taken, "taken state persists");
+    assert_eq!(item.taken_by, None, "dropped owner leaves no binding");
     assert!(
         server2
             .session()

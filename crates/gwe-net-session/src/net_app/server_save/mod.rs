@@ -393,6 +393,12 @@ pub fn validate_items(saved: &SavedItems) -> Result<(), String> {
                 ));
             }
         }
+        if !item.taken && item.taken_by.is_some() {
+            return Err(format!(
+                "{what}: owner peer {} set on an item that is still in the world",
+                item.taken_by.map(|peer| peer.raw()).unwrap_or(0)
+            ));
+        }
     }
     if saved.inventories.len() > MAX_SAVED_PEERS {
         return Err(format!(

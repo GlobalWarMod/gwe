@@ -88,6 +88,7 @@ fn sample_items() -> SavedItems {
                 count: 1,
                 position: [3.0, 0.5, -2.0],
                 visual_ids: vec![11, 12, 13],
+                taken: false,
                 taken_by: None,
             },
             ServerItem {
@@ -97,6 +98,7 @@ fn sample_items() -> SavedItems {
                 count: 30,
                 position: [-4.0, 0.25, 8.0],
                 visual_ids: Vec::new(),
+                taken: true,
                 taken_by: Some(PeerId::new(2)),
             },
         ],

@@ -92,8 +92,20 @@ pub struct ServerItem {
     pub position: [f32; 3],
     /// Static visual ids hidden on the host when the item is picked up.
     pub visual_ids: Vec<u32>,
-    /// Peer that picked the item up (`None` = still in the world).
+    /// Plan 69 C1: the item has been picked up and is no longer in the world, whether or
+    /// not its owner is still present. World availability depends on this flag only.
+    pub taken: bool,
+    /// Live owner of the taken item (`Some(peer)` while that peer remains in the session;
+    /// `None` for an item in the world and for an item whose owner left for good). This
+    /// binding names a current session only, never a freed transport peer id.
     pub taken_by: Option<PeerId>,
+}
+
+impl ServerItem {
+    /// Plan 69 C1: `true` when the item has been picked up (in the world iff `!is_taken`).
+    pub fn is_taken(&self) -> bool {
+        self.taken
+    }
 }
 
 /// Authoritative world items + per-peer inventories of the host.
@@ -117,6 +129,7 @@ impl ServerItems {
                 count: item.count,
                 position: item.position,
                 visual_ids: visuals(item.spawn_id),
+                taken: false,
                 taken_by: None,
             })
             .collect();
@@ -137,6 +150,7 @@ impl ServerItems {
             count,
             position: [sanitize(position[0]), sanitize(position[1]), sanitize(position[2])],
             visual_ids: Vec::new(),
+            taken: false,
             taken_by: None,
         });
         key
@@ -172,8 +186,18 @@ impl ServerItems {
     }
 
     /// Removes a peer's inventory when it leaves the session.
+    ///
+    /// Plan 69 C1: items the departed peer picked up stay taken (out of the world) but
+    /// lose their binding to the freed transport peer id, so a returning or fresh client
+    /// that later reuses the id is not mistaken for their owner.
     pub fn remove_peer(&mut self, peer: PeerId) {
         self.inventories.remove(&peer);
+        for item in &mut self.items {
+            if item.taken_by == Some(peer) {
+                item.taken_by = None;
+                item.taken = true;
+            }
+        }
     }
 
     /// Wave 23C: re-keys a peer's inventory and picked-up item ownership (`old` -> `new`).
@@ -217,9 +241,10 @@ impl ServerItems {
     /// Marks the item with `key` as taken by `peer` and records it in the peer inventory.
     pub fn pickup(&mut self, key: u64, peer: PeerId) -> Option<ServerItem> {
         let item = self.items.iter_mut().find(|item| item.key == key)?;
-        if item.taken_by.is_some() {
+        if item.taken {
             return None;
         }
+        item.taken = true;
         item.taken_by = Some(peer);
         let taken = item.clone();
         let inventory = self.inventories.entry(peer).or_default();
@@ -235,7 +260,7 @@ impl ServerItems {
     pub fn replicated_objects(&self) -> Vec<super::replication::ReplicatedObject> {
         self.items
             .iter()
-            .filter(|item| item.taken_by.is_none())
+            .filter(|item| !item.taken)
             .map(|item| super::replication::ReplicatedObject {
                 key: item.key,
                 kind: KIND_ITEM,
@@ -586,6 +611,24 @@ impl ServerAuthority {
             items: items.items,
             inventories: items.inventories.into_iter().collect(),
         };
+        // Plan 69 C1: records written before the taken-flag split (or left by an owner
+        // that is no longer in the restored session) name a peer id that is not a restored
+        // live/held peer. Such ownership is migrated to "taken, no owner" and the stale
+        // inventory is dropped, so a reused transport id never inherits it.
+        self.items
+            .inventories
+            .retain(|peer, _| self.peers.contains_key(peer));
+        for item in &mut self.items.items {
+            if let Some(owner) = item.taken_by {
+                if !self.peers.contains_key(&owner) {
+                    item.taken_by = None;
+                }
+                item.taken = true;
+            }
+            if !item.taken {
+                item.taken_by = None;
+            }
+        }
         Ok(())
     }
 
@@ -1068,19 +1111,16 @@ impl ServerAuthority {
                 format!("unknown item object {}", intent.target),
             )
         })?;
-        if let Some(owner) = item.taken_by {
-            return Err(IntentRejection::new(
-                IntentRejectCode::Unavailable,
-                if owner == peer {
-                    format!("item '{}' was already picked up", item.section)
-                } else {
-                    format!(
-                        "item '{}' was already picked up by peer {}",
-                        item.section,
-                        owner.raw()
-                    )
-                },
-            ));
+        if item.taken {
+            let reason = match item.taken_by {
+                Some(owner) if owner != peer => format!(
+                    "item '{}' was already picked up by peer {}",
+                    item.section,
+                    owner.raw()
+                ),
+                _ => format!("item '{}' was already picked up", item.section),
+            };
+            return Err(IntentRejection::new(IntentRejectCode::Unavailable, reason));
         }
         let peer_pos = players
             .and_then(|players| players.state_of(peer))
@@ -1217,7 +1257,7 @@ fn target_distance(
                     format!("unknown item key {key}"),
                 )
             })?;
-            if item.taken_by.is_some() {
+            if item.taken {
                 return Err(IntentRejection::new(
                     IntentRejectCode::Unavailable,
                     format!("item '{}' was already picked up", item.section),
@@ -2292,10 +2332,13 @@ mod tests {
         assert!(!live_keys.contains(&key7));
         assert!(live_keys.contains(&key8));
         assert_eq!(auth.stats().pickup, 1);
-        // Peer inventory is dropped when the peer leaves; the item stays taken.
+        // Peer inventory is dropped when the peer leaves; the item stays taken
+        // without a binding to the freed transport id (plan 69 C1).
         auth.peer_left(peer1);
         assert_eq!(auth.items().peer_inventory(peer1), &[]);
-        assert_eq!(auth.items().item(key7).unwrap().taken_by, Some(peer1));
+        let item = auth.items().item(key7).unwrap();
+        assert!(item.taken, "item stays out of the world");
+        assert_eq!(item.taken_by, None, "no owner left in the session");
     }
 
     #[test]
