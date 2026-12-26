@@ -4,12 +4,13 @@
 Runs a matrix of `gwe-headless` configurations (ECS demo bench without
 `--level`, and/or the world sim on a real level), parses the numbers the
 binary prints (`tick time (ms): avg | p50 | p95 | p99 | max | min`, `total: ...`,
-`budget: ...`, `phases (avg ms/tick): ...`, `load: ...`, `counters : ...`)
-plus the optional `--profile metrics --metrics-out <json>` zone dump, and
-aggregates them per (mode, level, agents, threads):
+`budget: ...`, `phases (avg ms/tick): ...`, `load: ...`, `counters : ...`,
+the world-sim `workload : ...` line of plan 53 M3) plus the optional
+`--profile metrics --metrics-out <json>` zone dump, and aggregates them per
+(mode, level, agents, threads):
 
   * per-group mean / min / max / median across repeats (tick avg, p50, p95,
-    max, min, total, ticks/s, budget %, headroom);
+    p99, max, min, total, ticks/s, budget %, headroom);
   * throughput (`ticks/s`, `agents/s` = agents * ticks/s, `us` per agent-tick);
   * scaling vs `--threads 1` (same mode/level/agents): speedup = t(1)/t(T),
     parallel efficiency = speedup / T (T = actual worker-pool thread count
@@ -19,23 +20,88 @@ aggregates them per (mode, level, agents, threads):
     one on a shared machine; a single contaminated repeat skews the mean);
   * Amdahl serial fraction: free 2-parameter OLS of `1/speedup = a + b*T`
     plus a constrained 1-parameter least-squares fit of
-    `1/speedup = s + (1-s)/T` (s, R^2) over the median-based speedups.
+    `1/speedup = s + (1-s)/T` (s, R^2) over the median-based speedups;
+  * world-sim workload counters (plan 53 M3) per repeat (raw) and per group
+    (mean / min / max / median of every field of the `workload : ...` line,
+    plus the derived active-plan share `with_plan / alive * 100`).
 
 `gwe-headless` prints the p99 tick time since plan 51 rec 6 (`TickStats` in
 `crates/gwe-headless/src/main.rs`, nearest-rank percentile of the tick
 samples); `p99_ms` is `null` only for a binary that predates that field.
 
+Workload line (plan 53 M3, `crates/gwe-sim/src/workload.rs`):
+`workload : tick=.. | agents=.. alive=.. online=.. bodies=.. |
+planned_ever=.. with_plan=.. plan_processed=.. plan_backlog=.. plan_age_max=.. |
+nav_waiting=.. nav_age_max=.. nav_processed=.. | in_combat=.. moved=.. |
+unique_agents=.. unique_planned_ever=..` — the state of the *last measured
+tick* of the run. Every field is optional in the parser: an old binary
+without the line, or a truncated line, yields `null` (`None`) for the missing
+fields and never an error; unknown `key=value` tokens are kept as-is. A
+difference between the header (`agents=N`) and the workload line is recorded
+in `workload_mismatch` (informational, the run is not failed).
+
+Steady-state / long-run mode (`--steady`, plan 53 M3/M4)
+--------------------------------------------------------
+The binary prints final aggregates only, so the start window and the steady
+window are measured by *separate process invocations* of
+`gwe-headless --warmup W --ticks <window>` (the tool never edits the crates):
+
+  * one invocation measures the ticks `W+1 .. W+window` (warm-up ticks are
+    simulated by the binary but not timed); the printed `tick time` and
+    `total` lines describe exactly that window, and the `workload` line is the
+    world state after the last measured tick (its printed `tick=` is the
+    0-based index `W+window-1`; a warm-up does not rewind `planned_ever`);
+  * the **start window** is `--warmup 0 --ticks <window>` (ticks `1..window`);
+  * the **steady check** is a pair of adjacent windows `(x, x+window]` and
+    `(x+window, x+2*window]`. The chain stabilises at the end of the second
+    window when, in both windows, the first GOAP pass is complete
+    (`planned_ever >= alive`, `alive > 0`) and the active-plan share
+    `with_plan / alive * 100` differs by at most `--steady-tol` percentage
+    points (default 2.0);
+  * the first pair starts at `--steady-start` (default: the minimum number of
+    ticks of the first GOAP pass, `ceil(agents / plan_budget)` with the plan
+    budget parsed from the binary header, 32 by default — 32 / 157 / 313 ticks
+    for 1000 / 5000 / 10000 agents). After a failed pair the start of the next
+    pair advances by `window, 2*window, 4*window, ...` (geometric probing;
+    `--steady-step N` uses a fixed stride `N` instead), and a final pair ends
+    exactly at `--steady-max-ticks` (default 3600) when that tick is not
+    covered yet; `--steady-min-ticks` raises the limit to
+    `first_pass + 2*window` when that is larger;
+  * after the chain stabilises, one **collection window** of `--steady-collect`
+    ticks (default and minimum 1800, `0` disables it) is measured from
+    `--warmup <steady_at_tick>` — that is the steady-state measurement quoted
+    in the summary (`steady_source: collect`). Without it (or when the chain
+    never stabilised) the summary falls back to the 120-tick detection window
+    and says so (`steady_source: detect` / `null`);
+  * every window invocation is one run record (raw log under `runs/`, fields
+    in `perf_runs.csv` and JSON) and is listed in the window trace of the
+    group (`steady.repeats[].windows`, with its `role`: start / probe /
+    collect). If no pair passes within `--steady-max-ticks`, the trace is
+    kept, no collection window is run and the group is marked
+    `steady_reached: false` with a reason — no "stabilized" mark;
+  * repeats are **interleaved**: every repeat of the whole matrix runs before
+    the next repeat starts, so slow drift of a shared machine hits all
+    configurations of one repeat instead of one configuration only;
+  * different warm-ups are different processes. The world is seeded
+    identically, but `WorldSim` is not bit-deterministic on every thread count
+    (plan 53 M1), so windows are comparable in workload and timing, not
+    tick-for-tick identical to one long run.
+
 Outputs (written to `--outdir`, never into the repository unless you ask for
 it): `perf_results.json`, `perf_results.csv` (one row per group),
-`perf_runs.csv` (one row per process run), `perf_table.md` (Markdown tables),
-plus raw `stdout.txt`, `stderr.txt` and `metrics.json` for every run under
-`runs/`.
+`perf_runs.csv` (one row per process run), `perf_windows.csv` (steady mode:
+one row per measured window), `perf_table.md` (Markdown tables), plus raw
+`stdout.txt`, `stderr.txt` and `metrics.json` for every run under `runs/`.
 
 Usage (from the `gwe` repository root):
   python tools/perf_bench.py --quick
   python tools/perf_bench.py --mode world --levels factory,labx8 \\
       --agents 1000,5000,10000 --threads 1,2,4,8,16,0 --ticks 300 --warmup 30 --repeats 2
   python tools/perf_bench.py --mode world --levels factory --flags "--alife --combat"
+  python tools/perf_bench.py --mode world --levels factory,labx8 \\
+      --agents 1000,10000 --threads 1,24 --repeats 2 --steady \\
+      --steady-window 120 --steady-max-ticks 3600 --steady-collect 1800
+  python tools/perf_bench.py --from-json $PI_SCRATCH_DIR/perf-bench/perf_results.json
 
 Default `--outdir`: `$PI_SCRATCH_DIR/perf-bench` when the environment variable
 is set, otherwise `./perf_out` (relative to the current directory). Standard
@@ -96,8 +162,43 @@ RE_ZONE_ROW = re.compile(
 )
 RE_NAV_PATH = re.compile(r"^nav-path\s*:\s*(.+)$")
 RE_GOAP = re.compile(r"^goap\s*:\s*(.+)$")
+# `workload : tick=.. | agents=.. alive=.. ...` (plan 53 M3, crates/gwe-headless
+# main.rs `println!`; crates/gwe-sim/src/workload.rs). Optional for old binaries.
+RE_WORKLOAD = re.compile(r"^workload\s*:\s*(.+)$")
+RE_PLAN_BUDGET = re.compile(r"plan budget\s+(\d+)\s+plans\s*/\s*(\d+)\s*us per tick")
+RE_NAV_BUDGET = re.compile(r"nav budget\s+(\d+)\s+paths\s*/\s*(\d+)\s*us per tick")
 
 NUM_RE = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?$")
+
+# Fields of the `workload : ...` line, in print order (plan 53 M3).
+WORKLOAD_FIELDS = (
+    "tick",
+    "agents",
+    "alive",
+    "online",
+    "bodies",
+    "planned_ever",
+    "with_plan",
+    "plan_processed",
+    "plan_backlog",
+    "plan_age_max",
+    "nav_waiting",
+    "nav_age_max",
+    "nav_processed",
+    "in_combat",
+    "moved",
+    "unique_agents",
+    "unique_planned_ever",
+)
+
+# Defaults of the steady-state protocol (plan 53 M3/M4).
+STEADY_DEFAULT_WINDOW = 120
+STEADY_MIN_WINDOW = 120
+STEADY_DEFAULT_MAX_TICKS = 3600
+STEADY_DEFAULT_TOL_PCT = 2.0
+STEADY_DEFAULT_COLLECT = 1800
+STEADY_MIN_COLLECT = 1800
+DEFAULT_PLAN_BUDGET = 32
 
 
 # --------------------------------------------------------------------------- #
@@ -219,6 +320,89 @@ def parse_phase_line(payload):
     return out
 
 
+def parse_kv_line(payload):
+    """`tick=5 | agents=1000 alive=998 ...` -> {key: int|float}.
+
+    Groups separated by `|` are optional; every `key=value` token whose value
+    is numeric is kept, anything else is ignored (never raises)."""
+    out = {}
+    for chunk in str(payload).split("|"):
+        for token in chunk.split():
+            if "=" not in token:
+                continue
+            key, value = token.split("=", 1)
+            if NUM_RE.match(value):
+                out[key] = float(value) if "." in value else int(value)
+    return out
+
+
+def normalize_workload(raw):
+    """All WORKLOAD_FIELDS keys present, `None` for a field the binary did not
+    print (old log or truncated line); unknown extra keys are kept."""
+    raw = raw or {}
+    out = {}
+    for field in WORKLOAD_FIELDS:
+        out[field] = raw.get(field)
+    for key, value in raw.items():
+        if key not in out:
+            out[key] = value
+    return out
+
+
+def active_plan_share_pct(workload):
+    """`with_plan / alive * 100` (falls back to `agents` when `alive` is 0 or
+    absent); `None` when the workload line or the numbers are missing."""
+    if not workload:
+        return None
+    with_plan = workload.get("with_plan")
+    if with_plan is None:
+        return None
+    denom = workload.get("alive")
+    if not denom:
+        denom = workload.get("agents")
+    if not denom:
+        return None
+    return float(with_plan) / float(denom) * 100.0
+
+
+def first_pass_complete(workload):
+    """True when every live agent already had a planning attempt
+    (`planned_ever >= alive > 0`); `None` when the workload line is missing."""
+    if not workload:
+        return None
+    planned = workload.get("planned_ever")
+    alive = workload.get("alive")
+    if planned is None or alive is None:
+        return None
+    return bool(alive > 0 and planned >= alive)
+
+
+def workload_mismatch(header, workload):
+    """Consistency notes between the run header and the workload line (plan 53
+    M4: fixture with mismatched load). Informational, never fails a run."""
+    notes = []
+    if not header or not workload:
+        return notes
+    agents = header.get("agents")
+    wl_agents = workload.get("agents")
+    if agents is not None and wl_agents is not None and wl_agents != agents:
+        notes.append("workload agents={} differs from header agents={}".format(wl_agents, agents))
+    if agents is not None:
+        for field in ("alive", "online", "bodies", "unique_agents"):
+            value = workload.get(field)
+            if value is not None and value > agents:
+                notes.append("workload {}={} > header agents={}".format(field, value, agents))
+    alive, online, bodies = workload.get("alive"), workload.get("online"), workload.get("bodies")
+    if alive is not None and online is not None and online > alive:
+        notes.append("workload online={} > alive={}".format(online, alive))
+    if alive is not None and bodies is not None and bodies > alive:
+        notes.append("workload bodies={} > alive={}".format(bodies, alive))
+    with_plan, planned_ever = workload.get("with_plan"), workload.get("planned_ever")
+    if with_plan is not None and planned_ever is not None and with_plan > planned_ever:
+        notes.append("workload with_plan={} > planned_ever={}".format(with_plan, planned_ever))
+    return notes
+
+
 def parse_stdout(text):
     """Extracts the numbers `gwe-headless` prints (see module docstring)."""
     info = {
@@ -231,6 +415,7 @@ def parse_stdout(text):
         "load": {},
         "spawn": {},
         "counters": {},
+        "workload": {},
         "stdout_zones": [],
     }
     zones_section = False
@@ -246,7 +431,19 @@ def parse_stdout(text):
                     "ticks": int(m.group(3)),
                     "hz": int(m.group(4)),
                     "pool_threads": int(m.group(5)),
+                    "plan_budget": None,
+                    "plan_budget_us": None,
+                    "nav_budget": None,
+                    "nav_budget_us": None,
                 }
+                pb = RE_PLAN_BUDGET.search(line)
+                if pb:
+                    info["header"]["plan_budget"] = int(pb.group(1))
+                    info["header"]["plan_budget_us"] = int(pb.group(2))
+                nb = RE_NAV_BUDGET.search(line)
+                if nb:
+                    info["header"]["nav_budget"] = int(nb.group(1))
+                    info["header"]["nav_budget_us"] = int(nb.group(2))
             continue
         if line.startswith("gwe-headless: "):
             m = RE_DEMO_HEADER.search(line)
@@ -336,6 +533,10 @@ def parse_stdout(text):
                     counters[key] = float(value) if "." in value else int(value)
             info["counters"] = counters
             continue
+        m = RE_WORKLOAD.match(line)
+        if m:
+            info["workload"] = parse_kv_line(m.group(1))
+            continue
         if line.startswith("CPU zones"):
             zones_section = True
             continue
@@ -414,10 +615,19 @@ def build_command(binary, root, mode, level, agents, threads, ticks, warmup, pro
     return cmd
 
 
-def run_one(cfg, mode, level, agents, threads, repeat, outdir, logical_cores):
+def run_one(cfg, mode, level, agents, threads, repeat, outdir, logical_cores,
+            warmup=None, ticks=None, window_from=None, tag_suffix=None, role=None):
+    if warmup is None:
+        warmup = cfg["warmup"]
+    if ticks is None:
+        ticks = cfg["ticks"]
     tag = "{}_{}_a{}_t{}_r{}".format(
         mode, safe_name(level or "demo"), agents, threads, repeat
     )
+    if window_from is not None:
+        tag += "_w{}".format(window_from)
+    if tag_suffix:
+        tag += "_{}".format(tag_suffix)
     run_dir = os.path.join(outdir, "runs", tag)
     os.makedirs(run_dir, exist_ok=True)
     metrics_path = os.path.join(run_dir, "metrics.json")
@@ -429,8 +639,8 @@ def run_one(cfg, mode, level, agents, threads, repeat, outdir, logical_cores):
         level,
         agents,
         threads,
-        cfg["ticks"],
-        cfg["warmup"],
+        ticks,
+        warmup,
         cfg["profile"],
         metrics_path if use_metrics_json else None,
         cfg["extra_flags"],
@@ -448,6 +658,10 @@ def run_one(cfg, mode, level, agents, threads, repeat, outdir, logical_cores):
         "threads": threads,
         "threads_label": "all logical cores" if threads == 0 else str(threads),
         "repeat": repeat,
+        "warmup": warmup,
+        "ticks": ticks,
+        "window": {"from": window_from, "to": window_from + ticks} if window_from is not None else None,
+        "role": role,
         "cmd": cmd,
         "started": datetime.datetime.now().isoformat(timespec="seconds"),
         "ok": False,
@@ -462,6 +676,8 @@ def run_one(cfg, mode, level, agents, threads, repeat, outdir, logical_cores):
         "combat_phases": {},
         "load": {},
         "counters": {},
+        "workload": {},
+        "workload_mismatch": [],
         "zones": [],
         "files": {
             "dir": os.path.relpath(run_dir, outdir),
@@ -519,10 +735,12 @@ def run_one(cfg, mode, level, agents, threads, repeat, outdir, logical_cores):
     record["combat_phases"] = parsed["combat_phases"]
     record["load"] = parsed["load"]
     record["counters"] = parsed["counters"]
+    record["workload"] = normalize_workload(parsed["workload"])
     header = parsed["header"]
     if header:
         record["pool_threads"] = header.get("pool_threads")
         record["header"] = header
+        record["workload_mismatch"] = workload_mismatch(header, parsed["workload"])
 
     zones = None
     if use_metrics_json and os.path.isfile(metrics_path):
@@ -563,6 +781,10 @@ def aggregate(runs):
     buckets = {}
     order = []
     for rec in runs:
+        if rec.get("window"):
+            # steady-mode windows are single measurements, not repeats of a
+            # config: they are aggregated by compute_steady() instead.
+            continue
         key = group_key(rec)
         if key not in buckets:
             buckets[key] = []
@@ -592,6 +814,7 @@ def aggregate(runs):
             "phases": {},
             "combat_phases": {},
             "load": {},
+            "workload": {},
             "throughput": {},
             "zones": {},
         }
@@ -621,6 +844,22 @@ def aggregate(runs):
             group["budget"][field] = agg(field, "budget", digits=2)
         group["load"]["total_ms"] = agg("total_ms", "load", digits=2)
         group["load"]["spawn_ms"] = agg("spawn_ms", "load", digits=2)
+
+        for field in WORKLOAD_FIELDS:
+            group["workload"][field] = agg(field, "workload", digits=2)
+        shares = [active_plan_share_pct(r.get("workload")) for r in ok]
+        shares = [v for v in shares if v is not None]
+        if shares:
+            group["workload"]["active_plan_share_pct"] = {
+                "mean": rnd(mean(shares), 2),
+                "min": rnd(min(shares), 2),
+                "max": rnd(max(shares), 2),
+                "median": rnd(median(shares), 2),
+                "n": len(shares),
+                "values": [rnd(v, 2) for v in shares],
+            }
+        else:
+            group["workload"]["active_plan_share_pct"] = None
 
         phase_names = []
         for r in ok:
@@ -812,6 +1051,301 @@ def compute_scaling(groups):
                 amdahl.append(fit)
     return scaling_rows, amdahl
 
+# --------------------------------------------------------------------------- #
+# steady-state protocol (plan 53 M3/M4)
+# --------------------------------------------------------------------------- #
+
+
+def steady_schedule(first_pass, window, max_ticks, start=None, step=None):
+    """Pairs of adjacent windows to probe for the steady state (plan 53 M4).
+
+    One pair is two adjacent measured windows `(x, x+window]` and
+    `(x+window, x+2*window]`, i.e. `--warmup x --ticks window` and
+    `--warmup x+window --ticks window`. `x` of the first pair is `start`
+    (default `first_pass` = the minimum number of ticks of the first GOAP pass,
+    `ceil(agents / plan_budget)`). After a failed pair `x` advances
+    geometrically by `window, 2*window, 4*window, ...`; `step` uses a fixed
+    stride instead. A final pair ends exactly at `max_ticks` when that tick is
+    not covered yet. Returns a list of `(a_warmup, b_warmup)` pairs.
+    """
+    if window < 1 or max_ticks < 2 * window:
+        return []
+    x0 = int(first_pass if start is None else start)
+    pairs = []
+    x = x0
+    k = 0
+    while x + 2 * window <= max_ticks:
+        pairs.append((x, x + window))
+        if step:
+            x += int(step)
+        else:
+            x = x0 + window * ((1 << (k + 1)) - 1)
+        k += 1
+    last_end = pairs[-1][0] + 2 * window if pairs else None
+    if last_end != max_ticks:
+        a = max_ticks - 2 * window
+        if a >= 0 and a not in [p[0] for p in pairs]:
+            pairs.append((a, a + window))
+    return pairs
+
+
+def window_metrics(rec):
+    """Flat metrics of one measured window (steady mode): tick statistics of
+    ticks `window.from+1 .. window.to` plus the workload counters printed for
+    the last measured tick (`window.to`)."""
+    tick = rec.get("tick") or {}
+    total = rec.get("total") or {}
+    wl = rec.get("workload") or {}
+    window = rec.get("window") or {}
+    out = {
+        "role": rec.get("role"),
+        "tick_from": window.get("from"),
+        "tick_to": window.get("to"),
+        "ticks": rec.get("ticks"),
+        "warmup": rec.get("warmup"),
+        "tick_avg_ms": tick.get("avg_ms"),
+        "tick_p50_ms": tick.get("p50_ms"),
+        "tick_p95_ms": tick.get("p95_ms"),
+        "tick_p99_ms": tick.get("p99_ms"),
+        "tick_max_ms": tick.get("max_ms"),
+        "tick_min_ms": tick.get("min_ms"),
+        "total_ms": total.get("total_ms"),
+        "ticks_per_s": total.get("ticks_per_s"),
+        "active_plan_share_pct": rnd(active_plan_share_pct(wl), 2),
+        "first_pass_complete": first_pass_complete(wl),
+        "workload_mismatch": list(rec.get("workload_mismatch") or []),
+        "stdout": (rec.get("files") or {}).get("stdout"),
+    }
+    for field in WORKLOAD_FIELDS:
+        out[field] = wl.get(field)
+    return out
+
+
+def evaluate_steady(windows, tol_pct):
+    """Selects the start and steady windows of one chain (plan 53 M4).
+
+    `windows`: window dicts (see `window_metrics`) of one repeat in tick order.
+    Windows with `role == "collect"` (the long measurement taken after the
+    chain stabilised) never take part in the pairing: they start exactly at
+    the end of the detection window, so pairing them would be meaningless.
+    The window with `tick_from == 0` is the start window. The chain stabilises
+    at the end of the second window of the first adjacent pair
+    (`a.tick_to == b.tick_from`) where the first GOAP pass is complete in both
+    windows (`planned_ever >= alive > 0`) and the active-plan share
+    (`with_plan / alive * 100`) differs by at most `tol_pct` percentage points.
+    `start_index` / `steady_index` index the probe windows only (no collect
+    windows). Pure function of the window records — no binary needed
+    (self-test)."""
+    result = {
+        "steady_reached": False,
+        "steady_at_tick": None,
+        "reason": None,
+        "start_index": None,
+        "steady_index": None,
+        "pairs": [],
+    }
+    windows = [w for w in (windows or []) if w.get("role") != "collect"]
+    if not windows:
+        result["reason"] = "no windows measured"
+        return result
+    start_index = next((i for i, w in enumerate(windows) if w.get("tick_from") == 0), None)
+    if start_index is None:
+        result["reason"] = "no start window (tick_from=0)"
+        return result
+    result["start_index"] = start_index
+    order = [start_index] + [i for i in range(len(windows)) if i != start_index]
+    for pos in range(1, len(order)):
+        i, j = order[pos - 1], order[pos]
+        a, b = windows[i], windows[j]
+        entry = {
+            "a_from": a.get("tick_from"),
+            "a_to": a.get("tick_to"),
+            "b_from": b.get("tick_from"),
+            "b_to": b.get("tick_to"),
+            "adjacent": a.get("tick_to") == b.get("tick_from"),
+            "share_a_pct": rnd(active_plan_share_pct(a), 2),
+            "share_b_pct": rnd(active_plan_share_pct(b), 2),
+            "diff_pct": None,
+            "first_pass_a": first_pass_complete(a),
+            "first_pass_b": first_pass_complete(b),
+            "ok": False,
+            "note": "",
+        }
+        if not entry["adjacent"]:
+            entry["note"] = "not adjacent (gap {} ticks)".format(
+                (b.get("tick_from") or 0) - (a.get("tick_to") or 0))
+        elif not (entry["first_pass_a"] and entry["first_pass_b"]):
+            entry["note"] = "first GOAP pass incomplete (planned_ever {} -> {})".format(
+                a.get("planned_ever"), b.get("planned_ever"))
+        elif entry["share_a_pct"] is None or entry["share_b_pct"] is None:
+            entry["note"] = "no workload line"
+        else:
+            entry["diff_pct"] = rnd(entry["share_b_pct"] - entry["share_a_pct"], 2)
+            if abs(entry["share_b_pct"] - entry["share_a_pct"]) <= tol_pct:
+                entry["ok"] = True
+            else:
+                entry["note"] = "|Δshare| {} p.p. > {} p.p.".format(abs(entry["diff_pct"]), tol_pct)
+        result["pairs"].append(entry)
+        if entry["ok"]:
+            result["steady_reached"] = True
+            result["steady_at_tick"] = b.get("tick_to")
+            result["steady_index"] = j
+            break
+    if not result["steady_reached"]:
+        last = result["pairs"][-1] if result["pairs"] else None
+        if last is None:
+            result["reason"] = "only the start window was measured"
+        else:
+            result["reason"] = (
+                "no adjacent pair met |Δshare| <= {} p.p. with the first GOAP pass complete "
+                "up to tick {}: last pair {}-{} vs {}-{}: {}".format(
+                    tol_pct,
+                    last["b_to"],
+                    last["a_from"],
+                    last["a_to"],
+                    last["b_from"],
+                    last["b_to"],
+                    last["note"] or "|Δshare| {} p.p.".format(last["diff_pct"]),
+                )
+            )
+    return result
+
+
+def window_delta(start, steady):
+    """Steady minus start for the fields quoted in the summary (None if a
+    window is missing or a field is absent)."""
+    if not start or not steady:
+        return None
+    keys = (
+        "tick_avg_ms", "tick_p95_ms", "tick_p99_ms", "tick_max_ms", "active_plan_share_pct",
+        "planned_ever", "with_plan", "plan_backlog", "plan_age_max", "nav_waiting",
+        "nav_age_max", "in_combat", "moved",
+    )
+    out = {}
+    for key in keys:
+        a, b = start.get(key), steady.get(key)
+        out[key] = None if (a is None or b is None) else rnd(float(b) - float(a), 3)
+    return out
+
+
+def _mean_field(windows, field):
+    vals = [w.get(field) for w in windows if w.get(field) is not None]
+    if not vals:
+        return None
+    return rnd(mean(vals), 4)
+
+
+def _mean_window(windows):
+    if not windows:
+        return None
+    fields = (
+        "tick_from", "tick_to", "ticks", "tick_avg_ms", "tick_p50_ms", "tick_p95_ms",
+        "tick_p99_ms", "tick_max_ms", "tick_min_ms", "total_ms", "ticks_per_s",
+        "active_plan_share_pct",
+    ) + WORKLOAD_FIELDS
+    out = {field: _mean_field(windows, field) for field in fields}
+    out["repeats"] = len(windows)
+    return out
+
+
+def compute_steady(runs, steady_cfg):
+    """Steady-state summary per (mode, level, agents, threads) from the window
+    runs. `steady_cfg` is `meta["steady"]`; everything else is derived from
+    the run records, so `--from-json` reproduces the same summary."""
+    cfg = steady_cfg or {}
+    window = cfg.get("window") or STEADY_DEFAULT_WINDOW
+    tol_pct = cfg.get("tol_pct")
+    if tol_pct is None:
+        tol_pct = STEADY_DEFAULT_TOL_PCT
+    max_ticks = cfg.get("max_ticks") or STEADY_DEFAULT_MAX_TICKS
+    buckets = {}
+    order = []
+    for rec in runs:
+        if not rec.get("window"):
+            continue
+        key = group_key(rec)
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(rec)
+    groups = []
+    for key in order:
+        recs = buckets[key]
+        mode, level, agents, threads = key
+        by_repeat = {}
+        for rec in recs:
+            by_repeat.setdefault(rec.get("repeat", 0), []).append(rec)
+        repeat_entries = []
+        for repeat in sorted(by_repeat):
+            chain = sorted(by_repeat[repeat], key=lambda r: (r["window"]["from"], r["window"]["to"]))
+            windows = [window_metrics(r) for r in chain]
+            # The collection window is measured after the chain stabilised and
+            # is never part of the pairing (see evaluate_steady).
+            probe = [w for w in windows if w.get("role") != "collect"]
+            collect = next((w for w in windows if w.get("role") == "collect"), None)
+            evalres = evaluate_steady(probe, tol_pct)
+            start = probe[evalres["start_index"]] if evalres["start_index"] is not None else None
+            detect = probe[evalres["steady_index"]] if evalres["steady_index"] is not None else None
+            steady, source = None, None
+            if evalres["steady_reached"]:
+                if collect is not None:
+                    steady, source = collect, "collect"
+                elif detect is not None:
+                    steady, source = detect, "detect"
+            repeat_entries.append({
+                "repeat": repeat,
+                "ok": all(r.get("ok") for r in chain),
+                "errors": [r.get("error") for r in chain if r.get("error")],
+                "steady_reached": evalres["steady_reached"],
+                "steady_at_tick": evalres["steady_at_tick"],
+                "reason": evalres["reason"],
+                "pairs": evalres["pairs"],
+                "start": start,
+                "steady_detect": detect,
+                "steady_collect": collect,
+                "steady": steady,
+                "steady_source": source,
+                "delta": window_delta(start, steady),
+                "windows": windows,
+            })
+        reached = bool(repeat_entries) and all(r["steady_reached"] for r in repeat_entries)
+        at_ticks = [r["steady_at_tick"] for r in repeat_entries if r["steady_at_tick"] is not None]
+        if not reached:
+            group_source = None
+        elif all(r["steady_source"] == "collect" for r in repeat_entries):
+            group_source = "collect"
+        else:
+            group_source = "detect"
+        plan_budget = next(
+            (p for p in ((r.get("header") or {}).get("plan_budget") for r in recs) if p),
+            None,
+        ) or cfg.get("plan_budget") or DEFAULT_PLAN_BUDGET
+        group = {
+            "mode": mode,
+            "level": level,
+            "agents": agents,
+            "threads": threads,
+            "threads_label": "all logical cores" if threads == 0 else str(threads),
+            "window": window,
+            "max_ticks": max_ticks,
+            "tol_pct": tol_pct,
+            "collect_ticks": cfg.get("collect"),
+            "plan_budget": plan_budget,
+            "first_pass_min_ticks": -(-int(agents) // int(plan_budget)) if plan_budget else None,
+            "repeats": repeat_entries,
+            "steady_reached": reached,
+            "steady_at_tick": max(at_ticks) if (reached and at_ticks) else None,
+            "steady_source": group_source,
+            "reasons": [r["reason"] for r in repeat_entries if r["reason"]],
+            "start": _mean_window([r["start"] for r in repeat_entries if r["start"]]),
+            "steady": _mean_window([r["steady"] for r in repeat_entries if r["steady"]]) if reached else None,
+            "steady_detect": _mean_window([r["steady_detect"] for r in repeat_entries if r["steady_detect"]]),
+            "steady_collect": _mean_window([r["steady_collect"] for r in repeat_entries if r["steady_collect"]]),
+        }
+        group["delta"] = window_delta(group["start"], group["steady"])
+        groups.append(group)
+    return groups
+
 
 # --------------------------------------------------------------------------- #
 # reporting
@@ -829,7 +1363,7 @@ def group_sort_key(g):
     return (g["mode"], g["level"] or "", g["agents"], g["threads"])
 
 
-def build_markdown(meta, groups, scaling_rows, amdahl, failures):
+def build_markdown(meta, groups, scaling_rows, amdahl, failures, steady_groups=None):
     lines = []
     lines.append("# gwe-headless scaling benchmark")
     lines.append("")
@@ -842,6 +1376,19 @@ def build_markdown(meta, groups, scaling_rows, amdahl, failures):
     lines.append("- ticks {} | warmup {} | repeats {} | profile `{}` | extra flags `{}`".format(
         meta["ticks"], meta["warmup"], meta["repeats"], meta["profile"], " ".join(meta.get("extra_flags") or []) or "—"))
     lines.append("- `--threads 0` = all logical cores ({} on this host); `T` in the scaling tables is the worker-pool thread count reported by the binary".format(meta.get("logical_cores")))
+    steady_cfg = meta.get("steady") or {}
+    if steady_cfg.get("enabled"):
+        lines.append("- steady mode: window {} ticks | search up to tick {} | tol {} p.p. | start {} | step {} | min-ticks {} | plan budget fallback {} | collect {} ticks".format(
+            steady_cfg.get("window"), steady_cfg.get("max_ticks"), steady_cfg.get("tol_pct"),
+            steady_cfg.get("start") if steady_cfg.get("start") is not None else "first GOAP pass",
+            steady_cfg.get("step") if steady_cfg.get("step") is not None else "geometric (window, 2*window, ...)",
+            "on" if steady_cfg.get("min_ticks") else "off", steady_cfg.get("plan_budget"),
+            steady_cfg.get("collect") if steady_cfg.get("collect") else "off"))
+        lines.append("")
+        lines.append("**Steady mode (`--steady`)**: sections 1–5 are empty on purpose — each measured window is one "
+                     "process invocation (`--warmup W --ticks <window>`), not a repeat of one config. Start/steady "
+                     "windows, the window trace and the workload counters are in §7–§8. Repeats are interleaved "
+                     "(the whole matrix runs once per repeat).")
     lines.append("")
 
     lines.append("## 1. Per-config aggregate (mean / min / max across repeats)")
@@ -1023,6 +1570,140 @@ def build_markdown(meta, groups, scaling_rows, amdahl, failures):
     else:
         lines.append("None — every run exited 0 and printed a tick-time line.")
     lines.append("")
+
+    workload_groups = [g for g in sorted(groups, key=group_sort_key) if g.get("workload")]
+    if workload_groups:
+        lines.append("## 7. Workload counters (world sim, mean across repeats, plan 53 M3)")
+        lines.append("")
+
+        def wcell(wl, field, digits=1):
+            entry = wl.get(field)
+            if not entry:
+                return "—"
+            if entry["n"] > 1 and entry["min"] != entry["max"]:
+                return "{} [{}–{}]".format(fmt(entry["mean"], digits), fmt(entry["min"], digits), fmt(entry["max"], digits))
+            return fmt(entry["mean"], digits)
+
+        rows = []
+        for g in workload_groups:
+            wl = g["workload"]
+            rows.append([
+                g["level"] or "—", g["agents"], g["threads_label"],
+                wcell(wl, "agents", 0), wcell(wl, "alive", 0), wcell(wl, "online", 0), wcell(wl, "bodies", 0),
+                wcell(wl, "planned_ever", 0), wcell(wl, "with_plan", 0), wcell(wl, "plan_processed", 1),
+                wcell(wl, "plan_backlog", 0), wcell(wl, "plan_age_max", 0),
+                wcell(wl, "nav_waiting", 0), wcell(wl, "nav_age_max", 0), wcell(wl, "nav_processed", 1),
+                wcell(wl, "in_combat", 0), wcell(wl, "moved", 0), wcell(wl, "active_plan_share_pct", 1),
+            ])
+        lines.append(md_table(
+            ["level", "agents", "threads", "agents", "alive", "online", "bodies", "planned_ever",
+             "with_plan", "plan_processed", "plan_backlog", "plan_age_max", "nav_waiting", "nav_age_max",
+             "nav_processed", "in_combat", "moved", "active-plan share %"], rows))
+        lines.append("")
+        lines.append("`workload : ...` describes the **last measured tick** of a run (plan 53 M3); values are means "
+                     "over repeats (range in brackets when repeats differ). `active-plan share %` = "
+                     "`with_plan / alive * 100`. `—` = no workload line (old binary or demo mode).")
+        lines.append("")
+
+    if steady_groups:
+        lines.append("## 8. Steady-state windows (`--steady`, plan 53 M3/M4)")
+        lines.append("")
+        lines.append("Each window is a separate `gwe-headless --warmup W --ticks <window>` process: the tick lines cover "
+                     "ticks `W+1..W+window` and the `workload` line is the world state after the last measured "
+                     "tick (`tick=` printed 0-based, `W+window-1`). Steady "
+                     "condition: an adjacent pair `(x, x+window]` / `(x+window, x+2*window]` in which the first GOAP "
+                     "pass is complete (`planned_ever >= alive > 0`) in both windows and "
+                     "`|Δ active-plan share| <= tol` percentage points.")
+        lines.append("")
+        lines.append("### 8.1 Start vs steady window (tick time)")
+        lines.append("")
+        rows = []
+        for g in sorted(steady_groups, key=group_sort_key):
+            for r in g["repeats"]:
+                s, st, d = r.get("start") or {}, r.get("steady") or {}, r.get("delta") or {}
+                rows.append([
+                    g["level"] or "—", g["agents"], g["threads_label"], r["repeat"],
+                    "yes" if r["steady_reached"] else "no",
+                    r["steady_at_tick"] if r["steady_at_tick"] is not None else "—",
+                    "{}..{}".format(s.get("tick_from"), s.get("tick_to")) if s else "—",
+                    fmt(s.get("tick_avg_ms"), 3), fmt(s.get("tick_p95_ms"), 3), fmt(s.get("tick_p99_ms"), 3), fmt(s.get("tick_max_ms"), 3),
+                    r.get("steady_source") or "—",
+                    "{}..{} ({} ticks)".format(st.get("tick_from"), st.get("tick_to"), st.get("ticks")) if st else "—",
+                    fmt(st.get("tick_avg_ms"), 3), fmt(st.get("tick_p95_ms"), 3), fmt(st.get("tick_p99_ms"), 3), fmt(st.get("tick_max_ms"), 3),
+                    fmt(d.get("tick_avg_ms"), 3), fmt(d.get("tick_p99_ms"), 3),
+                ])
+        lines.append(md_table(
+            ["level", "agents", "threads", "rep", "steady reached", "steady at tick", "start window",
+             "start avg ms", "start p95 ms", "start p99 ms", "start max ms", "steady source", "steady window",
+             "steady avg ms", "steady p95 ms", "steady p99 ms", "steady max ms", "Δ avg ms", "Δ p99 ms"], rows))
+        lines.append("")
+        lines.append("`steady source` = `collect` (the `--steady-collect` window measured after stabilisation — the "
+                     "number to quote) or `detect` (only the short detection window: `--steady-collect 0`); "
+                     "`—` = the chain never stabilised.")
+        lines.append("")
+        reasons = []
+        for g in sorted(steady_groups, key=group_sort_key):
+            for r in g["repeats"]:
+                if not r["steady_reached"] and r.get("reason"):
+                    reasons.append("- `{}` agents {} threads {} rep {}: {}".format(
+                        g["level"] or "—", g["agents"], g["threads_label"], r["repeat"], r["reason"]))
+        if reasons:
+            lines.append("Steady state **not reached** (trace kept, no stabilization mark):")
+            lines.append("")
+            lines.extend(reasons)
+            lines.append("")
+        lines.append("### 8.2 Start vs steady window (workload counters)")
+        lines.append("")
+        rows = []
+        for g in sorted(steady_groups, key=group_sort_key):
+            for r in g["repeats"]:
+                for phase in ("start", "steady"):
+                    w = r.get(phase)
+                    if not w:
+                        continue
+                    rows.append([
+                        g["level"] or "—", g["agents"], g["threads_label"], r["repeat"], phase,
+                        "{}..{}".format(w.get("tick_from"), w.get("tick_to")),
+                        fmt(w.get("agents"), 0), fmt(w.get("alive"), 0), fmt(w.get("online"), 0), fmt(w.get("bodies"), 0),
+                        fmt(w.get("planned_ever"), 0), fmt(w.get("with_plan"), 0), fmt(w.get("plan_processed"), 1),
+                        fmt(w.get("plan_backlog"), 0), fmt(w.get("plan_age_max"), 0),
+                        fmt(w.get("nav_waiting"), 0), fmt(w.get("nav_age_max"), 0), fmt(w.get("nav_processed"), 1),
+                        fmt(w.get("in_combat"), 0), fmt(w.get("moved"), 0), fmt(w.get("active_plan_share_pct"), 2),
+                    ])
+        lines.append(md_table(
+            ["level", "agents", "threads", "rep", "phase", "window", "agents", "alive", "online", "bodies",
+             "planned_ever", "with_plan", "plan_processed", "plan_backlog", "plan_age_max",
+             "nav_waiting", "nav_age_max", "nav_processed", "in_combat", "moved", "active-plan share %"], rows))
+        lines.append("")
+        lines.append("### 8.3 Window trace")
+        lines.append("")
+        rows = []
+        for g in sorted(steady_groups, key=group_sort_key):
+            for r in g["repeats"]:
+                pair_map = {(p["b_from"], p["b_to"]): p for p in r.get("pairs") or []}
+                for w in r.get("windows") or []:
+                    p = pair_map.get((w.get("tick_from"), w.get("tick_to")))
+                    if w.get("role") == "collect":
+                        verdict = "collect: steady measurement ({} ticks)".format(w.get("ticks"))
+                    elif p is None:
+                        verdict = "—"
+                    elif p["ok"]:
+                        verdict = "ok: |Δshare| {} p.p.".format(abs(p["diff_pct"]))
+                    else:
+                        verdict = p["note"]
+                    rows.append([
+                        g["level"] or "—", g["agents"], g["threads_label"], r["repeat"],
+                        w.get("role") or "—", w.get("tick_from"), w.get("tick_to"),
+                        fmt(w.get("tick_avg_ms"), 3), fmt(w.get("tick_p95_ms"), 3), fmt(w.get("tick_p99_ms"), 3), fmt(w.get("tick_max_ms"), 3),
+                        fmt(w.get("planned_ever"), 0), fmt(w.get("with_plan"), 0), fmt(w.get("alive"), 0),
+                        fmt(w.get("active_plan_share_pct"), 2), fmt(w.get("moved"), 0),
+                        "yes" if w.get("first_pass_complete") else "no",
+                        verdict,
+                    ])
+        lines.append(md_table(
+            ["level", "agents", "threads", "rep", "role", "tick from", "tick to", "avg ms", "p95 ms", "p99 ms", "max ms",
+             "planned_ever", "with_plan", "alive", "active-plan share %", "moved", "first pass", "pair verdict"], rows))
+        lines.append("")
     return "\n".join(lines) + "\n"
 
 
@@ -1035,7 +1716,7 @@ CSV_COLUMNS = [
     "load_total_ms_mean", "speedup_vs_1", "efficiency", "speedup_median_vs_1", "efficiency_median",
     "speedup_min_vs_1", "efficiency_min", "overhead_ms_vs_1", "overhead_pct_vs_1",
     "overhead_ms_min_vs_1", "overhead_pct_min_vs_1",
-]
+] + ["wl_" + field + "_mean" for field in WORKLOAD_FIELDS] + ["wl_active_plan_share_pct_mean"]
 
 
 def write_csv(path, groups, scaling_rows):
@@ -1047,6 +1728,7 @@ def write_csv(path, groups, scaling_rows):
         writer.writerow(CSV_COLUMNS)
         for g in sorted(groups, key=group_sort_key):
             tick, total, budget = g["tick"], g["total"], g["budget"]
+            wl = g.get("workload") or {}
             sc = scaling_index.get((g["mode"], g["level"], g["agents"], g["threads"]), {})
 
             def m(sub, field):
@@ -1054,7 +1736,7 @@ def write_csv(path, groups, scaling_rows):
                 return entry["mean"] if entry else ""
 
 
-            writer.writerow([
+            row = [
                 g["mode"], g["level"] or "", g["agents"], g["threads"], g["threads_label"],
                 g["pool_threads"] if g["pool_threads"] is not None else "",
                 g["repeats"], g["ok_runs"], g["failed_runs"],
@@ -1072,13 +1754,19 @@ def write_csv(path, groups, scaling_rows):
                 sc.get("speedup_min_vs_1", ""), sc.get("efficiency_min", ""),
                 sc.get("overhead_ms_vs_1", ""), sc.get("overhead_pct_vs_1", ""),
                 sc.get("overhead_ms_min_vs_1", ""), sc.get("overhead_pct_min_vs_1", ""),
-            ])
+            ]
+            row += [m(wl, field) for field in WORKLOAD_FIELDS]
+            row += [m(wl, "active_plan_share_pct")]
+            writer.writerow(row)
 
 
 RUN_CSV_COLUMNS = [
-    "mode", "level", "agents", "threads", "threads_label", "repeat", "ok", "returncode", "error", "wall_s",
+    "mode", "level", "agents", "threads", "threads_label", "repeat", "warmup", "ticks", "window_from", "window_to",
+    "ok", "returncode", "error", "wall_s",
     "pool_threads", "tick_avg_ms", "tick_p50_ms", "tick_p95_ms", "tick_p99_ms", "tick_max_ms", "tick_min_ms",
-    "total_ms", "ticks_per_s", "budget_avg_pct", "headroom_x", "load_total_ms", "stdout", "stderr", "metrics",
+    "total_ms", "ticks_per_s", "budget_avg_pct", "headroom_x", "load_total_ms",
+] + ["wl_" + field for field in WORKLOAD_FIELDS] + [
+    "wl_active_plan_share_pct", "workload_mismatch", "stdout", "stderr", "metrics",
 ]
 
 
@@ -1088,8 +1776,13 @@ def write_runs_csv(path, runs):
         writer.writerow(RUN_CSV_COLUMNS)
         for r in runs:
             tick, total, budget = r.get("tick", {}), r.get("total", {}), r.get("budget", {})
-            writer.writerow([
+            wl = r.get("workload") or {}
+            window = r.get("window") or {}
+            share = active_plan_share_pct(wl)
+            row = [
                 r["mode"], r["level"] or "", r["agents"], r["threads"], r["threads_label"], r["repeat"],
+                r.get("warmup", ""), r.get("ticks", ""),
+                window.get("from", "") if window else "", window.get("to", "") if window else "",
                 "1" if r["ok"] else "0", r["returncode"] if r["returncode"] is not None else "",
                 r.get("error") or "", rnd(r.get("wall_s"), 3), r.get("pool_threads") or "",
                 tick.get("avg_ms", ""), tick.get("p50_ms", ""), tick.get("p95_ms", ""),
@@ -1097,11 +1790,100 @@ def write_runs_csv(path, runs):
                 total.get("total_ms", ""), total.get("ticks_per_s", ""),
                 budget.get("avg_pct", ""), budget.get("headroom_x", ""),
                 r.get("load", {}).get("total_ms", ""),
+            ]
+            row += [wl.get(field) if wl.get(field) is not None else "" for field in WORKLOAD_FIELDS]
+            row += [
+                rnd(share, 2) if share is not None else "",
+                "; ".join(r.get("workload_mismatch") or []),
                 r["files"]["stdout"], r["files"]["stderr"], r["files"].get("metrics") or "",
-            ])
+            ]
+            writer.writerow(row)
 
 
-def write_outputs(outdir, meta, groups, scaling_rows, amdahl, runs, failures, args):
+STEADY_CSV_COLUMNS = [
+    "mode", "level", "agents", "threads", "threads_label", "repeat", "window_ticks",
+    "steady_reached", "steady_at_tick", "reason", "steady_source",
+    "detect_tick_from", "detect_tick_to", "detect_tick_avg_ms",
+    "collect_tick_from", "collect_tick_to", "collect_ticks", "collect_tick_avg_ms", "collect_tick_p99_ms",
+    "start_tick_from", "start_tick_to", "start_tick_avg_ms", "start_tick_p95_ms", "start_tick_p99_ms", "start_tick_max_ms",
+    "steady_tick_from", "steady_tick_to", "steady_tick_avg_ms", "steady_tick_p95_ms", "steady_tick_p99_ms", "steady_tick_max_ms",
+    "delta_tick_avg_ms", "delta_tick_p99_ms",
+    "start_active_plan_share_pct", "steady_active_plan_share_pct", "delta_active_plan_share_pct",
+] + ["start_" + field for field in WORKLOAD_FIELDS] + ["steady_" + field for field in WORKLOAD_FIELDS]
+
+
+def write_steady_csv(path, steady_groups):
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(STEADY_CSV_COLUMNS)
+        for g in sorted(steady_groups, key=group_sort_key):
+            for r in g["repeats"]:
+                s, st, d = r.get("start") or {}, r.get("steady") or {}, r.get("delta") or {}
+                det, col = r.get("steady_detect") or {}, r.get("steady_collect") or {}
+                row = [
+                    g["mode"], g["level"] or "", g["agents"], g["threads"], g["threads_label"], r["repeat"], g["window"],
+                    "1" if r["steady_reached"] else "0",
+                    r["steady_at_tick"] if r["steady_at_tick"] is not None else "",
+                    r.get("reason") or "",
+                    r.get("steady_source") or "",
+                    det.get("tick_from", ""), det.get("tick_to", ""), det.get("tick_avg_ms", ""),
+                    col.get("tick_from", ""), col.get("tick_to", ""), col.get("ticks", ""),
+                    col.get("tick_avg_ms", ""), col.get("tick_p99_ms", ""),
+                    s.get("tick_from", ""), s.get("tick_to", ""), s.get("tick_avg_ms", ""), s.get("tick_p95_ms", ""),
+                    s.get("tick_p99_ms", ""), s.get("tick_max_ms", ""),
+                    st.get("tick_from", ""), st.get("tick_to", ""), st.get("tick_avg_ms", ""), st.get("tick_p95_ms", ""),
+                    st.get("tick_p99_ms", ""), st.get("tick_max_ms", ""),
+                    d.get("tick_avg_ms", ""), d.get("tick_p99_ms", ""),
+                    s.get("active_plan_share_pct", ""), st.get("active_plan_share_pct", ""),
+                    d.get("active_plan_share_pct", ""),
+                ]
+                row += [s.get(field) if s.get(field) is not None else "" for field in WORKLOAD_FIELDS]
+                row += [st.get(field) if st.get(field) is not None else "" for field in WORKLOAD_FIELDS]
+                writer.writerow(row)
+
+
+WINDOW_CSV_COLUMNS = [
+    "mode", "level", "agents", "threads", "threads_label", "repeat", "role",
+    "tick_from", "tick_to", "ticks", "warmup",
+    "tick_avg_ms", "tick_p50_ms", "tick_p95_ms", "tick_p99_ms", "tick_max_ms", "tick_min_ms",
+    "total_ms", "ticks_per_s", "active_plan_share_pct", "first_pass_complete", "pair_verdict",
+] + list(WORKLOAD_FIELDS) + ["stdout"]
+
+
+def write_windows_csv(path, steady_groups):
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(WINDOW_CSV_COLUMNS)
+        for g in sorted(steady_groups, key=group_sort_key):
+            for r in g["repeats"]:
+                pair_map = {(p["b_from"], p["b_to"]): p for p in r.get("pairs") or []}
+                for w in r.get("windows") or []:
+                    p = pair_map.get((w.get("tick_from"), w.get("tick_to")))
+                    if w.get("role") == "collect":
+                        verdict = "collect: steady measurement ({} ticks)".format(w.get("ticks"))
+                    elif p is None:
+                        verdict = ""
+                    elif p["ok"]:
+                        verdict = "ok: |share diff| {} p.p.".format(abs(p["diff_pct"]))
+                    else:
+                        verdict = p["note"]
+                    row = [
+                        g["mode"], g["level"] or "", g["agents"], g["threads"], g["threads_label"], r["repeat"],
+                        w.get("role") or "",
+                        w.get("tick_from", ""), w.get("tick_to", ""), w.get("ticks", ""), w.get("warmup", ""),
+                        w.get("tick_avg_ms", ""), w.get("tick_p50_ms", ""), w.get("tick_p95_ms", ""),
+                        w.get("tick_p99_ms", ""), w.get("tick_max_ms", ""), w.get("tick_min_ms", ""),
+                        w.get("total_ms", ""), w.get("ticks_per_s", ""),
+                        w.get("active_plan_share_pct", ""),
+                        "1" if w.get("first_pass_complete") else "0",
+                        verdict,
+                    ]
+                    row += [w.get(field) if w.get(field) is not None else "" for field in WORKLOAD_FIELDS]
+                    row += [w.get("stdout") or ""]
+                    writer.writerow(row)
+
+
+def write_outputs(outdir, meta, groups, scaling_rows, amdahl, runs, failures, args, steady_groups=None):
     """Writes the requested result formats (all three unless a selector flag
     was given) and returns the list of written paths."""
     wanted = {"json": args.json, "csv": args.csv, "markdown": args.markdown}
@@ -1114,6 +1896,7 @@ def write_outputs(outdir, meta, groups, scaling_rows, amdahl, runs, failures, ar
             "groups": groups,
             "scaling": scaling_rows,
             "amdahl": amdahl,
+            "steady": steady_groups or [],
             "runs": runs,
         }
         with open(path, "w", encoding="utf-8", newline="\n") as fh:
@@ -1126,10 +1909,17 @@ def write_outputs(outdir, meta, groups, scaling_rows, amdahl, runs, failures, ar
         path = os.path.join(outdir, "perf_runs.csv")
         write_runs_csv(path, runs)
         written.append(path)
+        if steady_groups:
+            path = os.path.join(outdir, "perf_steady.csv")
+            write_steady_csv(path, steady_groups)
+            written.append(path)
+            path = os.path.join(outdir, "perf_windows.csv")
+            write_windows_csv(path, steady_groups)
+            written.append(path)
     if write_all or wanted["markdown"]:
         path = os.path.join(outdir, "perf_table.md")
         with open(path, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(build_markdown(meta, groups, scaling_rows, amdahl, failures))
+            fh.write(build_markdown(meta, groups, scaling_rows, amdahl, failures, steady_groups))
         written.append(path)
     return written
 
@@ -1154,8 +1944,9 @@ def rerender(args):
     meta["regenerated"] = datetime.datetime.now().isoformat(timespec="seconds")
     groups = aggregate(runs)
     scaling_rows, amdahl = compute_scaling(groups)
+    steady_groups = compute_steady(runs, meta.get("steady"))
     failures = [r for r in runs if not r.get("ok")]
-    written = write_outputs(outdir, meta, groups, scaling_rows, amdahl, runs, failures, args)
+    written = write_outputs(outdir, meta, groups, scaling_rows, amdahl, runs, failures, args, steady_groups)
     print("perf_bench: re-aggregated {} runs from {}".format(len(runs), path))
     print("perf_bench: wrote {}".format(", ".join(written)))
     return 1 if failures else 0
@@ -1209,7 +2000,140 @@ def parse_args(argv):
     parser.add_argument("--dry-run", action="store_true", help="print the matrix without running the binary")
     parser.add_argument("--list", action="store_true", help="print the planned runs and exit")
     parser.add_argument("--from-json", default=None, help="re-aggregate an existing perf_results.json instead of running the binary (re-renders the tables/CSV/JSON)")
+    parser.add_argument("--steady", action="store_true", help="long-run steady-state mode (plan 53 M3/M4): start window + adjacent window pairs, one process per window; world sim only")
+    parser.add_argument("--steady-window", type=int, default=STEADY_DEFAULT_WINDOW, help="ticks per measured window in steady mode, >= %d (default %%default)s)" % STEADY_MIN_WINDOW)
+    parser.add_argument("--steady-max-ticks", type=int, default=STEADY_DEFAULT_MAX_TICKS, help="last tick searched for the steady state (default %(default)s)")
+    parser.add_argument("--steady-tol", type=float, default=STEADY_DEFAULT_TOL_PCT, help="max |active-plan share difference| between the two windows of a pair, percentage points (default %(default)s)")
+    parser.add_argument("--steady-start", type=int, default=None, help="tick where the first window pair starts (default: first GOAP pass, ceil(agents / plan_budget))")
+    parser.add_argument("--steady-step", type=int, default=None, help="fixed stride between window pairs in ticks (default: geometric window, 2*window, 4*window, ...)")
+    parser.add_argument("--steady-min-ticks", action="store_true", help="raise the search limit per group to first_pass + 2*window when that is larger")
+    parser.add_argument("--steady-collect", type=int, default=STEADY_DEFAULT_COLLECT, help="ticks of the steady measurement taken after stabilisation, >= %d, 0 disables it (default %%default)s)" % STEADY_MIN_COLLECT)
+    parser.add_argument("--plan-budget", type=int, default=DEFAULT_PLAN_BUDGET, help="plans/tick fallback for the first-pass estimate when the binary header does not print the plan budget (default %(default)s)")
     return parser.parse_args(argv)
+
+
+def run_steady(args, cfg, meta, modes, agents_list, threads_list, repeats, outdir, logical_cores):
+    """Long-run steady-state protocol (plan 53 M3/M4): one process per window.
+
+    The start window is `--warmup 0 --ticks <window>`; every probe pair is two
+    more invocations with `--warmup x` and `--warmup x+window`. The chain stops
+    at the first pair that satisfies `evaluate_steady`; one collection window
+    of `--steady-collect` ticks is then measured from `--warmup
+    <steady_at_tick>` — that is the steady-state measurement quoted in the
+    summary. Repeats are interleaved: the whole matrix runs once per repeat."""
+    window = args.steady_window
+    tol_pct = args.steady_tol
+    max_ticks = args.steady_max_ticks
+    collect_ticks = args.steady_collect
+    meta["steady"] = {
+        "enabled": True,
+        "window": window,
+        "max_ticks": max_ticks,
+        "tol_pct": tol_pct,
+        "collect": collect_ticks,
+        "start": args.steady_start,
+        "step": args.steady_step,
+        "min_ticks": bool(args.steady_min_ticks),
+        "plan_budget": args.plan_budget,
+    }
+    meta["ticks"] = window
+    meta["warmup"] = None
+    world_modes = [(m, lv) for (m, lv) in modes if m == "world"]
+    if len(world_modes) != len(modes):
+        print("perf_bench: steady mode measures the world sim only; demo groups are skipped", file=sys.stderr)
+    if args.list or args.dry_run:
+        print("perf_bench: steady mode: the probe schedule is adaptive (first GOAP pass from the header plan "
+              "budget, then pairs of adjacent {}-tick windows up to tick {}, then one {}-tick collection "
+              "window); one process per window, start window first:".format(
+                  window, max_ticks, collect_ticks if collect_ticks else 0))
+        for (mode, level) in world_modes:
+            for agents in agents_list:
+                for threads in threads_list:
+                    cmd = build_command(cfg["binary"], cfg["root"], mode, level, agents, threads, window, 0,
+                                        args.profile, None, cfg["extra_flags"])
+                    print("  " + " ".join(cmd))
+        return 0
+    os.makedirs(outdir, exist_ok=True)
+    runs = []
+    # Interleaved repeats: the whole matrix runs once per repeat, so slow
+    # drift of a shared machine is spread over all configurations.
+    chains = [
+        (mode, level, agents, threads, repeat)
+        for repeat in range(repeats)
+        for (mode, level) in world_modes
+        for agents in agents_list
+        for threads in threads_list
+    ]
+    total_groups = len(chains)
+    for done, (mode, level, agents, threads, repeat) in enumerate(chains, 1):
+        label = "{}:{}:a{}:t{}:r{}".format(mode, level or "demo", agents, threads, repeat)
+        print("[{}/{}] {} steady chain (window {} ticks, search up to tick {}, collect {} ticks)".format(
+            done, total_groups, label, window, max_ticks, collect_ticks), flush=True)
+        cache = {}
+
+        def run_window(warmup_from, ticks=None, role="probe"):
+            ticks = ticks or window
+            key = (warmup_from, ticks, role)
+            if key in cache:
+                return cache[key]
+            rec = run_one(cfg, mode, level, agents, threads, repeat, outdir, logical_cores,
+                          warmup=warmup_from, ticks=ticks, window_from=warmup_from,
+                          tag_suffix=None if role == "probe" else role, role=role)
+            cache[key] = rec
+            runs.append(rec)
+            if rec["ok"]:
+                wl = rec["workload"]
+                print("    {:<8} w={:<5} ticks {}-{}: avg {:.3f} ms, p95 {:.3f} ms, p99 {} ms, "
+                      "planned_ever={} with_plan={} alive={} moved={} (wall {:.1f} s)".format(
+                          role, warmup_from, warmup_from, warmup_from + ticks,
+                          rec["tick"].get("avg_ms") or 0.0, rec["tick"].get("p95_ms") or 0.0,
+                          rec["tick"].get("p99_ms"), wl.get("planned_ever"), wl.get("with_plan"),
+                          wl.get("alive"), wl.get("moved"), rec["wall_s"] or 0.0), flush=True)
+            else:
+                print("    {:<8} w={:<5} FAILED: {}".format(role, warmup_from, rec.get("error")), flush=True)
+            return rec
+
+        start_rec = run_window(0, role="start")
+        plan_budget = ((start_rec.get("header") or {}).get("plan_budget")
+                       or args.plan_budget or DEFAULT_PLAN_BUDGET)
+        first_pass = -(-int(agents) // int(plan_budget)) if plan_budget else 0
+        limit = max_ticks
+        if args.steady_min_ticks:
+            limit = max(limit, first_pass + 2 * window)
+        pairs = steady_schedule(first_pass, window, limit, start=args.steady_start, step=args.steady_step)
+        print("    plan budget {} -> first GOAP pass >= {} ticks; {} candidate pairs, last ends at tick {}".format(
+            plan_budget, first_pass, len(pairs), pairs[-1][1] + window if pairs else 0), flush=True)
+        ev = evaluate_steady([window_metrics(start_rec)], tol_pct)
+        for (a, b) in pairs:
+            run_window(a)
+            run_window(b)
+            chain = sorted(cache.values(), key=lambda r: (r["window"]["from"], r["window"]["to"]))
+            ev = evaluate_steady([window_metrics(r) for r in chain], tol_pct)
+            if ev["steady_reached"]:
+                break
+        if ev["steady_reached"]:
+            print("    steady reached at tick {} (detection window {}-{})".format(
+                ev["steady_at_tick"], ev["steady_at_tick"] - window, ev["steady_at_tick"]), flush=True)
+            if collect_ticks:
+                collect_rec = run_window(ev["steady_at_tick"], ticks=collect_ticks, role="collect")
+                if collect_rec["ok"]:
+                    print("    collect window {}-{}: avg {:.3f} ms, p95 {:.3f} ms, p99 {} ms".format(
+                        ev["steady_at_tick"], ev["steady_at_tick"] + collect_ticks,
+                        collect_rec["tick"].get("avg_ms") or 0.0, collect_rec["tick"].get("p95_ms") or 0.0,
+                        collect_rec["tick"].get("p99_ms")), flush=True)
+        else:
+            print("    steady NOT reached: {} (trace kept, no collect window)".format(ev["reason"]), flush=True)
+
+    groups = []
+    scaling_rows, amdahl = [], []
+    steady_groups = compute_steady(runs, meta["steady"])
+    failures = [r for r in runs if not r["ok"]]
+    written = write_outputs(outdir, meta, groups, scaling_rows, amdahl, runs, failures, args, steady_groups)
+    print("perf_bench: wrote {}".format(", ".join(written)))
+    if failures:
+        print("perf_bench: {} of {} window runs failed".format(len(failures), len(runs)), file=sys.stderr)
+        return 1
+    return 0
 
 
 def main(argv=None):
@@ -1217,6 +2141,19 @@ def main(argv=None):
 
     if args.from_json:
         return rerender(args)
+    if args.steady:
+        if args.steady_window < STEADY_MIN_WINDOW:
+            print("error: --steady-window must be >= {} ticks".format(STEADY_MIN_WINDOW), file=sys.stderr)
+            return 2
+        if args.steady_step is not None and args.steady_step < 1:
+            print("error: --steady-step must be >= 1", file=sys.stderr)
+            return 2
+        if args.steady_max_ticks < 2 * args.steady_window:
+            print("error: --steady-max-ticks must be >= 2 * --steady-window", file=sys.stderr)
+            return 2
+        if args.steady_collect != 0 and args.steady_collect < STEADY_MIN_COLLECT:
+            print("error: --steady-collect must be 0 (off) or >= {} ticks".format(STEADY_MIN_COLLECT), file=sys.stderr)
+            return 2
 
     binary = find_binary(args.binary)
     if not binary or not os.path.isfile(binary):
@@ -1304,6 +2241,8 @@ def main(argv=None):
     print("perf_bench: {} runs ({} modes x {} agents x {} threads x {} repeats), ticks={} warmup={} profile={}".format(
         len(matrix), len(modes), len(agents_list), len(threads_list), repeats, ticks, warmup, args.profile))
     print("perf_bench: outdir {}".format(outdir))
+    if args.steady:
+        return run_steady(args, cfg, meta, modes, agents_list, threads_list, repeats, outdir, logical_cores)
 
     if args.list or args.dry_run:
         for mode, level, agents, threads, repeat in matrix:

@@ -409,7 +409,10 @@ python tools/perf_bench.py --from-json "$PI_SCRATCH_DIR/perf-bench/factory/perf_
 включает зоны и `--metrics-out`), `--flags "..."` (доп. флаги `gwe-headless`, напр. `--alife --combat`,
 `--no-nav`, `--plan-budget 128`), `--outdir <dir>`, `--timeout S` (на прогон, 900 с),
 `--json/--csv/--markdown` (по умолчанию пишутся все три формата), `--dry-run`, `--list`,
-`--from-json <perf_results.json>` (переагрегация без запуска бинаря), `--quick`.
+`--from-json <perf_results.json>` (переагрегация без запуска бинаря), `--quick`; длинный протокол
+установившейся нагрузки (план 53 M3/M4): `--steady`, `--steady-window N` (120, минимум 120),
+`--steady-max-ticks N` (3600), `--steady-tol P` (2.0 п.п.), `--steady-start N`, `--steady-step N`,
+`--steady-min-ticks`, `--steady-collect N` (1800, минимум 1800, `0` — выключить), `--plan-budget N` (32).
 
 Как идут прогоны: каждый — отдельный процесс `gwe-headless --agents A --ticks N --warmup W --threads T
 --profile metrics --metrics-out <runs/<tag>/metrics.json>` (для world ещё `--root … --level …`);
@@ -418,31 +421,61 @@ python tools/perf_bench.py --from-json "$PI_SCRATCH_DIR/perf-bench/factory/perf_
 `failed` (пишутся `stdout.txt`/`stderr.txt`), матрица продолжается; код возврата 1 — если были
 неудачные прогоны.
 
-Что парсится (форматы — `crates/gwe-headless/src/main.rs:929-965` demo, `1223-1276` world):
-`tick time (ms): avg | p50 | p95 | max | min`, `total: … ms for … ticks (… ticks/s)`, `budget: … %
-… headroom …x`, `phases (avg ms/tick): …`, `combat-phases (avg ms/tick): …`, `load : read=… body=…
-spawn=…`, `spawn : agents=…`, `counters : …`, шапка `… N ECS worker threads` и JSON зон
-`gwe-profiler` (`meta`, `cpu[]`: name/calls/total_ms/avg_ms/p50_ms/p95_ms/max_ms/min_ms). **p99
-бинарь не печатает** (`TickStats` — `main.rs:615-643`: min/avg/p50/p95/max), поэтому `p99_ms`
-в результатах всегда `null`.
+Длинный протокол `--steady` (план 53 M3/M4, только world). Бинарь печатает только итог за процесс,
+поэтому стартовое окно, окна проверки и окно сбора — **отдельные процессы**
+`gwe-headless --warmup W --ticks <окно>`: окно измеряет тики `W+1 … W+окно`, а строка `workload`
+описывает состояние мира после последнего измеренного тика. Стартовое окно — `--warmup 0`;
+кандидаты на установившийся режим — пары соседних окон `(x, x+окно]` и `(x+окно, x+2·окно]`;
+первая пара начинается с минимального числа тиков первого обхода GOAP (`ceil(агенты / план-бюджет)`:
+32 / 157 / 313 для 1000 / 5000 / 10000 при 32 планах за тик), после неудачной пары шаг растёт
+геометрически (`окно, 2·окно, 4·окно, …`; `--steady-step` — фиксированный шаг), последняя пара
+заканчивается ровно на `--steady-max-ticks` (3600). Пара засчитывается, когда в обоих окнах первый
+обход GOAP завершён (`planned_ever >= alive > 0`) и доля действующих планов
+(`with_plan / alive × 100`) отличается не больше чем на `--steady-tol` п.п. (2.0). После стабилизации
+измеряется **окно сбора** `--steady-collect` тиков (1800) от тика стабилизации — именно его числа
+попадают в сводку (`steady_source: collect`); без него берётся 120-тиковое окно обнаружения
+(`steady_source: detect`). Если за 3600 тиков стабилизации нет, трасса окон сохраняется, причина
+пишется в `reason`, группы помечаются `steady_reached: false` и окно сбора не запускается. Повторы
+чередуются: вся матрица проходит один раз на повтор. Окна — разные процессы, поэтому совпадают по
+нагрузке и времени, но не тик-в-тик (см. недетерминизм `WorldSim`, план 53 M1).
+
+Что парсится (форматы — `crates/gwe-headless/src/main.rs`, demo и world):
+`tick time (ms): avg | p50 | p95 | p99 | max | min` (группа `p99` опциональна — бинарь до M1 её не
+печатает, тогда `p99_ms` = `null`), `total: … ms for … ticks (… ticks/s)`, `budget: … % … headroom …x`,
+`phases (avg ms/tick): …`, `combat-phases (avg ms/tick): …`, `load : read=… body=… spawn=…`,
+`spawn : agents=…`, `counters : …`, шапка `… N ECS worker threads` с бюджетами
+`plan budget N plans / U us per tick` и `nav budget N paths / U us per tick`, строка мира
+`workload : tick=… | agents=… alive=… online=… bodies=… | planned_ever=… with_plan=… plan_processed=…
+plan_backlog=… plan_age_max=… | nav_waiting=… nav_age_max=… nav_processed=… | in_combat=… moved=… |
+unique_agents=… unique_planned_ever=…` (план 53 M3; состояние последнего измеренного тика) и JSON зон
+`gwe-profiler` (`meta`, `cpu[]`: name/calls/total_ms/avg_ms/p50_ms/p95_ms/max_ms/min_ms). Старый лог
+без `p99` и без строки `workload` разбирается без ошибок: соответствующие поля — `null`; неизвестные
+`key=value` сохраняются, нечисловые значения игнорируются, расхождение шапки и строки `workload`
+(напр. `agents=`) пишется в `workload_mismatch` и прогон не валит.
 
 Что считается на ячейку `(mode, level, agents, threads)`: mean/min/max/median по повторам для
-`tick avg/p50/p95/max/min`, `total`, `ticks/s`, `budget %`, `headroom x`; throughput (`ticks/s`,
+`tick avg/p50/p95/p99/max/min`, `total`, `ticks/s`, `budget %`, `headroom x`; throughput (`ticks/s`,
 `agents/s = agents × ticks/s`, `µs/агент-тик`); фазы (mean мс/тик); зоны (mean `avg_ms` по вызовам);
-масштабирование относительно `--threads 1`: `speedup = t(1)/t(T)`, `efficiency = speedup / T`
-(T — фактическое число потоков пула из шапки бинаря; `--threads 0` подписывается «all logical cores»),
-`overhead = t(T) − t(1)` в мс и %; доля сериального по Amdahl: свободная МНК `1/speedup = a + b·T`
-(a, 1−b, R²) и однопараметрическая `1/speedup = s + (1−s)/T` (`s_fit`, `R² fit`).
+счётчики `workload` (mean/min/max/median каждого из 17 полей и производная доля действующих планов
+`with_plan / alive × 100`; в `perf_table.md` — §7); масштабирование относительно `--threads 1`:
+`speedup = t(1)/t(T)`, `efficiency = speedup / T` (T — фактическое число потоков пула из шапки бинаря;
+`--threads 0` подписывается «all logical cores»), `overhead = t(T) − t(1)` в мс и %; доля сериального
+по Amdahl: свободная МНК `1/speedup = a + b·T` (a, 1−b, R²) и однопараметрическая
+`1/speedup = s + (1−s)/T` (`s_fit`, `R² fit`). В `--steady` ячейка — цепочка окон одного повтора:
+стартовое окно, окно обнаружения, окно сбора (`perf_table.md` §8), плюс трасса всех окон с вердиктом
+каждой пары.
 
 Выходы в `--outdir`:
 
 | Файл | Что внутри |
 |---|---|
-| `perf_results.json` | `meta` (бинарь, его SHA-256 и mtime, CPU, ядра, версия Python, `ticks/warmup/repeats/profile/flags`), `groups[]` (агрегаты), `scaling[]`, `amdahl[]`, `runs[]` (сырые прогоны) |
-| `perf_results.csv` | одна строка на ячейку: метрики + speedup/efficiency/overhead (mean, median, min) |
-| `perf_runs.csv` | одна строка на процесс: `ok`, код возврата, `wall_s`, `tick_*`, пути к `stdout`/`stderr`/`metrics` |
-| `perf_table.md` | таблицы: агрегат по ячейкам, масштабирование, Amdahl, фазы world sim, зоны профилировщика, неудачные прогоны |
-| `runs/<mode>_<level>_a<agents>_t<threads>_r<repeat>/` | `stdout.txt`, `stderr.txt`, `metrics.json` (JSON зон `--metrics-out`) |
+| `perf_results.json` | `meta` (бинарь, его SHA-256 и mtime, CPU, ядра, версия Python, `ticks/warmup/repeats/profile/flags`, `steady`), `groups[]` (агрегаты), `scaling[]`, `amdahl[]`, `steady[]` (сводка окон), `runs[]` (сырые прогоны с полями `workload`, `role`, `window`) |
+| `perf_results.csv` | одна строка на ячейку: метрики + speedup/efficiency/overhead (mean, median, min) + `wl_*_mean` по полям `workload` |
+| `perf_runs.csv` | одна строка на процесс: `ok`, код возврата, `wall_s`, `tick_*`, `window_from/to`, `wl_*`, `workload_mismatch`, пути к `stdout`/`stderr`/`metrics` |
+| `perf_steady.csv` | `--steady`: одна строка на повтор — `steady_reached`, `steady_at_tick`, `reason`, `steady_source`, окна обнаружения и сбора, стартовое и устойчивое окна (avg/p95/p99/max + счётчики) |
+| `perf_windows.csv` | `--steady`: одна строка на измеренное окно — роль (`start`/`probe`/`collect`), границы тиков, `tick_*`, счётчики, вердикт пары |
+| `perf_table.md` | таблицы: агрегат по ячейкам, масштабирование, Amdahl, фазы world sim, зоны профилировщика, неудачные прогоны, §7 счётчики `workload`, §8 окна `--steady` |
+| `runs/<mode>_<level>_a<agents>_t<threads>_r<repeat>[_w<warmup>][_<role>]/` | `stdout.txt`, `stderr.txt`, `metrics.json` (JSON зон `--metrics-out`) |
 
 Замечания: `--threads 0` (дефолт `gwe-headless`) = все логические ядра, и это не всегда быстрее
 (в demo bench `--threads 1` быстрее в разы). Машина может быть общей: смотрите `min`/`median`
