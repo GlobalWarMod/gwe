@@ -128,6 +128,14 @@ pub struct UiActionResult {
     pub callbacks: usize,
     /// Lua callbacks that failed during this call (counted, never panic).
     pub callback_errors: usize,
+    /// The UI tree consumed the event (a widget received the press/release,
+    /// focus moved, a popup closed, an `EditBox` was submitted/cancelled, a
+    /// modal was dismissed). Decided by [`gwe_ui::UiEventResult`] from the
+    /// tree's own input state: it does not depend on whether a Lua listener
+    /// is registered or whether its callback succeeded. While `true` the
+    /// host must not fall through to gameplay, cursor-capture changes or the
+    /// explicit exit path (plan 54 UI1).
+    pub consumed: bool,
 }
 
 /// Snapshot of one screen for diagnostics.
@@ -510,6 +518,19 @@ impl LuaUi {
             .any(|node| matches!(&node.kind, gwe_ui::NodeKind::Modal(modal) if modal.open)))
     }
 
+    /// Whether an `EditBox` / `ComboBox` of `screen` owns the keyboard focus
+    /// (or a `ComboBox` popup is open): the host keeps the cursor with the UI
+    /// and does not restore gameplay capture while this is `true` (temporary
+    /// measure of plan 54 UI1, see [`gwe_ui::UiTree::focus_holds_capture`]).
+    pub fn focus_holds_capture(&self, name: &str) -> Result<bool, LuaUiError> {
+        let reg = self.inner.lock();
+        let screen = reg
+            .screens
+            .get(name)
+            .ok_or_else(|| LuaUiError::ScreenNotFound(name.to_owned()))?;
+        Ok(screen.tree.focus_holds_capture())
+    }
+
     /// Snapshot of the glyph atlas compared against `since_rev`
     /// ([`gwe_ui::AtlasInfo`]): `dirty_pages` lists only the pages whose
     /// pixels changed after `since_rev` (new / re-rasterized glyphs), so the
@@ -535,11 +556,15 @@ impl LuaUi {
     /// (edit text), `on_submit`, `on_cancel`, `on_select` (combo index) and
     /// `on_open` drained from [`UiTree::take_widget_events`]).
     ///
+    /// [`UiActionResult::consumed`] carries the tree's explicit "handled by
+    /// the UI layer" flag of this event (plan 54 UI1); it is independent of
+    /// the callbacks below.
+    ///
     /// A failing callback is logged, counted in [`UiStats::callback_errors`]
     /// and reported in [`UiActionResult::callback_errors`]; it never aborts
     /// the remaining actions and never panics.
     pub fn send_event(&self, name: &str, event: UiEvent) -> Result<UiActionResult, LuaUiError> {
-        let (named_actions, dispatches) = {
+        let (named_actions, dispatches, consumed) = {
             let mut reg = self.inner.lock();
             if !reg.screens.contains_key(name) {
                 return Err(LuaUiError::ScreenNotFound(name.to_owned()));
@@ -552,7 +577,9 @@ impl LuaUi {
                     cached_layout,
                     ..
                 } = screen;
-                tree.handle_event(event, cached_layout);
+                // The tree decides `consumed` from its own input state, before
+                // and independent of any Lua callback (plan 54 UI1).
+                let consumed = tree.handle_event(event, cached_layout).consumed;
                 let actions = tree.take_actions();
                 let mut named = Vec::with_capacity(actions.len());
                 let mut dispatches: Vec<(String, String, &'static str, ScriptValue)> = Vec::new();
@@ -581,12 +608,12 @@ impl LuaUi {
                         dispatches.push((name.to_owned(), node_name.clone(), prop, value));
                     }
                 }
-                result = Some((named, dispatches));
+                result = Some((named, dispatches, consumed));
             }
-            let (named, dispatches) = result.expect("screen checked above");
+            let (named, dispatches, consumed) = result.expect("screen checked above");
             reg.stats.events += 1;
             reg.stats.actions += named.len() as u64;
-            (named, dispatches)
+            (named, dispatches, consumed)
         };
 
         let mut callbacks = 0usize;
@@ -616,6 +643,7 @@ impl LuaUi {
             actions: named_actions,
             callbacks,
             callback_errors,
+            consumed,
         })
     }
 

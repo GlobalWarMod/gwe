@@ -28,6 +28,7 @@ mod statics;
 mod trample;
 mod ui_app;
 mod ui_lua_app;
+mod ui_router;
 mod viewmodel_app;
 mod weapon_app;
 mod weather_app;
@@ -71,7 +72,7 @@ use gwe_render::{
 use gwe_rhi as rhi;
 use gwe_rhi::{Capabilities, Device, DeviceDesc, RhiError, RhiInstance, TextureData};
 use gwe_rhi_wgpu::WgpuInstance;
-use gwe_ui::{PointerButton as UiPointerButton, UiAction, UiEvent, UiKey};
+use gwe_ui::{PointerButton as UiPointerButton, UiEvent, UiKey};
 
 const DEFAULT_ROOT: &str = r"D:\Games\GlobalWarRust";
 /// Scroll step of one mouse-wheel notch for the Lua UI (`gwe-ui` scrolls in dp).
@@ -3506,10 +3507,36 @@ impl PlayInput {
     }
 }
 
+/// [`ui_router::UiScreenInput`] over the presented Lua UI screen of the
+/// window (`LuaUiApp` + the current viewport).
+struct WindowUiSink<'a> {
+    app: &'a mut ui_lua_app::LuaUiApp,
+    viewport: [f32; 2],
+}
+
+impl ui_router::UiScreenInput for WindowUiSink<'_> {
+    fn ui_event(&mut self, event: UiEvent) -> Option<gwe_lua_api::UiActionResult> {
+        self.app.send_event(self.viewport, event)
+    }
+    fn has_open_modal(&self) -> bool {
+        self.app.has_open_modal()
+    }
+    fn focus_holds_capture(&self) -> bool {
+        self.app.focus_holds_capture()
+    }
+}
+
 /// Whether gameplay cursor capture should be (re)applied: gameplay wants it,
-/// the console is closed and no modal dialog owns the pointer.
-fn should_restore_capture(wanted: bool, console_visible: bool, dialog_or_modal_open: bool) -> bool {
-    wanted && !console_visible && !dialog_or_modal_open
+/// the console is closed, no modal dialog owns the pointer and no text field
+/// or list holds the keyboard focus (plan 54 UI1 temporary measure: the
+/// cursor stays with the UI while an `EditBox`/`ComboBox` owns the keyboard).
+fn should_restore_capture(
+    wanted: bool,
+    console_visible: bool,
+    dialog_or_modal_open: bool,
+    focus_holds: bool,
+) -> bool {
+    wanted && !console_visible && !dialog_or_modal_open && !focus_holds
 }
 
 struct WindowedState {
@@ -3577,6 +3604,10 @@ struct WindowedState {
     /// when the window regains focus or the console closes, released while the
     /// console is open. Cleared by Escape / a play+ui_lua menu.
     cursor_capture_wanted: bool,
+    /// Window input router of the Lua UI screen layer (plan 54 UI1): one
+    /// ordering for modal & popup → focused widget → player/exit, explicit
+    /// `consumed` handling and mouse press/release pairing.
+    router: ui_router::WindowInputRouter,
     /// Last applied presentation mode / client resolution of the window
     /// video-option cvars (`r_window_mode`, `r_resolution`).
     applied_window_mode: gwe_platform::WindowMode,
@@ -3927,10 +3958,15 @@ fn run_windowed(
                             let dialog_open = st.ui_lua.as_ref().map_or(false, |ui| {
                                 ui.has_open_modal() || ui.dialog().map_or(false, |d| d.is_open())
                             });
+                            let focus_holds = st
+                                .ui_lua
+                                .as_ref()
+                                .map_or(false, |ui| ui.focus_holds_capture());
                             if should_restore_capture(
                                 st.cursor_capture_wanted,
                                 st.console.visible(),
                                 dialog_open,
+                                focus_holds,
                             ) {
                                 wref.set_cursor_capture(true);
                                 st.input.captured = wref.is_cursor_captured();
@@ -4098,6 +4134,7 @@ fn run_windowed(
                             frame_pacer: frame_pace::FramePacer::new(),
                             frame_attempts: 0,
                             cursor_capture_wanted: false,
+                            router: ui_router::WindowInputRouter::new(),
                             applied_window_mode: cfg.window_mode,
                             applied_window_resolution: (cfg.width, cfg.height),
                             net: net_for_handler.borrow_mut().take(),
@@ -4372,49 +4409,63 @@ fn run_windowed(
                         }
                         return Flow::Continue;
                     }
-                    // Menu context: the Lua UI owns the keyboard first.
+                    // Menu context: one ordering — the Lua UI screen (modal &
+                    // popup → focused widget) first, then player input and the
+                    // explicit exit (plan 54 UI1). A key the screen consumed
+                    // never exits the app or changes the cursor capture; one
+                    // physical key press is one screen event.
                     let lua_menu = st.ui_lua.is_some() && !st.input.captured;
                     if lua_menu {
-                        if st.input.just_pressed(ActionId::UiCancel) {
-                            // Escape dismisses an open modal (Lua callback),
-                            // otherwise it exits.
-                            let dismissed = {
-                                let (w, h) = st.renderer.primary_size();
-                                let viewport = [w.max(1) as f32, h.max(1) as f32];
-                                match st.ui_lua.as_mut() {
-                                    Some(ui) => ui
-                                        .send_event(
-                                            viewport,
-                                            UiEvent::Key {
-                                                key: UiKey::Escape,
-                                                pressed: true,
-                                            },
-                                        )
-                                        .map_or(false, |result| {
-                                            result.actions.iter().any(|event| {
-                                                matches!(event.action, UiAction::Dismiss(_))
-                                            })
-                                        }),
-                                    None => false,
+                        let route_state = ui_router::RouteState {
+                            play: cfg.play && st.player.is_some(),
+                            captured: st.input.captured,
+                            ui_present: true,
+                        };
+                        let edges = st.input.ui_key_edges();
+                        let mut exit = false;
+                        let mut capture = false;
+                        if !edges.is_empty() {
+                            let (w, h) = st.renderer.primary_size();
+                            let viewport = [w.max(1) as f32, h.max(1) as f32];
+                            match st.ui_lua.as_mut() {
+                                Some(ui) => {
+                                    let mut sink = WindowUiSink { app: ui, viewport };
+                                    for (key, pressed) in edges {
+                                        let decision = st.router.route_key(
+                                            route_state,
+                                            key,
+                                            pressed,
+                                            &mut sink,
+                                        );
+                                        exit |= decision.exit;
+                                        capture |= decision.capture;
+                                    }
                                 }
-                            };
-                            if dismissed {
-                                st.input.end_frame();
-                                return Flow::Continue;
+                                None => {
+                                    let mut sink = ui_router::NoUiScreen;
+                                    for (key, pressed) in edges {
+                                        let decision = st.router.route_key(
+                                            route_state,
+                                            key,
+                                            pressed,
+                                            &mut sink,
+                                        );
+                                        exit |= decision.exit;
+                                        capture |= decision.capture;
+                                    }
+                                }
                             }
+                        }
+                        st.input.end_frame();
+                        if exit {
+                            // Explicit exit: Escape that no focused field, open
+                            // list or modal claimed.
                             return finish(&mut state, wref);
                         }
-                        let modal_open = st
-                            .ui_lua
-                            .as_ref()
-                            .map_or(false, |ui| ui.has_open_modal());
-                        if cfg.play
-                            && st.player.is_some()
-                            && !modal_open
-                            && st.input.just_pressed(ActionId::UiAccept)
-                        {
-                            // Enter / UiAccept with no modal open enters the
-                            // game (capture) as an alternative to clicking.
+                        if capture {
+                            // Enter with nothing focused (no modal, no field or
+                            // list holding the keyboard) enters the game as an
+                            // alternative to clicking.
                             wref.set_cursor_capture(true);
                             st.cursor_capture_wanted = true;
                             st.input.captured = wref.is_cursor_captured();
@@ -4424,20 +4475,7 @@ fn run_windowed(
                                 st.input.captured,
                                 st.input.paused
                             );
-                            st.input.end_frame();
-                            return Flow::Continue;
                         }
-                        let edges = st.input.ui_key_edges();
-                        if !edges.is_empty() {
-                            let (w, h) = st.renderer.primary_size();
-                            let viewport = [w.max(1) as f32, h.max(1) as f32];
-                            if let Some(ui) = st.ui_lua.as_mut() {
-                                for (key, pressed) in edges {
-                                    ui.send_event(viewport, UiEvent::Key { key, pressed });
-                                }
-                            }
-                        }
-                        st.input.end_frame();
                         return Flow::Continue;
                     }
                     // Menu context without a Lua menu: Escape (UiCancel / Pause)
@@ -4532,54 +4570,58 @@ fn run_windowed(
                             if overlay_consumed {
                                 return Flow::Continue;
                             }
-                            let result = match st.ui_lua.as_mut() {
-                                Some(ui) => {
-                                    let event = if pressed {
-                                        UiEvent::PointerDown { button: ui_button }
-                                    } else {
-                                        UiEvent::PointerUp { button: ui_button }
-                                    };
-                                    ui.send_event(viewport, event)
-                                }
-                                None => None,
+                            // Screen layer: modal & popup → focused widget. The
+                            // press and its release are one gesture: a consumed
+                            // press keeps the release consumed, so a click on a
+                            // field never resumes the game (plan 54 UI1).
+                            let route_state = ui_router::RouteState {
+                                play: cfg.play && st.player.is_some(),
+                                captured: st.input.captured,
+                                ui_present: true,
                             };
-                            // A click on a menu widget in play mode enters the
-                            // game (cursor capture) unless a modal stays open.
-                            // Clicking empty space (e.g. an unobstructed HUD
-                            // screen with no widgets) also enters the game.
-                            if cfg.play && st.player.is_some() && !pressed {
-                                if let Some(result) = result.as_ref() {
-                                    let clicked = result
-                                        .actions
-                                        .iter()
-                                        .any(|event| matches!(event.action, UiAction::Click(_)));
-                                    let empty_click = result.actions.is_empty()
-                                        && matches!(button, MouseButton::Left);
-                                    let modal_open = st
-                                        .ui_lua
-                                        .as_ref()
-                                        .map_or(false, |ui| ui.has_open_modal());
-                                    if (clicked || empty_click) && !modal_open {
-                                        wref.set_cursor_capture(true);
-                                        st.cursor_capture_wanted = true;
-                                        st.input.captured = wref.is_cursor_captured();
-                                        st.input.paused = !st.input.captured;
-                                        log::info!(
-                                            "play+ui_lua: {} -> capture {} (paused {})",
-                                            if clicked { "UI click" } else { "empty click" },
-                                            st.input.captured,
-                                            st.input.paused
-                                        );
-                                    }
+                            let decision = match st.ui_lua.as_mut() {
+                                Some(ui) => {
+                                    let mut sink = WindowUiSink { app: ui, viewport };
+                                    st.router.route_pointer(
+                                        route_state,
+                                        ui_button,
+                                        pressed,
+                                        &mut sink,
+                                    )
                                 }
+                                None => ui_router::RouteDecision::default(),
+                            };
+                            if decision.capture {
+                                wref.set_cursor_capture(true);
+                                st.cursor_capture_wanted = true;
+                                st.input.captured = wref.is_cursor_captured();
+                                st.input.paused = !st.input.captured;
+                                log::info!(
+                                    "play+ui_lua: click -> capture {} (paused {})",
+                                    st.input.captured,
+                                    st.input.paused
+                                );
                             }
                         }
                         return Flow::Continue;
                     }
-                    if cfg.play && pressed {
-                        if let Some(st) = state.as_mut() {
-                            if st.player.is_some() && !st.input.captured {
-                                // Click restores the capture after Escape / Alt+Tab.
+                    // Menu context without a Lua screen: a left press in a
+                    // paused `--play` game restores the capture after Escape /
+                    // Alt+Tab (the router keeps one ordering for both menus).
+                    if let (Some(st), Some(ui_button)) = (state.as_mut(), ui_button) {
+                        if !st.input.captured {
+                            let route_state = ui_router::RouteState {
+                                play: cfg.play && st.player.is_some(),
+                                captured: st.input.captured,
+                                ui_present: false,
+                            };
+                            let decision = st.router.route_pointer(
+                                route_state,
+                                ui_button,
+                                pressed,
+                                &mut ui_router::NoUiScreen,
+                            );
+                            if decision.capture {
                                 wref.set_cursor_capture(true);
                                 st.cursor_capture_wanted = true;
                                 st.input.captured = wref.is_cursor_captured();
@@ -4655,10 +4697,15 @@ fn run_windowed(
                                 ui.has_open_modal()
                                     || ui.dialog().map_or(false, |d| d.is_open())
                             });
+                            let focus_holds = st
+                                .ui_lua
+                                .as_ref()
+                                .map_or(false, |ui| ui.focus_holds_capture());
                             if should_restore_capture(
                                 st.cursor_capture_wanted,
                                 st.console.visible(),
                                 dialog_open,
+                                focus_holds,
                             ) {
                                 wref.set_cursor_capture(true);
                                 st.input.captured = wref.is_cursor_captured();
@@ -4721,10 +4768,15 @@ fn run_windowed(
                             ui.has_open_modal()
                                 || ui.dialog().map_or(false, |d| d.is_open())
                         });
+                        let focus_holds = st
+                            .ui_lua
+                            .as_ref()
+                            .map_or(false, |ui| ui.focus_holds_capture());
                         if should_restore_capture(
                             st.cursor_capture_wanted,
                             st.console.visible(),
                             dialog_open,
+                            focus_holds,
                         ) {
                             wref.set_cursor_capture(true);
                             st.input.captured = wref.is_cursor_captured();
@@ -8013,11 +8065,17 @@ mod tests {
 
     #[test]
     fn focus_capture_predicate_skips_console_and_modals() {
-        assert!(should_restore_capture(true, false, false));
-        assert!(!should_restore_capture(false, false, false));
-        assert!(!should_restore_capture(true, true, false), "console open");
-        assert!(!should_restore_capture(true, false, true), "dialog/modal");
-        assert!(!should_restore_capture(true, true, true));
+        assert!(should_restore_capture(true, false, false, false));
+        assert!(!should_restore_capture(false, false, false, false));
+        assert!(!should_restore_capture(true, true, false, false), "console open");
+        assert!(!should_restore_capture(true, false, true, false), "dialog/modal");
+        assert!(!should_restore_capture(true, true, true, false));
+        // Plan 54 UI1: an `EditBox`/`ComboBox` holding the keyboard keeps the
+        // cursor with the UI, so gameplay capture is not restored.
+        assert!(
+            !should_restore_capture(true, false, false, true),
+            "focused field/list holds the pointer"
+        );
     }
 
     #[test]

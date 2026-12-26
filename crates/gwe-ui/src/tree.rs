@@ -1196,6 +1196,28 @@ impl UiTree {
             .any(|n| matches!(&n.kind, NodeKind::Modal(m) if m.open))
     }
 
+    /// Whether a keyboard-focus widget owns the pointer: the focused node is
+    /// an enabled `EditBox` or `ComboBox`, or any `ComboBox` popup is open.
+    ///
+    /// Temporary measure of plan 54 UI1 (until text/focus routing lands in
+    /// UI2): while this is `true` the window keeps the cursor with the UI and
+    /// does not restore gameplay capture, so a click into a field or an open
+    /// list cannot resume the game.
+    pub fn focus_holds_capture(&self) -> bool {
+        if let Some(id) = self.focused {
+            if let Some(node) = self.nodes.get(id.index()) {
+                if node.state != State::Disabled
+                    && matches!(&node.kind, NodeKind::EditBox(_) | NodeKind::ComboBox(_))
+                {
+                    return true;
+                }
+            }
+        }
+        self.nodes
+            .iter()
+            .any(|n| matches!(&n.kind, NodeKind::ComboBox(c) if c.open))
+    }
+
     pub fn modal_open(&self, id: NodeId) -> Option<bool> {
         self.nodes[id.index()].modal().map(|m| m.open)
     }
@@ -1765,28 +1787,52 @@ impl UiTree {
 
     /// Feed one input event into the tree. Hover/pressed/focus state is
     /// updated and resulting [`UiAction`]s are queued (see [`UiTree::take_actions`]).
-    pub fn handle_event(&mut self, event: UiEvent, layout: &UiLayout) {
-        match event {
+    ///
+    /// Returns the explicit [`UiEventResult`]: `consumed` tells the host that
+    /// the UI layer handled the event (a widget received the press/release,
+    /// focus moved, a popup closed, an `EditBox` was cancelled/submitted, a
+    /// modal was dismissed) so it must not fall through to gameplay,
+    /// cursor-capture changes or the explicit exit path. It is decided from
+    /// the tree's own input state and never from the number of listeners or
+    /// whether a callback succeeded (plan 54 UI1).
+    pub fn handle_event(&mut self, event: UiEvent, layout: &UiLayout) -> UiEventResult {
+        let actions_before = self.actions.len();
+        let widget_events_before = self.widget_events.len();
+        let consumed = match event {
             UiEvent::PointerMove { x, y } => {
                 if !x.is_finite() || !y.is_finite() {
-                    return;
+                    false
+                } else {
+                    self.pointer = [x, y];
+                    self.drag_slider_at(x, layout);
+                    self.drag_scrollbar_at(x, y, layout);
+                    let hit = self.hit_test(layout, self.pointer);
+                    self.set_hover(hit, layout);
+                    // The pointer is over a widget (plain layout panels do not
+                    // claim the move).
+                    hit.is_some_and(|id| self.claims_pointer(id))
                 }
-                self.pointer = [x, y];
-                self.drag_slider_at(x, layout);
-                self.drag_scrollbar_at(x, y, layout);
-                let hit = self.hit_test(layout, self.pointer);
-                self.set_hover(hit, layout);
             }
             UiEvent::PointerDown { button } => self.on_pointer_down(button, layout),
             UiEvent::PointerUp { button } => self.on_pointer_up(button, layout),
             UiEvent::Wheel { delta_y } => self.on_wheel(delta_y, layout),
             UiEvent::Key { key, pressed } => {
                 if pressed {
-                    self.on_key(key, layout);
+                    self.on_key(key, layout)
+                } else {
+                    false
                 }
             }
             UiEvent::Text(input) => self.on_text_input(input),
             UiEvent::FocusLost => self.on_focus_lost(),
+        };
+        UiEventResult {
+            consumed,
+            actions: self.actions.len().saturating_sub(actions_before),
+            widget_events: self
+                .widget_events
+                .len()
+                .saturating_sub(widget_events_before),
         }
     }
 
@@ -1814,13 +1860,18 @@ impl UiTree {
         }
     }
 
-    fn on_pointer_down(&mut self, button: PointerButton, layout: &UiLayout) {
+    /// Returns `true` when a node (or a scrollbar drag) received the press:
+    /// the press is then consumed by the UI layer and paired with its release.
+    fn on_pointer_down(&mut self, button: PointerButton, layout: &UiLayout) -> bool {
         self.pressed_button = Some(button);
         if button != PointerButton::Left {
-            return;
+            return false;
         }
         // A new press ends any scrollbar drag in progress.
         self.stop_scroll_drag();
+        // A new press starts a new gesture: drop any stale recipient so every
+        // release pairs with its own press.
+        self.pressed = None;
         let pointer = self.pointer;
         // Scrollbar thumb / track press: capture the drag on the `Scroll`
         // node (the bar is drawn on top of the scroll content, so it wins
@@ -1853,16 +1904,16 @@ impl UiTree {
                     s.drag_start_offset = if horizontal { s.offset_x } else { s.offset };
                 }
                 self.bump_visual();
-                return;
+                return true;
             }
         }
         let Some(id) = self.hit_test(layout, pointer) else {
-            return;
+            return false;
         };
         // A press anywhere but an open `ComboBox` closes its popup first.
         self.close_open_combos(Some(id));
         if self.nodes[id.index()].state == State::Disabled {
-            return;
+            return false;
         }
         let rect = layout.rect(id);
         let scale = layout.scale.scale;
@@ -1960,17 +2011,55 @@ impl UiTree {
             self.widget_events.push(ev);
         }
         self.refresh_visual(id);
+        // Only an interactive widget (or a modal) claims the press; a press
+        // on a plain layout node stays an "empty" press for the host.
+        self.claims_pointer(id)
     }
 
-    fn on_pointer_up(&mut self, button: PointerButton, layout: &UiLayout) {
+    /// Whether `id` or one of its ancestors is an interactive widget that
+    /// claims pointer input: buttons, toggles, sliders, scrolling
+    /// containers, tabs, lists, text fields, drop-down lists and modals.
+    /// Plain layout nodes (`View`, `Text`, `Image`, `Spacer`, `ProgressBar`,
+    /// `Tooltip`) do not claim a gesture, so a click on the screen background
+    /// remains an "empty click" for the host (plan 54 UI1).
+    fn claims_pointer(&self, id: NodeId) -> bool {
+        let mut cur = Some(id);
+        while let Some(node_id) = cur {
+            let node = &self.nodes[node_id.index()];
+            if matches!(
+                &node.kind,
+                NodeKind::Button(_)
+                    | NodeKind::Checkbox(_)
+                    | NodeKind::Slider(_)
+                    | NodeKind::Scroll(_)
+                    | NodeKind::Tabs(_)
+                    | NodeKind::VirtualList(_)
+                    | NodeKind::EditBox(_)
+                    | NodeKind::ComboBox(_)
+                    | NodeKind::Modal(_)
+            ) {
+                return true;
+            }
+            cur = node.parent;
+        }
+        false
+    }
+
+    /// Returns `true` when the release belongs to a press that a node
+    /// received: the release is delivered to the same recipient as the press
+    /// (the pressed node, not whatever is under the pointer now) and is
+    /// consumed even when the pointer left the widget.
+    fn on_pointer_up(&mut self, button: PointerButton, layout: &UiLayout) -> bool {
         if self.pressed_button != Some(button) {
-            return;
+            return false;
         }
         self.pressed_button = None;
         if button != PointerButton::Left {
-            return;
+            return false;
         }
-        let Some(pid) = self.pressed.take() else { return };
+        let Some(pid) = self.pressed.take() else {
+            return false;
+        };
         let hit = self.hit_test(layout, self.pointer);
         let inside = hit == Some(pid);
         let mut action = None;
@@ -2013,14 +2102,20 @@ impl UiTree {
             self.actions.push(a);
         }
         self.refresh_visual(pid);
+        // The release stays consumed only when the press recipient is an
+        // interactive widget (plain layout nodes leave the gesture to the
+        // host as an "empty click").
+        self.claims_pointer(pid)
     }
 
-    fn on_wheel(&mut self, delta_y: f32, layout: &UiLayout) {
+    /// Returns `true` when a scroll container, virtual list or open
+    /// `ComboBox` popup under the pointer claimed the wheel.
+    fn on_wheel(&mut self, delta_y: f32, layout: &UiLayout) -> bool {
         if !delta_y.is_finite() || delta_y == 0.0 {
-            return;
+            return false;
         }
         let Some(hit) = self.hit_test(layout, self.pointer) else {
-            return;
+            return false;
         };
         let mut cur = Some(hit);
         while let Some(id) = cur {
@@ -2047,7 +2142,7 @@ impl UiTree {
                     self.touch(id);
                     self.actions.push(UiAction::Scrolled(id));
                 }
-                return;
+                return true;
             }
             if matches!(kind, NodeKind::VirtualList(_)) {
                 let rect = layout.rect(id);
@@ -2070,7 +2165,7 @@ impl UiTree {
                     self.bump_visual();
                     self.actions.push(UiAction::Scrolled(id));
                 }
-                return;
+                return true;
             }
             if matches!(kind, NodeKind::ComboBox(c) if c.open) {
                 let step = if delta_y > 0.0 { 1 } else { -1 };
@@ -2081,21 +2176,32 @@ impl UiTree {
                 if changed {
                     self.bump_visual();
                 }
-                return;
+                return true;
             }
             cur = self.nodes[id.index()].parent;
         }
+        false
     }
 
-    fn on_key(&mut self, key: UiKey, layout: &UiLayout) {
+    /// Returns `true` when the key was handled by the UI layer: focus
+    /// traversal, activation of the focused widget, Escape on a focused
+    /// `EditBox` / open `ComboBox` / top modal, or arrows consumed by the
+    /// focused widget (or moving focus).
+    fn on_key(&mut self, key: UiKey, layout: &UiLayout) -> bool {
         match key {
             UiKey::Tab => {
                 let next = self.focus_next(layout, self.focused, true);
-                self.set_focus_internal(next);
+                if next.is_some() {
+                    self.set_focus_internal(next);
+                }
+                next.is_some()
             }
             UiKey::BackTab => {
                 let prev = self.focus_next(layout, self.focused, false);
-                self.set_focus_internal(prev);
+                if prev.is_some() {
+                    self.set_focus_internal(prev);
+                }
+                prev.is_some()
             }
             UiKey::Enter | UiKey::Space => self.activate_focused(key),
             UiKey::Escape => self.on_escape(layout),
@@ -2105,7 +2211,7 @@ impl UiTree {
 
     /// Escape: close the focused `ComboBox` popup, cancel the focused
     /// `EditBox` ([`UiWidgetEvent::EditCancel`]) or dismiss the top modal.
-    fn on_escape(&mut self, layout: &UiLayout) {
+    fn on_escape(&mut self, layout: &UiLayout) -> bool {
         if let Some(id) = self.focused {
             let (handled, dirty, wevent) = match &mut self.nodes[id.index()].kind {
                 NodeKind::ComboBox(c) if c.open => {
@@ -2128,24 +2234,27 @@ impl UiTree {
                 if let Some(ev) = wevent {
                     self.widget_events.push(ev);
                 }
-                return;
+                return true;
             }
         }
         if let Some(m) = self.top_modal(layout) {
             self.actions.push(UiAction::Dismiss(m));
+            return true;
         }
+        false
     }
 
     /// Apply one [`TextInput`] command to the focused `EditBox` (ignored when
     /// the focus is elsewhere or the box is disabled). Text-changing commands
-    /// queue [`UiWidgetEvent::EditText`].
-    fn on_text_input(&mut self, input: TextInput) {
-        let Some(id) = self.focused else { return };
+    /// queue [`UiWidgetEvent::EditText`]. Returns `true` whenever an enabled
+    /// `EditBox` owns the keyboard, even if the command changed nothing.
+    fn on_text_input(&mut self, input: TextInput) -> bool {
+        let Some(id) = self.focused else { return false };
         let Some(node) = self.nodes.get(id.index()) else {
-            return;
+            return false;
         };
         if node.state == State::Disabled || !matches!(node.kind, NodeKind::EditBox(_)) {
-            return;
+            return false;
         }
         let mut full = None;
         let changed = match &mut self.nodes[id.index()].kind {
@@ -2168,32 +2277,44 @@ impl UiTree {
             _ => false,
         };
         if !changed {
-            return;
+            return true;
         }
         self.touch(id);
         if let Some(text) = full {
             self.widget_events.push(UiWidgetEvent::EditText { node: id, text });
         }
+        true
     }
 
-    fn activate_focused(&mut self, key: UiKey) {
-        let Some(id) = self.focused else { return };
+    /// Enter / Space on the focused widget. Returns `true` when the focused
+    /// widget handled the key (`Button`/`Checkbox`/selected `VirtualList` row,
+    /// `EditBox` submit on Enter, `ComboBox` popup toggle); `false` when the
+    /// key belongs to the host (no focus, nothing focused, or an empty
+    /// `ComboBox` that cannot open).
+    fn activate_focused(&mut self, key: UiKey) -> bool {
+        let Some(id) = self.focused else { return false };
         if self.nodes[id.index()].state == State::Disabled {
-            return;
+            return false;
         }
         let mut action = None;
         let mut dirty = false;
         let mut wevent = None;
+        let mut handled = false;
         match &mut self.nodes[id.index()].kind {
-            NodeKind::Button(_) => action = Some(UiAction::Click(id)),
+            NodeKind::Button(_) => {
+                action = Some(UiAction::Click(id));
+                handled = true;
+            }
             NodeKind::Checkbox(c) => {
                 c.checked = !c.checked;
                 action = Some(UiAction::Checked(id, c.checked));
                 dirty = true;
+                handled = true;
             }
             NodeKind::VirtualList(l) => {
                 if let Some(sel) = l.selected {
                     action = Some(UiAction::RowClicked(id, sel));
+                    handled = true;
                 }
             }
             NodeKind::EditBox(d) => {
@@ -2204,6 +2325,7 @@ impl UiTree {
                         node: id,
                         text: d.text.clone(),
                     });
+                    handled = true;
                 }
             }
             NodeKind::ComboBox(c) => {
@@ -2213,12 +2335,14 @@ impl UiTree {
                     c.hover = None;
                     dirty = true;
                     wevent = Some(UiWidgetEvent::ComboOpen { node: id, open: false });
+                    handled = true;
                 } else if !c.items.is_empty() {
                     c.open = true;
                     c.ensure_visible();
                     c.hover = None;
                     dirty = true;
                     wevent = Some(UiWidgetEvent::ComboOpen { node: id, open: true });
+                    handled = true;
                 }
             }
             _ => {}
@@ -2232,9 +2356,14 @@ impl UiTree {
         if let Some(ev) = wevent {
             self.widget_events.push(ev);
         }
+        handled
     }
 
-    fn on_arrow(&mut self, key: UiKey, layout: &UiLayout) {
+    /// Arrows: the focused widget (slider / tabs / virtual list / `EditBox`
+    /// caret / `ComboBox` selection) handles them; otherwise focus moves to
+    /// the next focusable node. Returns `true` when the key was handled by
+    /// the UI layer.
+    fn on_arrow(&mut self, key: UiKey, layout: &UiLayout) -> bool {
         let forward = matches!(key, UiKey::Right | UiKey::Down);
         if let Some(id) = self.focused {
             let rect = layout.rect(id);
@@ -2356,14 +2485,24 @@ impl UiTree {
                     .push(UiWidgetEvent::ComboChanged { node: id, index });
             }
             if handled {
-                return;
+                return true;
             }
         }
         let next = self.focus_next(layout, self.focused, forward);
-        self.set_focus_internal(next);
+        if next.is_some() {
+            self.set_focus_internal(next);
+            return true;
+        }
+        false
     }
 
-    fn on_focus_lost(&mut self) {
+    /// `FocusLost` clears hover / pressed / focus. Returns `true` when there
+    /// was any pointer or keyboard state to clear.
+    fn on_focus_lost(&mut self) -> bool {
+        let had_state = self.pressed_button.is_some()
+            || self.pressed.is_some()
+            || self.hovered.is_some()
+            || self.focused.is_some();
         self.pressed_button = None;
         let pressed = self.pressed.take();
         if let Some(pid) = pressed {
@@ -2398,6 +2537,7 @@ impl UiTree {
         if old_focus.is_some() {
             self.actions.push(UiAction::FocusChanged(None));
         }
+        had_state
     }
 
     /// Advance time-driven state (hover highlight fade, modal backdrop fade,

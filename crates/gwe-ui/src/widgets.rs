@@ -54,6 +54,24 @@ pub enum UiEvent {
     /// Window/app lost focus: clears hover/pressed/focus.
     FocusLost,
 }
+/// Outcome of feeding one [`UiEvent`] into
+/// [`UiTree::handle_event`](crate::tree::UiTree::handle_event) (plan 54 UI1).
+///
+/// `consumed` is decided by the tree from its own input state (hit-test,
+/// focus, modal stack) and never from the number of listeners or whether a
+/// callback succeeded: while it is `true` the host must not fall through to
+/// gameplay, cursor-capture changes or the explicit exit path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiEventResult {
+    /// The UI layer handled the event: a widget received the press/release,
+    /// the pointer is over a widget, focus moved, a popup closed, an
+    /// `EditBox` was cancelled/submitted, or a modal was dismissed.
+    pub consumed: bool,
+    /// Actions queued by this event (drained by `take_actions`).
+    pub actions: usize,
+    /// Widget events queued by this event (drained by `take_widget_events`).
+    pub widget_events: usize,
+}
 
 /// Action emitted by the tree while handling events.
 ///

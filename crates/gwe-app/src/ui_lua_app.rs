@@ -931,9 +931,10 @@ impl LuaUiApp {
                         .collect();
                     log::debug!(
                         target: "ui_lua",
-                        "event {:?} -> actions [{}] | callbacks {} (errors {})",
+                        "event {:?} -> actions [{}] | consumed {} | callbacks {} (errors {})",
                         event,
                         actions.join(", "),
+                        result.consumed,
                         result.callbacks,
                         result.callback_errors
                     );
@@ -953,6 +954,17 @@ impl LuaUiApp {
         self.api
             .ui()
             .has_open_modal(&self.screen)
+            .unwrap_or(false)
+    }
+
+    /// Whether an `EditBox` / `ComboBox` of the presented screen owns the
+    /// keyboard focus (or a `ComboBox` popup is open): the window keeps the
+    /// cursor with the UI instead of restoring gameplay capture (plan 54 UI1
+    /// temporary measure until text/focus routing lands in UI2).
+    pub fn focus_holds_capture(&self) -> bool {
+        self.api
+            .ui()
+            .focus_holds_capture(&self.screen)
             .unwrap_or(false)
     }
 

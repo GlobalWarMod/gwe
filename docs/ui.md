@@ -290,23 +290,45 @@ flex (`row/column/gap/wrap_flex/align_items/justify_content/grow/shrink/grid`),
   payload'ом, не влезающим в `UiAction`; очередь `widget_events()` /
   `take_widget_events()`, `UiWidgetEvent::node()` — id узла.
 
-Семантика `UiTree::handle_event` (`tree.rs:1765`):
-- `PointerMove` — обновляет hover, тянет ползунок слайдера и скроллбар.
+Семантика `UiTree::handle_event` (`tree.rs`, план 54 UI1): возвращает
+`UiEventResult { consumed, actions, widget_events }` — счётчики поставленных в
+очередь действий/событий виджетов и **явный признак `consumed`**, который дерево
+выводит из собственного состояния ввода (hit-test, фокус, стек модалок), а не из
+числа слушателей или успеха Lua-колбэка. Пока `consumed == true`, хост не имеет
+права проваливаться в игровой ввод, менять захват курсора или выполнять выход.
+- `PointerMove` — обновляет hover, тянет ползунок слайдера и скроллбар;
+  `consumed` — указатель над интерактивным виджетом (или его предком).
 - `hit_test` (`tree.rs:2495-2533`): самый глубокий видимый узел с `pointer_events` и
   не `Disabled`; более поздние соседи выше; пока открыта модалка, попадания получает
   только её поддерево (клик по подложке возвращает саму модалку; при
   `close_on_backdrop` — `UiAction::Dismiss`). Дети, вылезшие за `clip_children`/`Scroll`,
   не получают попаданий, т.к. точка обязана быть внутри rect предка. У открытого
   `ComboBox` попап ниже коробки считается частью узла (`combo_popup_contains`).
-- `Wheel` — прокрутка `Scroll`/`VirtualList`.
-- Клавиши (`tree.rs:2087-2101`): `Tab`/`BackTab` — переход фокуса по focusable-узлам
+- `PointerDown`/`PointerUp` — пара «нажатие → отпускание» закрепляется за одним
+  получателем (`pressed`); отпускание доставляется тому же узлу, даже если
+  указатель ушёл с него, и остаётся `consumed` (клик при этом не срабатывает).
+  `consumed` есть только у интерактивных виджетов (`Button`, `Checkbox`, `Slider`,
+  `Scroll`, `Tabs`, `VirtualList`, `EditBox`, `ComboBox`, `Modal` и их потомки);
+  нажатие на обычный контейнер (`View`/`Text`/`Image`/`ProgressBar`) — «пустой клик»
+  для хоста.
+- `Wheel` — прокрутка `Scroll`/`VirtualList`/открытого `ComboBox` (`consumed` — если
+  цель под указателем приняла колесо).
+- Клавиши (`on_key`): `Tab`/`BackTab` — переход фокуса по focusable-узлам
   с зацикливанием; `Enter`/`Space` — активация фокуса (`Button` → `Click`,
   `Checkbox` → `Checked`, `VirtualList` → `RowClicked` по выделенной строке,
   `EditBox` → `EditSubmit` по `Enter`, `ComboBox` → открыть/закрыть попап);
   `Escape` — закрыть попап `ComboBox`, `EditCancel` для `EditBox`, иначе
   `Dismiss(top_modal)`; стрелки — слайдер/список/табы/каретка `EditBox`/выбор
-  `ComboBox` (`on_arrow`).
-- `FocusLost` — сброс hover/pressed/focus с `FocusChanged(None)`.
+  `ComboBox` (`on_arrow`), иначе перевод фокуса. `consumed` — клавишу обработал
+  виджет/фокус/модалка; `Escape` без фокуса-виджета и без модалки — `consumed ==
+  false` (это явный путь выхода хоста).
+- `Text(TextInput)` — применяется к сфокусированному `EditBox`; `consumed` — пока
+  фокус на включённом `EditBox` (даже если команда ничего не изменила).
+- `FocusLost` — сброс hover/pressed/focus с `FocusChanged(None)`; `consumed` — если
+  было что сбрасывать.
+- `UiTree::focus_holds_capture()` — `true`, если фокус на `EditBox`/`ComboBox` или
+  открыт попап `ComboBox` (временная мера UI1: окно держит курсор у UI и не
+  возвращает игровой захват).
 - `advance(dt)` (`tree.rs:2403-2490`): плавное появление hover/pressed/focus
   (константа `FADE_SECS = 0.12`), затухание подложки `Modal` при `animated`, задержка
   показа `Tooltip` по наведению на родителя, мигание каретки `EditBox`; раскладку не
@@ -622,11 +644,25 @@ tree.set_progress(bar, 75.0);
   снапшот экранов, чтобы провал перезагрузки модуля не ломал UI.
 - Кадр: `LuaUi::access(name)` → `UiScreenRef::{layout, draw}` (кэшированный
   `LayoutEngine` и `UiDrawList`); в горячем пути Lua не вызывается.
-- Ввод в Lua-экран: клавиши из карты действий (`input.ui_key_edges()` → `UiEvent::Key`,
-  `main.rs:3272-3281`), указатель (`PointerMove/PointerDown/PointerUp`, `Wheel`),
-  `FocusLost`; `Escape` при открытой модалке уходит в `Dismiss` и дальше обрабатывается
-  приложением (`main.rs:3223-3247`). В режиме `--play` клик по виджету или по пустому
-  месту (если модалка не открыта) возвращает захват курсора (`main.rs:3365-3394`).
+- Ввод в Lua-экран (`main.rs`, `crates/gwe-app/src/ui_router.rs`, план 54 UI1):
+  один порядок слоёв на событие — системные экраны и консоль (меню сохранений,
+  консоль, HUD/диалог) → активная модалка и попап экрана → фокус экрана → ввод
+  игрока / захват курсора / явный выход. Клавиши карты действий
+  (`input.ui_key_edges()` → `UiEvent::Key`) и кнопки указателя
+  (`PointerDown/PointerUp`) проходят через `WindowInputRouter`, который кормит
+  экран (`LuaUiApp::send_event`) и читает явный `UiActionResult::consumed`
+  (`UiEventResult::consumed` дерева; не зависит от наличия Lua-слушателя и успеха
+  колбэка). Поглощённое экраном событие не выходит из приложения, не меняет
+  захват курсора и не доходит до игрока: `Escape` в сфокусированном `EditBox`
+  (`EditCancel`), в открытом `ComboBox` (`ComboOpen(false)`) или по модалке
+  (`Dismiss`) не завершает приложение; `Enter` в поле/на кнопке не входит в игру;
+  пара «нажатие → отпускание» закреплена за одним получателем, поэтому отпускание
+  после клика по полю не возобновляет игру. Явный выход — `Escape`, который никто
+  не забрал (нет фокуса-виджета и модалки), работает как раньше. В `--play` вход в
+  игру по-прежнему даёт `Enter` без фокуса или клик по кнопке/пустому месту, но
+  только если модалка не открыта и `LuaUiApp::focus_holds_capture()` == `false`
+  (временная мера: пока фокус у `EditBox`/`ComboBox` или открыт попап, курсор
+  остаётся у UI, `should_restore_capture` не возвращает захват).
 
 ---
 
@@ -729,21 +765,26 @@ tree.set_progress(bar, 75.0);
 
 ## 5. Тесты и проверка
 
-- `cargo test -p gwe-ui`: **96** тестов — 79 интеграционных
-  (`tests/console_ui.rs` 12, `gwe_ui_core.rs` 9, `gwe_ui_form_fields.rs` 6,
-  `gwe_ui_hud.rs` 5, `gwe_ui_polish.rs` 8, `gwe_ui_save_menu.rs` 4,
-  `gwe_ui_widgets.rs` 9, `stats_overlay.rs` 26) и 17 внутри крейта
-  (`dialog.rs` 3, `hud.rs` 4, `registry.rs` 5, `save_menu.rs` 3, `units.rs` 2).
+- `cargo test -p gwe-ui`: **105** тестов — 88 интеграционных
+  (`tests/console_ui.rs` 12, `gwe_ui_core.rs` 9, `gwe_ui_event_consumed.rs` 9 —
+  `consumed`/пара нажатие-отпускание/`focus_holds_capture` (план 54 UI1),
+  `gwe_ui_form_fields.rs` 6, `gwe_ui_hud.rs` 5, `gwe_ui_polish.rs` 8,
+  `gwe_ui_save_menu.rs` 4, `gwe_ui_widgets.rs` 9, `stats_overlay.rs` 26) и 17
+  внутри крейта (`dialog.rs` 3, `hud.rs` 4, `registry.rs` 5, `save_menu.rs` 3,
+  `units.rs` 2).
   Контрольный шрифт — `crates/gwe-ui/tests/fixtures/DroidSans.ttf` (190 044 байта).
 - `cargo test -p gwe-ui-xray`: **17** — `tests/gwe_ui.rs` 15 + `encoding.rs` 2.
 - `cargo test -p gwe-lua-api`: `tests/ui_lua.rs` **14** (сборка дерева/раскладки на
   двух разрешениях, клик и колбэк, слайдер/чекбокс/табы + сеттеры, virtual_list/
   modal/tooltip, hot-reload с откатом, откат экрана при перезагрузке модуля, темы из Lua,
-  ошибка колбэка), `tests/loc.rs` 3.
+  ошибка колбэка), `tests/ui_consumed_lua.rs` 6 (`consumed` с Lua-обработчиками, без
+  них и с падающим колбэком; `focus_holds_capture`), `tests/loc.rs` 3.
 - `gwe-app`: внутри крейта 31 UI-тест (`hud_app.rs` 8, `dialog_app.rs` 7,
   `ui_lua_app.rs` 5, `overlays_ui.rs` 3, `items_app.rs` 4, `ui_app.rs` 3,
   `console_host.rs` 1) + `tests/console_app_tests.rs` 16,
-  `tests/log_capture_tests.rs` 4; `main.rs` содержит 28 тестов (разбор CLI-флагов и т.п.).
+  `tests/log_capture_tests.rs` 4, `tests/ui_router_tests.rs` 14 (маршрутизатор окна
+  `src/ui_router.rs` с реальным Lua-экраном: `--play` и без, с обработчиками и без);
+  `main.rs` содержит 28 тестов (разбор CLI-флагов и т.п.).
 - Бенчи: `cargo run -p gwe-ui --bin ui_core_bench` (сцена ~200 узлов, 1280×720 /
   1920×1080 / 2560×1080 / 3840×2160, подсчёт аллокаций); `cargo run -p gwe-ui-xray --bin ui_bench`
   (разбор всех UI XML из `D:\Games\GlobalWarRust`, опционально пишет `w6_ui_atlas.png`
@@ -816,3 +857,10 @@ tree.set_progress(bar, 75.0);
   `take_widget_events()` в Lua-мосте. `UiKey`/`UiAction` намеренно не
   расширялись (их матчат исчерпывающе `gwe-app` и `gwe-lua-api`), поэтому
   текстовый ввод идёт через `UiEvent::Text(TextInput)`.
+- **Ввод с клавиатуры в `EditBox` (план 54 UI2, ещё не сделано).** Текст с
+  платформы в экран окна не доставляется: `UiEvent::Text(TextInput)` приходит только
+  из тестов/инструментов, поэтому в `--play --ui-lua` набор в сфокусированное поле
+  пока не работает. Пока фокус на `EditBox`/`ComboBox`, `Escape` всегда трактуется
+  как `EditCancel`/закрытие списка (выйти из приложения можно, сняв фокус кликом по
+  другому виджету или закрыв модалку), а `focus_holds_capture()` временно удерживает
+  курсор у UI: клик по полю/списку не возобновляет игру.

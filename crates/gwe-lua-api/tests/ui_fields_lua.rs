@@ -79,6 +79,7 @@ fn merge(dst: &mut UiActionResult, src: UiActionResult) {
     dst.actions.extend(src.actions);
     dst.callbacks += src.callbacks;
     dst.callback_errors += src.callback_errors;
+    dst.consumed |= src.consumed;
 }
 
 /// Pointer move + left down + left up at `point`, merging all results.

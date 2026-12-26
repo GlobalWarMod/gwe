@@ -62,7 +62,7 @@ pub use fields::{
 };
 pub use widgets::{
     CheckboxData, ModalData, PointerButton, ScrollData, SliderData, TabsData, TooltipData,
-    UiAction, UiEvent, UiKey, VirtualListData, VirtualListMetrics,
+    UiAction, UiEvent, UiEventResult, UiKey, VirtualListData, VirtualListMetrics,
 };
 pub use dialog::{
     build_dialog, DialogModel, DialogNav, DialogNodes, DialogReplyRow, DIALOG_PANEL_HEIGHT,
