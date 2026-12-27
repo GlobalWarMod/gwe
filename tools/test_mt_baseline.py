@@ -15,6 +15,10 @@ adapter: Test | backend: Vulkan | type: DiscreteGpu | driver: test
 sim build: level=factory agents=10000 hz=60 | cform bytes=1234 (sample)
 sim spawn: spawned=10000 walkable=12345 | nav: level.ai bytes=1234 (sample)
 sim budgets: plan=32 plan_us=0 nav=32 nav_us=0 combat=true
+sim inputs: spawn_seed=0x123456789abcdef1 los=64 acquire=32 fire_reserve=32 stale=512 fire_detail=256
+view Primary   target 1920x1080 interval 1 resolution_scale 1.00
+view ScopeLens target  320x320  interval 1 resolution_scale 1.00
+view RearView  target  320x180  interval 2 resolution_scale 1.00
 sim workload: rayon=24 alive=9990 online=10000 in_combat=200 moved=3 plan_backlog=1 nav_age=0 nav_queries=12 los=10 shots=3 candidates=350 corrections=13 residual=0 invalid=0 rejected=0
 sim npcs: rendered 64.0 avg (last frame 64 of up to 64) of 10000 agents
 sim npcs in view: 63 of 64 rendered actors
@@ -38,9 +42,14 @@ class BaselineTests(unittest.TestCase):
     def test_require_complete_work(self):
         row = parse(LOG)
         self.assertEqual(row["work"]["shots"], 3)
+        self.assertEqual(row["sim_inputs"]["acquire"], 32)
+        self.assertEqual(len(row["views"]), 3)
         self.assertEqual(mt.summarize([row] * 3)["resolve"]["median"], 9.235)
         for before, after in (("Vulkan", "Dx12"), ("factory", "other"), ("10000", "1000"),
                               ("shots=3 ", ""), ("shots=3", "shots=3 shots=4"),
+                              ("abcdef1", "abcdef2"), ("los=64", "los=32"),
+                              ("acquire=32", "acquire=31"), ("view RearView", "removed"),
+                              ("sim inputs:", "missing:"),
                               ("level.ai", "fallback"), ("sim workload:", "missing:"),
                               ("rejected=0", "rejected=1"), ("rayon=24", "rayon=4"),
                               ("20 ticks", "19 ticks"), ("window 20", "window 19"),

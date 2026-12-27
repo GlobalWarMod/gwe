@@ -92,6 +92,19 @@ def parse_log(log, backend, frames, profile, threads, legacy=False):
     timings.update(contacts=float(contact[1]), resolve=float(contact[2]), wall_per_frame=float(frame[2]) / frames)
     require(min(timings.values()) > 0, "missing timings")
     work = dict(zip(("moving_last", "resnapped", "arrivals", "reached_goal", "stuck"), map(int, agents.groups())))
+    config = None
+    if not legacy or "sim inputs:" in log:
+        settings = one(r"sim inputs: spawn_seed=(0x[0-9a-f]{16}) los=(\d+) acquire=(\d+) "
+                       r"fire_reserve=(\d+) stale=(\d+) fire_detail=(\d+)$")
+        seed, *limits = [int(x, 0) for x in settings.groups()]
+        require(seed == 0x123456789ABCDEF1 and limits == [64, 32, 32, 512, 256],
+                "unexpected spawn seed or combat quotas")
+        config = dict(zip(("los", "acquire", "fire_reserve", "stale", "fire_detail"), limits),
+                      spawn_seed=settings[1])
+    views = re.findall(r"^view +(\w+) +target +(\d+x\d+) +interval (\d+) ", log, re.M)
+    if not legacy:
+        require(views == [("Primary", "1920x1080", "1"), ("ScopeLens", "320x320", "1"),
+                          ("RearView", "320x180", "2")], "unexpected camera setup")
     if not legacy or "sim workload:" in log or "sim budgets:" in log:
         one(r"sim budgets: plan=32 plan_us=0 nav=32 nav_us=0 combat=true$")
         fields = one(r"sim workload: (.+)$")[1].split()
@@ -107,7 +120,8 @@ def parse_log(log, backend, frames, profile, threads, legacy=False):
             "level": "factory", "spawned": 10000, "rendered_last": 64, "hz": 60,
             "ticks": int(sim[1]), "frames": int(frame[1]), "profile": profile,
             "budgets": {"plan": 32, "plan_us": 0, "nav": 32, "nav_us": 0} if "rayon" in work else None,
-            "work": work, "timings_ms": timings, "extended": "rayon" in work}
+            "sim_inputs": config, "views": views,
+            "work": work, "timings_ms": timings, "extended": "rayon" in work and config is not None}
 
 
 def check_metrics(path, frames):

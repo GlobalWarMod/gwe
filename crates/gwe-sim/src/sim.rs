@@ -1954,7 +1954,7 @@ impl WorldSim {
             &spawn_layout::SampleSpec {
                 want_points,
                 max_probes,
-                seed: 0x1234_5678_9ABC_DEF1,
+                seed: Self::SPAWN_SEED,
                 separation: WAYPOINT_SEPARATION,
             },
         );
@@ -2587,6 +2587,24 @@ impl WorldSim {
     pub fn workload(&self) -> Workload {
         self.workload
     }
+
+    const SPAWN_SEED: u64 = 0x1234_5678_9ABC_DEF1;
+
+    /// Run provenance. The combat budget is reset on each sensing tick.
+    /// Reading the remaining counter after fire would understate the limit.
+    #[doc(hidden)]
+    pub fn workload_settings(&self) -> String {
+        format!(
+            "sim inputs: spawn_seed={:#018x} los={} acquire={} fire_reserve={} stale={} fire_detail={}",
+            Self::SPAWN_SEED,
+            combat::COMBAT_LOS_BUDGET,
+            self.combat.los_acquire_quota,
+            self.combat.los_fire_reserve,
+            self.combat.stale_check_quota,
+            self.combat.fire_detail_limit,
+        )
+    }
+
     /// Plan 55 N3: accumulated inter-character contact counters of the run
     /// (headless report line: candidates, colliding pairs, penetration, corrections,
     /// wall-rejected corrections, residual pairs, wall time).

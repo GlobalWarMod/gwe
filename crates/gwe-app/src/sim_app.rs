@@ -371,6 +371,7 @@ impl SimRuntime {
             b.nav_y_offset
         ));
         out.push(self.budget_line.clone());
+        out.push(self.sim.workload_settings());
         out
     }
 
