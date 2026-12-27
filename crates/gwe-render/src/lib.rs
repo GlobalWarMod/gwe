@@ -80,8 +80,8 @@ pub use shader_names::{
 pub use shadow::{
     cascade_splits, compute_shadow_cascades, frustum_slice_corners, pack_environment_with_tonemap,
     pack_shadow_uniform, ShadowCascade, ShadowCascades, ShadowSettings, TonemapMode,
-    TonemapSettings, MAX_SHADOW_CASCADES, SHADOW_BATCH_UNIFORM_BYTES, SHADOW_PASS_UNIFORM_BYTES,
-    SHADOW_UNIFORM_BYTES,
+    TonemapSettings, MAX_EXPOSURE, MAX_SHADOW_CASCADES, MIN_EXPOSURE,
+    SHADOW_BATCH_UNIFORM_BYTES, SHADOW_PASS_UNIFORM_BYTES, SHADOW_UNIFORM_BYTES,
 };
 pub use framegraph::{FrameGraph, PassNode, Schedule, TransientPool};
 pub use gpu_marks::{

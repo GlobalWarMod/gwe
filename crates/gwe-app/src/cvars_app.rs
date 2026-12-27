@@ -432,14 +432,19 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
     let text = |n: &str| registry.get(n).unwrap_or("").to_owned();
 
     // ---- window (video options) -------------------------------------------
-    // Explicit `--width` / `--height` on the CLI win over the archived
-    // `r_resolution`; otherwise the cvar drives the start-up window and
-    // render targets.
+    // One priority per axis (plan 87 R2): explicit `--width` / `--height` on
+    // the CLI win over `r_resolution` (`--resolution` is its CLI alias and
+    // locks the cvar, so CLI > archive is decided by the registry); otherwise
+    // the effective `r_resolution` fills the axis.
     cfg.window_mode = window_mode_from_cvar(registry.get_enum("r_window_mode").unwrap_or("windowed"));
-    if !cfg.cli_size {
+    if !cfg.cli_width || !cfg.cli_height {
         if let Some((w, h)) = parse_resolution(&text("r_resolution")) {
-            cfg.width = w;
-            cfg.height = h;
+            if !cfg.cli_width {
+                cfg.width = w;
+            }
+            if !cfg.cli_height {
+                cfg.height = h;
+            }
         }
     }
     // ---- render ----------------------------------------------------------
@@ -637,7 +642,11 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
             }
             "--exposure" => {
                 let v = take(&mut i, arg)?;
-                set("r_exposure", clamp_f32(&v, 0.05, 8.0));
+                // Same floor as `TonemapSettings::sanitized` and the
+                // `r_exposure` cvar domain (plan 87 T1): zero / negative
+                // exposure clamps to MIN_EXPOSURE instead of reaching the
+                // renderer as 0.
+                set("r_exposure", clamp_f32(&v, gwe_render::MIN_EXPOSURE, 8.0));
             }
             "--hdr" => set("r_hdr", "1".into()),
             "--no-hdr" => set("r_hdr", "0".into()),
