@@ -124,6 +124,8 @@ struct Config {
     /// First-person play mode (`--play`): player physics on `level.cform`,
     /// mouse look, WASD movement and the player camera.
     play: bool,
+    /// Keep diagnostic inset cameras even in first-person play.
+    demo_views: bool,
     /// Free inspection camera (`--free-cam`): WASD + mouse look, no player
     /// physics and no orbit animation; mutually exclusive with `--play`.
     free_cam: bool,
@@ -414,6 +416,7 @@ impl Default for Config {
             log_level: None,
             npcs: 6,
             play: false,
+            demo_views: false,
             free_cam: false,
             sim: false,
             sim_agents: 200,
@@ -546,6 +549,7 @@ fn print_help() {
     println!("  --metrics-out <path> write CPU zone / GPU pass metrics as JSON on exit");
     println!("  --npcs N             decorative animated skinned NPCs in front of the player (default 6, 0 = none); no physics/collisions — simulated NPCs are --sim --sim-agents N");
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
+    println!("  --demo-views         show the diagnostic ScopeLens and RearView insets during play");
     println!("  --viewmodel <ogf>    HUD weapon viewmodel OGF relative to gamedata/meshes (e.g. dynamics/weapons/wpn_9a91/wpn_9a91.ogf); hands profile auto-attached from [actor] player_hud_section (configs/creatures/actor.ltx) unless --hud-suit/--hud-item* is given; off by default (zero cost)");
     println!("  --viewmodel-aim      force aim mode for the viewmodel (scope bone centred in NDC 0,0; deterministic screenshots)");
     println!("  --weapon <section>   local player weapon from the item registry (e.g. wpn_ak74_n): stats + HUD model from its visual when --viewmodel is absent; Action::Fire single shot, Action::Reload, bullet FX + shot sound; off by default (zero cost)");
@@ -1025,6 +1029,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--combat" => cfg.sim_combat = true,
             "--play" => cfg.play = true,
+            "--demo-views" => cfg.demo_views = true,
             "--viewmodel" => {
                 let value = next("--viewmodel")?;
                 cfg.viewmodel = Some(
@@ -2778,6 +2783,22 @@ fn print_summary(
 // Headless mode
 // ---------------------------------------------------------------------------
 
+fn use_demo_views(cfg: &Config) -> bool {
+    cfg.demo_views || !(cfg.play || cfg.net_host || cfg.net_connect.is_some())
+}
+
+fn new_game_renderer(
+    cfg: &Config,
+    device: Arc<dyn Device>,
+    renderer: RendererConfig,
+) -> Result<Renderer, RhiError> {
+    if use_demo_views(cfg) {
+        Renderer::new(device, renderer)
+    } else {
+        Renderer::new_primary(device, renderer)
+    }
+}
+
 /// Uploads the decoded level mesh, its material batches and textures into the
 /// renderer and reports the upload time. Returns the camera focus of the
 /// uploaded level.
@@ -3392,7 +3413,8 @@ fn run_headless(
             .map_err(rerr)?,
     );
     log_device(&*device);
-    let mut renderer = Renderer::new(
+    let mut renderer = new_game_renderer(
+        cfg,
         device.clone(),
         RendererConfig {
             width: cfg.width,
@@ -4999,7 +5021,8 @@ fn run_windowed(
                             cfg.height,
                             cfg.vsync
                         );
-                        let mut renderer = Renderer::new(
+                        let mut renderer = new_game_renderer(
+                            &cfg,
                             device.clone(),
                             RendererConfig {
                                 width: cfg.width,
@@ -10242,6 +10265,13 @@ mod tests {
         };
         assert!(err.contains("level 'nope'"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn play_uses_only_the_primary_view_unless_demo_views_are_requested() {
+        assert!(use_demo_views(&parse(&[]).unwrap()));
+        assert!(!use_demo_views(&parse(&["--play"]).unwrap()));
+        assert!(use_demo_views(&parse(&["--play", "--demo-views"]).unwrap()));
     }
 
     #[test]

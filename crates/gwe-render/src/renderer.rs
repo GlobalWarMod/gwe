@@ -1629,6 +1629,19 @@ impl Renderer {
     /// Creates all shared resources, pipelines, per-view targets and per-view
     /// object uniform buffers.
     pub fn new(device: Arc<dyn Device>, config: RendererConfig) -> Result<Self, RhiError> {
+        Self::new_with_views(device, config, true)
+    }
+
+    /// Creates a gameplay renderer with just the main camera.
+    pub fn new_primary(device: Arc<dyn Device>, config: RendererConfig) -> Result<Self, RhiError> {
+        Self::new_with_views(device, config, false)
+    }
+
+    fn new_with_views(
+        device: Arc<dyn Device>,
+        config: RendererConfig,
+        demo_views: bool,
+    ) -> Result<Self, RhiError> {
         let _z = gwe_profiler::zone!("render/init");
         crate::shader_cache::reset_stats();
         // Backend pipeline cache: feed the persisted blob (if any) before any
@@ -3287,7 +3300,11 @@ impl Renderer {
         let index_count = mesh.indices.len() as u32;
 
         // --- views + targets ------------------------------------------------
-        let views = default_views(primary_size);
+        let views = if demo_views {
+            default_views(primary_size)
+        } else {
+            vec![crate::view::primary_view()]
+        };
 
         // Instanced detail objects (`level.details`): the HDR / legacy
         // variant of `details.wgsl` is compiled once here; models, the atlas
@@ -3837,46 +3854,21 @@ impl Renderer {
         let (sw, sh) = (primary_size.0 as f32, primary_size.1 as f32);
         let mut insert_quads = Vec::new();
         let mut tonemap_quads = Vec::new();
-        if hdr {
-            let initial = TonemapSettings::default();
-            let quads = [
-                (0usize, [-1.0f32, 1.0, 2.0, 2.0]),
-                (
-                    1usize,
-                    px_rect_ndc(sw - 280.0 - 28.0, 28.0, 280.0, 280.0, sw, sh),
-                ),
-                (
-                    2usize,
-                    px_rect_ndc(28.0, sh - 144.0 - 28.0, 256.0, 144.0, sw, sh),
-                ),
-            ];
-            for (vi, rect) in quads {
+        let initial = TonemapSettings::default();
+        for (view, target) in views.iter().zip(&view_targets) {
+            let rect = match view.id {
+                ViewId::PRIMARY if hdr => [-1.0, 1.0, 2.0, 2.0],
+                ViewId::SCOPE_LENS => px_rect_ndc(sw - 308.0, 28.0, 280.0, 280.0, sw, sh),
+                ViewId::REAR_VIEW => px_rect_ndc(28.0, sh - 172.0, 256.0, 144.0, sw, sh),
+                _ => continue,
+            };
+            if hdr {
                 tonemap_quads.push(Self::make_tonemap_quad(
-                    &*device,
-                    &quad_layout,
-                    &sampler,
-                    &view_targets[vi].texture,
-                    rect,
-                    &initial,
+                    &*device, &quad_layout, &sampler, &target.texture, rect, &initial,
                 )?);
-            }
-        } else {
-            if let Some(quad) = Self::make_quad(
-                &*device,
-                &quad_layout,
-                &sampler,
-                &view_targets[1].texture,
-                px_rect_ndc(sw - 280.0 - 28.0, 28.0, 280.0, 280.0, sw, sh),
-            )? {
-                insert_quads.push(quad);
-            }
-            if let Some(quad) = Self::make_quad(
-                &*device,
-                &quad_layout,
-                &sampler,
-                &view_targets[2].texture,
-                px_rect_ndc(28.0, sh - 144.0 - 28.0, 256.0, 144.0, sw, sh),
-            )? {
+            } else if let Some(quad) =
+                Self::make_quad(&*device, &quad_layout, &sampler, &target.texture, rect)?
+            {
                 insert_quads.push(quad);
             }
         }
@@ -14066,6 +14058,27 @@ pub(crate) mod tests {
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
     }
 
+
+    #[test]
+    fn primary_only_gameplay_uses_one_view_in_hdr_and_ldr() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        for hdr in [true, false] {
+            let mut renderer = Renderer::new_primary(
+                device.clone(),
+                RendererConfig { width: 128, height: 96, surface_format: None, hdr },
+            ).expect("primary renderer");
+            assert_eq!(renderer.views().len(), 1);
+            assert_eq!(renderer.views()[0].id, ViewId::PRIMARY);
+            assert_eq!(renderer.view_targets.len(), 1);
+            assert_eq!(renderer.tonemap_quads.len(), usize::from(hdr));
+            assert!(renderer.insert_quads.is_empty());
+            renderer.frame(None).expect("render primary");
+            device.poll(true);
+        }
+    }
 
     #[test]
     fn bullet_fx_is_built_only_for_due_views() {

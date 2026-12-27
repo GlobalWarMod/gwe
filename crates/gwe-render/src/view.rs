@@ -130,23 +130,27 @@ impl RenderView {
     }
 }
 
+pub(crate) fn primary_view() -> RenderView {
+    RenderView {
+        id: ViewId::PRIMARY,
+        name: "Primary".to_string(),
+        camera: Camera::look_at(Vec3::new(7.0, 2.2, 0.0), Vec3::new(0.0, 1.0, 0.0), 60.0),
+        target: ViewTarget::Swapchain,
+        layer_mask: 0xFFFF_FFFF,
+        resolution_scale: 1.0,
+        frame_interval: 1,
+        priority: ViewPriority::Critical,
+        lod_bias: 0.0,
+        max_distance: 200.0,
+        params: ViewParams::default(),
+    }
+}
+
 /// Default multi-camera set: Primary (swapchain), ScopeLens (3D scope, own
 /// FOV, square target), RearView (view from the back, updated every 2nd frame).
 pub fn default_views(_primary: (u32, u32)) -> Vec<RenderView> {
     vec![
-        RenderView {
-            id: ViewId::PRIMARY,
-            name: "Primary".to_string(),
-            camera: Camera::look_at(Vec3::new(7.0, 2.2, 0.0), Vec3::new(0.0, 1.0, 0.0), 60.0),
-            target: ViewTarget::Swapchain,
-            layer_mask: 0xFFFF_FFFF,
-            resolution_scale: 1.0,
-            frame_interval: 1,
-            priority: ViewPriority::Critical,
-            lod_bias: 0.0,
-            max_distance: 200.0,
-            params: ViewParams::default(),
-        },
+        primary_view(),
         RenderView {
             id: ViewId::SCOPE_LENS,
             name: "ScopeLens".to_string(),
