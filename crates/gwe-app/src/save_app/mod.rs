@@ -210,6 +210,11 @@ pub const WEATHER_CVARS: &[&str] = &[
 /// UI stage).
 pub const QUICK_SLOT: &str = "quick";
 
+/// Upper bound (ms) of the exit wait for already accepted background writes
+/// (plan 90 L1): the process never hangs on a stuck disk; slots still pending
+/// after the bound are reported by name.
+pub const EXIT_FLUSH_TIMEOUT_MS: u64 = 5_000;
+
 /// Unified world save state (plan 44A): the `GWESAVE\0` [`SaveFile`] holding
 /// every subsystem [`Section`] built by [`build_save_file`] (`World/Sim`,
 /// `Player`, `Actor`, `Inventory`, `Equipment`, `Trade`, `Dialogs`, `Items`,

@@ -107,6 +107,10 @@ struct Config {
     vsync: bool,
     /// Skip asset loading and draw the procedural cube test scene.
     test_scene: bool,
+    /// Allow the diagnostic procedural scene when a requested level fails to
+    /// load (plan 90 L2): by default a requested level / game mode is strict
+    /// and a missing world exits with code 2 before the window is created.
+    allow_fallback: bool,
     /// Profiling mode (`--profile` / `GWE_PROFILE`, default `off`).
     profile: ProfileMode,
     /// Path of the JSON metrics dump written on exit (`--metrics-out`).
@@ -397,6 +401,7 @@ impl Default for Config {
             headless: false,
             vsync: true,
             test_scene: false,
+            allow_fallback: false,
             profile: ProfileMode::Off,
             metrics_out: None,
             log_level: None,
@@ -506,7 +511,8 @@ fn print_help() {
     println!("Usage: gwe [OPTIONS]");
     println!("  --root <path>        game data root (default: {DEFAULT_ROOT})");
     println!("  --level <name>       level to load (default: factory, else first level)");
-    println!("  --test-scene         render the procedural cube test scene (no assets)");
+    println!("  --test-scene         render the procedural cube test scene (no assets; deliberate diagnostic mode)");
+    println!("  --allow-fallback     if a requested level cannot be loaded, render the procedural diagnostic scene (run-outcome outcome=fallback) instead of the strict exit code 2; without it any explicit --level / game mode / save / net request is strict");
     println!("  --frames N           render N frames then exit (0 = unlimited, default 0)");
     println!("  --width W            primary width in pixels (default 1280)");
     println!("  --height H           primary height in pixels (default 720)");
@@ -656,13 +662,16 @@ fn print_help() {
     println!("  --cvar name=value    set any cvar (repeatable; CLI wins over the settings archive)");
     println!("  --console            open the in-game console at start (Backquote / F10 toggle it, Escape closes)");
     println!("  --exec <cmd; cmd>    run console commands at start (windowed and headless; a file path runs its lines)");
-    println!("  --save <slot>        write a world save to appdata/saves/<slot>.gwesave on exit (windowed/headless)");
+    println!("  --save <slot>        write a world save to appdata/saves/<slot>.gwesave on exit (windowed/headless); a cancelled start, an unestablished world (no presented frame) or a fatal error never writes a new snapshot (plan 90 L1)");
     println!("  --load <slot>        load appdata/saves/<slot>.gwesave at start-up (after world/player/Lua init, before the first frame)");
             println!("  --save-menu          open the save / load menu panel at start (windowed; slots, preview, Save/Load/Delete)");
             println!("  --autosave <secs|off>  periodic autosave to the `autosave` slot every <secs> simulation seconds (0/off = off, default; cvar save_autosave)");
     println!("  --showfps <mode>     statistics overlay: off|compact|detailed|full or 0..3 (alias of r_showfps; F3 cycles)");
     println!("  --log-level <level>  log filter: error|warn|info|debug|trace (env RUST_LOG overrides)");
     println!("  --help               show this help");
+    println!("\n  run-outcome: one machine-readable line is printed and logged at the end of every run:");
+    println!("    run-outcome: {{\"requested_level\":\"<name|null>\",\"actual_level\":\"<name|null>\",\"fallback_reason\":\"<text|null>\",\"player\":<bool>,\"sim\":<bool>,\"lua\":<bool>,\"frame_count\":<N>,\"outcome\":\"ok|fallback|cancelled|fatal\"}}");
+    println!("  outcome: ok = requested world and mode ran; fallback = procedural diagnostic scene replaced a failed level load; cancelled = exit before the first presented frame; fatal = error");
 }
 
 /// Parses `--log-level` values.
@@ -903,6 +912,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     .map_err(|e| format!("bad --backend: {e}"))?;
             }
             "--test-scene" => cfg.test_scene = true,
+            "--allow-fallback" => cfg.allow_fallback = true,
             "--frames" => {
                 cfg.frames = next("--frames")?
                     .parse()
@@ -2938,6 +2948,396 @@ fn net_auto_input(frame: u64) -> player::PlayerInput {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Plan 90 (90A): exit reason / exit-save policy (L1) and run outcome (L2)
+// ---------------------------------------------------------------------------
+
+/// Exit code of a strict run whose requested world (level / game mode) could
+/// not be established before the window or renderer was created (plan 90 L2).
+const STRICT_LEVEL_EXIT_CODE: i32 = 2;
+
+/// Why a run ended (plan 90 L1): the exit-save policy and the final
+/// `run-outcome:` line are decided by the reason, not by "the process
+/// returned".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitReason {
+    /// Requested `--frames` reached or the console `quit` command.
+    Normal,
+    /// The window was closed by the user / OS (`CloseRequested`).
+    WindowClose,
+    /// The user left with Escape / a Lua UI exit action.
+    Escape,
+    /// Start-up was cancelled before the first presented frame.
+    Cancelled,
+    /// A fatal error ended the run (network, surface acquire, interrupted
+    /// present, window init, ...).
+    Fatal,
+}
+
+impl ExitReason {
+    /// Stable short name used in logs / diagnostics.
+    fn as_str(self) -> &'static str {
+        match self {
+            ExitReason::Normal => "normal",
+            ExitReason::WindowClose => "window-close",
+            ExitReason::Escape => "escape",
+            ExitReason::Cancelled => "cancelled",
+            ExitReason::Fatal => "fatal",
+        }
+    }
+
+    /// Normalises a user exit before the world is established (no presented
+    /// frame yet: before the window, between the window and the first frame,
+    /// or right after the world publication): a close / Escape during
+    /// start-up is a cancellation, never a normal export (plan 90 L1).
+    fn effective(self, world_established: bool) -> Self {
+        match self {
+            ExitReason::Normal | ExitReason::WindowClose | ExitReason::Escape
+                if !world_established =>
+            {
+                ExitReason::Cancelled
+            }
+            other => other,
+        }
+    }
+}
+
+/// Whether the exit `--save <slot>` may write a new snapshot into the main
+/// slot (plan 90 L1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExitSaveDecision {
+    /// Write the `--save <slot>` snapshot as before.
+    Write,
+    /// Do not write a new snapshot; the string is the diagnostic reason.
+    Skip(String),
+}
+
+/// Exit-save policy (plan 90 L1): a cancelled start, an unestablished world
+/// (no presented frame) and a fatal error forbid a new snapshot in the main
+/// slot; a normal user exit with an established world writes as before.
+fn exit_save_decision(
+    reason: ExitReason,
+    world_established: bool,
+    already_saved: bool,
+) -> ExitSaveDecision {
+    if already_saved {
+        return ExitSaveDecision::Skip(
+            "an exit save was already handled on this run".to_string(),
+        );
+    }
+    match reason.effective(world_established) {
+        ExitReason::Fatal => ExitSaveDecision::Skip(
+            "fatal error exit: no new snapshot is written to the main slot".to_string(),
+        ),
+        ExitReason::Cancelled => ExitSaveDecision::Skip(
+            "cancelled before the first presented frame: no new snapshot is written to the main slot"
+                .to_string(),
+        ),
+        ExitReason::Normal | ExitReason::WindowClose | ExitReason::Escape => {
+            if world_established {
+                ExitSaveDecision::Write
+            } else {
+                ExitSaveDecision::Skip(
+                    "world not established (no presented frame): no new snapshot is written to the main slot"
+                        .to_string(),
+                )
+            }
+        }
+    }
+}
+
+/// One-shot exit-save gate of a run (plan 90 L1): the policy is decided once;
+/// a repeated Close / finish never writes the slot a second time.
+#[derive(Clone, Debug, Default)]
+struct ExitSaveGate {
+    decided: bool,
+}
+
+impl ExitSaveGate {
+    fn decide(&mut self, reason: ExitReason, world_established: bool) -> ExitSaveDecision {
+        if self.decided {
+            return ExitSaveDecision::Skip(
+                "exit save already handled for this run; repeated close ignored".to_string(),
+            );
+        }
+        self.decided = true;
+        exit_save_decision(reason, world_established, false)
+    }
+}
+
+/// Result of the exit-save step of one windowed run.
+#[derive(Debug, Default)]
+struct ExitSaveOutcome {
+    /// Report of the mandatory `--save <slot>` write (`None` when skipped).
+    report: Option<save_app::SaveReport>,
+    /// Set when the policy refused a new snapshot and a slot was requested.
+    skipped: Option<String>,
+    /// Error of the mandatory save (the previous slot file stays intact).
+    error: Option<String>,
+    /// Failed background writes flushed at exit.
+    flush_failed: u64,
+    /// Slots still pending when the bounded exit wait expired.
+    flush_pending: Vec<String>,
+}
+
+/// Applies the exit-save policy to the store (plan 90 L1): `Write` performs
+/// the mandatory `--save <slot>` write and waits for it; `Skip` never touches
+/// the main slot; in both cases already accepted background writes finish
+/// with the bounded wait of [`save_app::SaveStore::flush_saves_bounded`].
+fn run_exit_save(
+    store: &mut save_app::SaveStore,
+    slot: Option<&str>,
+    inputs: &save_app::SaveInputs<'_>,
+    decision: &ExitSaveDecision,
+) -> ExitSaveOutcome {
+    let mut outcome = ExitSaveOutcome::default();
+    match decision {
+        ExitSaveDecision::Write => {
+            if let Some(slot) = slot {
+                match save_app::save_mandatory_and_wait(store, slot, inputs) {
+                    Ok(report) => outcome.report = Some(report),
+                    Err(e) => outcome.error = Some(e),
+                }
+            }
+        }
+        ExitSaveDecision::Skip(why) => {
+            if slot.is_some() {
+                outcome.skipped = Some(why.clone());
+            }
+        }
+    }
+    let (stats, pending) = store.flush_saves_bounded(std::time::Duration::from_millis(
+        save_app::EXIT_FLUSH_TIMEOUT_MS,
+    ));
+    outcome.flush_failed = stats.failed;
+    outcome.flush_pending = pending;
+    outcome
+}
+
+/// Records the first error of a run and keeps it in diagnostics: later
+/// errors (or a failed exit save after a fatal error) never overwrite it
+/// (plan 90 L1).
+fn record_first_error(slot: &Rc<RefCell<Option<String>>>, message: String) {
+    let mut current = slot.borrow_mut();
+    if current.is_none() {
+        *current = Some(message);
+    } else {
+        log::error!("additional error after the first one: {message}");
+    }
+}
+
+/// What the command line requires before any resource is read (plan 90 L2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunRequirements {
+    /// `--level <name>` explicitly requested (`None` = default selection).
+    explicit_level: Option<String>,
+    /// `--test-scene`: the procedural diagnostic scene is the deliberate mode.
+    diagnostic_scene: bool,
+    /// `--play` / `--sim` / `--free-cam`: the command drives the game world.
+    game_mode: bool,
+    /// `--allow-fallback`: a failed level load may render the diagnostic scene.
+    allow_fallback: bool,
+    /// Strict: a missing requested world fails with exit code 2 before the
+    /// window / renderer exists (never silently falls back).
+    strict: bool,
+}
+
+impl RunRequirements {
+    /// Derives the run requirements from the parsed command line (plan 90
+    /// L2), before any resource (level, shaders, configs) is read.
+    fn from_config(cfg: &Config) -> Self {
+        let explicit_level = cfg.level.clone();
+        let diagnostic_scene = cfg.test_scene;
+        let game_mode = cfg.play || cfg.sim || cfg.free_cam;
+        let needs_world = explicit_level.is_some()
+            || game_mode
+            || cfg.save.is_some()
+            || cfg.load.is_some()
+            || cfg.save_menu
+            || cfg.net_host
+            || cfg.net_connect.is_some();
+        let strict = !diagnostic_scene && needs_world && !cfg.allow_fallback;
+        Self {
+            explicit_level,
+            diagnostic_scene,
+            game_mode,
+            allow_fallback: cfg.allow_fallback,
+            strict,
+        }
+    }
+
+    /// Label reported as `requested_level` in the `run-outcome:` line.
+    fn requested_level_label(&self) -> Option<String> {
+        if let Some(level) = &self.explicit_level {
+            Some(level.clone())
+        } else if self.diagnostic_scene {
+            None
+        } else {
+            Some("default".to_string())
+        }
+    }
+}
+
+/// Reaction to a failed level load (plan 90 L2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MissingLevelAction {
+    /// Render the procedural diagnostic scene (`outcome=fallback`).
+    DiagnosticFallback,
+    /// Strict: exit with [`STRICT_LEVEL_EXIT_CODE`] before the window.
+    StrictFailure,
+}
+
+/// A requested level / game that cannot be loaded is an error in strict
+/// mode; only an explicit `--test-scene`, `--allow-fallback` or a bare
+/// render-only run keeps the diagnostic procedural scene.
+fn missing_level_action(req: &RunRequirements) -> MissingLevelAction {
+    if req.strict {
+        MissingLevelAction::StrictFailure
+    } else {
+        MissingLevelAction::DiagnosticFallback
+    }
+}
+
+/// Outcome value of the `run-outcome:` line (plan 90 L2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunOutcomeKind {
+    /// The requested world and mode ran.
+    Ok,
+    /// The procedural diagnostic scene replaced a failed level load.
+    Fallback,
+    /// Exit before the first presented frame (cancelled start).
+    Cancelled,
+    /// Error (fatal exit, strict missing world, ...).
+    Fatal,
+}
+
+impl RunOutcomeKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            RunOutcomeKind::Ok => "ok",
+            RunOutcomeKind::Fallback => "fallback",
+            RunOutcomeKind::Cancelled => "cancelled",
+            RunOutcomeKind::Fatal => "fatal",
+        }
+    }
+}
+
+/// Final outcome of a run from its error flag, fallback state and exit
+/// reason (plan 90 L2).
+fn final_run_outcome(
+    error: bool,
+    fallback: bool,
+    exit_reason: Option<ExitReason>,
+) -> RunOutcomeKind {
+    if error || matches!(exit_reason, Some(ExitReason::Fatal)) {
+        RunOutcomeKind::Fatal
+    } else if matches!(exit_reason, Some(ExitReason::Cancelled)) {
+        RunOutcomeKind::Cancelled
+    } else if fallback {
+        RunOutcomeKind::Fallback
+    } else {
+        RunOutcomeKind::Ok
+    }
+}
+
+/// Run counters and state shared between `main`, the headless loop and the
+/// window handler (plan 90 L1/L2).
+#[derive(Clone, Debug, Default)]
+struct RunStatus {
+    /// Presented frames of this run.
+    frames_presented: u64,
+    /// The player mode was active.
+    player: bool,
+    /// The world simulation was active.
+    sim: bool,
+    /// A Lua UI pass was loaded.
+    lua: bool,
+    /// Exit reason of a windowed run (`None` until it ends).
+    exit_reason: Option<ExitReason>,
+}
+
+/// Values of the machine-readable `run-outcome:` summary line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunOutcomeLine {
+    requested_level: Option<String>,
+    actual_level: Option<String>,
+    fallback_reason: Option<String>,
+    player: bool,
+    sim: bool,
+    lua: bool,
+    frame_count: u64,
+    outcome: RunOutcomeKind,
+}
+
+/// JSON string literal (minimal escaping for the `run-outcome:` line).
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// JSON value of an optional string (`null` or a quoted string).
+fn json_opt_string(value: Option<&str>) -> String {
+    match value {
+        Some(value) => json_string(value),
+        None => "null".to_string(),
+    }
+}
+
+impl RunOutcomeLine {
+    /// One machine-readable line: `run-outcome: {json}` with the fields
+    /// `requested_level`, `actual_level`, `fallback_reason`, `player`, `sim`,
+    /// `lua`, `frame_count` and `outcome` (plan 90 L2).
+    fn line(&self) -> String {
+        format!(
+            "run-outcome: {{\"requested_level\":{},\"actual_level\":{},\"fallback_reason\":{},\"player\":{},\"sim\":{},\"lua\":{},\"frame_count\":{},\"outcome\":\"{}\"}}",
+            json_opt_string(self.requested_level.as_deref()),
+            json_opt_string(self.actual_level.as_deref()),
+            json_opt_string(self.fallback_reason.as_deref()),
+            self.player,
+            self.sim,
+            self.lua,
+            self.frame_count,
+            self.outcome.as_str()
+        )
+    }
+}
+
+/// Prints and logs the final `run-outcome:` line (plan 90 L2).
+fn emit_run_outcome(
+    requirements: &RunRequirements,
+    actual_level: Option<&str>,
+    fallback_reason: Option<&str>,
+    status: &RunStatus,
+    outcome: RunOutcomeKind,
+) {
+    let line = RunOutcomeLine {
+        requested_level: requirements.requested_level_label(),
+        actual_level: actual_level.map(str::to_owned),
+        fallback_reason: fallback_reason.map(str::to_owned),
+        player: status.player,
+        sim: status.sim,
+        lua: status.lua,
+        frame_count: status.frames_presented,
+        outcome,
+    }
+    .line();
+    println!("{line}");
+    log::info!("{line}");
+}
+
 fn run_headless(
     cfg: &Config,
     assets: Option<Arc<level::LevelAssets>>,
@@ -2955,6 +3355,7 @@ fn run_headless(
     cvars: gwe_core::SharedCVars,
     items: Option<items_app::ItemsApp>,
     save_store: &mut save_app::SaveStore,
+    status: &Rc<RefCell<RunStatus>>,
 ) -> Result<(), String> {
     let mut cutaway = cutaway_app::CutawayApp::new(cfg.cutaway_entities.clone());
     let instance = WgpuInstance::with_backend(cfg.backend).map_err(rerr)?;
@@ -3040,6 +3441,17 @@ fn run_headless(
             session.poll();
             if let Some(err) = session.take_fatal() {
                 session.shutdown();
+                // Accepted background writes still finish with the bounded
+                // exit wait before the fatal error leaves (plan 90 L1).
+                let (_, pending) = save_store.flush_saves_bounded(
+                    std::time::Duration::from_millis(save_app::EXIT_FLUSH_TIMEOUT_MS),
+                );
+                if !pending.is_empty() {
+                    log::warn!(
+                        "exit: pending background write(s) still open after the bounded wait: {}",
+                        pending.join(", ")
+                    );
+                }
                 return Err(err);
             }
         }
@@ -3405,6 +3817,7 @@ fn run_headless(
         drop(equip_zone);
         let report = renderer.frame(None).map_err(rerr)?;
         frames_done += 1;
+        status.borrow_mut().frames_presented = frames_done;
         gwe_profiler::frame_mark!();
         gwe_profiler::plot("frame/cpu_ms", report.cpu_ms);
         if verbose {
@@ -4074,6 +4487,7 @@ fn run_windowed(
     net: Option<net_app::NetSession>,
     save_store: save_app::SaveStore,
     registries: registry_app::RegistryApp,
+    status: Rc<RefCell<RunStatus>>,
 ) -> Result<(), String> {
     let scenario = RunScenario::from_config(cfg);
     if !scenario.requires_window() {
@@ -4162,6 +4576,8 @@ fn run_windowed(
     let registry_for_handler = Rc::new(registries);
     let mut state: Option<WindowedState> = None;
     let mut autosave_timer = save_app::AutosaveTimer::new();
+    // Exit-save policy of this run (plan 90 L1): decided once per run.
+    let exit_gate: Rc<RefCell<ExitSaveGate>> = Rc::new(RefCell::new(ExitSaveGate::default()));
 
     let handler = Box::new(
         move |wref: &WindowRef, event: PlatformEvent| -> Flow {
@@ -4171,7 +4587,42 @@ fn run_windowed(
                 PlatformEvent::Suspended => gwe_profiler::tracy_zone!("platform/suspend"),
                 PlatformEvent::RedrawRequested => gwe_profiler::Zone::disabled(),
             };
-            let finish = |state: &mut Option<WindowedState>, wref: &WindowRef| -> Flow {
+            let finish = |state: &mut Option<WindowedState>,
+                          wref: &WindowRef,
+                          requested: ExitReason|
+             -> Flow {
+                // One exit decision per run (plan 90 L1): a repeated Close /
+                // exit request never writes the slot a second time.
+                if status.borrow().exit_reason.is_some() {
+                    let line = format!(
+                        "exit: repeated close/finish ignored ({}) — the exit was already handled",
+                        requested.as_str()
+                    );
+                    println!("{line}");
+                    log::warn!("{line}");
+                    wref.request_close();
+                    return Flow::Exit;
+                }
+                // Plan 90 L1: a presented frame means the world is established;
+                // a close / Escape / normal exit before it is a cancelled start.
+                let world_established = state.as_ref().is_some_and(|st| st.frames_done > 0);
+                let reason = requested.effective(world_established);
+                {
+                    let mut s = status.borrow_mut();
+                    s.exit_reason = Some(reason);
+                    if let Some(st) = state.as_ref() {
+                        s.frames_presented = st.frames_done;
+                        s.player = st.player.is_some();
+                        s.sim = st.sim.is_some();
+                        s.lua |= st.ui_lua.is_some();
+                    }
+                }
+                let line = format!(
+                    "exit: reason {} (world established: {world_established})",
+                    reason.as_str()
+                );
+                println!("{line}");
+                log::info!("{line}");
                 // Plan 53 §2 M2: the FPS wall clock stops when the loop ends,
                 // before the exit save, the slot flush and the PNG readback.
                 let run_wall_ms = state
@@ -4181,62 +4632,88 @@ fn run_windowed(
                 if let Some(st) = state.as_mut() {
                     st.weather.sync_state(&cvars_for_handler);
                 }
-                // Exit saves (plan 53 S1): every save goes through the
-                // background IO worker; here the optional `--save <slot>` write
-                // is waited for and whatever else is still queued (autosaves,
-                // F5, save-menu saves) is flushed and reported, so the process
-                // never exits with an unwritten slot.
+                // Exit saves (plan 53 S1, plan 90 L1): every save goes through
+                // the background IO worker; the exit-save policy decides
+                // whether a new `--save <slot>` snapshot may replace the main
+                // slot, and whatever was already accepted (autosaves, F5,
+                // save-menu saves) still finishes with a bounded wait.
                 {
                     let mut store = save_store_for_handler.borrow_mut();
-                    if let Some(st) = state.as_ref() {
+                    let decision = exit_gate.borrow_mut().decide(reason, world_established);
+                    let outcome = if let Some(st) = state.as_ref() {
                         // `--save <slot>`: write the world save before the
-                        // window / GPU resources are dropped (clean exit).
+                        // window / GPU resources are dropped (only when the
+                        // policy allows it).
+                        let inputs = save_app::SaveInputs {
+                            sim: st.sim.as_ref(),
+                            player: st.player.as_ref(),
+                            items: st.items.as_ref(),
+                            ui_lua: st.ui_lua.as_ref(),
+                            cvars: &cvars_for_handler,
+                        };
+                        run_exit_save(&mut store, cfg.save.as_deref(), &inputs, &decision)
+                    } else {
+                        // No window state: never write a new snapshot, still
+                        // finish accepted background writes with the bound.
+                        let inputs = save_app::SaveInputs {
+                            sim: None,
+                            player: None,
+                            items: None,
+                            ui_lua: None,
+                            cvars: &cvars_for_handler,
+                        };
+                        run_exit_save(&mut store, cfg.save.as_deref(), &inputs, &decision)
+                    };
+                    if let Some(report) = outcome.report {
+                        let line = format!(
+                            "save: slot '{}' -> {} ({} bytes, {:.2} ms build, {:.2} ms encode, {:.2} ms queue wait, {:.2} ms write, tick {}, level '{}', {} section(s))",
+                            report.slot,
+                            report.path.display(),
+                            report.bytes,
+                            report.build_ms,
+                            report.encode_ms,
+                            report.queue_wait_ms,
+                            report.save_ms,
+                            report.metadata.tick,
+                            report.metadata.level,
+                            report.sections.len()
+                        );
+                        println!("{line}");
+                        log::info!("{line}");
+                    }
+                    if let Some(why) = outcome.skipped {
                         if let Some(slot) = cfg.save.as_deref() {
-                            let inputs = save_app::SaveInputs {
-                                sim: st.sim.as_ref(),
-                                player: st.player.as_ref(),
-                                items: st.items.as_ref(),
-                                ui_lua: st.ui_lua.as_ref(),
-                                cvars: &cvars_for_handler,
-                            };
-                            match save_app::save_mandatory_and_wait(&mut store, slot, &inputs) {
-                                Ok(report) => {
-                                    let line = format!(
-                                        "save: slot '{}' -> {} ({} bytes, {:.2} ms build, {:.2} ms encode, {:.2} ms queue wait, {:.2} ms write, tick {}, level '{}', {} section(s))",
-                                        report.slot,
-                                        report.path.display(),
-                                        report.bytes,
-                                        report.build_ms,
-                                        report.encode_ms,
-                                        report.queue_wait_ms,
-                                        report.save_ms,
-                                        report.metadata.tick,
-                                        report.metadata.level,
-                                        report.sections.len()
-                                    );
-                                    println!("{line}");
-                                    log::info!("{line}");
-                                }
-                                Err(e) => {
-                                    log::error!("--save {slot}: {e}");
-                                    eprintln!("error: --save {slot}: {e}");
-                                    *error.borrow_mut() = Some(format!("--save {slot}: {e}"));
-                                }
-                            }
+                            let line = format!(
+                                "save: exit snapshot for slot '{slot}' skipped ({why})"
+                            );
+                            println!("{line}");
+                            log::warn!("{line}");
                         }
                     }
-                    // Wait for every pending background write of this run.
-                    let stats = store.flush_saves();
-                    if stats.failed > 0 {
+                    if let Some(e) = outcome.error {
+                        let slot = cfg.save.as_deref().unwrap_or("?");
+                        log::error!("--save {slot}: {e}");
+                        eprintln!("error: --save {slot}: {e}");
+                        record_first_error(&error, format!("--save {slot}: {e}"));
+                    }
+                    if outcome.flush_failed > 0 {
                         let line = format!(
                             "save: {} background write(s) failed before exit",
-                            stats.failed
+                            outcome.flush_failed
                         );
                         log::error!("{line}");
                         eprintln!("error: {line}");
-                        if error.borrow().is_none() {
-                            *error.borrow_mut() = Some(line);
-                        }
+                        record_first_error(&error, line);
+                    }
+                    if !outcome.flush_pending.is_empty() {
+                        let line = format!(
+                            "save: {} slot(s) still pending after the bounded exit wait ({} ms): {}",
+                            outcome.flush_pending.len(),
+                            save_app::EXIT_FLUSH_TIMEOUT_MS,
+                            outcome.flush_pending.join(", ")
+                        );
+                        println!("{line}");
+                        log::warn!("{line}");
                     }
                     // The IO thread already logged each outcome; print the
                     // lines that the frame loop did not drain yet.
@@ -4252,7 +4729,7 @@ fn run_windowed(
                     st.device.poll(true);
                     if let Err(e) = capture_screenshot(&cfg, &*st.device, &st.renderer) {
                         log::error!("screenshot failed: {e}");
-                        *error.borrow_mut() = Some(e);
+                        record_first_error(&error, e);
                     }
                     let wall_ms = run_wall_ms;
                     print_summary(
@@ -4271,7 +4748,7 @@ fn run_windowed(
                     let level = st.sim.as_ref().map(|rt| rt.level.as_str()).or(cfg.level.as_deref());
                     if let Err(e) = st.frame_stats.timeline.finish(level.unwrap_or("procedural")) {
                         log::error!("MT0 trace write failed: {e}");
-                        *error.borrow_mut() = Some(format!("MT0 trace write failed: {e}"));
+                        record_first_error(&error, format!("MT0 trace write failed: {e}"));
                     }
                     if let Some(line) = st.frame_stats.telemetry_line() {
                         println!("{line}");
@@ -4444,7 +4921,7 @@ fn run_windowed(
                         }
                         return match action {
                             console_app::ConsoleAction::QuitRequested => {
-                                finish(&mut state, wref)
+                                finish(&mut state, wref, ExitReason::Normal)
                             }
                             _ => {
                                 wref.request_redraw();
@@ -4689,6 +5166,13 @@ fn run_windowed(
                                 st.input.paused = true;
                                 st.input.clear();
                             }
+                            {
+                                let mut s = status.borrow_mut();
+                                s.frames_presented = st.frames_done;
+                                s.player = st.player.is_some();
+                                s.sim = st.sim.is_some();
+                                s.lua = st.ui_lua.is_some();
+                            }
                             state = Some(st);
                             *window_resumed_for_handler.borrow_mut() = true;
                             window.request_redraw();
@@ -4696,14 +5180,15 @@ fn run_windowed(
                         }
                         Err(e) => {
                             log::error!("windowed init failed: {e}");
-                            *error.borrow_mut() = Some(e);
+                            status.borrow_mut().exit_reason = Some(ExitReason::Fatal);
+                            record_first_error(&error, e);
                             window.request_close();
                             Flow::Exit
                         }
                     }
                 }
                 PlatformEvent::Input(InputEvent::CloseRequested) => {
-                    finish(&mut state, wref)
+                    finish(&mut state, wref, ExitReason::WindowClose)
                 }
                 PlatformEvent::Input(InputEvent::Key { key, pressed, repeat }) => {
                     let event = InputEvent::Key {
@@ -4873,7 +5358,7 @@ fn run_windowed(
                         let cancel = early_input.just_pressed(ActionId::UiCancel);
                         early_input.end_frame();
                         return if cancel {
-                            finish(&mut state, wref)
+                            finish(&mut state, wref, ExitReason::Escape)
                         } else {
                             Flow::Continue
                         };
@@ -4969,7 +5454,7 @@ fn run_windowed(
                         if exit {
                             // Explicit exit: Escape that no focused field, open
                             // list or modal claimed.
-                            return finish(&mut state, wref);
+                            return finish(&mut state, wref, ExitReason::Escape);
                         }
                         if capture {
                             // Enter with nothing focused (no modal, no field or
@@ -4993,7 +5478,7 @@ fn run_windowed(
                         .input
                         .just_pressed_any(&[ActionId::UiCancel, ActionId::Pause])
                     {
-                        return finish(&mut state, wref);
+                        return finish(&mut state, wref, ExitReason::Escape);
                     }
                     Flow::Continue
                 }
@@ -5363,7 +5848,7 @@ fn run_windowed(
                         session.poll();
                         if let Some(err) = session.take_fatal() {
                             log::error!("{err}");
-                            *error.borrow_mut() = Some(err);
+                            record_first_error(&error, err);
                             let tick_end = st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
                             let _ = attempt.finish(
                                 &mut st.frame_stats,
@@ -5374,7 +5859,7 @@ fn run_windowed(
                                 0.0,
                                 0.0,
                             );
-                            return finish(&mut state, wref);
+                            return finish(&mut state, wref, ExitReason::Fatal);
                         }
                     }
                     // Wave 22C: apply queued client intents to the authoritative world and
@@ -6082,7 +6567,7 @@ fn run_windowed(
                             }
                             Err(e) => {
                                 log::error!("acquire_frame failed: {e}");
-                                *error.borrow_mut() = Some(e.to_string());
+                                record_first_error(&error, e.to_string());
                                 let tick_end =
                                     st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
                                 let _ = attempt.finish(
@@ -6094,7 +6579,7 @@ fn run_windowed(
                                     0.0,
                                     0.0,
                                 );
-                                return finish(&mut state, wref);
+                                return finish(&mut state, wref, ExitReason::Fatal);
                             }
                         }
                     };
@@ -6107,6 +6592,7 @@ fn run_windowed(
                         Ok(report) => {
                             let stats_zone = gwe_profiler::zone!("frame/statistics");
                             st.frames_done += 1;
+                            status.borrow_mut().frames_presented = st.frames_done;
                             // Plan 62 M1: the presented attempt metadata is
                             // taken from `FrameReport::frame_index` (the
                             // rendered frame/snapshot, not the already bumped
@@ -6237,12 +6723,12 @@ fn run_windowed(
                                     );
                                     log::info!("{line}");
                                 }
-                                return finish(&mut state, wref);
+                                return finish(&mut state, wref, ExitReason::Normal);
                             }
                         }
                         Err(e) => {
                             log::error!("frame failed: {e}");
-                            *error.borrow_mut() = Some(e.to_string());
+                            record_first_error(&error, e.to_string());
                             let tick_end = st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
                             let _ = attempt.finish(
                                 &mut st.frame_stats,
@@ -6253,7 +6739,7 @@ fn run_windowed(
                                 0.0,
                                 0.0,
                             );
-                            return finish(&mut state, wref);
+                            return finish(&mut state, wref, ExitReason::Fatal);
                         }
                     }
                     // Frame cap (`r_fps_cap`, 0 = uncapped): pad the frame to
@@ -6544,6 +7030,10 @@ fn main() {
     }
     let mut cfg = cfg;
     cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
+    // Plan 90 L2: run requirements are derived from the command line before
+    // any resource (shaders, configs, level, assets) is read.
+    let requirements = RunRequirements::from_config(&cfg);
+    let status: Rc<RefCell<RunStatus>> = Rc::new(RefCell::new(RunStatus::default()));
     init_logging(cfg.log_level.as_deref());
     for warning in &cvar_warnings {
         log::warn!("cvars: {warning}");
@@ -6571,6 +7061,13 @@ fn main() {
         log::info!("{line}");
     }
     init_logging(cfg.log_level.as_deref());
+    log::info!(
+        "requirements: strict {} | diagnostic scene {} | game mode {} | allow fallback {}",
+        requirements.strict,
+        requirements.diagnostic_scene,
+        requirements.game_mode,
+        requirements.allow_fallback
+    );
     gwe_profiler::init(gwe_profiler::ProfileConfig {
         mode: cfg.profile,
         ..gwe_profiler::ProfileConfig::default()
@@ -6674,10 +7171,12 @@ fn main() {
     cpu_pools::startup(cfg.headless, cfg.sim);
 
     // Real game data: decoded once on CPU here, uploaded to the GPU when the
-    // renderer is created. `--test-scene` (or any load failure) keeps the
-    // procedural cube test scene.
+    // renderer is created. `--test-scene` keeps the procedural cube test
+    // scene deliberately; in strict mode (plan 90 L2) a requested level /
+    // game mode that cannot be loaded fails with code 2 before the window.
     let mut assets: Option<Arc<level::LevelAssets>> = None;
-    if cfg.test_scene {
+    let mut fallback_reason: Option<String> = None;
+    if requirements.diagnostic_scene {
         println!("level: --test-scene — rendering the procedural test scene");
     } else {
         let _z = gwe_profiler::zone!("assets/load_level");
@@ -6698,12 +7197,33 @@ fn main() {
                 }
                 assets = Some(Arc::new(loaded));
             }
-            Err(e) => {
-                log::warn!("level not loaded ({e}); rendering the procedural test scene");
-                println!("level: not loaded ({e}) — rendering the procedural test scene");
-            }
+            Err(e) => match missing_level_action(&requirements) {
+                MissingLevelAction::DiagnosticFallback => {
+                    log::warn!("level not loaded ({e}); rendering the procedural test scene");
+                    println!("level: not loaded ({e}) — rendering the procedural test scene");
+                    fallback_reason = Some(e);
+                }
+                MissingLevelAction::StrictFailure => {
+                    // Strict (plan 90 L2): fail with code 2 before the window
+                    // / renderer is created, never on the diagnostic scene.
+                    let line = format!(
+                        "strict level: requested world could not be loaded ({e}); use --test-scene for the procedural diagnostic scene or --allow-fallback to accept the fallback"
+                    );
+                    eprintln!("error: {line}");
+                    log::error!("{line}");
+                    emit_run_outcome(
+                        &requirements,
+                        None,
+                        None,
+                        &status.borrow(),
+                        RunOutcomeKind::Fatal,
+                    );
+                    std::process::exit(STRICT_LEVEL_EXIT_CODE);
+                }
+            },
         }
     }
+    let actual_level: Option<String> = assets.as_ref().map(|a| a.level_name.clone());
     // World simulation (`--sim`) and the first-person player (`--play`): both need
     // a real loaded level (`level.cform`).
     let mut sim: Option<sim_app::SimRuntime> = None;
@@ -7306,6 +7826,13 @@ fn main() {
     }
     // ---- world saves (plan 44A): `--load` at start-up, console save/load/saves,
     // `--save` on exit (windowed / headless) ---------------------------------
+    {
+        // Plan 90 L2: component flags for the final `run-outcome:` line.
+        let mut s = status.borrow_mut();
+        s.player = player_state.is_some();
+        s.sim = sim.is_some();
+        s.lua = ui_lua.is_some();
+    }
     let level_for_save = assets.as_ref().map(|a| a.level_name.clone());
     let mut save_store = save_app::SaveStore::new(&cfg.root, level_for_save.as_deref());
     if let Some(slot) = cfg.load.clone() {
@@ -7335,6 +7862,13 @@ fn main() {
             Err(e) => {
                 eprintln!("error: --load {slot}: {e}");
                 log::error!("--load {slot}: {e}");
+                emit_run_outcome(
+                    &requirements,
+                    actual_level.as_deref(),
+                    fallback_reason.as_deref(),
+                    &status.borrow(),
+                    RunOutcomeKind::Fatal,
+                );
                 std::process::exit(2);
             }
         }
@@ -7533,6 +8067,12 @@ fn main() {
     // `--exec`: run the console lines now (after init, before the first
     // frame) and re-sync `cfg` so the effective cvar values reach the
     // renderer / game created by the run functions below.
+    {
+        let mut s = status.borrow_mut();
+        s.player = player_state.is_some();
+        s.sim = sim.is_some();
+        s.lua = ui_lua.is_some();
+    }
     let mut exec_quit = false;
     let mut exec_failure: Option<String> = None;
     if !cfg.exec.is_empty() {
@@ -7581,7 +8121,21 @@ fn main() {
         );
         println!("{line}");
         log::error!("{line}");
-        let _ = save_store.flush_saves();
+        let (_, pending) = save_store
+            .flush_saves_bounded(std::time::Duration::from_millis(save_app::EXIT_FLUSH_TIMEOUT_MS));
+        if !pending.is_empty() {
+            log::warn!(
+                "exit: pending background write(s) still open after the bounded wait: {}",
+                pending.join(", ")
+            );
+        }
+        emit_run_outcome(
+            &requirements,
+            actual_level.as_deref(),
+            fallback_reason.as_deref(),
+            &status.borrow(),
+            RunOutcomeKind::Fatal,
+        );
         std::process::exit(EXEC_FAILED_EXIT_CODE);
     }
     let result = if exec_quit {
@@ -7639,6 +8193,7 @@ fn main() {
             cvars.clone(),
             items_app,
             &mut save_store,
+            &status,
         )
     } else {
         run_windowed(
@@ -7662,8 +8217,26 @@ fn main() {
             net_session,
             save_store,
             registries,
+            status.clone(),
         )
     };
+    // Plan 90 L2: final machine-readable outcome line of this run (also for
+    // an error, a cancelled start or a fallback to the diagnostic scene).
+    {
+        let final_status = status.borrow().clone();
+        let outcome_kind = final_run_outcome(
+            result.is_err(),
+            fallback_reason.is_some(),
+            final_status.exit_reason,
+        );
+        emit_run_outcome(
+            &requirements,
+            actual_level.as_deref(),
+            fallback_reason.as_deref(),
+            &final_status,
+            outcome_kind,
+        );
+    }
     cpu_pools::report_ecs();
     // Clean exit: persist the cvars changed at runtime (`save` command values
     // also land here; CLI-pinned values alone never write the archive).
@@ -10195,5 +10768,336 @@ mod tests {
             run_outcome(RunScenario::Windowed, false, Some("window-create: no display".to_owned())),
             Err("window-create: no display".to_owned())
         );
+    }
+
+    // ---- Plan 90 (90A): exit-save policy (L1) and run outcome (L2) --------
+
+    fn exit_test_root(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gwe-90a-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let level_dir = dir.join("gamedata").join("levels").join("testlevel");
+        std::fs::create_dir_all(&level_dir).unwrap();
+        let configs = dir.join("gamedata").join("configs");
+        std::fs::create_dir_all(&configs).unwrap();
+        std::fs::write(level_dir.join("level.geom"), b"geom-v1").unwrap();
+        std::fs::write(level_dir.join("level.cform"), b"cform-v1").unwrap();
+        std::fs::write(level_dir.join("level.ltx"), b"[level]\nname = testlevel\n").unwrap();
+        std::fs::write(configs.join("system.ltx"), b"[system]\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn exit_save_policy_matrix_matches_the_l1_rules() {
+        // A normal user exit with an established world writes the snapshot.
+        for reason in [ExitReason::Normal, ExitReason::WindowClose, ExitReason::Escape] {
+            assert_eq!(
+                exit_save_decision(reason, true, false),
+                ExitSaveDecision::Write,
+                "{reason:?}"
+            );
+            // No presented frame yet (before/after the window, after
+            // publication): the exit is a cancellation.
+            match exit_save_decision(reason, false, false) {
+                ExitSaveDecision::Skip(why) => assert!(why.contains("cancelled"), "{why}"),
+                other => panic!("{reason:?} without a presented frame: {other:?}"),
+            }
+        }
+        // Cancelled start and fatal error never write a new snapshot.
+        for reason in [ExitReason::Cancelled, ExitReason::Fatal] {
+            for established in [false, true] {
+                assert!(
+                    matches!(
+                        exit_save_decision(reason, established, false),
+                        ExitSaveDecision::Skip(_)
+                    ),
+                    "{reason:?} established {established}"
+                );
+            }
+        }
+        // An already handled exit save is never repeated.
+        assert!(matches!(
+            exit_save_decision(ExitReason::Normal, true, true),
+            ExitSaveDecision::Skip(_)
+        ));
+        // Reason normalisation.
+        assert_eq!(ExitReason::WindowClose.effective(false), ExitReason::Cancelled);
+        assert_eq!(ExitReason::Escape.effective(false), ExitReason::Cancelled);
+        assert_eq!(ExitReason::Normal.effective(false), ExitReason::Cancelled);
+        assert_eq!(ExitReason::WindowClose.effective(true), ExitReason::WindowClose);
+        assert_eq!(ExitReason::Fatal.effective(true), ExitReason::Fatal);
+        assert_eq!(ExitReason::Cancelled.effective(true), ExitReason::Cancelled);
+    }
+
+    #[test]
+    fn exit_save_gate_ignores_a_repeated_close() {
+        let mut gate = ExitSaveGate::default();
+        assert_eq!(
+            gate.decide(ExitReason::WindowClose, true),
+            ExitSaveDecision::Write
+        );
+        match gate.decide(ExitReason::WindowClose, true) {
+            ExitSaveDecision::Skip(why) => assert!(why.contains("repeated close"), "{why}"),
+            other => panic!("repeated close must not write: {other:?}"),
+        }
+        let mut cancelled = ExitSaveGate::default();
+        match cancelled.decide(ExitReason::WindowClose, false) {
+            ExitSaveDecision::Skip(why) => assert!(why.contains("cancelled"), "{why}"),
+            other => panic!("cancel before the first frame must not write: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exit_save_paths_keep_the_existing_slot_on_cancel_and_fatal_and_write_on_normal() {
+        let root = exit_test_root("exit-save");
+        let cvars = cvars_app::new_registry();
+        let inputs = save_app::SaveInputs {
+            sim: None,
+            player: None,
+            items: None,
+            ui_lua: None,
+            cvars: &cvars,
+        };
+        let mut store = save_app::SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+        // An existing correct slot from an earlier run.
+        cvars_app::lock(&cvars).set("r_weather_hour", "7").unwrap();
+        let first = save_app::save_to_slot(&mut store, "close90", &inputs).expect("initial slot");
+        assert!(first.bytes > 0);
+        let before = store.slot_manager().load_bytes("close90").unwrap();
+        assert!(!before.is_empty());
+
+        // Cancel before the window / between window and first frame / after
+        // publication without a presented frame, plus fatal errors: no new
+        // snapshot, the existing slot stays byte-identical.
+        for (reason, established) in [
+            (ExitReason::Escape, false),
+            (ExitReason::WindowClose, false),
+            (ExitReason::Normal, false),
+            (ExitReason::Cancelled, true),
+            (ExitReason::Fatal, true),
+        ] {
+            cvars_app::lock(&cvars).set("r_weather_hour", "13").unwrap();
+            let mut gate = ExitSaveGate::default();
+            let decision = gate.decide(reason, established);
+            assert!(
+                matches!(decision, ExitSaveDecision::Skip(_)),
+                "{reason:?} established {established} -> {decision:?}"
+            );
+            let outcome = run_exit_save(&mut store, Some("close90"), &inputs, &decision);
+            assert!(outcome.report.is_none(), "{reason:?}");
+            assert!(outcome.skipped.is_some(), "{reason:?}");
+            assert!(outcome.error.is_none(), "{reason:?}");
+            let now = store.slot_manager().load_bytes("close90").unwrap();
+            assert_eq!(now.len(), before.len(), "{reason:?}");
+            assert_eq!(
+                now, before,
+                "{reason:?}: the existing slot must stay byte-identical"
+            );
+        }
+
+        // Normal export with an established world writes as before.
+        let mut gate = ExitSaveGate::default();
+        let decision = gate.decide(ExitReason::Normal, true);
+        assert_eq!(decision, ExitSaveDecision::Write);
+        let written = run_exit_save(&mut store, Some("close90"), &inputs, &decision);
+        let report = written.report.expect("normal export writes the slot");
+        assert!(report.bytes > 0);
+        let after_write = store.slot_manager().load_bytes("close90").unwrap();
+        assert_ne!(after_write, before, "normal export replaces the slot");
+
+        // Repeated Close: the gate refuses a second write, the slot written
+        // above is not replaced again.
+        cvars_app::lock(&cvars).set("r_weather_hour", "21").unwrap();
+        let repeated = gate.decide(ExitReason::WindowClose, true);
+        assert!(matches!(repeated, ExitSaveDecision::Skip(_)), "{repeated:?}");
+        let repeated_outcome = run_exit_save(&mut store, Some("close90"), &inputs, &repeated);
+        assert!(repeated_outcome.report.is_none());
+        assert_eq!(
+            store.slot_manager().load_bytes("close90").unwrap(),
+            after_write,
+            "a repeated close must not write the slot again"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exit_save_bounded_flush_gives_up_on_a_slow_disk() {
+        let root = exit_test_root("bounded-flush");
+        let cvars = cvars_app::new_registry();
+        let inputs = save_app::SaveInputs {
+            sim: None,
+            player: None,
+            items: None,
+            ui_lua: None,
+            cvars: &cvars,
+        };
+        let mut store = save_app::SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+        store.slot_io().set_hooks(gwe_save::IoHooks {
+            write_delay: std::time::Duration::from_millis(400),
+            fail_before_rename: false,
+        });
+        cvars_app::lock(&cvars).set("r_weather_hour", "7").unwrap();
+        let _job = save_app::submit_save(
+            &mut store,
+            save_app::AUTOSAVE_SLOT,
+            &inputs,
+            gwe_save::SaveKind::Autosave,
+        )
+        .expect("queued autosave");
+        let started = Instant::now();
+        let (_stats, pending) = store.flush_saves_bounded(std::time::Duration::from_millis(20));
+        let waited = started.elapsed();
+        assert!(!pending.is_empty(), "the bounded wait reports pending writes");
+        assert!(pending.iter().any(|slot| slot == save_app::AUTOSAVE_SLOT));
+        assert!(
+            waited.as_millis() < 350,
+            "the bounded wait must return without waiting for the 400 ms write: {waited:?}"
+        );
+        // Cleanup: the accepted write still finishes normally.
+        store.flush_saves();
+        assert_eq!(store.pending_saves(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_requirements_are_strict_for_a_requested_level_or_game_mode() {
+        // The review 90 L2 reproduction: an invalid level with --play --sim.
+        let review = parse(&[
+            "--level",
+            "invalid_level_90",
+            "--play",
+            "--sim",
+            "--sim-agents",
+            "32",
+            "--headless",
+            "--frames",
+            "2",
+        ])
+        .expect("review args");
+        let req = RunRequirements::from_config(&review);
+        assert!(req.strict);
+        assert!(req.game_mode);
+        assert!(!req.allow_fallback);
+        assert_eq!(req.requested_level_label().as_deref(), Some("invalid_level_90"));
+        assert_eq!(missing_level_action(&req), MissingLevelAction::StrictFailure);
+        assert_eq!(STRICT_LEVEL_EXIT_CODE, 2);
+
+        for args in [
+            vec!["--level", "labx8"],
+            vec!["--play"],
+            vec!["--sim"],
+            vec!["--free-cam"],
+            vec!["--save", "slot1"],
+            vec!["--load", "slot1"],
+        ] {
+            let cfg = parse(&args).expect("args");
+            let req = RunRequirements::from_config(&cfg);
+            assert!(req.strict, "{args:?} must be strict");
+            assert_eq!(
+                missing_level_action(&req),
+                MissingLevelAction::StrictFailure,
+                "{args:?}"
+            );
+        }
+
+        // `--test-scene`: deliberate diagnostic scene.
+        let test_scene = parse(&["--test-scene", "--play"]).expect("test scene");
+        let req = RunRequirements::from_config(&test_scene);
+        assert!(!req.strict);
+        assert!(req.diagnostic_scene);
+        assert_eq!(req.requested_level_label(), None);
+
+        // Explicit opt-out: fallback is allowed and reported in the outcome.
+        let fallback = parse(&["--level", "invalid_level_90", "--play", "--allow-fallback"])
+            .expect("allow fallback");
+        let req = RunRequirements::from_config(&fallback);
+        assert!(req.allow_fallback);
+        assert!(!req.strict);
+        assert_eq!(missing_level_action(&req), MissingLevelAction::DiagnosticFallback);
+
+        // Bare render-only run keeps the diagnostic fallback with outcome=fallback.
+        let bare = parse(&["--headless", "--frames", "1"]).expect("bare render");
+        let req = RunRequirements::from_config(&bare);
+        assert!(!req.strict);
+        assert_eq!(missing_level_action(&req), MissingLevelAction::DiagnosticFallback);
+        assert_eq!(req.requested_level_label().as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn run_outcome_line_has_all_fields_and_distinguishes_outcomes() {
+        let cfg = parse(&["--level", "labx8", "--play", "--sim"]).expect("args");
+        let req = RunRequirements::from_config(&cfg);
+        let status = RunStatus {
+            frames_presented: 55,
+            player: true,
+            sim: true,
+            lua: false,
+            exit_reason: Some(ExitReason::Normal),
+        };
+        let line = RunOutcomeLine {
+            requested_level: req.requested_level_label(),
+            actual_level: Some("labx8".to_string()),
+            fallback_reason: None,
+            player: status.player,
+            sim: status.sim,
+            lua: status.lua,
+            frame_count: status.frames_presented,
+            outcome: final_run_outcome(false, false, status.exit_reason),
+        }
+        .line();
+        assert!(line.starts_with("run-outcome: {"), "{line}");
+        assert!(line.ends_with('}'), "{line}");
+        for needle in [
+            "\"requested_level\":\"labx8\"",
+            "\"actual_level\":\"labx8\"",
+            "\"fallback_reason\":null",
+            "\"player\":true",
+            "\"sim\":true",
+            "\"lua\":false",
+            "\"frame_count\":55",
+            "\"outcome\":\"ok\"",
+        ] {
+            assert!(line.contains(needle), "{needle} missing in {line}");
+        }
+
+        // Outcome values.
+        assert_eq!(final_run_outcome(false, false, status.exit_reason), RunOutcomeKind::Ok);
+        assert_eq!(
+            final_run_outcome(false, true, status.exit_reason),
+            RunOutcomeKind::Fallback
+        );
+        assert_eq!(
+            final_run_outcome(false, false, Some(ExitReason::Cancelled)),
+            RunOutcomeKind::Cancelled
+        );
+        assert_eq!(final_run_outcome(true, false, None), RunOutcomeKind::Fatal);
+        assert_eq!(
+            final_run_outcome(false, true, Some(ExitReason::Fatal)),
+            RunOutcomeKind::Fatal
+        );
+        assert_eq!(RunOutcomeKind::Ok.as_str(), "ok");
+        assert_eq!(RunOutcomeKind::Fallback.as_str(), "fallback");
+        assert_eq!(RunOutcomeKind::Cancelled.as_str(), "cancelled");
+        assert_eq!(RunOutcomeKind::Fatal.as_str(), "fatal");
+
+        // Fallback report: actual_level null, escaped fallback_reason.
+        let fallback_line = RunOutcomeLine {
+            requested_level: Some("invalid_level_90".to_string()),
+            actual_level: None,
+            fallback_reason: Some("level not found: \"x\"\n".to_string()),
+            player: false,
+            sim: false,
+            lua: true,
+            frame_count: 2,
+            outcome: RunOutcomeKind::Fallback,
+        }
+        .line();
+        assert!(fallback_line.contains("\"requested_level\":\"invalid_level_90\""), "{fallback_line}");
+        assert!(fallback_line.contains("\"actual_level\":null"), "{fallback_line}");
+        assert!(
+            fallback_line.contains("\"fallback_reason\":\"level not found: \\\"x\\\"\\n\""),
+            "{fallback_line}"
+        );
+        assert!(fallback_line.contains("\"frame_count\":2"), "{fallback_line}");
+        assert!(fallback_line.contains("\"outcome\":\"fallback\""), "{fallback_line}");
     }
 }
