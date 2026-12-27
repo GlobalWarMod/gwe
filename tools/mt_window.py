@@ -1,0 +1,125 @@
+"""Validate and summarize a GWE_MT_TRACE CSV without mixing paused windows or worlds."""
+
+import argparse
+import csv
+import json
+import math
+from pathlib import Path
+import sys
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def distribution(values):
+    if not values:
+        return None
+    samples = sorted(values)
+    return dict(count=len(values), **{f"p{p}": samples[math.ceil(p * len(samples) / 100) - 1]
+                                      for p in (50, 95, 99, 100)})
+
+
+def read_trace(path, expected=None, min_intervals=1, require_restore=False, require_input=False):
+    with path.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    require(min_intervals > 0, "need a positive interval count")
+    require(rows and (expected is None or len(rows) == expected), "partial or empty trace")
+    frames, epochs = {}, {}
+    actions = set()
+    prev = None
+    first = rows[0]
+    for index, row in enumerate(rows, 1):
+        where = f"attempt {index}"
+        require(None not in row and None not in row.values(), f"bad CSV width at {where}")
+        require(row["run"] == first["run"] and row["world"] == first["world"], f"mixed runs at {where}")
+        require(int(row["attempt"]) == index, f"dropped or reordered rows at {where}")
+        e = int(row["epoch"])
+        if prev is None or e != int(prev["epoch"]):
+            require(e not in epochs and (not epochs or e > max(epochs)), f"stale epoch at {where}")
+            epochs[e] = dict(interval=[], statistics=[], jump_to_submit=[], ticks=0, paused=0,
+                             skipped=0, frames=0, gpu=0, warmup=0)
+            prev = last_present = last_seq = None
+            active = False
+            pending_ticks = 0
+        group = epochs[e]
+        start, end = int(row["tick_start"]), int(row["tick_end"])
+        require(start <= end and (not prev or start == int(prev["tick_end"])), f"tick gap at {where}")
+        if row["seq"]:
+            seq = int(row["seq"])
+            require(last_seq is None or seq == last_seq + 1, f"publication gap at {where}")
+            require(row["published_ms"] and int(row["published_tick"]) == end, f"publication at {where}")
+            last_seq = seq
+        times = [float(row[key]) for key in ("arrived_ms", "applied_by_ms", "published_ms",
+                                           "submit_ms", "present_return_ms") if row[key]]
+        require(all(math.isfinite(x) and x >= 0 for x in times) and times == sorted(times),
+                f"timestamp order at {where}")
+        if row["submit_frame"]:
+            require(row["submit_ms"] and row["seq"], f"missing submit time at {where}")
+            frames[row["submit_frame"]] = e
+        if row["gpu_source_frame"]:
+            require(frames.get(row["gpu_source_frame"]) == e, f"stale GPU sample at {where}")
+            group["gpu"] += 1
+        if row["jump_id"]:
+            key = row["jump_id"]
+            applied = int(row["applied_attempt"])
+            require(key not in actions and 1 <= applied <= index and int(rows[applied - 1]["epoch"]) == e
+                    and int(row["player_tick"]) > 0 and row["submit_frame"] and row["applied_by_ms"],
+                    f"invalid action at {where}")
+            actions.add(key)
+            group["jump_to_submit"].append(float(row["submit_ms"]) - float(row["arrived_ms"]))
+        paused, warm = int(row["paused"]), int(row["warmup"])
+        require(paused in (0, 1) and warm in (0, 1), f"invalid flags at {where}")
+        group["paused"] += paused
+        group["warmup"] += warm
+        group["frames"] += 1
+        # A pause breaks the interval. An acquire skip does not: include its
+        # work in the next successful interval and never discard slow frames.
+        if paused or warm:
+            active = False
+        elif active:
+            pending_ticks += end - start
+        if row["present_return_ms"]:
+            require(row["submit_frame"] and not row["skip"], f"present without submit at {where}")
+            now = float(row["present_return_ms"])
+            if row["interval_ms"]:
+                require(last_present is not None and math.isclose(float(row["interval_ms"]), now - last_present),
+                        f"interval at {where}")
+            if not paused and not warm:
+                cost = float(row["statistics_ms"])
+                require(math.isfinite(cost) and cost >= 0, f"invalid statistics time at {where}")
+                group["statistics"].append(cost)
+                if active:
+                    require(row["interval_ms"] and float(row["interval_ms"]) > 0, f"interval missing at {where}")
+                    group["interval"].append(float(row["interval_ms"]))
+                    group["ticks"] += pending_ticks
+                active = True
+                pending_ticks = 0
+            last_present = now
+        else:
+            require(row["skip"] and not row["interval_ms"], f"skip at {where}")
+            group["skipped"] += 1
+        prev = row
+    require(not require_restore or len(epochs) > 1, "no world restore")
+    require(not require_input or actions, "no tracked player action")
+    for e, group in epochs.items():
+        require(len(group["interval"]) >= min_intervals and group["ticks"] > 0,
+                f"epoch {e}: insufficient active simulation")
+        group["sim_real_60hz"] = group["ticks"] * 1000 / (60 * sum(group["interval"]))
+        for key in ("interval", "statistics", "jump_to_submit"):
+            group[key + "_ms"] = distribution(group.pop(key))
+    return dict(run=first["run"], world=first["world"], epochs=epochs)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--expected", type=int)
+    parser.add_argument("--min-intervals", type=int, default=1)
+    parser.add_argument("--require-restore", action="store_true")
+    parser.add_argument("--require-input", action="store_true")
+    try:
+        print(json.dumps(read_trace(**vars(parser.parse_args())), indent=2))
+    except (ValueError, KeyError, TypeError, OSError, csv.Error) as error:
+        sys.exit(f"MT0 invalid window: {error}")

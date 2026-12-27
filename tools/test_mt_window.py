@@ -1,0 +1,65 @@
+import csv
+from pathlib import Path
+import tempfile
+import unittest
+
+from mt_window import read_trace
+
+
+class TraceTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.trace = Path(folder.name) / "trace.csv"
+        self.rows = []
+        for i in range(1, 7):
+            self.rows.append(dict(run="r", world="factory", epoch=1, attempt=i, tick_start=i-1, tick_end=i,
+                                  seq=i, published_tick=i, published_ms=i * 10 - 2, submit_frame=i,
+                                  submit_ms=i * 10 - 1, gpu_source_frame=i-1 if i > 1 else "",
+                                  warmup=int(i == 1), paused=0, skip="", statistics_ms=0.1,
+                                  present_return_ms=i * 10, interval_ms=10 if i > 2 else "",
+                                  jump_id="", arrived_ms="", applied_by_ms=""))
+
+    def read(self, **args):
+        with self.trace.open("w", newline="") as out:
+            writer = csv.DictWriter(out, self.rows[0])
+            writer.writeheader()
+            writer.writerows(self.rows)
+        return read_trace(self.trace, **args)
+
+    def test_skip_counts_and_pause_breaks_interval(self):
+        self.rows[2].update(skip="acquire", present_return_ms="", interval_ms="", submit_frame="",
+                            submit_ms="", gpu_source_frame="")
+        self.rows[3].update(gpu_source_frame=2, interval_ms=20)
+        self.rows[4].update(paused=1)
+        result = self.read()["epochs"][1]
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(result["interval_ms"]["count"], 1)
+        self.assertEqual(result["interval_ms"]["p95"], 20)
+        self.assertEqual(result["ticks"], 2)
+
+    def test_invalid_or_incomplete_series_fail(self):
+        for args in [dict(expected=7), dict(require_restore=True), dict(require_input=True), dict(min_intervals=6)]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.read(**args)
+        for override in [dict(attempt=6), dict(epoch=2), dict(run=""), dict(published_tick=9),
+                         dict(world="other"), dict(paused=1, statistics_ms="bad", seq=42),
+                         dict(interval_ms=50), dict(submit_ms=50), dict(statistics_ms="nan")]:
+            old = self.rows[3].copy()
+            self.rows[3].update(override)
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                self.read()
+            self.rows[3] = old
+
+    def test_old_gpu_after_restore_is_rejected(self):
+        for row in self.rows[3:]:
+            row["epoch"] = 2
+        self.rows[3]["interval_ms"] = ""
+        with self.assertRaisesRegex(ValueError, "GPU"):
+            self.read()
+        self.rows[3]["gpu_source_frame"] = ""
+        self.assertEqual(len(self.read(require_restore=True)["epochs"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
