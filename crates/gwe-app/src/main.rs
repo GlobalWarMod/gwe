@@ -2851,7 +2851,9 @@ fn upload_level(
     let _z = gwe_profiler::zone!("assets/upload");
     let t = Instant::now();
     let stats = renderer
-        .set_world_batches(&assets.mesh, &assets.textures, &assets.batches)
+        .set_world_batches_with_rain_cover(
+            &assets.mesh, &assets.textures, &assets.batches, assets.rain_cover.as_ref(),
+        )
         .map_err(rerr)?;
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     println!(

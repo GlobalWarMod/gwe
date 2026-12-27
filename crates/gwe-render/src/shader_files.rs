@@ -331,16 +331,15 @@ impl ShaderResolver {
             source_bytes: 0,
         };
         pp.process_file(&path, file, 0)?;
-        // An older loose shader ignores the draw's indirection buffer and reads
-        // unrelated poses. Look for an updated shipped file without touching mods.
-        if matches!(
-            file,
-            "skinned_batch.wgsl"
-                | "shadow_skinned_batch.wgsl"
-                | "shadow_alpha_skinned_batch.wgsl"
-                | "skinned_batch_gbuffer.wgsl"
-        ) && !pp.out.contains("visible_instances")
-        {
+        // A loose shader from an older install may omit a current renderer
+        // input. Use a matching shipped file without modifying the install.
+        let contract = match file {
+            "skinned_batch.wgsl" | "shadow_skinned_batch.wgsl"
+            | "shadow_alpha_skinned_batch.wgsl" | "skinned_batch_gbuffer.wgsl" => Some("visible_instances"),
+            "world.wgsl" | "world_gbuffer.wgsl" => Some("rain_exposure("),
+            _ => None,
+        };
+        if let Some(contract) = contract.filter(|marker| !pp.out.contains(marker)) {
             for dir in &self.dirs {
                 let candidate = dir.join(file);
                 if candidate == path || !candidate.is_file() {
@@ -348,17 +347,13 @@ impl ShaderResolver {
                 }
                 pp.out.clear();
                 pp.process_file(&candidate, file, 0)?;
-                if pp.out.contains("visible_instances") {
-                    log::warn!(
-                        "stale skin shader {}, using {}",
-                        path.display(),
-                        candidate.display()
-                    );
+                if pp.out.contains(contract) {
+                    log::warn!("stale shader {}, using {}", path.display(), candidate.display());
                     return Ok(pp.out);
                 }
             }
             return Err(format!(
-                "outdated {file}: install the matching GWE crowd shaders or use --shader-dir"
+                "outdated {file}: install the matching GWE shaders or use --shader-dir"
             ));
         }
         Ok(pp.out)

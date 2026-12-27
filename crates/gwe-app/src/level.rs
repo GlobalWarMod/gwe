@@ -60,6 +60,7 @@ pub struct LevelAssets {
     /// Height grid of the level's water surfaces (`water_field.rs`): player
     /// wading slowdown + culling of detail grass rooted under water.
     pub water: WaterField,
+    pub rain_cover: Option<gwe_render::rain_cover::RainCover>,
     pub focus: ViewFocus,
     /// Human readable load report (one line per step, with timings in ms).
     pub report: Vec<String>,
@@ -2713,6 +2714,7 @@ pub fn load_with_options(
     let cform_path = format!("levels/{level_name}/level.cform");
     let mut cform_aabb: Option<[f32; 6]> = None;
     let mut cform_mesh: Option<CformMesh> = None;
+    let mut rain_cover = None;
     if root.exists(&cform_path) {
         let t = Instant::now();
         match root.read(&cform_path) {
@@ -2739,6 +2741,17 @@ pub fn load_with_options(
                         ));
                         if valid {
                             cform_aabb = Some(a);
+                            let started = Instant::now();
+                            let triangles = cf.faces.iter().filter_map(|face| {
+                                let [a, b, c] = face.v.map(|i| cf.vertices.get(i as usize));
+                                Some([*a?, *b?, *c?])
+                            });
+                            rain_cover = gwe_render::rain_cover::RainCover::from_triangles(a, triangles);
+                            if let Some(cover) = &rain_cover {
+                                let [x, z] = cover.dimensions();
+                                report.push(format!("rain cover: {x}x{z} cells, {:.1} ms bake",
+                                    started.elapsed().as_secs_f64() * 1000.0));
+                            }
                         } else {
                             report.push("  cform aabb is degenerate — using mesh bounds".to_string());
                         }
@@ -2804,6 +2817,7 @@ pub fn load_with_options(
         sectors,
         static_visuals: statics_stats.spawn_visuals,
         water,
+        rain_cover,
         focus,
         report,
     })

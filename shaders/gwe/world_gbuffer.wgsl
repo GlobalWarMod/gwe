@@ -20,6 +20,7 @@ struct MaterialUniform {
 #include "env.wgsl"
 #include "finish_identity.wgsl"
 #include "cutaway.wgsl"
+#include "rain_cover.wgsl"
 struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
@@ -118,7 +119,10 @@ fn fs_main(in: VsOut) -> GbOut {
     }
     // Wet surfaces (plan 38 §2): identical to `world.wgsl` so the deferred
     // lighting pass sees the same wet albedo / gloss / normal / specular.
-    let wetness = clamp(env.visual.x, 0.0, 1.0);
+    var wetness = clamp(env.visual.x, 0.0, 1.0);
+    if (wetness > 0.0 && blend_code < 2.5) {
+        wetness *= rain_exposure(in.world_pos, surface_normal.y);
+    }
     if (wetness > 0.0 && blend_code < 2.5) {
         albedo = wet_albedo(albedo, wetness);
         gloss = wet_gloss(gloss, wetness);

@@ -1853,6 +1853,16 @@ impl Renderer {
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::UniformBuffer,
                 },
+                BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2DUnfilterable,
+                },
+                BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
             ],
         })?;
         // Skinned instances: binding 0 = instance uniform (model + tint),
@@ -4274,6 +4284,17 @@ impl Renderer {
         textures: &[WorldTexture],
         batches: &[MaterialBatch],
     ) -> Result<WorldStats, RhiError> {
+        self.set_world_batches_with_rain_cover(mesh, textures, batches, None)
+    }
+
+    /// Uploads a level with an optional, immutable precipitation cover field.
+    pub fn set_world_batches_with_rain_cover(
+        &mut self,
+        mesh: &WorldMesh,
+        textures: &[WorldTexture],
+        batches: &[MaterialBatch],
+        rain_cover: Option<&crate::rain_cover::RainCover>,
+    ) -> Result<WorldStats, RhiError> {
         let _z = gwe_profiler::zone!("render/world_upload");
         if mesh.is_empty() || batches.is_empty() {
             self.world = None;
@@ -4344,6 +4365,8 @@ impl Renderer {
             ordered.push((bi, *b));
         }
         ordered.sort_by_key(|(_, b)| b.texture);
+        let (rain_cover_texture, rain_cover_grid) =
+            crate::rain_cover::RainCover::upload(rain_cover, &*self.device)?;
 
         // --- vertex / index buffers -----------------------------------------
         // Large uploads are split into chunks so no backend needs a single
@@ -4543,6 +4566,18 @@ impl Renderer {
                                     buffer: self.cutaway_uniform.clone(),
                                     offset: 0,
                                     size: CUTAWAY_UNIFORM_BYTES,
+                                },
+                            },
+                            BindGroupEntry {
+                                binding: 9,
+                                resource: BindingResource::Texture(rain_cover_texture.clone()),
+                            },
+                            BindGroupEntry {
+                                binding: 10,
+                                resource: BindingResource::UniformBuffer {
+                                    buffer: rain_cover_grid.clone(),
+                                    offset: 0,
+                                    size: 16,
                                 },
                             },
                         ],
@@ -13662,6 +13697,39 @@ pub(crate) mod tests {
             r.set_time(2.7);
             let after = render_bytes(&mut r, &device, 2);
             assert!(changed_pixels(&before, &after) > 0, "wet film must animate (deferred={deferred})");
+        }
+    }
+
+    #[test]
+    fn rain_cover_keeps_sheltered_materials_dry_in_both_paths() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, mut batches) = test_world();
+        for b in &mut batches {
+            b.specular = 0.35;
+            b.gloss = 16.0;
+        }
+        let a = [-8.0, 4.0, -8.0];
+        let b = [8.0, 4.0, -8.0];
+        let c = [8.0, 4.0, 8.0];
+        let d = [-8.0, 4.0, 8.0];
+        let roof = crate::rain_cover::RainCover::from_triangles(
+            [-8.0, 0.0, -8.0, 8.0, 4.0, 8.0], [[a, b, c], [a, c, d]],
+        ).expect("build roof");
+        for deferred in [false, true] {
+            r.set_deferred(deferred).expect("set renderer path");
+            r.set_world_batches(&mesh, &textures, &batches).expect("upload open world");
+            r.set_weather_visual(WeatherVisualSettings::default());
+            let dry = render_bytes(&mut r, &device, 2);
+            r.set_weather_visual(WeatherVisualSettings { wetness: 1.0, ..Default::default() });
+            let wet = render_bytes(&mut r, &device, 2);
+            assert!(changed_pixels(&dry, &wet) > 500, "open quad must visibly get wet");
+            r.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&roof))
+                .expect("upload world with roof");
+            let sheltered = render_bytes(&mut r, &device, 2);
+            assert_eq!(changed_pixels(&dry, &sheltered), 0, "roof must keep quad dry (deferred={deferred})");
         }
     }
 

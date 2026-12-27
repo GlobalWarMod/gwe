@@ -938,7 +938,8 @@ mod tests {
             ("world_gbuffer", world_gbuffer_wgsl()),
         ] {
             for needle in [
-                "let wetness = clamp(env.visual.x, 0.0, 1.0);",
+                "var wetness = clamp(env.visual.x, 0.0, 1.0);",
+                "wetness *= rain_exposure(in.world_pos, surface_normal.y);",
                 "albedo = wet_albedo(albedo, wetness);",
                 "gloss = wet_gloss(gloss, wetness);",
                 "spec_weight = wet_spec_weight(spec_weight, wetness);",

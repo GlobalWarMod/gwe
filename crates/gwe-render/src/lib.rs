@@ -32,6 +32,7 @@ pub mod water;
 pub mod weather_fx;
 pub mod weather_dynamic;
 pub mod world;
+pub mod rain_cover;
 pub mod weather_visual;
 mod world_ranges;
 pub use world_ranges::WorldBatchRange;

@@ -21,6 +21,7 @@ struct MaterialUniform {
 #include "tonemap_finish.wgsl"
 #include "shadow_block.wgsl"
 #include "cutaway.wgsl"
+#include "rain_cover.wgsl"
 struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
@@ -120,7 +121,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     // Wet surfaces (plan 38 §2): wetness darkens the albedo, boosts gloss /
     // specular and perturbs the normal with an animated world-space ripple.
-    let wetness = clamp(env.visual.x, 0.0, 1.0);
+    var wetness = clamp(env.visual.x, 0.0, 1.0);
+    if (wetness > 0.0 && blend_code < 2.5) {
+        wetness *= rain_exposure(in.world_pos, surface_normal.y);
+    }
     if (wetness > 0.0 && blend_code < 2.5) {
         albedo = wet_albedo(albedo, wetness);
         gloss = wet_gloss(gloss, wetness);
