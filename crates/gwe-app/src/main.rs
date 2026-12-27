@@ -22,6 +22,7 @@ mod input_app;
 mod items_app;
 mod level;
 mod npc;
+mod player_frame;
 mod shader_report;
 mod sim_app;
 mod sim_view;
@@ -3509,12 +3510,7 @@ fn run_headless(
         if let Some(pl) = player.as_mut() {
             let _z = gwe_profiler::zone!("frame/player");
             let shared = sim.as_mut().map(|rt| &mut rt.sim.physics);
-            let result = match net.as_mut() {
-                Some(session) => {
-                    session.step_local_player(&pl_input, fixed_dt, false, pl, shared)
-                }
-                None => pl.apply(&pl_input, fixed_dt, shared).map(|_| 1),
-            };
+            let result = player_frame::advance(pl, net.as_mut(), &pl_input, fixed_dt, false, shared);
             if let Err(e) = result {
                 log::warn!("player move failed: {e}");
             }
@@ -6028,10 +6024,11 @@ fn run_windowed(
                             st.input.input()
                         };
                         let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
-                        let moved = match (st.player.as_mut(), st.net.as_mut()) {
-                            (Some(pl), Some(session)) => session.step_local_player(&input, dt_raw, paused, pl, shared),
-                            (Some(pl), None) => pl.apply_frame(&input, dt_raw, paused, shared),
-                            _ => Ok(0),
+                        let moved = match st.player.as_mut() {
+                            Some(pl) => player_frame::advance(
+                                pl, st.net.as_mut(), &input, dt_raw, paused, shared,
+                            ),
+                            None => Ok(0),
                         };
                         if let Err(e) = &moved {
                             log::warn!("player move failed: {e}");

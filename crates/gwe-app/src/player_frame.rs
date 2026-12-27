@@ -1,0 +1,121 @@
+//! MT5.1. Both graphical loops use the same local player phase. The session
+//! retains its prediction clock. This is separate from interleaving world ticks.
+use crate::{
+    net_app::NetSession,
+    player::{PlayerInput, PlayerSystem},
+};
+use gwe_physics_rapier::RapierPhysicsWorld;
+
+pub(crate) fn advance(
+    player: &mut PlayerSystem,
+    session: Option<&mut NetSession>,
+    input: &PlayerInput,
+    raw_dt: f32,
+    paused: bool,
+    shared: Option<&mut RapierPhysicsWorld>,
+) -> Result<usize, String> {
+    match session {
+        Some(net) => net.step_local_player(input, raw_dt, paused, player, shared),
+        // Even a deterministic 1/60 s frame may start with a fractional
+        // remainder and a jump latched before a save. A forced single step
+        // would clear both and override the interpolation factor.
+        None => player.apply_frame(input, raw_dt, paused, shared),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player::{spawn_player, PlayerConfig};
+    use gwe_core::fixed_clock::{FixedClock, PausePolicy};
+    use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3};
+
+    const DT: f32 = 1. / 60.;
+
+    fn standing() -> (RapierPhysicsWorld, PlayerSystem) {
+        let config = PlayerConfig::default();
+        let mut world = RapierPhysicsWorld::with_gravity(Vec3::new(0., config.gravity, 0.));
+        let floor = ColliderShape::cuboid(50., 1., 50.);
+        world
+            .add_body(&BodyDesc::static_body(floor).at(Vec3::new(0., -1., 0.)))
+            .unwrap();
+        world.step(DT);
+        let mut player = spawn_player(
+            &mut world,
+            &config,
+            gwe_render::ViewFocus {
+                center: glam::Vec3::new(0., 0.5, 0.),
+                radius: 4.,
+            },
+        )
+        .unwrap();
+        for _ in 0..60 {
+            player
+                .apply(&PlayerInput::default(), DT, Some(&mut world))
+                .unwrap();
+            world.step(DT);
+        }
+        assert!(player.controller.player.grounded);
+        (world, player)
+    }
+
+    #[test]
+    fn headless_step_consumes_a_restored_jump_without_resetting_the_fraction() {
+        let (mut world, mut player) = standing();
+        let mut clock = FixedClock::new(60, 4);
+        clock.restore(119, 0.005);
+        player.player_clock_mut().restore_state(0.005, 0.3);
+        player.set_pending_jump(true);
+        let plan = clock.schedule(DT, PausePolicy::Run);
+        assert_eq!(
+            advance(
+                &mut player,
+                None,
+                &PlayerInput::default(),
+                DT,
+                false,
+                Some(&mut world)
+            )
+            .unwrap(),
+            1
+        );
+        assert!(
+            !player.controller.player.grounded,
+            "the jump must reach the controller"
+        );
+        assert!(!player.pending_jump());
+        assert_eq!(player.player_clock().accumulator(), plan.remainder);
+        assert_eq!(player.alpha(), plan.alpha);
+    }
+
+    #[test]
+    fn frame_counts_and_losses_follow_the_offline_clock() {
+        let (mut world, mut player) = standing();
+        let mut clock = FixedClock::new(60, 4);
+        for (dt, paused, press, expected) in [
+            (0.09, false, false, 4),
+            (0.011, false, false, 1),
+            (0.001, false, true, 0),
+            (0.5, true, false, 0),
+            (0.034, false, false, 2),
+            (0.5, false, false, 4),
+        ] {
+            let plan = clock.schedule(dt, PausePolicy::from_paused(paused));
+            let input = PlayerInput {
+                jump: press,
+                ..Default::default()
+            };
+            let steps = advance(&mut player, None, &input, dt, paused, Some(&mut world)).unwrap();
+            assert_eq!(steps, expected);
+            assert_eq!(steps as u32, plan.steps);
+            assert_eq!(player.pending_jump(), press);
+            assert!(
+                player.controller.player.grounded,
+                "pause must clear the pending jump"
+            );
+            assert_eq!(player.player_clock().accumulator(), plan.remainder);
+            assert_eq!(player.player_clock().dropped_steps(), clock.dropped_steps());
+            assert!((player.player_clock().dropped_time() - clock.lost_time()).abs() < 1e-9);
+        }
+    }
+}
