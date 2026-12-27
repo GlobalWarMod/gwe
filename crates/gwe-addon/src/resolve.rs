@@ -1,17 +1,23 @@
 //! Deterministic dependency resolver and load-order computation (plan 45
-//! §3.3, Q3).
+//! §3.3, Q3, plan 82 §3 A2–A4).
 //!
 //! Input is the [`Discovery`] from [`crate::discovery::discover`]. The
 //! resolver:
 //!
 //! 1. marks failed manifests, duplicates (`skipped`) and disabled addons;
-//! 2. resolves `dependencies.required` (direct ids and virtual `provides`
-//!    packages) to a fixed point: missing / disabled / failed / version
-//!    mismatch / ambiguous provider fail the dependent transitively;
-//! 3. detects required dependency cycles (Tarjan SCC) and fails every addon
+//! 2. checks package integrity for the target or statically (missing Lua
+//!    entries/contexts, layers, patches, native plugin presence) and marks
+//!    unusable packages `failed` (plan 82 §3 A2);
+//! 3. resolves `dependencies.required` (direct ids and virtual `provides`
+//!    packages, grouped by unique owner and matched by tag/version) to a fixed
+//!    point: missing / disabled / failed / version mismatch fail the dependent
+//!    transitively; ambiguous providers are only decided after all
+//!    determinable failures and cycles were excluded (plan 82 §3 A3);
+//! 4. detects required dependency cycles (Tarjan SCC) and fails every addon
 //!    in a cycle (`dependency cycle among: a, b`);
-//! 4. records `conflicts` as warnings (addons stay active, plan 45 §3.1);
-//! 5. orders active addons: `required` dependencies load first, then
+//! 5. records `conflicts` as warnings (addons stay active, plan 45 §3.1);
+//!    an explicit profile `[conflicts]` rule records the winner and rule;
+//! 6. orders active addons: `required` dependencies load first, then
 //!    `load_after`/`load_before` and active `optional` dependencies as soft
 //!    edges (soft cycles are broken deterministically with a warning), then
 //!    `priority` (greater loads later = higher) and discovery order
@@ -22,7 +28,6 @@
 //! iteration order.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 use gwe_registry::AddonId;
 
@@ -31,9 +36,10 @@ use crate::discovery::Discovery;
 use crate::manifest::Manifest;
 use crate::profile::Trust;
 use crate::resolve_order::{
-    add_edge, build_by_id, build_by_provides, labels_of, order_active, propagate_required,
-    resolve_target, tarjan,
+    add_edge, build_by_id, build_by_provides, first_ambiguous_consumer, labels_of, order_active,
+    propagate_required, resolve_target, tarjan, GraphCtx,
 };
+use crate::target::{self as target_check, Target as TargetEnv};
 use crate::version::Version;
 
 /// Lifecycle state of a discovered addon after resolution.
@@ -108,6 +114,10 @@ pub struct DependencyConflict {
     pub declared_by: AddonId,
     /// Human-readable description.
     pub message: String,
+    /// Winner selected by an explicit profile `[conflicts]` rule, if any.
+    pub winner: Option<AddonId>,
+    /// Profile rule that selected the winner (`pair:<id> = <winner>`), if any.
+    pub rule: Option<String>,
 }
 
 /// Resolved addon record (one per discovered candidate, in discovery order).
@@ -124,7 +134,7 @@ pub struct ResolvedAddon {
     /// Validated manifest (cloned from discovery for host integration).
     pub manifest: Option<Manifest>,
     /// Package folder.
-    pub dir: PathBuf,
+    pub dir: std::path::PathBuf,
     /// Final state.
     pub state: AddonState,
     /// Failure/skip/disable reason.
@@ -141,6 +151,12 @@ pub struct ResolvedAddon {
     pub duplicate_of: Option<usize>,
     /// Discovery sequence number.
     pub source_index: usize,
+    /// Selected native library relative path (`native/<os>/<arch>/<name>.<ext>`).
+    pub plugin_library: Option<String>,
+    /// True when a declared plugin is unavailable (missing library or policy).
+    pub plugin_disabled: bool,
+    /// Effective Lua entry module for the resolved target side.
+    pub lua_entry: Option<String>,
 }
 
 /// Result of [`resolve`].
@@ -156,6 +172,12 @@ pub struct Resolution {
     pub conflicts: Vec<DependencyConflict>,
     /// Resolution diagnostics (errors and warnings).
     pub diagnostics: Vec<Diagnostic>,
+    /// Target environment used for validation (`None` for graph-only runs).
+    pub target: Option<TargetEnv>,
+    /// Profile slot choices that selected an active provider.
+    pub slots: BTreeMap<String, String>,
+    /// Active world pack id, when the profile names an installed active pack.
+    pub pack: Option<AddonId>,
 }
 
 impl Resolution {
@@ -216,6 +238,10 @@ pub(crate) enum Target {
         needed: String,
     },
     Ambiguous(Vec<usize>),
+    TagMismatch {
+        needed: String,
+        available: Vec<String>,
+    },
 }
 
 /// Unified admission outcome of discovery + resolution (plan 82 §3 A1).
@@ -269,156 +295,131 @@ impl Admission {
     }
 }
 
-/// Resolve dependencies and load order from a discovery result.
+/// Resolve dependencies and load order from a discovery result (graph and
+/// package-layout analysis only; target versions/OS are not checked).
 pub fn resolve(discovery: &Discovery) -> Resolution {
+    resolve_inner(discovery, None)
+}
+
+/// Resolve dependencies and load order and verify every active package
+/// against an explicit target environment (plan 82 §3 A2): engine/API
+/// versions, side, OS/architecture library variant and trust policy.
+pub fn resolve_for_target(discovery: &Discovery, target: &TargetEnv) -> Resolution {
+    resolve_inner(discovery, Some(target))
+}
+
+fn resolve_inner(discovery: &Discovery, target: Option<&TargetEnv>) -> Resolution {
     let n = discovery.candidates.len();
-    let mut work: Vec<Work> = discovery
-        .candidates
-        .iter()
-        .map(|candidate| {
-            if candidate.duplicate_of.is_some() {
-                Work {
-                    state: AddonState::Skipped,
-                    reason: Some("duplicate addon id".to_string()),
-                }
-            } else if candidate.manifest.is_none() {
-                let reason = candidate
-                    .diagnostics
-                    .iter()
-                    .find(|d| d.is_error())
-                    .map(|d| d.message.clone())
-                    .unwrap_or_else(|| "manifest validation failed".to_string());
-                Work {
-                    state: AddonState::Failed,
-                    reason: Some(reason),
-                }
-            } else if !candidate.enabled {
-                Work {
-                    state: AddonState::Disabled,
-                    reason: Some("disabled in profile".to_string()),
-                }
-            } else {
-                Work {
-                    state: AddonState::Active,
-                    reason: None,
-                }
-            }
-        })
-        .collect();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
-    let mut edges: Vec<GraphEdge> = Vec::new();
+    let mut work: Vec<Work> = Vec::with_capacity(n);
+    for candidate in &discovery.candidates {
+        if candidate.duplicate_of.is_some() {
+            work.push(Work {
+                state: AddonState::Skipped,
+                reason: Some("duplicate addon id".to_string()),
+            });
+        } else if let Some(err) = candidate.diagnostics.iter().find(|d| d.is_error()) {
+            work.push(Work {
+                state: AddonState::Failed,
+                reason: Some(err.message.clone()),
+            });
+        } else if candidate.manifest.is_none() {
+            work.push(Work {
+                state: AddonState::Failed,
+                reason: Some("manifest validation failed".to_string()),
+            });
+        } else if !candidate.enabled {
+            work.push(Work {
+                state: AddonState::Disabled,
+                reason: Some("disabled in profile".to_string()),
+            });
+        } else {
+            work.push(Work {
+                state: AddonState::Active,
+                reason: None,
+            });
+        }
+    }
+
+    // Package/target checks (plan 82 §3 A2): the graph must never keep an
+    // unusable package active. Results are recorded per candidate.
+    let mut plugin_library: Vec<Option<String>> = vec![None; n];
+    let mut plugin_disabled: Vec<bool> = vec![false; n];
+    let mut lua_entry: Vec<Option<String>> = vec![None; n];
+    for i in 0..n {
+        if work[i].state != AddonState::Active {
+            continue;
+        }
+        let Some(manifest) = &discovery.candidates[i].manifest else {
+            continue;
+        };
+        let label = discovery.candidates[i].label().to_string();
+        let check = target_check::check_addon(&discovery.candidates[i].dir, manifest, target);
+        let first_error = check.first_error().map(|d| d.message.clone());
+        for mut diag in check.diagnostics {
+            diag.path = format!("addon.{label}.{}", diag.path);
+            diagnostics.push(diag);
+        }
+        plugin_library[i] = check.plugin_library;
+        plugin_disabled[i] = check.plugin_disabled;
+        lua_entry[i] = check.lua_entry;
+        if let Some(message) = first_error {
+            work[i].state = AddonState::Failed;
+            work[i].reason = Some(message);
+        }
+    }
 
     let by_id = build_by_id(discovery);
-    let by_provides = build_by_provides(discovery);
-
-    // Required dependency closure to a fixed point.
-    propagate_required(
+    let providers = build_by_provides(discovery);
+    let empty_slots: BTreeMap<String, String> = BTreeMap::new();
+    let slots_map: &BTreeMap<String, String> = discovery
+        .profile
+        .as_ref()
+        .map(|p| &p.slots)
+        .unwrap_or(&empty_slots);
+    let ctx = GraphCtx {
         discovery,
-        &mut work,
-        &by_id,
-        &by_provides,
-        &mut diagnostics,
-    );
+        by_id: &by_id,
+        providers: &providers,
+        slots: slots_map,
+    };
+
+    // Required dependency closure to a fixed point (definite failures only).
+    propagate_required(&mut work, &ctx, &mut diagnostics, false);
 
     // Required cycles (Tarjan SCC over active addons).
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let active: Vec<usize> = (0..n).filter(|&i| work[i].state == AddonState::Active).collect();
-        let mut adjacency: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for &i in &active {
-            let mut deps = Vec::new();
-            if let Some(manifest) = &discovery.candidates[i].manifest {
-                for dep in &manifest.dependencies.required {
-                    if let Target::Found(target) =
-                        resolve_target(dep, discovery, &work, &by_id, &by_provides)
-                    {
-                        if work[target].state == AddonState::Active {
-                            deps.push(target);
-                        }
-                    }
-                }
-            }
-            deps.sort_unstable();
-            deps.dedup();
-            adjacency.insert(i, deps);
-        }
-        let mut index = 0usize;
-        let mut stack: Vec<usize> = Vec::new();
-        let mut on_stack: BTreeSet<usize> = BTreeSet::new();
-        let mut indices: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut low: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut components: Vec<Vec<usize>> = Vec::new();
-        for &v in &active {
-            if !indices.contains_key(&v) {
-                tarjan(
-                    v,
-                    &adjacency,
-                    &mut index,
-                    &mut stack,
-                    &mut on_stack,
-                    &mut indices,
-                    &mut low,
-                    &mut components,
-                );
-            }
-        }
-        let mut cycles: Vec<Vec<usize>> = components
-            .into_iter()
-            .filter(|comp| {
-                comp.len() > 1
-                    || comp
-                        .first()
-                        .is_some_and(|v| adjacency.get(v).is_some_and(|d| d.contains(v)))
-            })
-            .collect();
-        if cycles.is_empty() {
+    loop {
+        if !fail_required_cycles(&mut work, &ctx, &mut diagnostics) {
             break;
         }
-        cycles.sort_by_key(|comp| {
-            let mut labels: Vec<String> = comp
-                .iter()
-                .map(|&i| discovery.candidates[i].label().to_string())
-                .collect();
-            labels.sort();
-            labels
-        });
-        for comp in cycles {
-            let mut labels: Vec<String> = comp
-                .iter()
-                .map(|&i| discovery.candidates[i].label().to_string())
-                .collect();
-            labels.sort();
-            let msg = format!("dependency cycle among: {}", labels.join(", "));
-            for &i in &comp {
-                if work[i].state == AddonState::Active {
-                    work[i].state = AddonState::Failed;
-                    work[i].reason = Some(msg.clone());
-                    let label = discovery.candidates[i].label().to_string();
-                    diagnostics.push(Diagnostic::error(
-                        codes::RESOLVE_CYCLE,
-                        format!("addon.{label}.dependencies.required"),
-                        msg.clone(),
-                    ));
-                }
-            }
-            changed = true;
-        }
-        if changed {
-            propagate_required(
-                discovery,
-                &mut work,
-                &by_id,
-                &by_provides,
-                &mut diagnostics,
-            );
-        }
+        propagate_required(&mut work, &ctx, &mut diagnostics, false);
+    }
+
+    // Deferred ambiguity: an ambiguous provider only fails a consumer after
+    // all determinable exclusions (failures, cycles) were applied. Failing one
+    // consumer can remove a provider for another, so decisions are re-checked
+    // after each step (plan 82 §3 A3).
+    loop {
+        let Some((idx, _dep_id, _providers, message)) = first_ambiguous_consumer(&work, &ctx) else {
+            break;
+        };
+        let label = discovery.candidates[idx].label().to_string();
+        work[idx].state = AddonState::Failed;
+        work[idx].reason = Some(message.clone());
+        diagnostics.push(Diagnostic::error(
+            codes::RESOLVE_AMBIGUOUS_PROVIDER,
+            format!("addon.{label}.dependencies.required"),
+            message,
+        ));
+        propagate_required(&mut work, &ctx, &mut diagnostics, false);
     }
 
     // Final edges, conflicts and optional warnings among active addons.
     let active: Vec<usize> = (0..n).filter(|&i| work[i].state == AddonState::Active).collect();
+    let mut edges: Vec<GraphEdge> = Vec::new();
     let mut conflicts: Vec<DependencyConflict> = Vec::new();
     let mut conflict_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let profile_conflicts = discovery.profile.as_ref().map(|p| &p.conflicts);
     for &i in &active {
         let candidate = &discovery.candidates[i];
         let label = candidate.label().to_string();
@@ -427,9 +428,7 @@ pub fn resolve(discovery: &Discovery) -> Resolution {
         };
         let own_id = candidate.id.clone().expect("active addon has an id");
         for dep in &manifest.dependencies.required {
-            if let Target::Found(target) =
-                resolve_target(dep, discovery, &work, &by_id, &by_provides)
-            {
+            if let Target::Found(target) = resolve_target(dep, &work, &ctx) {
                 if work[target].state == AddonState::Active {
                     add_edge(
                         &mut edges,
@@ -441,7 +440,7 @@ pub fn resolve(discovery: &Discovery) -> Resolution {
             }
         }
         for dep in &manifest.dependencies.optional {
-            match resolve_target(dep, discovery, &work, &by_id, &by_provides) {
+            match resolve_target(dep, &work, &ctx) {
                 Target::Found(target) if work[target].state == AddonState::Active => {
                     add_edge(
                         &mut edges,
@@ -494,6 +493,22 @@ pub fn resolve(discovery: &Discovery) -> Resolution {
                         labels_of(discovery, &providers).join(", ")
                     ),
                 )),
+                Target::TagMismatch { needed, available } => {
+                    diagnostics.push(Diagnostic::warning(
+                        codes::RESOLVE_OPTIONAL_INCOMPATIBLE,
+                        format!("addon.{label}.dependencies.optional"),
+                        format!(
+                            "optional dependency '{}' requires tag '{}' but providers declare: {}",
+                            dep.id,
+                            needed,
+                            if available.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                available.join(", ")
+                            }
+                        ),
+                    ));
+                }
             }
         }
         for dep in &manifest.dependencies.conflicts {
@@ -523,12 +538,19 @@ pub fn resolve(discovery: &Discovery) -> Resolution {
             };
             let key = (a.as_str().to_string(), b.as_str().to_string());
             if conflict_keys.insert(key) {
-                let message = format!(
+                let (winner, rule) = conflict_rule(profile_conflicts, &a, &b);
+                let mut message = format!(
                     "'{}' conflicts with '{}' (declared by '{}')",
                     a.as_str(),
                     b.as_str(),
                     own_id.as_str()
                 );
+                if let (Some(winner), Some(rule)) = (&winner, &rule) {
+                    message.push_str(&format!(
+                        "; profile rule '{rule}' selects winner '{}'",
+                        winner.as_str()
+                    ));
+                }
                 diagnostics.push(Diagnostic::warning(
                     codes::RESOLVE_CONFLICT,
                     format!("addon.{label}.dependencies.conflicts"),
@@ -539,6 +561,8 @@ pub fn resolve(discovery: &Discovery) -> Resolution {
                     b,
                     declared_by: own_id.clone(),
                     message,
+                    winner,
+                    rule,
                 });
             }
         }
@@ -590,6 +614,38 @@ pub fn resolve(discovery: &Discovery) -> Resolution {
         );
     }
 
+    // Applied profile rules (slots/pack) among active addons.
+    let mut applied_slots: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(profile) = &discovery.profile {
+        for (slot, provider) in &profile.slots {
+            let is_active = active.iter().any(|&idx| {
+                discovery.candidates[idx].id.as_ref().is_some_and(|id| id.as_str() == provider)
+            });
+            if is_active {
+                applied_slots.insert(slot.clone(), provider.clone());
+            }
+        }
+    }
+    let mut pack: Option<AddonId> = None;
+    if let Some(profile) = &discovery.profile {
+        if let Some(pack_raw) = &profile.pack {
+            let pack_id = AddonId::parse(pack_raw).ok();
+            let active_pack = pack_id.filter(|id| {
+                active.iter().any(|&idx| {
+                    discovery.candidates[idx].id.as_ref().is_some_and(|c| c == id)
+                })
+            });
+            match active_pack {
+                Some(id) => pack = Some(id),
+                None => diagnostics.push(Diagnostic::warning(
+                    codes::PROFILE_PACK_MISSING,
+                    "profile.pack",
+                    format!("active pack '{pack_raw}' is not installed or not active"),
+                )),
+            }
+        }
+    }
+
     let addons: Vec<ResolvedAddon> = discovery
         .candidates
         .iter()
@@ -617,6 +673,9 @@ pub fn resolve(discovery: &Discovery) -> Resolution {
                 trust: candidate.trust,
                 duplicate_of: candidate.duplicate_of,
                 source_index: candidate.source_index,
+                plugin_library: plugin_library[i].clone(),
+                plugin_disabled: plugin_disabled[i],
+                lua_entry: lua_entry[i].clone(),
             }
         })
         .collect();
@@ -627,5 +686,120 @@ pub fn resolve(discovery: &Discovery) -> Resolution {
         edges,
         conflicts,
         diagnostics,
+        target: target.cloned(),
+        slots: applied_slots,
+        pack,
     }
+}
+
+fn conflict_rule(
+    conflicts: Option<&BTreeMap<String, String>>,
+    a: &AddonId,
+    b: &AddonId,
+) -> (Option<AddonId>, Option<String>) {
+    let Some(conflicts) = conflicts else {
+        return (None, None);
+    };
+    for member in [a, b] {
+        let key = format!("pair:{}", member.as_str());
+        if let Some(value) = conflicts.get(&key) {
+            if value == a.as_str() {
+                return (Some(a.clone()), Some(format!("{key} = {value}")));
+            }
+            if value == b.as_str() {
+                return (Some(b.clone()), Some(format!("{key} = {value}")));
+            }
+        }
+    }
+    (None, None)
+}
+
+/// Fail every addon lying on a required dependency cycle. Returns true when
+/// at least one addon was marked failed.
+fn fail_required_cycles(
+    work: &mut [Work],
+    ctx: &GraphCtx<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let n = work.len();
+    let active: Vec<usize> = (0..n).filter(|&i| work[i].state == AddonState::Active).collect();
+    let mut adjacency: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &i in &active {
+        let mut deps = Vec::new();
+        if let Some(manifest) = &ctx.discovery.candidates[i].manifest {
+            for dep in &manifest.dependencies.required {
+                if let Target::Found(target) = resolve_target(dep, work, ctx) {
+                    if work[target].state == AddonState::Active {
+                        deps.push(target);
+                    }
+                }
+            }
+        }
+        deps.sort_unstable();
+        deps.dedup();
+        adjacency.insert(i, deps);
+    }
+    let mut index = 0usize;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut on_stack: BTreeSet<usize> = BTreeSet::new();
+    let mut indices: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut low: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    for &v in &active {
+        if !indices.contains_key(&v) {
+            tarjan(
+                v,
+                &adjacency,
+                &mut index,
+                &mut stack,
+                &mut on_stack,
+                &mut indices,
+                &mut low,
+                &mut components,
+            );
+        }
+    }
+    let mut cycles: Vec<Vec<usize>> = components
+        .into_iter()
+        .filter(|comp| {
+            comp.len() > 1
+                || comp
+                    .first()
+                    .is_some_and(|v| adjacency.get(v).is_some_and(|d| d.contains(v)))
+        })
+        .collect();
+    if cycles.is_empty() {
+        return false;
+    }
+    cycles.sort_by_key(|comp| {
+        let mut labels: Vec<String> = comp
+            .iter()
+            .map(|&i| ctx.discovery.candidates[i].label().to_string())
+            .collect();
+        labels.sort();
+        labels
+    });
+    let mut changed = false;
+    for comp in cycles {
+        let mut labels: Vec<String> = comp
+            .iter()
+            .map(|&i| ctx.discovery.candidates[i].label().to_string())
+            .collect();
+        labels.sort();
+        let msg = format!("dependency cycle among: {}", labels.join(", "));
+        for &i in &comp {
+            if work[i].state == AddonState::Active {
+                work[i].state = AddonState::Failed;
+                work[i].reason = Some(msg.clone());
+                let label = ctx.discovery.candidates[i].label().to_string();
+                diagnostics.push(Diagnostic::error(
+                    codes::RESOLVE_CYCLE,
+                    format!("addon.{label}.dependencies.required"),
+                    msg.clone(),
+                ));
+                changed = true;
+            }
+        }
+    }
+    changed
 }

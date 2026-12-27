@@ -146,7 +146,7 @@ fn resolve_writes_deterministic_lock_and_reports_status() {
     assert!(text.contains("status: OK (0 error(s), 0 warning(s))"), "{text}");
     assert!(text.contains(&format!("lock: {}", lock.display())));
     let first_lock = fs::read_to_string(&lock).unwrap();
-    assert!(first_lock.starts_with("schema = 1\n"));
+    assert!(first_lock.starts_with("schema = 2\n"));
     assert!(first_lock.contains("[[addon]]"));
     assert!(first_lock.contains("id = \"content_a\""));
     assert!(first_lock.contains("rank = 5"));
@@ -199,7 +199,14 @@ fn graph_supports_text_dot_and_json() {
     let text = run(&["graph", path_str(&profile)]);
     assert_eq!(text.status.code(), Some(0));
     let text = stdout(&text);
-    assert!(text.starts_with("order: content_a content_b patch_balance patch_balance_b lib_base lib_consumer\n"), "{text}");
+    assert!(
+        text.starts_with("target: not checked (cross-platform graph/package analysis only)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("order: content_a content_b patch_balance patch_balance_b lib_base lib_consumer\n"),
+        "{text}"
+    );
     assert!(text.contains("content_a -> content_b required"));
     assert!(text.contains("lib_base -> lib_consumer required"));
 
@@ -214,6 +221,7 @@ fn graph_supports_text_dot_and_json() {
     let json = run(&["graph", path_str(&profile), "--json"]);
     assert_eq!(json.status.code(), Some(0));
     let json = stdout(&json);
+
     assert!(json.contains("\"ok\":true"));
     assert!(json.contains("\"addons\":[{\"id\":\"content_a\""));
     assert!(json.contains("\"label\":\"content_a\",\"version\":\"1.0.0\",\"state\":\"active\""));
@@ -283,7 +291,7 @@ fn verify_lock_accepts_clean_lock_and_reports_tampering() {
     assert!(missing_text.contains("missing addon 'content_b' in lock"), "{missing_text}");
 
     let invalid = dir.join("invalid.lock");
-    fs::write(&invalid, "schema = 2\n").unwrap();
+    fs::write(&invalid, "schema = 3\n").unwrap();
     let invalid_run = run(&["verify-lock", path_str(&profile), path_str(&invalid)]);
     assert_eq!(invalid_run.status.code(), Some(1));
     assert!(stderr(&invalid_run).contains("E_LOCK_SCHEMA"));
@@ -517,4 +525,75 @@ fn failed_resolve_keeps_lock_and_verify_lock_reports_admission_errors() {
     names.sort();
     assert_eq!(names, vec!["demo.lock".to_string()]);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn target_validation_flags_and_cross_platform_analysis() {
+    let profile = fixture("profiles/default.toml");
+    let plain = run(&["resolve", path_str(&profile)]);
+    assert_eq!(plain.status.code(), Some(0), "{}", stdout(&plain));
+    assert!(
+        stdout(&plain).contains("target: not checked (cross-platform graph/package analysis only)"),
+        "{}",
+        stdout(&plain)
+    );
+
+    let ok = run(&[
+        "resolve",
+        path_str(&profile),
+        "--engine-version",
+        "0.1.0",
+        "--api-version",
+        "1.0.0",
+        "--side",
+        "client",
+        "--os",
+        "windows",
+        "--arch",
+        "x64",
+        "--trust",
+        "local",
+    ]);
+    assert_eq!(ok.status.code(), Some(0), "{}", stdout(&ok));
+    let ok_text = stdout(&ok);
+    assert!(
+        ok_text.contains("target: engine=0.1.0 api=1.0.0 side=client os=windows arch=x64 trust=local"),
+        "{ok_text}"
+    );
+
+    let bad_engine = run(&[
+        "resolve",
+        path_str(&profile),
+        "--engine-version",
+        "0.0.0",
+        "--api-version",
+        "1.0.0",
+    ]);
+    assert_eq!(bad_engine.status.code(), Some(1), "{}", stdout(&bad_engine));
+    assert!(
+        stdout(&bad_engine).contains("E_TARGET_ENGINE_MISMATCH"),
+        "{}",
+        stdout(&bad_engine)
+    );
+
+    let missing_api = run(&["resolve", path_str(&profile), "--engine-version", "0.1.0"]);
+    assert_eq!(missing_api.status.code(), Some(2));
+    assert!(
+        stderr(&missing_api).contains("--api-version"),
+        "{}",
+        stderr(&missing_api)
+    );
+
+    let bad_side = run(&[
+        "resolve",
+        path_str(&profile),
+        "--engine-version",
+        "0.1.0",
+        "--api-version",
+        "1.0.0",
+        "--side",
+        "middle",
+    ]);
+    assert_eq!(bad_side.status.code(), Some(2));
+    assert!(stderr(&bad_side).contains("invalid --side"), "{}", stderr(&bad_side));
 }

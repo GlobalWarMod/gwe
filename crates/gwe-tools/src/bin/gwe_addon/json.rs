@@ -133,6 +133,19 @@ pub fn resolve_json(
         ",\"lock\":{}",
         opt_jstr(lock_written.map(|p| p.display().to_string()).as_deref())
     ));
+    json.push_str(&format!(",\"target_checked\":{}", b(resolution.target.is_some())));
+    match &resolution.target {
+        Some(t) => json.push_str(&format!(
+            ",\"target\":{{\"engine\":{},\"api\":{},\"side\":{},\"os\":{},\"arch\":{},\"trust\":{}}}",
+            jstr(&t.engine.to_string()),
+            jstr(&t.api.to_string()),
+            jstr(t.side.name()),
+            jstr(t.os.name()),
+            jstr(t.arch.name()),
+            jstr(t.trust.name())
+        )),
+        None => json.push_str(",\"target\":null"),
+    }
     json.push_str(&format!(
         ",\"diagnostics\":{}}}",
         diagnostics_json(&admission.diagnostics)
@@ -163,6 +176,31 @@ pub fn verification_json(
 
 fn lock_diff_json(diff: &LockDiff) -> String {
     match diff {
+        LockDiff::LegacySchema { found, expected } => format!(
+            "{{\"kind\":\"legacy_schema\",\"id\":null,\"expected\":{},\"actual\":{}}}",
+            jstr(&expected.to_string()),
+            jstr(&found.to_string())
+        ),
+        LockDiff::Target { expected, actual } => format!(
+            "{{\"kind\":\"target\",\"id\":null,\"expected\":{},\"actual\":{}}}",
+            jstr(expected),
+            jstr(actual)
+        ),
+        LockDiff::Pack { expected, actual } => format!(
+            "{{\"kind\":\"pack\",\"id\":null,\"expected\":{},\"actual\":{}}}",
+            jstr(expected),
+            jstr(actual)
+        ),
+        LockDiff::Slot {
+            name,
+            expected,
+            actual,
+        } => format!(
+            "{{\"kind\":\"slot\",\"id\":{},\"expected\":{},\"actual\":{}}}",
+            jstr(name),
+            jstr(expected),
+            jstr(actual)
+        ),
         LockDiff::Missing { id } => format!(
             "{{\"kind\":\"missing\",\"id\":{},\"expected\":null,\"actual\":null}}",
             jstr(id)
@@ -197,6 +235,46 @@ fn lock_diff_json(diff: &LockDiff) -> String {
             actual,
         } => format!(
             "{{\"kind\":\"content_hash\",\"id\":{},\"expected\":{},\"actual\":{}}}",
+            jstr(id),
+            jstr(expected),
+            jstr(actual)
+        ),
+        LockDiff::ManifestHash {
+            id,
+            expected,
+            actual,
+        } => format!(
+            "{{\"kind\":\"manifest_hash\",\"id\":{},\"expected\":{},\"actual\":{}}}",
+            jstr(id),
+            jstr(expected),
+            jstr(actual)
+        ),
+        LockDiff::Side {
+            id,
+            expected,
+            actual,
+        } => format!(
+            "{{\"kind\":\"side\",\"id\":{},\"expected\":{},\"actual\":{}}}",
+            jstr(id),
+            jstr(expected),
+            jstr(actual)
+        ),
+        LockDiff::LuaEntry {
+            id,
+            expected,
+            actual,
+        } => format!(
+            "{{\"kind\":\"lua_entry\",\"id\":{},\"expected\":{},\"actual\":{}}}",
+            jstr(id),
+            jstr(expected),
+            jstr(actual)
+        ),
+        LockDiff::NativeHash {
+            id,
+            expected,
+            actual,
+        } => format!(
+            "{{\"kind\":\"native_hash\",\"id\":{},\"expected\":{},\"actual\":{}}}",
             jstr(id),
             jstr(expected),
             jstr(actual)

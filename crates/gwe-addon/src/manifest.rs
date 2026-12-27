@@ -255,11 +255,13 @@ pub struct PackSection {
     pub preview: Option<String>,
 }
 
-/// One dependency/conflict requirement `id[ range]`.
+/// One dependency/conflict requirement `id[@tag][ range]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DependencySpec {
     /// Referenced addon id or virtual package name.
     pub id: String,
+    /// Optional capability tag after `@` (matched against `provides` tags).
+    pub tag: Option<String>,
     /// Optional version range.
     pub range: Option<VersionRange>,
     /// Original string from the manifest.

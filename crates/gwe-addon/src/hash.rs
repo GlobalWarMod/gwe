@@ -18,6 +18,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::manifest::{Manifest, SettingValue};
 use crate::sha256::{sha256, sha256_hex, to_hex, Sha256};
 
 /// Chunk size used to stream file contents into SHA-256 (bounded memory).
@@ -193,4 +194,247 @@ pub fn hash_bytes_hex(bytes: &[u8]) -> String {
 /// Raw SHA-256 digest of bytes.
 pub fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
     sha256(bytes)
+}
+
+/// Stream one file through SHA-256 with a bounded buffer and verify that its
+/// size did not change while reading. Returns the lower-case hex digest.
+pub fn hash_file_hex(path: &Path) -> Result<String, HashError> {
+    let mut buffer = vec![0u8; HASH_BUFFER_SIZE];
+    let (_, digest) = hash_file(path, &mut buffer)?;
+    Ok(digest)
+}
+
+fn canonical_field(out: &mut String, key: &str, value: &str) {
+    out.push_str(key);
+    out.push(':');
+    out.push_str(&value.len().to_string());
+    out.push(':');
+    out.push_str(value);
+    out.push('\n');
+}
+
+fn canonical_opt(out: &mut String, key: &str, value: Option<&str>) {
+    match value {
+        Some(value) => canonical_field(out, key, value),
+        None => canonical_field(out, key, "<none>"),
+    }
+}
+
+fn canonical_setting_value(value: &SettingValue) -> String {
+    match value {
+        SettingValue::Bool(b) => format!("bool:{b}"),
+        SettingValue::Int(n) => format!("int:{n}"),
+        SettingValue::Float(f) => format!("float:{f:?}"),
+        SettingValue::Str(s) => format!("str:{s}"),
+    }
+}
+
+/// Canonical semantic hash of a parsed manifest (lock schema 2, plan 82 §3
+/// A4): covers the parsed semantic fields (ids, versions, sides, priority,
+/// dependencies with tags/ranges, provides, content layers, Lua entries and
+/// contexts, plugin declaration, capabilities, settings, save/config/pack
+/// metadata) and ignores TOML formatting, comments and `[integrity]`.
+pub fn manifest_semantic_hash(manifest: &Manifest) -> String {
+    let mut out = String::new();
+    canonical_field(&mut out, "schema", &manifest.schema.to_string());
+    let addon = &manifest.addon;
+    canonical_field(&mut out, "addon.id", addon.id.as_str());
+    canonical_field(&mut out, "addon.name", &addon.name);
+    canonical_field(&mut out, "addon.version", &addon.version.to_string());
+    canonical_field(&mut out, "addon.kind", &addon.kind);
+    canonical_opt(&mut out, "addon.description", addon.description.as_deref());
+    let mut authors = addon.authors.clone();
+    authors.sort();
+    canonical_field(&mut out, "addon.authors", &authors.join(","));
+    canonical_opt(&mut out, "addon.license", addon.license.as_deref());
+    canonical_opt(
+        &mut out,
+        "addon.api_min",
+        addon.api_min.as_ref().map(|v| v.to_string()).as_deref(),
+    );
+    canonical_field(&mut out, "addon.engine", addon.engine.raw());
+    canonical_field(&mut out, "addon.sides", addon.sides.name());
+    canonical_field(&mut out, "addon.priority", &addon.priority.to_string());
+    canonical_field(
+        &mut out,
+        "addon.save_compat",
+        &addon.save_compat.to_string(),
+    );
+    canonical_field(&mut out, "addon.pack", &addon.pack.to_string());
+
+    let deps = &manifest.dependencies;
+    let dep_key = |d: &crate::manifest::DependencySpec| {
+        format!(
+            "{}@{} {}",
+            d.id,
+            d.tag.as_deref().unwrap_or(""),
+            d.range.as_ref().map(|r| r.raw()).unwrap_or("")
+        )
+    };
+    for (name, list) in [
+        ("deps.required", &deps.required),
+        ("deps.optional", &deps.optional),
+        ("deps.conflicts", &deps.conflicts),
+    ] {
+        let mut keys: Vec<String> = list.iter().map(dep_key).collect();
+        keys.sort();
+        canonical_field(&mut out, name, &keys.join(","));
+    }
+    let mut load_after: Vec<&str> = deps.load_after.iter().map(|id| id.as_str()).collect();
+    load_after.sort_unstable();
+    canonical_field(&mut out, "deps.load_after", &load_after.join(","));
+    let mut load_before: Vec<&str> = deps.load_before.iter().map(|id| id.as_str()).collect();
+    load_before.sort_unstable();
+    canonical_field(&mut out, "deps.load_before", &load_before.join(","));
+    let mut provides: Vec<String> = deps
+        .provides
+        .iter()
+        .map(|p| format!("{}@{}", p.name, p.tag.as_deref().unwrap_or("")))
+        .collect();
+    provides.sort();
+    canonical_field(&mut out, "deps.provides", &provides.join(","));
+
+    for (i, layer) in manifest.content.iter().enumerate() {
+        let prefix = format!("content[{i}]");
+        canonical_field(&mut out, &format!("{prefix}.path"), &layer.path);
+        canonical_field(
+            &mut out,
+            &format!("{prefix}.priority"),
+            &layer.priority.to_string(),
+        );
+        canonical_field(
+            &mut out,
+            &format!("{prefix}.private"),
+            &layer.private.join(","),
+        );
+        canonical_field(
+            &mut out,
+            &format!("{prefix}.exclude"),
+            &layer.exclude.join(","),
+        );
+    }
+    match &manifest.lua {
+        None => canonical_field(&mut out, "lua", "<none>"),
+        Some(lua) => {
+            canonical_opt(&mut out, "lua.entry", lua.entry.as_deref());
+            canonical_field(&mut out, "lua.modules", &lua.modules.join(","));
+            let mut contexts: Vec<String> = lua
+                .contexts
+                .iter()
+                .map(|c| format!("{}:{}", c.side.name(), c.entry))
+                .collect();
+            contexts.sort();
+            canonical_field(&mut out, "lua.contexts", &contexts.join(","));
+        }
+    }
+    match &manifest.plugin {
+        None => canonical_field(&mut out, "plugin", "<none>"),
+        Some(plugin) => {
+            canonical_field(&mut out, "plugin.name", &plugin.name);
+            canonical_field(&mut out, "plugin.abi", &plugin.abi.to_string());
+            canonical_opt(
+                &mut out,
+                "plugin.api_min",
+                plugin.api_min.as_ref().map(|v| v.to_string()).as_deref(),
+            );
+            canonical_field(&mut out, "plugin.required", &plugin.required.to_string());
+            canonical_field(&mut out, "plugin.entry", &plugin.entry);
+        }
+    }
+    let mut capabilities: Vec<&str> = manifest
+        .capabilities
+        .iter()
+        .map(|c| c.name())
+        .collect();
+    capabilities.sort_unstable();
+    canonical_field(&mut out, "capabilities", &capabilities.join(","));
+
+    for (i, setting) in manifest.settings.iter().enumerate() {
+        let prefix = format!("settings[{i}]");
+        canonical_field(&mut out, &format!("{prefix}.id"), &setting.id);
+        canonical_field(&mut out, &format!("{prefix}.kind"), &setting.kind);
+        canonical_opt(
+            &mut out,
+            &format!("{prefix}.default"),
+            setting
+                .default
+                .as_ref()
+                .map(canonical_setting_value)
+                .as_deref(),
+        );
+        canonical_opt(
+            &mut out,
+            &format!("{prefix}.min"),
+            setting.min.map(|v| format!("{v:?}")).as_deref(),
+        );
+        canonical_opt(
+            &mut out,
+            &format!("{prefix}.max"),
+            setting.max.map(|v| format!("{v:?}")).as_deref(),
+        );
+        canonical_field(
+            &mut out,
+            &format!("{prefix}.enum"),
+            &setting.enum_values.join(","),
+        );
+        canonical_opt(
+            &mut out,
+            &format!("{prefix}.label"),
+            setting.label.as_deref(),
+        );
+        canonical_opt(
+            &mut out,
+            &format!("{prefix}.description"),
+            setting.description.as_deref(),
+        );
+        canonical_opt(&mut out, &format!("{prefix}.tab"), setting.tab.as_deref());
+        canonical_field(
+            &mut out,
+            &format!("{prefix}.order"),
+            &setting.order.to_string(),
+        );
+        canonical_field(
+            &mut out,
+            &format!("{prefix}.scope"),
+            setting.scope.name(),
+        );
+        canonical_field(
+            &mut out,
+            &format!("{prefix}.requires"),
+            &setting.requires.join(","),
+        );
+    }
+    let mut save_sections = manifest.save.sections.clone();
+    save_sections.sort();
+    canonical_field(&mut out, "save.sections", &save_sections.join(","));
+    match &manifest.config {
+        None => canonical_field(&mut out, "config", "<none>"),
+        Some(config) => {
+            canonical_field(&mut out, "config.patches", &config.patches.join(","));
+            canonical_field(&mut out, "config.schema", &config.schema.join(","));
+        }
+    }
+    let mut locales = manifest.locales.clone();
+    locales.sort();
+    canonical_field(&mut out, "locales", &locales.join(","));
+    match &manifest.catalog {
+        None => canonical_field(&mut out, "catalog", "<none>"),
+        Some(catalog) => {
+            canonical_field(&mut out, "catalog.tags", &catalog.tags.join(","));
+            canonical_opt(&mut out, "catalog.homepage", catalog.homepage.as_deref());
+            canonical_opt(&mut out, "catalog.preview", catalog.preview.as_deref());
+            canonical_opt(&mut out, "catalog.changelog", catalog.changelog.as_deref());
+            canonical_opt(&mut out, "catalog.released", catalog.released.as_deref());
+            canonical_field(&mut out, "catalog.game", &catalog.game.join(","));
+        }
+    }
+    match &manifest.pack {
+        None => canonical_field(&mut out, "pack", "<none>"),
+        Some(pack) => {
+            canonical_opt(&mut out, "pack.name", pack.name.as_deref());
+            canonical_opt(&mut out, "pack.description", pack.description.as_deref());
+            canonical_opt(&mut out, "pack.preview", pack.preview.as_deref());
+        }
+    }
+    sha256_hex(out.as_bytes())
 }

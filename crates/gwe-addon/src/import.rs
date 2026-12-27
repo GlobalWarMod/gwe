@@ -217,6 +217,7 @@ pub(crate) struct LegacyMeta {
     pub(crate) lua_entry: Option<String>,
     pub(crate) plugin_name: Option<String>,
     pub(crate) pack: bool,
+    pub(crate) plugin_required: bool,
 }
 
 pub(crate) struct Planned {
@@ -470,6 +471,7 @@ pub fn import_xray(
             manifest: parse_outcome.manifest,
             diagnostics: diags,
             content_hash: Some(content_hash),
+            ..PackageValidation::default()
         });
         return Ok(report);
     }

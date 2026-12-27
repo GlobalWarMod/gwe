@@ -169,6 +169,9 @@ pub(crate) fn parse_legacy_meta(
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
             valid.then_some(name)
         });
+    let plugin_required = doc
+        .and_then(|d| legacy_get(d, "plugin", "required"))
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
     let pack = kind == "location";
     LegacyMeta {
         id,
@@ -184,6 +187,7 @@ pub(crate) fn parse_legacy_meta(
         lua_entry,
         plugin_name,
         pack,
+        plugin_required,
     }
 }
 
@@ -352,7 +356,7 @@ pub(crate) fn build_manifest_toml(
             out.push_str(&format!("name = {}\n", quote(name)));
             out.push_str("abi = 1\n");
             out.push_str("api_min = \"1.0.0\"\n");
-            out.push_str("required = false\n");
+            out.push_str(&format!("required = {}\n", meta.plugin_required));
         }
     }
     out

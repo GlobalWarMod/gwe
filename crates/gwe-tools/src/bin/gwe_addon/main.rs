@@ -19,9 +19,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use gwe_addon::{
-    content_hash_dir, discover, import_xray, resolve, validate_package, verify_lock, write_lock,
-    AddonState, Admission, Diagnostic, Discovery, DiscoveryOptions, ImportOptions, ImportReport,
-    LockError, LockVerification, Profile, Resolution, ValidateOptions,
+    content_hash_dir, discover, import_xray, resolve, resolve_for_target, validate_package,
+    verify_lock, write_lock, AddonState, Admission, Arch, Diagnostic, Discovery, DiscoveryOptions,
+    ImportOptions, ImportReport, LockError, LockVerification, Os, Profile, Resolution, Side, Target,
+    Trust, ValidateOptions, Version,
 };
 
 use json::{
@@ -53,6 +54,12 @@ Options:
   --dry-run           import-xray: plan/validate/hash without writing
   --force             import-xray: overwrite an existing output package
   --dot               graph: Graphviz DOT output
+  --engine-version <v> target engine version (enables target validation with --api-version)
+  --api-version <v>   target Addon API version (enables target validation)
+  --side <client|server>  target side (default client)
+  --os <windows|linux|macos>  target OS (default host)
+  --arch <x64|arm64|x86>  target architecture (default host)
+  --trust <level>     trust profile for native plugins (default local)
   -h, --help          show this help
 ";
 
@@ -108,6 +115,12 @@ struct Args {
     dry_run: bool,
     force: bool,
     dot: bool,
+    engine_version: Option<String>,
+    api_version: Option<String>,
+    side: Option<String>,
+    os: Option<String>,
+    arch: Option<String>,
+    trust: Option<String>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, CliError> {
@@ -133,6 +146,12 @@ fn parse_args(args: &[String]) -> Result<Args, CliError> {
                 .push(PathBuf::from(take_value("--addon-dir", &mut i)?)),
             "--out" => out.out = Some(PathBuf::from(take_value("--out", &mut i)?)),
             "--report" => out.report = Some(PathBuf::from(take_value("--report", &mut i)?)),
+            "--engine-version" => out.engine_version = Some(take_value("--engine-version", &mut i)?),
+            "--api-version" => out.api_version = Some(take_value("--api-version", &mut i)?),
+            "--side" => out.side = Some(take_value("--side", &mut i)?),
+            "--os" => out.os = Some(take_value("--os", &mut i)?),
+            "--arch" => out.arch = Some(take_value("--arch", &mut i)?),
+            "--trust" => out.trust = Some(take_value("--trust", &mut i)?),
             other if other.starts_with("--") => {
                 return Err(CliError::Usage(format!("unknown option '{other}'")));
             }
@@ -141,6 +160,70 @@ fn parse_args(args: &[String]) -> Result<Args, CliError> {
         i += 1;
     }
     Ok(out)
+}
+
+/// Build the explicit target environment when any target option is given.
+/// Without target options the CLI performs cross-platform distribution
+/// analysis and never claims readiness for the current machine (plan 82 §3 A2).
+fn build_target(args: &Args) -> Result<Option<Target>, CliError> {
+    let any = args.engine_version.is_some()
+        || args.api_version.is_some()
+        || args.side.is_some()
+        || args.os.is_some()
+        || args.arch.is_some()
+        || args.trust.is_some();
+    if !any {
+        return Ok(None);
+    }
+    let engine_raw = args
+        .engine_version
+        .as_deref()
+        .ok_or_else(|| CliError::Usage("target validation requires --engine-version".to_string()))?;
+    let api_raw = args
+        .api_version
+        .as_deref()
+        .ok_or_else(|| CliError::Usage("target validation requires --api-version".to_string()))?;
+    let engine = Version::parse(engine_raw)
+        .map_err(|err| CliError::Usage(format!("invalid --engine-version: {err}")))?;
+    let api = Version::parse(api_raw)
+        .map_err(|err| CliError::Usage(format!("invalid --api-version: {err}")))?;
+    let side = match args.side.as_deref().unwrap_or("client") {
+        "client" => Side::Client,
+        "server" => Side::Server,
+        "shared" => Side::Shared,
+        other => return Err(CliError::Usage(format!("invalid --side '{other}'"))),
+    };
+    let os = match args.os.as_deref() {
+        Some(raw) => Os::parse(raw)
+            .ok_or_else(|| CliError::Usage(format!("invalid --os '{raw}'")))?,
+        None => Os::host(),
+    };
+    let arch = match args.arch.as_deref() {
+        Some(raw) => Arch::parse(raw)
+            .ok_or_else(|| CliError::Usage(format!("invalid --arch '{raw}'")))?,
+        None => Arch::host(),
+    };
+    let trust = match args.trust.as_deref() {
+        Some(raw) => Trust::parse(raw)
+            .ok_or_else(|| CliError::Usage(format!("invalid --trust '{raw}'")))?,
+        None => Trust::Local,
+    };
+    Ok(Some(Target::new(engine, api, side, os, arch, trust)))
+}
+
+fn target_line(resolution: &Resolution) -> String {
+    match &resolution.target {
+        None => "target: not checked (cross-platform graph/package analysis only)".to_string(),
+        Some(t) => format!(
+            "target: engine={} api={} side={} os={} arch={} trust={}",
+            t.engine,
+            t.api,
+            t.side.name(),
+            t.os.name(),
+            t.arch.name(),
+            t.trust.name()
+        ),
+    }
 }
 
 fn run(args: &[String]) -> Result<u8, CliError> {
@@ -171,7 +254,11 @@ fn cmd_validate(args: &Args) -> Result<u8, CliError> {
     } else {
         ValidateOptions::default()
     };
-    let validation = validate_package(&dir, &options);
+    let target = build_target(args)?;
+    let validation = match &target {
+        Some(target) => gwe_addon::validate_package_for_target(&dir, &options, target),
+        None => validate_package(&dir, &options),
+    };
     let ok = validation.is_valid();
     if args.json {
         let mut out = String::from("{");
@@ -256,7 +343,11 @@ fn load_profile_and_resolve(args: &Args) -> Result<Loaded, CliError> {
             ValidateOptions::default()
         },
     });
-    let resolution = resolve(&discovery);
+    let target = build_target(args)?;
+    let resolution = match &target {
+        Some(target) => resolve_for_target(&discovery, target),
+        None => resolve(&discovery),
+    };
     Ok(Loaded {
         profile_path: path,
         discovery,
@@ -272,6 +363,7 @@ fn print_resolution_text(
     lock_written: Option<&Path>,
 ) {
     println!("profile: {}", profile_path.display());
+    println!("{}", target_line(resolution));
     let order: Vec<String> = resolution
         .active()
         .map(|a| {
@@ -441,6 +533,7 @@ fn cmd_graph(args: &Args) -> Result<u8, CliError> {
             .active()
             .filter_map(|a| a.id.as_ref().map(|id| id.as_str()))
             .collect();
+        println!("{}", target_line(&loaded.resolution));
         println!("order: {}", order.join(" "));
         for edge in &loaded.resolution.edges {
             println!(

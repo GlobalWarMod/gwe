@@ -171,8 +171,15 @@ fn package_validation_checks_plugin_libraries() {
     let optional_manifest = "schema = 1\n\n[addon]\nid = \"pkg_test\"\nname = \"Pkg Test\"\nversion = \"1.0.0\"\nkind = \"library\"\nengine = \">=0.1\"\napi_min = \"1.0.0\"\n\n[plugin]\nname = \"demo_native\"\nabi = 1\nrequired = false\n";
     write(&pkg.join("addon.toml"), optional_manifest);
     let optional = validate_package(&pkg, &ValidateOptions::default());
-    assert!(!optional.is_valid());
+    assert!(optional.is_valid(), "{:?}", optional.diagnostics);
     assert!(has_code(&optional.diagnostics, codes::PLUGIN_LIBRARY_OPTIONAL));
+    let optional_diag = optional
+        .diagnostics
+        .iter()
+        .find(|d| d.code == codes::PLUGIN_LIBRARY_OPTIONAL)
+        .unwrap();
+    assert!(optional_diag.is_warning(), "optional plugin must warn, not fail");
+    assert!(optional.plugin_disabled);
     let _ = fs::remove_dir_all(&pkg);
 }
 
@@ -690,7 +697,7 @@ fn import_xray_validation_failure_rolls_back_and_cleans_staging() {
     let bad_src = root.join("bad_legacy");
     write(
         &bad_src.join("addon.ltx"),
-        "[addon]\nid = gen_invalid\nname = Gen Invalid\nversion = 1.0.0\ntype = content\n\n[plugin]\nname = missing_native\n",
+        "[addon]\nid = gen_invalid\nname = Gen Invalid\nversion = 1.0.0\ntype = content\n\n[plugin]\nname = missing_native\nrequired = true\n",
     );
     write(&bad_src.join("gamedata/configs/a.ltx"), "[a]\n");
     write(&bad_src.join("bin/windows/x64/readme.txt"), "not a library");
