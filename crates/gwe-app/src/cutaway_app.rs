@@ -227,56 +227,58 @@ impl<T: PhysicsWorld + ?Sized> CutawayWorld for T {
     }
 }
 
-/// Casts one target's cut rays (`up` / `camera` per `settings.casts`) from
-/// `feet` and appends hits as cut spheres of `settings.radius` to `out`,
-/// stopping at `max_points`. Returns the number of rays cast (for stats).
-pub fn cast_target_cuts<W: CutawayWorld + ?Sized>(
+/// Gives every target's line of sight a chance before checking ceilings.
+fn cast_cuts<W: CutawayWorld + ?Sized>(
     world: &W,
-    feet: Vec3,
+    targets: &[Vec3],
     camera_pos: Vec3,
     settings: &CutawaySettings,
     out: &mut Vec<CutPoint>,
     max_points: usize,
 ) -> u32 {
-    if !settings.enabled || !feet.is_finite() {
+    if !settings.enabled {
         return 0;
     }
-    let cap = max_points.min(out.len() + settings.max_points as usize);
-    let origin = feet + Vec3::Y * TARGET_ORIGIN_HEIGHT;
-    let mut casts = 0u32;
-    if settings.casts.uses_up() {
-        casts += 1;
-        if let Some(hit) = world.cast_cutaway_ray(origin, Vec3::Y, settings.max_height) {
-            push_point(out, hit, settings.radius, cap);
+    let cap = max_points.min(settings.max_points as usize);
+    let mut casts = 0;
+    for toward_camera in [true, false] {
+        let enabled = if toward_camera {
+            settings.casts.uses_camera()
+        } else {
+            settings.casts.uses_up()
+        };
+        if !enabled {
+            continue;
         }
-    }
-    if settings.casts.uses_camera() {
-        let to_camera = camera_pos - origin;
-        let distance = to_camera.length();
-        if distance.is_finite() && distance > CAMERA_RAY_MARGIN + 0.05 {
+        for &feet in targets {
+            if out.len() >= cap {
+                return casts;
+            }
+            if !feet.is_finite() {
+                continue;
+            }
+            let origin = feet + Vec3::Y * TARGET_ORIGIN_HEIGHT;
+            let (direction, length) = if toward_camera {
+                let to_camera = camera_pos - origin;
+                let distance = to_camera.length();
+                if !distance.is_finite() || distance <= CAMERA_RAY_MARGIN + 0.05 {
+                    continue;
+                }
+                (to_camera / distance, distance - CAMERA_RAY_MARGIN)
+            } else {
+                (Vec3::Y, settings.max_height)
+            };
             casts += 1;
-            let direction = to_camera / distance;
-            if let Some(hit) =
-                world.cast_cutaway_ray(origin, direction, distance - CAMERA_RAY_MARGIN)
-            {
-                push_point(out, hit, settings.radius, cap);
+            if let Some(hit) = world.cast_cutaway_ray(origin, direction, length) {
+                if hit.is_finite()
+                    && !out.iter().any(|point| point.center.distance(hit) <= POINT_DUPLICATE_EPS)
+                {
+                    out.push(CutPoint::new(hit, settings.radius));
+                }
             }
         }
     }
     casts
-}
-
-fn push_point(out: &mut Vec<CutPoint>, hit: Vec3, radius: f32, cap: usize) {
-    if out.len() >= cap || !hit.is_finite() {
-        return;
-    }
-    if out
-        .iter()
-        .any(|p| p.center.distance(hit) <= POINT_DUPLICATE_EPS)
-    {
-        return;
-    }
-    out.push(CutPoint::new(hit, radius));
 }
 
 /// Settings that change the ray-cast result (a change forces a recast).
@@ -657,18 +659,9 @@ impl CutawayApp {
             self.append_nearest_live(sim, npcs, camera_pos, settings.max_targets as usize);
         }
         self.points.clear();
-        let mut casts = 0u64;
-        if let Some(world) = world {
-            let cap = (settings.max_points as usize).min(CUTAWAY_MAX_POINTS);
-            let w: &dyn PhysicsWorld = world;
-            for feet in &self.feet {
-                if self.points.len() >= cap {
-                    break;
-                }
-                casts += cast_target_cuts(w, *feet, camera_pos, &settings, &mut self.points, cap)
-                    as u64;
-            }
-        }
+        let casts = world.map_or(0, |world| {
+            cast_cuts(world, &self.feet, camera_pos, &settings, &mut self.points, CUTAWAY_MAX_POINTS)
+        }) as u64;
         self.stats.recasts += 1;
         self.stats.casts += casts;
         self.stats.targets = self.feet.len() as u32;
@@ -890,79 +883,93 @@ mod tests {
     }
 
     #[test]
-    fn cast_target_cuts_up_and_camera_rays_and_origin() {
+    fn casts_camera_and_up_rays_from_the_same_origin() {
         let feet = Vec3::new(0.0, 0.0, 2.0);
         let camera = Vec3::new(10.0, 2.0, 2.0);
         let up_hit = Vec3::new(0.0, 4.0, 2.0);
         let cam_hit = Vec3::new(5.0, 1.5, 2.0);
-        let world = MockWorld::new(&[Some(up_hit), Some(cam_hit)]);
+        let world = MockWorld::new(&[Some(cam_hit), Some(up_hit)]);
         let s = settings_enabled(CutawayCasts::Both);
         let mut out = Vec::new();
-        let casts = cast_target_cuts(&world, feet, camera, &s, &mut out, 32);
+        let casts = cast_cuts(&world, &[feet], camera, &s, &mut out, 32);
         assert_eq!(casts, 2);
         let calls = world.calls();
-        assert_eq!(calls.len(), 2);
-        // Up ray: origin 1 m above the feet, +Y, full cutaway_max_height.
-        assert_eq!(calls[0].0, Vec3::new(0.0, TARGET_ORIGIN_HEIGHT, 2.0));
-        assert_eq!(calls[0].1, Vec3::Y);
-        assert_eq!(calls[0].2, s.max_height);
-        // Camera ray: from the same origin towards the camera, stopping
-        // CAMERA_RAY_MARGIN before it.
-        let origin = Vec3::new(0.0, 1.0, 2.0);
+        let origin = Vec3::new(0.0, TARGET_ORIGIN_HEIGHT, 2.0);
         let expected_dir = (camera - origin).normalize();
-        assert!((calls[1].1 - expected_dir).length() < 1e-5);
         let expected_dist = (camera - origin).length() - CAMERA_RAY_MARGIN;
-        assert!((calls[1].2 - expected_dist).abs() < 1e-4, "{} vs {expected_dist}", calls[1].2);
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0], CutPoint::new(up_hit, 1.5));
-        assert_eq!(out[1], CutPoint::new(cam_hit, 1.5));
+        assert_eq!(calls[0].0, origin);
+        assert!((calls[0].1 - expected_dir).length() < 1e-5);
+        assert!((calls[0].2 - expected_dist).abs() < 1e-4);
+        assert_eq!(calls[1], (origin, Vec3::Y, s.max_height));
+        assert_eq!(
+            out,
+            vec![CutPoint::new(cam_hit, 1.5), CutPoint::new(up_hit, 1.5)]
+        );
 
         // Per-direction switches.
         let world = MockWorld::new(&[Some(up_hit)]);
         let mut out = Vec::new();
-        assert_eq!(cast_target_cuts(&world, feet, camera, &settings_enabled(CutawayCasts::Up), &mut out, 32), 1);
+        assert_eq!(cast_cuts(&world, &[feet], camera, &settings_enabled(CutawayCasts::Up), &mut out, 32), 1);
         assert_eq!(out, vec![CutPoint::new(up_hit, 1.5)]);
         let world = MockWorld::new(&[Some(cam_hit)]);
         let mut out = Vec::new();
-        assert_eq!(cast_target_cuts(&world, feet, camera, &settings_enabled(CutawayCasts::Camera), &mut out, 32), 1);
+        assert_eq!(cast_cuts(&world, &[feet], camera, &settings_enabled(CutawayCasts::Camera), &mut out, 32), 1);
         assert_eq!(out, vec![CutPoint::new(cam_hit, 1.5)]);
         // Camera at the ray origin: the camera ray is skipped (no zero-length cast).
         let world = MockWorld::new(&[]);
         let mut out = Vec::new();
         let origin = Vec3::new(0.0, TARGET_ORIGIN_HEIGHT, 2.0);
-        assert_eq!(cast_target_cuts(&world, feet, origin, &settings_enabled(CutawayCasts::Camera), &mut out, 32), 0);
+        assert_eq!(cast_cuts(&world, &[feet], origin, &settings_enabled(CutawayCasts::Camera), &mut out, 32), 0);
         assert!(world.calls().is_empty());
         // Disabled settings cast nothing.
         let mut off = settings_enabled(CutawayCasts::Both);
         off.enabled = false;
-        assert_eq!(cast_target_cuts(&world, feet, camera, &off, &mut out, 32), 0);
+        assert_eq!(cast_cuts(&world, &[feet], camera, &off, &mut out, 32), 0);
         assert!(world.calls().is_empty());
     }
 
     #[test]
-    fn cast_target_cuts_caps_points_and_collapses_duplicates() {
+    fn cuts_respect_the_cap_and_collapse_duplicates() {
         let feet = Vec3::new(0.0, 0.0, 0.0);
         let camera = Vec3::new(0.0, 2.0, 10.0);
         let s = settings_enabled(CutawayCasts::Up);
         // Duplicate hits within 5 cm collapse into one point.
         let world = MockWorld::new(&[Some(Vec3::new(0.0, 3.0, 0.0)), Some(Vec3::new(0.0, 3.02, 0.0))]);
         let mut out = Vec::new();
-        cast_target_cuts(&world, feet, camera, &s, &mut out, 32);
-        cast_target_cuts(&world, feet, camera, &s, &mut out, 32);
+        cast_cuts(&world, &[feet], camera, &s, &mut out, 32);
+        cast_cuts(&world, &[feet], camera, &s, &mut out, 32);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0], CutPoint::new(Vec3::new(0.0, 3.0, 0.0), 1.5));
-        // Global cap (`max_points`) stops adding points; casts still counted.
+        // Reaching the point cap prevents any further queries.
         let world = MockWorld::new(&[
             Some(Vec3::new(0.0, 3.0, 0.0)),
             Some(Vec3::new(2.0, 3.0, 0.0)),
             Some(Vec3::new(4.0, 3.0, 0.0)),
         ]);
         let mut out = Vec::new();
-        cast_target_cuts(&world, feet, camera, &s, &mut out, 2);
-        cast_target_cuts(&world, feet, camera, &s, &mut out, 2);
-        cast_target_cuts(&world, feet, camera, &s, &mut out, 2);
+        cast_cuts(&world, &[feet], camera, &s, &mut out, 2);
+        cast_cuts(&world, &[feet], camera, &s, &mut out, 2);
+        assert_eq!(cast_cuts(&world, &[feet], camera, &s, &mut out, 2), 0);
+        assert_eq!(world.calls().len(), 2);
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].center, Vec3::new(2.0, 3.0, 0.0));
+    }
+
+    #[test]
+    fn wall_hit_for_second_target_takes_the_only_point_before_ceiling_rays() {
+        let targets = [Vec3::ZERO, Vec3::Z];
+        let camera = Vec3::new(10.0, 2.0, 0.0);
+        let wall = Vec3::new(3.0, 1.5, 0.5);
+        let world = MockWorld::new(&[None, Some(wall)]);
+        let settings = CutawaySettings { max_points: 1, ..settings_enabled(CutawayCasts::Both) };
+        let mut points = Vec::new();
+
+        assert_eq!(cast_cuts(&world, &targets, camera, &settings, &mut points, 32), 2);
+        assert_eq!(points, vec![CutPoint::new(wall, settings.radius)]);
+        for (call, feet) in world.calls().iter().zip(targets) {
+            assert_eq!(call.0, feet + Vec3::Y * TARGET_ORIGIN_HEIGHT);
+            assert!(call.1.x > 0.0);
+        }
     }
 
     #[test]
