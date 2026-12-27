@@ -3970,15 +3970,31 @@ impl Renderer {
 
         // Parallel view encoding: one worker per view, never one per core.
         let parallel_encode = device.capabilities().parallel_encoding;
-        let encode_pool = if parallel_encode && views.len() > 1 {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(views.len())
+        let requested = if parallel_encode && views.len() > 1 {
+            views.len()
+        } else {
+            0
+        };
+        let encode_pool = if requested > 0 {
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(requested)
                 .thread_name(|i| format!("gwe-encode-{i}"))
                 .build()
-                .ok()
+            {
+                Ok(pool) => Some(pool),
+                Err(error) => {
+                    log::warn!("renderer: failed to create {requested} encode workers, using serial views ({error})");
+                    None
+                }
+            }
         } else {
             None
         };
+        let width = encode_pool
+            .as_ref()
+            .map_or(0, |pool| pool.install(rayon::current_num_threads));
+        log::info!("cpu pools: encode_requested={requested} encode_actual={width}");
+        gwe_profiler::plot("cpu/encode_threads", width as f64);
         let mut me = Self {
             device,
             views,
@@ -8032,14 +8048,16 @@ impl Renderer {
         let mut results = std::mem::take(&mut self.scratch_results);
         results.clear();
         drop(prepare);
-        if self.parallel_encode
-            && active.len() > 1
-            && self.last_draw_hint >= PARALLEL_ENCODE_MIN_DRAW_CALLS
-        {
+        let encode_pool = self.encode_pool.as_ref().filter(|_| {
+            self.parallel_encode
+                && active.len() > 1
+                && self.last_draw_hint >= PARALLEL_ENCODE_MIN_DRAW_CALLS
+        });
+        if let Some(pool) = encode_pool {
             use rayon::prelude::*;
             let me: &Renderer = self;
             let _z = gwe_profiler::zone!("render/parallel_views");
-            let mut run = || {
+            pool.install(|| {
                 active
                     .par_iter()
                     .map(|&vi| {
@@ -8047,11 +8065,7 @@ impl Renderer {
                         me.encode_view(vi)
                     })
                     .collect_into_vec(&mut results);
-            };
-            match &self.encode_pool {
-                Some(pool) => pool.install(run),
-                None => run(),
-            }
+            });
         } else {
             let _z = gwe_profiler::zone!("render/serial_views");
             for &vi in &active {
@@ -15186,8 +15200,8 @@ pub(crate) mod tests {
         };
         for hdr in [true, false] {
             for deferred in [false, true] {
-                for parallel in [false, true] {
-                    let mode = format!("hdr={hdr} deferred={deferred} parallel={parallel}");
+                for (parallel, missing_pool) in [(false, false), (true, false), (true, true)] {
+                    let mode = format!("hdr={hdr} deferred={deferred} parallel={parallel} missing_pool={missing_pool}");
                     let mut r = Renderer::new(
                         device.clone(),
                         RendererConfig {
@@ -15219,6 +15233,10 @@ pub(crate) mod tests {
                         r.set_deferred(true).expect("deferred");
                     }
                     r.set_parallel_encoding(parallel);
+                    if missing_pool {
+                        // A failed private pool must never dispatch into the simulation pool.
+                        r.encode_pool = None;
+                    }
                     for f in 0..4u64 {
                         let scope_color = QuadColor::of_frame(f);
                         let rear_color = QuadColor::of_frame(f & !1);

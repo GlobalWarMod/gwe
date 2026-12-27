@@ -13,6 +13,7 @@ use gwe_net_session::{net_app, player, water_field};
 mod audio_app;
 mod body_app;
 mod controls_app;
+mod cpu_pools;
 mod cull;
 mod cutaway_app;
 mod details;
@@ -6658,6 +6659,8 @@ fn main() {
     // the Lua `gwe.input.*` API (controls screen rebinds apply immediately).
     let shared_bindings = controls_app::shared(bindings.clone());
 
+    cpu_pools::startup(cfg.headless, cfg.sim);
+
     // Real game data: decoded once on CPU here, uploaded to the GPU when the
     // renderer is created. `--test-scene` (or any load failure) keeps the
     // procedural cube test scene.
@@ -7647,6 +7650,7 @@ fn main() {
             registries,
         )
     };
+    cpu_pools::report_ecs();
     // Clean exit: persist the cvars changed at runtime (`save` command values
     // also land here; CLI-pinned values alone never write the archive).
     if !cfg.headless {
