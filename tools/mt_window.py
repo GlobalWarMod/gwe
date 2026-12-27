@@ -36,13 +36,20 @@ def account_clock(row, prev, group, steps, paused, warm, where):
                                                   if key != "dropped_steps")
     dropped = int(row["dropped_steps"])
     step = 1000 / 60
+    # A threaded presentation can observe part of a catch-up batch, several
+    # batches, or a previously published pose. Check the clock balance over
+    # exactly the ticks consumed, retaining strict batch rules for window A.
+    async_clock = row.get("owner") in ("thread", "drain")
     require(all(math.isfinite(x) and x >= 0 for x in (accepted, clipped, dropped_time, remainder))
-            and accepted <= 250 and remainder < step and dropped >= 0 and steps <= 4,
+            and remainder < step and dropped >= 0 and (async_clock or (accepted <= 250 and steps <= 4)),
             f"invalid clock at {where}")
     require(math.isclose(dropped_time, dropped * step, abs_tol=1e-6)
-            and (not dropped or steps == 4) and (not clipped or accepted == 250),
+            and (async_clock or ((not dropped or steps == 4) and (not clipped or accepted == 250))),
             f"inconsistent loss at {where}")
-    require(not paused or steps == dropped == accepted == clipped == 0, f"paused clock at {where}")
+    if row.get("owner") == "thread":
+        require(not paused and (steps or dropped == accepted == clipped == 0), f"owner clock at {where}")
+    require(not paused or row.get("owner") == "drain" or steps == dropped == accepted == clipped == 0,
+            f"paused clock at {where}")
     if prev and prev["remainder_ms"]:
         require(math.isclose(float(prev["remainder_ms"]) + accepted,
                              steps * step + dropped_time + remainder, abs_tol=1e-5),
@@ -86,11 +93,22 @@ def read_trace(path, expected=None, min_intervals=1, require_restore=False, requ
             active = False
             pending_ticks = 0
         group = epochs[e]
+        owner = row.get("owner", "")
+        require(owner in ("", "thread", "drain"), f"unknown owner at {where}")
         start, end = int(row["tick_start"]), int(row["tick_end"])
         require(start <= end and (not prev or start == int(prev["tick_end"])), f"tick gap at {where}")
         if row["seq"]:
             seq = int(row["seq"])
-            require(last_seq is None or seq == last_seq + 1, f"publication gap at {where}")
+            if owner == "thread":
+                require(last_seq is None or seq == last_seq + end - start, f"owner sequence at {where}")
+                if row["warmup"] == "0" and row["submit_ms"]:
+                    group.setdefault("view_age", []).append(float(row["submit_ms"]) - float(row["published_ms"]))
+                    group["reused"] = group.get("reused", 0) + int(seq == last_seq)
+            elif owner == "drain":
+                require(last_seq is None or 1 <= seq - last_seq <= 1 + end - start,
+                        f"owner drain at {where}")
+            else:
+                require(last_seq is None or seq == last_seq + 1, f"publication gap at {where}")
             require(row["published_ms"] and int(row["published_tick"]) == end, f"publication at {where}")
             last_seq = seq
         times = [float(row[key]) for key in ("arrived_ms", "applied_by_ms", "published_ms",
@@ -150,6 +168,8 @@ def read_trace(path, expected=None, min_intervals=1, require_restore=False, requ
         require(len(group["interval"]) >= min_intervals and group["ticks"] > 0,
                 f"epoch {e}: insufficient active simulation")
         group["sim_real_60hz"] = group["ticks"] * 1000 / (60 * sum(group["interval"]))
+        if "view_age" in group:
+            group["publication_to_submit_ms"] = distribution(group.pop("view_age"))
         for key in ("interval", "statistics", "jump_to_submit"):
             group[key + "_ms"] = distribution(group.pop(key))
     return dict(run=first["run"], world=first["world"], epochs=epochs)

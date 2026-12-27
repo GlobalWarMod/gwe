@@ -102,6 +102,10 @@ pub fn aim_from_player(player: &gwe_net_session::player::PlayerSystem) -> Weapon
 /// implemented by the renderer in the app ([`RendererFx`]) and by a
 /// recording sink in unit tests.
 pub trait WeaponFxSink {
+    /// Deferred playback for the local world owner. The normal renderer
+    /// passes AudioApp directly and leaves these hooks inactive.
+    fn defer_shot(&mut self, _origin: [f32; 3]) {}
+    fn defer_click(&mut self, _role: &'static str) -> bool { false }
     /// Advances the FX clocks by `dt` seconds.
     fn advance(&mut self, dt: f32);
     /// Spawns one muzzle flash; returns `true` when accepted.
@@ -184,6 +188,14 @@ pub struct WeaponApp {
 }
 
 impl WeaponApp {
+    // The device lives on the window thread. Count actual playback only
+    // after ownership returns, never a request merely entering the queue.
+    pub(crate) fn record_playback(&mut self, shots: u64, clicks: u64, skipped: u64) {
+        self.sounds_played += shots;
+        self.clicks_played += clicks;
+        self.clicks_skipped += skipped;
+    }
+
     /// Resolves `--weapon <section>`: `None` when the flag is absent (zero
     /// work — no `ShotManager`, no FX, no audio); an error when the flag is
     /// given but the section cannot be used (unknown / not a weapon / bad
@@ -587,6 +599,8 @@ impl WeaponApp {
                     if a.play_weapon_shot(muzzle_pos, PLAYER_SHOT_VOLUME) {
                         self.sounds_played += 1;
                     }
+                } else {
+                    fx.defer_shot(muzzle_pos);
                 }
                 self.pending_shot = Some(PendingShot {
                     muzzle: muzzle_pos,
@@ -659,11 +673,11 @@ impl WeaponApp {
             }
             ShotEvent::DryFire { tick, .. } => {
                 self.dry_fires += 1;
-                self.try_click(audio, CLICK_SOUND_ROLE, 0);
+                self.try_click(audio, CLICK_SOUND_ROLE, 0, fx);
                 log::info!("weapon: dry fire tick {tick} (magazine empty)");
             }
             ShotEvent::Jammed { tick, .. } => {
-                self.try_click(audio, CLICK_SOUND_ROLE, 0);
+                self.try_click(audio, CLICK_SOUND_ROLE, 0, fx);
                 log::info!("weapon: jammed click tick {tick} (reload to clear the jam)");
             }
             ShotEvent::Misfire {
@@ -672,7 +686,7 @@ impl WeaponApp {
                 probability,
                 ..
             } => {
-                self.try_click(audio, CLICK_SOUND_ROLE, 0);
+                self.try_click(audio, CLICK_SOUND_ROLE, 0, fx);
                 log::info!(
                     "weapon: misfire tick {tick} (jammed, condition {condition:.3}, probability {probability:.3})"
                 );
@@ -682,7 +696,7 @@ impl WeaponApp {
                 reload_end_tick,
                 ..
             } => {
-                self.try_click(audio.as_deref_mut(), RELOAD_SOUND_ROLE, 1);
+                self.try_click(audio.as_deref_mut(), RELOAD_SOUND_ROLE, 1, fx);
                 log::info!("weapon: reload started tick {tick}, ends at tick {reload_end_tick}");
             }
             ShotEvent::Reloaded {
@@ -728,7 +742,7 @@ impl WeaponApp {
                         log::debug!("weapon: command rejected at tick {tick}: {reason:?}");
                     }
                     ShotReject::NothingToReload => {
-                        self.try_click(audio, CLICK_SOUND_ROLE, 0);
+                        self.try_click(audio, CLICK_SOUND_ROLE, 0, fx);
                         log::info!(
                             "weapon: nothing to reload at tick {tick} (magazine full or reserve empty)"
                         );
@@ -760,7 +774,10 @@ impl WeaponApp {
 
     /// Plays a bank role for a click/reload event when loaded; otherwise
     /// counts it skipped and logs one note per role.
-    fn try_click(&mut self, audio: Option<&mut AudioApp>, role: &str, note_index: usize) {
+    fn try_click(&mut self, audio: Option<&mut AudioApp>, role: &'static str, note_index: usize, fx: &mut dyn WeaponFxSink) {
+        if audio.is_none() && fx.defer_click(role) {
+            return;
+        }
         if let Some(a) = audio {
             if a.has_sound(role) && a.play_click(role) {
                 self.clicks_played += 1;

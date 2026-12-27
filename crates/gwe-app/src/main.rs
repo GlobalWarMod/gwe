@@ -35,6 +35,7 @@ mod viewmodel_app;
 mod weapon_app;
 mod world_barrier;
 mod world_view;
+mod sim_owner;
 mod weather_app;
 #[cfg(test)]
 mod weather_app_tests;
@@ -4201,6 +4202,9 @@ struct WindowedState {
     last_frame: Instant,
     /// World simulation (`--sim`): fixed 60 Hz steps from the frame time.
     sim: Option<sim_app::SimRuntime>,
+    threaded: bool,
+    owner: Option<sim_owner::Owner>,
+    owner_tail: Option<(u64, sim_owner::Output)>,
     /// World identity of this window in the process registry (plan 62 §4 T3):
     /// the local-load policy and the session binding are keyed by it, never
     /// by the calling thread.
@@ -4629,6 +4633,14 @@ fn run_windowed(
                 }
                 // Plan 90 L1: a presented frame means the world is established;
                 // a close / Escape / normal exit before it is a cancelled start.
+                let mut requested = requested;
+                if let Some(st) = state.as_mut() {
+                    if let Err(e) = st.stop_owner() {
+                        log::error!("{e}");
+                        record_first_error(&error, e);
+                        requested = ExitReason::Fatal;
+                    }
+                }
                 let world_established = state.as_ref().is_some_and(|st| st.frames_done > 0);
                 let reason = requested.effective(world_established);
                 {
@@ -4636,7 +4648,7 @@ fn run_windowed(
                     s.exit_reason = Some(reason);
                     if let Some(st) = state.as_ref() {
                         s.frames_presented = st.frames_done;
-                        s.player = st.player.is_some();
+                        s.player = st.playing();
                         s.sim = st.sim.is_some();
                         s.lua |= st.ui_lua.is_some();
                     }
@@ -4859,6 +4871,15 @@ fn run_windowed(
             };
             if let PlatformEvent::Input(ev) = &event {
                 if let Some(st) = state.as_mut() {
+                    if st.owner.is_some() && (st.console.visible()
+                        || save_ui::menu_is_open(st)
+                        || matches!(ev, InputEvent::Focused(false) | InputEvent::CursorCaptureChanged { captured: false }))
+                    {
+                        if let Err(e) = st.stop_owner() {
+                            record_first_error(&error, e);
+                            return finish(&mut state, wref, ExitReason::Fatal);
+                        }
+                    }
                     let was_closed = !st.console.visible();
                     let action = {
                         let WindowedState {
@@ -5088,6 +5109,9 @@ fn run_windowed(
                         frame_stats.timeline = mt_timeline::Timeline::from_env();
                         frame_stats.timeline.reset_world(epoch);
                         Ok(WindowedState {
+                            threaded: sim_owner::Owner::requested(sim.is_some() && net.is_none()),
+                            owner: None,
+                            owner_tail: None,
                             world: world_id,
                             world_views,
                             sim_shots: (sim.is_some() && audio_for_handler.borrow().is_some())
@@ -5141,7 +5165,7 @@ fn run_windowed(
                             // when there is no Lua UI menu (menu keeps it free
                             // until Enter / a click enters the game).
                             st.cursor_capture_wanted = cfg.free_cam
-                                || (cfg.play && st.player.is_some() && st.ui_lua.is_none());
+                                || (cfg.play && st.playing() && st.ui_lua.is_none());
                             if cfg.free_cam {
                                 // Capture the cursor for mouse look (Escape
                                 // toggles the release) and log the controls.
@@ -5162,7 +5186,7 @@ fn run_windowed(
                                     );
                                 }
                             }
-                            if cfg.play && st.player.is_some() {
+                            if cfg.play && st.playing() {
                                 if st.ui_lua.is_some() {
                                     // Lua UI menu: keep the cursor free so the
                                     // screen is clickable; Escape / a UI click
@@ -5198,7 +5222,7 @@ fn run_windowed(
                             {
                                 let mut s = status.borrow_mut();
                                 s.frames_presented = st.frames_done;
-                                s.player = st.player.is_some();
+                                s.player = st.playing();
                                 s.sim = st.sim.is_some();
                                 s.lua = st.ui_lua.is_some();
                             }
@@ -5372,7 +5396,7 @@ fn run_windowed(
                         .as_ref()
                         .map_or(ui_router::HostPanels::default(), host_panels);
                     let (playing, captured) = state.as_ref().map_or((false, false), |st| {
-                        (cfg.play && st.player.is_some(), st.input.captured)
+                        (cfg.play && st.playing(), st.input.captured)
                     });
                     // Captured in game → Gameplay actions, otherwise menu actions.
                     let context = if playing && captured {
@@ -5440,7 +5464,7 @@ fn run_windowed(
                     let lua_menu = st.ui_lua.is_some() && !st.input.captured;
                     if lua_menu {
                         let route_state = ui_router::RouteState {
-                            play: cfg.play && st.player.is_some(),
+                            play: cfg.play && st.playing(),
                             captured: st.input.captured,
                             ui_present: true,
                         };
@@ -5563,7 +5587,7 @@ fn run_windowed(
                         .as_ref()
                         .map_or(ui_router::HostPanels::default(), host_panels);
                     let captured_gameplay = state.as_ref().map_or(false, |st| {
-                        cfg.play && st.player.is_some() && st.input.captured
+                        cfg.play && st.playing() && st.input.captured
                     });
                     // Plan 75 M3: while a host panel (HUD inventory, dialogue)
                     // is open, a captured game must not receive mouse buttons:
@@ -5594,7 +5618,7 @@ fn run_windowed(
                         // Captured in game: mouse buttons are Fire / Aim actions.
                         // Plan 75 M3: never behind an open host panel.
                         if let Some(st) = state.as_mut() {
-                            if cfg.play && st.player.is_some() && st.input.captured {
+                            if cfg.play && st.playing() && st.input.captured {
                                 let event = InputEvent::MouseButton { button, pressed };
                                 let jump_before = st.input.just_pressed(ActionId::Jump);
                                 if feed_gameplay_input(&mut st.input, panels, &event)
@@ -5634,7 +5658,7 @@ fn run_windowed(
                             // press keeps the release consumed, so a click on a
                             // field never resumes the game (plan 54 UI1).
                             let route_state = ui_router::RouteState {
-                                play: cfg.play && st.player.is_some(),
+                                play: cfg.play && st.playing(),
                                 captured: st.input.captured,
                                 ui_present: true,
                             };
@@ -5670,7 +5694,7 @@ fn run_windowed(
                     if let (Some(st), Some(ui_button)) = (state.as_mut(), ui_button) {
                         if !st.input.captured {
                             let route_state = ui_router::RouteState {
-                                play: cfg.play && st.player.is_some(),
+                                play: cfg.play && st.playing(),
                                 captured: st.input.captured,
                                 ui_present: false,
                             };
@@ -5716,6 +5740,8 @@ fn run_windowed(
                             if st.input.captured && !st.input.paused && !blocked {
                                 if let Some(pl) = st.player.as_mut() {
                                     pl.controller.look(dx as f32, dy as f32);
+                                } else if let Some(c) = st.owner.as_mut().and_then(|o| o.look.as_mut()) {
+                                    c.look(dx as f32, dy as f32);
                                 }
                             }
                         }
@@ -5808,7 +5834,7 @@ fn run_windowed(
                     // completed on every exit path. Phase clocks are only read
                     // while metrics are collected; the default path skips them.
                     let tele_metrics = gwe_profiler::mode().collects_metrics();
-                    let tick_start = st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
+                    let tick_start = st.visible_tick();
                     st.frame_attempts += 1;
                     let attempt_no = st.frame_attempts;
                     let mut attempt = FrameAttemptGuard::new(tele_metrics, attempt_no, tick_start);
@@ -5857,7 +5883,7 @@ fn run_windowed(
                         );
                     }
                     st.save_menu_was_open = menu_open;
-                    let playing = st.player.is_some();
+                    let playing = st.playing();
                     let paused = if cfg.net_auto_move {
                         false
                     } else {
@@ -5878,7 +5904,7 @@ fn run_windowed(
                         if let Some(err) = session.take_fatal() {
                             log::error!("{err}");
                             record_first_error(&error, err);
-                            let tick_end = st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
+                            let tick_end = st.visible_tick();
                             let _ = attempt.finish(
                                 &mut st.frame_stats,
                                 Some(frame_pace::SkipReason::Aborted),
@@ -5962,6 +5988,21 @@ fn run_windowed(
                     // loading the previous slot file. Remapped keys use the
                     // same `ActionId` state.
                     let quick = st.input.quick_actions();
+                    // MT6 hands the sole world back at a tick boundary for live
+                    // operations. Never run the same interval on both clocks.
+                    let due = if st.owner.is_some() {
+                        autosave_timer.set_interval(st.runtime.autosave_secs);
+                        autosave_timer.clone().poll(st.visible_tick())
+                    } else { false };
+                    let barrier = due || paused || menu_open || st.console.visible() || !quick.is_empty()
+                        || (playing && !controls_blocked && st.input.just_pressed(ActionId::Interact));
+                    let dt_raw = if barrier && st.owner.is_some() {
+                        if let Err(e) = st.stop_owner() {
+                            record_first_error(&error, e);
+                            return finish(&mut state, wref, ExitReason::Fatal);
+                        }
+                        0.
+                    } else { dt_raw };
                     if !quick.is_empty() {
                         let modal = st.ui_lua.as_ref().map_or(false, |ui| {
                             ui.has_open_modal()
@@ -5973,7 +6014,7 @@ fn run_windowed(
                                 || ui.hud().map_or(false, |h| h.is_inventory_open())
                         });
                         if quick_actions_allowed(
-                            cfg.play && st.player.is_some(),
+                            cfg.play && st.playing(),
                             st.input.captured,
                             st.input.paused,
                             st.console.visible(),
@@ -6010,6 +6051,7 @@ fn run_windowed(
                         ui.poll_input_capture();
                     }
                     drop(controls);
+                    let mut owner_input = sim_owner::Input::default();
                     let player_zone = gwe_profiler::zone!("frame/player");
                     // 1) player step: fixed 60 Hz steps accumulated from the real
                     // frame time (so movement speed and jump do not depend on the
@@ -6028,6 +6070,7 @@ fn run_windowed(
                             st.input.input()
                         };
                         let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
+                        owner_input.movement = input;
                         let moved = match st.player.as_mut() {
                             Some(pl) => player_frame::advance(
                                 pl, st.net.as_mut(), &input, dt_raw, paused, shared,
@@ -6037,7 +6080,9 @@ fn run_windowed(
                         if let Err(e) = &moved {
                             log::warn!("player move failed: {e}");
                         }
-                        if tele_metrics {
+                        if tele_metrics && st.owner.is_some() {
+                            owner_input.jump_mark = st.frame_stats.timeline.owner_input(input.jump && !cfg.net_auto_move);
+                        } else if tele_metrics {
                             if let Some((arrived, applied)) = st.frame_stats.timeline.player(
                                 attempt_no, input.jump && !cfg.net_auto_move, paused, moved.ok(), st.start,
                             ) {
@@ -6170,7 +6215,27 @@ fn run_windowed(
                         }
                     }
                     // Keep the same immutable version for every consumer of this frame.
-                    let frame_world = st.world_views.reader().pin(st.world_views.epoch());
+                    let frame_world = if let Some(owner) = st.owner.as_mut() {
+                        match owner.read(&mut st.frame_stats.timeline, st.start, attempt_no) {
+                            Ok(Some((arrived, applied))) => {
+                                attempt.attempt.input_arrived_ms = Some(arrived);
+                                attempt.attempt.input_consumed_ms = Some(applied);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                record_first_error(&error, e);
+                                return finish(&mut state, wref, ExitReason::Fatal);
+                            }
+                        }
+                        let h = owner.frame.view.header();
+                        sim_snap = Some(stats_app::SimSnapshot {
+                            ticks: h.tick, last_tick_ms: owner.frame.last_ms,
+                            dt: h.dt, agents: h.slots as u32,
+                        });
+                        Some(owner.frame.view.clone())
+                    } else {
+                        st.world_views.reader().pin(st.world_views.epoch())
+                    };
                     if let Some(at) = frame_world.as_ref().and_then(|v| v.captured_at()) {
                         gwe_profiler::plot("world_view/age_at_pin_ms", at.elapsed().as_secs_f64() * 1000.0);
                     }
@@ -6230,6 +6295,8 @@ fn run_windowed(
                     } else {
                         if let Some(pl) = st.player.as_ref() {
                             pl.apply_views(st.renderer.views_mut(), st.focus.unwrap_or_default());
+                        } else if let Some(owner) = st.owner.as_ref().filter(|o| o.look.is_some()) {
+                            owner.views(&mut st.renderer);
                         } else {
                             match st.focus {
                                 Some(focus) => animate_views(st.renderer.views_mut(), focus, t),
@@ -6261,16 +6328,30 @@ fn run_windowed(
                             .first()
                             .map(|v| v.camera.position)
                             .unwrap_or(glam::Vec3::ZERO);
-                        cutaway.frame(
-                            renderer,
-                            &cvars_for_handler,
-                            frame_world.as_deref(),
-                            sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
-                            npcs.as_ref(),
-                            player.as_ref(),
-                            camera_pos,
-                            t * 1000.0,
-                        );
+                        if st.threaded {
+                            owner_input.camera = camera_pos;
+                            owner_input.time_ms = t * 1000.;
+                            owner_input.cuts = cutaway_app::options_from_cvars(&cvars_app::lock(&cvars_for_handler));
+                        }
+                        if let Some(owner) = &st.owner {
+                            if let Some(cuts) = &owner.frame.cuts {
+                                cutaway.present(cuts, renderer);
+                            } else if !owner_input.cuts.settings.enabled {
+                                cutaway.frame(renderer, &cvars_for_handler, frame_world.as_deref(), None,
+                                    npcs.as_ref(), None, camera_pos, t * 1000.);
+                            }
+                        } else {
+                            cutaway.frame(
+                                renderer,
+                                &cvars_for_handler,
+                                frame_world.as_deref(),
+                                sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
+                                npcs.as_ref(),
+                                player.as_ref(),
+                                camera_pos,
+                                t * 1000.0,
+                            );
+                        }
                     }
                     // 2b) per-view world culling (frustum + far distance).
                     if let Some(c) = st.cull.as_mut() {
@@ -6290,6 +6371,8 @@ fn run_windowed(
                         if let Some(pl) = st.player.as_ref() {
                             let p = pl.controller.player.position;
                             d.add_trampler([p.x, p.y, p.z], cam);
+                        } else if let Some(pl) = st.owner.as_ref().and_then(|o| o.frame.listener) {
+                            d.add_trampler(pl.position, cam);
                         }
                         if st.sim_view.is_some() {
                             // Plan 62 §4 T2: the tramplers read the published
@@ -6375,10 +6458,24 @@ fn run_windowed(
                     let hud_zone = gwe_profiler::zone!("frame/audio_ui");
                     // 4c) sound: listener from the player camera, footsteps, positional
                     // NPC shots from this update's committed ticks.
+                    if let Some((epoch, mut tail)) = st.owner_tail.take() {
+                        if epoch == st.world_views.epoch() {
+                            tail.finish_frame(
+                                st.weapon.as_mut(),
+                                &mut st.renderer,
+                                audio_for_handler.borrow_mut().as_mut(),
+                                st.player.as_ref().map(audio_app::player_state),
+                            );
+                        }
+                    }
                     if let Some(aud) = audio_for_handler.borrow_mut().as_mut() {
-                        let pl_state = st.player.as_ref().map(audio_app::player_state);
-                        let sim_shots = st.sim_shots.as_mut()
-                            .and_then(|shots| shots.take(st.world_views.epoch()));
+                        let pl_state = st.player.as_ref().map(audio_app::player_state)
+                            .or_else(|| st.owner.as_ref().and_then(|o| o.frame.listener));
+                        let sim_shots = if let Some(o) = st.owner.as_mut() {
+                            o.sounds()
+                        } else {
+                            st.sim_shots.as_mut().and_then(|shots| shots.take(st.world_views.epoch()))
+                        };
                         aud.frame(dt, paused, pl_state, sim_shots);
                     }
                     if let Some(screen) = st.ui.as_mut() {
@@ -6391,10 +6488,9 @@ fn run_windowed(
                     // applies `r_showfps` and rebuilds the panels only when
                     // they changed — closed console / overlay off cost zero).
                     if st.ui_lua.is_some() {
-                        let tick = match st.sim.as_ref() {
-                            Some(rt) => rt.ticks(),
-                            None => st.frames_done + 1,
-                        };
+                        let tick = if st.owner.is_some() || st.sim.is_some() {
+                            st.visible_tick()
+                        } else { st.frames_done + 1 };
                         let (w, h) = st.renderer.primary_size();
                         let viewport = [w.max(1) as f32, h.max(1) as f32];
                         let WindowedState {
@@ -6424,8 +6520,21 @@ fn run_windowed(
                         let aiming = !paused && !controls_blocked && st.input.held(ActionId::Aim);
                         vm.update(&mut st.renderer, aiming, dt);
                         if vm.laser_enabled() {
-                            let world = laser_world(st.sim.as_ref(), st.player.as_ref());
-                            vm.update_laser(&mut st.renderer, world);
+                            if st.threaded {
+                                owner_input.ray = vm.laser_ray(&mut st.renderer);
+                            }
+                            if let Some(owner) = &st.owner {
+                                if owner_input.ray.is_some() && owner.fresh {
+                                    if let Some(result) = owner.frame.laser {
+                                        vm.show_laser(&mut st.renderer, result);
+                                    } else {
+                                        st.renderer.clear_laser_dot();
+                                    }
+                                }
+                            } else {
+                                let world = laser_world(st.sim.as_ref(), st.player.as_ref());
+                                vm.update_laser(&mut st.renderer, world);
+                            }
                         }
                     }
                     // Local player weapon (`--weapon <section>`): after the HUD
@@ -6433,6 +6542,9 @@ fn run_windowed(
                     // muzzle flash / tracer origin) and before `renderer.frame`.
                     // `None` (flag absent) = no `ShotManager`, no `Renderer`
                     // bullet-FX / FX-advance calls at all.
+                    if let Some(o) = st.owner.as_mut() {
+                        o.present(&mut st.renderer, audio_for_handler.borrow_mut().as_mut(), dt);
+                    }
                     if st.weapon.is_some() {
                         let WindowedState {
                             weapon,
@@ -6509,7 +6621,9 @@ fn run_windowed(
                         let input = st
                             .player
                             .as_ref()
-                            .map(|pl| body_app::BodyInput::from_player(pl, crouch));
+                            .map(|pl| body_app::BodyInput::from_player(pl, crouch))
+                            .or_else(|| st.owner.as_ref().and_then(|o| o.frame.body)
+                                .map(|body| body_app::BodyInput { crouch, ..body }));
                         b.update(&mut st.renderer, input.as_ref(), dt);
                     }
                     // Plan 62 M1: phase clocks (metrics only); the single
@@ -6537,19 +6651,27 @@ fn run_windowed(
                     {
                         let _z = gwe_profiler::zone!("frame/autosave");
                         let secs = st.runtime.autosave_secs;
-                        let tick = match st.sim.as_ref() {
-                            Some(rt) => rt.ticks(),
-                            None => st.frames_done + 1,
-                        };
+                        let tick = if st.owner.is_some() || st.sim.is_some() {
+                            st.visible_tick()
+                        } else { st.frames_done + 1 };
                         let mut store = save_store_for_handler.borrow_mut();
-                        crate::save_ui::poll_autosave(
-                            st,
-                            &mut store,
-                            &cvars_for_handler,
-                            &mut autosave_timer,
-                            secs,
-                            tick,
-                        );
+                        if st.owner.is_some() {
+                            autosave_timer.poll(tick);
+                            crate::save_ui::poll_save_events(st, &store);
+                        } else {
+                            crate::save_ui::poll_autosave(
+                                st, &mut store, &cvars_for_handler, &mut autosave_timer, secs, tick,
+                            );
+                        }
+                        if st.threaded && !barrier {
+                            owner_input.weapon = weapon_input;
+                            owner_input.muzzle = st.viewmodel.as_ref().and_then(weapon_app::muzzle_from_viewmodel);
+                            if let Err(e) = st.start_owner(owner_input) {
+                                drop(store);
+                                record_first_error(&error, e);
+                                return finish(&mut state, wref, ExitReason::Fatal);
+                            }
+                        }
                     }
                         if let Some(t) = autosave_t0 {
                             autosave_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -6567,7 +6689,7 @@ fn run_windowed(
                                 // Window occluded/minimized: skip frame and retry
                                 // (the skipped attempt is completed and counted).
                                 let tick_end =
-                                    st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
+                                    st.visible_tick();
                                 if let Some(dist) = attempt.finish(
                                     &mut st.frame_stats,
                                     Some(frame_pace::SkipReason::AcquireUnavailable),
@@ -6585,7 +6707,7 @@ fn run_windowed(
                             }
                             Err(RhiError::SurfaceOutdated) => {
                                 let tick_end =
-                                    st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
+                                    st.visible_tick();
                                 if let Some(dist) = attempt.finish(
                                     &mut st.frame_stats,
                                     Some(frame_pace::SkipReason::SurfaceOutdated),
@@ -6611,7 +6733,7 @@ fn run_windowed(
                                 log::error!("acquire_frame failed: {e}");
                                 record_first_error(&error, e.to_string());
                                 let tick_end =
-                                    st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
+                                    st.visible_tick();
                                 let _ = attempt.finish(
                                     &mut st.frame_stats,
                                     Some(frame_pace::SkipReason::AcquireFailed),
@@ -6641,7 +6763,7 @@ fn run_windowed(
                             // `Renderer::frame_index()`) and the GPU timing
                             // source; the attempt is completed after the
                             // limiter wait (or right below on exit).
-                            let tick_end = st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
+                            let tick_end = st.visible_tick();
                             presented_tick_end = tick_end;
                             presented_at = present_return;
                             presented_cpu_ms = report.cpu_ms as f32;
@@ -6765,7 +6887,7 @@ fn run_windowed(
                         Err(e) => {
                             log::error!("frame failed: {e}");
                             record_first_error(&error, e.to_string());
-                            let tick_end = st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
+                            let tick_end = st.visible_tick();
                             let _ = attempt.finish(
                                 &mut st.frame_stats,
                                 Some(frame_pace::SkipReason::PresentInterrupted),
@@ -6945,7 +7067,7 @@ fn run_windowed(
                         // `WheelDown` in `gwe-input`); feed them before the
                         // Lua UI scroll handling below.
                         let wheel_context =
-                            if cfg.play && st.player.is_some() && st.input.captured {
+                            if cfg.play && st.playing() && st.input.captured {
                                 Context::Gameplay
                             } else {
                                 Context::Menu

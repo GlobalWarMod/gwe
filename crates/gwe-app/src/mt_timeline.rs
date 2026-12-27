@@ -29,6 +29,8 @@ struct ClockSample {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Links {
+    owner: &'static str,
+    drain_start: Option<u64>,
     clock: Option<ClockSample>,
     publication: Option<(u64, u64, f64)>,
     submit: Option<(u64, f64)>,
@@ -146,19 +148,72 @@ impl Timeline {
 
     pub fn schedule(&mut self, plan: &gwe_core::fixed_clock::FrameSchedule) {
         if self.output.is_some() {
-            self.links.clock = Some(ClockSample {
+            let mut sample = ClockSample {
                 accepted_ms: plan.accepted_dt * 1000.,
                 clipped_ms: plan.clipped_time * 1000.,
                 dropped_steps: plan.dropped_steps,
                 dropped_step_ms: plan.dropped_step_time * 1000.,
                 remainder_ms: plan.remainder * 1000.,
-            });
+            };
+            if self.links.drain_start.is_some() {
+                if let Some(old) = self.links.clock {
+                    sample.accepted_ms += old.accepted_ms;
+                    sample.clipped_ms += old.clipped_ms;
+                    sample.dropped_steps += old.dropped_steps;
+                    sample.dropped_step_ms += old.dropped_step_ms;
+                }
+            }
+            self.links.clock = Some(sample);
         }
     }
 
     pub fn publish(&mut self, seq: u64, tick: u64, start: Instant) {
         if self.output.is_some() {
-            self.links.publication = Some((seq, tick, ms(start.elapsed())));
+            self.publish_at(seq, tick, start, Instant::now());
+        }
+    }
+
+    pub fn drain_owner(&mut self, tick: u64, pending: Option<gwe_core::fixed_clock::FrameSchedule>) {
+        self.links.owner = "drain";
+        self.links.drain_start = Some(tick);
+        if let Some(plan) = pending {
+            self.schedule(&plan);
+        }
+    }
+
+    pub fn owner_input(&mut self, jump: bool) -> Option<(u64, f64)> {
+        self.pending.take().filter(|_| jump)
+    }
+
+    pub fn owner_frame(&mut self, attempt: u64, tick: u64, start: Instant,
+        edge: Option<(u64, f64, u64, Instant)>) -> Option<(f64, f64)> {
+        self.links.owner = "thread";
+        self.player_ticks = tick;
+        let (id, arrived, player_tick, at) = edge?;
+        let applied = ms(at.saturating_duration_since(start));
+        if self.links.jump.is_some() {
+            self.coalesced += 1;
+        } else {
+            self.links.jump = Some(Jump { id, arrived, player_tick, applied, attempt });
+        }
+        Some((arrived, applied))
+    }
+
+    pub fn held_view(&mut self, remainder: f64) {
+        if self.output.is_some() {
+            self.links.clock = Some(ClockSample {
+                accepted_ms: 0.,
+                clipped_ms: 0.,
+                dropped_steps: 0,
+                dropped_step_ms: 0.,
+                remainder_ms: remainder * 1000.,
+            });
+        }
+    }
+
+    pub fn publish_at(&mut self, seq: u64, tick: u64, start: Instant, at: Instant) {
+        if self.output.is_some() {
+            self.links.publication = Some((seq, tick, ms(at.saturating_duration_since(start))));
         }
     }
 
@@ -196,8 +251,12 @@ impl Timeline {
             self.rows.pop_front();
             self.dropped += 1;
         }
+        let mut record = *record;
+        if let Some(start) = links.drain_start {
+            record.attempt.tick_start = start;
+        }
         self.rows.push_back(Row {
-            record: *record,
+            record,
             epoch: self.epoch,
             warmup,
             interval,
@@ -231,7 +290,7 @@ impl Timeline {
         let world = world.replace('"', "\"\"");
         writeln!(
             out,
-            "run,world,epoch,attempt,warmup,paused,skip,started_ms,tick_start,tick_end,seq,published_tick,published_ms,submit_frame,submit_ms,gpu_source_frame,present_return_ms,interval_ms,cpu_ms,limiter_ms,jump_id,arrived_ms,player_tick,applied_by_ms,applied_attempt,statistics_ms,accepted_ms,clipped_ms,dropped_steps,dropped_step_ms,remainder_ms"
+            "run,world,epoch,attempt,warmup,paused,skip,started_ms,tick_start,tick_end,seq,published_tick,published_ms,submit_frame,submit_ms,gpu_source_frame,present_return_ms,interval_ms,cpu_ms,limiter_ms,jump_id,arrived_ms,player_tick,applied_by_ms,applied_attempt,statistics_ms,accepted_ms,clipped_ms,dropped_steps,dropped_step_ms,remainder_ms,owner"
         )?;
         for row in &self.rows {
             let r = &row.record;
@@ -242,7 +301,7 @@ impl Timeline {
             let j = row.links.jump.filter(|_| s.is_some());
             writeln!(
                 out,
-                "{run},\"{world}\",{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{run},\"{world}\",{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 row.epoch,
                 a.attempt,
                 row.warmup as u8,
@@ -271,7 +330,8 @@ impl Timeline {
                 opt(clock.map(|c| c.clipped_ms)),
                 opt(clock.map(|c| c.dropped_steps)),
                 opt(clock.map(|c| c.dropped_step_ms)),
-                opt(clock.map(|c| c.remainder_ms))
+                opt(clock.map(|c| c.remainder_ms)),
+                row.links.owner
             )?;
         }
         Ok(())
@@ -331,7 +391,7 @@ mod tests {
         assert_eq!(&rows[1][26..29], &["250", "250", "11"]);
         assert!((rows[1][29].parse::<f64>().unwrap() - 11. * 1000. / 60.).abs() < 1e-6);
         assert_eq!(&rows[2][26..30], &["0", "0", "0", "0"]);
-        assert_eq!(&rows[3][26..], &["", "", "", "", ""]);
+        assert_eq!(&rows[3][26..31], &["", "", "", "", ""]);
     }
 
     #[test]

@@ -670,39 +670,54 @@ impl ViewModelApp {
     /// Without `--laser` this is a single `None` check: no ray, no renderer
     /// call (zero cost). One ray per frame while enabled; never panics.
     pub fn update_laser(&mut self, renderer: &mut Renderer, world: Option<LaserWorld<'_>>) {
-        let Some(laser) = self.laser.as_mut() else {
+        let Some((origin, dot)) = self.laser_ray(renderer) else { return };
+        let Some(world) = world else {
+            self.laser.as_mut().unwrap().set_status(LaserStatus::NoWorld);
+            renderer.clear_laser_dot();
             return;
+        };
+        let result = laser::solve_laser(origin, dot, &self.laser.as_ref().unwrap().config, &world);
+        self.show_laser(renderer, result);
+    }
+
+    pub(crate) fn laser_config(&self) -> Option<gwe_items::hud::LaserConfig> {
+        self.laser.as_ref().map(|l| l.config.clone())
+    }
+
+    pub(crate) fn laser_ray(&mut self, renderer: &mut Renderer) -> Option<(Vec3, Vec3)> {
+        let Some(laser) = self.laser.as_mut() else {
+            return None;
         };
         let _z = gwe_profiler::zone!("viewmodel/laser");
         if !self.visible {
             laser.set_status(LaserStatus::Hidden);
             renderer.clear_laser_dot();
-            return;
+            return None;
         }
         let Some(cam) = primary_camera(renderer.views()) else {
             laser.set_status(LaserStatus::NoCamera);
             renderer.clear_laser_dot();
-            return;
+            return None;
         };
         let Some(applied) = self.last_applied else {
             laser.set_status(LaserStatus::NoCamera);
             renderer.clear_laser_dot();
-            return;
+            return None;
         };
         let Some(bone) = self.model.bones.get(&laser.config.dot_bone) else {
             laser.set_status(LaserStatus::MissingBone);
             renderer.clear_laser_dot();
-            return;
+            return None;
         };
         let dot_world = applied.transform_point3(bone.transform_point3(Vec3::ZERO));
         laser.stats.dot_world = dot_world.to_array();
-        let Some(world) = world else {
-            laser.set_status(LaserStatus::NoWorld);
-            renderer.clear_laser_dot();
-            return;
-        };
+        Some((cam.position, dot_world))
+    }
+
+    pub(crate) fn show_laser(&mut self, renderer: &mut Renderer, result: LaserSolve) {
+        let Some(laser) = self.laser.as_mut() else { return };
         laser.stats.rays += 1;
-        match laser::solve_laser(cam.position, dot_world, &laser.config, &world) {
+        match result {
             LaserSolve::Hit {
                 dot,
                 point,

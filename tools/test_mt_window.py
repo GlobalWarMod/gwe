@@ -57,6 +57,19 @@ class TraceTest(unittest.TestCase):
                 self.read()
             self.rows[2] = old
 
+    def test_owner_reuse_and_two_ticks_between_frames(self):
+        for row in self.rows:
+            row.update(owner="thread", accepted_ms=1000 / 60, clipped_ms=0, dropped_steps=0,
+                       dropped_step_ms=0, remainder_ms=0)
+        self.rows[2].update(tick_end=2, published_tick=2, seq=2, accepted_ms=0, published_ms=18)
+        self.rows[3].update(tick_start=2, accepted_ms=2000 / 60)
+        epoch = self.read()["epochs"][1]
+        self.assertEqual(epoch["reused"], 1)
+        self.assertEqual(epoch["publication_to_submit_ms"]["p95"], 11)
+        self.rows[2].update(seq=3)
+        with self.assertRaises(ValueError):
+            self.read()
+
     def test_skip_counts_and_pause_breaks_interval(self):
         self.rows[2].update(skip="acquire", present_return_ms="", interval_ms="", submit_frame="",
                             submit_ms="", gpu_source_frame="")

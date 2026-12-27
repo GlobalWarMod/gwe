@@ -341,6 +341,13 @@ pub struct CutawayStats {
     pub last_recast_us: f32,
 }
 
+/// A bounded result of world queries, with no reference back to physics.
+pub(crate) struct CutFrame {
+    points: Vec<CutPoint>,
+    options: CutawayOptions,
+    stats: CutawayStats,
+}
+
 /// Per-frame cutaway scheduler and uploader.
 pub struct CutawayApp {
     entities: Vec<CutawayEntity>,
@@ -402,6 +409,38 @@ impl CutawayApp {
     ) {
         let _z = gwe_profiler::zone!("cutaway/frame");
         let options = options_from_cvars(&cvars_app::lock(cvars));
+        self.compute(options, sim, sim_physics, npcs, player, camera_pos, time_ms);
+        self.upload(renderer);
+    }
+
+    pub(crate) fn for_owner(&self) -> Self {
+        Self::new(self.entities.clone())
+    }
+
+    pub(crate) fn result(&self) -> CutFrame {
+        CutFrame { points: self.points.clone(), options: self.options, stats: self.stats }
+    }
+
+    pub(crate) fn present(&mut self, frame: &CutFrame, renderer: &mut Renderer) {
+        self.last_key = None;
+        self.last_recast_ms = None;
+        self.points.clone_from(&frame.points);
+        self.stats = frame.stats;
+        self.options = frame.options;
+        self.upload(renderer);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute(
+        &mut self,
+        options: CutawayOptions,
+        sim: Option<&WorldView>,
+        sim_physics: Option<&dyn PhysicsWorld>,
+        npcs: Option<&NpcSystem>,
+        player: Option<&PlayerSystem>,
+        camera_pos: Vec3,
+        time_ms: f32,
+    ) {
         self.options = options;
         let settings = options.settings;
         self.stats.enabled = settings.enabled;
@@ -436,7 +475,6 @@ impl CutawayApp {
             log::info!("cutaway: off (0 cut points)");
         }
         self.stats.points = self.points.len() as u32;
-        self.upload(renderer);
     }
 
     /// Gathers the explicit entity targets (feet positions) of this frame,
