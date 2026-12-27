@@ -1247,11 +1247,10 @@ pub struct Renderer {
     last_pipeline_cache_save: std::time::Instant,
     /// Background writer of `pipeline_cache.bin`; `None` when the PSO cache
     /// is disabled (`--shader-cache off` / `--pipeline-cache off`), no cache
-    /// directory is known or the adapter has no backend pipeline cache.
+    /// directory is known or the adapter has no backend pipeline cache. The
+    /// writer owns the snapshot state: the confirmed hash is recorded only
+    /// after a successful write, so the renderer keeps no optimistic hash.
     pipeline_cache_writer: Option<crate::shader_cache::PipelineCacheWriter>,
-    /// Content hash of the last snapshot handed to the writer: an unchanged
-    /// blob is not queued/written again.
-    last_pipeline_cache_hash: Option<u64>,
 
     // --- clouds (wave 21, `clouds.rs`) --------------------------------------
     /// Cloud noise tile + per-view `CloudUniform` buffers.
@@ -1636,10 +1635,23 @@ impl Renderer {
         // pipeline is created so the driver can reuse compiled PSOs. The PSO
         // cache is gated by the shader cache options: `--shader-cache off`
         // (or an explicit `--pipeline-cache off`) means no read, no backend
-        // cache creation and no write.
-        let pipeline_cache_writer = if crate::shader_files::pipeline_cache_enabled() {
+        // cache creation and no write. The adapter support check comes before
+        // the disk read, so a backend without `PIPELINE_CACHE` never touches
+        // the persisted blob; the read itself is bounded by
+        // `shader_cache::read_pipeline_cache_file`.
+        let pipeline_cache_writer = if !crate::shader_files::pipeline_cache_enabled() {
+            log::info!("renderer: pipeline cache disabled by shader cache options (no read, no write)");
+            None
+        } else if !device.pipeline_cache_supported() {
+            log::debug!(
+                "renderer: adapter has no backend pipeline cache (persisted blob not read)"
+            );
+            None
+        } else {
             let path = crate::shader_files::pipeline_cache_path();
-            let blob = path.as_ref().and_then(|p| std::fs::read(p).ok());
+            let blob = path
+                .as_ref()
+                .and_then(|p| crate::shader_cache::read_pipeline_cache_file(p));
             if device.set_pipeline_cache(blob.as_deref()) {
                 log::debug!(
                     "renderer: pipeline cache installed ({} bytes)",
@@ -1650,9 +1662,6 @@ impl Renderer {
                 log::debug!("renderer: adapter has no backend pipeline cache");
                 None
             }
-        } else {
-            log::info!("renderer: pipeline cache disabled by shader cache options (no read, no write)");
-            None
         };
         let primary_size = (config.width.max(1), config.height.max(1));
         let hdr = config.hdr;
@@ -4075,7 +4084,6 @@ impl Renderer {
         clouds_bound: false,
         last_pipeline_cache_save: std::time::Instant::now(),
         pipeline_cache_writer,
-        last_pipeline_cache_hash: None,
         clouds_gpu: CloudsGpu {
             noise: clouds_noise,
             uniforms: clouds_uniforms,
@@ -7586,10 +7594,13 @@ impl Renderer {
         Ok(())
     }
 
-    /// Extracts the backend pipeline cache blob once and hands it to the
+    /// Extracts the backend pipeline cache blob and hands it to the
     /// background writer (`pipeline_cache.bin` is written off the frame
-    /// thread). Deduplicated by content hash: an unchanged blob is not
-    /// queued again. Returns the blob size for the startup log; never
+    /// thread). The renderer keeps no hash of its own: the writer
+    /// deduplicates against the snapshot it has *confirmed* on disk (and the
+    /// one queued, in flight or waiting for a retry), so a blob identical to
+    /// the last written one is skipped while a failed write never blocks an
+    /// identical retry. Returns the blob size for the startup log; never
     /// performs file I/O on the caller's thread.
     fn submit_pipeline_cache_snapshot(&mut self) -> usize {
         let Some(writer) = self.pipeline_cache_writer.as_mut() else {
@@ -7599,11 +7610,6 @@ impl Renderer {
             return 0;
         };
         let len = blob.len();
-        let hash = crate::shader_cache::blob_hash(&blob);
-        if self.last_pipeline_cache_hash == Some(hash) {
-            return len;
-        }
-        self.last_pipeline_cache_hash = Some(hash);
         writer.submit(blob);
         len
     }
@@ -10312,11 +10318,20 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         // Queue the final snapshot (off-thread write) and wait for it with a
         // bounded timeout; the previous `pipeline_cache.bin` stays intact
-        // when the write fails.
+        // when the write fails. Write failures are counted and reported by
+        // the writer, and the final error/drop totals are logged here.
         if self.pipeline_cache_writer.is_some() {
             let _ = self.submit_pipeline_cache_snapshot();
             if let Some(writer) = self.pipeline_cache_writer.as_mut() {
                 writer.shutdown(crate::shader_cache::PIPELINE_CACHE_SHUTDOWN_WAIT);
+                let errors = writer.errors();
+                if errors > 0 {
+                    log::warn!(
+                        "pipeline cache: {errors} failed write(s), {} snapshot(s) dropped; last error: {}",
+                        writer.dropped(),
+                        writer.last_error().unwrap_or_else(|| "unknown".to_string())
+                    );
+                }
             }
         }
     }
@@ -11611,11 +11626,11 @@ pub(crate) mod tests {
         assert!(game_dir.join("tonemap_finish.wgsl").is_file());
         // The SPIR-V entries are on disk.
         let cache_dir = root.join(crate::shader_files::CACHE_SUBDIR);
-        let spv_files = std::fs::read_dir(&cache_dir)
+        let cache_files = std::fs::read_dir(&cache_dir)
             .unwrap()
-            .filter(|e| e.as_ref().unwrap().path().extension().and_then(|x| x.to_str()) == Some("spv"))
+            .filter(|e| e.as_ref().unwrap().path().extension().and_then(|x| x.to_str()) == Some("cache"))
             .count();
-        assert_eq!(spv_files as u64, misses_cold, "one .spv per compiled shader");
+        assert_eq!(cache_files as u64, misses_cold, "one container per compiled shader");
         drop(cold);
         // Renderer::drop persists the Vulkan pipeline cache blob.
         let pc_path = cache_dir.join("pipeline_cache.bin");
@@ -11881,13 +11896,13 @@ pub(crate) mod tests {
             cache_dir.join("pipeline_cache.bin").is_file(),
             "pipeline_cache.bin must be written on shutdown"
         );
-        let spv_files = std::fs::read_dir(&cache_dir)
+        let cache_files = std::fs::read_dir(&cache_dir)
             .unwrap()
             .filter(|e| {
-                e.as_ref().unwrap().path().extension().and_then(|x| x.to_str()) == Some("spv")
+                e.as_ref().unwrap().path().extension().and_then(|x| x.to_str()) == Some("cache")
             })
             .count();
-        assert_eq!(spv_files, 0, "SPIR-V cache stays off");
+        assert_eq!(cache_files, 0, "SPIR-V cache stays off");
         crate::shader_files::init_shader_files(
             None,
             &crate::shader_files::ShaderFileOptions::default(),
@@ -15496,6 +15511,10 @@ pub(crate) mod tests {
 
         fn present(&self, frame: SurfaceFrame) -> Result<(), RhiError> {
             self.inner.present(frame)
+        }
+
+        fn pipeline_cache_supported(&self) -> bool {
+            self.inner.pipeline_cache_supported()
         }
 
         fn set_pipeline_cache(&self, blob: Option<&[u8]>) -> bool {

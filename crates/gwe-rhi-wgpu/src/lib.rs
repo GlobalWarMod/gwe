@@ -982,6 +982,10 @@ impl Device for WgpuDevice {
         }
     }
 
+    fn pipeline_cache_supported(&self) -> bool {
+        self.pipeline_cache_supported
+    }
+
     fn set_pipeline_cache(&self, blob: Option<&[u8]>) -> bool {
         if !self.pipeline_cache_supported {
             log::debug!("pipeline cache: adapter has no PIPELINE_CACHE feature");

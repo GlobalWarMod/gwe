@@ -18,8 +18,11 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn write(dir: &Path, name: &str, text: &str) {
-    std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(dir.join(name), text).unwrap();
+    let dest = dir.join(name);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(dest, text).unwrap();
 }
 
 fn resolver_with(dir: &Path) -> ShaderResolver {
@@ -484,4 +487,98 @@ fn canonical_shaders_expose_parsed_entry_points() {
         .collect();
     assert!(names.contains(&"vs_main".to_string()), "{names:?}");
     assert!(names.contains(&"fs_main".to_string()), "{names:?}");
+}
+
+/// S2: an include is resolved next to the including file first; only when no
+/// sibling exists does the resolver fall back to its search directories (the
+/// `--shader-dir` / game shader directory / repository order).
+#[test]
+fn include_next_to_parent_wins_over_search_directories() {
+    let dir = temp_dir("parent-priority");
+    write(&dir, "main.wgsl", "#include \"sub/mid.wgsl\"\n#include \"root_only.wgsl\"\n");
+    write(&dir, "sub/mid.wgsl", "#include \"leaf.wgsl\"\n");
+    write(&dir, "sub/leaf.wgsl", "// near-parent leaf\n");
+    write(&dir, "leaf.wgsl", "// search-dir leaf\n");
+    write(&dir, "root_only.wgsl", "// root-only include\n");
+    let r = resolver_with(&dir);
+    let out = r.load("main.wgsl", false, &[]).unwrap();
+    assert!(out.contains("near-parent leaf"), "{out}");
+    assert!(!out.contains("search-dir leaf"), "{out}");
+    assert!(out.contains("root-only include"), "{out}");
+    // A root-level file includes `leaf.wgsl` from its own directory (the
+    // parent and the first search directory are the same here).
+    write(&dir, "top.wgsl", "#include \"leaf.wgsl\"\n");
+    let out = r.load("top.wgsl", false, &[]).unwrap();
+    assert!(out.contains("search-dir leaf"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S2: cycles are detected on the canonical path, so a loop through a
+/// subdirectory and `..` is reported with the include chain.
+#[test]
+fn include_cycle_across_directories_reports_chain() {
+    let dir = temp_dir("cycle-dirs");
+    write(&dir, "a.wgsl", "#include \"sub/b.wgsl\"\n");
+    write(&dir, "sub/b.wgsl", "#include \"../a.wgsl\"\n");
+    let r = resolver_with(&dir);
+    let err = r.load("a.wgsl", false, &[]).unwrap_err();
+    assert!(err.contains("include cycle"), "err: {err}");
+    assert!(err.contains("a.wgsl"), "err: {err}");
+    assert!(err.contains("b.wgsl"), "err: {err}");
+    assert!(err.contains("->"), "err: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S2: a diamond include tree (every level includes the next one twice)
+/// stops at [`MAX_INCLUDE_VISITS`] instead of expanding 131 071 visits.
+#[test]
+fn repeated_include_tree_hits_the_visit_limit() {
+    let dir = temp_dir("visit-limit");
+    for i in 0..MAX_INCLUDE_DEPTH {
+        write(
+            &dir,
+            &format!("d{i}.wgsl"),
+            &format!(
+                "#include \"d{}.wgsl\"\n#include \"d{}.wgsl\"\n",
+                i + 1,
+                i + 1
+            ),
+        );
+    }
+    write(&dir, &format!("d{MAX_INCLUDE_DEPTH}.wgsl"), "leaf\n");
+    let r = resolver_with(&dir);
+    let err = r.load("d0.wgsl", false, &[]).unwrap_err();
+    assert!(
+        err.contains(&format!("limit of {MAX_INCLUDE_VISITS}")),
+        "err: {err}"
+    );
+    assert!(err.contains("file reads"), "err: {err}");
+    assert!(err.contains("chain:"), "err: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S2: repeated includes of a large file stop at [`MAX_SOURCE_BYTES`] before
+/// reading more than the budget.
+#[test]
+fn include_tree_hits_the_source_byte_limit() {
+    let dir = temp_dir("byte-limit");
+    // 31 visits (well below the visit limit) of a 512 KiB leaf = 8 MiB read.
+    for i in 0..4 {
+        write(
+            &dir,
+            &format!("b{i}.wgsl"),
+            &format!("#include \"b{}.wgsl\"\n#include \"b{}.wgsl\"\n", i + 1, i + 1),
+        );
+    }
+    let leaf = "// x".repeat(128 * 1024) + "\n";
+    assert!(leaf.len() as u64 <= MAX_SOURCE_BYTES);
+    write(&dir, "b4.wgsl", &leaf);
+    let r = resolver_with(&dir);
+    let err = r.load("b0.wgsl", false, &[]).unwrap_err();
+    assert!(
+        err.contains(&format!("limit of {MAX_SOURCE_BYTES} source bytes")),
+        "err: {err}"
+    );
+    assert!(err.contains("chain:"), "err: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
