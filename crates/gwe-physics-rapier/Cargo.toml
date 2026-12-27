@@ -26,7 +26,9 @@ enhanced-determinism = ["rapier3d/enhanced-determinism"]
 # 8-lane SIMD solver (f32 only; benefits from -C target-feature=+avx2,+fma).
 simd8 = ["rapier3d/simd8"]
 # Enables the Tracy backend of `gwe-profiler` (protocol 69 = Tracy GUI 0.11.1).
-tracy = ["gwe-profiler/tracy"]
+tracy = ["gwe-profiler/tracy", "rapier-profiler"]
+# Opt in to Rapier's internal stage timers without linking a Tracy client.
+rapier-profiler = ["rapier3d/profiler"]
 
 [[bin]]
 name = "phys_bench"

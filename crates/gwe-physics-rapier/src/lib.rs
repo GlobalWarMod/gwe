@@ -1325,6 +1325,7 @@ pub struct RapierPhysicsWorld {
     gravity: Vector,
     integration_parameters: IntegrationParameters,
     pipeline: PhysicsPipeline,
+    crowd: CrowdStep,
     islands: IslandManager,
     broad_phase: BroadPhaseBvh,
     // The usual level has one static mesh and many character capsules.
@@ -1366,6 +1367,102 @@ pub struct RapierPhysicsWorld {
     steps: u64,
 }
 
+// These durations are only available once Rapier returns. Report samples
+// and Tracy plots in ms, never pretend they are live zones on this thread.
+// The broad phase includes pair traversal. The final pass updates the AABBs.
+#[cfg(feature = "rapier-profiler")]
+fn record_rapier_step(c: &rapier3d::counters::Counters) {
+    let mode = gwe_profiler::mode();
+    let stages = &c.stages;
+    for (name, timer) in [
+        ("phys/rapier/user_changes", &stages.user_changes),
+        ("phys/rapier/broad_phase", &c.cd.broad_phase_time),
+        ("phys/rapier/narrow_phase", &c.cd.narrow_phase_time),
+        ("phys/rapier/kinematic_velocity", &c.custom),
+        ("phys/rapier/islands", &stages.island_construction_time),
+        ("phys/rapier/constraints", &stages.island_constraints_collection_time),
+        ("phys/rapier/solver", &stages.solver_time),
+        ("phys/rapier/body_update", &stages.update_time),
+        ("phys/rapier/final_aabbs", &c.cd.final_broad_phase_time),
+    ] {
+        if mode.collects_metrics() {
+            gwe_profiler::record_ns(name, timer.time().as_nanos() as u64);
+        }
+        if mode.emits_tracy() {
+            gwe_profiler::plot(name, timer.time_ms());
+        }
+    }
+    gwe_profiler::plot("phys/contact_graph_pairs", c.cd.ncontact_pairs as f64);
+}
+
+const CROWD_STEP_MIN: usize = 8192;
+
+// Position-controlled characters use controllers and the deterministic
+// crowd solver for movement. With just one fixed level, Rapier has no
+// dynamic pair to solve. Its collision pipeline still updates the same
+// colliders and query BVH. Never use it on a topology change.
+#[derive(Default)]
+struct CrowdStep {
+    collision: rapier3d::pipeline::CollisionPipeline,
+    // IDs with a pending next pose. The last correction wins.
+    targets: Vec<CharacterId>,
+    // At most one batch may be deferred between two steps.
+    pending: bool,
+    // Any other motion request, invalid pose or topology edit forces
+    // normal kinematic interpolation for this step.
+    blocked: bool,
+    // The full pipeline must resume activation bookkeeping on transition.
+    was_query_only: bool,
+}
+
+impl RapierPhysicsWorld {
+    // Character IDs are monotonic. A removed slot cannot identify a new
+    // body. Reading the live slot also honours contact corrections and
+    // teleports applied since the proposals.
+    fn apply_crowd_targets(&mut self, query_only: bool) {
+        let _z = gwe_profiler::zone!("phys/rapier/query_poses");
+        for id in self.crowd.targets.drain(..) {
+            let Some(ch) = &self.characters[id.0 as usize] else {
+                continue;
+            };
+            let Some(rb) = self.bodies.get_mut(ch.body) else {
+                continue;
+            };
+            if query_only {
+                rb.set_position(Pose::from_translation(ch.position), false);
+            } else {
+                rb.set_next_kinematic_translation(ch.position);
+            }
+        }
+        self.crowd.pending = false;
+    }
+
+    fn flush_crowd_targets(&mut self) {
+        if self.crowd.pending {
+            self.apply_crowd_targets(false);
+            self.crowd.blocked = true;
+        }
+    }
+
+    fn step_crowd(&mut self) {
+        let _z = gwe_profiler::zone!("phys/rapier/query_step");
+        gwe_profiler::plot("phys/rapier/query_targets", self.crowd.targets.len() as f64);
+        self.apply_crowd_targets(true);
+        self.crowd.was_query_only = true;
+        let _z = gwe_profiler::zone!("phys/rapier/query_collision");
+        self.crowd.collision.step(
+            self.integration_parameters.prediction_distance(),
+            &mut self.islands,
+            &mut self.broad_phase,
+            &mut self.narrow_phase,
+            &mut self.bodies,
+            &mut self.colliders,
+            &(),
+            &(),
+        );
+    }
+}
+
 impl Default for RapierPhysicsWorld {
     fn default() -> Self {
         Self::new()
@@ -1384,6 +1481,7 @@ impl RapierPhysicsWorld {
             gravity: to_vec(gravity),
             integration_parameters: IntegrationParameters::default(),
             pipeline: PhysicsPipeline::new(),
+            crowd: CrowdStep::default(),
             islands: IslandManager::new(),
             broad_phase: BroadPhaseBvh::new(),
             terrain: None,
@@ -1803,8 +1901,9 @@ impl RapierPhysicsWorld {
     /// Parallel apply tail (step 2) of [`PhysicsWorld::move_characters_batch`], used for
     /// batches of at least [`BATCH_APPLY_PARALLEL_THRESHOLD`] characters on a multi-threaded
     /// rayon pool. Requires the epoch stamps of step 0, hence two or more requests.
-    fn apply_moves_parallel(&mut self, n: usize) {
+    fn apply_moves_parallel(&mut self, requests: &[CharacterMoveRequest]) {
         use rayon::prelude::*;
+        let n = requests.len();
         debug_assert!(n > 1, "the parallel apply needs the epoch stamps of step 0");
         let Self {
             characters,
@@ -1841,13 +1940,20 @@ impl RapierPhysicsWorld {
             );
         drop(entries);
         let _bodies = gwe_profiler::zone!("phys/batch/apply_bodies");
-        // Keep Rapier's modified-body queue in exactly the original order.
+        // Keep target order stable, including when a later world edit
+        // requires a full step and the deferred targets must be flushed.
         let mut writes = 0usize;
         let mut reused = 0usize;
-        for computed in moves.iter().flatten() {
+        for (i, computed) in moves.iter().enumerate() {
+            let Some(computed) = computed else { continue };
             reused += usize::from(computed.reused);
-            if let Some(rb) = computed.target.and_then(|handle| bodies.get_mut(handle)) {
-                rb.set_next_kinematic_translation(computed.position);
+            if let Some(handle) = computed.target {
+                if self.crowd.pending {
+                    self.crowd.blocked |= !computed.position.is_finite();
+                    self.crowd.targets.push(requests[i].character);
+                } else if let Some(rb) = bodies.get_mut(handle) {
+                    rb.set_next_kinematic_translation(computed.position);
+                }
                 writes += 1;
             }
         }
@@ -2071,6 +2177,23 @@ impl PhysicsWorld for RapierPhysicsWorld {
         }
         let _zone = gwe_profiler::zone!("phys/step");
         self.integration_parameters.dt = dt;
+        let query_only = self.crowd.pending && !self.crowd.blocked && self.terrain.is_some();
+        gwe_profiler::plot("phys/rapier/query_only", f64::from(query_only));
+        if query_only {
+            self.step_crowd();
+            self.steps += 1;
+            return;
+        }
+        self.flush_crowd_targets();
+        self.crowd.blocked = false;
+        if std::mem::take(&mut self.crowd.was_query_only) {
+            // CollisionPipeline does not advance activation islands. Rejoin
+            // once before the solver sees a dynamic body or a topology edit.
+            let _z = gwe_profiler::zone!("phys/rapier/rejoin");
+            for ch in self.characters.iter().flatten() {
+                self.islands.wake_up(&mut self.bodies, ch.body, true);
+            }
+        }
         self.pipeline.step(
             self.gravity,
             &self.integration_parameters,
@@ -2086,6 +2209,10 @@ impl PhysicsWorld for RapierPhysicsWorld {
             &(),
             &(),
         );
+        #[cfg(feature = "rapier-profiler")]
+        if gwe_profiler::enabled() {
+            record_rapier_step(&self.pipeline.counters);
+        }
         self.index_terrain();
         gwe_profiler::plot("phys/active_bodies", self.islands.num_active_bodies() as f64);
         self.steps += 1;
@@ -2134,6 +2261,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
 
         let id = CharacterId(self.next_character_id);
         self.next_character_id += 1;
+        self.crowd.blocked = true;
         self.put_character(
             id,
             CharacterEntry {
@@ -2156,6 +2284,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
     }
 
     fn remove_character(&mut self, id: CharacterId) -> Result<(), PhysicsError> {
+        self.crowd.blocked = true;
         self.remove_character_internal(id).map(|_| ())
     }
 
@@ -2318,6 +2447,8 @@ impl PhysicsWorld for RapierPhysicsWorld {
         if !desired_velocity.is_finite() {
             return Err(PhysicsError::InvalidArgument("desired_velocity must be finite"));
         }
+        self.flush_crowd_targets();
+        self.crowd.blocked = true;
         let _zone = gwe_profiler::zone!("phys/character_move");
         // Take the entry out so the (immutable) query structures can be borrowed while the
         // entry's own state is rewritten.
@@ -2409,6 +2540,18 @@ impl PhysicsWorld for RapierPhysicsWorld {
             }
         }
 
+        // A second batch needs to see every previous next pose, including
+        // a queued move that returns to the current position.
+        self.flush_crowd_targets();
+        if self.crowd.blocked
+            || n < CROWD_STEP_MIN
+            || self.collider_character.len() < CROWD_STEP_MIN
+            || self.terrain.is_none()
+        {
+            self.crowd.blocked = true;
+        } else {
+            self.crowd.pending = true;
+        }
         drop(validate);
         let compute_batch = gwe_profiler::zone!("phys/batch/compute");
         // 1) Workers fill the output in request order and retain only compact
@@ -2419,7 +2562,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         #[cfg(feature = "parallel")]
         let parallel_apply = n >= BATCH_APPLY_PARALLEL_THRESHOLD && rayon::current_num_threads() > 1;
         #[cfg(feature = "parallel")]
-        let filter = parallel_apply && self.filter_body_writes;
+        let filter = (parallel_apply || self.crowd.pending) && self.filter_body_writes;
         let outcomes = {
             let ctx = MoveCtx {
                 broad_phase: &self.broad_phase,
@@ -2519,7 +2662,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         // 2) Step 0 guaranteed one writer per valid character.
         #[cfg(feature = "parallel")]
         if parallel_apply {
-            self.apply_moves_parallel(n);
+            self.apply_moves_parallel(requests);
             return Ok(outcomes);
         }
         let _apply = gwe_profiler::zone!("phys/batch/apply_serial");
@@ -2529,8 +2672,13 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 .as_mut()
                 .expect("computed move requires a live character");
             entry.apply(state);
-            if let Some(rb) = state.target.and_then(|handle| self.bodies.get_mut(handle)) {
-                rb.set_next_kinematic_translation(state.position);
+            if let Some(handle) = state.target {
+                if self.crowd.pending {
+                    self.crowd.blocked |= !state.position.is_finite();
+                    self.crowd.targets.push(req.character);
+                } else if let Some(rb) = self.bodies.get_mut(handle) {
+                    rb.set_next_kinematic_translation(state.position);
+                }
             }
         }
         Ok(outcomes)
