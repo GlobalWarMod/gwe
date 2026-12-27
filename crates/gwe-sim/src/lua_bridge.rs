@@ -14,6 +14,48 @@
 //!   (`gwe-lua-api` only parses the command; firing timers is a host duty):
 //!   a due timer emits a custom `timer` event whose `text` is the timer name,
 //!   `int` is the firing tick and `repeat = true` re-arms it every delay.
+//!
+//! # Queue classes (plan 80A contract)
+//!
+//! Every world -> Lua queue of this bridge belongs to one delivery class; the
+//! class fixes what happens when the queue is full and what a snapshot has to
+//! restore (plan 80 §7, table in [`gwe_script::host`]). This is the current
+//! mapping; plan 80A only records it (no delivery change) and marks the
+//! violations the later waves have to remove.
+//!
+//! | class | when full | restore |
+//! |---|---|---|
+//! | mandatory fact | reserve space before the action, refuse the command without room | recorded result / transition id, de-duplicated |
+//! | last value wins | coalesce by key + generation, count the replacements | snapshot of the current value |
+//! | control front | check the context, keep releases, drop only pending actions of the old context | resync the physical state |
+//! | frame effect | bounded age, evict by significance | never replay an old sound/effect |
+//! | service | own reserve, guaranteed exit without waiting on the same thread | check token and revision |
+//!
+//! Current mapping (80A, behaviour unchanged):
+//!
+//! * `pending_named` ([`SimNamedEvent`]) — one shared per-tick quota
+//!   (`--lua-events`). `death` is a **mandatory fact** (S1: before the first
+//!   tick `budget_left == 0`, the transition is dropped and only
+//!   [`LuaBridge::named_throttled`] counts it). `hit`, `actor_damaged`,
+//!   `hear`, `squad_alert` are history/frame effects; `trade_started` is
+//!   reserved.
+//! * `scheme_switched` ([`SimNamedEvent::SchemeSwitched`], fed from
+//!   `WorldSim::scheme_events`) — transition history, capped per tick by
+//!   `SCHEME_EVENT_BUDGET` in [`crate::sim`]; the overflow used to vanish
+//!   silently and is now counted in [`LuaBridge::scheme_events_dropped`] (S3).
+//!   The payload addresses the agent slot, not an identity (S2), and the
+//!   pending tail is not restored from a snapshot (S2).
+//! * `pending_events` (`sim_tick`, `goal_reached`) and `pending_timers`
+//!   (`timer`) — `sim_tick` is a frame heartbeat, yet it may take the whole
+//!   quota (with `--lua-events 1` nothing else fits, S3); timers are
+//!   **service** triggers. All of them share `budget_left`, so earlier kinds
+//!   starve the later ones (S3).
+//! * `timers` (host timer table) — **service**: a repeating timer recharges
+//!   from the tick it was actually executed at, a one-shot is removed from the
+//!   middle of the vector (S3). The table is not serialised: the VM is
+//!   reopened fresh on load.
+//! * `log` (the `log` command) — frame-effect diagnostics, silently
+//!   rate-limited by `LOG_PER_TICK` / `LOG_TOTAL`.
 
 use gwe_lua_api::{
     DrainBudget, DrainStats, EventValue, GweCommand, GweEvent, LuaApi, LuaApiConfig, LuaApiError,
@@ -440,6 +482,14 @@ pub struct LuaBridge {
     pub named_delivered: u64,
     /// Named events dropped because the per-tick event budget ran out.
     pub named_throttled: u64,
+    /// `scheme_switched` events dropped because the per-tick
+    /// `SCHEME_EVENT_BUDGET` in [`crate::sim`] was full (plan 80 S3).
+    ///
+    /// Before 80A the overflow vanished without a trace (`named_throttled`
+    /// stayed `0`); this counter only reports the loss and does not change
+    /// delivery. It is not part of the binary snapshot: the Lua bridge is
+    /// reopened fresh on load, like every other counter here.
+    pub scheme_events_dropped: u64,
     /// Queued named events per kind (index = [`SimNamedEvent::kind_index`]):
     /// `[hit, actor_damaged, death, hear, squad_alert, trade_started]`.
     pub named_by_kind: [u64; SimNamedEvent::KIND_COUNT],
@@ -518,6 +568,7 @@ impl LuaBridge {
             named_events: 0,
             named_delivered: 0,
             named_throttled: 0,
+            scheme_events_dropped: 0,
             named_by_kind: [0; SimNamedEvent::KIND_COUNT],
             last_alife: None,
         })

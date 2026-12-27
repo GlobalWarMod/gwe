@@ -6740,8 +6740,13 @@ impl WorldSim {
                     if self.scheme_rt[i].switch_to(scheme, next, tick, [pos.x, pos.y, pos.z]) {
                         counters.scheme_switches += 1;
                         self.invalidate_agent_selector_cache(i);
-                        if self.lua.is_some() && events.len() < SCHEME_EVENT_BUDGET {
-                            events.push((i as u64, scheme.name(), next));
+                        if let Some(lua) = self.lua.as_mut() {
+                            if events.len() < SCHEME_EVENT_BUDGET {
+                                events.push((i as u64, scheme.name(), next));
+                            } else {
+                                // Plan 80 S3: the overflow used to vanish silently.
+                                lua.scheme_events_dropped += 1;
+                            }
                         }
                     }
                 }
@@ -7027,12 +7032,18 @@ impl WorldSim {
     /// [`LuaBridge::queue_named`] (+ [`SimNamedEvent::SchemeSwitched`]) so they
     /// share the per-tick event budget and the named-event counters with the
     /// combat events.
+    ///
+    /// Plan 80 S3: the events over the cap are dropped (behaviour unchanged)
+    /// and counted in [`LuaBridge::scheme_events_dropped`] instead of vanishing
+    /// silently.
     fn push_scheme_event(&mut self, entity: u64, scheme: Scheme, section: u32) {
-        if self.lua.is_none() {
+        let Some(lua) = self.lua.as_mut() else {
             return;
-        }
+        };
         if self.scheme_events.len() < SCHEME_EVENT_BUDGET {
             self.scheme_events.push((entity, scheme.name(), section));
+        } else {
+            lua.scheme_events_dropped += 1;
         }
     }
 
