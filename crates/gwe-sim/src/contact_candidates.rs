@@ -10,6 +10,8 @@ const MAX_AGENTS: usize = SMALL_MAX * 2;
 const MAX_PAIRS_PER_RANGE: usize = 16_384;
 const MIN_RANGE: usize = 256;
 const AUTO_MIN: usize = 4096;
+// A second Rayon dispatch costs more than a serial filter on small crowds.
+const PARALLEL_EXTRA_MIN: usize = 65_536;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -182,14 +184,15 @@ fn range_count(mode: Mode, n: usize, width: usize) -> usize {
     ranges.min(if mode == Mode::Auto { n / MIN_RANGE } else { n })
 }
 
-/// Returns false without touching any output on scratch exhaustion. The
-/// caller then runs the original scan, including its long-move fallback.
+/// Returns the number of blocks with pending D3 pairs (zero if copied
+/// to the serial list). On scratch exhaustion return None without touching
+/// any output so the caller can restart the ordinary scan.
 pub(super) fn parallel_grid(
     solver: &mut AgentContacts,
     agents: &[ContactAgent],
     positions: &[Vec3],
     report: &mut ContactReport,
-) -> bool {
+) -> Option<usize> {
     let workers = &mut solver.workers;
     let n = solver.order.len();
     if workers.mode == Mode::Serial
@@ -197,11 +200,11 @@ pub(super) fn parallel_grid(
         || n > MAX_AGENTS
         || (workers.mode == Mode::Auto && n < AUTO_MIN)
     {
-        return false;
+        return None;
     }
     let ranges = range_count(workers.mode, n, rayon::current_num_threads());
     if ranges < 2 {
-        return false;
+        return None;
     }
 
     // Rebalance the same 8 MiB pair budget across fewer ranges. Truncate
@@ -241,7 +244,7 @@ pub(super) fn parallel_grid(
         {
             let _fallback = gwe_profiler::zone!("contacts/grid_fallback");
             gwe_profiler::plot("contacts/fallback", 1.0);
-            return false;
+            return None;
         }
         workers.blocks.resize_with(ranges, Block::default);
     }
@@ -271,13 +274,14 @@ pub(super) fn parallel_grid(
     }
     let watch = blocks.iter().map(|b| b.watch.len()).sum::<usize>();
     let extra = blocks.iter().map(|b| b.extra.len()).sum::<usize>();
+    let parallel_extra = extra >= PARALLEL_EXTRA_MIN;
     if !ok
         || solver.watch.try_reserve_exact(watch).is_err()
-        || solver.watch_extra.try_reserve_exact(extra).is_err()
+        || (!parallel_extra && solver.watch_extra.try_reserve_exact(extra).is_err())
     {
         let _fallback = gwe_profiler::zone!("contacts/grid_fallback");
         gwe_profiler::plot("contacts/fallback", 1.0);
-        return false;
+        return None;
     }
     #[cfg(test)]
     {
@@ -321,9 +325,34 @@ pub(super) fn parallel_grid(
         report.colliding += block.report.colliding;
         report.max_pen_before = report.max_pen_before.max(block.report.max_pen_before);
         solver.watch.extend_from_slice(&block.watch);
-        solver.watch_extra.extend_from_slice(&block.extra);
+        if !parallel_extra {
+            solver.watch_extra.extend_from_slice(&block.extra);
+        }
     }
-    true
+    Some(if parallel_extra { ranges } else { 0 })
+}
+
+impl Workers {
+    // All allowances, including the long-motion fallback, must be final
+    // before filtering. Keep each block in encounter order and append
+    // survivors only after all regular watch pairs have been emitted.
+    pub(super) fn append_extra(
+        &mut self,
+        ranges: usize,
+        positions: &[Vec3],
+        budget: &[f32],
+        watch: &mut Vec<(u32, u32)>,
+    ) {
+        let _z = gwe_profiler::zone!("contacts/filter_extra");
+        let blocks = &mut self.blocks[..ranges];
+        blocks.par_iter_mut().for_each(|b| {
+            let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/filter_extra");
+            b.extra.retain(|&pair| can_close(pair, positions, budget));
+        });
+        for block in blocks {
+            watch.extend_from_slice(&block.extra);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -440,6 +469,33 @@ mod tests {
             let cleared = actual.scratch_stats();
             assert_eq!((cleared.active_cells, cleared.watch_len), (0, 0));
             assert_eq!(actual.workers.last_ranges, 0);
+        }
+    }
+
+    #[test]
+    fn large_extra_filter_keeps_stable_order_with_long_sweeps_and_reuse() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        let mut reference = AgentContacts::new();
+        reference.workers.mode = Mode::Serial;
+        let mut actual = AgentContacts::new();
+        actual.workers.mode = Mode::Parallel;
+        let mut crowded = scene(12_000, 0.8);
+        // Long fallback pairs also contribute to the final per-agent budgets.
+        crowded[42].old.x -= 12000.;
+        for input in [&crowded[..], &crowded[..213], &crowded[..]] {
+            let positions: Vec<_> = input.iter().map(|a| a.proposed).collect();
+            let expected = reference.collect_pairs(input, &positions);
+            let result = pool.install(|| actual.collect_pairs(input, &positions));
+            assert_eq!(expected.long_moves, 1);
+            assert_eq!(expected, result);
+            assert!(actual.workers.last_ranges > 0);
+            assert_eq!(reference.watch, actual.watch);
+            assert_eq!(reference.budget, actual.budget);
+            assert_eq!(reference.in_pair, actual.in_pair);
+            if input.len() == crowded.len() {
+                assert!(reference.watch_extra.capacity() >= PARALLEL_EXTRA_MIN);
+                assert!(actual.watch_extra.capacity() < PARALLEL_EXTRA_MIN);
+            }
         }
     }
 

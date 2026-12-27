@@ -22,6 +22,7 @@ struct Group {
     positions: Vec<Vec3>,
     pairs: Vec<(u32, u32)>,
     report: ContactReport,
+    probes: ShiftProbes,
 }
 
 impl Group {
@@ -43,6 +44,7 @@ impl Group {
                 moved: &self.moved,
                 disp: &self.disp,
                 budget: &mut self.budget,
+                probes: Some(&mut self.probes),
             },
             &self.agents,
             &mut self.positions,
@@ -266,6 +268,7 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
             // The input arrays are immutable until scatter. Capture each
             // lane on the worker that immediately consumes those rows.
             let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/gather");
+            g.probes.reset();
             for &idx in &g.slots {
                 g.agents.push(agents[idx]);
                 g.moved.push(solver.moved[idx]);
@@ -327,7 +330,9 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
         dispatch::batch_names!("mt/residual"),
     );
     let _scatter = gwe_profiler::zone!("contacts/scatter");
+    let mut reused = 0;
     for g in groups {
+        reused += g.probes.hits;
         for (k, &idx) in g.slots.iter().enumerate() {
             if !solver.moved[idx] {
                 continue;
@@ -344,6 +349,7 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
         report.residual_pairs += r.residual_pairs;
         report.max_pen_after = report.max_pen_after.max(r.max_pen_after);
     }
+    gwe_profiler::plot("contacts/reused_probes", reused as f64);
     true
 }
 

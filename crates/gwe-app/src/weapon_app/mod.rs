@@ -100,20 +100,29 @@ pub fn aim_from_player(player: &gwe_net_session::player::PlayerSystem) -> Weapon
 
 /// Sink of the bullet visual FX records (tracer / muzzle flash / impact):
 /// implemented by the renderer in the app ([`RendererFx`]) and by a
-/// recording sink in unit tests.
+/// recording sink in unit tests. Every call names the tick of the fact that
+/// produced it (`plan 98 E1`); `true` means accepted, `false` means the sink
+/// refused the record (full capacity) and the refusal is counted, never a
+/// silent loss.
 pub trait WeaponFxSink {
     /// Deferred playback for the local world owner. The normal renderer
-    /// passes AudioApp directly and leaves these hooks inactive.
-    fn defer_shot(&mut self, _origin: [f32; 3]) {}
-    fn defer_click(&mut self, _role: &'static str) -> bool { false }
+    /// passes AudioApp directly and leaves these hooks inactive. Returns
+    /// `true` when the deferred playback request was accepted.
+    fn defer_shot(&mut self, _tick: u64, _origin: [f32; 3]) -> bool {
+        false
+    }
+    /// Deferred click/reload playback request; `true` when accepted.
+    fn defer_click(&mut self, _tick: u64, _role: &'static str) -> bool {
+        false
+    }
     /// Advances the FX clocks by `dt` seconds.
     fn advance(&mut self, dt: f32);
     /// Spawns one muzzle flash; returns `true` when accepted.
-    fn muzzle_flash(&mut self, flash: MuzzleFlash) -> bool;
+    fn muzzle_flash(&mut self, tick: u64, flash: MuzzleFlash) -> bool;
     /// Spawns one tracer; returns `true` when accepted.
-    fn tracer(&mut self, tracer: Tracer) -> bool;
+    fn tracer(&mut self, tick: u64, tracer: Tracer) -> bool;
     /// Spawns one impact billboard; returns `true` when accepted.
-    fn impact(&mut self, impact: ImpactFx) -> bool;
+    fn impact(&mut self, tick: u64, impact: ImpactFx) -> bool;
 }
 
 /// [`WeaponFxSink`] over the existing renderer `bullet_fx` pools
@@ -135,15 +144,15 @@ impl WeaponFxSink for RendererFx<'_> {
         self.renderer.advance_bullet_fx(dt);
     }
 
-    fn muzzle_flash(&mut self, flash: MuzzleFlash) -> bool {
+    fn muzzle_flash(&mut self, _tick: u64, flash: MuzzleFlash) -> bool {
         self.renderer.push_muzzle_flash(flash)
     }
 
-    fn tracer(&mut self, tracer: Tracer) -> bool {
+    fn tracer(&mut self, _tick: u64, tracer: Tracer) -> bool {
         self.renderer.push_tracer(tracer)
     }
 
-    fn impact(&mut self, impact: ImpactFx) -> bool {
+    fn impact(&mut self, _tick: u64, impact: ImpactFx) -> bool {
         self.renderer.push_bullet_impact(impact)
     }
 }
@@ -216,6 +225,8 @@ pub struct WeaponApp {
     dry_fires: u64,
     rejected: u64,
     events_drained: u64,
+    /// FX / deferred playback requests refused by the sink (full channel).
+    fx_refused: u64,
     tracers_spawned: u64,
     flashes_spawned: u64,
     impacts_spawned: u64,
@@ -323,6 +334,7 @@ impl WeaponApp {
             dry_fires: 0,
             rejected: 0,
             events_drained: 0,
+            fx_refused: 0,
             tracers_spawned: 0,
             flashes_spawned: 0,
             impacts_spawned: 0,
@@ -448,6 +460,11 @@ impl WeaponApp {
     #[allow(dead_code)]
     pub fn rejected(&self) -> u64 {
         self.rejected
+    }
+
+    /// FX / deferred playback requests refused by the sink (plan 98 A/1).
+    pub fn fx_refused(&self) -> u64 {
+        self.fx_refused
     }
 
     /// Standalone weapon driver (`--weapon` without a world clock): schedules
@@ -723,15 +740,17 @@ impl WeaponApp {
                 let muzzle_pos =
                     muzzle.unwrap_or_else(|| camera_muzzle_fallback(origin, direction));
                 let flash = MuzzleFlash::new(muzzle_pos, direction);
-                if fx.muzzle_flash(flash) {
+                if fx.muzzle_flash(tick, flash) {
                     self.flashes_spawned += 1;
+                } else {
+                    self.fx_refused += 1;
                 }
                 if let Some(a) = audio.as_deref_mut() {
                     if a.play_weapon_shot(muzzle_pos, PLAYER_SHOT_VOLUME) {
                         self.sounds_played += 1;
                     }
-                } else {
-                    fx.defer_shot(muzzle_pos);
+                } else if !fx.defer_shot(tick, muzzle_pos) {
+                    self.fx_refused += 1;
                 }
                 self.pending_shot = Some(PendingShot {
                     muzzle: muzzle_pos,
@@ -769,9 +788,11 @@ impl WeaponApp {
                     None => (point, [0.0, 1.0, 0.0]),
                 };
                 let tracer = Tracer::new(start, point);
-                let tracer_ok = fx.tracer(tracer);
+                let tracer_ok = fx.tracer(tick, tracer);
                 if tracer_ok {
                     self.tracers_spawned += 1;
+                } else {
+                    self.fx_refused += 1;
                 }
                 let mut impact_ok = false;
                 if kind != BulletKind::Miss {
@@ -779,9 +800,11 @@ impl WeaponApp {
                     if kind == BulletKind::ActorHit {
                         impact.kind = ImpactKind::Sparks;
                     }
-                    impact_ok = fx.impact(impact);
+                    impact_ok = fx.impact(tick, impact);
                     if impact_ok {
                         self.impacts_spawned += 1;
+                    } else {
+                        self.fx_refused += 1;
                     }
                 }
                 log::info!(
@@ -804,11 +827,11 @@ impl WeaponApp {
             }
             ShotEvent::DryFire { tick, .. } => {
                 self.dry_fires += 1;
-                self.try_click(audio, CLICK_SOUND_ROLE, 0, fx);
+                self.try_click(tick, audio, CLICK_SOUND_ROLE, 0, fx);
                 log::info!("weapon: dry fire tick {tick} (magazine empty)");
             }
             ShotEvent::Jammed { tick, .. } => {
-                self.try_click(audio, CLICK_SOUND_ROLE, 0, fx);
+                self.try_click(tick, audio, CLICK_SOUND_ROLE, 0, fx);
                 log::info!("weapon: jammed click tick {tick} (reload to clear the jam)");
             }
             ShotEvent::Misfire {
@@ -817,7 +840,7 @@ impl WeaponApp {
                 probability,
                 ..
             } => {
-                self.try_click(audio, CLICK_SOUND_ROLE, 0, fx);
+                self.try_click(tick, audio, CLICK_SOUND_ROLE, 0, fx);
                 log::info!(
                     "weapon: misfire tick {tick} (jammed, condition {condition:.3}, probability {probability:.3})"
                 );
@@ -827,7 +850,7 @@ impl WeaponApp {
                 reload_end_tick,
                 ..
             } => {
-                self.try_click(audio.as_deref_mut(), RELOAD_SOUND_ROLE, 1, fx);
+                self.try_click(tick, audio.as_deref_mut(), RELOAD_SOUND_ROLE, 1, fx);
                 log::info!("weapon: reload started tick {tick}, ends at tick {reload_end_tick}");
             }
             ShotEvent::Reloaded {
@@ -873,7 +896,7 @@ impl WeaponApp {
                         log::debug!("weapon: command rejected at tick {tick}: {reason:?}");
                     }
                     ShotReject::NothingToReload => {
-                        self.try_click(audio, CLICK_SOUND_ROLE, 0, fx);
+                        self.try_click(tick, audio, CLICK_SOUND_ROLE, 0, fx);
                         log::info!(
                             "weapon: nothing to reload at tick {tick} (magazine full or reserve empty)"
                         );
@@ -904,9 +927,18 @@ impl WeaponApp {
     }
 
     /// Plays a bank role for a click/reload event when loaded; otherwise
-    /// counts it skipped and logs one note per role.
-    fn try_click(&mut self, audio: Option<&mut AudioApp>, role: &'static str, note_index: usize, fx: &mut dyn WeaponFxSink) {
-        if audio.is_none() && fx.defer_click(role) {
+    /// counts it skipped and logs one note per role. `tick` is the tick of
+    /// the fact that requested the sound; a refused deferred request is
+    /// counted on the sink side.
+    fn try_click(
+        &mut self,
+        tick: u64,
+        audio: Option<&mut AudioApp>,
+        role: &'static str,
+        note_index: usize,
+        fx: &mut dyn WeaponFxSink,
+    ) {
+        if audio.is_none() && fx.defer_click(tick, role) {
             return;
         }
         if let Some(a) = audio {

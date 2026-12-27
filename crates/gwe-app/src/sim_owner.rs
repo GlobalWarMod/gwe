@@ -17,7 +17,11 @@ use std::time::{Duration, Instant};
 use weapon_app::{WeaponFxSink, WeaponInput};
 
 const MAX_EDGES: usize = 64;
+/// Capacity of the visual FX queue of the owner -> window channel.
 const MAX_EFFECTS: usize = 512;
+/// Separate capacity reserve of the deferred sound queue, so a full audio
+/// queue never drops visual FX (plan 98 A/1).
+const MAX_SOUND_EFFECTS: usize = 512;
 const MAX_SHOTS: usize = 4096;
 
 #[derive(Clone, Copy, Default)]
@@ -78,6 +82,7 @@ impl Commands {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Effect {
     Flash(MuzzleFlash),
     Tracer(Tracer),
@@ -86,10 +91,30 @@ enum Effect {
     Click(&'static str),
 }
 
+/// One request on the owner -> window FX channel: a channel-unique monotonic
+/// ID, the world tick of the fact that produced it and its payload. The ID is
+/// assigned once, on acceptance, and survives the worker -> window merge
+/// unchanged.
+#[derive(Clone, Copy)]
+struct FxEvent {
+    id: u64,
+    tick: u64,
+    item: Effect,
+}
+
+/// Bounded FX channel of the local world owner (plan 98 A/1).
+///
+/// Visual requests and deferred-sound requests have separate capacity
+/// reserves, so a full sound queue cannot drop visual FX and vice versa.
+/// Every insertion reports acceptance (`true`) or refusal (`false`); a refusal
+/// is counted per queue and returned to the caller, never a silent loss.
 #[derive(Default)]
 struct Effects {
-    items: Vec<Effect>,
-    dropped: u64,
+    next_id: u64,
+    visuals: Vec<FxEvent>,
+    sounds: Vec<FxEvent>,
+    dropped_visual: u64,
+    dropped_sound: u64,
     audio: bool,
     shots_played: u64,
     clicks_played: u64,
@@ -103,35 +128,107 @@ impl Effects {
         }
     }
 
-    fn push(&mut self, event: Effect) -> bool {
-        if self.items.len() >= MAX_EFFECTS {
-            self.dropped += 1;
+    /// Refused insertions across both queues.
+    fn dropped(&self) -> u64 {
+        self.dropped_visual + self.dropped_sound
+    }
+
+    /// Moves the refusal counters out (they are accumulated by the caller).
+    fn take_dropped(&mut self) -> u64 {
+        let total = self.dropped();
+        self.dropped_visual = 0;
+        self.dropped_sound = 0;
+        total
+    }
+
+    fn push_visual(&mut self, tick: u64, item: Effect) -> bool {
+        if self.visuals.len() >= MAX_EFFECTS {
+            self.dropped_visual += 1;
             return false;
         }
-        self.items.push(event);
+        let id = self.next_id;
+        self.next_id += 1;
+        self.visuals.push(FxEvent { id, tick, item });
         true
     }
+
+    fn push_sound(&mut self, tick: u64, item: Effect) -> bool {
+        if self.sounds.len() >= MAX_SOUND_EFFECTS {
+            self.dropped_sound += 1;
+            return false;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.sounds.push(FxEvent { id, tick, item });
+        true
+    }
+
+    /// Moves the queued requests of `from` into this channel, preserving their
+    /// tick and ID. Overflow of either queue is refused and counted; the
+    /// refusal counters already recorded by `from` are carried over.
+    fn absorb(&mut self, from: &mut Effects) {
+        for e in from.visuals.drain(..) {
+            if self.visuals.len() < MAX_EFFECTS {
+                self.visuals.push(e);
+            } else {
+                self.dropped_visual += 1;
+            }
+        }
+        for e in from.sounds.drain(..) {
+            if self.sounds.len() < MAX_SOUND_EFFECTS {
+                self.sounds.push(e);
+            } else {
+                self.dropped_sound += 1;
+            }
+        }
+        self.dropped_visual += from.dropped_visual;
+        self.dropped_sound += from.dropped_sound;
+        from.dropped_visual = 0;
+        from.dropped_sound = 0;
+        self.next_id = self.next_id.max(from.next_id);
+        self.audio |= from.audio;
+    }
+
     fn play(
         &mut self,
         renderer: &mut gwe_render::Renderer,
-        mut audio: Option<&mut audio_app::AudioApp>,
+        audio: Option<&mut audio_app::AudioApp>,
         dt: f32,
     ) {
         let mut fx = weapon_app::RendererFx::new(renderer);
+        self.play_into(&mut fx, audio, dt);
+    }
+
+    /// Plays the queued requests in insertion order: the visual clock
+    /// advances once, then each visual request in order, then each deferred
+    /// sound request in order.
+    fn play_into(
+        &mut self,
+        fx: &mut dyn WeaponFxSink,
+        mut audio: Option<&mut audio_app::AudioApp>,
+        dt: f32,
+    ) {
         if dt > 0. {
             fx.advance(dt);
         }
-        for item in self.items.drain(..) {
-            match item {
+        for ev in self.visuals.drain(..) {
+            match ev.item {
                 Effect::Flash(f) => {
-                    fx.muzzle_flash(f);
+                    let _ = fx.muzzle_flash(ev.tick, f);
                 }
                 Effect::Tracer(t) => {
-                    fx.tracer(t);
+                    let _ = fx.tracer(ev.tick, t);
                 }
                 Effect::Impact(i) => {
-                    fx.impact(i);
+                    let _ = fx.impact(ev.tick, i);
                 }
+                Effect::Shot(_) | Effect::Click(_) => {
+                    debug_assert!(false, "visual queue holds a sound request")
+                }
+            }
+        }
+        for ev in self.sounds.drain(..) {
+            match ev.item {
                 Effect::Shot(p) => {
                     if let Some(a) = audio.as_deref_mut() {
                         self.shots_played +=
@@ -147,6 +244,9 @@ impl Effects {
                         }
                     }
                 }
+                Effect::Flash(_) | Effect::Tracer(_) | Effect::Impact(_) => {
+                    debug_assert!(false, "sound queue holds a visual request")
+                }
             }
         }
     }
@@ -154,22 +254,20 @@ impl Effects {
 
 impl WeaponFxSink for Effects {
     fn advance(&mut self, _dt: f32) {}
-    fn muzzle_flash(&mut self, f: MuzzleFlash) -> bool {
-        self.push(Effect::Flash(f))
+    fn muzzle_flash(&mut self, tick: u64, f: MuzzleFlash) -> bool {
+        self.push_visual(tick, Effect::Flash(f))
     }
-    fn tracer(&mut self, t: Tracer) -> bool {
-        self.push(Effect::Tracer(t))
+    fn tracer(&mut self, tick: u64, t: Tracer) -> bool {
+        self.push_visual(tick, Effect::Tracer(t))
     }
-    fn impact(&mut self, i: ImpactFx) -> bool {
-        self.push(Effect::Impact(i))
+    fn impact(&mut self, tick: u64, i: ImpactFx) -> bool {
+        self.push_visual(tick, Effect::Impact(i))
     }
-    fn defer_shot(&mut self, p: [f32; 3]) {
-        if self.audio {
-            self.push(Effect::Shot(p));
-        }
+    fn defer_shot(&mut self, tick: u64, p: [f32; 3]) -> bool {
+        self.audio && self.push_sound(tick, Effect::Shot(p))
     }
-    fn defer_click(&mut self, role: &'static str) -> bool {
-        self.audio && self.push(Effect::Click(role))
+    fn defer_click(&mut self, tick: u64, role: &'static str) -> bool {
+        self.audio && self.push_sound(tick, Effect::Click(role))
     }
 }
 
@@ -215,6 +313,13 @@ impl Output {
         self.effects.account(weapon);
     }
 
+    /// Absorbs the worker's queued FX requests (tick and ID preserved) and
+    /// accounts every refused insertion of either queue in `self.dropped`.
+    fn absorb_effects(&mut self, effects: &mut Effects) {
+        self.effects.absorb(effects);
+        self.dropped += self.effects.take_dropped();
+    }
+
     fn merge(
         &mut self,
         mut plan: FrameSchedule,
@@ -234,11 +339,7 @@ impl Output {
         if self.latest.replace(frame).is_some() {
             self.replaced += 1;
         }
-        for e in effects.items.drain(..) {
-            self.effects.push(e);
-        }
-        self.dropped +=
-            std::mem::take(&mut effects.dropped) + std::mem::take(&mut self.effects.dropped);
+        self.absorb_effects(effects);
         if let Some((snap, events)) = shots {
             self.sound = Some(snap);
             let take = events.len().min(MAX_SHOTS - self.shots.len());
@@ -543,7 +644,8 @@ impl Owner {
         }
         let (latest, clock) = {
             let mut o = self.output.lock().map_err(|_| "MT6 publication failure")?;
-            std::mem::swap(&mut self.effects.items, &mut o.effects.items);
+            std::mem::swap(&mut self.effects.visuals, &mut o.effects.visuals);
+            std::mem::swap(&mut self.effects.sounds, &mut o.effects.sounds);
             self.shots.clear();
             std::mem::swap(&mut self.shots, &mut o.shots);
             self.sound = o.sound.take();
@@ -839,5 +941,157 @@ mod tests {
                 snapshot.len()
             );
         }
+    }
+
+    /// Recording sink for the `play_into` ordering test.
+    #[derive(Default)]
+    struct RecordingSink {
+        advances: usize,
+        visuals: Vec<(&'static str, u64)>,
+    }
+
+    impl WeaponFxSink for RecordingSink {
+        fn advance(&mut self, _dt: f32) {
+            self.advances += 1;
+        }
+        fn muzzle_flash(&mut self, tick: u64, _f: MuzzleFlash) -> bool {
+            self.visuals.push(("flash", tick));
+            true
+        }
+        fn tracer(&mut self, tick: u64, _t: Tracer) -> bool {
+            self.visuals.push(("tracer", tick));
+            true
+        }
+        fn impact(&mut self, tick: u64, _i: ImpactFx) -> bool {
+            self.visuals.push(("impact", tick));
+            true
+        }
+    }
+
+    fn flash_at(pos: [f32; 3]) -> MuzzleFlash {
+        MuzzleFlash::new(pos, [0.0, 0.0, 1.0])
+    }
+
+    /// Plan 98 A/1: visual and deferred-sound queues have independent
+    /// capacity reserves; every accepted request carries its tick and a
+    /// channel-unique monotonic ID, and the 513th request is refused
+    /// explicitly (returns `false`) and counted.
+    #[test]
+    fn fx_channel_tick_id_capacity_511_512_513() {
+        let mut fx = Effects::default();
+        fx.audio = true;
+        for i in 0..511u64 {
+            assert!(fx.muzzle_flash(i, flash_at([0.0; 3])));
+        }
+        assert!(fx.tracer(777, Tracer::new([0.0; 3], [0.0, 0.0, 1.0])));
+        assert_eq!(fx.visuals.len(), MAX_EFFECTS);
+        // 513th visual request: explicit refusal, counted, not silent.
+        assert!(!fx.impact(12, ImpactFx::default()));
+        assert_eq!(fx.dropped_visual, 1);
+        assert_eq!(fx.dropped(), 1);
+        // The refused request consumed no ID: the next accepted one continues.
+        // (Visual queue is full, so check on the independent sound queue.)
+        for i in 0..512u64 {
+            assert!(fx.defer_shot(1000 + i, [1.0; 3]));
+        }
+        assert_eq!(fx.sounds.len(), MAX_SOUND_EFFECTS);
+        assert!(!fx.defer_shot(5000, [1.0; 3]));
+        assert_eq!(fx.dropped_sound, 1);
+        // The full sound queue did not touch the visual refusal counter and
+        // the full visual queue did not refuse the accepted sounds.
+        assert_eq!(fx.dropped_visual, 1);
+        // IDs and ticks: first 511 visuals carry ticks 0..=510, then the
+        // tracer tick 777; sounds start at the next ID.
+        let mut seen = std::collections::HashSet::new();
+        for (i, ev) in fx.visuals.iter().enumerate() {
+            assert_eq!(ev.id, i as u64, "visual id order");
+            let want = if i < 511 { i as u64 } else { 777 };
+            assert_eq!(ev.tick, want, "visual tick preserved");
+            assert!(seen.insert(ev.id));
+        }
+        for (i, ev) in fx.sounds.iter().enumerate() {
+            assert_eq!(ev.id, MAX_EFFECTS as u64 + i as u64, "sound id order");
+            assert_eq!(ev.tick, 1000 + i as u64, "sound tick preserved");
+            assert!(seen.insert(ev.id), "channel ids are unique");
+        }
+        assert_eq!(seen.len(), MAX_EFFECTS + MAX_SOUND_EFFECTS);
+    }
+
+    /// Plan 98 A/1: merging three worker snapshots preserves insertion order,
+    /// tick and ID of every accepted request, keeps the 512-slot bound and
+    /// counts every overflow in `Output::dropped`.
+    #[test]
+    fn fx_merge_of_three_snapshots_counts_every_loss() {
+        let mut out = Output::default();
+        // One worker channel produces three snapshots before one playback, so
+        // the IDs stay monotonic across the merged snapshots.
+        let mut worker = Effects::default();
+        worker.audio = true;
+        for snap in 0..3u64 {
+            for k in 0..200u64 {
+                let tick = snap * 10_000 + k;
+                assert!(worker.muzzle_flash(tick, flash_at([0.0; 3])));
+            }
+            assert!(worker.defer_shot(snap * 10_000, [0.0; 3]));
+            out.absorb_effects(&mut worker);
+            assert!(worker.visuals.is_empty() && worker.sounds.is_empty());
+        }
+        assert_eq!(out.effects.visuals.len(), MAX_EFFECTS);
+        assert_eq!(out.effects.sounds.len(), 3);
+        // 600 visual requests - 512 kept = 88 refusals, all accounted.
+        assert_eq!(out.dropped, 88);
+        assert_eq!(out.effects.dropped(), 0);
+        // Order, ticks and IDs of the retained windows are the first 512 in
+        // insertion order.
+        let mut seen = std::collections::HashSet::new();
+        let mut prev_id: Option<u64> = None;
+        for (i, ev) in out.effects.visuals.iter().enumerate() {
+            if let Some(p) = prev_id {
+                assert!(ev.id > p, "merged ids keep insertion order");
+            }
+            prev_id = Some(ev.id);
+            let want = (i as u64 / 200) * 10_000 + (i as u64 % 200);
+            assert_eq!(ev.tick, want, "tick {i}");
+            assert!(seen.insert(ev.id));
+        }
+        for (i, ev) in out.effects.sounds.iter().enumerate() {
+            assert_eq!(ev.tick, i as u64 * 10_000);
+            assert!(seen.insert(ev.id), "merged channel ids are unique");
+        }
+        // A fourth merge pushes into the full queue and is still counted.
+        assert!(worker.muzzle_flash(99_999, flash_at([0.0; 3])));
+        out.absorb_effects(&mut worker);
+        assert_eq!(out.dropped, 89);
+        assert_eq!(out.effects.visuals.len(), MAX_EFFECTS);
+    }
+
+    /// Plan 98 A/1: playback advances the visual clock once and plays the
+    /// queued visual requests in insertion order with their ticks, then the
+    /// deferred sound requests; the queues are empty afterwards.
+    #[test]
+    fn fx_play_preserves_order_and_ticks() {
+        let mut fx = Effects::default();
+        fx.audio = true;
+        assert!(fx.muzzle_flash(4, flash_at([0.0; 3])));
+        assert!(fx.tracer(
+            5,
+            Tracer::new([0.0; 3], [0.0, 0.0, 1.0])
+        ));
+        assert!(fx.impact(6, ImpactFx::default()));
+        assert!(fx.defer_shot(6, [0.0; 3]));
+        assert!(fx.defer_click(7, "weapon_empty"));
+        let mut sink = RecordingSink::default();
+        fx.play_into(&mut sink, None, 0.016);
+        assert_eq!(sink.advances, 1);
+        assert_eq!(
+            sink.visuals,
+            [("flash", 4), ("tracer", 5), ("impact", 6)]
+        );
+        assert!(fx.visuals.is_empty());
+        assert!(fx.sounds.is_empty());
+        // A second play has nothing left: no duplicate playback.
+        fx.play_into(&mut sink, None, 0.016);
+        assert_eq!(sink.visuals.len(), 3);
+        assert_eq!(sink.advances, 2);
     }
 }

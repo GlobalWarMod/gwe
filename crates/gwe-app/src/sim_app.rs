@@ -20,7 +20,7 @@ use std::time::Instant;
 use gwe_core::fixed_clock::{
     FixedClock, FrameSchedule, PausePolicy, DEFAULT_MAX_STEPS_PER_FRAME,
 };
-use gwe_headless::sim::{SimConfig, WorldSim};
+use gwe_headless::sim::{ShotEvent, SimConfig, WorldSim};
 
 mod phase_windows;
 mod shot_frame;
@@ -129,6 +129,11 @@ pub struct SimRuntime {
     /// Wall time of the most recent [`SimRuntime::tick_once`] in ms.
     last_tick_ms: f64,
     phase_windows: Option<PhaseWindows>,
+    /// Shot events drained from the world queue so far, independently of any
+    /// consumer (sound, FX or none): total, `ShotFired`, `BulletImpact`.
+    shot_events_drained: u64,
+    shot_fired_drained: u64,
+    bullet_impact_drained: u64,
 }
 impl SimRuntime {
     /// Builds the world sim for `level` (`level.cform` trimesh, `level.ai` nav
@@ -177,6 +182,9 @@ impl SimRuntime {
             world_epoch: 1,
             last_tick_ms: 0.0,
             phase_windows: PhaseWindows::from_env(),
+            shot_events_drained: 0,
+            shot_fired_drained: 0,
+            bullet_impact_drained: 0,
         })
     }
 
@@ -192,10 +200,22 @@ impl SimRuntime {
         // Drain once per committed tick even with no sound device. Otherwise
         // the bounded queue overflows and its saved drop counter depends on
         // whether playback was enabled or how many ticks ran per presentation.
+        // The drain accounting below runs for every consumer (sound, FX or
+        // none): each fact is drained exactly once, so a run without a sound
+        // device neither loses nor duplicates shot facts.
         if !self.sim.shot_events().is_empty() {
             let _z = gwe_profiler::zone!("sim/shot_events");
+            let events = self.sim.shot_events();
+            self.shot_events_drained += events.len() as u64;
+            for ev in events {
+                match ev {
+                    ShotEvent::ShotFired { .. } => self.shot_fired_drained += 1,
+                    ShotEvent::BulletImpact { .. } => self.bullet_impact_drained += 1,
+                    _ => {}
+                }
+            }
             if let Some(frame) = sounds {
-                frame.collect(self.sim.shot_events());
+                frame.collect(events);
             }
             self.sim.clear_shot_events();
         }
@@ -282,6 +302,17 @@ impl SimRuntime {
     pub fn advance(&mut self, frame_dt: f32) -> usize {
         let plan = self.schedule_frame(frame_dt, false);
         self.run_schedule(&plan)
+    }
+
+    /// Shot facts drained from the world queue so far: `(all events,
+    /// ShotFired, BulletImpact)`. Counted once per drained event for every
+    /// consumer, including runs without a sound device.
+    pub fn shot_drain_counts(&self) -> (u64, u64, u64) {
+        (
+            self.shot_events_drained,
+            self.shot_fired_drained,
+            self.bullet_impact_drained,
+        )
     }
 
     /// Number of simulation ticks executed so far (fixed 60 Hz steps; not the
