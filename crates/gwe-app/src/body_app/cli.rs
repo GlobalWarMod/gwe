@@ -20,7 +20,8 @@ use super::mask::BodyMask;
 /// Preset of the first-person body mask (`--body-mask`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MaskPreset {
-    /// Legs, pelvis and lower abdomen.
+    /// Default: only the legs (thighs, calves, feet, toes); the pelvis and
+    /// lower torso are cut away so looking down never shows the torso interior.
     #[default]
     Lower,
     /// No filtering: the whole model (diagnostics / screenshots).
