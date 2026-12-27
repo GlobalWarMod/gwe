@@ -92,8 +92,16 @@ pub struct SessionBinding {
     pub token: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transition {
+    Idle,
+    Preparing,
+    Installing,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct WorldEntry {
+    transition: Transition,
     world: WorldId,
     epoch: Epoch,
     session: Option<SessionBinding>,
@@ -130,6 +138,7 @@ pub fn mount_world() -> WorldId {
     let id = WorldId(NEXT_WORLD.fetch_add(1, Ordering::Relaxed));
     with_state(|state| {
         state.worlds.push(WorldEntry {
+            transition: Transition::Idle,
             world: id,
             epoch: 1,
             session: None,
@@ -151,19 +160,20 @@ pub fn active_world() -> Option<WorldId> {
 }
 
 /// Binds a live session of `role` to `world` (replacing an old binding of the
-/// same world). Returns the assigned session token.
+/// same world). Returns the assigned session token, or zero when the world
+/// is unavailable or already inside its atomic install callback.
 pub fn bind_session(world: WorldId, role: WorldRole) -> u64 {
-    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     with_state(|state| {
-        if let Some(entry) = state.worlds.iter_mut().find(|e| e.world == world) {
-            entry.session = Some(SessionBinding {
-                world,
-                role,
-                token,
-            });
+        let Some(entry) = state.worlds.iter_mut().find(|e| e.world == world && !e.closed) else {
+            return 0;
+        };
+        if entry.transition == Transition::Installing {
+            return 0;
         }
-    });
-    token
+        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        entry.session = Some(SessionBinding { world, role, token });
+        token
+    })
 }
 
 /// Drops the session binding of `world` (the session closed).
@@ -211,18 +221,19 @@ pub fn world_epoch(world: WorldId) -> Option<Epoch> {
     })
 }
 
-/// Bumps the epoch of `world` (the barrier commit). Returns the new epoch.
-fn bump_epoch(world: WorldId) -> Option<Epoch> {
-    with_state(|state| {
-        state
-            .worlds
-            .iter_mut()
-            .find(|e| e.world == world && !e.closed)
-            .map(|e| {
-                e.epoch += 1;
-                e.epoch
-            })
-    })
+/// Only one non-cloneable reservation can exist per world. Dropping the
+/// switch or unwinding a callback must also release it.
+#[derive(Debug)]
+struct Reservation(WorldId);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        with_state(|state| {
+            if let Some(entry) = state.worlds.iter_mut().find(|e| e.world == self.0) {
+                entry.transition = Transition::Idle;
+            }
+        });
+    }
 }
 
 /// Plan 62 §4 T3 local-load policy, bound to a world and its session role.
@@ -361,6 +372,8 @@ impl TaskSet {
 /// alive at its old epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SwitchError {
+    Busy(WorldId),
+    SessionChanged(WorldId),
     /// The step was called on a switch that already committed or aborted.
     Closed,
     /// The slot version / epoch the caller verified is not the one the switch
@@ -375,6 +388,8 @@ pub enum SwitchError {
 impl std::fmt::Display for SwitchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Busy(world) => write!(f, "world {} is already switching", world.0),
+            Self::SessionChanged(world) => write!(f, "session changed for world {}", world.0),
             Self::Closed => write!(f, "world switch is already finished"),
             Self::StaleEpoch { expected, actual } => write!(
                 f,
@@ -409,8 +424,10 @@ pub enum SwitchPhase {
 /// See the module docs for the order of the steps. The switch only holds the
 /// world identity, the epochs and the verified revision — no lock is held
 /// while the caller runs its own work (validation, commit closure, disk).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct WorldSwitch {
+    reservation: Option<Reservation>,
+    binding: Option<SessionBinding>,
     world: WorldId,
     from_epoch: Epoch,
     to_epoch: Epoch,
@@ -424,8 +441,19 @@ impl WorldSwitch {
     /// accepted, the target epoch is `from_epoch + 1`. `Err` when the world is
     /// not mounted.
     pub fn begin(world: WorldId) -> Result<Self, SwitchError> {
-        let epoch = world_epoch(world).ok_or(SwitchError::NoWorld(world))?;
+        let (epoch, binding) = with_state(|state| {
+            let entry = state.worlds.iter_mut()
+                .find(|e| e.world == world && !e.closed)
+                .ok_or(SwitchError::NoWorld(world))?;
+            if entry.transition != Transition::Idle {
+                return Err(SwitchError::Busy(world));
+            }
+            entry.transition = Transition::Preparing;
+            Ok((entry.epoch, entry.session))
+        })?;
         Ok(Self {
+            reservation: Some(Reservation(world)),
+            binding,
             world,
             from_epoch: epoch,
             to_epoch: epoch + 1,
@@ -467,7 +495,11 @@ impl WorldSwitch {
     /// is refused from `begin` until `abort`, the new epoch only after commit.
     pub fn accepts_command_epoch(&self, epoch: Epoch) -> bool {
         match self.phase {
-            SwitchPhase::Committed { epoch: committed } => epoch == committed,
+            SwitchPhase::Committed { epoch: committed } if epoch == committed => with_state(|state| {
+                state.worlds.iter().any(|e| {
+                    e.world == self.world && !e.closed && e.epoch == epoch && e.transition == Transition::Idle
+                })
+            }),
             _ => false,
         }
     }
@@ -542,15 +574,36 @@ impl WorldSwitch {
                 actual: self.revision.unwrap_or(0),
             }));
         };
-        if let Err(error) = install() {
-            self.phase = SwitchPhase::Aborted;
-            return Err(CommitError::Install(error));
-        }
-        let Some(epoch) = bump_epoch(self.world) else {
-            self.phase = SwitchPhase::Aborted;
-            return Err(CommitError::Switch(SwitchError::NoWorld(self.world)));
-        };
-        debug_assert_eq!(epoch, self.to_epoch);
+        // Linearize the swap against a host starting or a world closing.
+        // Past this point, a close retires the world after the admitted swap.
+        // The guard is local so even a caught unwind cannot replay the callback.
+        let _reservation = self.reservation.take().expect("open switch owns a reservation");
+        self.phase = SwitchPhase::Aborted;
+        with_state(|state| {
+            let entry = state.worlds.iter_mut()
+                .find(|e| e.world == self.world && !e.closed)
+                .ok_or(SwitchError::NoWorld(self.world))?;
+            if entry.epoch != self.from_epoch {
+                return Err(SwitchError::StaleEpoch {
+                    expected: self.from_epoch,
+                    actual: entry.epoch,
+                });
+            }
+            if entry.session != self.binding {
+                return Err(SwitchError::SessionChanged(self.world));
+            }
+            entry.transition = Transition::Installing;
+            Ok(())
+        }).map_err(CommitError::Switch)?;
+        install().map_err(CommitError::Install)?;
+        let epoch = self.to_epoch;
+        with_state(|state| {
+            // Closed entries are retained. Advancing the generation here
+            // never reopens a world retired during the callback.
+            let entry = state.worlds.iter_mut().find(|e| e.world == self.world)
+                .expect("reserved world must remain registered");
+            entry.epoch = epoch;
+        });
         self.phase = SwitchPhase::Committed { epoch };
         Ok(epoch)
     }
@@ -559,6 +612,7 @@ impl WorldSwitch {
     /// and accepts its commands again.
     pub fn abort(&mut self) {
         if self.is_open() {
+            self.reservation = None;
             self.phase = SwitchPhase::Aborted;
         }
     }
@@ -762,6 +816,76 @@ mod tests {
     }
 
     #[test]
+    fn only_one_switch_can_own_a_world_even_across_threads() {
+        let a = mount_world();
+        let b = mount_world();
+        let mut first = WorldSwitch::begin(a).unwrap();
+        let other = std::thread::spawn(move || {
+            assert!(WorldSwitch::begin(a).is_err());
+            WorldSwitch::begin(b).unwrap()
+        }).join().unwrap();
+        first.abort();
+        let next = WorldSwitch::begin(a).unwrap();
+        drop(first);
+        assert!(WorldSwitch::begin(a).is_err());
+        drop(next);
+        drop(other);
+        assert!(WorldSwitch::begin(a).is_ok());
+        assert!(WorldSwitch::begin(b).is_ok());
+        close_world(a);
+        close_world(b);
+    }
+
+    #[test]
+    fn a_late_session_or_close_prevents_install_before_any_side_effect() {
+        for close in [false, true] {
+            let world = mount_world();
+            let mut s = WorldSwitch::begin(world).unwrap();
+            s.verify(1, 5, 5).unwrap();
+            std::thread::spawn(move || {
+                if close {
+                    close_world(world);
+                } else {
+                    bind_session(world, WorldRole::Host);
+                }
+            }).join().unwrap();
+            let mut installed = false;
+            let result = s.commit(|| {
+                installed = true;
+                Ok::<(), ()>(())
+            });
+            assert!(!installed);
+            assert!(result.is_err());
+            assert_eq!(s.phase(), SwitchPhase::Aborted);
+            assert_eq!(world_epoch(world), (!close).then_some(1));
+            close_world(world);
+        }
+    }
+
+    #[test]
+    fn switch_reservation_survives_reentrant_callbacks_and_unwinds() {
+        let world = mount_world();
+        let mut s = WorldSwitch::begin(world).unwrap();
+        s.verify(1, 3, 3).unwrap();
+        let mut reached = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = s.commit::<()>(|| {
+                assert!(WorldSwitch::begin(world).is_err());
+                assert_eq!(bind_session(world, WorldRole::Host), 0);
+                assert!(session_binding(world).is_none());
+                reached = true;
+                panic!("interrupted install")
+            });
+        }));
+        assert!(result.is_err());
+        assert!(reached);
+        assert_eq!(s.phase(), SwitchPhase::Aborted);
+        assert_eq!(world_epoch(world), Some(1));
+        assert!(WorldSwitch::begin(world).is_ok());
+        close_world(world);
+    }
+
+    #[test]
     fn a_failed_install_aborts_and_keeps_the_epoch() {
         let world = mount_world();
         let epoch = world_epoch(world).expect("mounted");
@@ -797,6 +921,7 @@ mod tests {
         // The task set of the previous epoch is not drained by a new switch:
         // its stale tasks are refused as stale and left untouched.
         let mut next = WorldSwitch::begin(world).expect("begin next");
+        assert!(!switch.accepts_command_epoch(epoch + 1));
         assert_eq!(next.from_epoch(), epoch + 1);
         let mut stale = TaskSet::new(epoch);
         assert!(stale.accept());
