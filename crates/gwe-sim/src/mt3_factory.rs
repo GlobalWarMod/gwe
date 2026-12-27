@@ -4,7 +4,7 @@
 use super::*;
 use crate::agent_contacts::AgentContacts;
 
-fn run(agents: usize) {
+fn run(agents: usize, components: bool) {
     let mut world = WorldSim::new(&SimConfig {
         root: std::env::var("GWE_ROOT").expect("GWE_ROOT is required"),
         level: "factory".into(),
@@ -17,9 +17,11 @@ fn run(agents: usize) {
     })
     .expect("factory world");
     let mut reference = AgentContacts::new();
-    reference.test_grid_mode(false);
+    reference.test_grid_mode(components);
+    reference.test_component_mode(false);
     let mut workers = AgentContacts::new();
     workers.test_grid_mode(true);
+    workers.test_component_mode(components);
     let mut serial = Vec::new();
     let mut parallel = Vec::new();
     let mut largest = 0;
@@ -36,7 +38,7 @@ fn run(agents: usize) {
         let solve = |solver: &mut AgentContacts| {
             let mut end: Vec<_> = world.contact_agents.iter().map(|a| a.proposed).collect();
             let start = Instant::now();
-            let report = solver.resolve(&world.physics, &world.contact_agents, &mut end);
+            let report = solver.resolve_game(&world.physics, &world.contact_agents, &mut end);
             (start.elapsed().as_secs_f64() * 1000., report, end)
         };
         let (a, b) = if tick % 2 == 0 {
@@ -55,6 +57,11 @@ fn run(agents: usize) {
             );
         }
         let (count, bytes) = reference.test_grid_equivalence(&workers);
+        let count = if components {
+            workers.test_group_count()
+        } else {
+            count
+        };
         assert!(bytes <= 17 * 1024 * 1024);
         scratch = scratch.max(bytes);
         ranges = ranges.max(count);
@@ -84,6 +91,14 @@ fn run(agents: usize) {
 #[ignore = "requires GWE_ROOT and factory, exact pair-order and position replay"]
 fn real_factory_grid_ab_ba() {
     for n in [256, 1024, 2048, 4096, 10_000] {
-        run(n);
+        run(n, false);
+    }
+}
+
+#[test]
+#[ignore = "requires GWE_ROOT and factory, exact contact component replay"]
+fn real_factory_components_ab_ba() {
+    for n in [256, 4096, 10_000] {
+        run(n, true);
     }
 }

@@ -281,7 +281,7 @@ mod tests {
         world: &RapierPhysicsWorld,
     ) -> (ContactReport, Vec<[u32; 3]>) {
         let mut end: Vec<_> = input.iter().map(|a| a.proposed).collect();
-        let report = solver.resolve(world, input, &mut end);
+        let report = solver.resolve_game(world, input, &mut end);
         (
             report,
             end.iter()
@@ -312,8 +312,10 @@ mod tests {
                 .unwrap();
             let mut reference = AgentContacts::new();
             reference.workers.mode = Mode::Serial;
+            reference.test_component_mode(false);
             let mut actual = AgentContacts::new();
             actual.workers.mode = Mode::Parallel;
+            actual.test_component_mode(true);
             for input in &cases {
                 let serial = solve(&mut reference, input, &world);
                 let result = pool.install(|| solve(&mut actual, input, &world));

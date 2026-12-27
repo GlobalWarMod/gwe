@@ -71,6 +71,8 @@ use gwe_physics::{CharacterId, PhysicsWorld, Vec3};
 
 #[path = "contact_candidates.rs"]
 mod candidates;
+#[path = "contact_components.rs"]
+mod components;
 
 /// Capsule radius of a simulated human NPC (metres).
 pub const AGENT_RADIUS: f32 = 0.35;
@@ -290,6 +292,7 @@ pub struct ContactScratchStats {
 #[derive(Default)]
 pub struct AgentContacts {
     workers: candidates::Workers,
+    components: components::Components,
     /// Agent indices sorted by the logical identity `(id, generation, agent)`.
     order: Vec<u32>,
     /// Position of an agent index in [`Self::order`].
@@ -352,6 +355,31 @@ impl AgentContacts {
         agents: &[ContactAgent],
         positions: &mut [Vec3],
     ) -> ContactReport {
+        let mut report = self.collect_pairs(agents, positions);
+        if !self.watch.is_empty() {
+            self.serial_passes(physics, agents, positions, &mut report);
+        }
+        report
+    }
+
+    /// The game uses a shared, immutable physics scene during this phase.
+    /// Other PhysicsWorld implementations retain their original bounds.
+    pub(crate) fn resolve_game<P: PhysicsWorld + Sync>(
+        &mut self,
+        physics: &P,
+        agents: &[ContactAgent],
+        positions: &mut [Vec3],
+    ) -> ContactReport {
+        let mut report = self.collect_pairs(agents, positions);
+        if !self.watch.is_empty()
+            && !components::solve(self, physics, agents, positions, &mut report)
+        {
+            self.serial_passes(physics, agents, positions, &mut report);
+        }
+        report
+    }
+
+    fn collect_pairs(&mut self, agents: &[ContactAgent], positions: &[Vec3]) -> ContactReport {
         let n = agents.len().min(positions.len());
         let mut report = ContactReport::default();
         #[cfg(test)]
@@ -632,12 +660,103 @@ impl AgentContacts {
             self.watch_extra = extra;
         }
         report.active = self.in_pair.iter().filter(|&&v| v).count() as u64;
-        if self.watch.is_empty() {
-            return report;
-        }
-
         drop(watch);
+        report
+    }
+
+    fn serial_passes<P: PhysicsWorld + ?Sized>(
+        &mut self, physics: &P, agents: &[ContactAgent], positions: &mut [Vec3], report: &mut ContactReport,
+    ) {
+        let mut pass = Pass {
+            watch: &self.watch,
+            moved: &self.moved,
+            disp: &self.disp,
+            budget: &mut self.budget,
+        };
         let crossing = gwe_profiler::zone!("contacts/crossing");
+        pass.crossing(physics, agents, positions, report);
+        drop(crossing);
+        let project = gwe_profiler::zone!("contacts/project");
+        for iter in 0..MAX_ITERATIONS {
+            let _z = gwe_profiler::tracy_zone!("contacts/iteration");
+            report.iterations = iter + 1;
+            if !pass.project(physics, agents, positions, report) {
+                break;
+            }
+        }
+        drop(project);
+        let _residual = gwe_profiler::zone!("contacts/residual");
+        pass.residual(positions, report);
+    }
+
+    /// Snapshot of the reusable scratch after the last [`Self::resolve`] (plan
+    /// 62 §5 D3): active/retained grid cells, `watch` length and capacity, the
+    /// largest watched-pair component and the neighbour distribution.
+    pub fn scratch_stats(&self) -> ContactScratchStats {
+        let mut stats = ContactScratchStats {
+            stored_cells: self.cells.len(),
+            watch_len: self.watch.len(),
+            watch_capacity: self.watch.capacity(),
+            ..ContactScratchStats::default()
+        };
+        for bucket in self.cells.values() {
+            if !bucket.is_empty() {
+                stats.active_cells += 1;
+            }
+            stats.bucket_capacity += bucket.capacity();
+        }
+        let n = self.moved.len();
+        let mut degree = vec![0usize; n];
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(parent: &mut [usize], mut node: usize) -> usize {
+            while parent[node] != node {
+                parent[node] = parent[parent[node]];
+                node = parent[node];
+            }
+            node
+        }
+        for &(i, j) in &self.watch {
+            let (a, b) = (i as usize, j as usize);
+            if a >= n || b >= n {
+                continue;
+            }
+            degree[a] += 1;
+            degree[b] += 1;
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            if ra != rb {
+                parent[ra] = rb;
+            }
+        }
+        let mut component = vec![0usize; n];
+        for node in 0..n {
+            let root = find(&mut parent, node);
+            component[root] += 1;
+            if component[root] > stats.max_component {
+                stats.max_component = component[root];
+            }
+        }
+        stats.max_neighbors = degree.iter().copied().max().unwrap_or(0);
+        stats.neighbor_histogram = vec![0usize; stats.max_neighbors + 1];
+        for count in degree {
+            stats.neighbor_histogram[count] += 1;
+        }
+        stats
+    }
+}
+
+/// Same pair operations for the serial solver and for each disjoint group.
+/// The solver owns positions and allowances, the physics scene is read-only.
+struct Pass<'a> {
+    watch: &'a [(u32,u32)],
+    moved: &'a [bool],
+    disp: &'a [Vec3],
+    budget: &'a mut [f32],
+}
+
+impl Pass<'_> {
+    fn crossing<P: PhysicsWorld + ?Sized>(
+        &mut self, physics: &P, agents: &[ContactAgent], positions: &mut [Vec3], report: &mut ContactReport,
+    ) {
         // --- 4) crossing pairs: stop both sides at first contact time ---------------------
         let watch_len = self.watch.len();
         for w in 0..watch_len {
@@ -728,125 +847,120 @@ impl AgentContacts {
                 report.crossing += 1;
             }
         }
+    }
 
-        drop(crossing);
-        let project = gwe_profiler::zone!("contacts/project");
-        // --- 5) position-based separation in stable pair order ---------------------------
-        for iter in 0..MAX_ITERATIONS {
-            let _z = gwe_profiler::tracy_zone!("contacts/iteration");
-            let mut changed = false;
-            for w in 0..watch_len {
-                let (i, j) = self.watch[w];
-                let (ii, jj) = (i as usize, j as usize);
-                let pa = positions[ii];
-                let pb = positions[jj];
-                let dy = ((pa.y - pb.y).abs() - 2.0 * AGENT_HALF_HEIGHT).max(0.0);
-                if dy >= MIN_SEPARATION {
-                    continue;
-                }
-                // Horizontal separation required to reach the capsule distance target.
-                let req_h = (MIN_SEPARATION * MIN_SEPARATION - dy * dy).sqrt();
-                let dx = pa.x - pb.x;
-                let dz = pa.z - pb.z;
-                let dist_h = (dx * dx + dz * dz).sqrt();
-                if dist_h >= req_h - PENETRATION_EPS {
-                    continue;
-                }
-                let pen = req_h - dist_h;
-                let (nx, nz) = if dist_h > 1.0e-4 {
-                    (dx / dist_h, dz / dist_h)
+    fn project<P: PhysicsWorld + ?Sized>(
+        &mut self, physics: &P, agents: &[ContactAgent], positions: &mut [Vec3], report: &mut ContactReport,
+    ) -> bool {
+        let mut changed = false;
+        for w in 0..self.watch.len() {
+            let (i, j) = self.watch[w];
+            let (ii, jj) = (i as usize, j as usize);
+            let pa = positions[ii];
+            let pb = positions[jj];
+            let dy = ((pa.y - pb.y).abs() - 2.0 * AGENT_HALF_HEIGHT).max(0.0);
+            if dy >= MIN_SEPARATION {
+                continue;
+            }
+            // Horizontal separation required to reach the capsule distance target.
+            let req_h = (MIN_SEPARATION * MIN_SEPARATION - dy * dy).sqrt();
+            let dx = pa.x - pb.x;
+            let dz = pa.z - pb.z;
+            let dist_h = (dx * dx + dz * dz).sqrt();
+            if dist_h >= req_h - PENETRATION_EPS {
+                continue;
+            }
+            let pen = req_h - dist_h;
+            let (nx, nz) = if dist_h > 1.0e-4 {
+                (dx / dist_h, dz / dist_h)
+            } else {
+                coincident_normal(&agents[ii], &agents[jj])
+            };
+            let (wi, wj) = self.shares(ii, jj, nx, nz);
+            if wi == 0.0 && wj == 0.0 {
+                continue;
+            }
+            let share_i = pen * wi;
+            let share_j = pen * wj;
+            let mut rem = pen;
+            let mut i_failed = false;
+            if share_i > 0.0 {
+                if Self::try_shift(
+                    physics,
+                    positions,
+                    self.budget,
+                    ii,
+                    nx * share_i,
+                    nz * share_i,
+                    report,
+                ) {
+                    rem -= share_i;
+                    changed = true;
                 } else {
-                    coincident_normal(&agents[ii], &agents[jj])
-                };
-                let (wi, wj) = self.shares(ii, jj, nx, nz);
-                if wi == 0.0 && wj == 0.0 {
-                    continue;
-                }
-                let share_i = pen * wi;
-                let share_j = pen * wj;
-                let mut rem = pen;
-                let mut i_failed = false;
-                if share_i > 0.0 {
-                    if Self::try_shift(
-                        physics,
-                        positions,
-                        &mut self.budget,
-                        ii,
-                        nx * share_i,
-                        nz * share_i,
-                        &mut report,
-                    ) {
-                        rem -= share_i;
-                        changed = true;
-                    } else {
-                        i_failed = true;
-                    }
-                }
-                // `j` takes its own share plus whatever `i` could not shift: a
-                // wall-blocked or over-budget side hands the rest over. A stationary
-                // side never takes a shift (a queue or a wall is not pushed).
-                if rem > 0.0 && self.moved[jj] {
-                    if Self::try_shift(
-                        physics,
-                        positions,
-                        &mut self.budget,
-                        jj,
-                        -nx * rem,
-                        -nz * rem,
-                        &mut report,
-                    ) {
-                        changed = true;
-                    } else {
-                        // `j` refused the whole amount: let it take at least its own
-                        // share (a full-take shift can touch a wall the smaller one
-                        // clears) ...
-                        if share_i > 0.0
-                            && share_j > 0.0
-                            && share_j + PENETRATION_EPS < rem
-                            && Self::try_shift(
-                                physics,
-                                positions,
-                                &mut self.budget,
-                                jj,
-                                -nx * share_j,
-                                -nz * share_j,
-                                &mut report,
-                            )
-                        {
-                            rem -= share_j;
-                            changed = true;
-                        }
-                        // ... and hand the refused part to `i`: a mover that yielded by
-                        // identity priority may still take it when `j` is pinned
-                        // against a wall (a stationary side holds its ground).
-                        if rem > 0.0
-                            && !i_failed
-                            && self.moved[ii]
-                            && Self::try_shift(
-                                physics,
-                                positions,
-                                &mut self.budget,
-                                ii,
-                                nx * rem,
-                                nz * rem,
-                                &mut report,
-                            )
-                        {
-                            changed = true;
-                        }
-                    }
+                    i_failed = true;
                 }
             }
-            report.iterations = iter + 1;
-            if !changed {
-                break;
+            // `j` takes its own share plus whatever `i` could not shift: a
+            // wall-blocked or over-budget side hands the rest over. A stationary
+            // side never takes a shift (a queue or a wall is not pushed).
+            if rem > 0.0 && self.moved[jj] {
+                if Self::try_shift(
+                    physics,
+                    positions,
+                    self.budget,
+                    jj,
+                    -nx * rem,
+                    -nz * rem,
+                    report,
+                ) {
+                    changed = true;
+                } else {
+                    // `j` refused the whole amount: let it take at least its own
+                    // share (a full-take shift can touch a wall the smaller one
+                    // clears) ...
+                    if share_i > 0.0
+                        && share_j > 0.0
+                        && share_j + PENETRATION_EPS < rem
+                        && Self::try_shift(
+                            physics,
+                            positions,
+                            self.budget,
+                            jj,
+                            -nx * share_j,
+                            -nz * share_j,
+                            report,
+                        )
+                    {
+                        rem -= share_j;
+                        changed = true;
+                    }
+                    // ... and hand the refused part to `i`: a mover that yielded by
+                    // identity priority may still take it when `j` is pinned
+                    // against a wall (a stationary side holds its ground).
+                    if rem > 0.0
+                        && !i_failed
+                        && self.moved[ii]
+                        && Self::try_shift(
+                            physics,
+                            positions,
+                            self.budget,
+                            ii,
+                            nx * rem,
+                            nz * rem,
+                            report,
+                        )
+                    {
+                        changed = true;
+                    }
+                }
             }
         }
+        changed
+    }
 
-        drop(project);
-        let _residual = gwe_profiler::zone!("contacts/residual");
+    fn residual(&self, positions: &[Vec3], report: &mut ContactReport) {
         // --- 6) residual diagnostics -----------------------------------------------------
-        for w in 0..watch_len {
+        for w in 0..self.watch.len() {
             let (i, j) = self.watch[w];
             let dist = capsule_distance(positions[i as usize], positions[j as usize]);
             if dist < MIN_SEPARATION {
@@ -859,61 +973,6 @@ impl AgentContacts {
                 }
             }
         }
-        report
-    }
-
-    /// Snapshot of the reusable scratch after the last [`Self::resolve`] (plan
-    /// 62 §5 D3): active/retained grid cells, `watch` length and capacity, the
-    /// largest watched-pair component and the neighbour distribution.
-    pub fn scratch_stats(&self) -> ContactScratchStats {
-        let mut stats = ContactScratchStats {
-            stored_cells: self.cells.len(),
-            watch_len: self.watch.len(),
-            watch_capacity: self.watch.capacity(),
-            ..ContactScratchStats::default()
-        };
-        for bucket in self.cells.values() {
-            if !bucket.is_empty() {
-                stats.active_cells += 1;
-            }
-            stats.bucket_capacity += bucket.capacity();
-        }
-        let n = self.moved.len();
-        let mut degree = vec![0usize; n];
-        let mut parent: Vec<usize> = (0..n).collect();
-        fn find(parent: &mut [usize], mut node: usize) -> usize {
-            while parent[node] != node {
-                parent[node] = parent[parent[node]];
-                node = parent[node];
-            }
-            node
-        }
-        for &(i, j) in &self.watch {
-            let (a, b) = (i as usize, j as usize);
-            if a >= n || b >= n {
-                continue;
-            }
-            degree[a] += 1;
-            degree[b] += 1;
-            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-            if ra != rb {
-                parent[ra] = rb;
-            }
-        }
-        let mut component = vec![0usize; n];
-        for node in 0..n {
-            let root = find(&mut parent, node);
-            component[root] += 1;
-            if component[root] > stats.max_component {
-                stats.max_component = component[root];
-            }
-        }
-        stats.max_neighbors = degree.iter().copied().max().unwrap_or(0);
-        stats.neighbor_histogram = vec![0usize; stats.max_neighbors + 1];
-        for count in degree {
-            stats.neighbor_histogram[count] += 1;
-        }
-        stats
     }
 
     /// Correction shares `(w_i, w_j)` of a pair with contact normal `n` pointing from

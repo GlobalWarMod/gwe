@@ -3733,7 +3733,7 @@ impl WorldSim {
         let collect_ns = frame_t0.elapsed().as_nanos() as u64;
         let t = Instant::now();
         let resolve = gwe_profiler::zone!("sim/contacts/resolve");
-        let report = self.contacts.resolve(
+        let report = self.contacts.resolve_game(
             &self.physics,
             &self.contact_agents,
             &mut self.contact_positions,

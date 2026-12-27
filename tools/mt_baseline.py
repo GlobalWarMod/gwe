@@ -172,6 +172,8 @@ def run(args):
             cmd += ["--metrics-out", str(metrics)]
         manifest = {**inputs, "run_id": f"{dest.name}/{folder.name}", "role": "graphical-headless",
                     "argv": cmd, "threads_requested": args.threads,
+                    "contact_search": env.get("GWE_MT_CONTACTS", "auto"),
+                    "contact_projection": env.get("GWE_MT_PROJECTION", "auto"),
                     "host": platform.platform(), "cpu": platform.processor(), "logical": os.cpu_count(),
                     "conditions": args.conditions, "start_unix": time.time(), "status": "incomplete"}
         write(folder / "manifest.json", manifest)
