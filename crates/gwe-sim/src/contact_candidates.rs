@@ -1,0 +1,406 @@
+//! MT3.1. Read-only grid search. No physics queries or positional writes
+//! until all ranges have completed and their results have been committed.
+use super::*;
+use rayon::prelude::*;
+
+const MAX_RANGES: usize = 32;
+const MAX_AGENTS: usize = 32_768;
+const MAX_PAIRS_PER_RANGE: usize = 16_384;
+const MIN_RANGE: usize = 256;
+const AUTO_MIN: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Serial,
+    Parallel,
+    Auto,
+}
+
+impl Default for Mode {
+    fn default() -> Self {
+        match std::env::var("GWE_MT_CONTACTS").as_deref() {
+            Ok("parallel") => Self::Parallel,
+            Ok("serial") => Self::Serial,
+            Ok("auto") | Err(std::env::VarError::NotPresent) => Self::Auto,
+            _ => {
+                eprintln!("Invalid GWE_MT_CONTACTS (auto, parallel, serial), using serial");
+                Self::Serial
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Workers {
+    mode: Mode,
+    blocks: Vec<Block>,
+    #[cfg(test)]
+    pub(super) forced_limit: Option<usize>,
+    #[cfg(test)]
+    pub(super) last_ranges: usize,
+}
+
+// All allocations below are retained between ticks. At the hard limits the
+// three per-agent arrays take 9 MiB across *all* ranges, the two ordered lists
+// at most 8 MiB together. The final watch lists are owned by the serial solver.
+// No per-candidate atomic counters and no N² matrix.
+#[derive(Default)]
+struct Block {
+    stamps: Vec<u32>,
+    allowance: Vec<f32>,
+    active: Vec<bool>,
+    watch: Vec<(u32, u32)>,
+    extra: Vec<(u32, u32)>,
+    report: ContactReport,
+}
+
+struct Grid<'a> {
+    cells: &'a CellMap,
+    rank: &'a [u32],
+    valid: &'a [bool],
+    long: &'a [bool],
+    disp: &'a [Vec3],
+    agents: &'a [ContactAgent],
+    positions: &'a [Vec3],
+}
+
+fn prepare<T: Copy>(values: &mut Vec<T>, n: usize, empty: T) -> bool {
+    values.clear();
+    if values.try_reserve_exact(n).is_err() {
+        return false;
+    }
+    values.resize(n, empty);
+    true
+}
+
+impl Block {
+    fn search(&mut self, grid: &Grid<'_>, order: &[u32], limit: usize) -> bool {
+        let _worker = gwe_profiler::tracy_zone!(rayon, "worker/contacts/candidates");
+        let n = grid.rank.len();
+        self.report = ContactReport::default();
+        self.watch.clear();
+        self.extra.clear();
+        if !prepare(&mut self.stamps, n, 0)
+            || !prepare(&mut self.allowance, n, 0.)
+            || !prepare(&mut self.active, n, false)
+            || self.watch.try_reserve_exact(limit).is_err()
+            || self.extra.try_reserve_exact(limit).is_err()
+        {
+            return false;
+        }
+        // Every source occurs exactly once. Its slot + 1 is a nonzero,
+        // collision-free stamp within this pass, bounded by MAX_AGENTS.
+        for &i in order {
+            let idx = i as usize;
+            if !grid.valid[idx] || grid.long[idx] {
+                continue;
+            }
+            let old = grid.agents[idx].old;
+            let new = grid.positions[idx];
+            let (x0, x1) = cell_range(old.x.min(new.x) - GRID_REACH, old.x.max(new.x) + GRID_REACH);
+            let (z0, z1) = cell_range(old.z.min(new.z) - GRID_REACH, old.z.max(new.z) + GRID_REACH);
+            for x in x0..=x1 {
+                for z in z0..=z1 {
+                    let Some(bucket) = grid.cells.get(&cell_key(x, z)) else {
+                        continue;
+                    };
+                    for &j in bucket {
+                        let other = j as usize;
+                        if grid.rank[other] <= grid.rank[idx] || self.stamps[other] == i + 1 {
+                            continue;
+                        }
+                        self.stamps[other] = i + 1;
+                        // Both lists are bounded before the rule can push.
+                        if self.watch.len() == limit || self.extra.len() == limit {
+                            return false;
+                        }
+                        evaluate_pair(
+                            i,
+                            j,
+                            grid.agents,
+                            grid.positions,
+                            grid.disp,
+                            &mut self.allowance,
+                            &mut self.active,
+                            &mut self.watch,
+                            &mut self.extra,
+                            &mut self.report,
+                        );
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+fn range_count(mode: Mode, n: usize, width: usize) -> usize {
+    if mode == Mode::Serial
+        || n < 2
+        || n > MAX_AGENTS
+        || width < 2
+        || (mode == Mode::Auto && n < AUTO_MIN)
+    {
+        return 0;
+    }
+    let ranges = (width.min(MAX_RANGES) * 2).min(MAX_RANGES);
+    ranges.min(if mode == Mode::Auto { n / MIN_RANGE } else { n })
+}
+
+/// Returns false without touching any output on scratch exhaustion. The
+/// caller then runs the original scan, including its long-move fallback.
+pub(super) fn parallel_grid(
+    solver: &mut AgentContacts,
+    agents: &[ContactAgent],
+    positions: &[Vec3],
+    report: &mut ContactReport,
+) -> bool {
+    let workers = &mut solver.workers;
+    let n = solver.order.len();
+    if workers.mode == Mode::Serial
+        || n < 2
+        || n > MAX_AGENTS
+        || (workers.mode == Mode::Auto && n < AUTO_MIN)
+    {
+        return false;
+    }
+    let ranges = range_count(workers.mode, n, rayon::current_num_threads());
+    if ranges < 2 {
+        return false;
+    }
+
+    let grid = Grid {
+        cells: &solver.cells,
+        rank: &solver.rank,
+        valid: &solver.valid,
+        long: &solver.in_long,
+        disp: &solver.disp,
+        agents,
+        positions,
+    };
+    let order = &solver.order;
+    let limit = MAX_PAIRS_PER_RANGE;
+    #[cfg(test)]
+    let limit = workers.forced_limit.unwrap_or(limit);
+    if workers.blocks.len() < ranges {
+        if workers
+            .blocks
+            .try_reserve_exact(ranges - workers.blocks.len())
+            .is_err()
+        {
+            let _fallback = gwe_profiler::zone!("contacts/grid_fallback");
+            gwe_profiler::plot("contacts/fallback", 1.0);
+            return false;
+        }
+        workers.blocks.resize_with(ranges, Block::default);
+    }
+    let blocks = &mut workers.blocks[..ranges];
+    let search = gwe_profiler::zone!("contacts/grid_search");
+    let ok = blocks
+        .par_iter_mut()
+        .enumerate()
+        .all(|(r, b)| b.search(&grid, &order[n * r / ranges..n * (r + 1) / ranges], limit));
+    drop(search);
+    let watch = blocks.iter().map(|b| b.watch.len()).sum::<usize>();
+    let extra = blocks.iter().map(|b| b.extra.len()).sum::<usize>();
+    if !ok
+        || solver.watch.try_reserve_exact(watch).is_err()
+        || solver.watch_extra.try_reserve_exact(extra).is_err()
+    {
+        let _fallback = gwe_profiler::zone!("contacts/grid_fallback");
+        gwe_profiler::plot("contacts/fallback", 1.0);
+        return false;
+    }
+    #[cfg(test)]
+    {
+        workers.last_ranges = ranges;
+    }
+    gwe_profiler::plot("contacts/fallback", 0.0);
+    gwe_profiler::plot("contacts/ranges", ranges as f64);
+    let _merge = gwe_profiler::zone!("contacts/merge");
+    // Ordered concatenation preserves first-seen grid order across ranges.
+    // Extra pairs stay separate until the serial fallback and budgets are done.
+    for block in blocks {
+        report.candidates += block.report.candidates;
+        report.colliding += block.report.colliding;
+        report.max_pen_before = report.max_pen_before.max(block.report.max_pen_before);
+        for (dst, &value) in solver.allowance.iter_mut().zip(&block.allowance) {
+            *dst = dst.max(value);
+        }
+        for (dst, &active) in solver.in_pair.iter_mut().zip(&block.active) {
+            *dst |= active;
+        }
+        solver.watch.extend_from_slice(&block.watch);
+        solver.watch_extra.extend_from_slice(&block.extra);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gwe_physics::{BodyDesc, ColliderShape};
+    use gwe_physics_rapier::RapierPhysicsWorld;
+
+    fn world() -> RapierPhysicsWorld {
+        let mut world = RapierPhysicsWorld::new();
+        for (center, half) in [
+            (Vec3::new(0., -0.5, 0.), Vec3::new(120., 0.5, 120.)),
+            (Vec3::new(3., 1., 0.), Vec3::new(0.1, 1., 1.5)),
+        ] {
+            world
+                .add_body(
+                    &BodyDesc::static_body(ColliderShape::cuboid(half.x, half.y, half.z))
+                        .at(center),
+                )
+                .unwrap();
+        }
+        world.step(1. / 60.);
+        world
+    }
+
+    fn scene(n: usize, spacing: f32) -> Vec<ContactAgent> {
+        (0..n)
+            .map(|k| {
+                let old = Vec3::new((k % 41) as f32 * spacing, 0.92, (k / 41) as f32 * spacing);
+                ContactAgent {
+                    agent: k,
+                    id: (k * 73 % n) as u32,
+                    generation: (k % 7) as u32,
+                    character: CharacterId(k as u32),
+                    old,
+                    proposed: old + Vec3::new(if k % 3 == 0 { 0.17 } else { -0.03 }, 0., 0.01),
+                }
+            })
+            .collect()
+    }
+
+    fn solve(
+        solver: &mut AgentContacts,
+        input: &[ContactAgent],
+        world: &RapierPhysicsWorld,
+    ) -> (ContactReport, Vec<[u32; 3]>) {
+        let mut end: Vec<_> = input.iter().map(|a| a.proposed).collect();
+        let report = solver.resolve(world, input, &mut end);
+        (
+            report,
+            end.iter()
+                .map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn stable_watch_order_and_positions_across_widths_and_reused_scratch() {
+        let world = world();
+        let mut cases = Vec::new();
+        let mut mixed = scene(317, 0.53);
+        mixed[4].proposed.x += 12000.;
+        mixed[21].proposed.z -= 12000.;
+        mixed[30].proposed.x = f32::NAN;
+        mixed[34].old.y += 15.;
+        mixed[34].proposed.y += 15.;
+        cases.push(mixed.clone());
+        mixed.reverse();
+        cases.push(mixed);
+        cases.push(scene(2049, 0.93));
+        cases.push(scene(43, 0.23));
+        for width in [1, 2, 4, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(width)
+                .build()
+                .unwrap();
+            let mut reference = AgentContacts::new();
+            reference.workers.mode = Mode::Serial;
+            let mut actual = AgentContacts::new();
+            actual.workers.mode = Mode::Parallel;
+            for input in &cases {
+                let serial = solve(&mut reference, input, &world);
+                let result = pool.install(|| solve(&mut actual, input, &world));
+                assert_eq!(actual.workers.last_ranges > 0, width > 1);
+                assert_eq!(serial, result);
+                assert_eq!(reference.watch, actual.watch);
+                assert_eq!(reference.allowance, actual.allowance);
+                assert_eq!(reference.in_pair, actual.in_pair);
+                assert_eq!(reference.budget, actual.budget);
+                let mut unique = std::collections::BTreeSet::new();
+                for &(i, j) in &actual.watch {
+                    assert!(actual.rank[i as usize] < actual.rank[j as usize]);
+                    assert!(unique.insert((i, j)));
+                }
+            }
+            solve(&mut actual, &[], &world);
+            let cleared = actual.scratch_stats();
+            assert_eq!((cleared.active_cells, cleared.watch_len), (0, 0));
+            assert_eq!(actual.workers.last_ranges, 0);
+        }
+    }
+
+    #[test]
+    fn aborted_ranges_restart_before_any_output_is_committed() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let world = world();
+        let input = scene(117, 0.31);
+        let mut reference = AgentContacts::new();
+        reference.workers.mode = Mode::Serial;
+        let expected = solve(&mut reference, &input, &world);
+        let mut actual = AgentContacts::new();
+        actual.workers.mode = Mode::Parallel;
+        actual.workers.forced_limit = Some(8);
+        let replay = pool.install(|| solve(&mut actual, &input, &world));
+        assert_eq!(actual.workers.last_ranges, 0);
+        assert_eq!(replay, expected);
+        assert_eq!(reference.watch, actual.watch);
+        actual.workers.forced_limit = None;
+        assert_eq!(
+            pool.install(|| solve(&mut actual, &input, &world)),
+            expected
+        );
+        assert!(actual.workers.last_ranges > 0);
+    }
+
+    #[test]
+    fn auto_and_hard_limits() {
+        assert_eq!(range_count(Mode::Auto, AUTO_MIN - 1, 24), 0);
+        assert_eq!(range_count(Mode::Auto, AUTO_MIN, 24), AUTO_MIN / MIN_RANGE);
+        assert_eq!(range_count(Mode::Parallel, MAX_AGENTS + 1, 24), 0);
+        assert_eq!(
+            range_count(Mode::Parallel, MAX_AGENTS, usize::MAX),
+            MAX_RANGES
+        );
+        assert_eq!(range_count(Mode::Serial, 10000, 24), 0);
+    }
+}
+
+#[cfg(test)]
+impl AgentContacts {
+    pub(crate) fn test_grid_mode(&mut self, parallel: bool) {
+        self.workers.mode = if parallel {
+            Mode::Parallel
+        } else {
+            Mode::Serial
+        };
+    }
+
+    pub(crate) fn test_grid_equivalence(&self, other: &Self) -> (usize, usize) {
+        assert_eq!(self.watch, other.watch);
+        assert_eq!(self.in_pair, other.in_pair);
+        assert_eq!(self.allowance, other.allowance);
+        assert_eq!(self.budget, other.budget);
+        let bytes = other
+            .workers
+            .blocks
+            .iter()
+            .map(|b| {
+                b.stamps.capacity() * 4
+                    + b.allowance.capacity() * 4
+                    + b.active.capacity()
+                    + (b.watch.capacity() + b.extra.capacity()) * 8
+            })
+            .sum();
+        (other.workers.last_ranges, bytes)
+    }
+}

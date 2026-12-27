@@ -69,6 +69,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use gwe_physics::{CharacterId, PhysicsWorld, Vec3};
 
+#[path = "contact_candidates.rs"]
+mod candidates;
+
 /// Capsule radius of a simulated human NPC (metres).
 pub const AGENT_RADIUS: f32 = 0.35;
 /// Capsule half height (cylinder half-length) of a 1.8 m human capsule.
@@ -286,6 +289,7 @@ pub struct ContactScratchStats {
 /// once warm).
 #[derive(Default)]
 pub struct AgentContacts {
+    workers: candidates::Workers,
     /// Agent indices sorted by the logical identity `(id, generation, agent)`.
     order: Vec<u32>,
     /// Position of an agent index in [`Self::order`].
@@ -350,6 +354,10 @@ impl AgentContacts {
     ) -> ContactReport {
         let n = agents.len().min(positions.len());
         let mut report = ContactReport::default();
+        #[cfg(test)]
+        {
+            self.workers.last_ranges = 0;
+        }
 
         let motion = gwe_profiler::zone!("contacts/motion");
         // --- 1) motion flags and displacements (idle tick exits here) ------------------
@@ -386,6 +394,13 @@ impl AgentContacts {
         }
         // An idle tick has nothing to resolve: no sort, no grid, no queries (~zero cost).
         if report.moved == 0 {
+            self.watch.clear();
+            self.watch_extra.clear();
+            for key in self.used_cells.drain(..) {
+                if let Some(bucket) = self.cells.get_mut(&key) {
+                    bucket.clear();
+                }
+            }
             return report;
         }
 
@@ -494,7 +509,12 @@ impl AgentContacts {
         let pairs = gwe_profiler::zone!("contacts/candidates");
         // --- 3) candidate pairs in stable identity order ---------------------------------
         // Grid pairs (both agents have small swept rectangles).
-        for &i in &self.order {
+        let serial = if candidates::parallel_grid(self, agents, positions, &mut report) {
+            &[][..]
+        } else {
+            self.order.as_slice()
+        };
+        for &i in serial {
             let idx = i as usize;
             if !self.valid[idx] || self.in_long[idx] {
                 continue;
@@ -1081,6 +1101,43 @@ fn evaluate_pair(
     report.candidates += 1;
     in_pair[idx] = true;
     in_pair[jj] = true;
+    let Some((d0, min_dist)) = pair_distances(idx, jj, agents, positions, disp) else {
+        return;
+    };
+    if d0 < MIN_SEPARATION {
+        let need = MIN_SEPARATION - d0;
+        if need > allowance[idx] {
+            allowance[idx] = need;
+        }
+        if need > allowance[jj] {
+            allowance[jj] = need;
+        }
+    }
+    if min_dist < MIN_SEPARATION {
+        report.colliding += 1;
+        let pen = MIN_SEPARATION - min_dist;
+        if pen > report.max_pen_before {
+            report.max_pen_before = pen;
+        }
+    }
+    if min_dist < MIN_SEPARATION + MAX_CORRECTION_M {
+        watch.push((i, j));
+    } else if capsule_distance(positions[idx], positions[jj]) < MIN_SEPARATION + 2.0 * MAX_CORRECTION_M {
+        // D3: two independent corrections can bring a clear pair into contact.
+        // Recheck after merging the actual per-agent allowances of both sides.
+        watch_extra.push((i, j));
+    }
+}
+
+/// Pure geometry query. Different floors still count as broad-phase pairs.
+#[inline]
+fn pair_distances(
+    idx: usize,
+    jj: usize,
+    agents: &[ContactAgent],
+    positions: &[Vec3],
+    disp: &[Vec3],
+) -> Option<(f32, f32)> {
     let a = &agents[idx];
     let b = &agents[jj];
     let a_old = a.old;
@@ -1093,41 +1150,11 @@ fn evaluate_pair(
     let b_lo = b.old.y.min(b_new.y) - (AGENT_HALF_HEIGHT + AGENT_RADIUS);
     let b_hi = b.old.y.max(b_new.y) + (AGENT_HALF_HEIGHT + AGENT_RADIUS);
     if a_hi < b_lo || b_hi < a_lo {
-        return;
+        return None;
     }
     let d0 = capsule_distance(a_old, b.old);
-    if d0 < MIN_SEPARATION {
-        let need = MIN_SEPARATION - d0;
-        if need > allowance[idx] {
-            allowance[idx] = need;
-        }
-        if need > allowance[jj] {
-            allowance[jj] = need;
-        }
-    }
     let (min_dist, _t) = swept_min_distance(a_old, disp[idx], b.old, disp[jj]);
-    if min_dist < MIN_SEPARATION {
-        report.colliding += 1;
-        let pen = MIN_SEPARATION - min_dist;
-        if pen > report.max_pen_before {
-            report.max_pen_before = pen;
-        }
-    }
-    // Pairs that are clear now but within one correction budget of each other
-    // are watched too: a nearby projection may push a third capsule into
-    // contact.
-    if min_dist < MIN_SEPARATION + MAX_CORRECTION_M {
-        watch.push((i, j));
-    } else if capsule_distance(a_new, b_new) < MIN_SEPARATION + 2.0 * MAX_CORRECTION_M {
-        // Plan 62 §5 D3: the pair is not close along its own requested motion,
-        // but each side may still be shifted by up to its per-tick correction
-        // budget during the projections, so other agents' corrections can press
-        // the two together. Kept as a candidate here; it joins `watch` only if
-        // the actual per-agent budgets (computed after the candidate pass) can
-        // still bring them into contact. Without this a pair pressed together
-        // by other corrections was neither resolved nor reported as residual.
-        watch_extra.push((i, j));
-    }
+    Some((d0, min_dist))
 }
 
 /// Distance between the volumes of two upright capsules at `a` and `b`.

@@ -7253,6 +7253,10 @@ pub use workload::{Workload, MOVE_EPSILON_M};
 use workload::BitSet;
 
 #[cfg(test)]
+#[path = "mt3_factory.rs"]
+mod mt3_factory;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;

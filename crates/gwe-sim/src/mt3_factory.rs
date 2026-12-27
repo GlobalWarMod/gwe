@@ -1,0 +1,89 @@
+//! Same-tick AB/BA replay of the actual inputs delivered by the player-world
+//! simulation. Both searches run against the same immutable scene, including
+//! real wall and ground queries. No synthetic replacement if factory is missing.
+use super::*;
+use crate::agent_contacts::AgentContacts;
+
+fn run(agents: usize) {
+    let mut world = WorldSim::new(&SimConfig {
+        root: std::env::var("GWE_ROOT").expect("GWE_ROOT is required"),
+        level: "factory".into(),
+        agents,
+        combat: true,
+        hz: 60,
+        nav_budget_us: 0,
+        plan_budget_us: 0,
+        ..Default::default()
+    })
+    .expect("factory world");
+    let mut reference = AgentContacts::new();
+    reference.test_grid_mode(false);
+    let mut workers = AgentContacts::new();
+    workers.test_grid_mode(true);
+    let mut serial = Vec::new();
+    let mut parallel = Vec::new();
+    let mut largest = 0;
+    let mut scratch = 0;
+    let mut ranges = 0;
+    let mut sampled = 0;
+    let ticks = std::env::var("GWE_MT_TEST_TICKS").map_or(96, |v| v.parse::<usize>().unwrap());
+    assert!(ticks >= 24);
+    for tick in 1..=ticks {
+        world.tick();
+        if world.contact_agents.is_empty() || world.contact_last.moved == 0 {
+            continue;
+        }
+        let solve = |solver: &mut AgentContacts| {
+            let mut end: Vec<_> = world.contact_agents.iter().map(|a| a.proposed).collect();
+            let start = Instant::now();
+            let report = solver.resolve(&world.physics, &world.contact_agents, &mut end);
+            (start.elapsed().as_secs_f64() * 1000., report, end)
+        };
+        let (a, b) = if tick % 2 == 0 {
+            (solve(&mut reference), solve(&mut workers))
+        } else {
+            let b = solve(&mut workers);
+            (solve(&mut reference), b)
+        };
+        assert_eq!(a.1, b.1, "report at tick {tick}");
+        assert_eq!(a.1, world.contact_last, "live report at tick {tick}");
+        for (i, (x, y)) in a.2.iter().zip(b.2.iter()).enumerate() {
+            assert_eq!(
+                x.to_array().map(f32::to_bits),
+                y.to_array().map(f32::to_bits),
+                "position at tick {tick} agent {i}"
+            );
+        }
+        let (count, bytes) = reference.test_grid_equivalence(&workers);
+        assert!(bytes <= 17 * 1024 * 1024);
+        scratch = scratch.max(bytes);
+        ranges = ranges.max(count);
+        if count > 0 {
+            sampled += 1;
+        }
+        if tick > 8 {
+            serial.push(a.0);
+            parallel.push(b.0);
+            largest = largest.max(reference.scratch_stats().max_component);
+        }
+    }
+    assert!(serial.len() >= 8);
+    if rayon::current_num_threads() > 1 {
+        assert!(sampled > 0, "parallel route never ran");
+    }
+    fn times(mut numbers: Vec<f64>) -> (f64, f64) {
+        numbers.sort_by(f64::total_cmp);
+        let n = numbers.len();
+        (numbers[(n - 1) / 2], numbers[(95 * n).div_ceil(100) - 1])
+    }
+    println!("MT3 factory n={agents} width={} ranges={ranges} sampled={sampled} scratch={scratch} largest={largest} resolve_ms (p50,p95) serial={:?} parallel={:?}",
+        rayon::current_num_threads(),times(serial),times(parallel));
+}
+
+#[test]
+#[ignore = "requires GWE_ROOT and factory, exact pair-order and position replay"]
+fn real_factory_grid_ab_ba() {
+    for n in [256, 1024, 2048, 4096, 10_000] {
+        run(n);
+    }
+}
