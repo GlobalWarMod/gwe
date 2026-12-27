@@ -1367,3 +1367,127 @@ return -1
         )
     );
 }
+
+#[test]
+fn factory_objects_have_unique_ids_and_working_clsid_methods() {
+    let root = temp_root("l1-ids");
+    write_mod(
+        &root,
+        "l1_mod",
+        r#"
+class "l1_actor"(cse_alife_creature_actor)
+class "l1_item"(cse_alife_item)
+gwe.classes.register("cse_alife_creature_actor", "l1_actor")
+gwe.classes.register("cse_alife_item", "l1_item")
+local mod = {}
+function mod.make_actor(fields) return gwe.classes.create("cse_alife_creature_actor", fields or {}) end
+function mod.make_item(fields) return gwe.classes.create("cse_alife_item", fields or {}) end
+return mod
+"#,
+    );
+    let api = open(&root);
+    api.load_module_vfs("l1_mod", "scripts/l1_mod/main.lua")
+        .expect("load l1_mod");
+    assert_eq!(
+        eval_i64(
+            &api,
+            r#"
+local a = assert(l1_mod.make_actor())
+local b = assert(l1_mod.make_actor())
+local i1 = assert(gwe.classes.instantiate("l1_item", {}))
+local i2 = assert(gwe.classes.instantiate("l1_item", {}))
+local n = 0
+-- unique object ids, never the shared 0
+if a.id ~= nil and a.id ~= 0 and b.id ~= nil and b.id ~= 0 and a.id ~= b.id then n = n + 1 end
+if i1.id ~= i2.id and i1.id ~= a.id then n = n + 2 end
+-- `clsid` is a method like in X-Ray scripts (`obj.clsid and obj:clsid()`)
+if type(a.clsid) == "function" then n = n + 4 end
+local id_a = a:clsid()
+if type(id_a) == "number" and id_a == a.class_id then n = n + 8 end
+if a.class_name == "cse_alife_creature_actor" then n = n + 16 end
+if gwe.classes.resolve(id_a) == "l1_actor" then n = n + 32 end
+if b:clsid() == id_a then n = n + 64 end
+-- the item class carries its own CLSID, not the actor one
+if i1:clsid() ~= nil and i1:clsid() ~= id_a then n = n + 128 end
+-- an explicit numeric `fields.clsid` stays a field on that instance
+local p = assert(l1_mod.make_item({ id = 77, clsid = 777 }))
+if p.id == 77 and p.clsid == 777 then n = n + 256 end
+local q = assert(gwe.classes.instantiate("l1_item", { clsid = 555 }))
+if q.clsid == 555 then n = n + 512 end
+return n
+"#,
+        ),
+        1 + 2 + 4 + 8 + 16 + 32 + 64 + 128 + 256 + 512
+    );
+}
+
+#[test]
+fn spawn_all_generations_unregister_and_destroy_ends_the_lifecycle() {
+    let root = temp_root("l2-life");
+    write_level_spawn(
+        &root,
+        "lvl",
+        &[
+            ("sec_life", "one", 1, [0.0, 0.0, 0.0]),
+            ("sec_life", "two", 2, [0.0, 0.0, 0.0]),
+            ("sec_life_bad", "bad", 3, [0.0, 0.0, 0.0]),
+        ],
+    );
+    write_mod(
+        &root,
+        "l2_mod",
+        r#"
+local mod = { registered = 0, unregistered = 0, bad_cleanups = 0 }
+class "l2_item"(cse_alife_item)
+function l2_item:__init(section)
+    super(section)
+end
+function l2_item:on_register()
+    if self.m_name == "bad" then error("register boom") end
+    mod.registered = mod.registered + 1
+end
+function l2_item:on_unregister()
+    mod.unregistered = mod.unregistered + 1
+    if self.m_name == "bad" then mod.bad_cleanups = mod.bad_cleanups + 1 end
+end
+gwe.classes.register("cse_alife_item", "l2_item")
+gwe.classes.set_section_class("sec_life", "cse_alife_item")
+gwe.classes.set_section_class("sec_life_bad", "cse_alife_item")
+function mod.run() return gwe.classes.spawn_all({ level = "lvl" }) end
+return mod
+"#,
+    );
+    let api = open(&root);
+    api.load_module_vfs("l2_mod", "scripts/l2_mod/main.lua")
+        .expect("load l2_mod");
+    assert_eq!(
+        eval_i64(
+            &api,
+            r#"
+local first = l2_mod.run()
+local n = 0
+-- the failing `on_register` is cleaned up (`on_unregister` ran once)
+if first.spawned == 2 and first.errors == 1 and first.unregistered == 0 then n = n + 1 end
+if l2_mod.registered == 2 and l2_mod.unregistered == 1 and l2_mod.bad_cleanups == 1 then n = n + 2 end
+-- the next generation releases the previous objects before publishing
+local second = l2_mod.run()
+if second.spawned == 2 and second.unregistered == 2 and #second.unregister_errors == 0 then n = n + 4 end
+if l2_mod.registered == 4 and l2_mod.unregistered == 4 then n = n + 8 end
+-- destroy() is idempotent and reaches `on_unregister` exactly once
+local obj = gwe.classes.objects[1]
+if gwe.classes.destroy(obj) == true and l2_mod.unregistered == 5 then n = n + 16 end
+if gwe.classes.destroy(obj) == true and l2_mod.unregistered == 5 then n = n + 32 end
+-- `instantiate` objects never registered: nothing to unregister
+local inst = assert(gwe.classes.instantiate("l2_item", {}))
+if gwe.classes.destroy(inst) == true and l2_mod.unregistered == 5 then n = n + 64 end
+-- destroy_all() releases the rest of the generation and clears the list
+local released, first_error = gwe.classes.destroy_all()
+if released == 2 and first_error == nil and l2_mod.unregistered == 6 and #gwe.classes.objects == 0 then
+    n = n + 128
+end
+return n
+"#,
+        ),
+        1 + 2 + 4 + 8 + 16 + 32 + 64 + 128
+    );
+}

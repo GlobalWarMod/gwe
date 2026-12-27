@@ -22,6 +22,24 @@
 //!   `gwe.classes.resolve(key)`, `gwe.classes.registered()`,
 //!   `gwe.classes.count()`, `gwe.classes.registry()`,
 //!   `gwe.classes.is_a(class, base)`.
+//! * `gwe.classes.destroy(obj)` / `gwe.classes.destroy_all()` — end the object
+//!   lifecycle (`on_unregister`). Objects of `create` / `spawn_all` are live
+//!   until destroyed, dropped with `db.del_obj` or replaced by the next
+//!   `spawn_all` generation; `instantiate` objects never register.
+//!
+//! # Object id, `class_id` and `clsid`
+//!
+//! * `create` / `instantiate` give an object without an explicit `fields.id`
+//!   (or with `fields.id == 0`) a fresh synthetic id (`0x40000001`, ...): every
+//!   object has its own `id`, so `db.storage[id]` keys never collide.
+//! * `class_id` (`obj:clsid()`) is the numeric CLSID of the class actually
+//!   resolved (`fields.class_id`, else `fields.clsid`, else the registry
+//!   definition). The method never returns itself.
+//! * `clsid` is a **method** on instances (X-Ray `obj.clsid and obj:clsid()`
+//!   pattern): the instance carries no raw `clsid` field unless the caller
+//!   passed a numeric `fields.clsid`. That legacy numeric field shadows the
+//!   method on that instance (documented incompatibility: read `class_id` or
+//!   call `obj:clsid()` on objects created without `clsid`).
 //!
 //! # How `super` works (no `debug` library in the sandbox)
 //!
@@ -81,6 +99,14 @@ local _section_prefix = {}                -- lowercase prefix -> class name (pre
 local _registered = {}                    -- key (class name / clsid) -> script class name
 local _defs_by_name = {}                  -- registry class name -> ClassDef table
 local _defs_by_text = {}                  -- 8-char CLSID text -> ClassDef table
+local _defs_by_clsid = {}                 -- numeric CLSID hash -> ClassDef table
+local _defs_by_script = {}                -- default script class -> ClassDef table
+local _live = setmetatable({}, { __mode = "k" })  -- object -> true (on_register ran)
+local _synthetic_id = 0                   -- last synthetic object id handed out
+-- Synthetic object ids start far above the 16-bit engine id space (spawn ids,
+-- `gwe-world` legacy 0..0xFFFF / dynamic ids from 0x10000), so an object built
+-- without an explicit `fields.id` never shares `db.storage[id]` with another.
+local SYNTHETIC_ID_BASE = 0x40000000
 
 -- Legacy anonymous class from the gwe-script-lua prelude: class(parent) /
 -- class() keeps returning an anonymous class table with cls.new(...).
@@ -142,6 +168,127 @@ local function find_method(cls, k)
       return raw
     end
     cls = _class_parent[cls]
+  end
+  return nil
+end
+
+-- Object lifecycle: `on_unregister()` runs once for every object that ran
+-- `on_register()` (the `create` / `spawn_all` factories), when the object is
+-- destroyed, dropped from `db` (`db.del_obj`) or when `spawn_all` replaces
+-- the published generation. Objects of `instantiate` never ran `on_register`
+-- and are left alone. Internal entry point used by the `db` shim as well.
+function classes._unregister(obj)
+  if type(obj) ~= "table" then
+    return true
+  end
+  if not _live[obj] then
+    return true
+  end
+  _live[obj] = nil
+  local cls = _object_class[obj]
+  if cls == nil then
+    return true
+  end
+  local method = class_member(cls, "on_unregister")
+  if type(method) ~= "function" then
+    return true
+  end
+  local ok, err = pcall(method, obj)
+  if ok then
+    return true
+  end
+  return false, tostring(err)
+end
+
+-- gwe.classes.destroy(obj) -> true | nil, err
+-- Ends the lifecycle of one object: calls its `on_unregister()` once (a second
+-- call is a no-op). Objects built with `instantiate` were never registered,
+-- so destroying them returns true without calling anything.
+function classes.destroy(obj)
+  if type(obj) ~= "table" then
+    return nil, "gwe.classes.destroy: expected an object"
+  end
+  local ok, err = classes._unregister(obj)
+  if ok then
+    return true
+  end
+  return nil, "gwe.classes.destroy: " .. tostring(err)
+end
+
+-- gwe.classes.destroy_all() -> released, first error | nil
+-- Unregisters the published generation (`gwe.classes.objects`), last spawned
+-- first, and clears the list. An error of one `on_unregister` does not stop
+-- the others; the first one is returned as the second value.
+function classes.destroy_all()
+  local published = classes.objects
+  classes.objects = {}
+  if type(published) ~= "table" then
+    return 0, nil
+  end
+  local released = 0
+  local first_error = nil
+  for i = #published, 1, -1 do
+    local ok, err = classes._unregister(published[i])
+    released = released + 1
+    if not ok and first_error == nil then
+      first_error = err
+    end
+  end
+  return released, first_error
+end
+
+-- Next synthetic object id (never 0, never reused in one VM).
+local function next_synthetic_id()
+  _synthetic_id = _synthetic_id + 1
+  return SYNTHETIC_ID_BASE + _synthetic_id
+end
+
+-- Object id of a factory call: the explicit `fields.id` when given and not 0,
+-- a fresh synthetic id otherwise (all objects get their own `object_id`).
+local function factory_object_id(id)
+  if id ~= nil and id ~= 0 then
+    return id
+  end
+  return next_synthetic_id()
+end
+
+-- Registry `ClassDef` of the input key: a canonical class name, an 8-char
+-- CLSID text, a numeric CLSID hash or (fallback) the default script class of
+-- the resolved definition.
+local function def_for(key, script_name)
+  if type(key) == "number" then
+    local d = _defs_by_clsid[key]
+    if d ~= nil then
+      return d
+    end
+  elseif type(key) == "string" then
+    local d = _defs_by_name[key] or _defs_by_name[string.lower(key)]
+    if d ~= nil then
+      return d
+    end
+    d = _defs_by_text[key] or _defs_by_text[string.upper(key)]
+    if d ~= nil then
+      return d
+    end
+  end
+  if type(script_name) == "string" then
+    local d = _defs_by_script[script_name] or _defs_by_name[string.lower(script_name)]
+    if d ~= nil then
+      return d
+    end
+    -- A Lua script class (`class "se_actor"(cse_alife_creature_actor)`): the
+    -- definition is the nearest registry class up its parent chain.
+    local cls = _defined[script_name]
+    while cls ~= nil do
+      local name = _class_name[cls]
+      if type(name) == "string" then
+        d = _defs_by_name[name]
+        if d ~= nil then
+          return d
+        end
+      end
+      cls = _class_parent[cls]
+    end
   end
   return nil
 end
@@ -343,22 +490,31 @@ local function instance_fields(o)
   }
 end
 
--- __init(section) then on_register() on one instance; errors are returned.
+-- __init(section) then on_register() on one instance; errors are returned
+-- with the phase that failed (`"init"` | `"register"`). The object becomes
+-- live (registered) right before `on_register` so a failure half-way can be
+-- cleaned up with `classes._unregister`.
 local function run_init_and_register(obj, cls, section)
   local ok, err = pcall(function()
     local init = cls.__init
     if type(init) == "function" then
       init(obj, section)
     end
+  end)
+  if not ok then
+    return false, tostring(err), "init"
+  end
+  _live[obj] = true
+  local registered, register_err = pcall(function()
     local register = cls.on_register
     if type(register) == "function" then
       register(obj)
     end
   end)
-  if ok then
-    return true
+  if not registered then
+    return false, tostring(register_err), "register"
   end
-  return false, tostring(err)
+  return true
 end
 
 -- Section/LTX factory: gwe.classes.create(class_or_clsid, fields).
@@ -400,8 +556,23 @@ function classes.create(class_or_class_name, fields)
   end
   local pos = type(fields.position) == "table" and fields.position or {}
   local ang = type(fields.angle) == "table" and fields.angle or {}
+  -- The numeric CLSID of the class actually resolved (`class_id`): the explicit
+  -- input first, then the registry definition (so `obj:clsid()` never falls
+  -- back to the method itself). `fields.clsid` stays the legacy numeric field.
+  local def = def_for(key, script_name)
+  local class_id = fields.class_id
+  if class_id == nil then
+    class_id = fields.clsid
+  end
+  if class_id == nil and def ~= nil then
+    class_id = def.clsid
+  end
+  local platform = fields.class_name
+  if platform == nil and def ~= nil then
+    platform = def.name
+  end
   local o = {
-    id = fields.id or 0,
+    id = factory_object_id(fields.id),
     spawn_id = fields.spawn_id or 0,
     parent = fields.parent or 65535,
     section = fields.section or fields.section_name or "",
@@ -416,13 +587,17 @@ function classes.create(class_or_class_name, fields)
     az = fields.az or ang.z,
     respawn_time = fields.respawn_time,
     flags = fields.flags,
-    class_name = fields.class_name,
-    class_id = fields.class_id,
+    class_name = platform,
+    class_id = class_id,
     script_class = script_name,
   }
   local obj = make_instance(cls, instance_fields(o))
-  local ok, err = run_init_and_register(obj, cls, o.section)
+  local ok, err, phase = run_init_and_register(obj, cls, o.section)
   if not ok then
+    if phase == "register" then
+      -- `on_register` failed half-way: let the class undo what it did.
+      classes._unregister(obj)
+    end
     return nil, "gwe.classes.create: " .. tostring(err)
   end
   return obj
@@ -435,7 +610,9 @@ end
 -- `ax/ay/az`) and runs `__init(section)` on the new object.
 function classes.instantiate(class_or_class, fields)
   local cls = class_or_class
+  local cls_name = nil
   if type(cls) == "string" then
+    cls_name = cls
     cls = _defined[cls]
   end
   if type(cls) ~= "table" or not _is_class[cls] then
@@ -447,8 +624,20 @@ function classes.instantiate(class_or_class, fields)
   fields = fields or {}
   local pos = type(fields.position) == "table" and fields.position or {}
   local ang = type(fields.angle) == "table" and fields.angle or {}
+  local def = def_for(cls_name, cls_name)
+  local class_id = fields.class_id
+  if class_id == nil then
+    class_id = fields.clsid
+  end
+  if class_id == nil and def ~= nil then
+    class_id = def.clsid
+  end
+  local platform = fields.class_name
+  if platform == nil and def ~= nil then
+    platform = def.name
+  end
   local o = {
-    id = fields.id or 0,
+    id = factory_object_id(fields.id),
     spawn_id = fields.spawn_id or 0,
     parent = fields.parent or 65535,
     section = fields.section or fields.section_name or "",
@@ -463,8 +652,8 @@ function classes.instantiate(class_or_class, fields)
     az = fields.az or ang.z,
     respawn_time = fields.respawn_time,
     flags = fields.flags,
-    class_name = fields.class_name,
-    class_id = fields.class_id,
+    class_name = platform,
+    class_id = class_id,
     script_class = fields.script_class,
   }
   local obj = make_instance(cls, instance_fields(o))
@@ -542,7 +731,10 @@ end
 -- object whose section maps to a registered script class, calls
 -- __init(section) and on_register() on it and returns the statistics table
 -- { total, spawned, skipped, errors, by_class, skipped_by_class,
---   skipped_by_section, source, source_total, warnings, objects }.
+--   skipped_by_section, source, source_total, warnings, unregistered,
+--   unregister_errors, error_messages, objects }. The call starts a new
+-- generation: the objects of the previous published generation end their
+-- lifecycle (`on_unregister`) before the new ones are published.
 function classes.spawn_all(opts)
   if opts == nil then
     opts = {}
@@ -570,6 +762,8 @@ function classes.spawn_all(opts)
     skipped_by_section = {},
     warnings = got.warnings or {},
     error_messages = {},
+    unregister_errors = {},
+    unregistered = 0,
     objects = {},
   }
   local objects = stats.objects
@@ -596,19 +790,27 @@ function classes.spawn_all(opts)
         o.class_name = mapped
       end
       if o.class_id == nil and mapped ~= nil then
-        local d = _defs_by_name[mapped] or _defs_by_text[mapped]
-        if d ~= nil then
+        local d = def_for(mapped, script_name)
+        if d ~= nil and d.clsid ~= nil then
           o.class_id = d.clsid
         end
       end
       o.script_class = script_name
       local obj = make_instance(cls, instance_fields(o))
-      local okobj, err = run_init_and_register(obj, cls, o.section)
+      local okobj, err, phase = run_init_and_register(obj, cls, o.section)
       if okobj then
         stats.spawned = stats.spawned + 1
         stats.by_class[script_name] = (stats.by_class[script_name] or 0) + 1
         objects[#objects + 1] = obj
       else
+        if phase == "register" then
+          -- `on_register` failed half-way: let the class undo its own effects
+          -- (the object is not published either way).
+          local cleaned, cleanup_err = classes._unregister(obj)
+          if not cleaned and #stats.error_messages < 8 then
+            stats.error_messages[#stats.error_messages + 1] = tostring(cleanup_err)
+          end
+        end
         stats.errors = stats.errors + 1
         stats.skipped = stats.skipped + 1
         stats.skipped_by_class[script_name] = (stats.skipped_by_class[script_name] or 0) + 1
@@ -618,6 +820,13 @@ function classes.spawn_all(opts)
         end
       end
     end
+  end
+  -- A new generation replaces the published one: release the previous objects
+  -- (last registered first) before publishing the new list.
+  local released, release_error = classes.destroy_all()
+  stats.unregistered = released
+  if release_error ~= nil then
+    stats.unregister_errors[#stats.unregister_errors + 1] = tostring(release_error)
   end
   classes.objects = objects
   classes.last_stats = stats
@@ -789,9 +998,21 @@ local function bootstrap_registry()
   for _, d in ipairs(defs) do
     if type(d.name) == "string" then
       _defs_by_name[d.name] = d
+      if d.clsid ~= nil then
+        -- Shared CLSIDs (`O_ACTOR` of the actor base and the MP subclass)
+        -- keep the first class in registry order, like `by_clsid`.
+        if _defs_by_clsid[d.clsid] == nil then
+          _defs_by_clsid[d.clsid] = d
+        end
+      end
+      if type(d.script_class) == "string" and d.script_class ~= "" then
+        if _defs_by_script[d.script_class] == nil then
+          _defs_by_script[d.script_class] = d
+        end
+      end
       if type(d.clsid_texts) == "table" then
         for _, text in ipairs(d.clsid_texts) do
-          if type(text) == "string" then
+          if type(text) == "string" and _defs_by_text[text] == nil then
             _defs_by_text[text] = d
           end
         end
@@ -842,11 +1063,19 @@ local function bootstrap_registry()
     name = function(self)
       return self.m_name
     end,
+    -- Numeric CLSID of the instance: `class_id` (the resolved class, the
+    -- canonical member), or a legacy numeric `clsid` field when one was passed
+    -- to the factory. Never returns the method itself.
     clsid = function(self)
-      if self.class_id ~= nil then
-        return self.class_id
+      local value = rawget(self, "class_id")
+      if value ~= nil then
+        return value
       end
-      return self.clsid
+      value = rawget(self, "clsid")
+      if type(value) == "number" then
+        return value
+      end
+      return nil
     end,
     position = function(self)
       return self.position

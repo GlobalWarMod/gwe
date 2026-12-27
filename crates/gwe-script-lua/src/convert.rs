@@ -11,8 +11,17 @@ use crate::types::{Entity, EntityObject, HostObject, Vector, VectorObject};
 
 /// Maximum table nesting accepted when a table crosses the boundary.
 const MAX_TABLE_DEPTH: usize = 8;
-/// Maximum number of entries accepted in one table snapshot.
-const MAX_TABLE_ENTRIES: usize = 1024;
+/// Maximum number of entries accepted in one table crossing the boundary.
+///
+/// Raised from 1024 (review 95 L2): a real `gwe.classes.spawn_all` statistics
+/// table holds ~22 000 `objects` entries, so every spawned world hit the error
+/// *after* mutating state. One table snapshot is still bounded, and the whole
+/// conversion has its own total budget below.
+const MAX_TABLE_ENTRIES: usize = 65_536;
+/// Maximum number of table entries accepted in one converted value, across
+/// every table at every nesting level. Keeps a deeply nested table under the
+/// per-table limit from growing the host copy without bound.
+const MAX_TOTAL_TABLE_ENTRIES: usize = 1_048_576;
 
 /// Marker embedded into the error raised by the per-call budget hook.
 pub(crate) const BUDGET_MARKER: &str = "gwe-script: budget exceeded";
@@ -66,10 +75,16 @@ pub(crate) fn to_lua(lua: &Lua, value: ScriptValue) -> mlua::Result<Value> {
 /// Whole numbers are normalised to [`ScriptValue::Int`]. Functions and threads
 /// cannot cross the boundary and produce a native error.
 pub(crate) fn from_lua(value: &Value) -> mlua::Result<ScriptValue> {
-    from_lua_inner(value, 0)
+    from_lua_with_budget(value, MAX_TOTAL_TABLE_ENTRIES)
 }
 
-fn from_lua_inner(value: &Value, depth: usize) -> mlua::Result<ScriptValue> {
+/// Converts with an explicit total table-entry budget (tests use a small one).
+fn from_lua_with_budget(value: &Value, total_entries: usize) -> mlua::Result<ScriptValue> {
+    let mut budget = total_entries;
+    from_lua_inner(value, 0, &mut budget)
+}
+
+fn from_lua_inner(value: &Value, depth: usize, budget: &mut usize) -> mlua::Result<ScriptValue> {
     Ok(match value {
         Value::Nil => ScriptValue::Nil,
         Value::Boolean(b) => ScriptValue::Bool(*b),
@@ -98,19 +113,28 @@ fn from_lua_inner(value: &Value, depth: usize) -> mlua::Result<ScriptValue> {
         }
         Value::Table(table) => {
             if depth >= MAX_TABLE_DEPTH {
-                return Err(to_lua_err(ScriptError::native(
-                    "table nesting is too deep for a script value",
-                )));
+                return Err(to_lua_err(ScriptError::native(format!(
+                    "table nesting is too deep for a script value (depth {depth}, limit {MAX_TABLE_DEPTH})"
+                ))));
             }
             let mut entries = Vec::new();
             for pair in table.pairs::<Value, Value>() {
                 let (key, item) = pair?;
                 if entries.len() >= MAX_TABLE_ENTRIES {
-                    return Err(to_lua_err(ScriptError::native(
-                        "table has too many entries to cross the script boundary",
-                    )));
+                    return Err(to_lua_err(ScriptError::native(format!(
+                        "table has too many entries to cross the script boundary (more than {MAX_TABLE_ENTRIES} entries in one table)"
+                    ))));
                 }
-                entries.push((from_lua_inner(&key, depth + 1)?, from_lua_inner(&item, depth + 1)?));
+                if *budget == 0 {
+                    return Err(to_lua_err(ScriptError::native(format!(
+                        "table has too many entries to cross the script boundary (more than {MAX_TOTAL_TABLE_ENTRIES} entries in the value)"
+                    ))));
+                }
+                *budget -= 1;
+                entries.push((
+                    from_lua_inner(&key, depth + 1, budget)?,
+                    from_lua_inner(&item, depth + 1, budget)?,
+                ));
             }
             ScriptValue::Table(entries)
         }
@@ -210,5 +234,65 @@ mod tests {
         let (message, traceback) = split_traceback("something failed".to_owned());
         assert_eq!(message, "something failed");
         assert!(traceback.is_none());
+    }
+
+    fn lua_table(source: &str) -> (mlua::Lua, Value) {
+        let lua = mlua::Lua::new();
+        let value: Value = lua.load(source).eval().expect("lua table");
+        (lua, value)
+    }
+
+    fn error_text(result: mlua::Result<ScriptValue>) -> String {
+        let error = result.expect_err("conversion must fail");
+        map_lua_error("test", error).to_string()
+    }
+
+    #[test]
+    fn table_with_more_than_the_old_1024_entries_crosses_the_boundary() {
+        // Review 95 L2: a `spawn_all` statistics table holds thousands of
+        // objects; 1025 entries used to fail after the world was mutated.
+        let (_lua, value) = lua_table("local t = {} for i = 1, 1025 do t[i] = i end return t");
+        let converted = from_lua(&value).expect("1025 entries must convert");
+        let ScriptValue::Table(entries) = converted else {
+            panic!("expected a table");
+        };
+        assert_eq!(entries.len(), 1025);
+    }
+
+    #[test]
+    fn one_table_over_the_per_table_limit_reports_the_limit() {
+        let (_lua, value) = lua_table("local t = {} for i = 1, 65537 do t[i] = i end return t");
+        let text = error_text(from_lua(&value));
+        assert!(
+            text.contains("table has too many entries to cross the script boundary"),
+            "{text}"
+        );
+        assert!(text.contains("65536"), "{text}");
+    }
+
+    #[test]
+    fn nested_tables_share_one_total_entry_budget() {
+        // Two nested tables of two entries plus the root table: 6 entries in
+        // total (3 + 3). A budget of 6 passes, a budget of 5 fails on the last
+        // one instead of copying without bound.
+        let (_lua, value) = lua_table("return { { 11, 12 }, { 21, 22 } }");
+        let ok = from_lua_with_budget(&value, 6).expect("6 entries fit a budget of 6");
+        assert!(matches!(ok, ScriptValue::Table(_)));
+        let text = error_text(from_lua_with_budget(&value, 5));
+        assert!(
+            text.contains("table has too many entries to cross the script boundary"),
+            "{text}"
+        );
+        assert!(text.contains("in the value"), "{text}");
+    }
+
+    #[test]
+    fn deep_nesting_still_stops_at_the_depth_limit() {
+        let (_lua, value) = lua_table("local t = {} for i = 1, 12 do t = { t } end return t");
+        let text = error_text(from_lua(&value));
+        assert!(
+            text.contains("table nesting is too deep for a script value"),
+            "{text}"
+        );
     }
 }

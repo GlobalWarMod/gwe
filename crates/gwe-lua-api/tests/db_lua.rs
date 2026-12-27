@@ -774,3 +774,49 @@ fn xray_actor_condition_mirror_follows_actor_switch_and_save_load() {
     assert_eq!(eval_str(&api, "return tostring(db.actor.health)"), "0.505");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn duplicate_ids_keep_the_first_owner_and_del_obj_unregisters_the_object() {
+    let root = temp_root("owners");
+    let store = Arc::new(TestStore::new());
+    let shared: ScriptStoreRef = store.clone();
+    let api = open_with_shim(&root, Some(shared));
+    assert_eq!(
+        eval_str(
+            &api,
+            "local unregistered = 0\n\
+             class \"db_item\"(cse_alife_item)\n\
+             function db_item:on_register() self.registered = true end\n\
+             function db_item:on_unregister() unregistered = unregistered + 1 end\n\
+             gwe.classes.register(\"cse_alife_item\", \"db_item\")\n\
+             -- Two factory objects without an explicit id: own ids, own records.\n\
+             local a = assert(gwe.classes.create(\"cse_alife_item\", { section = \"s1\" }))\n\
+             local b = assert(gwe.classes.create(\"cse_alife_item\", { section = \"s2\" }))\n\
+             db.add_obj(a)\n\
+             db.add_obj(b)\n\
+             local distinct = a.id ~= b.id and db.storage[a.id] ~= nil and db.storage[a.id].object == a\n\
+               and db.storage[b.id] ~= nil and db.storage[b.id].object == b\n\
+             db.del_obj(a)\n\
+             local after_a = db.storage[a.id] == nil and db.storage[b.id] ~= nil\n\
+               and db.storage[b.id].object == b and unregistered == 1\n\
+             -- A second object with the same explicit id keeps the first owner.\n\
+             local c = assert(gwe.classes.create(\"cse_alife_item\", { id = 900, section = \"s3\" }))\n\
+             local d = assert(gwe.classes.create(\"cse_alife_item\", { id = 900, section = \"s4\" }))\n\
+             db.add_obj(c)\n\
+             db.storage[900].active_scheme = \"walker\"\n\
+             db.add_obj(d)\n\
+             local kept = db.storage[900].object == c and db.storage[900].active_scheme == \"walker\"\n\
+             db.del_obj(d)\n\
+             local after_d = db.storage[900] ~= nil and db.storage[900].object == c\n\
+             db.del_obj(c)\n\
+             local after_c = db.storage[900] == nil\n\
+             -- The factory objects dropped by del_obj ran `on_unregister` (a, d, c).\n\
+             return tostring(distinct) .. '/' .. tostring(after_a) .. '/' .. tostring(kept)\n\
+               .. '/' .. tostring(after_d) .. '/' .. tostring(after_c) .. '/' .. unregistered\n\
+               .. '/' .. tostring(b.registered)\n"
+        ),
+        "true/true/true/true/true/3/true"
+    );
+    assert!(!store.has(900));
+    let _ = std::fs::remove_dir_all(&root);
+}

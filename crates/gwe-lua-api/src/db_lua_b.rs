@@ -322,6 +322,11 @@ local function wrap_add_obj(db)
   if type(original) ~= "function" then return end
   rawset(db, "add_obj", function(obj)
     local id = object_id(obj)
+    if id ~= nil and not record_owned_by(id, obj) then
+      -- A second object with the same explicit id: the first owner keeps the
+      -- `db.storage[id]` record instead of having it overwritten.
+      return false
+    end
     if id ~= nil and rawget(db.storage, id) == nil then
       db.storage[id] = {}
     end
@@ -334,6 +339,14 @@ local function wrap_del_obj(db)
   if type(original) ~= "function" then return end
   rawset(db, "del_obj", function(obj)
     local id = object_id(obj)
+    unregister_object(obj)
+    if id ~= nil and not record_owned_by(id, obj) then
+      -- The record of `id` belongs to another object: keep it.
+      if is_script_stalker(object_clsid(obj)) and type(db.del_stalker) == "function" then
+        db.del_stalker(obj)
+      end
+      return
+    end
     local bridge = npc_storage_bridge
     if type(bridge) ~= "table" or type(bridge.release) ~= "function" then
       if id ~= nil then
@@ -436,13 +449,25 @@ local function make_db_stub()
   function db.add_obj(obj)
     local id = object_id(obj)
     if id == nil then return end
+    if not record_owned_by(id, obj) then
+      -- Duplicate explicit id: the first owner keeps the `db.storage[id]`
+      -- record (its fields) and the second object is not registered over it.
+      return false
+    end
     if rawget(db.storage, id) == nil then db.storage[id] = {} end
     db.storage[id].object = obj
     if is_script_stalker(object_clsid(obj)) then db.add_stalker(obj) end
+    return true
   end
   function db.del_obj(obj)
     local id = object_id(obj)
+    unregister_object(obj)
     if id == nil then return end
+    if not record_owned_by(id, obj) then
+      -- The record belongs to another object with the same explicit id.
+      if is_script_stalker(object_clsid(obj)) then db.del_stalker(obj) end
+      return
+    end
     store_release_n(id)
     drop_record(id)
     if is_script_stalker(object_clsid(obj)) then db.del_stalker(obj) end
@@ -475,11 +500,14 @@ local function make_db_stub()
   end
   function db.add_heli(obj)
     local id = object_id(obj)
-    if id ~= nil then db.heli[id] = obj end
+    if id == nil then return end
+    local current = db.heli[id]
+    if current ~= nil and current ~= obj then return end
+    db.heli[id] = obj
   end
   function db.del_heli(obj)
     local id = object_id(obj)
-    if id ~= nil then db.heli[id] = nil end
+    if id ~= nil and db.heli[id] == obj then db.heli[id] = nil end
   end
   function db.add_smart_terrain(obj)
     if obj ~= nil and obj.id ~= nil then db.smart_terrain_by_id[obj.id] = obj end
