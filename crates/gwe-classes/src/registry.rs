@@ -9,6 +9,13 @@
 //!   [`ClassRegistry::builtin`] as `Owner::Builtin("gwe-classes")` entries in
 //!   the original parents-first order, plus one alias entry per 8-char CLSID
 //!   text (`W_KNIFE ` → `cse_alife_item_weapon`).
+//! * A CLSID text shared by two classes (`O_ACTOR ` of
+//!   `cse_alife_creature_actor` and `cse_actor_mp`) stays with the **first**
+//!   class in registry order, exactly like [`ClassRegistry::by_clsid_text`]:
+//!   the alias of a later built-in class never replaces the alias of the
+//!   earlier one. The decision is reported by
+//!   [`ClassRegistries::diagnostics`] and no registration result is dropped
+//!   silently (review 95 C3).
 //! * [`ClassRegistries::lookup`] resolves a canonical class name
 //!   (case-insensitive); [`ClassRegistries::resolve_alias`] maps an alias to
 //!   its canonical name.
@@ -16,6 +23,8 @@
 //!   [`gwe_registry::Value`] for `PatchLayer` data patches.
 //!
 //! Wiring `gwe.classes.*` / the Lua class layer onto this registry is API-2b.
+
+use std::fmt;
 
 use gwe_registry::{
     Ctx, HubError, Owner, Registry, RegistryError, RegistryHub, RegistryRef, RegisterOutcome,
@@ -27,6 +36,41 @@ use crate::{ClassDef, ClassRegistry};
 /// Builtin provider id of the `CSE_*` class table.
 pub const BUILTIN_PROVIDER: &str = "gwe-classes";
 
+/// Diagnostic recorded while building the built-in registry tables: a
+/// registration outcome is never dropped silently (review 95 C3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuiltinDiagnostic {
+    /// The registry rejected the entry; the table keeps whatever it had.
+    Rejected(RegistryError),
+    /// Two built-in classes claim the same CLSID text: the first class in
+    /// registry order (`kept`) owns the alias — the same winner as
+    /// [`ClassRegistry::by_clsid_text`] — and the other (`ignored`) does not.
+    SharedAlias {
+        /// Normalized alias key (trimmed, lowercase).
+        alias: String,
+        /// Class that owns the alias.
+        kept: String,
+        /// Class that lists the same text but does not own the alias.
+        ignored: String,
+    },
+}
+
+impl fmt::Display for BuiltinDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BuiltinDiagnostic::Rejected(error) => write!(f, "{error}"),
+            BuiltinDiagnostic::SharedAlias {
+                alias,
+                kept,
+                ignored,
+            } => write!(
+                f,
+                "class alias '{alias}' is shared by '{kept}' and '{ignored}'; '{kept}' keeps it (registry order)"
+            ),
+        }
+    }
+}
+
 /// Owner-tagged class registry with alias lookup (plan 45 §4.2).
 #[derive(Clone, Debug)]
 pub struct ClassRegistries {
@@ -34,6 +78,8 @@ pub struct ClassRegistries {
     classes: Registry<String, ClassDef>,
     /// Alias (`W_KNIFE `, lowercased/trimmed) → canonical class name.
     aliases: Registry<String, String>,
+    /// Registrations/diagnostics of the built-in tables (never dropped).
+    diagnostics: Vec<BuiltinDiagnostic>,
 }
 
 impl Default for ClassRegistries {
@@ -48,6 +94,7 @@ impl ClassRegistries {
         Self {
             classes: Registry::new("classes"),
             aliases: Registry::new("class_aliases"),
+            diagnostics: Vec::new(),
         }
     }
 
@@ -59,24 +106,53 @@ impl ClassRegistries {
 
     /// Register every class of `source` and its CLSID-text aliases as builtin
     /// entries (dogfooding: builtins go through the same `register_ordered`
-    /// path as addons).
+    /// path as addons). A shared CLSID text stays with the first class in
+    /// registry order; every rejected or superseded registration is recorded
+    /// in [`Self::diagnostics`].
     pub fn from_class_registry(source: &ClassRegistry) -> Self {
         let mut out = Self::empty();
         let mut ctx = Ctx::builtin(BUILTIN_PROVIDER);
         for (index, def) in source.all().iter().enumerate() {
             let key = def.name.to_ascii_lowercase();
-            let _ = out
-                .classes
-                .register_ordered(key.clone(), *def, index as i32, &mut ctx);
+            if let Err(error) =
+                out.classes
+                    .register_ordered(key.clone(), *def, index as i32, &mut ctx)
+            {
+                out.diagnostics.push(BuiltinDiagnostic::Rejected(error));
+            }
             for alias in source.clsid_texts(&key) {
                 let alias_key = normalize_alias(alias);
                 if alias_key.is_empty() {
                     continue;
                 }
-                let _ = out.aliases.register(alias_key, key.clone(), &mut ctx);
+                // `O_ACTOR ` belongs to `cse_alife_creature_actor` and
+                // `cse_actor_mp`; both are the same builtin owner, so a second
+                // `register` would silently replace the first class (the
+                // divergence review 95 C3 found). Keep the first class — the
+                // `ClassRegistry::by_clsid_text` winner — and record the loser.
+                if let Some(existing) = out.aliases.get(&alias_key) {
+                    if existing != &key {
+                        out.diagnostics.push(BuiltinDiagnostic::SharedAlias {
+                            alias: alias_key,
+                            kept: existing.clone(),
+                            ignored: key.clone(),
+                        });
+                    }
+                    continue;
+                }
+                if let Err(error) = out.aliases.register(alias_key, key.clone(), &mut ctx) {
+                    out.diagnostics.push(BuiltinDiagnostic::Rejected(error));
+                }
             }
         }
         out
+    }
+
+    /// Diagnostics collected while building the tables: rejected registrations
+    /// and shared CLSID aliases. The bundled table reports the `O_ACTOR `
+    /// text shared by `cse_alife_creature_actor` and `cse_actor_mp`.
+    pub fn diagnostics(&self) -> &[BuiltinDiagnostic] {
+        &self.diagnostics
     }
 
     /// Register (or override) one class definition in the context scope.
@@ -218,7 +294,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::ClassRegistry;
+    use crate::{clsid_from_text, ClassRegistry};
 
     fn addon() -> AddonId {
         AddonId::parse("test_addon").unwrap()
@@ -269,6 +345,54 @@ mod tests {
             Some("cse_alife_item_weapon")
         );
         assert!(reg.resolve_alias("ZZ_ZZZZZ").is_none());
+    }
+
+    #[test]
+    fn shared_actor_clsid_alias_keeps_the_first_class_and_is_reported() {
+        let base = ClassRegistry::builtin();
+        let reg = ClassRegistries::builtin();
+        // `O_ACTOR ` is listed by `cse_alife_creature_actor` (registered first)
+        // and `cse_actor_mp`; both lookups agree with `ClassRegistry`.
+        let expected = base.by_clsid_text("O_ACTOR ").map(|def| def.name);
+        assert_eq!(expected, Some("cse_alife_creature_actor"));
+        assert_eq!(reg.resolve_alias("O_ACTOR "), expected);
+        assert_eq!(reg.resolve_alias("O_ACTOR"), expected);
+        assert_eq!(reg.resolve_alias("o_actor"), expected);
+        assert_eq!(reg.lookup_alias("O_ACTOR").map(|d| d.name), expected);
+        assert_eq!(
+            reg.lookup_alias("O_ACTOR").and_then(|def| def.clsid),
+            base.by_clsid(clsid_from_text("O_ACTOR ")).and_then(|def| def.clsid),
+            "alias and CLSID hash pick the same class"
+        );
+        // The shared alias is not silent: it is recorded as a diagnostic, and
+        // no other built-in registration was rejected.
+        assert_eq!(
+            reg.diagnostics(),
+            &[BuiltinDiagnostic::SharedAlias {
+                alias: "o_actor".to_owned(),
+                kept: "cse_alife_creature_actor".to_owned(),
+                ignored: "cse_actor_mp".to_owned(),
+            }]
+        );
+        // Every alias of every built-in class resolves to an existing class
+        // (no dangling aliases) and the first winner is consistent.
+        for def in base.all() {
+            for text in base.clsid_texts(def.name) {
+                let resolved = reg.resolve_alias(text);
+                assert!(
+                    resolved.and_then(|name| reg.lookup(name)).is_some(),
+                    "alias `{text}` of {} has no target",
+                    def.name
+                );
+                let from_base = base.by_clsid_text(text).map(|d| d.name);
+                assert_eq!(
+                    resolved,
+                    from_base,
+                    "alias `{text}` of {} resolves differently from by_clsid_text",
+                    def.name
+                );
+            }
+        }
     }
 
     #[test]

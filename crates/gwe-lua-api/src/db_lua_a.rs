@@ -63,7 +63,19 @@ local function object_clsid(obj)
   if obj == nil then return nil end
   local fn = obj.clsid
   if type(fn) == "function" then return obj:clsid() end
+  -- A legacy numeric `clsid` field (no method): still usable as the CLSID.
+  if type(fn) == "number" then return fn end
   return nil
+end
+
+-- Ends the lifecycle of a class instance (`on_unregister` once) through the
+-- `gwe.classes` prelude; plain tables without a class are ignored.
+local function unregister_object(obj)
+  local classes = gwe and gwe.classes
+  if classes ~= nil and type(classes._unregister) == "function" then
+    return classes._unregister(obj)
+  end
+  return true
 end
 
 local function is_script_stalker(cls)
@@ -123,6 +135,25 @@ local function drop_record(id)
   return true
 end
 rawset(_G, "__gwe_db_drop_record", drop_record)
+
+-- The object that owns `db.storage[id]`, if the record has one. A `db.storage`
+-- record is owned by the object that registered it, so a second object built
+-- with the same explicit id neither takes the record over (`db.add_obj`) nor
+-- drops it (`db.del_obj`).
+local function record_owner(id)
+  local storage = current_storage()
+  if storage == nil or id == nil then return nil end
+  local record = rawget(storage, id)
+  if type(record) ~= "table" then return nil end
+  local owner = record.object
+  if type(owner) == "table" then return owner end
+  return nil
+end
+
+local function record_owned_by(id, obj)
+  local owner = record_owner(id)
+  return owner == nil or owner == obj
+end
 
 local function clear_records()
   local storage = current_storage()

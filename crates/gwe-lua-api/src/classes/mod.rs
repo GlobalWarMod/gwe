@@ -69,6 +69,7 @@
 //! | `gwe.classes.set_section_class(section, class_name)` / `set_section_prefix(prefix, class_name)` | explicit section -> class rules (`false` clears) |
 //! | `gwe.classes.spawn_all([opts])` | factory over `all.spawn` / `level.spawn`; `opts = { all, level, path, limit }` |
 //! | `gwe.classes.create(class, fields)` / `instantiate(class, fields)` | create one object of a class |
+//! | `gwe.classes.destroy(obj)` / `destroy_all()` | end the lifecycle of one / every published object (`on_unregister`) |
 //! | `gwe.classes.resolve(key)` / `registered()` / `count()` | dispatcher introspection |
 //! | `gwe.classes.registry()` / `registry_count()` / `is_a(class, base)` | `gwe-classes` registry queries |
 //!
@@ -92,6 +93,29 @@
 //! returns the same table), and `clsid()` returns `class_id` (the numeric
 //! CLSID hash of the spawn class text, variant-specific).
 //!
+//! `create` / `instantiate` without an explicit `fields.id` (or with
+//! `fields.id == 0`) give the object a fresh synthetic id (`0x40000001`, ...),
+//! never 0 and never reused, so every object has its own `object_id` and its
+//! own `db.storage[id]` record. `class_id` is resolved from the registry
+//! definition of the input class when neither `fields.class_id` nor
+//! `fields.clsid` is passed, and `clsid()` never returns the method itself.
+//! A numeric `fields.clsid` stays a raw field on the instance for compatibility
+//! with scripts reading `obj.clsid`; that field shadows the `clsid()` method
+//! on that one instance (the documented incompatibility — read `class_id`
+//! or call `obj:clsid()` on objects created without `fields.clsid`).
+//!
+//! # Object lifecycle
+//!
+//! `on_register()` runs for every object of `create` / `spawn_all`.
+//! `on_unregister()` runs once for each of them: `gwe.classes.destroy(obj)`,
+//! `gwe.classes.destroy_all()`, `db.del_obj(obj)` (the `db` shim) and the next
+//! `gwe.classes.spawn_all` call — which releases the previous published
+//! generation (`gwe.classes.objects`, last spawned first, reported in the
+//! `unregistered` / `unregister_errors` statistics) before publishing the new
+//! one. A failed `on_register` cleans the half-registered object up the same
+//! way (arbitrary Lua effects of `__init` cannot be rolled back).
+//! `instantiate` never runs `on_register`, so there is nothing to unregister.
+
 //! # Limitations
 //!
 //! * Spawn objects whose section has neither an explicit Lua rule nor a

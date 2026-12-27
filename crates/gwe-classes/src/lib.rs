@@ -74,7 +74,7 @@
 mod builtin;
 pub mod registry;
 
-pub use registry::{class_value, ClassRegistries};
+pub use registry::{class_value, BuiltinDiagnostic, ClassRegistries};
 
 use std::collections::HashMap;
 use std::fmt;

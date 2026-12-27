@@ -34,6 +34,9 @@
 //! token within the restored grace window resumes into its restored player state with a full
 //! snapshot resync; a fresh client spawns at the level focus and parks the held session.
 
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
 use gwe_net::{InputCommand, PeerId, PlayerState};
 
 use super::intents::{ServerItem, INTENT_RATE_BURST, ITEM_KEY_BASE, MAX_AMMO};
@@ -350,6 +353,12 @@ pub fn validate_peer_actions(actions: &[SavedPeerActions]) -> Result<(), String>
 }
 
 /// Validates a saved authoritative item store (keys, sections, counts, floats, owners).
+///
+/// Linear in the number of items: a duplicate key is found through a set of the
+/// keys seen so far (the prefix scan made a full 65 536-item save quadratic,
+/// review 95 N2) and the diagnostic paths are written into reused buffers
+/// instead of being formatted for every element. The validation order and every
+/// error message are unchanged.
 pub fn validate_items(saved: &SavedItems) -> Result<(), String> {
     if saved.items.len() > MAX_SAVED_ITEMS {
         return Err(format!(
@@ -357,8 +366,12 @@ pub fn validate_items(saved: &SavedItems) -> Result<(), String> {
             saved.items.len()
         ));
     }
+    let mut seen_keys: HashSet<u64> = HashSet::with_capacity(saved.items.len());
+    let mut what = String::with_capacity(24);
+    let mut sub = String::with_capacity(40);
     for (index, item) in saved.items.iter().enumerate() {
-        let what = format!("items[{index}]");
+        what.clear();
+        let _ = write!(&mut what, "items[{index}]");
         let expected_key = ITEM_KEY_BASE + u64::from(item.spawn_id);
         if item.key != expected_key {
             return Err(format!(
@@ -366,10 +379,12 @@ pub fn validate_items(saved: &SavedItems) -> Result<(), String> {
                 item.key
             ));
         }
-        if saved.items[..index].iter().any(|other| other.key == item.key) {
+        if !seen_keys.insert(item.key) {
             return Err(format!("{what}: duplicate item key {}", item.key));
         }
-        validate_text(&item.section, &format!("{what}.section"))?;
+        sub.clear();
+        let _ = write!(&mut sub, "{what}.section");
+        validate_text(&item.section, &sub)?;
         if item.count > MAX_SAVED_COUNT {
             return Err(format!(
                 "{what}: count {} exceeds {MAX_SAVED_COUNT}",
@@ -377,7 +392,12 @@ pub fn validate_items(saved: &SavedItems) -> Result<(), String> {
             ));
         }
         for (axis, value) in item.position.iter().enumerate() {
-            finite(*value, &format!("{what}.position[{axis}]"))?;
+            if value.is_finite() {
+                continue;
+            }
+            sub.clear();
+            let _ = write!(&mut sub, "{what}.position[{axis}]");
+            finite(*value, &sub)?;
         }
         if item.visual_ids.len() > MAX_SAVED_VISUAL_IDS {
             return Err(format!(
@@ -406,15 +426,17 @@ pub fn validate_items(saved: &SavedItems) -> Result<(), String> {
             saved.inventories.len()
         ));
     }
+    let mut seen_peers: HashSet<PeerId> = HashSet::with_capacity(saved.inventories.len());
     for (index, (peer, entries)) in saved.inventories.iter().enumerate() {
-        let what = format!("inventories[{index}]");
+        what.clear();
+        let _ = write!(&mut what, "inventories[{index}]");
         if !peer.is_client() {
             return Err(format!(
                 "{what}: peer {} is not a client peer id",
                 peer.raw()
             ));
         }
-        if saved.inventories[..index].iter().any(|(other, _)| other == peer) {
+        if !seen_peers.insert(*peer) {
             return Err(format!("{what}: duplicate peer {}", peer.raw()));
         }
         if entries.len() > MAX_SAVED_INVENTORY_ENTRIES {
@@ -424,7 +446,9 @@ pub fn validate_items(saved: &SavedItems) -> Result<(), String> {
             ));
         }
         for (slot, (section, count)) in entries.iter().enumerate() {
-            validate_text(section, &format!("{what}[{slot}].section"))?;
+            sub.clear();
+            let _ = write!(&mut sub, "{what}[{slot}].section");
+            validate_text(section, &sub)?;
             if *count > MAX_SAVED_COUNT {
                 return Err(format!(
                     "{what}[{slot}]: count {count} exceeds {MAX_SAVED_COUNT}"

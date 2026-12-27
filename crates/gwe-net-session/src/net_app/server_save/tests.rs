@@ -394,3 +394,68 @@ fn validation_limits_match_the_protocol_bounds() {
     assert_eq!(MAX_SAVED_VISUAL_IDS, 1_024);
     assert_eq!(MAX_SAVED_STRING_BYTES, 128);
 }
+
+/// `count` unique items with `spawn_id`s `0..count` (the key of each item is
+/// `ITEM_KEY_BASE + spawn_id`).
+fn unique_items(count: u32) -> SavedItems {
+    SavedItems {
+        items: (0..count)
+            .map(|spawn_id| ServerItem {
+                key: ITEM_KEY_BASE + u64::from(spawn_id),
+                spawn_id,
+                section: "medkit".to_owned(),
+                count: 1,
+                position: [1.0, 2.0, 3.0],
+                visual_ids: Vec::new(),
+                taken: false,
+                taken_by: None,
+            })
+            .collect(),
+        inventories: Vec::new(),
+    }
+}
+
+#[test]
+fn duplicate_item_key_is_reported_at_the_first_repeat_for_any_position() {
+    // Review 95 N2: the duplicate key is found through a set of the keys seen
+    // so far; the reported index and message stay those of the prefix scan
+    // for duplicates in the first pair, the middle and the last pair.
+    for (first, second) in [(0usize, 1usize), (8_190, 8_191), (65_534, 65_535)] {
+        let mut items = unique_items(65_536);
+        items.items[second].spawn_id = items.items[first].spawn_id;
+        items.items[second].key = items.items[first].key;
+        let error = validate_items(&items).expect_err("duplicate key must be rejected");
+        assert_eq!(
+            error,
+            format!(
+                "items[{second}]: duplicate item key {}",
+                items.items[first].key
+            ),
+            "duplicate at ({first}, {second})"
+        );
+    }
+}
+
+#[test]
+fn validate_items_is_linear_on_a_full_store() {
+    // The maximum saved store (65 536 items) validated in well under a second:
+    // the quadratic prefix scan took 1.5 s on its own and planned 2.1e9
+    // comparisons (review 95 N2). The bound is deliberately loose so the test
+    // only fails on a return to quadratic behaviour.
+    let items = unique_items(65_536);
+    let started = std::time::Instant::now();
+    validate_items(&items).expect("65 536 unique items are valid");
+    let elapsed = started.elapsed();
+    println!("validate_items(65 536 items) took {elapsed:?}");
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "65 536 items took {elapsed:?}"
+    );
+    // A store one past the limit is rejected before any per-item work.
+    let mut too_many = unique_items(65_536);
+    too_many.items.push(too_many.items[0].clone());
+    assert_eq!(
+        validate_items(&too_many).unwrap_err(),
+        "items: 65537 items exceed the limit of 65536"
+    );
+}
