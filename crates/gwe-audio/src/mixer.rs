@@ -87,12 +87,16 @@ fn attenuation_gain(distance: f32, att: &Attenuation) -> f32 {
     (1.0 - t).powf(rolloff)
 }
 
-/// Unit right vector of the listener: `cross(up, forward)` with `up = +Y`.
+/// Unit right vector of the listener: `cross(forward, up)` with `up = +Y`
+/// (right-handed Y-up basis). Looking down `-Z` (the game convention,
+/// `yaw = 0`) gives `+X`, matching `player::right_xz(0.0)`; looking down `+Z`
+/// gives `-X`. The earlier `cross(up, forward)` returned the left vector, so
+/// positional sound was mirrored (plan 73, A1).
 fn listener_right(forward: [f32; 3]) -> [f32; 3] {
     let [fx, fy, fz] = forward;
     let _ = fy;
-    // cross((0, 1, 0), (fx, fy, fz)) = (fz, 0, -fx)
-    let (rx, rz) = (fz, -fx);
+    // cross((fx, fy, fz), (0, 1, 0)) = (-fz, 0, fx)
+    let (rx, rz) = (-fz, fx);
     let len = (rx * rx + rz * rz).sqrt();
     if len > 1e-6 {
         [rx / len, 0.0, rz / len]
@@ -420,6 +424,17 @@ impl Mixer {
                 out[out_base + 1] += right * gain_r;
             }
             pos += step;
+        }
+        // Plan 73 A2: a one-shot voice whose last sample landed on the end of
+        // the block is finished now, not one block later (the loop's `pos >= sf`
+        // check only runs before reading a sample).
+        // The phase advances by `src_rate / out_rate` (e.g. 44100/48000 is
+        // not binary-exact), so an exact boundary may land a few ulp short:
+        // the epsilon is far below one output step (>= ~5e-6 at 192 kHz) and
+        // only decides the finish flag, never which samples are read.
+        let end_eps = 1e-9 + sf * 1e-12;
+        if !looping && !finished && pos + end_eps >= sf {
+            finished = true;
         }
 
         self.voices[index].position = pos;
@@ -751,8 +766,8 @@ mod tests {
         };
         let audio = const_audio(48_000, 1, 64, 1.0);
 
-        // Listener at origin looking down +Z (default pose); right vector is +X.
-        // At distance 6 along +X: lateral = 1 -> full right pan; attenuation
+        // Listener at origin looking down +Z (default pose); right vector is -X.
+        // At distance 6 along +X: lateral = -1 -> full left pan; attenuation
         // t = (6 - 1) / (11 - 1) = 0.5 -> gain 0.5.
         let mut m = stereo_mixer(4);
         m.set_listener(ListenerPose::default());
@@ -764,8 +779,34 @@ mod tests {
         m.render(&mut out);
         let expected = 0.5;
         for frame in out.chunks_exact(2) {
-            assert!(frame[0].abs() < 1e-5, "L should be silent: {}", frame[0]);
-            assert!((frame[1] - expected).abs() < 1e-5, "R = {}", frame[1]);
+            assert!((frame[0] - expected).abs() < 1e-5, "L = {}", frame[0]);
+            assert!(frame[1].abs() < 1e-5, "R should be silent: {}", frame[1]);
+        }
+
+        // Game convention (yaw = 0 looks down -Z): a source to the right (+X)
+        // is heard louder in the right channel (plan 73, A1 regression).
+        let mut m = stereo_mixer(4);
+        m.set_listener(ListenerPose {
+            position: [0.0, 0.0, 0.0],
+            forward: [0.0, 0.0, -1.0],
+        });
+        assert!(m.play(
+            voice(2).with_spatial([6.0, 0.0, 0.0], att),
+            Arc::clone(&audio)
+        ));
+        let mut out = vec![0.0f32; 64 * 2];
+        m.render(&mut out);
+        for frame in out.chunks_exact(2) {
+            assert!(
+                frame[0].abs() < 1e-5,
+                "a right-hand source must not leak into the left channel: {}",
+                frame[0]
+            );
+            assert!(
+                (frame[1] - expected).abs() < 1e-5,
+                "R = {} (expected {expected})",
+                frame[1]
+            );
         }
 
         // At distance 0.5: inside min_distance -> full gain, centered.
@@ -833,11 +874,13 @@ mod tests {
 
     #[test]
     fn listener_right_vector_follows_forward_direction() {
-        assert_eq!(listener_right([0.0, 0.0, 1.0]), [1.0, 0.0, 0.0]);
+        // Right = cross(forward, up): looking down +Z -> -X; the game's
+        // yaw = 0 direction (-Z) -> +X.
+        assert_eq!(listener_right([0.0, 0.0, 1.0]), [-1.0, 0.0, 0.0]);
+        assert_eq!(listener_right([0.0, 0.0, -1.0]), [1.0, 0.0, 0.0]);
         let r = listener_right([1.0, 0.0, 0.0]);
         assert!((r[0]).abs() < 1e-6);
-        assert!((r[2] + 1.0).abs() < 1e-6);
-        // Degenerate forward falls back to +X.
+        assert!((r[2] - 1.0).abs() < 1e-6);
         assert_eq!(listener_right([0.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);
     }
 
@@ -922,5 +965,42 @@ mod tests {
             forward: [0.0, 0.0, 0.0],
         });
         assert_eq!(mixer.listener().forward, [0.0, 0.0, 1.0]);
+    }
+
+    /// Plan 73 A2: a one-shot voice whose last sample lands exactly on the end
+    /// of the block finishes in that block (one VoiceFinished event, slot
+    /// freed), independent of the block size.
+    #[test]
+    fn exact_end_of_block_finishes_the_voice_in_the_same_block() {
+        for (rate, src_frames) in [(48_000u32, 480usize), (24_000, 240), (44_100, 441)] {
+            let audio = const_audio(rate, 1, src_frames, 0.25);
+            // Output frames needed to consume the source exactly (48 kHz out).
+            let out_frames = src_frames * 48_000 / rate as usize;
+            // One render of the exact source length: the voice is finished now,
+            // frees its slot and reports exactly one finish event.
+            let mut m = stereo_mixer(4);
+            assert!(m.play(voice(1), Arc::clone(&audio)));
+            let mut out = vec![0.0f32; out_frames * 2];
+            m.render(&mut out);
+            assert_eq!(m.voice_count(), 0, "rate {rate}: slot freed");
+            assert_eq!(
+                m.pop_event(),
+                Some(AudioEvent::VoiceFinished { voice: VoiceId(1) }),
+                "rate {rate}: exactly one finish"
+            );
+            assert_eq!(m.pop_event(), None);
+            assert!(out[0] > 0.0, "rate {rate}: first sample carries signal");
+            // One output sample short: the voice is still active after the block.
+            let mut m2 = stereo_mixer(4);
+            assert!(m2.play(voice(1), Arc::clone(&audio)));
+            let mut short = vec![0.0f32; (out_frames - 1) * 2];
+            m2.render(&mut short);
+            assert_eq!(
+                m2.voice_count(),
+                1,
+                "rate {rate}: still active one sample early"
+            );
+            assert_eq!(m2.pop_event(), None);
+        }
     }
 }

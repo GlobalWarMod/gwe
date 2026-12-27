@@ -273,6 +273,9 @@ impl SoundDirector {
             }
             self.listener = listener;
         }
+        // Plan 73 A2: free voices the engine already reported as finished
+        // before the new frame's footsteps/shots compete for the slots.
+        self.poll_events();
         match player {
             Some(p) => self.update_footsteps(dt, p),
             None => self.step_clock = self.cfg.step_walk_interval,
@@ -461,6 +464,13 @@ impl SoundDirector {
         if self.cfg.max_voices == 0 {
             self.stats.rejected += 1;
             return None;
+        }
+        if self.active.len() >= self.cfg.max_voices {
+            // Plan 73 A2: a voice that already finished in the engine must not
+            // block a new request (direct weapon/UI calls arrive between
+            // updates), so drain the finished/rejected events before stealing
+            // or rejecting.
+            self.poll_events();
         }
         while self.active.len() >= self.cfg.max_voices {
             let victim = self

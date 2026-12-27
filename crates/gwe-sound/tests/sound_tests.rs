@@ -519,3 +519,56 @@ fn default_director_config_limits() {
     assert!(cfg.max_shots_per_update >= 1);
     assert!(PRIORITY_STEP > PRIORITY_AMBIENT && PRIORITY_SHOT > PRIORITY_AMBIENT);
 }
+
+/// Plan 73 A2: the director must drain voices the engine already reported as
+/// finished before it decides to steal or reject (both at the start of the
+/// frame update and on a direct weapon/UI request between updates).
+#[test]
+fn finished_voice_is_released_before_a_new_request_is_rejected() {
+    let engine = MockEngine::new();
+    let bank = bank_with(&["shot", "footstep_a"]);
+    let cfg = DirectorConfig {
+        max_voices: 1,
+        ..DirectorConfig::default()
+    };
+    let mut director = SoundDirector::new(engine.clone(), bank, cfg);
+
+    // Direct call between updates: the slot is occupied by a footstep, the
+    // engine reports it finished, then a shot asks for the single slot.
+    assert!(director.play_footstep(3.0));
+    assert_eq!(director.active_voices(), 1);
+    let voice = engine.voices()[0].voice;
+    engine.push_event(AudioEvent::VoiceFinished { voice });
+    assert!(
+        director.play_shot([3.0, 0.0, 0.0], 0.35),
+        "a finished voice must not reject the next request"
+    );
+    assert_eq!(director.stats().finished, 1);
+    assert_eq!(director.stats().shots, 1);
+    assert_eq!(director.stats().stolen, 0, "nothing had to be stolen");
+    assert_eq!(director.stats().rejected, 0);
+    assert_eq!(director.active_voices(), 1);
+
+    // Frame path: the finished shot is freed before the next frame's
+    // footsteps/shots compete for the slot.
+    let shot_voice = engine.voices().last().unwrap().voice;
+    engine.push_event(AudioEvent::VoiceFinished { voice: shot_voice });
+    let shots = [PositionalShot {
+        position: [1.0, 0.0, 0.0],
+        volume: 1.0,
+    }];
+    director.update(
+        1.0 / 60.0,
+        listener(),
+        None,
+        Some(SimSnapshot { shots: 1 }),
+        &shots,
+    );
+    assert_eq!(director.stats().finished, 2);
+    assert_eq!(
+        director.stats().shots,
+        2,
+        "new shot accepted into the freed slot"
+    );
+    assert_eq!(director.stats().rejected, 0);
+}
