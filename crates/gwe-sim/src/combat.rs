@@ -7,8 +7,15 @@
 //!
 //! # Model (opt-in, `SimConfig::combat`, default off)
 //!
-//! * **Teams**: no factions yet — two synthetic teams by agent index parity
-//!   (`team = index & 1`). Agents never target or damage their own team.
+//! * **Teams and hostility**: no factions yet — two synthetic teams by agent
+//!   index parity (`team = index & 1`). Every AI target path (`target`,
+//!   `los_candidate`, damage reaction, squad alert, hearing, fire and
+//!   approach steps) goes through one predicate, `combat_hostile`, which is
+//!   [`attitude::is_hostile`]: only an agent of the other team is a target.
+//!   Friendly fire is allowed and attributed — a hit from an ally is recorded
+//!   in `last_attacker` but never makes the ally a target (plan 72/S1, 70/B2).
+//!   The NPC attitude towards the player (friendly-fire penalty) lives in
+//!   [`crate::attitude`].
 //! * **Health**: the ECS `Agent::hp` (max 100) is the single source of truth;
 //!   `hp <= 0` kills the agent (`alive = false`, brain tier forced to
 //!   `Tier::Offline`, movement/path cancelled, body stays where it fell).
@@ -69,6 +76,7 @@ use gwe_goap::{ActionId, GoalId};
 use gwe_ai::ReplanReason;
 use gwe_world::snapshot::{Reader, SnapshotError, Writer};
 use crate::lua_bridge::SimNamedEvent;
+use crate::attitude;
 
 use super::*;
 
@@ -79,7 +87,12 @@ pub(crate) const SECTION_COMBAT: u32 = 6;
 /// marks `candidate_since_tick` / `contact_checked_tick` so restored combat
 /// queues keep the exact age priority. Older versions are rejected: their
 /// age marks cannot be reconstructed, which changed the outcome of loaded
-/// worlds under quota pressure.
+/// age marks cannot be reconstructed, which changed the outcome of loaded
+/// worlds under quota pressure. The value rules of the section (teams,
+/// references, timers, `alive`/`hp`, own-team targets) are one shared set of
+/// [`validate_combat_states`]: the reader enforces it on load, the writer gate
+/// ([`WorldSim::validate_combat_save_state`]) before a snapshot is encoded, so
+/// a payload the reader would reject is never written (plan 72 S1, 70 B2).
 const COMBAT_SECTION_VERSION: u32 = 3;
 /// Sentinel of `AgentCombat::timed_action` (no timed action tracked).
 pub(crate) const NO_ACTION: u32 = u32::MAX;
@@ -189,7 +202,8 @@ pub(crate) struct AgentCombat {
     pub ammo: u32,
     /// Tick the agent last took damage.
     pub last_damaged_tick: u64,
-    /// Last agent that damaged this one.
+    /// Last agent that damaged this one — may be an ally: friendly fire is
+    /// attributed here but never becomes a target (plan 72/S1).
     pub last_attacker: Option<u32>,
     /// Tick the current timed action was entered.
     pub action_start_tick: u64,
@@ -640,6 +654,83 @@ impl WorldSim {
         self.agents.get(index).map_or(0, |a| a.combat.team)
     }
 
+    // ---- plan 72/S1 + 70/B2: attitude towards the player --------------------
+
+    /// Attitude of agent `index` towards the local player (`None` for an
+    /// invalid index). Agents start `Neutral`; see [`crate::attitude`].
+    #[inline]
+    pub fn agent_attitude(&self, index: usize) -> Option<attitude::Attitude> {
+        self.agents.get(index).map(|a| a.attitude.attitude())
+    }
+
+    /// Numeric attitude score of agent `index` (`None` for an invalid index).
+    #[inline]
+    pub fn agent_attitude_score(&self, index: usize) -> Option<i32> {
+        self.agents.get(index).map(|a| a.attitude.score())
+    }
+
+    /// Attitude of agent `index` towards the local player, over the unified
+    /// hostility predicate ([`attitude::is_hostile`]): `true` only for
+    /// `Attitude::Hostile`, `false` for `Neutral`, `Friendly` and an invalid
+    /// index.
+    #[inline]
+    pub fn is_hostile_to_player(&self, index: usize) -> bool {
+        self.agents
+            .get(index)
+            .map_or(false, |a| a.attitude.is_hostile())
+    }
+
+    /// Sets the attitude class of agent `index` at the representative score of
+    /// that class (spawn / ALife setup); `false` for an invalid index.
+    pub fn set_agent_attitude(&mut self, index: usize, attitude: attitude::Attitude) -> bool {
+        match self.agents.get_mut(index) {
+            Some(a) => {
+                a.attitude = attitude::AttitudeState::from_attitude(attitude);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Host hook of the local player weapon (plan 72B): one player hit on
+    /// agent `index` applies the friendly-fire attitude penalty of
+    /// [`attitude::player_hit_penalty`] (`damage` dealt, `distance_m` of the
+    /// shot, `in_combat` = the player is fighting hostile NPCs, see
+    /// [`WorldSim::player_in_combat`]).
+    ///
+    /// Returns `None` for an invalid index or a dead agent (a corpse is not
+    /// hostile); a lethal hit resets the attitude through
+    /// [`WorldSim::combat_kill`]. Nothing is serialized yet: restoring a
+    /// snapshot starts every agent `Neutral`.
+    pub fn apply_player_hit(
+        &mut self,
+        index: usize,
+        damage: f32,
+        distance_m: f32,
+        in_combat: bool,
+    ) -> Option<attitude::AttitudeOutcome> {
+        let agent = self.agents.get_mut(index)?;
+        if !agent.combat.alive {
+            return None;
+        }
+        Some(agent.attitude.apply_player_hit(damage, distance_m, in_combat))
+    }
+
+    /// Living agents that are hostile to the player.
+    pub fn hostile_agents_to_player(&self) -> usize {
+        self.agents
+            .iter()
+            .filter(|a| a.combat.alive && a.attitude.is_hostile())
+            .count()
+    }
+
+    /// Whether the player is in a fight with hostile NPCs: at least one living
+    /// agent is hostile to the player. This is the `in_combat` context of the
+    /// friendly-fire penalty (plan 72B wires it from the live fight).
+    pub fn player_in_combat(&self) -> bool {
+        self.hostile_agents_to_player() > 0
+    }
+
     /// Combat diagnostics snapshot.
     pub fn combat_summary(&self) -> CombatSummary {
         let mut s = CombatSummary {
@@ -765,6 +856,38 @@ impl WorldSim {
         if let Some(mut a) = self.world.get_mut::<Agent>(entity) {
             a.hp = hp;
         }
+    }
+
+    /// Single hostility predicate of every AI target path (plan 72/S1,
+    /// 70/B2): `true` only when `i` may treat `t` as a target. Delegates to
+    /// [`attitude::is_hostile`], so the synthetic team and the player
+    /// attitude follow one rule: an agent of the same team is never a target
+    /// (an ally that just hit this agent stays an ally — friendly fire is
+    /// only attributed through `last_attacker`).
+    #[inline]
+    fn combat_hostile(&self, i: usize, t: usize) -> bool {
+        match (self.agents.get(i), self.agents.get(t)) {
+            (Some(a), Some(b)) => attitude::is_hostile(
+                attitude::Combatant::Agent {
+                    team: a.combat.team,
+                    attitude: a.attitude.attitude(),
+                },
+                attitude::Combatant::Agent {
+                    team: b.combat.team,
+                    attitude: b.attitude.attitude(),
+                },
+            ),
+            _ => false,
+        }
+    }
+
+    /// Whether at least one living agent is hostile to `i`. With the two
+    /// synthetic teams the hostile set is exactly the opposite team.
+    #[inline]
+    fn has_hostile_alive(&self, i: usize) -> bool {
+        let team = self.agents.get(i).map_or(0, |a| a.combat.team);
+        let other = (1 - team) as usize;
+        self.combat.alive_counts.get(other).copied().unwrap_or(0) > 0
     }
 
     /// Distance between agents `i` and `j` from the scan buffer.
@@ -1025,6 +1148,11 @@ impl WorldSim {
                     continue;
                 }
             }
+            // Plan 72/S1: a squad member is only alerted against a hostile
+            // attacker — friendly fire never turns an ally into a target.
+            if !self.combat_hostile(j, attacker) {
+                continue;
+            }
             if self.combat_is_healing(j) || self.combat_is_panicking(j) {
                 continue;
             }
@@ -1068,7 +1196,6 @@ impl WorldSim {
         self.combat.hear += 1;
         let tick = self.tick;
         let pos = self.combat.pos[shooter];
-        let team = self.agents[shooter].combat.team;
         let r2 = COMBAT_HEAR_RADIUS * COMBAT_HEAR_RADIUS;
         for j in 0..n {
             if j == shooter {
@@ -1076,8 +1203,11 @@ impl WorldSim {
             }
             let heard = {
                 let cj = &self.agents[j].combat;
-                let _ = team;
-                cj.alive && cj.team != team && cj.target.is_none() && cj.los_candidate.is_none()
+                // Plan 72/S1: only a hostile shooter is heard as a threat.
+                cj.alive
+                    && self.combat_hostile(j, shooter)
+                    && cj.target.is_none()
+                    && cj.los_candidate.is_none()
             };
             if !heard {
                 continue;
@@ -1171,7 +1301,15 @@ impl WorldSim {
     }
 
     /// Sets `target` of `i` to `t`, syncs the GOAP facts and schedules a replan.
+    ///
+    /// Plan 72/S1: the single gate of every acquisition path (target search,
+    /// squad alert, damage reaction) — a non-hostile agent
+    /// ([`Self::combat_hostile`]) is never taken as a target and the call is a
+    /// no-op.
     fn combat_acquire(&mut self, i: usize, t: usize, tick: u64, counters: &mut TickCounters) {
+        if !self.combat_hostile(i, t) {
+            return;
+        }
         self.agents[i].combat.target = Some(t as u32);
         self.agents[i].combat.los_candidate = None;
         self.agents[i].combat.last_shot_tick = tick;
@@ -1253,16 +1391,16 @@ impl WorldSim {
                 stale.push((self.agents[i].combat.contact_checked_tick, i as u32));
             } else if self.agents[i].combat.los_candidate.is_none()
                 && !self.combat_is_healing(i)
-                && self.combat.alive_counts[(1 - self.agents[i].combat.team) as usize] > 0
+                && self.has_hostile_alive(i)
             {
-                // Nearest alive enemy of the other team (opposite parity), 3D distance.
+                // Nearest alive hostile agent (plan 72/S1: the single
+                // `combat_hostile` predicate decides, not the index parity),
+                // 3D distance, ties: lower index.
                 let own = self.combat.pos[i];
-                let enemy_team = (1 - self.agents[i].combat.team) as usize;
                 let mut best_d = f32::INFINITY;
                 let mut best: Option<u32> = None;
-                let mut j = enemy_team;
-                while j < n {
-                    if self.combat.scan_alive[j] != 0 {
+                for j in 0..n {
+                    if self.combat.scan_alive[j] != 0 && self.combat_hostile(i, j) {
                         let p = self.combat.pos[j];
                         let dx = p.x - own.x;
                         let dy = p.y - own.y;
@@ -1273,7 +1411,6 @@ impl WorldSim {
                             best = Some(j as u32);
                         }
                     }
-                    j += 2;
                 }
                 self.agents[i].combat.los_candidate = best;
                 if best.is_some() {
@@ -1300,7 +1437,7 @@ impl WorldSim {
                 && !self.combat_is_healing(i)
                 && t < n
                 && self.combat.scan_alive[t] != 0
-                && self.agents[t].combat.team != self.agents[i].combat.team;
+                && self.combat_hostile(i, t);
             if !valid {
                 self.agents[i].combat.los_candidate = None;
                 self.agents[i].combat.candidate_since_tick = 0;
@@ -1396,7 +1533,7 @@ impl WorldSim {
         let lose_sq = (COMBAT_SENSE_RANGE * 1.2) * (COMBAT_SENSE_RANGE * 1.2);
         let valid = t < n
             && self.combat.scan_alive[t] != 0
-            && self.agents[t].combat.team != self.agents[i].combat.team;
+            && self.combat_hostile(i, t);
         let d2 = if valid {
             let a = self.combat.pos[i];
             let b = self.combat.pos[t];
@@ -1464,13 +1601,17 @@ impl WorldSim {
             counters.wounds += 1;
         }
         self.agents[t].combat.last_damaged_tick = tick;
+        // Plan 72/S1, 70/B2: the hit is attributed whoever made it. An ally
+        // (friendly fire) lands in `last_attacker` as well, but never becomes
+        // a target — see the hostility check below and `combat_hostile`.
         self.agents[t].combat.last_attacker = Some(i as u32);
         // Wave 18C: panic on low hp / heavy hit, then the squad alarm.
         self.combat_maybe_panic(t, hp_before - hp_after, tick);
         self.combat_squad_alert(i, t, tick, counters);
         let healing = self.combat_is_healing(t);
-        if self.agents[t].combat.target.is_none() && !healing {
-            // Taking damage reveals the attacker.
+        if self.agents[t].combat.target.is_none() && !healing && self.combat_hostile(t, i) {
+            // Taking damage reveals a hostile attacker; friendly fire is only
+            // attributed in `last_attacker` (plan 72/S1).
             self.combat_acquire(t, i, tick, counters);
         } else if let Some(brain) = self.brains.brain_mut(t) {
             if !healing {
@@ -1506,6 +1647,9 @@ impl WorldSim {
             a.panic = false;
             a.cover_side = 0;
         }
+        // Plan 72/S1: a dead agent is no longer hostile to the player and the
+        // next life (respawn) starts `Neutral`.
+        self.agents[victim].attitude = attitude::AttitudeState::neutral();
         {
             let agent = &mut self.agents[victim];
             agent.moving = false;
@@ -1555,7 +1699,7 @@ impl WorldSim {
                 let t = t32 as usize;
                 if t < n
                     && self.agents[t].combat.alive
-                    && self.agents[t].combat.team != self.agents[i].combat.team
+                    && self.combat_hostile(i, t)
                 {
                     t
                 } else {
@@ -1643,7 +1787,7 @@ impl WorldSim {
                 let t = t32 as usize;
                 if t < n
                     && self.agents[t].combat.alive
-                    && self.agents[t].combat.team != self.agents[i].combat.team
+                    && self.combat_hostile(i, t)
                 {
                     t
                 } else {
@@ -1868,7 +2012,7 @@ impl WorldSim {
                 let t = t32 as usize;
                 if t < n
                     && self.agents[t].combat.alive
-                    && self.agents[t].combat.team != self.agents[i].combat.team
+                    && self.combat_hostile(i, t)
                 {
                     t
                 } else {
@@ -1979,12 +2123,14 @@ impl WorldSim {
             brain.ws.set_fact(npc::F_LOW_HP);
         }
         let n = self.agents.len();
+        // Plan 72/S1: an ally that hit us (friendly fire) is not a threat to
+        // flee from — only a hostile `last_attacker` starts the retreat.
         let flee = match self.agents[i].combat.last_attacker {
             Some(a) => {
                 let a = a as usize;
                 a < n
                     && self.agents[a].combat.alive
-                    && self.agents[a].combat.team != self.agents[i].combat.team
+                    && self.combat_hostile(i, a)
                     && self.combat_pos_dist(i, a) <= COMBAT_FLEE_TRIGGER
             }
             None => false,
@@ -2011,7 +2157,7 @@ impl WorldSim {
                     let a = a as usize;
                     if a < n
                         && self.agents[a].combat.alive
-                        && self.agents[a].combat.team != self.agents[i].combat.team
+                        && self.combat_hostile(i, a)
                     {
                         let d = self.combat_pos_dist(i, a);
                         // Keep running while the attacker still hunts this agent;
@@ -2278,64 +2424,25 @@ impl WorldSim {
         let mut states = Vec::with_capacity(n);
         let panic_ticks = self.combat.timing.panic_ticks;
         let cover_ticks = self.combat.timing.cover_ticks;
-        for i in 0..n {
+        for _ in 0..n {
             let alive = r.bool().map_err(err)?;
+            // The value checks of the per-agent state (team parity, reference
+            // ranges, timers, self/dead invariants) run once every state is
+            // read, in [`validate_combat_states`] — the same rule set the
+            // snapshot writer gate uses.
             let team = r.u8().map_err(err)?;
-            if team > 1 {
-                return Err(format!("Combat section agent {i} has invalid team {team}"));
-            }
-            // Plan 67 T3: the synthetic team is fixed by the slot parity
-            // (`AgentCombat::new`), never reassigned in a live world.
-            if team != (i & 1) as u8 {
-                return Err(format!(
-                    "Combat section agent {i} has team {team} (slot team is {})",
-                    i & 1
-                ));
-            }
             let has_target = r.bool().map_err(err)?;
             let target_raw = r.u32().map_err(err)?;
-            let target = if has_target {
-                if target_raw as usize >= n {
-                    return Err(format!(
-                        "Combat section agent {i} target {target_raw} is out of range ({n} agents)"
-                    ));
-                }
-                Some(target_raw)
-            } else {
-                None
-            };
+            let target = if has_target { Some(target_raw) } else { None };
             let has_cand = r.bool().map_err(err)?;
             let cand_raw = r.u32().map_err(err)?;
-            let los_candidate = if has_cand {
-                if cand_raw as usize >= n {
-                    return Err(format!(
-                        "Combat section agent {i} LOS candidate {cand_raw} is out of range ({n} agents)"
-                    ));
-                }
-                Some(cand_raw)
-            } else {
-                None
-            };
+            let los_candidate = if has_cand { Some(cand_raw) } else { None };
             let last_shot_tick = r.u64().map_err(err)?;
             let ammo = r.u32().map_err(err)?;
-            if ammo > COMBAT_MAGAZINE {
-                return Err(format!(
-                    "Combat section agent {i} has {ammo} rounds (magazine {COMBAT_MAGAZINE})"
-                ));
-            }
             let last_damaged_tick = r.u64().map_err(err)?;
             let has_att = r.bool().map_err(err)?;
             let att_raw = r.u32().map_err(err)?;
-            let last_attacker = if has_att {
-                if att_raw as usize >= n {
-                    return Err(format!(
-                        "Combat section agent {i} attacker {att_raw} is out of range ({n} agents)"
-                    ));
-                }
-                Some(att_raw)
-            } else {
-                None
-            };
+            let last_attacker = if has_att { Some(att_raw) } else { None };
             let action_start_tick = r.u64().map_err(err)?;
             let timed_action = r.u32().map_err(err)?;
             let retreating = r.bool().map_err(err)?;
@@ -2343,80 +2450,11 @@ impl WorldSim {
             let panic = r.bool().map_err(err)?;
             let panic_until_tick = r.u64().map_err(err)?;
             let side = r.u8().map_err(err)? as i8;
-            if side < -1 || side > 1 {
-                return Err(format!(
-                    "Combat section agent {i} has invalid cover side {side}"
-                ));
-            }
             let cover_until_tick = r.u64().map_err(err)?;
             // Plan 67 W2 (section version 3): scheduling age marks of the
             // bounded target-search and stale-contact queues.
             let candidate_since_tick = r.u64().map_err(err)?;
             let contact_checked_tick = r.u64().map_err(err)?;
-            if candidate_since_tick > tick {
-                return Err(format!(
-                    "Combat section agent {i} candidate_since_tick {candidate_since_tick} exceeds the snapshot tick {tick}"
-                ));
-            }
-            if contact_checked_tick > tick {
-                return Err(format!(
-                    "Combat section agent {i} contact_checked_tick {contact_checked_tick} exceeds the snapshot tick {tick}"
-                ));
-            }
-            // Plan 67 T3: timers, timed action and the alive state invariants
-            // of a live world (a dead agent has no timer targets, no target,
-            // candidate or attacker, no panic/cover/timed action; a timed
-            // action is a domain action or `NO_ACTION`).
-            if last_shot_tick > tick {
-                return Err(format!(
-                    "Combat section agent {i} last_shot_tick {last_shot_tick} exceeds the snapshot tick {tick}"
-                ));
-            }
-            if last_damaged_tick > tick {
-                return Err(format!(
-                    "Combat section agent {i} last_damaged_tick {last_damaged_tick} exceeds the snapshot tick {tick}"
-                ));
-            }
-            if action_start_tick > tick {
-                return Err(format!(
-                    "Combat section agent {i} action_start_tick {action_start_tick} exceeds the snapshot tick {tick}"
-                ));
-            }
-            let panic_limit = tick.saturating_add(panic_ticks);
-            if panic_until_tick > panic_limit {
-                return Err(format!(
-                    "Combat section agent {i} panic_until_tick {panic_until_tick} exceeds tick {tick} + {panic_ticks}"
-                ));
-            }
-            let cover_limit = tick.saturating_add(cover_ticks);
-            if cover_until_tick > cover_limit {
-                return Err(format!(
-                    "Combat section agent {i} cover_until_tick {cover_until_tick} exceeds tick {tick} + {cover_ticks}"
-                ));
-            }
-            if timed_action != NO_ACTION
-                && (!is_timed_action(timed_action) || self.domain.action(timed_action).is_none())
-            {
-                return Err(format!(
-                    "Combat section agent {i} has invalid timed action {timed_action}"
-                ));
-            }
-            if target == Some(i as u32) || los_candidate == Some(i as u32) || last_attacker == Some(i as u32)
-            {
-                return Err(format!("Combat section agent {i} refers to itself"));
-            }
-            if !alive {
-                if target.is_some() || los_candidate.is_some() || last_attacker.is_some() {
-                    return Err(format!(
-                        "Combat section dead agent {i} keeps a target, candidate or attacker"
-                    ));
-                }
-                if retreating || panic || side != 0 || timed_action != NO_ACTION {
-                    return Err(format!(
-                        "Combat section dead agent {i} keeps a retreat/panic/cover/timed action"
-                    ));
-                }
-            }
             states.push(AgentCombat {
                 alive,
                 team,
@@ -2437,6 +2475,12 @@ impl WorldSim {
                 contact_checked_tick,
             });
         }
+        // Plan 67 T3 + plan 72 S1 (owner decision 2026-12-27): the single
+        // rule set of the `Combat` section — the same one the snapshot writer
+        // gate ([`Self::validate_combat_save_state`]) runs on the live state.
+        validate_combat_states(&states, tick, panic_ticks, cover_ticks, |action| {
+            is_timed_action(action) && self.domain.action(action).is_some()
+        })?;
         let shots = r.u64().map_err(err)?;
         let hits = r.u64().map_err(err)?;
         let damage_total = r.f64().map_err(err)?;
@@ -2457,33 +2501,11 @@ impl WorldSim {
                 r.remaining()
             ));
         }
-        // Plan 67 T3: every cross-agent reference (target, LOS candidate,
-        // last attacker) points to an agent of the other team; the counters
+        // Plan 67 T3 + plan 72 S1 (owner decision 2026-12-27): the counters
         // are finite, non-negative and consistent with the shots that fed
-        // them.
-        for (i, s) in states.iter().enumerate() {
-            for (what, r) in [
-                ("target", s.target),
-                ("LOS candidate", s.los_candidate),
-                ("attacker", s.last_attacker),
-            ] {
-                if let Some(other) = r {
-                    let other = other as usize;
-                    if other >= states.len() {
-                        return Err(format!(
-                            "Combat section agent {i} {what} {other} is out of range ({} agents)",
-                            states.len()
-                        ));
-                    }
-                    if states[other].team == s.team {
-                        return Err(format!(
-                            "Combat section agent {i} {what} {other} is on its own team {}",
-                            s.team
-                        ));
-                    }
-                }
-            }
-        }
+        // them. Every cross-agent reference (target, LOS candidate, attacker)
+        // was range-checked against the same states in
+        // [`validate_combat_states`].
         if !damage_total.is_finite() || damage_total < 0.0 {
             return Err(format!(
                 "Combat section damage_total {damage_total} is invalid"
@@ -2588,19 +2610,198 @@ impl WorldSim {
             ));
         }
         for (i, (state, &hp)) in snap.states.iter().zip(hp.iter()).enumerate() {
-            if state.alive && !(hp > 0.0) {
-                return Err(format!(
-                    "Combat section agent {i} is alive with hp {hp}"
-                ));
-            }
-            if !state.alive && hp != 0.0 {
-                return Err(format!(
-                    "Combat section agent {i} is dead with hp {hp} (expected 0)"
-                ));
-            }
+            combat_alive_matches_hp(i, state.alive, hp)?;
         }
         Ok(())
     }
+    /// Plan 72 S1 + 70 B2: the write-side gate of the `Combat` section. The
+    /// snapshot writer runs the very rules the reader enforces
+    /// ([`validate_combat_states`], plus `alive` against the ECS hit points)
+    /// on the live state, so a state the reader would reject is refused
+    /// before the snapshot — and the previous save slot — is touched (plan 72
+    /// S1: «До записи проверять семантику временного результата, сохранять
+    /// предыдущий рабочий слот при ошибке»).
+    ///
+    /// An ally `last_attacker` (friendly fire, owner decision 2026-12-27) is
+    /// valid; an ally `target` or `los_candidate` is refused.
+    pub(crate) fn validate_combat_save_state(&self) -> Result<(), String> {
+        let states: Vec<AgentCombat> = self.agents.iter().map(|a| a.combat).collect();
+        validate_combat_states(
+            &states,
+            self.tick,
+            self.combat.timing.panic_ticks,
+            self.combat.timing.cover_ticks,
+            |action| is_timed_action(action) && self.domain.action(action).is_some(),
+        )?;
+        for (i, s) in states.iter().enumerate() {
+            combat_alive_matches_hp(i, s.alive, self.combat_hp(i))?;
+        }
+        Ok(())
+    }
+}
+
+/// Plan 67 T3: `alive` iff `hp > 0` — the explicit death state of a live
+/// world. One message pair for the reader
+/// ([`WorldSim::validate_combat_against_hp`]) and the writer gate
+/// ([`WorldSim::validate_combat_save_state`]).
+fn combat_alive_matches_hp(i: usize, alive: bool, hp: f32) -> Result<(), String> {
+    if alive && !(hp > 0.0) {
+        return Err(format!("Combat section agent {i} is alive with hp {hp}"));
+    }
+    if !alive && hp != 0.0 {
+        return Err(format!(
+            "Combat section agent {i} is dead with hp {hp} (expected 0)"
+        ));
+    }
+    Ok(())
+}
+
+/// Structural invariants of a list of combat states — the single rule set of
+/// the reader ([`WorldSim::decode_combat_section`]) and of the writer gate
+/// ([`WorldSim::validate_combat_save_state`]) (plans 67 T3, 72 S1, 70 B2).
+///
+/// * the team of slot `i` is its parity (`AgentCombat::new`), never
+///   reassigned in a live world;
+/// * every reference (`target`, `los_candidate`, `last_attacker`) exists and
+///   points at another agent;
+/// * `ammo` fits the magazine, the cover side is `-1..=1`, the timed action is
+///   a domain action or `NO_ACTION`, and every timer / age mark is within the
+///   snapshot `tick` (`panic_until_tick` within `tick + panic_ticks`,
+///   `cover_until_tick` within `tick + cover_ticks`);
+/// * a dead agent keeps no target, candidate or attacker and no
+///   retreat/panic/cover/timed action;
+/// * `target` and `los_candidate` are AI choices and may only point to another
+///   team — a target search, hearing, a squad alarm or a friendly hit never
+///   makes an ally a target; `last_attacker` only records who hit the agent,
+///   so an ally hit (friendly fire, plan 72 S1 / 70 B2) is valid there.
+fn validate_combat_states(
+    states: &[AgentCombat],
+    tick: u64,
+    panic_ticks: u64,
+    cover_ticks: u64,
+    is_known_action: impl Fn(u32) -> bool,
+) -> Result<(), String> {
+    let n = states.len();
+    let panic_limit = tick.saturating_add(panic_ticks);
+    let cover_limit = tick.saturating_add(cover_ticks);
+    for (i, s) in states.iter().enumerate() {
+        if s.team > 1 {
+            return Err(format!(
+                "Combat section agent {i} has invalid team {}",
+                s.team
+            ));
+        }
+        if s.team != (i & 1) as u8 {
+            return Err(format!(
+                "Combat section agent {i} has team {} (slot team is {})",
+                s.team,
+                i & 1
+            ));
+        }
+        for (what, r) in [
+            ("target", s.target),
+            ("LOS candidate", s.los_candidate),
+            ("attacker", s.last_attacker),
+        ] {
+            if let Some(other) = r {
+                if other as usize >= n {
+                    return Err(format!(
+                        "Combat section agent {i} {what} {other} is out of range ({n} agents)"
+                    ));
+                }
+            }
+        }
+        if s.ammo > COMBAT_MAGAZINE {
+            return Err(format!(
+                "Combat section agent {i} has {} rounds (magazine {COMBAT_MAGAZINE})",
+                s.ammo
+            ));
+        }
+        if s.cover_side < -1 || s.cover_side > 1 {
+            return Err(format!(
+                "Combat section agent {i} has invalid cover side {}",
+                s.cover_side
+            ));
+        }
+        if s.candidate_since_tick > tick {
+            return Err(format!(
+                "Combat section agent {i} candidate_since_tick {} exceeds the snapshot tick {tick}",
+                s.candidate_since_tick
+            ));
+        }
+        if s.contact_checked_tick > tick {
+            return Err(format!(
+                "Combat section agent {i} contact_checked_tick {} exceeds the snapshot tick {tick}",
+                s.contact_checked_tick
+            ));
+        }
+        if s.last_shot_tick > tick {
+            return Err(format!(
+                "Combat section agent {i} last_shot_tick {} exceeds the snapshot tick {tick}",
+                s.last_shot_tick
+            ));
+        }
+        if s.last_damaged_tick > tick {
+            return Err(format!(
+                "Combat section agent {i} last_damaged_tick {} exceeds the snapshot tick {tick}",
+                s.last_damaged_tick
+            ));
+        }
+        if s.action_start_tick > tick {
+            return Err(format!(
+                "Combat section agent {i} action_start_tick {} exceeds the snapshot tick {tick}",
+                s.action_start_tick
+            ));
+        }
+        if s.panic_until_tick > panic_limit {
+            return Err(format!(
+                "Combat section agent {i} panic_until_tick {} exceeds tick {tick} + {panic_ticks}",
+                s.panic_until_tick
+            ));
+        }
+        if s.cover_until_tick > cover_limit {
+            return Err(format!(
+                "Combat section agent {i} cover_until_tick {} exceeds tick {tick} + {cover_ticks}",
+                s.cover_until_tick
+            ));
+        }
+        if s.timed_action != NO_ACTION && !is_known_action(s.timed_action) {
+            return Err(format!(
+                "Combat section agent {i} has invalid timed action {}",
+                s.timed_action
+            ));
+        }
+        let me = i as u32;
+        if s.target == Some(me) || s.los_candidate == Some(me) || s.last_attacker == Some(me) {
+            return Err(format!("Combat section agent {i} refers to itself"));
+        }
+        if !s.alive {
+            if s.target.is_some() || s.los_candidate.is_some() || s.last_attacker.is_some() {
+                return Err(format!(
+                    "Combat section dead agent {i} keeps a target, candidate or attacker"
+                ));
+            }
+            if s.retreating || s.panic || s.cover_side != 0 || s.timed_action != NO_ACTION {
+                return Err(format!(
+                    "Combat section dead agent {i} keeps a retreat/panic/cover/timed action"
+                ));
+            }
+        }
+    }
+    for (i, s) in states.iter().enumerate() {
+        for (what, r) in [("target", s.target), ("LOS candidate", s.los_candidate)] {
+            if let Some(other) = r {
+                let other = other as usize;
+                if states[other].team == s.team {
+                    return Err(format!(
+                        "Combat section agent {i} {what} {other} is on its own team {}",
+                        s.team
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Outcome of one authoritative network shot applied to an agent (wave 22C).
@@ -2871,8 +3072,11 @@ mod tests {
     /// Real-level world for the combat executor tests (labx8, 60 Hz, real
     /// combat on, unlimited planning, no navigation, overlapping stress spawn
     /// so every requested agent index exists).
-    fn combat_test_world(agents: usize) -> WorldSim {
-        let config = SimConfig {
+    /// Shared configuration of the real-level combat test worlds (labx8,
+    /// 60 Hz, real combat on, unlimited planning, no navigation, overlapping
+    /// stress spawn so every requested agent index exists).
+    fn combat_test_config(agents: usize) -> SimConfig {
+        SimConfig {
             root: TEST_ROOT.to_owned(),
             level: "labx8".to_owned(),
             agents,
@@ -2885,7 +3089,12 @@ mod tests {
             combat: true,
             allow_overlap_spawn: true,
             ..SimConfig::default()
-        };
+        }
+    }
+
+    /// Real-level world for the combat executor tests.
+    fn combat_test_world(agents: usize) -> WorldSim {
+        let config = combat_test_config(agents);
         WorldSim::new(&config).expect("combat test world must build")
     }
 
@@ -3653,5 +3862,283 @@ mod tests {
         sim.drain_shot_events_into(&mut drained);
         assert_eq!(drained.len(), 1);
         assert!(sim.shot_events().is_empty());
+    }
+    /// Plan 72/S1 + 70/B2: friendly fire is attributed but never targeted.
+    /// `combat_on_damaged` writes the ally into `last_attacker`; the ally never
+    /// becomes a `target` (neither through the damage reaction nor through the
+    /// squad alert).
+    #[test]
+    fn plan72_s1_ally_hit_is_attributed_but_never_targeted() {
+        if !combat_assets_available() {
+            return;
+        }
+        // 0 (team 0), 1 (team 1), 2 (team 0): agent 0 hits its ally 2.
+        let mut sim = combat_test_world(3);
+        place_agent(&mut sim, 0, 0.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 1, 40.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 2, 10.0, TEST_Y, 0.0);
+        let mut c = TickCounters::default();
+        sim.combat_on_damaged(0, 2, 100.0, 88.0, 5, &mut c);
+        assert_eq!(
+            sim.agents[2].combat.last_attacker,
+            Some(0),
+            "an ally hit is attributed"
+        );
+        assert_eq!(sim.agents[2].combat.target, None, "an ally is never a target");
+        assert_eq!(sim.agents[2].combat.last_damaged_tick, 5);
+        assert_eq!(sim.agents[0].combat.target, None);
+        assert_eq!(c.alerts, 0, "friendly fire alarms nobody");
+        // The single gate refuses a direct acquisition of an ally as well.
+        sim.combat_acquire(0, 2, 6, &mut c);
+        assert_eq!(
+            sim.agents[0].combat.target, None,
+            "combat_acquire gates on the hostility predicate"
+        );
+        assert!(!sim.combat_hostile(0, 2));
+        assert!(sim.combat_hostile(0, 1));
+
+        // Squad alert (plan 72 S1): an ALife squad may mix combat teams. The
+        // victim 0 (team 0, squad 9) is hit by 1 (team 1); agent 3 is in the
+        // victim's squad and of the attacker's team, so the alarm must not
+        // hand it its own ally as a target.
+        let mut sim = combat_test_world(4);
+        place_agent(&mut sim, 0, 0.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 1, 10.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 2, 30.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 3, 12.0, TEST_Y, 0.0);
+        sim.agents[0].squad = Some(9);
+        sim.agents[3].squad = Some(9);
+        let mut c = TickCounters::default();
+        sim.combat_on_damaged(1, 0, 100.0, 88.0, 5, &mut c);
+        assert_eq!(sim.agents[0].combat.last_attacker, Some(1));
+        assert_eq!(
+            sim.agents[0].combat.target,
+            Some(1),
+            "the victim acquires its hostile attacker"
+        );
+        assert_eq!(
+            sim.agents[3].combat.target, None,
+            "an ally of the attacker gets no target from the squad alarm"
+        );
+        assert_eq!(c.alerts, 1, "only the victim acquires");
+    }
+
+    /// Plan 72/S1: the target search uses the single hostility predicate, not
+    /// the agent index parity and not the nearest agent — a closer ally is
+    /// skipped in favour of a hostile further away.
+    #[test]
+    fn plan72_s1_candidate_scan_skips_a_closer_ally() {
+        if !combat_assets_available() {
+            return;
+        }
+        // 0 and 2 are team 0 (allies); 1 is of the hostile team 1.
+        let mut sim = combat_test_world(4);
+        place_agent(&mut sim, 0, 0.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 2, 3.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 1, 25.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 3, 400.0, TEST_Y, 0.0);
+        let mut c = TickCounters::default();
+        // Tick 10: sensing stride slot 0 -> agent 0 looks around.
+        sim.combat_sensors(10, &mut c);
+        assert_eq!(
+            sim.agents[0].combat.target,
+            Some(1),
+            "agent 0 picks the hostile 25 m away, not its ally at 3 m"
+        );
+        assert!(sim.combat_hostile(0, 1));
+        assert!(!sim.combat_hostile(0, 2));
+        // The fight develops over the next ticks: no agent ever targets an ally.
+        for tick in 11..40u64 {
+            sim.combat_sensors(tick, &mut c);
+            for i in 0..sim.agents.len() {
+                if let Some(t) = sim.agents[i].combat.target {
+                    assert!(
+                        sim.combat_hostile(i, t as usize),
+                        "tick {tick}: agent {i} targets non-hostile agent {t}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            sim.agents[2].combat.target,
+            Some(1),
+            "the ally acquires the same hostile, never agent 0"
+        );
+    }
+
+    /// Plan 72/S1 + 70/B2: the per-agent attitude towards the player lives on
+    /// the agent — default `Neutral`, reset on kill / removal / respawn, and
+    /// the host hook `apply_player_hit` of the local weapon (plan 72B).
+    #[test]
+    fn plan72_s1_agent_attitude_is_per_agent_and_resets() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(3);
+        for i in 0..3 {
+            assert_eq!(sim.agent_attitude(i), Some(attitude::Attitude::Neutral));
+            assert_eq!(
+                sim.agent_attitude_score(i),
+                Some(attitude::ATTITUDE_NEUTRAL_SCORE)
+            );
+            assert!(!sim.is_hostile_to_player(i));
+        }
+        assert!(!sim.player_in_combat());
+        assert_eq!(sim.hostile_agents_to_player(), 0);
+        assert_eq!(sim.agent_attitude(99), None);
+        assert!(!sim.is_hostile_to_player(99));
+        assert!(!sim.set_agent_attitude(99, attitude::Attitude::Friendly));
+        assert!(sim.apply_player_hit(99, 15.0, 10.0, false).is_none());
+
+        // A neutral NPC turns hostile from the first player hit.
+        let out = sim.apply_player_hit(2, 15.0, 10.0, false).expect("live agent");
+        assert_eq!(out.previous, attitude::Attitude::Neutral);
+        assert_eq!(out.current, attitude::Attitude::Hostile);
+        assert!(out.became_hostile);
+        assert!(sim.is_hostile_to_player(2));
+        assert_eq!(sim.hostile_agents_to_player(), 1);
+        assert!(sim.player_in_combat());
+        // The attitude is per agent: the others stay neutral.
+        assert_eq!(sim.agent_attitude(0), Some(attitude::Attitude::Neutral));
+
+        // A friendly NPC needs three 15-damage hits at 10 m.
+        assert!(sim.set_agent_attitude(0, attitude::Attitude::Friendly));
+        let first = sim.apply_player_hit(0, 15.0, 10.0, false).unwrap();
+        assert_eq!(first.current, attitude::Attitude::Friendly);
+        assert!(!first.became_hostile);
+        let second = sim.apply_player_hit(0, 15.0, 10.0, false).unwrap();
+        assert_eq!(second.current, attitude::Attitude::Neutral);
+        assert!(!second.became_hostile);
+        let third = sim.apply_player_hit(0, 15.0, 10.0, false).unwrap();
+        assert_eq!(third.current, attitude::Attitude::Hostile);
+        assert!(third.became_hostile);
+
+        // Removal and respawn reset the attitude to Neutral.
+        assert!(sim.remove_agent(0));
+        assert_eq!(sim.agent_attitude(0), Some(attitude::Attitude::Neutral));
+        assert!(sim.respawn_agent(0, None));
+        assert_eq!(sim.agent_attitude(0), Some(attitude::Attitude::Neutral));
+        // Death resets it too and a corpse takes no attitude hits.
+        let mut c = TickCounters::default();
+        sim.combat_kill(2, 1, &mut c);
+        assert_eq!(sim.agent_attitude(2), Some(attitude::Attitude::Neutral));
+        assert!(!sim.is_hostile_to_player(2));
+        assert_eq!(sim.hostile_agents_to_player(), 0);
+        assert!(!sim.player_in_combat());
+        assert!(
+            sim.apply_player_hit(2, 15.0, 0.0, false).is_none(),
+            "a dead agent takes no attitude hits"
+        );
+    }
+
+    /// Plan 72 S1 / 84 S1: the squad alarm at tick 60 never hands a squad
+    /// mate its own team as a target (ALife squads mix the synthetic combat
+    /// teams), a refused member does not spend the alert budget, and over the
+    /// whole 60-tick run every snapshot writes and reloads while a tampered
+    /// own-team target is refused at write time — the previous snapshot still
+    /// loads.
+    #[test]
+    fn plan72_s1_squad_alert_at_tick_60_and_combat_write_gate() {
+        if !combat_assets_available() {
+            return;
+        }
+        // Phase 1: 60 ticks of the sensor phase; every tick writes a
+        // snapshot the reader accepts (squad labels need an ALife binding, so
+        // the squad scenario runs in its own world below).
+        let config = combat_test_config(4);
+        let mut sim = WorldSim::new(&config).expect("combat world must build");
+        place_agent(&mut sim, 0, 0.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 1, 10.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 2, 300.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 3, 12.0, TEST_Y, 0.0);
+        let mut c = TickCounters::default();
+        let mut valid_attempts = 0u32;
+        for tick in 1..=60u64 {
+            sim.tick = tick;
+            sim.combat_sensors(tick, &mut c);
+            for i in 0..sim.agents.len() {
+                for (what, r) in [
+                    ("target", sim.agents[i].combat.target),
+                    ("LOS candidate", sim.agents[i].combat.los_candidate),
+                ] {
+                    if let Some(t) = r {
+                        assert!(
+                            sim.combat_hostile(i, t as usize),
+                            "tick {tick}: agent {i} {what} is the non-hostile agent {t}"
+                        );
+                    }
+                }
+            }
+            // Every tick of the run produces a snapshot the reader accepts.
+            let bytes = sim
+                .save_snapshot()
+                .unwrap_or_else(|e| panic!("tick {tick}: combat snapshot must write: {e}"));
+            WorldSim::from_snapshot(&config, &bytes)
+                .unwrap_or_else(|e| panic!("tick {tick}: combat snapshot must load: {e}"));
+            valid_attempts += 1;
+        }
+        assert_eq!(valid_attempts, 60, "60 valid write/load attempts");
+        assert_eq!(
+            sim.agents[3].combat.target,
+            Some(0),
+            "agent 3 (team 1) targets the hostile team 0, never its own team"
+        );
+
+        // Phase 2: the squad alarm at tick 60. Victim 0 (team 0, squad 9) is
+        // hit by 1 (team 1); 3 is in the victim's squad but of the attacker's
+        // team, so the alarm must not hand it its own ally (nor spend budget).
+        let mut alert = WorldSim::new(&config).expect("combat world must build");
+        place_agent(&mut alert, 0, 0.0, TEST_Y, 0.0);
+        place_agent(&mut alert, 1, 10.0, TEST_Y, 0.0);
+        place_agent(&mut alert, 2, 300.0, TEST_Y, 0.0);
+        place_agent(&mut alert, 3, 12.0, TEST_Y, 0.0);
+        alert.agents[0].squad = Some(9);
+        alert.agents[3].squad = Some(9);
+        let mut c = TickCounters::default();
+        begin_combat_tick(&mut alert, 60);
+        alert.combat.alert_budget = COMBAT_ALERT_BUDGET;
+        alert.combat_on_damaged(1, 0, 100.0, 88.0, 60, &mut c);
+        assert_eq!(
+            alert.agents[0].combat.target,
+            Some(1),
+            "the victim acquires its hostile attacker"
+        );
+        assert_eq!(
+            alert.agents[3].combat.target, None,
+            "tick 60: an own-team squad mate gets no target from the alarm"
+        );
+        assert_eq!(alert.agents[3].combat.los_candidate, None);
+        assert_eq!(alert.agents[3].combat.last_attacker, None);
+        assert_eq!(
+            alert.combat.alert_budget, COMBAT_ALERT_BUDGET,
+            "a refused squad member does not spend the alert budget"
+        );
+        assert_eq!(c.alerts, 1, "only the victim acquires");
+        assert_eq!(alert.combat.squad_alerts, 0);
+
+        // Phase 3: the write gate. The valid snapshot taken above still loads
+        // after the writer refuses a tampered own-team target.
+        let previous = sim.save_snapshot().expect("valid snapshot before tampering");
+        let saved = sim.agents[0].combat.target;
+        sim.agents[0].combat.target = Some(2);
+        let err = sim
+            .save_snapshot()
+            .expect_err("an own-team target must not reach a snapshot");
+        assert!(err.contains("phase combat"), "{err}");
+        assert!(err.contains("agent 0"), "{err}");
+        assert!(err.contains("own team"), "{err}");
+        sim.agents[0].combat.target = saved;
+        // An own-team attacker (friendly fire) is a valid snapshot value.
+        sim.agents[0].combat.last_attacker = Some(2);
+        let ally_hit = sim
+            .save_snapshot()
+            .expect("an own-team last_attacker is valid");
+        sim.agents[0].combat.last_attacker = None;
+        let restored =
+            WorldSim::from_snapshot(&config, &ally_hit).expect("ally attacker snapshot loads");
+        assert_eq!(restored.agents[0].combat.last_attacker, Some(2));
+        // The previous snapshot is untouched and still readable.
+        let before = WorldSim::from_snapshot(&config, &previous).expect("previous snapshot loads");
+        assert_eq!(before.agents[0].combat.target, saved);
     }
 }

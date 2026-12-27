@@ -15,3 +15,6 @@ pub mod registry_hub;
 pub use gwe_sim::alife_bridge;
 pub use gwe_sim::lua_bridge;
 pub use gwe_sim::sim;
+/// Plan 72/S1 + 70/B2: NPC attitude towards the player and the hostility
+/// predicate, re-exported for the application (plan 72B weapon hookup).
+pub use gwe_sim::attitude;

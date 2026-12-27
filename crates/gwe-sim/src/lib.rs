@@ -20,3 +20,6 @@ pub mod script_store;
 pub mod spawn_layout;
 /// Plan 55 N3: inter-character capsule contact resolution for Fast moves.
 pub mod agent_contacts;
+/// Plan 72/S1 + 70/B2: NPC attitude towards the player, the friendly-fire
+/// penalty and the single hostility predicate of the AI target search.
+pub mod attitude;

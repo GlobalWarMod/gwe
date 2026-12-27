@@ -1357,6 +1357,10 @@ struct AgentSim {
     cur_steps: u32,
     /// Real-combat state (wave 12; defaults when `--combat` is off).
     combat: combat::AgentCombat,
+    /// Attitude of this agent towards the local player (plan 72/S1, 70/B2):
+    /// `Neutral` by default, reset on spawn, death and respawn. Runtime state —
+    /// the `Combat` snapshot section keeps its v3 layout ([`crate::attitude`]).
+    attitude: crate::attitude::AttitudeState,
     /// Stable gameplay id of the slot (survives a respawn, plan 53 M3).
     id: u32,
     /// Spawn generation of the slot (`1` at build, `+1` on every respawn): the
@@ -2093,6 +2097,7 @@ impl WorldSim {
                 speed: travel_speed,
                 cur_steps: 0,
                 combat: combat::AgentCombat::new(i),
+                attitude: crate::attitude::AttitudeState::neutral(),
                 id: i as u32,
                 generation: 1,
                 removed: false,
@@ -2654,6 +2659,8 @@ impl WorldSim {
         agent.motion.epoch = agent.motion.epoch.wrapping_add(1);
         agent.combat.alive = false;
         agent.combat.target = None;
+        // Plan 72/S1: a removed slot forgets its attitude towards the player.
+        agent.attitude = crate::attitude::AttitudeState::neutral();
         // Plan 58 D1/D2: removal cancels the active order and drops the queue ticket.
         if agent.order.active
             && matches!(agent.order.source, OrderSource::Lua | OrderSource::Alife)
@@ -2763,6 +2770,8 @@ impl WorldSim {
         agent.motion.epoch = epoch;
         agent.motion.intent_speed = travel_speed;
         agent.combat = combat::AgentCombat::new(index);
+        // Plan 72/S1: a respawned NPC is a new identity and starts `Neutral`.
+        agent.attitude = crate::attitude::AttitudeState::neutral();
         agent.generation = agent.generation.wrapping_add(1).max(1);
         agent.removed = false;
         if let Some(brain) = self.brains.brain_mut(index) {
