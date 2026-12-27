@@ -151,19 +151,56 @@ def write(path, data):
     pending.replace(path)
 
 
+def run_order(repeat, paired):
+    for i in range(1, repeat + 1):
+        order = ("serial", "auto") if paired else ("current",)
+        for variant in (order if i % 2 else reversed(order)):
+            yield i, variant
+
+
+def variant_env(base, variant):
+    if variant == "current":
+        return base.copy()
+    # Only the compared phases change. Other existing worker paths stay enabled.
+    require(variant in ("auto", "serial"), "unknown variant")
+    return dict(base, GWE_MT_CONTACTS=variant, GWE_MT_PROJECTION=variant,
+                GWE_MT_BODY_WRITES="all" if variant == "serial" else "changed",
+                GWE_MT_COMBAT_MOVES="serial")
+
+
+def paired_summary(pairs):
+    require(len(pairs) >= 3 and all(set(pair) == {"serial", "auto"} for pair in pairs),
+            "need at least three complete pairs")
+    # Check work and scene identity across both variants as well as across runs.
+    summarize([row for pair in pairs for row in pair.values()])
+    variants = {name: summarize([pair[name] for pair in pairs]) for name in ("serial", "auto")}
+    deltas = {}
+    for key in variants["serial"]:
+        savings = [p["serial"]["timings_ms"][key] - p["auto"]["timings_ms"][key] for p in pairs]
+        deltas[key] = {"median_saved_ms": statistics.median(savings),
+                       "auto_faster_pairs": sum(value > 0 for value in savings),
+                       "saved_ms": savings}
+    return {"pairs": len(pairs), "runs": 2 * len(pairs), "whole_run_ms": variants,
+            "paired": deltas, "extended": True, "warmup_included": True}
+
+
 def run(args):
     require(1 <= args.frames <= 4096 and args.repeat >= 3 and args.threads > 0 and args.timeout > 0,
             "bad series dimensions")
+    paired = getattr(args, "paired", False)
+    require(not paired or not args.legacy, "paired comparison needs MT0 workload counters")
     exe, root = args.exe.resolve(), args.root.resolve()
     inputs = identity(exe, root)
     prefix = f"{inputs['exe_sha256'][:12]}-headless-factory-10000-64-t{args.threads}-{args.backend}-{args.profile}"
     dest = args.out.resolve() / f"{prefix}-{uuid.uuid4().hex[:8]}"
     dest.mkdir(parents=True, exist_ok=False)
     print(dest, flush=True)
-    env = dict(os.environ, RAYON_NUM_THREADS=str(args.threads))
+    base = dict(os.environ, RAYON_NUM_THREADS=str(args.threads))
     rows = []
-    for i in range(1, args.repeat + 1):
-        folder = dest / f"run-{i:02}"
+    pairs = [{} for _ in range(args.repeat)] if paired else []
+    for i, variant in run_order(args.repeat, paired):
+        env = variant_env(base, variant)
+        folder = dest / (f"pair-{i:02}-{variant}" if paired else f"run-{i:02}")
         folder.mkdir()
         log, metrics = folder / "stdout.log", folder / "metrics.json"
         cmd = [str(exe), "--root", root.as_posix(), *SCENE, "--backend", args.backend,
@@ -171,7 +208,8 @@ def run(args):
         if args.profile == "metrics":
             cmd += ["--metrics-out", str(metrics)]
         manifest = {**inputs, "run_id": f"{dest.name}/{folder.name}", "role": "graphical-headless",
-                    "argv": cmd, "threads_requested": args.threads,
+                    "argv": cmd, "threads_requested": args.threads, "variant_requested": variant,
+                    "pair": i if paired else None,
                     "contact_search": env.get("GWE_MT_CONTACTS", "auto"),
                     "contact_projection": env.get("GWE_MT_PROJECTION", "auto"),
                     "combat_moves": env.get("GWE_MT_COMBAT_MOVES", "serial"),
@@ -196,8 +234,16 @@ def run(args):
             raise
         manifest.update(status="complete", observed=row, log_sha256=sha(log))
         write(folder / "manifest.json", manifest)
-        rows.append(row)
-        print(i, row["timings_ms"], row["work"], flush=True)
+        if paired:
+            pairs[i - 1][variant] = row
+        else:
+            rows.append(row)
+        print(i, variant, row["timings_ms"], row["work"], flush=True)
+    if paired:
+        summary = paired_summary(pairs)
+        write(dest / "series.json", summary)
+        print(json.dumps(summary, indent=2))
+        return
     summary = summarize(rows)
     write(dest / "series.json", {"whole_run_ms": summary, "runs": len(rows),
                                 "extended": rows[0]["extended"], "warmup_included": True})
@@ -208,6 +254,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("exe", "root", "out"):
         parser.add_argument("--" + arg, required=True, type=Path)
+    parser.add_argument("--paired", action="store_true",
+                        help="Alternate serial contacts + full body writes and automatic contacts + changed writes. "
+                             "--repeat counts pairs. Requires a build with MT3.3 and MT4.2.")
     parser.add_argument("--threads", type=int, default=24)
     parser.add_argument("--frames", type=int, default=1085)
     parser.add_argument("--repeat", type=int, default=3)

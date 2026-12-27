@@ -39,6 +39,39 @@ def parse(log, legacy=False):
 
 
 class BaselineTests(unittest.TestCase):
+    def test_paired_runs_control_only_the_compared_phases(self):
+        order = list(mt.run_order(3, True))
+        self.assertEqual(order, [(1, "serial"), (1, "auto"), (2, "auto"), (2, "serial"),
+                                 (3, "serial"), (3, "auto")])
+        self.assertEqual(list(mt.run_order(2, False)), [(1, "current"), (2, "current")])
+        base = dict(RAYON_NUM_THREADS="24", GWE_MT_CONTACTS="parallel", GWE_MT_COMBAT_MOVES="parallel")
+        for mode, writes in (("auto", "changed"), ("serial", "all")):
+            env = mt.variant_env(base, mode)
+            self.assertEqual(env["GWE_MT_CONTACTS"], mode)
+            self.assertEqual(env["GWE_MT_PROJECTION"], mode)
+            self.assertEqual(env["GWE_MT_BODY_WRITES"], writes)
+            self.assertEqual(env["GWE_MT_COMBAT_MOVES"], "serial")
+            self.assertEqual(env["RAYON_NUM_THREADS"], "24")
+        self.assertEqual(mt.variant_env(base, "current"), base)
+        self.assertEqual(base["GWE_MT_CONTACTS"], "parallel")
+
+    def test_paired_report_requires_complete_equal_work_and_preserves_outliers(self):
+        pairs = [{"serial": parse(LOG), "auto": parse(LOG)} for _ in range(3)]
+        for pair, saving in zip(pairs, (1.0, -4.0, 2.0)):
+            pair["auto"]["timings_ms"]["tick_avg"] -= saving
+        result = mt.paired_summary(pairs)
+        self.assertEqual(result["runs"], 6)
+        self.assertEqual(result["paired"]["tick_avg"]["auto_faster_pairs"], 2)
+        self.assertEqual(result["paired"]["tick_avg"]["median_saved_ms"], 1.0)
+        self.assertEqual(result["paired"]["tick_avg"]["saved_ms"], [1.0, -4.0, 2.0])
+        for pair in pairs:
+            pair["auto"]["work"]["shots"] += 1
+        with self.assertRaisesRegex(ValueError, "work"):
+            mt.paired_summary(pairs)
+        del pairs[0]["serial"]
+        with self.assertRaisesRegex(ValueError, "complete"):
+            mt.paired_summary(pairs)
+
     def test_require_complete_work(self):
         row = parse(LOG)
         self.assertEqual(row["work"]["shots"], 3)
