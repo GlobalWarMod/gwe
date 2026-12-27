@@ -963,6 +963,16 @@ mod tests {
         assert_eq!(hands.model.global_bone(right_bone), right_hand);
         let left_wrist = hands.model.global_bone(left_bone);
         assert_ne!(left_wrist, left_original);
+        let hands_to_camera = weapon * hud_asset_transform(hands.item_to_hands);
+        let projected_wrist = |index| {
+            let native_bind = hands.model.skeleton.bind_global(index).w_axis;
+            let camera = hands_to_camera * hands.model.palette[index] * HUD_ASSET_BASIS * native_bind;
+            assert!(camera.z < 0.0, "HUD wrist must be in front of the camera");
+            camera.x / -camera.z
+        };
+        assert!(projected_wrist(left_bone) < 0.0);
+        assert!(projected_wrist(right_bone) > 0.0);
+
         let native_item = hands.item_to_hands * left_wrist * item_attachment(left.item_attach).unwrap();
         let expected = weapon * hud_asset_transform(native_item);
         assert_eq!(hands.left_item_world(weapon), Some(expected));
