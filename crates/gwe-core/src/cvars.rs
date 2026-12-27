@@ -650,6 +650,7 @@ pub fn register_engine_cvars(cvars: &mut CVars) {
         ("r_shadow_res", "2048", Int { min: 256, max: 8192 }, "Shadow map resolution per cascade", arch),
         ("r_tonemap", "none", Enum(&["none", "reinhard", "aces", "xray"]), "Tone mapping curve", arch),
         ("r_exposure", "1.0", Float { min: 0.05, max: 8.0 }, "Exposure multiplier", arch),
+        ("r_backend", "auto", Enum(&["auto", "vulkan", "dx12"]), "Graphics backend (requires restart)", arch.no_runtime()),
         ("r_vsync", "1", Bool, "Vertical sync", arch),
         ("r_fps_cap", "0", Int { min: 0, max: 1000 }, "Frame rate cap in FPS (0 = unlimited)", arch),
         ("r_window_mode", "windowed", Enum(&["windowed", "borderless", "fullscreen"]), "Window mode: windowed | borderless fullscreen | exclusive fullscreen", arch),
@@ -778,6 +779,21 @@ mod tests {
         assert!(!c.register(CVarDef::new("r_deferred", "1", CVarKind::Bool, "dup")));
         assert_eq!(c.len(), before);
         assert_eq!(c.get_bool("r_deferred"), Some(false));
+    }
+
+    #[test]
+    fn render_backend_is_an_archived_startup_enum() {
+        let mut c = registry();
+        assert_eq!(c.get_enum("r_backend"), Some("auto"));
+        let flags = c.list(Some("r_backend"))[0].flags;
+        assert!(flags.archive && !flags.runtime);
+        c.set("r_backend", "DX12").unwrap();
+        assert!(c.archive_text().contains("r_backend = dx12"));
+        assert!(c.set("r_backend", "dx11").is_err());
+        assert_eq!(c.get_enum("r_backend"), Some("dx12"));
+        c.set_from_cli("r_backend", "vulkan").unwrap();
+        c.apply_archive("[cvars]\nr_backend = dx12\n");
+        assert_eq!(c.get_enum("r_backend"), Some("vulkan"));
     }
 
     #[test]

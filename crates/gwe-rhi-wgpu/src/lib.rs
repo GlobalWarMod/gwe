@@ -18,6 +18,9 @@ use rhi::{
     Texture, TextureData, TextureDesc, TextureMipData, TextureResource, TextureUsage, TextureView,
 };
 
+mod backend;
+pub use backend::RenderBackend;
+
 #[cfg(feature = "tracy")]
 mod tracy_gpu;
 
@@ -288,14 +291,32 @@ struct WgpuSurfaceFrame {
 /// `wgpu`-backed RHI instance.
 pub struct WgpuInstance {
     instance: wgpu::Instance,
+    backend: RenderBackend,
 }
 
 impl WgpuInstance {
     pub fn new() -> Result<Self, RhiError> {
-        let desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        Self::with_backend(RenderBackend::Auto)
+    }
+
+    /// Restrict discovery before creating either a surface or a device.
+    pub fn with_backend(backend: RenderBackend) -> Result<Self, RhiError> {
+        let desc = backend.descriptor().map_err(RhiError::Unsupported)?;
+        log::info!("requested graphics backend: {}", backend.as_str());
         Ok(Self {
             instance: wgpu::Instance::new(desc),
+            backend,
         })
+    }
+
+    fn init_error(&self, step: &str, error: impl std::fmt::Display) -> RhiError {
+        match self.backend {
+            RenderBackend::Auto => err(step, error),
+            backend => RhiError::Backend(format!(
+                "{step} failed with r_backend={}: {error} (try --backend auto)",
+                backend.as_str()
+            )),
+        }
     }
 }
 
@@ -304,7 +325,7 @@ impl RhiInstance for WgpuInstance {
         let surface = self
             .instance
             .create_surface(window.clone())
-            .map_err(|e| err("create_surface", e))?;
+            .map_err(|e| self.init_error("create_surface", e))?;
         Ok(Surface::new(WgpuSurface {
             surface,
             state: Mutex::new(None),
@@ -336,7 +357,7 @@ impl RhiInstance for WgpuInstance {
                 apply_limit_buckets: false,
             }),
         )
-        .map_err(|e| err("request_adapter", e))?;
+        .map_err(|e| self.init_error("request_adapter", e))?;
 
         let info = adapter.get_info();
         let features = adapter.features();
@@ -365,7 +386,9 @@ impl RhiInstance for WgpuInstance {
         // Raw SPIR-V input (shader compilation cache): passthrough shaders
         // hand precompiled SPIR-V straight to Vulkan; pipeline caches persist
         // the compiled PSOs across runs.
-        let passthrough_shaders = features.contains(wgpu::Features::PASSTHROUGH_SHADERS);
+        // DX12 advertises passthrough for HLSL/DXIL. Our cache holds SPIR-V.
+        let passthrough_shaders = info.backend == wgpu::Backend::Vulkan
+            && features.contains(wgpu::Features::PASSTHROUGH_SHADERS);
         if passthrough_shaders {
             required_features |= wgpu::Features::PASSTHROUGH_SHADERS;
         }
@@ -379,7 +402,7 @@ impl RhiInstance for WgpuInstance {
             required_limits,
             ..Default::default()
         }))
-        .map_err(|e| err("request_device", e))?;
+        .map_err(|e| self.init_error("request_device", e))?;
 
         let parallel = matches!(
             info.backend,

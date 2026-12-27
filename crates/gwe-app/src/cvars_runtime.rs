@@ -147,6 +147,7 @@ const TRACKED_CVARS: &[&str] = &[
     "con_font_scale",
     "r_showfps",
     // Restart-only
+    "r_backend",
     "r_vsync",
     "r_hdr",
     "r_pbr",
@@ -207,7 +208,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         "r_portal_cull" => ChangeKind::PortalCull,
         "r_profile" => ChangeKind::Profile,
         "con_open" | "con_height" | "con_font_scale" | "r_showfps" => ChangeKind::Console,
-        "r_vsync" | "r_hdr" | "r_pbr" | "r_statics" | "r_cull" | "r_cull_stats"
+        "r_backend" | "r_vsync" | "r_hdr" | "r_pbr" | "r_statics" | "r_cull" | "r_cull_stats"
         | "r_cull_budget" | "r_draw_colliders" | "r_shader_cache" | "r_shader_dir"
         | "r_sync_shaders" | "r_preset" | "r_rspec" | "in_sensitivity" | "snd_enabled"
         | "snd_volume" | "g_play" | "g_sim" | "g_sim_agents" | "g_sim_render"
@@ -683,6 +684,7 @@ mod tests {
         assert_eq!(classify_change("r_showfps"), ChangeKind::Console);
         assert_eq!(classify_change("r_hdr"), ChangeKind::Restart);
         assert_eq!(classify_change("r_vsync"), ChangeKind::Restart);
+        assert_eq!(classify_change("r_backend"), ChangeKind::Restart);
         assert_eq!(classify_change("net_port"), ChangeKind::Ignored);
         assert_eq!(classify_change("in_sensitivity"), ChangeKind::Restart);
     }

@@ -74,7 +74,7 @@ use gwe_render::{
 };
 use gwe_rhi as rhi;
 use gwe_rhi::{Capabilities, Device, DeviceDesc, RhiError, RhiInstance, TextureData};
-use gwe_rhi_wgpu::WgpuInstance;
+use gwe_rhi_wgpu::{RenderBackend, WgpuInstance};
 use gwe_ui::{PointerButton as UiPointerButton, UiEvent, UiKey};
 
 const DEFAULT_ROOT: &str = r"D:\Games\GlobalWarRust";
@@ -92,6 +92,8 @@ struct Config {
     /// Window presentation mode (`r_window_mode` / `--window-mode`,
     /// `--fullscreen`, `--borderless`, `--windowed`).
     window_mode: gwe_platform::WindowMode,
+    /// Graphics API for both windowed and offscreen rendering.
+    backend: RenderBackend,
     /// `true` when `--width` / `--height` were passed on the CLI: they
     /// override the archived `r_resolution`.
     cli_size: bool,
@@ -377,6 +379,7 @@ impl Default for Config {
             width: 1280,
             height: 720,
             window_mode: gwe_platform::WindowMode::Windowed,
+            backend: RenderBackend::Auto,
             cli_size: false,
             screenshot: None,
             headless: false,
@@ -509,6 +512,7 @@ fn print_help() {
     println!("  --net-script <spec>  client scripted intents once connected: wait:<ms>, fire[:id|nearest], reload, interact[:id|nearest][:none|dialog|trade|use], use[:id|nearest], pickup[:id|nearest]");
     println!("  --net-demo-item      host adds a demo 'medkit' item near the host spawn (scripted pickup runs)");
     println!("  --name <string>      player / host name in the session (1..32 printable chars, default player)");
+    println!("  --backend <api>      graphics API: auto (default) | vulkan | dx12 (Windows). Alias of r_backend");
     println!("  --no-vsync           disable vertical sync (window mode)");
     println!("  --fps-cap N          frame rate cap in FPS, 0 = unlimited (alias of r_fps_cap; 0..1000)");
     println!("  --profile <mode>     profiling mode: off|metrics|tracy|all (default off, env GWE_PROFILE)");
@@ -879,6 +883,11 @@ fn parse_args_from<I: Iterator<Item = String>>(
         match arg.as_str() {
             "--root" => cfg.root = next("--root")?,
             "--level" => cfg.level = Some(next("--level")?),
+            "--backend" => {
+                cfg.backend = next("--backend")?
+                    .parse()
+                    .map_err(|e| format!("bad --backend: {e}"))?;
+            }
             "--test-scene" => cfg.test_scene = true,
             "--frames" => {
                 cfg.frames = next("--frames")?
@@ -2926,7 +2935,7 @@ fn run_headless(
     save_store: &mut save_app::SaveStore,
 ) -> Result<(), String> {
     let mut cutaway = cutaway_app::CutawayApp::new(cfg.cutaway_entities.clone());
-    let instance = WgpuInstance::new().map_err(rerr)?;
+    let instance = WgpuInstance::with_backend(cfg.backend).map_err(rerr)?;
     let device: Arc<dyn Device> = Arc::from(
         instance
             .open_device(None, &DeviceDesc::default())
@@ -4373,7 +4382,7 @@ fn run_windowed(
                 PlatformEvent::Resumed(window) => {
                     let result: Result<WindowedState, String> = (|| {
                         let shared = SharedWindow::new(window.clone());
-                        let instance = WgpuInstance::new().map_err(rerr)?;
+                        let instance = WgpuInstance::with_backend(cfg.backend).map_err(rerr)?;
                         let surface = instance.create_surface(&shared).map_err(rerr)?;
                         let device: Arc<dyn Device> = Arc::from(
                             instance
@@ -8807,6 +8816,37 @@ mod tests {
         assert!(parse(&["--showfps", "loud"]).is_err());
         assert!(parse(&["--exec", "  "]).is_err());
         assert!(parse(&["--showfps", "full", "--showfps", "off"]).is_ok());
+    }
+
+    #[test]
+    fn backend_selection_uses_the_effective_cvar_before_device_creation() {
+        assert_eq!(parse(&[]).unwrap().backend, RenderBackend::Auto);
+        assert!(parse(&["--backend"]).is_err());
+        assert!(parse(&["--backend", "dx11"]).is_err());
+        for (api, expected) in [
+            ("auto", RenderBackend::Auto),
+            ("vulkan", RenderBackend::Vulkan),
+            ("DX12", RenderBackend::Dx12),
+        ] {
+            let args = ["--headless", "--shader-cache-clear", "--backend", api];
+            let (cfg, reg) = cvar_setup("", &args);
+            assert_eq!(cfg.backend, expected);
+            let reg = cvars_app::lock(&reg);
+            assert_eq!(reg.get_enum("r_backend"), Some(expected.as_str()));
+            assert!(reg.is_cli_locked("r_backend"));
+        }
+        let (cfg, _) = cvar_setup("", &["--backend", "dx12", "--cvar", "r_backend=vulkan"]);
+        assert_eq!(cfg.backend, RenderBackend::Vulkan);
+        let mut cfg = Config::default();
+        let reg = cvars_app::new_registry();
+        let mut reg = cvars_app::lock(&reg);
+        assert!(reg.apply_archive("[cvars]\nr_backend = dx12\n").is_empty());
+        cvars_app::sync_cfg_from_cvars(&mut cfg, &reg);
+        assert_eq!(cfg.backend, RenderBackend::Dx12);
+        let cli = cvars_app::cli_cvars_from_args(&["--backend".into(), "auto".into()]).unwrap();
+        cvars_app::apply_cli(&mut reg, &cli, &[]).unwrap();
+        cvars_app::sync_cfg_from_cvars(&mut cfg, &reg);
+        assert_eq!(cfg.backend, RenderBackend::Auto);
     }
 
     #[test]

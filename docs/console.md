@@ -33,13 +33,13 @@
   настройки; значения пресета (`r2_sun`, `r2_sun_far`, `r2_sun_quality`,
   `r2_tonemap`) записываются в cvar'ы (`r_shadows`, `r_shadow_distance`,
   `r_shadow_pcf`, `r_tonemap`), если они не заблокированы CLI.
-- Сохранение: команда `save` (все отличающиеся от дефолта `archive`-cvar'ы) и
-  чистый выход — в файл попадают только cvar'ы, изменённые **в рантайме**
-  (не CLI): значения, заданные флагами/`--cvar`, не сохраняются.
+- Команда `save` без аргументов сохраняет все отличающиеся от дефолта
+  архивные значения, в том числе заданные из CLI. При автоматическом сохранении
+  на выходе у настроек, заданных из CLI, остаются прежние значения из файла.
 - Числа CLI, выходящие за диапазон cvar'а, зажимаются в домен cvar'а
   (`--exposure 0..100` → `r_exposure 0.05..8`).
 
-## 2. Таблица cvar'ов (101)
+## 2. Таблица cvar'ов (102)
 
 ### Рендер (`r_*`)
 
@@ -54,6 +54,7 @@
 | `r_tonemap` | none | enum none\|reinhard\|aces\|xray | `--tonemap` | рантайм: `set_tonemap` |
 | `r_exposure` | 1 | float 0.05..8 | `--exposure` | рантайм: `set_tonemap` |
 | `r_hdr` | 1 | bool | `--hdr` / `--no-hdr` | только старт (пайплайны HDR) |
+| `r_backend` | auto | enum auto\|vulkan\|dx12 | `--backend <api>` | только старт, для окна и `gwe --headless`. DX12 доступен на Windows |
 | `r_vsync` | 1 | bool | `--no-vsync` → 0 | только старт: поверхность в `PresentMode::Fifo` (1) или без vsync (0); смена на лету требует перезапуска |
 | `r_fps_cap` | 0 | int 0..1000 | `--fps-cap <N>` | рантайм, только без vsync (`r_vsync 0`/`--no-vsync`): лимит FPS оконного цикла (0 = без лимита; `FramePacer`: 1 мс разрешение таймера Windows + короткий спин остатка бюджета); при `r_vsync 1` кадр пейсит FIFO-презент и лимит не применяется, чтобы не было двойной задержки |
 | `r_window_mode` | windowed | enum windowed\|borderless\|fullscreen | `--window-mode`, `--fullscreen`/`--borderless`/`--windowed` | рантайм: режим окна (winit `set_fullscreen`; exclusive по текущему размеру/видеорежиму монитора, иначе borderless) |
@@ -205,6 +206,7 @@
   сразу (`a-z A-Z 0-9 _ -`, 1..64 символа, без путей/устройств Windows);
   см. `docs/saves.md` §10.
 - `--showfps <0|1|2|3|off|compact|detailed|full>` — алиас `r_showfps`.
+- `--backend auto|vulkan|dx12` выбирает API до создания устройства. При одновременном указании `--cvar r_backend=...` имеет приоритет над `--backend`. В консоли выполните `r_backend dx12` и `save`, затем перезапустите игру. Чтобы вернуться к автоматическому выбору, задайте `r_backend auto`.
 - `--fps-cap <0..1000>` — лимит FPS оконного цикла (0 = без лимита), алиас `r_fps_cap`; применяется на лету (сон + короткий спин остатка бюджета кадра).
 - `--resolution <WxH>` — разрешение окна/рендера (алиас `r_resolution`, 320..7680 × 240..4320); `--width`/`--height` побеждают его.
 - `--window-mode <windowed|borderless|fullscreen>`, `--fullscreen`, `--borderless`, `--windowed` — режим окна (алиасы `r_window_mode`).
@@ -285,7 +287,7 @@
 
 Настройки, которые нельзя менять на лету, сохраняют новое значение и один раз
 пишут предупреждение `"<cvar> requires restart (stored value <v>)"`:
-`r_vsync`, `r_hdr`, `r_pbr`, `r_statics`, `r_cull`, `r_cull_stats`,
+`r_backend`, `r_vsync`, `r_hdr`, `r_pbr`, `r_statics`, `r_cull`, `r_cull_stats`,
 `r_cull_budget`, `r_draw_colliders`, `r_shader_cache`, `r_shader_dir`,
 `r_sync_shaders`, `r_preset`, `r_rspec`, `r_details`, `r_detail_density`,
 `r_detail_height`, `in_sensitivity`, `snd_enabled`, `snd_volume`, `g_play`,

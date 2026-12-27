@@ -14,7 +14,7 @@
 9.855 мс); старт `factory`: загрузка уровня **1.66 с**, сборка симуляции **1.62 с**, привязка
 NPC **298 мс** (`docs/changelog.md`, `plans/43-perf-churn.md`). Волна 20 (`factory --play`,
 1280×720, forward): 1707.5 draw calls, ΣGPU 0.3817 мс, 429 FPS (`docs/render.md` §9).
-В репозитории **45 крейтов**, 36 канонических WGSL-шейдеров, 101 cvar, 69 классов `CSE_*`;
+В репозитории **45 крейтов**, 36 канонических WGSL-шейдеров, 102 cvar, 69 классов `CSE_*`;
 `#[test]`-функций в исходниках — 2494; полный `cargo test --workspace` зелёный (**2504 passed,
 0 failed, 8 ignored**; см. `docs/changelog.md`).
 
@@ -53,7 +53,7 @@ NPC **298 мс** (`docs/changelog.md`, `plans/43-perf-churn.md`). Волна 20 
 |---|---|---|
 | Ресурсы X-Ray/GlobalWar | LTX, `level*`, `level.details`, OGF/OMF, DDS (BC1–BC5 + мипы), THM, OGG/WAV, UI XML/строки/шрифты, конфиги, диалоги, классы | [docs/assets.md](docs/assets.md) |
 | Рендер | Виды `Primary`/`ScopeLens`/`RearView`, FrameGraph, forward и deferred-lite, HDR+тонмап (в т.ч. кривая X-Ray), CSM-тени (alpha-test кастеры), PBR-lite, погода из `weathers/*.ltx`, небо/кубокарта, облака, вода (`xray`/`high`, мутность/блики/поле воды), дождь, молнии/флейры (`--weather-fx high`), детали-трава (примятие/подводное отсечение), инстансы деревьев, cutaway-окклюзия, пресеты `--rpreset`/`--rspec`, внешние WGSL + кэш компиляции; интеграция погоды: `--weather-dynamic` (детерминированные переходы), визуалы v2 (`r_weather_visual`/`r_weather_fog*`/`r_weather_wet`/`r_weather_rain_layers`/`r_weather_gust*`), перезагрузка неба/облаков на границе часа, состояние в `Weather/Time` (дефолт 0.000 LSB) | [docs/render.md](docs/render.md) |
-| CVars и консоль | Реестр из 101 cvar'а (типы, `archive`/`runtime`), архив `appdata/gwe_settings.ltx`, приоритет CLI > файл > дефолт, консоль в окне, окно лога, оверлей ФПС (F3); команды `weather dynamic`/`weather visual` | [docs/console.md](docs/console.md) |
+| CVars и консоль | Реестр из 102 cvar'ов (типы, `archive`/`runtime`), архив `appdata/gwe_settings.ltx`, приоритет CLI > файл > дефолт, консоль в окне, окно лога, оверлей ФПС (F3) и команды `weather dynamic`/`weather visual` | [docs/console.md](docs/console.md) |
 | Игрок | `--play`: Rapier KCC, математика движения (4.4 / 7.2 / 8.5 м/с, брод ×0.72, листва ×0.80), предиктивный шаг/спуск (`player_step`), фиксированные 60 Гц (`player_clock`), захват курсора, подбор по `E` | [`crates/gwe-net-session/src/player.rs`](crates/gwe-net-session/src/player.rs) |
 | Симуляция мира | `WorldSim`: ECS + Rapier + бюджетный GOAP, 60 Гц, навигация `level.ai`, ALife-офлайн, Lua-модули, бой (`--combat`), снапшоты с CRC32; Shot/Bullet Manager (симуляционное ядро): стрелки/патроны/перезарядка, SplitMix64-разброс/отдача, хитскан, урон через бой, пул 256 пуль/события, опциональная секция `Shots` id 8 | [docs/tools.md](docs/tools.md) §4, [docs/gameplay.md](docs/gameplay.md) §13, [`crates/gwe-sim/src/sim.rs`](crates/gwe-sim/src/sim.rs) |
 | Геймплей | Предметы/инвентарь/экипировка/апгрейды, торговля, диалоги X-Ray, HUD, схемы поведения/селекторы, классы `CSE_*` | [`docs/lua_api.md`](docs/lua_api.md), `crates/gwe-items`, `gwe-dialogs`, `gwe-ai`, `gwe-configs` |
@@ -187,7 +187,12 @@ gwe --root D:/Games/GlobalWarRust --level factory --play --headless --frames 120
 gwe-headless --root D:/Games/GlobalWarRust --level factory --agents 1000 --ticks 300
 ```
 
-Все флаги — `gwe --help` (справка в `crates/gwe-app/src/main.rs:378-488`), разбор по
+По умолчанию `r_backend = auto` оставляет выбор графического API за wgpu.
+Для одного запуска добавьте `--backend vulkan` или `--backend dx12` (Windows).
+Для постоянного выбора задайте `r_backend` в секции `[cvars]` файла
+`<root>/appdata/gwe_settings.ltx`. Смена API требует перезапуска.
+
+Все флаги — `gwe --help` (справка в `crates/gwe-app/src/main.rs`), разбор по
 подсистемам — [docs/render.md](docs/render.md) §7 и [docs/console.md](docs/console.md).
 Полезные: `--weather weather_default_clear|rain|groza`, `--shadows`, `--deferred`,
 `--rpreset low|default|high|extreme`, `--weather-fx high`, `--details on|off`,
