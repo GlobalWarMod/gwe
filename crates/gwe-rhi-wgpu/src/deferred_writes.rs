@@ -22,6 +22,11 @@ use std::collections::HashMap;
 /// Stable per-device identity of a GPU buffer.
 pub type BufferId = u64;
 
+// Keep at most one submit's worth of reusable dynamic uploads. A full
+// palette of 350 actors is ~1 MiB. Never retain a handle or a pending write.
+const RECYCLE_LIMIT: usize = 8 * 1024 * 1024;
+const RECYCLE_SLOTS: usize = 64;
+
 /// One staged byte range of a buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StagedRange {
@@ -44,6 +49,7 @@ struct BufferWrites<H> {
 /// Pending `write_buffer` calls of one device, keyed by buffer identity.
 pub struct DeferredWrites<H> {
     buffers: HashMap<BufferId, BufferWrites<H>>,
+    recycled: HashMap<BufferId, Vec<StagedRange>>,
     pending_bytes: usize,
 }
 
@@ -57,6 +63,7 @@ impl<H> DeferredWrites<H> {
     pub fn new() -> Self {
         Self {
             buffers: HashMap::new(),
+            recycled: HashMap::new(),
             pending_bytes: 0,
         }
     }
@@ -107,10 +114,37 @@ impl<H: Clone> DeferredWrites<H> {
         }
         let new_start = offset;
         let new_end = offset + data.len() as u64;
-        let entry = self.buffers.entry(id).or_insert_with(|| BufferWrites {
-            handle,
-            ranges: Vec::new(),
-        });
+        let entry = match self.buffers.entry(id) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let mut ranges = self.recycled.remove(&id).unwrap_or_default();
+                if let [r] = ranges.as_mut_slice() {
+                    debug_assert!(r.bytes.is_empty());
+                    r.offset = offset;
+                    r.bytes.extend_from_slice(data);
+                } else {
+                    ranges.push(StagedRange {
+                        offset,
+                        bytes: data.to_vec(),
+                    });
+                }
+                slot.insert(BufferWrites { handle, ranges });
+                self.pending_bytes += data.len();
+                return;
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+        };
+        // A dropped frame typically retries the entire pose upload. Partial
+        // overwrites still go through the ordered range merge below.
+        if let [r] = entry.ranges.as_mut_slice() {
+            if new_start <= r.offset && new_end >= r.end() {
+                self.pending_bytes -= r.bytes.len();
+                r.offset = offset;
+                r.bytes.clear();
+                r.bytes.extend_from_slice(data);
+                self.pending_bytes += data.len();
+                return;
+            }
+        }
         let before: usize = entry.ranges.iter().map(|r| r.bytes.len()).sum();
         let old = std::mem::take(&mut entry.ranges);
         let mut merged: Vec<StagedRange> = Vec::with_capacity(old.len() + 1);
@@ -151,6 +185,7 @@ impl<H: Clone> DeferredWrites<H> {
 
     /// Releases every staged byte of a buffer (the buffer handle is gone).
     pub fn remove_buffer(&mut self, id: BufferId) {
+        self.recycled.remove(&id);
         if let Some(entry) = self.buffers.remove(&id) {
             let freed: usize = entry.ranges.iter().map(|r| r.bytes.len()).sum();
             self.pending_bytes -= freed;
@@ -162,10 +197,20 @@ impl<H: Clone> DeferredWrites<H> {
     /// so the writes only reach the GPU once a frame was acquired.
     pub fn flush_into(&mut self, mut write: impl FnMut(H, u64, &[u8])) {
         self.pending_bytes = 0;
-        for (_, entry) in self.buffers.drain() {
-            let BufferWrites { handle, ranges } = entry;
-            for r in ranges {
+        self.recycled.clear();
+        let mut budget = RECYCLE_LIMIT;
+        for (id, entry) in self.buffers.drain() {
+            let BufferWrites { handle, mut ranges } = entry;
+            for r in &ranges {
                 write(handle.clone(), r.offset, &r.bytes);
+            }
+            if let [r] = ranges.as_mut_slice() {
+                let bytes = r.bytes.capacity();
+                if bytes <= budget && self.recycled.len() < RECYCLE_SLOTS {
+                    budget -= bytes;
+                    r.bytes.clear();
+                    self.recycled.insert(id, ranges);
+                }
             }
         }
     }
@@ -174,6 +219,7 @@ impl<H: Clone> DeferredWrites<H> {
     #[cfg(test)]
     pub fn clear(&mut self) {
         self.buffers.clear();
+        self.recycled.clear();
         self.pending_bytes = 0;
     }
 }
@@ -202,6 +248,44 @@ mod tests {
                 .map(|(_, off, data)| (*off, data.as_slice()))
                 .collect()
         }
+    }
+
+    #[test]
+    fn pose_storage_is_reused_without_replaying_or_retaining_handles() {
+        use std::sync::Arc;
+        let mut pending = DeferredWrites::new();
+        let handle = Arc::new(1);
+        pending.stage(7, handle.clone(), 0, &[1; 1024]);
+        let storage = pending.ranges_of(7)[0].1.as_ptr();
+        pending.stage(7, handle.clone(), 0, &[2; 1024]);
+        assert_eq!(storage, pending.ranges_of(7)[0].1.as_ptr());
+        pending.flush_into(|_, _, data| assert_eq!(data, [2; 1024]));
+        assert_eq!(Arc::strong_count(&handle), 1);
+        assert_eq!(pending.pending_bytes(), 0);
+        assert_eq!(pending.pending_buffers(), 0);
+        pending.stage(7, handle.clone(), 32, &[3; 64]);
+        assert_eq!(storage, pending.ranges_of(7)[0].1.as_ptr());
+        assert_eq!(pending.pending_bytes(), 64);
+        pending.flush_into(|_, offset, data| {
+            assert_eq!(offset, 32);
+            assert_eq!(data, [3; 64]);
+        });
+        pending.remove_buffer(7);
+        assert!(pending.recycled.is_empty());
+        pending.flush_into(|_, _, _| panic!("stale bytes"));
+    }
+
+    #[test]
+    fn recycled_uploads_are_bounded_and_expire_on_the_next_submit() {
+        let mut pending = DeferredWrites::new();
+        for id in 0..100 {
+            pending.stage(id, (), 0, &[0; 128]);
+        }
+        pending.flush_into(|_, _, _| {});
+        assert_eq!(pending.recycled.len(), RECYCLE_SLOTS);
+        pending.stage(101, (), 0, &vec![0; RECYCLE_LIMIT + 1]);
+        pending.flush_into(|_, _, _| {});
+        assert!(pending.recycled.is_empty());
     }
 
     #[test]
