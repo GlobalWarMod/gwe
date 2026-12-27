@@ -279,11 +279,15 @@ impl DialogHost for HostState<'_> {
     }
 
     fn give_item(&mut self, section: &str, count: u32) -> bool {
-        if section.trim().is_empty() {
-            return false;
+        // Plan 74 S1: the same section-name rule as the save writer applies
+        // before the item is added; an invalid item is refused (no mutation).
+        match self.inventory.try_add(section, count) {
+            Ok(_) => true,
+            Err(err) => {
+                log::warn!(target: "gwe_lua", "dialogs: give_item refused: {err}");
+                false
+            }
         }
-        self.inventory.add(section, count);
-        true
     }
 
     fn take_item(&mut self, section: &str, count: u32) -> bool {

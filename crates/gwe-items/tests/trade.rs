@@ -516,8 +516,15 @@ fn non_finite_price_factors_clamp_to_max_price_not_one_rouble() {
     ] {
         let mut def = test_trader("weird", 1.0);
         def.sell_whitelist.insert("bread".to_owned(), factor);
+        // Plan 74 S1: `register_trader` refuses a non-finite factor (the save
+        // reader would reject it); the price clamp below still protects a
+        // legacy definition inserted straight into the database.
         let mut market = TradeMarket::new(TradeDb::empty());
-        market.register_trader(def);
+        assert!(!market.register_trader(def.clone()));
+        assert_eq!(market.trader_ids().len(), 0, "refused trader is not added");
+        let mut db = TradeDb::empty();
+        db.insert_trader(def);
+        let mut market = TradeMarket::new(db);
         let unit = market
             .db()
             .buy_price("weird", &registry, "bread")
@@ -571,4 +578,228 @@ fn replacing_a_trader_does_not_double_count_its_goods() {
     market.register_trader(test_trader("one", 1.0));
     assert_eq!(market.db().stats().goods, 4, "market replace stays stable");
     assert_eq!(market.db().stats().traders, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Plan 74 S1 / S2: one key / limit rule and atomic market replacement
+// ---------------------------------------------------------------------------
+
+#[test]
+fn trade_key_limits_are_measured_in_utf8_bytes() {
+    use gwe_items::{validate_trade_key, MAX_TRADE_KEY_BYTES};
+    assert_eq!(MAX_TRADE_KEY_BYTES, 256);
+    for len in [255usize, 256] {
+        assert!(
+            validate_trade_key("trader id", &"a".repeat(len)).is_ok(),
+            "ascii L-1 / L accepted ({len})"
+        );
+    }
+    for len in [257usize, 258] {
+        let err = validate_trade_key("trader id", &"a".repeat(len)).unwrap_err();
+        assert!(err.contains("trader id"), "{err}");
+        assert!(err.contains(&len.to_string()), "{err}");
+        assert!(err.contains("limit 256"), "{err}");
+    }
+    // Cyrillic: 2 bytes per character (128 chars = 256 bytes, 129 = 258).
+    assert!(validate_trade_key("goods", &"я".repeat(128)).is_ok());
+    let err = validate_trade_key("goods", &"я".repeat(129)).unwrap_err();
+    assert!(err.contains("258") && err.contains("limit 256"), "{err}");
+    // Empty / whitespace-only keys are refused and name the field.
+    for key in ["", "   ", "\t\n"] {
+        let err = validate_trade_key("goods", key).unwrap_err();
+        assert!(err.contains("goods") && err.contains("empty"), "{err}");
+    }
+}
+
+#[test]
+fn register_trader_refuses_bad_keys_and_limits_without_mutation() {
+    let mut market = market_with(&ItemRegistry::empty(), "base", 1.0);
+    let before_ids = vec!["base".to_owned()];
+    let before_stock = market.stock_list("base");
+    let before_stats = market.db().stats().clone();
+
+    // Trader id boundaries: 256 accepted, 257 / 258 refused.
+    assert!(market.register_trader(test_trader(&"b".repeat(256), 1.0)));
+    assert!(!market.register_trader(test_trader(&"c".repeat(257), 1.0)));
+    assert!(!market.register_trader(test_trader(&"d".repeat(258), 1.0)));
+    // Cyrillic id: 128 chars = 256 bytes ok, 129 chars = 258 bytes refused.
+    assert!(market.register_trader(test_trader(&"я".repeat(128), 1.0)));
+    assert!(!market.register_trader(test_trader(&"я".repeat(129), 1.0)));
+
+    // Over-long goods / whitelist sections and a duplicate normalized goods
+    // section are refused.
+    let long_goods = TraderDef::synthetic(
+        "long_goods",
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::from([("g".repeat(257), 1u32)]),
+        0.3,
+        1.0,
+        1.0,
+    );
+    assert!(!market.register_trader(long_goods));
+    let cyr_goods = TraderDef::synthetic(
+        "cyr_goods",
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::from([("я".repeat(129), 1u32)]),
+        0.3,
+        1.0,
+        1.0,
+    );
+    assert!(!market.register_trader(cyr_goods));
+    let long_buy = TraderDef::synthetic(
+        "long_buy",
+        BTreeMap::from([("b".repeat(257), 1.0f32)]),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        0.3,
+        1.0,
+        1.0,
+    );
+    assert!(!market.register_trader(long_buy));
+    let mut dup_goods = test_trader("dup_goods", 1.0);
+    dup_goods.goods.push(gwe_items::TradeGood {
+        section: "BREAD".to_owned(),
+        count: 1,
+        probability: 1.0,
+    });
+    assert!(!market.register_trader(dup_goods));
+    let mut dup_buy = test_trader("dup_buy", 1.0);
+    dup_buy.buy_whitelist.insert("Bread".to_owned(), 1.0);
+    assert!(!market.register_trader(dup_buy));
+
+    // The base trader is untouched and only the accepted boundary ids exist.
+    let ids = market.trader_ids();
+    assert!(ids.contains(&"base"), "{ids:?}");
+    assert_eq!(ids.len(), 3, "base + ascii-256 + cyrillic-128: {ids:?}");
+    assert_eq!(market.stock_list("base"), before_stock);
+    assert!(market.db().stats().goods >= before_stats.goods);
+    assert_eq!(market.db().stats().traders, 3);
+    assert_eq!(before_ids, vec!["base".to_owned()]);
+}
+
+#[test]
+fn set_stock_enforces_the_key_rule_without_mutation() {
+    let mut market = market_with(&ItemRegistry::empty(), "test_trader", 1.0);
+    let before = market.stock_list("test_trader");
+    for len in [257usize, 258] {
+        let err = market
+            .set_stock("test_trader", &"s".repeat(len), 2)
+            .unwrap_err();
+        assert!(matches!(err, TradeError::UnknownItem(_)), "{err}");
+    }
+    let err = market
+        .set_stock("test_trader", &"я".repeat(129), 2)
+        .unwrap_err();
+    assert!(matches!(err, TradeError::UnknownItem(_)), "{err}");
+    let err = market.set_stock("test_trader", "   ", 2).unwrap_err();
+    assert!(matches!(err, TradeError::UnknownItem(_)), "{err}");
+    assert_eq!(
+        market.stock_list("test_trader"),
+        before,
+        "refusal changed nothing"
+    );
+
+    // 255 / 256 bytes (ASCII) and 128 Cyrillic chars = 256 bytes are accepted.
+    let ok_255 = "x".repeat(255);
+    let ok_256 = "y".repeat(256);
+    let ok_cyr = "ж".repeat(128);
+    for key in [&ok_255, &ok_256, &ok_cyr] {
+        market.set_stock("test_trader", key, 2).expect("key at limit");
+        assert_eq!(market.stock("test_trader", key), 2);
+    }
+}
+
+#[test]
+fn replace_traders_is_atomic_and_replaces_the_whole_table() {
+    let mut market = market_with(&ItemRegistry::empty(), "a", 1.0);
+    // The saved table has only `b` with an explicit stock list.
+    let b = test_trader("b", 1.0);
+    market
+        .replace_traders(vec![(b.clone(), vec![("bread".to_owned(), 2u32)])])
+        .expect("replace");
+    assert_eq!(market.trader_ids(), vec!["b"]);
+    assert_eq!(market.stock_list("b"), vec![("bread".to_owned(), 2)]);
+    assert_eq!(
+        market.stock("a", "bread"),
+        0,
+        "trader absent from the save is gone"
+    );
+
+    // Any problem in the list refuses the whole replacement: the live market
+    // (definitions, stock) stays untouched.
+    let before_stock = market.stock_list("b");
+    let bad_lists: Vec<Vec<(TraderDef, Vec<(String, u32)>)>> = vec![
+        // Duplicate normalized trader id.
+        vec![
+            (test_trader("c", 1.0), vec![("bread".to_owned(), 1)]),
+            (test_trader("C", 1.0), vec![("bread".to_owned(), 1)]),
+        ],
+        // Over-long stock section on the last trader.
+        vec![
+            (test_trader("c", 1.0), vec![("bread".to_owned(), 1)]),
+            (test_trader("d", 1.0), vec![("s".repeat(257), 1)]),
+        ],
+        // Duplicate normalized stock sections.
+        vec![(
+            test_trader("c", 1.0),
+            vec![("bread".to_owned(), 1), ("BREAD".to_owned(), 2)],
+        )],
+        // Over-long trader id.
+        vec![(test_trader(&"x".repeat(257), 1.0), vec![])],
+        // Empty stock section.
+        vec![(test_trader("c", 1.0), vec![("   ".to_owned(), 1)])],
+    ];
+    for bad in bad_lists {
+        assert!(market.replace_traders(bad).is_err());
+        assert_eq!(market.trader_ids(), vec!["b"]);
+        assert_eq!(market.stock_list("b"), before_stock);
+    }
+    // A good replacement after the refusals still works.
+    market
+        .replace_traders(vec![(test_trader("c", 1.0), vec![("medkit".to_owned(), 3)])])
+        .expect("replace again");
+    assert_eq!(market.trader_ids(), vec!["c"]);
+    assert_eq!(market.stock_list("c"), vec![("medkit".to_owned(), 3)]);
+}
+
+#[test]
+fn trader_count_limit_is_enforced_before_mutation() {
+    let mut market = TradeMarket::new(TradeDb::empty());
+    for index in 0..gwe_items::MAX_TRADERS {
+        assert!(
+            market.register_trader(test_trader(&format!("t{index}"), 1.0)),
+            "trader {index}"
+        );
+    }
+    assert_eq!(market.trader_ids().len(), gwe_items::MAX_TRADERS);
+    // One more new trader is refused ...
+    assert!(!market.register_trader(test_trader("overflow", 1.0)));
+    assert_eq!(market.trader_ids().len(), gwe_items::MAX_TRADERS);
+    assert_eq!(market.stock("overflow", "bread"), 0);
+    // ... replacing an existing trader at the limit still works.
+    assert!(market.register_trader(test_trader("t0", 1.0)));
+    assert_eq!(market.trader_ids().len(), gwe_items::MAX_TRADERS);
+}
+
+#[test]
+fn stock_entry_limit_is_enforced_before_mutation() {
+    let mut market = market_with(&ItemRegistry::empty(), "limit", 1.0);
+    let base = market.stock_list("limit").len();
+    assert_eq!(base, 2, "bread + medkit");
+    for index in 0..(gwe_items::MAX_STOCK_ENTRIES - base) {
+        market
+            .set_stock("limit", &format!("item_{index}"), 1)
+            .expect("fill");
+    }
+    let stock = market.stock_list("limit");
+    assert_eq!(stock.len(), gwe_items::MAX_STOCK_ENTRIES);
+    // A new key beyond the limit is refused and nothing changes ...
+    let err = market.set_stock("limit", "one_more", 1).unwrap_err();
+    assert!(matches!(err, TradeError::InvalidState(_)), "{err}");
+    assert_eq!(market.stock_list("limit"), stock);
+    // ... updating an existing entry still works.
+    market.set_stock("limit", "item_0", 7).expect("update");
+    assert_eq!(market.stock("limit", "item_0"), 7);
 }

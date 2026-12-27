@@ -57,6 +57,7 @@ pub use registry::{
 pub use spawn_items::{items_from_spawn, WorldItem};
 pub use trade::{
     TradeDb, TradeDbStats, TradeError, TradeGood, TradeMarket, TradeReceipt, TradeSide, TraderDef,
-    DEFAULT_MAX_WEIGHT, MAX_PRICE,
+    DEFAULT_MAX_WEIGHT, MAX_PRICE, MAX_STOCK_ENTRIES, MAX_TRADERS, MAX_TRADE_KEY_BYTES,
+    MAX_TRADER_LIST_ENTRIES, validate_trade_key, validate_trader_def,
 };
 pub use upgrades::{UpgradeCatalog, UpgradeCatalogStats, UpgradeSpec};

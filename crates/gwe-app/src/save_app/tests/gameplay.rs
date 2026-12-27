@@ -82,7 +82,7 @@ fn gameplay_handle_sections_roundtrip() {
     assert!(trade.register_trader(def));
     trade.set_max_weight(60.0);
     let mut w = Writer::new();
-    trade.encode_state(&mut w);
+    trade.encode_state(&mut w).expect("encode trade");
     let trade_bytes = w.into_vec();
     let trade2 = SharedTrade::new(items);
     trade2

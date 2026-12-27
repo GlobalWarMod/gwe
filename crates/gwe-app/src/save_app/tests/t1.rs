@@ -637,7 +637,7 @@ fn rejected_late_sections_with_a_lua_ui_pass_leave_handles_and_world_unchanged()
         api.equipment().encode_state(&mut w);
         let eq = w.into_vec();
         let mut w = Writer::new();
-        api.trade().encode_state(&mut w);
+        api.trade().encode_state(&mut w).expect("encode trade");
         let trade = w.into_vec();
         let mut w = Writer::new();
         api.dialogs().encode_state(&mut w);

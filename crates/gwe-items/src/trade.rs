@@ -40,7 +40,7 @@
 //! original on success. Any error leaves the inventory, the wallet and the
 //! trader stock untouched.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::time::Instant;
@@ -55,6 +55,134 @@ pub const DEFAULT_MAX_WEIGHT: f32 = 50.0;
 
 /// Maximum price of a single item unit (engine clamp, `trade2.cpp:244`).
 pub const MAX_PRICE: i64 = 1_000_000;
+
+/// Maximum byte length (UTF-8) of one trade key (trader id, item section,
+/// discount / condition section name): one limit for registration, stock
+/// changes and both directions of the save payload (plan 74 S1).
+pub const MAX_TRADE_KEY_BYTES: usize = 256;
+/// Maximum number of traders in one market / save payload.
+pub const MAX_TRADERS: usize = 4_096;
+/// Maximum number of stock entries of one trader in one market / save
+/// payload.
+pub const MAX_STOCK_ENTRIES: usize = 65_536;
+/// Maximum number of entries of a trader list (`goods`, a whitelist, the
+/// discount list) in one definition / save payload.
+pub const MAX_TRADER_LIST_ENTRIES: usize = 65_536;
+
+/// Validates one trade key (trader id, item / stock / discount section
+/// name): the string is kept as-is (never truncated), must not be empty
+/// after trimming and must fit in [`MAX_TRADE_KEY_BYTES`] bytes (UTF-8, the
+/// byte length the save reader accepts). `field` names the caller's field so
+/// the refusal says where the bad key came from.
+pub fn validate_trade_key(field: &str, value: &str) -> Result<(), String> {
+    let len = value.len();
+    if len > MAX_TRADE_KEY_BYTES {
+        return Err(format!(
+            "{field} is {len} bytes (limit {MAX_TRADE_KEY_BYTES})"
+        ));
+    }
+    if value.trim().is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    Ok(())
+}
+
+/// Validates a whole [`TraderDef`] against the trade limits the save writer
+/// and reader enforce: key lengths and emptiness of the id, goods, whitelist
+/// and discount sections, no duplicate normalized keys, entry counts and
+/// finite non-negative factors (plan 74 S1). Every refusal names the field.
+pub fn validate_trader_def(def: &TraderDef) -> Result<(), String> {
+    validate_trade_key("trader id", &def.id)?;
+    validate_bounded_str("file", &def.file)?;
+    for (field, value) in [
+        ("buy_condition", &def.buy_condition),
+        ("sell_condition", &def.sell_condition),
+        ("buy_supplies", &def.buy_supplies),
+        ("price_profile", &def.price_profile),
+        ("discount_section", &def.discount_section),
+    ] {
+        if let Some(text) = value {
+            validate_bounded_str(field, text)?;
+        }
+    }
+    validate_factor("condition_factor", def.condition_factor)?;
+    validate_factor("discount_buy", def.discount_buy)?;
+    validate_factor("discount_sell", def.discount_sell)?;
+    if def.discounts.len() > MAX_TRADER_LIST_ENTRIES {
+        return Err(format!(
+            "discounts has {} entries (limit {MAX_TRADER_LIST_ENTRIES})",
+            def.discounts.len()
+        ));
+    }
+    for (index, discount) in def.discounts.iter().enumerate() {
+        validate_trade_key(&format!("discounts[{index}]"), discount)?;
+    }
+    validate_factor_map("buy", &def.buy_whitelist)?;
+    validate_factor_map("sell", &def.sell_whitelist)?;
+    if def.goods.len() > MAX_TRADER_LIST_ENTRIES {
+        return Err(format!(
+            "goods has {} entries (limit {MAX_TRADER_LIST_ENTRIES})",
+            def.goods.len()
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for (index, good) in def.goods.iter().enumerate() {
+        validate_trade_key(&format!("goods[{index}]"), &good.section)?;
+        if !good.probability.is_finite() {
+            return Err(format!(
+                "goods[{index}] probability {} is not finite",
+                good.probability
+            ));
+        }
+        let key = good.section.trim().to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            return Err(format!("goods has a duplicate section '{key}'"));
+        }
+    }
+    Ok(())
+}
+
+/// Length-only check of an optional / metadata string (`file`, condition
+/// section names): an empty value is allowed, the save shows it as-is.
+fn validate_bounded_str(field: &str, value: &str) -> Result<(), String> {
+    let len = value.len();
+    if len > MAX_TRADE_KEY_BYTES {
+        return Err(format!(
+            "{field} is {len} bytes (limit {MAX_TRADE_KEY_BYTES})"
+        ));
+    }
+    Ok(())
+}
+
+/// Check of a multiplier / condition factor: the save reader rejects
+/// non-finite and negative values.
+fn validate_factor(field: &str, value: f32) -> Result<(), String> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!(
+            "{field} must be a finite non-negative number, got {value}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_factor_map(field: &str, map: &BTreeMap<String, f32>) -> Result<(), String> {
+    if map.len() > MAX_TRADER_LIST_ENTRIES {
+        return Err(format!(
+            "{field} has {} entries (limit {MAX_TRADER_LIST_ENTRIES})",
+            map.len()
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for (section, factor) in map {
+        validate_trade_key(field, section)?;
+        let key = section.trim().to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            return Err(format!("{field} has a duplicate section '{key}'"));
+        }
+        validate_factor(&format!("{field}.{section}"), *factor)?;
+    }
+    Ok(())
+}
 
 /// One entry of a trader's `[supplies_*]` assortment.
 #[derive(Clone, Debug, PartialEq)]
@@ -122,10 +250,11 @@ impl TraderDef {
         let goods = goods
             .into_iter()
             .map(|(section, count)| TradeGood {
-                section: section.to_ascii_lowercase(),
+                section: section.trim().to_ascii_lowercase(),
                 count,
                 probability: 1.0,
             })
+            .filter(|good| !good.section.is_empty())
             .collect::<Vec<_>>();
         let lower = |map: BTreeMap<String, f32>| {
             map.into_iter()
@@ -306,7 +435,7 @@ impl TradeDb {
 
     /// Registers or replaces a trader definition (synthetic/Lua traders).
     pub fn insert_trader(&mut self, def: TraderDef) {
-        let id = def.id.to_ascii_lowercase();
+        let id = def.id.trim().to_ascii_lowercase();
         if id.is_empty() {
             return;
         }
@@ -472,6 +601,9 @@ pub enum TradeError {
     },
     /// Count must be a positive integer.
     InvalidCount,
+    /// A key, list or table violates the trade state limits (key length,
+    /// entry counts, duplicate normalized key); the message names the field.
+    InvalidState(String),
 }
 
 impl fmt::Display for TradeError {
@@ -513,6 +645,7 @@ impl fmt::Display for TradeError {
                 "item condition {condition:.2} is below the accepted {min_condition:.2}"
             ),
             Self::InvalidCount => write!(f, "count must be positive"),
+            Self::InvalidState(reason) => write!(f, "invalid trade state: {reason}"),
         }
     }
 }
@@ -586,9 +719,26 @@ impl TradeMarket {
 
     /// Registers a synthetic trader (replaces an existing one with the same
     /// id) and seeds its stock from `def.goods`.
+    ///
+    /// Plan 74 S1: the definition is validated before any mutation (key
+    /// lengths / emptiness, duplicate normalized keys, entry counts, finite
+    /// non-negative factors) and the trader count is bounded by
+    /// [`MAX_TRADERS`]; an invalid definition leaves the market unchanged and
+    /// returns `false`.
     pub fn register_trader(&mut self, def: TraderDef) -> bool {
         let id = def.id.trim().to_ascii_lowercase();
         if id.is_empty() {
+            return false;
+        }
+        if let Err(err) = validate_trader_def(&def) {
+            log::warn!(target: "items", "trade: trader '{id}' refused: {err}");
+            return false;
+        }
+        if !self.db.traders.contains_key(&id) && self.db.traders.len() >= MAX_TRADERS {
+            log::warn!(
+                target: "items",
+                "trade: trader '{id}' refused: the trader limit of {MAX_TRADERS} is reached"
+            );
             return false;
         }
         let mut goods = BTreeMap::new();
@@ -606,6 +756,72 @@ impl TradeMarket {
         self.stock.insert(id, goods);
         self.db.insert_trader(def);
         true
+    }
+
+    /// Replaces **every** trader definition and its stock in one atomic step
+    /// (plan 74 S2): the whole `traders` list is validated first (definitions,
+    /// unique normalized ids, stock keys and limits, no duplicate normalized
+    /// stock sections) and the live table is only swapped when every entry
+    /// passed. On `Err` the market is unchanged. The discount tables of the
+    /// current database are kept; a saved stock list becomes the complete
+    /// stock of its trader (entries absent from the list are gone).
+    pub fn replace_traders(
+        &mut self,
+        traders: Vec<(TraderDef, Vec<(String, u32)>)>,
+    ) -> Result<(), TradeError> {
+        if traders.len() > MAX_TRADERS {
+            return Err(TradeError::InvalidState(format!(
+                "{} traders exceed the limit of {MAX_TRADERS}",
+                traders.len()
+            )));
+        }
+        let mut db = TradeDb {
+            traders: BTreeMap::new(),
+            discounts: self.db.discounts.clone(),
+            warnings: Vec::new(),
+            stats: TradeDbStats {
+                discounts: self.db.discounts.len(),
+                load_ms: self.db.stats.load_ms,
+                ..TradeDbStats::default()
+            },
+        };
+        let mut stock: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+        let mut whitelist_entries = 0usize;
+        for (def, entries) in traders {
+            validate_trader_def(&def).map_err(TradeError::InvalidState)?;
+            let id = def.id.trim().to_ascii_lowercase();
+            if !seen_ids.insert(id.clone()) {
+                return Err(TradeError::InvalidState(format!(
+                    "duplicate trader id '{id}'"
+                )));
+            }
+            if entries.len() > MAX_STOCK_ENTRIES {
+                return Err(TradeError::InvalidState(format!(
+                    "trader '{id}' stock has {} entries (limit {MAX_STOCK_ENTRIES})",
+                    entries.len()
+                )));
+            }
+            let mut goods = BTreeMap::new();
+            for (section, count) in entries {
+                validate_trade_key("trader stock item", &section)
+                    .map_err(|e| TradeError::InvalidState(format!("trader '{id}': {e}")))?;
+                let key = section.trim().to_ascii_lowercase();
+                if goods.insert(key.clone(), count).is_some() {
+                    return Err(TradeError::InvalidState(format!(
+                        "trader '{id}' has a duplicate stock section '{key}'"
+                    )));
+                }
+            }
+            whitelist_entries += def.buy_whitelist.len() + def.sell_whitelist.len();
+            db.insert_trader(def);
+            stock.insert(id, goods);
+        }
+        db.stats.whitelist_entries = whitelist_entries;
+        db.stats.traders = db.traders.len();
+        self.db = db;
+        self.stock = stock;
+        Ok(())
     }
 
     /// Current stock of `section` at `trader_id` (`0` when absent).
@@ -651,22 +867,31 @@ impl TradeMarket {
     }
 
     /// Sets the stock of one item directly (`0` removes it from the list);
-    /// returns `Err` for an unknown trader.
+    /// returns `Err` for an unknown trader, an invalid / over-long section key
+    /// or when the trader stock would exceed [`MAX_STOCK_ENTRIES`]. A refusal
+    /// changes nothing (plan 74 S1).
     pub fn set_stock(&mut self, trader_id: &str, section: &str, count: u32) -> Result<(), TradeError> {
         let id = trader_id.trim().to_ascii_lowercase();
         if !self.db.traders.contains_key(&id) {
             return Err(TradeError::UnknownTrader(trader_id.to_owned()));
         }
-        let key = section.trim().to_ascii_lowercase();
-        if key.is_empty() {
+        if let Err(err) = validate_trade_key("trader stock item", section) {
+            log::warn!(target: "items", "trade: trader '{id}' stock refused: {err}");
             return Err(TradeError::UnknownItem(section.to_owned()));
         }
+        let key = section.trim().to_ascii_lowercase();
         let goods = self.stock.entry(id).or_default();
         if count == 0 {
             goods.remove(&key);
-        } else {
-            goods.insert(key, count);
+            return Ok(());
         }
+        if !goods.contains_key(&key) && goods.len() >= MAX_STOCK_ENTRIES {
+            return Err(TradeError::InvalidState(format!(
+                "trader stock has {} entries (limit {MAX_STOCK_ENTRIES})",
+                goods.len()
+            )));
+        }
+        goods.insert(key, count);
         Ok(())
     }
 
