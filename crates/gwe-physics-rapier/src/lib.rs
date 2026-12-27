@@ -1366,6 +1366,34 @@ pub struct RapierPhysicsWorld {
     steps: u64,
 }
 
+// These durations are only available once Rapier returns. Report samples
+// and Tracy plots in ms, never pretend they are live zones on this thread.
+// The broad phase includes pair traversal. The final pass updates the AABBs.
+#[cfg(feature = "rapier-profiler")]
+fn record_rapier_step(c: &rapier3d::counters::Counters) {
+    let mode = gwe_profiler::mode();
+    let stages = &c.stages;
+    for (name, timer) in [
+        ("phys/rapier/user_changes", &stages.user_changes),
+        ("phys/rapier/broad_phase", &c.cd.broad_phase_time),
+        ("phys/rapier/narrow_phase", &c.cd.narrow_phase_time),
+        ("phys/rapier/kinematic_velocity", &c.custom),
+        ("phys/rapier/islands", &stages.island_construction_time),
+        ("phys/rapier/constraints", &stages.island_constraints_collection_time),
+        ("phys/rapier/solver", &stages.solver_time),
+        ("phys/rapier/body_update", &stages.update_time),
+        ("phys/rapier/final_aabbs", &c.cd.final_broad_phase_time),
+    ] {
+        if mode.collects_metrics() {
+            gwe_profiler::record_ns(name, timer.time().as_nanos() as u64);
+        }
+        if mode.emits_tracy() {
+            gwe_profiler::plot(name, timer.time_ms());
+        }
+    }
+    gwe_profiler::plot("phys/contact_graph_pairs", c.cd.ncontact_pairs as f64);
+}
+
 impl Default for RapierPhysicsWorld {
     fn default() -> Self {
         Self::new()
@@ -2086,6 +2114,10 @@ impl PhysicsWorld for RapierPhysicsWorld {
             &(),
             &(),
         );
+        #[cfg(feature = "rapier-profiler")]
+        if gwe_profiler::enabled() {
+            record_rapier_step(&self.pipeline.counters);
+        }
         self.index_terrain();
         gwe_profiler::plot("phys/active_bodies", self.islands.num_active_bodies() as f64);
         self.steps += 1;

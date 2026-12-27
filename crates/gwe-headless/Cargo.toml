@@ -13,7 +13,7 @@ name = "gwe-headless"
 path = "src/main.rs"
 
 [features]
-tracy = ["gwe-profiler/tracy"]
+tracy = ["gwe-physics-rapier/tracy", "gwe-profiler/tracy"]
 
 [dependencies]
 gwe-core = { path = "../gwe-core" }
