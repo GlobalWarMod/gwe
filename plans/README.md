@@ -110,6 +110,7 @@
 | [81-xray-resource-compatibility-and-validation.md](81-xray-resource-compatibility-and-validation.md) | Совместимость ресурсов X-Ray L0/L1. Три обхода 37 карт GW, 59 тестов, OGF/OMF, DDS/THM, геометрия, конфигурации и графы. Проверка полноты импорта для CI, этапы 81A–81E, стенд и CSV по картам |
 | [82-addon-plugin-architecture-and-stability.md](82-addon-plugin-architecture-and-stability.md) | Аддоны и нативные плагины. 232 теста, воспроизведения потери lock и повторного вызова next, конфликты слоёв, изоляция Lua и C ABI. Замеры до 1 024 пакетов и 2 048 вызовов, этапы 82A–82E и стенд |
 | [83-cross-platform-gpu-and-hardware-scaling.md](83-cross-platform-gpu-and-hardware-scaling.md) | Кроссплатформенность и масштабирование. Vulkan, DX12 и GL на RTX 5070 и Intel Graphics, кеш шейдеров, 30 запусков labx8 с 2 048 NPC, Linux и macOS по коду. Матрица проверки, этапы 83A–83E и стенд |
+| [84-long-session-stability-and-world-lifetime.md](84-long-session-stability-and-world-lifetime.md) | Устойчивость в длительной сессии, смена мира и восстановление. Сохранение/загрузка, память и владельцы, время и точность, профилирование. 626 строк, этапы 84A–84E |
 
 **Очередь волн (обновлено 2026-12-27, после 68A, ревью 69/70/71/72 и 73):**
 
