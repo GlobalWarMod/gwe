@@ -7657,7 +7657,9 @@ fn main() {
         .as_ref()
         .map(|p| p.rig_local(gwe_items::hud::HudSlot::Right));
     let left_profile = hud_profiles.as_ref().and_then(|p| p.left.clone());
-    drop(hud_profiles);
+    let grip = hud_profiles
+        .and_then(|profiles| profiles.grip)
+        .filter(|_| left_model.is_none());
     // HUD weapon viewmodel (`--viewmodel` or the `--hud-item` visual, plan 48
     // wave 2B / 2C-2): the model is decoded once on the CPU here and uploaded
     // to `HudLayer::Weapon` when the renderer exists (`attach_viewmodel` in
@@ -7703,6 +7705,9 @@ fn main() {
         if !vm.set_rig_local(local) {
             log::warn!("viewmodel: non-finite right HUD rig transform ignored");
         }
+    }
+    if let (Some(vm), Some(grip)) = (viewmodel.as_mut(), grip) {
+        vm.configure_grip(&cfg.root, &grip);
     }
     if let Some(vm) = viewmodel.as_ref() {
         for line in vm.report_lines() {

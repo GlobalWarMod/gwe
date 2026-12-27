@@ -5359,7 +5359,7 @@ impl Renderer {
 
     // --- HUD-skinned layers (plan 48, waves 2A / 2C-2; `hud_skinned.rs`) ------
     //
-    // Three independent slots ([`HudLayer::Weapon`] / [`HudLayer::Body`] /
+    // Independent slots ([`HudLayer::Weapon`] / [`HudLayer::Body`] /
     // [`HudLayer::Offhand`]) drawn through the existing skinned pipeline
     // (`skin_pipeline` / `skinned.wgsl`), in the Primary view only
     // (`view_index == 0`), after the regular skinned objects and before the
@@ -14916,6 +14916,41 @@ pub(crate) mod tests {
         r.clear_hud_skinned(HudLayer::Weapon);
         assert_eq!(even_frame_draws(&mut r), base_draws);
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base_scene);
+    }
+
+    #[test]
+    fn hud_skinned_hands_updates_transform_and_pose_independently() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut renderer)) = test_renderer() else {
+            return;
+        };
+        let base = render_scene_bytes(&mut renderer, &device, 2);
+        let draws = even_frame_draws(&mut renderer);
+        let mesh = hud_test_quad(0.35, 0.3);
+        let texture = WorldTexture::rgba8(2, 2, vec![230, 230, 230, 255].repeat(4));
+        renderer.set_hud_skinned_mesh(HudLayer::Hands, &mesh, &texture).expect("hands mesh");
+        let mut hands = SkinnedInstance {
+            model: Mat4::from_translation(Vec3::new(5.5, 2.0, -0.5)),
+            tint: [1.0; 4],
+            skin: &[Mat4::IDENTITY],
+        };
+        renderer.set_hud_skinned_instance(HudLayer::Hands, &hands).expect("initial pose");
+        let first = render_scene_bytes(&mut renderer, &device, 2);
+        assert!(changed_pixels(&base, &first) > 100);
+        assert_eq!(even_frame_draws(&mut renderer), draws + 1);
+
+        hands.model = Mat4::from_translation(Vec3::new(5.5, 2.0, 0.5));
+        renderer.set_hud_skinned_instance(HudLayer::Hands, &hands).expect("moved instance");
+        let moved = render_scene_bytes(&mut renderer, &device, 2);
+        assert!(changed_pixels(&first, &moved) > 100);
+
+        let new_pose = [Mat4::from_translation(Vec3::new(0.0, 0.3, 0.0))];
+        hands.skin = &new_pose;
+        renderer.set_hud_skinned_instance(HudLayer::Hands, &hands).expect("changed pose");
+        assert!(changed_pixels(&moved, &render_scene_bytes(&mut renderer, &device, 2)) > 100);
+        renderer.clear_hud_skinned_instance(HudLayer::Hands);
+        assert_eq!(render_scene_bytes(&mut renderer, &device, 2), base);
+        assert_eq!(even_frame_draws(&mut renderer), draws);
     }
 
     /// The offhand layer is shaded by the world exactly like the other slots:

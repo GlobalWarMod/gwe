@@ -353,6 +353,10 @@ pub struct HudProfileDef {
     pub left_section: Option<SectionId>,
     /// Weapon HUD section has `visual` and no `item_visual` (monolithic).
     pub monolithic: bool,
+    /// Hands clip declared by the weapon HUD's idle alias.
+    pub idle_motion: Option<String>,
+    /// Hands clip declared by the weapon HUD's aim idle alias.
+    pub aim_idle_motion: Option<String>,
     /// Hands `position` (metres).
     pub position: Option<[f32; 3]>,
     /// Hands `orientation`.
@@ -383,6 +387,8 @@ impl HudProfileDef {
             visual_left: None,
             left_section: None,
             monolithic: false,
+            idle_motion: None,
+            aim_idle_motion: None,
             position: None,
             orientation: None,
             anchors: Vec::new(),

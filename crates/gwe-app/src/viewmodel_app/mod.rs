@@ -89,6 +89,7 @@ pub mod laser;
 pub mod model;
 pub mod offhand;
 pub mod profile;
+mod hands;
 #[cfg(test)]
 mod tests;
 
@@ -249,6 +250,7 @@ pub struct ViewModelStats {
 /// per-frame upload into `HudLayer::Weapon`.
 pub struct ViewModelApp {
     model: ViewModelModel,
+    hands: Option<hands::HandsGrip>,
     /// Rig without the per-frame `item_root` (corrective pose / parent bone).
     rig: ViewModelRig,
     mount: ScopeMount,
@@ -345,6 +347,7 @@ impl ViewModelApp {
         };
         Self {
             model,
+            hands: None,
             rig: ViewModelRig::new(Mat4::IDENTITY),
             // Monolithic HUD model: the `wpn_scope` bone lives on the weapon
             // model itself (no separate addon model, no parent bone).
@@ -376,6 +379,16 @@ impl ViewModelApp {
         &self.model.path
     }
 
+    pub(crate) fn configure_grip(&mut self, root: &str, profile: &profile::GripProfile) {
+        if !self.model.path.eq_ignore_ascii_case(&profile.weapon_visual) {
+            return;
+        }
+        match hands::HandsGrip::load(root, profile) {
+            Ok(grip) => self.hands = Some(grip),
+            Err(error) => log::warn!("hands grip unavailable: {error}"),
+        }
+    }
+
     /// Uploads the skinned mesh + texture into `HudLayer::Weapon` (once per
     /// renderer / model change). Nothing is drawn until the first
     /// [`ViewModelApp::update`] supplies the instance transform and palette.
@@ -394,6 +407,9 @@ impl ViewModelApp {
             stats.texture_height,
             self.model.texture_note
         );
+        if let Some(hands) = &mut self.hands {
+            hands.attach(renderer);
+        }
         Ok(())
     }
 
@@ -415,14 +431,18 @@ impl ViewModelApp {
     #[allow(dead_code)]
     pub fn hide(&mut self, renderer: &mut Renderer) {
         self.visible = false;
+        self.last_applied = None;
         renderer.clear_hud_skinned_instance(HudLayer::Weapon);
+        renderer.clear_hud_skinned_instance(HudLayer::Hands);
     }
 
     /// Drops the uploaded mesh/texture of the slot (the app keeps its CPU data
     /// and can [`ViewModelApp::attach`] again).
     #[allow(dead_code)]
     pub fn detach(&mut self, renderer: &mut Renderer) {
+        self.last_applied = None;
         renderer.clear_hud_skinned(HudLayer::Weapon);
+        renderer.clear_hud_skinned(HudLayer::Hands);
     }
 
     /// State snapshot (tests, logs, statistics).
@@ -584,12 +604,10 @@ impl ViewModelApp {
     /// snaps).
     pub fn update(&mut self, renderer: &mut Renderer, aiming: bool, dt: f32) {
         let _z = gwe_profiler::zone!("viewmodel/update");
-        if !self.visible {
+        self.last_applied = None;
+        let Some(cam) = primary_camera(renderer.views()).filter(|_| self.visible) else {
             renderer.clear_hud_skinned_instance(HudLayer::Weapon);
-            return;
-        }
-        let Some(cam) = primary_camera(renderer.views()) else {
-            renderer.clear_hud_skinned_instance(HudLayer::Weapon);
+            renderer.clear_hud_skinned_instance(HudLayer::Hands);
             return;
         };
         let (width, height) = renderer.primary_size();
@@ -609,7 +627,6 @@ impl ViewModelApp {
             // one matrix multiply (the weapon simply follows the camera).
             cam_world * local_root
         };
-        self.last_applied = Some(model);
         self.frames += 1;
         let instance = SkinnedInstance {
             model,
@@ -617,10 +634,17 @@ impl ViewModelApp {
             skin: &self.model.palette,
         };
         if let Err(e) = renderer.set_hud_skinned_instance(HudLayer::Weapon, &instance) {
+            renderer.clear_hud_skinned_instance(HudLayer::Weapon);
+            renderer.clear_hud_skinned_instance(HudLayer::Hands);
             if !self.upload_error_logged {
                 self.upload_error_logged = true;
                 log::warn!("viewmodel: set_hud_skinned_instance failed: {e}");
             }
+            return;
+        }
+        self.last_applied = Some(model);
+        if let Some(hands) = &mut self.hands {
+            hands.update(renderer, model, weight);
         }
     }
 

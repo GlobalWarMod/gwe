@@ -36,9 +36,8 @@ use crate::skinned::{
 use crate::weather_visual::ENV_UNIFORM_BYTES;
 use crate::world::WorldTexture;
 
-/// Number of HUD layers ([`HudLayer::Weapon`], [`HudLayer::Body`],
-/// [`HudLayer::Offhand`]).
-pub const HUD_LAYER_COUNT: usize = 3;
+/// Number of independent HUD skinned layers.
+pub const HUD_LAYER_COUNT: usize = 4;
 
 /// Size in bytes of the per-view HUD scene uniform (`view_proj: mat4x4`,
 /// `model: mat4x4`, `cam_pos: vec4`) — the `SceneUniform` of `skinned.wgsl`.
@@ -57,6 +56,8 @@ pub const HUD_INSTANCE_UNIFORM_BYTES: u64 = 80;
 ///   detector, a separate left-hand model; slot `2`, additive since wave
 ///   2C-2).
 ///
+/// The hands layer uses slot 3 and shares the weapon's pose.
+///
 /// The slots are fully independent: each one has its own mesh, albedo
 /// texture, vertex / index buffers, bind groups and single instance, so a
 /// weapon can be replaced without re-uploading the body and vice versa.
@@ -71,12 +72,14 @@ pub enum HudLayer {
     Body,
     /// Left hand / offhand item slot (additive, plan 48 wave 2C-2).
     Offhand,
+    /// The weapon's shared hands skeleton (slot 3).
+    Hands,
 }
 
 impl HudLayer {
     /// All layers in slot order.
     pub const ALL: [HudLayer; HUD_LAYER_COUNT] =
-        [HudLayer::Weapon, HudLayer::Body, HudLayer::Offhand];
+        [HudLayer::Weapon, HudLayer::Body, HudLayer::Offhand, HudLayer::Hands];
 
     /// Slot index (`0` = Weapon, `1` = Body, `2` = Offhand).
     pub const fn index(self) -> usize {
@@ -84,6 +87,7 @@ impl HudLayer {
             HudLayer::Weapon => 0,
             HudLayer::Body => 1,
             HudLayer::Offhand => 2,
+            HudLayer::Hands => 3,
         }
     }
 
@@ -93,16 +97,18 @@ impl HudLayer {
             HudLayer::Weapon => "weapon",
             HudLayer::Body => "body",
             HudLayer::Offhand => "offhand",
+            HudLayer::Hands => "hands",
         }
     }
 
     /// Layer of a slot index (`0` = Weapon, `1` = Body, `2` = Offhand,
-    /// anything else `None`).
+    /// 3 = Hands, anything else `None`).
     pub const fn from_index(index: usize) -> Option<HudLayer> {
         match index {
             0 => Some(HudLayer::Weapon),
             1 => Some(HudLayer::Body),
             2 => Some(HudLayer::Offhand),
+            3 => Some(HudLayer::Hands),
             _ => None,
         }
     }
@@ -174,6 +180,8 @@ struct HudLayerSlot {
     alpha_bind_group: BindGroup,
     /// Reused staging bytes of the palette upload (no per-frame allocation).
     palette_scratch: Vec<u8>,
+    /// Retained for the hands layer, whose pose can stay fixed between aim transitions.
+    hands_palette: Vec<Mat4>,
     /// `true` once [`HudSkinnedGpu::set_instance`] uploaded an instance.
     has_instance: bool,
     /// Opt-in shadow caster flag (default `false` = receiver only).
@@ -189,7 +197,7 @@ pub(crate) struct HudSkinnedGpu {
 impl HudSkinnedGpu {
     pub(crate) fn new() -> Self {
         Self {
-            slots: [None, None, None],
+            slots: std::array::from_fn(|_| None),
         }
     }
 
@@ -372,6 +380,7 @@ impl HudSkinnedGpu {
             instance_bind_group,
             alpha_bind_group,
             palette_scratch: Vec::with_capacity(palette_bytes as usize),
+            hands_palette: Vec::new(),
             has_instance: false,
             cast_shadow: false,
         });
@@ -415,14 +424,17 @@ impl HudSkinnedGpu {
                 "hud {name} instance tint has non-finite data"
             )));
         }
-        if let Some(bad) = instance
-            .skin
-            .iter()
-            .position(|m| m.to_cols_array().iter().any(|c| !c.is_finite()))
-        {
-            return Err(RhiError::Backend(format!(
-                "hud {name} instance palette bone {bad} has non-finite data"
-            )));
+        let same_palette = layer == HudLayer::Hands && slot.hands_palette == instance.skin;
+        if !same_palette {
+            if let Some(bad) = instance
+                .skin
+                .iter()
+                .position(|m| m.to_cols_array().iter().any(|c| !c.is_finite()))
+            {
+                return Err(RhiError::Backend(format!(
+                    "hud {name} instance palette bone {bad} has non-finite data"
+                )));
+            }
         }
 
         let mut uniform = [0u8; HUD_INSTANCE_UNIFORM_BYTES as usize];
@@ -434,19 +446,20 @@ impl HudSkinnedGpu {
         }
         device.write_buffer(&slot.instance_uniform, 0, &uniform);
 
-        slot.palette_scratch.clear();
-        for b in 0..slot.bones as usize {
-            let cols = instance
-                .skin
-                .get(b)
-                .copied()
-                .unwrap_or(Mat4::IDENTITY)
-                .to_cols_array();
-            for c in cols {
-                slot.palette_scratch.extend_from_slice(&c.to_le_bytes());
+        if !same_palette {
+            slot.palette_scratch.clear();
+            for i in 0..slot.bones as usize {
+                let bone = instance.skin.get(i).copied().unwrap_or(Mat4::IDENTITY);
+                for c in bone.to_cols_array() {
+                    slot.palette_scratch.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            device.write_buffer(&slot.palette, 0, &slot.palette_scratch);
+            if layer == HudLayer::Hands {
+                slot.hands_palette.clear();
+                slot.hands_palette.extend_from_slice(instance.skin);
             }
         }
-        device.write_buffer(&slot.palette, 0, &slot.palette_scratch);
         slot.has_instance = true;
         Ok(())
     }
@@ -641,10 +654,10 @@ mod tests {
 
     #[test]
     fn layer_slots_are_stable_and_round_trip() {
-        assert_eq!(HUD_LAYER_COUNT, 3);
+        assert_eq!(HUD_LAYER_COUNT, 4);
         assert_eq!(
             HudLayer::ALL,
-            [HudLayer::Weapon, HudLayer::Body, HudLayer::Offhand]
+            [HudLayer::Weapon, HudLayer::Body, HudLayer::Offhand, HudLayer::Hands]
         );
         for layer in HudLayer::ALL {
             assert_eq!(HudLayer::from_index(layer.index()), Some(layer));
@@ -658,7 +671,8 @@ mod tests {
         // The offhand slot is additive: the two original indices are stable.
         assert_eq!(HudLayer::from_index(0), Some(HudLayer::Weapon));
         assert_eq!(HudLayer::from_index(1), Some(HudLayer::Body));
-        assert_eq!(HudLayer::from_index(3), None);
+        assert_eq!(HudLayer::from_index(3), Some(HudLayer::Hands));
+        assert_eq!(HudLayer::from_index(4), None);
     }
 
     #[test]

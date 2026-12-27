@@ -584,6 +584,16 @@ fn parse_profile(
             let item_visual = opt_path(store.get(name, "item_visual"));
             let visual = opt_path(store.get(name, "visual"));
             profile.monolithic = item_visual.is_none() && visual.is_some();
+            let motion = |key, legacy_key| {
+                store.get(name, key)
+                    .or_else(|| store.get(name, legacy_key))
+                    .and_then(|alias| alias.split(',').next())
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_ascii_lowercase)
+            };
+            profile.idle_motion = motion("anm_idle", "anim_idle");
+            profile.aim_idle_motion = motion("anm_idle_aim", "anim_idle_aim");
             profile.visual = item_visual.or(visual);
             profile.visual_left = opt_path(store.get(name, "visual_left"));
         }

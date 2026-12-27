@@ -46,6 +46,7 @@ pub struct ViewModelModel {
     pub mesh: SkinnedMesh,
     /// Rest-pose skeleton (bones + bind pose).
     pub skeleton: Skeleton,
+    pub motion_refs: Vec<String>,
     /// Rest-pose global (model-space) bone matrices for the aim solver.
     pub bones: BoneTable,
     /// Rest-pose skinning palette (`global * inverse(bind)`, identity in rest).
@@ -237,6 +238,7 @@ impl ViewModelModel {
             virtual_path: vpath,
             mesh,
             skeleton,
+            motion_refs: ogf.motion_refs,
             bones,
             palette,
             globals,
@@ -261,6 +263,15 @@ impl ViewModelModel {
     ///
     /// Reuses the scratch buffers: steady-state pose updates allocate nothing.
     pub fn apply_pose(&mut self, pose: &LocalPose) -> Result<(), String> {
+        self.apply_skin_pose(pose)?;
+        for (i, bone) in self.skeleton.bones().iter().enumerate() {
+            self.bones.push(&bone.name, self.globals[i]);
+        }
+        Ok(())
+    }
+
+    /// Updates the palette and indexed globals without rebuilding the name table.
+    pub(super) fn apply_skin_pose(&mut self, pose: &LocalPose) -> Result<(), String> {
         let n = self.skeleton.bone_count();
         if pose.bones.len() != n {
             return Err(format!(
@@ -271,10 +282,13 @@ impl ViewModelModel {
         self.globals.resize(n, Mat4::IDENTITY);
         compute_global_matrices(&self.skeleton, pose, &mut self.globals);
         self.palette.resize(n, Mat4::IDENTITY);
-        compute_skin_matrices(&self.skeleton, pose, &mut self.palette);
-        for (i, bone) in self.skeleton.bones().iter().enumerate() {
-            self.bones.push(bone.name.clone(), self.globals[i]);
+        for (i, (palette, global)) in self.palette.iter_mut().zip(&self.globals).enumerate() {
+            *palette = *global * self.skeleton.inv_bind(i);
         }
         Ok(())
+    }
+
+    pub(super) fn global_bone(&self, index: usize) -> Mat4 {
+        self.globals[index]
     }
 }
