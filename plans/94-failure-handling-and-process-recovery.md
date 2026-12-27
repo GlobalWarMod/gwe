@@ -450,3 +450,34 @@ window,0,0.026,1.81,0,0,test result: ok. 7 passed
 ```
 
 </details>
+
+<a id="verdict94"></a>
+
+## 9. Вердикт по ревью 94 (сверка с кодом, 2026-12-27, HEAD `6e62ed2`)
+
+Сверка по `crates/` (read-only); runtime-опыты ревью (паника 8193, 16.94 с в `Drop`, `exit(86)`) не перезапускались. Все 11 пунктов найдены в коде; D3 частично уже сделан 88/S1, третье предложение F1 (`OwnerLost`/`Cancelled`) уже реализовано в `world_barrier/mailbox.rs`.
+
+| ID | Вердикт | Доказательство (файл:строка) | Дубль / новая работа | Волна | P |
+|---|---|---|---|---|---|
+| D1 | Подтверждено | `main.rs:7114–7117` (`Suspended` → `state = None`), `5013–5044` (`take()` из пустых ячеек при `Resumed`); `save_app/mod.rs:335–338, 354` (`None => (0,60)`, `World/Sim` только при `Some(sim)`) | запрет записи неполного мира — новое; целевой вариант — дубль 70/W1 | 94A + 94C | P0 |
+| D2 | Подтверждено | `gwe-rhi-wgpu/src/lib.rs:667, 597–599` (`validate_texture_desc` проверяет только формат), `gwe-rhi/src/lib.rs` `Capabilities` без max-размера текстуры; `main.rs:939–950, 1777–1779`, `cvars_app.rs:394–401` (у раздельных осей только проверка нуля) | новое (смежно 83) | 94A | P1 |
+| D3 | Частично | RHI-часть сделана 88/S1: `surface_recovery.rs:64–70` (`MAX_TIMEOUT_RETRIES=1`, `TIMEOUT_DEFER_MS=2`, `OCCLUDED_PROBE_INTERVAL`), `gwe-rhi` `RhiError`; осталось: `main.rs:6739–6754` (все классы → общий `Fatal`), `6730–6737` (повторная `configure_surface` вопреки «one reconfigure inside adapter»), `renderer.rs:10292–10295, 10304–10307` (`warn` + `return` вместо pipeline) | RHI — дубль 88/S1; таблица решений в приложении + pipeline формата — новое | 94B | P1 |
+| D4 | Подтверждено | `gwe-rhi-wgpu/src/lib.rs:583–584` (`PollType::wait_indefinitely`), `main.rs:4765, 2560` (`poll(true)`), `gwe-rhi-wgpu/src/lib.rs:211` (только `push_error_scope(Validation)`; `on_uncaptured_error`/device-lost callback отсутствуют) | новое | 94C | P1 |
+| D5 | Подтверждено | `gwe-audio-cpal/src/engine.rs:91–95` (откат в Null), `255–258` (неограниченные каналы), `285, 295, 308` (`recv()`, `join()`, `send` без срока) | совместно с 73 | 94C | P1 |
+| S1 | Подтверждено | `gwe-save/src/io.rs:1410–1416, 1405` (`Drop` → `stop` → `worker.join()` без предела), `1515–1519` (`notify_all` до `deliver_sink`) | новое | 94B | P0 |
+| S2 | Подтверждено | `io.rs:1044` (`\|\| !other_work` — крупная запись обходит лимит), `1331–1341` (delete ставится до проверки срока), `1060–1070` (coalesce сохраняет общий `JobId`), `1742–1749` (`abort_pending` → `settle` без `deliver_sink`) | новое | 94B | P0 |
+| S3 | Подтверждено | `gwe-save/src/slot.rs:1269–1273` (`create_new`), `1287–1289` (`remove_file` вычисленного temp на любой ошибке), `1292–1296` (Unix `let _ = dir.sync_all()`); `gwe-headless/src/main.rs:1092` (прямой `fs::write`) | `verify_target` — дубль 70/S1; temp/сырой снимок — новое | 94A | P0 |
+| S4 | Подтверждено | `save_app/meta.rs:496–521` (`previous_offer: BTreeMap<ключ, SlotSource>` без ревизии/отпечатка), `load.rs:130, 182–190` | смежно 70/S2; отпечаток версии — новое | 94B | P1 |
+| F1 | Частично | `gwe-sim/src/sim.rs:3410–3420` (`par_chunks_mut` по `&mut self.agents`), `gwe-jobs/src/dag.rs:380–384` (`catch_unwind` только на уровне графа); отмена/OwnerLost уже сделаны: `world_barrier/mailbox.rs:177, 188–206` | новое (смежно 62/84) | 94C | P1 |
+| F2 | Подтверждено | `gwe-script/src/capabilities.rs:36` (`max_instructions_per_call: None`), `gwe-script-lua/src/vm.rs:432` (`reply_rx.recv()` без срока); лимита памяти нет | новое | 94C | P1 |
+| F3 | Подтверждено | `gwe-save/src/slot.rs:251, 941, 1069, 1224` (`fs::read` целиком), `container.rs:347` (`MAX_FILE_BYTES` проверяется **после** чтения), `try_reserve` в `gwe-save` нет | новое | 94B | P1 |
+
+**Дубликаты/уже сделано:** RHI-recovery D3 = 88/S1 (`surface_recovery.rs`); часть F1 (OwnerLost/Cancelled) = `world_barrier/mailbox.rs`; `verify_target` S3 = 70/S1. **Новое:** S1/S2/S3 (P0), D1 (P0), D2, D3-приложение, D4, D5, S4, F1-остаток (panic в parallel-мутациях), F2, F3.
+
+**Волны:**
+- **94A (P0/P1):** D1 — запрет записи неполного мира при `Suspended` (согласовать с 70/W1 + 90A); S3 — безопасный temp/создание слота без удаления чужого файла (с 70/S1); D2 — проверка max-размера текстуры через `Capabilities`.
+- **94B (P0/P1):** S1 — ограниченный `worker.join()`/`Drop` с пределом времени и порядок `deliver_sink`; S2 — лимит на крупные записи, порядок проверки срока delete, раздельные JobId при coalesce, `deliver_sink` при `abort_pending`; S4 — отпечаток версии в `previous_offer`; D3 — таблица решений по классам surface-ошибок в `main.rs` и pipeline формата в `renderer.rs`; F3 — лимит размера до чтения + `try_reserve`.
+- **94C (P1):** D4 — `poll` без бесконечного ожидания и device-lost/uncaptured-error колбэки; D5 — ограниченные каналы/таймауты `ready_rx`/`join`/`send`; F1 — изоляция паник в parallel-мутациях (63/84); F2 — включённые лимиты Lua VM (`max_instructions_per_call`, лимит памяти, таймауты `recv`).
+- **94D/94E:** приёмка и повтор прогонов.
+
+**Статус:** реализация по плану 94 не начата; первый шаг — 94A (D1 + S3) и 94B/S1–S2 (P0).

@@ -631,3 +631,32 @@ validate,65536,9,1425.315,1524.5822,1635.5476
 ```
 
 </details>
+
+<a id="verdict95"></a>
+
+## 9. Вердикт по ревью 95 (сверка с кодом, 2026-12-27, HEAD `6e62ed2`)
+
+Сверка по `crates/` (read-only); runtime-воспроизведения ревью (1.525 с на 65 536 предметах, 1025 объектов, `exit(86)`) не перепроверялись. Все 12 пунктов найдены в коде.
+
+| ID | Вердикт | Доказательство (файл:строка) | Дубль / новая работа | Волна | P |
+|---|---|---|---|---|---|
+| C1 | Подтверждено | `gwe-configs/src/lib.rs:178, 20` (`load` с `#include` и слиянием) против `gwe-items/src/registry.rs:205–223` (свои секции `system.ltx` без директив + корни `configs/weapons`, `misc/items`, `misc/outfit`) | новое | 95A + 95C | P1 |
+| C2 | Подтверждено | `gwe-assets/src/ltx.rs:370–380` (копия items баз при разборе, «defined earlier») против `gwe-configs/src/raw.rs:21, 31–58` (ленивый lookup, обратный порядок баз, `MAX_INHERITANCE_DEPTH=32`) | новое | 95B | P1 |
+| C3 | Подтверждено | `gwe-classes/src/builtin.rs:89, 97` (два определения актёра с общим `0x095c6698`), `lib.rs:351–355` (`by_clsid_text`) против `registry.rs:110–120` (`resolve_alias`/`lookup_alias`), `registry.rs:76` (`let _ = …register` — итог отбрасывается) | новое | 95A + 95B | P1 |
+| C4 | Подтверждено | `gwe-classes/src/lib.rs:408–410` (`stack`+`seen` на каждый `is_a`); `gwe-lua-api/src/classes/mod.rs:228, 299` и `configs.rs:24, 61` (два независимых `Mutex<Option<Arc<ConfigDb>>>`, каждый со своим `ConfigDb::load`) | новое | 95B + 95C | P2 |
+| L1 | Подтверждено | `gwe-lua-api/src/classes/prelude.rs:408` (`clsid = fields.clsid` затеняет метод `845–850`), `404` (`id = fields.id or 0`); `db_lua_b.rs:436–448` (`add_obj`/`del_obj` по `object_id` → общий ключ 0) | новое | 95A + 95C | P0 |
+| L2 | Подтверждено | `gwe-script-lua/src/convert.rs:15, 108–110` (`MAX_TABLE_ENTRIES=1024`), `prelude.rs:546, 606, 622` (`spawn_all` вызывает только `on_register`, вызова `on_unregister` в prelude нет) | новое | 95A + 95B | P0 |
+| L3 | Подтверждено | `gwe-lua-api/src/classes/natives.rs:361–380` (`std::fs::read` всего файла в `load_spawn_file`), `428–429` (`limit` применяется после) | новое | 95C | P2 |
+| N1 | Подтверждено | `gwe-items/src/spawn_items.rs:32–47` (`parent` не проверяется, `count: 1`), `gwe-net-session/src/net_app/intents.rs:126, 145, 177` (`key = ITEM_KEY_BASE + spawn_id`, `retain` удаляет прежний, `item()` берёт первый); `gwe-alife/src/spawn.rs:169–171` (`is_smart_terrain` только по имени секции) + `smart.rs:206` (обход записей на каждое определение) | новое | 95B | P1 |
+| N2 | Подтверждено | `net_app/server_save/mod.rs:353, 369` (`saved.items[..index].iter().any(...)` — O(n²)), `361` (`format!("items[{index}]")` на каждом элементе) | новое | 95A | P1 |
+| N3 | Подтверждено | `net_app.rs:396–420` (`level_identity`: geom/cform/level.ltx/system.ltx), `607–625` (`world_data_profile`: ai/spawn/game/префикс `all.spawn`) — прочие конфиги не входят; `gwe-headless/src/dedicated/items.rs:34, 77` (явный `join("gamedata")` при уже раскрытом корне) | новое | 95C + 95D | P1 |
+
+**Дубликаты:** явных дублей с 54–93 нет; C3/C4 пересекаются с 45/82 (реестры аддонов) только по области, C1/C2 — с 64 (загрузка конфигов). **Новое:** всё перечисленное; P0 — L1, L2.
+
+**Волны:**
+- **95A (P0/P1):** L1 — `clsid` объекта не затенять методом, уникальный `object_id` (не 0 для всех); L2 — `on_unregister` при удалении/`del_obj`, обход лимита таблиц 1024; C1 — единый загрузчик конфигов для `gwe-items` (с `#include`); C3 — дубль CLSID актёра и `register` без `let _ =`; N2 — O(n²) → индекс в `server_save`.
+- **95B (P0/P1):** L2-часть (`on_unregister` в prelude, жизненный цикл объекта); C2 — единая семантика наследования секций LTX (порядок баз, лимит глубины); C3/C4 — `is_a` без аллокаций, один `ConfigDb`; N1 — `parent`/`count` спавна предметов и ключи `ITEM_KEY_BASE + spawn_id`.
+- **95C (P2):** L3 — потоковое чтение `load_spawn_file` с лимитом до чтения; N3 — отпечаток профиля данных включает прочие конфиги; C1/C4-остаток.
+- **95D/95E:** приёмка, прогон 65 536 предметов и 22 081 записи `all.spawn`.
+
+**Статус:** реализация по плану 95 не начата; первый шаг — 95A (L1 + L2 P0).
