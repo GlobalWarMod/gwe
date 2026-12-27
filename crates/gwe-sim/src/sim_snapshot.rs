@@ -1569,7 +1569,7 @@ impl WorldSim {
     /// allocation-free.
     pub fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         let _z = gwe_profiler::zone!("save/world_snapshot");
-        self.encode_snapshot(true)
+        self.encode_snapshot(true, true)
     }
 
     /// Plan 72 S4 test helper: encodes a snapshot without the `Shots`
@@ -1577,12 +1577,21 @@ impl WorldSim {
     /// itself refuses (the reader must still reject them).
     #[cfg(test)]
     fn save_snapshot_without_shot_invariants(&self) -> Result<Vec<u8>, String> {
-        self.encode_snapshot(false)
+        self.encode_snapshot(false, true)
     }
 
-    /// Shared encoder behind [`Self::save_snapshot`]; `validate_shots` is only
-    /// honoured in test builds (production always validates).
-    fn encode_snapshot(&self, validate_shots: bool) -> Result<Vec<u8>, String> {
+    /// Plan 72 S1 test helper: encodes a snapshot without the `Combat`
+    /// invariant gate, the mirror of [`Self::save_snapshot_without_shot_invariants`]
+    /// (the reader must still reject every crafted combat payload).
+    #[cfg(test)]
+    fn save_snapshot_without_combat_invariants(&self) -> Result<Vec<u8>, String> {
+        self.encode_snapshot(true, false)
+    }
+
+    /// Shared encoder behind [`Self::save_snapshot`]; `validate_shots` and
+    /// `validate_combat` are only honoured in test builds (production always
+    /// validates).
+    fn encode_snapshot(&self, validate_shots: bool, validate_combat: bool) -> Result<Vec<u8>, String> {
         // Plan 67 W1: refuse to encode (and therefore publish) a snapshot of
         // a route state the snapshot reader would reject: the shared
         // invariant runs on every agent before anything is serialised. The
@@ -1592,6 +1601,27 @@ impl WorldSim {
         // an inconsistent ALife binding before the live world or the previous
         // save slot is touched.
         self.validate_alife_save_state()?;
+        // Plan 72 S1 + 70 B2: refuse to encode a `Combat` state the snapshot
+        // reader would reject (own-team target or LOS candidate, a dead agent
+        // with a target/attacker, a stale timer, `alive` against the hit
+        // points) — the shared reader rules run on the live state, so the
+        // previous save slot is never replaced by a snapshot that cannot be
+        // loaded. An ally `last_attacker` (friendly fire) is valid.
+        #[cfg(test)]
+        let validate_combat = validate_combat;
+        #[cfg(not(test))]
+        let validate_combat = {
+            let _ = validate_combat;
+            true
+        };
+        if validate_combat {
+            self.validate_combat_save_state().map_err(|e| {
+                format!(
+                    "cannot save snapshot at tick {} (phase combat): {e}",
+                    self.tick
+                )
+            })?;
+        }
         let mut flags = 0u32;
         if self.alife.is_some() {
             flags |= container::FLAG_ALIFE;
@@ -6024,7 +6054,7 @@ return mod
         let saved_candidate = sim.agents[0].combat.candidate_since_tick;
         sim.agents[0].combat.candidate_since_tick = sim.tick + 1;
         let over_candidate = sim
-            .save_snapshot()
+            .save_snapshot_without_combat_invariants()
             .expect("writer encodes the payload for the reader test");
         assert_rejected_unchanged(
             &mut running,
@@ -6036,7 +6066,7 @@ return mod
         let saved_contact = sim.agents[1].combat.contact_checked_tick;
         sim.agents[1].combat.contact_checked_tick = sim.tick + 1;
         let over_contact = sim
-            .save_snapshot()
+            .save_snapshot_without_combat_invariants()
             .expect("writer encodes the payload for the reader test");
         assert_rejected_unchanged(
             &mut running,
@@ -6321,8 +6351,8 @@ return mod
                 let saved_hits = sim.counters.hits;
                 mutate(sim);
                 let bad = sim
-                    .save_snapshot()
-                    .expect("the writer encodes the fixture for the reader test");
+                    .save_snapshot_without_combat_invariants()
+                    .expect("the test encoder carries the fixture for the reader test");
                 for (agent, state) in sim.agents.iter_mut().zip(saved_states) {
                     agent.combat = state;
                 }
@@ -6381,9 +6411,31 @@ return mod
         combat_fixture(&mut sim, "own-team target", "own team", &|s| {
             s.agents[0].combat.target = Some(2);
         });
-        combat_fixture(&mut sim, "own-team attacker", "own team", &|s| {
-            s.agents[0].combat.last_attacker = Some(4);
+        // Plan 72 S1 / 70 B2 (owner decision 2026-12-27): an ally cannot be a
+        // target or a LOS candidate, but an ally hit is attributed through
+        // `last_attacker` and is a valid snapshot value (positive check below).
+        combat_fixture(&mut sim, "own-team candidate", "own team", &|s| {
+            s.agents[0].combat.los_candidate = Some(2);
         });
+        // Ally `last_attacker` (friendly fire) round-trips unchanged; the
+        // attitude towards the player is runtime state (restored `Neutral`).
+        {
+            let saved_states: Vec<combat::AgentCombat> =
+                sim.agents.iter().map(|a| a.combat).collect();
+            sim.agents[0].combat.last_attacker = Some(2);
+            let ally_hit = sim.save_snapshot().expect("ally attacker snapshot writes");
+            for (agent, state) in sim.agents.iter_mut().zip(saved_states) {
+                agent.combat = state;
+            }
+            let restored = WorldSim::from_snapshot(&config, &ally_hit)
+                .expect("an own-team last_attacker is a valid snapshot");
+            assert_eq!(restored.agents[0].combat.team, restored.agents[2].combat.team);
+            assert_eq!(restored.agents[0].combat.last_attacker, Some(2));
+            assert_eq!(
+                restored.agents[0].attitude.attitude(),
+                crate::attitude::Attitude::Neutral
+            );
+        }
         combat_fixture(&mut sim, "dead keeps target", "keeps a target", &|s| {
             s.agents[0].combat.alive = false;
             s.agents[0].combat.target = Some(1);
