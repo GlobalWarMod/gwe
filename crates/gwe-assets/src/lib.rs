@@ -34,4 +34,4 @@ pub use ltx_write::{
     LtxWriteTarget, MemorySink, MAX_LTX_WRITE_BYTES,
 };
 pub use vfs::{decode_text, AssetError, AssetRoot};
-pub use vfs_layered::Vfs;
+pub use vfs_layered::{Vfs, VfsCacheStats};

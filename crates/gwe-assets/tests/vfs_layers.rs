@@ -452,3 +452,78 @@ fn vfs_is_send_sync_and_concurrent_reads_work() {
     }
 }
 
+#[test]
+fn negative_cache_is_invalidated_by_a_new_package() {
+    let (root, _) = base_tree("negcache");
+    let vfs = vfs_for(&root);
+    let miss = "configs/late_pack.ltx";
+    assert!(vfs.cache_stats().negative_entries == 0);
+    assert!(vfs.stat(miss).is_none());
+    let cold = vfs.cache_stats();
+    assert_eq!(cold.generation, vfs.generation());
+    assert_eq!(cold.negative_entries, 1);
+    assert_eq!(cold.negative_hits, 0);
+    // Repeated misses of the same path are answered from the negative cache.
+    for _ in 0..5 {
+        assert!(!vfs.exists(miss));
+    }
+    let warm = vfs.cache_stats();
+    assert_eq!(warm.negative_hits, 5);
+    assert_eq!(warm.negative_entries, 1);
+    assert_eq!(warm.generation, cold.generation);
+
+    // Installing a package bumps the generation: the cached miss is dropped
+    // and the newly installed file is visible immediately.
+    let pack = temp_dir("negcache_pack");
+    write(&pack.join("configs/late_pack.ltx"), "late-pack");
+    let generation = vfs.mount(Layer::addon("late_pack", &pack, 3)).unwrap();
+    assert_eq!(generation, cold.generation + 1);
+    assert_eq!(vfs.read_text(miss).unwrap(), "late-pack");
+    let after_mount = vfs.cache_stats();
+    assert_eq!(after_mount.generation, generation);
+    assert_eq!(after_mount.negative_entries, 0);
+    // Cache counters are cumulative, generation resets are not counted as hits.
+    assert_eq!(after_mount.negative_hits, warm.negative_hits);
+
+    // `providers` keeps enumerating every layer (it is not answered from the
+    // negative cache) and stays ordered from lowest to highest precedence.
+    let providers = vfs.providers(miss).unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].layer, LayerId::Addon("late_pack".into()));
+    assert!(vfs.providers("configs/never_exists.ltx").unwrap().is_empty());
+
+    // Unmounting bumps the generation again: the path disappears and can be
+    // cached negative again.
+    assert_eq!(vfs.unmount_addon("late_pack").unwrap(), 1);
+    assert!(vfs.stat(miss).is_none());
+    assert!(vfs.stat(miss).is_none());
+    let after_unmount = vfs.cache_stats();
+    assert_eq!(after_unmount.generation, generation + 1);
+    assert_eq!(after_unmount.negative_entries, 1);
+    assert_eq!(after_unmount.negative_hits, warm.negative_hits + 1);
+}
+
+#[test]
+fn negative_cache_does_not_hide_present_files() {
+    let (root, _) = base_tree("negcache_present");
+    let vfs = vfs_for(&root);
+    let addon = temp_dir("negcache_present_addon");
+    write(&addon.join("configs/system.ltx"), "addon-system");
+    vfs.mount(Layer::addon("present", &addon, 1)).unwrap();
+    assert_eq!(vfs.read_text("configs/system.ltx").unwrap(), "addon-system");
+    assert_eq!(vfs.read_text("configs/system.ltx").unwrap(), "addon-system");
+    let stats = vfs.cache_stats();
+    assert_eq!(stats.negative_hits, 0);
+    assert_eq!(stats.negative_entries, 0);
+    // Directory listings are reused across lookups of the same directory.
+    assert_eq!(
+        vfs.read("textures/текстура_тест.DDS").unwrap(),
+        b"cyr-base"
+    );
+    assert_eq!(
+        vfs.read("TEXTURES/ТЕКСТУРА_ТЕСТ.DDS").unwrap(),
+        b"cyr-base"
+    );
+    assert!(vfs.cache_stats().dir_hits >= 1);
+}
+
