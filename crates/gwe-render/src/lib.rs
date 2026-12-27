@@ -19,6 +19,7 @@ pub mod shader_files;
 pub mod preset;
 pub mod renderer;
 pub mod scene;
+pub mod size_budget;
 pub mod shader_names;
 pub mod shadow;
 pub mod shaders;
@@ -104,6 +105,10 @@ pub use renderer::{
     Renderer, RendererConfig, ShadowFrameStat, SkyTextures, TestSceneFrameStat, TestSceneMode,
     ViewFrameStat, ViewPass, ViewStats,
     RAIN_DROP_LENGTH, RAIN_DROP_WIDTH, RAIN_MAX_QUADS, RAIN_SOURCE_OFFSET, RAIN_SOURCE_RADIUS,
+};
+pub use size_budget::{
+    classify_window_size, largest_fitting_size, validate_plan, PlanSummary, ResolutionBounds,
+    SizeLimitError, TargetPlanOptions, TargetSize, WindowSize, MAX_SAMPLE_COUNT,
 };
 pub use sky::{
     dir_from_hp, pack_sky_uniform, pack_sky_uniform_ex, SkySettings, Weather, WeatherDay,

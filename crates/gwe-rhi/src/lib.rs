@@ -462,7 +462,31 @@ impl Format {
     pub fn level_size(self, width: u32, height: u32) -> u64 {
         self.row_bytes(width) * self.rows(height) as u64
     }
+
+    /// [`Format::row_bytes`] with checked arithmetic (`None` on overflow).
+    pub fn checked_row_bytes(self, width: u32) -> Option<u64> {
+        let w = width.max(1) as u64;
+        match self.block_bytes() {
+            Some(bb) => w.div_ceil(4).checked_mul(bb as u64),
+            None => w.checked_mul(self.bytes_per_pixel() as u64),
+        }
+    }
+
+    /// [`Format::level_size`] with checked arithmetic: the row bytes times the
+    /// row count, both products checked (`None` on overflow or a zero row).
+    pub fn checked_level_size(self, width: u32, height: u32) -> Option<u64> {
+        self.checked_row_bytes(width)?.checked_mul(self.rows(height) as u64)
+    }
 }
+
+/// Full mip chain length of a `width x height` 2D texture (level 0 included).
+pub fn max_mip_levels(width: u32, height: u32) -> u32 {
+    let m = width.max(height).max(1);
+    32 - m.leading_zeros()
+}
+
+/// Row pitch alignment of a texture copy (`wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`).
+pub const COPY_ROW_ALIGNMENT: u32 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VertexFormat {
@@ -707,6 +731,16 @@ pub struct Capabilities {
     pub max_color_attachments: u32,
     /// Block-compressed texture formats (BC1..BC5) are supported.
     pub bc_textures: bool,
+    /// Maximum width / height of a 2D texture in the device limits
+    /// (`max_texture_dimension_2d`). `0` = not reported by the device (stub
+    /// devices in tests): the limit is not enforced.
+    pub max_texture_dimension_2d: u32,
+    /// Maximum array layers of a texture (`max_texture_array_layers`).
+    /// `0` = not reported, the limit is not enforced.
+    pub max_texture_array_layers: u32,
+    /// Maximum single buffer size (`max_buffer_size`): also bounds a texture
+    /// copy staging buffer. `0` = not reported, the limit is not enforced.
+    pub max_buffer_size: u64,
 }
 
 impl Capabilities {
@@ -728,6 +762,120 @@ impl Capabilities {
             "texture '{label}': format {format:?} is block-compressed (BC1-BC5) but the adapter \
              does not support BC textures (capabilities.bc_textures = false)"
         )))
+    }
+
+    /// Validates the dimensions of a texture before it is created against the
+    /// device limits reported in `capabilities` (plan 94 D2): non-zero size,
+    /// `max_texture_dimension_2d` per axis, `max_texture_array_layers` layers
+    /// and a mip count that fits the full chain of the base level.
+    pub fn check_texture_size(
+        &self,
+        label: &str,
+        width: u32,
+        height: u32,
+        layers: u32,
+        mip_levels: u32,
+    ) -> Result<(), RhiError> {
+        if width == 0 || height == 0 {
+            return Err(RhiError::Unsupported(format!(
+                "texture '{label}': zero size {width}x{height}"
+            )));
+        }
+        if layers == 0 {
+            return Err(RhiError::Unsupported(format!(
+                "texture '{label}': zero array layers"
+            )));
+        }
+        let max_dim = self.max_texture_dimension_2d;
+        if max_dim > 0 && (width > max_dim || height > max_dim) {
+            return Err(RhiError::Unsupported(format!(
+                "texture '{label}': size {width}x{height} exceeds the device limit \
+                 max_texture_dimension_2d = {max_dim}"
+            )));
+        }
+        let max_layers = self.max_texture_array_layers;
+        if max_layers > 0 && layers > max_layers {
+            return Err(RhiError::Unsupported(format!(
+                "texture '{label}': {layers} layers exceed the device limit \
+                 max_texture_array_layers = {max_layers}"
+            )));
+        }
+        let full_chain = max_mip_levels(width, height);
+        if mip_levels == 0 || mip_levels > full_chain {
+            return Err(RhiError::Unsupported(format!(
+                "texture '{label}': {mip_levels} mip levels exceed the full chain \
+                 ({full_chain}) of {width}x{height}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates a full texture descriptor (format + size + layers + mips)
+    /// against the device limits before the backend creates the resource.
+    pub fn check_texture_desc(&self, desc: &TextureDesc) -> Result<(), RhiError> {
+        self.check_texture_format(desc.label.as_str(), desc.format)?;
+        self.check_texture_size(
+            desc.label.as_str(),
+            desc.width,
+            desc.height,
+            1,
+            desc.mip_levels.max(1),
+        )
+    }
+
+    /// Size of a texture copy staging buffer for `row_bytes` x `rows`: the row
+    /// pitch is aligned up to [`COPY_ROW_ALIGNMENT`], every product is checked
+    /// and the total must fit `max_buffer_size` (when reported). Returns the
+    /// aligned staging size; over-budget requests are a named error, not an
+    /// unchecked allocation.
+    pub fn checked_copy_staging(
+        &self,
+        label: &str,
+        row_bytes: u64,
+        rows: u32,
+    ) -> Result<u64, RhiError> {
+        let align = COPY_ROW_ALIGNMENT as u64;
+        let padded = row_bytes
+            .checked_add(align - 1)
+            .map(|v| v / align * align)
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                RhiError::Unsupported(format!(
+                    "copy '{label}': row pitch {row_bytes} overflows the 256-byte alignment"
+                ))
+            })?;
+        let total = padded.checked_mul(rows as u64).ok_or_else(|| {
+            RhiError::Unsupported(format!(
+                "copy '{label}': staging size {padded} x {rows} rows overflows u64"
+            ))
+        })?;
+        if self.max_buffer_size > 0 && total > self.max_buffer_size {
+            return Err(RhiError::Unsupported(format!(
+                "copy '{label}': staging buffer {total} bytes exceeds the device limit \
+                 max_buffer_size = {} bytes",
+                self.max_buffer_size
+            )));
+        }
+        Ok(total)
+    }
+
+    /// [`Capabilities::checked_copy_staging`] for a `width x height` texture
+    /// of `format`: the row pitch is `format.row_bytes(width)` computed with
+    /// checked arithmetic.
+    pub fn check_copy_staging(
+        &self,
+        label: &str,
+        width: u32,
+        height: u32,
+        format: Format,
+    ) -> Result<u64, RhiError> {
+        let row_bytes = format.checked_row_bytes(width).ok_or_else(|| {
+            RhiError::Unsupported(format!(
+                "copy '{label}': {width} px row pitch overflows u64"
+            ))
+        })?;
+        let rows = format.rows(height);
+        self.checked_copy_staging(label, row_bytes, rows)
     }
 }
 
@@ -1434,5 +1582,47 @@ mod tests {
         assert_eq!(r.allocation_count, 42);
         assert_eq!(r.block_count, 3);
         assert_eq!(r.budget_bytes, Some(8_589_934_592));
+    }
+
+    #[test]
+    fn device_limits_are_checked_with_checked_arithmetic() {
+        let caps = Capabilities {
+            max_texture_dimension_2d: 8192,
+            max_texture_array_layers: 4,
+            max_buffer_size: 256 * 1024 * 1024,
+            ..Default::default()
+        };
+        // Axis limit +/- 1 (plan 94 D2): 8192 passes, 8193 is a named error.
+        assert!(caps.check_texture_size("edge", 8192, 64, 1, 1).is_ok());
+        let err = caps.check_texture_size("over", 8193, 64, 1, 1).unwrap_err();
+        assert!(matches!(err, RhiError::Unsupported(_)), "{err:?}");
+        assert!(err.to_string().contains("max_texture_dimension_2d = 8192"));
+        assert!(caps.check_texture_size("over-h", 64, 8193, 1, 1).is_err());
+        assert!(caps.check_texture_size("zero", 0, 64, 1, 1).is_err());
+        // Layers and mip chain.
+        assert!(caps.check_texture_size("l4", 64, 64, 4, 1).is_ok());
+        assert!(caps.check_texture_size("l5", 64, 64, 5, 1).is_err());
+        assert!(caps.check_texture_size("mips", 64, 64, 1, 7).is_ok());
+        assert!(caps.check_texture_size("mips-over", 64, 64, 1, 8).is_err());
+        // A stub device without reported limits skips the checks.
+        let stub = Capabilities::default();
+        assert!(stub.check_texture_size("unbounded", 100_000, 100_000, 1, 1).is_ok());
+        // Staging copy: row pitch aligned to 256, product checked against
+        // max_buffer_size. 8192x4320 Rgba16Float = 65536 * 4320 = 283 115 520.
+        let edge = caps
+            .check_copy_staging("edge", 8192, 64, Format::Rgba16Float)
+            .unwrap();
+        assert_eq!(edge, 65_536 * 64);
+        let err = caps
+            .check_copy_staging("big", 8192, 4320, Format::Rgba16Float)
+            .unwrap_err();
+        assert!(matches!(err, RhiError::Unsupported(_)), "{err:?}");
+        assert!(err.to_string().contains("max_buffer_size"));
+        // Overflowing products are refused, never wrapped.
+        assert!(Format::Rgba16Float.checked_row_bytes(u32::MAX).is_some());
+        assert!(Format::Rgba16Float
+            .checked_level_size(1, 1)
+            .is_some());
+        assert!(caps.checked_copy_staging("ovf", u64::MAX, 2).is_err());
     }
 }
