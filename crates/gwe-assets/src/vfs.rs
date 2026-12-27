@@ -63,6 +63,46 @@ pub fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
+/// Resolves a user-supplied game root into its `gamedata` directory.
+///
+/// Shared by `gwe-net-session`'s `GameDataRoot` and the Lua spawn reader
+/// (review 95 L3): the root may be the installation directory
+/// (`.../GlobalWarRust`), the `gamedata` directory itself or a directory that
+/// already holds `configs/` / `levels/`. Both `/` and `\` are accepted,
+/// trailing separators are dropped and a trailing `gamedata` component is
+/// matched case-insensitively, so every spelling of the same root resolves to
+/// one directory and a second `gamedata` segment is never appended.
+pub fn resolve_gamedata_dir(root: &str) -> PathBuf {
+    let unified = root.replace('\\', "/");
+    let trimmed = unified.trim_end_matches('/');
+    let path = if trimmed.is_empty() && !unified.is_empty() {
+        PathBuf::from("/")
+    } else {
+        PathBuf::from(trimmed)
+    };
+    let named_gamedata = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.eq_ignore_ascii_case("gamedata"))
+        .unwrap_or(false);
+    let nested = path.join("gamedata");
+    if nested.is_dir() {
+        nested
+    } else if named_gamedata
+        || path.join("configs").is_dir()
+        || path.join("levels").is_dir()
+    {
+        path
+    } else {
+        nested
+    }
+}
+
+/// Resolves a filesystem root (see [`resolve_gamedata_dir`]).
+pub fn resolve_gamedata_path(root: &Path) -> PathBuf {
+    resolve_gamedata_dir(&root.to_string_lossy())
+}
+
 /// An opened asset root (the `gamedata` directory).
 #[derive(Debug, Clone)]
 pub struct AssetRoot {

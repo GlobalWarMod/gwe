@@ -5,15 +5,16 @@
 //! Lua error (never panic); the public Lua surface in `prelude.rs` wraps the
 //! mutating natives so they return `true` or `nil, err`.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gwe_alife::spawn::SpawnFile;
 use gwe_script::{NativeFn, ScriptError, ScriptHost, ScriptResult, ScriptValue};
 
+use crate::classes::spawn_read::{
+    resolve_classes, CancelToken, SpawnLimits, SpawnReadError, SpawnRequest,
+};
 use crate::classes::{
-    clsid_of_class_text, clsid_texts_of, def_by_clsid, def_by_clsid_text, def_by_name, defs,
-    is_a as registry_is_a, ClassesInner,
+    clsid_texts_of, def_by_clsid, def_by_clsid_text, def_by_name, defs, is_a as registry_is_a,
+    ClassesInner,
 };
 use crate::error::LuaApiError;
 
@@ -343,160 +344,105 @@ fn parse_spawn_opts(args: &[ScriptValue]) -> ScriptResult<SpawnOpts> {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SpawnFormat {
-    All,
-    Level,
+fn error(message: impl Into<String>) -> ScriptError {
+    ScriptError::native(format!("gwe.classes.spawn_all: {}", message.into()))
 }
 
-impl SpawnFormat {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Level => "level",
-        }
-    }
-}
-
-fn load_spawn_file(path: &Path, format: SpawnFormat) -> ScriptResult<SpawnFile> {
-    match format {
-        SpawnFormat::All => SpawnFile::load_all_spawn_file(path).map_err(|error| {
-            ScriptError::native(format!(
-                "gwe.classes.spawn_all: cannot read {}: {error}",
-                path.display()
-            ))
-        }),
-        SpawnFormat::Level => {
-            let bytes = std::fs::read(path).map_err(|error| {
-                ScriptError::native(format!(
-                    "gwe.classes.spawn_all: cannot read {}: {error}",
-                    path.display()
-                ))
-            })?;
-            SpawnFile::parse_level_spawn(&bytes).map_err(|error| {
-                ScriptError::native(format!(
-                    "gwe.classes.spawn_all: cannot parse {}: {error}",
-                    path.display()
-                ))
-            })
-        }
-    }
-}
-
-/// `gwe.classes._spawn_list(opts)` -> `{ source, format, count, listed, warnings, objects }`.
+/// `gwe.classes._spawn_list(opts)` -> `{ source, source_root, format, count,
+/// listed, warnings, objects }`.
+///
+/// All file reading, container indexing, record parsing and config/class
+/// resolution run off the VM thread in `spawn_read` (paced by record/time
+/// budgets, bounded before allocation); the VM thread only converts the
+/// finished immutable range into Lua values and publishes it at this call
+/// boundary (review 95 L3).
 fn spawn_list(inner: &ClassesInner, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
     let opts = parse_spawn_opts(args)?;
-    // The asset root may be either the game root (with `gamedata/` inside) or
-    // the `gamedata` directory itself: try `<root>/...` first, then
-    // `<root>/gamedata/...`.
-    let roots = [inner.root.clone(), inner.root.join("gamedata")];
-    let pick = |relative: &Path| -> PathBuf {
-        for root in &roots {
-            let candidate = root.join(relative);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        roots[1].join(relative)
+    let request = match (opts.path.as_deref(), opts.all, opts.level.as_deref()) {
+        (Some(path), _, _) => SpawnRequest::Path(path.to_owned()),
+        (None, false, Some(level)) => SpawnRequest::Level(level.to_owned()),
+        _ => SpawnRequest::All,
     };
-    let (path, format): (PathBuf, SpawnFormat) = if let Some(path) = opts.path {
-        let path = PathBuf::from(path);
-        let format = if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("level.spawn"))
-        {
-            SpawnFormat::Level
-        } else {
-            SpawnFormat::All
-        };
-        (path, format)
-    } else if opts.all || opts.level.is_none() {
-        (
-            pick(&Path::new("spawns").join("all.spawn")),
-            SpawnFormat::All,
-        )
-    } else {
-        let level = opts.level.unwrap_or_default();
-        (
-            pick(&Path::new("levels").join(&level).join("level.spawn")),
-            SpawnFormat::Level,
-        )
-    };
-    let file = load_spawn_file(&path, format)?;
-    let count = file.objects.len();
-    let listed = match opts.limit {
-        Some(limit) if limit > 0 => count.min(limit),
-        _ => count,
-    };
-    // Resolve each section's `class = <CLSID text>` from the config database
-    // (`gwe-configs`); roots without configs give `None` for every section and
-    // the factory falls back to the Lua-side section map.
-    let configs = inner.configs();
-    let registry = gwe_classes::ClassRegistry::builtin();
-    let objects: Vec<(ScriptValue, ScriptValue)> = file
-        .objects
-        .iter()
-        .take(listed)
+    let limit = opts.limit.filter(|&n| n > 0);
+    let root = inner.root().to_path_buf();
+    let reader = inner.spawn_reader();
+    let configs = inner.configs_handle();
+    let limits = SpawnLimits::default();
+    let worker = std::thread::Builder::new()
+        .name("gwe-spawn-read".to_owned())
+        .spawn(move || {
+            let token = CancelToken::new();
+            let mut cancelled = |_: usize| token.is_cancelled();
+            let mut list = reader.list(&root, &request, limit, &limits, &mut cancelled)?;
+            let config_db = configs.get();
+            let resolved = resolve_classes(std::mem::take(&mut list.records), &config_db);
+            Ok::<_, SpawnReadError>((list, resolved))
+        })
+        .map_err(|e| error(format!("cannot start the spawn reader: {e}")))?;
+    let joined = worker
+        .join()
+        .map_err(|_| error("the spawn reader thread panicked"))?;
+    let (list, resolved) = joined.map_err(|e| error(e.to_string()))?;
+    let objects: Vec<(ScriptValue, ScriptValue)> = resolved
+        .into_iter()
         .enumerate()
-        .map(|(index, object)| {
-            // `class = <CLSID text>` of the section from the config database
-            // (e.g. `AI_STL_S`, `O_ACTOR`); `None` when the root has no configs
-            // or the section carries no `class` key.
-            let class_text = configs.class_of(&object.section).map(|text| text.to_owned());
-            let class_name = class_text.as_deref().and_then(|text| {
-                registry
-                    .by_clsid_text(text)
-                    .or_else(|| registry.get(text))
-                    .map(|def| def.name.to_owned())
-            });
-            let class_id = class_text.as_deref().map(clsid_of_class_text);
+        .map(|(index, record)| {
+            let head = record.head;
             (
                 ScriptValue::Int(index as i64 + 1),
                 table(vec![
-                    ("spawn_id", ScriptValue::Int(i64::from(object.spawn_id))),
-                    ("id", ScriptValue::Int(i64::from(object.id))),
-                    ("parent", ScriptValue::Int(i64::from(object.parent))),
-                    ("section", ScriptValue::Str(object.section.clone())),
-                    ("name", ScriptValue::Str(object.name.clone())),
-                    ("x", ScriptValue::Number(f64::from(object.position[0]))),
-                    ("y", ScriptValue::Number(f64::from(object.position[1]))),
-                    ("z", ScriptValue::Number(f64::from(object.position[2]))),
-                    ("ax", ScriptValue::Number(f64::from(object.angle[0]))),
-                    ("ay", ScriptValue::Number(f64::from(object.angle[1]))),
-                    ("az", ScriptValue::Number(f64::from(object.angle[2]))),
+                    ("spawn_id", ScriptValue::Int(i64::from(head.spawn_id))),
+                    ("id", ScriptValue::Int(i64::from(head.id))),
+                    ("parent", ScriptValue::Int(i64::from(head.parent))),
+                    ("section", ScriptValue::Str(head.section)),
+                    ("name", ScriptValue::Str(head.name)),
+                    ("x", ScriptValue::Number(f64::from(head.position[0]))),
+                    ("y", ScriptValue::Number(f64::from(head.position[1]))),
+                    ("z", ScriptValue::Number(f64::from(head.position[2]))),
+                    ("ax", ScriptValue::Number(f64::from(head.angle[0]))),
+                    ("ay", ScriptValue::Number(f64::from(head.angle[1]))),
+                    ("az", ScriptValue::Number(f64::from(head.angle[2]))),
                     (
                         "respawn_time",
-                        ScriptValue::Int(i64::from(object.respawn_time)),
+                        ScriptValue::Int(i64::from(head.respawn_time)),
                     ),
-                    ("flags", ScriptValue::Int(i64::from(object.flags))),
-                    ("version", ScriptValue::Int(i64::from(object.version))),
+                    ("flags", ScriptValue::Int(i64::from(head.flags))),
+                    ("version", ScriptValue::Int(i64::from(head.version))),
                     (
                         "class_text",
-                        class_text
+                        record
+                            .class_text
                             .map(ScriptValue::Str)
                             .unwrap_or(ScriptValue::Nil),
                     ),
                     (
                         "class_name",
-                        class_name
+                        record
+                            .class_name
                             .map(ScriptValue::Str)
                             .unwrap_or(ScriptValue::Nil),
                     ),
                     (
                         "class_id",
-                        class_id.map(ScriptValue::Int).unwrap_or(ScriptValue::Nil),
+                        record.class_id.map(ScriptValue::Int).unwrap_or(ScriptValue::Nil),
                     ),
                 ]),
             )
         })
         .collect();
     Ok(table(vec![
-        ("source", ScriptValue::Str(path.display().to_string())),
-        ("format", ScriptValue::Str(format.as_str().to_owned())),
-        ("count", ScriptValue::Int(count as i64)),
-        ("listed", ScriptValue::Int(listed as i64)),
-        ("warnings", str_list(&file.warnings)),
+        ("source", ScriptValue::Str(list.source.display().to_string())),
+        (
+            "source_root",
+            ScriptValue::Str(list.source_root.display().to_string()),
+        ),
+        (
+            "format",
+            ScriptValue::Str(list.format.as_str().to_owned()),
+        ),
+        ("count", ScriptValue::Int(list.count as i64)),
+        ("listed", ScriptValue::Int(list.listed as i64)),
+        ("warnings", str_list(&list.warnings)),
         ("objects", ScriptValue::Table(objects)),
     ]))
 }

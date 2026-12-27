@@ -33,5 +33,7 @@ pub use ltx_write::{
     LtxEncoding, LtxFile, LtxLineEnding, LtxSaveMode, LtxSaveTarget, LtxTextStyle, LtxWriteError,
     LtxWriteTarget, MemorySink, MAX_LTX_WRITE_BYTES,
 };
-pub use vfs::{decode_text, AssetError, AssetRoot};
+pub use vfs::{
+    decode_text, resolve_gamedata_dir, resolve_gamedata_path, AssetError, AssetRoot,
+};
 pub use vfs_layered::{Vfs, VfsCacheStats};

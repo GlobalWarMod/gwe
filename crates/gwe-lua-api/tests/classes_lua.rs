@@ -1624,3 +1624,143 @@ return n
         7
     );
 }
+
+#[test]
+fn spawn_selected_source_diagnostics_and_limits() {
+    let root = temp_root("l3-source");
+    write_level_spawn(
+        &root,
+        "lvl",
+        &[
+            ("sec_a", "a", 1, [0.0, 0.0, 0.0]),
+            ("sec_b", "b", 2, [0.0, 0.0, 0.0]),
+            ("sec_c", "c", 3, [0.0, 0.0, 0.0]),
+        ],
+    );
+    write_mod(
+        &root,
+        "l3_mod",
+        r#"
+class("l3_zone", cse_alife_item)
+gwe.classes.register("cse_alife_item", "l3_zone")
+gwe.classes.set_section_prefix("sec_", "cse_alife_item")
+local mod = {}
+function mod.level(level, limit) return gwe.classes.spawn_all({ level = level, limit = limit }) end
+function mod.path(path) return gwe.classes.spawn_all({ path = path }) end
+return mod
+"#,
+    );
+    for (label, open_root) in [
+        ("game", root.clone()),
+        ("gamedata", root.join("gamedata")),
+    ] {
+        let api = open(&open_root);
+        api.load_module_vfs("l3_mod", "scripts/l3_mod/main.lua")
+            .expect("load l3_mod");
+        assert_eq!(
+            eval_i64(
+                &api,
+                r#"
+local n = 0
+local full = l3_mod.level("lvl")
+local exact = l3_mod.level("lvl", 3)
+local over = l3_mod.level("lvl", 4)
+local one = l3_mod.level("lvl", 1)
+if full.total == 3 and full.source_total == 3 and full.source_format == "level" then n = n + 1 end
+if exact.total == 3 and exact.source_total == 3 then n = n + 2 end
+if over.total == 3 and over.source_total == 3 then n = n + 4 end
+if one.total == 1 and one.source_total == 3 then n = n + 8 end
+if #gwe.classes.objects == 1 then n = n + 16 end
+return n
+"#,
+            ),
+            31,
+            "{label}"
+        );
+        let source = api
+            .eval("return l3_mod.level('lvl', 1).source")
+            .expect("source")
+            .as_str()
+            .map(str::to_owned)
+            .expect("source string");
+        let source_root = api
+            .eval("return l3_mod.level('lvl', 1).source_root")
+            .expect("source_root")
+            .as_str()
+            .map(str::to_owned)
+            .expect("source_root string");
+        assert_eq!(PathBuf::from(&source_root), root.join("gamedata"), "{label}");
+        assert_eq!(
+            PathBuf::from(&source),
+            root.join("gamedata")
+                .join("levels")
+                .join("lvl")
+                .join("level.spawn"),
+            "{label}"
+        );
+        // Explicit relative path resolves against the same root.
+        assert_eq!(
+            eval_i64(
+                &api,
+                r#"
+local stats, err = l3_mod.path("levels/lvl/level.spawn")
+assert(stats, err)
+return stats.spawned
+"#
+            ),
+            3,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn spawn_refuses_oversized_strings_and_escaping_paths() {
+    let root = temp_root("l3-refuse");
+    let long_section = "s".repeat(5000);
+    write_level_spawn(&root, "huge", &[(&long_section, "n", 1, [0.0, 0.0, 0.0])]);
+    write_level_spawn(&root, "lvl", &[("sec_a", "a", 1, [0.0, 0.0, 0.0])]);
+    let outside = std::env::temp_dir().join(format!(
+        "gwe-lua-l3-outside-{}-{}.spawn",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&outside, b"nope").expect("write outside");
+    let escaped = outside.display().to_string().replace('\\', "/");
+    write_mod(
+        &root,
+        "l3_refuse",
+        &format!(
+            r#"
+local mod = {{}}
+function mod.huge() return gwe.classes.spawn_all({{ level = "huge" }}) end
+function mod.dotdot() return gwe.classes.spawn_all({{ path = "../escape.spawn" }}) end
+function mod.outside() return gwe.classes.spawn_all({{ path = {escaped:?} }}) end
+function mod.badlevel() return gwe.classes.spawn_all({{ level = "../lvl" }}) end
+return mod
+"#
+        ),
+    );
+    let api = open(&root);
+    api.load_module_vfs("l3_refuse", "scripts/l3_refuse/main.lua")
+        .expect("load l3_refuse");
+    let checked = eval_i64(
+        &api,
+        r#"
+local n = 0
+local s, e = l3_refuse.huge()
+if s == nil and type(e) == "string" and string.find(e, "exceeds 512 bytes", 1, true) then n = n + 1 end
+s, e = l3_refuse.dotdot()
+if s == nil and type(e) == "string" and string.find(e, "must not contain", 1, true) then n = n + 2 end
+s, e = l3_refuse.outside()
+if s == nil and type(e) == "string" and string.find(e, "outside the gamedata root", 1, true) then n = n + 4 end
+s, e = l3_refuse.badlevel()
+if s == nil and type(e) == "string" and string.find(e, "invalid level", 1, true) then n = n + 8 end
+local ok = pcall(l3_refuse.huge)
+if ok then n = n + 16 end
+return n
+"#,
+    );
+    let _ = std::fs::remove_file(&outside);
+    assert_eq!(checked, 31);
+}
