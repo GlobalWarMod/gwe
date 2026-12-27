@@ -96,9 +96,19 @@ impl std::error::Error for PlatformError {}
 /// Super-traits guarantee the window can back a GPU presentation surface and
 /// be sent/shared across threads (surface acquisition on the render thread).
 pub trait Window: HasWindowHandle + HasDisplayHandle + Send + Sync {
-    /// Client area size in physical pixels.
+    /// Client area size in physical pixels (actual value, may be `(0, 0)`
+    /// while the window is minimized or hidden).
     fn inner_size(&self) -> (u32, u32);
-    /// Schedules a redraw/frame event.
+    /// Whether the window is currently hidden from the user: occluded by
+    /// other windows, minimized, or zero-sized (`plan 88/S1`).
+    ///
+    /// While `true` the application may skip heavy per-frame preparation;
+    /// [`InputEvent::Occluded`] and [`InputEvent::PresentReset`] notify the
+    /// transitions. Defaults to `false` for adapters without visibility
+    /// reporting.
+    fn is_occluded(&self) -> bool {
+        false
+    }
     fn request_redraw(&self);
     /// Requests window closure (delivered as `InputEvent::CloseRequested` or
     /// reported by [`Window::is_close_requested`] on the next event-loop poll).
@@ -167,6 +177,10 @@ impl SharedWindow {
 
     pub fn request_redraw(&self) {
         self.0.request_redraw();
+    }
+
+    pub fn is_occluded(&self) -> bool {
+        self.0.is_occluded()
     }
 
     pub fn request_close(&self) {

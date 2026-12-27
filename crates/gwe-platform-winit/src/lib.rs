@@ -31,6 +31,9 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, WindowAttributes, WindowId};
 
+mod window_state;
+
+use window_state::{WindowAction, WindowState};
 /// Stage of the platform run at which creating or keeping the window failed.
 ///
 /// Returned inside [`PlatformError`] and kept on the platform app so a
@@ -380,6 +383,9 @@ struct WinitWindow {
     window: Arc<winit::window::Window>,
     close_requested: AtomicBool,
     cursor_captured: AtomicBool,
+    /// Latest hidden state from [`WindowState`] (occluded, minimized or
+    /// zero-sized client area); exposed through `Window::is_occluded`.
+    hidden: AtomicBool,
     /// Events emitted from `&self` methods (`set_cursor_capture`) that must be
     /// delivered to the app handler on the next event-loop iteration.
     pending_events: Mutex<Vec<InputEvent>>,
@@ -439,8 +445,13 @@ impl WinitWindow {
 
 impl Window for WinitWindow {
     fn inner_size(&self) -> (u32, u32) {
+        // Actual client size: zero is a real value (minimized / hidden).
         let size = self.window.inner_size();
-        (size.width.max(1), size.height.max(1))
+        (size.width, size.height)
+    }
+
+    fn is_occluded(&self) -> bool {
+        self.hidden.load(Ordering::SeqCst)
     }
 
     fn request_redraw(&self) {
@@ -581,6 +592,9 @@ struct WinitApp {
     desc: WindowDesc,
     handler: EventHandler,
     window: Option<(Arc<WinitWindow>, WindowRef)>,
+    /// Coalesces resize / occlusion notifications for the live window
+    /// (`plan 88/S1`); `None` while no window exists.
+    window_state: Option<WindowState>,
     /// Last reported keyboard focus state; gates `MouseDelta` delivery.
     focused: bool,
     /// Last reported modifier state; suppresses `InputEvent::Text` while
@@ -600,6 +614,7 @@ impl WinitApp {
             desc,
             handler,
             window: None,
+            window_state: None,
             focused: false,
             modifiers: ModifiersState::empty(),
             window_created: false,
@@ -672,6 +687,50 @@ impl WinitApp {
             self.dispatch(event_loop, PlatformEvent::Input(event));
         }
     }
+
+    /// Mirrors the current hidden state into the window handle flag.
+    fn sync_hidden(&self) {
+        if let (Some(state), Some((win, _))) = (&self.window_state, &self.window) {
+            win.hidden
+                .store(state.is_hidden(), Ordering::SeqCst);
+        }
+    }
+
+    /// Delivers coalesced resize / occlusion actions of [`WindowState`].
+    fn flush_window_state(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(state) = self.window_state.as_mut() else {
+            return;
+        };
+        let actions = state.flush();
+        let hidden = state.is_hidden();
+        if let Some((win, _)) = &self.window {
+            win.hidden.store(hidden, Ordering::SeqCst);
+        }
+        for action in actions {
+            match action {
+                WindowAction::Resized { width, height } => {
+                    self.dispatch(
+                        event_loop,
+                        PlatformEvent::Input(InputEvent::Resized { width, height }),
+                    );
+                }
+                WindowAction::Occluded(occluded) => {
+                    self.dispatch(
+                        event_loop,
+                        PlatformEvent::Input(InputEvent::Occluded(occluded)),
+                    );
+                }
+                WindowAction::PresentReset => {
+                    self.dispatch(event_loop, PlatformEvent::Input(InputEvent::PresentReset));
+                }
+                WindowAction::RequestRedraw => {
+                    if let Some((_, wref)) = &self.window {
+                        wref.request_redraw();
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl ApplicationHandler for WinitApp {
@@ -688,10 +747,19 @@ impl ApplicationHandler for WinitApp {
                         window: Arc::new(window),
                         close_requested: AtomicBool::new(false),
                         cursor_captured: AtomicBool::new(false),
+                        hidden: AtomicBool::new(!self.desc.visible),
                         pending_events: Mutex::new(Vec::new()),
                     });
                     let wref: WindowRef = win.clone();
                     self.window = Some((win.clone(), wref.clone()));
+                    // Track visibility/occlusion and coalesce resize events
+                    // (`plan 88/S1`).
+                    let mut ws = WindowState::new(self.desc.width, self.desc.height);
+                    if !self.desc.visible {
+                        ws.on_occluded(true);
+                    }
+                    win.hidden.store(ws.is_hidden(), Ordering::SeqCst);
+                    self.window_state = Some(ws);
                     log::info!(
                         "winit: window created {}x{} mode {}",
                         self.desc.width,
@@ -729,16 +797,18 @@ impl ApplicationHandler for WinitApp {
                 self.dispatch(event_loop, PlatformEvent::Input(InputEvent::CloseRequested));
             }
             WindowEvent::Resized(size) => {
-                self.dispatch(
-                    event_loop,
-                    PlatformEvent::Input(InputEvent::Resized {
-                        width: size.width.max(1),
-                        height: size.height.max(1),
-                    }),
-                );
-                if let Some((_, wref)) = &self.window {
-                    wref.request_redraw();
+                // Coalesced: the actual value (zero included) is delivered
+                // from `flush_window_state`, once per burst.
+                if let Some(state) = self.window_state.as_mut() {
+                    state.on_resized(size.width, size.height);
                 }
+                self.sync_hidden();
+            }
+            WindowEvent::Occluded(occluded) => {
+                if let Some(state) = self.window_state.as_mut() {
+                    state.on_occluded(occluded);
+                }
+                self.sync_hidden();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.dispatch(
@@ -835,7 +905,16 @@ impl ApplicationHandler for WinitApp {
                 );
             }
             WindowEvent::RedrawRequested => {
-                self.dispatch(event_loop, PlatformEvent::RedrawRequested);
+                // Deliver pending visibility/resize transitions first, and
+                // skip the frame entirely while the window is hidden.
+                self.flush_window_state(event_loop);
+                let hidden = self
+                    .window_state
+                    .as_ref()
+                    .map_or(false, |state| !state.accepts_redraw());
+                if !hidden {
+                    self.dispatch(event_loop, PlatformEvent::RedrawRequested);
+                }
             }
             _ => {}
         }
@@ -860,6 +939,7 @@ impl ApplicationHandler for WinitApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.flush_window_state(event_loop);
         self.drain_pending(event_loop);
     }
 
@@ -869,6 +949,7 @@ impl ApplicationHandler for WinitApp {
             let _ = (self.handler)(wref, PlatformEvent::Suspended);
         }
         self.window = None;
+        self.window_state = None;
         self.focused = false;
         let _ = event_loop;
     }

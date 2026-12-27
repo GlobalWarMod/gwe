@@ -24,10 +24,26 @@ pub enum RhiError {
     Backend(String),
     /// The requested feature/operation is not supported by this adapter.
     Unsupported(String),
-    /// Swapchain / surface needs reconfiguration (resize, lost surface).
+    /// Swapchain / surface needs reconfiguration, or the adapter already
+    /// reconfigured it once (`plan 88/S1`: exactly one reconfigure per
+    /// acquire is done inside the adapter; the caller does not configure).
     SurfaceOutdated,
-    /// Operation cannot be completed in the current state (e.g. occluded).
+    /// Operation cannot be completed in the current state (e.g. surface not
+    /// configured yet because the window is zero-sized).
     SurfaceUnavailable,
+    /// Acquire of the next frame timed out (transient). The adapter already
+    /// spent its bounded in-call deferral; retry after a short wait.
+    SurfaceTimeout,
+    /// Window/surface is occluded or zero-sized: wait for a window event
+    /// (rare poll allowed), do not spin.
+    SurfaceOccluded,
+    /// Surface was lost and recreating it failed or its bounded recreate
+    /// budget was exhausted; the message carries the diagnostic counts.
+    SurfaceLost(String),
+    /// Acquire failed with a validation error: reproducible diagnostic with
+    /// the bounded retry counts; the surface is not used again until it is
+    /// reconfigured.
+    SurfaceValidation(String),
 }
 
 impl fmt::Display for RhiError {
@@ -37,6 +53,10 @@ impl fmt::Display for RhiError {
             RhiError::Unsupported(msg) => write!(f, "rhi unsupported: {msg}"),
             RhiError::SurfaceOutdated => write!(f, "rhi surface outdated"),
             RhiError::SurfaceUnavailable => write!(f, "rhi surface unavailable"),
+            RhiError::SurfaceTimeout => write!(f, "rhi surface acquire timeout"),
+            RhiError::SurfaceOccluded => write!(f, "rhi surface occluded"),
+            RhiError::SurfaceLost(msg) => write!(f, "rhi surface lost: {msg}"),
+            RhiError::SurfaceValidation(msg) => write!(f, "rhi surface validation: {msg}"),
         }
     }
 }
@@ -1160,6 +1180,15 @@ pub trait Device: Send + Sync {
     fn read_texture(&self, texture: &Texture) -> Result<TextureData, RhiError>;
 
     /// (Re)configures a surface swapchain for the given size.
+    ///
+    /// A zero width or height is a real zero-sized window (minimized /
+    /// hidden): the swapchain keeps its previous configuration and no
+    /// configure call is issued; the previous format is returned when known.
+    ///
+    /// The adapter is the single owner of surface recovery (`plan 88/S1`):
+    /// one outdated reconfigure, one lost-surface recreate and bounded
+    /// timeout/validation retries happen inside [`Device::acquire_frame`],
+    /// never in the caller.
     fn configure_surface(
         &self,
         surface: &Surface,
@@ -1168,6 +1197,14 @@ pub trait Device: Send + Sync {
         vsync: bool,
     ) -> Result<Format, RhiError>;
     /// Acquires the next swapchain frame.
+    ///
+    /// Error classes are distinct values: [`RhiError::SurfaceTimeout`]
+    /// (transient, retry after a short deferral), [`RhiError::SurfaceOccluded`]
+    /// (wait for a window event / rare poll), [`RhiError::SurfaceOutdated`]
+    /// (one reconfigure was already spent), [`RhiError::SurfaceLost`] (the
+    /// recreate attempt failed; diagnostic in the message),
+    /// [`RhiError::SurfaceValidation`] (reproducible validation error with
+    /// bounded retries).
     fn acquire_frame(&self, surface: &Surface) -> Result<SurfaceFrame, RhiError>;
     /// Presents an acquired frame (call after `submit`).
     fn present(&self, frame: SurfaceFrame) -> Result<(), RhiError>;

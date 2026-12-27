@@ -266,8 +266,28 @@ pub enum MouseButton {
 pub enum InputEvent {
     /// User/OS asked to close the window (title bar button, Alt+F4, ...).
     CloseRequested,
-    /// Window client area changed size (physical pixels).
+    /// Window client area changed size (physical pixels, actual value).
+    ///
+    /// Zero is a real value: `{ width: 0, height: 0 }` means the client area
+    /// is currently empty (minimized / hidden). Adapters coalesce bursts of
+    /// resize notifications and deliver the last value once, so a resize
+    /// drag produces a single event with the final size.
     Resized { width: u32, height: u32 },
+    /// Window visibility changed (`plan 88/S1`).
+    ///
+    /// `true` means the window is occluded, minimized or has an empty client
+    /// area: the application may skip heavy per-frame preparation and should
+    /// not expect presenting a frame. `false` means the window is visible
+    /// again; the adapter follows it with [`InputEvent::PresentReset`] and
+    /// requests a fresh redraw.
+    Occluded(bool),
+    /// Emitted once on the hidden -> visible transition (`plan 88/S1`).
+    ///
+    /// The present clock and any stale frame history (pacing deadline,
+    /// frame-interval statistics, interpolation state) must be reset before
+    /// the first new frame is presented, so the wake-up hitch is not counted
+    /// as a frame interval.
+    PresentReset,
     /// DPI scale factor changed.
     ScaleFactorChanged { scale_factor: f64 },
     /// Window gained/lost keyboard focus.

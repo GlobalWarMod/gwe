@@ -20,7 +20,12 @@ use rhi::{
 };
 
 mod backend;
+mod surface_recovery;
 pub use backend::RenderBackend;
+
+use surface_recovery::{
+    AcquireOutcome, ConfigurePlan, Fault, Recovery, SurfaceRecovery,
+};
 
 #[cfg(feature = "tracy")]
 mod tracy_gpu;
@@ -368,9 +373,23 @@ struct SurfaceState {
     vsync: bool,
 }
 
+/// Current swapchain slot of one surface.
+#[derive(Default)]
+struct SurfaceSlot {
+    current: Option<SurfaceState>,
+    /// Last configure request was zero-sized (hidden window): the swapchain
+    /// keeps its previous configuration (`plan 88/S1`).
+    zero_sized: bool,
+}
+
 struct WgpuSurface {
-    surface: wgpu::Surface<'static>,
-    state: Mutex<Option<SurfaceState>>,
+    /// Recreated on `Lost` (wgpu needs a fresh surface from the instance).
+    surface: Mutex<wgpu::Surface<'static>>,
+    instance: Arc<wgpu::Instance>,
+    window: SharedWindow,
+    slot: Mutex<SurfaceSlot>,
+    /// Single recovery owner state: bounded reconfigure / recreate / retries.
+    recovery: Mutex<SurfaceRecovery>,
 }
 
 struct WgpuSurfaceFrame {
@@ -383,7 +402,7 @@ struct WgpuSurfaceFrame {
 
 /// `wgpu`-backed RHI instance.
 pub struct WgpuInstance {
-    instance: wgpu::Instance,
+    instance: Arc<wgpu::Instance>,
     backend: RenderBackend,
 }
 
@@ -397,7 +416,7 @@ impl WgpuInstance {
         let desc = backend.descriptor().map_err(RhiError::Unsupported)?;
         log::info!("requested graphics backend: {}", backend.as_str());
         Ok(Self {
-            instance: wgpu::Instance::new(desc),
+            instance: Arc::new(wgpu::Instance::new(desc)),
             backend,
         })
     }
@@ -420,8 +439,11 @@ impl RhiInstance for WgpuInstance {
             .create_surface(window.clone())
             .map_err(|e| self.init_error("create_surface", e))?;
         Ok(Surface::new(WgpuSurface {
-            surface,
-            state: Mutex::new(None),
+            surface: Mutex::new(surface),
+            instance: self.instance.clone(),
+            window: window.clone(),
+            slot: Mutex::new(SurfaceSlot::default()),
+            recovery: Mutex::new(SurfaceRecovery::new()),
         }))
     }
 
@@ -442,15 +464,17 @@ impl RhiInstance for WgpuInstance {
             rhi::PowerPreference::LowPower => wgpu::PowerPreference::LowPower,
             rhi::PowerPreference::HighPerformance => wgpu::PowerPreference::HighPerformance,
         };
+        let surface_guard = wsurf.map(|s| s.surface.lock().unwrap());
         let adapter = pollster::block_on(
             self.instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: power,
                 force_fallback_adapter: false,
-                compatible_surface: wsurf.map(|s| &s.surface),
+                compatible_surface: surface_guard.as_deref(),
                 apply_limit_buckets: false,
             }),
         )
         .map_err(|e| self.init_error("request_adapter", e))?;
+        drop(surface_guard);
 
         let info = adapter.get_info();
         let features = adapter.features();
@@ -668,6 +692,73 @@ impl WgpuDevice {
         });
         let view_handle = TextureView::new(WgpuView(view));
         Ok(TextureResource::new(handle, view_handle, desc.width, desc.height, desc.format))
+    }
+}
+
+impl WgpuDevice {
+    /// Recreates the swapchain surface from the original window (`Lost`).
+    fn recreate_surface(&self, wsurf: &WgpuSurface) -> Result<(), RhiError> {
+        let fresh = wsurf
+            .instance
+            .create_surface(wsurf.window.clone())
+            .map_err(|e| RhiError::Backend(format!("create_surface (recreate): {e}")))?;
+        *wsurf.surface.lock().unwrap() = fresh;
+        Ok(())
+    }
+
+    /// Configures the swapchain and stores the new state.
+    fn configure_swapchain(
+        &self,
+        wsurf: &WgpuSurface,
+        width: u32,
+        height: u32,
+        vsync: bool,
+    ) -> Result<rhi::Format, RhiError> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let surface = wsurf.surface.lock().unwrap();
+        let caps = surface.get_capabilities(&self.adapter);
+        // Prefer non-sRGB unorm formats: the engine writes display-ready values.
+        let pick = [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ]
+        .into_iter()
+        .find(|f| caps.formats.contains(f))
+        .or_else(|| caps.formats.first().copied())
+        .ok_or_else(|| RhiError::Backend("surface has no formats".into()))?;
+        let format = from_wgpu_format(pick)
+            .ok_or_else(|| RhiError::Unsupported(format!("surface format {pick:?}")))?;
+        let mut config = surface
+            .get_default_config(&self.adapter, width, height)
+            .ok_or_else(|| RhiError::Unsupported("surface not supported by adapter".into()))?;
+        config.format = pick;
+        // Explicit `Fifo`, never `AutoVsync`: the automatic vsync mode
+        // resolves to the first supported fallback (FifoRelaxed on Vulkan),
+        // which lets the driver present uncapped / tear instead of pacing to
+        // the display refresh. `Fifo` is always supported and guarantees one
+        // frame per vblank (also the default with `r_vsync 1` / `--vsync`).
+        config.present_mode = if vsync {
+            wgpu::PresentMode::Fifo
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        config.desired_maximum_frame_latency = 2;
+        surface.configure(&self.device, &config);
+        *wsurf.slot.lock().unwrap() = SurfaceSlot {
+            current: Some(SurfaceState {
+                config,
+                format,
+                width,
+                height,
+                vsync,
+            }),
+            zero_sized: false,
+        };
+        Ok(format)
     }
 }
 
@@ -1429,46 +1520,21 @@ impl Device for WgpuDevice {
         let wsurf = surface
             .backend::<WgpuSurface>()
             .ok_or_else(|| RhiError::Backend("surface from another adapter".into()))?;
-        let caps = wsurf.surface.get_capabilities(&self.adapter);
-        // Prefer non-sRGB unorm formats: the engine writes display-ready values.
-        let pick = [
-            wgpu::TextureFormat::Rgba8Unorm,
-            wgpu::TextureFormat::Bgra8Unorm,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            wgpu::TextureFormat::Bgra8UnormSrgb,
-        ]
-        .into_iter()
-        .find(|f| caps.formats.contains(f))
-        .or_else(|| caps.formats.first().copied())
-        .ok_or_else(|| RhiError::Backend("surface has no formats".into()))?;
-        let format = from_wgpu_format(pick)
-            .ok_or_else(|| RhiError::Unsupported(format!("surface format {pick:?}")))?;
-        let mut config = wsurf
-            .surface
-            .get_default_config(&self.adapter, width.max(1), height.max(1))
-            .ok_or_else(|| RhiError::Unsupported("surface not supported by adapter".into()))?;
-        config.format = pick;
-        // Explicit `Fifo`, never `AutoVsync`: the automatic vsync mode
-        // resolves to the first supported fallback (FifoRelaxed on Vulkan),
-        // which lets the driver present uncapped / tear instead of pacing to
-        // the display refresh. `Fifo` is always supported and guarantees one
-        // frame per vblank (also the default with `r_vsync 1` / `--vsync`).
-        config.present_mode = if vsync {
-            wgpu::PresentMode::Fifo
-        } else {
-            wgpu::PresentMode::AutoNoVsync
-        };
-        config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        config.desired_maximum_frame_latency = 2;
-        wsurf.surface.configure(&self.device, &config);
-        *wsurf.state.lock().unwrap() = Some(SurfaceState {
-            config,
-            format,
-            width: width.max(1),
-            height: height.max(1),
-            vsync,
-        });
-        Ok(format)
+        let plan = wsurf
+            .recovery
+            .lock()
+            .unwrap()
+            .on_configure_request(width, height);
+        if plan == ConfigurePlan::SkipZero {
+            // Real zero-sized client area (minimized / hidden): keep the
+            // swapchain untouched and report the last known format.
+            let slot = wsurf.slot.lock().unwrap();
+            return match slot.current.as_ref() {
+                Some(state) => Ok(state.format),
+                None => Err(RhiError::SurfaceUnavailable),
+            };
+        }
+        self.configure_swapchain(wsurf, width, height, vsync)
     }
 
     fn acquire_frame(&self, surface: &Surface) -> Result<SurfaceFrame, RhiError> {
@@ -1476,13 +1542,63 @@ impl Device for WgpuDevice {
         let wsurf = surface
             .backend::<WgpuSurface>()
             .ok_or_else(|| RhiError::Backend("surface from another adapter".into()))?;
-        for attempt in 0..2 {
-            let Some(state) = wsurf.state.lock().unwrap().clone() else {
+        wsurf.recovery.lock().unwrap().begin_acquire();
+        loop {
+            // Admission: validation poison, occluded wait, configured state.
+            {
+                let mut rec = wsurf.recovery.lock().unwrap();
+                if rec.is_poisoned() {
+                    let stats = rec.stats();
+                    return Err(RhiError::SurfaceValidation(format!(
+                        "surface acquire validation failed repeatedly ({} consecutive, {} total) on backend {} (adapter `{}`); reconfigure the surface before reusing it",
+                        stats.consecutive_validations,
+                        stats.validation_failures,
+                        self.info.backend,
+                        self.info.name
+                    )));
+                }
+                if rec.is_occluded() && rec.skip_backend_probe() {
+                    return Err(RhiError::SurfaceOccluded);
+                }
+            }
+            let zero_sized = wsurf.slot.lock().unwrap().zero_sized;
+            if zero_sized {
+                // Zero-sized window: wait for the wake event (resize /
+                // configure), never touch the swapchain.
+                wsurf.recovery.lock().unwrap().note_hidden();
+                return Err(RhiError::SurfaceOccluded);
+            }
+            let state = wsurf.slot.lock().unwrap().current.clone();
+            let Some(state) = state else {
                 return Err(RhiError::SurfaceOutdated);
             };
-            match wsurf.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(st)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(st) => {
+            let outcome = {
+                let surface = wsurf.surface.lock().unwrap();
+                surface.get_current_texture()
+            };
+            let (texture, outcome) = match outcome {
+                wgpu::CurrentSurfaceTexture::Success(st) => {
+                    (Some(st), AcquireOutcome::Acquired)
+                }
+                wgpu::CurrentSurfaceTexture::Suboptimal(st) => {
+                    (Some(st), AcquireOutcome::Suboptimal)
+                }
+                wgpu::CurrentSurfaceTexture::Timeout => (None, AcquireOutcome::Timeout),
+                wgpu::CurrentSurfaceTexture::Occluded => (None, AcquireOutcome::Occluded),
+                wgpu::CurrentSurfaceTexture::Outdated => (None, AcquireOutcome::Outdated),
+                wgpu::CurrentSurfaceTexture::Lost => (None, AcquireOutcome::Lost),
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    (None, AcquireOutcome::Validation)
+                }
+            };
+            let action = wsurf.recovery.lock().unwrap().on_outcome(outcome);
+            match action {
+                Recovery::Accept => {
+                    let Some(st) = texture else {
+                        return Err(RhiError::Backend(
+                            "acquire reported success without a texture".into(),
+                        ));
+                    };
                     // `wgpu::TextureView` is itself a refcounted handle: no
                     // extra `Arc` wrapper allocation per acquired frame.
                     let view = st
@@ -1499,22 +1615,77 @@ impl Device for WgpuDevice {
                         }),
                     ));
                 }
-                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                    if attempt == 0 {
-                        self.configure_surface(surface, state.width, state.height, state.vsync)?;
-                        continue;
-                    }
-                    return Err(RhiError::SurfaceOutdated);
+                Recovery::Reconfigure => {
+                    log::debug!(
+                        "surface outdated: reconfiguring {}x{} (vsync {})",
+                        state.width,
+                        state.height,
+                        state.vsync
+                    );
+                    self.configure_swapchain(wsurf, state.width, state.height, state.vsync)?;
+                    wsurf.recovery.lock().unwrap().note_recovered();
                 }
-                wgpu::CurrentSurfaceTexture::Timeout
-                | wgpu::CurrentSurfaceTexture::Occluded
-                | wgpu::CurrentSurfaceTexture::Validation => {
-                    return Err(RhiError::SurfaceUnavailable);
+                Recovery::Recreate => {
+                    let stats = wsurf.recovery.lock().unwrap().stats();
+                    log::warn!(
+                        "surface lost: recreating presentation surface (recreate #{}, consecutive losses {}) on backend {} (adapter `{}`)",
+                        stats.recreates,
+                        stats.consecutive_lost,
+                        self.info.backend,
+                        self.info.name
+                    );
+                    self.recreate_surface(wsurf).map_err(|e| {
+                        RhiError::SurfaceLost(format!(
+                            "recreate #{} failed (consecutive losses {}): {e}",
+                            stats.recreates, stats.consecutive_lost
+                        ))
+                    })?;
+                    self.configure_swapchain(wsurf, state.width, state.height, state.vsync)
+                        .map_err(|e| {
+                            RhiError::SurfaceLost(format!(
+                                "recreated surface configure #{} failed (consecutive losses {}): {e}",
+                                stats.recreates, stats.consecutive_lost
+                            ))
+                        })?;
+                    wsurf.recovery.lock().unwrap().note_recovered();
+                }
+                Recovery::Retry => {
+                    log::warn!(
+                        "surface acquire validation error: bounded retry on backend {} (adapter `{}`)",
+                        self.info.backend,
+                        self.info.name
+                    );
+                }
+                Recovery::Defer(ms) => {
+                    // Bounded transient timeout deferral (milliseconds).
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(ms)));
+                }
+                Recovery::Fail(fault) => {
+                    let stats = wsurf.recovery.lock().unwrap().stats();
+                    return Err(match fault {
+                        Fault::Timeout => RhiError::SurfaceTimeout,
+                        Fault::Occluded => RhiError::SurfaceOccluded,
+                        Fault::Outdated => RhiError::SurfaceOutdated,
+                        Fault::Lost => RhiError::SurfaceLost(format!(
+                            "surface lost: {} recreate(s), {} consecutive losses on backend {} (adapter `{}`)",
+                            stats.recreates,
+                            stats.consecutive_lost,
+                            self.info.backend,
+                            self.info.name
+                        )),
+                        Fault::Validation => RhiError::SurfaceValidation(format!(
+                            "surface acquire validation error: {} consecutive, {} total on backend {} (adapter `{}`)",
+                            stats.consecutive_validations,
+                            stats.validation_failures,
+                            self.info.backend,
+                            self.info.name
+                        )),
+                    });
                 }
             }
         }
-        Err(RhiError::SurfaceOutdated)
     }
+
 
     fn present(&self, frame: SurfaceFrame) -> Result<(), RhiError> {
         let payload = frame
