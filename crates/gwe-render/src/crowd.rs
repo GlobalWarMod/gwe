@@ -231,6 +231,8 @@ pub(crate) struct Geometry {
     frame_bounds: Vec<Option<Box3>>,
     passes: Vec<Pass>,
     history: Vec<Vec<(u64, usize)>>,
+    // Scratch space shared between views, used only if selection changed order.
+    by_id: std::collections::HashMap<u64, usize>,
     pub(crate) index_bytes: u64,
     pub(crate) texture_bytes: u64,
     pub(crate) mask: u64,
@@ -407,7 +409,16 @@ impl Geometry {
         }
         let history = &mut self.history;
         history.resize_with(history.len().max(ctx.view + 1), Vec::new);
-        history[ctx.view].resize(ctx.actors.len(), (u64::MAX, 0));
+        let prior = &mut history[ctx.view];
+        let has_lods = ctx.options.lod && self.ranges[1..].iter().any(|r| !r.is_empty());
+        let reordered = has_lods && prior.iter().zip(ctx.actors).any(|(&(id, _), a)| id != a.id);
+        if reordered {
+            self.by_id.clear();
+            // Snapshot before truncating or overwriting any old slot.
+            self.by_id
+                .extend(prior.iter().copied().filter(|&(_, l)| l != 0));
+        }
+        prior.resize(ctx.actors.len(), (u64::MAX, 0));
         let forward = (ctx.cam.target - ctx.cam.position).normalize_or_zero();
         let focal = ctx.height as f32 * 0.5 / (ctx.cam.fov_y_deg.to_radians() * 0.5).tan();
         let lights = ctx.shadows.cascades.map(|c| c.view_proj);
@@ -417,6 +428,7 @@ impl Geometry {
         }
         for (i, actor) in ctx.actors.iter().enumerate() {
             if actor.mask & self.mask == 0 {
+                self.history[ctx.view][i] = (actor.id, 0);
                 continue;
             }
             let pose = &ctx.poses[i * ctx.bones..(i + 1) * ctx.bones];
@@ -428,10 +440,7 @@ impl Geometry {
                 .max(model.y_axis.truncate().length())
                 .max(model.z_axis.truncate().length());
             if ctx.first_view {
-                self.frame_bounds[i] = if (!self.ranges[1..].iter().all(|r| r.is_empty())
-                    && ctx.options.lod)
-                    || (ctx.options.cull && n > 0)
-                {
+                self.frame_bounds[i] = if has_lods || (ctx.options.cull && n > 0) {
                     self.posed(model, pose)
                 } else {
                     None
@@ -439,16 +448,19 @@ impl Geometry {
             }
             let bounds = self.frame_bounds[i];
             let mut level = 0;
-            if let Some(b) = bounds.filter(|_| ctx.options.lod) {
+            if let Some(b) = bounds.filter(|_| has_lods) {
                 let depth =
                     (b.center() - ctx.cam.position).dot(forward) - b.half().dot(forward.abs());
                 let (id, prior) = self.history[ctx.view][i];
                 if depth > ctx.cam.near {
-                    level = self.level(
-                        focal * scale / depth,
-                        LEVELS - 2,
-                        if id == actor.id { prior } else { 0 },
-                    );
+                    let old_level = if id == actor.id {
+                        prior
+                    } else if reordered {
+                        self.by_id.get(&actor.id).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    level = self.level(focal * scale / depth, LEVELS - 2, old_level);
                 }
             }
             self.history[ctx.view][i] = (actor.id, level);
@@ -458,7 +470,7 @@ impl Geometry {
                     stats.rejected[c] += 1;
                     continue;
                 }
-                let proxy = if ctx.options.lod && !ctx.alpha_test && bounds.is_some() {
+                let proxy = if has_lods && !ctx.alpha_test && bounds.is_some() {
                     self.level(texels[c] * scale, LEVELS - 1, 0)
                 } else {
                     0
@@ -632,24 +644,67 @@ mod tests {
         geo.prepare(&ctx, &mut ids, &mut CrowdStats::default());
         assert_eq!(ids, [0, 1, 0, 1, 0, 1]);
     }
-}
 
-#[test]
-fn shadow_weld_preserves_incompatible_poses() {
-    let mut mesh = SkinnedMesh {
-        bone_count: 2,
-        ..Default::default()
-    };
-    let a = SkinnedVertex::default();
-    let b = SkinnedVertex { uv: [1., 1.], ..a };
-    mesh.vertices = vec![
-        a,
-        b,
-        SkinnedVertex {
-            bones: [1, 0, 0, 0],
+    #[test]
+    fn lod_hysteresis_follows_actor_generation_after_selection_shrinks() {
+        let (mut geo, _) = Geometry::build(&grid(), 0, false, usize::MAX);
+        geo.ranges[1] = 0..3;
+        geo.errors[1] = 1.;
+        let a = Actor {
+            id: 8,
+            mask: 1,
+            model: Mat4::IDENTITY,
+        };
+        let b = Actor { id: 9, ..a };
+        let actors = [a, b];
+        let cam = Camera::look_at(Vec3::Z * 100., Vec3::ZERO, 90.);
+        let mut ctx = Context {
+            view: 0,
+            first_view: true,
+            cam: &cam,
+            height: 200,
+            resolution: 32,
+            shadows: &Default::default(),
+            actors: &actors,
+            poses: &[Mat4::IDENTITY.to_cols_array(); 2],
+            bones: 1,
+            options: Default::default(),
+            alpha_test: false,
+        };
+        let mut ids = Vec::new();
+        geo.prepare(&ctx, &mut ids, &mut CrowdStats::default());
+        assert_eq!(geo.history[0], [(8, 1), (9, 1)]);
+        // 1.3 px lies between the thresholds for entering and leaving LOD 1.
+        ctx.height = 260;
+        ctx.actors = &actors[1..];
+        geo.prepare(&ctx, &mut ids, &mut CrowdStats::default());
+        assert_eq!(geo.history[0], [(9, 1)]);
+        let replacement = [Actor {
+            id: (1 << 32) | 9,
             ..b
-        },
-    ];
-    mesh.indices = vec![0, 1, 2];
-    assert_eq!(shadow_topology(&mesh), [0, 0, 2]);
+        }];
+        ctx.actors = &replacement;
+        geo.prepare(&ctx, &mut ids, &mut CrowdStats::default());
+        assert_eq!(geo.history[0][0].1, 0);
+    }
+
+    #[test]
+    fn shadow_weld_preserves_incompatible_poses() {
+        let mut mesh = SkinnedMesh {
+            bone_count: 2,
+            ..Default::default()
+        };
+        let a = SkinnedVertex::default();
+        let b = SkinnedVertex { uv: [1., 1.], ..a };
+        mesh.vertices = vec![
+            a,
+            b,
+            SkinnedVertex {
+                bones: [1, 0, 0, 0],
+                ..b
+            },
+        ];
+        mesh.indices = vec![0, 1, 2];
+        assert_eq!(shadow_topology(&mesh), [0, 0, 2]);
+    }
 }

@@ -684,6 +684,7 @@ fn source_batch_of_range(
 /// [`Renderer::set_skinned_mesh`] / [`Renderer::set_skinned_instances`]).
 struct SkinnedGpu {
     geometry: crate::crowd::Geometry,
+    /// Shared draw-to-pose indices for all populated views, parts and passes.
     visibility: Option<Buffer>,
     visibility_cap: u64,
     vb: Buffer,
@@ -703,10 +704,9 @@ struct SkinnedGpu {
     /// `bones * SKIN_MATRIX_BYTES` bytes).
     palettes: Vec<Buffer>,
     /// Per-instance group 1 bind groups (uniform + palette).
-    /// Per-instance group 1 bind groups (uniform + palette).
     instance_bind_groups: Vec<BindGroup>,
 
-    // --- batched (one draw call) skinned instances ----------------------
+    // --- batched (per LOD and pass) skinned instances ----------------------
     /// Per-view group 0 uniforms (`view_proj` + palette stride, 80 bytes).
     batch_uniforms: Vec<Buffer>,
     /// Per-view group 0 bind groups of the batch pipeline.
@@ -715,7 +715,7 @@ struct SkinnedGpu {
     batch_instances: Option<Buffer>,
     /// Single storage buffer of all bone palettes (contiguous per instance).
     batch_palettes: Option<Buffer>,
-    /// Group 1 bind group of the batch pipeline (instances + palettes).
+    /// Group 1 of the batch pipeline (instances, palettes and draw-to-pose indices).
     batch_bind_group: Option<BindGroup>,
     /// Allocated capacities in bytes of the two batch storage buffers.
     batch_instances_cap: u64,
@@ -1165,7 +1165,7 @@ pub struct Renderer {
     /// (binding 1). Only used by `shadow_skin_alpha_pipeline` /
     /// `shadow_skin_batch_alpha_pipeline`.
     skin_alpha_layout: BindGroupLayout,
-    /// Batched skinned pipeline (all instances of a mesh in one draw call).
+    /// Batched skinned pipeline (one draw per mesh, LOD and pass).
     skin_batch_pipeline: Pipeline,
     world_sampler: Sampler,
     /// Clamp-to-edge sampler for the static lightmaps (no atlas bleeding).
@@ -1875,8 +1875,8 @@ impl Renderer {
             ],
         })?;
         // Batched skinning: group 0 = per-view uniform (view_proj + bones) +
-        // albedo texture + sampler + environment; group 1 = two read-only
-        // storage buffers (instances + palettes).
+        // albedo texture + sampler + environment; group 1 = three read-only
+        // storage buffers (instances, palettes and draw-to-pose indices).
         let skin_batch_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "skin-batch-layout".to_string(),
             entries: vec![
@@ -2491,7 +2491,7 @@ impl Renderer {
             }),
         })?;
 
-        // --- batched skinned pipeline (one draw call for all instances) ------
+        // --- batched skinned pipeline (one draw per mesh and LOD) ------
         let skin_batch_pipeline = device.create_pipeline(&PipelineDesc {
             label: "skin-batch-pipeline".to_string(),
             layout: vec![
@@ -5074,7 +5074,11 @@ impl Renderer {
         }
         let (geometry, all_indices) =
             crate::crowd::Geometry::build(mesh, texture_bytes, options.lod, (allowed / 4) as usize);
-        log::info!("skin mesh: {vertex_count} exported vertices, triangles per LOD {:?}, {} geometry bytes",geometry.counts(),geometry.index_bytes+vertex_count as u64*SKIN_VERTEX_STRIDE as u64);
+        log::info!(
+            "skin mesh: {vertex_count} exported vertices, triangles per LOD {:?}, {} geometry bytes",
+            geometry.counts(),
+            geometry.index_bytes + vertex_count as u64 * SKIN_VERTEX_STRIDE as u64
+        );
 
         // --- vertex / index buffers -----------------------------------------
         let vb_bytes = mesh.pack_vertices();
@@ -5699,13 +5703,12 @@ impl Renderer {
             return Ok(());
         }
         let bones = skinned.bones as usize;
-        // R5: both batch buffers are bound as one read-only storage buffer
+        // R5: the three batch buffers are bound as one read-only storage buffer
         // each, so their sizes are checked against the storage-buffer binding
         // limit (128 MiB, 44 620 full 47-bone poses) before any buffer is
         // created or grown.
         let (needed_instances, needed_palettes) =
             skin_batch_bytes(n, skinned.bones).map_err(RhiError::Backend)?;
-
 
         // Build a complete replacement set before publishing any buffer.
         let slots = if parts.is_empty() {
