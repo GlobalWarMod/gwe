@@ -46,17 +46,17 @@ impl WeaponFxSink for RecordingFx {
         self.advances += 1;
     }
 
-    fn muzzle_flash(&mut self, flash: MuzzleFlash) -> bool {
+    fn muzzle_flash(&mut self, _tick: u64, flash: MuzzleFlash) -> bool {
         self.flashes.push(flash);
         true
     }
 
-    fn tracer(&mut self, tracer: Tracer) -> bool {
+    fn tracer(&mut self, _tick: u64, tracer: Tracer) -> bool {
         self.tracers.push(tracer);
         true
     }
 
-    fn impact(&mut self, impact: ImpactFx) -> bool {
+    fn impact(&mut self, _tick: u64, impact: ImpactFx) -> bool {
         self.impacts.push(impact);
         true
     }
@@ -364,6 +364,60 @@ fn fire_decrements_ammo_and_spawns_fx_on_miss() {
     assert_eq!(app.shots_fired(), 8);
     assert_eq!(fx.flashes.len(), 8);
     assert_eq!(fx.tracers.len(), 8);
+}
+
+/// Sink that refuses every request, as a full FX channel does.
+struct RefusingFx;
+
+impl WeaponFxSink for RefusingFx {
+    fn advance(&mut self, _dt: f32) {}
+    fn muzzle_flash(&mut self, _tick: u64, _f: MuzzleFlash) -> bool {
+        false
+    }
+    fn tracer(&mut self, _tick: u64, _t: Tracer) -> bool {
+        false
+    }
+    fn impact(&mut self, _tick: u64, _i: ImpactFx) -> bool {
+        false
+    }
+    fn defer_shot(&mut self, _tick: u64, _o: [f32; 3]) -> bool {
+        false
+    }
+    fn defer_click(&mut self, _tick: u64, _r: &'static str) -> bool {
+        false
+    }
+}
+
+/// Plan 98 A/1: a refused insertion (full sink) is returned to the caller
+/// and counted on the weapon, never a silent loss; the shot fact itself is
+/// still produced once.
+#[test]
+fn refused_fx_insertion_is_returned_and_counted() {
+    let Some(registry) = load_registry() else {
+        return;
+    };
+    let mut app = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).expect("pm");
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RefusingFx;
+    let aim = aim_down_range();
+    app.update(
+        1.0 / 60.0,
+        WeaponInput {
+            fire: true,
+            reload: false,
+        },
+        aim,
+        &physics,
+        None,
+        None,
+        &mut fx,
+        None,
+    );
+    assert_eq!(app.shots_fired(), 1);
+    assert_eq!(app.ammo(), (7, 24));
+    // One flash, one tracer (miss: no impact) and one deferred shot sound.
+    assert_eq!(app.fx_refused(), 3, "flash + tracer + deferred shot sound");
+    assert_eq!(app.events_drained, 2, "ShotFired + BulletImpact");
 }
 
 #[test]

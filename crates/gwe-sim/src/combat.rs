@@ -1961,9 +1961,9 @@ impl WorldSim {
         let ammo = self.agents[i].combat.ammo.saturating_sub(1);
         self.agents[i].combat.ammo = ammo;
         counters.shots += 1;
-        // Plan 73 E0: surface the shot on the shared event stream (shooter eye
-        // position, direction to the target's eye) so sound/FX consumers hear
-        // combat fire with a real position.
+        // Plan 73 E0 / plan 98 E1: surface the shot on the shared event
+        // stream (shooter eye position, direction to the target's eye) so
+        // sound/FX consumers hear combat fire with a real position.
         let from = self.combat_ecs_pos(i);
         let to = self.combat_ecs_pos(t);
         let origin = [from.x, from.y + COMBAT_EYE_HEIGHT, from.z];
@@ -1976,16 +1976,44 @@ impl WorldSim {
         } else {
             [0.0, 0.0, -1.0]
         };
-        self.shots.push_combat_shot(tick, i as u32, origin, dir);
         // Wave 18C: the shot is a noise event (`hear`, budgeted per tick).
         self.combat_noise(i);
+        let rng_before = self.agents[i].rng;
         let roll = {
             let mut rng = self.agents[i].rng;
             let r = next_f32(&mut rng);
             self.agents[i].rng = rng;
             r
         };
-        if roll < wpn.hit_chance {
+        let hit = roll < wpn.hit_chance;
+        // Plan 98 E1: one confirmed combat shot yields the same fact pair as
+        // the bullet paths — `ShotFired` with its deterministic FX seed and
+        // remaining magazine, followed by `BulletImpact`. The seed derives
+        // from the pre-draw RNG state and the tick, so the gameplay draw
+        // sequence is unchanged.
+        let seed =
+            ((rng_before ^ (rng_before >> 32)) as u32) ^ (tick as u32).wrapping_mul(0x9E37_79B9);
+        let (kind, end, target) = if hit {
+            (
+                BulletKind::ActorHit,
+                [to.x, to.y + COMBAT_EYE_HEIGHT, to.z],
+                Some(t as u32),
+            )
+        } else {
+            (
+                BulletKind::Miss,
+                [
+                    origin[0] + dir[0] * wpn.range,
+                    origin[1] + dir[1] * wpn.range,
+                    origin[2] + dir[2] * wpn.range,
+                ],
+                None,
+            )
+        };
+        self.shots.push_combat_shot(
+            tick, i as u32, origin, dir, seed, ammo, kind, end, target,
+        );
+        if hit {
             counters.hits += 1;
             counters.damage_total += wpn.damage as f64;
             let hp_before = self.combat_hp(t);
@@ -3932,12 +3960,14 @@ mod tests {
         );
     }
 
-    /// Plan 73 E0: a combat-tick shot is published as `ShotEvent::ShotFired`
-    /// (shooter eye position and direction to the target eye) on the shared
-    /// shot event stream, because ALife combat fires outside the ShotManager
-    /// command queue; positional sound/FX consumers drain that stream.
+    /// Plan 73 E0 + plan 98 E1: a combat-tick shot is published as the same
+    /// confirmed fact pair as the bullet paths — one `ShotEvent::ShotFired`
+    /// (shooter eye position, direction to the target eye, deterministic FX
+    /// seed and remaining magazine) followed by one `ShotEvent::BulletImpact`
+    /// with a real bullet id — on the shared shot event stream, because ALife
+    /// combat fires outside the ShotManager command queue.
     #[test]
-    fn combat_shot_is_published_as_positional_shot_fired_event() {
+    fn combat_shot_is_published_as_shot_fired_and_bullet_impact_pair() {
         if !combat_assets_available() {
             return;
         }
@@ -3951,24 +3981,24 @@ mod tests {
         sim.combat_fire(7, &mut c);
         assert_eq!(c.shots, 1);
 
-        let fired: Vec<(u64, u32, [f32; 3], [f32; 3])> = sim
-            .shot_events()
-            .iter()
-            .filter_map(|e| match e {
-                ShotEvent::ShotFired {
-                    tick,
-                    shooter,
-                    origin,
-                    direction,
-                    ..
-                } => Some((*tick, *shooter, *origin, *direction)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(fired.len(), 1, "one ShotFired per combat shot: {fired:?}");
-        let (tick, shooter, origin, direction) = fired[0];
+        let events = sim.shot_events().to_vec();
+        assert_eq!(events.len(), 2, "one shot fact pair: {events:?}");
+        let ShotEvent::ShotFired {
+            tick,
+            shooter,
+            origin,
+            direction,
+            seed,
+            ammo,
+            ..
+        } = events[0]
+        else {
+            panic!("first event must be ShotFired: {events:?}");
+        };
         assert_eq!(tick, 7);
         assert_eq!(shooter, 0);
+        // The combat path reports the remaining magazine, not a placeholder.
+        assert_eq!(ammo, 2, "ammo after the third-to-last round");
         // Shooter 0 stands at (0, TEST_Y, 0); the shot starts at eye height.
         assert!(
             origin[0].abs() < 1e-4 && origin[2].abs() < 1e-4,
@@ -3983,11 +4013,75 @@ mod tests {
                 .sqrt();
         assert!((len - 1.0).abs() < 1e-4, "unit direction {direction:?}");
         assert!(direction[0] > 0.9, "aims at the +X target: {direction:?}");
-        // Draining hands the same single event over and empties the queue.
+        let ShotEvent::BulletImpact {
+            tick: itick,
+            shooter: ishooter,
+            bullet,
+            kind,
+            point,
+            target,
+        } = events[1]
+        else {
+            panic!("second event must be BulletImpact: {events:?}");
+        };
+        assert_eq!(itick, tick);
+        assert_eq!(ishooter, shooter);
+        assert_eq!(kind, BulletKind::Miss, "forced miss weapon");
+        assert_eq!(target, None);
+        let end_dist = ((point[0] - origin[0]).powi(2)
+            + (point[1] - origin[1]).powi(2)
+            + (point[2] - origin[2]).powi(2))
+        .sqrt();
+        assert!((end_dist - 45.0).abs() < 1e-3, "miss ends at range: {end_dist}");
+        // The bullet id is a real record in the shared bullet pool.
+        assert_eq!(sim.shots().bullet_count(), 1);
+        let rec = sim.shots().latest_bullet().expect("bullet record");
+        assert_eq!(rec.id, bullet);
+        assert_eq!(rec.seed, seed);
+        // Only events, the bullet pool and the id counter are touched.
+        assert_eq!(sim.shots().stats.shots, 0);
+        assert!(sim.shots().bullet_ids_exhausted() == false);
+        // Draining hands the same pair over once and empties the queue.
         let mut drained = Vec::new();
         sim.drain_shot_events_into(&mut drained);
-        assert_eq!(drained.len(), 1);
+        assert_eq!(drained, events);
         assert!(sim.shot_events().is_empty());
+        sim.drain_shot_events_into(&mut drained);
+        assert_eq!(drained.len(), 2, "second drain must not duplicate facts");
+    }
+
+    /// Plan 98 E1: a confirmed hit produces the hit kind and target, and the
+    /// FX seed/ammo are deterministic across two identical runs.
+    #[test]
+    fn combat_hit_shot_pair_is_deterministic() {
+        if !combat_assets_available() {
+            return;
+        }
+        let run = || -> Vec<ShotEvent> {
+            let mut sim = combat_test_world(2);
+            place_pair(&mut sim, 0, 1, 0.0);
+            arm_fire_step(&mut sim, 0, 1, 1, test_weapon(45.0, 10.0, 1.0, 1));
+            sim.clear_shot_events();
+            begin_combat_tick(&mut sim, 9);
+            let mut c = TickCounters::default();
+            sim.combat_fire(9, &mut c);
+            assert_eq!(c.hits, 1);
+            sim.shot_events().to_vec()
+        };
+        let a = run();
+        let b = run();
+        assert_eq!(a, b, "identical combat shots yield identical facts");
+        assert_eq!(a.len(), 2, "ShotFired + BulletImpact: {a:?}");
+        let ShotEvent::ShotFired { seed, ammo, .. } = a[0] else {
+            panic!("first event must be ShotFired: {a:?}");
+        };
+        assert_eq!(ammo, 0, "last round of a one-round magazine");
+        assert!(seed != 0, "deterministic FX seed is derived, not zero");
+        let ShotEvent::BulletImpact { kind, target, .. } = a[1] else {
+            panic!("second event must be BulletImpact: {a:?}");
+        };
+        assert_eq!(kind, BulletKind::ActorHit);
+        assert_eq!(target, Some(1));
     }
     /// Plan 72/S1 + 70/B2: friendly fire is attributed but never targeted.
     /// `combat_on_damaged` writes the ally into `last_attacker`; the ally never

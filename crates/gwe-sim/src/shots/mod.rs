@@ -451,36 +451,81 @@ impl ShotManager {
         }
     }
 
-    /// Pushes one event into the bounded event queue.
-    pub(crate) fn push_event(&mut self, ev: ShotEvent) {
+    /// Pushes one event into the bounded event queue; returns `false` when
+    /// the queue is full (the refusal is counted in
+    /// [`ShotStats::events_dropped`] and reported back to the caller).
+    pub(crate) fn push_event(&mut self, ev: ShotEvent) -> bool {
         if self.events.len() < SHOT_EVENT_CAP {
             self.events.push(ev);
+            true
         } else {
             self.stats.events_dropped += 1;
+            false
         }
     }
 
-    /// Records a combat-tick shot in the same bounded event queue as
-    /// [`ShotEvent::ShotFired`] (plan 73 E0): the probabilistic ALife combat
-    /// path (`combat.rs`) fires without the ShotManager command queue, so
-    /// without this its shots would be invisible to sound/FX consumers.
-    /// Only an event is pushed: no ShotManager state or statistics change.
+    /// Records one confirmed combat-tick shot (plan 73 E0, plan 98 E1): the
+    /// probabilistic ALife combat path fires without the ShotManager command
+    /// queue, so without this its shots would be invisible to sound/FX
+    /// consumers. Emits the same confirmed fact pair as the bullet paths: one
+    /// `ShotFired` (with the shot's deterministic FX seed and remaining
+    /// magazine), one bullet record and one `BulletImpact` with a real bullet
+    /// id, in that order. Returns `false` when the event queue or the bullet
+    /// id sequence cannot accept the fact. Only events, the bullet pool and
+    /// the bullet id counter are touched: no ShotManager state or
+    /// statistics change.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_combat_shot(
         &mut self,
         tick: u64,
         shooter: u32,
         origin: [f32; 3],
         direction: [f32; 3],
-    ) {
-        self.push_event(ShotEvent::ShotFired {
+        seed: u32,
+        ammo: u32,
+        kind: BulletKind,
+        end: [f32; 3],
+        target: Option<u32>,
+    ) -> bool {
+        // The fact pair needs two event slots: refuse atomically before
+        // touching the bullet id or the pool, so a shot is never half
+        // delivered.
+        if self.events.len() + 2 > SHOT_EVENT_CAP {
+            self.stats.events_dropped += 2;
+            return false;
+        }
+        let Some(bullet) = self.take_bullet_id() else {
+            return false;
+        };
+        let fired = self.push_event(ShotEvent::ShotFired {
             tick,
             shooter,
             actor: Some(shooter),
             origin,
             direction,
-            seed: 0,
-            ammo: 0,
+            seed,
+            ammo,
         });
+        self.push_bullet(BulletRecord {
+            id: bullet,
+            tick,
+            shooter,
+            origin,
+            end,
+            kind,
+            seed,
+            target,
+            damage: 0.0,
+        });
+        let impact = self.push_event(ShotEvent::BulletImpact {
+            tick,
+            shooter,
+            bullet,
+            kind,
+            point: end,
+            target,
+        });
+        fired && impact
     }
 
     /// Rejects one command: counts it and queues a `Rejected` event.
