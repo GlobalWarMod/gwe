@@ -143,6 +143,11 @@ fn fs_main(in: VsOut) -> GbOut {
     var o: GbOut;
     o.g0 = vec4<f32>(albedo, gloss / 256.0);
     o.g1 = vec4<f32>(safe_normalize(n), sun_factor);
+    // Encode cutouts by normal length. Power-of-two scaling preserves
+    // direction through the RGBA16F round trip and lighting normalizes it.
+    if (blend_code > 0.5 && blend_code < 1.5) {
+        o.g1 = vec4<f32>(o.g1.xyz * 2.0, sun_factor);
+    }
     o.g2 = vec4<f32>(static_light, spec_factor);
     return o;
 }

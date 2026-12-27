@@ -31,6 +31,73 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     return out;
 }
 
+// Full-resolution, fixed spiral. Missing taps count as open space so
+// occlusion fades at silhouettes and borders without a history buffer.
+fn contact_ao(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>, depth: f32) -> f32 {
+    let pixel = 2.0 * depth * length(light.inv_view_proj[0].xyz) / size.x;
+    let radius = min(40.0, 0.42 / max(pixel, 0.0001));
+    var offset = vec2<f32>(1.0, 0.0);
+    var sum = 0.0;
+    for (var i = 0; i < 8; i++) {
+        let q = coord + vec2<i32>(round(offset * (radius * (f32(i) + 1.0) / 8.0)));
+        offset = mat2x2<f32>(vec2<f32>(-0.73737, 0.67549), vec2<f32>(-0.67549, -0.73737)) * offset;
+        if (any(q < vec2<i32>(0)) || any(q >= vec2<i32>(size))) {
+            continue;
+        }
+        let d = textureLoad(depth_tex, q, 0);
+        if (d >= 1.0) {
+            continue;
+        }
+        let uv = (vec2<f32>(q) + 0.5) / size;
+        let ndc = uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+        let wp = light.inv_view_proj * vec4<f32>(ndc, d, 1.0);
+        if (wp.w <= 1e-6) {
+            continue;
+        }
+        let delta = wp.xyz / wp.w - pos;
+        let dist = max(length(delta), 0.001);
+        let horizon = max((dot(n, delta) - 0.012) / dist - 0.10, 0.0);
+        sum += horizon * (1.0 - smoothstep(0.10, 0.42, dist));
+    }
+    return min(sum * (0.75 / 8.0), 0.25) * (1.0 - smoothstep(10.0, 18.0, depth));
+}
+
+// Six 5 cm steps toward the sun. For the perspective game camera the
+// inverse VP basis lengths give the horizontal and vertical FOV tangents.
+fn sun_contact(pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, depth: f32, size: vec2<f32>) -> f32 {
+    let tangent = vec2<f32>(length(light.inv_view_proj[0].xyz), length(light.inv_view_proj[1].xyz));
+    let pixel = 2.0 * depth * tangent.x / size.x;
+    let thickness = clamp(0.035 + pixel, 0.035, 0.09);
+    let origin = (light.view * vec4<f32>(pos + n * 0.012, 1.0)).xyz;
+    let step = (light.view * vec4<f32>(l * 0.05, 0.0)).xyz;
+    for (var i = 1; i <= 6; i++) {
+        let p = origin + step * f32(i);
+        if (p.z >= -0.01) {
+            break;
+        }
+        let uv = 0.5 + vec2<f32>(0.5, -0.5) * p.xy / (-p.z * tangent);
+        if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) {
+            break;
+        }
+        let q = vec2<i32>(uv * size);
+        let d = textureLoad(depth_tex, q, 0);
+        if (d >= 1.0) {
+            continue;
+        }
+        let ndc = ((vec2<f32>(q) + 0.5) / size - 0.5) * vec2<f32>(2.0, -2.0);
+        let wp = light.inv_view_proj * vec4<f32>(ndc, d, 1.0);
+        if (wp.w <= 1e-6) {
+            continue;
+        }
+        let gap = -p.z - 1.0 / wp.w;
+        if (gap > 0.002 && gap < thickness && dot(wp.xyz / wp.w - pos, n) > 0.014) {
+            return 0.40 * (1.0 - smoothstep(0.16, 0.35, 0.05 * f32(i)))
+                * (1.0 - smoothstep(6.0, 12.0, depth));
+        }
+    }
+    return 0.0;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let coord = vec2<i32>(in.clip.xy);
@@ -66,8 +133,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     // Cloud shadow (`clouds.rs`): scales only the dynamic sun contribution
     // (`color - g0 * g2`), the static / ambient term `g0 * g2` stays.
+    if (light.params.w > 0.5 && depth < 12.0 && vis > 0.0 && env.sun_dir.w > 0.0
+        && ndl > 0.05 && g1.w > 0.0 && dot(g1.xyz, g1.xyz) < 2.0) {
+        color -= (color - g0.rgb * g2.rgb) * sun_contact(world_pos, n, l, depth, size);
+    }
     let cloud_vis = cloud_shadow_factor(world_pos, l);
     color = g0.rgb * g2.rgb + (color - g0.rgb * g2.rgb) * cloud_vis;
+    if (light.params.z > 0.5 && depth < 18.0 && dot(g1.xyz, g1.xyz) < 2.0) {
+        // Lightmapped surfaces contain at least 1.2 * ambient in G2.
+        // Leave the baked irradiance, sun and specular contributions intact.
+        color -= g0.rgb * min(g2.rgb, env.ambient.rgb) * contact_ao(coord, size, world_pos, n, depth);
+    }
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * depth), 0.0, 1.0);
     var fogged = mix(color, env.fog_color.rgb, fog);
