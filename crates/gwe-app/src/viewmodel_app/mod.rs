@@ -400,8 +400,8 @@ impl ViewModelApp {
         }
     }
 
-    pub(crate) fn enable_near_wall_pose(&mut self) {
-        self.near_wall = Some(near_wall::Pose::default());
+    pub(crate) fn enable_near_wall_pose(&mut self, profiled: bool) {
+        self.near_wall = Some(near_wall::Pose::new(profiled));
     }
 
     /// Uploads the skinned mesh + texture into `HudLayer::Weapon` (once per
@@ -410,7 +410,7 @@ impl ViewModelApp {
     pub fn attach(&mut self, renderer: &mut Renderer) -> Result<(), String> {
         let _z = gwe_profiler::zone!("viewmodel/attach");
         if let Some(pose) = self.near_wall.as_mut() {
-            *pose = near_wall::Pose::default();
+            pose.reset();
         }
         let stats = renderer
             .set_hud_skinned_mesh(HudLayer::Weapon, &self.model.mesh, &self.model.texture)
@@ -633,7 +633,7 @@ impl ViewModelApp {
             renderer.clear_hud_skinned_instance(HudLayer::Weapon);
             renderer.clear_hud_skinned_instance(HudLayer::Hands);
             if let Some(pose) = self.near_wall.as_mut() {
-                *pose = near_wall::Pose::default();
+                pose.reset();
             }
             return None;
         };

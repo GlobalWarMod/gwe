@@ -7697,6 +7697,10 @@ fn main() {
     let right_rig_local = hud_profiles
         .as_ref()
         .map(|p| p.rig_local(gwe_items::hud::HudSlot::Right));
+    let right_has_measures = hud_profiles
+        .as_ref()
+        .and_then(|profiles| profiles.right.as_ref())
+        .is_some_and(|profile| profile.has_measures());
     let left_profile = hud_profiles.as_ref().and_then(|p| p.left.clone());
     let grip = hud_profiles
         .and_then(|profiles| profiles.grip)
@@ -7757,7 +7761,7 @@ fn main() {
             if item.kind == gwe_items::ItemKind::Weapon
                 && !["WP_KNIFE", "WP_BINOC"].iter().any(|class| item.class.eq_ignore_ascii_case(class))
             {
-                vm.enable_near_wall_pose();
+                vm.enable_near_wall_pose(right_has_measures);
             }
         }
     }
