@@ -26,5 +26,5 @@ pub use registry::{
 pub use bank::{BankConfig, SoundBank, SoundBankStats};
 pub use director::{
     DirectorConfig, PlayerState, PositionalShot, SimSnapshot, SoundDirector, SoundStats,
-    PRIORITY_AMBIENT, PRIORITY_SHOT, PRIORITY_STEP, PRIORITY_UI,
+    PRIORITY_AMBIENT, PRIORITY_PLAYER_SHOT, PRIORITY_SHOT, PRIORITY_STEP, PRIORITY_UI,
 };

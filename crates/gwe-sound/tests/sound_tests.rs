@@ -1,4 +1,4 @@
-//! Unit tests of `gwe-sound` on a mock [`AudioEngine`] that records commands.
+﻿//! Unit tests of `gwe-sound` on a mock [`AudioEngine`] that records commands.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -10,7 +10,7 @@ use gwe_audio::{
 };
 use gwe_sound::{
     BankConfig, DirectorConfig, PlayerState, PositionalShot, SimSnapshot, SoundBank, SoundDirector,
-    PRIORITY_AMBIENT, PRIORITY_SHOT, PRIORITY_STEP,
+    PRIORITY_AMBIENT, PRIORITY_PLAYER_SHOT, PRIORITY_SHOT, PRIORITY_STEP,
 };
 
 /// Test root with real GlobalWar `.ogg` files (tests are skipped when absent).
@@ -571,4 +571,83 @@ fn finished_voice_is_released_before_a_new_request_is_rejected() {
         "new shot accepted into the freed slot"
     );
     assert_eq!(director.stats().rejected, 0);
+}
+
+/// Plan 73 A3: the player's own shot outranks NPC fire, so a voice table
+/// full of NPC shots cannot reject it; the oldest NPC shot is stolen instead.
+#[test]
+fn player_shot_is_accepted_when_the_table_is_full_of_npc_shots() {
+    let engine = MockEngine::new();
+    let bank = bank_with(&["shot"]);
+    let cfg = DirectorConfig {
+        max_voices: 2,
+        ..DirectorConfig::default()
+    };
+    let mut director = SoundDirector::new(engine.clone(), bank, cfg);
+    assert!(director.play_shot([5.0, 0.0, 0.0], 0.35));
+    assert!(director.play_shot([6.0, 0.0, 0.0], 0.35));
+    assert_eq!(director.active_voices(), 2);
+    let first_npc_voice = engine.voices()[0].voice;
+    // Table is full of equal-priority NPC shots: a third NPC shot is still
+    // rejected, but the local player's shot goes in by stealing the oldest.
+    assert!(!director.play_shot([7.0, 0.0, 0.35_f32.max(0.0)], 0.35));
+    assert_eq!(director.stats().rejected, 1);
+    assert!(director.play_player_shot([0.1, 0.0, -0.4], 0.9));
+    assert_eq!(director.stats().stolen, 1, "oldest NPC shot stolen");
+    assert!(engine.stopped().contains(&first_npc_voice));
+    assert_eq!(director.active_voices(), 2);
+    let player_voice = *engine.voices().last().unwrap();
+    assert_eq!(player_voice.priority, PRIORITY_PLAYER_SHOT);
+    assert!(player_voice.spatial);
+}
+
+/// Plan 73 A3: the ambient bed is stolen first (lowest priority) but is
+/// re-armed by the next update as soon as a slot is free; an explicit
+/// `stop_ambient` disables that.
+#[test]
+fn ambient_bed_returns_after_being_stolen_until_stopped() {
+    let engine = MockEngine::new();
+    let bank = bank_with(&["ambient", "shot"]);
+    let cfg = DirectorConfig {
+        max_voices: 2,
+        ..DirectorConfig::default()
+    };
+    let mut director = SoundDirector::new(engine.clone(), bank, cfg);
+    assert!(director.play_ambient("ambient"));
+    assert_eq!(director.stats().ambient_started, 1);
+    // First shot fills the second slot; second shot steals the ambient bed.
+    assert!(director.play_shot([4.0, 0.0, 0.0], 0.35));
+    assert_eq!(director.active_voices(), 2);
+    assert!(director.play_shot([5.0, 0.0, 0.0], 0.35));
+    assert_eq!(director.stats().stolen, 1, "ambient bed stolen first");
+    assert_eq!(director.stats().ambient_started, 1);
+    assert_eq!(director.active_voices(), 2, "two shots, no ambient");
+    // The first shot finishes: the next update frees the slot and re-arms
+    // the remembered bed without touching the remaining shot.
+    let first_shot = engine.voices()[1].voice;
+    engine.push_event(AudioEvent::VoiceFinished { voice: first_shot });
+    director.update(
+        1.0 / 60.0,
+        listener(),
+        None,
+        Some(SimSnapshot { shots: 2 }),
+        &[],
+    );
+    assert_eq!(director.stats().finished, 1);
+    assert_eq!(
+        director.stats().ambient_started,
+        2,
+        "ambient bed re-armed after the slot was freed"
+    );
+    assert_eq!(director.active_voices(), 2);
+    let last = *engine.voices().last().unwrap();
+    assert_eq!(last.priority, PRIORITY_AMBIENT);
+    assert!(last.looping);
+    assert!(last.spatial == false && last.position == [0.0; 3]);
+    // Explicit stop disables the re-arm.
+    director.stop_ambient();
+    assert_eq!(director.active_voices(), 1);
+    director.update(1.0 / 60.0, listener(), None, Some(SimSnapshot { shots: 2 }), &[]);
+    assert_eq!(director.stats().ambient_started, 2, "no restart after stop");
+    assert_eq!(director.active_voices(), 1);
 }

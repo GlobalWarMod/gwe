@@ -294,7 +294,9 @@ impl AudioApp {
     /// at the muzzle `position`. Returns `false` when the role is missing or
     /// the voice budget rejects it.
     pub fn play_weapon_shot(&mut self, position: [f32; 3], volume: f32) -> bool {
-        self.director.play_shot(position, volume)
+        // Player weapon outranks NPC shots (PRIORITY_PLAYER_SHOT > PRIORITY_SHOT,
+        // plan 73 A3): a full table of NPC fire cannot reject it.
+        self.director.play_player_shot(position, volume)
     }
 
     /// Starts a one-shot click/reload sound of the named bank role (returns

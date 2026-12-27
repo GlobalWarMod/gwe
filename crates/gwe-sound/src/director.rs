@@ -29,6 +29,9 @@ use crate::bank::{SoundBank, SoundBankStats};
 pub const PRIORITY_AMBIENT: i32 = 1;
 /// Priority of NPC/gunfire shots.
 pub const PRIORITY_SHOT: i32 = 6;
+/// Priority of the local player's own weapon: strictly above NPC shots so a
+/// full slot table of NPC fire still lets the player's shot in (plan 73 A3).
+pub const PRIORITY_PLAYER_SHOT: i32 = 7;
 /// Priority of player footsteps.
 pub const PRIORITY_STEP: i32 = 8;
 /// Priority of UI one-shots.
@@ -187,6 +190,9 @@ pub struct SoundDirector {
     step_clock: f32,
     step_variant: usize,
     ambient_voice: Option<VoiceId>,
+    /// Ambient bed the caller wants playing (`play_ambient`); re-armed after a
+    /// steal/finish so the level background never disappears for good (73 A3).
+    ambient_desired: Option<String>,
     last_shots: u64,
     shot_order: Vec<(usize, f32)>,
     stats: SoundStats,
@@ -207,6 +213,7 @@ impl SoundDirector {
             step_clock: 0.0,
             step_variant: 0,
             ambient_voice: None,
+            ambient_desired: None,
             last_shots: 0,
             shot_order: Vec::new(),
             stats: SoundStats::default(),
@@ -287,6 +294,9 @@ impl SoundDirector {
         }
         self.play_positional_shots(shots);
         self.poll_events();
+        // Plan 73 A3: bring the wanted ambient bed back as soon as a slot is
+        // free (it is stolen first by any shot, being the lowest priority).
+        self.rearm_ambient();
     }
 
     /// Plays the positional shots of one frame, nearest-first within the
@@ -391,13 +401,24 @@ impl SoundDirector {
     /// from [`DirectorConfig::max_shot_distance`]. There is no non-spatial
     /// variant: a shot without a known shooter position is never played.
     pub fn play_shot(&mut self, position: [f32; 3], volume: f32) -> bool {
+        self.play_shot_with_priority(position, volume, PRIORITY_SHOT)
+    }
+
+    /// Starts the local player's own weapon shot: same positional shot, but
+    /// with [`PRIORITY_PLAYER_SHOT`] so a full table of NPC shots (priority 6)
+    /// cannot reject it (plan 73 A3: the oldest NPC shot is stolen instead).
+    pub fn play_player_shot(&mut self, position: [f32; 3], volume: f32) -> bool {
+        self.play_shot_with_priority(position, volume, PRIORITY_PLAYER_SHOT)
+    }
+
+    fn play_shot_with_priority(&mut self, position: [f32; 3], volume: f32, priority: i32) -> bool {
         let Some(sound) = self.bank.sound(&self.cfg.shot_name) else {
             self.stats.missing_sounds += 1;
             return false;
         };
         let desc = VoiceDesc::new(VoiceId(0), sound)
             .with_volume(volume.max(0.0))
-            .with_priority(PRIORITY_SHOT)
+            .with_priority(priority)
             .with_spatial(
                 position,
                 Attenuation {
@@ -415,16 +436,39 @@ impl SoundDirector {
     }
 
     /// Starts the looping ambient bed under `name` (replacing a previous
-    /// ambient voice). Returns `false` when the sound is missing or the voice
-    /// budget is full of higher-priority voices.
+    /// ambient voice) and remembers it as the wanted bed: if the voice is
+    /// later stolen or finishes, [`Self::update`] re-arms it as soon as a
+    /// slot is free (plan 73 A3). Returns `false` when the sound is missing or
+    /// the voice budget is full of higher-priority voices (the bed is still
+    /// remembered and retried).
     pub fn play_ambient(&mut self, name: &str) -> bool {
         let Some(sound) = self.bank.sound(name) else {
             self.stats.missing_sounds += 1;
             return false;
         };
+        self.ambient_desired = Some(name.to_owned());
+        self.start_ambient_voice(sound, true)
+    }
+
+    /// Stops the ambient bed and forgets the wanted one (level switch, mute).
+    pub fn stop_ambient(&mut self) {
+        self.ambient_desired = None;
         if let Some(old) = self.ambient_voice.take() {
             let _ = self.engine.stop_voice(old);
             self.active.remove(&old);
+        }
+    }
+
+    /// (Re)starts the ambient voice for `sound`; `steal` allows displacing a
+    /// voice when the budget is full (explicit `play_ambient`), while the
+    /// per-frame re-arm waits for a free slot without touching other voices.
+    fn start_ambient_voice(&mut self, sound: gwe_audio::SoundId, steal: bool) -> bool {
+        if let Some(old) = self.ambient_voice.take() {
+            let _ = self.engine.stop_voice(old);
+            self.active.remove(&old);
+        }
+        if !steal && self.active.len() >= self.cfg.max_voices {
+            return false;
         }
         let desc = VoiceDesc::new(VoiceId(0), sound)
             .with_volume(self.cfg.ambient_volume)
@@ -437,6 +481,20 @@ impl SoundDirector {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Re-arms the remembered ambient bed after a steal/finish when a slot is
+    /// free; costs nothing when the bed is playing or none was requested.
+    fn rearm_ambient(&mut self) {
+        if self.ambient_voice.is_some() || self.active.len() >= self.cfg.max_voices {
+            return;
+        }
+        let Some(name) = self.ambient_desired.clone() else {
+            return;
+        };
+        if let Some(sound) = self.bank.sound(&name) {
+            self.start_ambient_voice(sound, false);
         }
     }
 
