@@ -137,12 +137,14 @@ fn wet_ripple(world_pos: vec3<f32>, time: f32) -> vec2<f32> {
     return vec2<f32>(a * 0.6 + b * 0.4, a * 0.35 - b * 0.5);
 }
 
-fn wet_normal(n: vec3<f32>, world_pos: vec3<f32>, time: f32, wetness: f32) -> vec3<f32> {
-    if (wetness <= 0.0) {
+// Pooling depends on the underlying surface, independently of bump mapping.
+fn wet_normal(n: vec3<f32>, surface_up: f32, world_pos: vec3<f32>, time: f32, wetness: f32) -> vec3<f32> {
+    if (surface_up <= 0.5) {
         return n;
     }
+    let film = wetness * smoothstep(0.5, 0.85, surface_up);
     let r = wet_ripple(world_pos, time);
-    return safe_normalize(n + vec3<f32>(r.x, 0.0, r.y) * (wetness * WET_RIPPLE));
+    return safe_normalize(n + vec3<f32>(r.x, 0.0, r.y) * (film * WET_RIPPLE));
 }
 
 fn tonemap_color(c: vec3<f32>, env: EnvironmentUniform) -> vec3<f32> {

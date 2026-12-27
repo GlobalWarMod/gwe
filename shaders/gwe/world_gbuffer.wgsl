@@ -80,7 +80,8 @@ fn fs_main(in: VsOut) -> GbOut {
     let bump_strength = material.params2.x;
     let bump_encoding = material.params2.y;
     var gloss = clamp(material.params2.z, 1.0, 256.0);
-    var n = safe_normalize(in.normal);
+    let surface_normal = safe_normalize(in.normal);
+    var n = surface_normal;
     if (bump_strength > 0.0 && blend_code < 2.5) {
         let bt = textureSample(bump_tex, tex_sampler, in.uv);
         var nxy: vec2<f32>;
@@ -122,7 +123,7 @@ fn fs_main(in: VsOut) -> GbOut {
         albedo = wet_albedo(albedo, wetness);
         gloss = wet_gloss(gloss, wetness);
         spec_weight = wet_spec_weight(spec_weight, wetness);
-        n = wet_normal(n, in.world_pos, env.visual.y, wetness);
+        n = wet_normal(n, surface_normal.y, in.world_pos, env.visual.y, wetness);
     }
     var static_light = env.ambient.rgb;
     var sun_factor = 1.0;

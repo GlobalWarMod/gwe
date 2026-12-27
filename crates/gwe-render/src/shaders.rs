@@ -926,7 +926,7 @@ mod tests {
             "fn wet_gloss(gloss: f32, wetness: f32) -> f32 {",
             "fn wet_spec_weight(spec: f32, wetness: f32) -> f32 {",
             "fn wet_ripple(world_pos: vec3<f32>, time: f32) -> vec2<f32> {",
-            "fn wet_normal(n: vec3<f32>, world_pos: vec3<f32>, time: f32, wetness: f32) -> vec3<f32> {",
+            "fn wet_normal(n: vec3<f32>, surface_up: f32, world_pos: vec3<f32>, time: f32, wetness: f32) -> vec3<f32> {",
             "let g = clamp(anisotropy, -0.95, 0.95);",
             "return color * trans + fog_col * amount;",
         ] {
@@ -942,7 +942,7 @@ mod tests {
                 "albedo = wet_albedo(albedo, wetness);",
                 "gloss = wet_gloss(gloss, wetness);",
                 "spec_weight = wet_spec_weight(spec_weight, wetness);",
-                "n = wet_normal(n, in.world_pos, env.visual.y, wetness);",
+                "n = wet_normal(n, surface_normal.y, in.world_pos, env.visual.y, wetness);",
             ] {
                 assert!(src.contains(needle), "{name}: missing wet branch {needle}");
             }
