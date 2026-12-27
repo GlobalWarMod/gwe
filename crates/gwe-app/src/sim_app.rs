@@ -109,6 +109,8 @@ pub struct SimRuntime {
     pub level: String,
     pub agents: usize,
     pub hz: u32,
+    /// Actual fixed count/time limits used at construction (MT0).
+    budget_line: String,
     /// Fixed tick step (seconds).
     pub dt: f32,
     /// Tick wall times in milliseconds: bounded ring of the last
@@ -157,6 +159,10 @@ impl SimRuntime {
             level: level.to_owned(),
             agents,
             hz: cfg.hz,
+            budget_line: format!(
+                "sim budgets: plan={} plan_us={} nav={} nav_us={} combat={}",
+                cfg.plan_budget, cfg.plan_budget_us, cfg.nav_budget, cfg.nav_budget_us, cfg.combat
+            ),
             dt: 1.0 / cfg.hz as f32,
             samples: SampleRing::new(),
             clock: FixedClock::new(cfg.hz, MAX_STEPS_PER_FRAME as u32),
@@ -355,6 +361,7 @@ impl SimRuntime {
             b.nav_grid_ms,
             b.nav_y_offset
         ));
+        out.push(self.budget_line.clone());
         out
     }
 
@@ -362,6 +369,8 @@ impl SimRuntime {
     pub fn report_lines(&self) -> Vec<String> {
         let c = &self.sim.counters;
         let ph = self.sim.avg_phase_times();
+        let w = self.sim.workload();
+        let pairs = self.sim.contact_totals();
         let grounded_pct = c.grounded as f64 / c.samples.max(1) as f64 * 100.0;
         vec![
             format!(
@@ -414,6 +423,15 @@ impl SimRuntime {
                     d.tick_ms
                 )
             },
+            // Read the existing counters once at report time. Keep end-of-run
+            // state separate from cumulative work and all timings (MT0).
+            format!(
+                "sim workload: rayon={} alive={} online={} in_combat={} moved={} plan_backlog={} nav_age={} nav_queries={} los={} shots={} candidates={} corrections={} residual={} invalid={} rejected={}",
+                rayon::current_num_threads(), w.agents_alive, w.agents_online, w.in_combat,
+                w.moved, w.plan_backlog, w.nav_pending_age_max, c.nav_queries, c.combat_los,
+                c.shots, pairs.candidates, pairs.corrections, pairs.residual_pairs,
+                pairs.invalid_inputs, pairs.budget_rejected
+            ),
         ]
     }
 }
