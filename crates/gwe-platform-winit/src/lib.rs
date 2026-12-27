@@ -31,22 +31,65 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, WindowAttributes, WindowId};
 
+/// Stage of the platform run at which creating or keeping the window failed.
+///
+/// Returned inside [`PlatformError`] and kept on the platform app so a
+/// caller can tell a missing window apart from a successful run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowStage {
+    /// `EventLoop::new` failed.
+    EventLoop,
+    /// `ActiveEventLoop::create_window` failed in the `Resumed` handler.
+    WindowCreate,
+    /// `EventLoop::run_app` returned an error.
+    RunLoop,
+    /// `run_app` returned success without ever creating a window.
+    NoWindow,
+}
+
+impl WindowStage {
+    /// Stable short name used in the error text.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EventLoop => "event-loop",
+            Self::WindowCreate => "window-create",
+            Self::RunLoop => "run-loop",
+            Self::NoWindow => "no-window",
+        }
+    }
+}
+
+impl std::fmt::Display for WindowStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// First window initialisation failure recorded inside [`WinitApp`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowFailure {
+    /// Stage where the creation or run of the window failed.
+    pub stage: WindowStage,
+    /// Human-readable cause reported by winit / the OS.
+    pub message: String,
+}
+
+impl std::fmt::Display for WindowFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.stage, self.message)
+    }
+}
+
 /// Winit-backed platform. Construct and run on the main thread.
 pub struct WinitPlatform;
 
 impl Platform for WinitPlatform {
     fn run(self: Box<Self>, desc: WindowDesc, handler: EventHandler) -> Result<(), PlatformError> {
-        let event_loop = EventLoop::new().map_err(|e| PlatformError(format!("event loop: {e}")))?;
-        let mut app = WinitApp {
-            desc,
-            handler,
-            window: None,
-            focused: false,
-            modifiers: ModifiersState::empty(),
-        };
-        event_loop
-            .run_app(&mut app)
-            .map_err(|e| PlatformError(format!("run_app: {e}")))
+        let event_loop = EventLoop::new()
+            .map_err(|e| PlatformError(format!("{}: {e}", WindowStage::EventLoop)))?;
+        let mut app = WinitApp::new(desc, handler);
+        let run_result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
+        app.finish(run_result).map_err(PlatformError)
     }
 }
 
@@ -543,9 +586,62 @@ struct WinitApp {
     /// Last reported modifier state; suppresses `InputEvent::Text` while
     /// Ctrl (or Alt/Super) is held so shortcuts never type characters.
     modifiers: ModifiersState,
+    /// True once `create_window` produced a window and the handler got
+    /// `Resumed`; `false` with a clean `run_app` return is not a success.
+    window_created: bool,
+    /// First recorded window creation failure (stage + cause); never
+    /// overwritten so the root cause reaches the caller.
+    failure: Option<WindowFailure>,
 }
 
 impl WinitApp {
+    fn new(desc: WindowDesc, handler: EventHandler) -> Self {
+        Self {
+            desc,
+            handler,
+            window: None,
+            focused: false,
+            modifiers: ModifiersState::empty(),
+            window_created: false,
+            failure: None,
+        }
+    }
+
+    /// Records the first window failure with its stage; returns `false` when
+    /// an earlier failure is already kept.
+    fn record_failure(&mut self, stage: WindowStage, message: impl Into<String>) -> bool {
+        if self.failure.is_some() {
+            return false;
+        }
+        let failure = WindowFailure {
+            stage,
+            message: message.into(),
+        };
+        log::error!("winit: {failure}");
+        self.failure = Some(failure);
+        true
+    }
+
+    /// Turns the event-loop run result into the platform result: a recorded
+    /// failure wins over a successful `run_app`, and a run that finished
+    /// without ever creating a window is [`WindowStage::NoWindow`], never a
+    /// silent success.
+    fn finish(&self, run_result: Result<(), String>) -> Result<(), String> {
+        if let Some(failure) = &self.failure {
+            return Err(failure.to_string());
+        }
+        if let Err(error) = run_result {
+            return Err(format!("{}: {error}", WindowStage::RunLoop));
+        }
+        if !self.window_created {
+            return Err(format!(
+                "{}: event loop finished without creating a window",
+                WindowStage::NoWindow
+            ));
+        }
+        Ok(())
+    }
+
     fn exit(&self, event_loop: &ActiveEventLoop) {
         event_loop.exit();
     }
@@ -608,10 +704,14 @@ impl ApplicationHandler for WinitApp {
                     if self.desc.window_mode != WindowMode::Windowed {
                         win.set_window_mode(self.desc.window_mode);
                     }
+                    self.window_created = true;
                     self.dispatch(event_loop, PlatformEvent::Resumed(wref));
                 }
                 Err(err) => {
-                    log::error!("winit: create_window failed: {err}");
+                    self.record_failure(
+                        WindowStage::WindowCreate,
+                        format!("create_window failed: {err}"),
+                    );
                     self.exit(event_loop);
                 }
             }
@@ -999,5 +1099,66 @@ mod tests {
         let text = InputEvent::Text("hi".to_owned());
         assert_eq!(text.clone(), InputEvent::Text("hi".into()));
         assert_ne!(text, InputEvent::Text("ho".into()));
+    }
+
+    fn test_window_desc() -> WindowDesc {
+        WindowDesc {
+            title: "test".to_owned(),
+            width: 320,
+            height: 200,
+            visible: false,
+            resizable: false,
+            vsync: true,
+            window_mode: WindowMode::Windowed,
+        }
+    }
+
+    fn test_app() -> WinitApp {
+        WinitApp::new(
+            test_window_desc(),
+            Box::new(|_, _| Flow::Continue),
+        )
+    }
+
+    #[test]
+    fn window_failure_keeps_stage_and_first_cause() {
+        let mut app = test_app();
+        assert_eq!(WindowStage::EventLoop.to_string(), "event-loop");
+        assert_eq!(WindowStage::WindowCreate.to_string(), "window-create");
+        assert_eq!(WindowStage::RunLoop.to_string(), "run-loop");
+        assert_eq!(WindowStage::NoWindow.to_string(), "no-window");
+
+        // A clean run that never created a window is not a success.
+        let err = app
+            .finish(Ok(()))
+            .expect_err("a run without a window must not report success");
+        assert!(err.starts_with("no-window: "), "{err}");
+        assert!(err.contains("without creating a window"), "{err}");
+
+        // The first failure is kept with its stage; later ones are ignored.
+        assert!(app.record_failure(WindowStage::WindowCreate, "create_window failed: boom"));
+        assert!(!app.record_failure(WindowStage::RunLoop, "secondary error"));
+        let failure = app.failure.as_ref().expect("failure recorded");
+        assert_eq!(failure.stage, WindowStage::WindowCreate);
+        assert!(failure.message.contains("boom"), "{:?}", failure.message);
+
+        // The recorded failure wins over a clean `run_app` result and names
+        // its stage.
+        let err = app.finish(Ok(())).expect_err("recorded failure is returned");
+        assert!(err.starts_with("window-create: "), "{err}");
+        assert!(err.contains("boom"), "{err}");
+
+        // A loop error without a recorded window failure reports `run-loop`.
+        let plain = test_app();
+        let err = plain
+            .finish(Err("event loop closed".to_owned()))
+            .expect_err("run_app error is not a success");
+        assert_eq!(err, "run-loop: event loop closed");
+
+        // A created window plus clean run is the only success.
+        let mut ok = test_app();
+        ok.window_created = true;
+        assert_eq!(ok.finish(Ok(())), Ok(()));
+        assert!(ok.failure.is_none());
     }
 }

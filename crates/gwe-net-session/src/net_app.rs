@@ -37,7 +37,8 @@
 //! # Level fingerprint
 //!
 //! [`level_identity`] hashes (streaming FNV-1a 64, no extra crates) the key level files under
-//! `<root>/gamedata`:
+//! the merged [`GameDataRoot`] (the installation root and its `gamedata/` directory resolve to
+//! the same data directory, with unified separators):
 //!
 //! * `levels/<level>/level.geom` → `geom_hash`;
 //! * `levels/<level>/level.cform` → `cform_hash`;
@@ -60,7 +61,7 @@ pub mod replication;
 
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -319,32 +320,110 @@ fn validate_level_name(level: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Computes the identity of `level` under `<root>/gamedata` (see the module docs for the files
-/// that are hashed). Missing files are reported with the full path.
-pub fn level_identity(root: &str, level: &str) -> Result<LevelIdentity, String> {
-    validate_level_name(level)?;
-    let gamedata = Path::new(root).join("gamedata");
-    let level_dir = gamedata.join("levels").join(level);
-    let geom_path = level_dir.join("level.geom");
-    let cform_path = level_dir.join("level.cform");
-    let level_ltx = level_dir.join("level.ltx");
-    let system_ltx = gamedata.join("configs").join("system.ltx");
+/// Typed game-data root shared by the network identity and world profile.
+///
+/// The user may pass either the installation directory (`.../GlobalWarRust`) or
+/// its `gamedata/` directory itself, with either separator style and any case
+/// of the trailing `gamedata` name; both resolve to one `gamedata` directory so
+/// `level_identity` and `world_data_profile` always hash the same files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameDataRoot {
+    gamedata: PathBuf,
+}
 
-    let geom_hash =
-        hash_file(&geom_path).map_err(|error| format!("level '{level}': {error}"))?;
-    let cform_hash =
-        hash_file(&cform_path).map_err(|error| format!("level '{level}': {error}"))?;
-    let mut configs = Fnv1a64::new();
-    hash_file_into(&level_ltx, &mut configs)
-        .map_err(|error| format!("level '{level}': {error}"))?;
-    hash_file_into(&system_ltx, &mut configs)
-        .map_err(|error| format!("level '{level}': {error}"))?;
-    Ok(LevelIdentity {
-        name: level.to_owned(),
-        configs_hash: configs.finish(),
-        geom_hash,
-        cform_hash,
-    })
+impl GameDataRoot {
+    /// Resolves a user-supplied root once into the merged `gamedata` directory.
+    ///
+    /// Pure lexical resolution first (both `/` and `\` are separators, trailing
+    /// separators are dropped, a trailing `gamedata` component is matched
+    /// case-insensitively), then a filesystem check for a directory that is
+    /// already a data directory (contains `gamedata/`, or `configs/`/`levels/`
+    /// directly). The result is stable for every spelling of the same root.
+    pub fn resolve(root: &str) -> Self {
+        let unified = root.replace('\\', "/");
+        let trimmed = unified.trim_end_matches('/');
+        let path = if trimmed.is_empty() && !unified.is_empty() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(trimmed)
+        };
+        let named_gamedata = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.eq_ignore_ascii_case("gamedata"))
+            .unwrap_or(false);
+        let nested = path.join("gamedata");
+        let gamedata = if nested.is_dir() {
+            nested
+        } else if named_gamedata
+            || path.join("configs").is_dir()
+            || path.join("levels").is_dir()
+        {
+            path
+        } else {
+            nested
+        };
+        Self { gamedata }
+    }
+
+    /// Resolves a filesystem path root (see [`GameDataRoot::resolve`]).
+    pub fn from_path(root: &Path) -> Self {
+        Self::resolve(&root.to_string_lossy())
+    }
+
+    /// The resolved `gamedata` directory.
+    pub fn gamedata(&self) -> &Path {
+        &self.gamedata
+    }
+
+    /// Directory of one level (`<gamedata>/levels/<level>`).
+    pub fn level_dir(&self, level: &str) -> PathBuf {
+        self.gamedata.join("levels").join(level)
+    }
+
+    /// `configs` directory (`<gamedata>/configs`).
+    pub fn configs_dir(&self) -> PathBuf {
+        self.gamedata.join("configs")
+    }
+
+    /// `spawns` directory (`<gamedata>/spawns`).
+    pub fn spawns_dir(&self) -> PathBuf {
+        self.gamedata.join("spawns")
+    }
+
+    /// Computes the identity of `level` under this root (see the module docs
+    /// for the files that are hashed). Missing files name the full path.
+    pub fn level_identity(&self, level: &str) -> Result<LevelIdentity, String> {
+        validate_level_name(level)?;
+        let level_dir = self.level_dir(level);
+        let geom_path = level_dir.join("level.geom");
+        let cform_path = level_dir.join("level.cform");
+        let level_ltx = level_dir.join("level.ltx");
+        let system_ltx = self.configs_dir().join("system.ltx");
+
+        let geom_hash =
+            hash_file(&geom_path).map_err(|error| format!("level '{level}': {error}"))?;
+        let cform_hash =
+            hash_file(&cform_path).map_err(|error| format!("level '{level}': {error}"))?;
+        let mut configs = Fnv1a64::new();
+        hash_file_into(&level_ltx, &mut configs)
+            .map_err(|error| format!("level '{level}': {error}"))?;
+        hash_file_into(&system_ltx, &mut configs)
+            .map_err(|error| format!("level '{level}': {error}"))?;
+        Ok(LevelIdentity {
+            name: level.to_owned(),
+            configs_hash: configs.finish(),
+            geom_hash,
+            cform_hash,
+        })
+    }
+}
+
+/// Computes the identity of `level` under `root` (the installation directory or
+/// its `gamedata/` directory; see the module docs for the files that are
+/// hashed). Missing files are reported with the full path.
+pub fn level_identity(root: &str, level: &str) -> Result<LevelIdentity, String> {
+    GameDataRoot::resolve(root).level_identity(level)
 }
 
 /// Pure helper: `(level name, combined fingerprint hash)` of `level` under `root`.
@@ -523,38 +602,36 @@ fn hash_profile_file(path: &Path, prefix_bytes: u64) -> (u64, u64) {
     (total, hasher.finish())
 }
 
-/// Computes the world data profile of `level` under `<root>/gamedata` (or
-/// `<root>` when it *is* a `gamedata` directory).
+impl GameDataRoot {
+    /// Computes the world data profile of `level` under this root.
+    pub fn world_data_profile(&self, level: &str) -> Result<WorldDataProfile, String> {
+        validate_level_name(level)?;
+        let level_dir = self.level_dir(level);
+        let (ai_bytes, ai_hash) = hash_profile_file(&level_dir.join("level.ai"), u64::MAX);
+        let (spawn_bytes, spawn_hash) = hash_profile_file(&level_dir.join("level.spawn"), u64::MAX);
+        let (game_bytes, game_hash) = hash_profile_file(&level_dir.join("level.game"), u64::MAX);
+        let (all_spawn_bytes, all_spawn_hash) = hash_profile_file(
+            &self.spawns_dir().join("all.spawn"),
+            WORLD_PROFILE_ALL_SPAWN_PREFIX_BYTES,
+        );
+        Ok(WorldDataProfile {
+            profile_version: LEVEL_PROFILE_VERSION,
+            ai_bytes,
+            ai_hash,
+            spawn_bytes,
+            spawn_hash,
+            game_bytes,
+            game_hash,
+            all_spawn_bytes,
+            all_spawn_hash,
+        })
+    }
+}
+
+/// Computes the world data profile of `level` under `root` (the installation
+/// directory or its `gamedata/` directory; both resolve to the same files).
 pub fn world_data_profile(root: &str, level: &str) -> Result<WorldDataProfile, String> {
-    validate_level_name(level)?;
-    let root_path = Path::new(root);
-    let gamedata = {
-        let g = root_path.join("gamedata");
-        if g.is_dir() {
-            g
-        } else {
-            root_path.to_path_buf()
-        }
-    };
-    let level_dir = gamedata.join("levels").join(level);
-    let (ai_bytes, ai_hash) = hash_profile_file(&level_dir.join("level.ai"), u64::MAX);
-    let (spawn_bytes, spawn_hash) = hash_profile_file(&level_dir.join("level.spawn"), u64::MAX);
-    let (game_bytes, game_hash) = hash_profile_file(&level_dir.join("level.game"), u64::MAX);
-    let (all_spawn_bytes, all_spawn_hash) = hash_profile_file(
-        &gamedata.join("spawns").join("all.spawn"),
-        WORLD_PROFILE_ALL_SPAWN_PREFIX_BYTES,
-    );
-    Ok(WorldDataProfile {
-        profile_version: LEVEL_PROFILE_VERSION,
-        ai_bytes,
-        ai_hash,
-        spawn_bytes,
-        spawn_hash,
-        game_bytes,
-        game_hash,
-        all_spawn_bytes,
-        all_spawn_hash,
-    })
+    GameDataRoot::resolve(root).world_data_profile(level)
 }
 
 /// The validated map of a network session (plan 64 W1): the handshake
@@ -608,8 +685,9 @@ fn world_not_loaded(reason: &str) -> String {
 /// * [`WorldMap::NotLoaded`] — an error: no session without a loaded world;
 /// * [`WorldMap::TestScene`] — the constant test-scene identity and an empty
 ///   profile;
-/// * [`WorldMap::Ready`] — the identity hashed from `<root>/gamedata` for the
-///   loaded level plus the world data profile of the same snapshot.
+/// * [`WorldMap::Ready`] — the identity hashed from the resolved
+///   [`GameDataRoot`] for the loaded level plus the world data profile of the
+///   same snapshot (root resolved once for both).
 pub fn session_map(root: &str, world: &WorldMap) -> Result<SessionMap, String> {
     match world {
         WorldMap::NotLoaded { reason } => Err(world_not_loaded(reason)),
@@ -619,8 +697,9 @@ pub fn session_map(root: &str, world: &WorldMap) -> Result<SessionMap, String> {
             test_scene: true,
         }),
         WorldMap::Ready { level } => {
-            let identity = level_identity(root, level)?;
-            let profile = world_data_profile(root, level)?;
+            let data = GameDataRoot::resolve(root);
+            let identity = data.level_identity(level)?;
+            let profile = data.world_data_profile(level)?;
             Ok(SessionMap {
                 identity,
                 profile,
@@ -637,7 +716,7 @@ pub fn session_map(root: &str, world: &WorldMap) -> Result<SessionMap, String> {
 /// * the `--test-scene` identity is valid only for the `--test-scene` viewer,
 ///   and a loaded level must never publish the test-scene identity;
 /// * the identity's level name must equal the loaded level;
-/// * every hash is recomputed from `<root>/gamedata` and compared, so a map
+/// * every hash is recomputed from the resolved [`GameDataRoot`] and compared, so a map
 ///   that changed between the identity hash and the session start is a
 ///   reported mismatch naming the changed file.
 pub fn validate_map_identity(
@@ -673,7 +752,8 @@ pub fn validate_map_identity(
                     identity.name
                 ));
             }
-            let fresh = level_identity(root, level)?;
+            let data = GameDataRoot::resolve(root);
+            let fresh = data.level_identity(level)?;
             let mut changed: Vec<&str> = Vec::new();
             if fresh.configs_hash != identity.configs_hash {
                 changed.push("level.ltx + configs/system.ltx");
@@ -692,7 +772,7 @@ pub fn validate_map_identity(
                     fresh.summary_line()
                 ));
             }
-            let profile = world_data_profile(root, level)?;
+            let profile = data.world_data_profile(level)?;
             Ok(SessionMap {
                 identity: identity.clone(),
                 profile,
@@ -3719,6 +3799,81 @@ mod tests {
         let err = level_fingerprint(&root_str, "testlvl").unwrap_err();
         assert!(err.contains("level.cform"), "{err}");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn both_root_forms_and_separator_or_case_variants_give_the_same_fingerprints() {
+        // Installation root with `<root>/gamedata/...` plus a second tree whose
+        // data directory is literally named `GameData` (mixed case).
+        let root = map_root("o2-forms");
+        let root_str = root.to_string_lossy().to_string();
+        let nested = format!("{root_str}/gamedata");
+        let nested_backslash = format!("{root_str}\\gamedata\\");
+        let trailing = format!("{root_str}/gamedata/");
+        let mixed_root = temp_root("o2-mixed");
+        let data = mixed_root.join("GameData");
+        for level in ["map1"] {
+            let level_dir = data.join("levels").join(level);
+            std::fs::create_dir_all(&level_dir).unwrap();
+            std::fs::write(level_dir.join("level.geom"), format!("geom-{level}")).unwrap();
+            std::fs::write(level_dir.join("level.cform"), format!("cform-{level}")).unwrap();
+            std::fs::write(level_dir.join("level.ltx"), format!("[level]\nname = {level}\n"))
+                .unwrap();
+            std::fs::write(level_dir.join("level.ai"), b"ai-graph").unwrap();
+            std::fs::write(level_dir.join("level.spawn"), b"spawn-table").unwrap();
+            std::fs::write(level_dir.join("level.game"), b"game-table").unwrap();
+        }
+        std::fs::create_dir_all(data.join("configs")).unwrap();
+        std::fs::create_dir_all(data.join("spawns")).unwrap();
+        std::fs::write(data.join("configs/system.ltx"), b"[system]\n").unwrap();
+        std::fs::write(data.join("spawns/all.spawn"), b"all-spawn").unwrap();
+        let mixed_root_str = mixed_root.to_string_lossy().to_string();
+        let mixed_form = format!("{mixed_root_str}/GameData");
+
+        let expected_identity = level_identity(&root_str, "map1").expect("install root identity");
+        let expected_profile = world_data_profile(&root_str, "map1").expect("install root profile");
+        assert_eq!(
+            expected_profile.ai_bytes, 8,
+            "the profile must read the level files, not treat the gamedata path as missing"
+        );
+        for form in [
+            root_str.as_str(),
+            nested.as_str(),
+            nested_backslash.as_str(),
+            trailing.as_str(),
+        ] {
+            assert_eq!(
+                level_identity(form, "map1").expect("level identity"),
+                expected_identity,
+                "level identity differs for root form {form}"
+            );
+            assert_eq!(
+                world_data_profile(form, "map1").expect("world profile"),
+                expected_profile,
+                "world profile differs for root form {form}"
+            );
+            let map = session_map(form, &WorldMap::ready("map1")).expect("session map");
+            assert_eq!(map.identity(), &expected_identity, "session identity for {form}");
+            assert_eq!(map.profile(), &expected_profile, "session profile for {form}");
+        }
+        // Mixed-case `GameData`: the typed root detects it case-insensitively
+        // and both the install root and the data directory agree.
+        let mixed_identity = level_identity(&mixed_form, "map1").expect("mixed gamedata identity");
+        assert_eq!(
+            level_identity(&mixed_root_str, "map1").expect("mixed install identity"),
+            mixed_identity
+        );
+        assert_eq!(
+            world_data_profile(&mixed_form, "map1").expect("mixed gamedata profile"),
+            world_data_profile(&mixed_root_str, "map1").expect("mixed install profile")
+        );
+        // A bad root still reports the rejected path instead of silently using
+        // the parent directory.
+        let missing = format!("{root_str}/gamedata/nope");
+        let err = level_identity(&missing, "map1").unwrap_err();
+        assert!(err.contains("level.geom"), "{err}");
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&mixed_root).unwrap();
     }
 
     // ---- world readiness / map identity gate (plan 64 W1) --------------------------
