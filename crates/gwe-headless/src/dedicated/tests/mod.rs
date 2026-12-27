@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gwe_net_session::net_app::{self, NetSession};
 use gwe_net_session::player::PlayerConfig;
@@ -24,6 +25,95 @@ fn temp_root(tag: &str) -> PathBuf {
 
 fn write_config(root: &Path, text: &str) {
     std::fs::write(root.join("appdata").join("mp_server.ltx"), text).unwrap();
+}
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Temporary profile root for tests that write save slots (plan 93 S0). `gamedata` is
+/// linked to the read-only real asset root, while `appdata` (and therefore every
+/// `appdata/saves` write, rename and delete) lives in a fresh `%TEMP%` directory unique
+/// to the test (tag + PID + millisecond + counter). The directory is removed on drop.
+/// A failed link aborts the test before any store opens, so no test can fall back to
+/// writing into the real profile.
+struct TempProfile {
+    root: PathBuf,
+    link: PathBuf,
+}
+
+impl TempProfile {
+    fn new(tag: &str) -> Self {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let root = std::env::temp_dir().join(format!(
+            "gwe-headless-{tag}-{}-{stamp}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("appdata")).unwrap_or_else(|error| {
+            panic!("cannot create test profile {}: {error}", root.display())
+        });
+        let gamedata = Path::new(REAL_ROOT).join("gamedata");
+        let link = root.join("gamedata");
+        let linked = {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(&gamedata)
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false)
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&gamedata, &link).is_ok()
+            }
+            #[cfg(not(any(windows, unix)))]
+            {
+                false
+            }
+        };
+        if !linked || !link.exists() {
+            let _ = std::fs::remove_dir_all(&root);
+            panic!(
+                "cannot link {} into test profile {}",
+                gamedata.display(),
+                root.display()
+            );
+        }
+        Self { root, link }
+    }
+
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Root as passed to `DedicatedOptions::root` (assets through the link, saves under
+    /// the isolated `appdata`).
+    fn path_str(&self) -> String {
+        self.root.to_string_lossy().into_owned()
+    }
+
+    /// Slot manager over the isolated `<root>/appdata/saves` (the server namespace the
+    /// dedicated save path uses).
+    fn slot_manager(&self) -> gwe_save::SlotManager {
+        gwe_save::SlotManager::for_appdata_kind(&self.root, gwe_save::slot::SlotKind::Server)
+    }
+}
+
+impl Drop for TempProfile {
+    fn drop(&mut self) {
+        // Remove the link itself first so the real asset tree is never traversed.
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&self.link);
+        #[cfg(not(windows))]
+        let _ = std::fs::remove_file(&self.link);
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
 }
 
 // ---- real-level loopback integration (skipped without the game assets) ----
