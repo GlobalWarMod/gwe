@@ -10,7 +10,7 @@
 //! | id | name | payload |
 //! |---|---|---|
 //! | 1 | `Sim` | section version, tick, agent count, hz, dt, GOAP plan budget, per-agent record |
-//! | 2 | `Counters` | [`TickCounters`], [`PhaseTimes`], `measured_ticks`; the trailing `u64 resnapped` and the navigation counter extension are optional for readers (older snapshots without them load as 0; older builds cannot read newer snapshots) |
+//! | 2 | `Counters` | [`TickCounters`], [`PhaseTimes`], `measured_ticks`; the trailing `u64 resnapped` and the navigation counter extension are optional for readers (older snapshots without them load as 0; older builds cannot read newer snapshots). Since plan 79/E5 the profiler fields (`PhaseTimes`, `measured_ticks`) are written as zeros: the window is not gameplay state and is reset after a load |
 //! | 3 | `Nav` | nav presence, budgets, floor tolerance, picker, y offset, `PathLimits`, `PathOptions`, ticket counter, graph revision and the age-ordered ticket queue (plan 58 D3) |
 //! | 4 | `Alife` | ALife section version, bridge counters, `alife_rate`, full offline ALife world state, member bindings and squad order keys (plan 58 A1/A2) |
 //! | 5 | `Lua` | Lua presence and module name (VM state is not serializable) |
@@ -1644,7 +1644,11 @@ impl WorldSim {
         let sim = self
             .encode_sim_section()
             .map_err(|e| format!("cannot encode Sim section: {e}"))?;
-        let counters = encode_counters(&self.counters, &self.times, self.measured_ticks);
+        // Plan 79/E5: the profiler window is not gameplay state and is reset
+        // after a successful load, so the snapshot stores it as zeros (the
+        // section layout is unchanged). A saved world and the same world right
+        // after loading therefore encode to identical bytes.
+        let counters = encode_counters(&self.counters, &PhaseTimes::default(), 0);
         let nav = self.encode_nav_section();
         let alife = self.encode_alife_section();
         let lua = self.encode_lua_section();

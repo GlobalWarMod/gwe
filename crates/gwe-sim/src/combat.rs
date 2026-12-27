@@ -2369,9 +2369,12 @@ impl WorldSim {
         w.u64(self.combat.hear);
         w.u64(self.combat.panics);
         w.u64(self.combat.covers);
-        w.u64(self.combat.sensors_ns_sum);
-        w.u64(self.combat.fire_ns_sum);
-        w.u64(self.combat.measured_ticks);
+        // Plan 79/E5: the combat timing accumulators are profiler data of the
+        // saved world and are reset after a load, so they are stored as zeros
+        // (the payload layout is unchanged).
+        w.u64(0); // sensors_ns_sum
+        w.u64(0); // fire_ns_sum
+        w.u64(0); // measured_ticks
         Ok(w.finish())
     }
 
