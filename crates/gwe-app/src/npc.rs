@@ -38,7 +38,7 @@ use gwe_anim::{
 };
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::ogf::{
-    mt_type, FSlideWindow, FSlideWindowItem, OgfFile, OgfVertices, OGF_VERTEXFORMAT_FVF_1L,
+    mt_type, FSlideWindowItem, OgfFile, OgfVertices, OGF_VERTEXFORMAT_FVF_1L,
     OGF_VERTEXFORMAT_FVF_2L, OGF_VERTEXFORMAT_FVF_3L, OGF_VERTEXFORMAT_FVF_4L,
     OGF_VERTEXFORMAT_FVF_NL,
 };
@@ -214,89 +214,85 @@ pub fn decode_skinned_vertices(
     }
     Ok(out)
 }
-
 /// Index range drawn by one skeletal OGF node (`(first_index, index_count,
-/// active_vertices)`).
+/// active_vertices)`), selected and validated through the shared slide-window
+/// validator ([`gwe_assets_xray::select_swi_window`]).
 ///
 /// A progressive skeleton model (`MT_SKELETON_GEOMDEF_PM`) stores every LOD
 /// level in one index buffer and X-Ray draws only one slide window
 /// (`OGF_SWIDATA` / `FSlideWindow`) selected by the LOD
 /// (`CSkeletonX_PM::Render` in `Layers/xrRender/FSkinned.cpp`): `offset` is an
-/// index offset into the buffer, `num_tris` the triangle count of that level
-/// and `num_verts` the vertex range the level may reference. `sw[0]` is the
-/// full-detail level (`FProgressive::Render` with `LOD = 1`, and
-/// `CSkeletonX_PM::AfterLoad`). `MT_SKELETON_GEOMDEF_ST` models ignore the
-/// slide windows and draw the whole buffer.
+/// index offset into the raw buffer, `num_tris` the triangle count of that
+/// level and `num_verts` the vertex range the level may reference. `sw[0]`
+/// is the full-detail level (`FProgressive::Render` with `LOD = 1`, and
+/// `CSkeletonX_PM::AfterLoad`); a rejected window falls through to the next
+/// validated one and is reported. `MT_SKELETON_GEOMDEF_ST` and other types
+/// draw the whole buffer.
 ///
 /// Emitting every window (the whole index buffer) multiplies the triangle
 /// count by the number of stored LOD levels: `stalker_neutral_1.ogf` has
 /// 36 124 triangles in its two index buffers against 5 302 in the first
 /// windows.
-fn window_range(
-    w: &FSlideWindow,
-    index_count: usize,
-    vertex_count: usize,
-) -> Option<(usize, usize)> {
-    if w.num_tris == 0 || w.num_verts == 0 {
-        return None;
-    }
-    if w.num_verts as usize > vertex_count {
-        return None;
-    }
-    let start = w.offset as usize;
-    let len = (w.num_tris as usize).checked_mul(3)?;
-    let end = start.checked_add(len)?;
-    if end > index_count {
-        return None;
-    }
-    Some((start, len))
-}
-
-/// Selects the index window actually drawn for one skeletal OGF node.
 ///
-/// Returns `(first_index, index_count, active_vertices)`: the index range to
-/// emit (a multiple of 3) and the number of vertices the window may
-/// reference. Without SWI data, or for a non-progressive type, the whole
-/// buffer is used (`active_vertices == vertex_count`). The windows are tried
-/// in order (`sw[0]` first, the full-detail level); a window that does not fit
-/// the buffer (checked arithmetic `offset + 3 * num_tris`), has no triangles
-/// or asks for more vertices than the vertex buffer holds is skipped. When no
-/// window is valid the whole buffer is kept with a report note, so a broken
-/// SWI never drops the model.
+/// Window offsets are resolved on the raw index buffer before any triangle is
+/// dropped, so an out-of-range index never shifts a later window. A windowed
+/// model whose SWI data is missing or has no valid window is refused (`None`
+/// with a diagnostic) instead of drawing every LOD level stacked.
 pub(crate) fn select_index_window(
     vtype: u8,
     swi: Option<&FSlideWindowItem>,
+    raw_indices: &[u8],
     index_count: usize,
     vertex_count: usize,
     report: &mut Vec<String>,
-) -> (usize, usize, usize) {
-    let full = (0, index_count, vertex_count);
+) -> Option<(usize, usize, usize)> {
+    let index_count = index_count.min(raw_indices.len() / 2);
     if vtype != mt_type::MT_SKELETON_GEOMDEF_PM {
-        return full;
+        return Some((0, index_count / 3 * 3, vertex_count));
     }
-    let Some(swi) = swi else {
-        return full;
+    let Some(swi) = swi.filter(|s| !s.sw.is_empty()) else {
+        report.push(
+            "  swi: MT_SKELETON_GEOMDEF_PM has no slide-window data; skeletal part skipped"
+                .to_string(),
+        );
+        return None;
     };
-    if swi.sw.is_empty() {
-        return full;
-    }
-    for (lod, w) in swi.sw.iter().enumerate() {
-        let Some((start, len)) = window_range(w, index_count, vertex_count) else {
-            continue;
-        };
-        if lod > 0 {
-            report.push(format!(
-                "  swi: slide window 0 is unusable, using LOD window {lod} ({} tris)",
-                len / 3
-            ));
+    let view = gwe_assets_xray::SwiIndexView {
+        indices: raw_indices,
+        index_count,
+        vertex_count,
+    };
+    match gwe_assets_xray::select_swi_window(&swi.sw, &view) {
+        Ok(sel) => {
+            for (lod, e) in &sel.rejected {
+                report.push(format!("  swi: slide window {lod} rejected: {e}"));
+            }
+            if sel.lod > 0 {
+                report.push(format!(
+                    "  swi: slide window 0 is unusable, using LOD window {} ({} tris)",
+                    sel.lod,
+                    sel.window.index_count / 3
+                ));
+            }
+            Some((
+                sel.window.window.offset as usize,
+                sel.window.index_count as usize,
+                sel.window.vertex_count as usize,
+            ))
         }
-        return (start, len, w.num_verts as usize);
+        Err(rejected) => {
+            let reasons = rejected
+                .iter()
+                .map(|(i, e)| format!("window {i}: {e}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            report.push(format!(
+                "  swi: none of the {} slide windows is valid ({reasons}); skeletal part skipped",
+                swi.sw.len()
+            ));
+            None
+        }
     }
-    report.push(format!(
-        "  swi: none of the {} slide windows fits {index_count} indices / {vertex_count} vertices; keeping the whole index buffer",
-        swi.sw.len()
-    ));
-    full
 }
 
 /// Appends the geometry of `ogf` and (recursively) its children to the
@@ -323,58 +319,71 @@ pub(crate) fn collect_visual(
     }
     if let (Some(v), Some(idx)) = (&ogf.vertices, &ogf.indices) {
         let decoded = decode_skinned_vertices(v, bone_count)?;
-        let base = vertices.len() as u32;
-        vertices.extend_from_slice(&decoded);
         let raw = &idx.raw;
-        let total = (idx.count as usize).min(raw.len() / 2) / 3 * 3;
-        let (start, count, active) = select_index_window(
+        // Usable indices of the raw buffer; slide windows are validated
+        // against it before any triangle is dropped.
+        let total = (idx.count as usize).min(raw.len() / 2);
+        let selected = select_index_window(
             ogf.header.vtype,
             ogf.swi.as_ref(),
+            raw,
             total,
             decoded.len(),
             report,
         );
-        // Only the active vertices of the window may be referenced; indices
-        // past the window's vertex range are dropped like out-of-range ones.
-        let active = active.min(decoded.len()) as u32;
-        let mut dropped = 0u32;
-        let window = &raw[start * 2..(start + count) * 2];
-        for tri in window.chunks_exact(6) {
-            let a = le_u16(tri, 0) as u32;
-            let b = le_u16(tri, 2) as u32;
-            let c = le_u16(tri, 4) as u32;
-            if a < active && b < active && c < active {
-                indices.push(base + a);
-                indices.push(base + b);
-                indices.push(base + c);
-            } else {
-                dropped += 1;
+        if let Some((start, count, active)) = selected {
+            let base = vertices.len() as u32;
+            vertices.extend_from_slice(&decoded);
+            // Only the active vertices of the window may be referenced;
+            // indices past the window's vertex range are dropped like
+            // out-of-range ones.
+            let active = active.min(decoded.len()) as u32;
+            let mut dropped = 0u32;
+            let window = &raw[start * 2..(start + count) * 2];
+            for tri in window.chunks_exact(6) {
+                let a = le_u16(tri, 0) as u32;
+                let b = le_u16(tri, 2) as u32;
+                let c = le_u16(tri, 4) as u32;
+                if a < active && b < active && c < active {
+                    indices.push(base + a);
+                    indices.push(base + b);
+                    indices.push(base + c);
+                } else {
+                    dropped += 1;
+                }
             }
-        }
-        let tex = ogf
-            .texture
-            .as_ref()
-            .map(|t| t.textures.join(", "))
-            .unwrap_or_default();
-        let window_note = if start == 0 && count == total {
-            format!("full {total}")
+            let tex = ogf
+                .texture
+                .as_ref()
+                .map(|t| t.textures.join(", "))
+                .unwrap_or_default();
+            let window_note = if start == 0 && count == total / 3 * 3 {
+                format!("full {}", total / 3 * 3)
+            } else {
+                format!("{start}..{} of {}", start + count, total / 3 * 3)
+            };
+            report.push(format!(
+                "  part: format {} ({}), {} vertices, {} of {} indices ({} of {} tris, window {}, {} active verts), textures [{}], dropped tris {}",
+                v.format_name,
+                v.stride,
+                decoded.len(),
+                count,
+                total / 3 * 3,
+                count / 3,
+                total / 3,
+                window_note,
+                active,
+                tex,
+                dropped
+            ));
         } else {
-            format!("{start}..{} of {total}", start + count)
-        };
-        report.push(format!(
-            "  part: format {} ({}), {} vertices, {} of {} indices ({} of {} tris, window {}, {} active verts), textures [{}], dropped tris {}",
-            v.format_name,
-            v.stride,
-            decoded.len(),
-            count,
-            total,
-            count / 3,
-            total / 3,
-            window_note,
-            active,
-            tex,
-            dropped
-        ));
+            report.push(format!(
+                "  part: format {} ({}), {} vertices, geometry skipped (no usable slide window)",
+                v.format_name,
+                v.stride,
+                decoded.len()
+            ));
+        }
     }
     for child in &ogf.children {
         collect_visual(child, bone_count, vertices, indices, texture_names, report)?;
@@ -1666,6 +1675,7 @@ fn ground_raycast_y_brute(mesh: &GroundMesh, x: f32, z: f32, y_ref: f32) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gwe_assets_xray::ogf::FSlideWindow;
 
     fn ogf_vertices(format: u32, stride: u32, raw: Vec<u8>) -> OgfVertices {
         OgfVertices {
@@ -1892,11 +1902,11 @@ mod tests {
             "{report:?}"
         );
     }
-
     #[test]
-    fn window_vertices_limit_drops_triangles_past_the_window() {
-        // 4 vertices, one window of 2 triangles that may reference only
-        // vertices 0..3: the triangle touching vertex 3 is dropped.
+    fn window_index_at_vertex_limit_is_refused() {
+        // 4 vertices, one window of 2 triangles declaring only 3 vertices:
+        // the triangle touching vertex 3 makes the window invalid (it reads
+        // past the window's vertex bound), so the part is not drawn whole.
         let node = skinned_node(
             mt_type::MT_SKELETON_GEOMDEF_PM,
             4,
@@ -1904,16 +1914,41 @@ mod tests {
             &[(0, 2, 3)],
         );
         let (vertices, indices, report) = collect_node(&node);
-        assert_eq!(vertices.len(), 4);
+        assert!(vertices.is_empty());
+        assert!(indices.is_empty(), "no whole-buffer fallback");
+        assert!(
+            report
+                .iter()
+                .any(|l| l.contains("none of the 1 slide windows is valid")),
+            "{report:?}"
+        );
+        assert!(
+            report
+                .iter()
+                .any(|l| l.contains("index 3 is not below its 3 vertices")),
+            "{report:?}"
+        );
+        // A valid second window is used instead (only its triangle 0..3).
+        let node = skinned_node(
+            mt_type::MT_SKELETON_GEOMDEF_PM,
+            4,
+            &[0, 1, 2, 0, 2, 3],
+            &[(0, 2, 3), (0, 1, 3)],
+        );
+        let (_, indices, report) = collect_node(&node);
         assert_eq!(indices, vec![0, 1, 2]);
         assert!(
-            report.iter().any(|l| l.contains("dropped tris 1")),
+            report.iter().any(|l| l.contains("using LOD window 1")),
+            "{report:?}"
+        );
+        assert!(
+            report.iter().any(|l| l.contains("slide window 0 rejected")),
             "{report:?}"
         );
     }
 
     #[test]
-    fn invalid_windows_are_skipped_and_the_full_buffer_is_the_last_resort() {
+    fn invalid_windows_are_skipped_and_never_fall_back_to_the_full_buffer() {
         // Window 0 overflows the index buffer, window 1 is valid: window 1 is
         // used (never the whole buffer).
         let node = skinned_node(
@@ -1931,7 +1966,7 @@ mod tests {
 
         // Every window broken: past the buffer, zero triangles, more
         // vertices than the buffer holds, and a window that would overflow
-        // `offset + 3 * num_tris`. The whole buffer is kept with a note.
+        // `offset + 3 * num_tris`. The part is refused, never drawn whole.
         let node = skinned_node(
             mt_type::MT_SKELETON_GEOMDEF_PM,
             4,
@@ -1943,10 +1978,17 @@ mod tests {
                 (u32::MAX, u16::MAX, u16::MAX),
             ],
         );
-        let (_, indices, report) = collect_node(&node);
-        assert_eq!(indices, vec![0, 1, 2, 0, 2, 3], "full buffer fallback");
+        let (vertices, indices, report) = collect_node(&node);
+        assert!(vertices.is_empty());
+        assert!(indices.is_empty(), "no full-buffer fallback");
         assert!(
-            report.iter().any(|l| l.contains("none of the 4 slide windows")),
+            report
+                .iter()
+                .any(|l| l.contains("none of the 4 slide windows is valid")),
+            "{report:?}"
+        );
+        assert!(
+            report.iter().any(|l| l.contains("skeletal part skipped")),
             "{report:?}"
         );
 
@@ -1962,8 +2004,19 @@ mod tests {
         let (_, indices, _) = collect_node(&node);
         assert_eq!(indices, vec![0, 1, 2, 0, 2, 3]);
 
-        // No SWI data at all (`stalker_hero_1.ogf`): the whole buffer.
+        // A PM node without SWI data is refused with a diagnostic instead of
+        // drawing every stored LOD level stacked.
         let node = skinned_node(mt_type::MT_SKELETON_GEOMDEF_PM, 4, &[0, 1, 2, 0, 2, 3], &[]);
+        let (vertices, indices, report) = collect_node(&node);
+        assert!(vertices.is_empty());
+        assert!(indices.is_empty());
+        assert!(
+            report.iter().any(|l| l.contains("no slide-window data")),
+            "{report:?}"
+        );
+        // Non-PM types without SWI data keep the whole buffer (e.g. the
+        // `MT_SKELETON_ANIM` root of `stalker_hero_1.ogf`).
+        let node = skinned_node(mt_type::MT_SKELETON_ANIM, 4, &[0, 1, 2, 0, 2, 3], &[]);
         let (_, indices, _) = collect_node(&node);
         assert_eq!(indices, vec![0, 1, 2, 0, 2, 3]);
     }

@@ -54,10 +54,12 @@ pub use details::{
 };
 pub use error::{XrayError, XrayResult};
 pub use level::{
-    is_lightmap_name, validate_cform_aabb, AllSpawnHeader, CformFace, CformMesh, GeomIndexBuffer,
+    is_lightmap_name, select_swi_window, validate_cform_aabb, validate_swi_window,
+    AllSpawnHeader, CheckedIndexRange, CheckedSwiWindow, CformFace, CformMesh, GeomIndexBuffer,
     GeomVertexBuffer, LevelAiHeader, LevelFile, LevelGeom, LevelGame, LevelPortal, LevelSector,
-    LevelShader, LevelVisual, MaterialGroup, MaterialRange, SpawnSummary, VertexElement,
-    CFORM_SUPPORTED_VERSIONS, HDR_CFORM_SIZE, MAX_CFORM_MEMORY_BYTES,
+    LevelShader, LevelVisual, MaterialGroup, MaterialRange, SpawnSummary, SwiIndexView,
+    SwiRangeError, SwiWindowError, SwiWindowSelection, VertexElement, CFORM_SUPPORTED_VERSIONS,
+    HDR_CFORM_SIZE, MAX_CFORM_MEMORY_BYTES,
 };
 pub use materials::{
     parse_lmap_name, DdsInfo, LevelTextureFile, LevelTextures, LmapKey, MaterialResolver,
