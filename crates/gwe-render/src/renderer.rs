@@ -6942,11 +6942,11 @@ impl Renderer {
     /// Builds and uploads this frame's bullet visual FX for every view:
     /// camera-facing tracer ribbons, muzzle flash stars and impact billboards
     /// from the live CPU pools (`bullet_fx`), one additive vertex buffer +
-    /// `BulletFxUniform` per view. Empty pools / disabled settings clear the
+    /// `BulletFxUniform` per view rendered this frame. Empty pools / disabled settings clear the
     /// per-view quad counts and upload nothing (`0` draw calls, frame
     /// bit-identical). Reuses the staging buffers: no per-frame allocation
     /// after warm-up.
-    fn prepare_bullet_fx(&mut self) {
+    fn prepare_bullet_fx(&mut self, active_views: &[usize]) {
         let view_count = self.views.len().min(self.bullet_fx_gpu.vbs.len());
         let active = self.bullet_fx.settings().enabled && !self.bullet_fx.is_empty();
         for q in self.bullet_fx_gpu.view_quads.iter_mut() {
@@ -6958,7 +6958,7 @@ impl Renderer {
         let mut staging = std::mem::take(&mut self.bullet_fx_gpu.staging);
         let mut bytes = std::mem::take(&mut self.bullet_fx_gpu.staging_bytes);
         let max_bytes = BULLET_FX_MAX_QUADS * 4 * BULLET_FX_VERTEX_STRIDE as usize;
-        for vi in 0..view_count {
+        for &vi in active_views.iter().filter(|&&vi| vi < view_count) {
             let view = &self.views[vi];
             let cam_pos = view.camera.position.to_array();
             let quads = self.bullet_fx.build_vertices(&mut staging, cam_pos);
@@ -8021,7 +8021,6 @@ impl Renderer {
         // streak vertices before the views are encoded (both are view
         // independent; the per-view uniforms are written in `encode_view`).
         self.prepare_frame_weather();
-        self.prepare_bullet_fx();
         self.prepare_laser_dot();
         self.prepare_cutaway();
         // `high` water: frame-boundary commit / rebuild / retry of the
@@ -8039,6 +8038,8 @@ impl Renderer {
                 active.push(i);
             }
         }
+
+        self.prepare_bullet_fx(&active);
 
         // Parallel CPU encoding: one FrameGraph + CommandEncoder per view.
         // The dedicated pool is sized to the view count, so at most N views
@@ -13566,9 +13567,9 @@ pub(crate) mod tests {
             r.advance_bullet_fx(0.01);
             let on = render_scene_bytes(&mut r, &device, 2);
             assert_eq!(
-                r.bullet_fx_gpu.view_quads,
-                vec![1, 1, 1],
-                "hidden tracer is still built"
+                r.bullet_fx_gpu.view_quads[PRIMARY_VIEW_INDEX],
+                1,
+                "hidden tracer is still built for the primary view"
             );
             let (_, _, _, _, changed, mean) = changed_bbox(&base, &on, w);
             eprintln!(
@@ -14067,7 +14068,7 @@ pub(crate) mod tests {
 
 
     #[test]
-    fn bullet_fx_is_built_for_every_view() {
+    fn bullet_fx_is_built_only_for_due_views() {
         let _gpu = gpu_test_lock();
         // Each default view (Primary, ScopeLens, RearView) gets its own
         // camera-facing quads and uniform: a flash placed 1.2 m down that
@@ -14076,7 +14077,7 @@ pub(crate) mod tests {
             let Some((dev_dry, mut dry)) = test_renderer() else {
                 return;
             };
-            let dry_img = read_view_bytes(&mut dry, &dev_dry, vi, 2);
+            let dry_img = read_view_bytes(&mut dry, &dev_dry, vi, 3);
             let Some((dev_wet, mut wet)) = test_renderer() else {
                 return;
             };
@@ -14087,7 +14088,10 @@ pub(crate) mod tests {
             f.size = 0.35;
             f.life = 0.5;
             assert!(wet.push_muzzle_flash(f));
-            let wet_img = read_view_bytes(&mut wet, &dev_wet, vi, 2);
+            wet.frame(None).expect("frame 0: every view is due");
+            wet.frame(None).expect("frame 1: the rear view is skipped");
+            assert_eq!(wet.bullet_fx_gpu.view_quads, vec![1, 1, 0]);
+            let wet_img = read_view_bytes(&mut wet, &dev_wet, vi, 1);
             assert_eq!(
                 wet.bullet_fx_gpu.view_quads,
                 vec![1, 1, 1],
