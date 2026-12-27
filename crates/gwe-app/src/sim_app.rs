@@ -134,6 +134,8 @@ pub struct SimRuntime {
     shot_events_drained: u64,
     shot_fired_drained: u64,
     bullet_impact_drained: u64,
+    npc_flashes_submitted: u64,
+    npc_flashes_skipped: u64,
 }
 impl SimRuntime {
     /// Builds the world sim for `level` (`level.cform` trimesh, `level.ai` nav
@@ -185,6 +187,8 @@ impl SimRuntime {
             shot_events_drained: 0,
             shot_fired_drained: 0,
             bullet_impact_drained: 0,
+            npc_flashes_submitted: 0,
+            npc_flashes_skipped: 0,
         })
     }
 
@@ -233,6 +237,8 @@ impl SimRuntime {
                 }
             }
             if attempted > 0 {
+                self.npc_flashes_submitted += shown as u64;
+                self.npc_flashes_skipped += (attempted - shown) as u64;
                 gwe_profiler::plot("sim/shot_flashes_accepted", shown as f64);
                 gwe_profiler::plot("sim/shot_flashes_skipped", (attempted - shown) as f64);
             }
@@ -541,8 +547,9 @@ impl SimRuntime {
         ];
         let shot_events = self.sim.shot_summary();
         lines.push(format!(
-            "sim shot events: pending={} dropped={}",
-            shot_events.pending_events, shot_events.stats.events_dropped
+            "sim shot events: pending={} dropped={} | NPC flashes submitted={} skipped={}",
+            shot_events.pending_events, shot_events.stats.events_dropped,
+            self.npc_flashes_submitted, self.npc_flashes_skipped
         ));
         if let Some(phases) = &self.phase_windows {
             phases.append(&mut lines, &self.sim, self.world_epoch);
