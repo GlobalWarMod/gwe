@@ -417,7 +417,15 @@ impl SaveMenuApp {
         }
         if self.model.confirm_delete.is_some() {
             return match key {
-                UiKey::Enter | UiKey::Space => self.request_delete(),
+                UiKey::Enter | UiKey::Space => {
+                    // A focused button (Confirm / Cancel) handles the key
+                    // itself; without button focus the key confirms.
+                    if self.button_focused() {
+                        self.feed_tree_key(key)
+                    } else {
+                        self.request_delete()
+                    }
+                }
                 UiKey::Escape => self.request_close(),
                 _ => None,
             };
@@ -433,7 +441,13 @@ impl SaveMenuApp {
             }
             UiKey::Escape => self.request_close(),
             UiKey::Enter | UiKey::Space => {
-                // A focused button consumes the activation first.
+                // A focused button consumes the activation first. Whether the
+                // button returns a command or handles the key internally
+                // (Close, a refused Load, the first Delete press), one key
+                // press is one action: never fall through to the slot row.
+                if self.button_focused() {
+                    return self.feed_tree_key(key);
+                }
                 if let Some(action) = self.feed_tree_key(key) {
                     return Some(action);
                 }
@@ -444,6 +458,24 @@ impl SaveMenuApp {
                 None
             }
         }
+    }
+
+    /// `true` when the keyboard focus is on one of the four action buttons.
+    /// A focused button handles `Enter` / `Space` itself (the tree emits
+    /// `Click(button)`), so the same key press must not also activate the
+    /// selected slot row (plan 75 M1).
+    fn button_focused(&self) -> bool {
+        let Some(nodes) = self.nodes.as_ref() else {
+            return false;
+        };
+        matches!(
+            self.tree.focused(),
+            Some(id)
+                if id == nodes.save_button
+                    || id == nodes.load_button
+                    || id == nodes.delete_button
+                    || id == nodes.close_button
+        )
     }
 
     /// Sends one key to the retained tree (focus traversal / focused button
@@ -671,12 +703,17 @@ impl SaveMenuApp {
 /// Every listed slot counts as taken, including a [`SlotView::pending`] slot
 /// whose write was accepted but has not landed on disk yet (plan 62 Q1): the
 /// name is reserved until the write finishes, so two new saves cannot get the
-/// same name.
+/// same name. Names are compared ASCII case-insensitively (plan 75 M2):
+/// Windows file names ignore case, so an existing or pending `Save1` occupies
+/// `save1` too, and offering it would overwrite the same file.
 pub fn next_slot_name(views: &[SlotView]) -> String {
     let mut n = 1usize;
     loop {
         let candidate = format!("{NEW_SLOT_PREFIX}{n}");
-        if !views.iter().any(|view| view.info.slot == candidate) {
+        if !views
+            .iter()
+            .any(|view| view.info.slot.eq_ignore_ascii_case(&candidate))
+        {
             return candidate;
         }
         n += 1;

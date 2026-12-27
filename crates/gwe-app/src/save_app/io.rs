@@ -63,12 +63,49 @@ pub(super) struct PreparedSave {
     pub(super) lua_failures: usize,
 }
 
+/// Refuses a save whose slot name differs only in letter case from another
+/// existing slot file or from another pending write (plan 75 M2).
+///
+/// Windows file names ignore case, so `save1.gwesave` and `SAVE1.gwesave` are
+/// the same file: a save under the other spelling could overwrite or shadow
+/// an existing slot (or a write that was accepted a moment ago) and on a
+/// case-sensitive file system would create a second file for the same slot.
+/// The exact spelling of the slot itself is allowed (an explicit re-save).
+fn refuse_case_colliding_slot_name(store: &SaveStore, slot: &str) -> Result<(), String> {
+    if let Ok(files) = store.slot_manager().slot_files() {
+        if let Some((existing, _)) = files
+            .iter()
+            .find(|(name, _)| name != slot && name.eq_ignore_ascii_case(slot))
+        {
+            return Err(format!(
+                "slot '{slot}' collides with existing slot '{existing}': the names differ only in letter case and are the same file on Windows; use the existing spelling or another slot name"
+            ));
+        }
+    }
+    if let Some(io) = store.slot_io_opt() {
+        if let Some(pending) = io
+            .pending_slots()
+            .into_iter()
+            .find(|name| name != slot && name.eq_ignore_ascii_case(slot))
+        {
+            return Err(format!(
+                "slot '{slot}' collides with the pending write of slot '{pending}': the names differ only in letter case and are the same file on Windows; wait for that write or use its spelling"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Captures the live state and encodes the container exactly once.
 pub(super) fn prepare_save(
     store: &mut SaveStore,
     slot: &str,
     inputs: &SaveInputs<'_>,
 ) -> Result<PreparedSave, String> {
+    // Plan 75 M2: a name that differs only in letter case from an existing
+    // slot file or from a pending write of another spelling is refused
+    // BEFORE any snapshot work or queue submission.
+    refuse_case_colliding_slot_name(store, slot)?;
     let t_build = Instant::now();
     let (file, lua_failures) = build_save_file(store, slot, inputs)?;
     let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;

@@ -400,3 +400,69 @@ fn menu_refresh_reads_each_slot_once_for_1_10_and_100_slots() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_slot_name_that_differs_only_in_letter_case_is_refused(/* plan 75 M2 */) {
+    // Windows file names ignore case: `save1.gwesave` and `SAVE1.gwesave` are
+    // the same file. Before the fix `next_slot_name` offered `save1` next to
+    // an existing `Save1`, and a save under the other spelling could overwrite
+    // an existing slot or a write that was still pending.
+    let root = fake_level_root("q1-case");
+    let cvars = cvars_app::new_registry();
+    let ins = inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    save_to_slot(&mut store, "save1", &ins).expect("save save1");
+    let before = store.slot_manager().load_bytes("save1").expect("bytes");
+    // Existing `save1`: saving to `SAVE1` is refused with a readable error and
+    // no write is queued; the existing file is untouched.
+    let error = submit_save(&mut store, "SAVE1", &ins, SaveKind::Mandatory)
+        .expect_err("a name that differs only in case from an existing slot is refused");
+    let text = error.to_string();
+    assert!(
+        text.contains("SAVE1") && text.contains("save1"),
+        "error names both spellings: {text}"
+    );
+    assert_eq!(store.pending_saves_for("SAVE1"), 0, "no write was queued");
+    assert_eq!(
+        store.slot_manager().load_bytes("save1").unwrap(),
+        before,
+        "the existing slot file is untouched"
+    );
+    // A shared prefix is not a collision: `save10` is a different slot.
+    let job = submit_save(&mut store, "save10", &ins, SaveKind::Mandatory).expect("save10");
+    assert!(job.wait(&store).is_ok());
+    assert!(store.slot_manager().exists("save10").unwrap());
+    // Pending write of `save2`: another spelling `SAVE2` is refused too, so
+    // the two spellings never create two files (or race on one).
+    store.slot_io().set_hooks(slow(150));
+    set_weather(&cvars, "weather_pending", "7");
+    let pending =
+        submit_save(&mut store, "save2", &ins, SaveKind::Mandatory).expect("pending save2");
+    assert_eq!(store.pending_saves_for("save2"), 1);
+    let error = submit_save(&mut store, "SAVE2", &ins, SaveKind::Mandatory)
+        .expect_err("a name that differs only in case from a pending write is refused");
+    let text = error.to_string();
+    assert!(
+        text.contains("SAVE2") && text.contains("save2"),
+        "error names both spellings: {text}"
+    );
+    assert!(pending.wait(&store).is_ok());
+    store.flush_saves();
+    let files: Vec<String> = store
+        .slot_manager()
+        .slot_files()
+        .expect("slot files")
+        .into_iter()
+        .map(|(slot, _)| slot)
+        .collect();
+    let save2_files = files
+        .iter()
+        .filter(|slot| slot.eq_ignore_ascii_case("save2"))
+        .count();
+    assert_eq!(save2_files, 1, "exactly one save2 file: {files:?}");
+    // The exact spelling of an existing slot still overwrites it (explicit
+    // re-save of the row the user selected).
+    let job = submit_save(&mut store, "save1", &ins, SaveKind::Mandatory).expect("re-save save1");
+    assert!(job.wait(&store).is_ok());
+    let _ = std::fs::remove_dir_all(&root);
+}

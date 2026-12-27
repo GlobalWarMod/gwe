@@ -3786,6 +3786,56 @@ struct WindowedState {
     /// transitions, weather visuals and hourly-cycle texture/cloud reloads.
     weather: weather_app::WeatherRuntime,
 }
+
+/// Host panels that can block gameplay input in the live windowed state
+/// (plan 75 M3): the console, the HUD inventory panel and the dialogue panel.
+fn host_panels(st: &WindowedState) -> ui_router::HostPanels {
+    ui_router::HostPanels {
+        console: st.console.visible(),
+        hud_inventory: st
+            .ui_lua
+            .as_ref()
+            .and_then(|ui| ui.hud())
+            .is_some_and(|hud| hud.is_inventory_open()),
+        dialog: st
+            .ui_lua
+            .as_ref()
+            .and_then(|ui| ui.dialog())
+            .is_some_and(|dialog| dialog.is_open()),
+    }
+}
+
+/// Feeds one gameplay input event into the action state unless an open host
+/// panel blocks gameplay input (plan 75 M3). Returns `true` when the event
+/// reached the action state; the blocking panel gets it through its own
+/// handler and the weapon / player never see it.
+fn feed_gameplay_input(
+    input: &mut PlayInput,
+    panels: ui_router::HostPanels,
+    event: &InputEvent,
+) -> bool {
+    if panels.blocks_gameplay() {
+        return false;
+    }
+    input.set_context(Context::Gameplay);
+    input.feed(event);
+    true
+}
+
+/// Weapon input of the frame (`--weapon`): the `Fire` / `Reload` edges of
+/// this frame, nothing while a host panel blocks gameplay input (plan 75 M3).
+fn frame_weapon_input(
+    input: &PlayInput,
+    playing: bool,
+    paused: bool,
+    blocked: bool,
+) -> weapon_app::WeaponInput {
+    weapon_app::WeaponInput {
+        fire: playing && !paused && !blocked && input.just_pressed(ActionId::Fire),
+        reload: playing && !paused && !blocked && input.just_pressed(ActionId::Reload),
+    }
+}
+
 impl Drop for WindowedState {
     fn drop(&mut self) {
         // Plan 62 §4 T3: closing the window closes its world; the session
@@ -4696,6 +4746,9 @@ fn run_windowed(
                             }
                         }
                     }
+                    let panels = state
+                        .as_ref()
+                        .map_or(ui_router::HostPanels::default(), host_panels);
                     let (playing, captured) = state.as_ref().map_or((false, false), |st| {
                         (cfg.play && st.player.is_some(), st.input.captured)
                     });
@@ -4718,8 +4771,16 @@ fn run_windowed(
                         };
                     };
                     st.input.set_context(context);
-                    st.input.feed(&event);
                     if context == Context::Gameplay {
+                        // Plan 75 M3: an open host panel (HUD inventory,
+                        // dialogue, console) owns the keyboard. The panel's
+                        // own keys were delivered above; any other key is
+                        // dropped here so Fire / Reload / Use / movement and
+                        // quick save / load never fire behind it.
+                        if !feed_gameplay_input(&mut st.input, panels, &event) {
+                            st.input.end_frame();
+                            return Flow::Continue;
+                        }
                         // Quick save / load (F5 / F9) are read once per frame at the
                         // frame boundary (plan 67 Q4): `just_pressed` stays set until
                         // `end_frame`, so checking it here per key event fired again
@@ -4733,6 +4794,14 @@ fn run_windowed(
                             wref.set_cursor_capture(false);
                             log::info!("play: paused (cursor released); Escape again exits");
                         }
+                        return Flow::Continue;
+                    }
+                    st.input.feed(&event);
+                    if panels.blocks_gameplay() {
+                        // Plan 75 M3: the open HUD inventory / dialogue panel
+                        // is the top blocking layer in the menu context too:
+                        // no key reaches the Lua screen or player input.
+                        st.input.end_frame();
                         return Flow::Continue;
                     }
                     // Menu context: one ordering — the Lua UI screen (modal &
@@ -4862,16 +4931,44 @@ fn run_windowed(
                             return Flow::Continue;
                         }
                     }
+                    let panels = state
+                        .as_ref()
+                        .map_or(ui_router::HostPanels::default(), host_panels);
+                    let captured_gameplay = state.as_ref().map_or(false, |st| {
+                        cfg.play && st.player.is_some() && st.input.captured
+                    });
+                    // Plan 75 M3: while a host panel (HUD inventory, dialogue)
+                    // is open, a captured game must not receive mouse buttons:
+                    // the panel owns the pointer, the button is delivered to
+                    // it and never to the weapon / player.
+                    if captured_gameplay && panels.blocks_gameplay() {
+                        if let Some(st) = state.as_mut() {
+                            let (w, h) = st.renderer.primary_size();
+                            let viewport = [w.max(1) as f32, h.max(1) as f32];
+                            if let (Some(ui_button), Some(ui)) = (ui_button, st.ui_lua.as_mut()) {
+                                let event = if pressed {
+                                    UiEvent::PointerDown { button: ui_button }
+                                } else {
+                                    UiEvent::PointerUp { button: ui_button }
+                                };
+                                let _ = ui.send_dialog_event(viewport, event)
+                                    || ui.send_hud_event(viewport, event);
+                            }
+                            st.input.end_frame();
+                            wref.request_redraw();
+                            return Flow::Continue;
+                        }
+                    }
                     let lua_menu = state
                         .as_ref()
                         .map_or(false, |st| st.ui_lua.is_some() && !st.input.captured);
                     if !lua_menu {
                         // Captured in game: mouse buttons are Fire / Aim actions.
+                        // Plan 75 M3: never behind an open host panel.
                         if let Some(st) = state.as_mut() {
                             if cfg.play && st.player.is_some() && st.input.captured {
                                 let event = InputEvent::MouseButton { button, pressed };
-                                st.input.set_context(Context::Gameplay);
-                                st.input.feed(&event);
+                                feed_gameplay_input(&mut st.input, panels, &event);
                             }
                         }
                     }
@@ -4964,9 +5061,15 @@ fn run_windowed(
                     Flow::Continue
                 }
                 PlatformEvent::Input(InputEvent::MouseDelta { dx, dy }) => {
+                    // Plan 75 M3: an open host panel (HUD inventory / dialogue)
+                    // owns the pointer: the mouse does not turn the camera
+                    // behind it.
+                    let blocked = state
+                        .as_ref()
+                        .map_or(false, |st| host_panels(st).blocks_gameplay());
                     if cfg.free_cam {
                         if let Some(st) = state.as_mut() {
-                            if st.input.captured && !st.input.paused {
+                            if st.input.captured && !st.input.paused && !blocked {
                                 if let Some(fc) = st.free_cam.as_mut() {
                                     fc.look(dx as f32, dy as f32);
                                 }
@@ -4975,7 +5078,7 @@ fn run_windowed(
                     }
                     if cfg.play {
                         if let Some(st) = state.as_mut() {
-                            if st.input.captured && !st.input.paused {
+                            if st.input.captured && !st.input.paused && !blocked {
                                 if let Some(pl) = st.player.as_mut() {
                                     pl.controller.look(dx as f32, dy as f32);
                                 }
@@ -5132,6 +5235,11 @@ fn run_windowed(
                         playing && (st.input.paused || !st.input.captured)
                     };
                     attempt.attempt.paused = paused;
+                    // Plan 75 M3: an open host panel (HUD inventory, dialogue,
+                    // console) blocks every gameplay control of the frame:
+                    // movement, pickup, weapon fire / reload, aim and crouch
+                    // stay neutral behind it.
+                    let controls_blocked = host_panels(st).blocks_gameplay();
                     // Network session poll (wave 21C): non-blocking socket drain +
                     // app handshake / ping-pong / status; a fatal error ends the run.
                     if let Some(session) = st.net.as_mut() {
@@ -5226,6 +5334,10 @@ fn run_windowed(
                             ui.has_open_modal()
                                 || ui.save_menu_open()
                                 || ui.dialog().map_or(false, |d| d.is_open())
+                                // Plan 75 M3: the open HUD inventory is a
+                                // blocking panel too: no quick save / load
+                                // behind it.
+                                || ui.hud().map_or(false, |h| h.is_inventory_open())
                         });
                         if quick_actions_allowed(
                             cfg.play && st.player.is_some(),
@@ -5262,9 +5374,14 @@ fn run_windowed(
                     // frame rate); the render camera interpolates between the last
                     // two physics positions with the clock's alpha.
                     if playing {
-                        // `--net-auto-move` drives a deterministic synthetic walk/jump input.
+                        // `--net-auto-move` drives a deterministic synthetic
+                        // walk/jump input. Plan 75 M3: an open host panel
+                        // (HUD inventory / dialogue / console) neutralises the
+                        // player controls of the frame.
                         let input = if cfg.net_auto_move {
                             net_auto_input(st.frames_done + 1)
+                        } else if controls_blocked {
+                            player::PlayerInput::default()
                         } else {
                             st.input.input()
                         };
@@ -5292,7 +5409,7 @@ fn run_windowed(
                     // 1b) pickup (`Interact` / E): nearest world item within
                     // reach in front of the player; hides its static visuals
                     // in the culler and dispatches `item_picked` to Lua.
-                    if !paused && playing && st.input.just_pressed(ActionId::Interact) {
+                    if !paused && playing && !controls_blocked && st.input.just_pressed(ActionId::Interact) {
                         // The reach is verified against the player's physics world
                         // (plan 55 B5): a wall or closed door between the eye and the
                         // item rejects the pick; characters are ignored.
@@ -5367,10 +5484,10 @@ fn run_windowed(
                     // clears `just_pressed`. Single shot per press on
                     // `Action::Fire`, reload on `Action::Reload`; without
                     // `--weapon` the flags are simply unused.
-                    let weapon_input = weapon_app::WeaponInput {
-                        fire: playing && !paused && st.input.just_pressed(ActionId::Fire),
-                        reload: playing && !paused && st.input.just_pressed(ActionId::Reload),
-                    };
+                    // Plan 75 M3: `frame_weapon_input` keeps `fire` / `reload`
+                    // false while an open host panel (HUD inventory / dialogue)
+                    // blocks gameplay input: the weapon never sees the edge.
+                    let weapon_input = frame_weapon_input(&st.input, playing, paused, controls_blocked);
                     // Consume this frame's edge flags (jump / UI keys).
                     st.input.end_frame();
                     // 1c) World simulation (plan 62 §4 T1): the world clock is the
@@ -5645,7 +5762,8 @@ fn run_windowed(
                     // camera through the `dot` bone + additive glow at the hit;
                     // without the flag `laser_enabled()` is false (zero work).
                     if let Some(vm) = st.viewmodel.as_mut() {
-                        let aiming = !paused && st.input.held(ActionId::Aim);
+                        // Plan 75 M3: no aim behind an open host panel.
+                        let aiming = !paused && !controls_blocked && st.input.held(ActionId::Aim);
                         vm.update(&mut st.renderer, aiming, dt);
                         if vm.laser_enabled() {
                             let world = laser_world(st.sim.as_ref(), st.player.as_ref());
@@ -5727,7 +5845,8 @@ fn run_windowed(
                     // are final and before `renderer.frame`. Disabled
                     // (`--body-rig` absent) = `None`, no HUD API calls at all.
                     if let Some(b) = st.body.as_mut() {
-                        let crouch = !paused && st.input.held(ActionId::Crouch);
+                        // Plan 75 M3: no crouch change behind an open host panel.
+                        let crouch = !paused && !controls_blocked && st.input.held(ActionId::Crouch);
                         let input = st
                             .player
                             .as_ref()
@@ -6124,6 +6243,25 @@ fn run_windowed(
                                 &mut store,
                                 &cvars_for_handler,
                             );
+                            st.input.end_frame();
+                            wref.request_redraw();
+                            return Flow::Continue;
+                        }
+                        // Plan 75 M3: an open host panel (HUD inventory,
+                        // dialogue) owns the wheel: it scrolls the panel and
+                        // never reaches the weapon / gameplay or the free
+                        // camera speed.
+                        if host_panels(st).blocks_gameplay() {
+                            let dy = (delta_y as f32) * WHEEL_DP_PER_NOTCH;
+                            if dy.is_finite() && dy != 0.0 {
+                                let (w, h) = st.renderer.primary_size();
+                                let viewport = [w.max(1) as f32, h.max(1) as f32];
+                                if let Some(ui) = st.ui_lua.as_mut() {
+                                    let event = UiEvent::Wheel { delta_y: dy };
+                                    let _ = ui.send_dialog_event(viewport, event)
+                                        || ui.send_hud_event(viewport, event);
+                                }
+                            }
                             st.input.end_frame();
                             wref.request_redraw();
                             return Flow::Continue;
@@ -9527,5 +9665,123 @@ mod tests {
         assert_eq!(host.live, 42);
         assert_eq!(host.slot, Some(42));
         assert_eq!(host.calls, vec!["save:1", "load:1", "save:42", "load:42"]);
+    }
+
+    /// Plan 75 M3: an open HUD inventory panel blocks gameplay input.
+    #[test]
+    fn open_hud_inventory_blocks_weapon_and_gameplay_input_until_closed() {
+        use ui_router::HostPanels;
+        let open = HostPanels {
+            console: false,
+            hud_inventory: true,
+            dialog: false,
+        };
+        let closed = HostPanels::default();
+        let mut input = quick_input(gwe_input::BindingMap::defaults());
+        // Reproduction of the pre-fix path: a captured LMB press fed straight
+        // into the action state (main.rs used to do this while the HUD
+        // inventory panel was open) makes the weapon fire in the same frame.
+        let mut direct = quick_input(gwe_input::BindingMap::defaults());
+        direct.set_context(Context::Gameplay);
+        direct.feed(&InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        assert!(
+            frame_weapon_input(&direct, true, false, false).fire,
+            "the ungated path reaches the weapon (the bug)"
+        );
+        // Inventory open: Fire (LMB), Reload (R), Interact (E), move (W) and
+        // the wheel never reach the action state or the weapon.
+        assert!(!feed_gameplay_input(
+            &mut input,
+            open,
+            &InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            }
+        ));
+        assert!(!feed_gameplay_input(
+            &mut input,
+            open,
+            &quick_key(Key::KeyR, true, false)
+        ));
+        assert!(!feed_gameplay_input(
+            &mut input,
+            open,
+            &quick_key(Key::KeyE, true, false)
+        ));
+        assert!(!feed_gameplay_input(
+            &mut input,
+            open,
+            &quick_key(Key::KeyW, true, false)
+        ));
+        assert!(!feed_gameplay_input(
+            &mut input,
+            open,
+            &InputEvent::MouseWheel { delta_y: 1.0 }
+        ));
+        assert!(!input.just_pressed(ActionId::Fire));
+        assert!(!input.just_pressed(ActionId::Reload));
+        assert!(!input.just_pressed(ActionId::Interact));
+        assert!(!input.held(ActionId::MoveForward));
+        assert_eq!(
+            frame_weapon_input(&input, true, false, open.blocks_gameplay()),
+            weapon_app::WeaponInput::default(),
+            "the weapon gets no Fire / Reload edge while the panel is open"
+        );
+        assert_eq!(input.input(), player::PlayerInput::default());
+        input.end_frame();
+        // Inventory closed: the same events reach the game again and the
+        // weapon sees exactly one Fire / Reload edge per press.
+        assert!(feed_gameplay_input(
+            &mut input,
+            closed,
+            &InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            }
+        ));
+        let fire = frame_weapon_input(&input, true, false, closed.blocks_gameplay());
+        assert!(fire.fire && !fire.reload);
+        input.end_frame();
+        assert!(feed_gameplay_input(
+            &mut input,
+            closed,
+            &quick_key(Key::KeyR, true, false)
+        ));
+        let reload = frame_weapon_input(&input, true, false, closed.blocks_gameplay());
+        assert!(reload.reload && !reload.fire);
+        input.end_frame();
+        assert!(feed_gameplay_input(
+            &mut input,
+            closed,
+            &quick_key(Key::KeyW, true, false)
+        ));
+        assert_eq!(input.input().forward, 1.0, "movement works after closing");
+        // The gate itself: any of the host panels blocks gameplay input, the
+        // default (nothing open) does not.
+        assert!(!HostPanels::default().blocks_gameplay());
+        for panels in [
+            HostPanels {
+                console: true,
+                ..HostPanels::default()
+            },
+            HostPanels {
+                hud_inventory: true,
+                ..HostPanels::default()
+            },
+            HostPanels {
+                dialog: true,
+                ..HostPanels::default()
+            },
+        ] {
+            assert!(panels.blocks_gameplay());
+            assert!(!feed_gameplay_input(
+                &mut input,
+                panels,
+                &quick_key(Key::KeyR, true, false)
+            ));
+        }
     }
 }
