@@ -218,6 +218,57 @@ pub(crate) enum Target {
     Ambiguous(Vec<usize>),
 }
 
+/// Unified admission outcome of discovery + resolution (plan 82 §3 A1).
+///
+/// Single source of truth for reports (text/JSON), process exit codes and
+/// lock publication: a working lock is only published and accepted when
+/// `is_ok()` is true, i.e. there are no error diagnostics of discovery or
+/// resolution and no failed addon.
+#[derive(Clone, Debug)]
+pub struct Admission {
+    /// All diagnostics in report order: discovery-level, per-candidate
+    /// (prefixed with `addon.<label>.`) and resolution diagnostics.
+    pub diagnostics: Vec<Diagnostic>,
+    /// Number of error diagnostics.
+    pub errors: usize,
+    /// Number of warning diagnostics.
+    pub warnings: usize,
+    /// True when at least one addon is in the `failed` state.
+    pub resolution_failed: bool,
+}
+
+impl Admission {
+    /// Evaluate the unified admission outcome for a discovery and resolution.
+    pub fn evaluate(discovery: &Discovery, resolution: &Resolution) -> Self {
+        let mut diagnostics = discovery.diagnostics.clone();
+        for candidate in &discovery.candidates {
+            let label = candidate.label().to_string();
+            for diag in &candidate.diagnostics {
+                let mut d = diag.clone();
+                d.path = format!("addon.{label}.{}", d.path);
+                diagnostics.push(d);
+            }
+        }
+        diagnostics.extend(resolution.diagnostics.clone());
+        let errors = diagnostics.iter().filter(|d| d.is_error()).count();
+        let warnings = diagnostics.iter().filter(|d| d.is_warning()).count();
+        let resolution_failed = resolution.has_failures();
+        Self {
+            diagnostics,
+            errors,
+            warnings,
+            resolution_failed,
+        }
+    }
+
+    /// True when discovery and resolution succeeded: no error diagnostics and
+    /// no failed addon. Warnings, disabled addons and skipped duplicates do
+    /// not block admission.
+    pub fn is_ok(&self) -> bool {
+        self.errors == 0 && !self.resolution_failed
+    }
+}
+
 /// Resolve dependencies and load order from a discovery result.
 pub fn resolve(discovery: &Discovery) -> Resolution {
     let n = discovery.candidates.len();

@@ -20,8 +20,8 @@ use std::process::ExitCode;
 
 use gwe_addon::{
     content_hash_dir, discover, import_xray, resolve, validate_package, verify_lock, write_lock,
-    AddonState, Diagnostic, Discovery, DiscoveryOptions, ImportOptions, ImportReport, LockError,
-    LockVerification, Profile, Resolution, ValidateOptions,
+    AddonState, Admission, Diagnostic, Discovery, DiscoveryOptions, ImportOptions, ImportReport,
+    LockError, LockVerification, Profile, Resolution, ValidateOptions,
 };
 
 use json::{
@@ -264,24 +264,11 @@ fn load_profile_and_resolve(args: &Args) -> Result<Loaded, CliError> {
     })
 }
 
-fn all_diagnostics(discovery: &Discovery, resolution: &Resolution) -> Vec<Diagnostic> {
-    let mut out = discovery.diagnostics.clone();
-    for candidate in &discovery.candidates {
-        let label = candidate.label().to_string();
-        for diag in &candidate.diagnostics {
-            let mut d = diag.clone();
-            d.path = format!("addon.{label}.{}", d.path);
-            out.push(d);
-        }
-    }
-    out.extend(resolution.diagnostics.clone());
-    out
-}
-
 fn print_resolution_text(
     profile_path: &Path,
-    discovery: &Discovery,
     resolution: &Resolution,
+    admission: &Admission,
+    lock_requested: Option<&Path>,
     lock_written: Option<&Path>,
 ) {
     println!("profile: {}", profile_path.display());
@@ -357,66 +344,74 @@ fn print_resolution_text(
             println!("  {}", conflict.message);
         }
     }
-    let diags = all_diagnostics(discovery, resolution);
-    print_diagnostics(&diags);
+    print_diagnostics(&admission.diagnostics);
     if let Some(lock) = lock_written {
         println!("lock: {}", lock.display());
+    } else if let Some(lock) = lock_requested {
+        println!(
+            "lock: {} (not written: discovery/resolution failed)",
+            lock.display()
+        );
     }
     println!(
         "status: {} ({} error(s), {} warning(s))",
-        if resolution.has_failures() {
-            "FAILED"
-        } else {
-            "OK"
-        },
-        diags.iter().filter(|d| d.is_error()).count(),
-        diags.iter().filter(|d| d.is_warning()).count()
+        if admission.is_ok() { "OK" } else { "FAILED" },
+        admission.errors,
+        admission.warnings
     );
 }
 
 fn cmd_resolve(args: &Args) -> Result<u8, CliError> {
     let loaded = load_profile_and_resolve(args)?;
+    let admission = Admission::evaluate(&loaded.discovery, &loaded.resolution);
     let mut lock_written: Option<PathBuf> = None;
     if let Some(out) = &args.out {
-        write_lock(out, &loaded.resolution).map_err(|err| match err {
-            LockError::Io { path, source } => io_error(&path, source),
-            other => CliError::Message {
-                code: 2,
-                message: other.to_string(),
-            },
-        })?;
-        lock_written = Some(out.clone());
+        // A working lock is published only when discovery and resolution
+        // succeeded (plan 82 §3 A1); the old lock stays byte-for-byte intact
+        // otherwise.
+        if admission.is_ok() {
+            write_lock(out, &loaded.resolution).map_err(|err| match err {
+                LockError::Io { path, source } => io_error(&path, source),
+                other => CliError::Message {
+                    code: 1,
+                    message: other.to_string(),
+                },
+            })?;
+            lock_written = Some(out.clone());
+        }
     }
     if args.json {
         println!(
             "{}",
             resolve_json(
                 &loaded.profile_path,
-                &loaded.discovery,
                 &loaded.resolution,
+                &admission,
                 lock_written.as_deref()
             )
         );
     } else {
         print_resolution_text(
             &loaded.profile_path,
-            &loaded.discovery,
             &loaded.resolution,
+            &admission,
+            args.out.as_deref(),
             lock_written.as_deref(),
         );
     }
-    Ok(if loaded.resolution.has_failures() { 1 } else { 0 })
+    Ok(if admission.is_ok() { 0 } else { 1 })
 }
 
 fn cmd_graph(args: &Args) -> Result<u8, CliError> {
     let loaded = load_profile_and_resolve(args)?;
+    let admission = Admission::evaluate(&loaded.discovery, &loaded.resolution);
     if args.json {
         println!(
             "{}",
             resolve_json(
                 &loaded.profile_path,
-                &loaded.discovery,
                 &loaded.resolution,
+                &admission,
                 None
             )
         );
@@ -479,11 +474,12 @@ fn cmd_graph(args: &Args) -> Result<u8, CliError> {
             println!("inactive: {line}");
         }
     }
-    Ok(if loaded.resolution.has_failures() { 1 } else { 0 })
+    Ok(if admission.is_ok() { 0 } else { 1 })
 }
 
 fn cmd_verify_lock(args: &Args) -> Result<u8, CliError> {
     let loaded = load_profile_and_resolve(args)?;
+    let admission = Admission::evaluate(&loaded.discovery, &loaded.resolution);
     let lock_arg = args
         .positional
         .get(1)
@@ -495,35 +491,38 @@ fn cmd_verify_lock(args: &Args) -> Result<u8, CliError> {
             code: 2,
             message: err.to_string(),
         },
-        LockError::Invalid { .. } => CliError::Message {
+        LockError::Invalid { .. } | LockError::ResolutionFailed { .. } => CliError::Message {
             code: 1,
             message: err.to_string(),
         },
     })?;
-    let ok = verification.is_ok();
+    // Verification succeeds only when the lock matches AND discovery/resolution
+    // reported no errors (plan 82 §3 A1).
+    let ok = verification.is_ok() && admission.is_ok();
     if args.json {
-        let base = verification_json(&verification);
-        let mut out = base.trim_end_matches('}').to_string();
-        out.push_str(&format!(
-            ",\"diagnostics\":{}}}",
-            diagnostics_json(&all_diagnostics(&loaded.discovery, &loaded.resolution))
-        ));
-        println!("{out}");
+        println!(
+            "{}",
+            verification_json(&verification, ok, &admission.diagnostics)
+        );
     } else {
         println!("lock: {}", lock_path.display());
-        print_verification(&verification);
+        print_diagnostics(&admission.diagnostics);
+        print_verification(&verification, admission.is_ok());
     }
     Ok(if ok { 0 } else { 1 })
 }
 
-fn print_verification(v: &LockVerification) {
-    if v.is_ok() {
+fn print_verification(v: &LockVerification, admission_ok: bool) {
+    for diff in &v.diffs {
+        println!("DIFF: {diff}");
+    }
+    if v.is_ok() && admission_ok {
         println!("OK: lock matches the resolution");
     } else {
-        for diff in &v.diffs {
-            println!("DIFF: {diff}");
-        }
         println!("FAILED: {} difference(s)", v.len());
+        if !admission_ok {
+            println!("FAILED: discovery/resolution reported errors; the lock is not accepted");
+        }
     }
 }
 

@@ -482,11 +482,19 @@ pub(super) fn parse_integrity(v: &mut Validator, table: &Table) -> Option<Integr
     );
     let mut integrity = IntegritySection::default();
     if let Some(algorithm) = v.opt_string(section, "algorithm", "integrity") {
-        if !matches!(algorithm.as_str(), "sha256" | "blake3") {
+        if algorithm != "sha256" {
+            // Only SHA-256 is implemented (`sha256.rs`). Known-but-unsupported
+            // names (e.g. blake3) and unknown names are diagnosed explicitly
+            // instead of silently accepting a hash that is never verified.
+            let reason = if algorithm == "blake3" {
+                "unsupported integrity algorithm 'blake3' (reserved, not implemented; supported: sha256)"
+            } else {
+                "unknown integrity algorithm"
+            };
             v.warning(
                 codes::INTEGRITY_ALGORITHM,
                 "integrity.algorithm",
-                format!("unknown integrity algorithm '{algorithm}' (known: sha256, blake3)"),
+                format!("{reason}: '{algorithm}' — content_hash is not verified (supported: sha256)"),
             );
         }
         integrity.algorithm = algorithm;
@@ -494,7 +502,7 @@ pub(super) fn parse_integrity(v: &mut Validator, table: &Table) -> Option<Integr
     if let Some(hash) = v.opt_string(section, "content_hash", "integrity") {
         if !hash.is_empty() {
             let expected = match integrity.algorithm.as_str() {
-                "sha256" | "blake3" => Some(64usize),
+                "sha256" => Some(64usize),
                 _ => None,
             };
             let is_hex = hash.bytes().all(|b| b.is_ascii_hexdigit());

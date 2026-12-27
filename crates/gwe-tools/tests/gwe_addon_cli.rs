@@ -390,3 +390,131 @@ fn hash_and_import_xray_cli_outputs() {
     assert!(stderr(&bad).contains("not a legacy addon"));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn failed_resolve_keeps_lock_and_verify_lock_reports_admission_errors() {
+    let dir = temp_dir("a1_admission");
+    let lock = dir.join("demo.lock");
+    let default_profile = fixture("profiles/default.toml");
+    let cycle_profile = fixture("profiles/cycle.toml");
+
+    // Baseline: a working lock for the clean profile.
+    let good = run(&[
+        "resolve",
+        path_str(&default_profile),
+        "--out",
+        path_str(&lock),
+        "--json",
+    ]);
+    assert_eq!(good.status.code(), Some(0), "{}", stderr(&good));
+    let good_json = stdout(&good);
+    assert!(good_json.contains("\"ok\":true"), "{good_json}");
+    let baseline = fs::read(&lock).unwrap();
+    assert!(baseline.len() > 100, "lock must contain the resolved addons");
+
+    // 1) Resolution error must not clobber the working lock.
+    let cycle_json = run(&[
+        "resolve",
+        path_str(&cycle_profile),
+        "--out",
+        path_str(&lock),
+        "--json",
+    ]);
+    assert_eq!(cycle_json.status.code(), Some(1));
+    let cj = stdout(&cycle_json);
+    assert!(cj.contains("\"ok\":false"), "{cj}");
+    assert!(cj.contains("\"lock\":null"), "{cj}");
+    assert!(cj.contains("E_RESOLVE_CYCLE"), "{cj}");
+    assert_eq!(
+        fs::read(&lock).unwrap(),
+        baseline,
+        "failed resolve must keep the old lock byte-for-byte"
+    );
+
+    let cycle_text = run(&[
+        "resolve",
+        path_str(&cycle_profile),
+        "--out",
+        path_str(&lock),
+    ]);
+    assert_eq!(cycle_text.status.code(), Some(1));
+    let ct = stdout(&cycle_text);
+    assert!(ct.contains("status: FAILED"), "{ct}");
+    assert!(ct.contains("(not written"), "{ct}");
+    assert_eq!(fs::read(&lock).unwrap(), baseline);
+
+    // 2) verify-lock must fail when discovery/resolution reports errors.
+    let verify_cycle = run(&[
+        "verify-lock",
+        path_str(&cycle_profile),
+        path_str(&lock),
+        "--json",
+    ]);
+    assert_eq!(verify_cycle.status.code(), Some(1), "{}", stdout(&verify_cycle));
+    let vc = stdout(&verify_cycle);
+    assert!(vc.contains("\"ok\":false"), "{vc}");
+    assert!(vc.contains("E_RESOLVE_CYCLE"), "{vc}");
+    let verify_cycle_text = run(&["verify-lock", path_str(&cycle_profile), path_str(&lock)]);
+    assert_eq!(verify_cycle_text.status.code(), Some(1));
+    let vct = stdout(&verify_cycle_text);
+    assert!(vct.contains("FAILED"), "{vct}");
+    assert!(vct.contains("E_RESOLVE_CYCLE"), "{vct}");
+
+    // 3) Missing --addon-dir (ADDON_DIR_MISSING) participates in the outcome:
+    //    resolve fails and does not write the lock.
+    let missing_dir = dir.join("no_such_addon_dir");
+    let missing = run(&[
+        "resolve",
+        path_str(&default_profile),
+        "--addon-dir",
+        path_str(&missing_dir),
+        "--out",
+        path_str(&lock),
+        "--json",
+    ]);
+    assert_eq!(missing.status.code(), Some(1), "{}", stdout(&missing));
+    let mj = stdout(&missing);
+    assert!(mj.contains("\"ok\":false"), "{mj}");
+    assert!(mj.contains("E_ADDON_DIR_MISSING"), "{mj}");
+    assert_eq!(fs::read(&lock).unwrap(), baseline);
+
+    // verify-lock: diffs are empty, but the discovery error still fails it.
+    let verify_missing = run(&[
+        "verify-lock",
+        path_str(&default_profile),
+        path_str(&lock),
+        "--addon-dir",
+        path_str(&missing_dir),
+        "--json",
+    ]);
+    assert_eq!(verify_missing.status.code(), Some(1), "{}", stdout(&verify_missing));
+    let vm = stdout(&verify_missing);
+    assert!(vm.contains("\"ok\":false"), "{vm}");
+    assert!(vm.contains("\"diffs\":[]"), "{vm}");
+    assert!(vm.contains("E_ADDON_DIR_MISSING"), "{vm}");
+    let verify_missing_text = run(&[
+        "verify-lock",
+        path_str(&default_profile),
+        path_str(&lock),
+        "--addon-dir",
+        path_str(&missing_dir),
+    ]);
+    assert_eq!(verify_missing_text.status.code(), Some(1));
+    let vmt = stdout(&verify_missing_text);
+    assert!(vmt.contains("E_ADDON_DIR_MISSING"), "{vmt}");
+    assert!(vmt.contains("FAILED"), "{vmt}");
+
+    // Clean lock still verifies with exit code 0.
+    let clean = run(&["verify-lock", path_str(&default_profile), path_str(&lock)]);
+    assert_eq!(clean.status.code(), Some(0), "{}", stdout(&clean));
+    assert!(stdout(&clean).contains("OK: lock matches the resolution"));
+
+    // No temporary lock files are left next to the lock.
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["demo.lock".to_string()]);
+    let _ = fs::remove_dir_all(&dir);
+}
