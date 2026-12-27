@@ -11,7 +11,7 @@
 // `-1..1`, `y` `0` tail .. `1` head; billboards: both `-1..1`), `color.rgba`
 // (`rgb` tint, `a` = faded intensity; laser dot: `a` = emissive intensity),
 // `misc.xy` (`x` = kind `0` tracer / `1` muzzle flash / `2` impact / `3`
-// laser dot, `y` = impact variant `0` dust puff / `1` sparks).
+// laser dot, `y` = tracer variant `0` ribbon / `1` head or impact variant `0` dust puff / `1` sparks).
 struct BulletFxUniform {
     view_proj: mat4x4<f32>,
     params: vec4<f32>,
@@ -46,6 +46,11 @@ fn fs_main(in: BulletFxOut) -> @location(0) vec4<f32> {
     var a: f32;
     var rgb: vec3<f32> = in.color.rgb;
     if (in.misc.x < 0.5) {
+        if (in.misc.y > 0.5) {
+            // End-on tracer: soft circular head instead of a collapsed ribbon.
+            let core = 1.0 - smoothstep(0.0, 1.0, length(in.uv));
+            return vec4<f32>(rgb * core * in.color.a, core * in.color.a);
+        }
         // Tracer ribbon: hot core across the width, slightly brighter head.
         let across = clamp(1.0 - abs(in.uv.x), 0.0, 1.0);
         let core = pow(across, 2.0);

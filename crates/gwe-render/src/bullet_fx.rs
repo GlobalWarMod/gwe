@@ -823,6 +823,23 @@ pub fn build_bullet_fx_vertices(
         if length(sub(head, tail)) <= 1e-4 {
             continue;
         }
+        // Compare the apparent trail length with its width at the head.
+        // Project onto the plane through the head facing the eye. This
+        // ratio is independent of viewport resolution and vertical FOV.
+        let eye_tail = sub(tail, cam_pos);
+        let (axis, depth) = segment(cam_pos, head);
+        let tail_depth = eye_tail[0] * axis[0] + eye_tail[1] * axis[1] + eye_tail[2] * axis[2];
+        if depth > t.width && tail_depth >= 0.0
+            && length(cross(eye_tail, axis)) * depth <= t.width * tail_depth
+        {
+            // One soft spot at the real head depth, never an extra quad.
+            push_billboard(
+                out, head, billboard_axes(head, cam_pos, 0.0), t.width * 0.5,
+                [t.color[0], t.color[1], t.color[2], alpha], [KIND_TRACER, 1.0],
+            );
+            quads += 1;
+            continue;
+        }
         let side = ribbon_side(tail, head, cam_pos, t.width * 0.5);
         let p = [sub(tail, side), add(tail, side), sub(head, side), add(head, side)];
         let uv = [[-1.0, 0.0], [1.0, 0.0], [-1.0, 1.0], [1.0, 1.0]];
@@ -1242,6 +1259,35 @@ mod tests {
         assert!(edge.push_tracer(t));
         assert_eq!(edge.build_vertices(&mut out, [f32::NAN, 0.0, 0.0]), 0);
         assert!(out.is_empty(), "non-finite camera builds nothing");
+    }
+
+    #[test]
+    fn axial_tracer_has_projected_area_and_respects_contact_depth() {
+        let mut fx = BulletFx::new();
+        assert!(fx.push_tracer(Tracer {
+            start: [0.0, 0.0, -1.0],
+            end: [0.0, 0.0, -101.0],
+            speed: 350.0,
+            life: 0.08,
+            max_range: 12.0,
+            ..sample_tracer()
+        }));
+        let mut out = Vec::new();
+        for _ in 0..4 {
+            fx.advance(1.0 / 60.0);
+            assert_eq!(fx.build_vertices(&mut out, [0.0; 3]), 1);
+            let mut corners = out.chunks_exact(BULLET_FX_VERTEX_FLOATS).map(|p| {
+                assert!((-13.0..-1.0).contains(&p[2]));
+                [p[0] / -p[2], p[1] / -p[2]]
+            });
+            let a = corners.next().unwrap();
+            let b = corners.next().unwrap();
+            let c = corners.next().unwrap();
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+            assert!(area.abs() > 1e-8);
+        }
+        fx.advance(1.0 / 60.0);
+        assert_eq!(fx.build_vertices(&mut out, [0.0; 3]), 0);
     }
 
     #[test]
