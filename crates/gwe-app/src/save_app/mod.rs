@@ -7,7 +7,7 @@
 //! | section | version | payload |
 //! |---|---|---|
 //! | `World/Sim` | 1 | `SimRuntime`: level, agents, hz, dt, tick counter, accumulator + the deterministic `WorldSim` snapshot (`GWESNAP\0` v2 container: agents/ECS/physics, nav, ALife, Lua metadata, combat, logic, counters) |
-//! | `Player` | 1 | `--play` player: config tuning (19 floats), feet/velocity/horizontal velocity/spawn/previous position, yaw, pitch, grounded, jump buffer, pending jump, interpolation alpha, fixed clock |
+//! | `Player` | 2 | `--play` player: config tuning (19 floats), feet/velocity/horizontal velocity/spawn/previous position, yaw, pitch, grounded, jump buffer, post-edge jump grace (`edge_grace`, plan 93/S2), pending jump, interpolation alpha, fixed clock. Version 1 (no `edge_grace`) is rejected by the section version check instead of loading a controller with a reset timer |
 //! | `Actor` | 1 | actor vitals (`hp`, `max_hp`, `stamina`, `max_stamina`, `ammo`, `max_ammo`) |
 //! | `Inventory` | 1 | item stacks (insertion order) + money wallet |
 //! | `Equipment` | 1 | equipped slots + installed upgrade nodes (rebuilt against the level's equipment database) |
@@ -124,7 +124,7 @@ pub const VERSION_WORLD: u32 = 1;
 /// Player controller / physics state section.
 pub const SECTION_PLAYER: &str = "Player";
 /// Section payload version of [`SECTION_PLAYER`].
-pub const VERSION_PLAYER: u32 = 1;
+pub const VERSION_PLAYER: u32 = 2;
 /// Actor vitals section.
 pub const SECTION_ACTOR: &str = "Actor";
 /// Section payload version of [`SECTION_ACTOR`].

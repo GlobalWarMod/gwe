@@ -80,6 +80,10 @@ pub(super) fn encode_player(player: Option<&PlayerSystem>) -> Vec<u8> {
     w.f32(pitch);
     w.bool(p.grounded);
     w.f32(pl.controller.jump_buffer());
+    // Plan 93/S2: the post-edge jump grace (coyote time) decides whether a
+    // jump press right after a load is still accepted, so it is part of the
+    // section (Player payload version 2).
+    w.f32(pl.controller.edge_grace());
     w.bool(pl.pending_jump());
     w.f32(pl.alpha());
     w.f64(pl.player_clock().accumulator());
@@ -99,6 +103,7 @@ pub(super) struct PlayerData {
     pub(super) pitch: f32,
     pub(super) grounded: bool,
     pub(super) jump_buffer: f32,
+    pub(super) edge_grace: f32,
     pub(super) pending_jump: bool,
     pub(super) alpha: f32,
     pub(super) clock_acc: f64,
@@ -188,13 +193,18 @@ pub(super) fn decode_player(payload: &[u8]) -> Result<Option<PlayerData>, String
     }
     let grounded = r.bool().map_err(|e| format!("Player: grounded: {e}"))?;
     let jump_buffer = r.f32().map_err(|e| format!("Player: jump_buffer: {e}"))?;
+    let edge_grace = r.f32().map_err(|e| format!("Player: edge_grace: {e}"))?;
     let pending_jump = r.bool().map_err(|e| format!("Player: pending_jump: {e}"))?;
     let alpha = r.f32().map_err(|e| format!("Player: alpha: {e}"))?;
     let clock_acc = r.f64().map_err(|e| format!("Player: clock acc: {e}"))?;
     let clock_alpha = r.f32().map_err(|e| format!("Player: clock alpha: {e}"))?;
-    if !(jump_buffer.is_finite() && alpha.is_finite() && clock_acc.is_finite() && clock_alpha.is_finite())
+    if !(jump_buffer.is_finite()
+        && edge_grace.is_finite()
+        && alpha.is_finite()
+        && clock_acc.is_finite()
+        && clock_alpha.is_finite())
     {
-        return Err("Player: non-finite jump/clock state".to_owned());
+        return Err("Player: non-finite jump/timer/clock state".to_owned());
     }
     // Plan 67 T3: the jump buffer, the interpolation alpha and the fixed
     // clock accumulator live in bounded intervals; a value outside them is a
@@ -203,6 +213,12 @@ pub(super) fn decode_player(payload: &[u8]) -> Result<Option<PlayerData>, String
         return Err(format!(
             "Player: jump_buffer {jump_buffer} is outside 0..={}",
             gwe_net_session::player::JUMP_BUFFER_SECS
+        ));
+    }
+    if !(0.0..=gwe_net_session::player::EDGE_GRACE_SECS).contains(&edge_grace) {
+        return Err(format!(
+            "Player: edge_grace {edge_grace} is outside 0..={}",
+            gwe_net_session::player::EDGE_GRACE_SECS
         ));
     }
     if !(0.0..=1.0).contains(&alpha) {
@@ -234,6 +250,7 @@ pub(super) fn decode_player(payload: &[u8]) -> Result<Option<PlayerData>, String
         pitch,
         grounded,
         jump_buffer,
+        edge_grace,
         pending_jump,
         alpha,
         clock_acc,
@@ -293,7 +310,7 @@ pub(super) fn decode_hud(payload: &[u8]) -> Result<Option<HudData>, String> {
 #[cfg(test)]
 mod t3_player_tests {
     use super::*;
-    use gwe_net_session::player::{PlayerController, JUMP_BUFFER_SECS};
+    use gwe_net_session::player::{PlayerController, EDGE_GRACE_SECS, JUMP_BUFFER_SECS};
     use gwe_net_session::player_clock::FIXED_DT;
 
     /// Mutable copy of a `Player` payload that the tests corrupt one field at
@@ -307,6 +324,7 @@ mod t3_player_tests {
         pitch: f32,
         grounded: bool,
         jump_buffer: f32,
+        edge_grace: f32,
         pending_jump: bool,
         alpha: f32,
         clock_acc: f64,
@@ -349,6 +367,7 @@ mod t3_player_tests {
                 pitch: 0.0,
                 grounded: true,
                 jump_buffer: 0.05,
+                edge_grace: EDGE_GRACE_SECS * 0.5,
                 pending_jump: false,
                 alpha: 0.5,
                 clock_acc: f64::from(FIXED_DT) * 0.5,
@@ -371,6 +390,7 @@ mod t3_player_tests {
             w.f32(self.pitch);
             w.bool(self.grounded);
             w.f32(self.jump_buffer);
+            w.f32(self.edge_grace);
             w.bool(self.pending_jump);
             w.f32(self.alpha);
             w.f64(self.clock_acc);
@@ -417,6 +437,7 @@ mod t3_player_tests {
         let p = Payload::valid();
         let data = p.decode().expect("valid payload").expect("player present");
         assert_eq!(data.jump_buffer.to_bits(), p.jump_buffer.to_bits());
+        assert_eq!(data.edge_grace.to_bits(), p.edge_grace.to_bits());
         assert_eq!(data.alpha.to_bits(), p.alpha.to_bits());
         assert_eq!(data.clock_acc.to_bits(), p.clock_acc.to_bits());
         assert_eq!(data.clock_alpha.to_bits(), p.clock_alpha.to_bits());
@@ -490,6 +511,7 @@ mod t3_player_tests {
         ok.cfg[16] = std::f32::consts::FRAC_PI_2;
         ok.pitch = std::f32::consts::FRAC_PI_2;
         ok.jump_buffer = JUMP_BUFFER_SECS;
+        ok.edge_grace = EDGE_GRACE_SECS;
         ok.alpha = 1.0;
         ok.clock_acc = 0.0;
         ok.clock_alpha = 0.0;
@@ -497,6 +519,7 @@ mod t3_player_tests {
         let mut ok = Payload::valid();
         ok.pitch = -ok.cfg[16];
         ok.jump_buffer = 0.0;
+        ok.edge_grace = 0.0;
         ok.alpha = 0.0;
         ok.clock_acc = f64::from(FIXED_DT) - 1e-9;
         ok.clock_alpha = 0.999_999;
@@ -515,6 +538,15 @@ mod t3_player_tests {
         let mut bad = Payload::valid();
         bad.jump_buffer = -0.001;
         assert!(bad.decode().unwrap_err().contains("jump_buffer"));
+        let mut bad = Payload::valid();
+        bad.edge_grace = EDGE_GRACE_SECS + 1e-4;
+        assert!(bad.decode().unwrap_err().contains("edge_grace"));
+        let mut bad = Payload::valid();
+        bad.edge_grace = -0.001;
+        assert!(bad.decode().unwrap_err().contains("edge_grace"));
+        let mut bad = Payload::valid();
+        bad.edge_grace = f32::NAN;
+        assert!(bad.decode().unwrap_err().contains("non-finite"));
         let mut bad = Payload::valid();
         bad.alpha = 1.000_001;
         assert!(bad.decode().unwrap_err().contains("alpha"));

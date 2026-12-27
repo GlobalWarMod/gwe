@@ -12,7 +12,7 @@ use gwe_save::{
 use crate::cvars_app;
 use crate::items_app::ItemsApp;
 
-use super::gameplay::{decode_hud, decode_player};
+use super::gameplay::{decode_hud, decode_player, PlayerData};
 use super::meta::{decode_lua_meta, decode_weather};
 use super::preview::decode_preview;
 use super::sections::{
@@ -265,6 +265,127 @@ fn restore_items_snapshot(items: &mut ItemsApp, snapshot: &[u8]) {
     }
 }
 
+/// Snapshot of the live player taken before a load applies the `Player`
+/// section (plan 93/S2). The `Player` section is applied first — before the
+/// late handles and the world — so a rejected load can put the player back
+/// exactly as it was instead of leaving a partially applied section behind.
+struct PlayerRollback {
+    cfg: crate::player::PlayerConfig,
+    player: crate::player::Player,
+    prev_position: glam::Vec3,
+    jump_buffer: f32,
+    edge_grace: f32,
+    pending_jump: bool,
+    alpha: f32,
+    clock_acc: f64,
+    clock_alpha: f32,
+    character_state: Option<gwe_physics::CharacterResumeState>,
+}
+
+impl PlayerRollback {
+    /// Captures the controller fields, the gameplay timers and the physics
+    /// character state of the live player.
+    fn capture(
+        player: &crate::player::PlayerSystem,
+        shared: Option<&gwe_physics_rapier::RapierPhysicsWorld>,
+    ) -> Self {
+        let character_state = player
+            .physics_world(shared)
+            .and_then(|world| world.character_resume_state(player.character));
+        Self {
+            cfg: player.controller.cfg.clone(),
+            player: player.controller.player,
+            prev_position: player.controller.prev_position,
+            jump_buffer: player.controller.jump_buffer(),
+            edge_grace: player.controller.edge_grace(),
+            pending_jump: player.pending_jump(),
+            alpha: player.alpha(),
+            clock_acc: player.player_clock().accumulator(),
+            clock_alpha: player.player_clock().alpha(),
+            character_state,
+        }
+    }
+
+    /// Writes the captured player state back (infallible: the values were
+    /// taken from the live player).
+    fn restore(
+        &self,
+        player: &mut crate::player::PlayerSystem,
+        shared: Option<&mut gwe_physics_rapier::RapierPhysicsWorld>,
+    ) {
+        player.controller.cfg = self.cfg.clone();
+        player.controller.player = self.player;
+        player.controller.prev_position = self.prev_position;
+        player.controller.set_jump_buffer(self.jump_buffer);
+        player.controller.set_edge_grace(self.edge_grace);
+        player.set_pending_jump(self.pending_jump);
+        player.set_alpha(self.alpha);
+        player
+            .player_clock_mut()
+            .restore_state(self.clock_acc, self.clock_alpha);
+        if let Some(state) = self.character_state.as_ref() {
+            let character = player.character;
+            if let Some(world) = player.physics_world_mut(shared) {
+                if let Err(e) = world.set_character_resume_state(character, state) {
+                    debug_assert!(false, "player rollback state rejected: {e}");
+                    log::error!(
+                        target: "gwe_save",
+                        "player rollback after a rejected load failed: {e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Puts the live player back to the snapshot captured before the load
+/// applied the `Player` section (after a later section was rejected).
+fn rollback_player(rollback: &mut Option<PlayerRollback>, targets: &mut LoadTargets<'_>) {
+    let Some(saved) = rollback.take() else {
+        return;
+    };
+    let Some(player) = targets.player.as_deref_mut() else {
+        return;
+    };
+    saved.restore(player, targets.sim.as_deref_mut().map(|rt| &mut rt.sim.physics));
+}
+
+/// Applies the decoded `Player` section to the live player. The only
+/// fallible step is `restore_state` (a missing physics world or an unknown
+/// character), and it fails before changing any live state.
+fn apply_player(
+    player: &mut crate::player::PlayerSystem,
+    data: &PlayerData,
+    shared: Option<&mut gwe_physics_rapier::RapierPhysicsWorld>,
+) -> Result<(), String> {
+    player.controller.cfg = data.cfg.clone();
+    player.restore_state(
+        glam::Vec3::from_array(data.position),
+        glam::Vec3::from_array(data.horizontal_velocity),
+        data.velocity[1],
+        data.grounded,
+        data.yaw,
+        data.pitch,
+        shared,
+    )?;
+    player.controller.player.velocity = glam::Vec3::from_array(data.velocity);
+    player.controller.player.horizontal_velocity =
+        glam::Vec3::from_array(data.horizontal_velocity);
+    player.controller.player.grounded = data.grounded;
+    player.controller.player.spawn = glam::Vec3::from_array(data.spawn);
+    player.controller.prev_position = glam::Vec3::from_array(data.prev_position);
+    // `restore_state` resets both jump timers through `reset_to`; the saved
+    // values are applied afterwards (plan 93/S2: `edge_grace` was missing).
+    player.controller.set_jump_buffer(data.jump_buffer);
+    player.controller.set_edge_grace(data.edge_grace);
+    player.set_pending_jump(data.pending_jump);
+    player.set_alpha(data.alpha);
+    player
+        .player_clock_mut()
+        .restore_state(data.clock_acc, data.clock_alpha);
+    Ok(())
+}
+
 /// Loads `slot` and applies it to `targets` as one transaction (plan 67 T1).
 ///
 /// The container, metadata, section table and every section payload —
@@ -449,22 +570,6 @@ fn load_slot_inner(
             "save '{slot}' contains first-person player state but this run has no player (start with --play)"
         ));
     }
-    // Player restore preconditions: `restore_state` only fails on a missing
-    // physics world or an unknown character, both checked before any mutation
-    // so the later restore cannot return an error.
-    if player_data.is_some() {
-        let player = targets.player.as_deref().expect("checked above");
-        let shared = targets.sim.as_deref().map(|rt| &rt.sim.physics);
-        let Some(world) = player.physics_world(shared) else {
-            return Err("Player restore: player has no physics world".to_owned());
-        };
-        if world.character_state(player.character).is_none() {
-            return Err(format!(
-                "Player restore: set_character_state: unknown character {}",
-                player.character.0
-            ));
-        }
-    }
     let weather_pairs = {
         let section = find_sec!(SECTION_WEATHER).expect("required section checked above");
         decode_weather(&section.bytes).map_err(|e| format!("save '{slot}': {e}"))?
@@ -642,10 +747,39 @@ fn load_slot_inner(
         ..LoadSummary::default()
     };
 
+    // ---- apply: Player (plan 93/S2) ---------------------------------------
+    // The `Player` section is applied before the late handles and the world:
+    // `restore_state` is its only fallible live step and it fails before
+    // changing any live state, so a rejected restore returns the load error
+    // with nothing else applied — no false `player_restored` and no partial
+    // load. The previous player state is captured so a later rejected section
+    // puts the player back as well.
+    let mut player_rollback: Option<PlayerRollback> = None;
+    if let Some(data) = &player_data {
+        let player = targets
+            .player
+            .as_deref_mut()
+            .expect("player recipient checked above");
+        let saved = PlayerRollback::capture(
+            player,
+            targets.sim.as_deref().map(|rt| &rt.sim.physics),
+        );
+        let shared = targets.sim.as_deref_mut().map(|rt| &mut rt.sim.physics);
+        if let Err(e) = apply_player(player, data, shared) {
+            saved.restore(
+                player,
+                targets.sim.as_deref_mut().map(|rt| &mut rt.sim.physics),
+            );
+            return Err(format!("save '{slot}': Player restore: {e}"));
+        }
+        player_rollback = Some(saved);
+        summary.player_restored = true;
+    }
+
     // Late sections whose validation needs the live recipient: decode now
     // (`decode_state` validates the whole payload before committing, so a
     // rejected payload leaves the recipient unchanged) and remember an
-    // `encode_state` snapshot in case the world restore itself is rejected.
+    // `encode_state` snapshot in case a later step of the load is rejected.
     let mut equipment_rollback: Option<(gwe_lua_api::SharedEquipment, Vec<u8>)> = None;
     if let (Some(handle), Some(section)) = (equipment.as_ref(), find_sec!(SECTION_EQUIPMENT)) {
         let mut w = Writer::new();
@@ -653,10 +787,12 @@ fn load_slot_inner(
         let snapshot = w.into_vec();
         let mut reader = Reader::new(&section.bytes);
         if let Err(e) = handle.decode_state(&mut reader) {
+            rollback_player(&mut player_rollback, targets);
             return Err(format!("save '{slot}': {e}"));
         }
         if !reader.is_empty() {
             restore_equipment_snapshot(handle, &snapshot);
+            rollback_player(&mut player_rollback, targets);
             return Err(format!(
                 "save '{slot}': section '{SECTION_EQUIPMENT}' has {} trailing byte(s)",
                 reader.remaining()
@@ -665,6 +801,7 @@ fn load_slot_inner(
         equipment_rollback = Some((handle.clone(), snapshot));
     }
     let mut items_rollback: Option<Vec<u8>> = None;
+    let mut items_error: Option<String> = None;
     if items_present {
         let section = find_sec!(SECTION_ITEMS).expect("required section checked above");
         let items = targets.items.as_deref_mut().expect("checked above");
@@ -676,76 +813,54 @@ fn load_slot_inner(
         let _present = reader.bool().expect("present flag validated above");
         if let Err(e) = items.decode_state(&mut reader) {
             restore_items_snapshot(items, &snapshot);
-            rollback_equipment(&mut equipment_rollback);
-            return Err(format!("save '{slot}': {e}"));
-        }
-        if !reader.is_empty() {
+            items_error = Some(format!("save '{slot}': {e}"));
+        } else if !reader.is_empty() {
+            let trailing = reader.remaining();
             restore_items_snapshot(items, &snapshot);
-            rollback_equipment(&mut equipment_rollback);
-            return Err(format!(
-                "save '{slot}': Items has {} trailing byte(s)",
-                reader.remaining()
+            items_error = Some(format!(
+                "save '{slot}': Items has {trailing} trailing byte(s)"
             ));
+        } else {
+            summary.items_restored = true;
+            items_rollback = Some(snapshot);
         }
-        summary.items_restored = true;
-        items_rollback = Some(snapshot);
+    }
+    if let Some(e) = items_error {
+        // The rejected Items payload was rolled back above; undo the earlier
+        // Player / Equipment state so the load leaves no partial result.
+        rollback_equipment(&mut equipment_rollback);
+        rollback_player(&mut player_rollback, targets);
+        return Err(e);
     }
 
     // ---- apply: World/Sim -------------------------------------------------
+    let mut world_error: Option<String> = None;
     if let (Some(world), Some(rt)) = (&world_data, targets.sim.as_deref_mut()) {
         if let Err(e) = rt.sim.load_snapshot(&world.snapshot) {
-            // The rejected snapshot did not replace the world; undo the
-            // tentative late sections so the load leaves no partial result.
-            if let Some(snapshot) = items_rollback.take() {
-                if let Some(items) = targets.items.as_deref_mut() {
-                    restore_items_snapshot(items, &snapshot);
-                }
-            }
-            rollback_equipment(&mut equipment_rollback);
-            return Err(format!("World/Sim restore: {e}"));
+            world_error = Some(format!("World/Sim restore: {e}"));
+        } else {
+            rt.restore_clock_state(world.ticks, world.accumulator);
+            summary.sim_restored = true;
         }
-        rt.restore_clock_state(world.ticks, world.accumulator);
-        summary.sim_restored = true;
     }
-    // The world was restored: the tentative snapshots are no longer needed.
+    if let Some(e) = world_error {
+        // The rejected snapshot did not replace the world; undo the tentative
+        // Player / Items / Equipment state so the load leaves no partial
+        // result.
+        if let Some(snapshot) = items_rollback.take() {
+            if let Some(items) = targets.items.as_deref_mut() {
+                restore_items_snapshot(items, &snapshot);
+            }
+        }
+        rollback_equipment(&mut equipment_rollback);
+        rollback_player(&mut player_rollback, targets);
+        return Err(e);
+    }
+    // The world and the player were restored: the tentative snapshots are no
+    // longer needed.
     let _ = items_rollback.take();
     let _ = equipment_rollback.take();
-
-    // ---- apply: Player ----------------------------------------------------
-    if let Some(data) = &player_data {
-        let shared = targets.sim.as_deref_mut().map(|rt| &mut rt.sim.physics);
-        let player = targets
-            .player
-            .as_deref_mut()
-            .expect("player recipient checked above");
-        player.controller.cfg = data.cfg.clone();
-        if let Err(e) = player.restore_state(
-            glam::Vec3::from_array(data.position),
-            glam::Vec3::from_array(data.horizontal_velocity),
-            data.velocity[1],
-            data.grounded,
-            data.yaw,
-            data.pitch,
-            shared,
-        ) {
-            // Preconditions were validated before any mutation: unreachable.
-            debug_assert!(false, "validated player restore rejected: {e}");
-            log::error!(target: "gwe_save", "save '{slot}': Player restore: {e}");
-        }
-        player.controller.player.velocity = glam::Vec3::from_array(data.velocity);
-        player.controller.player.horizontal_velocity =
-            glam::Vec3::from_array(data.horizontal_velocity);
-        player.controller.player.grounded = data.grounded;
-        player.controller.player.spawn = glam::Vec3::from_array(data.spawn);
-        player.controller.prev_position = glam::Vec3::from_array(data.prev_position);
-        player.controller.set_jump_buffer(data.jump_buffer);
-        player.set_pending_jump(data.pending_jump);
-        player.set_alpha(data.alpha);
-        player
-            .player_clock_mut()
-            .restore_state(data.clock_acc, data.clock_alpha);
-        summary.player_restored = true;
-    }
+    let _ = player_rollback.take();
 
     // ---- apply: shared gameplay handles -----------------------------------
     // Actor / Inventory / Trade / Dialogs were validated into detached probes
@@ -944,9 +1059,10 @@ fn load_slot_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::save_app::{save_to_slot, LoadTargets, SaveInputs, SaveStore};
+    use crate::save_app::{save_to_slot, LoadTargets, SaveInputs};
     use crate::sim_app::SimRuntime;
     use crate::cvars_app;
+    use crate::save_app::tests::TempSaves;
     use gwe_net::ObjectState;
     use gwe_net_session::net_app::replication::ReplicatedObject;
     use gwe_net_session::net_app::{LevelIdentity, NetSession, NetRole};
@@ -1025,7 +1141,8 @@ mod tests {
         saved.restore_clock_state(4200, 0.0);
         saved.tick_once();
         let saved_tick = saved.sim.tick;
-        let mut store = SaveStore::new(REAL_ROOT, Some(level));
+        let saves = TempSaves::new("load-policy");
+        let mut store = saves.store(REAL_ROOT, Some(level));
         let cvars = cvars_app::new_registry();
         let slot = format!("gwe-load-policy-{}", std::process::id());
         save_to_slot(

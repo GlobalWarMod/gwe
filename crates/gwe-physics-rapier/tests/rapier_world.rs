@@ -1601,3 +1601,138 @@ fn character_state_restore_continues_bit_exact() {
         }
     }
 }
+
+/// Compares two controller resume states bit-for-bit.
+fn assert_resume_state_eq(a: &gwe_physics::CharacterResumeState, b: &gwe_physics::CharacterResumeState, context: &str) {
+    assert_eq!(a.position.x.to_bits(), b.position.x.to_bits(), "{context}: x");
+    assert_eq!(a.position.y.to_bits(), b.position.y.to_bits(), "{context}: y");
+    assert_eq!(a.position.z.to_bits(), b.position.z.to_bits(), "{context}: z");
+    assert_eq!(
+        a.vertical_velocity.to_bits(),
+        b.vertical_velocity.to_bits(),
+        "{context}: vertical velocity"
+    );
+    assert_eq!(a.grounded, b.grounded, "{context}: grounded");
+    assert_eq!(
+        a.support_y.map(f32::to_bits),
+        b.support_y.map(f32::to_bits),
+        "{context}: support height"
+    );
+}
+
+#[test]
+fn character_resume_state_roundtrip_and_validation() {
+    let mut world = RapierPhysicsWorld::new();
+    add_flat_ground(&mut world);
+    let mut desc = CharacterControllerDesc::human(Vec3::new(0.0, 0.93, 0.0));
+    desc.mode = ControllerMode::Fast;
+    let ch = world.create_character(&desc).unwrap();
+    world.step(DT);
+    for _ in 0..10 {
+        world.move_character(ch, Vec3::ZERO, DT).unwrap();
+        world.step(DT);
+    }
+    let resume = world.character_resume_state(ch).expect("resume state");
+    assert!(resume.grounded, "standing on flat ground must be grounded");
+    // The Fast controller caches the support height: on flat ground y = 0.
+    let support = resume.support_y.expect("fast controller caches the support height");
+    assert!(approx(support, 0.0, 0.01), "support height {support}");
+    // The contract-level state is the same without the cached support.
+    let contract = world.character_state(ch).expect("character state");
+    assert_eq!(resume.state(), contract);
+    assert_eq!(gwe_physics::CharacterResumeState::from(contract).support_y, None);
+    // Unknown ids are reported as such.
+    assert!(world.character_resume_state(gwe_physics::CharacterId(999)).is_none());
+    assert!(matches!(
+        world.set_character_resume_state(gwe_physics::CharacterId(999), &resume),
+        Err(PhysicsError::InvalidCharacter(_))
+    ));
+    // A non-finite position, vertical velocity or support height is rejected.
+    for bad in [
+        gwe_physics::CharacterResumeState::new(resume.position, 0.0, true, Some(f32::NAN)),
+        gwe_physics::CharacterResumeState::new(resume.position, f32::INFINITY, true, Some(0.0)),
+        gwe_physics::CharacterResumeState::new(Vec3::new(f32::NAN, 0.0, 0.0), 0.0, true, None),
+    ] {
+        assert!(matches!(
+            world.set_character_resume_state(ch, &bad),
+            Err(PhysicsError::InvalidArgument(_))
+        ));
+    }
+    // Move away, then restore the captured state bit-exactly.
+    for _ in 0..20 {
+        world.move_character(ch, Vec3::new(1.0, 0.0, 0.0), DT).unwrap();
+        world.step(DT);
+    }
+    world.set_character_resume_state(ch, &resume).unwrap();
+    let restored = world.character_resume_state(ch).expect("restored resume state");
+    assert_resume_state_eq(&restored, &resume, "resume state roundtrip");
+}
+
+/// Plan 93/S1: on a slope the cached support height differs from the flat
+/// fallback (`pos.y - flat_target`) a restore without it derives, so the
+/// restored controller must keep it to continue the continuous run
+/// bit-for-bit.
+#[test]
+fn character_resume_state_restore_continues_bit_exact_on_slope() {
+    let build = || {
+        let mut world = RapierPhysicsWorld::new();
+        add_flat_ground(&mut world);
+        world
+            .add_body(&BodyDesc::static_body(ramp(20.0)).with_material(0.9, 0.0))
+            .unwrap();
+        // The ramp only rises above the y = 0 ground for x > 0, so start on
+        // the positive half of the slope.
+        let mut desc = CharacterControllerDesc::human(Vec3::new(2.0, 1.75, 0.0));
+        desc.mode = ControllerMode::Fast;
+        let character = world.create_character(&desc).unwrap();
+        world.step(DT);
+        (world, character)
+    };
+    let (mut a, ca) = build();
+    for _ in 0..30 {
+        a.move_character(ca, Vec3::new(1.5, 0.0, 0.0), DT).unwrap();
+        a.step(DT);
+    }
+    let snapshot = a.character_resume_state(ca).expect("resume state");
+    assert!(snapshot.grounded, "walking up a 20 degree ramp keeps the capsule grounded");
+    let support = snapshot.support_y.expect("fast controller caches the support height");
+    let flat_target = 0.55 + 0.35 + 0.02;
+    let fallback = snapshot.position.y - flat_target;
+    assert!(
+        (support - fallback).abs() > 0.005,
+        "cached support {support} must differ from the flat fallback {fallback}"
+    );
+
+    // Branch B: fresh world restored from the resume state, including the
+    // broad-phase `step` the snapshot loader performs.
+    let (mut b, cb) = build();
+    b.set_character_resume_state(cb, &snapshot).unwrap();
+    assert_resume_state_eq(
+        &b.character_resume_state(cb).unwrap(),
+        &snapshot,
+        "restore roundtrip on slope",
+    );
+    a.step(DT);
+    b.step(DT);
+
+    for tick in 0..60 {
+        let vel = Vec3::new(1.5, 0.0, 0.0);
+        let ra = a.move_character(ca, vel, DT).unwrap();
+        let rb = b.move_character(cb, vel, DT).unwrap();
+        for (name, x, y) in [
+            ("x", ra.translation.x, rb.translation.x),
+            ("y", ra.translation.y, rb.translation.y),
+            ("z", ra.translation.z, rb.translation.z),
+        ] {
+            assert_eq!(x.to_bits(), y.to_bits(), "tick {tick}: translation {name}");
+        }
+        assert_eq!(ra.grounded, rb.grounded, "tick {tick}: grounded");
+        assert_eq!(ra.sliding_down_slope, rb.sliding_down_slope, "tick {tick}: sliding");
+        assert_eq!(ra.collisions.len(), rb.collisions.len(), "tick {tick}: collisions");
+        a.step(DT);
+        b.step(DT);
+        let sa = a.character_resume_state(ca).unwrap();
+        let sb = b.character_resume_state(cb).unwrap();
+        assert_resume_state_eq(&sa, &sb, &format!("tick {tick} after step"));
+    }
+}

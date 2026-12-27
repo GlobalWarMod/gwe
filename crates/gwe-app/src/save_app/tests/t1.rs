@@ -9,7 +9,7 @@
 //! afterwards.
 
 use super::super::*;
-use super::{real_level_ready, REAL_ROOT};
+use super::{real_level_ready, TempSaves, REAL_ROOT};
 use crate::cvars_app;
 use crate::items_app::ItemsApp;
 use gwe_save::{Section, Writer};
@@ -346,6 +346,7 @@ fn variants(store: &mut SaveStore, base: &str) {
         w.f32(0.0); // pitch
         w.bool(false); // grounded
         w.f32(0.0); // jump buffer
+        w.f32(0.0); // post-edge jump grace (plan 93/S2, Player v2)
         w.bool(false); // pending jump
         w.f32(0.5); // interpolation alpha
         w.f64(0.0); // clock accumulator
@@ -359,7 +360,8 @@ fn rejected_late_sections_leave_the_world_unchanged_and_the_control_loads() {
     let Some(mut world) = World::new() else {
         return;
     };
-    let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
+    let saves = TempSaves::new("t1-base");
+    let mut store = saves.store(REAL_ROOT, Some(LEVEL));
     let base = format!("gwe-t1-base-{}", std::process::id());
     assert_eq!(world.sim.sim.tick, 5);
     save_to_slot(&mut store, &base, &world.inputs()).expect("base save");
@@ -529,7 +531,8 @@ fn rejected_late_sections_with_a_lua_ui_pass_leave_handles_and_world_unchanged()
             return;
         }
     };
-    let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
+    let saves = TempSaves::new("t1-ui-base");
+    let mut store = saves.store(REAL_ROOT, Some(LEVEL));
     let base = format!("gwe-t1-ui-base-{}", std::process::id());
     save_to_slot(
         &mut store,

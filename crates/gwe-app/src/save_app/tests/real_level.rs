@@ -2,7 +2,7 @@
 //! roundtrip and the 1000-agent `factory` benchmark).
 
 use super::super::*;
-use super::{real_level_ready, REAL_ROOT};
+use super::{real_level_ready, TempSaves, REAL_ROOT};
 use crate::cvars_app;
 
 /// Deterministic continuation: save at tick N -> load -> K ticks must give
@@ -21,7 +21,8 @@ fn real_level_sim_save_load_continuation_is_bit_exact() {
     }
     let saved_tick = rt.sim.tick;
     let saved_snapshot = rt.sim.save_snapshot().expect("snapshot at save");
-    let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
+    let saves = TempSaves::new("real-cont");
+    let mut store = saves.store(REAL_ROOT, Some(LEVEL));
     let cvars = cvars_app::new_registry();
     let slot = format!("gwe-test-cont-{}", std::process::id());
     let report = save_to_slot(
@@ -145,7 +146,8 @@ fn real_level_autosave_is_a_pure_side_effect() {
         ui_lua: None,
         cvars: &cvars,
     };
-    let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
+    let saves = TempSaves::new("real-autosave");
+    let mut store = saves.store(REAL_ROOT, Some(LEVEL));
     let mut timer = AutosaveTimer::new();
     // Arm at tick 0 of the timer, then fire at tick 60 (1 s interval). With a
     // simulation the timer follows the simulation tick clock; the write goes
@@ -239,7 +241,8 @@ fn real_level_player_items_weather_roundtrip() {
         reg.set("r_fixed_time", "42.5").unwrap();
         reg.set("r_water_mode", "high").unwrap();
     }
-    let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
+    let saves = TempSaves::new("real-player");
+    let mut store = saves.store(REAL_ROOT, Some(LEVEL));
     let slot = format!("gwe-test-player-{}", std::process::id());
     let report = save_to_slot(
         &mut store,
@@ -335,7 +338,8 @@ fn real_level_factory_1000_agents_timing() {
     for _ in 0..30 {
         rt.tick_once();
     }
-    let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
+    let saves = TempSaves::new("real-1000");
+    let mut store = saves.store(REAL_ROOT, Some(LEVEL));
     let cvars = cvars_app::new_registry();
     let slot = format!("gwe-test-1000-{}", std::process::id());
     let report = save_to_slot(
@@ -366,5 +370,146 @@ fn real_level_factory_1000_agents_timing() {
     );
     assert!(report.encode_ms <= 20.0, "encode budget: {} ms", report.encode_ms);
     assert!(summary.load_ms <= 50.0, "load budget: {} ms", summary.load_ms);
+    let _ = store.slot_manager().delete(&slot);
+}
+
+/// Plan 93/S2: the `Player` section carries the post-edge grace timer, and a
+/// `restore_state` refusal is an honest load error — the load reports it,
+/// applies nothing else and never reports `player_restored`.
+#[test]
+fn player_edge_grace_roundtrips_and_refused_restore_applies_nothing() {
+    use gwe_physics::PhysicsWorld as _;
+    const LEVEL: &str = "labx8";
+    if !real_level_ready(LEVEL) {
+        eprintln!("skip: {LEVEL} level files are not present under {REAL_ROOT}");
+        return;
+    }
+    let focus = gwe_render::ViewFocus {
+        center: glam::Vec3::new(-81.4, -7.4, 85.8),
+        radius: 60.3,
+    };
+    let mut items = crate::items_app::ItemsApp::load(REAL_ROOT, Some(LEVEL), &[]);
+    let mut player = crate::player::PlayerSystem::new_standalone(
+        REAL_ROOT,
+        LEVEL,
+        crate::player::PlayerConfig::from_root(REAL_ROOT),
+        focus,
+    )
+    .expect("spawn player");
+    let input = crate::player::PlayerInput {
+        forward: 1.0,
+        strafe: 0.0,
+        run: false,
+        sprint: false,
+        jump: false,
+    };
+    for _ in 0..10 {
+        player
+            .apply(&input, 1.0 / 60.0, None)
+            .expect("player step");
+    }
+    // Both jump timers live outside the physics character state.
+    player.controller.set_jump_buffer(0.09);
+    player.controller.set_edge_grace(0.07);
+    let saved_position = player.controller.player.position;
+    let saved_yaw = player.controller.player.yaw;
+    let saved_hp = 61.5;
+    {
+        let inv = items.shared_inventory();
+        inv.add("bread", 2);
+        inv.set_money(777);
+        items.shared_actor().set_hp(saved_hp);
+    }
+    let cvars = cvars_app::new_registry();
+    let saves = TempSaves::new("real-93c");
+    let mut store = saves.store(REAL_ROOT, Some(LEVEL));
+    let slot = format!("gwe-test-93c-{}", std::process::id());
+    save_to_slot(
+        &mut store,
+        &slot,
+        &SaveInputs {
+            sim: None,
+            player: Some(&player),
+            items: Some(&items),
+            ui_lua: None,
+            cvars: &cvars,
+        },
+    )
+    .expect("save player");
+    // Diverge every piece of live state.
+    player.controller.look(-123.0, 40.0);
+    player.controller.set_jump_buffer(0.0);
+    player.controller.set_edge_grace(0.0);
+    for _ in 0..10 {
+        player
+            .apply(&crate::player::PlayerInput::default(), 1.0 / 60.0, None)
+            .expect("step away");
+    }
+    {
+        let inv = items.shared_inventory();
+        inv.add("bread", 5);
+        inv.set_money(1);
+        items.shared_actor().set_hp(9.0);
+    }
+    {
+        let mut targets = LoadTargets {
+            sim: None,
+            player: Some(&mut player),
+            items: Some(&mut items),
+            ui_lua: None,
+            cull: None,
+            cvars: &cvars,
+        };
+        let summary = load_slot(&mut store, &slot, &mut targets).expect("load player");
+        assert!(summary.player_restored && summary.items_restored);
+    }
+    assert_eq!(player.controller.player.position, saved_position);
+    assert_eq!(player.controller.player.yaw, saved_yaw);
+    assert_eq!(player.controller.jump_buffer().to_bits(), 0.09f32.to_bits());
+    assert_eq!(player.controller.edge_grace().to_bits(), 0.07f32.to_bits());
+    assert_eq!(items.shared_inventory().money(), 777);
+    assert_eq!(items.shared_actor().snapshot().hp, saved_hp);
+
+    // Forced refusal: the player's physics character no longer exists, so
+    // `restore_state` fails. Nothing of the load may be applied.
+    {
+        let character = player.character;
+        let world = player
+            .physics_world_mut(None)
+            .expect("standalone physics world");
+        world
+            .remove_character(character)
+            .expect("remove player character");
+    }
+    player.controller.set_jump_buffer(0.02);
+    player.controller.set_edge_grace(0.03);
+    let before_position = player.controller.player.position;
+    let before_yaw = player.controller.player.yaw;
+    let before_money = items.shared_inventory().money();
+    let before_hp = items.shared_actor().snapshot().hp;
+    let err = {
+        let mut targets = LoadTargets {
+            sim: None,
+            player: Some(&mut player),
+            items: Some(&mut items),
+            ui_lua: None,
+            cull: None,
+            cvars: &cvars,
+        };
+        load_slot(&mut store, &slot, &mut targets).expect_err("refused player restore")
+    };
+    assert!(err.contains("Player restore"), "error: {err}");
+    // The refused load applied nothing: the player, its timers and the items
+    // are exactly as they were before the call.
+    assert_eq!(player.controller.player.position, before_position);
+    assert_eq!(player.controller.player.yaw, before_yaw);
+    assert_eq!(player.controller.jump_buffer().to_bits(), 0.02f32.to_bits());
+    assert_eq!(player.controller.edge_grace().to_bits(), 0.03f32.to_bits());
+    assert_eq!(
+        items.shared_inventory().money(),
+        before_money,
+        "items must not be applied after a refused Player restore"
+    );
+    assert_eq!(items.shared_actor().snapshot().hp, before_hp);
     let _ = store.slot_manager().delete(&slot);
 }

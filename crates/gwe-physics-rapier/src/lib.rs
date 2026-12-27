@@ -30,9 +30,9 @@ use std::collections::HashMap;
 
 use gwe_physics::{
     BodyDesc, BodyId, BodyKind, Capabilities, CharacterControllerDesc, CharacterId,
-    CharacterMoveOutcome, CharacterMoveRequest, CharacterState, ColliderShape, ControllerMode,
-    MoveCollision, MoveResult, PhysicsError, PhysicsWorld, Quat, RaycastResult, Transform, Vec3,
-    Velocity, WorldStats, BATCH_MAX_COLLISIONS,
+    CharacterMoveOutcome, CharacterMoveRequest, CharacterResumeState, CharacterState, ColliderShape,
+    ControllerMode, MoveCollision, MoveResult, PhysicsError, PhysicsWorld, Quat, RaycastResult,
+    Transform, Vec3, Velocity, WorldStats, BATCH_MAX_COLLISIONS,
 };
 use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
 use rapier3d::parry::query::{QueryDispatcher, Ray, RayIntersection, ShapeCastOptions};
@@ -2092,13 +2092,61 @@ impl PhysicsWorld for RapierPhysicsWorld {
         ch.vertical_velocity = state.vertical_velocity;
         ch.grounded = state.grounded;
         ch.sliding = false;
-        // The support of the restored state is unknown: the next move derives it from the
-        // position instead of comparing against a stale height.
+        // The support of the restored state is unknown here (this is the
+        // contract-level teleport/restore): the next move derives it from the
+        // position instead of comparing against a stale height. Snapshot
+        // restores that must continue bit-exactly use
+        // `set_character_resume_state`, which keeps the cached support.
         ch.support_y = None;
         let body_handle = ch.body;
         if let Some(rb) = self.bodies.get_mut(body_handle) {
             // `set_position` updates both the current and the next kinematic pose,
             // so the following `step` keeps the query body exactly here.
+            rb.set_position(Pose::from_translation(ch.position), true);
+        }
+        Ok(())
+    }
+
+    fn character_resume_state(&self, id: CharacterId) -> Option<CharacterResumeState> {
+        self.character(id).map(|c| CharacterResumeState {
+            position: from_vec(c.position),
+            vertical_velocity: c.vertical_velocity,
+            grounded: c.grounded,
+            // The cached support height is what makes the next move continue
+            // the continuous run (plan 93/S1): `fast_move` reads it as
+            // `base_support` for the rise / step / head-room decision.
+            support_y: c.support_y,
+        })
+    }
+
+    fn set_character_resume_state(
+        &mut self,
+        id: CharacterId,
+        state: &CharacterResumeState,
+    ) -> Result<(), PhysicsError> {
+        if !state.is_finite() {
+            return Err(PhysicsError::InvalidArgument(
+                "character state must be finite",
+            ));
+        }
+        let ch = self
+            .characters
+            .get_mut(id.0 as usize)
+            .and_then(|slot| slot.as_mut())
+            .ok_or(PhysicsError::InvalidCharacter(id))?;
+        ch.position = to_vec(state.position);
+        // `velocity` (last requested velocity) and `sliding` (last sliding flag)
+        // are recorded for diagnostics only: no move decision reads them, so a
+        // restore resets them like a teleport.
+        ch.velocity = Vector::ZERO;
+        ch.sliding = false;
+        ch.vertical_velocity = state.vertical_velocity;
+        ch.grounded = state.grounded;
+        ch.support_y = state.support_y;
+        let body_handle = ch.body;
+        if let Some(rb) = self.bodies.get_mut(body_handle) {
+            // Same pose update as `set_character_state`: the following `step`
+            // keeps the query body exactly here.
             rb.set_position(Pose::from_translation(ch.position), true);
         }
         Ok(())

@@ -70,12 +70,14 @@
 //! is never a valid target even after hitting this agent: friendly fire is
 //! attributed through `last_attacker` only.
 //!
-//! # Not persisted yet
+//! # Persistence
 //!
-//! The attitude is runtime state: the `Combat` snapshot section keeps its v3
-//! layout byte for byte, so restoring a snapshot starts every agent `Neutral`
-//! again. Persisting the attitude is part of the plan 72B player weapon hookup
-//! (it changes the snapshot format and needs its own version decision).
+//! Plan 93/S3: the per-agent attitude score is part of the `Sim` snapshot
+//! record (payload version 3, next to the controller resume state), so a
+//! load restores the exact relationship a hit produced instead of starting
+//! every agent `Neutral` again. Deleting a slot and respawning an agent still
+//! resets it to `Neutral` ([`crate::sim`]); the removed-agent lifecycle
+//! itself is not part of the snapshot yet.
 
 /// Attitude of one NPC towards the local player.
 ///
