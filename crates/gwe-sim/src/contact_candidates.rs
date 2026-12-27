@@ -251,18 +251,40 @@ pub(super) fn parallel_grid(
     gwe_profiler::plot("contacts/fallback", 0.0);
     gwe_profiler::plot("contacts/ranges", ranges as f64);
     let _merge = gwe_profiler::zone!("contacts/merge");
-    // Ordered concatenation preserves first-seen grid order across ranges.
-    // Extra pairs stay separate until the serial fallback and budgets are done.
+    // Each lane owns its destination slots. Fold the blocks in encounter
+    // order, including for agents that occurred only as a neighbour.
+    let reduce = |base: usize, allowance: &mut [f32], active: &mut [bool]| {
+        let span = base..base + allowance.len();
+        for b in blocks.iter() {
+            for (dst, &x) in allowance.iter_mut().zip(&b.allowance[span.clone()]) {
+                if x > *dst {
+                    *dst = x;
+                }
+            }
+            for (dst, &x) in active.iter_mut().zip(&b.active[span.clone()]) {
+                *dst |= x;
+            }
+        }
+    };
+    const CHUNK: usize = 2048;
+    if n >= 8192 {
+        solver
+            .allowance
+            .par_chunks_mut(CHUNK)
+            .zip(solver.in_pair.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(i, (a, v))| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/merge");
+                reduce(i * CHUNK, a, v);
+            });
+    } else {
+        reduce(0, &mut solver.allowance, &mut solver.in_pair);
+    }
+    // Keep ordered pairs separate from extra pairs until budgets are ready.
     for block in blocks {
         report.candidates += block.report.candidates;
         report.colliding += block.report.colliding;
         report.max_pen_before = report.max_pen_before.max(block.report.max_pen_before);
-        for (dst, &value) in solver.allowance.iter_mut().zip(&block.allowance) {
-            *dst = dst.max(value);
-        }
-        for (dst, &active) in solver.in_pair.iter_mut().zip(&block.active) {
-            *dst |= active;
-        }
         solver.watch.extend_from_slice(&block.watch);
         solver.watch_extra.extend_from_slice(&block.extra);
     }
@@ -337,6 +359,9 @@ mod tests {
         mixed.reverse();
         cases.push(mixed);
         cases.push(scene(2049, 0.93));
+        // Last lane has a single slot. Fold partial neighbour lists and
+        // per-agent maxima in exactly the same order as the scalar pass.
+        cases.push(scene(8193, 1.21));
         cases.push(scene(43, 0.23));
         let mut obstacles = scene(121, 0.31);
         for (i, a) in obstacles.iter_mut().enumerate() {

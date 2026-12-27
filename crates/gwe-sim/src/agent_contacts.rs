@@ -1240,7 +1240,18 @@ fn pair_distances(
         return None;
     }
     let d0 = capsule_distance(a_old, b.old);
-    let (min_dist, _t) = swept_min_distance(a_old, disp[idx], b.old, disp[jj]);
+    // The start distance is already known. Avoid testing it twice and
+    // evaluating clamped endpoints a second time during candidate search.
+    let da = disp[idx];
+    let db = disp[jj];
+    if da == Vec3::ZERO && db == Vec3::ZERO {
+        return Some((d0, d0));
+    }
+    let end = capsule_distance(a_old + da, b.old + db);
+    let mut min_dist = d0.min(end);
+    if let Some(t) = interior_time(a_old, da, b.old, db) {
+        min_dist = min_dist.min(capsule_distance(a_old + da * t, b.old + db * t));
+    }
     Some((d0, min_dist))
 }
 
@@ -1260,13 +1271,11 @@ fn horizontal_dot(a0: Vec3, b0: Vec3, a1: Vec3, b1: Vec3) -> f32 {
     (a0.x - b0.x) * (a1.x - b1.x) + (a0.z - b0.z) * (a1.z - b1.z)
 }
 
-/// Minimum capsule distance along the linear motion `a0 -> a0 + da`,
-/// `b0 -> b0 + db` for `t` in `[0, 1]`, and the time it occurs.
-///
-/// The distance is not squared-distance linear in `t` near vertical transitions, so
-/// the minimum is taken over the endpoints, the horizontal closest-approach time and
-/// the vertical closest-approach time.
-pub fn swept_min_distance(a0: Vec3, da: Vec3, b0: Vec3, db: Vec3) -> (f32, f32) {
+// Keep the original three-sample rule. The horizontal candidate takes
+// the third slot even when clamped to an endpoint. Only when horizontal
+// speed is negligible can the vertical candidate occupy that slot.
+#[inline]
+fn interior_time(a0: Vec3, da: Vec3, b0: Vec3, db: Vec3) -> Option<f32> {
     let q0x = a0.x - b0.x;
     let q0z = a0.z - b0.z;
     let q0y = a0.y - b0.y;
@@ -1274,23 +1283,24 @@ pub fn swept_min_distance(a0: Vec3, da: Vec3, b0: Vec3, db: Vec3) -> (f32, f32) 
     let vz = da.z - db.z;
     let vy = da.y - db.y;
     let vv = vx * vx + vz * vz;
-    let mut times = [0.0f32, 1.0, 0.0];
-    let mut picks = 2usize;
-    if vv > 1.0e-12 {
-        let th = (-(q0x * vx + q0z * vz) / vv).clamp(0.0, 1.0);
-        times[picks] = th;
-        picks += 1;
-    }
-    if vy.abs() > 1.0e-6 {
-        let tv = (-(q0y / vy)).clamp(0.0, 1.0);
-        if picks < times.len() {
-            times[picks] = tv;
-            picks += 1;
-        }
-    }
+    let t = if vv > 1.0e-12 {
+        -(q0x * vx + q0z * vz) / vv
+    } else if vy.abs() > 1.0e-6 {
+        -(q0y / vy)
+    } else {
+        return None;
+    };
+    (t > 0.0 && t < 1.0).then_some(t)
+}
+
+/// Minimum capsule distance along the linear motion `a0 -> a0 + da`,
+/// `b0 -> b0 + db` for `t` in `[0, 1]`, and the time it occurs.
+///
+/// Test both endpoints and the interior sample chosen by `interior_time`.
+pub fn swept_min_distance(a0: Vec3, da: Vec3, b0: Vec3, db: Vec3) -> (f32, f32) {
     let mut best_d = f32::MAX;
     let mut best_t = 0.0;
-    for &t in &times[..picks] {
+    for t in [0.0, 1.0].into_iter().chain(interior_time(a0, da, b0, db)) {
         let d = capsule_distance(a0 + da * t, b0 + db * t);
         if d < best_d {
             best_d = d;
@@ -1346,6 +1356,20 @@ mod tests {
         // Same XZ on a floor 3 m higher: vertical gap 3.0 - 1.1 = 1.9 m.
         let c = Vec3::new(0.0, 3.9, 0.0);
         assert!((capsule_distance(a, c) - 1.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sweep_keeps_endpoint_ties_and_vertical_fallback() {
+        let start = Vec3::new(0.0, 3.0, 0.0);
+        let down = Vec3::new(0.0, -6.0, 0.0);
+        let zero = Vec3::ZERO;
+        assert_eq!(swept_min_distance(start, down, zero, zero), (0.0, 0.5));
+        assert_eq!(swept_min_distance(zero, zero, zero, zero), (0.0, 0.0));
+        // Horizontal motion selected a clamped endpoint. It must not
+        // silently turn into a different vertical sweep.
+        let moving = Vec3::new(1.0, -6.0, 0.0);
+        assert_eq!(swept_min_distance(start, moving, zero, zero),
+                   (capsule_distance(start, zero), 0.0));
     }
 
     #[test]
