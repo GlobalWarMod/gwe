@@ -106,7 +106,7 @@ fn real_factory_steering_ab_ba() {
 #[test]
 #[ignore = "requires GWE_ROOT and factory, one worker vs the session pool"]
 fn real_factory_crowd_replay() {
-    fn replay(n: usize) -> (Vec<Workload>, Vec<u8>) {
+    fn replay(n: usize) -> (Vec<Workload>, Vec<[u64; 5]>, Vec<u8>) {
         let mut sim = WorldSim::new(&SimConfig {
             root: std::env::var("GWE_ROOT").unwrap(),
             level: "factory".into(),
@@ -119,8 +119,10 @@ fn real_factory_crowd_replay() {
         })
         .unwrap();
         let mut samples = Vec::new();
+        let mut commits = Vec::new();
         for _ in 0..48 {
-            sim.tick();
+            let c = sim.tick();
+            commits.push([c.samples, c.grounded, c.collisions, c.ecs_writes, c.arrivals]);
             samples.push(sim.workload());
         }
         let snapshot = sim.save_snapshot().unwrap();
@@ -129,14 +131,15 @@ fn real_factory_crowd_replay() {
         sim.agents[42].generation = sim.agents[0].generation;
         samples.push(sim.workload_sample(sim.tick, PlanTick::default(), 0));
         assert_eq!(samples.last().unwrap().unique_agents, n as u64 - 1);
-        (samples, snapshot)
+        (samples, commits, snapshot)
     }
 
     assert!(rayon::current_num_threads() > 1);
     let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
     for n in [10_000, 50_000] {
-        let (reference, bytes) = single.install(|| replay(n));
-        let (parallel, result) = replay(n);
+        let (reference, counters, bytes) = single.install(|| replay(n));
+        let (parallel, commits, result) = replay(n);
+        assert_eq!(commits, counters);
         assert_eq!(parallel, reference);
         assert_eq!(bytes.len(), result.len());
         assert_eq!(bytes.iter().zip(&result).position(|(a, b)| a != b), None);
