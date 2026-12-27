@@ -31,6 +31,37 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     return out;
 }
 
+// Full-resolution, fixed spiral. Missing taps count as open space so
+// occlusion fades at silhouettes and borders without a history buffer.
+fn contact_ao(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>, depth: f32) -> f32 {
+    let pixel = 2.0 * depth * length(light.inv_view_proj[0].xyz) / size.x;
+    let radius = min(40.0, 0.42 / max(pixel, 0.0001));
+    var offset = vec2<f32>(1.0, 0.0);
+    var sum = 0.0;
+    for (var i = 0; i < 8; i++) {
+        let q = coord + vec2<i32>(round(offset * (radius * (f32(i) + 1.0) / 8.0)));
+        offset = mat2x2<f32>(vec2<f32>(-0.73737, 0.67549), vec2<f32>(-0.67549, -0.73737)) * offset;
+        if (any(q < vec2<i32>(0)) || any(q >= vec2<i32>(size))) {
+            continue;
+        }
+        let d = textureLoad(depth_tex, q, 0);
+        if (d >= 1.0) {
+            continue;
+        }
+        let uv = (vec2<f32>(q) + 0.5) / size;
+        let ndc = uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+        let wp = light.inv_view_proj * vec4<f32>(ndc, d, 1.0);
+        if (wp.w <= 1e-6) {
+            continue;
+        }
+        let delta = wp.xyz / wp.w - pos;
+        let dist = max(length(delta), 0.001);
+        let horizon = max((dot(n, delta) - 0.012) / dist - 0.10, 0.0);
+        sum += horizon * (1.0 - smoothstep(0.10, 0.42, dist));
+    }
+    return min(sum * (0.75 / 8.0), 0.25) * (1.0 - smoothstep(10.0, 18.0, depth));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let coord = vec2<i32>(in.clip.xy);
@@ -68,6 +99,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // (`color - g0 * g2`), the static / ambient term `g0 * g2` stays.
     let cloud_vis = cloud_shadow_factor(world_pos, l);
     color = g0.rgb * g2.rgb + (color - g0.rgb * g2.rgb) * cloud_vis;
+    if (light.params.z > 0.5 && depth < 18.0 && dot(g1.xyz, g1.xyz) < 2.0) {
+        // Lightmapped surfaces contain at least 1.2 * ambient in G2.
+        // Leave the baked irradiance, sun and specular contributions intact.
+        color -= g0.rgb * min(g2.rgb, env.ambient.rgb) * contact_ao(coord, size, world_pos, n, depth);
+    }
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * depth), 0.0, 1.0);
     var fogged = mix(color, env.fog_color.rgb, fog);

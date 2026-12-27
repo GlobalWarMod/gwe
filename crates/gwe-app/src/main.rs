@@ -219,6 +219,7 @@ struct Config {
     /// Deferred-lite pipeline (`--deferred`): GBuffer -> full-screen lighting
     /// -> sky -> transparent forward; off by default (forward scene pass).
     deferred: bool,
+    contact_ao: bool,
     /// Detail objects (X-Ray `level.details`: grass / clutter; `--details
     /// on|off` / `--no-details`): on by default when the level ships the file.
     details: bool,
@@ -456,6 +457,7 @@ impl Default for Config {
             exposure: 1.0,
             hdr: true,
             deferred: false,
+            contact_ao: false,
             details: true,
             detail_radius: details::DEFAULT_RADIUS,
             detail_density: gwe_assets_xray::details::DEFAULT_DETAIL_DENSITY,
@@ -612,6 +614,7 @@ fn print_help() {
     println!("  --hdr                HDR pipeline: Rgba16Float scene targets + tone map in Composite (default)");
     println!("  --no-hdr             legacy pipeline: exposure/tonemap inside the scene shaders");
     println!("  --deferred           deferred-lite: GBuffer (G0/G1/G2 + depth) -> full-screen lighting -> sky -> transparent forward");
+    println!("  --contact-ao / --no-contact-ao   short-range AO (primary deferred view, default off)");
     println!("  --no-deferred        forward scene pass (default)");
     println!("  --details on|off     detail objects (level.details grass / clutter): on = draw when the level has the file (default), off = disabled");
     println!("  --no-details         same as `--details off`");
@@ -1311,6 +1314,8 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--hdr" => cfg.hdr = true,
             "--no-hdr" => cfg.hdr = false,
+            "--contact-ao" => cfg.contact_ao = true,
+            "--no-contact-ao" => cfg.contact_ao = false,
             "--deferred" => cfg.deferred = true,
             "--no-deferred" => cfg.deferred = false,
             "--details" => {
@@ -2385,6 +2390,7 @@ fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
     apply_sky_options(renderer, cfg);
     // Deferred-lite (`--deferred`): allocates the per-view G-buffers and the
     // GBuffer / lighting pipelines once; the default stays the forward pass.
+    renderer.set_contact_ao(cfg.contact_ao);
     if cfg.deferred {
         if let Err(e) = renderer.set_deferred(true) {
             log::warn!("deferred-lite setup failed, keeping the forward pipeline: {e}");
@@ -9690,6 +9696,9 @@ mod tests {
     fn deferred_flags_parse_and_default_is_forward() {
         let cfg = parse(&[]).expect("defaults");
         assert!(!cfg.deferred, "forward must stay the default pipeline");
+        assert!(!parse(&[]).unwrap().contact_ao);
+        assert!(parse(&["--contact-ao"]).unwrap().contact_ao);
+        assert!(!parse(&["--contact-ao", "--no-contact-ao"]).unwrap().contact_ao);
         let cfg = parse(&["--deferred"]).expect("deferred");
         assert!(cfg.deferred);
         // `--no-deferred` (also after `--deferred`) returns to forward.

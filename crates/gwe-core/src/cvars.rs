@@ -646,6 +646,7 @@ pub fn register_engine_cvars(cvars: &mut CVars) {
     let defs: &[(&str, &str, CVarKind, &str, F)] = &[
         // ---- render ---------------------------------------------------
         ("r_deferred", "0", Bool, "Deferred-lite pipeline (GBuffer lighting)", arch),
+        ("r_contact_ao", "0", Bool, "Short-range ambient occlusion (primary deferred view)", arch),
         ("r_shadows", "0", Bool, "Cascaded shadow maps", arch),
         ("r_shadow_res", "2048", Int { min: 256, max: 8192 }, "Shadow map resolution per cascade", arch),
         ("r_tonemap", "none", Enum(&["none", "reinhard", "aces", "xray"]), "Tone mapping curve", arch),

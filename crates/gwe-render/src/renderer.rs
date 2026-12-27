@@ -1123,6 +1123,7 @@ impl Default for RendererConfig {
 /// Multi-view renderer. Owns all GPU resources and the view list.
 #[allow(dead_code)]
 pub struct Renderer {
+    contact_ao: bool,
     device: Arc<dyn Device>,
     views: Vec<RenderView>,
     primary_size: (u32, u32),
@@ -1663,6 +1664,11 @@ fn make_water_bind_group(
 }
 
 impl Renderer {
+    /// Enable short-range occlusion only for primary deferred lighting.
+    pub fn set_contact_ao(&mut self, enabled: bool) {
+        self.contact_ao = enabled;
+    }
+
     /// Creates all shared resources, pipelines, per-view targets and per-view
     /// object uniform buffers.
     pub fn new(device: Arc<dyn Device>, config: RendererConfig) -> Result<Self, RhiError> {
@@ -4118,6 +4124,7 @@ impl Renderer {
             sky_pipeline,
             sky_gpu,
             sky: SkySettings::default(),
+            contact_ao: false,
             deferred: false,
             gbuffer_pipelines: None,
             gbuffer: Vec::new(),
@@ -8994,6 +9001,9 @@ impl Renderer {
                 }
                 data[160..164].copy_from_slice(&(w as f32).to_le_bytes());
                 data[164..168].copy_from_slice(&(h as f32).to_le_bytes());
+                if view_index == PRIMARY_VIEW_INDEX && self.contact_ao {
+                    data[168..172].copy_from_slice(&1.0_f32.to_le_bytes());
+                }
                 self.device.write_buffer(&gb.light_uniform, 0, &data);
             }
         }
@@ -10852,6 +10862,40 @@ pub(crate) mod tests {
         )
         .ok()?;
         Some((device, renderer))
+    }
+
+    #[test]
+    fn contact_ao_is_local_and_reversible() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        let (mut mesh, textures, batches) = test_world();
+        r.views_mut()[0].camera.position = glam::Vec3::new(0.0, 1.0, 2.0);
+        // Adjoining parallel panels, with a 10 cm step toward the camera.
+        for (i, vertex) in mesh.vertices.chunks_exact_mut(10).enumerate() {
+            vertex[0] += if i < 4 { 1.0 } else { -1.0 };
+            if i >= 4 {
+                vertex[2] = 0.1;
+            }
+        }
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.set_deferred(true).unwrap();
+        let baseline = render_bytes(&mut r, &device, 4);
+        r.set_contact_ao(true);
+        let shaded = render_bytes(&mut r, &device, 4);
+        let changed = shaded.chunks_exact(4).zip(baseline.chunks_exact(4))
+            .filter(|(a, b)| a != b).count();
+        assert!(changed > 0 && changed < 128 * 72 / 8, "changed {changed} pixels");
+        assert!(mean_lum(&shaded) < mean_lum(&baseline));
+        r.set_contact_ao(false);
+        assert_eq!(render_bytes(&mut r, &device, 4), baseline);
     }
 
     #[test]
