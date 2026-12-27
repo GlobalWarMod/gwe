@@ -133,7 +133,7 @@ GWE по умолчанию пишет только в `<root>/appdata/` (не �
 | `appdata/controls.ltx` | Сохранённая раскладка привязок (LTX-формат, `[context.]action=binding`) | `input_app` (`crates/gwe-app/src/input_app.rs:16-18`), `gwe.input.rebind/save` |
 | `appdata/gwe_clouds.ltx` | Переопределения облаков, секция `[clouds]`/`[gwe_clouds]`; приоритет `код > LTX > CLI > auto` | читается `gwe-render/src/clouds.rs:506-523` |
 | `appdata/shaders_cache/gwe/` | Кэш компиляции шейдеров: SPIR-V (`.spv`) + `pipeline_cache.bin` (Vulkan `PipelineCache`, ~560 КБ) | `gwe-render/src/shader_cache.rs` (`CACHE_SUBDIR`, `shader_files.rs:28`); `--shader-cache on|off`, `--shader-cache-clear` |
-| `gamedata/shaders/gwe/*.wgsl` | Копии канонических шейдеров (синхронизируются при старте; существующие не перезаписываются; `--sync-shaders-force` перезаписывает) | `gwe-render/src/shader_files.rs` |
+| `gamedata/shaders/gwe/*.wgsl` | Копии канонических шейдеров — только по явному `--sync-shaders` (существующие не перезаписываются; `--sync-shaders-force` перезаписывает; по умолчанию синхронизация выключена, см. план 91/A/S1) | `gwe-render/src/shader_files.rs` |
 
 ## 6. Ограничения и заметки
 
