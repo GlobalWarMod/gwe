@@ -4,7 +4,7 @@
 use super::*;
 use crate::agent_contacts::AgentContacts;
 
-fn run(agents: usize, components: bool) {
+fn run(agents: usize, components: bool, movers: bool) {
     let mut world = WorldSim::new(&SimConfig {
         root: std::env::var("GWE_ROOT").expect("GWE_ROOT is required"),
         level: "factory".into(),
@@ -18,10 +18,13 @@ fn run(agents: usize, components: bool) {
     .expect("factory world");
     let mut reference = AgentContacts::new();
     reference.test_grid_mode(components);
-    reference.test_component_mode(false);
+    reference.test_component_mode(movers);
     let mut workers = AgentContacts::new();
     workers.test_grid_mode(true);
     workers.test_component_mode(components);
+    if movers {
+        workers.test_movers();
+    }
     let mut serial = Vec::new();
     let mut parallel = Vec::new();
     let mut largest = 0;
@@ -91,7 +94,7 @@ fn run(agents: usize, components: bool) {
 #[ignore = "requires GWE_ROOT and factory, exact pair-order and position replay"]
 fn real_factory_grid_ab_ba() {
     for n in [256, 1024, 2048, 4096, 10_000] {
-        run(n, false);
+        run(n, false, false);
     }
 }
 
@@ -99,6 +102,14 @@ fn real_factory_grid_ab_ba() {
 #[ignore = "requires GWE_ROOT and factory, exact contact component replay"]
 fn real_factory_components_ab_ba() {
     for n in [256, 4096, 10_000] {
-        run(n, true);
+        run(n, true, false);
+    }
+}
+
+#[test]
+#[ignore = "requires GWE_ROOT and factory, exact shared-neighbour replay"]
+fn real_factory_movers_ab_ba() {
+    for n in [256, 4096, 10_000] {
+        run(n, true, true);
     }
 }

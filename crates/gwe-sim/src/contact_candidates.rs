@@ -318,6 +318,13 @@ mod tests {
         cases.push(mixed);
         cases.push(scene(2049, 0.93));
         cases.push(scene(43, 0.23));
+        let mut obstacles = scene(121, 0.31);
+        for (i, a) in obstacles.iter_mut().enumerate() {
+            if i % 5 != 0 {
+                a.proposed = a.old;
+            }
+        }
+        cases.push(obstacles);
         for width in [1, 2, 4, 8] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(width)
@@ -329,8 +336,13 @@ mod tests {
             let mut actual = AgentContacts::new();
             actual.workers.mode = Mode::Parallel;
             actual.test_component_mode(true);
+            let mut movers = AgentContacts::new();
+            movers.workers.mode = Mode::Parallel;
+            movers.test_movers();
             for input in &cases {
                 let serial = solve(&mut reference, input, &world);
+                assert_eq!(serial, pool.install(|| solve(&mut movers, input, &world)));
+                reference.test_grid_equivalence(&movers);
                 let result = pool.install(|| solve(&mut actual, input, &world));
                 assert_eq!(actual.workers.last_ranges > 0, width > 1);
                 assert_eq!(serial, result);

@@ -1,5 +1,6 @@
-//! MT3.2. A worker owns disjoint connected components of
-//! the final watch list. Crossings, every projection sweep, and residuals
+//! MT3.2-3. A worker owns disjoint mutable components of the final watch
+//! list. Read-only neighbours can have local copies in several groups.
+//! Crossings, every projection sweep, and residuals
 //! are separate barriers. No mutable physics state leaves the owner.
 use super::*;
 use rayon::prelude::*;
@@ -18,6 +19,8 @@ struct Group {
     budget: Vec<f32>,
     positions: Vec<Vec3>,
     pairs: Vec<(u32, u32)>,
+    // Both endpoints are immutable. These indices stay global.
+    fixed: Vec<(u32, u32)>,
     report: ContactReport,
 }
 
@@ -30,6 +33,7 @@ impl Group {
         self.budget.clear();
         self.positions.clear();
         self.pairs.clear();
+        self.fixed.clear();
         self.report = ContactReport::default();
     }
 
@@ -53,16 +57,20 @@ enum Mode {
     Auto,
     Serial,
     Components,
+    Movers,
 }
 
 impl Default for Mode {
     fn default() -> Self {
         match std::env::var("GWE_MT_PROJECTION").as_deref() {
             Ok("components") => Mode::Components,
+            Ok("movers") => Mode::Movers,
             Ok("serial") => Mode::Serial,
             Ok("auto") | Err(std::env::VarError::NotPresent) => Mode::Auto,
             _ => {
-                eprintln!("Invalid GWE_MT_PROJECTION (auto, components, serial), using serial");
+                eprintln!(
+                    "Invalid GWE_MT_PROJECTION (auto, components, movers, serial), using serial"
+                );
                 Mode::Serial
             }
         }
@@ -75,7 +83,7 @@ impl Mode {
             && n <= MAX_VERTICES
             && (2..=MAX_EDGES).contains(&edges)
             && width > 1
-            && (self == Self::Components || (n >= 8192 && width >= 4))
+            && (self != Self::Auto || (n >= 8192 && width >= 4))
     }
 }
 
@@ -104,12 +112,24 @@ fn root(parent: &mut [i32], mut i: usize) -> usize {
 }
 
 impl Components {
-    fn partition(&mut self, n: usize, edges: &[(u32, u32)], width: usize) -> usize {
+    fn partition(&mut self, moved: &[bool], edges: &[(u32, u32)], width: usize) -> usize {
+        let n = moved.len();
+        let split = self.mode != Mode::Components;
+        // Use the same movement bit as crossing, shares and the remaining
+        // correction handoff. Tiny nonzero displacements may still be read-only.
+        let writable = |i: u32| !split || moved[i as usize];
         self.parent.clear();
         self.parent.resize(n, -1);
         self.weight.clear();
         self.weight.resize(n, 0);
         for &(i, j) in edges {
+            if !writable(i) || !writable(j) {
+                if writable(i) || writable(j) {
+                    let k = if writable(i) { i } else { j };
+                    self.weight[root(&mut self.parent, k as usize)] += 1;
+                }
+                continue;
+            }
             let mut a = root(&mut self.parent, i as usize);
             let mut b = root(&mut self.parent, j as usize);
             if a != b {
@@ -125,7 +145,8 @@ impl Components {
         let count = self
             .parent
             .iter()
-            .filter(|&&v| v < -1)
+            .zip(&self.weight)
+            .filter(|&(&v, &weight)| v < 0 && weight != 0)
             .count()
             .min(width)
             .min(MAX_GROUPS);
@@ -133,10 +154,11 @@ impl Components {
             return 0;
         }
         self.lane.resize(n, 0);
-        self.local.resize(n, 0);
+        self.local.clear();
+        self.local.resize(n, u32::MAX);
         let mut loads = [0usize; MAX_GROUPS];
         for (i, &p) in self.parent.iter().enumerate() {
-            if p >= -1 {
+            if p >= 0 || self.weight[i] == 0 {
                 continue;
             }
             let bucket = (0..count).min_by_key(|&b| loads[b]).unwrap();
@@ -149,24 +171,38 @@ impl Components {
         for group in &mut self.groups[..count] {
             group.clear();
         }
-        for i in 0..n {
-            if self.parent[i] == -1 {
+        // Keep the exact encounter order, including D3 and long sweeps.
+        let mut fixed = 0;
+        for &(i, j) in edges {
+            if !writable(i) && !writable(j) {
+                self.groups[fixed % count].fixed.push((i, j));
+                fixed += 1;
                 continue;
             }
-            let key = root(&mut self.parent, i);
-            let b = self.lane[key];
-            self.lane[i] = b;
-            let group = &mut self.groups[b];
-            self.local[i] = group.slots.len() as u32;
-            group.slots.push(i);
+            let k = if writable(i) { i } else { j };
+            let lane = self.lane[root(&mut self.parent, k as usize)];
+            self.groups[lane].pairs.push((i, j));
         }
-        // Keep the exact encounter order, including D3 and long sweeps.
-        for &(i, j) in edges {
-            let (a, b) = (i as usize, j as usize);
-            debug_assert_eq!(self.lane[a], self.lane[b]);
-            self.groups[self.lane[a]]
-                .pairs
-                .push((self.local[a], self.local[b]));
+        let mut remaining = n * 4;
+        for group in &mut self.groups[..count] {
+            for (i, j) in &mut group.pairs {
+                for slot in [i, j] {
+                    let idx = *slot as usize;
+                    if self.local[idx] == u32::MAX {
+                        if remaining == 0 {
+                            // No positions or budgets have been touched yet.
+                            return 0;
+                        }
+                        remaining -= 1;
+                        self.local[idx] = group.slots.len() as u32;
+                        group.slots.push(idx);
+                    }
+                    *slot = self.local[idx];
+                }
+            }
+            for &idx in &group.slots {
+                self.local[idx] = u32::MAX;
+            }
         }
         count
     }
@@ -193,7 +229,7 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
         return false;
     }
     let components = gwe_profiler::zone!("contacts/components");
-    let count = scratch.partition(n, &solver.watch, width);
+    let count = scratch.partition(&solver.moved, &solver.watch, width);
     if count == 0 {
         return false;
     }
@@ -259,11 +295,13 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
     drop(project);
     let residual = gwe_profiler::zone!("contacts/residual");
     let timer = dispatch::Dispatch::begin();
+    let original = &*positions;
     groups.par_iter_mut().for_each(|g| {
         let start = timer.now();
         let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/residual");
         let (pass, _, p, r) = g.pass();
         pass.residual(p, r);
+        Pass::residual_pairs(&g.fixed, original, &mut g.report);
         g.timing = timer.end(start);
     });
     drop(residual);
@@ -274,6 +312,9 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
     let _scatter = gwe_profiler::zone!("contacts/scatter");
     for g in groups {
         for (k, &idx) in g.slots.iter().enumerate() {
+            if !solver.moved[idx] {
+                continue;
+            }
             positions[idx] = g.positions[k];
             solver.budget[idx] = g.budget[k];
         }
@@ -302,6 +343,10 @@ impl AgentContacts {
     pub(crate) fn test_group_count(&self) -> usize {
         self.components.used
     }
+
+    pub(crate) fn test_movers(&mut self) {
+        self.components.mode = Mode::Movers;
+    }
 }
 
 #[cfg(test)]
@@ -321,10 +366,37 @@ mod tests {
     }
 
     #[test]
+    fn shared_obstacle_never_joins_writers_or_loses_a_fixed_residual() {
+        let mut scratch = Components {
+            mode: Mode::Movers,
+            ..Default::default()
+        };
+        let edges = [(0, 1), (1, 2), (1, 3), (3, 0), (2, 3)];
+        assert_eq!(scratch.partition(&[true, false, true, false], &edges, 4), 2);
+        let groups = &scratch.groups[..2];
+        for g in groups {
+            assert!(g.slots.contains(&1) && g.slots.contains(&3));
+            assert_ne!(g.slots.contains(&0), g.slots.contains(&2));
+            assert_eq!(g.pairs.len(), 2);
+        }
+        assert_eq!(
+            groups
+                .iter()
+                .flat_map(|g| g.fixed.iter().copied())
+                .collect::<Vec<_>>(),
+            vec![(1, 3)]
+        );
+        assert_eq!(scratch.partition(&[false; 4], &edges, 4), 0);
+        assert_eq!(scratch.partition(&[true; 4], &edges, 4), 0);
+        scratch.mode = Mode::Components;
+        assert_eq!(scratch.partition(&[true, false, true, false], &edges, 4), 0);
+    }
+
+    #[test]
     fn grouping_preserves_edge_order_and_falls_back_on_one_component() {
         let mut scratch = Components::default();
         let edges = [(7, 1), (3, 4), (1, 5), (2, 0), (5, 7), (6, 3)];
-        assert_eq!(scratch.partition(8, &edges, 24), 3);
+        assert_eq!(scratch.partition(&[true; 8], &edges, 24), 3);
         for lane in 0..3 {
             let group = &scratch.groups[lane];
             let recovered: Vec<_> = group
@@ -340,12 +412,15 @@ mod tests {
             let expected: Vec<_> = edges
                 .iter()
                 .copied()
-                .filter(|&(i, _)| scratch.lane[i as usize] == lane)
+                .filter(|&(i, _)| group.slots.contains(&(i as usize)))
                 .collect();
             assert_eq!(recovered, expected);
         }
-        assert_eq!(scratch.partition(4, &[(0, 1), (1, 2), (2, 3)], 24), 0);
-        assert_eq!(scratch.partition(4, &[(3, 1), (0, 2)], 24), 2);
+        assert_eq!(
+            scratch.partition(&[true; 4], &[(0, 1), (1, 2), (2, 3)], 24),
+            0
+        );
+        assert_eq!(scratch.partition(&[true; 4], &[(3, 1), (0, 2)], 24), 2);
         assert_eq!(scratch.groups[0].slots.len(), 2);
         assert_eq!(scratch.groups[1].slots.len(), 2);
     }

@@ -961,9 +961,12 @@ impl Pass<'_> {
     }
 
     fn residual(&self, positions: &[Vec3], report: &mut ContactReport) {
+        Self::residual_pairs(self.watch, positions, report);
+    }
+
+    fn residual_pairs(watch: &[(u32, u32)], positions: &[Vec3], report: &mut ContactReport) {
         // --- 6) residual diagnostics -----------------------------------------------------
-        for w in 0..self.watch.len() {
-            let (i, j) = self.watch[w];
+        for &(i, j) in watch {
             let dist = capsule_distance(positions[i as usize], positions[j as usize]);
             if dist < MIN_SEPARATION {
                 let pen = MIN_SEPARATION - dist;
