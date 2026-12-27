@@ -4,5 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# Test-layer library (plan 93 D1/D2): deterministic state comparison, per-tick
+# hashes and the tick journal. It depends on the working crates; the working
+# crates never depend on it (no reverse dependency in library or test code).
 [dependencies]
-
+gwe-core = { path = "../gwe-core" }
+gwe-sim = { path = "../gwe-sim" }
+gwe-physics = { path = "../gwe-physics" }

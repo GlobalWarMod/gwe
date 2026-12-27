@@ -1422,6 +1422,11 @@ dependencies = [
 [[package]]
 name = "gwe-contract-tests"
 version = "0.1.0"
+dependencies = [
+ "gwe-core",
+ "gwe-physics",
+ "gwe-sim",
+]
 
 [[package]]
 name = "gwe-core"
