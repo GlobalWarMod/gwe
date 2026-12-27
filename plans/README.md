@@ -108,6 +108,8 @@
 | [79-ecs-entity-lifecycle-and-data-layout.md](79-ecs-entity-lifecycle-and-data-layout.md) | ECS, жизненный цикл сущностей и организация данных. Контакты, пространственные индексы, поколения, сохранения и массовые проходы. 25 тестов, до 8192 активных капсул, этапы 79A–79E, стенд и CSV |
 | [80-events-queues-delivery-and-determinism.md](80-events-queues-delivery-and-determinism.md) | События, межпоточные очереди, порядок и перегрузка. 93 теста, доставка после смены NPC и восстановления мира, перезагрузка Lua, RPC, замеры до 32 768 пакетов, этапы 80A–80E и стенд |
 | [81-xray-resource-compatibility-and-validation.md](81-xray-resource-compatibility-and-validation.md) | Совместимость ресурсов X-Ray L0/L1. Три обхода 37 карт GW, 59 тестов, OGF/OMF, DDS/THM, геометрия, конфигурации и графы. Проверка полноты импорта для CI, этапы 81A–81E, стенд и CSV по картам |
+| [82-addon-plugin-architecture-and-stability.md](82-addon-plugin-architecture-and-stability.md) | Аддоны и нативные плагины. 232 теста, воспроизведения потери lock и повторного вызова next, конфликты слоёв, изоляция Lua и C ABI. Замеры до 1 024 пакетов и 2 048 вызовов, этапы 82A–82E и стенд |
+| [83-cross-platform-gpu-and-hardware-scaling.md](83-cross-platform-gpu-and-hardware-scaling.md) | Кроссплатформенность и масштабирование. Vulkan, DX12 и GL на RTX 5070 и Intel Graphics, кеш шейдеров, 30 запусков labx8 с 2 048 NPC, Linux и macOS по коду. Матрица проверки, этапы 83A–83E и стенд |
 
 **Очередь волн (обновлено 2026-12-27, после 68A, ревью 69/70/71/72 и 73):**
 
