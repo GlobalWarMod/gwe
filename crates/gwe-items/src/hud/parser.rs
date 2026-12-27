@@ -595,6 +595,12 @@ fn parse_profile(
             profile.aim_idle_motion = motion("anm_idle_aim", "anim_idle_aim").map(|(clip, _)| clip);
             profile.moving_motion = motion("anm_idle_moving", "anim_idle_moving");
             profile.sprint_motion = motion("anm_idle_sprint", "anim_idle_sprint");
+            profile.action_motions = [
+                motion("anm_shots", "anim_shots"),
+                motion("anm_shots_aim", "anim_shots_aim"),
+                motion("anm_reload", "anim_reload"),
+                motion("anm_reload_empty", "anim_reload_empty"),
+            ];
             profile.visual = item_visual.or(visual);
             profile.visual_left = opt_path(store.get(name, "visual_left"));
         }

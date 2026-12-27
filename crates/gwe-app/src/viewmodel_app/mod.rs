@@ -603,7 +603,7 @@ impl ViewModelApp {
     /// `Renderer::frame`. `aiming` is the `Aim` action (or `--viewmodel-aim`);
     /// `dt` drives the hip↔aim blend (ignored by the forced aim mode, which
     /// snaps).
-    pub fn update(&mut self, renderer: &mut Renderer, aiming: bool, dt: f32, movement: GripMovement) {
+    pub fn update(&mut self, renderer: &mut Renderer, aiming: bool, dt: f32) {
         let _z = gwe_profiler::zone!("viewmodel/update");
         self.last_applied = None;
         let Some(cam) = primary_camera(renderer.views()).filter(|_| self.visible) else {
@@ -644,8 +644,19 @@ impl ViewModelApp {
             return;
         }
         self.last_applied = Some(model);
-        if let Some(hands) = &mut self.hands {
-            hands.update(renderer, model, weight, movement, dt);
+    }
+
+    /// Applies confirmed weapon events after the shot schedule has run.
+    pub(crate) fn update_hands(
+        &mut self,
+        renderer: &mut Renderer,
+        movement: GripMovement,
+        dt: f32,
+        visual: Option<crate::weapon_app::WeaponVisualFrame>,
+    ) {
+        if let (Some(hands), Some(model)) = (&mut self.hands, self.last_applied) {
+            let _z = gwe_profiler::zone!("viewmodel/hands");
+            hands.update(renderer, model, self.aim_blend.weight(), movement, dt, visual);
         }
     }
 

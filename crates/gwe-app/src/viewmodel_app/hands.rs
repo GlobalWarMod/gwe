@@ -11,6 +11,7 @@ use gwe_viewmodel::hpb_to_quat;
 use super::model::ViewModelModel;
 use super::profile::GripProfile;
 use super::VIEWMODEL_TINT;
+use crate::weapon_app::WeaponVisualFrame;
 
 const SHARED_HANDS_MOTIONS: &str = "meshes/globalwar_weapons/wpn_hand_animations";
 
@@ -34,6 +35,27 @@ impl GripMovement {
 
 const GAIT_BLEND_SECONDS: f32 = 0.13;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Shot,
+    AimShot,
+    Reload,
+    ReloadEmpty,
+}
+
+impl Action {
+    fn is_reload(self) -> bool {
+        matches!(self, Self::Reload | Self::ReloadEmpty)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ActionFrame {
+    action: Action,
+    time: f32,
+    weight: f32,
+}
+
 /// Authored idle, ADS and moving grips attached to the weapon's final pose.
 pub(super) struct HandsGrip {
     model: ViewModelModel,
@@ -45,6 +67,10 @@ pub(super) struct HandsGrip {
     pose: LocalPose,
     moving: Option<AnimationClip>,
     sprint: Option<AnimationClip>,
+    actions: [Option<AnimationClip>; 4],
+    action_pose: LocalPose,
+    last_action: Option<ActionFrame>,
+    shot_pose: Option<(u64, u64, Action)>,
     gait_pose: LocalPose,
     sprint_pose: LocalPose,
     gait_phase: f32,
@@ -62,6 +88,11 @@ impl HandsGrip {
             .skeleton
             .find_bone(&profile.anchor)
             .ok_or_else(|| format!("hands anchor '{}' missing", profile.anchor))?;
+        let alias = |index: usize, state| {
+            profile.action_motions[index]
+                .as_ref()
+                .map(|(name, speed)| (name.as_str(), *speed, state))
+        };
         let motions = [
             Some((profile.idle_motion.as_str(), 1.0, "idle")),
             profile
@@ -76,8 +107,13 @@ impl HandsGrip {
                 .sprint_motion
                 .as_ref()
                 .map(|(name, speed)| (name.as_str(), *speed, "sprint")),
+            alias(Action::Shot as usize, "shot"),
+            alias(Action::AimShot as usize, "aimed shot"),
+            alias(Action::Reload as usize, "reload"),
+            alias(Action::ReloadEmpty as usize, "empty reload"),
         ];
-        let [hip, aim, moving, sprint] = load_clips(&root, &model, bone, motions);
+        let [hip, aim, moving, sprint, shot, aim_shot, reload, empty_reload] =
+            load_clips(&root, &model, bone, motions);
         let hip = hip.ok_or_else(|| {
             format!(
                 "hands idle '{}' unavailable for '{}'",
@@ -99,6 +135,10 @@ impl HandsGrip {
             pose: hip.clone(),
             gait_pose: hip.clone(),
             sprint_pose: hip.clone(),
+            action_pose: hip.clone(),
+            actions: [shot, aim_shot, reload, empty_reload],
+            last_action: None,
+            shot_pose: None,
             moving,
             sprint,
             gait_phase: 0.0,
@@ -138,20 +178,23 @@ impl HandsGrip {
         weight: f32,
         movement: GripMovement,
         dt: f32,
+        visual: Option<WeaponVisualFrame>,
     ) {
         if !self.uploaded {
             return;
         }
-        let result = self.apply_frame(weight, movement, dt).and_then(|()| {
-            let instance = SkinnedInstance {
-                model: weapon_world * self.item_to_hands,
-                tint: VIEWMODEL_TINT,
-                skin: &self.model.palette,
-            };
-            renderer
-                .set_hud_skinned_instance(HudLayer::Hands, &instance)
-                .map_err(|error| error.to_string())
-        });
+        let result = self
+            .apply_frame(weight, movement, dt, visual)
+            .and_then(|()| {
+                let instance = SkinnedInstance {
+                    model: weapon_world * self.item_to_hands,
+                    tint: VIEWMODEL_TINT,
+                    skin: &self.model.palette,
+                };
+                renderer
+                    .set_hud_skinned_instance(HudLayer::Hands, &instance)
+                    .map_err(|error| error.to_string())
+            });
         if let Err(error) = result {
             renderer.clear_hud_skinned_instance(HudLayer::Hands);
             self.uploaded = false;
@@ -159,7 +202,15 @@ impl HandsGrip {
         }
     }
 
-    fn apply_frame(&mut self, weight: f32, movement: GripMovement, dt: f32) -> Result<(), String> {
+    fn apply_frame(
+        &mut self,
+        weight: f32,
+        movement: GripMovement,
+        dt: f32,
+        visual: Option<WeaponVisualFrame>,
+    ) -> Result<(), String> {
+        let action = self.select_action(visual, weight);
+        let action_changed = self.last_action != action;
         let aim_weight = if self.aim.is_some() { weight } else { 0.0 };
         let dt = if dt.is_finite() {
             dt.clamp(0.0, 0.05)
@@ -180,10 +231,14 @@ impl HandsGrip {
         let previous_gait = self.gait_weight;
         let step = dt / GAIT_BLEND_SECONDS;
         self.gait_weight = approach(self.gait_weight, target, step);
-        if self.weight == aim_weight && previous_gait == 0.0 && self.gait_weight == 0.0 {
+        if !action_changed
+            && self.weight == aim_weight
+            && previous_gait == 0.0
+            && self.gait_weight == 0.0
+        {
             return Ok(());
         }
-        if dt == 0.0 && self.weight == aim_weight {
+        if !action_changed && dt == 0.0 && self.weight == aim_weight {
             return Ok(());
         }
         self.pose.bones.copy_from_slice(&self.hip.bones);
@@ -199,12 +254,93 @@ impl HandsGrip {
             self.apply_gait(movement.grounded, speed, dt);
             blend(&mut self.pose, &self.gait_pose, self.gait_weight);
         }
+        if let Some(frame) = action {
+            if self.last_action.map(|previous| previous.action) != Some(frame.action) {
+                log::info!(
+                    "hands action: {}",
+                    if frame.action.is_reload() {
+                        "reload"
+                    } else {
+                        "shot"
+                    }
+                );
+            }
+            if let Some(clip) = self.actions[frame.action as usize].as_ref() {
+                sample_clip_into(
+                    &self.model.skeleton,
+                    clip,
+                    frame.time,
+                    TimeWrap::Clamp,
+                    &mut self.action_pose,
+                );
+                blend(&mut self.pose, &self.action_pose, frame.weight);
+            }
+        }
+        self.last_action = action;
         self.model.apply_skin_pose(&self.pose)?;
         self.item_to_hands =
             inverse_attachment(self.model.global_bone(self.anchor), self.item_attach)
                 .ok_or("invalid hands attachment transform")?;
         self.weight = aim_weight;
         Ok(())
+    }
+
+    fn select_action(
+        &mut self,
+        visual: Option<WeaponVisualFrame>,
+        aim: f32,
+    ) -> Option<ActionFrame> {
+        let Some(visual) = visual else {
+            self.shot_pose = None;
+            return None;
+        };
+        if let Some(reload) = visual.reload {
+            self.shot_pose = None;
+            let action = if reload.empty && self.actions[Action::ReloadEmpty as usize].is_some() {
+                Action::ReloadEmpty
+            } else {
+                Action::Reload
+            };
+            let clip = self.actions[action as usize].as_ref()?;
+            let elapsed = visual.seconds_since(reload.started)?;
+            let duration = reload.ends.checked_sub(reload.started)? as f32 * visual.tick_seconds;
+            if elapsed >= duration {
+                return None;
+            }
+            // Fit the animation to the confirmed reload window. Ammo timing
+            // and the reload deadline are owned by the weapon simulation.
+            return Some(ActionFrame {
+                action,
+                time: clip.duration * (elapsed / duration),
+                weight: (elapsed / 0.05)
+                    .min((duration - elapsed) / 0.10)
+                    .clamp(0.0, 1.0),
+            });
+        }
+        let Some(tick) = visual.shot_tick else {
+            self.shot_pose = None;
+            return None;
+        };
+        let action = self
+            .shot_pose
+            .filter(|(epoch, last, _)| *epoch == visual.epoch && *last == tick)
+            .map(|(_, _, action)| action)
+            .unwrap_or_else(|| {
+                if aim >= 0.5 && self.actions[Action::AimShot as usize].is_some() {
+                    Action::AimShot
+                } else {
+                    Action::Shot
+                }
+            });
+        self.shot_pose = Some((visual.epoch, tick, action));
+        let clip = self.actions[action as usize].as_ref()?;
+        let elapsed = visual.seconds_since(tick)?;
+        let remaining = clip.duration / clip.speed - elapsed;
+        (remaining > 0.0).then_some(ActionFrame {
+            action,
+            time: elapsed * clip.speed,
+            weight: (remaining / 0.05).min(1.0),
+        })
     }
 
     fn apply_gait(&mut self, grounded: bool, speed: f32, dt: f32) {
@@ -257,18 +393,18 @@ fn approach(current: f32, target: f32, step: f32) -> f32 {
     }
 }
 
-fn load_clips(
+fn load_clips<const N: usize>(
     root: &AssetRoot,
     model: &ViewModelModel,
     anchor: usize,
-    motions: [Option<(&str, f32, &str)>; 4],
-) -> [Option<AnimationClip>; 4] {
-    let mut clips: [Option<AnimationClip>; 4] = std::array::from_fn(|_| None);
+    motions: [Option<(&str, f32, &str)>; N],
+) -> [Option<AnimationClip>; N] {
+    let mut clips: [Option<AnimationClip>; N] = std::array::from_fn(|_| None);
     for path in motion_paths(root, &model.motion_refs) {
         let Ok(bytes) = root.read(&path) else {
             continue;
         };
-        let needed = std::array::from_fn::<_, 4, _>(|i| {
+        let needed = std::array::from_fn::<_, N, _>(|i| {
             clips[i].is_none()
                 && motions[i].is_some_and(|(name, _, _)| {
                     !name.is_empty()
@@ -393,7 +529,7 @@ mod tests {
         let weapon = Mat4::from_translation(Vec3::new(0.1, 0.06, -0.5));
         for weight in [0.0, 0.25, 0.5, 1.0, 0.5, 0.0] {
             hands
-                .apply_frame(weight, GripMovement::default(), 0.0)
+                .apply_frame(weight, GripMovement::default(), 0.0, None)
                 .expect("valid interpolated pose");
             let hand_world = weapon * hands.item_to_hands;
             assert!((hand_world * hands.model.global_bone(hands.anchor) * item)
@@ -410,13 +546,13 @@ mod tests {
             sprint: false,
         };
         for _ in 0..10 {
-            hands.apply_frame(0.0, run, 1.0 / 60.0).unwrap();
+            hands.apply_frame(0.0, run, 1.0 / 60.0, None).unwrap();
         }
         let phase = hands.gait_phase;
         let running = hands.model.palette.clone();
         assert_eq!(hands.gait_weight, 1.0);
         assert_ne!(running, hip);
-        hands.apply_frame(0.0, run, 0.0).unwrap();
+        hands.apply_frame(0.0, run, 0.0, None).unwrap();
         assert_eq!(hands.gait_phase, phase, "pause freezes the clip");
         assert_eq!(hands.model.palette, running);
 
@@ -426,10 +562,10 @@ mod tests {
             sprint: true,
             ..run
         };
-        hands.apply_frame(0.0, sprint, 0.0).unwrap();
+        hands.apply_frame(0.0, sprint, 0.0, None).unwrap();
         assert_eq!(hands.gait_phase, phase);
         for _ in 0..10 {
-            hands.apply_frame(0.0, sprint, 1.0 / 60.0).unwrap();
+            hands.apply_frame(0.0, sprint, 1.0 / 60.0, None).unwrap();
             assert!(
                 (weapon * hands.item_to_hands * hands.model.global_bone(hands.anchor) * item)
                     .abs_diff_eq(weapon, 1e-5)
@@ -445,14 +581,14 @@ mod tests {
             ..sprint
         };
         for _ in 0..10 {
-            hands.apply_frame(0.0, air, 1.0 / 60.0).unwrap();
+            hands.apply_frame(0.0, air, 1.0 / 60.0, None).unwrap();
         }
         assert_eq!(hands.gait_phase, phase);
         assert_eq!(hands.gait_weight, 0.0);
         assert_eq!(hands.model.palette, hip);
 
         for _ in 0..10 {
-            hands.apply_frame(1.0, run, 1.0 / 60.0).unwrap();
+            hands.apply_frame(1.0, run, 1.0 / 60.0, None).unwrap();
         }
         assert!(
             (hands.gait_weight - 0.2).abs() < 1e-5,

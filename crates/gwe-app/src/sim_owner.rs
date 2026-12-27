@@ -175,6 +175,7 @@ impl WeaponFxSink for Effects {
 pub(super) struct Frame {
     pub view: Arc<world_view::WorldView>,
     pub body: Option<body_app::BodyInput>,
+    pub weapon_visual: Option<weapon_app::WeaponVisualFrame>,
     pub listener: Option<gwe_sound::PlayerState>,
     pub eye: Option<Vec3>,
     pub laser: Option<laser::LaserSolve>,
@@ -294,6 +295,7 @@ impl World {
                 .pin(self.rt.world_epoch())
                 .expect("MT6 initial publication"),
             listener: pl.map(audio_app::player_state),
+            weapon_visual: self.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame),
             body: pl.map(|p| body_app::BodyInput {
                 feet: p.controller.player.position,
                 ..body_app::BodyInput::from_player(p, false)

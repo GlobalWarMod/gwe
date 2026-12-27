@@ -157,6 +157,30 @@ struct PendingShot {
     seed: u32,
 }
 
+/// Latest confirmed local weapon actions for presentation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct WeaponVisualFrame {
+    pub tick: u64,
+    pub fraction: f32,
+    pub tick_seconds: f32,
+    pub epoch: u64,
+    pub shot_tick: Option<u64>,
+    pub reload: Option<VisualReload>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VisualReload {
+    pub started: u64,
+    pub ends: u64,
+    pub empty: bool,
+}
+
+impl WeaponVisualFrame {
+    pub fn seconds_since(self, tick: u64) -> Option<f32> {
+        Some((self.tick.checked_sub(tick)? as f32 + self.fraction) * self.tick_seconds)
+    }
+}
+
 /// Local player weapon state of the app (`--weapon <section>`).
 ///
 /// The weapon owns the same [`FixedClock`] owner as the world (plan 62 §4 T1):
@@ -173,6 +197,9 @@ pub struct WeaponApp {
     auto_every: u64,
     events: Vec<ShotEvent>,
     pending_shot: Option<PendingShot>,
+    visual_epoch: u64,
+    visual_shot_tick: Option<u64>,
+    visual_reload: Option<VisualReload>,
     shots_fired: u64,
     reloads_done: u64,
     dry_fires: u64,
@@ -207,6 +234,9 @@ impl WeaponApp {
         self.shooter = shooter;
         self.events.clear();
         self.pending_shot = None;
+        self.visual_epoch = self.visual_epoch.wrapping_add(1);
+        self.visual_shot_tick = None;
+        self.visual_reload = None;
         self.tick = tick;
         self.clock.restore(tick, remainder);
         Ok(())
@@ -273,6 +303,9 @@ impl WeaponApp {
             auto_every,
             events: Vec::with_capacity(16),
             pending_shot: None,
+            visual_epoch: 0,
+            visual_shot_tick: None,
+            visual_reload: None,
             shots_fired: 0,
             reloads_done: 0,
             dry_fires: 0,
@@ -327,6 +360,18 @@ impl WeaponApp {
     }
 
     /// One-line run summary of shots, FX records, reloads and sound stats.
+    pub(crate) fn visual_frame(&self) -> WeaponVisualFrame {
+        let step = self.clock.step();
+        WeaponVisualFrame {
+            tick: self.tick,
+            fraction: (self.clock.remainder() / step).clamp(0.0, 1.0) as f32,
+            tick_seconds: step as f32,
+            epoch: self.visual_epoch,
+            shot_tick: self.visual_shot_tick,
+            reload: self.visual_reload,
+        }
+    }
+
     pub fn stats_line(&self) -> String {
         let (magazine, reserve) = self.ammo();
         format!(
@@ -632,6 +677,7 @@ impl WeaponApp {
                     seed,
                 });
                 self.shots_fired += 1;
+                self.visual_shot_tick = Some(tick);
                 log::info!(
                     "weapon: shot #{} tick {} shooter {} seed {:#010x} ammo {} | muzzle ({:.2}, {:.2}, {:.2})",
                     self.shots_fired,
@@ -720,6 +766,11 @@ impl WeaponApp {
                 reload_end_tick,
                 ..
             } => {
+                let shooter = &self.manager.shooters[self.shooter as usize];
+                self.visual_shot_tick = None;
+                self.visual_reload = (!shooter.config.tri_state_reload && !shooter.reload_clear_jam
+                    && shooter.reload_end_tick == reload_end_tick)
+                    .then_some(VisualReload { started: tick, ends: reload_end_tick, empty: shooter.magazine == 0 });
                 self.try_click(audio.as_deref_mut(), RELOAD_SOUND_ROLE, 1, fx);
                 log::info!("weapon: reload started tick {tick}, ends at tick {reload_end_tick}");
             }
@@ -729,6 +780,7 @@ impl WeaponApp {
                 reserve,
                 ..
             } => {
+                self.visual_reload = None;
                 self.reloads_done += 1;
                 log::info!(
                     "weapon: reloaded tick {tick} | magazine {magazine} reserve {reserve}"
@@ -745,6 +797,7 @@ impl WeaponApp {
                 );
             }
             ShotEvent::ReloadCancelled { tick, stage, .. } => {
+                self.visual_reload = None;
                 log::info!("weapon: reload cancelled tick {tick} at stage {stage:?}");
             }
             ShotEvent::JamCleared {
@@ -753,6 +806,7 @@ impl WeaponApp {
                 reserve,
                 ..
             } => {
+                self.visual_reload = None;
                 log::info!(
                     "weapon: jam cleared tick {tick} | magazine {magazine} reserve {reserve}"
                 );

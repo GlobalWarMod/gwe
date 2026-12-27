@@ -385,6 +385,12 @@ fn reload_completes_and_moves_reserve_rounds() {
     let shooter = app.manager().shooters[0];
     assert_ne!(shooter.reload_end_tick, NO_TICK, "reload should be running");
     assert_eq!(shooter.reload_stage, gwe_headless::sim::ShotReloadStage::Mid);
+    let visual = app.visual_frame();
+    let reload = visual.reload.expect("confirmed reload has a presentation window");
+    assert_eq!(reload.started, visual.tick);
+    assert_eq!(reload.ends, shooter.reload_end_tick);
+    assert!(!reload.empty);
+    assert_eq!(visual.shot_tick, None);
 
     // Default reload is 2 s = 120 weapon ticks.
     step_frames(&mut app, &physics, &mut fx, 119, None, None);
@@ -394,6 +400,7 @@ fn reload_completes_and_moves_reserve_rounds() {
     assert_eq!(app.reloads_done(), 1);
     assert_eq!(app.ammo(), (8, 23));
     assert_eq!(app.manager().shooters[0].reload_end_tick, NO_TICK);
+    assert_eq!(app.visual_frame().reload, None);
     // Click/reload roles are not in the audio bank: skipped with a note
     // (audio disabled in tests -> skipped counter increments).
     assert!(app.clicks_skipped >= 1);
@@ -614,10 +621,17 @@ fn restored_world_drops_future_fire_deadlines_and_unconsumed_commands() {
     assert_eq!(app.shots_fired(), 2);
     assert_eq!(app.ammo(), (6, 24));
     assert_eq!(app.rejected(), 0);
+    let visual = app.visual_frame();
+    assert_eq!(visual.shot_tick, Some(app.tick_counter()));
     step_frames(&mut app, &physics, &mut fx, 1, None, Some(0));
     assert_ne!(app.manager.shooters[0].reload_end_tick, NO_TICK);
+    assert!(app.visual_frame().reload.is_some());
     app.begin_world(300, 0.).unwrap();
     assert_eq!(app.manager.shooters[0].reload_end_tick, NO_TICK);
+    let restored = app.visual_frame();
+    assert_ne!(restored.epoch, visual.epoch);
+    assert_eq!(restored.reload, None);
+    assert_eq!(restored.shot_tick, None);
     assert_eq!(app.ammo(), (6, 24));
 }
 

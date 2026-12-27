@@ -201,6 +201,7 @@ pub(crate) struct GripProfile {
     pub aim_idle_motion: Option<String>,
     pub moving_motion: Option<(String, f32)>,
     pub sprint_motion: Option<(String, f32)>,
+    pub action_motions: [Option<(String, f32)>; 4],
     pub anchor: String,
     pub item_attach: HudOffset,
 }
@@ -354,6 +355,7 @@ impl HudProfiles {
                 aim_idle_motion: item.aim_idle_motion.clone(),
                 moving_motion: item.moving_motion.clone(),
                 sprint_motion: item.sprint_motion.clone(),
+                action_motions: item.action_motions.clone(),
                 anchor: anchor.bone.clone(),
                 item_attach: item.measures.as_ref().map_or(HudOffset::ZERO, |m| m.item_attach),
             })
