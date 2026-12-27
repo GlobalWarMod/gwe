@@ -23,7 +23,11 @@
 //!   replication layer sorts the simulation snapshot by entity key before syncing).
 //! * **Lifecycle**: `register_*` queues a pending spawn, `unregister` cancels a not-yet-announced
 //!   spawn or queues a pending despawn. [`ReplicationRegistry::take_lifecycle`] returns both
-//!   lists drained (ascending ids) for a snapshot delta.
+//!   lists drained (ascending ids) for a snapshot delta. The pending batch is the difference
+//!   between the last announced state and the current live state per affected id (plan 79/I3):
+//!   an object registered, announced, removed and re-registered under the same legacy id (and
+//!   removed again) is reported as a despawn, never silently dropped; a kind change of a live id
+//!   is reported as a despawn followed by a spawn.
 //!
 //! Client-side object state (`ObjectState`) lives in `gwe_net::DeltaReplica`; this crate has no
 //! dependency on the network contract, so the registry only deals in ids, kinds and ticks.
@@ -88,6 +92,10 @@ pub struct RegistryEntry {
 }
 
 /// Pending lifecycle changes drained by [`ReplicationRegistry::take_lifecycle`].
+///
+/// The batch is the delta between the last announced state (the previous drained batch, a full
+/// snapshot or [`ReplicationRegistry::clear_pending_lifecycle`]) and the current live set. When
+/// the same object id changed kind it appears in both lists: apply `despawns` before `spawns`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LifecycleBatch {
     /// New objects to announce (ascending ids).
@@ -109,8 +117,10 @@ pub struct ReplicationRegistry {
     table: ObjectTable,
     kinds: BTreeMap<ObjectId, u16>,
     created_at: BTreeMap<ObjectId, u64>,
-    pending_spawns: BTreeSet<ObjectId>,
-    pending_despawns: BTreeSet<ObjectId>,
+    /// Last state announced to the peers (`object id -> kind`): updated by
+    /// [`ReplicationRegistry::take_lifecycle`] and [`ReplicationRegistry::clear_pending_lifecycle`].
+    /// The pending batch is always the diff between this map and the live `kinds` (plan 79/I3).
+    announced: BTreeMap<ObjectId, u16>,
     tick: u64,
 }
 
@@ -121,8 +131,7 @@ impl ReplicationRegistry {
             table: ObjectTable::new(),
             kinds: BTreeMap::new(),
             created_at: BTreeMap::new(),
-            pending_spawns: BTreeSet::new(),
-            pending_despawns: BTreeSet::new(),
+            announced: BTreeMap::new(),
             tick: 0,
         }
     }
@@ -191,22 +200,17 @@ impl ReplicationRegistry {
     fn record(&mut self, object_id: ObjectId, kind: u16) {
         self.kinds.insert(object_id, kind);
         self.created_at.insert(object_id, self.tick);
-        self.pending_despawns.remove(&object_id);
-        self.pending_spawns.insert(object_id);
     }
 
     /// Unregisters the object bound to `entity` and returns its id, if any.
     ///
     /// A spawn that was never drained from [`ReplicationRegistry::take_lifecycle`] is cancelled
-    /// (no despawn is queued for an object clients never saw); otherwise a pending despawn is
-    /// queued.
+    /// (the object was never announced, so the diff reports nothing); an announced object is
+    /// reported as a pending despawn.
     pub fn unregister(&mut self, entity: EntityId) -> Option<ObjectId> {
         let object_id = self.table.unbind(entity)?;
         self.kinds.remove(&object_id);
         self.created_at.remove(&object_id);
-        if !self.pending_spawns.remove(&object_id) {
-            self.pending_despawns.insert(object_id);
-        }
         Some(object_id)
     }
 
@@ -255,31 +259,59 @@ impl ReplicationRegistry {
     }
 
     /// Pending spawns (ascending), without draining.
+    ///
+    /// Computed as the diff between the last announced state and the live objects.
     pub fn pending_spawns(&self) -> Vec<ObjectId> {
-        self.pending_spawns.iter().copied().collect()
+        self.pending_batch().spawns
     }
 
     /// Pending despawns (ascending), without draining.
+    ///
+    /// Computed as the diff between the last announced state and the live objects.
     pub fn pending_despawns(&self) -> Vec<ObjectId> {
-        self.pending_despawns.iter().copied().collect()
+        self.pending_batch().despawns
     }
 
-    /// Drains the pending lifecycle changes (ascending ids).
+    /// Pending lifecycle diff between the last announced state and the live objects.
+    fn pending_batch(&self) -> LifecycleBatch {
+        let mut spawns = BTreeSet::new();
+        let mut despawns = BTreeSet::new();
+        for (&object_id, &kind) in &self.kinds {
+            match self.announced.get(&object_id) {
+                Some(&announced_kind) if announced_kind == kind => {}
+                Some(_) => {
+                    // Same id, different kind: replace the announced object.
+                    despawns.insert(object_id);
+                    spawns.insert(object_id);
+                }
+                None => {
+                    spawns.insert(object_id);
+                }
+            }
+        }
+        for &object_id in self.announced.keys() {
+            if !self.kinds.contains_key(&object_id) {
+                despawns.insert(object_id);
+            }
+        }
+        LifecycleBatch {
+            spawns: spawns.into_iter().collect(),
+            despawns: despawns.into_iter().collect(),
+        }
+    }
+
+    /// Drains the pending lifecycle changes (ascending ids) and marks the current live state as
+    /// announced.
     pub fn take_lifecycle(&mut self) -> LifecycleBatch {
-        let batch = LifecycleBatch {
-            spawns: self.pending_spawns.iter().copied().collect(),
-            despawns: self.pending_despawns.iter().copied().collect(),
-        };
-        self.pending_spawns.clear();
-        self.pending_despawns.clear();
+        let batch = self.pending_batch();
+        self.announced = self.kinds.clone();
         batch
     }
 
-    /// Clears pending spawns and despawns without touching the live objects (used after a full
+    /// Marks the current live state as announced without producing a delta (used after a full
     /// snapshot announced the current state to every client).
     pub fn clear_pending_lifecycle(&mut self) {
-        self.pending_spawns.clear();
-        self.pending_despawns.clear();
+        self.announced = self.kinds.clone();
     }
 
     /// Drops every object, kind and pending lifecycle entry, resetting the dynamic counter.
@@ -287,8 +319,7 @@ impl ReplicationRegistry {
         self.table.clear();
         self.kinds.clear();
         self.created_at.clear();
-        self.pending_spawns.clear();
-        self.pending_despawns.clear();
+        self.announced.clear();
         self.tick = 0;
     }
 }
@@ -427,5 +458,172 @@ mod tests {
         assert_eq!(registry.object_ids().count(), 0);
         assert!(registry.take_lifecycle().is_empty());
         assert_eq!(registry.entry(batch.spawns[0]), None);
+    }
+
+    /// Plan 79/I3: register A(legacy 42) → announce → unregister A → register
+    /// B(legacy 42) → unregister B must still tell the subscriber about the
+    /// removal of the announced object 42.
+    #[test]
+    fn reissued_legacy_id_after_announcement_still_reports_the_despawn() {
+        let mut registry = ReplicationRegistry::new();
+        let a = registry.register_legacy(eid(1), 2, 42).unwrap();
+        assert_eq!(a.object_id, ObjectId::new(42));
+        let first = registry.take_lifecycle();
+        assert_eq!(first.spawns, vec![ObjectId::new(42)]);
+        assert!(first.despawns.is_empty());
+
+        assert_eq!(registry.unregister(eid(1)), Some(ObjectId::new(42)));
+        let b = registry.register_legacy(eid(2), 3, 42).unwrap();
+        assert_eq!(b.object_id, ObjectId::new(42));
+        assert_eq!(registry.unregister(eid(2)), Some(ObjectId::new(42)));
+        let delta = registry.take_lifecycle();
+        assert!(
+            delta.spawns.is_empty(),
+            "the subscriber already knows id 42 from the first batch: {delta:?}"
+        );
+        assert_eq!(
+            delta.despawns,
+            vec![ObjectId::new(42)],
+            "the removal of the announced 42 must be reported"
+        );
+        assert_eq!(registry.len(), 0);
+        assert!(registry.take_lifecycle().is_empty(), "delta is drained only once");
+
+        // Without the re-registration the same despawn is reported.
+        let mut registry = ReplicationRegistry::new();
+        registry.register_legacy(eid(1), 2, 42).unwrap();
+        registry.take_lifecycle();
+        registry.unregister(eid(1));
+        let delta = registry.take_lifecycle();
+        assert!(delta.spawns.is_empty());
+        assert_eq!(delta.despawns, vec![ObjectId::new(42)]);
+
+        // An object that was never announced produces no delta at all.
+        let mut registry = ReplicationRegistry::new();
+        registry.register_legacy(eid(1), 2, 42).unwrap();
+        registry.unregister(eid(1));
+        assert!(
+            registry.take_lifecycle().is_empty(),
+            "never-announced object: no spawn and no despawn"
+        );
+    }
+
+    /// Plan 79/I3: the four combinations of announced/not announced at the
+    /// start and exists/absent at the end of a delta window.
+    #[test]
+    fn lifecycle_matrix_announced_by_existing() {
+        let mut registry = ReplicationRegistry::new();
+        // 1) Not announced, absent at the end -> nothing.
+        let ephemeral = registry.register_dynamic(eid(1), 1).unwrap();
+        assert_eq!(registry.unregister(eid(1)), Some(ephemeral));
+        // 2) Not announced, live at the end -> spawn.
+        let born = registry.register_dynamic(eid(2), 1).unwrap();
+        // 3) Announced, absent at the end -> despawn.
+        let announced_dying = registry.register_dynamic(eid(3), 1).unwrap();
+        // 4) Announced, live at the end -> nothing.
+        let steady = registry.register_dynamic(eid(4), 1).unwrap();
+        registry.take_lifecycle();
+        registry.register_dynamic(eid(5), 1).unwrap(); // born, not announced yet
+        let born2 = registry.object_id(eid(5)).unwrap();
+        registry.unregister(eid(3)); // announced_dying
+        let delta = registry.take_lifecycle();
+        assert_eq!(delta.spawns, vec![born2], "only the unannounced live object");
+        assert_eq!(delta.despawns, vec![announced_dying]);
+        assert!(!delta.spawns.contains(&born), "already announced at the start");
+        assert!(!delta.spawns.contains(&steady), "still live from the last batch");
+        assert_eq!(registry.entity(steady), Some(eid(4)));
+        // Nothing left: the matrix window is fully consumed.
+        assert!(registry.take_lifecycle().is_empty());
+    }
+
+    /// Plan 79/I3: a kind change of the same live id is reported as a
+    /// despawn followed by a spawn of the new kind.
+    #[test]
+    fn kind_change_is_reported_as_despawn_then_spawn() {
+        let mut registry = ReplicationRegistry::new();
+        registry.register_legacy(eid(1), 1, 42).unwrap();
+        let first = registry.take_lifecycle();
+        assert_eq!(first.spawns, vec![ObjectId::new(42)]);
+        assert_eq!(registry.kind(ObjectId::new(42)), Some(1));
+
+        registry.unregister(eid(1));
+        registry.register_legacy(eid(2), 2, 42).unwrap();
+        assert_eq!(registry.kind(ObjectId::new(42)), Some(2));
+        let delta = registry.take_lifecycle();
+        assert_eq!(delta.despawns, vec![ObjectId::new(42)], "old object removed first");
+        assert_eq!(delta.spawns, vec![ObjectId::new(42)], "new kind announced");
+        // Applying in that order leaves the subscriber with the new kind only.
+        let mut client = BTreeMap::new();
+        for id in &delta.despawns {
+            client.remove(id);
+        }
+        for id in &delta.spawns {
+            client.insert(*id, registry.kind(*id).unwrap());
+        }
+        assert_eq!(client.len(), 1);
+        assert_eq!(client.get(&ObjectId::new(42)), Some(&2));
+        // No further change: the new state is announced.
+        assert!(registry.take_lifecycle().is_empty());
+    }
+
+    /// Plan 79/I3: several recipients read the same non-destructive pending
+    /// state, apply the same delta, and a repeated full snapshot keeps them in
+    /// sync (a lost delta never hides a later change).
+    #[test]
+    fn multiple_recipients_and_repeated_full_snapshots() {
+        let mut registry = ReplicationRegistry::new();
+        registry.register_legacy(eid(1), 1, 10).unwrap();
+        registry.register_dynamic(eid(2), 4).unwrap();
+        let dyn_id = registry.object_id(eid(2)).unwrap();
+
+        // Two readers observe the same pending state before anyone drains it.
+        let read_a: Vec<ObjectId> = registry.pending_spawns();
+        let read_b: Vec<ObjectId> = registry.pending_spawns();
+        assert_eq!(read_a, read_b, "pending read is non-destructive");
+        let delta = registry.take_lifecycle();
+        assert_eq!(delta.spawns, read_a);
+        let mut peer_a: BTreeMap<ObjectId, u16> = delta
+            .spawns
+            .iter()
+            .map(|&id| (id, registry.kind(id).unwrap()))
+            .collect();
+        let mut peer_b = peer_a.clone();
+        assert_eq!(peer_a.len(), 2);
+        assert_eq!(peer_a.get(&ObjectId::new(10)), Some(&1));
+        assert_eq!(peer_a.get(&dyn_id), Some(&4));
+
+        // A full snapshot synchronises both peers without a delta.
+        registry.clear_pending_lifecycle();
+        assert!(registry.pending_spawns().is_empty());
+        assert!(registry.pending_despawns().is_empty());
+        // Repeating the full snapshot is idempotent.
+        registry.clear_pending_lifecycle();
+        assert!(registry.take_lifecycle().is_empty());
+
+        // Peer A receives the next delta, peer B misses it (lost delta); the
+        // next full snapshot resyncs B without spurious spawns/despawns.
+        registry.unregister(eid(2));
+        let delta = registry.take_lifecycle();
+        assert_eq!(delta.despawns, vec![dyn_id]);
+        assert!(delta.spawns.is_empty());
+        peer_a.remove(&dyn_id);
+        assert_eq!(peer_b.len(), 2, "peer B missed the despawn and still holds it");
+        assert!(peer_b.contains_key(&dyn_id));
+        // B missed the despawn still holds dyn_id; the full snapshot replaces it.
+        registry.clear_pending_lifecycle();
+        peer_b = registry
+            .object_ids()
+            .map(|id| (id, registry.kind(id).unwrap()))
+            .collect();
+        assert_eq!(peer_a, peer_b, "full snapshot resynchronises the peers");
+        assert_eq!(peer_a.len(), 1);
+        assert_eq!(peer_a.get(&ObjectId::new(10)), Some(&1));
+
+        // Both peers receive the same trailing change and agree again.
+        registry.unregister(eid(1));
+        let delta = registry.take_lifecycle();
+        assert_eq!(delta.despawns, vec![ObjectId::new(10)]);
+        assert!(registry.take_lifecycle().is_empty(), "drained delta is empty");
+        assert!(registry.is_empty());
     }
 }

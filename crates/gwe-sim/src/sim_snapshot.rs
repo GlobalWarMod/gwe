@@ -2847,6 +2847,14 @@ impl WorldSim {
     /// (plan 58, R3). Runs before any mutation; every failure names the exact
     /// invariant and leaves the world untouched.
     fn validate_decoded(&self, d: &DecodedSnapshot) -> Result<(), String> {
+        // Plan 79/E5: the saved profiler window is not restored (it is reset
+        // after the commit), but its length must still be consistent.
+        if d.measured_ticks > d.sim.tick {
+            return Err(format!(
+                "Counters section measured_ticks {} exceeds the snapshot tick {}",
+                d.measured_ticks, d.sim.tick
+            ));
+        }
         let n = self.agents.len();
         if d.sim.agents.len() != n {
             return Err(format!(
@@ -3443,8 +3451,10 @@ impl WorldSim {
         } = prepared;
         self.tick = d.sim.tick;
         self.counters = d.counters;
-        self.times = d.times;
-        self.measured_ticks = d.measured_ticks;
+        // Plan 79/E5: `d.times` / `d.measured_ticks` are profiler data of the
+        // saved world, not gameplay state; the whole measurement window is
+        // reset after the commit (`reset_profiler_window_after_load`). The
+        // restored gameplay counters (`d.counters`) are applied above.
         // Plan 67 T2: apply the decoded shot manager and combat payload by an
         // infallible swap; both were validated before the commit.
         self.apply_shots_manager(prepared_shots);
@@ -3663,6 +3673,10 @@ impl WorldSim {
         self.lua_selector_cache.clear();
         self.lua_rules_version = 0;
         self.logic_published_tick = u64::MAX;
+        // Plan 79/E5: the successful replacement starts a fresh profiler window
+        // (times, phase detail, contact totals, combat/shot timers, workload
+        // sample) instead of mixing the previous world's intervals with it.
+        self.reset_profiler_window_after_load();
     }
 
 }
@@ -6482,5 +6496,129 @@ return mod
         }
         // The valid baseline still loads after all rejected fixtures.
         let _ = WorldSim::from_snapshot(&config, &valid).expect("combat baseline still loads");
+    }
+
+    /// Plan 79/E5: a successful world replacement starts a fresh profiler
+    /// window (1 → 11 → 1 must not mix the intervals and inflate the average
+    /// 11×), a rejected load keeps the live measurements, and the workload
+    /// sample right after the load reflects the restored roster with no motion.
+    #[test]
+    fn profiler_window_resets_after_successful_load_only() {
+        if !level_available() {
+            return;
+        }
+        let config = determinism_config(16, 8);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        sim.tick();
+        let saved_planned = sim.counters.planned;
+        let saved_executed = sim.counters.executed;
+        let early = sim.save_snapshot().expect("early snapshot");
+        for _ in 1..11 {
+            sim.tick();
+        }
+        assert_eq!(sim.measured_ticks, 11);
+        let old_detail = sim.avg_phase_detail();
+        assert!(old_detail.tick_ms > 0.0, "11 measured ticks have an average");
+        let old_times = sim.avg_phase_times();
+        assert!(old_times.sensors_ms > 0.0 || old_detail.tick_ms > 0.0);
+        let old_planned = sim.counters.planned;
+        let old_executed = sim.counters.executed;
+
+        // A rejected load (different agent count header) must leave the live
+        // measurements untouched.
+        let other = WorldSim::new(&determinism_config(8, 8)).expect("other world");
+        let bad = other.save_snapshot().expect("other snapshot");
+        assert!(sim.load_snapshot(&bad).is_err(), "agent count mismatch rejects");
+        assert_eq!(sim.measured_ticks, 11, "rejected load keeps measured_ticks");
+        assert_eq!(
+            format!("{:?}", sim.avg_phase_detail()),
+            format!("{:?}", old_detail),
+            "rejected load keeps the phase detail window"
+        );
+        assert_eq!(
+            format!("{:?}", sim.avg_phase_times()),
+            format!("{:?}", old_times),
+            "rejected load keeps the phase times window"
+        );
+        assert_eq!(
+            (sim.counters.planned, sim.counters.executed),
+            (old_planned, old_executed),
+            "rejected load keeps the live tick counters"
+        );
+
+        // Successful load back to tick 1: the whole profiler window is empty,
+        // so the average is zero instead of 11× the snapshot's tick time.
+        sim.load_snapshot(&early).expect("early snapshot loads");
+        assert_eq!(sim.tick, 1);
+        assert_eq!(sim.measured_ticks, 0, "profiler window starts empty");
+        let reset_detail = sim.avg_phase_detail();
+        assert_eq!(reset_detail.tick_ms, 0.0, "no average over an empty window");
+        assert_eq!(reset_detail.contacts_ms, 0.0);
+        assert_eq!(reset_detail.workload_ms, 0.0);
+        let reset_times = sim.avg_phase_times();
+        assert_eq!(reset_times.sensors_ms, 0.0);
+        assert_eq!(reset_times.planning_ms, 0.0);
+        let totals = sim.contact_totals();
+        assert_eq!(totals.candidates, 0);
+        assert_eq!(totals.ms_total, 0.0);
+        assert_eq!(
+            (sim.counters.planned, sim.counters.executed),
+            (saved_planned, saved_executed),
+            "restored tick counters come from the snapshot"
+        );
+        assert_ne!(
+            saved_planned, old_planned,
+            "the restored counters are the snapshot's, not the 11-tick live ones"
+        );
+        let w = sim.workload();
+        assert_eq!(w.tick, 1, "sample belongs to the restored tick boundary");
+        assert_eq!(w.agents_total, 16);
+        assert_eq!(w.agents_alive, 16);
+        assert_eq!(w.unique_agents, 16);
+        assert_eq!(w.moved, 0, "no tick ran after the load");
+        assert_eq!(w.plan_processed, 0);
+        assert_eq!(w.bodies_requested, 0);
+
+        // Exactly one tick after the load: the average is computed over that
+        // single interval, not over the previous world's eleven ticks.
+        sim.tick();
+        assert_eq!(sim.measured_ticks, 1);
+        let d = sim.avg_phase_detail();
+        assert!(d.tick_ms > 0.0, "the new tick was measured");
+        assert!(d.residual_ms >= 0.0);
+        let after = sim.workload();
+        assert_eq!(after.tick, 1, "the tick ran at tick index 1");
+        // Coherence of the single-tick window: the average of the phase times and
+        // the average of the extra detail cover the same one tick, so they add up
+        // to the averaged whole-tick time (a mixed window fails this identity).
+        let t = sim.avg_phase_times();
+        let legacy = t.sensors_ms
+            + t.planning_ms
+            + t.moves_ms
+            + t.move_batch_ms
+            + t.world_step_ms
+            + t.commit_ms
+            + t.nav_request_ms
+            + t.nav_paths_ms
+            + t.nav_follow_ms
+            + t.alife_ms
+            + t.lua_ms
+            + t.schemes_ms;
+        assert!(
+            (legacy + d.accounted_ms() + d.residual_ms - d.tick_ms).abs() < 1e-3,
+            "phases {legacy} + detail {} + residual {} must equal the averaged tick {}",
+            d.accounted_ms(),
+            d.residual_ms,
+            d.tick_ms
+        );
+
+        // `reset_stats` produces the same empty-window semantics as a load.
+        sim.reset_stats();
+        assert_eq!(sim.measured_ticks, 0);
+        assert_eq!(sim.avg_phase_detail().tick_ms, 0.0);
+        assert_eq!(sim.avg_phase_times().sensors_ms, 0.0);
+        sim.tick();
+        assert_eq!(sim.measured_ticks, 1);
+        assert!(sim.avg_phase_detail().tick_ms > 0.0);
     }
 }

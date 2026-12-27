@@ -33,7 +33,7 @@ pub use replication::{
 
 pub use registry::{
     ComponentDef, ComponentKind, SimPhaseDef, SystemDef, WorldRegistries, WorldRegistryCounts,
-    WorldRegistryIssue,
+    WorldRegistryError, WorldRegistryIssue,
 };
 
 /// Schedule label used internally by [`GameWorld`].

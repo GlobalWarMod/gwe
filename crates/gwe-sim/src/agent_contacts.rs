@@ -16,6 +16,14 @@
 //!   `(id, generation)`, so the outcome is independent of the request order and of
 //!   the number of threads. An idle tick (nothing moved) returns immediately
 //!   without touching the grid.
+//! * **Long moves (plan 63/W2, plan 79/C1).** An agent whose swept rectangle
+//!   exceeds the per-agent or per-tick grid cell budget leaves the grid and is
+//!   resolved exactly: every long agent checks *all* valid ordinary agents
+//!   regardless of the identity rank and the long agents of higher rank, each
+//!   pair in canonical rank order, so no pair disappears when two identities
+//!   swap their order. The fallback pair budget `L·S + L·(L−1)/2` is computed
+//!   with checked arithmetic before any position changes; past the budget the
+//!   tick is refused with every position unchanged.
 //! * **Watched pairs (plan 62 §5 D3).** A candidate pair is watched when its
 //!   capsules along the requested sweeps come within
 //!   `MIN_SEPARATION + MAX_CORRECTION_M`, *or* when its proposed capsules are
@@ -453,24 +461,33 @@ impl AgentContacts {
             }
         }
 
-        // Plan 63/W2: bound the exact fallback before mutating anything. Past the
-        // budget the resolution is refused deterministically with every position
-        // unchanged (`budget_rejected = 1`), never a silently truncated list.
+        // Plan 63/W2 + plan 79/C1: bound the exact fallback before mutating
+        // anything. The long list checks every valid ordinary (S) agent
+        // regardless of rank plus the long (L) agents of higher rank, so the
+        // exact pass tests `L * S + L * (L - 1) / 2` pairs. Past the budget (or
+        // on arithmetic overflow) the resolution is refused deterministically
+        // with every position unchanged (`budget_rejected = 1`), never a
+        // silently truncated list.
         self.watch.clear();
         self.watch_extra.clear();
         if self.long_agents.len() > MAX_LONG_AGENTS {
             report.budget_rejected = 1;
             return report;
         }
-        let mut fallback_pairs = 0u64;
-        for &l in &self.long_agents {
-            let lr = u64::from(self.rank[l as usize]);
-            fallback_pairs =
-                fallback_pairs.saturating_add((n as u64).saturating_sub(1).saturating_sub(lr));
+        let long_count = self.long_agents.len() as u64;
+        let mut short_count = 0u64;
+        for &i in &self.order {
+            let idx = i as usize;
+            if self.valid[idx] && !self.in_long[idx] {
+                short_count += 1;
+            }
         }
-        if fallback_pairs > MAX_FALLBACK_PAIRS {
-            report.budget_rejected = 1;
-            return report;
+        match fallback_pair_budget(long_count, short_count) {
+            Some(pairs) if pairs <= MAX_FALLBACK_PAIRS => {}
+            _ => {
+                report.budget_rejected = 1;
+                return report;
+            }
         }
 
         drop(grid);
@@ -531,9 +548,11 @@ impl AgentContacts {
                 );
             }
         }
-        // Exact pairs involving a long-move agent: every pair with another
-        // valid agent of higher identity rank is tested against the capsules
-        // directly (`O(long × N)`, bounded above).
+        // Exact pairs involving a long-move agent (plan 79/C1): each long agent
+        // checks *every* valid ordinary agent regardless of identity rank and
+        // the long agents of higher rank. The pair arguments are canonicalised
+        // by identity rank, so the correction and the identity-hash normal
+        // never depend on which side is long or on the input order.
         for &l in &self.long_agents {
             let li = l as usize;
             if !self.valid[li] {
@@ -542,12 +561,16 @@ impl AgentContacts {
             let lr = self.rank[li];
             for &j in &self.order {
                 let jj = j as usize;
-                if self.rank[jj] <= lr || !self.valid[jj] {
+                if jj == li || !self.valid[jj] {
                     continue;
                 }
+                if self.in_long[jj] && self.rank[jj] <= lr {
+                    continue;
+                }
+                let (i, k) = if lr < self.rank[jj] { (l, j) } else { (j, l) };
                 evaluate_pair(
-                    l,
-                    j,
+                    i,
+                    k,
                     agents,
                     positions,
                     &self.disp,
@@ -1022,6 +1045,21 @@ fn cell_rect_count(cx0: i32, cx1: i32, cz0: i32, cz1: i32) -> Option<u64> {
     nx.checked_mul(nz)
 }
 
+/// Exact fallback pair count of `long` long-move agents against `short`
+/// ordinary agents and against each other (`L * S + L * (L - 1) / 2`, plan
+/// 79/C1), in checked arithmetic: an overflow returns `None` so the caller
+/// refuses the tick instead of wrapping to a small budget.
+#[inline]
+fn fallback_pair_budget(long: u64, short: u64) -> Option<u64> {
+    let cross = long.checked_mul(short)?;
+    let pairs = long.saturating_sub(1);
+    let inner = if long % 2 == 0 {
+        (long / 2).checked_mul(pairs)?
+    } else {
+        long.checked_mul(pairs / 2)?
+    };
+    cross.checked_add(inner)
+}
 /// Tests one candidate pair exactly (vertical bounds, pre-existing overlap
 /// allowance, swept collision report and watch list) — the shared pair rule of
 /// the grid path and the long-move fallback (plan 63/W2).
@@ -1230,5 +1268,18 @@ mod tests {
         // Identity order matters: the direction is tied to the ordered pair.
         let (xr, zr) = coincident_normal(&b, &a);
         assert!((xr * xr + zr * zr - 1.0).abs() < 1e-5);
+    }
+    #[test]
+    fn fallback_pair_budget_is_exact_and_checked() {
+        assert_eq!(fallback_pair_budget(0, 0), Some(0));
+        assert_eq!(fallback_pair_budget(0, 10), Some(0), "no long agents: no fallback pairs");
+        assert_eq!(fallback_pair_budget(1, 0), Some(0));
+        assert_eq!(fallback_pair_budget(2, 3), Some(2 * 3 + 1));
+        assert_eq!(fallback_pair_budget(128, 0), Some(128 * 127 / 2));
+        assert_eq!(fallback_pair_budget(128, 31_186), Some(3_999_936));
+        assert_eq!(fallback_pair_budget(128, 31_187), Some(4_000_064));
+        assert_eq!(fallback_pair_budget(u64::MAX, 1), None, "overflow is refused");
+        assert_eq!(fallback_pair_budget(u64::MAX, 0), None, "overflow is refused");
+        assert_eq!(fallback_pair_budget(2, u64::MAX), None, "overflow is refused");
     }
 }
