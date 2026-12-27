@@ -380,15 +380,9 @@ impl WeaponApp {
         fx: &mut dyn WeaponFxSink,
         audio: Option<&mut AudioApp>,
     ) -> FrameSchedule {
-        let plan = self.clock.schedule(raw_dt, PausePolicy::Run);
-        let visual_dt = if raw_dt.is_finite() {
-            raw_dt.clamp(0.0, 0.25)
-        } else {
-            0.0
-        };
-        self.apply_schedule(
-            &plan,
-            visual_dt,
+        self.update_paused(
+            raw_dt,
+            false,
             input,
             aim,
             physics,
@@ -396,8 +390,7 @@ impl WeaponApp {
             muzzle,
             fx,
             audio,
-        );
-        plan
+        )
     }
 
     /// Runs one scheduling decision of the world clock (plan 62 §4 T1): the
@@ -456,7 +449,7 @@ impl WeaponApp {
     /// Schedules one frame under an explicit pause policy (standalone driver
     /// with a pause flag): `PausePolicy::Hold` freezes the remainder and alpha
     /// and runs no step.
-    #[allow(dead_code, clippy::too_many_arguments)] // pause-policy driver (plan 62 §4 T1)
+    #[allow(clippy::too_many_arguments)]
     pub fn update_paused(
         &mut self,
         raw_dt: f32,

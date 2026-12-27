@@ -6478,8 +6478,9 @@ fn run_windowed(
                                 // Standalone (`--weapon` without `--sim`): the
                                 // same driver with its own clock, no world phases.
                                 None => {
-                                    w.update(
+                                    w.update_paused(
                                         dt_raw,
+                                        paused,
                                         weapon_input,
                                         aim,
                                         physics,

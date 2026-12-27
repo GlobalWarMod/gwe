@@ -737,3 +737,55 @@ fn a_paused_frame_holds_the_remainder_and_runs_no_weapon_tick() {
     assert_eq!(resumed.ticks().collect::<Vec<_>>(), vec![1]);
     assert_eq!(app.tick_counter(), 1);
 }
+
+#[test]
+fn standalone_pause_preserves_queued_fire_reload_and_auto_cadence() {
+    let Some(registry) = load_registry() else {
+        return;
+    };
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    let mut app = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 12).unwrap();
+    let aim = aim_down_range();
+    let queued = app.update(
+        0.008,
+        WeaponInput { fire: true, reload: false },
+        aim, &physics, None, None, &mut fx, None,
+    );
+    assert_eq!(queued.steps, 0);
+    // The window suppresses new edges while paused. Commands accepted before
+    // the pause and the automatic fire interval must remain on the same tick.
+    let hold = |app: &mut WeaponApp, fx: &mut RecordingFx| {
+        let before = (app.tick_counter(), app.ammo(), app.shots_fired(), fx.advances);
+        let remainder = app.clock.remainder();
+        for _ in 0..40 {
+            let plan = app.update_paused(
+                0.5, true, WeaponInput::default(), aim, &physics, None, None, fx, None,
+            );
+            assert!(plan.held);
+            assert_eq!(plan.steps, 0);
+            assert_eq!(plan.remainder, remainder);
+        }
+        assert_eq!((app.tick_counter(), app.ammo(), app.shots_fired(), fx.advances), before);
+    };
+    hold(&mut app, &mut fx);
+    assert_eq!(app.shots_fired(), 0);
+    step_frames(&mut app, &physics, &mut fx, 1, None, None);
+    assert_eq!(app.ammo(), (7, 24));
+    assert_eq!(app.shots_fired(), 1);
+    step_frames(&mut app, &physics, &mut fx, 1, None, Some(0));
+    let end = app.manager().shooters[0].reload_end_tick;
+    assert_ne!(end, NO_TICK);
+    hold(&mut app, &mut fx);
+    assert_eq!(app.manager().shooters[0].reload_end_tick, end);
+    assert_eq!(app.reloads_done(), 0);
+    step_frames(&mut app, &physics, &mut fx, 120, None, None);
+    assert_eq!(app.reloads_done(), 1);
+    assert_eq!(app.ammo(), (8, 23));
+    assert_eq!(app.tick_counter(), 122);
+    hold(&mut app, &mut fx);
+    step_frames(&mut app, &physics, &mut fx, 10, None, None);
+    assert_eq!(app.tick_counter(), 132);
+    assert_eq!(app.shots_fired(), 2);
+    assert_eq!(fx.flashes.len(), 2);
+}
