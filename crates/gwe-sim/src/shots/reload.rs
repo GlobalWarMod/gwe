@@ -54,21 +54,28 @@ impl ShotManager {
             cfg.magazine_cap.saturating_sub(s.magazine).min(s.reserve)
         };
         let tri = cfg.tri_state_reload && !clear_jam;
-        let (end, stage, stage_end) = if tri {
+        // Plan 72 S4: every deadline is computed with checked arithmetic
+        // before the mutation; a sum that would reach the `NO_TICK` sentinel
+        // (or overflow) refuses the command instead of silently saturating
+        // into "not reloading".
+        let deadline = if tri {
             let start = cfg.reload_start_ticks.max(1);
             let mid = cfg.reload_mid_ticks.max(1);
             let end_ticks = cfg.reload_end_ticks.max(1);
-            let total = start
-                .saturating_add(mid.saturating_mul(u64::from(need)))
-                .saturating_add(end_ticks);
-            (
-                tick.saturating_add(total),
-                ShotReloadStage::Start,
-                tick.saturating_add(start),
-            )
+            mid.checked_mul(u64::from(need))
+                .and_then(|mids| start.checked_add(mids))
+                .and_then(|total| total.checked_add(end_ticks))
+                .and_then(|total| tick.checked_add(total))
+                .filter(|&end| end != NO_TICK)
+                .and_then(|end| Some((end, ShotReloadStage::Start, tick.checked_add(start)?)))
         } else {
-            let end = tick.saturating_add(cfg.reload_ticks.max(1));
-            (end, ShotReloadStage::Mid, end)
+            tick.checked_add(cfg.reload_ticks.max(1))
+                .filter(|&end| end != NO_TICK)
+                .map(|end| (end, ShotReloadStage::Mid, end))
+        };
+        let Some((end, stage, stage_end)) = deadline else {
+            self.reject(shooter_idx, ShotReject::DeadlineOverflow, tick);
+            return false;
         };
         let s = &mut self.shooters[idx];
         s.reload_end_tick = end;

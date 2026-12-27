@@ -402,6 +402,30 @@ pub enum ShotReject {
     QueueFull,
     /// A reload-cancel command while no reload is running.
     NotReloading,
+    /// A deadline (reload end, reload stage end or the next fire tick) does
+    /// not fit the simulation timeline: the tick arithmetic would reach the
+    /// [`NO_TICK`] sentinel or overflow (plan 72 S4).
+    DeadlineOverflow,
+    /// No bullet ids are left (`next_bullet_id` reached `u64::MAX`): the shot
+    /// is refused before a round, the RNG or a cooldown is spent (plan 72 S4).
+    BulletIdExhausted,
+}
+
+/// Why a shooter registration was refused (plan 72 S4): every refusal is a
+/// separate result and nothing was registered or mutated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShotRegisterError {
+    /// Every shooter slot ([`SHOT_MAX_SHOOTERS`]) is occupied: the 65th
+    /// shooter is refused instead of being silently dropped.
+    TableFull,
+    /// Another registered shooter already carries this caller id.
+    DuplicateId(u64),
+    /// The owner actor index is outside the world's agents (or outside the
+    /// `u32` actor range).
+    UnknownActor(u32),
+    /// The weapon config or the resulting shooter record violates the shot
+    /// invariants.
+    InvalidState(String),
 }
 
 /// What a bullet ended on.

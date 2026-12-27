@@ -28,7 +28,9 @@ impl WorldSim {
         &self.shots
     }
 
-    /// Registers a shooter with the default weapon; returns its slot.
+    /// Registers a shooter with the default weapon; returns its slot
+    /// (`u32::MAX` when the registration is refused, see
+    /// [`Self::try_add_shooter`]).
     pub fn add_shooter(&mut self, id: u64, peer: u32, actor: Option<usize>, seed: u64) -> u32 {
         let slot = self.shots.add_shooter(id, peer, actor, seed);
         if slot == u32::MAX {
@@ -37,7 +39,8 @@ impl WorldSim {
         slot
     }
 
-    /// Registers a shooter with an explicit weapon config; returns its slot.
+    /// Registers a shooter with an explicit weapon config; returns its slot
+    /// (`u32::MAX` when the registration is refused).
     pub fn add_shooter_with(
         &mut self,
         id: u64,
@@ -46,11 +49,47 @@ impl WorldSim {
         seed: u64,
         config: ShotWeaponConfig,
     ) -> u32 {
-        let slot = self.shots.add_shooter_with(id, peer, actor, seed, config);
-        if slot == u32::MAX {
-            self.shots.stats.rejected += 1;
+        match self.try_add_shooter_with(id, peer, actor, seed, config) {
+            Ok(slot) => slot,
+            Err(_) => {
+                self.shots.stats.rejected += 1;
+                u32::MAX
+            }
         }
-        slot
+    }
+
+    /// Plan 72 S4: registers a shooter with the default weapon through the
+    /// shared invariant validator, with the world's tick and agent count as
+    /// context (the owner actor index is checked against the live agents).
+    /// The table-full case, a duplicate id, an out-of-range owner actor and
+    /// an invalid weapon config are separate errors; nothing is mutated on
+    /// refusal.
+    pub fn try_add_shooter(
+        &mut self,
+        id: u64,
+        peer: u32,
+        actor: Option<usize>,
+        seed: u64,
+    ) -> Result<u32, ShotRegisterError> {
+        let config = self.shots.default_config;
+        self.try_add_shooter_with(id, peer, actor, seed, config)
+    }
+
+    /// Plan 72 S4: registers a shooter with an explicit weapon config on the
+    /// live world (see [`Self::try_add_shooter`]).
+    pub fn try_add_shooter_with(
+        &mut self,
+        id: u64,
+        peer: u32,
+        actor: Option<usize>,
+        seed: u64,
+        config: ShotWeaponConfig,
+    ) -> Result<u32, ShotRegisterError> {
+        let ctx = ShotInvariantContext {
+            tick: Some(self.tick),
+            agents: Some(self.agents.len()),
+        };
+        self.shots.try_register(id, peer, actor, seed, config, ctx)
     }
 
     /// Queues a shot command for the next tick; `false` when the queue is full.
@@ -193,8 +232,13 @@ impl WorldSim {
         } else {
             (BulletKind::Miss, origin + direction * range, None)
         };
-        let bullet_id = self.shots.next_bullet_id;
-        self.shots.next_bullet_id += 1;
+        // Plan 72 S4: the id is allocated with checked arithmetic (an
+        // increment at the u64 boundary cannot wrap); `resolve_fire` already
+        // refused the shot when the sequence is exhausted.
+        let Some(bullet_id) = self.shots.take_bullet_id() else {
+            debug_assert!(false, "resolve_fire returned Fire with no bullet id left");
+            return;
+        };
         // Damage through the existing combat/health path (alive targets only).
         let mut target = target_agent.map(|t| t as u32);
         let mut outcome: Option<(usize, ShotDamageOutcome)> = None;
@@ -306,12 +350,37 @@ impl WorldSim {
     // ---- snapshot section (`Shots`, id 8) -----------------------------------
 
     /// Encodes the shot state into the optional `Shots` section (payload
-    /// version 2); `None` while the manager was never used (worlds without
+    /// version 2); `Ok(None)` while the manager was never used (worlds without
     /// shots keep 7 sections).
-    pub(crate) fn encode_shots_section(&self) -> Option<Vec<u8>> {
+    ///
+    /// Plan 72 S4: the live manager runs through the shared invariant
+    /// validator before anything is serialised, so the writer refuses exactly
+    /// the states the reader (and registration) refuse.
+    pub(crate) fn encode_shots_section(&self) -> Result<Option<Vec<u8>>, String> {
+        if !self.shots.dirty {
+            return Ok(None);
+        }
+        let ctx = ShotInvariantContext {
+            tick: Some(self.tick),
+            agents: Some(self.agents.len()),
+        };
+        self.shots.validate_invariants(&ctx)?;
+        Ok(Some(self.encode_shots_payload()))
+    }
+
+    /// Plan 72 S4: the test-only encoder used to craft invalid `Shots`
+    /// payloads for the reader tests (the writer refuses those states, the
+    /// reader must still reject them).
+    #[cfg(test)]
+    pub(crate) fn encode_shots_section_unchecked(&self) -> Option<Vec<u8>> {
         if !self.shots.dirty {
             return None;
         }
+        Some(self.encode_shots_payload())
+    }
+
+    /// Serialises the `Shots` payload without validating it.
+    fn encode_shots_payload(&self) -> Vec<u8> {
         let n = self.shots.shooters.len();
         let mut w = Writer::with_capacity(96 + n * 192);
         w.u32(SHOTS_SECTION_VERSION);
@@ -391,7 +460,7 @@ impl WorldSim {
         w.u64(st.reload_stages);
         w.u64(st.repairs);
         w.f32(st.condition_restored);
-        Some(w.finish())
+        w.finish()
     }
 
     /// Decodes the optional `Shots` section into an owned manager without
@@ -404,8 +473,15 @@ impl WorldSim {
     /// Plan 67 T3: every ballistic, wear and timer field of the saved weapon
     /// description is checked for finiteness and range, and cross-checked
     /// against the saved shooter state (`recoil_deg <= recoil_max_deg`,
-    /// `hits <= shots`, pending reload timers after `tick`, unique shooter
-    /// ids). `tick` is the snapshot tick the section was taken at.
+    /// `hits <= shots`, pending reload timers not before `tick`, unique
+    /// shooter ids). `tick` is the snapshot tick the section was taken at.
+    ///
+    /// Plan 72 S2/S4: the checks run through the shared
+    /// [`validate_shot_invariants`] (the same function registration and the
+    /// snapshot writer use). A reload whose deadline equals the snapshot tick
+    /// is legal — it completes at the start of that tick — and restoring never
+    /// completes anything by itself: the restored manager emits no event and
+    /// the reload finishes exactly once on the next tick.
     pub(crate) fn decode_shots_section(
         &self,
         data: Option<&[u8]>,
@@ -443,12 +519,6 @@ impl WorldSim {
             let id = r.u64().map_err(err)?;
             let peer = r.u32().map_err(err)?;
             let actor = r.u32().map_err(err)?;
-            if actor != NO_ACTOR && actor as usize >= self.agents.len() {
-                return Err(format!(
-                    "Shots section shooter {i} actor {actor} is out of range ({} agents)",
-                    self.agents.len()
-                ));
-            }
             let magazine = r.u32().map_err(err)?;
             let reserve = r.u32().map_err(err)?;
             let damage = r.f32().map_err(err)?;
@@ -460,16 +530,6 @@ impl WorldSim {
             let recoil_max_deg = r.f32().map_err(err)?;
             let magazine_cap = r.u32().map_err(err)?;
             let reserve_cap = r.u32().map_err(err)?;
-            if magazine > magazine_cap {
-                return Err(format!(
-                    "Shots section shooter {i} has {magazine} rounds (magazine {magazine_cap})"
-                ));
-            }
-            if reserve > reserve_cap {
-                return Err(format!(
-                    "Shots section shooter {i} has {reserve} reserve rounds (cap {reserve_cap})"
-                ));
-            }
             let rng = r.u64().map_err(err)?;
             let next_fire_tick = r.u64().map_err(err)?;
             let reload_end_tick = r.u64().map_err(err)?;
@@ -510,11 +570,6 @@ impl WorldSim {
             let mut reload_end_ticks = defaults.reload_end_ticks;
             if !legacy {
                 condition = r.f32().map_err(err)?;
-                if !condition.is_finite() || !(0.0..=1.0).contains(&condition) {
-                    return Err(format!(
-                        "Shots section shooter {i} condition {condition} is out of range 0..=1"
-                    ));
-                }
                 misfire = r.bool().map_err(err)?;
                 misfires = r.u32().map_err(err)?;
                 let stage_raw = r.u8().map_err(err)?;
@@ -542,111 +597,9 @@ impl WorldSim {
                 reload_start_ticks = r.u64().map_err(err)?;
                 reload_mid_ticks = r.u64().map_err(err)?;
                 reload_end_ticks = r.u64().map_err(err)?;
-                if reload_rounds_left > magazine_cap {
-                    return Err(format!(
-                        "Shots section shooter {i} reloads {reload_rounds_left} rounds (magazine {magazine_cap})"
-                    ));
-                }
             }
-            let reloading_now = reload_end_tick != NO_TICK;
-            if reloading_now != (reload_stage != ShotReloadStage::None) {
-                return Err(format!(
-                    "Shots section shooter {i} reload state is inconsistent (end tick {reload_end_tick}, stage {reload_stage:?})"
-                ));
-            }
-            if reloading_now && reload_stage_end_tick > reload_end_tick {
-                return Err(format!(
-                    "Shots section shooter {i} reload stage ends at {} after the reload end {reload_end_tick}",
-                    reload_stage_end_tick
-                ));
-            }
-            if reloading_now {
+            if reload_end_tick != NO_TICK {
                 reloading += 1;
-            }
-            // Plan 67 T3: the saved weapon description and its state must be
-            // finite, in the ballistic range and consistent with each other.
-            if shooters.iter().any(|s: &Shooter| s.id == id) {
-                return Err(format!(
-                    "Shots section shooter {i} duplicates shooter id {id}"
-                ));
-            }
-            if magazine_cap == 0 {
-                return Err(format!(
-                    "Shots section shooter {i} has an empty magazine capacity"
-                ));
-            }
-            let check_field = |what: &str, value: f32, min: f32, max: f32| -> Result<(), String> {
-                if !value.is_finite() || value < min || value > max {
-                    return Err(format!(
-                        "Shots section shooter {i} has invalid {what} {value} (allowed {min}..={max})"
-                    ));
-                }
-                Ok(())
-            };
-            check_field("damage", damage, 0.0, 1.0e6)?;
-            if damage <= 0.0 {
-                return Err(format!(
-                    "Shots section shooter {i} has non-positive damage {damage}"
-                ));
-            }
-            check_field("range", range, 0.0, 1.0e6)?;
-            if range <= 0.0 {
-                return Err(format!(
-                    "Shots section shooter {i} has non-positive range {range}"
-                ));
-            }
-            check_field("spread", spread_deg, 0.0, 180.0)?;
-            check_field("recoil step", recoil_step_deg, 0.0, 180.0)?;
-            check_field("recoil max", recoil_max_deg, 0.0, 180.0)?;
-            check_field("recoil", recoil_deg, 0.0, recoil_max_deg)?;
-            if interval_ticks == 0 {
-                return Err(format!(
-                    "Shots section shooter {i} has a zero shot interval"
-                ));
-            }
-            if reload_ticks == 0 {
-                return Err(format!("Shots section shooter {i} has a zero reload time"));
-            }
-            check_field("condition_shot_dec", condition_shot_dec, 0.0, 1.0)?;
-            check_field("condition_queue_shot_dec", condition_queue_shot_dec, 0.0, 1.0)?;
-            check_field(
-                "fire_dispersion_condition_factor",
-                fire_dispersion_condition_factor,
-                0.0,
-                1.0e6,
-            )?;
-            check_field("damage_condition_factor", damage_condition_factor, 0.0, 1.0)?;
-            check_field("misfire_start_condition", misfire_start_condition, 0.0, 1.0)?;
-            check_field("misfire_start_prob", misfire_start_prob, 0.0, SHOT_MISFIRE_MAX_PROB)?;
-            check_field("misfire_end_condition", misfire_end_condition, 0.0, 1.0)?;
-            check_field("misfire_end_prob", misfire_end_prob, 0.0, SHOT_MISFIRE_MAX_PROB)?;
-            if misfire_end_condition > misfire_start_condition {
-                return Err(format!(
-                    "Shots section shooter {i} misfire end condition {misfire_end_condition} exceeds the start condition {misfire_start_condition}"
-                ));
-            }
-            check_field("condition_repair_cap", condition_repair_cap, 0.0, 1.0)?;
-            if tri_state_reload
-                && (reload_start_ticks == 0 || reload_mid_ticks == 0 || reload_end_ticks == 0)
-            {
-                return Err(format!(
-                    "Shots section shooter {i} has a zero tri-state reload stage ({reload_start_ticks}/{reload_mid_ticks}/{reload_end_ticks})"
-                ));
-            }
-            if hits > shots {
-                return Err(format!(
-                    "Shots section shooter {i} hits {hits} exceed shots {shots}"
-                ));
-            }
-            if last_shot_tick > tick {
-                return Err(format!(
-                    "Shots section shooter {i} last_shot_tick {last_shot_tick} exceeds the snapshot tick {tick}"
-                ));
-            }
-            if reloading_now && reload_end_tick <= tick {
-                return Err(format!(
-                    "Shots section shooter {i} reload ends at tick {reload_end_tick}, not after the snapshot tick {tick}"
-                ));
             }
             shooters.push(Shooter {
                 id,
@@ -724,37 +677,11 @@ impl WorldSim {
             stats.reload_stages = r.u64().map_err(err)?;
             stats.repairs = r.u64().map_err(err)?;
             stats.condition_restored = r.f32().map_err(err)?;
-            if !stats.condition_restored.is_finite() {
-                return Err(
-                    "cannot restore shot state: condition_restored is not finite".to_owned(),
-                );
-            }
         }
         if !r.is_empty() {
             return Err(format!(
                 "cannot restore shot state: Shots section has {} trailing bytes",
                 r.remaining()
-            ));
-        }
-        // Plan 67 T3: the shot statistics are finite and consistent.
-        if !stats.damage_total.is_finite() || stats.damage_total < 0.0 {
-            return Err(format!(
-                "cannot restore shot state: damage_total {} is invalid",
-                stats.damage_total
-            ));
-        }
-        if stats.hits > stats.shots {
-            return Err(format!(
-                "cannot restore shot state: stats hits {} exceed shots {}",
-                stats.hits, stats.shots
-            ));
-        }
-        if (stats.hits == 0 && stats.damage_total != 0.0)
-            || (stats.hits > 0 && stats.damage_total <= 0.0)
-        {
-            return Err(format!(
-                "cannot restore shot state: damage_total {} does not match {} hit(s)",
-                stats.damage_total, stats.hits
             ));
         }
         let mut manager = ShotManager::new(self.hz);
@@ -763,6 +690,15 @@ impl WorldSim {
         manager.next_bullet_id = next_bullet_id;
         manager.stats = stats;
         manager.dirty = true;
+        // Plan 72 S4: every invariant of the restored manager runs through
+        // the shared validator before it can be committed; a refusal leaves
+        // the live world's manager (commands, events, bullets, RNG) intact
+        // because the caller swaps the manager in only on `Ok`.
+        let ctx = ShotInvariantContext {
+            tick: Some(tick),
+            agents: Some(self.agents.len()),
+        };
+        manager.validate_invariants(&ctx)?;
         Ok(manager)
     }
 
