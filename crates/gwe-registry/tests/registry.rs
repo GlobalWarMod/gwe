@@ -1,6 +1,6 @@
 use gwe_registry::{
-    AddonId, ConflictPolicy, ConflictResolution, Ctx, EntryState, Owner, PatchOp, Registry,
-    RegistryError, RegisterOutcome, Value,
+    AddonId, ConflictPolicy, ConflictResolution, Ctx, EntryState, Owner, PatchOp, PatchResult,
+    Registry, RegistryError, RegisterOutcome, Value,
 };
 
 fn addon(name: &str) -> AddonId {
@@ -395,4 +395,110 @@ fn patch_same_owner_twice_is_not_a_conflict() {
     assert!(!outcome.conflict);
     assert_eq!(outcome.trace.owners.len(), 2);
     assert!(reg.conflicts().is_empty());
+}
+
+#[test]
+fn patch_remove_deletes_own_record() {
+    // Reproducer plan 82 §3/§8 R1: `patch(Remove)` must actually remove the
+    // record instead of reporting success and keeping the old value.
+    let mut reg = items();
+    let mut owner = ctx_addon("alpha", 0);
+    reg.register("flask".to_string(), Value::Int(5), &mut owner)
+        .unwrap();
+    let version = reg.version();
+    let outcome = reg
+        .patch(&"flask".to_string(), PatchOp::Remove, &mut owner)
+        .unwrap();
+    assert_eq!(outcome.result, PatchResult::Removed);
+    assert!(!outcome.conflict);
+    assert_eq!(outcome.trace.owners, vec![Owner::addon(addon("alpha"))]);
+    assert!(!reg.contains(&"flask".to_string()));
+    assert_eq!(reg.get(&"flask".to_string()), None);
+    assert_eq!(reg.len(), 0);
+    assert!(reg.version() > version);
+}
+
+#[test]
+fn patch_remove_foreign_record_is_denied_before_any_change() {
+    let mut reg = items();
+    let mut owner = ctx_addon("alpha", 0);
+    let mut intruder = ctx_addon("beta", 0);
+    reg.register("flask".to_string(), Value::Int(5), &mut owner)
+        .unwrap();
+    let version = reg.version();
+    let err = reg
+        .patch(&"flask".to_string(), PatchOp::Remove, &mut intruder)
+        .unwrap_err();
+    match err {
+        RegistryError::NotOwner {
+            registry,
+            key,
+            owner: existing,
+            actor,
+        } => {
+            assert_eq!(registry, "items");
+            assert_eq!(key, "flask");
+            assert_eq!(existing, Owner::addon(addon("alpha")));
+            assert_eq!(actor, Owner::addon(addon("beta")));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(reg.get(&"flask".to_string()), Some(&Value::Int(5)));
+    assert_eq!(reg.version(), version, "no version bump on a rejected removal");
+    assert!(reg.traces().is_empty(), "no trace before ownership check");
+    assert!(reg.conflicts().is_empty());
+}
+
+#[test]
+fn patch_remove_privileged_owner_deletes_foreign_record() {
+    let mut reg = items();
+    let mut owner = ctx_addon("alpha", 0);
+    reg.register("flask".to_string(), Value::Int(5), &mut owner)
+        .unwrap();
+    let mut base = Ctx::base();
+    let outcome = reg
+        .patch(&"flask".to_string(), PatchOp::Remove, &mut base)
+        .unwrap();
+    assert_eq!(outcome.result, PatchResult::Removed);
+    assert!(reg.is_empty());
+}
+
+#[test]
+fn patch_unchanged_value_does_not_bump_version_or_trace() {
+    #[derive(Clone)]
+    struct NoopValue;
+    impl gwe_registry::Patchable for NoopValue {
+        fn apply_patch(
+            &mut self,
+            _field: Option<&str>,
+            _op: &PatchOp,
+        ) -> Result<PatchResult, gwe_registry::PatchError> {
+            Ok(PatchResult::Unchanged)
+        }
+    }
+    let mut reg: Registry<String, NoopValue> = Registry::new("noop");
+    let mut owner = ctx_addon("alpha", 0);
+    reg.register("k".to_string(), NoopValue, &mut owner).unwrap();
+    let version = reg.version();
+    let outcome = reg
+        .patch(&"k".to_string(), PatchOp::Remove, &mut owner)
+        .unwrap();
+    assert_eq!(outcome.result, PatchResult::Unchanged);
+    assert!(!outcome.conflict);
+    assert_eq!(reg.version(), version);
+    assert!(reg.traces().is_empty());
+    assert!(reg.contains(&"k".to_string()));
+}
+
+#[test]
+fn patch_operation_result_is_reported_for_modified_records() {
+    let mut reg = items();
+    let mut owner = ctx_addon("alpha", 0);
+    reg.register("flask".to_string(), val(50), &mut owner)
+        .unwrap();
+    let outcome = reg
+        .patch(&"flask".to_string(), PatchOp::Set(val(60)), &mut owner)
+        .unwrap();
+    assert_eq!(outcome.result, PatchResult::Modified);
+    assert_eq!(reg.get(&"flask".to_string()), Some(&val(60)));
 }

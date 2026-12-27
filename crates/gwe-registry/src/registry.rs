@@ -23,7 +23,7 @@ use std::collections::HashMap;
 
 use crate::error::RegistryError;
 use crate::ids::{Ctx, Order, Owner, RegistryKey};
-use crate::patch::{AtomTrace, PatchError, PatchOp, Patchable};
+use crate::patch::{AtomTrace, PatchError, PatchOp, PatchResult, Patchable};
 
 /// Behaviour on a duplicate key owned by a different owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +135,9 @@ pub struct PatchOutcome {
     pub trace: AtomTrace,
     /// True when a different owner had already patched this record.
     pub conflict: bool,
+    /// What the patch did to the record: changed it, removed it or left it
+    /// unchanged.
+    pub result: PatchResult,
 }
 
 /// Typed named registry (plan 45 §4.1).
@@ -391,6 +394,13 @@ impl<K: RegistryKey, T> Registry<K, T> {
 impl<K: RegistryKey, T: Patchable + Clone> Registry<K, T> {
     /// Apply a data patch to an existing record under `ctx.owner()`. The value
     /// is cloned first, so a failed patch leaves the record untouched.
+    ///
+    /// A root-level `Remove` that the patchable accepts removes the record from
+    /// the registry (only its owner or a privileged owner may do that); if the
+    /// patchable forbids the removal it returns an error and nothing is changed
+    /// (no trace, no conflict, no version bump). A patch that leaves the value
+    /// unchanged is reported as [`PatchResult::Unchanged`] without touching the
+    /// version or the trace.
     pub fn patch(
         &mut self,
         id: &K,
@@ -405,13 +415,47 @@ impl<K: RegistryKey, T: Patchable + Clone> Registry<K, T> {
         };
         let key = id.key_str().to_string();
         let mut candidate = self.entries[idx].value.clone();
-        candidate
-            .apply_patch(None, &op)
-            .map_err(|source: PatchError| RegistryError::Patch {
-                registry: self.name.clone(),
-                key: key.clone(),
-                source,
-            })?;
+        let result =
+            candidate
+                .apply_patch(None, &op)
+                .map_err(|source: PatchError| RegistryError::Patch {
+                    registry: self.name.clone(),
+                    key: key.clone(),
+                    source,
+                })?;
+        if result == PatchResult::Removed {
+            // Ownership is checked before any trace/conflict is recorded so a
+            // rejected removal leaves the registry untouched.
+            let owner = self.entries[idx].owner.clone();
+            if !ctx.owner().is_privileged() && owner != *ctx.owner() {
+                return Err(RegistryError::NotOwner {
+                    registry: self.name.clone(),
+                    key,
+                    owner,
+                    actor: ctx.owner().clone(),
+                });
+            }
+        }
+        if result == PatchResult::Unchanged {
+            let trace = self
+                .traces
+                .iter()
+                .find(|trace| {
+                    trace.registry == self.name && trace.id == key && trace.field.is_none()
+                })
+                .cloned()
+                .unwrap_or_else(|| AtomTrace {
+                    registry: self.name.clone(),
+                    id: key,
+                    field: None,
+                    owners: Vec::new(),
+                });
+            return Ok(PatchOutcome {
+                trace,
+                conflict: false,
+                result,
+            });
+        }
         let incoming = ctx.owner().clone();
         let trace_pos = self.traces.iter().position(|trace| {
             trace.registry == self.name && trace.id == key && trace.field.is_none()
@@ -442,7 +486,12 @@ impl<K: RegistryKey, T: Patchable + Clone> Registry<K, T> {
                 resolution: ConflictResolution::PatchApplied,
             });
         }
-        self.entries[idx].value = candidate;
+        if result == PatchResult::Removed {
+            self.entries.remove(idx);
+            self.rebuild_index();
+        } else {
+            self.entries[idx].value = candidate;
+        }
         self.version += 1;
         let trace = self
             .traces
@@ -452,6 +501,10 @@ impl<K: RegistryKey, T: Patchable + Clone> Registry<K, T> {
             })
             .cloned()
             .unwrap_or_default();
-        Ok(PatchOutcome { trace, conflict })
+        Ok(PatchOutcome {
+            trace,
+            conflict,
+            result,
+        })
     }
 }

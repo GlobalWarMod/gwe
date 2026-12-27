@@ -199,7 +199,8 @@ impl Value {
 /// Result of applying one patch operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatchResult {
-    /// The value was changed.
+    /// The value or one of its fields was changed (a field removal is a field
+    /// change, not a record removal).
     Modified,
     /// A record-level `Remove`: the caller should drop the record.
     Removed,
@@ -310,7 +311,10 @@ fn apply_root(current: &mut Value, op: &PatchOp) -> Result<PatchResult, PatchErr
                 found: other.type_name(),
             }),
         },
-        PatchOp::Remove => Ok(PatchResult::Removed),
+        PatchOp::Remove => {
+            *current = Value::Null;
+            Ok(PatchResult::Removed)
+        }
     }
 }
 
@@ -329,7 +333,9 @@ fn apply_field(current: &mut Value, field: &str, op: &PatchOp) -> Result<PatchRe
         Some(idx) => {
             if matches!(op, PatchOp::Remove) {
                 map.remove(idx);
-                return Ok(PatchResult::Removed);
+                // Removing a map field changes the field: the record itself
+                // is still present and must not be reported as removed.
+                return Ok(PatchResult::Modified);
             }
             let slot = &mut map[idx].1;
             match op {
@@ -507,7 +513,8 @@ pub struct PatchReport {
     pub applied: usize,
     /// Number of patches skipped because their condition evaluated to false.
     pub skipped: usize,
-    /// True when a record-level `Remove` was applied.
+    /// True when a record-level `Remove` was the last root-level change of
+    /// the record (a field removal does not set this flag).
     pub removed: bool,
     /// Owners and target of the applied patches.
     pub trace: AtomTrace,
@@ -622,8 +629,10 @@ impl PatchLayer {
             }
             let result = apply_op(&mut working, patch.target.field.as_deref(), &patch.op)?;
             report.applied += 1;
-            if result == PatchResult::Removed {
-                report.removed = true;
+            if patch.target.field.is_none() {
+                // Only a root-level operation changes whether the record
+                // exists: `Remove` drops it, any other root op recreates it.
+                report.removed = result == PatchResult::Removed;
             }
             report.trace.owners.push(patch.owner.clone());
             match &common_field {
@@ -677,7 +686,11 @@ pub fn apply_layers(
         let report = layer.apply_record(registry, id, &mut working, is_active)?;
         total.applied += report.applied;
         total.skipped += report.skipped;
-        total.removed |= report.removed;
+        if report.applied > 0 {
+            // The last layer that actually touched the record decides whether
+            // the record survives; a layer without matching patches keeps it.
+            total.removed = report.removed;
+        }
         total.trace.field = match (&total.trace.field, &report.trace.field) {
             (None, f) if total.trace.owners.is_empty() => f.clone(),
             (a, b) if a == b => a.clone(),
