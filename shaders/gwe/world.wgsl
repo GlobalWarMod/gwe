@@ -78,7 +78,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let bump_strength = material.params2.x;
     let bump_encoding = material.params2.y;
     var gloss = material.params2.z;
-    var n = safe_normalize(in.normal);
+    let surface_normal = safe_normalize(in.normal);
+    var n = surface_normal;
     if (bump_strength > 0.0 && blend_code < 2.5) {
         // Tangent-space normal of the X-Ray bump map: (x, y) from the
         // encoding channels, z reconstructed (stored z is unused).
@@ -124,7 +125,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         albedo = wet_albedo(albedo, wetness);
         gloss = wet_gloss(gloss, wetness);
         spec_weight = wet_spec_weight(spec_weight, wetness);
-        n = wet_normal(n, in.world_pos, env.visual.y, wetness);
+        n = wet_normal(n, surface_normal.y, in.world_pos, env.visual.y, wetness);
     }
     let l = safe_normalize(env.sun_dir.xyz);
     let ndl = max(dot(n, l), 0.0);

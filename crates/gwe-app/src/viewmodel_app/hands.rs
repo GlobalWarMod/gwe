@@ -8,7 +8,7 @@ use gwe_items::hud::{HudAction as Action, HudOffset};
 use gwe_render::{HudLayer, Renderer, SkinnedInstance};
 use gwe_viewmodel::hpb_to_quat;
 
-use super::model::ViewModelModel;
+use super::model::{hud_asset_transform, ViewModelModel, HUD_ASSET_BASIS};
 use super::profile::GripProfile;
 use super::VIEWMODEL_TINT;
 use crate::weapon_app::{ReloadAnimation, WeaponVisualFrame};
@@ -378,12 +378,8 @@ impl HandsGrip {
             .left
             .as_ref()
             .filter(|left| self.uploaded && left.active)?;
-        Some(
-            weapon_world
-                * self.item_to_hands
-                * self.model.global_bone(left.anchor)
-                * left.item_attach,
-        )
+        let item = self.item_to_hands * self.model.global_bone(left.anchor) * left.item_attach;
+        Some(weapon_world * hud_asset_transform(item))
     }
 
     pub(super) fn attach(&mut self, renderer: &mut Renderer) {
@@ -429,7 +425,7 @@ impl HandsGrip {
             .apply_frame_with_left(weight, movement, dt, visual, hold_left, framing)
             .and_then(|()| {
                 let instance = SkinnedInstance {
-                    model: weapon_world * self.item_to_hands,
+                    model: weapon_world * hud_asset_transform(self.item_to_hands),
                     tint: VIEWMODEL_TINT,
                     skin: &self.model.palette,
                 };
@@ -545,7 +541,7 @@ impl HandsGrip {
                 left.frame_in_left_slot(
                     skeleton,
                     &mut self.pose,
-                    weapon_camera * item_to_hands,
+                    weapon_camera * HUD_ASSET_BASIS * item_to_hands,
                     weight,
                 );
             }
@@ -967,8 +963,18 @@ mod tests {
         assert_eq!(hands.model.global_bone(right_bone), right_hand);
         let left_wrist = hands.model.global_bone(left_bone);
         assert_ne!(left_wrist, left_original);
-        let expected =
-            weapon * hands.item_to_hands * left_wrist * item_attachment(left.item_attach).unwrap();
+        let hands_to_camera = weapon * hud_asset_transform(hands.item_to_hands);
+        let projected_wrist = |index| {
+            let native_bind = hands.model.skeleton.bind_global(index).w_axis;
+            let camera = hands_to_camera * hands.model.palette[index] * HUD_ASSET_BASIS * native_bind;
+            assert!(camera.z < 0.0, "HUD wrist must be in front of the camera");
+            camera.x / -camera.z
+        };
+        assert!(projected_wrist(left_bone) < 0.0);
+        assert!(projected_wrist(right_bone) > 0.0);
+
+        let native_item = hands.item_to_hands * left_wrist * item_attachment(left.item_attach).unwrap();
+        let expected = weapon * hud_asset_transform(native_item);
         assert_eq!(hands.left_item_world(weapon), Some(expected));
         assert!(
             expected.w_axis.x < 0.0,

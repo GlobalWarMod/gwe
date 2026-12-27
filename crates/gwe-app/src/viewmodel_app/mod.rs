@@ -130,9 +130,8 @@ pub const RIG_OFFSET: Vec3 = Vec3::new(0.14, -0.14, -0.42);
 
 /// Camera-local rig rotation in HPB degrees (see [`gwe_viewmodel::hpb_to_quat`]:
 /// `x` = heading about `Y`, `y` = pitch about `X`, `z` = bank about `Z`):
-/// a half turn of heading turns the model's forward axis (`+Z`) onto the camera
-/// forward axis (`-Z`) while keeping `+Y` up, so the weapon points down the
-/// view.
+/// A half turn points the HUD's forward axis (`+Z`) down camera `-Z`.
+/// The asset basis conversion preserves the native left and right sides.
 pub const RIG_ROTATION_HPB_DEG: Vec3 = Vec3::new(180.0, 0.0, 0.0);
 
 /// Linear albedo tint of the viewmodel instance (neutral: the model's own

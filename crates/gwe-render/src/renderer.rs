@@ -13597,7 +13597,7 @@ pub(crate) mod tests {
         let Some((device, mut r)) = test_renderer() else {
             return;
         };
-        let (mesh, textures, mut batches) = test_world();
+        let (mut mesh, textures, mut batches) = test_world();
         for b in &mut batches {
             b.specular = 0.35;
             b.gloss = 16.0;
@@ -13621,11 +13621,11 @@ pub(crate) mod tests {
         let (half_diff, ..) = image_diff(&dry, &half);
         let (full_diff, ..) = image_diff(&dry, &wet_img);
         assert!(half_diff > 0.1 && half_diff < full_diff, "half wetness lies between ({half_diff:.3} vs {full_diff:.3})");
-        // Ripple animates with the clock.
+        // Wet walls darken, and their normals stay fixed as the clock advances.
         r.set_weather_visual(wet);
         r.set_time(2.7);
         let wet_later = render_bytes(&mut r, &device, 2);
-        assert!(changed_pixels(&wet_img, &wet_later) > 0, "wet ripple must animate with time");
+        assert_eq!(wet_img, wet_later, "vertical surfaces must stay free of animated pooling");
         r.set_time(1.5);
         // Dry again: bit-identical to the baseline frame.
         r.set_weather_visual(WeatherVisualSettings::default());
@@ -13645,6 +13645,24 @@ pub(crate) mod tests {
         );
         assert!(mean_par < 2.5, "wet deferred must match forward (mean {mean_par:.3} LSB)");
         assert!(gt8_par < 1.5, "at most 1.5% of pixels may differ by more than 8 LSB ({gt8_par:.3}%)");
+
+        // Tilt the quads 60 degrees about X to make upward-facing surfaces.
+        for vertex in mesh.vertices.chunks_exact_mut(10) {
+            let y = vertex[1] - 1.0;
+            vertex[1] = 1.0 + y * 0.5;
+            vertex[2] = -y * 0.75_f32.sqrt();
+            vertex[6] = 0.75_f32.sqrt();
+            vertex[7] = 0.5;
+        }
+        r.set_world_batches(&mesh, &textures, &batches).expect("upload tilted world");
+        for deferred in [false, true] {
+            r.set_deferred(deferred).expect("set renderer path");
+            r.set_time(1.5);
+            let before = render_bytes(&mut r, &device, 2);
+            r.set_time(2.7);
+            let after = render_bytes(&mut r, &device, 2);
+            assert!(changed_pixels(&before, &after) > 0, "wet film must animate (deferred={deferred})");
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@
 
 use std::time::Instant;
 
-use glam::Mat4;
+use glam::{Mat4, Vec4};
 use gwe_anim::{compute_global_matrices, compute_skin_matrices, LocalPose, Skeleton};
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::ogf::OgfFile;
@@ -28,6 +28,25 @@ use gwe_viewmodel::BoneTable;
 use super::cli::{model_virtual_path, validate_model_path};
 use super::laser::{strip_bone_triangles, DotMeshStats, DEFAULT_DOT_MIN_VOTES};
 use crate::npc;
+
+// The X-Ray HUD faces +Z. GWE turns that axis toward camera -Z with a
+// half-turn about Y. Reflect the asset's X first so that the combination
+// reverses depth while preserving the player's anatomical left and right.
+pub(super) const HUD_ASSET_BASIS: Mat4 =
+    Mat4::from_cols(Vec4::new(-1.0, 0.0, 0.0, 0.0), Vec4::Y, Vec4::Z, Vec4::W);
+
+/// Converts a native OGF transform between two HUD asset spaces.
+pub(super) fn hud_asset_transform(transform: Mat4) -> Mat4 {
+    // S * transform * S, with S diagonal. Express as sign changes to keep
+    // palette and attachment updates cheap.
+    let flip_x = Vec4::new(-1.0, 1.0, 1.0, 1.0);
+    Mat4::from_cols(
+        transform.x_axis * -flip_x,
+        transform.y_axis * flip_x,
+        transform.z_axis * flip_x,
+        transform.w_axis * flip_x,
+    )
+}
 
 /// Primary aim bone of a HUD weapon / scope model (`wpn_scope` in X-Ray).
 pub const SCOPE_BONE: &str = "wpn_scope";
@@ -114,9 +133,12 @@ impl ViewModelModel {
         compute_global_matrices(&skeleton, &pose, &mut globals);
         let mut palette = vec![Mat4::IDENTITY; bone_count];
         compute_skin_matrices(&skeleton, &pose, &mut palette);
+        for skin in &mut palette {
+            *skin = hud_asset_transform(*skin);
+        }
         let mut bones = BoneTable::new();
         for (i, bone) in skeleton.bones().iter().enumerate() {
-            bones.push(bone.name.clone(), globals[i]);
+            bones.push(bone.name.clone(), hud_asset_transform(globals[i]));
         }
         let skeleton_ms = t.elapsed().as_secs_f64() * 1000.0;
         report.push(format!(
@@ -143,6 +165,15 @@ impl ViewModelModel {
         )?;
         if vertices.is_empty() || indices.is_empty() {
             return Err(format!("{vpath}: no skeleton geometry decoded"));
+        }
+        for vertex in &mut vertices {
+            vertex.position[0] = -vertex.position[0];
+            vertex.normal[0] = -vertex.normal[0];
+        }
+        // Reflection reverses winding. Keep the original visible faces in
+        // the skinned pass and leave the texture mapping on its own vertices.
+        for triangle in indices.chunks_exact_mut(3) {
+            triangle.swap(1, 2);
         }
         let mesh = SkinnedMesh {
             vertices,
@@ -265,7 +296,7 @@ impl ViewModelModel {
     pub fn apply_pose(&mut self, pose: &LocalPose) -> Result<(), String> {
         self.apply_skin_pose(pose)?;
         for (i, bone) in self.skeleton.bones().iter().enumerate() {
-            self.bones.push(&bone.name, self.globals[i]);
+            self.bones.push(&bone.name, hud_asset_transform(self.globals[i]));
         }
         Ok(())
     }
@@ -283,11 +314,12 @@ impl ViewModelModel {
         compute_global_matrices(&self.skeleton, pose, &mut self.globals);
         self.palette.resize(n, Mat4::IDENTITY);
         for (i, (palette, global)) in self.palette.iter_mut().zip(&self.globals).enumerate() {
-            *palette = *global * self.skeleton.inv_bind(i);
+            *palette = hud_asset_transform(*global * self.skeleton.inv_bind(i));
         }
         Ok(())
     }
 
+    /// Native OGF transform for composing poses and attachments before conversion.
     pub(super) fn global_bone(&self, index: usize) -> Mat4 {
         self.globals[index]
     }
