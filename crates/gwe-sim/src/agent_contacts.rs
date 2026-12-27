@@ -317,6 +317,8 @@ pub struct AgentContacts {
     cells: CellMap,
     /// Cells touched this pass, so the next pass can clear them without reallocating.
     used_cells: Vec<u64>,
+    /// Complete small cell rectangles in slot order, or empty.
+    rectangles: Vec<[i32; 4]>,
     /// Dedup stamps for candidate enumeration.
     stamp: Vec<u32>,
     /// Stamp epoch of the current pass (0 is never valid after the first use).
@@ -384,6 +386,72 @@ impl AgentContacts {
         report
     }
 
+    fn rebuild_grid(
+        &mut self,
+        agents: &[ContactAgent],
+        positions: &[Vec3],
+        report: &mut ContactReport,
+        cache: bool,
+    ) {
+        for key in self.used_cells.drain(..) {
+            self.cells.bucket(key).clear();
+        }
+        self.rectangles.clear();
+        let reach = GRID_REACH;
+        let mut grid_entries: u64 = 0;
+        for &i in &self.order {
+            let idx = i as usize;
+            if !self.valid[idx] {
+                continue;
+            }
+            let a = &agents[idx];
+            let pa = positions[idx];
+            let min_x = a.old.x.min(pa.x) - reach;
+            let max_x = a.old.x.max(pa.x) + reach;
+            let min_z = a.old.z.min(pa.z) - reach;
+            let max_z = a.old.z.max(pa.z) + reach;
+            let (cx0, cx1) = cell_range(min_x, max_x);
+            let (cz0, cz1) = cell_range(min_z, max_z);
+            // Plan 63/W2: the swept rectangle size is computed with checked
+            // arithmetic before any double loop; a rectangle past the per-agent
+            // cell budget (or past the tick budget) is resolved by the exact
+            // fallback instead of enumerating cells.
+            let cells = match cell_rect_count(cx0, cx1, cz0, cz1) {
+                Some(c) if c <= MAX_CELLS_PER_AGENT => c,
+                _ => {
+                    self.in_long[idx] = true;
+                    self.long_agents.push(i);
+                    report.long_moves += 1;
+                    continue;
+                }
+            };
+            if grid_entries.saturating_add(cells) > MAX_GRID_ENTRIES {
+                self.in_long[idx] = true;
+                self.long_agents.push(i);
+                report.long_moves += 1;
+                continue;
+            }
+            grid_entries += cells;
+            if cache && cells <= grid::MAX_RECT {
+                self.rectangles.push([cx0, cx1, cz0, cz1]);
+            }
+            for cx in cx0..=cx1 {
+                for cz in cz0..=cz1 {
+                    let key = cell_key(cx, cz);
+                    let bucket = self.cells.bucket(key);
+                    if bucket.is_empty() {
+                        self.used_cells.push(key);
+                    }
+                    bucket.push(i);
+                }
+            }
+        }
+        // A single oversized or long move invalidates the entire cache.
+        if self.rectangles.len() != agents.len() {
+            self.rectangles.clear();
+        }
+    }
+
     fn collect_pairs(&mut self, agents: &[ContactAgent], positions: &[Vec3]) -> ContactReport {
         let n = agents.len().min(positions.len());
         let mut report = ContactReport::default();
@@ -429,6 +497,7 @@ impl AgentContacts {
         if report.moved == 0 {
             self.watch.clear();
             self.watch_extra.clear();
+            self.rectangles.clear();
             for key in self.used_cells.drain(..) {
                 self.cells.bucket(key).clear();
             }
@@ -453,57 +522,14 @@ impl AgentContacts {
         let grid = gwe_profiler::zone!("contacts/grid");
         // --- 2) spatial grid over the grown combined bounds -----------------------------
         self.cells.prepare(n);
-        for key in self.used_cells.drain(..) {
-            self.cells.bucket(key).clear();
-        }
         if self.stamp.len() < n {
             self.stamp.resize(n, 0);
         }
         let reach = GRID_REACH;
-        let mut grid_entries: u64 = 0;
-        for &i in &self.order {
-            let idx = i as usize;
-            if !self.valid[idx] {
-                continue;
-            }
-            let a = &agents[idx];
-            let pa = positions[idx];
-            let min_x = a.old.x.min(pa.x) - reach;
-            let max_x = a.old.x.max(pa.x) + reach;
-            let min_z = a.old.z.min(pa.z) - reach;
-            let max_z = a.old.z.max(pa.z) + reach;
-            let (cx0, cx1) = cell_range(min_x, max_x);
-            let (cz0, cz1) = cell_range(min_z, max_z);
-            // Plan 63/W2: the swept rectangle size is computed with checked
-            // arithmetic before any double loop; a rectangle past the per-agent
-            // cell budget (or past the tick budget) is resolved by the exact
-            // fallback instead of enumerating cells.
-            let cells = match cell_rect_count(cx0, cx1, cz0, cz1) {
-                Some(c) if c <= MAX_CELLS_PER_AGENT => c,
-                _ => {
-                    self.in_long[idx] = true;
-                    self.long_agents.push(i);
-                    report.long_moves += 1;
-                    continue;
-                }
-            };
-            if grid_entries.saturating_add(cells) > MAX_GRID_ENTRIES {
-                self.in_long[idx] = true;
-                self.long_agents.push(i);
-                report.long_moves += 1;
-                continue;
-            }
-            grid_entries += cells;
-            for cx in cx0..=cx1 {
-                for cz in cz0..=cz1 {
-                    let key = cell_key(cx, cz);
-                    let bucket = self.cells.bucket(key);
-                    if bucket.is_empty() {
-                        self.used_cells.push(key);
-                    }
-                    bucket.push(i);
-                }
-            }
+        let cache = self.can_cache_grid();
+        if !cache || !self.patch_grid(&agents[..n], positions) {
+            let _z = gwe_profiler::tracy_zone!("contacts/grid_rebuild");
+            self.rebuild_grid(&agents[..n], positions, &mut report, cache);
         }
 
         // Plan 63/W2 + plan 79/C1: bound the exact fallback before mutating

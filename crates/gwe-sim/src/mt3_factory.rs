@@ -11,13 +11,14 @@ enum Comparison {
     Movers,
     Storage,
     Projection,
+    CellUpdates,
 }
 
 fn compare(agents: usize, mode: Comparison) {
     let components = mode != Comparison::Grid;
     let movers = matches!(
         mode,
-        Comparison::Movers | Comparison::Storage | Comparison::Projection
+        Comparison::Movers | Comparison::Storage | Comparison::Projection | Comparison::CellUpdates
     );
     let storage = mode == Comparison::Storage;
     let mut world = WorldSim::new(&SimConfig {
@@ -44,6 +45,9 @@ fn compare(agents: usize, mode: Comparison) {
         reference.test_sparse_only();
         reference.test_movers();
     }
+    if mode == Comparison::CellUpdates {
+        reference.test_movers();
+    }
     let mut serial = Vec::new();
     let mut parallel = Vec::new();
     let mut largest = 0;
@@ -54,6 +58,9 @@ fn compare(agents: usize, mode: Comparison) {
     let ticks = std::env::var("GWE_MT_TEST_TICKS").map_or(96, |v| v.parse::<usize>().unwrap());
     assert!(ticks >= 24);
     for tick in 1..=ticks {
+        if mode == Comparison::CellUpdates {
+            reference.test_rebuild_grid();
+        }
         world.tick();
         if world.contact_agents.is_empty() || world.contact_last.moved == 0 {
             continue;
@@ -118,11 +125,21 @@ fn compare(agents: usize, mode: Comparison) {
     }
     let (a, b) = if storage {
         ("sparse", "direct")
+    } else if mode == Comparison::CellUpdates {
+        ("rebuild", "updates")
     } else {
         ("serial", "parallel")
     };
     println!("MT3 factory n={agents} width={} ranges={ranges} sampled={sampled} scratch={scratch} largest={largest} watch={max_watch} resolve_ms (p50,p95) {a}={:?} {b}={:?}",
         rayon::current_num_threads(),times(serial),times(parallel));
+}
+
+#[test]
+#[ignore = "requires GWE_ROOT and factory, cell updates vs full rebuild"]
+fn real_factory_cell_updates_ab_ba() {
+    for n in [10_000, 50_000] {
+        compare(n, Comparison::CellUpdates);
+    }
 }
 
 #[test]
