@@ -28,8 +28,8 @@
 //!
 //! 1. [`WorldSwitch::begin`] — closes command acceptance for the old epoch
 //!    (every command carries the epoch; `accepts_command_epoch` turns false);
-//! 2. [`WorldSwitch::drain`] — finishes or cancels the tasks of the old
-//!    epoch at a safe point and reports what was finished/cancelled; it never
+//! 2. [`WorldSwitch::drain`] — polls for acknowledgements from tasks of the
+//!    old epoch at a safe point and reports what was finished/cancelled. It never
 //!    joins a thread, waits for the VM or for disk;
 //! 3. [`WorldSwitch::verify`] — confirms the exact slot revision and epoch the
 //!    switch targets; the caller validates the decoded payload in a temporary
@@ -40,7 +40,7 @@
 //!    [`WorldSwitch::abort`] leaves the previous world alive at its old epoch.
 //!
 //! A late answer of an old slot (epoch mismatch) is rejected by
-//! [`WorldSwitch::verify`] and changes nothing.
+//! [`WorldSwitch::verify`] and revokes any previous verification.
 //!
 //! No lock is held while a closure or a step of the caller runs; the registry
 //! lock only guards the short bookkeeping of the bindings.
@@ -102,6 +102,7 @@ enum Transition {
 #[derive(Clone, Copy, Debug)]
 struct WorldEntry {
     transition: Transition,
+    tasks: DrainReport,
     world: WorldId,
     epoch: Epoch,
     session: Option<SessionBinding>,
@@ -144,6 +145,7 @@ pub(crate) fn mount_world_at(epoch: Epoch) -> WorldId {
     with_state(|state| {
         state.worlds.push(WorldEntry {
             transition: Transition::Idle,
+            tasks: DrainReport::default(),
             world: id,
             epoch,
             session: None,
@@ -271,105 +273,68 @@ pub fn check_local_load() -> Result<(), String> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DrainReport {
     /// Tasks that reached their completed state before the barrier.
-    pub completed: u32,
+    pub completed: u64,
     /// Tasks cancelled at a safe point (already stopped when this returns).
-    pub cancelled: u32,
-    /// Tasks that were in flight when the barrier asked: their cancellation
-    /// was requested, they observe it on their next poll and finish on their
-    /// own. The barrier never waits, joins or blocks for them; their results
-    /// are rejected by the epoch check.
+    pub cancelled: u64,
+    /// Accepted tokens with no terminal acknowledgement yet.
     pub still_running: u32,
 }
 
-/// Bookkeeping of the tasks of one world epoch (plan 62 §4 T3).
-///
-/// A task is accepted with the world epoch (`accept`), runs, and ends either
-/// `complete` or `cancel`; both terminal states are confirmed exactly once.
-/// Nothing here waits: the barrier asks for a status and the caller decides.
-#[derive(Clone, Debug, Default)]
-pub struct TaskSet {
+/// One admitted task that may outlive the dispatching frame. Scoped Rayon work
+/// joins before the boundary and does not take this lock. The owner transfers
+/// the token with the job. Success consumes it, cancellation or unwind drops it.
+/// An epoch cannot advance until the last token has been returned.
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct WorldTask {
+    world: WorldId,
     epoch: Epoch,
-    accepted: u64,
-    running: u32,
-    completed: u64,
-    cancelled: u64,
-    closed: bool,
+    completed: bool,
 }
 
-impl TaskSet {
-    /// Creates an empty task set of `epoch`.
-    pub fn new(epoch: Epoch) -> Self {
-        Self {
-            epoch,
-            ..Self::default()
-        }
+impl WorldTask {
+    pub(crate) fn accept(world: WorldId, epoch: Epoch) -> Result<Self, SwitchError> {
+        with_state(|state| {
+            let entry = state.worlds.iter_mut()
+                .find(|e| e.world == world && !e.closed)
+                .ok_or(SwitchError::NoWorld(world))?;
+            if entry.epoch != epoch {
+                return Err(SwitchError::StaleEpoch { expected: entry.epoch, actual: epoch });
+            }
+            if entry.transition != Transition::Idle {
+                return Err(SwitchError::Busy(world));
+            }
+            entry.tasks.still_running += 1;
+            Ok(Self { world, epoch, completed: false })
+        })
     }
 
-    /// Epoch this set belongs to.
-    pub fn epoch(&self) -> Epoch {
-        self.epoch
+    pub(crate) fn cancellation_requested(&self) -> bool {
+        with_state(|state| !state.worlds.iter().any(|e| {
+            e.world == self.world && !e.closed && e.epoch == self.epoch
+                && e.transition == Transition::Idle
+        }))
     }
 
-    /// Accepts a task of this epoch; `false` after the set was closed.
-    pub fn accept(&mut self) -> bool {
-        if self.closed {
-            return false;
-        }
-        self.accepted += 1;
-        self.running += 1;
-        true
+    pub(crate) fn complete(mut self) {
+        self.completed = true;
     }
+}
 
-    /// A task reached its completed state; `false` when nothing is running
-    /// (double accounting is refused).
-    pub fn complete(&mut self) -> bool {
-        if self.running == 0 {
-            return false;
-        }
-        self.running -= 1;
-        self.completed += 1;
-        true
-    }
-
-    /// A task was cancelled at a safe point; `false` when nothing is running.
-    pub fn cancel(&mut self) -> bool {
-        if self.running == 0 {
-            return false;
-        }
-        self.running -= 1;
-        self.cancelled += 1;
-        true
-    }
-
-    /// Closes the set (no new task accepted) and requests the cancellation of
-    /// every still-running task at a safe point. No waiting, no join: an
-    /// in-flight task polls the closed flag (`is_closed`) and finishes on its
-    /// own; its result is rejected by the epoch check.
-    pub fn close_and_cancel_all(&mut self) -> DrainReport {
-        self.closed = true;
-        let in_flight = self.running;
-        let cancelled_now = std::mem::take(&mut self.running);
-        self.cancelled += u64::from(cancelled_now);
-        DrainReport {
-            completed: self.completed as u32,
-            cancelled: self.cancelled as u32,
-            still_running: in_flight,
-        }
-    }
-
-    /// Number of tasks still running.
-    pub fn running(&self) -> u32 {
-        self.running
-    }
-
-    /// `true` after the set was closed by a barrier.
-    pub fn is_closed(&self) -> bool {
-        self.closed
-    }
-
-    /// Reopens the set for the old world after an aborted switch (same epoch).
-    pub fn reopen(&mut self) {
-        self.closed = false;
+impl Drop for WorldTask {
+    fn drop(&mut self) {
+        with_state(|state| {
+            // Closed entries are retained until their owners have released them.
+            let entry = state.worlds.iter_mut().find(|e| e.world == self.world)
+                .expect("an admitted task retains its world");
+            debug_assert_eq!(entry.epoch, self.epoch);
+            entry.tasks.still_running -= 1;
+            if self.completed {
+                entry.tasks.completed += 1;
+            } else {
+                entry.tasks.cancelled += 1;
+            }
+        });
     }
 }
 
@@ -378,6 +343,8 @@ impl TaskSet {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SwitchError {
     Busy(WorldId),
+    MissingDrain,
+    TasksRunning(u32),
     SessionChanged(WorldId),
     /// The step was called on a switch that already committed or aborted.
     Closed,
@@ -393,6 +360,8 @@ pub enum SwitchError {
 impl std::fmt::Display for SwitchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::MissingDrain => write!(f, "world tasks have not been drained"),
+            Self::TasksRunning(n) => write!(f, "{n} world tasks still running"),
             Self::Busy(world) => write!(f, "world {} is already switching", world.0),
             Self::SessionChanged(world) => write!(f, "session changed for world {}", world.0),
             Self::Closed => write!(f, "world switch is already finished"),
@@ -499,38 +468,35 @@ impl WorldSwitch {
     /// Whether a command stamped with `epoch` may be accepted: the old epoch
     /// is refused from `begin` until `abort`, the new epoch only after commit.
     pub fn accepts_command_epoch(&self, epoch: Epoch) -> bool {
-        match self.phase {
-            SwitchPhase::Committed { epoch: committed } if epoch == committed => with_state(|state| {
-                state.worlds.iter().any(|e| {
-                    e.world == self.world && !e.closed && e.epoch == epoch && e.transition == Transition::Idle
-                })
-            }),
-            _ => false,
-        }
+        let accepted = match self.phase {
+            SwitchPhase::Committed { epoch } => epoch,
+            SwitchPhase::Aborted => self.from_epoch,
+            _ => return false,
+        };
+        accepted == epoch && with_state(|state| {
+            state.worlds.iter().any(|e| {
+                e.world == self.world && !e.closed && e.epoch == epoch
+                    && e.transition == Transition::Idle
+            })
+        })
     }
 
-    /// Step 2: finish / cancel the tasks of the old epoch at a safe point.
-    /// Returns what happened; never waits, joins or blocks.
-    pub fn drain(&mut self, tasks: &mut TaskSet) -> Result<DrainReport, SwitchError> {
+    /// Step 2. Admission was sealed by begin. Only the mounted world's task
+    /// tokens can acknowledge completion. Poll again after the workers return.
+    pub fn drain(&mut self) -> Result<DrainReport, SwitchError> {
         if !self.is_open() {
             return Err(SwitchError::Closed);
         }
-        if tasks.epoch() != self.from_epoch {
-            // A task set of another epoch is not ours to drain.
-            return Err(SwitchError::StaleEpoch {
-                expected: self.from_epoch,
-                actual: tasks.epoch(),
-            });
-        }
-        let report = tasks.close_and_cancel_all();
+        let report = with_state(|state| {
+            state.worlds.iter().find(|e| e.world == self.world && !e.closed)
+                .map(|e| e.tasks).ok_or(SwitchError::NoWorld(self.world))
+        })?;
         self.drain = Some(report);
         Ok(report)
     }
 
-    /// Step 3: confirms the exact slot revision this switch loads. A result
-    /// for a different epoch (a late answer of an old slot) is rejected and
-    /// the switch stays in its phase. The payload itself is validated by the
-    /// caller in a temporary state before [`Self::commit`].
+    /// Step 3. Every new verification supersedes the last one. A stale
+    /// response cannot leave behind permission to install an older payload.
     pub fn verify(
         &mut self,
         result_epoch: Epoch,
@@ -539,6 +505,12 @@ impl WorldSwitch {
     ) -> Result<(), SwitchError> {
         if !self.is_open() {
             return Err(SwitchError::Closed);
+        }
+        self.phase = SwitchPhase::Sealed;
+        self.revision = None;
+        let pending = self.drain.ok_or(SwitchError::MissingDrain)?.still_running;
+        if pending != 0 {
+            return Err(SwitchError::TasksRunning(pending));
         }
         if result_epoch != self.from_epoch {
             return Err(SwitchError::StaleEpoch {
@@ -647,6 +619,8 @@ impl WorldInstall<'_> {
             // never reopens a world retired during the callback.
             let entry = state.worlds.iter_mut().find(|e| e.world == self.owner.world)
                 .expect("reserved world must remain registered");
+            debug_assert_eq!(entry.tasks.still_running, 0);
+            entry.tasks = DrainReport::default();
             entry.epoch = epoch;
         });
         self.owner.phase = SwitchPhase::Committed { epoch };
@@ -745,6 +719,8 @@ mod tests {
         let world = mount_world();
         bind_session(world, WorldRole::Offline);
         let epoch = world_epoch(world).expect("mounted");
+        let one = WorldTask::accept(world, epoch).unwrap();
+        let two = WorldTask::accept(world, epoch).unwrap();
         let mut switch = WorldSwitch::begin(world).expect("begin");
         assert_eq!(switch.from_epoch(), epoch);
         assert_eq!(switch.to_epoch(), epoch + 1);
@@ -753,14 +729,13 @@ mod tests {
             !switch.accepts_command_epoch(epoch),
             "commands of the old epoch are closed while the switch is open"
         );
-        let mut tasks = TaskSet::new(epoch);
-        assert!(tasks.accept());
-        assert!(tasks.accept());
-        let report = switch.drain(&mut tasks).expect("drain");
-        assert_eq!(report.cancelled, 2);
-        assert_eq!(report.still_running, 2, "the in-flight tasks finish later");
-        assert!(tasks.is_closed());
-        assert!(!tasks.accept(), "closed task set refuses new work");
+        let report = switch.drain().expect("drain");
+        assert_eq!(report.cancelled, 0);
+        assert_eq!(report.still_running, 2);
+        assert!(WorldTask::accept(world, epoch).is_err());
+        assert_eq!(switch.verify(epoch, 7, 7), Err(SwitchError::TasksRunning(2)));
+        drop((one, two));
+        assert_eq!(switch.drain().unwrap().cancelled, 2);
 
         // The slot revision verified is not the one found (replaced/failed):
         // the switch is refused and the old world stays alive.
@@ -779,9 +754,7 @@ mod tests {
         assert_eq!(world_epoch(world), Some(epoch), "epoch unchanged");
         assert!(check_local_load_for(world).is_ok());
         // The old world's task set reopens and the world keeps its binding.
-        tasks.reopen();
-        assert!(tasks.accept());
-        let _ = tasks.complete();
+        WorldTask::accept(world, epoch).unwrap().complete();
         let mut switch = WorldSwitch::begin(world).expect("begin again");
         assert_eq!(switch.from_epoch(), epoch, "the old epoch is still current");
         assert!(
@@ -800,6 +773,7 @@ mod tests {
         let epoch = world_epoch(world).expect("mounted");
         // First switch: succeeds, the epoch moves on.
         let mut first = WorldSwitch::begin(world).expect("begin");
+        first.drain().unwrap();
         first.verify(epoch, 5, 5).expect("same revision");
         let committed = first.commit(|| Ok::<(), String>(())).expect("commit");
         assert_eq!(committed, epoch + 1);
@@ -811,6 +785,7 @@ mod tests {
         // while a second switch is open on epoch 2: it is stale and rejected.
         let mut second = WorldSwitch::begin(world).expect("begin 2");
         assert_eq!(second.to_epoch(), epoch + 2);
+        second.drain().unwrap();
         let err = second
             .verify(epoch, 5, 6)
             .expect_err("late answer of the old slot must be rejected");
@@ -832,7 +807,7 @@ mod tests {
         // A finished switch refuses further steps.
         assert_eq!(second.verify(epoch + 2, 6, 6), Err(SwitchError::Closed));
         assert_eq!(
-            first.drain(&mut TaskSet::new(epoch)),
+            first.drain(),
             Err(SwitchError::Closed)
         );
         close_world(world);
@@ -864,6 +839,7 @@ mod tests {
         for close in [false, true] {
             let world = mount_world();
             let mut s = WorldSwitch::begin(world).unwrap();
+            s.drain().unwrap();
             s.verify(1, 5, 5).unwrap();
             std::thread::spawn(move || {
                 if close {
@@ -889,6 +865,7 @@ mod tests {
     fn switch_reservation_survives_reentrant_callbacks_and_unwinds() {
         let world = mount_world();
         let mut s = WorldSwitch::begin(world).unwrap();
+        s.drain().unwrap();
         s.verify(1, 3, 3).unwrap();
         let mut reached = false;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -913,6 +890,7 @@ mod tests {
         let world = mount_world();
         let epoch = world_epoch(world).expect("mounted");
         let mut switch = WorldSwitch::begin(world).expect("begin");
+        switch.drain().unwrap();
         switch.verify(epoch, 3, 3).expect("verified");
         let result = switch.commit(|| Err::<(), &str>("decode failed"));
         assert_eq!(result, Err(CommitError::Install("decode failed")));
@@ -920,7 +898,7 @@ mod tests {
         assert_eq!(world_epoch(world), Some(epoch), "epoch untouched on refusal");
         // No command of the new epoch is accepted after the abort.
         assert!(!switch.accepts_command_epoch(epoch + 1));
-        assert!(!switch.accepts_command_epoch(epoch));
+        assert!(switch.accepts_command_epoch(epoch));
         close_world(world);
     }
 
@@ -929,6 +907,7 @@ mod tests {
         let world = mount_world();
         let epoch = world_epoch(world).expect("mounted");
         let mut switch = WorldSwitch::begin(world).expect("begin");
+        switch.drain().unwrap();
         switch.verify(epoch, 1, 1).expect("verified");
         let mut installed = false;
         let committed = switch
@@ -941,55 +920,88 @@ mod tests {
         assert_eq!(committed, epoch + 1);
         assert_eq!(world_epoch(world), Some(epoch + 1));
         assert!(switch.accepts_command_epoch(epoch + 1));
-        // The task set of the previous epoch is not drained by a new switch:
-        // its stale tasks are refused as stale and left untouched.
+        // Old tokens cannot be admitted into the next generation.
+        assert!(matches!(
+            WorldTask::accept(world, epoch),
+            Err(SwitchError::StaleEpoch { expected, actual }) if expected == epoch + 1 && actual == epoch
+        ));
         let mut next = WorldSwitch::begin(world).expect("begin next");
         assert!(!switch.accepts_command_epoch(epoch + 1));
         assert_eq!(next.from_epoch(), epoch + 1);
-        let mut stale = TaskSet::new(epoch);
-        assert!(stale.accept());
-        assert_eq!(
-            next.drain(&mut stale),
-            Err(SwitchError::StaleEpoch {
-                expected: epoch + 1,
-                actual: epoch
-            })
-        );
-        assert!(!stale.is_closed(), "a foreign epoch's tasks are untouched");
+        assert_eq!(next.drain().unwrap(), DrainReport::default());
         next.abort();
         close_world(world);
     }
 
     #[test]
+    fn verify_requires_drain_and_failed_recheck_revokes_install() {
+        let world = mount_world();
+        let mut switch = WorldSwitch::begin(world).unwrap();
+        assert!(switch.verify(1, 3, 3).is_err(), "missing drain");
+        switch.drain().unwrap();
+        switch.verify(1, 3, 3).unwrap();
+        assert!(switch.verify(1, 3, 4).is_err());
+        assert!(switch.start_install().is_err(), "revision 3 was superseded");
+        switch.abort();
+        assert!(switch.accepts_command_epoch(1));
+        close_world(world);
+        assert!(!switch.accepts_command_epoch(1));
+    }
+
+    #[test]
+    fn concurrent_drain_needs_a_terminal_ack_from_the_right_world() {
+        let a = mount_world();
+        let b = mount_world();
+        let task = WorldTask::accept(a, 1).unwrap();
+        let mut switch = WorldSwitch::begin(a).unwrap();
+        assert!(task.cancellation_requested());
+        assert!(WorldTask::accept(a, 1).is_err());
+        let other = WorldTask::accept(b, 1).unwrap();
+        assert!(!other.cancellation_requested());
+        other.complete();
+        let report = switch.drain().unwrap();
+        assert_eq!(report.still_running, 1);
+        assert_eq!(report.cancelled, 0);
+        assert_eq!(report.completed, 0);
+        assert!(switch.verify(1, 3, 3).is_err());
+        assert!(switch.start_install().is_err());
+        std::thread::spawn(move || drop(task)).join().unwrap();
+        assert!(switch.verify(1, 3, 3).is_err(), "poll for an updated report first");
+        let done = switch.drain().unwrap();
+        assert_eq!(done.still_running, 0);
+        assert_eq!(done.cancelled, 1);
+        switch.verify(1, 3, 3).unwrap();
+        assert_eq!(switch.commit(|| Ok::<_, ()>(())), Ok(2));
+        assert!(WorldTask::accept(a, 1).is_err());
+        WorldTask::accept(a, 2).unwrap().complete();
+        close_world(a);
+        close_world(b);
+    }
+
+    #[test]
     fn task_accounting_confirms_terminal_states_and_never_waits() {
-        let mut tasks = TaskSet::new(1);
-        assert!(!tasks.complete(), "nothing running");
-        assert!(!tasks.cancel(), "nothing running");
-        assert!(tasks.accept());
-        assert!(tasks.accept());
-        assert!(tasks.accept());
-        assert_eq!(tasks.running(), 3);
-        assert!(tasks.complete());
-        assert_eq!(tasks.running(), 2);
-        assert!(tasks.cancel());
-        assert_eq!(tasks.running(), 1);
-        // The third task is still in flight: the barrier closes the set and
-        // requests its cancellation without waiting for it.
-        let report = tasks.close_and_cancel_all();
+        let world = mount_world();
+        let task = || WorldTask::accept(world, 1).unwrap();
+        task().complete();
+        drop(task());
+        let running = task();
+        let mut switch = WorldSwitch::begin(world).unwrap();
+        let report = switch.drain().unwrap();
         assert_eq!(report.completed, 1);
-        assert_eq!(report.cancelled, 2);
-        assert_eq!(report.still_running, 1, "one task was in flight");
-        assert_eq!(tasks.running(), 0);
-        assert!(tasks.is_closed());
-        assert!(!tasks.accept());
-        // A terminal state is confirmed once: an empty set refuses accounting.
-        assert!(!tasks.complete(), "already finished once");
-        assert!(!tasks.cancel(), "already cancelled once");
-        // Closing an empty set is a no-op.
-        let report = tasks.close_and_cancel_all();
-        assert_eq!(report.completed, 1);
-        assert_eq!(report.cancelled, 2);
+        assert_eq!(report.cancelled, 1);
+        assert_eq!(report.still_running, 1);
+        assert_eq!(switch.drain().unwrap(), report, "polling is idempotent");
+        switch.abort();
+        assert!(!running.cancellation_requested());
+        let mut next = WorldSwitch::begin(world).unwrap();
+        assert_eq!(next.drain().unwrap(), report, "abort retained the running job");
+        running.complete();
+        let report = next.drain().unwrap();
+        assert_eq!(report.completed, 2);
+        assert_eq!(report.cancelled, 1);
         assert_eq!(report.still_running, 0);
+        next.abort();
+        close_world(world);
     }
 
     #[test]
@@ -1000,6 +1012,7 @@ mod tests {
         let epoch = world_epoch(world).expect("mounted");
         bind_session(world, WorldRole::Host);
         let mut switch = WorldSwitch::begin(world).expect("begin");
+        switch.drain().unwrap();
         switch.verify(epoch, 2, 2).expect("verified");
         let committed = switch
             .commit(|| {

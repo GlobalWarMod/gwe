@@ -317,10 +317,17 @@ fn load_slot_inner(
     // Plan 53 N1: refuse before touching the world/file while a network session is active.
     let mut transition = match store.world {
         Some(id) => {
-            let switch = crate::world_barrier::WorldSwitch::begin(id).map_err(|e| e.to_string())?;
+            let mut switch = crate::world_barrier::WorldSwitch::begin(id).map_err(|e| e.to_string())?;
             crate::world_barrier::check_local_load_for(id)?;
             if gwe_net_session::net_app::network_session_active() {
                 return Err(LOAD_REFUSED_NETWORK_SESSION.to_owned());
+            }
+            // The window cannot block waiting for a worker which might itself
+            // need the main thread. Refuse before any disk IO or mutation.
+            let report = switch.drain().map_err(|e| e.to_string())?;
+            if report.still_running != 0 {
+                return Err(crate::world_barrier::SwitchError::TasksRunning(report.still_running)
+                    .to_string());
             }
             Some(switch)
         }
@@ -1071,6 +1078,12 @@ mod tests {
             let busy = WorldSwitch::begin(world).unwrap();
             assert!(load_slot(&mut store, &slot, &mut targets).unwrap_err().contains("switching"));
             drop(busy);
+            let task = world_barrier::WorldTask::accept(world, epoch).unwrap();
+            let err = load_slot(&mut store, &slot, &mut targets).unwrap_err();
+            assert!(err.contains("world tasks still running"), "{err}");
+            assert_eq!(world_barrier::world_epoch(world), Some(epoch));
+            assert_eq!(targets.sim.as_deref().unwrap().world_epoch(), epoch);
+            task.complete();
             assert!(load_slot(&mut store, "../bad", &mut targets).is_err());
             assert_eq!(world_barrier::world_epoch(world), Some(epoch));
             for n in 1..=2 {
