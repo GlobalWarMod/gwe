@@ -42,11 +42,17 @@ pub struct SaveIdentity {
 
 impl SaveIdentity {
     /// Derives the save identity from the networking [`net_app::LevelIdentity`]
-    /// (the same file hashes the handshake validates): two independent 64-bit
-    /// FNV-1a hashes over the level name and the three file hashes.
+    /// (the same hashes and game definitions manifest the handshake
+    /// validates): two independent 64-bit FNV-1a hashes over the level name,
+    /// the identity hashes and the manifest version/hash.
+    ///
+    /// Version 2 includes the configs manifest (plan 95 N3): a save written
+    /// with other effective definitions is refused by the fingerprint check.
     pub fn from_identity(identity: &net_app::LevelIdentity) -> Self {
         let mut hasher = Fnv1a64::new();
-        hasher.update(b"GWESAVE level fingerprint v1");
+        hasher.update(b"GWESAVE level fingerprint v2");
+        hasher.update(&identity.manifest_version.to_le_bytes());
+        hasher.update(&identity.manifest_hash.to_le_bytes());
         hasher.update(identity.name.as_bytes());
         hasher.update(&identity.configs_hash.to_le_bytes());
         hasher.update(&identity.geom_hash.to_le_bytes());

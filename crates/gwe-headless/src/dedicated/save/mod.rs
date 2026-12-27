@@ -203,12 +203,18 @@ pub struct LoadedSave {
     pub server_sections: Option<DecodedServerSections>,
 }
 
-/// Derives the 16-byte save fingerprint of a level identity (same algorithm as the 44A app
-/// saves: `[0..8]` = combined hash, `[8..16]` = FNV-1a over the level name and file hashes).
+/// Derives the 16-byte save fingerprint of a level identity (`[0..8]` =
+/// combined hash, `[8..16]` = FNV-1a over the profile version, the game
+/// definitions manifest version/hash, the level name and file hashes).
+/// Version 3 includes the manifest (plan 95 N3): saves written with other
+/// effective definitions or an older identity version are rejected by the
+/// fingerprint check.
 pub fn save_fingerprint(identity: &net_app::LevelIdentity) -> [u8; 16] {
     let mut hasher = Fnv1a64::new();
-    hasher.update(b"GWESAVE level fingerprint v2");
+    hasher.update(b"GWESAVE level fingerprint v3");
     hasher.update(&net_app::LEVEL_PROFILE_VERSION.to_le_bytes());
+    hasher.update(&identity.manifest_version.to_le_bytes());
+    hasher.update(&identity.manifest_hash.to_le_bytes());
     hasher.update(identity.name.as_bytes());
     hasher.update(&identity.configs_hash.to_le_bytes());
     hasher.update(&identity.geom_hash.to_le_bytes());
@@ -391,7 +397,7 @@ pub fn load_save(
     }
     if file.metadata.fingerprint != expect.fingerprint {
         return Err(format!(
-            "save '{slot}' fingerprint mismatch for level '{}' (level files changed since the save)",
+            "save '{slot}' fingerprint mismatch for level '{}' (level files or the game definitions manifest changed since the save, or the save was written by another identity version)",
             expect.level
         ));
     }

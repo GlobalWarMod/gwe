@@ -2729,6 +2729,8 @@ mod tests {
             configs_hash: 0x1111_2222_3333_4444,
             geom_hash: 0x5555_6666_7777_8888,
             cform_hash: 0x9999_aaaa_bbbb_cccc,
+            manifest_version: gwe_configs::manifest::MANIFEST_VERSION,
+            manifest_hash: 0xdddd_eeee_ffff_0001,
         }
     }
 

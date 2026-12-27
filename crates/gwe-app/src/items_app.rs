@@ -141,17 +141,15 @@ impl ItemsApp {
     }
 
     /// Reads `levels/<level>/level.spawn` and builds the world item list.
+    ///
+    /// The root is resolved once with [`gwe_assets::resolve_gamedata_path`]
+    /// (the same rule as `GameDataRoot`): the installation directory, its
+    /// `gamedata/` directory and mixed-case `GameData` all name one data
+    /// directory, so a second `gamedata` segment is never appended (95 N3).
     fn load_spawn(&mut self, root: &str, level: &str) {
         self.level = Some(level.to_owned());
         let root_path = Path::new(root);
-        let gamedata = {
-            let nested = root_path.join("gamedata");
-            if nested.is_dir() {
-                nested
-            } else {
-                root_path.to_path_buf()
-            }
-        };
+        let gamedata = gwe_assets::resolve_gamedata_path(root_path);
         let spawn_path = gamedata
             .join("levels")
             .join(level)

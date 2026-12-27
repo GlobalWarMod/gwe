@@ -148,6 +148,8 @@ fn meta_payload_roundtrip_and_validation() {
         configs_hash: 11,
         geom_hash: 22,
         cform_hash: 33,
+        manifest_version: 1,
+        manifest_hash: 44,
     };
     let fp = save_fingerprint(&a);
     assert_eq!(fp, save_fingerprint(&a));

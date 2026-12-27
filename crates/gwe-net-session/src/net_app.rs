@@ -36,19 +36,26 @@
 //!
 //! # Level fingerprint
 //!
-//! [`level_identity`] hashes (streaming FNV-1a 64, no extra crates) the key level files under
-//! the merged [`GameDataRoot`] (the installation root and its `gamedata/` directory resolve to
-//! the same data directory, with unified separators):
+//! [`level_identity`] hashes under the merged [`GameDataRoot`] (the installation root and its
+//! `gamedata/` directory resolve to the same data directory, with unified separators):
 //!
-//! * `levels/<level>/level.geom` → `geom_hash`;
-//! * `levels/<level>/level.cform` → `cform_hash`;
-//! * `levels/<level>/level.ltx` + `configs/system.ltx` → `configs_hash`.
+//! * `levels/<level>/level.geom` → `geom_hash` (raw file bytes);
+//! * `levels/<level>/level.cform` → `cform_hash` (raw file bytes);
+//! * `configs_hash` — the effective game definitions from the versioned
+//!   [`gwe_configs::manifest::GameManifest`] (every normalized section of the whole config
+//!   tree after inheritance resolution, provider order, class-resolution version) together
+//!   with the normalized definitions of `levels/<level>/level.ltx` (plan 95 N3): editing
+//!   `configs/weapons/alt.ltx` changes the class of a section and therefore the identity,
+//!   while a comment or a translation edit does not.
+//!
+//! The manifest version and hash are carried on [`LevelIdentity`] (`manifest_version`,
+//! `manifest_hash`) and in [`WorldDataProfile`]. [`GameDataRoot::manifest`] computes the
+//! shared result once; `session_map` / `validate_map_identity` reuse it for the identity and
+//! the profile. The handshake wire layout is unchanged (`configs_hash`, `geom_hash`,
+//! `cform_hash`), but the meaning of `configs_hash` changed in protocol v6: older peers are
+//! rejected explicitly by the protocol version check (`PROTOCOL_VERSION`).
 //!
 //! A client with a different level name or a different hash is rejected by
-//! [`ClientHello::check_against`] with a readable reason (`level mismatch: client 'labx8',
-//! server 'factory'`, `level.geom hash mismatch: ...`, ...). [`level_fingerprint`] is the pure
-//! `(name, combined_hash)` helper; `--test-scene` sessions use the constant
-//! [`LevelIdentity::test_scene`] identity so networking can be tested without level assets.
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -65,6 +72,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
+
+use gwe_configs::manifest::GameManifest;
 
 use gwe_lua_api::{EventValue, NetPeerInfo, NetRpcValue, SharedNet};
 use gwe_net::{
@@ -244,42 +253,57 @@ fn hash_file(path: &Path) -> Result<u64, String> {
 }
 
 /// The level/config identity a session validates in the handshake.
+/// The level/config identity a session validates in the handshake.
+///
+/// `configs_hash` covers the effective game definitions manifest (plan 95 N3)
+/// and the normalized `level.ltx`; `manifest_version`/`manifest_hash` carry
+/// the manifest identity explicitly for the save fingerprint and reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LevelIdentity {
     /// Effective level name (or [`TEST_SCENE_LEVEL`]).
     pub name: String,
-    /// Hash of the key configs (`level.ltx` + `configs/system.ltx`).
+    /// Hash of the effective game definitions manifest and `level.ltx`
+    /// (protocol v6; earlier builds hashed only `level.ltx` + `system.ltx`).
     pub configs_hash: u64,
     /// Hash of `level.geom`.
     pub geom_hash: u64,
     /// Hash of `level.cform`.
     pub cform_hash: u64,
+    /// Version of the game definitions manifest ([`gwe_configs::manifest::MANIFEST_VERSION`]).
+    pub manifest_version: u32,
+    /// Hash of the game definitions manifest (`GameManifest::hash`).
+    pub manifest_hash: u64,
 }
 
 /// Version of the level data profile the saves and route bindings are tied to
-/// (plan 58, R3). Bumped whenever the set of level data defining a profile
-/// changes (`level.ai`, `level.spawn`, `level.game`, the `all.spawn`
-/// subgraph); the world snapshot carries its own `Profile` section with the
-/// concrete hashes and rejects a mismatch explicitly.
-pub const LEVEL_PROFILE_VERSION: u32 = 1;
+/// (plan 58, R3; version 2 adds the game definitions manifest, plan 95 N3).
+/// Bumped whenever the set of level data defining a profile changes
+/// (`level.ai`, `level.spawn`, `level.game`, the `all.spawn` subgraph, the
+/// configs manifest); the world snapshot carries its own `Profile` section
+/// with the concrete hashes and rejects a mismatch explicitly.
+pub const LEVEL_PROFILE_VERSION: u32 = 2;
 
 impl LevelIdentity {
     /// Constant identity of `--test-scene` sessions (no level assets, deterministic).
     pub fn test_scene() -> Self {
         Self {
             name: TEST_SCENE_LEVEL.to_owned(),
-            configs_hash: fnv1a64(b"gwe test-scene configs v1"),
+            configs_hash: fnv1a64(b"gwe test-scene configs v2"),
             geom_hash: fnv1a64(b"gwe test-scene geom v1"),
             cform_hash: fnv1a64(b"gwe test-scene cform v1"),
+            manifest_version: gwe_configs::manifest::MANIFEST_VERSION,
+            manifest_hash: fnv1a64(b"gwe test-scene manifest v1"),
         }
     }
 
-    /// Combined fingerprint hash of the three file hashes (`level_fingerprint` value).
+    /// Combined fingerprint hash of the identity (`level_fingerprint` value).
     pub fn combined_hash(&self) -> u64 {
         let mut hasher = Fnv1a64::new();
         hasher.update(&self.configs_hash.to_le_bytes());
         hasher.update(&self.geom_hash.to_le_bytes());
         hasher.update(&self.cform_hash.to_le_bytes());
+        hasher.update(&self.manifest_version.to_le_bytes());
+        hasher.update(&self.manifest_hash.to_le_bytes());
         hasher.finish()
     }
 
@@ -296,9 +320,11 @@ impl LevelIdentity {
     /// One-line summary for logs.
     pub fn summary_line(&self) -> String {
         format!(
-            "level '{}' | configs {:#018x} geom {:#018x} cform {:#018x} combined {:#018x}",
+            "level '{}' | configs {:#018x} (manifest v{} {:#018x}) geom {:#018x} cform {:#018x} combined {:#018x}",
             self.name,
             self.configs_hash,
+            self.manifest_version,
+            self.manifest_hash,
             self.geom_hash,
             self.cform_hash,
             self.combined_hash()
@@ -372,28 +398,76 @@ impl GameDataRoot {
 
     /// Computes the identity of `level` under this root (see the module docs
     /// for the files that are hashed). Missing files name the full path.
+    ///
+    /// Loads the versioned game definitions manifest; callers that also need
+    /// the world data profile of the same snapshot share it through
+    /// [`GameDataRoot::manifest`] + [`GameDataRoot::level_identity_with_manifest`].
     pub fn level_identity(&self, level: &str) -> Result<LevelIdentity, String> {
+        // Validate the level and its geometry first: a bad root or level names
+        // the missing level file, then the manifest is loaded once.
         validate_level_name(level)?;
-        let level_dir = self.level_dir(level);
-        let geom_path = level_dir.join("level.geom");
-        let cform_path = level_dir.join("level.cform");
-        let level_ltx = level_dir.join("level.ltx");
-        let system_ltx = self.configs_dir().join("system.ltx");
+        let (geom_hash, cform_hash) = self.level_geometry_hashes(level)?;
+        let manifest = self.manifest()?;
+        self.identity_from_parts(level, geom_hash, cform_hash, &manifest)
+    }
 
-        let geom_hash =
-            hash_file(&geom_path).map_err(|error| format!("level '{level}': {error}"))?;
-        let cform_hash =
-            hash_file(&cform_path).map_err(|error| format!("level '{level}': {error}"))?;
+    /// Computes the identity of `level` against an already computed game
+    /// definitions manifest (plan 95 N3).
+    pub fn level_identity_with_manifest(
+        &self,
+        level: &str,
+        manifest: &GameManifest,
+    ) -> Result<LevelIdentity, String> {
+        validate_level_name(level)?;
+        let (geom_hash, cform_hash) = self.level_geometry_hashes(level)?;
+        self.identity_from_parts(level, geom_hash, cform_hash, manifest)
+    }
+
+    fn level_geometry_hashes(&self, level: &str) -> Result<(u64, u64), String> {
+        let level_dir = self.level_dir(level);
+        let geom_hash = hash_file(&level_dir.join("level.geom"))
+            .map_err(|error| format!("level '{level}': {error}"))?;
+        let cform_hash = hash_file(&level_dir.join("level.cform"))
+            .map_err(|error| format!("level '{level}': {error}"))?;
+        Ok((geom_hash, cform_hash))
+    }
+
+    fn identity_from_parts(
+        &self,
+        level: &str,
+        geom_hash: u64,
+        cform_hash: u64,
+        manifest: &GameManifest,
+    ) -> Result<LevelIdentity, String> {
+        let level_ltx = self.level_dir(level).join("level.ltx");
+        let level_bytes = std::fs::read(&level_ltx).map_err(|error| {
+            format!("level '{level}': cannot read {}: {error}", level_ltx.display())
+        })?;
+        let level_hash = gwe_configs::manifest::document_hash(&gwe_assets::decode_text(&level_bytes));
         let mut configs = Fnv1a64::new();
-        hash_file_into(&level_ltx, &mut configs)
-            .map_err(|error| format!("level '{level}': {error}"))?;
-        hash_file_into(&system_ltx, &mut configs)
-            .map_err(|error| format!("level '{level}': {error}"))?;
+        configs.update(CONFIGS_HASH_DOMAIN);
+        configs.update(&manifest.manifest_version.to_le_bytes());
+        configs.update(&manifest.hash.to_le_bytes());
+        configs.update(&level_hash.to_le_bytes());
         Ok(LevelIdentity {
             name: level.to_owned(),
             configs_hash: configs.finish(),
             geom_hash,
             cform_hash,
+            manifest_version: manifest.manifest_version,
+            manifest_hash: manifest.hash,
+        })
+    }
+
+    /// Loads the versioned manifest of the effective game definitions under
+    /// this root (plan 95 N3): the shared result the network identity, the
+    /// world data profile and the save fingerprint are all derived from.
+    pub fn manifest(&self) -> Result<GameManifest, String> {
+        GameManifest::load(&self.gamedata).map_err(|error| {
+            format!(
+                "game definitions manifest under {}: {error}",
+                self.configs_dir().display()
+            )
         })
     }
 }
@@ -476,7 +550,10 @@ impl WorldMap {
 /// read as the identity. It is the world-side counterpart of the 58/R3
 /// snapshot `Profile` binding (same file set, same FNV-1a 64 with the total
 /// size and prefix length folded in), so a session, a save and a snapshot
-/// name the same world data.
+/// Domain separator of the v2 `configs_hash` (game definitions manifest +
+/// normalized `level.ltx`, protocol v6).
+const CONFIGS_HASH_DOMAIN: &[u8] = b"gwe configs identity v2";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorldDataProfile {
     /// Version of the binding (`LEVEL_PROFILE_VERSION`).
@@ -497,6 +574,11 @@ pub struct WorldDataProfile {
     pub all_spawn_bytes: u64,
     /// `all.spawn` subgraph (prefix) hash.
     pub all_spawn_hash: u64,
+    /// Version of the game definitions manifest the world was validated
+    /// against (plan 95 N3).
+    pub manifest_version: u32,
+    /// Hash of the game definitions manifest (`GameManifest::hash`).
+    pub manifest_hash: u64,
 }
 
 impl WorldDataProfile {
@@ -512,7 +594,28 @@ impl WorldDataProfile {
             game_hash: 0,
             all_spawn_bytes: 0,
             all_spawn_hash: 0,
+            manifest_version: gwe_configs::manifest::MANIFEST_VERSION,
+            manifest_hash: 0,
         }
+    }
+
+    /// Rejects a profile produced by another profile or manifest version
+    /// instead of silently comparing hashes of incompatible layouts.
+    pub fn validate_version(&self) -> Result<(), String> {
+        if self.profile_version != LEVEL_PROFILE_VERSION {
+            return Err(format!(
+                "unsupported world data profile version {} (this build writes {LEVEL_PROFILE_VERSION})",
+                self.profile_version
+            ));
+        }
+        if self.manifest_version != gwe_configs::manifest::MANIFEST_VERSION {
+            return Err(format!(
+                "unsupported game definitions manifest version {} (this build writes {})",
+                self.manifest_version,
+                gwe_configs::manifest::MANIFEST_VERSION
+            ));
+        }
+        Ok(())
     }
 
     /// Combined hash of every profile field.
@@ -528,6 +631,8 @@ impl WorldDataProfile {
             self.game_hash,
             self.all_spawn_bytes,
             self.all_spawn_hash,
+            u64::from(self.manifest_version),
+            self.manifest_hash,
         ] {
             hasher.update(&value.to_le_bytes());
         }
@@ -537,7 +642,7 @@ impl WorldDataProfile {
     /// One-line summary for logs.
     pub fn summary_line(&self) -> String {
         format!(
-            "profile v{} ai {:#018x} ({} B) spawn {:#018x} ({} B) game {:#018x} ({} B) all.spawn {:#018x} ({} B)",
+            "profile v{} ai {:#018x} ({} B) spawn {:#018x} ({} B) game {:#018x} ({} B) all.spawn {:#018x} ({} B) manifest v{} {:#018x}",
             self.profile_version,
             self.ai_hash,
             self.ai_bytes,
@@ -546,7 +651,9 @@ impl WorldDataProfile {
             self.game_hash,
             self.game_bytes,
             self.all_spawn_hash,
-            self.all_spawn_bytes
+            self.all_spawn_bytes,
+            self.manifest_version,
+            self.manifest_hash
         )
     }
 }
@@ -583,7 +690,23 @@ fn hash_profile_file(path: &Path, prefix_bytes: u64) -> (u64, u64) {
 
 impl GameDataRoot {
     /// Computes the world data profile of `level` under this root.
+    ///
+    /// Loads the game definitions manifest for its `manifest_version` /
+    /// `manifest_hash`; callers that also need the identity of the same
+    /// snapshot share it through [`GameDataRoot::manifest`] +
+    /// [`GameDataRoot::world_data_profile_with_manifest`].
     pub fn world_data_profile(&self, level: &str) -> Result<WorldDataProfile, String> {
+        let manifest = self.manifest()?;
+        self.world_data_profile_with_manifest(level, &manifest)
+    }
+
+    /// Computes the world data profile of `level` against an already computed
+    /// game definitions manifest (plan 95 N3).
+    pub fn world_data_profile_with_manifest(
+        &self,
+        level: &str,
+        manifest: &GameManifest,
+    ) -> Result<WorldDataProfile, String> {
         validate_level_name(level)?;
         let level_dir = self.level_dir(level);
         let (ai_bytes, ai_hash) = hash_profile_file(&level_dir.join("level.ai"), u64::MAX);
@@ -593,7 +716,7 @@ impl GameDataRoot {
             &self.spawns_dir().join("all.spawn"),
             WORLD_PROFILE_ALL_SPAWN_PREFIX_BYTES,
         );
-        Ok(WorldDataProfile {
+        let profile = WorldDataProfile {
             profile_version: LEVEL_PROFILE_VERSION,
             ai_bytes,
             ai_hash,
@@ -603,7 +726,11 @@ impl GameDataRoot {
             game_hash,
             all_spawn_bytes,
             all_spawn_hash,
-        })
+            manifest_version: manifest.manifest_version,
+            manifest_hash: manifest.hash,
+        };
+        profile.validate_version()?;
+        Ok(profile)
     }
 }
 
@@ -626,8 +753,8 @@ pub struct SessionMap {
 }
 
 impl SessionMap {
-    /// Handshake identity (level name + `level.geom` / `level.cform` /
-    /// `level.ltx` + `system.ltx` hashes; the v1 fingerprint is unchanged).
+    /// Handshake identity (level name + the effective game definitions
+    /// manifest + `level.ltx` + `level.geom` / `level.cform`).
     pub fn identity(&self) -> &LevelIdentity {
         &self.identity
     }
@@ -664,9 +791,8 @@ fn world_not_loaded(reason: &str) -> String {
 /// * [`WorldMap::NotLoaded`] — an error: no session without a loaded world;
 /// * [`WorldMap::TestScene`] — the constant test-scene identity and an empty
 ///   profile;
-/// * [`WorldMap::Ready`] — the identity hashed from the resolved
-///   [`GameDataRoot`] for the loaded level plus the world data profile of the
-///   same snapshot (root resolved once for both).
+/// * [`WorldMap::Ready`] — the game definitions manifest loaded once, and the
+///   identity plus the world data profile of the same snapshot derived from it.
 pub fn session_map(root: &str, world: &WorldMap) -> Result<SessionMap, String> {
     match world {
         WorldMap::NotLoaded { reason } => Err(world_not_loaded(reason)),
@@ -677,8 +803,10 @@ pub fn session_map(root: &str, world: &WorldMap) -> Result<SessionMap, String> {
         }),
         WorldMap::Ready { level } => {
             let data = GameDataRoot::resolve(root);
-            let identity = data.level_identity(level)?;
-            let profile = data.world_data_profile(level)?;
+            // One manifest computation shared by the identity and the profile.
+            let manifest = data.manifest()?;
+            let identity = data.level_identity_with_manifest(level, &manifest)?;
+            let profile = data.world_data_profile_with_manifest(level, &manifest)?;
             Ok(SessionMap {
                 identity,
                 profile,
@@ -696,8 +824,8 @@ pub fn session_map(root: &str, world: &WorldMap) -> Result<SessionMap, String> {
 ///   and a loaded level must never publish the test-scene identity;
 /// * the identity's level name must equal the loaded level;
 /// * every hash is recomputed from the resolved [`GameDataRoot`] and compared, so a map
-///   that changed between the identity hash and the session start is a
-///   reported mismatch naming the changed file.
+///   (or the game definitions manifest) that changed between the identity hash and the
+///   session start is a reported mismatch naming the changed input.
 pub fn validate_map_identity(
     root: &str,
     world: &WorldMap,
@@ -732,10 +860,11 @@ pub fn validate_map_identity(
                 ));
             }
             let data = GameDataRoot::resolve(root);
-            let fresh = data.level_identity(level)?;
+            let manifest = data.manifest()?;
+            let fresh = data.level_identity_with_manifest(level, &manifest)?;
             let mut changed: Vec<&str> = Vec::new();
             if fresh.configs_hash != identity.configs_hash {
-                changed.push("level.ltx + configs/system.ltx");
+                changed.push("level.ltx + configs/system.ltx (game definitions manifest)");
             }
             if fresh.geom_hash != identity.geom_hash {
                 changed.push("level.geom");
@@ -751,7 +880,7 @@ pub fn validate_map_identity(
                     fresh.summary_line()
                 ));
             }
-            let profile = data.world_data_profile(level)?;
+            let profile = data.world_data_profile_with_manifest(level, &manifest)?;
             Ok(SessionMap {
                 identity: identity.clone(),
                 profile,
@@ -3671,6 +3800,8 @@ mod tests {
             configs_hash: 0x1111_2222_3333_4444,
             geom_hash: 0x5555_6666_7777_8888,
             cform_hash: 0x9999_aaaa_bbbb_cccc,
+            manifest_version: gwe_configs::manifest::MANIFEST_VERSION,
+            manifest_hash: 0xdddd_eeee_ffff_0001,
         }
     }
 
@@ -3916,7 +4047,7 @@ mod tests {
                 && profile.game_hash != 0
                 && profile.all_spawn_hash != 0
         );
-        assert!(map.summary_line().contains("profile v1"), "{}", map.summary_line());
+        assert!(map.summary_line().contains("profile v2"), "{}", map.summary_line());
 
         // The data profile is part of the map: a changed `level.ai` changes it
         // without touching the v1 handshake identity.
@@ -3976,6 +4107,91 @@ mod tests {
             .expect_err("changed cform/configs must be refused");
         assert!(err.contains("level.cform"), "{err}");
         assert!(err.contains("system.ltx"), "{err}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Plan 95 N3: the identity and the world data profile include the
+    /// effective game definitions manifest, so editing only
+    /// `configs/weapons/alt.ltx` changes them (the review reproduction), while
+    /// a comment or translation edit does not.
+    #[test]
+    fn config_weapons_alt_ltx_changes_the_map_identity_and_profile() {
+        let root = map_root("n3-manifest");
+        let root_str = root.to_string_lossy().to_string();
+        std::fs::write(
+            root.join("gamedata/configs/system.ltx"),
+            b"#include \"weapons\\*.ltx\"\n[system]\nversion = 1\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("gamedata/configs/weapons")).unwrap();
+        std::fs::write(
+            root.join("gamedata/configs/weapons/alt.ltx"),
+            b"[unlisted]\nclass = WP_SCOPE\n",
+        )
+        .unwrap();
+
+        let identity = level_identity(&root_str, "map1").expect("identity");
+        let profile = world_data_profile(&root_str, "map1").expect("profile");
+        let map = session_map(&root_str, &WorldMap::ready("map1")).expect("map");
+        assert_eq!(
+            identity.manifest_version,
+            gwe_configs::manifest::MANIFEST_VERSION
+        );
+        assert_ne!(identity.manifest_hash, 0);
+        assert_eq!(profile.manifest_version, identity.manifest_version);
+        assert_eq!(profile.manifest_hash, identity.manifest_hash);
+        assert_eq!(map.identity(), &identity);
+        assert_eq!(map.profile(), &profile);
+        profile.validate_version().expect("profile version supported");
+
+        // Comment or translation edit: same definitions, same identity/profile.
+        std::fs::write(
+            root.join("gamedata/configs/weapons/alt.ltx"),
+            b"; a comment\n[unlisted]\nclass = \"WP_SCOPE\" // note\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("gamedata/configs/text/rus")).unwrap();
+        std::fs::write(
+            root.join("gamedata/configs/text/rus/st_items.xml"),
+            "<string id=\"st_x\">Old</string>",
+        )
+        .unwrap();
+        assert_eq!(level_identity(&root_str, "map1").expect("identity"), identity);
+        assert_eq!(world_data_profile(&root_str, "map1").expect("profile"), profile);
+        assert!(
+            validate_map_identity(&root_str, &WorldMap::ready("map1"), &identity).is_ok(),
+            "a comment/translation edit must not invalidate the session identity"
+        );
+
+        // Review 95 N3 reproduction: only `alt.ltx` changes the class.
+        std::fs::write(
+            root.join("gamedata/configs/weapons/alt.ltx"),
+            b"[unlisted]\nclass = II_FOOD\n",
+        )
+        .unwrap();
+        let changed = level_identity(&root_str, "map1").expect("changed identity");
+        let changed_profile = world_data_profile(&root_str, "map1").expect("changed profile");
+        assert_ne!(changed.configs_hash, identity.configs_hash);
+        assert_ne!(changed.manifest_hash, identity.manifest_hash);
+        assert_ne!(changed_profile.manifest_hash, profile.manifest_hash);
+        assert_ne!(changed_profile.combined_hash(), profile.combined_hash());
+        assert_eq!(changed.geom_hash, identity.geom_hash);
+        assert_eq!(changed_profile.ai_hash, profile.ai_hash);
+        // The stale identity is refused with the changed input named.
+        let err = validate_map_identity(&root_str, &WorldMap::ready("map1"), &identity)
+            .expect_err("a changed config class must refuse the old identity");
+        assert!(err.contains("map identity mismatch"), "{err}");
+        assert!(err.contains("game definitions manifest"), "{err}");
+        assert!(err.contains("system.ltx"), "{err}");
+        // Different profile / manifest versions are refused explicitly.
+        let mut wrong = profile;
+        wrong.manifest_version += 1;
+        let err = wrong.validate_version().expect_err("manifest version");
+        assert!(err.contains("manifest version"), "{err}");
+        let mut old_profile = profile;
+        old_profile.profile_version = 1;
+        let err = old_profile.validate_version().expect_err("profile version");
+        assert!(err.contains("profile version 1"), "{err}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

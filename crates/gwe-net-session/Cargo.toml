@@ -15,6 +15,7 @@ gwe-net = { path = "../gwe-net" }
 gwe-net-udp = { path = "../gwe-net-udp" }
 gwe-lua-api = { path = "../gwe-lua-api" }
 gwe-items = { path = "../gwe-items" }
+gwe-configs = { path = "../gwe-configs" }
 gwe-physics = { path = "../gwe-physics" }
 gwe-physics-rapier = { path = "../gwe-physics-rapier" }
 gwe-platform = { path = "../gwe-platform" }
