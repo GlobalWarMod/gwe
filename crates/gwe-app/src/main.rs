@@ -9994,6 +9994,28 @@ mod tests {
     }
 
     #[test]
+    fn npc_crowd_limits_and_control_flags_are_independent() {
+        let default = parse(&[]).unwrap();
+        assert!(default.crowd.lod && default.crowd.cull);
+        let cfg = parse(&[
+            "--no-npc-lod",
+            "--npc-vertex-limit", "120000",
+            "--npc-vram-mib", "48",
+            "--npc-model", "meshes/a.ogf",
+            "--npc-model", "meshes/b.ogf",
+            "--npc-gear", "bone=meshes/c.ogf",
+        ]).unwrap();
+        assert!(!cfg.crowd.lod && cfg.crowd.cull);
+        assert_eq!(cfg.crowd.vertex_limit, 120_000);
+        assert_eq!(cfg.crowd.byte_limit, 48 << 20);
+        assert_eq!(cfg.npc_models.len(), 2);
+        assert_eq!(cfg.npc_gear.len(), 1);
+        assert!(!parse(&["--no-npc-shadow-cull"]).unwrap().crowd.cull);
+        assert!(parse(&["--npc-vram-mib", "-1"]).is_err());
+        assert!(parse(&["--npc-vertex-limit", "4294967296"]).is_err());
+    }
+
+    #[test]
     fn sync_shaders_force_flag_is_accepted_without_a_value() {
         for flag in ["--sync-shaders-force", "--force-sync-shaders"] {
             let cfg = parse(&[flag, "--frames", "1"]).expect("force sync flag");

@@ -756,6 +756,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn crowd_shader_ignores_stale_working_copy_without_overwriting_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "gwe-crowd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let name = "shadow_skinned_batch.wgsl";
+        let stale = dir.join(name);
+        std::fs::write(&stale, "// old direct indexing").unwrap();
+        let opts = ShaderFileOptions {
+            dir: Some(dir.clone()),
+            cache: false,
+            ..Default::default()
+        };
+        let mut resolver = ShaderResolver::new(None, &opts).unwrap();
+        assert_eq!(resolver.find(name), Some(stale.clone()));
+        let resolved = resolver.load(name, false, &[]).unwrap();
+        assert!(resolved.contains("visible_instances[instance_index]"));
+        resolver.dirs = vec![dir.clone()];
+        assert!(resolver.load(name, false, &[]).is_err());
+        assert_eq!(std::fs::read_to_string(&stale).unwrap(), "// old direct indexing");
+        std::fs::remove_file(stale).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn shader_options_defaults_enable_caches_and_keep_sync_off() {
         let opts = ShaderFileOptions::default();
         assert!(opts.cache);
