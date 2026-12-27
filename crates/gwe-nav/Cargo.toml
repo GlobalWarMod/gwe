@@ -13,6 +13,7 @@ name = "nav_options_bench"
 path = "src/bin/nav_options_bench.rs"
 
 [dependencies]
+foldhash = "0.2"
 gwe-profiler = { path = "../gwe-profiler" }
 gwe-registry = { path = "../gwe-registry" }
 rayon = "1.10"

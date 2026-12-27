@@ -12,6 +12,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::hash_map::Entry;
 use std::collections::{BinaryHeap, HashMap};
 
 use crate::components::{mask_fingerprint, ProfileKey, SteepFilter, MASK_REACH_BUDGET};
@@ -382,8 +383,17 @@ impl Ord for DepthOpenEntry {
 #[derive(Debug, Default)]
 struct DepthScratch {
     labels: Vec<DepthLabel>,
-    best: HashMap<(NodeId, u32), u32>,
+    // Only used for lookup, never iteration. Heap ordering and label
+    // allocation follow the link order, independently of the hash seed.
+    best: HashMap<u64, u32, foldhash::fast::RandomState>,
     open: BinaryHeap<DepthOpenEntry>,
+}
+
+// Both fields are u32. Keep every depth distinct even for large graphs
+// and non-default path limits. One integer key per table probe.
+#[inline]
+fn depth_key(node: NodeId, depth: u32) -> u64 {
+    (u64::from(depth) << 32) | u64::from(node)
 }
 
 impl SearchContext {
@@ -952,7 +962,7 @@ impl NavGraph {
             parent: NO_DEPTH_PARENT,
             settled: false,
         });
-        scratch.best.insert((from, 0), 0);
+        scratch.best.insert(depth_key(from, 0), 0);
         scratch.open.push(DepthOpenEntry {
             f: start_h * weight,
             g: 0.0,
@@ -1027,53 +1037,44 @@ impl NavGraph {
                     }
                 };
                 let cost = label.g + edge;
-                let key = (next, next_depth);
-                let existing = scratch.best.get(&key).copied();
-                if let Some(existing) = existing {
-                    let el = scratch.labels[existing as usize];
-                    if cost >= el.g {
-                        continue;
+                let (index, h) = match scratch.best.entry(depth_key(next, next_depth)) {
+                    Entry::Occupied(entry) => {
+                        let index = *entry.get();
+                        let updated = &mut scratch.labels[index as usize];
+                        if cost >= updated.g {
+                            continue;
+                        }
+                        updated.g = cost;
+                        updated.parent = li as u32;
+                        updated.settled = false;
+                        (index, updated.h)
                     }
-                    let h = el.h;
-                    if h < best_dist {
-                        best_dist = h;
-                        best_node = next;
+                    Entry::Vacant(entry) => {
+                        let h = dist(next_pos, target);
+                        let index = scratch.labels.len() as u32;
+                        scratch.labels.push(DepthLabel {
+                            node: next,
+                            depth: next_depth,
+                            g: cost,
+                            h,
+                            parent: li as u32,
+                            settled: false,
+                        });
+                        entry.insert(index);
+                        (index, h)
                     }
-                    let updated = &mut scratch.labels[existing as usize];
-                    updated.g = cost;
-                    updated.parent = li as u32;
-                    updated.settled = false;
-                    scratch.open.push(DepthOpenEntry {
-                        f: cost + h * weight,
-                        g: cost,
-                        node: next,
-                        depth: next_depth,
-                        label: existing,
-                    });
-                } else {
-                    let h = dist(next_pos, target);
-                    if h < best_dist {
-                        best_dist = h;
-                        best_node = next;
-                    }
-                    let idx = scratch.labels.len() as u32;
-                    scratch.labels.push(DepthLabel {
-                        node: next,
-                        depth: next_depth,
-                        g: cost,
-                        h,
-                        parent: li as u32,
-                        settled: false,
-                    });
-                    scratch.best.insert(key, idx);
-                    scratch.open.push(DepthOpenEntry {
-                        f: cost + h * weight,
-                        g: cost,
-                        node: next,
-                        depth: next_depth,
-                        label: idx,
-                    });
+                };
+                if h < best_dist {
+                    best_dist = h;
+                    best_node = next;
                 }
+                scratch.open.push(DepthOpenEntry {
+                    f: cost + h * weight,
+                    g: cost,
+                    node: next,
+                    depth: next_depth,
+                    label: index,
+                });
             }
         }
         if depth_pruned {
