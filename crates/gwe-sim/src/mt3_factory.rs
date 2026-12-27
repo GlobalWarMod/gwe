@@ -4,11 +4,22 @@
 use super::*;
 use crate::agent_contacts::AgentContacts;
 
-fn run(agents: usize, components: bool, movers: bool) {
-    compare(agents, components, movers, false);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Comparison {
+    Grid,
+    Components,
+    Movers,
+    Storage,
+    Projection,
 }
 
-fn compare(agents: usize, components: bool, movers: bool, storage: bool) {
+fn compare(agents: usize, mode: Comparison) {
+    let components = mode != Comparison::Grid;
+    let movers = matches!(
+        mode,
+        Comparison::Movers | Comparison::Storage | Comparison::Projection
+    );
+    let storage = mode == Comparison::Storage;
     let mut world = WorldSim::new(&SimConfig {
         root: std::env::var("GWE_ROOT").expect("GWE_ROOT is required"),
         level: "factory".into(),
@@ -22,7 +33,7 @@ fn compare(agents: usize, components: bool, movers: bool, storage: bool) {
     .expect("factory world");
     let mut reference = AgentContacts::new();
     reference.test_grid_mode(components);
-    reference.test_component_mode(movers);
+    reference.test_component_mode(movers && mode != Comparison::Projection);
     let mut workers = AgentContacts::new();
     workers.test_grid_mode(true);
     workers.test_component_mode(components);
@@ -36,6 +47,7 @@ fn compare(agents: usize, components: bool, movers: bool, storage: bool) {
     let mut serial = Vec::new();
     let mut parallel = Vec::new();
     let mut largest = 0;
+    let mut max_watch = 0;
     let mut scratch = 0;
     let mut ranges = 0;
     let mut sampled = 0;
@@ -82,7 +94,9 @@ fn compare(agents: usize, components: bool, movers: bool, storage: bool) {
         if tick > 8 {
             serial.push(a.0);
             parallel.push(b.0);
-            largest = largest.max(reference.scratch_stats().max_component);
+            let stats = reference.scratch_stats();
+            largest = largest.max(stats.max_component);
+            max_watch = max_watch.max(stats.watch_len);
         }
     }
     if storage {
@@ -95,15 +109,19 @@ fn compare(agents: usize, components: bool, movers: bool, storage: bool) {
     }
     assert!(serial.len() >= 8);
     if rayon::current_num_threads() > 1 {
-        assert!(sampled > 0, "parallel route never ran");
+        assert!(sampled > 0, "parallel route never ran, watch={max_watch}");
     }
     fn times(mut numbers: Vec<f64>) -> (f64, f64) {
         numbers.sort_by(f64::total_cmp);
         let n = numbers.len();
         (numbers[(n - 1) / 2], numbers[(95 * n).div_ceil(100) - 1])
     }
-    let (a, b) = if storage { ("sparse", "direct") } else { ("serial", "parallel") };
-    println!("MT3 factory n={agents} width={} ranges={ranges} sampled={sampled} scratch={scratch} largest={largest} resolve_ms (p50,p95) {a}={:?} {b}={:?}",
+    let (a, b) = if storage {
+        ("sparse", "direct")
+    } else {
+        ("serial", "parallel")
+    };
+    println!("MT3 factory n={agents} width={} ranges={ranges} sampled={sampled} scratch={scratch} largest={largest} watch={max_watch} resolve_ms (p50,p95) {a}={:?} {b}={:?}",
         rayon::current_num_threads(),times(serial),times(parallel));
 }
 
@@ -111,7 +129,7 @@ fn compare(agents: usize, components: bool, movers: bool, storage: bool) {
 #[ignore = "requires GWE_ROOT and factory, exact pair-order and position replay"]
 fn real_factory_grid_ab_ba() {
     for n in [256, 1024, 2048, 4096, 10_000] {
-        run(n, false, false);
+        compare(n, Comparison::Grid);
     }
 }
 
@@ -119,7 +137,7 @@ fn real_factory_grid_ab_ba() {
 #[ignore = "requires GWE_ROOT and factory, exact contact component replay"]
 fn real_factory_components_ab_ba() {
     for n in [256, 4096, 10_000] {
-        run(n, true, false);
+        compare(n, Comparison::Components);
     }
 }
 
@@ -127,7 +145,7 @@ fn real_factory_components_ab_ba() {
 #[ignore = "requires GWE_ROOT and factory, exact shared-neighbour replay"]
 fn real_factory_movers_ab_ba() {
     for n in [256, 4096, 10_000] {
-        run(n, true, true);
+        compare(n, Comparison::Movers);
     }
 }
 
@@ -135,12 +153,20 @@ fn real_factory_movers_ab_ba() {
 #[ignore = "requires GWE_ROOT and factory, exact contact grid storage comparison"]
 fn real_factory_storage_ab_ba() {
     for n in [256, 4096, 10_000] {
-        compare(n, true, true, true);
+        compare(n, Comparison::Storage);
     }
 }
 
 #[test]
 #[ignore = "requires GWE_ROOT and factory, exact pair-order replay at 50000 NPCs"]
 fn real_factory_large_grid_ab_ba() {
-    run(50_000, false, false);
+    compare(50_000, Comparison::Grid);
+}
+
+#[test]
+#[ignore = "requires GWE_ROOT and factory, serial vs shared-anchor parallel projection"]
+fn real_factory_large_projection_ab_ba() {
+    for n in [10_000, 50_000] {
+        compare(n, Comparison::Projection);
+    }
 }

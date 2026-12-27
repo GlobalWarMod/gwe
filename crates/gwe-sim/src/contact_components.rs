@@ -6,7 +6,9 @@ use super::*;
 use rayon::prelude::*;
 
 const MAX_GROUPS: usize = 16;
-const MAX_VERTICES: usize = 32_768;
+const MAX_VERTICES: usize = 65_536;
+// Preserve the original aggregate bound on local copies of shared anchors.
+const MAX_LOCAL_SLOTS: usize = 4 * 32_768;
 const MAX_EDGES: usize = 262_144;
 
 #[derive(Default)]
@@ -183,7 +185,7 @@ impl Components {
             let lane = self.lane[root(&mut self.parent, k as usize)];
             self.groups[lane].pairs.push((i, j));
         }
-        let mut remaining = n * 4;
+        let mut remaining = (n * 4).min(MAX_LOCAL_SLOTS);
         for group in &mut self.groups[..count] {
             for (i, j) in &mut group.pairs {
                 for slot in [i, j] {
@@ -360,6 +362,10 @@ mod tests {
             assert!(!Mode::Serial.eligible(n, 9000, 24));
             assert!(!Mode::Components.eligible(n, 9000, 1));
             assert!(Mode::Components.eligible(n, 9000, 2));
+        }
+        for n in [32_769, 50_000, MAX_VERTICES] {
+            assert!(Mode::Auto.eligible(n, MAX_EDGES, 24));
+            assert!(!Mode::Auto.eligible(n, MAX_EDGES + 1, 24));
         }
         assert!(!Mode::Components.eligible(MAX_VERTICES + 1, 50, 24));
         assert!(!Mode::Components.eligible(12, MAX_EDGES + 1, 24));
