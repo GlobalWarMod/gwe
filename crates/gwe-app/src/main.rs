@@ -7261,6 +7261,7 @@ fn main() {
         }
     }
     let actual_level: Option<String> = assets.as_ref().map(|a| a.level_name.clone());
+    let mut save_store = save_app::SaveStore::new(&cfg.root, actual_level.as_deref());
     // World simulation (`--sim`) and the first-person player (`--play`): both need
     // a real loaded level (`level.cform`).
     let mut sim: Option<sim_app::SimRuntime> = None;
@@ -7271,16 +7272,18 @@ fn main() {
                 let level = a.level_name.clone();
                 let focus = a.focus;
                 if cfg.sim {
-                    let sim_built = if cfg.sim_combat {
-                        sim_app::SimRuntime::new_with_combat(
-                            &cfg.root,
-                            &level,
-                            cfg.sim_agents,
-                            true,
-                        )
-                    } else {
-                        sim_app::SimRuntime::new(&cfg.root, &level, cfg.sim_agents)
-                    };
+                    let sim_built = save_app::identity::build_sim(&mut save_store, !cfg.headless, || {
+                        if cfg.sim_combat {
+                            sim_app::SimRuntime::new_with_combat(
+                                &cfg.root,
+                                &level,
+                                cfg.sim_agents,
+                                true,
+                            )
+                        } else {
+                            sim_app::SimRuntime::new(&cfg.root, &level, cfg.sim_agents)
+                        }
+                    });
                     match sim_built {
                         Ok(rt) => {
                             for line in rt.build_lines() {
@@ -7870,8 +7873,6 @@ fn main() {
         s.sim = sim.is_some();
         s.lua = ui_lua.is_some();
     }
-    let level_for_save = assets.as_ref().map(|a| a.level_name.clone());
-    let mut save_store = save_app::SaveStore::new(&cfg.root, level_for_save.as_deref());
     if let Some(slot) = cfg.load.clone() {
         let mut targets = save_app::LoadTargets {
             sim: sim.as_mut(),

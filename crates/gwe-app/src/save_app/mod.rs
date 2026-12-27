@@ -81,6 +81,7 @@ use crate::ui_lua_app::LuaUiApp;
 
 mod autosave;
 mod gameplay;
+pub(crate) mod identity;
 mod io;
 mod load;
 mod meta;
@@ -327,7 +328,10 @@ pub fn build_save_file(
 ) -> Result<(SaveFile, usize), String> {
     let _z = gwe_profiler::zone!("save/build");
     validate_slot_name(slot).map_err(|e| format!("bad slot name '{slot}': {e}"))?;
-    let identity = store.identity()?;
+    let identity = {
+        let _zone = gwe_profiler::zone!("save/identity");
+        store.identity()?
+    };
     let (tick, hz) = match inputs.sim {
         Some(rt) => (rt.sim.tick, rt.hz.max(1) as u64),
         None => (0, 60),
