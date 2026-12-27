@@ -340,30 +340,9 @@ impl GameDataRoot {
     /// already a data directory (contains `gamedata/`, or `configs/`/`levels/`
     /// directly). The result is stable for every spelling of the same root.
     pub fn resolve(root: &str) -> Self {
-        let unified = root.replace('\\', "/");
-        let trimmed = unified.trim_end_matches('/');
-        let path = if trimmed.is_empty() && !unified.is_empty() {
-            PathBuf::from("/")
-        } else {
-            PathBuf::from(trimmed)
-        };
-        let named_gamedata = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.eq_ignore_ascii_case("gamedata"))
-            .unwrap_or(false);
-        let nested = path.join("gamedata");
-        let gamedata = if nested.is_dir() {
-            nested
-        } else if named_gamedata
-            || path.join("configs").is_dir()
-            || path.join("levels").is_dir()
-        {
-            path
-        } else {
-            nested
-        };
-        Self { gamedata }
+        Self {
+            gamedata: gwe_assets::resolve_gamedata_dir(root),
+        }
     }
 
     /// Resolves a filesystem path root (see [`GameDataRoot::resolve`]).

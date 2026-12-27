@@ -121,21 +121,31 @@
 //! * Spawn objects whose section has neither an explicit Lua rule nor a
 //!   `class` key in the configs (or a class with no script class defined) are
 //!   counted in `skipped` (`skipped_by_section` / `skipped_by_class`).
-//! * The spawn reader and the config load run synchronously on the VM thread
-//!   when Lua calls `gwe.classes.spawn_all` (the reader takes chunk 0 and the
-//!   spawn graph of `all.spawn`, skipping the ~96 MB game graph chunk). It is
-//!   a one-shot factory call, not a per-frame path.
-//! * The transform and the `super` mechanism have the scanner/wrapper limits
-//!   documented in `transform.rs` and `prelude.rs`.
-//! * The spawn file is searched as `<root>/spawns/...` and
-//!   `<root>/gamedata/spawns/...` (`levels/<level>/level.spawn` for a level),
-//!   so both the game root and the `gamedata` directory itself work as root.
+//! * `gwe.classes.spawn_all` reads the spawn file on a worker thread
+//!   (`spawn_read.rs`, review 95 L3): the container is scanned as a stream
+//!   through a fixed buffer with caps on file bytes, records, record prefix
+//!   bytes, string length, warnings and listed records; only the requested
+//!   `limit` range is parsed, and the parsed prefix is cached per file content
+//!   generation `(path, format, len, mtime)`. A cancelled scan, an exceeded
+//!   budget (`MAX_SPAWN_SCAN_TIME`) or a parse error drops the package. It is
+//!   a one-shot factory call, not a per-frame path: the VM thread waits for
+//!   the worker and only converts the finished range into Lua values.
+//! * Listed records are capped at `MAX_SPAWN_LISTED` (32 768, with a warning
+//!   when truncated). The total count of `level.spawn` needs a header scan of
+//!   the file on the first call; `all.spawn` uses its declared vertex count
+//!   (mismatches against the stream are warned and corrected on full reads).
+//! * The spawn file is resolved through `GameDataRoot`'s root rules: the game
+//!   root and the `gamedata` directory itself both map to one `gamedata`
+//!   directory (`<gamedata>/spawns/all.spawn`,
+//!   `<gamedata>/levels/<level>/level.spawn`); an explicit `path` is relative
+//!   to that directory or absolute inside it and may not contain `..`.
 //! * Re-declaring a class with `class "name"(parent)` (module hot reload)
 //!   clears the class table and its methods in place when the parent matches;
 //!   existing instances keep their class identity and see the new methods.
 //!   A conflicting parent is an error.
 
 pub(crate) mod natives;
+pub(crate) mod spawn_read;
 pub(crate) mod prelude;
 pub mod transform;
 
@@ -145,8 +155,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use gwe_classes::{clsid_from_text, ClassRegistry};
-use gwe_configs::ConfigDb;
+use gwe_classes::ClassRegistry;
 use gwe_script::{ScriptHost, ScriptValue};
 
 use crate::error::LuaApiError;
@@ -206,16 +215,6 @@ pub(crate) fn def_by_clsid_text(text: &str) -> Option<RegDef> {
     ClassRegistry::builtin().by_clsid_text(text).map(convert_def)
 }
 
-
-/// Numeric CLSID of a `class = <text>` value: always the [`clsid_from_text`]
-/// hash of the actual text written in the config, so the non-primary CLSID
-/// variants of a class (`Z_CFIRE`, `EQU_STLK`, `W_AK74`, ...) yield their own
-/// `class_id` / `obj:clsid()` (primary texts give the same value as
-/// `ClassDef::clsid`).
-pub(crate) fn clsid_of_class_text(text: &str) -> i64 {
-    i64::from(clsid_from_text(text))
-}
-
 /// Every 8-character CLSID text registered for `name` in the registry
 /// (primary first); empty when the class is unknown or has no factory CLSID.
 pub(crate) fn clsid_texts_of(name: &str) -> Vec<String> {
@@ -242,8 +241,8 @@ struct Registration {
 
 /// Shared state of the `gwe.classes.*` natives (cloned into their closures).
 pub(crate) struct ClassesInner {
-    /// Asset root (`LuaApi::open` root); spawn files are read under
-    /// `<root>/gamedata/`, configs from `<root>/gamedata/configs/`.
+    /// Asset root (`LuaApi::open` root); spawn files and configs are resolved
+    /// against its `gamedata` directory (shared `GameDataRoot` resolution).
     root: std::path::PathBuf,
     state: Mutex<ClassesState>,
     /// Lazily loaded shared config database (`gwe-configs`) of the opened
@@ -251,6 +250,9 @@ pub(crate) struct ClassesInner {
     /// trade, so the whole session parses the config tree at most once
     /// (review 95 C4: two independent lazy parses of the same root).
     configs: crate::LazyConfigs,
+    /// Bounded streaming spawn reader with its per-generation package cache
+    /// (review 95 L3).
+    spawn: Arc<spawn_read::SpawnReader>,
 }
 
 #[derive(Debug, Default)]
@@ -311,11 +313,6 @@ impl ClassesInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The shared config database for [`Self::configs`], loaded once on first
-    /// use. Roots without configs yield an empty database (no error, no panic).
-    pub(crate) fn configs(&self) -> Arc<ConfigDb> {
-        self.configs.get()
-    }
 }
 
 /// Registers the `gwe.classes._*` natives, evaluates the class prelude
@@ -333,6 +330,7 @@ pub(crate) fn register_all(
         root: root.to_path_buf(),
         state: Mutex::new(ClassesState::default()),
         configs,
+        spawn: Arc::new(spawn_read::SpawnReader::new()),
     });
     natives::register(host, &inner)?;
     host.eval(prelude::CLASSES_PRELUDE)?;
@@ -377,5 +375,25 @@ pub(crate) fn drop_module(host: &Arc<dyn ScriptHost>, module: &str) {
         &[ScriptValue::Str(module.to_owned())],
     ) {
         log::debug!(target: "gwe_lua", "gwe.classes: drop_module('{module}'): {error}");
+    }
+}
+
+/// `gwe.classes.spawn_all` over the bounded streaming spawn reader (review
+/// 95 L3) is exposed through [`ClassesInner::spawn_reader`].
+impl ClassesInner {
+    /// The LuaApi asset root (`LuaApi::open` argument).
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Shared bounded spawn reader with its per-generation package cache.
+    pub(crate) fn spawn_reader(&self) -> Arc<spawn_read::SpawnReader> {
+        self.spawn.clone()
+    }
+
+    /// Shared lazy config handle (the config parse also runs off the VM
+    /// thread inside the spawn reader worker).
+    pub(crate) fn configs_handle(&self) -> crate::LazyConfigs {
+        self.configs.clone()
     }
 }

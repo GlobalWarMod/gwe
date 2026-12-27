@@ -856,6 +856,7 @@ function classes.spawn_all(opts)
   end
   local stats = {
     source = got.source,
+    source_root = got.source_root,
     source_format = got.format,
     source_total = got.count or 0,
     total = got.listed or 0,
