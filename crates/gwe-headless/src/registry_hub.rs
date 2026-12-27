@@ -678,7 +678,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.trim() == "gwe-core.cvars/cvars: 85 record(s) [builtin:gwe-core x85]"),
+                .any(|l| l.trim() == "gwe-core.cvars/cvars: 86 record(s) [builtin:gwe-core x86]"),
             "{lines:?}"
         );
         assert!(
