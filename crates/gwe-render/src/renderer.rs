@@ -1179,6 +1179,7 @@ pub struct Renderer {
     cutaway: CutawaySettings,
     cutaway_points: Vec<CutPoint>,
     cutaway_uniform: Buffer,
+    cutaway_uploaded: [f32; crate::cutaway::CUTAWAY_UNIFORM_FLOATS],
     environment: Environment,
     /// Base environment (level / default) the weather fog is layered on; kept
     /// separately so re-applying the weather never inherits its previous fog.
@@ -2150,7 +2151,7 @@ impl Renderer {
             )),
         );
         // Cutaway occlusion uniform (plan 39, `cutaway.rs`): 544 bytes,
-        // zeroed = disabled (count 0); rewritten per frame in `prepare_cutaway`.
+        // zeroed = disabled (count 0); updated on change in `prepare_cutaway`.
         let cutaway_uniform = device.create_buffer(&BufferDesc::new(
             "cutaway-uniform",
             CUTAWAY_UNIFORM_BYTES,
@@ -4078,6 +4079,7 @@ impl Renderer {
             cutaway: CutawaySettings::default(),
             cutaway_points: Vec::new(),
             cutaway_uniform,
+            cutaway_uploaded: [0.0; crate::cutaway::CUTAWAY_UNIFORM_FLOATS],
             environment: Environment::default(),
             weather_base_env: None,
             ui_pipeline,
@@ -7287,9 +7289,15 @@ impl Renderer {
     /// with a stack scratch buffer: no per-frame heap allocation. With no
     /// effective points the packed count is `0` (disabled shader branch).
     fn prepare_cutaway(&mut self) {
-        let packed = crate::cutaway::pack_cutaway_uniform(&self.cutaway_points, &self.cutaway);
+        if !crate::cutaway::update_uniform(
+            &mut self.cutaway_uploaded,
+            &self.cutaway_points,
+            &self.cutaway,
+        ) {
+            return;
+        }
         let mut scratch = [0u8; CUTAWAY_UNIFORM_BYTES as usize];
-        write_uniform_f32(&*self.device, &self.cutaway_uniform, &packed, &mut scratch);
+        write_uniform_f32(&*self.device, &self.cutaway_uniform, &self.cutaway_uploaded, &mut scratch);
     }
 
     /// Weather effects v2 (`--weather-fx high`): the deterministic lightning
