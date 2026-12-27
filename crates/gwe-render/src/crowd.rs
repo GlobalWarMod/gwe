@@ -1,6 +1,6 @@
 //! Indexed crowd LOD and view-local draw lists. All passes share the pose upload.
 use crate::{Camera, ShadowCascades, SkinnedMesh, SkinnedVertex};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use std::ops::Range;
 
 const LEVELS: usize = 5;
@@ -226,7 +226,9 @@ struct Pass {
 pub(crate) struct Geometry {
     ranges: [Range<u32>; LEVELS],
     errors: [f32; LEVELS],
-    boxes: Vec<(usize, Box3)>,
+    // Per bone, bind-space centre and half extent. Prepared once at import.
+    boxes: Vec<(usize, Vec4, Vec4)>,
+    frame_bounds: Vec<Option<Box3>>,
     passes: Vec<Pass>,
     history: Vec<Vec<(u64, usize)>>,
     pub(crate) index_bytes: u64,
@@ -273,6 +275,7 @@ impl Geometry {
                 .into_iter()
                 .enumerate()
                 .filter(|(_, b)| b.lo.is_finite())
+                .map(|(i, b)| (i, b.center().extend(1.), b.half().extend(0.)))
                 .collect();
         }
         let extent = (bounds.hi - bounds.lo).max_element();
@@ -367,13 +370,22 @@ impl Geometry {
         if self.boxes.is_empty() {
             return None;
         }
-        let mut b = Box3::empty();
-        for &(bone, bounds) in &self.boxes {
-            let bx = bounds.transform(Mat4::from_cols_array(&pose[bone]));
-            b.add(bx.lo);
-            b.add(bx.hi);
+        // Keep the entire inner loop in SIMD lanes. A mesh can have a
+        // different set of contributing bones from the other outfit parts.
+        let mut lo = Vec4::splat(f32::INFINITY);
+        let mut hi = Vec4::splat(f32::NEG_INFINITY);
+        for &(bone, center, h) in &self.boxes {
+            let m = Mat4::from_cols_array(&pose[bone]);
+            let p = m * center;
+            let r = m.x_axis.abs() * h.x + m.y_axis.abs() * h.y + m.z_axis.abs() * h.z;
+            lo = lo.min(p - r);
+            hi = hi.max(p + r);
         }
-        let world = b.transform(model);
+        let world = Box3 {
+            lo: lo.truncate(),
+            hi: hi.truncate(),
+        }
+        .transform(model);
         (world.lo.is_finite() && world.hi.is_finite()).then_some(world)
     }
     pub(crate) fn prepare(
@@ -400,6 +412,9 @@ impl Geometry {
         let focal = ctx.height as f32 * 0.5 / (ctx.cam.fov_y_deg.to_radians() * 0.5).tan();
         let lights = ctx.shadows.cascades.map(|c| c.view_proj);
         let texels = lights.map(|m| m.row(0).truncate().length() * 0.5 * ctx.resolution as f32);
+        if ctx.first_view {
+            self.frame_bounds.resize(ctx.actors.len(), None);
+        }
         for (i, actor) in ctx.actors.iter().enumerate() {
             if actor.mask & self.mask == 0 {
                 continue;
@@ -412,11 +427,17 @@ impl Geometry {
                 .length()
                 .max(model.y_axis.truncate().length())
                 .max(model.z_axis.truncate().length());
-            let bounds = if ctx.options.lod || (ctx.options.cull && n > 0) {
-                self.posed(model, pose)
-            } else {
-                None
-            };
+            if ctx.first_view {
+                self.frame_bounds[i] = if (!self.ranges[1..].iter().all(|r| r.is_empty())
+                    && ctx.options.lod)
+                    || (ctx.options.cull && n > 0)
+                {
+                    self.posed(model, pose)
+                } else {
+                    None
+                };
+            }
+            let bounds = self.frame_bounds[i];
             let mut level = 0;
             if let Some(b) = bounds.filter(|_| ctx.options.lod) {
                 let depth =
@@ -479,6 +500,7 @@ pub(crate) struct Actor {
 }
 pub(crate) struct Context<'a> {
     pub view: usize,
+    pub first_view: bool,
     pub cam: &'a Camera,
     pub height: u32,
     pub resolution: u32,
@@ -577,6 +599,7 @@ mod tests {
         let poses = [Mat4::IDENTITY.to_cols_array(); 3];
         let mut ctx = Context {
             view: 0,
+            first_view: true,
             cam: &cam,
             height: 1080,
             resolution: 16,
@@ -597,6 +620,7 @@ mod tests {
         assert_eq!(geo.draws(0, 1)[0].instances, 2..3);
         let close = Camera::look_at(Vec3::Z * 0.5, Vec3::ZERO, 20.);
         ctx.view = 1;
+        ctx.first_view = false;
         ctx.cam = &close;
         ctx.alpha_test = true;
         geo.prepare(&ctx, &mut ids, &mut stats);

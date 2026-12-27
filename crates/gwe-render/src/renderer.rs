@@ -5615,7 +5615,7 @@ impl Renderer {
         out.clear();
         let bones = main.bones as usize;
         let poses = bytemuck::cast_slice(&main.batch_palettes_staging);
-        for &vi in active {
+        for (idx, &vi) in active.iter().enumerate() {
             let target = &self.view_targets[vi];
             let cam = &self.views[vi].camera;
             let shadows = if self.shadow_settings.enabled && self.shadow_gpu.alloc.is_some() {
@@ -5630,6 +5630,7 @@ impl Renderer {
             };
             let mut ctx = crate::crowd::Context {
                 view: vi,
+                first_view: idx == 0,
                 cam,
                 height: target.height,
                 resolution: self.shadow_settings.resolution,
