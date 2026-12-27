@@ -1,0 +1,374 @@
+//! Optional MT0 window trace. Keep the hot path bounded and export once at exit.
+//! A jump is an accepted action edge, not the most recent arbitrary UI event.
+//! The player clock and the NPC world clock advance independently.
+use crate::frame_pace::FrameAttemptRecord;
+use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::time::Instant;
+
+const CAPACITY: usize = 16384;
+
+#[derive(Clone, Copy, Debug)]
+struct Jump {
+    id: u64,
+    arrived: f64,
+    player_tick: u64,
+    applied: f64,
+    attempt: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Links {
+    publication: Option<(u64, u64, f64)>,
+    submit: Option<(u64, f64)>,
+    gpu: Option<u64>,
+    statistics_ms: Option<f64>,
+    jump: Option<Jump>,
+}
+
+#[derive(Clone, Debug)]
+struct Row {
+    record: FrameAttemptRecord,
+    epoch: u64,
+    warmup: bool,
+    interval: Option<f64>,
+    links: Links,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Timeline {
+    output: Option<PathBuf>,
+    warmup: u64,
+    epoch: u64,
+    presents: u64,
+    previous: Option<f64>,
+    first_submit: Option<u64>,
+    player_ticks: u64,
+    next_id: u64,
+    pending: Option<(u64, f64)>,
+    latched: Option<(u64, f64)>,
+    links: Links,
+    dropped: usize,
+    coalesced: usize,
+    rows: VecDeque<Row>,
+}
+
+impl Timeline {
+    pub fn from_env() -> Self {
+        let mut t = Self::default();
+        t.reset_world(1);
+        let Some(path) = std::env::var_os("GWE_MT_TRACE") else {
+            return t;
+        };
+        if !gwe_profiler::mode().collects_metrics() {
+            log::warn!("GWE_MT_TRACE requires --profile metrics or all");
+            return t;
+        }
+        t.output = Some(path.into());
+        t.warmup = std::env::var("GWE_MT_WARMUP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        t.rows.reserve(CAPACITY);
+        t
+    }
+
+    pub fn reset_world(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.presents = 0;
+        self.previous = None;
+        self.first_submit = None;
+        self.player_ticks = 0;
+        self.pending = None;
+        self.latched = None;
+        self.links = Links::default();
+    }
+
+    pub fn jump_pressed(&mut self, arrived: f64) {
+        self.next_id += 1;
+        if self.pending.is_some() || self.latched.is_some() {
+            self.coalesced += 1;
+        } else {
+            self.pending = Some((self.next_id, arrived));
+        }
+    }
+
+    // Mirror PlayerSystem's one-shot latch. A zero-step call cannot consume
+    // the jump. 'applied' is the end of the player batch, an upper bound.
+    pub fn player(
+        &mut self,
+        attempt: u64,
+        jump: bool,
+        paused: bool,
+        steps: Option<usize>,
+        start: Instant,
+    ) -> Option<(f64, f64)> {
+        let edge = self.pending.take();
+        if paused || steps.is_none() {
+            self.latched = None;
+            return None;
+        }
+        if jump && self.latched.is_none() {
+            self.latched = edge;
+        }
+        let count = steps? as u64;
+        if count == 0 {
+            return None;
+        }
+        let player_tick = self.player_ticks + 1;
+        self.player_ticks += count;
+        let (id, arrived) = self.latched.take()?;
+        let applied = ms(start.elapsed());
+        if self.links.jump.is_some() {
+            self.coalesced += 1;
+        } else {
+            self.links.jump = Some(Jump {
+                id,
+                arrived,
+                player_tick,
+                applied,
+                attempt,
+            });
+        }
+        Some((arrived, applied))
+    }
+
+    pub fn publish(&mut self, seq: u64, tick: u64, start: Instant) {
+        if self.output.is_some() {
+            self.links.publication = Some((seq, tick, ms(start.elapsed())));
+        }
+    }
+
+    pub fn submit(&mut self, stamp: Option<(u64, Instant, Option<u64>)>, start: Instant) {
+        if let Some((frame, at, gpu)) = stamp {
+            let first = *self.first_submit.get_or_insert(frame);
+            self.links.submit = Some((frame, ms(at.saturating_duration_since(start))));
+            self.links.gpu = gpu.filter(|&index| index >= first && index <= frame);
+        }
+    }
+
+    pub fn statistics(&mut self, value: f64) {
+        self.links.statistics_ms = Some(value);
+    }
+
+    pub fn complete(&mut self, record: &FrameAttemptRecord) {
+        let links = std::mem::take(&mut self.links);
+        // An acquire skip has no submit. Carry the applied edge until a
+        // subsequent frame actually submits, even if its present fails.
+        if links.submit.is_none() {
+            self.links.jump = links.jump;
+        }
+        if self.output.is_none() {
+            return;
+        }
+        let warmup = self.presents < self.warmup;
+        let interval = record.present_ms.and_then(|now| {
+            self.presents += 1;
+            self.previous
+                .replace(now)
+                .filter(|_| self.presents.saturating_sub(self.warmup) > 1)
+                .map(|p| now - p)
+        });
+        if self.rows.len() == CAPACITY {
+            self.rows.pop_front();
+            self.dropped += 1;
+        }
+        self.rows.push_back(Row {
+            record: *record,
+            epoch: self.epoch,
+            warmup,
+            interval,
+            links,
+        });
+    }
+
+    pub fn finish(&self, world: &str) -> io::Result<()> {
+        let Some(path) = &self.output else {
+            return Ok(());
+        };
+        let mut file = io::BufWriter::new(std::fs::File::create_new(path)?);
+        self.write(&mut file, world)?;
+        file.flush()?;
+        println!(
+            "MT0 trace: {} rows dropped={} coalesced={} file={}",
+            self.rows.len(),
+            self.dropped,
+            self.coalesced,
+            path.display()
+        );
+        Ok(())
+    }
+
+    fn write(&self, out: &mut impl Write, world: &str) -> io::Result<()> {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let run = format!("{}-{timestamp}", std::process::id());
+        let world = world.replace('"', "\"\"");
+        writeln!(
+            out,
+            "run,world,epoch,attempt,warmup,paused,skip,started_ms,tick_start,tick_end,seq,published_tick,published_ms,submit_frame,submit_ms,gpu_source_frame,present_return_ms,interval_ms,cpu_ms,limiter_ms,jump_id,arrived_ms,player_tick,applied_by_ms,applied_attempt,statistics_ms"
+        )?;
+        for row in &self.rows {
+            let r = &row.record;
+            let a = r.attempt;
+            let p = row.links.publication;
+            let s = row.links.submit;
+            let j = row.links.jump.filter(|_| s.is_some());
+            writeln!(
+                out,
+                "{run},\"{world}\",{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                row.epoch,
+                a.attempt,
+                row.warmup as u8,
+                a.paused as u8,
+                a.skip.map_or("", |v| v.as_str()),
+                r.started_ms,
+                a.tick_start,
+                a.tick_end,
+                opt(p.map(|v| v.0)),
+                opt(p.map(|v| v.1)),
+                opt(p.map(|v| v.2)),
+                opt(s.map(|v| v.0)),
+                opt(s.map(|v| v.1)),
+                opt(row.links.gpu),
+                opt(r.present_ms),
+                opt(row.interval),
+                r.cpu_ms,
+                r.limiter_ms,
+                opt(j.map(|v| v.id)),
+                opt(j.map(|v| v.arrived)),
+                opt(j.map(|v| v.player_tick)),
+                opt(j.map(|v| v.applied)),
+                opt(j.map(|v| v.attempt)), opt(row.links.statistics_ms)
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn ms(d: std::time::Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+fn opt<T: ToString>(v: Option<T>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame_pace::{FrameAttempt, SkipReason};
+
+    fn trace() -> Timeline {
+        Timeline {
+            output: Some("unused".into()),
+            epoch: 1,
+            ..Timeline::default()
+        }
+    }
+
+    fn record(number: u64, present_ms: Option<f64>) -> FrameAttemptRecord {
+        FrameAttemptRecord {
+            attempt: FrameAttempt {
+                attempt: number,
+                presented: present_ms.is_some(),
+                skip: present_ms
+                    .is_none()
+                    .then_some(SkipReason::AcquireUnavailable),
+                ..FrameAttempt::default()
+            },
+            present_ms,
+            ..FrameAttemptRecord::default()
+        }
+    }
+
+    #[test]
+    fn zero_steps_latch_and_acquire_skip_preserves_the_applied_jump() {
+        let start = Instant::now();
+        let mut t = trace();
+        t.jump_pressed(0.);
+        assert!(t.player(1, true, false, Some(0), start).is_none());
+        t.submit(Some((0, start, None)), start);
+        t.complete(&record(1, Some(1.)));
+        assert!(t.rows[0].links.jump.is_none());
+        assert!(t.player(2, false, false, Some(4), start).is_some());
+        t.complete(&record(2, None));
+        t.publish(8, 103, start);
+        t.submit(Some((1, Instant::now(), Some(0))), start);
+        t.statistics(0.125);
+        t.complete(&record(3, Some(8.)));
+        let row = &t.rows[2];
+        assert_eq!(row.interval, Some(7.));
+        let j = row.links.jump.unwrap();
+        assert_eq!((j.id, j.attempt, j.player_tick), (1, 2, 1));
+        assert_eq!(row.links.gpu, Some(0));
+        assert_eq!(row.links.publication.unwrap().1, 103);
+        assert!(t.links.jump.is_none());
+        let mut data = Vec::new();
+        t.write(&mut data, "factory").unwrap();
+        let s = String::from_utf8(data).unwrap();
+        let lines: Vec<_> = s
+            .lines()
+            .map(|l| l.split(',').collect::<Vec<_>>())
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|l| l.len() == lines[0].len()));
+        assert_eq!(lines[2][20], "");
+        assert_eq!(lines[3][20], "1");
+        assert_eq!(lines[3][25], "0.125");
+    }
+
+    #[test]
+    fn epoch_cuts_off_old_readbacks_and_resets_the_warmup_and_player_clock() {
+        let start = Instant::now();
+        let mut t = trace();
+        t.warmup = 1;
+        t.jump_pressed(0.);
+        t.player(1, true, false, Some(0), start);
+        t.complete(&record(1, Some(2.)));
+        t.reset_world(2);
+        t.submit(Some((42, start, Some(41))), start);
+        assert!(t.player(2, false, false, Some(2), start).is_none());
+        t.complete(&record(2, Some(8.)));
+        t.complete(&record(3, Some(10.)));
+        t.complete(&record(4, None));
+        t.complete(&record(5, Some(15.)));
+        assert_eq!(t.rows[1].epoch, 2);
+        assert!(t.rows[1].warmup && !t.rows[2].warmup);
+        assert!(t.rows[1].links.gpu.is_none());
+        assert!(t.rows[1].interval.is_none() && t.rows[2].interval.is_none());
+        assert_eq!(t.rows[4].interval, Some(5.));
+    }
+
+    #[test]
+    fn pause_error_and_unrouted_edges_do_not_survive() {
+        let start = Instant::now();
+        for (jump, paused, steps) in [
+            (true, true, Some(0)),
+            (true, false, None),
+            (false, false, Some(2)),
+        ] {
+            let mut t = trace();
+            t.jump_pressed(0.);
+            assert!(t.player(1, jump, paused, steps, start).is_none());
+            assert!(t.player(2, false, false, Some(1), start).is_none());
+        }
+    }
+
+    #[test]
+    fn bounded_overflow_is_visible_and_the_newest_attempt_is_retained() {
+        let mut t = trace();
+        for i in 1..=CAPACITY + 3 {
+            t.complete(&record(i as u64, Some(i as f64)));
+        }
+        assert_eq!(t.dropped, 3);
+        assert_eq!(t.rows.len(), CAPACITY);
+        assert_eq!(t.rows[0].record.attempt.attempt, 4);
+        assert_eq!(
+            t.rows.back().unwrap().record.attempt.attempt,
+            CAPACITY as u64 + 3
+        );
+    }
+}

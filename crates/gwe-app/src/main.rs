@@ -50,6 +50,7 @@ mod save_menu_app;
 mod save_ui;
 mod stats_app;
 mod frame_pace;
+mod mt_timeline;
 mod frame_telemetry;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -3783,10 +3784,6 @@ struct WindowedState {
     frame_pacer: frame_pace::FramePacer,
     /// Sequential frame attempts of the windowed loop (plan 53 §2 M2 item 1).
     frame_attempts: u64,
-    /// Wall time (ms since app start) of the latest gameplay input event
-    /// arrival, stamped in the platform event handler only while the profiler
-    /// collects metrics (`--profile metrics`; plan 62 M1). `None` when off.
-    input_event_ms: Option<f64>,
     /// Whether gameplay wants the cursor captured (play / free-cam): re-applied
     /// when the window regains focus or the console closes, released while the
     /// console is open. Cleared by Escape / a play+ui_lua menu.
@@ -3882,29 +3879,16 @@ struct FrameAttemptGuard {
 }
 
 impl FrameAttemptGuard {
-    fn new(tele: bool, attempt_no: u64, tick_start: u64, input_arrived_ms: Option<f64>) -> Self {
+    fn new(tele: bool, attempt_no: u64, tick_start: u64) -> Self {
         Self {
             tele,
             attempt: frame_pace::FrameAttempt {
                 attempt: attempt_no,
                 tick_start,
-                input_arrived_ms,
                 ..frame_pace::FrameAttempt::default()
             },
             phases: frame_pace::FramePhases::default(),
             started: if tele { Some(Instant::now()) } else { None },
-        }
-    }
-
-    /// Marks the wall time the world consumed the pending input event (player
-    /// or free-cam step of this frame) when the attempt carries an arrival
-    /// stamp (plan 62 M1).
-    fn mark_input_consumed(&mut self, start: Instant) {
-        if self.tele
-            && self.attempt.input_arrived_ms.is_some()
-            && self.attempt.input_consumed_ms.is_none()
-        {
-            self.attempt.input_consumed_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
         }
     }
 
@@ -4258,6 +4242,11 @@ fn run_windowed(
                         st.frames_done,
                         wall_ms,
                     );
+                    let level = st.sim.as_ref().map(|rt| rt.level.as_str()).or(cfg.level.as_deref());
+                    if let Err(e) = st.frame_stats.timeline.finish(level.unwrap_or("procedural")) {
+                        log::error!("MT0 trace write failed: {e}");
+                        *error.borrow_mut() = Some(format!("MT0 trace write failed: {e}"));
+                    }
                     if let Some(line) = st.frame_stats.telemetry_line() {
                         println!("{line}");
                         log::info!("{line}");
@@ -4333,23 +4322,15 @@ fn run_windowed(
             // scroll, clicks) so the game / Lua UI / HUD never see it; while
             // closed only Backquote / F10 (open) and the toggle keys return a
             // non-`None` action. `Escape` / the same key close it.
+            // Stamp before routing. Only a gameplay Jump edge can claim this event.
+            let arrival = if matches!(&event, PlatformEvent::Input(InputEvent::Key { .. } | InputEvent::MouseButton { .. }))
+                && gwe_profiler::mode().collects_metrics()
+            {
+                state.as_ref().map(|st| st.start.elapsed().as_secs_f64() * 1000.0)
+            } else {
+                None
+            };
             if let PlatformEvent::Input(ev) = &event {
-                // Plan 62 M1: input event arrival timestamp (ms since app
-                // start), stamped when the platform event arrives — not in
-                // `RedrawRequested`. Only while metrics are collected.
-                if matches!(
-                    ev,
-                    InputEvent::Key { .. }
-                        | InputEvent::MouseButton { .. }
-                        | InputEvent::MouseDelta { .. }
-                        | InputEvent::MouseWheel { .. }
-                ) {
-                    if let Some(st) = state.as_mut() {
-                        if gwe_profiler::mode().collects_metrics() {
-                            st.input_event_ms = Some(st.start.elapsed().as_secs_f64() * 1000.0);
-                        }
-                    }
-                }
                 if let Some(st) = state.as_mut() {
                     let was_closed = !st.console.visible();
                     let action = {
@@ -4573,6 +4554,8 @@ fn run_windowed(
                             world_barrier::bind_session(world_id, role);
                         }
                         let started_at = Instant::now();
+                        let mut frame_stats = frame_pace::FrameStats::new_at(started_at);
+                        frame_stats.timeline = mt_timeline::Timeline::from_env();
                         Ok(WindowedState {
                             world: world_id,
                             world_views,
@@ -4606,10 +4589,9 @@ fn run_windowed(
                             camera_override: cfg.camera,
                             stats_sampler: stats_app::StatsSampler::new(),
                             stats_summary: stats_for_handler.clone(),
-                            frame_stats: frame_pace::FrameStats::new_at(started_at),
+                            frame_stats,
                             frame_pacer: frame_pace::FramePacer::new(),
                             frame_attempts: 0,
-                            input_event_ms: None,
                             cursor_capture_wanted: false,
                             router: ui_router::WindowInputRouter::new(),
                             applied_window_mode: cfg.window_mode,
@@ -4876,9 +4858,15 @@ fn run_windowed(
                         // own keys were delivered above; any other key is
                         // dropped here so Fire / Reload / Use / movement and
                         // quick save / load never fire behind it.
+                        let jump_before = st.input.just_pressed(ActionId::Jump);
                         if !feed_gameplay_input(&mut st.input, panels, &event) {
                             st.input.end_frame();
                             return Flow::Continue;
+                        }
+                        if !jump_before && st.input.just_pressed(ActionId::Jump) {
+                            if let Some(at) = arrival {
+                                st.frame_stats.timeline.jump_pressed(at);
+                            }
                         }
                         // Quick save / load (F5 / F9) are read once per frame at the
                         // frame boundary (plan 67 Q4): `just_pressed` stays set until
@@ -5067,7 +5055,14 @@ fn run_windowed(
                         if let Some(st) = state.as_mut() {
                             if cfg.play && st.player.is_some() && st.input.captured {
                                 let event = InputEvent::MouseButton { button, pressed };
-                                feed_gameplay_input(&mut st.input, panels, &event);
+                                let jump_before = st.input.just_pressed(ActionId::Jump);
+                                if feed_gameplay_input(&mut st.input, panels, &event)
+                                    && !jump_before && st.input.just_pressed(ActionId::Jump)
+                                {
+                                    if let Some(at) = arrival {
+                                        st.frame_stats.timeline.jump_pressed(at);
+                                    }
+                                }
                             }
                         }
                     }
@@ -5275,17 +5270,7 @@ fn run_windowed(
                     let tick_start = st.sim.as_ref().map(|rt| rt.ticks()).unwrap_or(0);
                     st.frame_attempts += 1;
                     let attempt_no = st.frame_attempts;
-                    let input_arrived_ms = if tele_metrics {
-                        st.input_event_ms.take()
-                    } else {
-                        None
-                    };
-                    let mut attempt = FrameAttemptGuard::new(
-                        tele_metrics,
-                        attempt_no,
-                        tick_start,
-                        input_arrived_ms,
-                    );
+                    let mut attempt = FrameAttemptGuard::new(tele_metrics, attempt_no, tick_start);
                     // Real frame delta, clamped so hitches do not jump the clips.
                     let now = Instant::now();
                     let dt_raw = (now - st.last_frame).as_secs_f32();
@@ -5470,6 +5455,13 @@ fn run_windowed(
                             st.input.set_quick_epoch(epoch);
                         }
                     }
+                    if let Some(rt) = st.sim.as_ref() {
+                        if st.world_views.epoch() != rt.world_epoch() {
+                            st.world_views.begin_epoch(rt.world_epoch());
+                            st.frame_stats.timeline.reset_world(rt.world_epoch());
+                            attempt.attempt.tick_start = rt.ticks();
+                        }
+                    }
                     // Deliver a key captured by `gwe.input.capture_key` even if
                     // the capture completed outside the key/mouse handlers
                     // (e.g. before `Resumed` or after a window recreate).
@@ -5494,25 +5486,22 @@ fn run_windowed(
                         } else {
                             st.input.input()
                         };
-                        match (st.player.as_mut(), st.net.as_mut()) {
-                            (Some(pl), Some(session)) => {
-                                let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
-                                if let Err(e) =
-                                    session.step_local_player(&input, dt_raw, paused, pl, shared)
-                                {
-                                    log::warn!("player move failed: {e}");
-                                }
-                            }
-                            (Some(pl), None) => {
-                                let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
-                                if let Err(e) = pl.apply_frame(&input, dt_raw, paused, shared) {
-                                    log::warn!("player move failed: {e}");
-                                }
-                            }
-                            _ => {}
+                        let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
+                        let moved = match (st.player.as_mut(), st.net.as_mut()) {
+                            (Some(pl), Some(session)) => session.step_local_player(&input, dt_raw, paused, pl, shared),
+                            (Some(pl), None) => pl.apply_frame(&input, dt_raw, paused, shared),
+                            _ => Ok(0),
+                        };
+                        if let Err(e) = &moved {
+                            log::warn!("player move failed: {e}");
                         }
-                        if !paused {
-                            attempt.mark_input_consumed(st.start);
+                        if tele_metrics {
+                            if let Some((arrived, applied)) = st.frame_stats.timeline.player(
+                                attempt_no, input.jump && !cfg.net_auto_move, paused, moved.ok(), st.start,
+                            ) {
+                                attempt.attempt.input_arrived_ms = Some(arrived);
+                                attempt.attempt.input_consumed_ms = Some(applied);
+                            }
                         }
                     }
                     // 1b) pickup (`Interact` / E): nearest world item within
@@ -5623,7 +5612,8 @@ fn run_windowed(
                             // committed world (epoch / tick / seq / alpha + the
                             // snapshot pair of every agent); the readers below read
                             // this version, never the live `WorldSim`.
-                            world_views.publish_world(&rt.sim, plan.alpha);
+                            let header = world_views.publish_world(&rt.sim, plan.alpha).header();
+                            st.frame_stats.timeline.publish(header.seq, header.tick, st.start);
                             // Wave 22A: host replication of the simulation world (20 Hz).
                             if let Some(session) = net.as_mut() {
                                 session.replicate_world_sim(&rt.sim);
@@ -6084,10 +6074,13 @@ fn run_windowed(
                             }
                         }
                     };
-                    match st.renderer.frame(Some(frame)) {
+                    let result = st.renderer.frame(Some(frame));
+                    let present_return = tele_metrics.then(Instant::now);
+                    if tele_metrics {
+                        st.frame_stats.timeline.submit(st.renderer.submit_stamp(), st.start);
+                    }
+                    match result {
                         Ok(report) => {
-                            let present_return =
-                                if tele_metrics { Some(Instant::now()) } else { None };
                             let stats_zone = gwe_profiler::zone!("frame/statistics");
                             st.frames_done += 1;
                             // Plan 62 M1: the presented attempt metadata is
@@ -6102,7 +6095,7 @@ fn run_windowed(
                             presented_cpu_ms = report.cpu_ms as f32;
                             attempt.record_presented(
                                 &report,
-                                st.renderer.gpu_timers_enabled(),
+                                st.renderer.submit_stamp().is_some_and(|(_, _, frame)| frame.is_some()),
                                 tick_end,
                                 pre_acquire_ms,
                                 acquire_ms,
@@ -6196,10 +6189,9 @@ fn run_windowed(
                             presented_sim_ratio = sample.sim_ratio;
                             drop(stats_zone);
                             if let Some(start) = present_return {
-                                st.stats_sampler.record_statistics_ms(
-                                    attempt_no,
-                                    start.elapsed().as_secs_f64() * 1000.0,
-                                );
+                                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                                st.stats_sampler.record_statistics_ms(attempt_no, ms);
+                                st.frame_stats.timeline.statistics(ms);
                             }
                             gwe_profiler::frame_mark!();
                             if cfg.frames > 0 && st.frames_done >= cfg.frames {

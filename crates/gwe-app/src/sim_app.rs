@@ -120,6 +120,7 @@ pub struct SimRuntime {
     /// carried remainder, tick numbers and cumulative loss counters.
     clock: FixedClock,
     ticks: u64,
+    world_epoch: u64,
     /// Wall time of the most recent [`SimRuntime::tick_once`] in ms.
     last_tick_ms: f64,
 }
@@ -167,6 +168,7 @@ impl SimRuntime {
             samples: SampleRing::new(),
             clock: FixedClock::new(cfg.hz, MAX_STEPS_PER_FRAME as u32),
             ticks: 0,
+            world_epoch: 1,
             last_tick_ms: 0.0,
         })
     }
@@ -280,8 +282,15 @@ impl SimRuntime {
     /// clamped below one fixed step; alpha follows the restored residual).
     /// The dropped-time diagnostics are not reset by a restore.
     pub fn restore_clock_state(&mut self, ticks: u64, acc: f64) {
+        self.world_epoch += 1;
+        self.samples = SampleRing::new();
+        self.last_tick_ms = 0.0;
         self.ticks = ticks;
         self.clock.restore(ticks, acc);
+    }
+
+    pub(crate) fn world_epoch(&self) -> u64 {
+        self.world_epoch
     }
 
     /// Wall time of the most recent [`SimRuntime::tick_once`] in ms (`0`
@@ -688,6 +697,9 @@ mod tests {
         }
         // Save fields stay compatible: tick counter + residual round-trip.
         rt.restore_clock_state(4242, 0.005);
+        assert_eq!(rt.world_epoch(), 2);
+        assert_eq!(rt.samples.len(), 0);
+        assert_eq!(rt.last_tick_ms(), 0.0);
         assert_eq!(rt.ticks(), 4242);
         assert!((rt.accumulator() - 0.005).abs() < 1.0e-12);
         assert!((rt.alpha() - 0.30).abs() < 1.0e-6);

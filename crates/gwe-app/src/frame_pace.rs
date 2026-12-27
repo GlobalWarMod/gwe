@@ -441,6 +441,7 @@ impl FrameStatsReport {
 /// (plan 62 M1).
 #[derive(Clone, Debug)]
 pub struct FrameStats {
+    pub(crate) timeline: crate::mt_timeline::Timeline,
     ring: Vec<f32>,
     cpu_ring: Vec<f32>,
     /// Reused sort scratch of the report (no allocation per report).
@@ -531,6 +532,7 @@ impl FrameStats {
             skipped_total: 0,
             frames_total: 0,
             history: VecDeque::new(),
+            timeline: Default::default(),
         }
     }
 
@@ -631,6 +633,7 @@ impl FrameStats {
             self.skipped_total += 1;
             self.telemetry.record_skipped();
         }
+        self.timeline.complete(&record);
         if self.history.len() >= FRAME_HISTORY {
             self.history.pop_front();
         }

@@ -1379,6 +1379,8 @@ pub struct Renderer {
 
     pool: TransientPool,
     frame_index: u64,
+    // Window telemetry. Set only after submit succeeds, even if present fails.
+    submit_stamp: Option<(u64, Instant, Option<u64>)>,
     acc: Acc,
     /// Whether multiple active views are encoded in parallel (default true
     /// when the device reports `parallel_encoding`).
@@ -4104,6 +4106,7 @@ impl Renderer {
         weather_cycle: None,
         anim_time: 0.0,
             frame_index: 0,
+            submit_stamp: None,
             acc,
             parallel_encode,
             encode_pool,
@@ -4749,6 +4752,13 @@ impl Renderer {
     /// Frame index the next [`Renderer::frame`] call will render.
     pub fn frame_index(&self) -> u64 {
         self.frame_index
+    }
+
+    /// Window diagnostics for the last frame call. The third field is the
+    /// origin of a fresh readback, never the last cached overlay value.
+    #[doc(hidden)]
+    pub fn submit_stamp(&self) -> Option<(u64, Instant, Option<u64>)> {
+        self.submit_stamp
     }
 
     /// Drops the uploaded world mesh (back to the procedural test scene only).
@@ -7972,6 +7982,7 @@ impl Renderer {
     /// in parallel (rayon) into separate command encoders, submits everything
     /// from this thread and presents the swapchain frame if provided.
     pub fn frame(&mut self, surface_frame: Option<SurfaceFrame>) -> Result<FrameReport, RhiError> {
+        self.submit_stamp = None;
         let _zframe = gwe_profiler::zone!("render/frame");
         let frame_start = Instant::now();
         let frame_index = self.frame_index;
@@ -8198,6 +8209,9 @@ impl Renderer {
             self.device.submit(commands)?;
         }
         let submit_ms = submit_start.elapsed().as_secs_f64() * 1000.0;
+        if gwe_profiler::mode().collects_metrics() {
+            self.submit_stamp = Some((frame_index, submit_start, None));
+        }
 
         let had_surface = surface_frame.is_some();
         // Present the acquired swapchain frame after submission. The present
@@ -8229,6 +8243,9 @@ impl Renderer {
             }
             let marks = self.device.poll_gpu_frame(&timers);
             let outcome = self.gpu_marks.harvest(frame_index, &marks.marks_ms);
+            if let Some(stamp) = &mut self.submit_stamp {
+                stamp.2 = outcome.frame_index;
+            }
             // Record this frame's originating index + mask: which views were
             // rendered and whether the present blit was encoded.
             let mut this_mask = ActiveMask::new();
