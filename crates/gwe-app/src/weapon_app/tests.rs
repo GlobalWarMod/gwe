@@ -593,6 +593,35 @@ fn weapon_keeps_the_remainder_over_the_90_plus_11_ms_tape() {
 }
 
 #[test]
+fn restored_world_drops_future_fire_deadlines_and_unconsumed_commands() {
+    let Some(registry) = load_registry() else { return };
+    let mut app = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).unwrap();
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    step_frames(&mut app, &physics, &mut fx, 100, None, None);
+    step_frames(&mut app, &physics, &mut fx, 1, Some(1), None);
+    app.queue_reload();
+    assert_eq!(app.manager.pending_commands(), 1);
+    assert!(app.manager.shooters[0].next_fire_tick > 100);
+    let rng = app.manager.shooters[0].rng;
+    app.begin_world(20, 0.003).unwrap();
+    assert_eq!(app.tick_counter(), 20);
+    assert_eq!(app.clock.remainder(), 0.003);
+    assert_eq!(app.manager.pending_commands(), 0);
+    assert_eq!(app.manager.shooters[0].rng, rng);
+    assert_eq!(app.ammo(), (7, 24));
+    step_frames(&mut app, &physics, &mut fx, 1, Some(1), None);
+    assert_eq!(app.shots_fired(), 2);
+    assert_eq!(app.ammo(), (6, 24));
+    assert_eq!(app.rejected(), 0);
+    step_frames(&mut app, &physics, &mut fx, 1, None, Some(0));
+    assert_ne!(app.manager.shooters[0].reload_end_tick, NO_TICK);
+    app.begin_world(300, 0.).unwrap();
+    assert_eq!(app.manager.shooters[0].reload_end_tick, NO_TICK);
+    assert_eq!(app.ammo(), (6, 24));
+}
+
+#[test]
 fn a_single_fire_press_fires_once_on_a_four_tick_catch_up() {
     let Some(registry) = load_registry() else {
         return;

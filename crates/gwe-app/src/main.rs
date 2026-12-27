@@ -6039,6 +6039,12 @@ fn run_windowed(
                     }
                     if let Some(rt) = st.sim.as_ref() {
                         if st.world_views.epoch() != rt.world_epoch() {
+                            if let Some(weapon) = st.weapon.as_mut() {
+                                if let Err(e) = weapon.begin_world(rt.ticks(), rt.accumulator()) {
+                                    record_first_error(&error, e);
+                                    return finish(&mut state, wref, ExitReason::Fatal);
+                                }
+                            }
                             st.world_views.begin_epoch(rt.world_epoch());
                             st.frame_stats.timeline.reset_world(rt.world_epoch());
                             attempt.attempt.tick_start = rt.ticks();

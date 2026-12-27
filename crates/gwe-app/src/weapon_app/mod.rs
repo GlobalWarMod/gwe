@@ -188,6 +188,30 @@ pub struct WeaponApp {
 }
 
 impl WeaponApp {
+    /// The standalone HUD weapon is outside the save container. Carry over
+    /// its existing inventory, wear and random stream, never absolute tick
+    /// deadlines, pending commands or impacts from the superseded world.
+    pub(crate) fn begin_world(&mut self, tick: u64, remainder: f64) -> Result<(), String> {
+        let previous = &self.manager.shooters[self.shooter as usize];
+        let mut manager = ShotManager::new(WEAPON_HZ);
+        let shooter = manager
+            .try_add_shooter_with(previous.id, previous.peer, None, previous.rng, previous.config)
+            .map_err(|e| format!("weapon: cannot initialize new world: {e:?}"))?;
+        let next = &mut manager.shooters[shooter as usize];
+        next.magazine = previous.magazine;
+        next.reserve = previous.reserve;
+        next.condition = previous.condition;
+        next.misfire = previous.misfire;
+        next.rng = previous.rng;
+        self.manager = manager;
+        self.shooter = shooter;
+        self.events.clear();
+        self.pending_shot = None;
+        self.tick = tick;
+        self.clock.restore(tick, remainder);
+        Ok(())
+    }
+
     // The device lives on the window thread. Count actual playback only
     // after ownership returns, never a request merely entering the queue.
     pub(crate) fn record_playback(&mut self, shots: u64, clicks: u64, skipped: u64) {
