@@ -116,7 +116,10 @@ impl<H: Clone> DeferredWrites<H> {
         let new_end = offset + data.len() as u64;
         let entry = match self.buffers.entry(id) {
             std::collections::hash_map::Entry::Vacant(slot) => {
-                let mut ranges = self.recycled.remove(&id).unwrap_or_default();
+                let mut ranges = self
+                    .recycled
+                    .remove(&id)
+                    .unwrap_or_else(|| Vec::with_capacity(1));
                 if let [r] = ranges.as_mut_slice() {
                     debug_assert!(r.bytes.is_empty());
                     r.offset = offset;
@@ -204,8 +207,9 @@ impl<H: Clone> DeferredWrites<H> {
             for r in &ranges {
                 write(handle.clone(), r.offset, &r.bytes);
             }
+            let metadata = ranges.capacity() * std::mem::size_of::<StagedRange>();
             if let [r] = ranges.as_mut_slice() {
-                let bytes = r.bytes.capacity();
+                let bytes = r.bytes.capacity() + metadata;
                 if bytes <= budget && self.recycled.len() < RECYCLE_SLOTS {
                     budget -= bytes;
                     r.bytes.clear();

@@ -82,6 +82,7 @@ impl Box3 {
             hi: c + r,
         }
     }
+    #[cfg(test)]
     fn intersects(self, light: Mat4) -> bool {
         let b = self.transform(light);
         // Keep contact with every plane, including the caster depth extrusion.
@@ -91,6 +92,31 @@ impl Box3 {
             || b.hi.x < -1.0001
             || b.hi.y < -1.0001
             || b.hi.z < -0.0001)
+    }
+}
+
+// Pack the same clip coordinate from all four orthographic lights into
+// one SIMD vector. A box needs one centre/half-extent calculation per view.
+struct CascadeClip([Mat4; 3]);
+
+impl CascadeClip {
+    fn new(lights: &[Mat4; 4]) -> Self {
+        Self(std::array::from_fn(|axis| {
+            let [a, b, c, d] = lights.map(|light| light.row(axis));
+            Mat4::from_cols(a, b, c, d).transpose()
+        }))
+    }
+
+    fn rejected(&self, bounds: Box3) -> u32 {
+        let p = bounds.center().extend(1.);
+        let h = bounds.half();
+        let outside = |m: &Mat4, min| {
+            let center = *m * p;
+            let radius = m.x_axis.abs() * h.x + m.y_axis.abs() * h.y + m.z_axis.abs() * h.z;
+            (center - radius).cmpgt(Vec4::splat(1.0001)) | (center + radius).cmplt(Vec4::splat(min))
+        };
+        (outside(&self.0[0], -1.0001) | outside(&self.0[1], -1.0001) | outside(&self.0[2], -0.0001))
+            .bitmask()
     }
 }
 
@@ -416,13 +442,20 @@ impl Geometry {
             self.by_id.clear();
             // Snapshot before truncating or overwriting any old slot.
             self.by_id
-                .extend(prior.iter().copied().filter(|&(_, l)| l != 0));
+                .extend(prior.iter().enumerate().filter_map(|(i, &(id, l))| {
+                    (l != 0 && ctx.actors.get(i).is_none_or(|a| a.id != id)).then_some((id, l))
+                }));
         }
         prior.resize(ctx.actors.len(), (u64::MAX, 0));
         let forward = (ctx.cam.target - ctx.cam.position).normalize_or_zero();
         let focal = ctx.height as f32 * 0.5 / (ctx.cam.fov_y_deg.to_radians() * 0.5).tan();
         let lights = ctx.shadows.cascades.map(|c| c.view_proj);
+        let clip = (ctx.options.cull && n > 0).then(|| CascadeClip::new(&lights));
         let texels = lights.map(|m| m.row(0).truncate().length() * 0.5 * ctx.resolution as f32);
+        // Shadow detail depends on scale and texel density, not position.
+        // Most actors have the same scale. Only reuse exact matches.
+        let mut last_scale = f32::NAN;
+        let mut proxies = [0; 4];
         if ctx.first_view {
             self.frame_bounds.resize(ctx.actors.len(), None);
         }
@@ -465,16 +498,23 @@ impl Geometry {
             }
             self.history[ctx.view][i] = (actor.id, level);
             self.passes[start].bins[level].push(i as u32);
+            let rejected = match (&clip, bounds) {
+                (Some(clip), Some(b)) => clip.rejected(b),
+                _ => 0,
+            };
+            let use_proxy = has_lods && !ctx.alpha_test && bounds.is_some();
+            if use_proxy && scale != last_scale {
+                for c in 0..n {
+                    proxies[c] = self.level(texels[c] * scale, LEVELS - 1, 0);
+                }
+                last_scale = scale;
+            }
             for c in 0..n {
-                if ctx.options.cull && bounds.is_some_and(|b| !b.intersects(lights[c])) {
+                if rejected & (1 << c) != 0 {
                     stats.rejected[c] += 1;
                     continue;
                 }
-                let proxy = if has_lods && !ctx.alpha_test && bounds.is_some() {
-                    self.level(texels[c] * scale, LEVELS - 1, 0)
-                } else {
-                    0
-                };
+                let proxy = if use_proxy { proxies[c] } else { 0 };
                 self.passes[start + c + 1].bins[proxy].push(i as u32);
             }
         }
@@ -581,6 +621,31 @@ mod tests {
         assert!(!b.intersects(Mat4::from_translation(-6. * Vec3::Y)));
         assert!(!b.intersects(Mat4::from_translation(-Vec3::Z)));
     }
+    #[test]
+    fn cascade_mask_matches_individual_box_tests_including_clip_planes() {
+        let lights = [
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(0.1, -0.5, 0.25)) * Mat4::from_rotation_y(0.67),
+            Mat4::from_scale(Vec3::new(0.5, 1.5, 0.125)) * Mat4::from_rotation_z(-0.2),
+            Mat4::from_rotation_x(1.7) * Mat4::from_translation(Vec3::new(-1., 2., 0.)),
+        ];
+        let clip = CascadeClip::new(&lights);
+        for x in -8..=8 {
+            for y in -8..=8 {
+                for z in [-0.5, -0.0001, 0., 0.75, 1., 1.0001, 2.] {
+                    let lo = Vec3::new(x as f32 * 0.25, y as f32 * 0.25, z);
+                    for hi in [lo, lo + Vec3::new(0.25, 0.5, 0.125)] {
+                        let b = Box3 { lo, hi };
+                        let mask = clip.rejected(b);
+                        for (i, &light) in lights.iter().enumerate() {
+                            assert_eq!(mask & (1 << i) == 0, b.intersects(light));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn per_view_bins_share_pose_ids_and_keep_alpha_shadows() {
         let mesh = grid();
