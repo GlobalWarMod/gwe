@@ -49,6 +49,7 @@
 //! repeated names.
 
 mod creatures;
+pub mod manifest;
 mod raw;
 mod trade;
 mod upgrades;
@@ -56,6 +57,7 @@ pub mod registry;
 mod relations;
 mod zones;
 
+pub use manifest::{GameManifest, ManifestCache, ManifestDiff};
 pub use registry::ConfigRegistries;
 pub use relations::{
     attitude, attitude_value, Attitude, CatalogDiagnostic, CatalogDocumentInfo, Community,
@@ -150,6 +152,9 @@ pub struct ConfigDbStats {
 #[derive(Debug, Clone, Default)]
 pub struct ConfigDb {
     sections: SectionMap,
+    /// Virtual path (under the configs root) of the input file that last
+    /// merged each section (provenance for the definitions manifest, N3).
+    sources: BTreeMap<String, String>,
     creatures: BTreeMap<String, CreatureDef>,
     zones: BTreeMap<String, ZoneDef>,
     trades: BTreeMap<String, TradeDef>,
@@ -214,6 +219,15 @@ impl ConfigDb {
     /// All section names (lower-case), sorted.
     pub fn section_names(&self) -> Vec<&str> {
         self.sections.keys().map(|s| s.as_str()).collect()
+    }
+
+    /// Input file (virtual path under the configs root, forward slashes) that
+    /// last contributed to `section`, when known — the provenance used by the
+    /// definitions manifest owner checks (`gwe_configs::manifest`).
+    pub fn section_source(&self, name: &str) -> Option<&str> {
+        self.sources
+            .get(&name.trim().to_ascii_lowercase())
+            .map(String::as_str)
     }
 
     /// Number of indexed sections.
@@ -406,6 +420,7 @@ fn load_dir(dir: &Path) -> ConfigDb {
 #[derive(Default)]
 struct LoadCtx {
     sections: SectionMap,
+    sources: BTreeMap<String, String>,
     visited: HashSet<String>,
     files_scanned: usize,
     files_parsed: usize,
@@ -503,6 +518,8 @@ fn load_file(assets: &AssetRoot, ctx: &mut LoadCtx, path: &str, depth: usize) {
     // override values coming from its includes.
     for section in doc.sections() {
         merge_section(&mut ctx.sections, section);
+        ctx.sources
+            .insert(section.name.to_ascii_lowercase(), normalized.clone());
     }
 }
 
@@ -591,7 +608,7 @@ fn classify_file(ctx: &mut LoadCtx, path_lower: &str, doc: &LtxDocument) {
 
 /// Merges a section into the global map: repeated sections extend the earlier
 /// one (new keys appended, existing keys overridden by the later file).
-fn merge_section(map: &mut SectionMap, src: &LtxSection) {
+pub(crate) fn merge_section(map: &mut SectionMap, src: &LtxSection) {
     match map.get_mut(&src.name) {
         Some(existing) => {
             for (key, value) in &src.items {
@@ -660,6 +677,7 @@ fn finish(mut ctx: LoadCtx, t0: Instant) -> ConfigDb {
 
     ConfigDb {
         sections: ctx.sections,
+        sources: ctx.sources,
         creatures,
         zones,
         trades,

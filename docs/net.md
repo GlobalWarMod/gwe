@@ -83,20 +83,38 @@ gwe --root D:\Games\GlobalWarRust --test-scene --connect 127.0.0.1:27100 --headl
 `level_identity(root, level) -> Result<LevelIdentity, String>` (чистая функция, без сети) хеширует
 потоково FNV-1a 64 (свой, без новых зависимостей; 64 КиБ буфер, длина файла подмешивается):
 
-| поле | файлы под `<root>/gamedata` |
+| поле | что хешируется под `<root>/gamedata` |
 |---|---|
-| `geom_hash` | `levels/<level>/level.geom` |
-| `cform_hash` | `levels/<level>/level.cform` |
-| `configs_hash` | `levels/<level>/level.ltx` + `configs/system.ltx` (одним хешем) |
+| `geom_hash` | `levels/<level>/level.geom` (сырые байты) |
+| `cform_hash` | `levels/<level>/level.cform` (сырые байты) |
+| `configs_hash` | `configs_hash = FNV("gwe configs identity v2", manifest_version, manifest_hash, document_hash(level.ltx))` |
+
+`configs_hash` (протокол **v6**, план 95 N3) считается по общему манифесту эффективных игровых
+определений (`gwe_configs::manifest::GameManifest`): все нормализованные секции дерева конфигов
+после наследования (`configs/system.ltx` + его `#include`, затем групповые каталоги), правила и
+версии разрешения классов, поставщики и приоритеты переопределений. Диагностика входных файлов
+хранится отдельно и в хеш не входит: правка комментария или перевода (`configs/text/**`) не
+меняет манифест и не ломает сессию, а правка `configs/weapons/alt.ltx` (класс секции
+`WP_SCOPE` → `II_FOOD`) меняет и манифест, и `configs_hash`. Версия и хеш манифеста также лежат
+в `LevelIdentity::{manifest_version, manifest_hash}` и в `WorldDataProfile`. Раскладка сообщений
+рукопожатия не менялась, но смысл `configs_hash` изменён в v6: старые пиры v5 отвергаются
+явной проверкой версии протокола (`PROTOCOL_VERSION`). `GameDataRoot::manifest()` считает
+манифест один раз; `session_map`/`validate_map_identity` переиспользуют его для
+идентичности и профиля.
 
 `level_fingerprint(root, level) -> Result<(String name, u64 hash), String>` — обёртка
-`(имя уровня, combined_hash = FNV(configs_hash ‖ geom_hash ‖ cform_hash))`. Отсутствующий файл —
-ошибка с полным путём (`level 'nope': cannot read ...\level.geom: ...`), недопустимое имя уровня
+(имя уровня, combined_hash = FNV(configs_hash ‖ geom_hash ‖ cform_hash ‖ manifest_version ‖
+manifest_hash)). Отсутствующий файл — ошибка с полным путём
+(`level 'nope': cannot read ...\level.geom: ...`), недопустимое имя уровня
 (`..`, `/`, `\`) — `invalid level name`. При старте `--host`/`--connect` без `--test-scene`
 отпечаток считается по загруженному уровню (тот же, что выбрал `level::load_with_options`);
 ошибка отпечатка = `error: net: ...` и выход с кодом 2. `--test-scene` использует константный
-`LevelIdentity::test_scene()` (`test_scene`, три фиксированных хеша) — сеть можно проверять без
-ресурсов уровня.
+`LevelIdentity::test_scene()` (`test_scene`, фиксированные хеши и манифест) — сеть можно
+проверять без ресурсов уровня.
+
+`world_data_profile` (версия профиля `LEVEL_PROFILE_VERSION = 2`) дополнительно хранит
+`manifest_version`/`manifest_hash`; `WorldDataProfile::validate_version()` отклоняет чужую
+версию профиля или манифеста явным сообщением.
 
 ## 5. Логи и статус
 

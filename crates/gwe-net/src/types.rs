@@ -20,7 +20,12 @@ use std::fmt;
 /// * `5` — plan 53 N2: split full snapshots (`SnapshotPart`, tag 18: build id, part index
 ///   and count, total bytes/spawns, checksum) so a full snapshot never exceeds the
 ///   transport payload limit; single-message full snapshots stay `Delta` (tag 7).
-pub const PROTOCOL_VERSION: u32 = 5;
+/// * `6` — plan 95 N3: `ClientHello::configs_hash` covers the versioned manifest of
+///   effective game definitions (all normalized config sections, class resolution and
+///   provider priorities) and the normalized `level.ltx` instead of the raw bytes of
+///   `level.ltx` + `system.ltx`. The message layout is unchanged; older v5 peers are
+///   rejected explicitly by the protocol version check.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Highest addressable client peer id.
 pub const MAX_CLIENTS: u16 = 0xFFFE;

@@ -193,7 +193,7 @@ pub fn validate_meta(meta: &DedicatedMeta, expect: &SaveExpect<'_>) -> Result<()
     }
     if meta.fingerprint != expect.fingerprint {
         return Err(format!(
-            "save fingerprint mismatch for level '{}' (level files changed since the save)",
+            "save fingerprint mismatch for level '{}' (level files or the game definitions manifest changed since the save, or the save was written by another identity version)",
             expect.level
         ));
     }

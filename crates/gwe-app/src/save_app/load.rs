@@ -476,7 +476,7 @@ fn load_slot_inner(
     }
     if meta.fingerprint != identity.fingerprint {
         return Err(format!(
-            "save '{slot}' level fingerprint mismatch for '{}' (saved {}, current {}): level.geom / level.cform / level.ltx / system.ltx changed since the save",
+            "save '{slot}' level fingerprint mismatch for '{}' (saved {}, current {}): level.geom / level.cform / level.ltx / configs (game definitions manifest) changed since the save, or the save was written by another identity version",
             meta.level,
             hex16(&meta.fingerprint),
             hex16(&identity.fingerprint)

@@ -13,6 +13,8 @@ fn test_identity(name: &str) -> LevelIdentity {
         configs_hash: 0x1111_2222_3333_4444,
         geom_hash: 0x5555_6666_7777_8888,
         cform_hash: 0x9999_aaaa_bbbb_cccc,
+        manifest_version: gwe_configs::manifest::MANIFEST_VERSION,
+        manifest_hash: 0xdddd_eeee_ffff_0001,
     }
 }
 
@@ -1287,7 +1289,7 @@ fn refused_player_spawn_keeps_no_client_record_and_a_retry_joins() {
         0,
         "no capsule reserved for the refused client"
     );
-    assert_eq!(PROTOCOL_VERSION, 5, "protocol unchanged");
+    assert_eq!(PROTOCOL_VERSION, 6, "protocol bumped to 6 by plan 95 N3 (manifest in configs_hash)");
     carol.shutdown();
     pump_all(&mut host, &mut [&mut carol], |_| true);
 
@@ -1502,7 +1504,7 @@ fn resumed_client_input_continues_after_the_acknowledged_boundary() {
         host.server_players().unwrap().stats().inputs_accepted > accepted_before,
         "the resumed client's continued command numbers are accepted by the host"
     );
-    assert_eq!(PROTOCOL_VERSION, 5, "protocol unchanged");
+    assert_eq!(PROTOCOL_VERSION, 6, "protocol bumped to 6 by plan 95 N3 (manifest in configs_hash)");
     alice2.shutdown();
     host.shutdown();
 }

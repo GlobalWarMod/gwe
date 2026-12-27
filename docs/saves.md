@@ -437,7 +437,7 @@ r:table() r:remaining() r:eof()`.
 
 | секция | payload |
 |---|---|
-| `Meta` | `kind` = `gwe-dedicated-server`, версия meta (1), имя уровня + 16-байтовый `fingerprint` (та же формула, что в 44A: `[0..8]` = `combined_hash`, `[8..16]` = FNV-1a по имени уровня и трём хешам с солью `GWESAVE level fingerprint v1`), `protocol_version` (4), `sim_tick`, `sim_hz`, `agents`, число серверных тиков, счётчики `players`/`items`, сводка `[server]`-настроек (name, max_clients, reconnect_grace_s, snapshot_hz, interest_radius/hysteresis, send_budget_kbps, near_fraction, far_rate_divisor, idle_rate_divisor, lan_beacon, lan_port, tick_rate), флаги мира (ALife, Lua-модуль, combat), `saved_at_ms`, `engine_version` |
+| `Meta` | `kind` = `gwe-dedicated-server`, версия meta (1), имя уровня + 16-байтовый `fingerprint` (формула v3: `[0..8]` = `combined_hash` с `manifest_version`/`manifest_hash`, `[8..16]` = FNV-1a по версии профиля, версии и хешу манифеста, имени уровня и трём хешам с солью `GWESAVE level fingerprint v3`), `protocol_version` (6), `sim_tick`, `sim_hz`, `agents`, число серверных тиков, счётчики `players`/`items`, сводка `[server]`-настроек (name, max_clients, reconnect_grace_s, snapshot_hz, interest_radius/hysteresis, send_budget_kbps, near_fraction, far_rate_divisor, idle_rate_divisor, lan_beacon, lan_port, tick_rate), флаги мира (ALife, Lua-модуль, combat), `saved_at_ms`, `engine_version` |
 | `World` | байты детерминированного снапшота `WorldSim` (`GWESNAP\0` v2, `gwe-sim/src/sim_snapshot.rs`, см. §2) |
 | `Players` | `ServerPlayers`: тик симуляции игроков, опциональный хост-игрок, по каждому пиру — `PlayerState` (позиция/скорость/yaw/pitch/grounded/flags, `acked_seq`), `last_accepted_seq`, `last_applied_seq`, `commands_applied`, очередь необработанных `InputCommand` (≤ `MAX_INPUT_QUEUE` = 64, с флагами jump/run/sprint), плюс удерживаемые reconnect-сессии (`token`, `name`, `peer`, `remaining_ms`) |
 | `Items` | `ServerItems`: все предметы (ключ `ITEM_KEY_BASE + spawn_id`, `spawn_id`, `section`, `count`, позиция, `visual_ids`, `taken_by`) и инвентари пиров (секция + количество) |
@@ -573,10 +573,14 @@ tick * 1000 / hz`, `hours = game_time_ms / 3 600 000`, `saved_at_ms` (Unix мс)
 `game_time_ms`/`hours` — производные от тика симуляции.
 
 **Отпечаток уровня**: `SaveIdentity::from_identity(net_app::LevelIdentity)` —
-`[0..8]` = `combined_hash()` (FNV-1a по `configs_hash`/`geom_hash`/`cform_hash`),
-`[8..16]` = FNV-1a по имени уровня + трём хешам с солью `"GWESAVE level
-fingerprint v1"`. Файлы хешируются тем же `net_app::level_identity`, что и
-рукопожатие сети (`level.geom`, `level.cform`, `level.ltx`, `system.ltx`).
+`[0..8]` = `combined_hash()` (FNV-1a по `configs_hash`/`geom_hash`/`cform_hash`/
+`manifest_version`/`manifest_hash`), `[8..16]` = FNV-1a по версии манифеста,
+его хешу, имени уровня и трём хешам с солью `"GWESAVE level fingerprint v2"`.
+Файлы и манифест считаются тем же `net_app::level_identity`, что и рукопожатие
+сети: `configs_hash` покрывает версионированный манифест эффективных игровых
+определений (все секции конфигов) и нормализованный `level.ltx` (план 95 N3).
+Сейв, записанный с другим манифестом или другой версией отпечатка, отвергается
+проверкой `fingerprint mismatch` (в сообщении названы файлы и манифест).
 
 **Неизвестные секции**: при загрузке секция без флага `REQUIRED` игнорируется
 (лог `info`) и сохраняется в `SaveStore`; следующий `save` записывает её обратно
