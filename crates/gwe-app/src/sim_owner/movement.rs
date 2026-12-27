@@ -138,7 +138,7 @@ impl Driver {
     }
 
     pub fn send(&self, mut input: Input) -> Result<(), String> {
-        input.weapon = WeaponInput::default();
+        input.weapon = crate::weapon_app::WeaponInput::default();
         self.port.0.lock().unwrap().inputs.offer(input)
     }
 

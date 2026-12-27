@@ -193,6 +193,8 @@ fn auto_input(frame: u64) -> gwe_net_session::player::PlayerInput {
         run: true,
         sprint: false,
         jump: frame % 180 == 30,
+        jump_held: frame % 180 == 30,
+        jump_release: false,
     }
 }
 

@@ -10,6 +10,7 @@
 //! for plain data types (`ViewFocus`, world-mesh constants), no GPU device is created.
 
 pub mod net_app;
+pub mod jump_input;
 pub mod player;
 pub mod player_clock;
 pub mod player_step;

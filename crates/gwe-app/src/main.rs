@@ -2994,6 +2994,8 @@ fn net_auto_input(frame: u64) -> player::PlayerInput {
         run: true,
         sprint: false,
         jump: frame % 180 == 30,
+        jump_held: frame % 180 == 30,
+        jump_release: false,
     }
 }
 

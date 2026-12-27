@@ -118,4 +118,48 @@ mod tests {
             assert!((player.player_clock().dropped_time() - clock.lost_time()).abs() < 1e-9);
         }
     }
+
+    /// Plan 96b §3: a jump hold opened by a grounded press is dropped by a
+    /// paused frame and by a state restore — the held key alone must not
+    /// re-arm the preparation after resuming.
+    #[test]
+    fn paused_frame_drops_the_jump_hold_and_needs_a_fresh_press() {
+        let (mut world, mut player) = standing();
+        let press = PlayerInput {
+            jump: true,
+            jump_held: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            advance(&mut player, None, &press, DT, false, Some(&mut world)).unwrap(),
+            1
+        );
+        assert!(
+            player.controller.jump_hold_armed(),
+            "grounded press opens the preparation"
+        );
+        // Pause: no step runs, the preparation and the pending press drop.
+        assert_eq!(
+            advance(&mut player, None, &press, DT, true, Some(&mut world)).unwrap(),
+            0
+        );
+        assert!(!player.controller.jump_hold_armed());
+        assert_eq!(player.controller.jump_hold_ticks(), 0);
+        // Resuming with the key still held never re-arms without a new press.
+        let hold = PlayerInput {
+            jump_held: true,
+            ..Default::default()
+        };
+        advance(&mut player, None, &hold, DT, false, Some(&mut world)).unwrap();
+        assert!(!player.controller.jump_hold_armed());
+        // Restore clears an open preparation as well.
+        let (mut world2, mut player2) = standing();
+        let feet = player2.controller.player.position;
+        advance(&mut player2, None, &press, DT, false, Some(&mut world2)).unwrap();
+        assert!(player2.controller.jump_hold_armed());
+        player2
+            .restore_state(feet, gwe_core::Vec3::ZERO, 0.0, true, 0.0, 0.0, Some(&mut world2))
+            .unwrap();
+        assert!(!player2.controller.jump_hold_armed());
+    }
 }
