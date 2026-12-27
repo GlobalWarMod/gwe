@@ -95,7 +95,7 @@ impl VisualDrawRef {
 }
 
 /// Per-vertex-buffer placement inside the merged vertex array.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct VbSlot {
     /// First vertex index of this VB in the merged array.
     base: u32,
@@ -168,15 +168,31 @@ fn f16_to_f32(h: u16) -> f32 {
     }
 }
 
+/// Reason a single vertex element could not be decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeFailure {
+    /// `D3DDECLTYPE_*` not handled by the level decoder.
+    Unsupported,
+    /// The element bytes do not fit into the vertex record.
+    OutOfBounds,
+    /// A decoded component is NaN or infinite (damaged vertex data).
+    NonFinite,
+}
+
 /// Decodes one vertex element (all `D3DDECLTYPE_*` variants used by X-Ray
-/// level vertex declarations) into up to 4 floats. Returns `false` for
-/// unsupported/unused types (the caller then keeps default values).
-fn decode_element(raw: &[u8], elem: &VertexElement) -> Option<[f32; 4]> {
+/// level vertex declarations) into up to 4 floats. Unlike
+/// [`decode_element`] it separates an unsupported declaration from damaged
+/// (`NaN`/`Inf`) vertex data, so the vertex buffer decoder can reject the
+/// latter instead of silently substituting a default.
+fn decode_element_strict(raw: &[u8], elem: &VertexElement) -> Result<[f32; 4], DecodeFailure> {
     let mut out = [0.0f32, 0.0, 0.0, 1.0];
     let off = elem.offset as usize;
     let size = elem.type_size() as usize;
-    if size == 0 || off + size > raw.len() {
-        return None;
+    if size == 0 {
+        return Err(DecodeFailure::Unsupported);
+    }
+    if off.checked_add(size).map_or(true, |end| end > raw.len()) {
+        return Err(DecodeFailure::OutOfBounds);
     }
     let b = &raw[off..off + size];
     let f = |i: usize| f32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
@@ -227,14 +243,17 @@ fn decode_element(raw: &[u8], elem: &VertexElement) -> Option<[f32; 4]> {
             }
         }
         14 => {
-            // DEC3N (signed 11:11:10 normalized)
-            let packed = f(0).to_bits();
-            let x = (packed as i32) << 21 >> 21;
-            let y = ((packed as i32) << 10) >> 22;
-            let z = ((packed as i32) << 0) >> 22;
-            out[0] = x as f32 / 511.0;
-            out[1] = y as f32 / 511.0;
-            out[2] = z as f32 / 511.0;
+            // DEC3N: three signed 10-bit fields starting at bits 0/10/20,
+            // normalized to [-1, 1] (`-512` saturates to `-1.0`); the top two
+            // bits (30..31) are ignored.
+            let packed = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let field = |shift: u32| -> f32 {
+                let v = ((packed << (32 - shift - 10)) as i32) >> 22;
+                (v as f32 / 511.0).max(-1.0)
+            };
+            out[0] = field(0);
+            out[1] = field(10);
+            out[2] = field(20);
         }
         15 => {
             // FLOAT16_2
@@ -247,12 +266,17 @@ fn decode_element(raw: &[u8], elem: &VertexElement) -> Option<[f32; 4]> {
                 out[c] = f16_to_f32(u16_at(c * 2));
             }
         }
-        _ => return None,
+        _ => return Err(DecodeFailure::Unsupported),
     }
     if out.iter().any(|v| !v.is_finite()) {
-        return None;
+        return Err(DecodeFailure::NonFinite);
     }
-    Some(out)
+    Ok(out)
+}
+
+/// [`decode_element_strict`] with every failure collapsed to `None`.
+fn decode_element(raw: &[u8], elem: &VertexElement) -> Option<[f32; 4]> {
+    decode_element_strict(raw, elem).ok()
 }
 
 /// `D3DDECLTYPE_D3DCOLOR` (BGRA bytes) -> `(r, g, b, a)` in `0..1`.
@@ -299,33 +323,39 @@ fn raw_short_pair(raw: &[u8], elem: &VertexElement) -> Option<[i16; 2]> {
 /// tangent/binormal offset (`tc.z` is the wind fraction). Using the SHORT2
 /// scale here stretched the atlas 2× and made props/vehicles sample foreign
 /// atlas pieces ("wrong textures").
-fn unpack_tc_base(raw: &[u8], uv: &VertexElement, du: f32, dv: f32) -> [f32; 2] {
+fn unpack_tc_base(
+    raw: &[u8],
+    uv: &VertexElement,
+    du: f32,
+    dv: f32,
+) -> Result<[f32; 2], DecodeFailure> {
     if let Some(tc) = raw_short_pair(raw, uv) {
         if uv.type_ == 7 {
             let s = 16.0 / 32768.0;
-            return [tc[0] as f32 * s, tc[1] as f32 * s];
+            return Ok([tc[0] as f32 * s, tc[1] as f32 * s]);
         }
         let s = 32.0 / 32768.0;
-        [
-            (tc[0] as f32 + du) * s,
-            (tc[1] as f32 + dv) * s,
-        ]
-    } else {
-        decode_element(raw, uv)
-            .map(|v| [v[0], v[1]])
-            .unwrap_or([0.0, 0.0])
+        return Ok([(tc[0] as f32 + du) * s, (tc[1] as f32 + dv) * s]);
+    }
+    match decode_element_strict(raw, uv) {
+        Ok(v) => Ok([v[0], v[1]]),
+        // A non-finite float UV is damaged data; unsupported forms keep the
+        // zero default.
+        Err(DecodeFailure::NonFinite) => Err(DecodeFailure::NonFinite),
+        Err(_) => Ok([0.0, 0.0]),
     }
 }
 
 /// X-Ray packed lightmap coordinate (`v_static.lmh`):
 /// `unpack_tc_lmap(lmh) = lmh / 32768` (`[-1 .. +1]` range).
-fn unpack_tc_lmap(raw: &[u8], lm: &VertexElement) -> [f32; 2] {
+fn unpack_tc_lmap(raw: &[u8], lm: &VertexElement) -> Result<[f32; 2], DecodeFailure> {
     if let Some(tc) = raw_short_pair(raw, lm) {
-        [tc[0] as f32 / 32768.0, tc[1] as f32 / 32768.0]
-    } else {
-        decode_element(raw, lm)
-            .map(|v| [v[0], v[1]])
-            .unwrap_or([0.0, 0.0])
+        return Ok([tc[0] as f32 / 32768.0, tc[1] as f32 / 32768.0]);
+    }
+    match decode_element_strict(raw, lm) {
+        Ok(v) => Ok([v[0], v[1]]),
+        Err(DecodeFailure::NonFinite) => Err(DecodeFailure::NonFinite),
+        Err(_) => Ok([0.0, 0.0]),
     }
 }
 
@@ -334,18 +364,18 @@ fn unpack_tc_lmap(raw: &[u8], lm: &VertexElement) -> [f32; 2] {
 /// (`unpack_normal` = `2 * v - 1`); `mu_model` (SHORT4 UV, tree instances)
 /// buffers use `unpack_bx4` = `4 * v - 2` (`deffer_tree_bump.vs:48`). Float
 /// declarations are already in model space.
-fn decode_normal(raw: &[u8], elem: &VertexElement, bx4: bool) -> Option<[f32; 3]> {
+fn decode_normal(raw: &[u8], elem: &VertexElement, bx4: bool) -> Result<[f32; 3], DecodeFailure> {
     if elem.type_ == 4 {
-        let c = decode_color(raw, elem)?;
+        let c = decode_color(raw, elem).ok_or(DecodeFailure::OutOfBounds)?;
         let (scale, bias) = if bx4 { (4.0, -2.0) } else { (2.0, -1.0) };
-        return Some([
+        return Ok([
             c[0] * scale + bias,
             c[1] * scale + bias,
             c[2] * scale + bias,
         ]);
     }
-    let v = decode_element(raw, elem)?;
-    Some([v[0], v[1], v[2]])
+    let v = decode_element_strict(raw, elem)?;
+    Ok([v[0], v[1], v[2]])
 }
 
 /// Alpha channel of a `TANGENT`/`BINORMAL` `D3DCOLOR` element (the fractional
@@ -361,77 +391,163 @@ fn color_alpha(raw: &[u8], elem: Option<&VertexElement>) -> f32 {
     .unwrap_or(0.0)
 }
 
-/// Decodes all vertex buffers of `level.geom` into the interleaved
-/// `pos(3) uv(2) normal(3) lm_uv(2)` layout (`WORLD_VERTEX_FLOATS` = 10
-/// floats / 40 bytes) used by the world pipeline.
-///
-/// Attribute decoding follows `xrRender_R2` / `r2/shared/common.h`:
-/// * base UV `TEXCOORD0`: `SHORT2`/`SHORT4` packed (`unpack_tc_base`), the
-///   fractional offsets come from the `TANGENT`/`BINORMAL` `D3DCOLOR` alpha;
-/// * normal `NORMAL`: `D3DCOLOR` packed `2 * v - 1` (`unpack_normal`);
-/// * lightmap UV `TEXCOORD1`: `SHORT2` packed `lmh / 32768`
-///   (`unpack_tc_lmap`); float declarations are copied as stored.
-fn decode_vertex_buffers(
-    geom: &LevelGeom,
+/// `D3DDECLTYPE_*` values [`decode_element_strict`] can decode.
+fn element_type_supported(type_: u8) -> bool {
+    matches!(type_, 0 | 1 | 2 | 3 | 6 | 8 | 9 | 11 | 12 | 14 | 15 | 16)
+}
+
+/// Declaration name of an element for diagnostics (`POSITION0`, `TEXCOORD1`).
+fn semantic_name(elem: &VertexElement) -> String {
+    format!("{}{}", elem.usage_name(), elem.usage_index)
+}
+
+/// Decodes one `level.geom` vertex buffer into `vertices` as a single atomic
+/// unit: `Ok(None)` for a buffer without a usable declaration / zero
+/// vertices, `Err(diagnostic)` for damaged data. The reserved vertex range is
+/// rolled back before either failure result is returned, so no partial
+/// buffer ever reaches the merged array.
+fn decode_one_vertex_buffer(
+    vb_id: usize,
+    level_name: &str,
+    vb: &GeomVertexBuffer,
     vertices: &mut Vec<f32>,
-    report: &mut Vec<String>,
-) -> Vec<Option<VbSlot>> {
-    let mut slots: Vec<Option<VbSlot>> = Vec::with_capacity(geom.vertex_buffers.len());
-    let mut skipped = 0u32;
-    let mut with_lm_uv = 0u32;
+) -> Result<Option<VbSlot>, String> {
     // Normals/uvs missing from a declaration fall back to these constants.
     const DEFAULT_NORMAL: [f32; 3] = [0.0, 1.0, 0.0];
-    for vb in &geom.vertex_buffers {
-        let stride = vb.vertex_size as usize;
-        let count = vb.vertex_count as usize;
-        let pos_e = element_at(vb, 0, 0);
-        let nrm_e = element_at(vb, 3, 0);
-        let tan_e = element_at(vb, 6, 0);
-        let bin_e = element_at(vb, 7, 0);
-        let uv_e = element_at(vb, 5, 0);
-        let lm_e = element_at(vb, 5, 1);
-        if lm_e.is_some() {
-            with_lm_uv += 1;
-        }
-        let Some(pos_e) = pos_e else {
-            skipped += 1;
-            slots.push(None);
-            continue;
+    let fail = |vertex: Option<usize>, semantic: &str, what: String| {
+        let place = match vertex {
+            Some(i) => format!("vertex {i} {semantic}"),
+            None => format!("declaration {semantic}"),
         };
-        if pos_e.stream != 0 || stride == 0 || vb.raw.len() < stride * count {
-            skipped += 1;
-            slots.push(None);
+        format!("vertex buffer #{vb_id} of level '{level_name}' rejected: {place} {what}")
+    };
+    let stride = vb.vertex_size as usize;
+    let count = vb.vertex_count as usize;
+    let pos_e = element_at(vb, 0, 0);
+    let nrm_e = element_at(vb, 3, 0);
+    let tan_e = element_at(vb, 6, 0);
+    let bin_e = element_at(vb, 7, 0);
+    let uv_e = element_at(vb, 5, 0);
+    let lm_e = element_at(vb, 5, 1);
+    // No POSITION, zero stride/vertices or an undecodable POSITION type:
+    // nothing this decoder can publish (declaration skip, not damage).
+    let Some(pos_e) = pos_e else {
+        return Ok(None);
+    };
+    if stride == 0 || count == 0 || !element_type_supported(pos_e.type_) {
+        return Ok(None);
+    }
+    // Every decoded element must fit into one vertex record.
+    for e in [Some(pos_e), nrm_e, uv_e, lm_e, tan_e, bin_e]
+        .into_iter()
+        .flatten()
+    {
+        let size = e.type_size() as usize;
+        // Unsupported declaration types are decoded with a default value
+        // (`decode_normal` / `unpack_tc_*`), so only readable elements need
+        // to fit into the record.
+        if size == 0 {
             continue;
         }
-        let base = (vertices.len() / WORLD_VERTEX_FLOATS) as u32;
-        // `mu_model` (SHORT4 TEXCOORD0) buffers pack normals as `unpack_bx4`
-        // (`4 * v - 2`); regular SHORT2 / float UV buffers use `unpack_normal`.
-        let bx4 = uv_e.map(|e| e.type_ == 7).unwrap_or(false);
-        vertices.resize(vertices.len() + count * WORLD_VERTEX_FLOATS, 0.0);
-        let mut written = 0u32;
+        if e.offset as usize + size > stride {
+            return Err(fail(
+                None,
+                &semantic_name(&e),
+                format!(
+                    "offset {} + size {size} exceeds the vertex stride {stride}",
+                    e.offset
+                ),
+            ));
+        }
+    }
+    // All `count` records must be present (checked arithmetic).
+    let Some(total) = stride.checked_mul(count) else {
+        return Err(fail(
+            None,
+            "record",
+            format!("{count} vertices x {stride} bytes overflows"),
+        ));
+    };
+    if vb.raw.len() < total {
+        return Err(fail(
+            None,
+            "record",
+            format!(
+                "short vertex data: {} bytes for {count} vertices x {stride} bytes = {total}",
+                vb.raw.len()
+            ),
+        ));
+    }
+    let base = (vertices.len() / WORLD_VERTEX_FLOATS) as u32;
+    let rollback = base as usize * WORLD_VERTEX_FLOATS;
+    vertices.resize(vertices.len() + count * WORLD_VERTEX_FLOATS, 0.0);
+    // `mu_model` (SHORT4 TEXCOORD0) buffers pack normals as `unpack_bx4`
+    // (`4 * v - 2`); regular SHORT2 / float UV buffers use `unpack_normal`.
+    let bx4 = uv_e.map(|e| e.type_ == 7).unwrap_or(false);
+    let result = (|| -> Result<(), String> {
         for i in 0..count {
             let raw = &vb.raw[i * stride..i * stride + stride];
-            let Some(pos) = decode_element(raw, &pos_e) else {
-                continue;
-            };
-            let nrm = nrm_e
-                .and_then(|e| decode_normal(raw, &e, bx4))
-                .unwrap_or(DEFAULT_NORMAL);
-            let (uv, lm_uv) = match (uv_e, lm_e) {
-                (Some(ue), Some(le)) => {
-                    let du = color_alpha(raw, tan_e.as_ref());
-                    let dv = color_alpha(raw, bin_e.as_ref());
-                    (unpack_tc_base(raw, &ue, du, dv), unpack_tc_lmap(raw, &le))
+            let pos = match decode_element_strict(raw, &pos_e) {
+                Ok(v) => v,
+                Err(DecodeFailure::NonFinite) => {
+                    return Err(fail(
+                        Some(i),
+                        &semantic_name(&pos_e),
+                        "decodes to a non-finite (NaN/Inf) value".to_string(),
+                    ));
                 }
-                (Some(ue), None) => {
-                    let du = color_alpha(raw, tan_e.as_ref());
-                    let dv = color_alpha(raw, bin_e.as_ref());
-                    (unpack_tc_base(raw, &ue, du, dv), [0.0, 0.0])
+                Err(kind) => {
+                    return Err(fail(
+                        Some(i),
+                        &semantic_name(&pos_e),
+                        format!("cannot be decoded from the vertex record ({kind:?})"),
+                    ));
                 }
-                (None, Some(le)) => ([0.0, 0.0], unpack_tc_lmap(raw, &le)),
-                (None, None) => ([0.0, 0.0], [0.0, 0.0]),
             };
-            let off = ((base + written) as usize) * WORLD_VERTEX_FLOATS;
+            let nrm = match nrm_e {
+                None => DEFAULT_NORMAL,
+                Some(e) => match decode_normal(raw, &e, bx4) {
+                    Ok(n) => n,
+                    // Unsupported normal declarations keep the default.
+                    Err(DecodeFailure::Unsupported) => DEFAULT_NORMAL,
+                    Err(kind) => {
+                        return Err(fail(
+                            Some(i),
+                            &semantic_name(&e),
+                            format!("decodes to a non-finite (NaN/Inf) value ({kind:?})"),
+                        ));
+                    }
+                },
+            };
+            let du = color_alpha(raw, tan_e.as_ref());
+            let dv = color_alpha(raw, bin_e.as_ref());
+            let uv = match uv_e {
+                None => [0.0, 0.0],
+                Some(e) => match unpack_tc_base(raw, &e, du, dv) {
+                    Ok(v) => v,
+                    Err(kind) => {
+                        return Err(fail(
+                            Some(i),
+                            &semantic_name(&e),
+                            format!("decodes to a non-finite (NaN/Inf) value ({kind:?})"),
+                        ));
+                    }
+                },
+            };
+            let lm_uv = match lm_e {
+                None => [0.0, 0.0],
+                Some(e) => match unpack_tc_lmap(raw, &e) {
+                    Ok(v) => v,
+                    Err(kind) => {
+                        return Err(fail(
+                            Some(i),
+                            &semantic_name(&e),
+                            format!("decodes to a non-finite (NaN/Inf) value ({kind:?})"),
+                        ));
+                    }
+                },
+            };
+            let off = (base as usize + i) * WORLD_VERTEX_FLOATS;
             let dst = &mut vertices[off..off + WORLD_VERTEX_FLOATS];
             dst[0] = pos[0];
             dst[1] = pos[1];
@@ -443,17 +559,68 @@ fn decode_vertex_buffers(
             dst[7] = nrm[2];
             dst[8] = lm_uv[0];
             dst[9] = lm_uv[1];
-            written += 1;
         }
-        if written == 0 {
-            skipped += 1;
-            slots.push(None);
-            continue;
+        Ok(())
+    })();
+    if let Err(msg) = result {
+        vertices.truncate(rollback);
+        return Err(msg);
+    }
+    Ok(Some(VbSlot {
+        base,
+        count: count as u32,
+    }))
+}
+
+/// Decodes all vertex buffers of `level.geom` into the interleaved
+/// `pos(3) uv(2) normal(3) lm_uv(2)` layout (`WORLD_VERTEX_FLOATS` = 10
+/// floats / 40 bytes) used by the world pipeline.
+///
+/// Attribute decoding follows `xrRender_R2` / `r2/shared/common.h`:
+/// * base UV `TEXCOORD0`: `SHORT2`/`SHORT4` packed (`unpack_tc_base`), the
+///   fractional offsets come from the `TANGENT`/`BINORMAL` `D3DCOLOR` alpha;
+/// * normal `NORMAL`: `D3DCOLOR` packed `2 * v - 1` (`unpack_normal`);
+/// * lightmap UV `TEXCOORD1`: `SHORT2` packed `lmh / 32768`
+///   (`unpack_tc_lmap`); float declarations are copied as stored.
+///
+/// Every vertex buffer is decoded atomically (plan 86 M1): a buffer with a
+/// damaged declaration/record or a non-finite (`NaN`/`Inf`) position, UV or
+/// normal is rejected as a whole — its vertex range is rolled back and its
+/// slot becomes `None`, so the merged array is never compacted under the
+/// original vertex indices: a triangle either reads its true vertices or
+/// belongs to a rejected buffer. `strict` turns the first rejection into a
+/// load error instead of a report line.
+fn decode_vertex_buffers(
+    level_name: &str,
+    geom: &LevelGeom,
+    strict: bool,
+    vertices: &mut Vec<f32>,
+    report: &mut Vec<String>,
+) -> Result<Vec<Option<VbSlot>>, String> {
+    let mut slots: Vec<Option<VbSlot>> = Vec::with_capacity(geom.vertex_buffers.len());
+    let mut skipped = 0u32;
+    let mut with_lm_uv = 0u32;
+    let mut rejected: Vec<String> = Vec::new();
+    for (vb_id, vb) in geom.vertex_buffers.iter().enumerate() {
+        if element_at(vb, 5, 1).is_some() {
+            with_lm_uv += 1;
         }
-        slots.push(Some(VbSlot {
-            base,
-            count: written,
-        }));
+        match decode_one_vertex_buffer(vb_id, level_name, vb, vertices) {
+            Ok(Some(slot)) => slots.push(Some(slot)),
+            Ok(None) => {
+                skipped += 1;
+                slots.push(None);
+            }
+            Err(msg) => {
+                if strict {
+                    return Err(format!(
+                        "{msg} (strict geometry mode: level '{level_name}' not loaded)"
+                    ));
+                }
+                rejected.push(msg);
+                slots.push(None);
+            }
+        }
     }
     if skipped > 0 {
         report.push(format!(
@@ -461,13 +628,30 @@ fn decode_vertex_buffers(
             geom.vertex_buffers.len()
         ));
     }
+    if !rejected.is_empty() {
+        report.push(format!(
+            "  vertex buffers rejected (damaged data, no vertices published): {} of {}",
+            rejected.len(),
+            geom.vertex_buffers.len()
+        ));
+        for msg in rejected.iter().take(8) {
+            report.push(format!("    {msg}"));
+        }
+        if rejected.len() > 8 {
+            report.push(format!(
+                "    ... and {} more rejected vertex buffers",
+                rejected.len() - 8
+            ));
+        }
+    }
     report.push(format!(
-        "  vertex decode: {} vertex buffers, {} with TEXCOORD1 (lightmap UV), layout pos(3) uv(2) normal(3) lm_uv(2) = {} floats",
+        "  vertex decode: {} vertex buffers, {} with TEXCOORD1 (lightmap UV), {} rejected, layout pos(3) uv(2) normal(3) lm_uv(2) = {} floats",
         geom.vertex_buffers.len(),
         with_lm_uv,
+        rejected.len(),
         WORLD_VERTEX_FLOATS
     ));
-    slots
+    Ok(slots)
 }
 
 /// Subtracts the already-covered `[start, end)` intervals and returns the
@@ -1385,7 +1569,14 @@ pub struct LoadOptions {
     pub draw_colliders: bool,
     /// Convert THM bump maps and specular weights of the materials
     /// (`--no-pbr` disables; default on).
+    /// Convert THM bump maps and specular weights of the materials
+    /// (`--no-pbr` disables; default on).
     pub pbr: bool,
+    /// Strict geometry (`--strict-geom`): a vertex buffer with damaged data
+    /// (short record, element outside its stride, non-finite vertex value)
+    /// fails the whole level load with an error instead of only being
+    /// rejected in the report (plan 86 M1).
+    pub strict_geometry: bool,
 }
 
 impl Default for LoadOptions {
@@ -1394,6 +1585,7 @@ impl Default for LoadOptions {
             statics: true,
             draw_colliders: false,
             pbr: true,
+            strict_geometry: false,
         }
     }
 }
@@ -1516,7 +1708,13 @@ pub fn load_with_options(
         Vec::with_capacity(geom.total_vertices() as usize * WORLD_VERTEX_FLOATS);
     let slots = {
         let _z = gwe_profiler::zone!("assets/load_level/convert/vertices");
-        decode_vertex_buffers(&geom, &mut vertices, &mut report)
+        decode_vertex_buffers(
+            &level_name,
+            &geom,
+            opts.strict_geometry,
+            &mut vertices,
+            &mut report,
+        )?
     };
     let decode_ms = t3.elapsed().as_secs_f64() * 1000.0;
 
@@ -2606,6 +2804,81 @@ mod tests {
     }
 
     #[test]
+    fn dec3n_decodes_three_signed_10_bit_fields() {
+        let dec = |word: u32| {
+            let raw = word.to_le_bytes();
+            let v = decode_element(&raw, &elem(14, 0)).expect("DEC3N decodes");
+            [v[0], v[1], v[2]]
+        };
+        let field = |v: i32| (v as u32) & 0x3ff;
+        let pack = |x: i32, y: i32, z: i32| field(x) | (field(y) << 10) | (field(z) << 20);
+        let close = |got: [f32; 3], want: [f32; 3]| {
+            for i in 0..3 {
+                assert!(
+                    (got[i] - want[i]).abs() < 1e-6,
+                    "component {i}: {} vs {}",
+                    got[i],
+                    want[i]
+                );
+            }
+        };
+        // Zero and the two ignored top bits.
+        close(dec(0), [0.0, 0.0, 0.0]);
+        close(dec(0xc000_0000), [0.0, 0.0, 0.0]);
+        // Each field independently: 0, ±1, ±511 and the negative boundary
+        // -512, which saturates to -1.0.
+        for (v, want) in [
+            (0, 0.0f32),
+            (1, 1.0 / 511.0),
+            (-1, -1.0 / 511.0),
+            (511, 1.0),
+            (-511, -1.0),
+            (-512, -1.0),
+        ] {
+            close(dec(pack(v, 0, 0)), [want, 0.0, 0.0]);
+            close(dec(pack(0, v, 0)), [0.0, want, 0.0]);
+            close(dec(pack(0, 0, v)), [0.0, 0.0, want]);
+            // Bits 30..31 never leak into the fields.
+            close(dec(pack(v, 0, 0) | 0xc000_0000), [want, 0.0, 0.0]);
+        }
+        // Every single bit of the 32-bit word.
+        for shift in 0..32u32 {
+            let got = dec(1u32 << shift);
+            for (c, g) in got.iter().enumerate() {
+                let in_field = shift >= c as u32 * 10 && shift < c as u32 * 10 + 10;
+                assert!(
+                    in_field || *g == 0.0,
+                    "bit {shift} leaked into component {c}: {g}"
+                );
+            }
+            if shift < 30 {
+                let component = (shift / 10) as usize;
+                let k = shift % 10;
+                // Bit 9 of a field is the sign bit (-512) and saturates to -1.
+                let want = if k == 9 {
+                    -1.0
+                } else {
+                    (1u32 << k) as f32 / 511.0
+                };
+                assert!(
+                    (got[component] - want).abs() < 1e-6,
+                    "bit {shift}: component {component} {} vs {want}",
+                    got[component]
+                );
+            }
+        }
+        // Regression words of the old 11:11:10 decoder: `0x800` used to decode
+        // exactly like `0` (it is bit 1 of Y -> 2/511) and `0x3ff` used to
+        // give X = 2.0019 (it is X = -1/511, the old X field took 11 bits).
+        close(dec(0x800), [0.0, 2.0 / 511.0, 0.0]);
+        close(dec(0x3ff), [-1.0 / 511.0, 0.0, 0.0]);
+        // Mixed words.
+        close(dec(pack(-512, 511, 1)), [-1.0, 1.0, 1.0 / 511.0]);
+        close(dec(pack(-1, -512, 511) | 0xc000_0000), [-1.0 / 511.0, -1.0, 1.0]);
+        close(dec(pack(511, -1, -512)), [1.0, -1.0 / 511.0, -1.0]);
+    }
+
+    #[test]
     fn interval_subtraction() {
         assert_eq!(subtract_intervals(&[], 3, 12), vec![(3, 12)]);
         assert_eq!(subtract_intervals(&[(0, 6)], 3, 12), vec![(6, 12)]);
@@ -3141,7 +3414,8 @@ mod tests {
         };
         let mut vertices = Vec::new();
         let mut report = Vec::new();
-        let slots = decode_vertex_buffers(&geom, &mut vertices, &mut report);
+        let slots = decode_vertex_buffers("test", &geom, false, &mut vertices, &mut report)
+            .expect("valid buffer decodes");
         assert_eq!(slots.len(), 1);
         assert!(slots[0].is_some());
         assert_eq!(vertices.len(), WORLD_VERTEX_FLOATS);
@@ -3167,7 +3441,9 @@ mod tests {
         let mut geom2 = geom.clone();
         geom2.vertex_buffers[0].decl.pop();
         let mut vertices2 = Vec::new();
-        let slots2 = decode_vertex_buffers(&geom2, &mut vertices2, &mut Vec::new());
+        let slots2 =
+            decode_vertex_buffers("test", &geom2, false, &mut vertices2, &mut Vec::new())
+                .expect("valid buffer decodes");
         assert!(slots2[0].is_some());
         assert_eq!(&vertices2[8..10], &[0.0, 0.0]);
     }
@@ -3209,7 +3485,8 @@ mod tests {
             ..Default::default()
         };
         let mut vertices = Vec::new();
-        let slots = decode_vertex_buffers(&geom, &mut vertices, &mut Vec::new());
+        let slots = decode_vertex_buffers("test", &geom, false, &mut vertices, &mut Vec::new())
+            .expect("valid buffer decodes");
         assert!(slots[0].is_some());
         assert_eq!(vertices.len(), WORLD_VERTEX_FLOATS);
         assert_eq!(&vertices[0..3], &[1.5, 2.5, 3.5]);
@@ -3747,5 +4024,422 @@ mod tests {
         eprintln!("factory: {trees} tree visuals | {line}");
         assert!(line.contains(" 0 without usable transform"), "{line}");
         assert!(line.contains(" 0 bbox mismatches"), "{line}");
+    }
+
+    // --- Plan 86 M1: vertex buffer decoder robustness ----------------------
+
+    /// FLOAT3 position @0 + FLOAT2 UV @12 + FLOAT3 normal @20 = 32 B records.
+    fn float_vb_decl() -> Vec<VertexElement> {
+        vec![
+            test_elem(0, 2, 0, 0),  // POSITION FLOAT3
+            test_elem(12, 1, 5, 0), // TEXCOORD0 FLOAT2
+            test_elem(20, 2, 3, 0), // NORMAL FLOAT3
+        ]
+    }
+
+    type FloatVertex = ([f32; 3], [f32; 2], [f32; 3]);
+
+    fn sample_vertex(i: usize) -> FloatVertex {
+        let f = i as f32;
+        (
+            [f, f * 2.0 + 1.0, f * f + 0.5],
+            [f * 0.25 + 0.5, f * 0.5 + 0.125],
+            [f * 0.125 - 1.0, 1.0, 0.5 - f * 0.0625],
+        )
+    }
+
+    fn float_vb(vertices: &[FloatVertex]) -> GeomVertexBuffer {
+        let mut raw = Vec::with_capacity(vertices.len() * 32);
+        for (p, uv, n) in vertices {
+            for v in [p[0], p[1], p[2], uv[0], uv[1], n[0], n[1], n[2]] {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        GeomVertexBuffer {
+            decl: float_vb_decl(),
+            vertex_count: vertices.len() as u32,
+            vertex_size: 32,
+            raw,
+        }
+    }
+
+    fn expected_floats(v: &FloatVertex) -> [f32; 10] {
+        [
+            v.0[0], v.0[1], v.0[2], v.1[0], v.1[1], v.2[0], v.2[1], v.2[2], 0.0, 0.0,
+        ]
+    }
+
+    /// Overwrites one float component of vertex `index` in the raw record.
+    fn corrupt_vertex(vb: &mut GeomVertexBuffer, index: usize, byte_offset: usize, value: f32) {
+        let at = index * vb.vertex_size as usize + byte_offset;
+        vb.raw[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn damaged_vertex_buffer_is_rejected_atomically_with_diagnostics() {
+        let clean: Vec<FloatVertex> = (0..5).map(sample_vertex).collect();
+        // (semantic label, byte offset of the corrupted component).
+        let fields = [("POSITION0", 4usize), ("TEXCOORD0", 12), ("NORMAL0", 28)];
+        for (label, byte_off) in fields {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                // First, middle and last vertex of the buffer.
+                for index in [0usize, 2, 4] {
+                    let mut vb = float_vb(&clean);
+                    corrupt_vertex(&mut vb, index, byte_off, bad);
+                    let geom = LevelGeom {
+                        vertex_buffers: vec![float_vb(&clean), vb],
+                        ..Default::default()
+                    };
+                    // Lenient mode: the clean buffer is published untouched,
+                    // the damaged one is rolled back to a `None` slot.
+                    let mut vertices = Vec::new();
+                    let mut report = Vec::new();
+                    let slots =
+                        decode_vertex_buffers("factory", &geom, false, &mut vertices, &mut report)
+                            .expect("lenient mode keeps loading");
+                    assert_eq!(slots.len(), 2);
+                    let keep = slots[0].expect("clean buffer");
+                    assert_eq!((keep.base, keep.count), (0, 5));
+                    assert!(
+                        slots[1].is_none(),
+                        "{label}@{index} {bad}: damaged buffer must be rejected"
+                    );
+                    assert_eq!(
+                        vertices.len(),
+                        5 * WORLD_VERTEX_FLOATS,
+                        "no vertex of the damaged buffer is published"
+                    );
+                    for (i, want) in clean.iter().enumerate() {
+                        let got =
+                            &vertices[i * WORLD_VERTEX_FLOATS..(i + 1) * WORLD_VERTEX_FLOATS];
+                        assert_eq!(got, &expected_floats(want), "clean vertex {i} changed");
+                    }
+                    // The diagnostic names buffer, vertex, semantic and level.
+                    let line = report
+                        .iter()
+                        .find(|l| l.contains("vertex buffer #1"))
+                        .unwrap_or_else(|| panic!("no diagnostic line: {report:?}"));
+                    assert!(line.contains("level 'factory'"), "{line}");
+                    assert!(
+                        line.contains(&format!("vertex {index} {label}")),
+                        "{line}"
+                    );
+                    assert!(line.contains("non-finite"), "{line}");
+                    assert!(report.iter().any(|l| l.contains("vertex buffers rejected")));
+                    // Strict mode turns the same rejection into a load error.
+                    let mut vertices = Vec::new();
+                    let mut report = Vec::new();
+                    let err =
+                        decode_vertex_buffers("factory", &geom, true, &mut vertices, &mut report)
+                            .expect_err("strict mode rejects the level");
+                    assert!(err.contains("vertex buffer #1"), "{err}");
+                    assert!(err.contains("level 'factory'"), "{err}");
+                    assert!(
+                        err.contains(&format!("vertex {index} {label}")),
+                        "{err}"
+                    );
+                    assert_eq!(
+                        vertices.len(),
+                        5 * WORLD_VERTEX_FLOATS,
+                        "the rejected buffer left no partial vertices behind"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_and_misaligned_vertex_records_are_rejected() {
+        let clean: Vec<FloatVertex> = (0..3).map(sample_vertex).collect();
+        // (a) Short record: four vertices declared, only three records present.
+        let mut short = float_vb(&(0..4).map(sample_vertex).collect::<Vec<_>>());
+        short.raw.truncate(3 * 32);
+        let geom = LevelGeom {
+            vertex_buffers: vec![float_vb(&clean), short],
+            ..Default::default()
+        };
+        let mut vertices = Vec::new();
+        let mut report = Vec::new();
+        let slots = decode_vertex_buffers("labx8", &geom, false, &mut vertices, &mut report)
+            .expect("lenient mode keeps loading");
+        assert!(slots[0].is_some());
+        assert!(slots[1].is_none(), "short record must be rejected");
+        assert_eq!(
+            vertices.len(),
+            3 * WORLD_VERTEX_FLOATS,
+            "no partial buffer published, base stays contiguous"
+        );
+        let line = report
+            .iter()
+            .find(|l| l.contains("vertex buffer #1"))
+            .unwrap_or_else(|| panic!("no diagnostic line: {report:?}"));
+        assert!(line.contains("level 'labx8'"), "{line}");
+        assert!(line.contains("short vertex data"), "{line}");
+        let err = decode_vertex_buffers("labx8", &geom, true, &mut Vec::new(), &mut Vec::new())
+            .expect_err("strict mode rejects the level");
+        assert!(err.contains("short vertex data"), "{err}");
+        assert!(err.contains("level 'labx8'"), "{err}");
+
+        // (b) Declaration element past the end of the record: stride 32 but
+        // TEXCOORD0 FLOAT2 moved to offset 28..36.
+        let mut misaligned = float_vb(&clean);
+        misaligned.decl[1] = test_elem(28, 1, 5, 0);
+        let geom = LevelGeom {
+            vertex_buffers: vec![float_vb(&clean), misaligned],
+            ..Default::default()
+        };
+        let mut vertices = Vec::new();
+        let mut report = Vec::new();
+        let slots = decode_vertex_buffers("fake_start", &geom, false, &mut vertices, &mut report)
+            .expect("lenient mode keeps loading");
+        assert!(slots[0].is_some());
+        assert!(slots[1].is_none(), "element outside the stride must be rejected");
+        assert_eq!(vertices.len(), 3 * WORLD_VERTEX_FLOATS);
+        let line = report
+            .iter()
+            .find(|l| l.contains("vertex buffer #1"))
+            .unwrap_or_else(|| panic!("no diagnostic line: {report:?}"));
+        assert!(line.contains("TEXCOORD0"), "{line}");
+        assert!(line.contains("exceeds the vertex stride 32"), "{line}");
+        assert!(line.contains("level 'fake_start'"), "{line}");
+        let err =
+            decode_vertex_buffers("fake_start", &geom, true, &mut Vec::new(), &mut Vec::new())
+                .expect_err("strict mode rejects the level");
+        assert!(err.contains("TEXCOORD0"), "{err}");
+        assert!(err.contains("level 'fake_start'"), "{err}");
+
+        // (c) Two clean buffers: the second one starts at a nonzero base and
+        // both decode to their exact attributes.
+        let geom = LevelGeom {
+            vertex_buffers: vec![float_vb(&clean), float_vb(&clean)],
+            ..Default::default()
+        };
+        let mut vertices = Vec::new();
+        let slots = decode_vertex_buffers("factory", &geom, false, &mut vertices, &mut Vec::new())
+            .expect("clean buffers decode");
+        let first = slots[0].expect("first buffer");
+        let second = slots[1].expect("second buffer");
+        assert_eq!((first.base, first.count), (0, 3));
+        assert_eq!((second.base, second.count), (3, 3), "nonzero base");
+        assert_eq!(vertices.len(), 6 * WORLD_VERTEX_FLOATS);
+        for (i, want) in clean.iter().chain(clean.iter()).enumerate() {
+            let got = &vertices[i * WORLD_VERTEX_FLOATS..(i + 1) * WORLD_VERTEX_FLOATS];
+            assert_eq!(got, &expected_floats(want), "vertex {i}");
+        }
+
+        // (d) An element with an unsupported declaration type is decoded
+        // with its default value — it is not damaged data.
+        let mut unknown_uv = float_vb(&clean);
+        unknown_uv.decl[1] = test_elem(28, 99, 5, 0);
+        let geom = LevelGeom {
+            vertex_buffers: vec![unknown_uv],
+            ..Default::default()
+        };
+        let mut vertices = Vec::new();
+        let slots = decode_vertex_buffers("factory", &geom, false, &mut vertices, &mut Vec::new())
+            .expect("unsupported declaration type is not damage");
+        assert!(slots[0].is_some());
+        assert_eq!(vertices.len(), 3 * WORLD_VERTEX_FLOATS);
+        for (i, v) in clean.iter().enumerate() {
+            let got = &vertices[i * WORLD_VERTEX_FLOATS..(i + 1) * WORLD_VERTEX_FLOATS];
+            let want = [
+                v.0[0], v.0[1], v.0[2], 0.0, 0.0, v.2[0], v.2[1], v.2[2], 0.0, 0.0,
+            ];
+            assert_eq!(got, &want, "unsupported UV declaration keeps the zero default");
+        }
+    }
+
+    #[test]
+    fn surviving_triangles_keep_attributes_and_bounds_after_rejection() {
+        // VB0: 6 clean vertices; VB1: the same with vertex 3 = NaN.
+        // Each index buffer holds the triangles [0,1,2] and [3,4,5]; visual 0
+        // draws VB0/IB0, visual 1 draws the damaged VB1/IB1.
+        let clean: Vec<FloatVertex> = (0..6).map(sample_vertex).collect();
+        let mut bad_vb = float_vb(&clean);
+        corrupt_vertex(&mut bad_vb, 3, 0, f32::NAN);
+        let tris: Vec<[u16; 3]> = vec![[0, 1, 2], [3, 4, 5]];
+        let ib_raw: Vec<u8> = tris.iter().flatten().flat_map(|i| i.to_le_bytes()).collect();
+        let ib = gwe_assets_xray::GeomIndexBuffer {
+            index_count: 6,
+            raw: ib_raw,
+        };
+        let geom = LevelGeom {
+            vertex_buffers: vec![float_vb(&clean), bad_vb],
+            index_buffers: vec![ib.clone(), ib],
+            ..Default::default()
+        };
+        let mut vertices = Vec::new();
+        let mut report = Vec::new();
+        let slots = decode_vertex_buffers("factory", &geom, false, &mut vertices, &mut report)
+            .expect("lenient mode keeps loading");
+        assert!(slots[0].is_some());
+        assert!(slots[1].is_none());
+        let mut visuals = vec![test_visual(1, 0, 3), test_visual(2, 3, 3)];
+        visuals[1].container.as_mut().unwrap().vertex.id = 1;
+        let level = LevelFile {
+            shader_entries: test_shader_entries(),
+            visuals,
+            ..Default::default()
+        };
+        let mut report = Vec::new();
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        assert_eq!(build.stats.emitted_indices, 3, "only the clean visual emits");
+        assert_eq!(
+            build.stats.invalid, 1,
+            "the damaged visual is rejected, not remapped"
+        );
+        let bucket: Vec<u32> = build.buckets.values().flatten().copied().collect();
+        assert_eq!(bucket, vec![0, 1, 2]);
+        // The surviving triangle reads its true vertices: full attribute set.
+        for &vi in &bucket {
+            let i = vi as usize;
+            let got = &vertices[i * WORLD_VERTEX_FLOATS..(i + 1) * WORLD_VERTEX_FLOATS];
+            assert_eq!(got, &expected_floats(&clean[i]), "vertex {vi}");
+        }
+        // AABB of the surviving triangle equals the expected box.
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for &vi in &bucket {
+            let p = clean[vi as usize].0;
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let mut got_lo = [f32::INFINITY; 3];
+        let mut got_hi = [f32::NEG_INFINITY; 3];
+        for &vi in &bucket {
+            let base = vi as usize * WORLD_VERTEX_FLOATS;
+            for k in 0..3 {
+                got_lo[k] = got_lo[k].min(vertices[base + k]);
+                got_hi[k] = got_hi[k].max(vertices[base + k]);
+            }
+        }
+        assert_eq!(got_lo, lo);
+        assert_eq!(got_hi, hi);
+        assert_eq!(lo, [0.0, 1.0, 0.5]);
+        assert_eq!(hi, [2.0, 5.0, 4.5]);
+        assert!(vertices.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn a_shared_vertex_between_two_visuals_is_never_remapped() {
+        // One 4-vertex VB and one IB with triangles [0,1,2] and [1,2,3]:
+        // vertices 1 and 2 are shared by both visuals.
+        let clean: Vec<FloatVertex> = (0..4).map(sample_vertex).collect();
+        let tris: Vec<[u16; 3]> = vec![[0, 1, 2], [1, 2, 3]];
+        let ib_raw: Vec<u8> = tris.iter().flatten().flat_map(|i| i.to_le_bytes()).collect();
+        let ib = gwe_assets_xray::GeomIndexBuffer {
+            index_count: 6,
+            raw: ib_raw,
+        };
+        let visuals = || {
+            let mut v = vec![test_visual(1, 0, 3), test_visual(1, 3, 3)];
+            for vi in &mut v {
+                vi.container.as_mut().unwrap().vertex.count = 4;
+            }
+            v
+        };
+        let level = LevelFile {
+            shader_entries: test_shader_entries(),
+            visuals: visuals(),
+            ..Default::default()
+        };
+        // Clean buffer: both visuals emit and read the shared vertices as is.
+        let geom = LevelGeom {
+            vertex_buffers: vec![float_vb(&clean)],
+            index_buffers: vec![ib.clone()],
+            ..Default::default()
+        };
+        let mut vertices = Vec::new();
+        let slots = decode_vertex_buffers("factory", &geom, false, &mut vertices, &mut Vec::new())
+            .expect("clean buffer decodes");
+        let mut report = Vec::new();
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        assert_eq!(build.stats.emitted_indices, 6);
+        assert_eq!(build.stats.invalid, 0);
+        let bucket: Vec<u32> = build.buckets.values().flatten().copied().collect();
+        assert_eq!(bucket, vec![0, 1, 2, 1, 2, 3]);
+        for (i, want) in clean.iter().enumerate() {
+            let got = &vertices[i * WORLD_VERTEX_FLOATS..(i + 1) * WORLD_VERTEX_FLOATS];
+            assert_eq!(got, &expected_floats(want), "vertex {i}");
+        }
+        // Shared vertex 1 = +Inf: the whole buffer is rejected, neither
+        // visual emits a triangle and no shifted vertex is left behind.
+        let mut bad_vb = float_vb(&clean);
+        corrupt_vertex(&mut bad_vb, 1, 4, f32::INFINITY);
+        let geom = LevelGeom {
+            vertex_buffers: vec![bad_vb],
+            index_buffers: vec![ib],
+            ..Default::default()
+        };
+        let mut vertices = Vec::new();
+        let mut report = Vec::new();
+        let slots = decode_vertex_buffers("factory", &geom, false, &mut vertices, &mut report)
+            .expect("lenient mode keeps loading");
+        assert!(slots[0].is_none());
+        assert!(vertices.is_empty(), "rejected buffer leaves no vertices");
+        let line = report
+            .iter()
+            .find(|l| l.contains("vertex buffer #0"))
+            .unwrap_or_else(|| panic!("no diagnostic line: {report:?}"));
+        assert!(line.contains("level 'factory'"), "{line}");
+        assert!(line.contains("vertex 1 POSITION0"), "{line}");
+        let mut report = Vec::new();
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        assert_eq!(build.stats.emitted_indices, 0);
+        assert_eq!(
+            build.stats.invalid, 2,
+            "both visuals sharing the damaged buffer are invalid"
+        );
+        assert!(build.buckets.values().all(|b| b.is_empty()));
+    }
+
+    /// Real shipped levels decode every vertex buffer cleanly: strict
+    /// geometry mode accepts all of them and no vertex is non-finite
+    /// (plan 86 M1). Skipped without game data.
+    #[test]
+    fn real_level_vertex_buffers_decode_cleanly() {
+        const ROOT: &str = r"D:\Games\GlobalWarRust";
+        let mut checked = 0;
+        for name in ["factory", "fake_start", "labx8"] {
+            let path = std::path::Path::new(ROOT)
+                .join("gamedata")
+                .join("levels")
+                .join(name)
+                .join("level.geom");
+            let Ok(bytes) = std::fs::read(&path) else {
+                eprintln!("skip: {} is not present", path.display());
+                continue;
+            };
+            let geom = LevelGeom::parse(&bytes)
+                .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+            let mut vertices = Vec::new();
+            let mut report = Vec::new();
+            let slots = decode_vertex_buffers(name, &geom, true, &mut vertices, &mut report)
+                .unwrap_or_else(|e| {
+                    panic!("{name}: strict geometry rejected a shipped level: {e}")
+                });
+            assert_eq!(slots.len(), geom.vertex_buffers.len());
+            assert_eq!(vertices.len() % WORLD_VERTEX_FLOATS, 0);
+            assert!(
+                vertices.iter().all(|v| v.is_finite()),
+                "{name}: non-finite vertex published"
+            );
+            let decoded: u32 = slots.iter().flatten().map(|s| s.count).sum();
+            let declared: u64 = geom
+                .vertex_buffers
+                .iter()
+                .map(|b| b.vertex_count as u64)
+                .sum();
+            eprintln!(
+                "{name}: {} buffers, {} declared vertices, {decoded} decoded",
+                slots.len(),
+                declared
+            );
+            assert!(decoded > 0, "{name}: no vertex decoded");
+            checked += 1;
+        }
+        assert!(checked > 0, "no real level.geom found under {ROOT}");
     }
 }
