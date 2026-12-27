@@ -878,6 +878,9 @@ pub struct PlayerController {
     /// Feet position before the last [`Self::apply`] step: the render camera
     /// interpolates between this and [`Player::position`].
     pub prev_position: Vec3,
+    // Completed locomotion cycles at the start and end of the last physics tick.
+    // These are presentation state only and never enter a save or a packet.
+    pub(crate) gait_cycles: [f64; 2],
     /// Remaining jump buffer time (s): a jump pressed while airborne (or while
     /// the grounded flag flickered) fires on the first grounded tick.
     jump_buffer: f32,
@@ -903,6 +906,7 @@ impl PlayerController {
             },
             cfg,
             prev_position: spawn_feet,
+            gait_cycles: [0.0; 2],
             jump_buffer: 0.0,
             edge_grace: 0.0,
         }
@@ -936,6 +940,12 @@ impl PlayerController {
         self.prev_position.lerp(self.player.position, a)
             + Vec3::new(0.0, self.cfg.eye_height, 0.0)
     }
+    /// Interpolated locomotion progress. Each full cycle has two foot contacts.
+    pub fn gait_cycles_at(&self, alpha: f32) -> f64 {
+        let [before, after] = self.gait_cycles;
+        before + (after - before) * f64::from(alpha.clamp(0.0, 1.0))
+    }
+
     /// Turns the view (yaw) toward a world point at eye level, clearing pitch.
     pub fn face_point(&mut self, target: Vec3) {
         let d = target - self.eye();
@@ -1387,6 +1397,22 @@ impl PlayerController {
             let applied = (outcome.position - before_center) / dt;
             self.player.horizontal_velocity = horizontal_part(applied);
         }
+        let after = self.gait_cycles[1];
+        self.gait_cycles[0] = after;
+        if was_grounded && outcome.grounded && !jumped && adv > 0.15 * dt {
+            // Credit only the part of the confirmed travel along the motor's
+            // intended motion, capped at its requested distance. Air travel,
+            // passive movement and position changes outside this tick add no steps.
+            let travel = horizontal_part(self.player.position - self.prev_position)
+                .dot(dir)
+                .clamp(0.0, adv);
+            let speed = adv / dt;
+            // Two contacts per cycle: around 2/s at walk speed, with a
+            // gradual cadence increase through running and sprinting.
+            let walk = self.cfg.walk_speed.max(0.25);
+            let stride = (walk + 0.30 * (speed - walk).max(0.0)).max(speed / 1.75);
+            self.gait_cycles[1] = after + f64::from(travel / stride);
+        }
         Ok(outcome)
     }
 
@@ -1396,6 +1422,7 @@ impl PlayerController {
     pub fn reset_to(&mut self, feet: Vec3, yaw: f32, pitch: f32) {
         self.player.position = feet;
         self.prev_position = feet;
+        self.gait_cycles = [0.0; 2];
         self.player.velocity = Vec3::ZERO;
         self.player.horizontal_velocity = Vec3::ZERO;
         self.player.grounded = false;
@@ -3208,6 +3235,41 @@ mod tests {
     }
 
     #[test]
+    fn gait_samples_only_ground_travel_and_interpolates_the_last_tick() {
+        let cfg = PlayerConfig::default();
+        let (mut ctrl, mut phys) = settled_controller(cfg);
+        let mut input = PlayerInput { forward: 1.0, ..Default::default() };
+        let dt = 1.0 / 60.0;
+        for _ in 0..60 {
+            ctrl.apply(&input, dt, &mut phys).unwrap();
+        }
+        let start = ctrl.gait_cycles_at(0.0);
+        let end = ctrl.gait_cycles_at(1.0);
+        assert!(end > start);
+        assert!((end - f64::from(ctrl.distance_from_spawn() / cfg.walk_speed)).abs() < 1e-5);
+        assert_eq!(ctrl.gait_cycles_at(0.5), 0.5 * (start + end));
+
+        input.jump = true;
+        ctrl.apply(&input, dt, &mut phys).unwrap();
+        assert!(!ctrl.player.grounded);
+        input.jump = false;
+        for _ in 0..120 {
+            if ctrl.player.grounded {
+                break;
+            }
+            ctrl.apply(&input, dt, &mut phys).unwrap();
+            assert_eq!(ctrl.gait_cycles_at(1.0), end);
+        }
+        assert!(ctrl.player.grounded);
+        ctrl.apply(&input, dt, &mut phys).unwrap();
+        assert!(ctrl.gait_cycles_at(1.0) > end);
+
+        ctrl.reset_to(Vec3::splat(30.0), 0.0, 0.0);
+        assert_eq!(ctrl.gait_cycles_at(0.0), 0.0);
+        assert_eq!(ctrl.gait_cycles_at(1.0), 0.0);
+    }
+
+    #[test]
     fn walks_forward_and_strafes_relative_to_yaw() {
         let cfg = PlayerConfig::default();
         let dt = 1.0 / 60.0;
@@ -4391,10 +4453,15 @@ jump_speed = 1\n";
                 approx(moved, expected, 0.16),
                 "{name}: moved {moved:.3} m in 2 s ({steps} steps, expected {expected:.3} m)"
             );
-            moved_by_pattern.push((name, moved, steps));
+            moved_by_pattern.push((name, moved, steps, ctrl.gait_cycles_at(1.0)));
         }
-        let (_n0, first, _) = moved_by_pattern[0];
-        for (name, moved, steps) in &moved_by_pattern {
+        let (_n0, first, first_steps, first_cycles) = moved_by_pattern[0];
+        for (name, moved, steps, cycles) in &moved_by_pattern {
+            if *steps == first_steps {
+                assert_eq!(*cycles, first_cycles);
+                assert_eq!((cycles * 2.0) as u64, (first_cycles * 2.0) as u64);
+            }
+            assert!((cycles - f64::from(*moved / cfg.walk_speed)).abs() < 1e-5);
             assert!(
                 (moved - first).abs() < 0.16,
                 "{name}: {moved:.3} m vs 60 FPS {first:.3} m ({steps} steps)"

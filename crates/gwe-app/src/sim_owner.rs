@@ -207,7 +207,7 @@ impl Output {
         state: Option<gwe_sound::PlayerState>,
     ) {
         if let (Some(a), Some(snapshot)) = (audio.as_deref_mut(), self.sound.take()) {
-            a.frame(0., false, state, Some((snapshot, &self.shots)));
+            a.present(state, None, Some((snapshot, &self.shots)));
         }
         self.effects.play(renderer, audio, 0.);
         self.effects.account(weapon);
@@ -298,6 +298,7 @@ impl World {
             weapon_visual: self.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame),
             body: pl.map(|p| body_app::BodyInput {
                 feet: p.controller.player.position,
+                gait_cycles: p.controller.gait_cycles_at(1.0),
                 ..body_app::BodyInput::from_player(p, false)
             }),
             eye: pl.map(|p| p.controller.interpolated_eye(1.) + p.view_offset()),

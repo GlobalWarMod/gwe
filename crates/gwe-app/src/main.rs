@@ -6508,12 +6508,15 @@ fn run_windowed(
                     if let Some(aud) = audio_for_handler.borrow_mut().as_mut() {
                         let pl_state = st.player.as_ref().map(audio_app::player_state)
                             .or_else(|| st.owner.as_ref().and_then(|o| o.frame.listener));
+                        let gait_cycles = st.player.as_ref()
+                            .map(|p| p.controller.gait_cycles_at(p.alpha()))
+                            .or_else(|| st.owner.as_ref().and_then(|o| o.frame.body).map(|body| body.gait_cycles));
                         let sim_shots = if let Some(o) = st.owner.as_mut() {
                             o.sounds()
                         } else {
                             st.sim_shots.as_mut().and_then(|shots| shots.take(st.world_views.epoch()))
                         };
-                        aud.frame(dt, paused, pl_state, sim_shots);
+                        aud.frame(paused, pl_state, gait_cycles, sim_shots);
                     }
                     if let Some(screen) = st.ui.as_mut() {
                         if let Err(e) = screen.ensure_size(&mut st.renderer) {
@@ -6647,7 +6650,12 @@ fn run_windowed(
                         let movement = st.player.as_ref()
                             .map(|player| viewmodel_app::GripMovement::from_player(player, sprint))
                             .or_else(|| st.owner.as_ref().and_then(|o| o.frame.body).map(|body| {
-                                viewmodel_app::GripMovement { speed: body.speed, grounded: body.grounded, sprint }
+                                viewmodel_app::GripMovement {
+                                    speed: body.speed,
+                                    phase: body.gait_cycles.fract() as f32,
+                                    grounded: body.grounded,
+                                    sprint,
+                                }
                             }))
                             .unwrap_or_default();
                         let visual = st.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame)
@@ -6674,7 +6682,7 @@ fn run_windowed(
                             .map(|pl| body_app::BodyInput::from_player(pl, crouch))
                             .or_else(|| st.owner.as_ref().and_then(|o| o.frame.body)
                                 .map(|body| body_app::BodyInput { crouch, ..body }));
-                        b.update(&mut st.renderer, input.as_ref(), dt);
+                        b.update(&mut st.renderer, input.as_ref(), if paused { 0.0 } else { dt });
                     }
                     // Plan 62 M1: phase clocks (metrics only); the single
                     // attempt object is completed after the pacer wait (or on

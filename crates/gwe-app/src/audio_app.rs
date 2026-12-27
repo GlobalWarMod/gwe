@@ -92,10 +92,26 @@ pub fn player_state(player: &PlayerSystem) -> PlayerState {
     }
 }
 
+#[derive(Default)]
+struct FootstepCursor {
+    contact: Option<u64>,
+}
+
+impl FootstepCursor {
+    fn crossed(&mut self, gait_cycles: Option<f64>, paused: bool) -> bool {
+        let contact = gait_cycles.map(|cycles| (cycles * 2.0) as u64);
+        let previous = std::mem::replace(&mut self.contact, contact);
+        // A late frame consumes the newest contact once. Entering a level,
+        // rewinding prediction or unpausing must not replay old voices.
+        !paused && previous.zip(contact).is_some_and(|(before, after)| before < after)
+    }
+}
+
 /// Running sound of the app: engine + bank + director.
 pub struct AudioApp {
     director: SoundDirector,
     listener: ListenerPose,
+    footstep_cursor: FootstepCursor,
     /// Chosen role -> file lines (logged at start, repeated in the summary).
     role_lines: Vec<String>,
     fallback: bool,
@@ -222,6 +238,7 @@ impl AudioApp {
         Some(Self {
             director,
             listener: ListenerPose::default(),
+            footstep_cursor: FootstepCursor::default(),
             role_lines,
             fallback,
             device_name: device.name.clone(),
@@ -236,18 +253,27 @@ impl AudioApp {
     /// explicit shooter position in this delivery.
     pub fn frame(
         &mut self,
-        dt: f32,
         paused: bool,
         player: Option<PlayerState>,
+        gait_cycles: Option<f64>,
+        sim_shots: Option<(SimSnapshot, &[PositionalShot])>,
+    ) {
+        let footstep = if self.footstep_cursor.crossed(gait_cycles, paused) {
+            player.as_ref().map(PlayerState::horizontal_speed)
+        } else {
+            None
+        };
+        self.present(player, footstep, sim_shots);
+    }
+
+    /// Delivers a deferred shot batch without sampling the player contact clock.
+    pub fn present(
+        &mut self,
+        player: Option<PlayerState>,
+        footstep: Option<f32>,
         sim_shots: Option<(SimSnapshot, &[PositionalShot])>,
     ) {
         let _z = gwe_profiler::zone!("audio/frame");
-        let player = player.map(|mut p| {
-            if paused {
-                p.velocity = [0.0; 3];
-            }
-            p
-        });
         if let Some(p) = player.as_ref() {
             self.listener = p.listener_pose();
         }
@@ -255,7 +281,7 @@ impl AudioApp {
             Some((snapshot, shots)) => (Some(snapshot), shots),
             None => (None, &[][..]),
         };
-        self.director.update(dt, self.listener, player.as_ref(), sim, shots);
+        self.director.update_with_footstep(self.listener, footstep, sim, shots);
     }
 
     /// Starts the `shot` bank voice for a local player weapon shot (`--weapon`)
@@ -332,6 +358,26 @@ impl AudioApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_new_visible_contacts_emit_footsteps() {
+        let mut cursor = FootstepCursor::default();
+        for (cycles, paused, expected) in [
+            (Some(0.0), false, false),
+            (Some(0.499), false, false),
+            (Some(0.5), false, true),
+            (Some(0.51), false, false),
+            (Some(2.1), false, true),
+            (Some(2.6), true, false),
+            (Some(2.6), false, false),
+            (Some(0.0), false, false),
+            (Some(0.51), false, true),
+            (None, false, false),
+            (Some(10.0), false, false),
+        ] {
+            assert_eq!(cursor.crossed(cycles, paused), expected, "{cycles:?}");
+        }
+    }
 
     #[test]
     fn role_candidates_are_relative_paths() {

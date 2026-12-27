@@ -1408,7 +1408,9 @@ impl ClientPredictor {
         mut shared: Option<&mut RapierPhysicsWorld>,
     ) -> Result<(), String> {
         let ack = auth.acked_seq;
+        let gait_cycles = player.controller.gait_cycles;
         self.restore_from_auth(auth, player, shared.as_deref_mut())?;
+        player.controller.gait_cycles = gait_cycles;
         player.controller.set_jump_buffer(jump_buffer);
         player.controller.set_edge_grace(edge_grace);
         self.prune_history(ack);
@@ -1418,7 +1420,10 @@ impl ClientPredictor {
             cursor += 1;
         }
         for command in &self.pending {
-            apply_command_to_player(player, command, shared.as_deref_mut())?;
+            let applied = apply_command_to_player(player, command, shared.as_deref_mut());
+            // These ticks were already presented by the local prediction.
+            player.controller.gait_cycles = gait_cycles;
+            applied?;
             let position = player.controller.player.position;
             let jump_buffer = player.controller.jump_buffer();
             let edge_grace = player.controller.edge_grace();
@@ -2475,6 +2480,11 @@ mod tests {
             assert_eq!(stats.snapped, 1, "3 m error snaps: {stats:?}");
             assert_eq!(stats.smoothed, 0);
             assert_eq!(stats.replay_steps, 30, "pending commands 31..60 replayed");
+            assert_eq!(
+                player.controller.gait_cycles,
+                ref_player.controller.gait_cycles,
+                "position correction and replay must not replay visible foot contacts"
+            );
             assert_eq!(predictor.correction_len(), 0.0);
             let expected = ref_player.controller.player.position + Vec3::new(3.0, 0.0, 0.0);
             let error = (player.controller.player.position - expected).length();

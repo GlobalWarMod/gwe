@@ -18,15 +18,18 @@ const SHARED_HANDS_MOTIONS: &str = "meshes/globalwar_weapons/wpn_hand_animations
 #[derive(Clone, Copy, Default)]
 pub(crate) struct GripMovement {
     pub speed: f32,
+    pub phase: f32,
     pub grounded: bool,
     pub sprint: bool,
 }
 
 impl GripMovement {
     pub(crate) fn from_player(player: &crate::player::PlayerSystem, sprint: bool) -> Self {
+        let phase = player.controller.gait_cycles_at(player.alpha()).fract() as f32;
         let player = &player.controller.player;
         Self {
             speed: player.horizontal_velocity.length(),
+            phase,
             grounded: player.grounded,
             sprint,
         }
@@ -59,7 +62,6 @@ pub(super) struct HandsGrip {
     shot_pose: Option<(u64, u64, Action)>,
     gait_pose: LocalPose,
     sprint_pose: LocalPose,
-    gait_phase: f32,
     gait_weight: f32,
     sprint_weight: f32,
     weight: f32,
@@ -135,7 +137,6 @@ impl HandsGrip {
             shot_pose: None,
             moving,
             sprint,
-            gait_phase: 0.0,
             gait_weight: 0.0,
             sprint_weight: 0.0,
             hip,
@@ -247,7 +248,7 @@ impl HandsGrip {
                 self.sprint_weight = f32::from(sprinting);
             }
             self.sprint_weight = approach(self.sprint_weight, f32::from(sprinting), step);
-            self.apply_gait(movement.grounded, speed, dt);
+            self.apply_gait(movement.phase);
             blend(&mut self.pose, &self.gait_pose, self.gait_weight);
         }
         if let Some(frame) = action {
@@ -343,23 +344,13 @@ impl HandsGrip {
         })
     }
 
-    fn apply_gait(&mut self, grounded: bool, speed: f32, dt: f32) {
+    fn apply_gait(&mut self, phase: f32) {
         let walk = self
             .moving
             .as_ref()
             .or(self.sprint.as_ref())
             .expect("gait has a clip");
         let sprint = self.sprint.as_ref().unwrap_or(walk);
-        let rate = |clip: &AnimationClip, nominal_speed: f32| {
-            (speed / nominal_speed).clamp(0.35, 2.0) * clip.speed / clip.duration.max(1.0 / 30.0)
-        };
-        if grounded {
-            let walk_rate = rate(walk, 4.0);
-            let sprint_rate = rate(sprint, 8.5);
-            self.gait_phase = (self.gait_phase
-                + dt * (walk_rate + (sprint_rate - walk_rate) * self.sprint_weight))
-                .rem_euclid(1.0);
-        }
         let first = if self.sprint_weight >= 1.0 {
             sprint
         } else {
@@ -368,7 +359,7 @@ impl HandsGrip {
         sample_clip_into(
             &self.model.skeleton,
             first,
-            self.gait_phase * first.duration,
+            phase * first.duration,
             TimeWrap::Loop,
             &mut self.gait_pose,
         );
@@ -376,7 +367,7 @@ impl HandsGrip {
             sample_clip_into(
                 &self.model.skeleton,
                 sprint,
-                self.gait_phase * sprint.duration,
+                phase * sprint.duration,
                 TimeWrap::Loop,
                 &mut self.sprint_pose,
             );
@@ -542,19 +533,24 @@ mod tests {
         assert!(hands.sprint.is_some(), "sprint clip must be available");
         let run = GripMovement {
             speed: 4.4,
+            phase: 0.25,
             grounded: true,
             sprint: false,
         };
         for _ in 0..10 {
             hands.apply_frame(0.0, run, 1.0 / 60.0, None).unwrap();
         }
-        let phase = hands.gait_phase;
         let running = hands.model.palette.clone();
         assert_eq!(hands.gait_weight, 1.0);
         assert_ne!(running, hip);
         hands.apply_frame(0.0, run, 0.0, None).unwrap();
-        assert_eq!(hands.gait_phase, phase, "pause freezes the clip");
         assert_eq!(hands.model.palette, running);
+
+        hands.apply_frame(0.0, run, 1.0 / 60.0, None).unwrap();
+        assert_eq!(hands.model.palette, running, "repeated phase samples the same pose");
+        let later = GripMovement { phase: 0.5, ..run };
+        hands.apply_frame(0.0, later, 1.0 / 60.0, None).unwrap();
+        assert_ne!(hands.model.palette, running);
 
         // A sprint changes the clip without resetting the normalized phase.
         let sprint = GripMovement {
@@ -563,7 +559,6 @@ mod tests {
             ..run
         };
         hands.apply_frame(0.0, sprint, 0.0, None).unwrap();
-        assert_eq!(hands.gait_phase, phase);
         for _ in 0..10 {
             hands.apply_frame(0.0, sprint, 1.0 / 60.0, None).unwrap();
             assert!(
@@ -575,7 +570,6 @@ mod tests {
         assert_ne!(hands.model.palette, running);
 
         // Airborne speed does not continue a ground gait.
-        let phase = hands.gait_phase;
         let air = GripMovement {
             grounded: false,
             ..sprint
@@ -583,7 +577,6 @@ mod tests {
         for _ in 0..10 {
             hands.apply_frame(0.0, air, 1.0 / 60.0, None).unwrap();
         }
-        assert_eq!(hands.gait_phase, phase);
         assert_eq!(hands.gait_weight, 0.0);
         assert_eq!(hands.model.palette, hip);
 

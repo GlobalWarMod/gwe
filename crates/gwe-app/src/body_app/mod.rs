@@ -88,6 +88,8 @@ pub struct BodyInput {
     pub yaw: f32,
     /// Horizontal speed in m/s (drives the gait state and phase).
     pub speed: f32,
+    /// Interpolated locomotion progress in cycles from the movement owner.
+    pub gait_cycles: f64,
     /// `true` while the player stands on walkable ground.
     pub grounded: bool,
     /// Crouch key held (`ActionId::Crouch`).
@@ -105,6 +107,7 @@ impl BodyInput {
             feet,
             yaw: p.yaw,
             speed: p.horizontal_velocity.length(),
+            gait_cycles: pl.controller.gait_cycles_at(pl.alpha()),
             grounded: p.grounded,
             crouch,
         }
@@ -403,7 +406,7 @@ impl BodyApp {
             grounded: input.grounded,
             crouch: input.crouch,
         };
-        let changed = self.gait.update(dt, &gait_input);
+        let changed = self.gait.update_at_phase(dt, &gait_input, input.gait_cycles.fract() as f32);
         if self.last_state != Some(self.gait.state()) {
             self.last_state = Some(self.gait.state());
             log::info!(

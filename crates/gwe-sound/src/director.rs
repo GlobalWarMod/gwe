@@ -274,6 +274,35 @@ impl SoundDirector {
         } else {
             0.0
         };
+        self.update_frame(listener, sim, shots, |director| match player {
+            Some(p) => director.update_footsteps(dt, p),
+            None => director.step_clock = director.cfg.step_walk_interval,
+        });
+    }
+
+    /// Updates the listener and voices with an optional confirmed player contact.
+    /// The caller owns footstep timing in this path.
+    pub fn update_with_footstep(
+        &mut self,
+        listener: ListenerPose,
+        footstep: Option<f32>,
+        sim: Option<SimSnapshot>,
+        shots: &[PositionalShot],
+    ) {
+        self.update_frame(listener, sim, shots, |director| {
+            if let Some(speed) = footstep {
+                director.play_footstep(speed);
+            }
+        });
+    }
+
+    fn update_frame(
+        &mut self,
+        listener: ListenerPose,
+        sim: Option<SimSnapshot>,
+        shots: &[PositionalShot],
+        footstep: impl FnOnce(&mut Self),
+    ) {
         if listener != self.listener {
             if let Err(err) = self.engine.set_listener(listener) {
                 log::debug!("sound: set_listener failed: {err}");
@@ -283,10 +312,7 @@ impl SoundDirector {
         // Plan 73 A2: free voices the engine already reported as finished
         // before the new frame's footsteps/shots compete for the slots.
         self.poll_events();
-        match player {
-            Some(p) => self.update_footsteps(dt, p),
-            None => self.step_clock = self.cfg.step_walk_interval,
-        }
+        footstep(self);
         if let Some(snap) = sim {
             // The counter tracks the simulation, not playback: a higher value
             // is fine (positions arrive separately), a lower one is a reset.

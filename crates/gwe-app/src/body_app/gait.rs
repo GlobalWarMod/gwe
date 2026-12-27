@@ -6,8 +6,8 @@
 //! procedurally instead: a [`Gait`] turns the player's horizontal speed, the
 //! grounded flag and the crouch key into a gait state
 //! ([`GaitState::Idle`]/[`GaitState::Walk`]/[`GaitState::Run`]/
-//! [`GaitState::Sprint`]/[`GaitState::Crouch`]/[`GaitState::Air`]) and a gait
-//! cycle phase, and [`Gait::apply`] writes the hip/knee/ankle rotations into a
+//! [`GaitState::Sprint`]/[`GaitState::Crouch`]/[`GaitState::Air`]), using the cycle phase
+//! supplied by movement, and [`Gait::apply`] writes the hip/knee/ankle rotations into a
 //! `gwe-anim` [`LocalPose`] on top of the bind pose.
 //!
 //! * **Deterministic** — the phase/amplitudes are a pure function of the
@@ -15,7 +15,7 @@
 //! * **No per-frame allocation** — the pose is a reused `LocalPose` buffer
 //!   (`copy_from_slice` of the bind pose) and the rig is precomputed bone
 //!   indices + axes ([`GaitRig`]);
-//! * **Cached while idle** — [`Gait::update`] returns `false` when the phase,
+//! * **Cached while idle** — [`Gait::update_at_phase`] returns `false` when the phase,
 //!   amplitude, crouch and air weights did not change, so a standing player
 //!   costs one float compare and the palette/instance upload is skipped.
 //!
@@ -271,8 +271,6 @@ pub struct Gait {
     crouch: f32,
     /// Smoothed airborne weight (`0..=1`).
     air: f32,
-    /// Cycle frequency of the last update (Hz).
-    freq: f32,
     /// Horizontal speed of the last update (m/s).
     speed: f32,
 }
@@ -292,7 +290,6 @@ impl Gait {
             amp: 0.0,
             crouch: 0.0,
             air: 0.0,
-            freq: 0.0,
             speed: 0.0,
         }
     }
@@ -323,12 +320,6 @@ impl Gait {
         self.air
     }
 
-    /// Cycle frequency of the last update (Hz).
-    #[allow(dead_code)]
-    pub fn frequency(&self) -> f32 {
-        self.freq
-    }
-
     /// Horizontal speed of the last update (m/s).
     pub fn speed(&self) -> f32 {
         self.speed
@@ -341,12 +332,9 @@ impl Gait {
         self.amp > 0.0 || self.crouch > 0.0 || self.air > 0.0
     }
 
-    /// Advances the gait by `dt` seconds for `input`.
-    ///
-    /// Returns `true` when the pose changed (the caller must re-apply the pose
-    /// and re-upload the palette); `false` means the cached pose is still
-    /// exact — the idle path costs a couple of float compares.
-    pub fn update(&mut self, dt: f32, input: &GaitInput) -> bool {
+    /// Samples the shared cycle while smoothing the local pose weights.
+    /// Returns true if the palette needs to be rebuilt.
+    pub fn update_at_phase(&mut self, dt: f32, input: &GaitInput, phase: f32) -> bool {
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
         // Sub-deadzone speeds are the residual horizontal velocity of a
         // standing capsule: treating them as zero keeps the idle frame
@@ -375,12 +363,12 @@ impl Gait {
         } else {
             GaitState::Sprint
         };
-        // Stride length grows with speed: ~1 m per cycle (two steps) at a
-        // walk, ~2 m at a run; frequency = speed / stride.
-        let stride = (0.95 + 0.16 * speed).clamp(1.0, 2.6);
-        self.freq = if input.grounded { speed / stride } else { 0.0 };
         self.speed = speed;
-        let amp_target = (speed / FULL_STRIDE_SPEED).clamp(0.0, 1.0);
+        let amp_target = if input.grounded {
+            (speed / FULL_STRIDE_SPEED).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let crouch_target = if crouched { 1.0 } else { 0.0 };
         let air_target = if input.grounded { 0.0 } else { 1.0 };
         // Exponential smoothing (`1 - exp(-k dt)`) — frame-rate independent.
@@ -388,8 +376,7 @@ impl Gait {
         // settles exactly at zero and `update` can report "no change".
         let k = 1.0 - (-dt * 12.0).exp();
         let (phase0, amp0, crouch0, air0) = (self.phase, self.amp, self.crouch, self.air);
-        self.phase = (self.phase + std::f32::consts::TAU * self.freq * dt)
-            .rem_euclid(std::f32::consts::TAU);
+        self.phase = phase * std::f32::consts::TAU;
         self.amp = blend_weight(self.amp, amp_target, k);
         self.crouch = blend_weight(self.crouch, crouch_target, k);
         self.air = blend_weight(self.air, air_target, k);
@@ -413,10 +400,8 @@ impl Gait {
         let (swing, knee_max) = self.state.stride();
 
         if let Some(pelvis) = &rig.pelvis {
-            // Two vertical bobs per cycle (one per step) + a slight pelvis
-            // yaw/roll sway; the crouch drops the hips, the feet stay planted
-            // (the knee/thigh offsets below bring them back to the floor).
-            let bob = -0.030 * a * (1.0 - (2.0 * self.phase).cos());
+            // The body compresses at each modeled foot contact (phase 0 or PI).
+            let bob = -0.030 * a * (1.0 + (2.0 * self.phase).cos());
             let sway = 0.045 * a * self.phase.sin();
             pelvis.write(pose, 0.0, sway, 0.5 * sway, bob - CROUCH_DROP * cw);
         }
@@ -432,16 +417,16 @@ impl Gait {
             ),
         ];
         for (thigh, calf, foot, phase, side) in legs {
-            let s = phase.sin();
-            // Hip flexion (negative = forward), crouch / airborne offsets.
+            let reach = phase.cos();
+            // The forward foot meets the ground at the start of its cycle.
+            // From half a cycle on it swings forward with a flexed knee.
             let thigh_angle =
-                -swing * a * s - CROUCH_THIGH * cw - AIR_THIGH * aw * (1.0 - 0.4 * side);
-            // Knee bend peaks after the leg passes the body (heel lift).
-            let knee_angle = knee_max * a * (0.5 - 0.5 * (phase + 0.9).cos())
+                -swing * a * reach - CROUCH_THIGH * cw - AIR_THIGH * aw * (1.0 - 0.4 * side);
+            let knee_angle = knee_max * a * (-phase.sin()).max(0.0)
                 + CROUCH_KNEE * cw
                 + AIR_KNEE * aw;
             // Ankle keeps the foot roughly level with the ground.
-            let foot_angle = -0.55 * (thigh_angle + knee_angle) - 0.08 * a * s;
+            let foot_angle = -0.55 * (thigh_angle + knee_angle) - 0.08 * a * reach;
             if let Some(b) = thigh {
                 b.write(pose, thigh_angle, 0.0, 0.0, 0.0);
             }
@@ -471,7 +456,7 @@ mod tests {
     /// Feeds `frames` frames of the same input into `g` and returns the state.
     fn run(g: &mut Gait, speed: f32, grounded: bool, crouch: bool, frames: usize) -> GaitState {
         for _ in 0..frames {
-            g.update(1.0 / 60.0, &GaitInput { speed, grounded, crouch });
+            g.update_at_phase(1.0 / 60.0, &GaitInput { speed, grounded, crouch }, 0.0);
         }
         g.state()
     }
@@ -503,28 +488,20 @@ mod tests {
     }
 
     #[test]
-    fn idle_update_reports_no_change_and_the_phase_advances_only_when_moving() {
+    fn stationary_phase_stays_fixed_and_moving_pose_samples_supplied_phase() {
         let mut g = Gait::new();
         let idle = GaitInput { speed: 0.0, grounded: true, crouch: false };
-        assert!(!g.update(1.0 / 60.0, &idle), "idle at rest changes nothing");
-        assert!(!g.update(1.0 / 60.0, &idle));
-        assert_eq!(g.phase(), 0.0);
-        // Moving: the phase advances proportionally to the speed.
-        let walk = GaitInput { speed: 1.5, grounded: true, crouch: false };
-        let mut g1 = Gait::new();
-        let mut g2 = Gait::new();
-        for _ in 0..10 {
-            g1.update(1.0 / 60.0, &walk);
+        assert!(!g.update_at_phase(1.0 / 60.0, &idle, 0.0));
+        let walk = GaitInput { speed: 1.5, ..idle };
+        for _ in 0..20 {
+            g.update_at_phase(1.0 / 60.0, &walk, 0.25);
+            assert_eq!(g.phase(), std::f32::consts::FRAC_PI_2);
         }
-        let fast = GaitInput { speed: 3.0, grounded: true, crouch: false };
-        for _ in 0..10 {
-            g2.update(1.0 / 60.0, &fast);
-        }
-        assert!(g1.phase() > 0.0);
-        // Short enough that the phase did not wrap around the cycle yet.
-        assert!(g2.phase() > g1.phase(), "faster stride advances more phase");
-        assert!(g2.frequency() > g1.frequency());
-        assert!(g1.update(1.0 / 60.0, &walk));
+        assert!(g.update_at_phase(1.0 / 60.0, &walk, 0.5));
+        assert_eq!(g.phase(), std::f32::consts::PI);
+        let air = GaitInput { grounded: false, ..walk };
+        g.update_at_phase(1.0 / 60.0, &air, 0.5);
+        assert_eq!(g.phase(), std::f32::consts::PI);
     }
 
     #[test]
@@ -541,10 +518,11 @@ mod tests {
         ];
         for _ in 0..10 {
             for input in &inputs {
-                for _ in 0..7 {
+                for tick in 0..7 {
+                    let phase = tick as f32 / 7.0;
                     assert_eq!(
-                        a.update(1.0 / 60.0, input),
-                        b.update(1.0 / 60.0, input)
+                        a.update_at_phase(1.0 / 60.0, input, phase),
+                        b.update_at_phase(1.0 / 60.0, input, phase)
                     );
                 }
                 assert_eq!(a.phase(), b.phase());

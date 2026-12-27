@@ -46,6 +46,7 @@ fn idle_input() -> BodyInput {
         feet: Vec3::new(2.0, -1.0, 5.0),
         yaw: 0.4,
         speed: 0.0,
+        gait_cycles: 0.0,
         grounded: true,
         crouch: false,
     }
@@ -270,7 +271,7 @@ fn gait_moves_the_legs_and_the_idle_pose_is_the_bind_pose() {
         crouch: false,
     };
     let mut gait = Gait::new();
-    assert!(!gait.update(1.0 / 60.0, &idle));
+    assert!(!gait.update_at_phase(1.0 / 60.0, &idle, 0.0));
     gait.apply(&app.rig, &app.bind, &mut app.pose);
     app.model.apply_pose(&app.pose).expect("pose");
     assert!(app.model.palette_is_identity(), "idle pose must be the bind pose");
@@ -284,14 +285,16 @@ fn gait_moves_the_legs_and_the_idle_pose_is_the_bind_pose() {
         crouch: false,
     };
     let mut changed = 0usize;
-    for _ in 0..20 {
-        if gait.update(1.0 / 60.0, &walk) {
+    for tick in 0..20 {
+        if gait.update_at_phase(1.0 / 60.0, &walk, tick as f32 / 60.0) {
             changed += 1;
         }
     }
     assert!(changed >= 18, "walking must change the pose every frame: {changed}");
     assert_eq!(gait.state(), GaitState::Walk);
     assert!(gait.amplitude() > 0.9, "amplitude {}", gait.amplitude());
+    // Sample the left leg during swing so its knee is flexed.
+    gait.update_at_phase(1.0 / 60.0, &walk, 0.8);
     gait.apply(&app.rig, &app.bind, &mut app.pose);
     app.model.apply_pose(&app.pose).expect("pose");
     assert!(!app.model.palette_is_identity(), "walking palette must move");
@@ -321,15 +324,26 @@ fn gait_moves_the_legs_and_the_idle_pose_is_the_bind_pose() {
             > 1.0e-4
     );
 
+    // The compressed pelvis coincides with the two footstep contacts.
+    let mut pelvis_compression = |phase| {
+        gait.update_at_phase(1.0 / 60.0, &walk, phase);
+        gait.apply(&app.rig, &app.bind, &mut app.pose);
+        (app.pose.bones[pelvis].translation - app.bind.bones[pelvis].translation).length()
+    };
+    let left = pelvis_compression(0.0);
+    let mid = pelvis_compression(0.25);
+    let right = pelvis_compression(0.5);
+    assert!(left > mid + 0.02 && right > mid + 0.02);
+
     // Back to idle: the amplitude decays to zero, `update` stops reporting
     // changes and the pose returns to the bind pose (the cached idle frame).
     let mut frames_to_settle = 0usize;
-    while gait.update(1.0 / 60.0, &idle) {
+    while gait.update_at_phase(1.0 / 60.0, &idle, 0.0) {
         frames_to_settle += 1;
         assert!(frames_to_settle < 600, "the idle gait must settle");
     }
     assert!(!gait.is_active(), "settled gait must be inactive");
-    assert!(!gait.update(1.0 / 60.0, &idle), "idle frames report no change");
+    assert!(!gait.update_at_phase(1.0 / 60.0, &idle, 0.0), "idle frames report no change");
     gait.apply(&app.rig, &app.bind, &mut app.pose);
     app.model.apply_pose(&app.pose).expect("pose");
     assert!(
@@ -348,9 +362,10 @@ fn gait_moves_the_legs_and_the_idle_pose_is_the_bind_pose() {
         crouch: true,
     };
     for input in [&walk, &walk, &crouch, &idle] {
-        for _ in 0..15 {
-            g1.update(1.0 / 60.0, input);
-            g2.update(1.0 / 60.0, input);
+        for tick in 0..15 {
+            let phase = tick as f32 / 60.0;
+            g1.update_at_phase(1.0 / 60.0, input, phase);
+            g2.update_at_phase(1.0 / 60.0, input, phase);
         }
         g1.apply(&app.rig, &app.bind, &mut p1);
         g2.apply(&app.rig, &app.bind, &mut p2);
