@@ -1744,6 +1744,8 @@ pub struct WorldSim {
     /// `respawn_agent`, never by `reset_stats`; plan 62 M2: external orders
     /// and restored plans never set it).
     planned_once: BitSet,
+    /// One flag per crowd chunk. Rebuilt before order arbitration.
+    order_chunks: Vec<bool>,
     /// Scratch bitset: brains that were dirty before the planning phase of the
     /// current tick (reused, cleared every tick).
     dirty_before: BitSet,
@@ -2376,6 +2378,7 @@ impl WorldSim {
             logic_published_tick: u64::MAX,
             workload: Workload::default(),
             planned_once: BitSet::new(config.agents),
+            order_chunks: Vec::new(),
             dirty_before: BitSet::new(config.agents),
             plan_goal_before: vec![None; config.agents],
             plan_tick: PlanTick::default(),
@@ -4679,8 +4682,39 @@ impl WorldSim {
     fn arbitrate_orders(&mut self, tick: u64, _counters: &mut TickCounters) {
         let _z = gwe_profiler::zone!("sim/orders");
         let n = self.agents.len();
-        for i in 0..n {
-            if self.agents[i].removed {
+        if !crowd_parallel(n) {
+            self.arbitrate_range(0..n, tick);
+            return;
+        }
+
+        // Expiration, pause and resume can only affect the slot being
+        // processed. Resolve targets and apply orders in original slot order.
+        self.agents
+            .par_chunks(CROWD_CHUNK)
+            .map(|chunk| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/order_scan");
+                chunk.iter().any(|a| Self::needs_arbitration(a, tick))
+            })
+            .collect_into_vec(&mut self.order_chunks);
+        for block in 0..self.order_chunks.len() {
+            if self.order_chunks[block] {
+                let start = block * CROWD_CHUNK;
+                self.arbitrate_range(start..(start + CROWD_CHUNK).min(n), tick);
+            }
+        }
+    }
+
+    fn needs_arbitration(a: &AgentSim, tick: u64) -> bool {
+        !a.removed
+            && ((a.order.active && tick > a.order.deadline_tick)
+                || explicit_order(a)
+                || a.pending_order.is_some()
+                || a.pending_goal.is_some())
+    }
+
+    fn arbitrate_range(&mut self, slots: std::ops::Range<usize>, tick: u64) {
+        for i in slots {
+            if !Self::needs_arbitration(&self.agents[i], tick) {
                 continue;
             }
             if self.agents[i].order.active && tick > self.agents[i].order.deadline_tick {
@@ -4689,9 +4723,7 @@ impl WorldSim {
                 continue;
             }
             let critical = self.critical_action(i);
-            let has_order = self.agents[i].order.active && !self.agents[i].order.paused;
-            let explicit = self.order_is_explicit(i);
-            if critical && has_order && explicit {
+            if critical && self.order_is_explicit(i) {
                 // Pause: remember the full intent and release the route. A newer
                 // order already deferred while the critical action runs wins.
                 let ord = self.agents[i].order;
@@ -10764,6 +10796,32 @@ return mod
     /// Plan 58 D1: 300 identical `move_to` commands keep one start, the path
     /// and the queue; a speed-only update keeps the route; `set_goal("patrol")`
     /// keeps `dest_node`/path; no false arrival is reported.
+    #[test]
+    fn crowd_order_scan_handles_partial_chunks_and_reuse() {
+        if !level_available() {
+            return;
+        }
+        let mut cfg = small_config(CROWD_MIN + 1, 32);
+        cfg.level = "factory".into();
+        let mut sim = WorldSim::new(&cfg).unwrap();
+        let mut counters = TickCounters::default();
+        for i in [0, CROWD_CHUNK - 1, CROWD_CHUNK, CROWD_MIN] {
+            let order = &mut sim.agents[i].order;
+            order.active = true;
+            order.source = OrderSource::Roam;
+            order.deadline_tick = 1;
+        }
+        sim.arbitrate_orders(1, &mut counters);
+        assert!(sim.agents[CROWD_MIN].order.active);
+        sim.arbitrate_orders(2, &mut counters);
+        for i in [0, CROWD_CHUNK - 1, CROWD_CHUNK, CROWD_MIN] {
+            assert_eq!(sim.agents[i].order.failure, Some(NavFailReason::Cancelled));
+            assert!(!sim.agents[i].order.active);
+        }
+        sim.arbitrate_orders(3, &mut counters);
+        assert!(!sim.order_chunks.iter().any(|&v| v));
+    }
+
     #[test]
     fn review58_d1_repeated_orders_keep_one_route() {
         if !level_available() {

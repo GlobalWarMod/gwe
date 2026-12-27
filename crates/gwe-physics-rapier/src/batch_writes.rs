@@ -110,3 +110,102 @@ fn large_reordered_batches_preserve_state_across_removal_teleport_and_step() {
         }
     });
 }
+
+#[test]
+fn resting_batch_rechecks_state_and_static_scene() {
+    const DT: f32 = 1.0 / 60.0;
+    let mut world = RapierPhysicsWorld::new();
+    // At this height the support probe reaches an exact fixed point.
+    let floor = world
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(10., 0.5, 10.))
+                .at(Vec3::new(0., 7.5, 0.)),
+        )
+        .unwrap();
+    let mut desc = CharacterControllerDesc::human(Vec3::new(0., 8.92, 0.));
+    desc.mode = ControllerMode::Fast;
+    let a = world.create_character(&desc).unwrap();
+    let b = world.create_character(&desc).unwrap();
+    world.step(DT);
+    let idle = |id| CharacterMoveRequest::new(id, Vec3::ZERO);
+    let check = |w: &mut RapierPhysicsWorld, id, dt, expected| {
+        let out = w.move_characters_batch(&[idle(id)], dt).unwrap();
+        assert_eq!(w.batch_computed[0].as_ref().unwrap().reused, expected);
+        w.step(dt);
+        out[0].grounded
+    };
+    for _ in 0..6 {
+        world.move_characters_batch(&[idle(a), idle(b)], DT).unwrap();
+        world.step(DT);
+    }
+    assert!(check(&mut world, a, DT, true));
+    assert!(check(&mut world, b, DT, false)); // Same pose, different controller.
+    assert!(check(&mut world, b, DT, true));
+    assert!(check(&mut world, b, DT * 0.5, false));
+    assert!(check(&mut world, b, DT * 0.5, true));
+    world.set_gravity(Vec3::new(0., -5., 0.)).unwrap();
+    assert!(check(&mut world, b, DT * 0.5, false));
+    assert!(check(&mut world, b, DT * 0.5, true));
+    let entry = world.character(b).unwrap();
+    // Even a single representable change must force a fresh probe.
+    let mut pos = from_vec(entry.position);
+    pos.y = f32::from_bits(pos.y.to_bits() + 1);
+    world.translate_character(b, pos).unwrap();
+    assert!(check(&mut world, b, DT * 0.5, false));
+    world.translate_character(b, Vec3::new(2., 8.92, 0.)).unwrap();
+    assert!(check(&mut world, b, DT * 0.5, false));
+    assert!(check(&mut world, b, DT * 0.5, true));
+    world
+        .set_body_transform(
+            floor,
+            Transform::new(Vec3::new(0., -4., 0.), Quat::IDENTITY),
+        )
+        .unwrap();
+    world.step(DT);
+    assert!(!check(&mut world, b, DT * 0.5, false));
+}
+
+#[test]
+fn resting_batch_matches_fresh_queries_on_stop_jump_and_restart() {
+    let mut world = RapierPhysicsWorld::new();
+    world
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(20., 0.5, 20.))
+                .at(Vec3::new(0., 7.5, 0.)),
+        )
+        .unwrap();
+    let mut desc = CharacterControllerDesc::human(Vec3::new(0., 8.92, 0.));
+    desc.mode = ControllerMode::Fast;
+    let id = world.create_character(&desc).unwrap();
+    let dt = 1. / 60.;
+    world.step(dt);
+    let mut reused = 0;
+    for tick in 0..120 {
+        if tick == 30 {
+            assert!(world.jump_character(id).unwrap());
+        }
+        let velocity = if (10..23).contains(&tick) || tick > 109 {
+            Vec3::X
+        } else {
+            Vec3::ZERO
+        };
+        let entry = world.character(id).unwrap();
+        let fresh = world.move_ctx().compute_move(
+            &entry.setup(),
+            entry.state(),
+            to_vec(velocity),
+            dt,
+            false,
+        );
+        let req = CharacterMoveRequest::new(id, velocity);
+        let batch = world.move_characters_batch(&[req], dt).unwrap();
+        assert_eq!(batch[0], applied_outcome(&req, &fresh, dt));
+        let row = world.batch_computed[0].as_ref().unwrap();
+        reused += usize::from(row.reused);
+        assert_eq!(row.velocity, fresh.velocity);
+        assert_eq!(row.support_y, fresh.support_y);
+        assert_eq!(row.vertical_velocity, fresh.vertical_velocity);
+        world.step(dt);
+    }
+    assert!(reused > 0);
+}
