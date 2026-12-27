@@ -61,6 +61,37 @@ fn fast_desc(position: Vec3) -> CharacterControllerDesc {
     desc
 }
 
+#[test]
+fn world_queries_follow_level_replacement_and_mixed_worlds() {
+    use gwe_physics::{Quat, Transform};
+    let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
+    let at = Vec3::Y;
+    let char_id = world.create_character(&fast_desc(at + Vec3::X)).unwrap();
+    let wall = add_wall(&mut world);
+    let ray = |w: &RapierPhysicsWorld| w.cast_ray_world(at, Vec3::X, 10.);
+    world.step(DT);
+    assert_eq!(ray(&world).body, Some(wall));
+    assert_eq!(world.cast_ray(at, Vec3::X, 10.).character, Some(char_id));
+    assert!(world.capsule_blocked(at + Vec3::X * 3., 0.3, 0.2));
+    assert!(!world.capsule_blocked(at + Vec3::X, 0.3, 0.2));
+    let moved = Transform::new(Vec3::new(3., 2., 30.), Quat::IDENTITY);
+    world.set_body_transform(wall, moved).unwrap();
+    world.step(DT);
+    assert!(!ray(&world).hit);
+    let other = world
+        .add_body(&BodyDesc::dynamic(ColliderShape::sphere(0.5)).at(at + Vec3::X * 4.))
+        .unwrap();
+    world.step(DT);
+    assert_eq!(ray(&world).body, Some(other));
+    world.remove_body(other).unwrap();
+    world.step(DT);
+    assert!(!ray(&world).hit);
+    world.remove_body(wall).unwrap();
+    let replacement = add_wall(&mut world);
+    world.step(DT);
+    assert_eq!(ray(&world).body, Some(replacement));
+}
+
 /// Per-character observations over one walk.
 #[derive(Debug, Clone)]
 struct Walk {

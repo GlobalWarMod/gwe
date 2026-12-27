@@ -380,6 +380,7 @@ struct FanHit {
 /// builds its own [`QueryPipeline`] (four references, no allocation) per character.
 struct MoveCtx<'a> {
     broad_phase: &'a BroadPhaseBvh,
+    terrain: Option<&'a BroadPhaseBvh>,
     dispatcher: &'a dyn QueryDispatcher,
     bodies: &'a RigidBodySet,
     colliders: &'a ColliderSet,
@@ -448,6 +449,16 @@ impl MoveCtx<'_> {
     where
         F: Fn(ColliderHandle, &Collider) -> bool + 'b,
     {
+        // Fast casts ignore characters and may exclude dynamics. The one
+        // fixed mesh passes both predicates without any handle lookups.
+        if let Some(terrain) = self.terrain {
+            return terrain.as_query_pipeline(
+                self.dispatcher,
+                self.bodies,
+                self.colliders,
+                QueryFilter::default(),
+            );
+        }
         self.broad_phase.as_query_pipeline(
             self.dispatcher,
             self.bodies,
@@ -1255,6 +1266,10 @@ pub struct RapierPhysicsWorld {
     pipeline: PhysicsPipeline,
     islands: IslandManager,
     broad_phase: BroadPhaseBvh,
+    // The usual level has one static mesh and many character capsules.
+    // Keep an index into the SAME ColliderSet for queries that exclude all
+    // characters. Full controllers, shots and player snapshots use the full BVH.
+    terrain: Option<Box<BroadPhaseBvh>>,
     narrow_phase: NarrowPhase,
     bodies: RigidBodySet,
     colliders: ColliderSet,
@@ -1310,6 +1325,7 @@ impl RapierPhysicsWorld {
             pipeline: PhysicsPipeline::new(),
             islands: IslandManager::new(),
             broad_phase: BroadPhaseBvh::new(),
+            terrain: None,
             narrow_phase: NarrowPhase::new(),
             bodies: RigidBodySet::new(),
             colliders: ColliderSet::new(),
@@ -1447,6 +1463,30 @@ impl RapierPhysicsWorld {
         self.impulse_joints.len()
     }
 
+    // Only publish after Rapier has committed transforms. A second non-character
+    // collider would also require preserving ray tie order, so use the ordinary
+    // BVH in mixed worlds. CharacterScene's standalone colliders are not levels.
+    fn index_terrain(&mut self) {
+        if self.terrain.is_some()
+            || self.bodies_by_id.len() != 1
+            || self.colliders.len() != self.collider_character.len() + 1
+        {
+            return;
+        }
+        let entry = self.bodies_by_id.values().next().unwrap();
+        if entry.kind != BodyKind::Static {
+            return;
+        }
+        let collider = &self.colliders[entry.collider];
+        let mut terrain = Box::new(BroadPhaseBvh::new());
+        terrain.set_aabb(
+            &self.integration_parameters,
+            entry.collider,
+            collider.compute_aabb(),
+        );
+        self.terrain = Some(terrain);
+    }
+
     /// Builds a query pipeline over the current broad-phase state.
     fn query_pipeline<'a>(&'a self, filter: QueryFilter<'a>) -> QueryPipeline<'a> {
         self.broad_phase.as_query_pipeline(
@@ -1487,6 +1527,7 @@ impl RapierPhysicsWorld {
     fn move_ctx(&self) -> MoveCtx<'_> {
         MoveCtx {
             broad_phase: &self.broad_phase,
+            terrain: self.terrain.as_deref(),
             dispatcher: self.narrow_phase.query_dispatcher(),
             bodies: &self.bodies,
             colliders: &self.colliders,
@@ -1499,6 +1540,7 @@ impl RapierPhysicsWorld {
 
     fn cast_ray_with_filter(
         &self,
+        broad_phase: &BroadPhaseBvh,
         origin: Vec3,
         direction: Vec3,
         max_distance: f32,
@@ -1514,7 +1556,12 @@ impl RapierPhysicsWorld {
         // One zone per ray cast (both `cast_ray` and `cast_ray_excluding` go through here).
         let _zone = gwe_profiler::zone!("phys/raycast");
         let ray = Ray::new(to_vec(origin), to_vec(dir));
-        let queries = self.query_pipeline(filter);
+        let queries = broad_phase.as_query_pipeline(
+            self.narrow_phase.query_dispatcher(),
+            &self.bodies,
+            &self.colliders,
+            filter,
+        );
         match queries.cast_ray_and_get_normal(&ray, max_distance, true) {
             Some((handle, hit)) => {
                 let distance = hit.time_of_impact;
@@ -1620,7 +1667,13 @@ impl RapierPhysicsWorld {
         let world_only = |handle: ColliderHandle, collider: &Collider| {
             !collider.is_sensor() && !self.collider_character.contains_key(&handle)
         };
-        let queries = self.query_pipeline(QueryFilter::default().predicate(&world_only));
+        let obstacles = self.terrain.as_deref().unwrap_or(&self.broad_phase);
+        let queries = obstacles.as_query_pipeline(
+            self.narrow_phase.query_dispatcher(),
+            &self.bodies,
+            &self.colliders,
+            QueryFilter::default().predicate(&world_only),
+        );
         let shape = Capsule::new_y(half_height, radius);
         let pose = Pose::from_translation(to_vec(center));
         let blocked = queries.intersect_shape(pose, &shape).next().is_some();
@@ -1818,6 +1871,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 kind: desc.kind,
             },
         );
+        self.terrain = None;
         self.body_id_by_handle.insert(handle, id);
         self.collider_body.insert(collider, id);
         Ok(id)
@@ -1825,6 +1879,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
 
     fn remove_body(&mut self, id: BodyId) -> Result<(), PhysicsError> {
         let entry = self.bodies_by_id.remove(&id).ok_or(PhysicsError::InvalidBody(id))?;
+        self.terrain = None;
         self.body_id_by_handle.remove(&entry.handle);
         self.collider_body.remove(&entry.collider);
         // Also drops attached colliders and joints.
@@ -1856,6 +1911,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
     fn set_body_transform(&mut self, id: BodyId, transform: Transform) -> Result<(), PhysicsError> {
         // Validate position and rotation length before touching any body.
         let pose = checked_pose(transform)?;
+        self.terrain = None;
         let entry = *self
             .bodies_by_id
             .get(&id)
@@ -1879,6 +1935,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
     ) -> Result<(), PhysicsError> {
         // Validate position and rotation length before touching any body.
         let pose = checked_pose(transform)?;
+        self.terrain = None;
         let entry = *self
             .bodies_by_id
             .get(&id)
@@ -1988,6 +2045,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
             &(),
             &(),
         );
+        self.index_terrain();
         self.steps += 1;
     }
 
@@ -2325,6 +2383,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         {
             let ctx = MoveCtx {
                 broad_phase: &self.broad_phase,
+                terrain: self.terrain.as_deref(),
                 dispatcher: self.narrow_phase.query_dispatcher(),
                 bodies: &self.bodies,
                 colliders: &self.colliders,
@@ -2440,7 +2499,13 @@ impl PhysicsWorld for RapierPhysicsWorld {
     }
 
     fn cast_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> RaycastResult {
-        self.cast_ray_with_filter(origin, direction, max_distance, QueryFilter::default())
+        self.cast_ray_with_filter(
+            &self.broad_phase,
+            origin,
+            direction,
+            max_distance,
+            QueryFilter::default(),
+        )
     }
 
     fn cast_ray_excluding(
@@ -2462,7 +2527,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 filter = filter.exclude_rigid_body(ch.body);
             }
         }
-        self.cast_ray_with_filter(origin, direction, max_distance, filter)
+        self.cast_ray_with_filter(&self.broad_phase, origin, direction, max_distance, filter)
     }
 
     fn cast_ray_world(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> RaycastResult {
@@ -2470,6 +2535,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         let skip_characters =
             |handle: ColliderHandle, _: &Collider| !characters.contains_key(&handle);
         self.cast_ray_with_filter(
+            self.terrain.as_deref().unwrap_or(&self.broad_phase),
             origin,
             direction,
             max_distance,
