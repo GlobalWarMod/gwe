@@ -179,7 +179,13 @@ struct Config {
     draw_colliders: bool,
     /// PBR-lite materials (THM bump maps + specular): on by default,
     /// `--no-pbr` turns the bump / specular slots off (A/B baseline).
+    /// PBR-lite materials (THM bump maps + specular): on by default,
+    /// `--no-pbr` turns the bump / specular slots off (A/B baseline).
     pbr: bool,
+    /// Strict geometry (`--strict-geom`): a level whose `level.geom` has a
+    /// vertex buffer with damaged data (plan 86 M1) fails to load instead of
+    /// only logging the rejected buffer.
+    strict_geom: bool,
     /// Cascaded shadow maps (`--shadows`): off by default (pixel-identical to
     /// no shadows); the other `--shadow-*` flags tune the settings.
     shadows: bool,
@@ -419,6 +425,7 @@ impl Default for Config {
             no_statics: false,
             draw_colliders: false,
             pbr: true,
+            strict_geom: false,
             shadows: false,
             shadow_res: ShadowSettings::default().resolution,
             shadow_cascades: ShadowSettings::default().cascades,
@@ -564,6 +571,7 @@ fn print_help() {
     println!("  --no-statics         skip the spawn static objects from level.spawn (default: drawn)");
     println!("  --draw-colliders     draw the level.cform collider trimesh (green additive lines, debug)");
     println!("  --no-pbr             disable PBR-lite world materials (THM bump maps / specular; default on)");
+    println!("  --strict-geom        fail the level load on a damaged vertex buffer (short record / non-finite vertex)");
     println!("  --shadows            enable cascaded shadow maps (default: off)");
     println!("  --shadow-res N       shadow map resolution per cascade, 256..4096 (default 2048)");
     println!("  --shadow-cascades N  number of shadow cascades, 1..4 (default 2)");
@@ -1149,6 +1157,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--draw-colliders" => cfg.draw_colliders = true,
             "--no-pbr" => cfg.pbr = false,
+            "--strict-geom" => cfg.strict_geom = true,
             "--shadows" => {
                 cfg.shadows = true;
                 cfg.cli_shadows = true;
@@ -6679,6 +6688,7 @@ fn main() {
                 statics: !cfg.no_statics,
                 draw_colliders: cfg.draw_colliders,
                 pbr: cfg.pbr,
+                strict_geometry: cfg.strict_geom,
             },
         ) {
             Ok(loaded) => {
@@ -8054,6 +8064,12 @@ mod tests {
             ..level::LoadOptions::default()
         };
         assert!(!no_pbr.pbr);
+        // Strict geometry is opt-in: off by default, enabled by `--strict-geom`.
+        let cfg = parse(&[]).expect("defaults");
+        assert!(!cfg.strict_geom, "strict geometry is off by default");
+        assert!(!level::LoadOptions::default().strict_geometry);
+        let cfg = parse(&["--strict-geom"]).expect("strict-geom");
+        assert!(cfg.strict_geom);
     }
 
     #[test]
