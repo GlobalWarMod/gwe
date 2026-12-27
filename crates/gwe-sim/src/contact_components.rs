@@ -5,7 +5,7 @@
 use super::*;
 use rayon::prelude::*;
 
-const MAX_GROUPS: usize = 16;
+const MAX_GROUPS: usize = 24;
 const MAX_VERTICES: usize = 65_536;
 // Preserve the original aggregate bound on local copies of shared anchors.
 const MAX_LOCAL_SLOTS: usize = 4 * 32_768;
@@ -21,8 +21,6 @@ struct Group {
     budget: Vec<f32>,
     positions: Vec<Vec3>,
     pairs: Vec<(u32, u32)>,
-    // Both endpoints are immutable. These indices stay global.
-    fixed: Vec<(u32, u32)>,
     report: ContactReport,
 }
 
@@ -35,7 +33,6 @@ impl Group {
         self.budget.clear();
         self.positions.clear();
         self.pairs.clear();
-        self.fixed.clear();
         self.report = ContactReport::default();
     }
 
@@ -97,6 +94,12 @@ pub(super) struct Components {
     lane: Vec<usize>,
     local: Vec<u32>,
     groups: Vec<Group>,
+    // Neither endpoint will move. Keep one contiguous list in global
+    // coordinates and split it only when checking residuals.
+    fixed: Vec<(u32, u32)>,
+    // In encounter order. Only these edges need a second visit to look
+    // up their final component after all unions have been applied.
+    movable: Vec<(u32, u32)>,
     #[cfg(test)]
     used: usize,
 }
@@ -120,16 +123,23 @@ impl Components {
         // Use the same movement bit as crossing, shares and the remaining
         // correction handoff. Tiny nonzero displacements may still be read-only.
         let writable = |i: u32| !split || moved[i as usize];
+        let union = gwe_profiler::zone!("contacts/components/union");
         self.parent.clear();
         self.parent.resize(n, -1);
         self.weight.clear();
         self.weight.resize(n, 0);
+        self.fixed.clear();
+        self.movable.clear();
         for &(i, j) in edges {
-            if !writable(i) || !writable(j) {
-                if writable(i) || writable(j) {
-                    let k = if writable(i) { i } else { j };
-                    self.weight[root(&mut self.parent, k as usize)] += 1;
-                }
+            let (a_moves, b_moves) = (writable(i), writable(j));
+            if !a_moves && !b_moves {
+                self.fixed.push((i, j));
+                continue;
+            }
+            self.movable.push((i, j));
+            if !a_moves || !b_moves {
+                let k = if a_moves { i } else { j };
+                self.weight[root(&mut self.parent, k as usize)] += 1;
                 continue;
             }
             let mut a = root(&mut self.parent, i as usize);
@@ -144,14 +154,16 @@ impl Components {
             }
             self.weight[a] += 1;
         }
+        drop(union);
+        let assign = gwe_profiler::zone!("contacts/components/assign");
+        let limit = width.min(if n <= 32_768 { 16 } else { MAX_GROUPS });
         let count = self
             .parent
             .iter()
             .zip(&self.weight)
             .filter(|&(&v, &weight)| v < 0 && weight != 0)
-            .count()
-            .min(width)
-            .min(MAX_GROUPS);
+            .take(limit)
+            .count();
         if count < 2 {
             return 0;
         }
@@ -173,18 +185,16 @@ impl Components {
         for group in &mut self.groups[..count] {
             group.clear();
         }
+        drop(assign);
+        let distribute = gwe_profiler::zone!("contacts/components/distribute");
         // Keep the exact encounter order, including D3 and long sweeps.
-        let mut fixed = 0;
-        for &(i, j) in edges {
-            if !writable(i) && !writable(j) {
-                self.groups[fixed % count].fixed.push((i, j));
-                fixed += 1;
-                continue;
-            }
+        for &(i, j) in &self.movable {
             let k = if writable(i) { i } else { j };
             let lane = self.lane[root(&mut self.parent, k as usize)];
             self.groups[lane].pairs.push((i, j));
         }
+        drop(distribute);
+        let _remap = gwe_profiler::zone!("contacts/components/remap");
         let mut remaining = (n * 4).min(MAX_LOCAL_SLOTS);
         for group in &mut self.groups[..count] {
             for (i, j) in &mut group.pairs {
@@ -240,15 +250,7 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
         scratch.used = count;
     }
     let groups = &mut scratch.groups[..count];
-    for g in groups.iter_mut() {
-        for &idx in &g.slots {
-            g.agents.push(agents[idx]);
-            g.moved.push(solver.moved[idx]);
-            g.disp.push(solver.disp[idx]);
-            g.budget.push(solver.budget[idx]);
-            g.positions.push(positions[idx]);
-        }
-    }
+    let fixed = &scratch.fixed;
     drop(components);
     if gwe_profiler::enabled() {
         let largest = groups.iter().map(|g| g.pairs.len()).max().unwrap_or(0);
@@ -260,6 +262,18 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
     let timer = dispatch::Dispatch::begin();
     groups.par_iter_mut().for_each(|g| {
         let start = timer.now();
+        {
+            // The input arrays are immutable until scatter. Capture each
+            // lane on the worker that immediately consumes those rows.
+            let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/gather");
+            for &idx in &g.slots {
+                g.agents.push(agents[idx]);
+                g.moved.push(solver.moved[idx]);
+                g.disp.push(solver.disp[idx]);
+                g.budget.push(solver.budget[idx]);
+                g.positions.push(positions[idx]);
+            }
+        }
         let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/crossing");
         let (mut pass, a, p, r) = g.pass();
         pass.crossing(physics, a, p, r);
@@ -298,12 +312,13 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
     let residual = gwe_profiler::zone!("contacts/residual");
     let timer = dispatch::Dispatch::begin();
     let original = &*positions;
-    groups.par_iter_mut().for_each(|g| {
+    groups.par_iter_mut().enumerate().for_each(|(i, g)| {
         let start = timer.now();
         let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/residual");
         let (pass, _, p, r) = g.pass();
         pass.residual(p, r);
-        Pass::residual_pairs(&g.fixed, original, &mut g.report);
+        let range = fixed.len() * i / count..fixed.len() * (i + 1) / count;
+        Pass::residual_pairs(&fixed[range], original, &mut g.report);
         g.timing = timer.end(start);
     });
     drop(residual);
@@ -385,17 +400,33 @@ mod tests {
             assert_ne!(g.slots.contains(&0), g.slots.contains(&2));
             assert_eq!(g.pairs.len(), 2);
         }
-        assert_eq!(
-            groups
-                .iter()
-                .flat_map(|g| g.fixed.iter().copied())
-                .collect::<Vec<_>>(),
-            vec![(1, 3)]
-        );
+        assert_eq!(scratch.fixed, [(1, 3)]);
         assert_eq!(scratch.partition(&[false; 4], &edges, 4), 0);
         assert_eq!(scratch.partition(&[true; 4], &edges, 4), 0);
         scratch.mode = Mode::Components;
         assert_eq!(scratch.partition(&[true, false, true, false], &edges, 4), 0);
+    }
+
+    #[test]
+    fn large_groups_partition_fixed_and_shared_edges_on_reuse() {
+        let mut scratch = Components {
+            mode: Mode::Movers,
+            ..Default::default()
+        };
+        let mut moved = vec![false; 50_000];
+        moved[..24].fill(true);
+        let edges: Vec<_> = (0..24)
+            .flat_map(|i| [(i, 30), (30, i + 31), (60, i)])
+            .collect();
+        for (n, expected) in [(50_000, 24), (10_000, 16), (50_000, 24)] {
+            let count = scratch.partition(&moved[..n], &edges, 24);
+            assert_eq!(count, expected);
+            assert_eq!(scratch.fixed.len(), 24);
+            assert_eq!(scratch.movable.len(), 48);
+            assert_eq!(scratch.fixed[23], (30, 54));
+            assert_eq!(scratch.movable[47], (60, 23));
+            assert_eq!(scratch.groups[..count].iter().map(|g| g.pairs.len()).sum::<usize>(), 48);
+        }
     }
 
     #[test]
