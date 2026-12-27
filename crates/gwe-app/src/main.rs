@@ -4247,6 +4247,11 @@ struct WindowedState {
     /// the local-load policy and the session binding are keyed by it, never
     /// by the calling thread.
     world: world_barrier::WorldId,
+    /// Successful-load generation of the windowed world (plan 101A/S3/A1):
+    /// bumped on every applied load, including `--play --weapon` without
+    /// `--sim`, so one-shot weapon commands and timers follow the world epoch
+    /// even when no `SimRuntime` exists.
+    world_generation: u64,
     /// Immutable published world versions for the render-side readers
     /// (plan 62 §4 T2): one publication per frame after the world steps.
     world_views: world_view::WorldViewStore,
@@ -5153,6 +5158,7 @@ fn run_windowed(
                             owner: None,
                             owner_tail: None,
                             world: world_id,
+                            world_generation: epoch,
                             world_views,
                             sim_shots: (sim.is_some() && audio_for_handler.borrow().is_some())
                                 .then(sim_app::ShotFrame::default),
@@ -6030,9 +6036,15 @@ fn run_windowed(
                     let quick = st.input.quick_actions();
                     // MT6 hands the sole world back at a tick boundary for live
                     // operations. Never run the same interval on both clocks.
+                    // Plan 101A/A1: one consumer of the due event. While the
+                    // world thread owns the world, only a pure check decides
+                    // whether the next safe boundary must stop it; the timer
+                    // itself is not advanced on the published (possibly stale)
+                    // tick here. `poll_autosave` below consumes the event once,
+                    // after the world returned to the local thread.
                     let due = if st.owner.is_some() {
                         autosave_timer.set_interval(st.runtime.autosave_secs);
-                        autosave_timer.clone().poll(st.visible_tick())
+                        autosave_timer.due_at(st.visible_tick())
                     } else { false };
                     let barrier = due || paused || menu_open || st.console.visible() || !quick.is_empty()
                         || (playing && !controls_blocked && st.input.just_pressed(ActionId::Interact));
@@ -6077,16 +6089,34 @@ fn run_windowed(
                             st.input.set_quick_epoch(epoch);
                         }
                     }
-                    if let Some(rt) = st.sim.as_ref() {
-                        if st.world_views.epoch() != rt.world_epoch() {
-                            if let Some(weapon) = st.weapon.as_mut() {
-                                if let Err(e) = weapon.begin_world(rt.ticks(), rt.accumulator()) {
-                                    record_first_error(&error, e);
-                                    return finish(&mut state, wref, ExitReason::Fatal);
-                                }
+                    // Plan 101A/S3/A1: a successful load changes the world
+                    // epoch. Reset the one-shot weapon commands / clock even
+                    // without `--sim` (standalone `--play --weapon`), and restart
+                    // the world views, timeline and autosave countdown from the
+                    // new epoch. A rejected load does not bump the generation
+                    // and never re-runs executed commands.
+                    let ui_epoch = st
+                        .sim
+                        .as_ref()
+                        .map_or(st.world_generation, |rt| rt.world_epoch());
+                    if st.world_views.epoch() != ui_epoch {
+                        let (tick, remainder) = match st.sim.as_ref() {
+                            Some(rt) => (rt.ticks(), rt.accumulator()),
+                            None => st
+                                .weapon
+                                .as_ref()
+                                .map_or((0, 0.0), |w| (w.tick(), w.remainder())),
+                        };
+                        if let Some(weapon) = st.weapon.as_mut() {
+                            if let Err(e) = weapon.begin_world(tick, remainder) {
+                                record_first_error(&error, e);
+                                return finish(&mut state, wref, ExitReason::Fatal);
                             }
-                            st.world_views.begin_epoch(rt.world_epoch());
-                            st.frame_stats.timeline.reset_world(rt.world_epoch());
+                        }
+                        st.world_views.begin_epoch(ui_epoch);
+                        st.frame_stats.timeline.reset_world(ui_epoch);
+                        autosave_timer.reset_world(tick);
+                        if let Some(rt) = st.sim.as_ref() {
                             attempt.attempt.tick_start = rt.ticks();
                         }
                     }
@@ -6729,7 +6759,10 @@ fn run_windowed(
                         } else { st.frames_done + 1 };
                         let mut store = save_store_for_handler.borrow_mut();
                         if st.owner.is_some() {
-                            autosave_timer.poll(tick);
+                            // Plan 101A/A1: arm only, never consume a due tick
+                            // on the world-thread path; `poll_autosave` saves on
+                            // the next safe boundary.
+                            autosave_timer.arm_tick(tick);
                             crate::save_ui::poll_save_events(st, &store);
                         } else {
                             crate::save_ui::poll_autosave(

@@ -2796,12 +2796,14 @@ impl WorldSim {
     /// next `generation`. Returns `false` for an invalid index or an already
     /// removed slot.
     pub fn remove_agent(&mut self, index: usize) -> bool {
-        let Some(agent) = self.agents.get_mut(index) else {
-            return false;
-        };
-        if agent.removed {
+        if self.agents.get(index).map_or(true, |a| a.removed) {
             return false;
         }
+        // Plan 101A/E1: drop the ALife member binding of this slot before the
+        // slot becomes removed, in the same operation as the rest of the
+        // removal, so the binding never lags behind the slot generation.
+        self.release_alife_binding(index);
+        let agent = &mut self.agents[index];
         let entity = agent.entity;
         let character = agent.character;
         agent.removed = true;
@@ -2881,6 +2883,9 @@ impl WorldSim {
             return false;
         }
         let id = agent.id;
+        // Plan 101A/E1: a respawned slot is a new identity; release any
+        // remaining ALife binding before the generation advances.
+        self.release_alife_binding(index);
         let mut desc = CharacterControllerDesc::human(spawn_pos);
         desc.max_step_height = 0.35;
         desc.snap_to_ground = 0.25;
@@ -5219,6 +5224,72 @@ impl WorldSim {
         self.world
             .get::<Agent>(agent.entity)
             .map_or(false, |a| a.hp > 0.0)
+    }
+
+    /// Plan 101A/E1: releases the ALife binding of `slot` in one operation —
+    /// forward member binding + generation, reverse slot map, occupancy bit,
+    /// squad label, per-squad bound counter and the bridge gauge — instead of
+    /// leaving the stale generation for the next ALife step. Called by
+    /// `remove_agent`/`respawn_agent` and `combat_kill`, so a snapshot taken
+    /// right after the identity change passes `validate_alife_save_state`.
+    pub(crate) fn release_alife_binding(&mut self, slot: usize) {
+        if slot >= self.agents.len() {
+            return;
+        }
+        let label = self.agents[slot].squad.take();
+        let key = (self.agents[slot].id, self.agents[slot].generation);
+        let mut released = u32::MAX;
+        if slot < self.alife_slot_member.len() {
+            let m = self.alife_slot_member[slot];
+            if m != u32::MAX {
+                released = m;
+            }
+            self.alife_slot_member[slot] = u32::MAX;
+        }
+        for m in 0..self.alife_member_slot.len() {
+            if self.alife_member_slot[m] == slot as u32 {
+                self.alife_member_slot[m] = u32::MAX;
+                self.alife_member_generation[m] = 0;
+                if released == u32::MAX {
+                    released = m as u32;
+                }
+            }
+        }
+        if released == u32::MAX {
+            // A stale squad label without a member binding: clear the label
+            // and the occupancy mark, nothing else to release.
+            self.alife_occupied.clear_bit(slot);
+            return;
+        }
+        self.alife_occupied.clear_bit(slot);
+        let squad = label.or_else(|| {
+            self.alife.as_ref().and_then(|bridge| {
+                bridge
+                    .world
+                    .squads()
+                    .iter()
+                    .find(|s| s.members.contains(&released))
+                    .map(|s| s.id)
+            })
+        });
+        if let Some(sid) = squad {
+            let s = sid as usize;
+            if let Some(counter) = self.alife_squad_bound_step.get_mut(s) {
+                *counter = counter.saturating_sub(1);
+            }
+            // The last source-order leader key stays as it was: the next bind
+            // step compares it with the new leader and counts a substitute /
+            // issues the transferred order (plan 58 A1/A2).
+        }
+        if let Some(bridge) = self.alife.as_mut() {
+            bridge.bindings_lost += 1;
+            bridge.bound_agents = bridge.bound_agents.saturating_sub(1);
+            if let Some(sid) = squad {
+                if let Some(counter) = bridge.squad_bound.get_mut(sid as usize) {
+                    *counter = counter.saturating_sub(1);
+                }
+            }
+        }
     }
 
     /// A1/A2 + plan 65 B1/B3: binds the online ALife squad members to live
