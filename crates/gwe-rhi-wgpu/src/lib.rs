@@ -5,6 +5,7 @@
 //! inside the opaque resource handles defined by the contract.
 
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gwe_platform::SharedWindow;
@@ -20,9 +21,11 @@ use rhi::{
 };
 
 mod backend;
+mod deferred_writes;
 mod surface_recovery;
 pub use backend::RenderBackend;
 
+use deferred_writes::DeferredWrites;
 use surface_recovery::{
     AcquireOutcome, ConfigurePlan, Fault, Recovery, SurfaceRecovery,
 };
@@ -192,7 +195,24 @@ fn align_up(v: u32, align: u32) -> u32 {
 // Adapter-private resource payloads
 // ---------------------------------------------------------------------------
 
-struct WgpuBuffer(wgpu::Buffer);
+/// Buffer payload: the wgpu buffer, its per-device id and a handle to the
+/// device's deferred write store (`plan 88/S2`). Staged bytes die with the
+/// last handle to the buffer.
+struct WgpuBuffer {
+    buffer: wgpu::Buffer,
+    id: u64,
+    writes: Arc<Mutex<DeferredWrites<wgpu::Buffer>>>,
+}
+
+impl Drop for WgpuBuffer {
+    fn drop(&mut self) {
+        let mut writes = self
+            .writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        writes.remove_buffer(self.id);
+    }
+}
 struct WgpuTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -556,6 +576,8 @@ impl RhiInstance for WgpuInstance {
             passthrough_shaders,
             pipeline_cache_supported,
             pipeline_cache: std::sync::Mutex::new(None),
+            writes: Arc::new(Mutex::new(DeferredWrites::new())),
+            next_buffer_id: AtomicU64::new(1),
         }))
     }
 }
@@ -572,6 +594,11 @@ struct WgpuDevice {
     passthrough_shaders: bool,
     pipeline_cache_supported: bool,
     pipeline_cache: std::sync::Mutex<Option<wgpu::PipelineCache>>,
+    /// `write_buffer` calls staged on the CPU until the next submit
+    /// (`plan 88/S2`): nothing reaches the GPU queue before the frame was
+    /// acquired and its command lists are submitted.
+    writes: Arc<Mutex<DeferredWrites<wgpu::Buffer>>>,
+    next_buffer_id: AtomicU64,
 }
 
 fn poll_device(device: &wgpu::Device, wait: bool) {
@@ -696,6 +723,21 @@ impl WgpuDevice {
 }
 
 impl WgpuDevice {
+    /// Publishes every `write_buffer` staged since the last submit to the GPU
+    /// queue (`plan 88/S2`). Called right before each `queue.submit`, so no
+    /// upload is staged for a frame whose acquire failed.
+    fn flush_buffer_writes(&self) {
+        let mut pending = self
+            .writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending.pending_bytes() == 0 {
+            return;
+        }
+        let queue = &self.queue;
+        pending.flush_into(|buffer, offset, data| queue.write_buffer(&buffer, offset, data));
+    }
+
     /// Recreates the swapchain surface from the original window (`Lost`).
     fn recreate_surface(&self, wsurf: &WgpuSurface) -> Result<(), RhiError> {
         let fresh = wsurf
@@ -779,14 +821,23 @@ impl Device for WgpuDevice {
             usage: to_wgpu_buffer_usage(desc.usage),
             mapped_at_creation: desc.mapped_at_creation,
         });
-        Ok(Buffer::new(WgpuBuffer(buffer)))
+        let id = self.next_buffer_id.fetch_add(1, Ordering::Relaxed);
+        Ok(Buffer::new(WgpuBuffer {
+            buffer,
+            id,
+            writes: self.writes.clone(),
+        }))
     }
 
     fn write_buffer(&self, buffer: &Buffer, offset: u64, data: &[u8]) {
         let b = buffer
             .backend::<WgpuBuffer>()
             .expect("buffer from another adapter");
-        self.queue.write_buffer(&b.0, offset, data);
+        let mut writes = self
+            .writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        writes.stage(b.id, b.buffer.clone(), offset, data);
     }
 
     fn create_texture(&self, desc: &TextureDesc) -> Result<TextureResource, RhiError> {
@@ -1088,7 +1139,7 @@ impl Device for WgpuDevice {
                         .backend::<WgpuBuffer>()
                         .ok_or_else(|| RhiError::Backend("buffer from another adapter".into()))?;
                     wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &b.0,
+                        buffer: &b.buffer,
                         offset: *offset,
                         size: NonZeroU64::new(*size),
                     })
@@ -1102,7 +1153,7 @@ impl Device for WgpuDevice {
                         .backend::<WgpuBuffer>()
                         .ok_or_else(|| RhiError::Backend("buffer from another adapter".into()))?;
                     wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &b.0,
+                        buffer: &b.buffer,
                         offset: *offset,
                         size: NonZeroU64::new(*size),
                     })
@@ -1406,6 +1457,7 @@ impl Device for WgpuDevice {
                 .ok_or_else(|| RhiError::Backend("commands already submitted".into()))?;
             buffers.push(cb);
         }
+        self.flush_buffer_writes();
         #[cfg(feature = "tracy")]
         bounds.submit(|| {
             self.queue.submit(buffers);
@@ -1481,6 +1533,7 @@ impl Device for WgpuDevice {
                 depth_or_array_layers: 1,
             },
         );
+        self.flush_buffer_writes();
         self.queue.submit(Some(encoder.finish()));
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1816,6 +1869,7 @@ impl Device for WgpuDevice {
         });
         encoder.resolve_query_set(&t.query_set, 0..t.max_marks, &slot.resolve_buf, 0);
         encoder.copy_buffer_to_buffer(&slot.resolve_buf, 0, &slot.map_buf, 0, bytes);
+        self.flush_buffer_writes();
         self.queue.submit(Some(encoder.finish()));
         let flag = slot.map_state.clone();
         #[cfg(feature = "tracy")]
@@ -2049,7 +2103,7 @@ impl RenderPassEncoder for WgpuRenderPass<'_> {
         let b = buffer
             .backend::<WgpuBuffer>()
             .expect("buffer from another adapter");
-        self.pass.set_vertex_buffer(slot, b.0.slice(offset..));
+        self.pass.set_vertex_buffer(slot, b.buffer.slice(offset..));
     }
 
     fn set_index_buffer(&mut self, buffer: &Buffer, format: IndexFormat, offset: u64) {
@@ -2060,7 +2114,7 @@ impl RenderPassEncoder for WgpuRenderPass<'_> {
             IndexFormat::Uint16 => wgpu::IndexFormat::Uint16,
             IndexFormat::Uint32 => wgpu::IndexFormat::Uint32,
         };
-        self.pass.set_index_buffer(b.0.slice(offset..), fmt);
+        self.pass.set_index_buffer(b.buffer.slice(offset..), fmt);
     }
 
     fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32) {
