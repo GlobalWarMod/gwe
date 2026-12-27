@@ -41,11 +41,30 @@ use std::sync::Arc;
 
 use gwe_assets_xray::{Frustum, PortalCamera, PortalCuller, SectorGraph, VisualBounds};
 use gwe_render::{
-    compute_shadow_cascades, Camera, Renderer, RenderView, ShadowCascades, ShadowSettings,
-    WorldDrawRange, MAX_SHADOW_CASCADES,
+    compute_shadow_cascades, Camera, Renderer, RenderView, ShadowCascades, WorldBatchRange,
+    MAX_SHADOW_CASCADES,
 };
 
 use crate::level::{LevelAssets, VisualDrawRef};
+
+#[path = "cull_spatial.rs"]
+mod cull_spatial;
+use cull_spatial::{ShadowBvh, ShadowQueryStats};
+
+/// Maximum number of extra (merged-through) indices a budgeted draw list may
+/// add per pass, as a fraction of its visible indices (`visible / 2`).
+pub const MERGE_EXTRA_INDEX_DIV: u64 = 2;
+/// Absolute cap on the extra merged indices of one draw list, independent of
+/// the relative limit above (very large visible sets still stop merging).
+pub const MERGE_EXTRA_INDEX_ABS_CAP: u64 = 1 << 18;
+
+/// Extra merged indices allowed for a draw list of `visible_indices` visible
+/// indices (plan 92 R1): `min(visible / 2, abs cap)`. The budget merge stops
+/// once the next (cheapest remaining) gap would exceed this price, even if the
+/// draw-call target is not reached.
+pub fn merge_extra_index_cap(visible_indices: u64) -> u64 {
+    (visible_indices / MERGE_EXTRA_INDEX_DIV).min(MERGE_EXTRA_INDEX_ABS_CAP)
+}
 
 
 /// Far plane used for the "distance-unlimited" companion frustum of the
@@ -95,12 +114,22 @@ struct CullWorld {
     /// Bumped whenever [`CullWorld::hidden`] changes (the exclusion mask is
     /// part of the cull / shadow cache decision key, plan 52 §4.5).
     hidden_revision: u64,
+    /// Explicitly forbidden index intervals (plan 92 R1): alternative LOD
+    /// variants, unloaded pages, replaced HLOD children. A budget merge gap
+    /// overlapping one is never bridged, exactly like a hidden visual range.
+    forbidden: Vec<(u32, u32)>,
+    /// Bumped whenever [`CullWorld::forbidden`] changes (part of the cull /
+    /// shadow cache decision keys).
+    forbidden_revision: u64,
     /// Sector / portal graph of the level (portal culling). `None` when the
     /// level has no `level` sector table (fallback geometry): the cull then
     /// stays frustum + far only.
     /// behind an `Arc` so its address is stable: the cached `PortalCuller`
     /// of `CullContext` borrows it (see `CullContext::ensure_portal_culler`).
     graph: Option<Arc<SectorGraph>>,
+    /// Static BVH over the visual bounds: all cascades of a view are answered
+    /// in one traversal with a cascade intersection mask (plan 92 R3).
+    bvh: ShadowBvh,
 }
 
 impl CullWorld {
@@ -144,11 +173,14 @@ impl CullWorld {
             local_space_visuals: 0,
             hidden: Vec::new(),
             hidden_revision: 0,
+            forbidden: Vec::new(),
+            forbidden_revision: 0,
             graph: if assets.sectors.sectors.is_empty() {
                 None
             } else {
                 Some(Arc::new(assets.sectors.clone()))
             },
+            bvh: ShadowBvh::build(&assets.bounds.visuals),
         })
     }
 
@@ -157,17 +189,43 @@ impl CullWorld {
     }
 }
 
-/// Everything the per-cascade shadow caster lists depend on besides the
-/// camera (`view_proj` in [`ViewCache::key`], which already encodes the
-/// camera and aspect): the shadow settings, the sun direction and the hidden
-/// (exclusion) mask revision of the world (plan 52 §4.5). A change in any of
-/// them invalidates the cached cascade lists even when the camera is static
-/// (e.g. `r_shadow_distance` 30 → 120).
-#[derive(Clone, Copy, PartialEq)]
+/// Everything the per-cascade shadow caster lists depend on: the **real light
+/// matrices** of the cascades (texel snapping and depth margin included, so a
+/// camera motion that does not change the snapped light boxes keeps the cached
+/// lists) plus the hidden / forbidden revision of the world (plan 92 R3).
+#[derive(Clone, PartialEq)]
 struct ShadowKey {
-    settings: ShadowSettings,
-    sun_dir: [f32; 3],
+    count: u32,
+    matrices: [[f32; 16]; MAX_SHADOW_CASCADES as usize],
     hidden_revision: u64,
+    forbidden_revision: u64,
+}
+
+impl ShadowKey {
+    fn new(cascades: &ShadowCascades, hidden_revision: u64, forbidden_revision: u64) -> Self {
+        let count = cascades.count.min(MAX_SHADOW_CASCADES);
+        let mut matrices = [[0.0f32; 16]; MAX_SHADOW_CASCADES as usize];
+        for c in 0..count as usize {
+            matrices[c] = cascades.cascades[c].view_proj.to_cols_array();
+        }
+        Self {
+            count,
+            matrices,
+            hidden_revision,
+            forbidden_revision,
+        }
+    }
+}
+
+/// One merge candidate gap of the range-budget pass (plan 92 R1): price
+/// (`gap`), owning batch number and the start of the right run (deterministic
+/// tie-break by batch and position, so equal prices never overshoot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GapCandidate {
+    gap: u32,
+    batch: u32,
+    left_end: u32,
+    right_start: u32,
 }
 
 /// Per-view reusable cull buffers + cached draw list.
@@ -177,10 +235,13 @@ struct ViewCache {
     /// `view_proj` of the cached result (16 floats, column major) — a change
     /// means the camera moved and the view has to be culled again.
     key: [f32; 16],
+    /// Hidden / forbidden revisions the cached view draw list was built with.
+    view_hidden_revision: u64,
+    view_forbidden_revision: u64,
     /// Shadow decision key of the cached cascade lists (`None` = none built).
     shadow_key: Option<ShadowKey>,
     /// Culled draw list of the view (also handed to the renderer).
-    ranges: Vec<WorldDrawRange>,
+    ranges: Vec<WorldBatchRange>,
     /// Visible visual ids (scratch, reused).
     visible: Vec<u32>,
     /// Per-batch `(start, end)` index ranges (scratch, reused).
@@ -189,10 +250,13 @@ struct ViewCache {
     applied: bool,
     /// Merged-range budget per visible batch (`0` = unlimited exact ranges).
     range_budget: u32,
-    /// Gaps between runs of all batches (scratch, reused).
-    gaps: Vec<u32>,
-    /// Index ranges of the hidden visuals of the world (scratch, reused):
-    /// a merge gap overlapping one of them is never bridged (plan 52 §4.5).
+    /// Merge candidate gaps of all batches (scratch, reused).
+    gap_candidates: Vec<GapCandidate>,
+    /// Chosen `(batch, right_start)` gap boundaries to merge (scratch, reused).
+    chosen_gaps: Vec<(u32, u32)>,
+    /// Forbidden index ranges of the world (hidden visuals + explicit
+    /// forbidden intervals, scratch, reused): a merge gap overlapping one of
+    /// them is never bridged (plan 52 §4.5, plan 92 R1).
     hidden_ranges: Vec<(u32, u32)>,
     /// Visible-sector generation marks of the last portal pass
     /// (`sector_visible[s] == sector_gen` = sector `s` is visible); length
@@ -200,16 +264,22 @@ struct ViewCache {
     sector_visible: Vec<u32>,
     /// Generation stamp of the last portal pass (`0` = none yet).
     sector_gen: u32,
-    /// Shadow caster visual ids passing the current cascade's light frustum
-    /// (scratch, reused).
-    shadow_visible: Vec<u32>,
+    /// Per-cascade shadow caster visual ids from the BVH query (scratch,
+    /// reused; length == MAX_SHADOW_CASCADES).
+    shadow_caster_lists: Vec<Vec<u32>>,
+    /// Last BVH query statistics (nodes / visuals tested).
+    shadow_query: ShadowQueryStats,
     /// Per-cascade shadow caster draw lists (index == cascade) handed to the
-    /// renderer (`Renderer::set_world_shadow_ranges`).
-    shadow_ranges: Vec<Vec<WorldDrawRange>>,
+    /// renderer (`Renderer::set_world_shadow_cascades`).
+    shadow_ranges: Vec<Vec<WorldBatchRange>>,
     /// Number of cascades in `shadow_ranges` (`0` = shadows off / none).
     shadow_cascades: u32,
     /// Renderer currently holds these shadow caster lists for the view.
     shadow_applied: bool,
+    /// The last shadow install failed: the renderer holds no list (degraded
+    /// conservative caster set) and the install is retried on the next due
+    /// frame; a success clears this and counts a recovery (plan 92 R3).
+    shadow_failed: bool,
 }
 
 impl ViewCache {
@@ -217,22 +287,29 @@ impl ViewCache {
         Self {
             valid: false,
             key: [f32::NAN; 16],
+            view_hidden_revision: 0,
+            view_forbidden_revision: 0,
             shadow_key: None,
             ranges: Vec::new(),
             visible: Vec::new(),
             batch_ranges: vec![Vec::new(); batch_count],
             applied: false,
             range_budget: 1,
-            gaps: Vec::new(),
+            gap_candidates: Vec::new(),
+            chosen_gaps: Vec::new(),
             hidden_ranges: Vec::new(),
             sector_visible: Vec::new(),
             sector_gen: 0,
-            shadow_visible: Vec::new(),
+            shadow_caster_lists: (0..MAX_SHADOW_CASCADES as usize)
+                .map(|_| Vec::new())
+                .collect(),
+            shadow_query: ShadowQueryStats::default(),
             shadow_ranges: (0..MAX_SHADOW_CASCADES as usize)
                 .map(|_| Vec::new())
                 .collect(),
             shadow_cascades: 0,
             shadow_applied: false,
+            shadow_failed: false,
         }
     }
 }
@@ -266,6 +343,24 @@ struct ViewAcc {
     drawn_triangles_sum: u64,
     visible_batches_sum: u64,
     ranges_sum: u64,
+    /// Range-budget diagnostics (plan 92 R1): exact runs before the budget,
+    /// candidate gaps, merges applied, gaps refused by a forbidden interval,
+    /// extra drawn indices added by merging, material switches of the emitted
+    /// draw list.
+    exact_ranges_sum: u64,
+    gap_candidates_sum: u64,
+    merges_sum: u64,
+    forbidden_skips_sum: u64,
+    added_indices_sum: u64,
+    material_switches_sum: u64,
+    /// Shadow install degradations (atomic cascade set rejected, renderer
+    /// fell back to the conservative caster set) and recoveries on a later
+    /// successful frame (plan 92 R3).
+    shadow_degraded: u64,
+    shadow_recoveries: u64,
+    /// BVH query work of the shadow rebuilds: nodes visited / visuals tested.
+    shadow_nodes_sum: u64,
+    shadow_tested_sum: u64,
     /// Whether the most recent due frame reused the cached draw list.
     last_cached: bool,
 }
@@ -284,6 +379,49 @@ impl ViewAcc {
             sum as f64 / self.passes as f64
         } else {
             0.0
+        }
+    }
+}
+
+/// Atomically installs the prepared per-cascade shadow lists of one view in
+/// the renderer (plan 92 R3). On rejection the renderer clears all cascades of
+/// the view (conservative world caster set) and the degradation is counted;
+/// the install is retried on the next due frame and the first success counts
+/// a recovery.
+fn install_shadow_lists(
+    renderer: &mut Renderer,
+    view: usize,
+    cache: &mut ViewCache,
+    acc: &mut ViewAcc,
+    name: &str,
+) {
+    if cache.shadow_cascades == 0 {
+        cache.shadow_applied = false;
+        return;
+    }
+    let count = cache.shadow_cascades.min(MAX_SHADOW_CASCADES) as usize;
+    let lists = &cache.shadow_ranges[..count];
+    match renderer.set_world_shadow_cascades(view, lists) {
+        Ok(()) => {
+            if cache.shadow_failed {
+                acc.shadow_recoveries += 1;
+                log::info!(
+                    "world culling: view {name} shadow caster lists restored after degradation"
+                );
+            }
+            cache.shadow_applied = true;
+            cache.shadow_failed = false;
+        }
+        Err(e) => {
+            log::warn!(
+                "world culling: view {name} shadow caster lists rejected ({e}); using the conservative world caster set"
+            );
+            renderer.clear_world_shadow_ranges_view(view);
+            cache.shadow_applied = false;
+            if !cache.shadow_failed {
+                acc.shadow_degraded += 1;
+            }
+            cache.shadow_failed = true;
         }
     }
 }
@@ -447,6 +585,48 @@ impl CullContext {
         }
     }
 
+    /// Sets explicit forbidden index intervals of the merged world index
+    /// buffer (plan 92 R1: alternative LOD variants, unloaded pages, replaced
+    /// HLOD children). A budget merge gap overlapping any of them — or any
+    /// hidden visual range — is never bridged, so neither view nor shadow draw
+    /// lists can draw the forbidden geometry. Cached lists are invalidated so
+    /// the next update re-culls.
+    #[allow(dead_code)]
+    pub fn set_forbidden_ranges(&mut self, ranges: &[(u32, u32)]) {
+        let mut normalized: Vec<(u32, u32)> = ranges
+            .iter()
+            .copied()
+            .filter(|&(start, end)| end > start)
+            .collect();
+        normalized.sort_unstable();
+        if normalized != self.world.forbidden {
+            self.world.forbidden = normalized;
+            self.world.forbidden_revision = self.world.forbidden_revision.wrapping_add(1);
+            for cache in self.views.iter_mut() {
+                cache.valid = false;
+                cache.shadow_key = None;
+            }
+        }
+    }
+
+    /// Number of explicit forbidden index intervals (see
+    /// [`CullContext::set_forbidden_ranges`]).
+    #[allow(dead_code)]
+    pub fn forbidden_range_count(&self) -> usize {
+        self.world.forbidden.len()
+    }
+
+    /// Shadow install degradations / recoveries over all views: a rejected
+    /// atomic cascade install falls back to the renderer's conservative caster
+    /// set (degradation), a later successful install restores the culled lists
+    /// (recovery); plan 92 R3.
+    #[allow(dead_code)]
+    pub fn shadow_degradation(&self) -> (u64, u64) {
+        self.acc
+            .iter()
+            .fold((0, 0), |(d, r), a| (d + a.shadow_degraded, r + a.shadow_recoveries))
+    }
+
     /// Number of currently hidden visuals.
     pub fn hidden_visuals(&self) -> usize {
         self.world.hidden.iter().filter(|h| **h).count()
@@ -517,6 +697,9 @@ impl CullContext {
         // own cascade matrices).
         let shadow_cfg = renderer.shadows();
         let sun_dir = renderer.environment().sun_dir;
+        let shadow_on = shadow_cfg.enabled && shadow_cfg.cascades > 0;
+        let hidden_revision = self.world.hidden_revision;
+        let forbidden_revision = self.world.forbidden_revision;
         // Cached frames (no view re-culled) keep the last counted values: the
         // statistics overlay reads them every frame.
         let mut frame_visible = 0u32;
@@ -535,43 +718,56 @@ impl CullContext {
                 acc.skipped += 1;
                 continue;
             }
+            let name = self.names.get(vi).map(String::as_str).unwrap_or("?");
             let vp = camera.view_proj(aspect);
             let key = vp.to_cols_array();
-            let shadow_key = ShadowKey {
-                settings: shadow_cfg,
-                sun_dir,
-                hidden_revision: self.world.hidden_revision,
+            // Real light matrices of the cascades: the key of the shadow
+            // caster lists (not the camera `view_proj`), so a camera motion
+            // that leaves the snapped light boxes unchanged reuses them
+            // (plan 92 R3).
+            let cascades = if shadow_on {
+                Some(compute_shadow_cascades(
+                    &camera,
+                    aspect,
+                    glam::Vec3::from_array(sun_dir),
+                    shadow_cfg,
+                ))
+            } else {
+                None
             };
+            let shadow_key = cascades
+                .as_ref()
+                .map(|c| ShadowKey::new(c, hidden_revision, forbidden_revision));
             let cache = &mut self.views[vi];
-            let view_same = cache.valid && cache.key == key;
-            let shadow_same = cache.shadow_key == Some(shadow_key);
+            let view_same = cache.valid
+                && cache.key == key
+                && cache.view_hidden_revision == hidden_revision
+                && cache.view_forbidden_revision == forbidden_revision;
+            let shadow_same = cache.shadow_key == shadow_key;
             if view_same && shadow_same {
                 acc.cache_hits += 1;
                 acc.last_cached = true;
                 if !cache.applied {
-                    cache.applied = renderer.set_world_view_ranges(vi, &cache.ranges).is_ok();
-                    if cache.applied
-                        && shadow_cfg.enabled
-                        && cache.shadow_cascades > 0
-                        && cache.shadow_applied
-                    {
-                        let mut ok = true;
-                        for c in 0..cache.shadow_cascades as usize {
-                            if renderer
-                                .set_world_shadow_ranges(vi, c, &cache.shadow_ranges[c])
-                                .is_err()
-                            {
-                                ok = false;
-                                break;
-                            }
+                    cache.applied = match renderer.set_world_view_batches(vi, &cache.ranges) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            log::warn!(
+                                "world culling: view {name} draw list rejected ({e}); drawing full batches"
+                            );
+                            false
                         }
-                        cache.shadow_applied = ok;
-                    }
+                    };
+                    cache.valid = cache.applied;
+                }
+                if cache.applied && shadow_on && !cache.shadow_applied && cache.shadow_cascades > 0 {
+                    // Retry the atomic install (e.g. after a degraded frame);
+                    // the first success restores the normal shadow mode.
+                    install_shadow_lists(renderer, vi, cache, acc, name);
                 }
                 continue;
             }
             // Camera unchanged (`view_same`) but the shadow decision key moved
-            // (shadow settings / sun direction / hidden mask revision): keep
+            // (real light matrices / hidden mask / forbidden intervals): keep
             // the visible draw list and rebuild only the cascade caster lists.
             // Otherwise the camera changed: full cull of the view.
             let (outcome, cull_ms) = if view_same {
@@ -588,46 +784,50 @@ impl CullContext {
             };
             if outcome.is_some() {
                 cache.key = key;
+                cache.view_hidden_revision = hidden_revision;
+                cache.view_forbidden_revision = forbidden_revision;
                 cache.valid = true;
-                cache.applied = match renderer.set_world_view_ranges(vi, &cache.ranges) {
+                cache.applied = match renderer.set_world_view_batches(vi, &cache.ranges) {
                     Ok(()) => true,
                     Err(e) => {
                         log::warn!(
-                            "world culling: view {} draw list rejected ({e}); drawing full batches",
-                            self.names.get(vi).map(String::as_str).unwrap_or("?")
+                            "world culling: view {name} draw list rejected ({e}); drawing full batches"
                         );
                         false
                     }
                 };
                 cache.valid = cache.applied;
             }
-            cache.shadow_key = Some(shadow_key);
-            // Per-cascade shadow caster culling (`--shadows`): the shadow
-            // passes of the view draw only the view's visible visuals that
-            // intersect each cascade's light frustum.
-            cache.shadow_applied = false;
-            cache.shadow_cascades = 0;
-            if cache.applied && shadow_cfg.enabled && shadow_cfg.cascades > 0 {
-                let cascades = compute_shadow_cascades(
-                    &camera,
-                    aspect,
-                    glam::Vec3::from_array(sun_dir),
-                    shadow_cfg,
-                );
-                let count = shadow_cascade_ranges(&self.world, &cascades, cache);
-                let mut ok = count > 0;
-                for c in 0..count as usize {
-                    if let Err(e) = renderer.set_world_shadow_ranges(vi, c, &cache.shadow_ranges[c]) {
-                        log::warn!(
-                            "world culling: view {} shadow ranges of cascade {c} rejected ({e}); the shadow pass draws the view scene ranges",
-                            self.names.get(vi).map(String::as_str).unwrap_or("?")
-                        );
-                        ok = false;
-                        break;
+            if !cache.applied {
+                // No visible-list install: the shadow caster lists cannot be
+                // used either (conservative renderer fallback).
+                cache.shadow_key = None;
+                cache.shadow_cascades = 0;
+                cache.shadow_applied = false;
+                cache.shadow_failed = false;
+            } else if shadow_on {
+                if !shadow_same {
+                    if let Some(cascades) = cascades.as_ref() {
+                        let count = shadow_cascade_ranges(&self.world, cascades, cache);
+                        cache.shadow_cascades = count;
+                        cache.shadow_key = shadow_key.clone();
+                        cache.shadow_applied = false;
+                        cache.shadow_failed = false;
+                        if count > 0 {
+                            let q = cache.shadow_query;
+                            acc.shadow_nodes_sum += q.nodes_visited as u64;
+                            acc.shadow_tested_sum += q.visuals_tested as u64;
+                        }
                     }
                 }
-                cache.shadow_cascades = count;
-                cache.shadow_applied = ok;
+                if cache.shadow_cascades > 0 && (!cache.shadow_applied || cache.shadow_failed) {
+                    install_shadow_lists(renderer, vi, cache, acc, name);
+                }
+            } else {
+                cache.shadow_key = None;
+                cache.shadow_cascades = 0;
+                cache.shadow_applied = false;
+                cache.shadow_failed = false;
             }
             match outcome {
                 Some(outcome) => {
@@ -644,6 +844,12 @@ impl CullContext {
                     acc.drawn_triangles_sum += outcome.drawn_triangles;
                     acc.visible_batches_sum += outcome.visible_batches as u64;
                     acc.ranges_sum += outcome.ranges as u64;
+                    acc.exact_ranges_sum += outcome.exact_ranges as u64;
+                    acc.gap_candidates_sum += outcome.gap_candidates as u64;
+                    acc.merges_sum += outcome.merges as u64;
+                    acc.forbidden_skips_sum += outcome.forbidden_skips as u64;
+                    acc.added_indices_sum += outcome.added_indices;
+                    acc.material_switches_sum += outcome.material_switches as u64;
                     acc.last_cached = false;
                     frame_visible = frame_visible.max(outcome.visible_visuals);
                     frame_batches = frame_batches.max(outcome.visible_batches);
@@ -722,6 +928,19 @@ impl CullContext {
                 100.0 * cached,
                 acc.last_cached
             ));
+            out.push(format!(
+                "  budget {name:<9} exact {:.0} candidates {:.0} merges {:.0} forbidden {:.0} added indices {:.0} switches {:.0} | shadow degraded {} recovered {} bvh nodes {:.0} tested {:.0}",
+                acc.avg(acc.exact_ranges_sum),
+                acc.avg(acc.gap_candidates_sum),
+                acc.avg(acc.merges_sum),
+                acc.avg(acc.forbidden_skips_sum),
+                acc.avg(acc.added_indices_sum),
+                acc.avg(acc.material_switches_sum),
+                acc.shadow_degraded,
+                acc.shadow_recoveries,
+                acc.avg(acc.shadow_nodes_sum),
+                acc.avg(acc.shadow_tested_sum),
+            ));
         }
         out
     }
@@ -746,6 +965,19 @@ struct CullOutcome {
     drawn_triangles: u64,
     visible_batches: u32,
     ranges: u32,
+    /// Exact visible runs per batch before the draw-call budget merge.
+    exact_ranges: u32,
+    /// Merge candidate gaps considered by the budget pass (plan 92 R1).
+    gap_candidates: u32,
+    /// Gaps actually merged through by the budget pass.
+    merges: u32,
+    /// Gaps refused because a hidden visual range or an explicit forbidden
+    /// interval lies inside them.
+    forbidden_skips: u32,
+    /// Extra indices drawn by the merged gaps (`drawn - visible`).
+    added_indices: u64,
+    /// Material (batch) switches between consecutive emitted ranges.
+    material_switches: u32,
 }
 
 /// Sorts `ranges` by start and merges ranges whose gap is at most `max_gap`
@@ -754,12 +986,13 @@ struct CullOutcome {
 /// frustum and is clipped, it just costs GPU time), which bounds the number
 /// of draw calls per batch.
 ///
-/// A gap overlapping a hidden visual's index range (`hidden`, sorted
-/// `(start, end)` ranges of the hidden visuals) is **never** bridged, even
-/// on a tight budget: the hidden geometry is inside the view and would be
-/// drawn (plan 52 §4.5 — the bug re-drew picked-up world items). Blocks
-/// are merged only across frustum-culled gaps.
-fn merge_ranges(ranges: &mut Vec<(u32, u32)>, max_gap: u32, hidden: &[(u32, u32)]) {
+/// A gap overlapping a forbidden index range (`forbidden`, sorted `(start, end)`
+/// ranges: hidden visuals plus explicit forbidden intervals such as alternative
+/// LOD variants / unloaded pages / replaced HLOD children) is **never**
+/// bridged, even on a tight budget: the forbidden geometry is inside the view
+/// and would be drawn (plan 52 §4.5, plan 92 R1). Blocks are merged only across
+/// allowed frustum-culled gaps.
+fn merge_ranges(ranges: &mut Vec<(u32, u32)>, max_gap: u32, forbidden: &[(u32, u32)]) {
     ranges.sort_unstable();
     if ranges.len() < 2 {
         return;
@@ -769,9 +1002,11 @@ fn merge_ranges(ranges: &mut Vec<(u32, u32)>, max_gap: u32, hidden: &[(u32, u32)
         let (s, e) = ranges[read];
         let cur_end = ranges[write].1;
         // Touching / overlapping runs always merge; a positive gap merges
-        // within the budget unless a hidden range lies inside it.
+        // within the budget unless a forbidden range lies inside it.
         let bridge = s <= cur_end
-            || (max_gap > 0 && s - cur_end <= max_gap && !gap_has_hidden(cur_end, s, hidden));
+            || (max_gap > 0
+                && s - cur_end <= max_gap
+                && !gap_has_forbidden(cur_end, s, forbidden));
         if bridge {
             if e > cur_end {
                 ranges[write].1 = e;
@@ -784,22 +1019,21 @@ fn merge_ranges(ranges: &mut Vec<(u32, u32)>, max_gap: u32, hidden: &[(u32, u32)
     ranges.truncate(write + 1);
 }
 
-/// Whether any hidden index range overlaps the open gap `(start, end)`.
-/// `hidden` is sorted by start; the list holds only hidden visuals (usually
-/// empty), so the linear scan is short.
-fn gap_has_hidden(start: u32, end: u32, hidden: &[(u32, u32)]) -> bool {
-    hidden
+/// Whether any forbidden index range overlaps the open gap `(start, end)`.
+/// `forbidden` is sorted by start; the list holds hidden visuals and explicit
+/// forbidden intervals (usually empty), so the linear scan is short.
+fn gap_has_forbidden(start: u32, end: u32, forbidden: &[(u32, u32)]) -> bool {
+    forbidden
         .iter()
         .any(|&(hs, he)| hs < end && he > start)
 }
 
-/// Fills `out` with the sorted, non-overlapping index ranges of the hidden
-/// visuals of `world` (cleared when nothing is hidden).
-fn hidden_index_ranges(world: &CullWorld, out: &mut Vec<(u32, u32)>) {
+/// Fills `out` with the sorted, non-overlapping forbidden index ranges of
+/// `world`: hidden visuals plus explicit forbidden intervals (cleared when
+/// nothing is forbidden).
+fn forbidden_index_ranges(world: &CullWorld, out: &mut Vec<(u32, u32)>) {
     out.clear();
-    if !world.hidden.iter().any(|h| *h) {
-        return;
-    }
+    out.extend_from_slice(&world.forbidden);
     for (visual, hidden) in world.hidden.iter().enumerate() {
         if !*hidden {
             continue;
@@ -810,8 +1044,12 @@ fn hidden_index_ranges(world: &CullWorld, out: &mut Vec<(u32, u32)>) {
             }
         }
     }
+    if out.len() < 2 {
+        return;
+    }
     out.sort_unstable();
-    // Merge touching / overlapping hidden ranges (shared-range visuals).
+    // Merge touching / overlapping forbidden ranges (shared-range visuals /
+    // adjacent intervals).
     let mut write = 0usize;
     for read in 1..out.len() {
         let (s, e) = out[read];
@@ -960,12 +1198,13 @@ fn cull_view(
 
     // Group the visible visuals' index ranges per material batch, merge and
     // emit the draw list in texture order.
-    let (visible_triangles, visible_batches, drawn_indices) = build_draw_list(
+    let stats = build_draw_list(
         world,
         &cache.visible,
         cache.range_budget,
         &mut cache.batch_ranges,
-        &mut cache.gaps,
+        &mut cache.gap_candidates,
+        &mut cache.chosen_gaps,
         &mut cache.hidden_ranges,
         &mut cache.ranges,
     );
@@ -979,11 +1218,33 @@ fn cull_view(
         culled_far: far_culled,
         empty_visuals: empty,
         unbounded_visuals: unbounded,
-        visible_triangles,
-        drawn_triangles: drawn_indices / 3,
-        visible_batches,
+        visible_triangles: stats.visible_triangles,
+        drawn_triangles: stats.drawn_indices / 3,
+        visible_batches: stats.visible_batches,
         ranges: cache.ranges.len() as u32,
+        exact_ranges: stats.exact_ranges,
+        gap_candidates: stats.gap_candidates,
+        merges: stats.merges,
+        forbidden_skips: stats.forbidden_skips,
+        added_indices: stats.added_indices,
+        material_switches: stats.material_switches,
     }
+}
+
+/// Outcome statistics of one [`build_draw_list`] call (also stored in
+/// [`CullOutcome`] for the view statistics; the shadow pass only needs the
+/// per-cascade ranges).
+#[derive(Default)]
+struct DrawListStats {
+    visible_triangles: u64,
+    visible_batches: u32,
+    drawn_indices: u64,
+    exact_ranges: u32,
+    gap_candidates: u32,
+    merges: u32,
+    forbidden_skips: u32,
+    added_indices: u64,
+    material_switches: u32,
 }
 
 /// Builds the draw list of `visuals` into `out` (cleared first):
@@ -992,24 +1253,29 @@ fn cull_view(
 ///    visuals with emitted indices count towards `visible_triangles`),
 /// 2. sorts and merges touching/overlapping runs per batch,
 /// 3. applies the draw-call budget (`range_budget * visible_batches` ranges,
-///    never more than the unculled batch count): over budget, the smallest
-///    non-hidden gaps are merged first (drawn but clipped) until the ranges
-///    fit; gaps covering a hidden visual are never bridged (`merge_ranges`),
-/// 4. emits the ranges in texture order (`world.batch_order`).
+///    never more than the unculled batch count): over budget the **needed
+///    number** of cheapest allowed gaps is merged (stable order by
+///    `(gap, batch, position)` — equal prices never overshoot), and the merge
+///    stops as soon as the extra drawn indices would exceed
+///    [`merge_extra_index_cap`] even if the draw-call target is not reached
+///    (plan 92 R1). Gaps covering a hidden visual or an explicit forbidden
+///    interval are never candidates (`merge_ranges`, `gap_has_forbidden`),
+/// 4. emits the ranges in texture order (`world.batch_order`) as
+///    [`WorldBatchRange`] values addressed by batch number (plan 92 R2).
 ///
-/// Returns `(visible_triangles, visible_batches, drawn_indices)`. All scratch
-/// buffers are reused (`zero-alloc`).
+/// All scratch buffers are reused (`zero-alloc`).
 #[allow(clippy::too_many_arguments)]
 fn build_draw_list(
     world: &CullWorld,
     visuals: &[u32],
     range_budget: u32,
     batch_ranges: &mut Vec<Vec<(u32, u32)>>,
-    gaps: &mut Vec<u32>,
-    hidden_ranges: &mut Vec<(u32, u32)>,
-    out: &mut Vec<WorldDrawRange>,
-) -> (u64, u32, u64) {
-    hidden_index_ranges(world, hidden_ranges);
+    gap_candidates: &mut Vec<GapCandidate>,
+    chosen_gaps: &mut Vec<(u32, u32)>,
+    forbidden_ranges: &mut Vec<(u32, u32)>,
+    out: &mut Vec<WorldBatchRange>,
+) -> DrawListStats {
+    forbidden_index_ranges(world, forbidden_ranges);
     for br in batch_ranges.iter_mut() {
         br.clear();
     }
@@ -1031,7 +1297,7 @@ fn build_draw_list(
             continue;
         }
         visible_batches += 1;
-        merge_ranges(br, 0, hidden_ranges);
+        merge_ranges(br, 0, forbidden_ranges);
         exact_ranges += br.len() as u32;
     }
     let target = if range_budget == 0 {
@@ -1041,57 +1307,127 @@ fn build_draw_list(
             .saturating_mul(range_budget)
             .min(world.batch_count() as u32)
     };
+    gap_candidates.clear();
+    chosen_gaps.clear();
+    let mut merges = 0u32;
+    let mut forbidden_skips = 0u32;
+    let mut added_indices = 0u64;
     if exact_ranges > target {
         let need = (exact_ranges - target) as usize;
-        gaps.clear();
+        let mut visible_indices = 0u64;
         for br in batch_ranges.iter() {
-            for w in br.windows(2) {
-                let (gap_start, gap_end) = (w[0].1, w[1].0);
-                // Gaps covering a hidden visual are not candidate merges.
-                if !gap_has_hidden(gap_start, gap_end, hidden_ranges) {
-                    gaps.push(gap_end - gap_start);
-                }
+            for &(s, e) in br.iter() {
+                visible_indices += (e - s) as u64;
             }
         }
-        gaps.sort_unstable();
-        let threshold = gaps
-            .get(need.saturating_sub(1).min(gaps.len().saturating_sub(1)))
-            .copied()
-            .unwrap_or(0);
-        for br in batch_ranges.iter_mut() {
-            if br.len() > 1 {
-                merge_ranges(br, threshold, hidden_ranges);
+        let extra_cap = merge_extra_index_cap(visible_indices);
+        for (bi, br) in batch_ranges.iter().enumerate() {
+            for w in br.windows(2) {
+                let (gap_start, gap_end) = (w[0].1, w[1].0);
+                if gap_end <= gap_start {
+                    continue; // touching runs already merged in the exact pass
+                }
+                // Gaps covering a hidden visual or a forbidden interval are
+                // never candidate merges.
+                if gap_has_forbidden(gap_start, gap_end, forbidden_ranges) {
+                    forbidden_skips += 1;
+                    continue;
+                }
+                gap_candidates.push(GapCandidate {
+                    gap: gap_end - gap_start,
+                    batch: bi as u32,
+                    left_end: gap_start,
+                    right_start: gap_end,
+                });
+            }
+        }
+        // Stable selection of exactly `need` cheapest gaps: equal prices are
+        // resolved by batch number and position so the target is met without
+        // overshooting. The extra-indices cap stops the merge even when the
+        // draw-call target is not reached.
+        gap_candidates.sort_unstable_by_key(|c| (c.gap, c.batch, c.left_end));
+        for c in gap_candidates.iter() {
+            if chosen_gaps.len() >= need {
+                break;
+            }
+            if added_indices + c.gap as u64 > extra_cap {
+                break;
+            }
+            added_indices += c.gap as u64;
+            chosen_gaps.push((c.batch, c.right_start));
+        }
+        merges = chosen_gaps.len() as u32;
+        if !chosen_gaps.is_empty() {
+            chosen_gaps.sort_unstable();
+            for (bi, br) in batch_ranges.iter_mut().enumerate() {
+                if br.len() < 2 {
+                    continue;
+                }
+                let mut ci = chosen_gaps.partition_point(|&(b, _)| b < bi as u32);
+                let mut write = 0usize;
+                for read in 1..br.len() {
+                    let (s, e) = br[read];
+                    let cur_end = br[write].1;
+                    let touches = s <= cur_end;
+                    let chosen = chosen_gaps
+                        .get(ci)
+                        .is_some_and(|&(b, start)| b == bi as u32 && start == s);
+                    if touches || chosen {
+                        if chosen {
+                            ci += 1;
+                        }
+                        if e > cur_end {
+                            br[write].1 = e;
+                        }
+                    } else {
+                        write += 1;
+                        br[write] = (s, e);
+                    }
+                }
+                br.truncate(write + 1);
             }
         }
     }
-    // Emit the draw list in texture order.
+    // Emit the draw list in texture order, addressed by batch number.
     out.clear();
     let mut drawn_indices: u64 = 0;
+    let mut material_switches = 0u32;
+    let mut last_batch: Option<u32> = None;
     for &bi in &world.batch_order {
-        let Some(br) = batch_ranges.get_mut(bi) else {
+        let Some(br) = batch_ranges.get(bi) else {
             continue;
         };
-        if br.is_empty() {
-            continue;
-        }
-        let texture = world.batch_texture[bi];
         for &(s, e) in br.iter() {
             drawn_indices += (e - s) as u64;
-            out.push(WorldDrawRange {
+            if last_batch.is_some_and(|prev| prev != bi as u32) {
+                material_switches += 1;
+            }
+            last_batch = Some(bi as u32);
+            out.push(WorldBatchRange {
                 index_start: s,
                 index_count: e - s,
-                texture,
+                batch: bi as u32,
             });
         }
     }
-    (visible_triangles, visible_batches, drawn_indices)
+    DrawListStats {
+        visible_triangles,
+        visible_batches,
+        drawn_indices,
+        exact_ranges,
+        gap_candidates: gap_candidates.len() as u32,
+        merges,
+        forbidden_skips,
+        added_indices,
+        material_switches,
+    }
 }
 
-/// Per-cascade shadow caster culling: filters every world visual
-/// (`world.bounds`) against the light frustum of each cascade and stores one
-/// caster draw list per cascade in `cache.shadow_ranges` (reusing the
-/// batch-range / gap scratch of the view). Returns the number of cascades
-/// filled.
+/// Per-cascade shadow caster culling (plan 92 R3): all cascades of the view
+/// are queried from the static BVH in one traversal with a cascade
+/// intersection mask (`ShadowBvh::casters`), then each cascade's caster draw
+/// list is built into `cache.shadow_ranges[c]` (reusing the batch-range / gap
+/// scratch of the view). Returns the number of cascades filled.
 ///
 /// The light frustum is built from the exact `cascade.view_proj` the renderer
 /// uploads into that cascade's depth pass: everything outside it is clipped
@@ -1099,7 +1435,8 @@ fn build_draw_list(
 /// unchanged. Casters come from the whole world, not only the camera's
 /// visible visuals: geometry outside the camera frustum (or behind a portal)
 /// still casts its shadow into the view as long as it is inside the cascade's
-/// light box.
+/// light box. Hidden visuals and forbidden intervals are excluded exactly as
+/// in the view list (`build_draw_list`).
 fn shadow_cascade_ranges(
     world: &CullWorld,
     cascades: &ShadowCascades,
@@ -1107,15 +1444,11 @@ fn shadow_cascade_ranges(
 ) -> u32 {
     let _z = gwe_profiler::zone!("render/world_cull_shadow");
     let count = cascades.count.min(MAX_SHADOW_CASCADES);
-    let ViewCache {
-        shadow_visible,
-        shadow_ranges,
-        batch_ranges,
-        gaps,
-        hidden_ranges,
-        range_budget,
-        ..
-    } = cache;
+    if count == 0 {
+        cache.shadow_query = ShadowQueryStats::default();
+        return 0;
+    }
+    let mut frustums: Vec<Frustum> = Vec::with_capacity(count as usize);
     for c in 0..count as usize {
         let Some(cascade) = cascades.cascades.get(c) else {
             break;
@@ -1127,34 +1460,48 @@ fn shadow_cascade_ranges(
             [cols[2], cols[6], cols[10], cols[14]],
             [cols[3], cols[7], cols[11], cols[15]],
         ];
-        let light = Frustum::from_view_proj(rows);
-        shadow_visible.clear();
-        for b in &world.bounds {
-            if b.index_count < 3 {
-                continue;
-            }
-            if world.hidden.get(b.visual as usize).copied().unwrap_or(false) {
-                continue;
-            }
-            if b.is_valid() && !light.intersects_aabb(b.min, b.max) {
-                continue;
-            }
-            shadow_visible.push(b.visual);
-        }
+        frustums.push(Frustum::from_view_proj(rows));
+    }
+    let count = frustums.len();
+    if count == 0 {
+        cache.shadow_query = ShadowQueryStats::default();
+        return 0;
+    }
+    let mut query = ShadowQueryStats::default();
+    world.bvh.casters(
+        &world.bounds,
+        &frustums,
+        &world.hidden,
+        &mut cache.shadow_caster_lists[..count],
+        &mut query,
+    );
+    cache.shadow_query = query;
+    let ViewCache {
+        shadow_caster_lists,
+        shadow_ranges,
+        batch_ranges,
+        gap_candidates,
+        chosen_gaps,
+        hidden_ranges,
+        range_budget,
+        ..
+    } = cache;
+    for c in 0..count {
         let Some(out) = shadow_ranges.get_mut(c) else {
             break;
         };
         build_draw_list(
             world,
-            shadow_visible,
+            &shadow_caster_lists[c],
             *range_budget,
             batch_ranges,
-            gaps,
+            gap_candidates,
+            chosen_gaps,
             hidden_ranges,
             out,
         );
     }
-    count
+    count as u32
 }
 
 #[cfg(test)]
@@ -1224,6 +1571,7 @@ mod tests {
             .filter(|v| v.index_count >= 3)
             .map(|v| v.triangles() as u64)
             .sum();
+        let bvh = ShadowBvh::build(&bounds);
         CullWorld {
             bounds,
             draw_by_visual,
@@ -1234,7 +1582,10 @@ mod tests {
             local_space_visuals: 0,
             hidden: Vec::new(),
             hidden_revision: 0,
+            forbidden: Vec::new(),
+            forbidden_revision: 0,
             graph: None,
+            bvh,
         }
     }
 
@@ -1318,15 +1669,15 @@ mod tests {
         assert_eq!(
             cache.ranges,
             vec![
-                WorldDrawRange {
+                WorldBatchRange {
                     index_start: 24,
                     index_count: 6,
-                    texture: 2,
+                    batch: 1,
                 },
-                WorldDrawRange {
+                WorldBatchRange {
                     index_start: 0,
                     index_count: 12,
-                    texture: 5,
+                    batch: 0,
                 },
             ]
         );
@@ -1343,7 +1694,7 @@ mod tests {
         assert_eq!(out3.visible_visuals, 1);
         assert_eq!(cache.ranges.len(), 1);
         assert_eq!(cache.ranges[0].index_start, 12);
-        assert_eq!(cache.ranges[0].texture, 2);
+        assert_eq!(cache.ranges[0].batch, 1);
     }
 
     #[test]
@@ -1415,15 +1766,15 @@ mod tests {
         assert_eq!(
             cache.ranges,
             vec![
-                WorldDrawRange {
+                WorldBatchRange {
                     index_start: 0,
                     index_count: 6,
-                    texture: 2,
+                    batch: 1,
                 },
-                WorldDrawRange {
+                WorldBatchRange {
                     index_start: 12,
                     index_count: 6,
-                    texture: 2,
+                    batch: 1,
                 },
             ]
         );
@@ -1436,10 +1787,10 @@ mod tests {
         assert_eq!(out.drawn_triangles, 6);
         assert_eq!(
             cache.ranges,
-            vec![WorldDrawRange {
+            vec![WorldBatchRange {
                 index_start: 0,
                 index_count: 18,
-                texture: 2,
+                batch: 1,
             }]
         );
     }
@@ -1549,12 +1900,13 @@ mod tests {
                 near_out.drawn_triangles,
                 near_out.visible_triangles
             );
-            // Ranges are non-overlapping and ordered by texture.
+            // Ranges are non-overlapping and ordered by base texture (the
+            // batch numbers are emitted in `world.batch_order`).
             let mut sorted = cache.ranges.clone();
-            sorted.sort_unstable_by_key(|r| (r.texture, r.index_start));
+            sorted.sort_unstable_by_key(|r| (world.batch_texture[r.batch as usize], r.index_start));
             assert_eq!(sorted, cache.ranges, "{name}: ranges grouped by texture");
             for w in cache.ranges.windows(2) {
-                if w[0].texture == w[1].texture {
+                if w[0].batch == w[1].batch {
                     assert!(
                         w[0].index_start + w[0].index_count < w[1].index_start,
                         "{name}: ranges of one texture must not touch or overlap"
@@ -1586,7 +1938,7 @@ mod tests {
     #[test]
     fn real_level_visual_ranges_match_full_batch_render() {
         use gwe_rhi::{DeviceDesc, RhiInstance};
-        use gwe_render::{Renderer, RendererConfig, WorldDrawRange};
+        use gwe_render::{Renderer, RendererConfig, WorldBatchRange};
 
         const ROOT: &str = r"D:\Games\GlobalWarRust";
         if !std::path::Path::new(ROOT).exists() {
@@ -1623,19 +1975,19 @@ mod tests {
             r.frame(None).unwrap();
         }
         let full = capture(&mut r);
-        // Every visual as its own draw range, grouped by texture.
-        let mut ranges: Vec<WorldDrawRange> = a
+        // Every visual as its own draw range, grouped by batch texture.
+        let mut ranges: Vec<WorldBatchRange> = a
             .visuals
             .iter()
-            .map(|d| WorldDrawRange {
+            .map(|d| WorldBatchRange {
                 index_start: d.index_start,
                 index_count: d.index_count,
-                texture: a.batches[d.batch as usize].texture,
+                batch: d.batch as u32,
             })
             .collect();
-        ranges.sort_unstable_by_key(|x| (x.texture, x.index_start));
+        ranges.sort_unstable_by_key(|x| (a.batches[x.batch as usize].texture, x.index_start));
         for vi in 0..3 {
-            r.set_world_view_ranges(vi, &ranges).unwrap();
+            r.set_world_view_batches(vi, &ranges).unwrap();
         }
         for _ in 0..4 {
             r.frame(None).unwrap();
@@ -1727,10 +2079,10 @@ mod tests {
         assert_eq!(plain.sectors_visible, 0);
         assert_eq!(
             cache.ranges,
-            vec![WorldDrawRange {
+            vec![WorldBatchRange {
                 index_start: 0,
                 index_count: 18,
-                texture: 5,
+                batch: 0,
             }]
         );
         // With the portal pass: only the camera sector + the sectorless one.
@@ -1751,10 +2103,10 @@ mod tests {
             out.visible_visuals, 2,
             "visuals 1 (sector 0) and 2 (sectorless)"
         );
-        let expected = vec![WorldDrawRange {
+        let expected = vec![WorldBatchRange {
             index_start: 6,
             index_count: 12,
-            texture: 5,
+            batch: 0,
         }];
         assert_eq!(p_cache.ranges, expected);
         assert_eq!(p_cache.sector_visible.len(), 2);
@@ -1867,7 +2219,7 @@ mod tests {
                 for r in &p_cache.ranges {
                     assert!(r.index_count > 0 && r.index_count % 3 == 0);
                     assert!(r.index_start + r.index_count <= a.mesh.indices.len() as u32);
-                    assert!((r.texture as usize) < a.textures.len());
+                    assert!((r.batch as usize) < a.batches.len());
                 }
             }
             if name == "labx8" {
@@ -1949,10 +2301,10 @@ mod tests {
         // Cascade 0: only the near visual.
         assert_eq!(
             cache.shadow_ranges[0],
-            vec![WorldDrawRange {
+            vec![WorldBatchRange {
                 index_start: 0,
                 index_count: 6,
-                texture: 5,
+                batch: 0,
             }],
             "near cascade keeps only the near caster"
         );
@@ -1966,7 +2318,7 @@ mod tests {
         for r in &cache.shadow_ranges[1] {
             assert!(r.index_count > 0 && r.index_count % 3 == 0);
             assert!(r.index_start + r.index_count <= 12);
-            assert_eq!(r.texture, 5);
+            assert_eq!(r.batch, 0);
         }
         let view_tris: u64 = cache
             .ranges
@@ -2178,6 +2530,172 @@ mod tests {
             "shadows off -> on rebuilds the 120 m cascade lists"
         );
         assert_eq!(ctx_changed.views[0].shadow_cascades, cascades_fresh);
+    }
+ 
+
+    #[test]
+    fn budget_one_limits_extra_merged_indices() {
+        let bounds = vec![
+            visual_bounds(0, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 6),
+            visual_bounds(1, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 6),
+        ];
+        // Two visible runs 1000 indices apart: merging would add 1000 indices
+        // for 12 visible ones, far above `merge_extra_index_cap(12) == 6`.
+        let world = test_world(bounds, &[draw(0, 0, 0, 6), draw(1, 0, 1006, 6)]);
+        let cam = camera([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], 0.1, 100.0);
+        let mut cache = ViewCache::new(world.batch_count());
+        cache.range_budget = 1;
+        let out = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        assert_eq!(out.exact_ranges, 2);
+        assert_eq!(out.gap_candidates, 1);
+        assert_eq!(out.merges, 0, "the costly gap is refused by the price cap");
+        assert_eq!(out.added_indices, 0);
+        assert_eq!(out.ranges, 2);
+        assert_eq!(out.visible_triangles, 4);
+        assert_eq!(out.drawn_triangles, 4, "no extra triangles drawn");
+        assert!(cache.ranges.iter().all(|r| r.index_count == 6));
+        // Cap bounds: half of the visible indices, absolute cap for huge sets.
+        assert_eq!(merge_extra_index_cap(12), 6);
+        assert_eq!(merge_extra_index_cap(10_000_000), MERGE_EXTRA_INDEX_ABS_CAP);
+        assert!(merge_extra_index_cap(1_000_000) < 1_000_000);
+    }
+
+    #[test]
+    fn budget_two_merges_only_the_needed_gaps_on_equal_prices() {
+        let bounds = vec![
+            visual_bounds(0, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 6),
+            visual_bounds(1, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 6),
+            visual_bounds(2, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 6),
+        ];
+        let world = test_world(
+            bounds,
+            &[draw(0, 0, 0, 6), draw(1, 0, 12, 6), draw(2, 0, 24, 6)],
+        );
+        let cam = camera([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], 0.1, 100.0);
+        let mut cache = ViewCache::new(world.batch_count());
+        cache.range_budget = 2;
+        let out = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        // target = min(2 * 1 visible batch, 2 world batches) = 2, so exactly
+        // one of the two equal 6-index gaps is merged (tie-break by position).
+        assert_eq!(out.exact_ranges, 3);
+        assert_eq!(out.gap_candidates, 2);
+        assert_eq!(out.merges, 1, "only the needed number of equal-price gaps merges");
+        assert_eq!(out.added_indices, 6);
+        assert_eq!(out.ranges, 2);
+        assert_eq!(out.visible_triangles, 6);
+        assert_eq!(out.drawn_triangles, 8);
+        assert_eq!(
+            cache.ranges,
+            vec![
+                WorldBatchRange {
+                    index_start: 0,
+                    index_count: 18,
+                    batch: 0,
+                },
+                WorldBatchRange {
+                    index_start: 24,
+                    index_count: 6,
+                    batch: 0,
+                },
+            ]
+        );
+        // Budget 0 keeps the exact runs: no lost or extra triangles.
+        cache.range_budget = 0;
+        let exact = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        assert_eq!(exact.ranges, 3);
+        assert_eq!(exact.merges, 0);
+        assert_eq!(exact.drawn_triangles, exact.visible_triangles);
+        assert_eq!(exact.added_indices, 0);
+    }
+
+    #[test]
+    fn forbidden_interval_is_never_bridged_in_view_or_shadow_lists() {
+        let bounds = vec![
+            visual_bounds(0, [-1.0, -1.0, -6.0], [1.0, 1.0, -4.0], 6),
+            visual_bounds(1, [-1.0, -1.0, -6.0], [1.0, 1.0, -4.0], 6),
+        ];
+        let mut world = test_world(bounds, &[draw(0, 0, 0, 6), draw(1, 0, 12, 6)]);
+        // Explicitly forbidden alternative-LOD interval between the two runs.
+        world.forbidden = vec![(6, 12)];
+        let cam = camera([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 0.1, 600.0);
+        let aspect = 16.0 / 9.0;
+        for budget in [0u32, 1, 2] {
+            let mut cache = ViewCache::new(world.batch_count());
+            cache.range_budget = budget;
+            let out = cull_view(&world, &cam, aspect, true, None, &mut cache);
+            assert_eq!(out.visible_visuals, 2);
+            assert_eq!(out.ranges, 2, "budget {budget}: forbidden gap stays open");
+            assert_eq!(out.merges, 0);
+            let expected_skips = if budget == 1 { 1 } else { 0 };
+            assert_eq!(out.forbidden_skips, expected_skips);
+            assert_eq!(out.drawn_triangles, out.visible_triangles);
+            for r in &cache.ranges {
+                let end = r.index_start + r.index_count;
+                assert!(
+                    r.index_start >= 12 || end <= 6,
+                    "range overlaps forbidden interval: {r:?}"
+                );
+            }
+        }
+        // The shadow cascade list honours the same forbidden invariant.
+        let settings = gwe_render::ShadowSettings {
+            enabled: true,
+            ..gwe_render::ShadowSettings::default()
+        }
+        .sanitized();
+        let cascades = compute_shadow_cascades(
+            &cam,
+            aspect,
+            glam::Vec3::from_array([0.45, 0.85, 0.35]),
+            settings,
+        );
+        let mut cache = ViewCache::new(world.batch_count());
+        let count = shadow_cascade_ranges(&world, &cascades, &mut cache);
+        assert!(count > 0);
+        for c in 0..count as usize {
+            for r in &cache.shadow_ranges[c] {
+                let end = r.index_start + r.index_count;
+                assert!(
+                    r.index_start >= 12 || end <= 6,
+                    "shadow range overlaps forbidden interval: {r:?}"
+                );
+            }
+        }
+        assert!(cache.shadow_query.visuals_tested >= 1);
+        assert!(
+            cache.shadow_query.visuals_tested <= world.bounds.len() as u32,
+            "one BVH traversal per view independent of the cascade count"
+        );
+    }
+
+    #[test]
+    fn shadow_key_follows_real_light_matrices_and_revisions() {
+        let cam = camera([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 0.1, 600.0);
+        let settings = gwe_render::ShadowSettings {
+            enabled: true,
+            ..gwe_render::ShadowSettings::default()
+        }
+        .sanitized();
+        let sun = glam::Vec3::from_array([0.45, 0.85, 0.35]);
+        let c0 = compute_shadow_cascades(&cam, 16.0 / 9.0, sun, settings);
+        let k_a = ShadowKey::new(&c0, 0, 0);
+        let k_b = ShadowKey::new(&c0, 0, 0);
+        assert!(k_a == k_b, "identical cascades and revisions share a key");
+        // Hidden or forbidden changes invalidate the key.
+        assert!(k_a != ShadowKey::new(&c0, 1, 0));
+        assert!(k_a != ShadowKey::new(&c0, 0, 1));
+        // A different sun direction changes the real light matrices.
+        let c_sun = compute_shadow_cascades(
+            &cam,
+            16.0 / 9.0,
+            glam::Vec3::from_array([-0.45, 0.85, 0.35]),
+            settings,
+        );
+        assert!(k_a != ShadowKey::new(&c_sun, 0, 0));
+        // A moved camera changes the cascade matrices.
+        let cam_moved = camera([5.0, 0.0, 0.0], [5.0, 0.0, -1.0], 0.1, 600.0);
+        let c_moved = compute_shadow_cascades(&cam_moved, 16.0 / 9.0, sun, settings);
+        assert!(k_a != ShadowKey::new(&c_moved, 0, 0));
     }
 }
 

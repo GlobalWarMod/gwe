@@ -31,6 +31,8 @@ pub mod weather_fx;
 pub mod weather_dynamic;
 pub mod world;
 pub mod weather_visual;
+mod world_ranges;
+pub use world_ranges::WorldBatchRange;
 // Domain registries (plan 45 section 4.8, stage API-2b): additive, data only.
 pub mod cloud_registry;
 pub mod fx_registry;
