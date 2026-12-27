@@ -280,3 +280,220 @@ fn a_reserved_new_slot_name_is_not_handed_out_twice(/* plan 62 Q1 */) {
     assert!(row.label.contains("saving..."), "{}", row.label);
     assert!(app.sync(vp, 1.0 / 60.0, &mut shaper));
 }
+
+/// Tabs until `target` owns the keyboard focus (the panel is open and built).
+fn focus_button(app: &mut SaveMenuApp, target: gwe_ui::NodeId) {
+    for _ in 0..12 {
+        if app.tree.focused() == Some(target) {
+            return;
+        }
+        app.handle_key(UiKey::Tab, true, false);
+    }
+    assert_eq!(app.tree.focused(), Some(target), "Tab reached the button");
+}
+
+/// Key that activates the focused widget (`Enter` or `Space`).
+const ACTIVATE_KEYS: [UiKey; 2] = [UiKey::Enter, UiKey::Space];
+
+#[test]
+fn a_focused_button_is_the_only_action_of_one_key_press(/* plan 75 M1 */) {
+    // Reproduced the review scenario: with the focus on the Close button the
+    // tree consumed Enter (`Click(close_button)`, no external command) and the
+    // handler fell through to `activate_selected` — the panel closed and the
+    // selected row was loaded / saved in the same key press.
+    let vp = [1920.0, 1080.0];
+    let mut shaper = test_shaper();
+    for key in ACTIVATE_KEYS {
+        // Close with a valid slot selected: close only, never Load.
+        let mut app = app();
+        app.open_with(&[view("quick", true)], "ready");
+        app.sync(vp, 0.0, &mut shaper);
+        let nodes = app.nodes.clone().expect("menu built");
+        focus_button(&mut app, nodes.close_button);
+        assert_eq!(
+            app.handle_key(key, true, false),
+            None,
+            "{key:?} on Close must not load/save the selected row"
+        );
+        assert!(!app.is_open(), "the Close button closed the panel");
+        assert_eq!(app.stats().closes, 1);
+
+        // Close with the new-save row selected: close only, never Save.
+        let mut app = self::app();
+        app.open_with(&[], "ready");
+        app.sync(vp, 0.0, &mut shaper);
+        let nodes = app.nodes.clone().expect("menu built");
+        assert_eq!(app.selected_slot().as_deref(), Some("save1"));
+        focus_button(&mut app, nodes.close_button);
+        assert_eq!(app.handle_key(key, true, false), None);
+        assert!(!app.is_open());
+        assert_eq!(app.stats().closes, 1);
+
+        // Save button: exactly one Save of the selected row.
+        let mut app = self::app();
+        app.open_with(&[view("quick", true)], "ready");
+        app.sync(vp, 0.0, &mut shaper);
+        let nodes = app.nodes.clone().expect("menu built");
+        focus_button(&mut app, nodes.save_button);
+        assert_eq!(
+            app.handle_key(key, true, false),
+            Some(SaveMenuAction::Save("quick".to_owned()))
+        );
+        assert!(app.is_open(), "Save keeps the panel open");
+        assert_eq!(app.stats().closes, 0);
+
+        // Load button on a valid slot: exactly one Load.
+        let mut app = self::app();
+        app.open_with(&[view("quick", true)], "ready");
+        app.sync(vp, 0.0, &mut shaper);
+        let nodes = app.nodes.clone().expect("menu built");
+        focus_button(&mut app, nodes.load_button);
+        assert_eq!(
+            app.handle_key(key, true, false),
+            Some(SaveMenuAction::Load("quick".to_owned()))
+        );
+        assert!(app.is_open());
+        assert_eq!(app.stats().closes, 0);
+
+        // Load button with the new-save row selected: the refused Load must
+        // not fall through to Save of the same row.
+        let mut app = self::app();
+        app.open_with(&[], "ready");
+        app.sync(vp, 0.0, &mut shaper);
+        let nodes = app.nodes.clone().expect("menu built");
+        focus_button(&mut app, nodes.load_button);
+        assert_eq!(app.handle_key(key, true, false), None);
+        assert!(app.is_open(), "a refused Load never turns into a Save");
+        assert!(
+            app.model().status.contains("new save"),
+            "{}",
+            app.model().status
+        );
+
+        // Delete button: the first press asks for confirmation only.
+        let mut app = self::app();
+        app.open_with(&[view("quick", true)], "ready");
+        app.sync(vp, 0.0, &mut shaper);
+        let nodes = app.nodes.clone().expect("menu built");
+        focus_button(&mut app, nodes.delete_button);
+        assert_eq!(app.handle_key(key, true, false), None);
+        assert_eq!(app.model().confirm_delete.as_deref(), Some("quick"));
+        assert!(app.is_open());
+
+        // Delete button in confirmation state: one Delete, no extra action.
+        let mut app = self::app();
+        app.open_with(&[view("quick", true)], "ready");
+        app.sync(vp, 0.0, &mut shaper);
+        let nodes = app.nodes.clone().expect("menu built");
+        focus_button(&mut app, nodes.delete_button);
+        assert_eq!(app.handle_key(key, true, false), None);
+        assert_eq!(
+            app.handle_key(key, true, false),
+            Some(SaveMenuAction::Delete("quick".to_owned()))
+        );
+        assert!(app.is_open());
+        assert_eq!(app.model().confirm_delete, None);
+    }
+    }
+
+#[test]
+fn without_button_focus_enter_and_space_activate_the_row_once(/* plan 75 M1 */) {
+    let vp = [1920.0, 1080.0];
+    let mut shaper = test_shaper();
+    for key in ACTIVATE_KEYS {
+        // No focus at all: one Load of the selected valid slot.
+        let mut app = app();
+        app.open_with(&[view("quick", true)], "ready");
+        app.sync(vp, 0.0, &mut shaper);
+        assert_eq!(app.tree.focused(), None);
+        assert_eq!(
+            app.handle_key(key, true, false),
+            Some(SaveMenuAction::Load("quick".to_owned()))
+        );
+        // Auto-repeat of the same key adds nothing.
+        assert_eq!(app.handle_key(key, true, true), None);
+
+        // Focus on the slot list (first Tab): Enter/Space still activate the
+        // selected row once (the list row activation is the same command).
+        let mut app = self::app();
+        app.open_with(&[view("quick", true)], "ready");
+        app.sync(vp, 0.0, &mut shaper);
+        let nodes = app.nodes.clone().expect("menu built");
+        app.handle_key(UiKey::Tab, true, false);
+        assert_eq!(app.tree.focused(), Some(nodes.list), "Tab focuses the list");
+        assert_eq!(
+            app.handle_key(key, true, false),
+            Some(SaveMenuAction::Load("quick".to_owned()))
+        );
+
+        // The new-save row: one Save of the reserved name.
+        let mut app = self::app();
+        app.open_with(&[], "ready");
+        app.sync(vp, 0.0, &mut shaper);
+        assert_eq!(
+            app.handle_key(key, true, false),
+            Some(SaveMenuAction::Save("save1".to_owned()))
+        );
+    }
+}
+
+#[test]
+fn a_mouse_click_on_a_button_does_not_activate_the_row(/* plan 75 M1 */) {
+    let vp = [1920.0, 1080.0];
+    let mut shaper = test_shaper();
+    // Close button clicked with a valid slot selected: close only.
+    let mut app = app();
+    app.open_with(&[view("quick", true)], "ready");
+    app.sync(vp, 0.0, &mut shaper);
+    let nodes = app.nodes.clone().expect("menu built");
+    let rect = app.layout.as_ref().expect("layout").rect(nodes.close_button);
+    let action = app.click_point(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+    assert_eq!(action, None, "Close must not load or save the selected row");
+    assert!(!app.is_open());
+    assert_eq!(app.stats().closes, 1);
+
+    // Load button clicked with the new-save row selected: refused, no Save.
+    let mut app = self::app();
+    app.open_with(&[], "ready");
+    app.sync(vp, 0.0, &mut shaper);
+    let nodes = app.nodes.clone().expect("menu built");
+    let rect = app.layout.as_ref().expect("layout").rect(nodes.load_button);
+    let action = app.click_point(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+    assert_eq!(action, None, "Load on the new-save row must not Save");
+    assert!(app.is_open());
+    assert!(
+        app.model().status.contains("new save"),
+        "{}",
+        app.model().status
+    );
+}
+
+#[test]
+fn new_slot_names_are_reserved_case_insensitively_on_windows(/* plan 75 M2 */) {
+    // Windows file names ignore case: a `Save1.gwesave` file is the same file
+    // as `save1.gwesave`, so the new-save row must not offer `save1`.
+    assert_eq!(next_slot_name(&[view("Save1", true)]), "save2");
+    assert_eq!(next_slot_name(&[view("SAVE1", true)]), "save2");
+    assert_eq!(
+        next_slot_name(&[view("save1", true), view("Save10", true)]),
+        "save2"
+    );
+    // A pending write reserves its name in any spelling too.
+    assert_eq!(
+        next_slot_name(&[view("save1", true), pending_view("SAVE2")]),
+        "save3"
+    );
+    let mut app = app();
+    let mut shaper = test_shaper();
+    let vp = [1920.0, 1080.0];
+    app.open_with(&[view("Save1", true)], "ready");
+    assert_eq!(app.model().rows[0].slot, "save2");
+    app.sync(vp, 0.0, &mut shaper);
+    // Up to the new-save row: Enter saves the reserved `save2`, not `save1`.
+    app.handle_key(UiKey::Up, true, false);
+    assert_eq!(app.selected_slot().as_deref(), Some("save2"));
+    assert_eq!(
+        app.handle_key(UiKey::Enter, true, false),
+        Some(SaveMenuAction::Save("save2".to_owned()))
+    );
+}

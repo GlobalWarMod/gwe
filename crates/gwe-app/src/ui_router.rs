@@ -80,6 +80,28 @@ pub struct RouteDecision {
     pub hold_capture: bool,
 }
 
+/// Host panels that can own input above the gameplay (plan 75 M3).
+///
+/// A blocking panel (console, HUD inventory, dialogue) takes the keyboard,
+/// pointer buttons and the wheel first: nothing reaches the gameplay action
+/// state, the player or the weapon while it is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostPanels {
+    /// Console panel is open.
+    pub console: bool,
+    /// HUD inventory panel is open.
+    pub hud_inventory: bool,
+    /// Dialogue panel is open.
+    pub dialog: bool,
+}
+
+impl HostPanels {
+    /// `true` when at least one blocking host panel is open.
+    pub fn blocks_gameplay(self) -> bool {
+        self.console || self.hud_inventory || self.dialog
+    }
+}
+
 /// Pairs mouse presses with their releases and applies the screen-layer
 /// ordering (modal & popup → focused widget → host).
 #[derive(Clone, Copy, Debug, Default)]
