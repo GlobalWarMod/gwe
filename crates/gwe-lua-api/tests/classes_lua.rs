@@ -1491,3 +1491,136 @@ return n
         1 + 2 + 4 + 8 + 16 + 32 + 64 + 128
     );
 }
+
+#[test]
+fn module_ownership_unload_reload_and_init_rollback() {
+    let root = temp_root("l2-owner");
+    write_level_spawn(
+        &root,
+        "lvl",
+        &[
+            ("sec_owner", "one", 1, [0.0, 0.0, 0.0]),
+            ("sec_owner", "two", 2, [0.0, 0.0, 0.0]),
+        ],
+    );
+    let source = |marker: &str, trailer: &str| {
+        format!(
+            r#"
+local mod = {{ marker = "{marker}" }}
+class "l2_owner_item"(cse_alife_item)
+function l2_owner_item:__init(section)
+    super(section)
+    self.touched = (self.touched or 0) + 1
+    if self.m_name == "boom" then l2_log.stale = self end
+end
+function l2_owner_item:on_register()
+    if self.m_name == "boom" then error("boom register") end
+    l2_log.reg[#l2_log.reg + 1] = self.m_name
+end
+function l2_owner_item:on_unregister()
+    l2_log.unreg[#l2_log.unreg + 1] = self.m_name
+end
+gwe.classes.register("cse_alife_item", "l2_owner_item")
+gwe.classes.set_section_class("sec_owner", "cse_alife_item")
+function mod.make(name) return gwe.classes.create("cse_alife_item", {{ name = name, section = "sec_owner" }}) end
+function mod.spawn() return gwe.classes.spawn_all({{ level = "lvl" }}) end
+mod.make("load_{marker}")
+{trailer}
+return mod
+"#
+        )
+    };
+    write_mod(&root, "l2_owner", &source("v1", ""));
+    let api = open(&root);
+    api.eval("l2_log = { reg = {}, unreg = {} }").unwrap();
+    api.load_module_vfs("l2_owner", "scripts/l2_owner/main.lua")
+        .expect("load l2_owner");
+    // Objects created from a called module function (`api.call` -> module
+    // context) and from the module chunk are owned by the module.
+    api.call("l2_owner.make", &[gwe_lua_api::ScriptValue::Str("a".into())])
+        .expect("make a");
+    api.call("l2_owner.make", &[gwe_lua_api::ScriptValue::Str("b".into())])
+        .expect("make b");
+    // A failed `on_register` cleans up with `on_unregister` and rolls back
+    // every field `__init` wrote on the instance (detached from its class).
+    api.call("l2_owner.make", &[gwe_lua_api::ScriptValue::Str("boom".into())])
+        .expect("make boom returns nil, err");
+    api.call("l2_owner.spawn", &[]).expect("spawn generation");
+    assert_eq!(
+        eval_i64(
+            &api,
+            r#"
+local n = 0
+if #l2_log.reg == 5 and l2_log.reg[1] == "load_v1" and l2_log.reg[2] == "a"
+    and l2_log.reg[3] == "b" and l2_log.reg[4] == "one" and l2_log.reg[5] == "two" then n = n + 1 end
+if #l2_log.unreg == 1 and l2_log.unreg[1] == "boom" then n = n + 2 end
+if l2_log.stale ~= nil and l2_log.stale.touched == nil and get_class(l2_log.stale) == nil then n = n + 4 end
+return n
+"#,
+        ),
+        7
+    );
+    // Hot reload commits: the old generation retires in reverse order, the
+    // new one stays live and is no longer published as world objects.
+    write_mod(&root, "l2_owner", &source("v2", ""));
+    api.reload_module_vfs("l2_owner", "scripts/l2_owner/main.lua")
+        .expect("reload v2");
+    assert_eq!(
+        eval_i64(
+            &api,
+            r#"
+local n = 0
+if #l2_log.reg == 6 and l2_log.reg[6] == "load_v2" then n = n + 1 end
+if #l2_log.unreg == 6 and l2_log.unreg[2] == "two" and l2_log.unreg[3] == "one"
+    and l2_log.unreg[4] == "b" and l2_log.unreg[5] == "a" and l2_log.unreg[6] == "load_v1" then n = n + 2 end
+if #gwe.classes.objects == 0 then n = n + 4 end
+return n
+"#,
+        ),
+        7
+    );
+    // A failed reload retires only the objects created by the failed attempt
+    // and keeps the previous generation live.
+    write_mod(
+        &root,
+        "l2_owner",
+        &source("v3", "error(\"reload boom\")"),
+    );
+    assert!(api
+        .reload_module_vfs("l2_owner", "scripts/l2_owner/main.lua")
+        .is_err());
+    assert_eq!(
+        eval_i64(
+            &api,
+            r#"
+local n = 0
+if #l2_log.reg == 7 and l2_log.reg[7] == "load_v3" then n = n + 1 end
+if #l2_log.unreg == 7 and l2_log.unreg[7] == "load_v3" then n = n + 2 end
+l2_free = assert(gwe.classes.create("cse_alife_item", { name = "free", section = "sec_owner" }))
+if #l2_log.reg == 8 then n = n + 4 end
+return n
+"#,
+        ),
+        7
+    );
+    // Unload releases the remaining module object; the eval-owned object is
+    // left alone (no module owner).
+    api.unload_module("l2_owner").expect("unload l2_owner");
+    assert_eq!(
+        eval_i64(
+            &api,
+            r#"
+local n = 0
+if #l2_log.unreg == 8 and l2_log.unreg[8] == "load_v2" then n = n + 1 end
+local free_unregistered = false
+for i = 1, #l2_log.unreg do
+    if l2_log.unreg[i] == "free" then free_unregistered = true end
+end
+if not free_unregistered then n = n + 2 end
+if l2_owner == nil then n = n + 4 end
+return n
+"#,
+        ),
+        7
+    );
+}

@@ -242,7 +242,7 @@ impl std::error::Error for ClassError {}
 /// Normalize an X-Ray CLSID text to its 8-byte uppercase form (truncate to 8
 /// characters, pad with spaces, ASCII uppercase), as X-Ray stores it in an
 /// 8-character `CLASS_ID` string.
-const fn normalize_clsid_bytes(text: &str) -> [u8; 8] {
+pub(crate) const fn normalize_clsid_bytes(text: &str) -> [u8; 8] {
     let bytes = text.as_bytes();
     let mut out = [b' '; 8];
     let mut i = 0;
@@ -311,6 +311,10 @@ pub struct ClassRegistry {
     clsid_texts: Vec<Vec<&'static str>>,
     /// Lua script classes per class (primary first).
     script_classes: Vec<Vec<&'static str>>,
+    /// Transitive ancestor bitset per class (bit `i` set when class `i` is a
+    /// strict ancestor through primary or secondary bases). Keeps [`Self::is_a`]
+    /// and [`Self::descendants`] allocation-free (review 95 C4).
+    ancestors: Vec<Vec<u64>>,
 }
 
 impl ClassRegistry {
@@ -394,6 +398,9 @@ impl ClassRegistry {
 
     /// `true` when `name` is `base` or inherits from it (transitively, through
     /// primary and secondary C++ bases). Unknown names return `false`.
+    ///
+    /// Allocation-free: the transitive ancestors are stored as a bitset per
+    /// class (review 95 C4).
     pub fn is_a(&self, name: &str, base: &str) -> bool {
         let Some(target) = self.index_of(base) else {
             return false;
@@ -401,29 +408,49 @@ impl ClassRegistry {
         let Some(start) = self.index_of(name) else {
             return false;
         };
-        self.reaches(start, target)
+        self.inherits(start, target)
     }
 
-    /// Whether `start` is `target` or inherits from it (full C++ base graph).
-    fn reaches(&self, start: usize, target: usize) -> bool {
-        let mut stack = vec![start];
-        let mut seen = vec![false; self.defs.len()];
-        while let Some(index) = stack.pop() {
-            if index == target {
-                return true;
-            }
-            if seen[index] {
-                continue;
-            }
-            seen[index] = true;
+    /// Whether the class at `start` is the class at `target` or inherits from
+    /// it (full C++ base graph), read from the ancestor bitset.
+    fn inherits(&self, start: usize, target: usize) -> bool {
+        if start == target {
+            return true;
+        }
+        let word = target / 64;
+        let bit = 1u64 << (target % 64);
+        self.ancestors
+            .get(start)
+            .and_then(|words| words.get(word))
+            .is_some_and(|word| word & bit != 0)
+    }
+
+    /// Rebuilds the transitive ancestor bitset of every class from the primary
+    /// and secondary base links (called once the base tables are complete).
+    fn rebuild_ancestors(&mut self) {
+        let count = self.defs.len();
+        let words = count.div_ceil(64).max(1);
+        let mut all = vec![vec![0u64; words]; count];
+        for index in 0..count {
+            let mut stack: Vec<usize> = Vec::with_capacity(8);
+            let mut seen = vec![false; count];
             if let Some(parent) = self.parents[index] {
                 stack.push(parent);
             }
-            for base in &self.extra_bases[index] {
-                stack.push(*base);
+            stack.extend(self.extra_bases[index].iter().copied());
+            while let Some(base) = stack.pop() {
+                if base >= count || seen[base] {
+                    continue;
+                }
+                seen[base] = true;
+                all[index][base / 64] |= 1u64 << (base % 64);
+                if let Some(parent) = self.parents[base] {
+                    stack.push(parent);
+                }
+                stack.extend(self.extra_bases[base].iter().copied());
             }
         }
-        false
+        self.ancestors = all;
     }
 
     /// Direct children of `base` by [`ClassDef::parent`] (primary tree only),
@@ -452,7 +479,7 @@ impl ClassRegistry {
         self.defs
             .iter()
             .enumerate()
-            .filter(|(index, _)| *index != target && self.reaches(*index, target))
+            .filter(|(index, _)| *index != target && self.inherits(*index, target))
             .map(|(_, def)| def)
             .collect()
     }
@@ -518,11 +545,26 @@ impl ClassRegistry {
         let clsid = def.clsid;
         let script_class = def.script_class;
         let index = self.defs.len();
+        // Ancestors of the new class: its parent and the parent's ancestors
+        // (runtime classes have no secondary bases).
+        let words = (index + 1).div_ceil(64).max(1);
+        let mut bits = vec![0u64; words];
+        if let Some(parent) = parent_index {
+            bits[parent / 64] |= 1u64 << (parent % 64);
+            if let Some(parent_bits) = self.ancestors.get(parent) {
+                for (slot, word) in parent_bits.iter().enumerate() {
+                    if slot < bits.len() {
+                        bits[slot] |= *word;
+                    }
+                }
+            }
+        }
         self.defs.push(def);
         self.parents.push(parent_index);
         self.extra_bases.push(Vec::new());
         self.clsid_texts.push(Vec::new());
         self.script_classes.push(script_class.into_iter().collect());
+        self.ancestors.push(bits);
         self.by_name.insert(key, index);
         if let Some(clsid) = clsid {
             self.by_clsid.entry(clsid).or_insert(index);
@@ -594,6 +636,9 @@ fn build_builtin() -> ClassRegistry {
             }
         }
     }
+    // Secondary C++ bases (`EXTRA_BASES`) are attached after `register`; the
+    // transitive ancestor bitset is rebuilt once the full graph is known.
+    registry.rebuild_ancestors();
     // Index CLSID texts in the registry order (`CLASSES`, parents first) so a
     // text shared by a base and a subclass (e.g. `O_ACTOR` of
     // `cse_alife_creature_actor` and `cse_actor_mp`) always resolves to the

@@ -22,6 +22,78 @@ use std::collections::HashMap;
 
 use crate::vfs::{AssetError, AssetRoot};
 
+/// Maximum section inheritance depth followed by
+/// [`inheritance_chain`] / [`LtxDocument`] / `gwe-configs` `lookup` and
+/// `resolve_items`: a base at depth 32 is still visible, depth 33 is not.
+/// The single depth limit for the whole LTX graph (review 95 C2).
+pub const MAX_INHERITANCE_DEPTH: usize = 32;
+
+/// Ordered precedence chain (highest priority first) of section `start` in
+/// the section graph reachable through `lookup`:
+///
+/// * `start` itself first (own keys win over inherited ones);
+/// * then the bases in **reverse declaration order** (the last base of
+///   `[section]:a,b` overrides the earlier one), recursively;
+/// * every section appears at most once (its highest-precedence occurrence
+///   wins, so shared sub-graphs are visited once — linear in the graph size
+///   instead of exponential on diamonds, review 95 C4/C2);
+/// * a base at depth > [`MAX_INHERITANCE_DEPTH`] from `start` is not included
+///   and a base already on the current path cuts the cycle;
+/// * unknown bases are skipped silently (diagnostics are the caller's job).
+///
+/// `lookup` maps a lower-case section name to its section definition.
+pub fn inheritance_chain<'a, F>(start: &str, lookup: F) -> Vec<String>
+where
+    F: Fn(&str) -> Option<&'a LtxSection>,
+{
+    let mut out: Vec<String> = Vec::new();
+    if lookup(start).is_none() {
+        return out;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut path: Vec<String> = Vec::new();
+    push_inheritance_chain(
+        start,
+        &lookup,
+        0,
+        &mut path,
+        &mut seen,
+        &mut out,
+    );
+    out
+}
+
+fn push_inheritance_chain<'a, F>(
+    name: &str,
+    lookup: &F,
+    depth: usize,
+    path: &mut Vec<String>,
+    seen: &mut Vec<String>,
+    out: &mut Vec<String>,
+) where
+    F: Fn(&str) -> Option<&'a LtxSection>,
+{
+    if depth > MAX_INHERITANCE_DEPTH {
+        return;
+    }
+    if path.iter().any(|p| p == name) || seen.iter().any(|s| s == name) {
+        return;
+    }
+    let Some(section) = lookup(name) else {
+        return;
+    };
+    seen.push(name.to_owned());
+    out.push(name.to_owned());
+    path.push(name.to_owned());
+    for base in section.base.iter().rev() {
+        if base == name {
+            continue;
+        }
+        push_inheritance_chain(base, lookup, depth + 1, path, seen, out);
+    }
+    path.pop();
+}
+
 /// One `[section]` of an LTX document.
 #[derive(Debug, Clone, Default)]
 pub struct LtxSection {
@@ -83,7 +155,22 @@ impl LtxDocument {
     /// Parse LTX text without resolving `#include` directives.
     ///
     /// Include directives are still recorded in [`LtxDocument::includes`].
+    /// Inheritance is resolved over the whole document afterwards (bases in
+    /// reverse declaration order, transitive, depth-limited, review 95 C2).
     pub fn parse(text: &str) -> Self {
+        let _z = gwe_profiler::zone!("assets/parse/ltx");
+        let mut doc = Self::default();
+        let mut active = Vec::new();
+        parse_text(&mut doc, text, None, None, &mut active);
+        doc.resolve_inheritance();
+        doc
+    }
+
+    /// Parse LTX text keeping only explicit own keys and the base lists
+    /// (no inheritance expansion, no `unknown base` warnings): the raw
+    /// section graph used by `gwe-configs`, which resolves inheritance
+    /// lazily over the merged files with the same policy as [`Self::parse`].
+    pub fn parse_raw(text: &str) -> Self {
         let _z = gwe_profiler::zone!("assets/parse/ltx");
         let mut doc = Self::default();
         let mut active = Vec::new();
@@ -101,6 +188,7 @@ impl LtxDocument {
         let mut active = vec![include_key(virtual_path)];
         let dir = dir_of(virtual_path);
         parse_text(&mut doc, &text, Some(&dir), Some(root), &mut active);
+        doc.resolve_inheritance();
         Ok(doc)
     }
 
@@ -110,6 +198,7 @@ impl LtxDocument {
         let mut doc = Self::default();
         let mut active = Vec::new();
         parse_text(&mut doc, text, Some(base_dir), Some(root), &mut active);
+        doc.resolve_inheritance();
         doc
     }
 
@@ -176,6 +265,62 @@ impl LtxDocument {
         } else {
             sec.items.push((key, value));
         }
+    }
+
+    /// Expands inherited keys into every section of the document with the
+    /// shared X-Ray precedence policy (`own`, then bases in reverse
+    /// declaration order, recursively; depth limit
+    /// [`MAX_INHERITANCE_DEPTH`], cycles cut along the current path).
+    ///
+    /// This runs after the whole document (including `#include`s and
+    /// duplicate section headers) is collected, so a base declared later no
+    /// longer loses to an earlier declaration (review 95 C2).
+    fn resolve_inheritance(&mut self) {
+        let sections = std::mem::take(&mut self.sections);
+        let index = std::mem::take(&mut self.index);
+        for (name, sec) in sections.iter().enumerate() {
+            for base in &sec.base {
+                if *base != sec.name && !index.contains_key(base) {
+                    self.warnings.push(format!(
+                        "section [{}]: unknown base section [{}]",
+                        sec.name, base
+                    ));
+                }
+            }
+            let _ = name;
+        }
+        let mut resolved: Vec<Vec<(String, String)>> = Vec::with_capacity(sections.len());
+        for sec in &sections {
+            let chain = inheritance_chain(&sec.name, |name| {
+                index.get(name).map(|&slot| &sections[slot])
+            });
+            // Apply from the lowest priority ancestor to the section itself:
+            // later bases and own keys override earlier ones; the position of
+            // the first declaration of a key is kept.
+            let mut items: Vec<(String, String)> = Vec::new();
+            for name in chain.iter().rev() {
+                let Some(&slot) = index.get(name) else {
+                    continue;
+                };
+                for (key, value) in &sections[slot].items {
+                    if let Some(existing) = items.iter_mut().find(|(k, _)| k == key) {
+                        existing.1 = value.clone();
+                    } else {
+                        items.push((key.clone(), value.clone()));
+                    }
+                }
+            }
+            resolved.push(items);
+        }
+        self.sections = sections
+            .into_iter()
+            .zip(resolved)
+            .map(|(mut sec, items)| {
+                sec.items = items;
+                sec
+            })
+            .collect();
+        self.index = index;
     }
 }
 
@@ -355,6 +500,14 @@ fn parse_text(
 
             let sect_idx = if let Some(&existing) = doc.index.get(&name) {
                 doc.warnings.push(format!("duplicate section [{name}] (merged)"));
+                // A repeated section header extends the declaration: extra
+                // bases are appended (a base already listed keeps its slot).
+                let existing_bases = &mut doc.sections[existing].base;
+                for base in &bases {
+                    if !existing_bases.iter().any(|b| b == base) {
+                        existing_bases.push(base.clone());
+                    }
+                }
                 existing
             } else {
                 let idx_new = doc.sections.len();
@@ -366,24 +519,8 @@ fn parse_text(
                 doc.index.insert(name.clone(), idx_new);
                 idx_new
             };
-
-            // Inherit items of base sections (defined earlier, as in the engine).
-            for b in &bases {
-                if *b == name {
-                    continue;
-                }
-                match doc.index.get(b).copied() {
-                    Some(base_idx) => {
-                        let inherited = doc.sections[base_idx].items.clone();
-                        for (k, v) in inherited {
-                            doc.insert_item(sect_idx, k, v);
-                        }
-                    }
-                    None => doc
-                        .warnings
-                        .push(format!("section [{name}]: unknown base section [{b}]")),
-                }
-            }
+            // Inheritance is expanded once after the whole document is parsed
+            // (see `resolve_inheritance`), never from bases defined so far.
             current = Some(sect_idx);
             continue;
         }

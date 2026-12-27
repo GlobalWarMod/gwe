@@ -511,7 +511,7 @@ impl LuaApi {
         };
         let trade = match config.trade.clone() {
             Some(trade) => trade,
-            None => trade::SharedTrade::lazy(configs, items.clone()),
+            None => trade::SharedTrade::lazy(configs.clone(), items.clone()),
         };
         // The trade weight limit follows the equipped set (`50 kg + outfit
         // bonus`) unless the host overrides it with `set_max_weight`.
@@ -562,7 +562,7 @@ impl LuaApi {
         let net = SharedNet::new();
         net::register_natives(&host, &net)?;
         host.eval(net::NET_PRELUDE)?;
-        crate::classes::register_all(&host, root)?;
+        crate::classes::register_all(&host, root, configs)?;
         // X-Ray compatibility layer (plan 49, W0/W1): the shim needs the
         // `gwe.classes` `class` it wraps, so it is installed last. The
         // `getFS()` / `ini_file` facades read the same asset root and write
@@ -889,6 +889,8 @@ impl LuaApi {
             // handlers behind (the VM keeps `gwe.events` subscriptions from failed chunks).
             let token = self.detach_net_module(module_name);
             self.finish_net_reload(token, true);
+            // Objects created by the failed chunk end their lifecycle too.
+            crate::classes::drop_module(&self.host, module_name);
             return Err(error.into());
         }
         Ok(())
@@ -916,6 +918,7 @@ impl LuaApi {
         // the failed attempt).
         self.logic.begin_module_reload(module_name);
         self.dialogs.begin_module_reload(module_name);
+        crate::classes::begin_module_reload(&self.host, module_name);
         if let Err(error) = self.save.begin_module_reload(module_name) {
             log::warn!(
                 target: "gwe_lua",
@@ -938,6 +941,7 @@ impl LuaApi {
                 }
                 self.clear_lua_dialog_hooks(&dropped_dialogs);
                 self.finish_net_reload(net_token, true);
+                crate::classes::finish_module_reload(&self.host, module_name, true);
                 Ok(report)
             }
             Err(error) => {
@@ -953,6 +957,7 @@ impl LuaApi {
                 }
                 self.clear_lua_dialog_hooks(&dropped_dialogs);
                 self.finish_net_reload(net_token, false);
+                crate::classes::finish_module_reload(&self.host, module_name, false);
                 Err(error.into())
             }
         }
@@ -971,13 +976,13 @@ impl LuaApi {
                 "gwe.save: dropping hooks of module `{module_name}` failed: {error}"
             );
         }
+        crate::classes::drop_module(&self.host, module_name);
         let dropped = self.logic.drop_module(module_name);
         self.clear_lua_selector_names(&dropped);
         let dropped_dialogs = self.dialogs.drop_module(module_name);
         self.clear_lua_dialog_hooks(&dropped_dialogs);
         Ok(())
     }
-
     /// Clears dropped selectors from the Lua-side `gwe.ai._selectors` table.
     fn clear_lua_selector_names(&self, names: &[String]) {
         if names.is_empty() {

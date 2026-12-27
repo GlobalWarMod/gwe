@@ -27,7 +27,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use gwe_alife::spawn::SpawnFile;
-use gwe_items::{items_from_spawn, ItemRegistry, WorldItem};
+use gwe_items::{ItemRegistry, WorldItem};
 use gwe_lua_api::{ActorState, SharedActor, SharedInventory, SharedItems};
 use gwe_physics::{BodyId, PhysicsWorld, Vec3 as PhysVec3};
 
@@ -168,7 +168,18 @@ impl ItemsApp {
                 return;
             }
         };
-        let mut world = items_from_spawn(&spawn.objects, self.items.registry());
+        let checked = gwe_items::items_from_spawn_checked(&spawn.objects, self.items.registry());
+        if !checked.issues.is_empty() || !checked.owned.is_empty() {
+            log::warn!(
+                target: "items",
+                "items: spawn validation on level '{level}': {} free, {} owned, {} rejected ({:?})",
+                checked.items.len(),
+                checked.owned.len(),
+                checked.issues.len(),
+                checked.issues.first()
+            );
+        }
+        let mut world = checked.items;
         for item in &mut world {
             if let Some(visuals) = self.visuals_by_spawn.get(&item.spawn_id) {
                 item.visual_index = visuals.first().copied();
@@ -512,6 +523,7 @@ impl ItemsApp {
             ));
         }
         let mut world: Vec<WorldItem> = Vec::with_capacity(item_count.min(256));
+        let mut seen_spawn_ids: BTreeSet<u32> = BTreeSet::new();
         for index in 0..item_count {
             let what = format!("items: world item {index}");
             let spawn_id = r.u32().map_err(|e| format!("{what} spawn_id: {e}"))?;
@@ -536,6 +548,14 @@ impl ItemsApp {
                 None
             };
             let taken = r.bool().map_err(|e| format!("{what} taken: {e}"))?;
+            if count == 0 {
+                return Err(format!("{what} has a zero count"));
+            }
+            if !seen_spawn_ids.insert(spawn_id) {
+                return Err(format!(
+                    "{what} repeats spawn_id {spawn_id} (ambiguous item key)"
+                ));
+            }
             world.push(WorldItem {
                 spawn_id,
                 section,

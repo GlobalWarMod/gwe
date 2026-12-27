@@ -54,7 +54,10 @@ pub use inventory::{Inventory, InvEntry};
 pub use registry::{
     ItemDef, ItemKind, ItemRegistry, OutfitStats, RegistryStats, WeaponStats,
 };
-pub use spawn_items::{items_from_spawn, WorldItem};
+pub use spawn_items::{
+    items_from_spawn, items_from_spawn_checked, SpawnItemIssue, SpawnItemIssueKind, SpawnItems,
+    WorldItem, NO_PARENT,
+};
 pub use trade::{
     TradeDb, TradeDbStats, TradeError, TradeGood, TradeMarket, TradeReceipt, TradeSide, TraderDef,
     DEFAULT_MAX_WEIGHT, MAX_PRICE, MAX_STOCK_ENTRIES, MAX_TRADERS, MAX_TRADE_KEY_BYTES,

@@ -102,6 +102,9 @@ local _defs_by_text = {}                  -- 8-char CLSID text -> ClassDef table
 local _defs_by_clsid = {}                 -- numeric CLSID hash -> ClassDef table
 local _defs_by_script = {}                -- default script class -> ClassDef table
 local _live = setmetatable({}, { __mode = "k" })  -- object -> true (on_register ran)
+local _owner = setmetatable({}, { __mode = "k" }) -- object -> owning module name
+local _module_live = {}                   -- module -> live objects (creation order)
+local _reload_old = {}                    -- module -> old generation during hot reload
 local _synthetic_id = 0                   -- last synthetic object id handed out
 -- Synthetic object ids start far above the 16-bit engine id space (spawn ids,
 -- `gwe-world` legacy 0..0xFFFF / dynamic ids from 0x10000), so an object built
@@ -174,9 +177,29 @@ end
 
 -- Object lifecycle: `on_unregister()` runs once for every object that ran
 -- `on_register()` (the `create` / `spawn_all` factories), when the object is
--- destroyed, dropped from `db` (`db.del_obj`) or when `spawn_all` replaces
--- the published generation. Objects of `instantiate` never ran `on_register`
--- and are left alone. Internal entry point used by the `db` shim as well.
+-- destroyed, dropped from `db` (`db.del_obj`), when `spawn_all` replaces
+-- the published generation or when the owning Lua module is unloaded /
+-- hot-reloaded (review 95 L2). Objects of `instantiate` never ran
+-- `on_register` and are left alone. Internal entry point used by the `db`
+-- shim as well.
+local function module_detach(obj)
+  local owner = _owner[obj]
+  _owner[obj] = nil
+  if type(owner) ~= "string" then
+    return
+  end
+  local list = _module_live[owner]
+  if type(list) ~= "table" then
+    return
+  end
+  for i = #list, 1, -1 do
+    if list[i] == obj then
+      table.remove(list, i)
+      break
+    end
+  end
+end
+
 function classes._unregister(obj)
   if type(obj) ~= "table" then
     return true
@@ -185,6 +208,7 @@ function classes._unregister(obj)
     return true
   end
   _live[obj] = nil
+  module_detach(obj)
   local cls = _object_class[obj]
   if cls == nil then
     return true
@@ -444,6 +468,76 @@ local function make_instance(cls, fields)
   return obj
 end
 
+-- Module that owns new objects created by the running chunk / hook.
+local function current_module()
+  local owner = rawget(_G, "__gwe_module")
+  if type(owner) == "string" and owner ~= "" then
+    return owner
+  end
+  return nil
+end
+
+-- Attributes a live object to the running module so unloading or reloading
+-- that module ends its lifecycle (`on_unregister` in reverse order).
+local function mark_live(obj)
+  _live[obj] = true
+  local owner = current_module()
+  if owner ~= nil then
+    _owner[obj] = owner
+    local list = _module_live[owner]
+    if list == nil then
+      list = {}
+      _module_live[owner] = list
+    end
+    list[#list + 1] = obj
+  end
+end
+
+-- Removes every object of `objects` from the published generation list.
+local function unpublish(objects)
+  local published = classes.objects
+  if type(published) ~= "table" or type(objects) ~= "table" or #objects == 0 then
+    return
+  end
+  local drop = {}
+  for i = 1, #objects do
+    drop[objects[i]] = true
+  end
+  local kept = {}
+  for i = 1, #published do
+    if not drop[published[i]] then
+      kept[#kept + 1] = published[i]
+    end
+  end
+  classes.objects = kept
+end
+
+-- Snapshot / restore of the instance fields: an error of `__init` or
+-- `on_register` rolls back what those callbacks wrote on the object itself
+-- (arbitrary external Lua effects stay the class' `on_unregister` job).
+local function snapshot_fields(obj)
+  local snap = {}
+  for k, v in pairs(obj) do
+    snap[k] = v
+  end
+  return snap
+end
+
+local function restore_fields(obj, snap)
+  local extra = {}
+  for k in pairs(obj) do
+    if snap[k] == nil then
+      extra[#extra + 1] = k
+    end
+  end
+  for i = 1, #extra do
+    rawset(obj, extra[i], nil)
+  end
+  for k, v in pairs(snap) do
+    rawset(obj, k, v)
+  end
+end
+
 -- Bare instance of a script class (no `__init`, no `on_register`): the X-Ray
 -- class constructor `cls(...)` (luabind `class_rep::__call`) builds the object
 -- with it and calls `__init` itself with the exact arguments. Internal helper
@@ -491,10 +585,14 @@ local function instance_fields(o)
 end
 
 -- __init(section) then on_register() on one instance; errors are returned
--- with the phase that failed (`"init"` | `"register"`). The object becomes
--- live (registered) right before `on_register` so a failure half-way can be
--- cleaned up with `classes._unregister`.
+-- with the phase that failed (`"init"` | `"register"`) and the cleanup error.
+-- The object becomes live right before `on_register` so a failure half-way
+-- is undone with `on_unregister` first, then every field written by
+-- `__init` / `on_register` is rolled back and the instance is detached (it
+-- never becomes reachable through the factory, `get_class` or the module's
+-- live list).
 local function run_init_and_register(obj, cls, section)
+  local snap = snapshot_fields(obj)
   local ok, err = pcall(function()
     local init = cls.__init
     if type(init) == "function" then
@@ -502,9 +600,11 @@ local function run_init_and_register(obj, cls, section)
     end
   end)
   if not ok then
-    return false, tostring(err), "init"
+    restore_fields(obj, snap)
+    _object_class[obj] = nil
+    return false, tostring(err), "init", nil
   end
-  _live[obj] = true
+  mark_live(obj)
   local registered, register_err = pcall(function()
     local register = cls.on_register
     if type(register) == "function" then
@@ -512,7 +612,12 @@ local function run_init_and_register(obj, cls, section)
     end
   end)
   if not registered then
-    return false, tostring(register_err), "register"
+    local cleaned, cleanup_err = classes._unregister(obj)
+    restore_fields(obj, snap)
+    _object_class[obj] = nil
+    _live[obj] = nil
+    _owner[obj] = nil
+    return false, tostring(register_err), "register", (not cleaned) and tostring(cleanup_err) or nil
   end
   return true
 end
@@ -592,13 +697,13 @@ function classes.create(class_or_class_name, fields)
     script_class = script_name,
   }
   local obj = make_instance(cls, instance_fields(o))
-  local ok, err, phase = run_init_and_register(obj, cls, o.section)
+  local ok, err, phase, cleanup_err = run_init_and_register(obj, cls, o.section)
   if not ok then
-    if phase == "register" then
-      -- `on_register` failed half-way: let the class undo what it did.
-      classes._unregister(obj)
+    local message = "gwe.classes.create: " .. tostring(err)
+    if cleanup_err ~= nil then
+      message = message .. " (cleanup: " .. tostring(cleanup_err) .. ")"
     end
-    return nil, "gwe.classes.create: " .. tostring(err)
+    return nil, message
   end
   return obj
 end
@@ -797,19 +902,14 @@ function classes.spawn_all(opts)
       end
       o.script_class = script_name
       local obj = make_instance(cls, instance_fields(o))
-      local okobj, err, phase = run_init_and_register(obj, cls, o.section)
+      local okobj, err, phase, cleanup_err = run_init_and_register(obj, cls, o.section)
       if okobj then
         stats.spawned = stats.spawned + 1
         stats.by_class[script_name] = (stats.by_class[script_name] or 0) + 1
         objects[#objects + 1] = obj
       else
-        if phase == "register" then
-          -- `on_register` failed half-way: let the class undo its own effects
-          -- (the object is not published either way).
-          local cleaned, cleanup_err = classes._unregister(obj)
-          if not cleaned and #stats.error_messages < 8 then
-            stats.error_messages[#stats.error_messages + 1] = tostring(cleanup_err)
-          end
+        if phase == "register" and cleanup_err ~= nil and #stats.error_messages < 8 then
+          stats.error_messages[#stats.error_messages + 1] = tostring(cleanup_err)
         end
         stats.errors = stats.errors + 1
         stats.skipped = stats.skipped + 1
@@ -1099,5 +1199,87 @@ local function bootstrap_registry()
   classes.cse = cse
 end
 
+
+-- Drops every live object of `module` in reverse creation order
+-- (`on_unregister`) and removes them from the published generation. Called on
+-- module unload through the `gwe.events._drop_module` wrapper below and on a
+-- failed module chunk load.
+function classes._drop_module(module)
+  if type(module) ~= "string" or module == "" then
+    return 0
+  end
+  if _reload_old[module] ~= nil then
+    -- Hot reload in progress: the old and new generations are retired by
+    -- `_finish_module_reload` after the VM swap.
+    return 0
+  end
+  local list = _module_live[module]
+  _module_live[module] = nil
+  if type(list) ~= "table" or #list == 0 then
+    return 0
+  end
+  local dropped = 0
+  for i = #list, 1, -1 do
+    local obj = list[i]
+    _owner[obj] = nil
+    classes._unregister(obj)
+    dropped = dropped + 1
+  end
+  unpublish(list)
+  return dropped
+end
+
+-- Starts a hot-reload cycle: the module's current generation is stashed and
+-- objects created by the new version go into a fresh list. `_finish_module_reload`
+-- commits (retires the old generation) or rolls back (retires the new one).
+function classes._begin_module_reload(module)
+  if type(module) ~= "string" or module == "" then
+    return false
+  end
+  _reload_old[module] = _module_live[module] or {}
+  _module_live[module] = {}
+  return true
+end
+
+function classes._finish_module_reload(module, commit)
+  if type(module) ~= "string" or module == "" then
+    return 0, nil
+  end
+  local old = _reload_old[module]
+  if old == nil then
+    return 0, nil
+  end
+  _reload_old[module] = nil
+  local new = _module_live[module] or {}
+  local retire = commit and old or new
+  if commit then
+    _module_live[module] = new
+  else
+    _module_live[module] = old
+  end
+  local dropped = 0
+  local first_error = nil
+  for i = #retire, 1, -1 do
+    local ok, err = classes._unregister(retire[i])
+    if not ok and first_error == nil then
+      first_error = err
+    end
+    dropped = dropped + 1
+  end
+  unpublish(retire)
+  return dropped, first_error
+end
+
+-- Hook into the VM's module cleanup (`gwe.events._drop_module` runs on module
+-- unload and hot reload): objects of the module end their lifecycle with
+-- `on_unregister` in reverse registration order.
+if type(gwe.events) == "table" and type(gwe.events._drop_module) == "function" then
+  local previous_drop = gwe.events._drop_module
+  gwe.events._drop_module = function(module)
+    local dropped = previous_drop(module)
+    classes._drop_module(module)
+    return dropped
+  end
+end
 bootstrap_registry()
 "##;

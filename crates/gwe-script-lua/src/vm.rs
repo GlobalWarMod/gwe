@@ -1213,9 +1213,21 @@ impl VmRuntime {
         }
         let previous = {
             let mut slot = self.active_module.borrow_mut();
-            std::mem::replace(&mut *slot, module)
+            std::mem::replace(&mut *slot, module.clone())
+        };
+        // Expose the called module to Lua (`__gwe_module`) exactly like
+        // `with_active_module` does for module chunks / hooks, so objects and
+        // subscriptions created inside a module function keep their owner.
+        let previous_lua = self.lua.globals().get::<Value>("__gwe_module").ok();
+        let _ = match module.as_deref() {
+            Some(name) => self.lua.globals().set("__gwe_module", name),
+            None => self.lua.globals().set("__gwe_module", Value::Nil),
         };
         let result = func.call::<Value>(mlua::MultiValue::from_vec(lua_args));
+        let _ = match previous_lua {
+            Some(value) => self.lua.globals().set("__gwe_module", value),
+            None => self.lua.globals().set("__gwe_module", Value::Nil),
+        };
         *self.active_module.borrow_mut() = previous;
         self.collect_sub_ops();
         let value = result.map_err(|error| map_lua_error(function, error))?;

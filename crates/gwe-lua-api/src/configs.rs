@@ -52,9 +52,12 @@ impl LazyConfigs {
 
     /// Parses (once) and returns the config database. Never panics: a root
     /// without configs yields an empty database with one error entry.
+    ///
+    /// The parse runs outside the slot lock so a slow parse of one root does
+    /// not block other readers; if another thread published a database while
+    /// this one parsed, the published one wins and is returned (review 95 C4).
     pub fn get(&self) -> Arc<ConfigDb> {
-        let mut slot = self.lock();
-        if let Some(db) = slot.as_ref() {
+        if let Some(db) = self.lock().as_ref() {
             return db.clone();
         }
         let t0 = Instant::now();
@@ -69,8 +72,8 @@ impl LazyConfigs {
             self.root.display(),
             ms
         );
-        *slot = Some(db.clone());
-        db
+        let mut slot = self.lock();
+        slot.get_or_insert(db).clone()
     }
 }
 

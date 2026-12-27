@@ -121,10 +121,10 @@ impl ClassRegistries {
                 out.diagnostics.push(BuiltinDiagnostic::Rejected(error));
             }
             for alias in source.clsid_texts(&key) {
-                let alias_key = normalize_alias(alias);
-                if alias_key.is_empty() {
+                if alias.trim().is_empty() {
                     continue;
                 }
+                let alias_key = normalize_alias(alias);
                 // `O_ACTOR ` belongs to `cse_alife_creature_actor` and
                 // `cse_actor_mp`; both are the same builtin owner, so a second
                 // `register` would silently replace the first class (the
@@ -133,7 +133,7 @@ impl ClassRegistries {
                 if let Some(existing) = out.aliases.get(&alias_key) {
                     if existing != &key {
                         out.diagnostics.push(BuiltinDiagnostic::SharedAlias {
-                            alias: alias_key,
+                            alias: alias_display(alias),
                             kept: existing.clone(),
                             ignored: key.clone(),
                         });
@@ -183,6 +183,10 @@ impl ClassRegistries {
     }
 
     /// Resolve an alias (CLSID text) to its canonical class name.
+    ///
+    /// Uses the same 8-character X-Ray CLSID text policy as
+    /// [`ClassRegistry::by_clsid_text`] (ASCII uppercase, padded/truncated to
+    /// 8 characters, no trimming, review 95 C2/C3) so both lookups always agree.
     pub fn resolve_alias(&self, alias: &str) -> Option<&str> {
         self.aliases
             .get(&normalize_alias(alias))
@@ -253,8 +257,24 @@ impl ClassRegistries {
     }
 }
 
+/// Alias key with the same 8-character X-Ray CLSID policy as
+/// [`ClassRegistry::by_clsid_text`]: no trimming, ASCII uppercase,
+/// padded/truncated to 8 bytes. The 8 bytes are stored losslessly as Latin-1
+/// chars so non-ASCII input never collapses two different keys into one.
 fn normalize_alias(alias: &str) -> String {
-    alias.trim().to_ascii_lowercase()
+    crate::normalize_clsid_bytes(alias)
+        .iter()
+        .map(|&byte| byte as char)
+        .collect()
+}
+
+/// Human-readable form of an alias for diagnostics: the normalized 8-byte
+/// text decoded back, trimmed and lower-cased (`"o_actor"`).
+fn alias_display(alias: &str) -> String {
+    let bytes: Vec<u8> = crate::normalize_clsid_bytes(alias).to_vec();
+    String::from_utf8_lossy(&bytes)
+        .trim()
+        .to_ascii_lowercase()
 }
 
 /// Project a class definition to a patchable [`Value`] map (`name`, `parent`,
@@ -513,3 +533,97 @@ mod tests {
         assert!(hub.contains::<ClassRegistries>());
     }
 }
+
+#[cfg(test)]
+fn addon() -> gwe_registry::AddonId {
+    gwe_registry::AddonId::parse("test_addon").unwrap()
+}
+    #[test]
+    fn alias_lookup_matches_by_clsid_text_policy() {
+        let base = ClassRegistry::builtin();
+        let reg = ClassRegistries::builtin();
+        for input in [
+            "O_ACTOR ",
+            "O_ACTOR",
+            "o_actor",
+            " O_ACTOR ",
+            "W_KNIFE ",
+            "w_knife",
+            "AI_STL_S",
+            "ZZ_UNKNOWN",
+            "W_KNIFE  ",
+            "W_KNIFE\t",
+            "CSE_ALIFE_ITEM",
+        ] {
+            assert_eq!(
+                reg.resolve_alias(input).map(str::to_owned),
+                base.by_clsid_text(input).map(|d| d.name.to_owned()),
+                "input {input:?}"
+            );
+        }
+        // Whitespace is not trimmed by the shared 8-character X-Ray CLSID
+        // policy: both lookups reject ` O_ACTOR ` instead of guessing.
+        assert!(base.by_clsid_text(" O_ACTOR ").is_none());
+        assert!(reg.resolve_alias(" O_ACTOR ").is_none());
+        // Same 8-char policy for a runtime alias.
+        let mut reg = ClassRegistries::builtin();
+        let mut ctx = Ctx::addon(addon());
+        let def = ClassDef {
+            name: "cse_gw_policy",
+            parent: Some("cse_alife_item"),
+            clsid: None,
+            script_class: None,
+            category: reg.lookup("cse_alife_item").unwrap().category,
+        };
+        reg.register(def, &mut ctx).unwrap();
+        assert_eq!(
+            reg.register_alias("GW_POL ", "cse_gw_policy", &mut ctx).unwrap(),
+            RegisterOutcome::Inserted
+        );
+        assert_eq!(reg.resolve_alias("gw_pol"), Some("cse_gw_policy"));
+        assert_eq!(reg.resolve_alias("GW_POL   "), Some("cse_gw_policy"));
+        assert!(reg.resolve_alias(" GW_POL ").is_none());
+    }
+
+    #[test]
+    fn is_a_reads_the_ancestor_bitset_including_secondary_bases_and_runtime_chain() {
+        let base = ClassRegistry::builtin();
+        assert!(base.is_a("cse_alife_creature_actor", "cse_alife_creature_actor"));
+        assert!(!base.is_a("cse_alife_creature_actor", "cse_alife_item"));
+        assert!(base.is_a("cse_alife_human_abstract", "cse_alife_trader_abstract"));
+        assert!(!base.is_a("cse_alife_trader_abstract", "cse_alife_human_abstract"));
+        assert!(base.descendants("cse_alife_dynamic_object").len() > 10);
+
+        let mut reg = ClassRegistry::new();
+        let mut parent: Option<&str> = None;
+        let names: Vec<String> = (0..70).map(|n| format!("gw_bit_{n}")).collect();
+        let mut previous = String::from("gw_bit_root");
+        reg.register(ClassDef {
+            name: "gw_bit_root",
+            parent: None,
+            clsid: None,
+            script_class: None,
+            category: crate::ClassCategory::Other,
+        })
+        .unwrap();
+        for name in &names {
+            let parent_ref: &'static str = Box::leak(previous.clone().into_boxed_str());
+            reg.register(ClassDef {
+                name: Box::leak(name.clone().into_boxed_str()),
+                parent: Some(parent_ref),
+                clsid: None,
+                script_class: None,
+                category: crate::ClassCategory::Other,
+            })
+            .unwrap();
+            previous = name.clone();
+        }
+        let leaf = names.last().unwrap();
+        assert!(reg.is_a(leaf, "gw_bit_root"));
+        assert!(reg.is_a(leaf, "gw_bit_0"));
+        assert!(reg.is_a(leaf, &names[63]));
+        assert!(reg.is_a(leaf, &names[64]));
+        assert!(!reg.is_a("gw_bit_root", leaf));
+        assert_eq!(reg.descendants("gw_bit_root").len(), 70);
+        let _ = parent;
+    }

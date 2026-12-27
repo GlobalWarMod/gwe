@@ -114,8 +114,8 @@ fn items_from_spawn_filters_item_sections_only() {
     let reg = ItemRegistry::load(Path::new(ROOT));
     let obj = |spawn_id: u32, section: &str, pos: [f32; 3]| SpawnObject {
         spawn_id,
-        id: 0,
-        parent: 0,
+        id: gwe_items::NO_PARENT,
+        parent: gwe_items::NO_PARENT,
         section: section.to_owned(),
         name: String::new(),
         position: pos,
@@ -141,6 +141,71 @@ fn items_from_spawn_filters_item_sections_only() {
     assert_eq!(items[0].count, 1);
     assert!(items[0].visual_index.is_none());
     assert!(!items[0].taken);
+}
+
+#[test]
+fn items_from_spawn_rejects_parented_ambiguous_and_duplicate_records() {
+    use gwe_alife::spawn::SpawnObject;
+    use gwe_items::{items_from_spawn_checked, SpawnItemIssueKind};
+
+    if !Path::new(ROOT).join("gamedata/configs").is_dir() {
+        eprintln!("skip: no test root {ROOT}");
+        return;
+    }
+    let reg = ItemRegistry::load(Path::new(ROOT));
+    let obj = |spawn_id: u32, id: u16, parent: u16, section: &str| SpawnObject {
+        spawn_id,
+        id,
+        parent,
+        section: section.to_owned(),
+        name: String::new(),
+        position: [0.0; 3],
+        angle: [0.0; 3],
+        respawn_time: 0,
+        flags: 0,
+        version: 0,
+        story_id: None,
+        spawn_story_id: None,
+        story_name: None,
+    };
+    let objects = vec![
+        // Free item: the only one that may become a world item.
+        obj(7, 100, gwe_items::NO_PARENT, "bread"),
+        // Same block id (7) claimed by a parented item of a container: never a
+        // second free item with the same replication key.
+        obj(7, 101, 200, "medkit"),
+        // Container itself (not an item section).
+        obj(8, 200, gwe_items::NO_PARENT, "stalker"),
+        // Dangling parent: rejected, not a free item.
+        obj(9, 102, 85, "bandage"),
+        // Self parent: rejected.
+        obj(10, 103, 103, "bandage"),
+        // Parent cycle: rejected.
+        obj(11, 104, 105, "bandage"),
+        obj(12, 105, 104, "stalker"),
+        // Second free item with an already used spawn id: rejected.
+        obj(7, 106, gwe_items::NO_PARENT, "ammo_9x18_fmj"),
+        // Unresolved section with inv_name-like fields (not in registry).
+        obj(14, 107, gwe_items::NO_PARENT, "unknown_section"),
+    ];
+    let checked = items_from_spawn_checked(&objects, &reg);
+    let ids: Vec<u32> = checked.items.iter().map(|i| i.spawn_id).collect();
+    assert_eq!(ids, vec![7]);
+    assert_eq!(checked.items[0].section, "bread");
+    assert_eq!(checked.owned.len(), 1);
+    assert_eq!(checked.owned[0].spawn_id, 7);
+    assert_eq!(checked.owned[0].section, "medkit");
+    let kinds: Vec<(u32, SpawnItemIssueKind)> =
+        checked.issues.iter().map(|i| (i.spawn_id, i.kind)).collect();
+    assert!(kinds.contains(&(9, SpawnItemIssueKind::UnknownParent)));
+    assert!(kinds.contains(&(10, SpawnItemIssueKind::SelfParent)));
+    assert!(kinds.contains(&(11, SpawnItemIssueKind::ParentCycle)));
+    assert!(kinds.contains(&(7, SpawnItemIssueKind::DuplicateSpawnId)));
+    assert_eq!(checked.issues.len(), 4);
+    // Legacy helper returns the same validated free items.
+    let plain = gwe_items::items_from_spawn(&objects, &reg);
+    assert_eq!(plain.len(), 1);
+    assert_eq!(plain[0].spawn_id, 7);
 }
 
 #[test]
