@@ -7,6 +7,7 @@ use super::{now_ms, SaveStore};
 
 mod container;
 mod gameplay;
+mod mt5_player;
 mod q1;
 mod q3;
 mod real_level;
