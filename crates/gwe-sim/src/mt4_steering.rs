@@ -138,6 +138,10 @@ fn real_factory_crowd_replay() {
     let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
     for n in [10_000, 50_000] {
         let (reference, counters, bytes) = single.install(|| replay(n));
+        // The queue spans many chunks and has a partially filled last
+        // chunk. Verify that this replay exercises both kinds of slots.
+        assert!(reference.iter().any(|w| w.plan_backlog_age_max > 0));
+        assert!(reference.iter().any(|w| w.unique_planned_ever > 0));
         let (parallel, commits, result) = replay(n);
         assert_eq!(commits, counters);
         assert_eq!(parallel, reference);

@@ -690,6 +690,17 @@ impl PhaseDetail {
     }
 }
 
+/// Owned by one slot, so a worker can classify it without sharing
+/// a bitset word with its neighbours. Only `planned_once` persists
+/// across distinct requests within the same generation.
+#[derive(Clone, Copy, Default)]
+struct PlanSample {
+    since: u64,
+    goal: Option<GoalId>,
+    queued: bool,
+    planned_once: bool,
+}
+
 /// Outcome of the planning phase classified by real `plan_batch`
 /// participation (plan 62 M2): solved / failed are real attempts, `no_goal`
 /// are inspected dirty agents rejected before planning.
@@ -1378,9 +1389,6 @@ struct AgentSim {
     /// Tick the current path request was first observed waiting for a route
     /// (`u64::MAX` = not waiting). Initialised lazily by the workload pass.
     nav_queued_tick: u64,
-    /// Tick the agent was first observed dirty and waiting for GOAP planning
-    /// (`u64::MAX` = not waiting).
-    plan_wait_since: u64,
     /// Committed horizontal motion and completed-tick snapshots (plan 57
     /// L2/T1): actual path, filtered speed, facing, snapshot pair.
     motion: MotionTrack,
@@ -1739,20 +1747,9 @@ pub struct WorldSim {
     /// Monotonic stamp of the workload pass (`seen_stamp` entries of older
     /// passes no longer match; wraps with a table reset).
     workload_stamp: u64,
-    /// One bit per slot: the agent of the current generation got at least one
-    /// real `plan_batch` attempt (cleared for a slot by `remove_agent` /
-    /// `respawn_agent`, never by `reset_stats`; plan 62 M2: external orders
-    /// and restored plans never set it).
-    planned_once: BitSet,
+    plan_samples: Vec<PlanSample>,
     /// One flag per crowd chunk. Rebuilt before order arbitration.
     order_chunks: Vec<bool>,
-    /// Scratch bitset: brains that were dirty before the planning phase of the
-    /// current tick (reused, cleared every tick).
-    dirty_before: BitSet,
-    /// Pre-phase goal of every slot for the planning participant
-    /// classification (`None` when the brain was clean or had no goal; plan
-    /// 62 M2).
-    plan_goal_before: Vec<Option<GoalId>>,
     /// Classified result of the planning phase of the current tick.
     plan_tick: PlanTick,
     /// Extra phase timings since the last [`WorldSim::reset_stats`] (plan 62
@@ -2216,7 +2213,6 @@ impl WorldSim {
                 generation: 1,
                 removed: false,
                 nav_queued_tick: u64::MAX,
-                plan_wait_since: u64::MAX,
                 motion,
                 order: OrderIntent::inactive(),
                 pending_order: None,
@@ -2377,10 +2373,8 @@ impl WorldSim {
             lua_selector_scratch: [ScriptValue::Nil, ScriptValue::Nil],
             logic_published_tick: u64::MAX,
             workload: Workload::default(),
-            planned_once: BitSet::new(config.agents),
+            plan_samples: vec![PlanSample::default(); config.agents],
             order_chunks: Vec::new(),
-            dirty_before: BitSet::new(config.agents),
-            plan_goal_before: vec![None; config.agents],
             plan_tick: PlanTick::default(),
             phase_detail: PhaseDetail::default(),
             contact_frame_ns: [0; 4],
@@ -2821,7 +2815,6 @@ impl WorldSim {
         agent.nav_attempts = 0;
         agent.nav_retry_tick = 0;
         agent.nav_queued_tick = u64::MAX;
-        agent.plan_wait_since = u64::MAX;
         agent.steer_target = agent.point;
         agent.heading = Vec3::ZERO;
         agent.cur_steps = 0;
@@ -2857,7 +2850,7 @@ impl WorldSim {
         let _ = self.brains.set_tier(index, Tier::Offline);
         let _ = self.world.despawn(entity);
         let _ = self.physics.remove_character(character);
-        self.planned_once.clear_bit(index);
+        self.plan_samples[index] = PlanSample::default();
         if let Some(valid) = self.pos_valid.get_mut(index) {
             *valid = 0;
         }
@@ -2922,7 +2915,6 @@ impl WorldSim {
         agent.nav_attempts = 0;
         agent.nav_retry_tick = 0;
         agent.nav_queued_tick = u64::MAX;
-        agent.plan_wait_since = u64::MAX;
         agent.steer_target = spawn_pos;
         agent.heading = Vec3::ZERO;
         agent.squad = None;
@@ -2958,7 +2950,7 @@ impl WorldSim {
                 [spawn_pos.x, spawn_pos.y, spawn_pos.z],
             );
         }
-        self.planned_once.clear_bit(index);
+        self.plan_samples[index] = PlanSample::default();
         if index < self.pos_buf.len() && index < self.pos_valid.len() {
             self.pos_buf[index] = cv(spawn_pos);
             self.pos_valid[index] = 1;
@@ -2968,33 +2960,38 @@ impl WorldSim {
     }
 
     /// Captures the planning queue state before the planning phase (plan 53,
-    /// M3; plan 62 M2): records the dirty mask, the pre-phase goal of every
+    /// M3; plan 62 M2): records dirty slots, the pre-phase goal of every
     /// dirty agent (for the participant classification after `plan_tick`) and
     /// stamps newly waiting agents with the current tick. It no longer seeds
     /// `planned_ever` from clean brains holding a goal or a plan: that used to
     /// count external orders and restored states as planning attempts.
     fn workload_before_planning(&mut self, tick: u64) {
         let _z = gwe_profiler::zone!("sim/workload/before");
-        self.dirty_before.clear();
-        for i in 0..self.agents.len() {
-            if self.agents[i].removed {
-                self.plan_goal_before[i] = None;
-                continue;
-            }
-            let Some(brain) = self.brains.brain(i) else {
-                self.plan_goal_before[i] = None;
-                continue;
-            };
-            if brain.dirty {
-                self.dirty_before.set(i);
-                self.plan_goal_before[i] = brain.goal;
-                if self.agents[i].plan_wait_since == u64::MAX {
-                    self.agents[i].plan_wait_since = tick;
+        let (agents, brains) = (&self.agents, &self.brains);
+        let capture = |base: usize, rows: &mut [PlanSample]| {
+            for (offset, row) in rows.iter_mut().enumerate() {
+                let i = base + offset;
+                let Some(brain) = brains.brain(i).filter(|b| b.dirty && !agents[i].removed) else {
+                    row.queued = false;
+                    continue;
+                };
+                if !row.queued {
+                    row.since = tick;
                 }
-            } else {
-                self.plan_goal_before[i] = None;
-                self.agents[i].plan_wait_since = u64::MAX;
+                row.queued = true;
+                row.goal = brain.goal;
             }
+        };
+        if crowd_parallel(agents.len()) {
+            self.plan_samples
+                .par_chunks_mut(CROWD_CHUNK)
+                .enumerate()
+                .for_each(|(chunk, rows)| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/plan_capture");
+                    capture(chunk * CROWD_CHUNK, rows);
+                });
+        } else {
+            capture(0, &mut self.plan_samples);
         }
     }
 
@@ -3008,57 +3005,74 @@ impl WorldSim {
     /// solved + failed`).
     fn workload_after_planning(&mut self, tick: u64) -> PlanTick {
         let _z = gwe_profiler::zone!("sim/workload/after");
-        let mut plan = PlanTick::default();
-        for i in 0..self.agents.len() {
-            if !self.dirty_before.get(i) || self.agents[i].removed {
-                continue;
-            }
-            let (dirty, has_plan, goal) = match self.brains.brain(i) {
-                Some(brain) => (brain.dirty, brain.has_plan(), brain.goal),
-                None => (true, false, None),
-            };
-            if dirty {
-                // Budget / cooldown left the agent waiting: not an attempt.
-                plan.backlog += 1;
-                let since = self.agents[i].plan_wait_since;
-                if since != u64::MAX {
-                    plan.age_max = plan.age_max.max(tick.saturating_sub(since));
+        let (brains, domain) = (&self.brains, &self.domain);
+        // No slot changes generation during plan_tick. Use the captured
+        // live slots, with no second pass over the full AgentSim records.
+        let classify = |base: usize, rows: &mut [PlanSample]| {
+            let mut plan = PlanTick::default();
+            let mut first = 0u64;
+            for (offset, row) in rows.iter_mut().enumerate() {
+                if !row.queued {
+                    continue;
                 }
-                continue;
-            }
-            self.agents[i].plan_wait_since = u64::MAX;
-            let pre_goal = self.plan_goal_before[i].take();
-            let was_solved = has_plan || goal.is_some();
-            let had_goal = if was_solved {
-                true
-            } else {
-                match pre_goal {
-                    Some(g) => self.domain.goal(g).is_some(),
-                    None => match (self.brains.brain(i), self.brains.ctx(i)) {
-                        (Some(brain), Some(ctx)) => {
+                let i = base + offset;
+                let Some(brain) = brains.brain(i).filter(|b| !b.dirty) else {
+                    plan.backlog += 1;
+                    plan.age_max = plan.age_max.max(tick.saturating_sub(row.since));
+                    continue;
+                };
+                row.queued = false;
+                let solved = brain.has_plan() || brain.goal.is_some();
+                let had_goal = solved
+                    || match row.goal {
+                        Some(g) => domain.goal(g).is_some(),
+                        None => brains.ctx(i).is_some_and(|ctx| {
                             GoalSelector::default()
-                                .select(&self.domain, &brain.ws, ctx)
+                                .select(domain, &brain.ws, ctx)
                                 .is_some()
-                        }
-                        _ => false,
-                    },
+                        }),
+                    };
+                if !had_goal {
+                    plan.no_goal += 1;
+                    continue;
                 }
-            };
-            if !had_goal {
-                // Inspected dirty agent rejected as no_goal (not planned).
-                plan.no_goal += 1;
-                continue;
+                plan.processed += 1;
+                if solved {
+                    plan.solved += 1;
+                } else {
+                    plan.failed += 1;
+                }
+                if !row.planned_once {
+                    first += 1;
+                    row.planned_once = true;
+                }
             }
-            plan.processed += 1;
-            if was_solved {
-                plan.solved += 1;
-            } else {
-                plan.failed += 1;
-            }
-            if self.planned_once.set(i) {
-                self.unique_planned_ever += 1;
-            }
-        }
+            (plan, first)
+        };
+        let (plan, first) = if crowd_parallel(self.plan_samples.len()) {
+            self.plan_samples
+                .par_chunks_mut(CROWD_CHUNK)
+                .enumerate()
+                .map(|(chunk, rows)| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/plan_classify");
+                    classify(chunk * CROWD_CHUNK, rows)
+                })
+                .reduce(
+                    || (PlanTick::default(), 0),
+                    |(mut a, x), (b, y)| {
+                        a.processed += b.processed;
+                        a.solved += b.solved;
+                        a.failed += b.failed;
+                        a.no_goal += b.no_goal;
+                        a.backlog += b.backlog;
+                        a.age_max = a.age_max.max(b.age_max);
+                        (a, x + y)
+                    },
+                )
+        } else {
+            classify(0, &mut self.plan_samples)
+        };
+        self.unique_planned_ever += first;
         plan
     }
 
@@ -3088,8 +3102,8 @@ impl WorldSim {
             ..Workload::default()
         };
         let alife_on = self.alife.is_some();
-        let (world, physics, brains, planned_once) =
-            (&self.world, &self.physics, &self.brains, &self.planned_once);
+        let (world, physics, brains, plan_samples) =
+            (&self.world, &self.physics, &self.brains, &self.plan_samples);
         // Each job owns its navigation age updates. Dense IDs are unique by
         // construction. Restored/non-canonical IDs use the original stamp pass.
         let sample = |base: usize, agents: &mut [AgentSim]| {
@@ -3124,7 +3138,7 @@ impl WorldSim {
                     ),
                     None => (false, None, false, true),
                 };
-                let planned = planned_once.get(i);
+                let planned = plan_samples[i].planned_once;
                 if alive && planned {
                     w.planned_ever += 1;
                 }

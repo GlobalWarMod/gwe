@@ -175,20 +175,6 @@ impl BitSet {
             None => false,
         }
     }
-
-    /// Clears bit `index` (`false` when it was already clear / out of range).
-    #[inline]
-    pub(crate) fn clear_bit(&mut self, index: usize) -> bool {
-        match self.words.get_mut(index >> 6) {
-            Some(w) => {
-                let mask = 1u64 << (index & 63);
-                let was = *w & mask != 0;
-                *w &= !mask;
-                was
-            }
-            None => false,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -210,9 +196,7 @@ mod tests {
         bits.clear();
         assert!(!bits.get(0) && !bits.get(64) && !bits.get(129));
         assert!(bits.set(129), "set after clear is a transition again");
-        assert!(bits.clear_bit(129));
-        assert!(!bits.clear_bit(129));
-        assert!(!bits.get(129));
+        assert!(bits.get(129));
     }
 
     #[test]
