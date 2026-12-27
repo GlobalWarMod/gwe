@@ -382,6 +382,53 @@ pub(crate) fn collect_visual(
     Ok(())
 }
 
+/// Upper bound (per side) of an OGF model texture (hands, bodies, NPCs):
+/// larger DDS files are refused from their header before the file is read or
+/// decoded (plan 86 / M2).
+pub(crate) const MAX_OGF_TEXTURE_DIM: u32 = 4096;
+/// Bytes of a DDS prefix covering the 128-byte header plus the optional
+/// 20-byte DX10 extension, enough for [`DdsFile::parse_header`].
+const DDS_HEADER_PREFIX: usize = 148;
+
+/// Reads at most the first `n` bytes of `path`.
+fn read_file_prefix(path: &std::path::Path, n: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; n];
+    let mut got = 0usize;
+    while got < n {
+        match file.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(k) => got += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    buf.truncate(got);
+    Ok(buf)
+}
+
+/// Validates an OGF texture from its bounded DDS header prefix only
+/// (`Ok(None)` when the file is not installed). Checks the header and the
+/// [`MAX_OGF_TEXTURE_DIM`] budget before the whole file is read, parsed or
+/// decoded (plan 86 / M2).
+fn ogf_texture_header_dims(root: &AssetRoot, path: &str) -> Result<Option<(u32, u32)>, String> {
+    let full = match root.find(path) {
+        Ok(full) => full,
+        Err(_) => return Ok(None),
+    };
+    let prefix = read_file_prefix(&full, DDS_HEADER_PREFIX)
+        .map_err(|e| format!("{path}: read header: {e}"))?;
+    let header = DdsFile::parse_header(&prefix).map_err(|e| format!("{path}: header: {e}"))?;
+    let (w, h) = (header.width(), header.height());
+    if w == 0 || h == 0 || w > MAX_OGF_TEXTURE_DIM || h > MAX_OGF_TEXTURE_DIM {
+        return Err(format!(
+            "{path}: {w}x{h} exceeds the {MAX_OGF_TEXTURE_DIM} per-side limit (refused before decode)"
+        ));
+    }
+    Ok(Some((w, h)))
+}
+
 /// Tries to resolve an X-Ray texture name (`act\act_sviterok`) to a DDS in the
 /// asset root; returns `None` when the texture is not installed.
 pub(crate) fn load_ogf_texture(
@@ -390,29 +437,43 @@ pub(crate) fn load_ogf_texture(
     report: &mut Vec<String>,
 ) -> Option<(String, WorldTexture)> {
     for name in names {
+        // Normalise the name once (backslashes, case, leading slashes and an
+        // explicit `.dds` suffix) and keep the candidate list free of
+        // duplicates (`textures/x.dds` twice, `x.dds.dds`, ...).
         let rel = name.replace('\\', "/").to_ascii_lowercase();
-        let mut candidates = Vec::new();
-        for trimmed in [rel.as_str(), rel.trim_start_matches('/')] {
-            candidates.push(format!("textures/{trimmed}.dds"));
-            candidates.push(format!("{trimmed}.dds"));
+        let rel = rel.trim_start_matches('/');
+        let rel = rel.strip_suffix(".dds").unwrap_or(rel);
+        let mut candidates: Vec<String> = Vec::new();
+        for candidate in [format!("textures/{rel}.dds"), format!("{rel}.dds")] {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
         }
         for path in candidates {
+            let (w, h) = match ogf_texture_header_dims(root, &path) {
+                Ok(Some(dims)) => dims,
+                Ok(None) => continue,
+                Err(note) => {
+                    report.push(format!("  texture: {note}"));
+                    continue;
+                }
+            };
             let Ok(bytes) = root.read(&path) else {
                 continue;
             };
             let Ok(dds) = DdsFile::parse(&bytes) else {
                 continue;
             };
-            let (w, h) = (dds.width(), dds.height());
+            if (dds.width(), dds.height()) != (w, h) {
+                continue;
+            }
             let Some(rgba) = dds.rgba8.as_ref() else {
                 continue;
             };
-            if w == 0
-                || h == 0
-                || w > 4096
-                || h > 4096
-                || rgba.len() != (w as usize) * (h as usize) * 4
-            {
+            let need = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|pixels| pixels.checked_mul(4));
+            if need != Some(rgba.len()) {
                 continue;
             }
             report.push(format!(
@@ -2383,5 +2444,68 @@ mod tests {
         assert_eq!(many.palettes.len(), 8, "lazily allocated to actual actors");
         assert!(many.palettes.iter().all(|p| p.len() == 47));
         assert!(NpcSystem::load(ROOT, usize::MAX).is_err());
+    }
+
+    // --- plan 86 / M2: OGF texture budget checked from the DDS header ------
+
+    /// Minimal legacy DXT1 DDS (`width` x `height`, `payload` block bytes).
+    fn dxt1_dds(width: u32, height: u32, payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(128 + payload.len());
+        v.extend_from_slice(b"DDS ");
+        v.extend_from_slice(&124u32.to_le_bytes());
+        v.extend_from_slice(&0x1007u32.to_le_bytes());
+        v.extend_from_slice(&height.to_le_bytes());
+        v.extend_from_slice(&width.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes()); // pitch
+        v.extend_from_slice(&0u32.to_le_bytes()); // depth
+        v.extend_from_slice(&1u32.to_le_bytes()); // mip count
+        v.extend_from_slice(&[0u8; 44]); // reserved
+        v.extend_from_slice(&32u32.to_le_bytes()); // DDS_PIXELFORMAT size
+        v.extend_from_slice(&0x4u32.to_le_bytes()); // DDPF_FOURCC
+        v.extend_from_slice(b"DXT1");
+        v.extend_from_slice(&[0u8; 20]); // bit count + masks
+        v.extend_from_slice(&0x1000u32.to_le_bytes()); // caps
+        v.extend_from_slice(&[0u8; 16]); // caps2..reserved2
+        assert_eq!(v.len(), 128);
+        v.extend_from_slice(payload);
+        v
+    }
+
+    #[test]
+    fn oversized_model_texture_is_refused_from_header_before_full_parse() {
+        let dir = std::env::temp_dir().join(format!("gwe-npc-dds-limit-{}", std::process::id()));
+        let textures = dir.join("textures");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&textures).expect("temp textures");
+        // 8192x1 DXT1: only the header is on disk, so a full parse or decode
+        // would fail on the missing payload; the header check refuses it by
+        // dimensions first.
+        std::fs::write(textures.join("huge.dds"), dxt1_dds(8192, 1, &[])).expect("write huge");
+        // 4x4 DXT1 with one block still loads.
+        std::fs::write(textures.join("ok.dds"), dxt1_dds(4, 4, &[0u8; 8])).expect("write ok");
+        let root = AssetRoot::open(&dir).expect("temp asset root");
+
+        let mut report = Vec::new();
+        assert!(load_ogf_texture(&root, &["huge".to_string()], &mut report).is_none());
+        assert!(
+            report
+                .iter()
+                .any(|l| l.contains("8192x1") && l.contains("4096")),
+            "report: {report:?}"
+        );
+
+        // A leading slash and an explicit `.dds` suffix resolve to the same
+        // single candidate and load once.
+        let mut report = Vec::new();
+        let (path, tex) = load_ogf_texture(&root, &["/ok.dds".to_string()], &mut report)
+            .expect("valid 4x4 texture loads");
+        assert_eq!(path, "textures/ok.dds");
+        assert_eq!((tex.width, tex.height), (4, 4));
+        assert_eq!(
+            report.iter().filter(|l| l.contains("found in root")).count(),
+            1,
+            "report: {report:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
