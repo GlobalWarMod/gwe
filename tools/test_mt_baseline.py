@@ -1,8 +1,11 @@
 """Run with python -B tools/test_mt_baseline.py."""
 import json
 from pathlib import Path
+import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import mt_baseline as mt
 
@@ -37,6 +40,7 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(row["work"]["shots"], 3)
         self.assertEqual(mt.summarize([row] * 3)["resolve"]["median"], 9.235)
         for before, after in (("Vulkan", "Dx12"), ("factory", "other"), ("10000", "1000"),
+                              ("shots=3 ", ""), ("shots=3", "shots=3 shots=4"),
                               ("level.ai", "fallback"), ("sim workload:", "missing:"),
                               ("rejected=0", "rejected=1"), ("rayon=24", "rayon=4"),
                               ("20 ticks", "19 ticks"), ("window 20", "window 19"),
@@ -70,6 +74,37 @@ class BaselineTests(unittest.TestCase):
             path.write_text(json.dumps(data))
             with self.assertRaises(ValueError):
                 mt.check_metrics(path, 20)
+
+    def test_missing_map_stale_metrics_and_timeout_cannot_publish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(exe=root / "dummy", root=root, out=root / "results",
+                                   threads=24, frames=20, repeat=3, timeout=1, backend="vulkan",
+                                   profile="metrics", legacy=False, conditions="test")
+            args.exe.touch()
+            with self.assertRaises(FileNotFoundError):
+                mt.run(args)
+            for name in mt.RESOURCES:
+                asset = root / "gamedata" / name
+                asset.parent.mkdir(parents=True, exist_ok=True)
+                asset.touch()
+            args.out.mkdir()
+            mt.write(args.out / "metrics.json", {"meta": {"mode": "metrics", "frames": 20},
+                     "cpu": [dict(name=name, calls=20, samples=20) for name in ("frame", "sim/tick")]})
+
+            def no_metrics(cmd, **kwargs):
+                kwargs["stdout"].write(LOG.replace("profile: off", "profile: metrics").encode())
+
+            with patch.object(subprocess, "run", side_effect=no_metrics), self.assertRaises(FileNotFoundError):
+                mt.run(args)
+            timeout = subprocess.TimeoutExpired("dummy", 1)
+            with patch.object(subprocess, "run", side_effect=timeout), self.assertRaises(subprocess.TimeoutExpired):
+                mt.run(args)
+            records = [json.loads(p.read_text(encoding="utf-8")) for p in args.out.rglob("manifest.json")]
+            self.assertEqual(len(records), 2)
+            self.assertNotEqual(records[0]["run_id"], records[1]["run_id"])
+            self.assertTrue(all(r["status"] == "invalid" and r["error"] for r in records))
+            self.assertFalse(list(args.out.rglob("series.json")))
 
 
 if __name__ == "__main__":

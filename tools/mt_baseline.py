@@ -30,6 +30,8 @@ RESOURCES = (
     "levels/factory/level.cform", "levels/factory/level.ai", "levels/factory/level.geom",
     "levels/factory/level", "configs/system.ltx", "meshes/dynamics/weapons/wpn_ak74/wpn_ak74.ogf",
 )
+WORK_FIELDS = set("rayon alive online in_combat moved plan_backlog nav_age nav_queries los shots "
+                  "candidates corrections residual invalid rejected".split())
 
 
 def sha(path):
@@ -61,6 +63,7 @@ def parse_log(log, backend, frames, profile, threads, legacy=False):
 
     adapter = one(r"adapter: (.+?) \| backend: (\w+) \| .*driver: (.+)$")
     require(adapter[2].lower() == backend, "wrong backend")
+    require("rendering the procedural test scene" not in log, "procedural scene fallback")
     cvars = dict(item.split("=", 1) for item in one(
         r"cvars: .*?changed from default \((.*?)\) \| archive")[1].split(", "))
     for name, value in {"g_sim": "1", "g_sim_agents": "10000", "g_sim_combat": "1",
@@ -70,7 +73,7 @@ def parse_log(log, backend, frames, profile, threads, legacy=False):
         require(cvars.get(name) == value, f"unconfirmed cvar {name}={value}")
     one(r"sim build: level=factory agents=10000 hz=60 \| cform bytes=[1-9]\d* ")
     one(r"sim spawn: spawned=10000 .*nav: level.ai bytes=[1-9]\d* ")
-    one(r"sim npcs: rendered [\d.]+ avg \(last frame 64 of up to 64\) of 10000 agents\b")
+    one(r"sim npcs: rendered 64\.0 avg \(last frame 64 of up to 64\) of 10000 agents\b")
     visible = int(one(r"sim npcs in view: (\d+) of 64 rendered actors")[1])
     one(r"water: on \| mode: high\b")
     one(r"shadows: on \| .*extra shadow passes [1-9]")
@@ -93,12 +96,17 @@ def parse_log(log, backend, frames, profile, threads, legacy=False):
         one(r"sim budgets: plan=32 plan_us=0 nav=32 nav_us=0 combat=true$")
         fields = one(r"sim workload: (.+)$")[1].split()
         counters = {k: int(v) for k, v in (pair.split("=") for pair in fields)}
+        require(len(fields) == len(WORK_FIELDS) and counters.keys() == WORK_FIELDS, "bad workload fields")
+        require(min(counters.values()) >= 0, "negative workload counter")
         require(counters["rayon"] == threads, "wrong pool width")
         require(counters["invalid"] == counters["rejected"] == 0, "invalid/refused contacts")
         for key in ("alive", "online", "nav_queries", "los", "candidates"):
             require(counters[key] > 0, f"no {key}")
         work.update(counters)
     return {"adapter": adapter[0], "changed_cvars": cvars, "visible_last": visible,
+            "level": "factory", "spawned": 10000, "rendered_last": 64, "hz": 60,
+            "ticks": int(sim[1]), "frames": int(frame[1]), "profile": profile,
+            "budgets": {"plan": 32, "plan_us": 0, "nav": 32, "nav_us": 0} if "rayon" in work else None,
             "work": work, "timings_ms": timings, "extended": "rayon" in work}
 
 
@@ -113,8 +121,9 @@ def check_metrics(path, frames):
 
 def summarize(rows):
     require(len(rows) >= 3, "need three completed runs")
-    for key in ("adapter", "changed_cvars", "work", "extended", "visible_last"):
-        require(all(row[key] == rows[0][key] for row in rows), f"non-repeatable {key}, inspect logs")
+    for key in rows[0]:
+        if key != "timings_ms":
+            require(all(row[key] == rows[0][key] for row in rows), f"non-repeatable {key}, inspect logs")
     result = {}
     for key in rows[0]["timings_ms"]:
         values = [row["timings_ms"][key] for row in rows]
@@ -123,11 +132,14 @@ def summarize(rows):
 
 
 def write(path, data):
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    pending.replace(path)
 
 
 def run(args):
-    require(1 <= args.frames <= 4096 and args.repeat >= 3 and args.threads > 0, "bad series dimensions")
+    require(1 <= args.frames <= 4096 and args.repeat >= 3 and args.threads > 0 and args.timeout > 0,
+            "bad series dimensions")
     exe, root = args.exe.resolve(), args.root.resolve()
     inputs = identity(exe, root)
     prefix = f"{inputs['exe_sha256'][:12]}-headless-factory-10000-64-t{args.threads}-{args.backend}-{args.profile}"
@@ -144,19 +156,26 @@ def run(args):
                "--frames", str(args.frames), "--profile", args.profile]
         if args.profile == "metrics":
             cmd += ["--metrics-out", str(metrics)]
-        manifest = {**inputs, "role": "graphical-headless", "argv": cmd, "threads_requested": args.threads,
+        manifest = {**inputs, "run_id": f"{dest.name}/{folder.name}", "role": "graphical-headless",
+                    "argv": cmd, "threads_requested": args.threads,
                     "host": platform.platform(), "cpu": platform.processor(), "logical": os.cpu_count(),
                     "conditions": args.conditions, "start_unix": time.time(), "status": "incomplete"}
         write(folder / "manifest.json", manifest)
-        with log.open("xb") as stream:
-            subprocess.run(cmd, env=env, stdout=stream, stderr=subprocess.STDOUT, cwd=folder,
-                           timeout=args.timeout, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        require(identity(exe, root) == inputs, "inputs changed during series")
-        row = parse_log(log.read_text(encoding="utf-8", errors="replace"), args.backend, args.frames,
-                        args.profile, args.threads, args.legacy)
-        if args.profile == "metrics":
-            check_metrics(metrics, args.frames)
-            manifest["metrics_sha256"] = sha(metrics)
+        try:
+            with log.open("xb") as stream:
+                subprocess.run(cmd, env=env, stdout=stream, stderr=subprocess.STDOUT, cwd=folder,
+                               timeout=args.timeout, check=True,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            require(identity(exe, root) == inputs, "inputs changed during series")
+            row = parse_log(log.read_text(encoding="utf-8", errors="replace"), args.backend, args.frames,
+                            args.profile, args.threads, args.legacy)
+            if args.profile == "metrics":
+                check_metrics(metrics, args.frames)
+                manifest["metrics_sha256"] = sha(metrics)
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+            manifest.update(status="invalid", error=str(error))
+            write(folder / "manifest.json", manifest)
+            raise
         manifest.update(status="complete", observed=row, log_sha256=sha(log))
         write(folder / "manifest.json", manifest)
         rows.append(row)
@@ -181,5 +200,5 @@ if __name__ == "__main__":
     parser.add_argument("--legacy", action="store_true", help="Allow pre-MT0 logs without budgets and workload")
     try:
         run(parser.parse_args())
-    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         sys.exit(f"MT0 incomplete: {error}")

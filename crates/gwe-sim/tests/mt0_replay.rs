@@ -85,13 +85,11 @@ fn replay(config: &SimConfig, width: usize) -> Vec<Tick> {
     })
 }
 
-#[test]
-#[ignore = "requires GWE_ROOT with factory, explicit MT0 correctness run"]
-fn factory_replays_the_same_commits_across_pool_widths() {
+fn compare_replays(agents: usize) {
     let config = SimConfig {
         root: std::env::var("GWE_ROOT").expect("set GWE_ROOT to the game root"),
         level: "factory".into(),
-        agents: 256,
+        agents,
         combat: true,
         hz: 60,
         plan_budget_us: 0,
@@ -118,4 +116,16 @@ fn factory_replays_the_same_commits_across_pool_widths() {
             assert_eq!(a.work, b.work, "workload tick={tick} T={width}");
         }
     }
+}
+
+#[test]
+#[ignore = "requires GWE_ROOT with factory, explicit MT0 correctness run"]
+fn factory_256_replays_the_same_commits_across_pool_widths() {
+    compare_replays(256);
+}
+
+#[test]
+#[ignore = "requires GWE_ROOT with factory, explicit MT0 stress run"]
+fn factory_10k_replays_the_same_commits_across_pool_widths() {
+    compare_replays(10_000);
 }
