@@ -5,7 +5,7 @@
 //!
 //! # Contract
 //!
-//! * One publication per frame, after the frame's steps and commit: the owner
+//! * After each owner tick (or frame in synchronous mode), the owner
 //!   of the world publishes a complete [`WorldView`] — the header
 //!   (`epoch`, `tick`, `seq`, `alpha`) plus the per-agent pair of completed
 //!   snapshots (plan 57 L2/T1) the readers consume.
@@ -28,6 +28,7 @@
 #![allow(dead_code)] // the reader side is wired incrementally (plan 62 §4 T2)
 
 use gwe_headless::sim::{AgentSnapshotPair, WorldSim};
+use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -52,6 +53,80 @@ pub struct AgentView {
     /// this version: the world skipped a tick / changed epoch, the agent's
     /// motion epoch changed, or its snapshot pair is not two adjacent ticks.
     pub history_reset: bool,
+}
+
+type History = Option<((u32, u32), u32)>;
+
+fn sample(
+    history: &mut History,
+    index: usize,
+    row: Option<AgentView>,
+    discontinuity: bool,
+) -> Option<AgentView> {
+    let Some(mut view) = row else {
+        *history = None;
+        return None;
+    };
+    let key = (view.identity, view.pair.epoch);
+    let changed = history.replace(key) != Some(key);
+    let pair_adjacent = view.pair.prev.tick == view.pair.curr.tick
+        || view.pair.prev.tick.checked_add(1) == Some(view.pair.curr.tick);
+    view.index = index as u32;
+    view.history_reset = discontinuity || changed || !pair_adjacent;
+    Some(view)
+}
+
+fn gather(
+    agents: &mut Vec<AgentView>,
+    history: &mut [History],
+    discontinuity: bool,
+    read: impl Fn(usize) -> Option<AgentView> + Sync,
+) {
+    if history.len() < 8192 || rayon::current_num_threads() < 2 {
+        gather_serial(agents, history, discontinuity, read);
+        return;
+    }
+    // One writer per output row and history slot. Keep the three reusable
+    // buffers dense in the common case. A removed slot only needs a compact
+    // pass after all writers return. Index MAX cannot be a simulation slot.
+    agents.resize(history.len(), AgentView::default());
+    let missing: usize = agents
+        .par_chunks_mut(512)
+        .zip(history.par_chunks_mut(512))
+        .enumerate()
+        .map(|(chunk, (dst, keys))| {
+            let _z = gwe_profiler::tracy_zone!(rayon, "worker/mt6/publish");
+            let mut holes = 0;
+            for (offset, (row, key)) in dst.iter_mut().zip(keys).enumerate() {
+                let i = chunk * 512 + offset;
+                if let Some(view) = sample(key, i, read(i), discontinuity) {
+                    *row = view;
+                } else {
+                    row.index = u32::MAX;
+                    holes += 1;
+                }
+            }
+            holes
+        })
+        .sum();
+    if missing != 0 {
+        agents.retain(|a| a.index != u32::MAX);
+    }
+}
+
+fn gather_serial(
+    agents: &mut Vec<AgentView>,
+    history: &mut [History],
+    discontinuity: bool,
+    mut read: impl FnMut(usize) -> Option<AgentView>,
+) {
+    agents.clear();
+    agents.reserve(history.len());
+    for (i, key) in history.iter_mut().enumerate() {
+        if let Some(view) = sample(key, i, read(i), discontinuity) {
+            agents.push(view);
+        }
+    }
 }
 
 /// Identity of one published world version.
@@ -154,7 +229,7 @@ pub struct WorldViewStore {
     seq: u64,
     last_tick: Option<u64>,
     // Kept by source slot. None means the slot was absent last publication.
-    history: Vec<Option<((u32, u32), u32)>>,
+    history: Vec<History>,
     skipped: u64,
     /// The next accepted publication starts a new history (a publication was
     /// skipped or the epoch changed).
@@ -242,7 +317,9 @@ impl WorldViewStore {
     where
         F: FnMut(usize) -> Option<AgentView>,
     {
-        self.publish_version(tick, alpha, count, 0.0, false, agent)
+        self.publish_version(tick, alpha, count, 0.0, false, |dst, keys, reset| {
+            gather_serial(dst, keys, reset, agent)
+        })
     }
 
     fn publish_version<F>(
@@ -252,10 +329,10 @@ impl WorldViewStore {
         count: usize,
         dt: f32,
         combat: bool,
-        mut agent: F,
+        fill: F,
     ) -> &WorldView
     where
-        F: FnMut(usize) -> Option<AgentView>,
+        F: FnOnce(&mut Vec<AgentView>, &mut [History], bool),
     {
         let current = self.published;
         let free = self.slots.iter_mut().enumerate().find_map(|(i, slot)| {
@@ -289,22 +366,8 @@ impl WorldViewStore {
 
         let history_grows = self.history.capacity() < count;
         self.history.resize(count, None);
-        slot.agents.clear();
         let agents_grow = slot.agents.capacity() < count;
-        slot.agents.reserve(count);
-        for index in 0..count {
-            let Some(mut view) = agent(index) else {
-                self.history[index] = None;
-                continue;
-            };
-            let key = (view.identity, view.pair.epoch);
-            let changed = self.history[index].replace(key) != Some(key);
-            let pair_adjacent = view.pair.prev.tick == view.pair.curr.tick
-                || view.pair.prev.tick.checked_add(1) == Some(view.pair.curr.tick);
-            view.index = index as u32;
-            view.history_reset = discontinuity || changed || !pair_adjacent;
-            slot.agents.push(view);
-        }
+        fill(&mut slot.agents, &mut self.history, discontinuity);
         gwe_profiler::plot(
             "world_view/payload_bytes",
             (std::mem::size_of::<WorldHeader>() + std::mem::size_of_val(slot.agents.as_slice()))
@@ -335,22 +398,24 @@ impl WorldViewStore {
         let tick = sim.tick;
         let count = sim.agent_count();
         let combat = sim.combat_enabled();
-        self.publish_version(tick, alpha, count, sim.dt, combat, |index| {
-            if sim.agent_removed(index) {
-                return None;
-            }
-            let pair = sim.agent_snapshot_pair(index)?;
-            Some(AgentView {
-                index: index as u32,
-                identity: sim.agent_identity(index)?,
-                pair,
-                capsule: sim.character_position(index),
-                ecs_center: sim.agent_position(index),
-                alive: !combat || sim.agent_alive(index),
-                hp: if combat { sim.agent_hp(index) } else { 0.0 },
-                ammo: if combat { sim.agent_ammo(index) } else { 0 },
-                aiming: combat && sim.agent_combat_target(index).is_some(),
-                history_reset: false,
+        self.publish_version(tick, alpha, count, sim.dt, combat, |dst, keys, reset| {
+            gather(dst, keys, reset, |index| {
+                if sim.agent_removed(index) {
+                    return None;
+                }
+                let pair = sim.agent_snapshot_pair(index)?;
+                Some(AgentView {
+                    index: index as u32,
+                    identity: sim.agent_identity(index)?,
+                    pair,
+                    capsule: sim.character_position(index),
+                    ecs_center: sim.agent_position(index),
+                    alive: !combat || sim.agent_alive(index),
+                    hp: if combat { sim.agent_hp(index) } else { 0.0 },
+                    ammo: if combat { sim.agent_ammo(index) } else { 0 },
+                    aiming: combat && sim.agent_combat_target(index).is_some(),
+                    history_reset: false,
+                })
             })
         })
     }
@@ -380,6 +445,32 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn parallel_publication_matches_serial_with_holes_and_reused_slots() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let mut serial = Vec::new();
+        let mut parallel = Vec::new();
+        let mut a = vec![None; 10_003];
+        let mut b = a.clone();
+        for tick in 1..=6 {
+            let read = |i: usize| {
+                if tick == 4 || (tick % 2 == 0 && i % 127 == 0) {
+                    return None;
+                }
+                let mut v = agent_view(tick - 1, tick, i as f32, u32::from(i > 200 && tick >= 3));
+                v.identity = (i as u32, u32::from(tick >= 3 && i % 23 == 0));
+                Some(v)
+            };
+            gather_serial(&mut serial, &mut a, tick == 1, read);
+            pool.install(|| gather(&mut parallel, &mut b, tick == 1, read));
+            assert_eq!(a, b);
+            assert_eq!(serial, parallel);
         }
     }
 
