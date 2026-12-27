@@ -101,6 +101,51 @@ enum CandidateCheck {
     Queue(u64),
 }
 
+const LOS_CHUNK: usize = 1024;
+
+// Each slot contributes at most one acquisition request. Only the oldest
+// quota per chunk can enter the global prefix, but count every valid request.
+#[derive(Default)]
+struct LosChunk {
+    pending: Vec<(u64, u32)>,
+    drop_slots: Vec<u32>,
+    total: usize,
+}
+
+impl LosChunk {
+    fn collect(
+        &mut self,
+        slots: std::ops::Range<usize>,
+        quota: usize,
+        check: impl Fn(usize) -> CandidateCheck,
+    ) {
+        self.pending.clear();
+        self.drop_slots.clear();
+        for i in slots {
+            match check(i) {
+                CandidateCheck::Empty => {}
+                CandidateCheck::Drop => self.drop_slots.push(i as u32),
+                CandidateCheck::Queue(since) => self.pending.push((since, i as u32)),
+            }
+        }
+        self.total = self.pending.len();
+        if self.total > quota {
+            if quota != 0 {
+                self.pending.select_nth_unstable(quota);
+            }
+            self.pending.truncate(quota);
+        }
+    }
+}
+
+fn sense_order(n: usize, offset: usize, slot: usize) -> impl Iterator<Item = usize> {
+    let stride = COMBAT_SENSE_STRIDE;
+    let first = offset + (slot + stride - offset % stride) % stride;
+    (first..n)
+        .step_by(stride)
+        .chain((slot..offset).step_by(stride))
+}
+
 /// Section id of the optional combat snapshot section (wave 12).
 pub(crate) const SECTION_COMBAT: u32 = 6;
 /// Version of the `Combat` section payload. Version 2 added the wave-18C
@@ -337,7 +382,7 @@ pub(crate) struct CombatCtx {
     pub stale_check_quota: usize,
     /// Ready fire requests entering detailed combat per tick (tests may override).
     pub fire_detail_limit: usize,
-    candidate_checks: Vec<CandidateCheck>,
+    los_chunks: Vec<LosChunk>,
     /// Reused target-search queue `(candidate since tick, agent index)`.
     acquire_reqs: Vec<(u64, u32)>,
     /// Reused fire-confirmation queue `(weapon ready tick, agent index)`.
@@ -567,7 +612,7 @@ impl CombatCtx {
             los_fire_reserve: COMBAT_LOS_FIRE_RESERVE,
             stale_check_quota: COMBAT_STALE_CHECK_QUOTA,
             fire_detail_limit: COMBAT_FIRE_DETAIL_LIMIT,
-            candidate_checks: Vec::new(),
+            los_chunks: Vec::new(),
             acquire_reqs: Vec::new(),
             fire_reqs: Vec::new(),
             stale_reqs: Vec::new(),
@@ -1349,26 +1394,6 @@ impl WorldSim {
         }
     }
 
-    /// LOS raycast from `i`'s eye to `j`'s eye; only static level geometry
-    /// blocks ([`los_ray_blocked`]: every character capsule — the shooter's,
-    /// the target's and any ally's — is transparent for the ray).
-    fn combat_los_cast(&mut self, i: usize, j: usize, counters: &mut TickCounters) -> bool {
-        let a = self.combat.pos[i];
-        let b = self.combat.pos[j];
-        let origin = Vec3::new(a.x, a.y + 0.6, a.z);
-        let target = Vec3::new(b.x, b.y + 0.6, b.z);
-        counters.raycasts += 1;
-        counters.combat_los += 1;
-        let (hit, blocked) = los_ray_blocked(&self.physics, origin, target);
-        if hit {
-            counters.ray_hits += 1;
-        }
-        if blocked {
-            counters.combat_los_blocked += 1;
-        }
-        !blocked
-    }
-
     /// Sets `target` of `i` to `t`, syncs the GOAP facts and schedules a replan.
     ///
     /// Plan 72/S1: the single gate of every acquisition path (target search,
@@ -1461,11 +1486,7 @@ impl WorldSim {
         let offset = ((tick as usize / COMBAT_SENSE_STRIDE).wrapping_mul(41)) % n;
         let sense_sq = COMBAT_SENSE_RANGE * COMBAT_SENSE_RANGE;
         self.combat.search.queries.clear();
-        for k in 0..n {
-            let i = (k + offset) % n;
-            if i % COMBAT_SENSE_STRIDE != slot {
-                continue;
-            }
+        for i in sense_order(n, offset, slot) {
             if self.combat.scan_alive[i] == 0 {
                 continue;
             }
@@ -1534,56 +1555,73 @@ impl WorldSim {
                 CandidateCheck::Queue(agents[i].combat.candidate_since_tick)
             }
         };
-        let checks = &mut self.combat.candidate_checks;
-        if crowd_parallel(n) {
-            (0..n).into_par_iter()
-                .with_min_len(CROWD_CHUNK)
-                .map_init(
-                    || gwe_profiler::tracy_zone!(rayon, "worker/combat/queue"),
-                    |_, i| check(i),
-                )
-                .collect_into_vec(checks);
-        } else {
-            checks.clear();
-            checks.extend((0..n).map(check));
-        }
-        for (i, &result) in checks.iter().enumerate() {
-            match result {
-                CandidateCheck::Empty => {}
-                CandidateCheck::Drop => {
-                    let c = &mut self.agents[i].combat;
-                    c.los_candidate = None;
-                    c.candidate_since_tick = 0;
-                }
-                CandidateCheck::Queue(since) => acq.push((since, i as u32)),
-            }
-        }
-        // Each attempt can clear only its own candidate. The queue is
-        // rebuilt next tick, so rejected items need no ordering here.
         let budget_after_reserve = self
             .combat
             .los_budget
             .saturating_sub(self.combat.los_fire_reserve);
         let quota = self.combat.los_acquire_quota.min(budget_after_reserve);
+        let chunks = &mut self.combat.los_chunks;
+        chunks.resize_with(n.div_ceil(LOS_CHUNK), LosChunk::default);
+        let collect = |(chunk, out): (usize, &mut LosChunk)| {
+            let start = chunk * LOS_CHUNK;
+            out.collect(start..(start + LOS_CHUNK).min(n), quota, check);
+        };
+        if crowd_parallel(n) {
+            chunks.par_iter_mut().enumerate().for_each(|item| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/queue");
+                collect(item);
+            });
+        } else {
+            chunks.iter_mut().enumerate().for_each(collect);
+        }
+        let mut requests = 0;
+        for chunk in chunks {
+            for &i in &chunk.drop_slots {
+                let c = &mut self.agents[i as usize].combat;
+                c.los_candidate = None;
+                c.candidate_since_tick = 0;
+            }
+            requests += chunk.total;
+            acq.extend_from_slice(&chunk.pending);
+        }
         prioritize(&mut acq, quota);
+        let used = acq.len().min(quota);
+        self.combat.los_requests_acquire += requests as u64;
+        self.combat.los_granted_acquire += used as u64;
+        self.combat.los_rejected_acquire += (requests - used) as u64;
         drop(queue_zone);
         let acquire_zone = gwe_profiler::zone!("combat/acquire");
-        let mut used = 0usize;
-        for &(_since, iu) in acq.iter() {
-            let i = iu as usize;
-            self.combat.los_requests_acquire += 1;
-            if used >= quota {
-                self.combat.los_rejected_acquire += 1;
-                continue;
+        // Validated sources are unique and acquisition changes only its own
+        // source. Cast the granted prefix against the same physics snapshot,
+        // then commit in priority order. Fire still checks a fresh ray after
+        // all preceding shots and their damage have taken effect.
+        let mut hits = [(0u32, (false, false)); COMBAT_LOS_BUDGET];
+        let granted = &acq[..used];
+        let agents = &self.agents;
+        let physics = &self.physics;
+        let cast = |out: &mut (u32, (bool, bool)), &(_, i): &(u64, u32)| {
+            let i = i as usize;
+            let t = agents[i].combat.los_candidate.expect("validated candidate");
+            *out = (t, combat_ray(physics, positions[i], positions[t as usize]));
+        };
+        if used >= 16 && crowd_parallel(n) {
+            hits[..used]
+                .par_iter_mut()
+                .zip(granted)
+                .with_min_len(4)
+                .for_each_init(
+                    || gwe_profiler::tracy_zone!(rayon, "worker/combat/los"),
+                    |_, (out, req)| cast(out, req),
+                );
+        } else {
+            for (out, req) in hits.iter_mut().zip(granted) {
+                cast(out, req);
             }
-            let Some(c32) = self.agents[i].combat.los_candidate else {
-                continue;
-            };
-            let t = c32 as usize;
-            used += 1;
-            self.combat.los_granted_acquire += 1;
-            if self.combat_los_cast(i, t, counters) {
-                self.combat_acquire(i, t, tick, counters);
+        }
+        for (&(_, i), (t, hit)) in granted.iter().zip(hits) {
+            let i = i as usize;
+            if record_los(hit, counters) {
+                self.combat_acquire(i, t as usize, tick, counters);
             } else {
                 self.agents[i].combat.los_candidate = None;
                 self.agents[i].combat.candidate_since_tick = 0;
@@ -1953,7 +1991,8 @@ impl WorldSim {
             return false;
         }
         // Authoritative ray of this shot (its own quota / reserve).
-        if !self.combat_los_cast(i, t, counters) {
+        let ray = combat_ray(&self.physics, self.combat.pos[i], self.combat.pos[t]);
+        if !record_los(ray, counters) {
             // Lost line of sight: give up this target.
             self.combat_drop_target(i, true);
             self.combat.replan_other += 1;
@@ -3036,6 +3075,25 @@ impl WorldSim {
         !blocked
     }
 }
+
+fn combat_ray<P: PhysicsWorld + ?Sized>(physics: &P, a: Vec3, b: Vec3) -> (bool, bool) {
+    let origin = Vec3::new(a.x, a.y + 0.6, a.z);
+    let target = Vec3::new(b.x, b.y + 0.6, b.z);
+    los_ray_blocked(physics, origin, target)
+}
+
+fn record_los((hit, blocked): (bool, bool), counters: &mut TickCounters) -> bool {
+    counters.raycasts += 1;
+    counters.combat_los += 1;
+    if hit {
+        counters.ray_hits += 1;
+    }
+    if blocked {
+        counters.combat_los_blocked += 1;
+    }
+    !blocked
+}
+
 /// Eye-to-eye LOS raycast against the physics world: returns `(the ray hit
 /// world geometry within the distance, the hit blocks the line)`.
 ///
@@ -3061,6 +3119,57 @@ fn los_ray_blocked<P: PhysicsWorld + ?Sized>(physics: &P, eye: Vec3, goal: Vec3)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staggered_sensing_preserves_rotated_order_for_short_and_partial_strides() {
+        for n in 1..=3 * COMBAT_SENSE_STRIDE + 1 {
+            for offset in 0..n {
+                for slot in 0..COMBAT_SENSE_STRIDE {
+                    let expected = (0..n)
+                        .map(|k| (k + offset) % n)
+                        .filter(|&i| i % COMBAT_SENSE_STRIDE == slot);
+                    assert!(sense_order(n, offset, slot).eq(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_los_prefixes_preserve_request_counts_drops_and_global_priority() {
+        let n = 3 * LOS_CHUNK + 9;
+        let check = |i: usize| match i % 11 {
+            0 => CandidateCheck::Drop,
+            1 => CandidateCheck::Empty,
+            _ => CandidateCheck::Queue(((n - i) % 17) as u64),
+        };
+        let mut expected = Vec::new();
+        let mut dropped = Vec::new();
+        for i in 0..n {
+            match check(i) {
+                CandidateCheck::Queue(age) => expected.push((age, i as u32)),
+                CandidateCheck::Drop => dropped.push(i as u32),
+                CandidateCheck::Empty => {}
+            }
+        }
+        expected.sort_unstable();
+        let mut chunk = LosChunk::default();
+        for quota in [0, 1, 31, 32, 33, COMBAT_LOS_BUDGET, n] {
+            let mut queue = Vec::new();
+            let mut drops = Vec::new();
+            let mut requests = 0;
+            for begin in (0..n).step_by(LOS_CHUNK) {
+                chunk.collect(begin..(begin + LOS_CHUNK).min(n), quota, check);
+                queue.extend_from_slice(&chunk.pending);
+                drops.extend_from_slice(&chunk.drop_slots);
+                requests += chunk.total;
+            }
+            prioritize(&mut queue, quota);
+            queue.truncate(quota);
+            assert_eq!(queue, expected[..quota.min(expected.len())]);
+            assert_eq!(requests, expected.len());
+            assert_eq!(drops, dropped);
+        }
+    }
 
     #[test]
     fn quota_preserves_age_and_slot_order_including_ties() {
