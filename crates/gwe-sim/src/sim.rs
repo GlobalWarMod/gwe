@@ -2347,6 +2347,34 @@ impl WorldSim {
         self.shots.reset_phase_times();
     }
 
+    /// Plan 79/E5: resets the profiler measurement window after a successful
+    /// world replacement (snapshot load). The restored state is gameplay data;
+    /// the tick timings, phase detail, contact totals and combat/shot timers of
+    /// the previous world are not comparable with the new one, so the window
+    /// restarts empty. The tick counters restored from the snapshot are kept.
+    /// The restored world has not produced a workload sample yet: a zero-delta
+    /// sample of its roster is taken for the current tick boundary.
+    pub(crate) fn reset_profiler_window_after_load(&mut self) {
+        self.times = PhaseTimes::default();
+        self.phase_detail = PhaseDetail::default();
+        self.measured_ticks = 0;
+        self.contact_totals = agent_contacts::ContactTotals::default();
+        // Only the combat timing accumulators are profiler data; the restored
+        // reaction counters (squad_alerts, hear, panics, covers) are gameplay
+        // state and stay as loaded.
+        self.combat.sensors_ns_sum = 0;
+        self.combat.fire_ns_sum = 0;
+        self.combat.measured_ticks = 0;
+        self.shots.reset_phase_times();
+        // Per-tick transient inputs of the workload sample belong to the previous
+        // world: clear them so the immediate sample has zero per-tick deltas.
+        self.moved_this_tick = 0;
+        self.phys_tick = PhysicsTick::default();
+        let tick = self.tick;
+        let w = self.workload_sample(tick, PlanTick::default(), 0);
+        self.workload = w;
+    }
+
     /// Average phase times of the ticks measured since [`WorldSim::reset_stats`].
     pub fn avg_phase_times(&self) -> PhaseTimes {
         if self.measured_ticks == 0 {

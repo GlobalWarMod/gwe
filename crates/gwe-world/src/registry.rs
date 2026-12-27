@@ -16,7 +16,11 @@
 //! * `*_value` projections turn records into patchable
 //!   [`gwe_registry::Value`] maps.
 //! * [`WorldRegistries::validate`] checks the cross-registry references
-//!   (system → phase, system → component, phase → dependency).
+//!   (system → phase, system → component, phase → dependency) and rejects
+//!   phase dependency cycles (self-references included, plan 79/I4).
+//! * [`WorldRegistries::register_phase`] validates the phase graph before
+//!   publishing a new phase or override: a schedule that would contain a cycle
+//!   is not registered at all and the previous schedule stays active.
 //!
 //! Notes on the record fields that have no source data yet: `gwe-world` has no
 //! per-component snapshot flags or replication masks (`GWESNAP` sections and
@@ -24,6 +28,9 @@
 //! built-in records carry `snapshot = false` and `net_mask = 0`; addons can
 //! set them. Wiring `gwe.world.register_phase/system` (Lua) onto these
 //! registries is API-2b (application integration).
+
+use std::collections::BTreeMap;
+use std::fmt;
 
 use gwe_registry::{
     Ctx, HubError, Owner, Registry, RegistryError, RegistryHub, RegistryRef, RegisterOutcome,
@@ -149,6 +156,92 @@ pub enum WorldRegistryIssue {
         /// Dependency referenced by the phase.
         after: String,
     },
+    /// The phase dependencies form a cycle (plan 79/I4); `chain` lists the
+    /// phase names along the cycle, with the repeated name at both ends
+    /// (`["a", "b", "a"]`, or `["a", "a"]` for a self-reference).
+    PhaseCycle {
+        /// Phase names along the cycle, first name repeated at the end.
+        chain: Vec<String>,
+    },
+}
+
+/// Errors of [`WorldRegistries::register_phase`] (plan 79/I4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorldRegistryError {
+    /// The underlying registry rejected the record (duplicate, ownership).
+    Registry(RegistryError),
+    /// The new phase would create a dependency cycle; nothing was published.
+    PhaseCycle {
+        /// Phase names along the cycle, first name repeated at the end.
+        chain: Vec<String>,
+    },
+}
+
+impl fmt::Display for WorldRegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WorldRegistryError::Registry(error) => write!(f, "{error}"),
+            WorldRegistryError::PhaseCycle { chain } => {
+                write!(f, "phase dependency cycle: {}", chain.join(" -> "))
+            }
+        }
+    }
+}
+
+impl std::error::Error for WorldRegistryError {}
+
+impl From<RegistryError> for WorldRegistryError {
+    fn from(error: RegistryError) -> Self {
+        Self::Registry(error)
+    }
+}
+
+/// First phase dependency cycle of `graph` (`phase -> phases it must run after`), in a
+/// deterministic order over the lower-cased phase names (plan 79/I4). The chain starts and
+/// ends with the same phase name; a self-reference yields `[name, name]`. Unknown dependency
+/// names (phases not in the graph) are ignored here — [`WorldRegistries::validate`] reports
+/// them separately.
+fn find_phase_cycle(graph: &BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
+    fn visit(
+        node: &str,
+        graph: &BTreeMap<String, Vec<String>>,
+        state: &mut BTreeMap<String, u8>,
+        stack: &mut Vec<String>,
+    ) -> Option<Vec<String>> {
+        match state.get(node).copied().unwrap_or(0) {
+            2 => return None,
+            1 => {
+                let start = stack.iter().position(|entry| entry == node).unwrap_or(0);
+                let mut chain = stack[start..].to_vec();
+                chain.push(node.to_string());
+                return Some(chain);
+            }
+            _ => {}
+        }
+        state.insert(node.to_string(), 1);
+        stack.push(node.to_string());
+        if let Some(deps) = graph.get(node) {
+            for dep in deps {
+                if !graph.contains_key(dep) {
+                    continue;
+                }
+                if let Some(chain) = visit(dep, graph, state, stack) {
+                    return Some(chain);
+                }
+            }
+        }
+        stack.pop();
+        state.insert(node.to_string(), 2);
+        None
+    }
+    let mut state: BTreeMap<String, u8> = BTreeMap::new();
+    let mut stack: Vec<String> = Vec::new();
+    for node in graph.keys() {
+        if let Some(chain) = visit(node, graph, &mut state, &mut stack) {
+            return Some(chain);
+        }
+    }
+    None
 }
 
 /// Owner-tagged world simulation registries (plan 45 §4.7).
@@ -339,14 +432,49 @@ impl WorldRegistries {
 
     /// Register (or override) one simulation phase; the key is the lower-cased
     /// phase name; the registry order is [`SimPhaseDef::order`].
+    ///
+    /// The phase dependency graph is validated before anything is published
+    /// (plan 79/I4): a self-reference or a cycle is rejected with
+    /// [`WorldRegistryError::PhaseCycle`] and the previous schedule stays in
+    /// place unchanged.
     pub fn register_phase(
         &mut self,
         def: SimPhaseDef,
         ctx: &mut Ctx,
-    ) -> Result<RegisterOutcome, RegistryError> {
+    ) -> Result<RegisterOutcome, WorldRegistryError> {
         let key = def.name.to_ascii_lowercase();
         let order = def.order;
-        self.phases.register_ordered(key, def, order, ctx)
+        let mut graph = self.phase_graph();
+        graph.insert(
+            key.clone(),
+            def.after
+                .iter()
+                .map(|after| after.to_ascii_lowercase())
+                .collect(),
+        );
+        if let Some(chain) = find_phase_cycle(&graph) {
+            return Err(WorldRegistryError::PhaseCycle { chain });
+        }
+        self.phases
+            .register_ordered(key, def, order, ctx)
+            .map_err(WorldRegistryError::Registry)
+    }
+
+    /// Lower-cased phase dependency graph of the current schedule.
+    fn phase_graph(&self) -> BTreeMap<String, Vec<String>> {
+        let mut graph = BTreeMap::new();
+        for (key, entry) in self.phases.iter() {
+            graph.insert(
+                key.to_ascii_lowercase(),
+                entry
+                    .value
+                    .after
+                    .iter()
+                    .map(|after| after.to_ascii_lowercase())
+                    .collect(),
+            );
+        }
+        graph
     }
 
     /// Register (or override) one component/resource; the key is the
@@ -466,6 +594,9 @@ impl WorldRegistries {
                     });
                 }
             }
+        }
+        if let Some(chain) = find_phase_cycle(&self.phase_graph()) {
+            issues.push(WorldRegistryIssue::PhaseCycle { chain });
         }
         if issues.is_empty() {
             Ok(())

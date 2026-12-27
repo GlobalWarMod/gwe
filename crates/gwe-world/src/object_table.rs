@@ -18,6 +18,9 @@
 //! * [`ObjectTable::assign_dynamic`] allocates from the monotonic dynamic range; ids are never
 //!   reused inside a session. When the range is exhausted the call fails with
 //!   [`ObjectTableError::DynamicExhausted`] (start a new session/epoch instead of wrapping).
+//! * An explicit [`ObjectTable::bind`] of a dynamic-range id advances the dynamic counter past
+//!   that id (plan 79/I2), so a later `assign_dynamic` never reissues a manually bound / restored
+//!   id even after the bound object is unbound.
 //! * [`ObjectTable::resolve_legacy`] is the Lua-compatibility lookup: it returns the actual id of
 //!   the colliding object when the legacy id was remapped, otherwise the legacy id itself when it
 //!   is bound, otherwise `None`.
@@ -99,6 +102,9 @@ pub struct ObjectTable {
     by_entity: BTreeMap<EntityId, ObjectId>,
     by_object: BTreeMap<ObjectId, EntityId>,
     remap: BTreeMap<ObjectId, ObjectId>,
+    /// Reverse of `remap` (`actual -> legacy`), only for redirected objects, so an `unbind` of
+    /// one object touches its own remap entry instead of scanning every redirection (plan 79/I2).
+    remap_rev: BTreeMap<ObjectId, ObjectId>,
     next_dynamic: u32,
 }
 
@@ -115,6 +121,7 @@ impl ObjectTable {
             by_entity: BTreeMap::new(),
             by_object: BTreeMap::new(),
             remap: BTreeMap::new(),
+            remap_rev: BTreeMap::new(),
             next_dynamic: ObjectId::FIRST_DYNAMIC.raw(),
         }
     }
@@ -146,7 +153,8 @@ impl ObjectTable {
     /// Binds `object_id` to `entity` as-is (validated, no legacy remap).
     ///
     /// Returns an error for reserved ids (`INVALID`, `NONE`, `RESERVED`) and for duplicates; the
-    /// table is not changed on error.
+    /// table is not changed on error. Binding a dynamic-range id moves the dynamic counter past
+    /// it (plan 79/I2), so the id is never handed out again by [`Self::assign_dynamic`].
     pub fn bind(&mut self, entity: EntityId, object_id: ObjectId) -> Result<(), ObjectTableError> {
         if !object_id.is_valid() {
             return Err(ObjectTableError::ReservedId(object_id));
@@ -165,9 +173,13 @@ impl ObjectTable {
         }
         self.by_entity.insert(entity, object_id);
         self.by_object.insert(object_id, entity);
-        // Binding the legacy id natively makes an older remap entry for it stale.
         if object_id.is_legacy() {
-            self.remap.remove(&object_id);
+            // Binding the legacy id natively makes an older remap entry for it stale.
+            self.drop_remap(object_id);
+        } else if object_id.raw() >= self.next_dynamic {
+            // Plan 79/I2: an explicit (imported / restored) dynamic id must never be reissued
+            // by the monotonic allocator, even after this object is unbound.
+            self.next_dynamic = object_id.raw() + 1;
         }
         Ok(())
     }
@@ -184,11 +196,14 @@ impl ObjectTable {
 
     /// Removes the binding of `entity` and returns its object id.
     ///
-    /// Remap entries pointing at the removed id become stale and are dropped as well.
+    /// A remap entry pointing at the removed id becomes stale and is dropped as well (through
+    /// the reverse redirection table, so an unrelated dynamic id is `O(log n)`).
     pub fn unbind(&mut self, entity: EntityId) -> Option<ObjectId> {
         let object_id = self.by_entity.remove(&entity)?;
         self.by_object.remove(&object_id);
-        self.remap.retain(|_, actual| *actual != object_id);
+        if let Some(legacy) = self.remap_rev.remove(&object_id) {
+            self.remap.remove(&legacy);
+        }
         Some(object_id)
     }
 
@@ -224,7 +239,10 @@ impl ObjectTable {
             self.by_entity.insert(entity, object_id);
             self.by_object.insert(object_id, entity);
             // First collision wins so `resolve_legacy` stays stable for Lua scripts.
-            self.remap.entry(legacy).or_insert(object_id);
+            if !self.remap.contains_key(&legacy) {
+                self.remap.insert(legacy, object_id);
+                self.remap_rev.insert(object_id, legacy);
+            }
             return Ok(LegacyAssignment {
                 object_id,
                 legacy: Some(legacy),
@@ -234,7 +252,7 @@ impl ObjectTable {
         self.by_entity.insert(entity, legacy);
         self.by_object.insert(legacy, entity);
         // The legacy id is bound natively again; an older remap entry is stale.
-        self.remap.remove(&legacy);
+        self.drop_remap(legacy);
         Ok(LegacyAssignment {
             object_id: legacy,
             legacy: Some(legacy),
@@ -278,11 +296,24 @@ impl ObjectTable {
     }
 
     /// Removes all bindings, the remap table and resets the dynamic counter.
+    ///
+    /// This starts a new epoch (plan 79/I2): the dynamic counter restarts at
+    /// [`ObjectId::FIRST_DYNAMIC`], so ids handed out before `clear` may be issued again and a
+    /// caller must not keep old ids across a `clear`.
     pub fn clear(&mut self) {
         self.by_entity.clear();
         self.by_object.clear();
         self.remap.clear();
+        self.remap_rev.clear();
         self.next_dynamic = ObjectId::FIRST_DYNAMIC.raw();
+    }
+
+    /// Drops the remap entry of `legacy` and its reverse entry (the redirected object is gone or
+    /// the legacy id got a native binding again).
+    fn drop_remap(&mut self, legacy: ObjectId) {
+        if let Some(actual) = self.remap.remove(&legacy) {
+            self.remap_rev.remove(&actual);
+        }
     }
 
     /// Allocates the next free dynamic id without binding it.
@@ -551,5 +582,157 @@ mod tests {
             assert_eq!(as_lua as u32, id.raw());
             assert!(id.raw() <= 0xFFFF_FFFE);
         }
+    }
+
+    /// Plan 79/I2: `bind(A, 65536) → unbind(A) → assign_dynamic(B)` must not
+    /// hand out 65536 again, and exhaustion leaves no partial registration.
+    #[test]
+    fn explicit_dynamic_bind_advances_the_cursor_past_it() {
+        let mut table = ObjectTable::new();
+        assert_eq!(table.next_dynamic(), ObjectId::FIRST_DYNAMIC.raw());
+        let bound = ObjectId::FIRST_DYNAMIC;
+        assert_eq!(table.bind(eid(1), bound), Ok(()));
+        assert_eq!(table.next_dynamic(), bound.raw() + 1, "bind advances the cursor");
+        assert_eq!(table.unbind(eid(1)), Some(bound));
+        let fresh = table.assign_dynamic(eid(2)).unwrap();
+        assert_eq!(fresh, ObjectId::new(bound.raw() + 1), "65536 is never reissued");
+        assert_ne!(fresh, bound);
+
+        // A legacy-range bind never moves the dynamic cursor.
+        let before = table.next_dynamic();
+        assert_eq!(table.bind(eid(3), ObjectId::new(7)), Ok(()));
+        assert_eq!(table.next_dynamic(), before);
+
+        // Binding the very last dynamic id exhausts the range without wrapping.
+        assert_eq!(table.bind(eid(4), ObjectId::LAST_DYNAMIC), Ok(()));
+        assert_eq!(table.next_dynamic(), 0xFFFF_FFFF);
+        let err = table.assign_dynamic(eid(5)).unwrap_err();
+        assert_eq!(err, ObjectTableError::DynamicExhausted { next: 0xFFFF_FFFF });
+        assert_eq!(table.object_id(eid(5)), None, "no partial registration");
+        assert_eq!(table.entity(ObjectId::LAST_DYNAMIC), Some(eid(4)));
+        let len = table.len();
+        // A failed legacy collision also registers nothing and leaves the remap untouched.
+        assert_eq!(
+            table.assign_legacy(eid(6), 7),
+            Err(ObjectTableError::DynamicExhausted { next: 0xFFFF_FFFF })
+        );
+        assert_eq!(table.object_id(eid(6)), None);
+        assert_eq!(table.len(), len);
+        // Failed binds leave the cursor untouched too.
+        let mut fresh = ObjectTable::new();
+        assert_eq!(
+            fresh.bind(eid(1), ObjectId::new(0)),
+            Err(ObjectTableError::ReservedId(ObjectId::new(0)))
+        );
+        assert_eq!(fresh.next_dynamic(), ObjectId::FIRST_DYNAMIC.raw());
+        fresh.bind(eid(1), ObjectId::new(0x1_0042)).unwrap();
+        assert_eq!(fresh.next_dynamic(), 0x1_0043);
+        assert!(fresh.bind(eid(1), ObjectId::new(0x1_0100)).is_err());
+        assert_eq!(fresh.next_dynamic(), 0x1_0043, "failed bind does not move the cursor");
+    }
+
+    fn assert_remap_consistent(table: &ObjectTable) {
+        assert_eq!(table.remap().len(), table.remap_rev.len(), "remap and reverse agree");
+        for (legacy, actual) in table.remap() {
+            assert_eq!(table.remap_rev.get(actual), Some(legacy));
+        }
+        for (actual, legacy) in &table.remap_rev {
+            assert_eq!(table.remap.get(legacy), Some(actual));
+        }
+    }
+
+    /// Plan 79/I2: collisions removed in different orders update the reverse
+    /// table without touching unrelated redirects.
+    #[test]
+    fn collision_removals_in_any_order_keep_the_reverse_remap_exact() {
+        let mut table = ObjectTable::new();
+        // Legacy 5: native + two collisions (the second collision is not in the remap).
+        table.assign_legacy(eid(1), 5).unwrap();
+        let d1 = table.assign_legacy(eid(2), 5).unwrap().object_id;
+        let d2 = table.assign_legacy(eid(3), 5).unwrap().object_id;
+        // Legacy 6: native + one collision.
+        table.assign_legacy(eid(4), 6).unwrap();
+        let d3 = table.assign_legacy(eid(5), 6).unwrap().object_id;
+        // Independent dynamic object.
+        let indep = table.assign_dynamic(eid(6)).unwrap();
+        assert_eq!(table.remap().len(), 2);
+        assert_remap_consistent(&table);
+        assert_eq!(table.resolve_legacy(ObjectId::new(5)), Some(d1));
+        assert_eq!(table.resolve_legacy(ObjectId::new(6)), Some(d3));
+
+        // Removing the second (unremapped) collision leaves the first remap in place.
+        assert_eq!(table.unbind(eid(3)), Some(d2));
+        assert_eq!(table.remap().len(), 2);
+        assert_eq!(table.resolve_legacy(ObjectId::new(5)), Some(d1));
+        assert_remap_consistent(&table);
+
+        // Removing the second redirect (legacy 6) first.
+        assert_eq!(table.unbind(eid(5)), Some(d3));
+        assert_eq!(table.remap().len(), 1);
+        assert_eq!(table.resolve_legacy(ObjectId::new(6)), Some(ObjectId::new(6)));
+        assert_eq!(table.resolve_legacy(ObjectId::new(5)), Some(d1));
+        assert_remap_consistent(&table);
+
+        // Removing an independent dynamic id leaves every redirect untouched.
+        assert_eq!(table.unbind(eid(6)), Some(indep));
+        assert_eq!(table.remap().len(), 1);
+        assert_eq!(table.resolve_legacy(ObjectId::new(5)), Some(d1));
+        assert_remap_consistent(&table);
+
+        // Removing the first redirect drops its entry and its reverse entry.
+        assert_eq!(table.unbind(eid(2)), Some(d1));
+        assert!(table.remap().is_empty());
+        assert!(table.remap_rev.is_empty());
+        assert_eq!(table.resolve_legacy(ObjectId::new(5)), Some(ObjectId::new(5)));
+        assert_remap_consistent(&table);
+        // The unbound slots are free again; the table stays consistent.
+        assert_eq!(table.len(), 2, "native 5 and native 6 remain");
+    }
+
+    /// Plan 79/I2: native rebinding of a previously redirected legacy id
+    /// clears both directions of the remap, and `clear` starts a new epoch.
+    #[test]
+    fn native_rebinding_and_clear_start_a_clean_epoch() {
+        let mut table = ObjectTable::new();
+        table.assign_legacy(eid(1), 9).unwrap();
+        let collided = table.assign_legacy(eid(2), 9).unwrap().object_id;
+        assert_eq!(table.resolve_legacy(ObjectId::new(9)), Some(collided));
+        assert_remap_consistent(&table);
+
+        assert_eq!(table.unbind(eid(1)), Some(ObjectId::new(9)));
+        assert_eq!(table.resolve_legacy(ObjectId::new(9)), Some(collided), "redirect stays");
+        let reborn = table.assign_legacy(eid(3), 9).unwrap();
+        assert_eq!(reborn.object_id, ObjectId::new(9));
+        assert!(!reborn.remapped);
+        assert!(table.remap().is_empty());
+        assert!(table.remap_rev.is_empty());
+        assert_remap_consistent(&table);
+
+        // A native bind of a legacy id also clears a stale remap in both tables.
+        let collided2 = table.assign_legacy(eid(4), 9).unwrap().object_id;
+        assert_eq!(table.resolve_legacy(ObjectId::new(9)), Some(collided2));
+        assert_eq!(table.unbind(eid(3)), Some(ObjectId::new(9)));
+        assert_eq!(table.resolve_legacy(ObjectId::new(9)), Some(collided2));
+        assert_remap_consistent(&table);
+
+        table.bind(eid(5), ObjectId::new(9)).unwrap();
+        assert!(table.remap().is_empty(), "native bind clears the redirect");
+        assert!(table.remap_rev.is_empty());
+        assert_eq!(table.unbind(eid(5)), Some(ObjectId::new(9)));
+        // The old redirect target is still bound but no longer reachable via legacy 9.
+        assert_eq!(
+            table.resolve_legacy(ObjectId::new(9)),
+            None,
+            "the cleared redirect is not resurrected by unbinding the native id"
+        );
+        assert_eq!(table.unbind(eid(4)), Some(collided2));
+
+        // `clear` starts a new epoch: the dynamic counter and remaps restart.
+        let before = table.assign_dynamic(eid(10)).unwrap();
+        assert!(before.raw() > ObjectId::FIRST_DYNAMIC.raw());
+        table.clear();
+        assert_eq!(table.next_dynamic(), ObjectId::FIRST_DYNAMIC.raw(), "clear resets the epoch");
+        assert!(table.remap().is_empty() && table.remap_rev.is_empty());
+        assert_eq!(table.assign_dynamic(eid(11)).unwrap(), ObjectId::FIRST_DYNAMIC);
     }
 }

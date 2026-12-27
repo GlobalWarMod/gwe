@@ -6,7 +6,7 @@ use gwe_registry::{
 };
 use gwe_world::registry::{
     component_value, phase_value, system_value, ComponentDef, ComponentKind, SimPhaseDef, SystemDef,
-    WorldRegistries, WorldRegistryIssue, BUILTIN_PROVIDER, REGISTRY_PHASES,
+    WorldRegistries, WorldRegistryError, WorldRegistryIssue, BUILTIN_PROVIDER, REGISTRY_PHASES,
 };
 
 fn addon(name: &str) -> AddonId {
@@ -299,4 +299,137 @@ fn registries_are_send_sync_and_fit_the_hub() {
         .join()
         .unwrap();
     assert_eq!(systems, 3);
+}
+
+/// Plan 79/I4: a phase dependency cycle (and a self-reference) is rejected
+/// before publication and reported by `validate` with the chain of names.
+#[test]
+fn phase_cycles_and_self_references_are_rejected_before_publication() {
+    let mut reg = WorldRegistries::with_builtins();
+    let mut ctx = Ctx::addon(addon("cycle_addon"));
+
+    // Two phases with no dependencies register fine.
+    for name in ["loop_a", "loop_b"] {
+        assert_eq!(
+            reg.register_phase(
+                SimPhaseDef {
+                    name: name.to_string(),
+                    order: 10,
+                    after: Vec::new(),
+                    budget_us: 0,
+                },
+                &mut ctx,
+            )
+            .unwrap(),
+            RegisterOutcome::Inserted
+        );
+    }
+    // loop_a after loop_b is acyclic and accepted.
+    reg.register_phase(
+        SimPhaseDef {
+            name: "loop_a".to_string(),
+            order: 10,
+            after: vec!["loop_b".to_string()],
+            budget_us: 0,
+        },
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(reg.phase("loop_a").unwrap().after, ["loop_b"]);
+
+    // loop_b after loop_a closes the cycle: nothing is published.
+    let version = reg.phases().version();
+    let err = reg
+        .register_phase(
+            SimPhaseDef {
+                name: "loop_b".to_string(),
+                order: 10,
+                after: vec!["loop_a".to_string()],
+                budget_us: 0,
+            },
+            &mut ctx,
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        WorldRegistryError::PhaseCycle {
+            chain: vec!["loop_a".into(), "loop_b".into(), "loop_a".into()],
+        },
+        "{err}"
+    );
+    assert!(reg.phase("loop_b").unwrap().after.is_empty(), "old schedule kept");
+    assert_eq!(reg.phases().version(), version, "failed registration changes nothing");
+    assert!(reg.validate().is_ok(), "the published schedule stays acyclic");
+
+    // A self-reference is a cycle of length one and is rejected too.
+    let err = reg
+        .register_phase(
+            SimPhaseDef {
+                name: "selfy".to_string(),
+                order: 20,
+                after: vec!["selfy".to_string()],
+                budget_us: 0,
+            },
+            &mut ctx,
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        WorldRegistryError::PhaseCycle {
+            chain: vec!["selfy".into(), "selfy".into()],
+        }
+    );
+    assert!(reg.phase("selfy").is_none(), "self-referencing phase not published");
+    assert_eq!(reg.phases().version(), version);
+
+    // An override of a builtin phase that would close a cycle is rejected as
+    // well and leaves the builtin's previous dependency in place.
+    let before = reg.phase("movement").unwrap().clone();
+    let err = reg
+        .register_phase(
+            SimPhaseDef {
+                name: "movement".to_string(),
+                order: 0,
+                after: vec!["ai".to_string()],
+                budget_us: 0,
+            },
+            &mut ctx,
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        WorldRegistryError::PhaseCycle {
+            chain: vec!["ai".into(), "movement".into(), "ai".into()],
+        },
+        "movement after ai closes the movement -> ai cycle"
+    );
+    assert_eq!(
+        reg.phase("movement").unwrap(),
+        &before,
+        "the rejected override left the builtin schedule intact"
+    );
+    assert!(reg.validate().is_ok());
+
+    // A cycle injected directly through the mutable registry is reported by
+    // validate with its chain.
+    reg.phases_mut()
+        .register_ordered(
+            "loop_b".to_string(),
+            SimPhaseDef {
+                name: "loop_b".to_string(),
+                order: 10,
+                after: vec!["loop_a".to_string()],
+                budget_us: 0,
+            },
+            10,
+            &mut ctx,
+        )
+        .unwrap();
+    let issues = reg.validate().unwrap_err();
+    assert!(
+        issues.contains(&WorldRegistryIssue::PhaseCycle {
+            chain: vec!["loop_a".into(), "loop_b".into(), "loop_a".into()],
+        }),
+        "{issues:?}"
+    );
 }

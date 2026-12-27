@@ -73,11 +73,20 @@ struct Slot<T> {
 ///
 /// `insert` returns a [`GenerationalIndex`]; `remove` and `get` validate both index and
 /// generation, so stale handles can never observe a newer value placed in the same slot.
+/// Every freshly allocated slot starts at the map's current generation base; `clear`
+/// starts a new epoch by raising that base above every generation ever issued instead of
+/// restarting from zero, so a key of a cleared map can never alias a later value (plan
+/// 79/I1). The public key stays the plain `(index, generation)` pair.
 #[derive(Clone, Debug)]
 pub struct SlotMap<T> {
     slots: Vec<Slot<T>>,
     free: Vec<u32>,
     len: usize,
+    /// Generation given to newly allocated slots (raised by [`SlotMap::clear`]).
+    new_slot_generation: u32,
+    /// One past the highest generation ever assigned to any slot (`2^32` once the
+    /// `u32` generation space is exhausted).
+    highest_generation_next: u64,
 }
 
 impl<T> Default for SlotMap<T> {
@@ -85,7 +94,6 @@ impl<T> Default for SlotMap<T> {
         Self::new()
     }
 }
-
 impl<T> SlotMap<T> {
     /// Creates an empty map.
     pub const fn new() -> Self {
@@ -93,6 +101,8 @@ impl<T> SlotMap<T> {
             slots: Vec::new(),
             free: Vec::new(),
             len: 0,
+            new_slot_generation: 0,
+            highest_generation_next: 0,
         }
     }
 
@@ -121,11 +131,13 @@ impl<T> SlotMap<T> {
             return GenerationalIndex::new(index, slot.generation);
         }
         let index = self.slots.len() as u32;
+        let generation = self.new_slot_generation;
+        self.record_generation(generation);
         self.slots.push(Slot {
-            generation: 0,
+            generation,
             value: Some(value),
         });
-        GenerationalIndex::new(index, 0)
+        GenerationalIndex::new(index, generation)
     }
 
     /// Returns a reference to the value behind `key`, if the key is still valid.
@@ -168,30 +180,61 @@ impl<T> SlotMap<T> {
         let next = slot.generation.wrapping_add(1);
         slot.generation = next;
         if next != 0 {
+            self.record_generation(next);
             self.free.push(key.index);
+        } else {
+            // `u32::MAX` was handed out: the u32 generation space of this map is spent.
+            self.highest_generation_next = 1u64 << 32;
         }
         Some(value)
     }
 
+    /// Records that generation `generation` was assigned to a slot.
+    fn record_generation(&mut self, generation: u32) {
+        let next = u64::from(generation) + 1;
+        if next > self.highest_generation_next {
+            self.highest_generation_next = next;
+        }
+    }
+
     /// Removes all values and resets the map (existing keys become invalid).
+    ///
+    /// The map starts a new generation epoch: slots are freed for reuse, but their
+    /// generations continue above every generation issued before (a key obtained before
+    /// `clear` never resolves to a value inserted after it). When the `u32` generation
+    /// space is exhausted the slots are retired in place ([`Self::invalidate_all`]) so no
+    /// old key can alias a new value.
     pub fn clear(&mut self) {
-        self.slots.clear();
-        self.free.clear();
-        self.len = 0;
+        if self.highest_generation_next <= u64::from(u32::MAX) {
+            self.new_slot_generation = self.highest_generation_next as u32;
+            self.slots.clear();
+            self.free.clear();
+            self.len = 0;
+        } else {
+            self.invalidate_all();
+        }
     }
 
     /// Removes all values while keeping allocated slots (existing keys become invalid as
     /// generations are bumped).
     pub fn invalidate_all(&mut self) {
+        let mut highest = self.highest_generation_next;
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if slot.value.take().is_some() {
                 let next = slot.generation.wrapping_add(1);
                 slot.generation = next;
                 if next != 0 {
+                    let one_past = u64::from(next) + 1;
+                    if one_past > highest {
+                        highest = one_past;
+                    }
                     self.free.push(index as u32);
+                } else {
+                    highest = 1u64 << 32;
                 }
             }
         }
+        self.highest_generation_next = highest;
         self.len = 0;
     }
 
@@ -349,5 +392,105 @@ mod tests {
         let key = GenerationalIndex::new(a.index + 5, a.generation);
         assert_eq!(map.get(key), None);
         assert_eq!(map.remove(key), None);
+    }
+
+    /// Plan 79/I1: `insert(A) → clear → insert(B)` must not let the old key
+    /// resolve to B (and the public key layout stays `(u32, u32)`).
+    #[test]
+    fn clear_does_not_reissue_the_old_key_to_a_new_value() {
+        let mut map = SlotMap::new();
+        let a = map.insert(10u32);
+        assert_eq!(map.get(a), Some(&10));
+        map.clear();
+        assert!(map.is_empty());
+        assert_eq!(map.slot_count(), 0, "clear still frees the slots");
+        assert_eq!(map.get(a), None);
+        assert_eq!(map.remove(a), None);
+        let b = map.insert(20u32);
+        assert_ne!(a, b, "the cleared key must not be reissued");
+        assert_eq!(
+            map.get(a),
+            None,
+            "the old key must not resolve to the new value"
+        );
+        assert_eq!(map.remove(a), None);
+        assert_eq!(map.get(b), Some(&20));
+        assert_eq!(map.len(), 1);
+        assert_eq!(std::mem::size_of::<GenerationalIndex>(), 8);
+    }
+
+    #[test]
+    fn repeated_clear_cycles_never_repeat_a_key() {
+        let mut map = SlotMap::new();
+        let mut keys = Vec::new();
+        for round in 0..1000u32 {
+            let key = map.insert(round);
+            for (old, _) in &keys {
+                assert_ne!(*old, key, "round {round} reissued a key of a cleared epoch");
+            }
+            assert_eq!(map.get(key), Some(&round));
+            map.clear();
+            assert_eq!(map.get(key), None, "round {round}");
+            keys.push((key, round));
+        }
+        // A second insert after the last clear is fresh as well.
+        let fresh = map.insert(7u32);
+        assert!(keys.iter().all(|(old, _)| *old != fresh));
+    }
+
+    #[test]
+    fn clear_with_mixed_empty_and_occupied_slots_invalidates_every_key() {
+        let mut map = SlotMap::new();
+        let live: Vec<_> = (0..6u32).map(|i| (map.insert(i), i)).collect();
+        // Remove some slots so the map holds both empty and occupied slots.
+        assert_eq!(map.remove(live[1].0), Some(1));
+        assert_eq!(map.remove(live[4].0), Some(4));
+        assert_eq!(map.len(), 4);
+        assert_eq!(map.get(live[1].0), None, "removed slot stays dead");
+        assert_eq!(map.get(live[4].0), None, "removed slot stays dead");
+        for (key, value) in &live {
+            let expected = if *value == 1 || *value == 4 { None } else { Some(value) };
+            assert_eq!(map.get(*key), expected, "before clear key {key:?}");
+        }
+        map.clear();
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.slot_count(), 0);
+        let after: Vec<_> = (0..6u32).map(|i| map.insert(100 + i)).collect();
+        for (old, _) in &live {
+            assert_eq!(map.get(*old), None);
+            assert_eq!(map.remove(*old), None);
+        }
+        for (key, value) in after.iter().zip(100..106u32) {
+            assert_eq!(map.get(*key), Some(&value));
+        }
+    }
+
+    #[test]
+    fn generation_range_end_retires_slots_instead_of_wrapping() {
+        let mut map = SlotMap::new();
+        let a = map.insert("a");
+        assert_eq!(a, GenerationalIndex::new(0, 0));
+        // Simulate a slot that already burned the u32 generation space.
+        map.slots[0].generation = u32::MAX;
+        let last = GenerationalIndex::new(0, u32::MAX);
+        assert_eq!(map.remove(last), Some("a"));
+        assert!(map.free.is_empty(), "exhausted slot is retired, not reused");
+        let b = map.insert("b");
+        assert_eq!(b.index, 1, "a fresh slot index is allocated");
+        assert_eq!(map.get(last), None, "the wrapped generation is not reused");
+        assert_eq!(map.get(a), None);
+
+        // With the generation space spent `clear` retires in place: every old
+        // key stays invalid and no new slot can alias it.
+        map.clear();
+        assert_eq!(map.get(b), None);
+        assert_eq!(map.len(), 0);
+        assert!(map.slot_count() > 0, "in-place invalidation instead of wrapping");
+        let c = map.insert("c");
+        assert_eq!(map.get(b), None);
+        assert_ne!(c, b);
+        assert_ne!(c.generation, u32::MAX);
+        assert_eq!(map.get(c), Some(&"c"));
+        assert_eq!(map.get(last), None);
     }
 }

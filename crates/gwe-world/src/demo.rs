@@ -24,6 +24,7 @@ pub fn demo_world(agent_count: usize, hz: u32) -> GameWorld {
 }
 
 /// Deterministic SplitMix64 generator used for demo spawning.
+#[derive(Clone, Copy, Debug)]
 struct Rng(u64);
 
 impl Rng {
@@ -65,21 +66,52 @@ impl Rng {
 /// spread over a 400 m box, velocities point in different directions, goals are offset by up to
 /// 8 m so distance-driven state changes happen, and every 7th agent starts wounded (10 of 100 hp)
 /// so the `Flee` branch stays active even after several seconds of regeneration.
+///
+/// The id counter and the generator live in a world resource (plan 79/I4), so a second call
+/// continues the sequence (`spawn_demo_agents(world, 2)` after two agents yields ids 2 and 3)
+/// instead of restarting both at zero and producing duplicate ids.
 pub fn spawn_demo_agents(world: &mut World, count: usize) {
-    let mut rng = Rng::new(0x6C6F_6261_6C77_6172);
-    for index in 0..count {
-        let position = rng.vec3(200.0);
-        let velocity = rng.vec3(6.0);
-        let goal = position + rng.vec3(8.0);
+    if world.get_resource::<DemoAgentSpawner>().is_none() {
+        world.insert_resource(DemoAgentSpawner::default());
+    }
+    // Copy the small state out so the world stays free for spawning, then write it back.
+    let mut spawner = *world.resource::<DemoAgentSpawner>();
+    let mut rows = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = spawner.next_id;
+        spawner.next_id += 1;
+        let position = spawner.rng.vec3(200.0);
+        let velocity = spawner.rng.vec3(6.0);
+        let goal = position + spawner.rng.vec3(8.0);
         let max_hp = 100.0;
-        let hp = if index % 7 == 3 { 10.0 } else { max_hp };
+        let hp = if id % 7 == 3 { 10.0 } else { max_hp };
+        rows.push((id, position, velocity, goal, max_hp, hp));
+    }
+    *world.resource_mut::<DemoAgentSpawner>() = spawner;
+    for (id, position, velocity, goal, max_hp, hp) in rows {
         world.spawn((
             Position(position),
             Velocity(velocity),
             Goal(goal),
             Target(goal),
-            Agent::new(EntityId::new(index as u64), max_hp).with_hp(hp),
+            Agent::new(EntityId::new(id), max_hp).with_hp(hp),
         ));
+    }
+}
+
+/// World-resident demo-spawn state: the next free agent id and the SplitMix64 state.
+#[derive(Resource, Clone, Copy, Debug)]
+struct DemoAgentSpawner {
+    next_id: u64,
+    rng: Rng,
+}
+
+impl Default for DemoAgentSpawner {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            rng: Rng::new(0x6C6F_6261_6C77_6172),
+        }
     }
 }
 
@@ -235,5 +267,39 @@ mod tests {
         assert_eq!(world.tick_count(), 1);
         assert!(snapshot(&mut world).is_empty());
         assert_eq!(state_counts(&mut world).iter().map(|(_, n)| *n).sum::<usize>(), 0);
+    }
+
+    /// Plan 79/I4: repeated `spawn_demo_agents` calls continue the id counter
+    /// and the generator instead of restarting both at zero.
+    #[test]
+    fn repeated_demo_spawns_continue_ids_and_generator() {
+        let mut world = demo_world(2, 60);
+        // The review case: `spawn_demo_agents(2)` a second time used to yield [0,0,1,1].
+        spawn_demo_agents(world.world_mut(), 2);
+        let ids: Vec<u64> = snapshot(&mut world).iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec![0, 1, 2, 3]);
+        spawn_demo_agents(world.world_mut(), 3);
+        let ids: Vec<u64> = snapshot(&mut world).iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec![0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(state_counts(&mut world).iter().map(|(_, n)| *n).sum::<usize>(), 7);
+
+        // The continuation is deterministic: the same call sequence in another
+        // world gives bit-identical rows, and the fresh block differs from a
+        // restarted generator (it is the next sequence slice, not a repeat).
+        let mut other = demo_world(2, 60);
+        spawn_demo_agents(other.world_mut(), 2);
+        spawn_demo_agents(other.world_mut(), 3);
+        assert_eq!(snapshot(&mut world), snapshot(&mut other));
+        let mut fresh = GameWorld::with_clock(gwe_core::SimClock::new(60));
+        spawn_demo_agents(fresh.world_mut(), 2);
+        let fresh_rows = snapshot(&mut fresh);
+        let first_rows = snapshot(&mut demo_world(2, 60));
+        assert_eq!(fresh_rows, first_rows, "the first block is unchanged");
+        let repeated = snapshot(&mut world);
+        let row2 = repeated.iter().find(|r| r.id == 2).unwrap();
+        assert_ne!(
+            row2.position, first_rows[0].position,
+            "the continued block uses the next generator slice, not the seed block"
+        );
     }
 }
