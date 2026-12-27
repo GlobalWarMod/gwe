@@ -353,6 +353,22 @@ struct BatchMove {
     grounded: bool,
     sliding_down_slope: bool,
     target: Option<RigidBodyHandle>,
+    rest: Option<RestMove>,
+    reused: bool,
+}
+
+// Only a fixed point of the Fast controller against the sole static
+// terrain can be replayed. Keep the actual translation: rounding can
+// leave position unchanged even when the reported delta is nonzero.
+struct RestMove {
+    id: CharacterId,
+    dt: f32,
+    translation: Vector,
+}
+
+fn same_pose(entry: &CharacterEntry, position: Vector, support: Option<f32>) -> bool {
+    entry.position.to_array().map(f32::to_bits) == position.to_array().map(f32::to_bits)
+        && entry.support_y.map(f32::to_bits) == support.map(f32::to_bits)
 }
 
 impl BatchMove {
@@ -366,7 +382,31 @@ impl BatchMove {
             grounded: result.grounded,
             sliding_down_slope: result.sliding_down_slope,
             target,
+            rest: None,
+            reused: false,
         }
+    }
+
+    fn rest_result(
+        &self,
+        id: CharacterId,
+        dt: f32,
+        entry: &CharacterEntry,
+    ) -> Option<MoveComputation> {
+        let rest = self.rest.as_ref()?;
+        if rest.id != id || rest.dt != dt || !same_pose(entry, self.position, self.support_y) {
+            return None;
+        }
+        Some(MoveComputation {
+            position: self.position,
+            velocity: self.velocity,
+            translation: rest.translation,
+            vertical_velocity: self.vertical_velocity,
+            grounded: self.grounded,
+            sliding_down_slope: self.sliding_down_slope,
+            support_y: self.support_y,
+            log: CollisionLog::bounded(),
+        })
     }
 }
 
@@ -1484,6 +1524,12 @@ impl RapierPhysicsWorld {
         self.impulse_joints.len()
     }
 
+    fn invalidate_terrain(&mut self) {
+        if self.terrain.take().is_some() {
+            self.batch_computed.clear();
+        }
+    }
+
     // Only publish after Rapier has committed transforms. A second non-character
     // collider would also require preserving ray tie order, so use the ordinary
     // BVH in mixed worlds. CharacterScene's standalone colliders are not levels.
@@ -1797,13 +1843,16 @@ impl RapierPhysicsWorld {
         let _bodies = gwe_profiler::zone!("phys/batch/apply_bodies");
         // Keep Rapier's modified-body queue in exactly the original order.
         let mut writes = 0usize;
+        let mut reused = 0usize;
         for computed in moves.iter().flatten() {
+            reused += usize::from(computed.reused);
             if let Some(rb) = computed.target.and_then(|handle| bodies.get_mut(handle)) {
                 rb.set_next_kinematic_translation(computed.position);
                 writes += 1;
             }
         }
         gwe_profiler::plot("phys/batch/body_writes", writes as f64);
+        gwe_profiler::plot("phys/batch/rest_reused", reused as f64);
     }
 }
 
@@ -1862,7 +1911,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 kind: desc.kind,
             },
         );
-        self.terrain = None;
+        self.invalidate_terrain();
         self.body_id_by_handle.insert(handle, id);
         self.collider_body.insert(collider, id);
         Ok(id)
@@ -1870,7 +1919,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
 
     fn remove_body(&mut self, id: BodyId) -> Result<(), PhysicsError> {
         let entry = self.bodies_by_id.remove(&id).ok_or(PhysicsError::InvalidBody(id))?;
-        self.terrain = None;
+        self.invalidate_terrain();
         self.body_id_by_handle.remove(&entry.handle);
         self.collider_body.remove(&entry.collider);
         // Also drops attached colliders and joints.
@@ -1902,7 +1951,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
     fn set_body_transform(&mut self, id: BodyId, transform: Transform) -> Result<(), PhysicsError> {
         // Validate position and rotation length before touching any body.
         let pose = checked_pose(transform)?;
-        self.terrain = None;
+        self.invalidate_terrain();
         let entry = *self
             .bodies_by_id
             .get(&id)
@@ -1926,7 +1975,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
     ) -> Result<(), PhysicsError> {
         // Validate position and rotation length before touching any body.
         let pose = checked_pose(transform)?;
-        self.terrain = None;
+        self.invalidate_terrain();
         let entry = *self
             .bodies_by_id
             .get(&id)
@@ -2011,6 +2060,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         if !gravity.is_finite() {
             return Err(PhysicsError::InvalidArgument("gravity must be finite"));
         }
+        self.batch_computed.clear();
         self.gravity = to_vec(gravity);
         Ok(())
     }
@@ -2037,6 +2087,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
             &(),
         );
         self.index_terrain();
+        gwe_profiler::plot("phys/active_bodies", self.islands.num_active_bodies() as f64);
         self.steps += 1;
     }
 
@@ -2395,13 +2446,26 @@ impl PhysicsWorld for RapierPhysicsWorld {
                         PhysicsError::InvalidCharacter(req.character),
                     );
                 };
-                let result = ctx.compute_move(
-                    &entry.setup(),
-                    entry.state(),
-                    to_vec(req.desired_velocity),
-                    dt,
-                    false,
-                );
+                // Fast ignores other characters. Setup is immutable for a
+                // character ID. Gravity and terrain changes clear all rows.
+                let desired = to_vec(req.desired_velocity);
+                let resting = ctx.terrain.is_some()
+                    && matches!(entry.desc.mode, ControllerMode::Fast)
+                    && entry.grounded
+                    && entry.vertical_velocity.to_bits() == 0
+                    && desired.to_array().map(f32::to_bits) == [0; 3];
+                let cached = if resting {
+                    slot.as_ref()
+                        .and_then(|row| row.rest_result(req.character, dt, entry))
+                } else {
+                    None
+                };
+                let reused = cached.is_some();
+                let result = cached.unwrap_or_else(|| {
+                    ctx.compute_move(&entry.setup(), entry.state(), desired, dt, false)
+                });
+                // A previous batch may have queued another target before
+                // the step. Never reuse the decision to skip a body write.
                 #[cfg(feature = "parallel")]
                 let target = if filter
                     && unchanged_translation(ctx.bodies, entry.body, result.position)
@@ -2412,7 +2476,21 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 };
                 #[cfg(not(feature = "parallel"))]
                 let target = Some(entry.body);
-                *slot = Some(BatchMove::new(&result, target));
+                let mut row = BatchMove::new(&result, target);
+                if resting
+                    && result.grounded
+                    && result.vertical_velocity.to_bits() == 0
+                    && result.log.count == 0
+                    && same_pose(entry, result.position, result.support_y)
+                {
+                    row.rest = Some(RestMove {
+                        id: req.character,
+                        dt,
+                        translation: result.translation,
+                    });
+                    row.reused = reused;
+                }
+                *slot = Some(row);
                 applied_outcome(req, &result, dt)
             };
             #[cfg(feature = "parallel")]
