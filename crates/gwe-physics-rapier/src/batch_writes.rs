@@ -209,3 +209,114 @@ fn resting_batch_matches_fresh_queries_on_stop_jump_and_restart() {
     }
     assert!(reused > 0);
 }
+
+#[test]
+fn crowd_queries_match_full_steps_and_resume_dynamics() {
+    const DT: f32 = 1.0 / 60.0;
+    let make = || {
+        let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(600., 0.5, 600.))
+                    .at(Vec3::new(0., -0.5, 0.)),
+            )
+            .unwrap();
+        let mut requests = Vec::new();
+        for i in 0..CROWD_STEP_MIN {
+            let at = Vec3::new((i % 128) as f32 * 4., 1., (i / 128) as f32 * 4.);
+            let mut desc = CharacterControllerDesc::human(at);
+            desc.mode = ControllerMode::Fast;
+            let id = world.create_character(&desc).unwrap();
+            requests.push(CharacterMoveRequest::new(id, Vec3::ZERO));
+        }
+        world.step(DT);
+        (world, requests)
+    };
+    let (mut reference, mut requests) = make();
+    let (mut actual, _) = make();
+    let first = requests[0].character;
+    let last = requests[CROWD_STEP_MIN - 1].character;
+    requests[0].desired_velocity = Vec3::X * 3.;
+    requests[CROWD_STEP_MIN - 1].desired_velocity = -Vec3::X;
+    let mut dynamic = None;
+    for tick in 0..14 {
+        requests.rotate_right(19);
+        reference.crowd.blocked = true;
+        let a = reference.move_characters_batch(&requests, DT).unwrap();
+        let b = actual.move_characters_batch(&requests, DT).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(actual.crowd.pending, dynamic.is_none());
+        for world in [&mut reference, &mut actual] {
+            match tick {
+                1 => {
+                    // Correct a moving capsule and an initially idle one.
+                    world
+                        .translate_character(first, Vec3::new(0., 1., -8.))
+                        .unwrap();
+                    world
+                        .translate_character(requests[70].character, Vec3::new(0., 1., -12.))
+                        .unwrap();
+                }
+                3 => {
+                    world
+                        .set_character_position(last, Vec3::new(-8., 1., 0.))
+                        .unwrap();
+                }
+                5 => {
+                    // Caller submits another move before committing the first.
+                    world
+                        .move_characters_batch(&[CharacterMoveRequest::new(first, -Vec3::X)], DT)
+                        .unwrap();
+                }
+                7 => {
+                    world.remove_character(last).unwrap();
+                    let new = world
+                        .create_character(&CharacterControllerDesc::human(Vec3::new(2., 1., -4.)))
+                        .unwrap();
+                    assert_ne!(new, last);
+                }
+                10 => {
+                    // The new box overlaps the approaching kinematic capsule.
+                    let pos = world.character_position(first).unwrap() + Vec3::X * 0.4;
+                    dynamic = Some(
+                        world
+                            .add_body(
+                                &BodyDesc::dynamic(ColliderShape::cuboid(0.25, 0.25, 0.25)).at(pos),
+                            )
+                            .unwrap(),
+                    );
+                }
+                _ => {}
+            }
+            world.step(DT);
+        }
+        assert_eq!(
+            actual.crowd.was_query_only,
+            matches!(tick, 0..=4 | 6 | 8 | 9)
+        );
+        assert_eq!(actual.stats().steps, reference.stats().steps);
+        for id in [first, last, requests[70].character] {
+            let state = reference.character_resume_state(id);
+            assert_eq!(actual.character_resume_state(id), state);
+            let Some(state) = state else { continue };
+            let origin = state.position + Vec3::Y * 3.;
+            let hit = actual.cast_ray(origin, -Vec3::Y, 8.);
+            assert_eq!(hit, reference.cast_ray(origin, -Vec3::Y, 8.));
+            assert_eq!(hit.character, Some(id));
+            let rb = actual.character(id).unwrap().body;
+            assert_eq!(from_vec(actual.bodies[rb].translation()), state.position);
+        }
+        if let Some(id) = dynamic {
+            assert_eq!(actual.body_transform(id), reference.body_transform(id));
+            assert_eq!(actual.body_velocity(id), reference.body_velocity(id));
+        }
+    }
+    assert!(
+        actual
+            .body_velocity(dynamic.unwrap())
+            .unwrap()
+            .linear
+            .length()
+            > 0.
+    );
+}
