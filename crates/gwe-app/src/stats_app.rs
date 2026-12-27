@@ -40,6 +40,11 @@ use crate::os_stats::{OsStats, ProcessStats};
 /// Minimum interval between two full GPU allocator walks while a detailed
 /// report consumer (F3 Detailed/Full overlay, open console) is active.
 pub const GPU_REPORT_INTERVAL_SECS: f64 = 1.0;
+// Full diagnostics are expensive when simulation catches up at 5-15 FPS.
+// Pace automatic walks by presented frames too. Avoid stale data when the
+// window resumes after a long pause. Explicit requests still bypass both.
+const GPU_REPORT_MIN_FRAMES: u32 = 30;
+const GPU_REPORT_MAX_AGE_SECS: f64 = 5.0;
 
 /// Simulation numbers of one frame.
 #[derive(Clone, Copy, Debug, Default)]
@@ -185,6 +190,7 @@ pub struct StatsSampler {
     sim_ratio: f32,
     gpu: GpuReportSnapshot,
     gpu_force: bool,
+    gpu_frames_since_walk: u32,
 }
 
 impl StatsSampler {
@@ -269,6 +275,7 @@ impl StatsSampler {
 
     /// Whether a full allocator walk is due at `now_secs`.
     fn gpu_report_due(&mut self, now_secs: f64, want_detail: bool) -> bool {
+        self.gpu_frames_since_walk = self.gpu_frames_since_walk.saturating_add(1);
         if self.unfocused {
             return false;
         }
@@ -286,7 +293,9 @@ impl StatsSampler {
             // Clock reset / backwards jump: refresh once.
             return true;
         }
-        now_secs - self.gpu.sampled_secs >= GPU_REPORT_INTERVAL_SECS
+        let age = now_secs - self.gpu.sampled_secs;
+        age >= GPU_REPORT_MAX_AGE_SECS
+            || (age >= GPU_REPORT_INTERVAL_SECS && self.gpu_frames_since_walk >= GPU_REPORT_MIN_FRAMES)
     }
 
     /// Updates the cached GPU allocator snapshot for one frame (plan 63 M1).
@@ -314,6 +323,7 @@ impl StatsSampler {
         if self.gpu_report_due(now, want_detail) {
             let _zone = gwe_profiler::zone!("stats/gpu_allocator");
             let report = fetch();
+            self.gpu_frames_since_walk = 0;
             self.gpu.full_walks = self.gpu.full_walks.saturating_add(1);
             self.gpu.sampled_secs = now;
             match report {
@@ -791,6 +801,27 @@ mod tests {
         assert_eq!(g.reserved_bytes, None);
         let age = g.age_secs.expect("age after cached frames");
         assert!((age - (599.0 / 60.0 - 9.0)).abs() < 1e-3, "age {age}");
+    }
+
+    #[test]
+    fn slow_frames_limit_automatic_walks_and_still_show_their_real_age() {
+        let mut sampler = StatsSampler::new();
+        for i in 0..60 {
+            let snap = sampler.sample_gpu_report(i as f64 / 10.0, true, || {
+                Some(mem(1024, 1, 1, None))
+            });
+            assert_eq!(snap.full_walks, if i < 30 { 1 } else { 2 });
+            assert!((snap.age_secs.unwrap() - (i % 30) as f32 / 10.0).abs() < 1e-6);
+        }
+        sampler.request_gpu_report();
+        let snap = sampler.sample_gpu_report(6.0, false, || None);
+        assert_eq!(snap.full_walks, 3);
+        assert!(!snap.available);
+        let snap = sampler.sample_gpu_report(11.0, true, || Some(mem(1024, 1, 1, None)));
+        assert_eq!(snap.full_walks, 4);
+        assert!(snap.available);
+        let snap = sampler.sample_gpu_report(1.0, true, || None);
+        assert_eq!(snap.full_walks, 5);
     }
 
     #[test]
