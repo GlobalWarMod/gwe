@@ -7305,6 +7305,9 @@ use workload::BitSet;
 #[path = "mt3_factory.rs"]
 mod mt3_factory;
 #[cfg(test)]
+#[path = "mt4_nav_queue.rs"]
+mod mt4_nav_queue;
+#[cfg(test)]
 #[path = "mt4_steering.rs"]
 mod mt4_steering;
 
