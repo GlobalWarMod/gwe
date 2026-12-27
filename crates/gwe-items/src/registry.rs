@@ -121,6 +121,24 @@ pub struct ItemDef {
     pub weapon: Option<WeaponStats>,
     /// Outfit stats (only for [`ItemKind::Outfit`]).
     pub outfit: Option<OutfitStats>,
+    /// Instant health change when eaten (`eat_health`; positive = heals,
+    /// negative = harms; `0.0` when absent or for non-food classes).
+    pub eat_health: f32,
+    /// Health regeneration rate (`boost_health_restore`; `0.0` when absent).
+    /// Medkits in the GW configs restore health through this booster key
+    /// (`boost_time` + `boost_health_restore`) rather than `eat_health`.
+    pub boost_health_restore: f32,
+}
+
+impl ItemDef {
+    /// Whether using this item is known to restore health: only
+    /// [`ItemKind::Item`] definitions whose configs carry a positive health
+    /// effect (`eat_health` or `boost_health_restore`). Documents, PDAs,
+    /// torches, detectors and other non-consumables have no such effect and
+    /// must never be spent as a medkit.
+    pub fn is_healing_consumable(&self) -> bool {
+        self.kind == ItemKind::Item && (self.eat_health > 0.0 || self.boost_health_restore > 0.0)
+    }
 }
 
 /// Registry counters (see [`ItemRegistry::stats`]).
@@ -614,6 +632,14 @@ fn build_def(
     } else {
         None
     };
+    // Health effects of consumables: medkits in the GW configs restore health
+    // through the booster keys (`boost_health_restore` over `boost_time`),
+    // food and some medical items through `eat_health`. Negative values harm
+    // and are clamped to `0.0` so they never count as a healing effect.
+    let eat_health = parse_f32(items, "eat_health").unwrap_or(0.0).max(0.0);
+    let boost_health_restore = parse_f32(items, "boost_health_restore")
+        .unwrap_or(0.0)
+        .max(0.0);
     Some(ItemDef {
         section: section.to_owned(),
         name_id,
@@ -624,5 +650,7 @@ fn build_def(
         class,
         weapon,
         outfit,
+        eat_health,
+        boost_health_restore,
     })
 }

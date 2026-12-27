@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use gwe_items::{
-    Inventory, ItemRegistry, TradeDb, TradeError, TradeMarket, TradeSide, TraderDef,
+    Inventory, ItemRegistry, TradeDb, TradeError, TradeGood, TradeMarket, TradeSide, TraderDef,
     DEFAULT_MAX_WEIGHT,
 };
 
@@ -490,6 +490,10 @@ fn trade_error_display_is_human_readable() {
             "not enough money: need 10, have 5",
         ),
         (TradeError::InvalidCount, "count must be positive"),
+        (
+            TradeError::AmountOverflow,
+            "amount overflow: stack, stock or wallet limit reached",
+        ),
     ];
     for (err, expected) in cases {
         assert_eq!(err.to_string(), expected);
@@ -571,4 +575,182 @@ fn replacing_a_trader_does_not_double_count_its_goods() {
     market.register_trader(test_trader("one", 1.0));
     assert_eq!(market.db().stats().goods, 4, "market replace stays stable");
     assert_eq!(market.db().stats().traders, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Plan 74 T2: checked counters (no overflow without a refusal)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn overflowing_counters_are_refused_without_mutating_any_balance() {
+    if !have_root() {
+        eprintln!("skip: no test root {ROOT}");
+        return;
+    }
+    let registry = ItemRegistry::load(Path::new(ROOT));
+    let mut market = market_with(&registry, "test_trader", 1.0);
+    // The carry limit is lifted to isolate the counter limits.
+    market.set_max_weight(f32::MAX);
+
+    // --- buy with the stack already at `u32::MAX` ---
+    market.set_stock("test_trader", "bread", 5).unwrap();
+    let mut inv = Inventory::new();
+    inv.set_money(5_000_000);
+    assert_eq!(inv.try_add("bread", u32::MAX), Some(u32::MAX));
+    let inv_before = inv.clone();
+    let err = market
+        .buy(&mut inv, &registry, "test_trader", "bread", 1)
+        .unwrap_err();
+    assert_eq!(err, TradeError::AmountOverflow);
+    assert_eq!(inv, inv_before, "inventory unchanged");
+    assert_eq!(inv.count("bread"), u32::MAX, "stack unchanged");
+    assert_eq!(inv.money(), 5_000_000, "wallet unchanged");
+    assert_eq!(market.stock("test_trader", "bread"), 5, "stock unchanged");
+
+    // --- buy with the stack at `u32::MAX - 1`: one unit fits, the next is refused ---
+    let mut inv = Inventory::new();
+    inv.set_money(5_000_000);
+    assert_eq!(inv.try_add("bread", u32::MAX - 1), Some(u32::MAX - 1));
+    market.set_stock("test_trader", "bread", 5).unwrap();
+    let receipt = market
+        .buy(&mut inv, &registry, "test_trader", "bread", 1)
+        .expect("one more unit fits");
+    assert_eq!(inv.count("bread"), u32::MAX);
+    assert_eq!(receipt.stock, 4);
+    let inv_before = inv.clone();
+    let err = market
+        .buy(&mut inv, &registry, "test_trader", "bread", 1)
+        .unwrap_err();
+    assert_eq!(err, TradeError::AmountOverflow);
+    assert_eq!(inv, inv_before);
+    assert_eq!(inv.count("bread"), u32::MAX);
+    assert_eq!(market.stock("test_trader", "bread"), 4);
+
+    // --- sell with the trader stock at `u32::MAX` (wallet has room) ---
+    let mut inv = Inventory::new();
+    inv.set_money(1_000);
+    inv.add("bread", 1);
+    market.set_stock("test_trader", "bread", u32::MAX).unwrap();
+    let inv_before = inv.clone();
+    let err = market
+        .sell(&mut inv, &registry, "test_trader", "bread", 1)
+        .unwrap_err();
+    assert_eq!(err, TradeError::AmountOverflow);
+    assert_eq!(inv, inv_before);
+    assert_eq!(inv.count("bread"), 1);
+    assert_eq!(inv.money(), 1_000);
+    assert_eq!(market.stock("test_trader", "bread"), u32::MAX);
+
+    // --- sell with the wallet at `i64::MAX` (stock has room) ---
+    market.set_stock("test_trader", "bread", 3).unwrap();
+    inv.set_money(i64::MAX);
+    let inv_before = inv.clone();
+    let err = market
+        .sell(&mut inv, &registry, "test_trader", "bread", 1)
+        .unwrap_err();
+    assert_eq!(err, TradeError::AmountOverflow);
+    assert_eq!(inv, inv_before);
+    assert_eq!(inv.money(), i64::MAX);
+    assert_eq!(inv.count("bread"), 1);
+    assert_eq!(market.stock("test_trader", "bread"), 3);
+
+    // --- sell with both `i64::MAX` wallet and `u32::MAX` stock ---
+    market.set_stock("test_trader", "bread", u32::MAX).unwrap();
+    let inv_before = inv.clone();
+    let err = market
+        .sell(&mut inv, &registry, "test_trader", "bread", 1)
+        .unwrap_err();
+    assert_eq!(err, TradeError::AmountOverflow);
+    assert_eq!(inv, inv_before);
+    assert_eq!(market.stock("test_trader", "bread"), u32::MAX);
+
+    // --- sell with the stock at `u32::MAX - 1`: one unit fits, the next is refused ---
+    let mut inv = Inventory::new();
+    inv.add("bread", 2);
+    market
+        .set_stock("test_trader", "bread", u32::MAX - 1)
+        .unwrap();
+    let sold = market
+        .sell(&mut inv, &registry, "test_trader", "bread", 1)
+        .expect("one more unit fits");
+    assert_eq!(sold.stock, u32::MAX);
+    assert_eq!(inv.count("bread"), 1);
+    assert_eq!(inv.money(), sold.total);
+    let inv_before = inv.clone();
+    let err = market
+        .sell(&mut inv, &registry, "test_trader", "bread", 1)
+        .unwrap_err();
+    assert_eq!(err, TradeError::AmountOverflow);
+    assert_eq!(inv, inv_before);
+    assert_eq!(inv.count("bread"), 1);
+    assert_eq!(market.stock("test_trader", "bread"), u32::MAX);
+
+    // --- registering a trader whose stock entries overflow `u32` is refused ---
+    let mut def = test_trader("overflow_goods", 1.0);
+    def.goods = vec![
+        TradeGood {
+            section: "bread".to_owned(),
+            count: u32::MAX,
+            probability: 1.0,
+        },
+        TradeGood {
+            section: "bread".to_owned(),
+            count: 1,
+            probability: 1.0,
+        },
+    ];
+    let mut market2 = TradeMarket::new(TradeDb::empty());
+    assert!(!market2.register_trader(def));
+    assert!(market2.trader("overflow_goods").is_none());
+}
+
+#[test]
+fn package_of_two_operations_refuses_the_second_only() {
+    if !have_root() {
+        eprintln!("skip: no test root {ROOT}");
+        return;
+    }
+    let registry = ItemRegistry::load(Path::new(ROOT));
+    let mut market = market_with(&registry, "test_trader", 1.0);
+    market.set_max_weight(f32::MAX);
+    market.set_stock("test_trader", "bread", 2).unwrap();
+    let mut inv = Inventory::new();
+    inv.set_money(10_000);
+    assert_eq!(inv.try_add("bread", u32::MAX - 1), Some(u32::MAX - 1));
+
+    // First operation fits: the stack reaches `u32::MAX`.
+    let first = market
+        .buy(&mut inv, &registry, "test_trader", "bread", 1)
+        .expect("first buy fits");
+    assert_eq!(first.stock, 1);
+    assert_eq!(inv.count("bread"), u32::MAX);
+    let inv_after_first = inv.clone();
+    let stock_after_first = market.stock("test_trader", "bread");
+
+    // Second operation overflows the stack: refused, all four balances stay
+    // at their post-first values.
+    let err = market
+        .buy(&mut inv, &registry, "test_trader", "bread", 1)
+        .unwrap_err();
+    assert_eq!(err, TradeError::AmountOverflow);
+    assert_eq!(inv, inv_after_first);
+    assert_eq!(inv.count("bread"), u32::MAX);
+    assert_eq!(inv.money(), inv_after_first.money());
+    assert_eq!(market.stock("test_trader", "bread"), stock_after_first);
+
+    // Zero count is rejected for both sides without any change.
+    assert_eq!(
+        market
+            .buy(&mut inv, &registry, "test_trader", "bread", 0)
+            .unwrap_err(),
+        TradeError::InvalidCount
+    );
+    assert_eq!(
+        market
+            .sell(&mut inv, &registry, "test_trader", "bread", 0)
+            .unwrap_err(),
+        TradeError::InvalidCount
+    );
+    assert_eq!(inv, inv_after_first);
+    assert_eq!(market.stock("test_trader", "bread"), stock_after_first);
 }

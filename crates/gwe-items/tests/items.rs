@@ -168,3 +168,86 @@ fn real_labx8_spawn_has_item_objects() {
         assert!(reg.get(&item.section).is_some(), "{}", item.section);
     }
 }
+
+#[test]
+fn healing_consumables_are_classified_from_config_effects() {
+    if !Path::new(ROOT).join("gamedata/configs").is_dir() {
+        eprintln!("skip: no test root {ROOT}");
+        return;
+    }
+    let reg = ItemRegistry::load(Path::new(ROOT));
+    // Medkits restore health through `boost_health_restore` in the GW
+    // configs; food with `eat_health` also heals.
+    for section in ["medkit", "medkit_army", "medkit_scientic", "medkit_elite", "bread"] {
+        let def = reg
+            .get(section)
+            .unwrap_or_else(|| panic!("{section} in registry"));
+        assert_eq!(def.kind, ItemKind::Item, "{section}");
+        assert!(def.is_healing_consumable(), "{section} heals");
+        assert!(
+            def.eat_health > 0.0 || def.boost_health_restore > 0.0,
+            "{section}: eat_health {} boost {}",
+            def.eat_health,
+            def.boost_health_restore
+        );
+    }
+    // `Item` kind entries with no healing effect are never consumables: the
+    // PDA, quest document, torch and an artefact.
+    for section in ["device_pda", "document", "device_torch", "cev_plastin_1"] {
+        let def = reg
+            .get(section)
+            .unwrap_or_else(|| panic!("{section} in registry"));
+        assert_eq!(def.kind, ItemKind::Item, "{section}");
+        assert!(!def.is_healing_consumable(), "{section} must not heal");
+        assert_eq!(def.eat_health, 0.0, "{section}");
+        assert_eq!(def.boost_health_restore, 0.0, "{section}");
+    }
+    // Harmful food (`eat_health = -0.25`) is not a healing consumable.
+    let drug = reg.get("drug_engine").expect("drug_engine");
+    assert!(!drug.is_healing_consumable());
+    assert_eq!(drug.eat_health, 0.0, "negative eat_health is clamped");
+    // Other kinds are never healing consumables.
+    let pm = reg.get("wpn_pm_bas").expect("wpn_pm_bas");
+    assert!(!pm.is_healing_consumable());
+}
+
+#[test]
+fn inventory_checked_arithmetic_boundaries() {
+    let mut inv = Inventory::new();
+    // Zero: ignored, nothing added.
+    assert_eq!(inv.add("zero", 0), 0);
+    assert!(!inv.remove("zero", 0));
+    assert!(inv.is_empty());
+    assert_eq!(inv.total_count(), 0);
+    // `u32::MAX`: adding to a full stack is refused and changes nothing.
+    assert_eq!(inv.try_add("a", u32::MAX), Some(u32::MAX));
+    assert_eq!(inv.try_add("a", 1), None);
+    assert_eq!(inv.add("a", 1), u32::MAX, "full stack stays unchanged");
+    assert_eq!(inv.count("a"), u32::MAX);
+    // `u32::MAX - 1` fits one more item, the next one is refused.
+    assert_eq!(inv.try_add("b", u32::MAX - 1), Some(u32::MAX - 1));
+    assert_eq!(inv.try_add("b", 1), Some(u32::MAX));
+    assert_eq!(inv.try_add("b", 1), None);
+    assert_eq!(inv.count("b"), u32::MAX);
+    // `total_count` sums in `u64`: two full stacks never overflow or panic.
+    assert_eq!(inv.total_count(), 2 * u64::from(u32::MAX));
+    // Removal boundaries.
+    assert!(inv.remove("b", u32::MAX));
+    assert_eq!(inv.count("b"), 0);
+    assert!(!inv.remove("b", 1));
+    // Money: an `i64::MAX` overflow is refused without changing the wallet.
+    assert_eq!(inv.try_add_money(i64::MAX), Some(i64::MAX));
+    assert_eq!(inv.try_add_money(1), None);
+    assert_eq!(inv.money(), i64::MAX);
+    assert_eq!(inv.add_money(1), i64::MAX, "overflow leaves the balance");
+    inv.set_money(0);
+    assert_eq!(inv.try_add_money(i64::MAX - 1), Some(i64::MAX - 1));
+    assert_eq!(inv.try_add_money(1), Some(i64::MAX));
+    assert_eq!(inv.try_add_money(1), None);
+    // Spending and negative credits keep the documented clamping.
+    assert!(inv.spend_money(i64::MAX));
+    assert_eq!(inv.money(), 0);
+    assert!(inv.spend_money(0));
+    assert!(!inv.spend_money(-1));
+    assert_eq!(inv.add_money(-100), 0);
+}

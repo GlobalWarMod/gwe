@@ -104,6 +104,11 @@ pub struct AttachmentTree {
     /// `default_addons_was_loaded`: [`spawn_defaults`] runs once per instance.
     pub defaults_spawned: bool,
     next_id: AttachId,
+    /// Mutation generation: bumped on every node insert or subtree removal.
+    /// [`crate::attachment::AttachPlan::revision`] captures it when the plan is
+    /// built, so [`crate::attachment::attach`] rejects a stale plan instead of
+    /// installing a second node into an already occupied socket.
+    revision: u64,
 }
 
 impl Default for AttachmentTree {
@@ -119,6 +124,7 @@ impl AttachmentTree {
             nodes: Vec::new(),
             defaults_spawned: false,
             next_id: 1,
+            revision: 0,
         }
     }
 
@@ -130,7 +136,17 @@ impl AttachmentTree {
             nodes,
             defaults_spawned,
             next_id: next_id.max(1),
+            revision: 0,
         }
+    }
+
+    /// Tree generation counter ([`AttachmentTree`] mutation revision).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn touch(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Number of installed addons.
@@ -191,14 +207,21 @@ impl AttachmentTree {
     }
 
     /// Descendants of a node in pre-order (children, then their children).
+    /// An unknown node id (or an empty tree) yields an empty list; restored
+    /// trees with a cycle cannot recurse forever.
     pub fn descendants(&self, id: AttachId) -> Vec<AttachId> {
         let mut out = Vec::new();
         self.collect_pre_order(id, &mut out);
-        out.remove(0);
+        if !out.is_empty() {
+            out.remove(0);
+        }
         out
     }
 
     fn collect_pre_order(&self, id: AttachId, out: &mut Vec<AttachId>) {
+        if out.contains(&id) {
+            return;
+        }
         let Some(node) = self.node(id) else { return };
         out.push(id);
         for child in &node.children {
@@ -206,11 +229,20 @@ impl AttachmentTree {
         }
     }
 
-    fn collect_post_order(&self, id: AttachId, out: &mut Vec<AttachId>) {
+    fn collect_post_order(
+        &self,
+        id: AttachId,
+        out: &mut Vec<AttachId>,
+        seen: &mut Vec<AttachId>,
+    ) {
+        if seen.contains(&id) {
+            return;
+        }
         let Some(node) = self.node(id) else { return };
+        seen.push(id);
         let children = node.children.clone();
         for child in children {
-            self.collect_post_order(child, out);
+            self.collect_post_order(child, out, seen);
         }
         out.push(id);
     }
@@ -264,6 +296,7 @@ impl AttachmentTree {
         ort: Ort,
         from_defaults: bool,
     ) -> AttachId {
+        self.touch();
         let id = self.alloc_id();
         let section = section.to_ascii_lowercase();
         let socket = socket.to_ascii_lowercase();
@@ -291,8 +324,10 @@ impl AttachmentTree {
             return Vec::new();
         };
         let parent = node.parent;
+        self.touch();
         let mut order: Vec<AttachId> = Vec::new();
-        self.collect_post_order(id, &mut order);
+        let mut seen: Vec<AttachId> = Vec::new();
+        self.collect_post_order(id, &mut order, &mut seen);
         if let Some(parent) = parent {
             if let Some(pnode) = self.nodes.iter_mut().find(|n| n.id == parent) {
                 pnode.children.retain(|c| *c != id);

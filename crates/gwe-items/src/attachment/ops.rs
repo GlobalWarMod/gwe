@@ -172,6 +172,14 @@ pub fn auto_select_slot(
 /// Execute a plan produced by `can_attach` / `auto_select_slot`: detach the
 /// replaced node (with its children), detach the evicted conflicting
 /// subtrees, then insert the new node.
+///
+/// The plan is validated again before touching the tree: it must belong to
+/// this weapon and to the current tree generation
+/// ([`AttachPlan::revision`]), the socket/addon restrictions are re-checked
+/// and the socket occupancy must still match the plan (`plan.replace`). A
+/// stale plan — e.g. the same `auto_select_slot` result applied twice — is
+/// rejected with [`AttachReject::StalePlan`] / [`AttachReject::Occupied`] and
+/// nothing changes.
 pub fn attach(
     regs: &AttachmentRegistries,
     weapon: &str,
@@ -183,16 +191,64 @@ pub fn attach(
             section: weapon.to_ascii_lowercase(),
         });
     }
-    if regs.attachment(&plan.section).is_none() {
+    let weapon_key = weapon.trim().to_ascii_lowercase();
+    if plan.weapon != weapon_key {
+        return Err(AttachReject::WeaponMismatch {
+            weapon: weapon_key,
+            plan_weapon: plan.weapon.clone(),
+        });
+    }
+    let Some(addon) = regs.attachment(&plan.section) else {
         return Err(AttachReject::UnknownSection {
             section: plan.section.clone(),
         });
+    };
+    let tree_revision = tree.revision();
+    if plan.revision != tree_revision {
+        return Err(AttachReject::StalePlan {
+            plan_revision: plan.revision,
+            tree_revision,
+        });
     }
     check_ort(regs, &plan.section, plan.ort)?;
-    if resolve_socket_def(regs, weapon, tree, &plan.path).is_none() {
+    let Some(socket) = resolve_socket_def(regs, weapon, tree, &plan.path) else {
         return Err(AttachReject::UnknownSocket {
             path: plan.path.clone(),
         });
+    };
+    // Re-check the restrictions against the current registries: addon and
+    // weapon definitions can be overridden between planning and applying.
+    if !regs.accepts(&socket.mount, &addon.mount) {
+        return Err(AttachReject::MountMismatch {
+            path: plan.path.clone(),
+            socket_mount: socket.mount,
+            addon_mount: addon.mount.clone(),
+        });
+    }
+    if !socket.allows(&addon.section) {
+        return Err(AttachReject::NotInWhitelist {
+            path: plan.path.clone(),
+            section: addon.section.clone(),
+        });
+    }
+    if let Some(parent) = plan.path.parent {
+        if tree.node(parent).is_none() {
+            return Err(AttachReject::UnknownSocket {
+                path: plan.path.clone(),
+            });
+        }
+    }
+    // Expected occupancy: the plan recorded the node it replaces (or none).
+    match (occupant(tree, &plan.path).map(|n| n.id), plan.replace) {
+        (Some(by), Some(expected)) if by == expected => {}
+        (Some(by), _) => {
+            return Err(AttachReject::Occupied {
+                path: plan.path.clone(),
+                by,
+            })
+        }
+        (None, Some(expected)) => return Err(AttachReject::UnknownNode { id: expected }),
+        (None, None) => {}
     }
     let mut detached: Vec<AttachedItem> = Vec::new();
     let replaced = plan.replace.filter(|id| tree.node(*id).is_some());
@@ -206,13 +262,6 @@ pub fn attach(
         }
         evicted.push(*id);
         detached.extend(tree.remove_subtree(*id));
-    }
-    if let Some(parent) = plan.path.parent {
-        if tree.node(parent).is_none() {
-            return Err(AttachReject::UnknownSocket {
-                path: plan.path.clone(),
-            });
-        }
     }
     let node = tree.push_node(&plan.section, plan.path.parent, &plan.path.socket, plan.ort, false);
     Ok(AttachOutcome {
