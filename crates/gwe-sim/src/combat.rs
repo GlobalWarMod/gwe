@@ -954,22 +954,30 @@ impl WorldSim {
 
     /// Combat replacement of the synthetic sensor slice: updates only `N_DIST`.
     pub(crate) fn combat_sensors_distance(&mut self) {
-        for i in 0..self.agents.len() {
-            if !self.agents[i].combat.alive {
-                continue;
+        let (agents, world) = (&self.agents, &self.world);
+        let sample = |base: usize, brains: &mut [AgentBrain]| {
+            for (k, brain) in brains.iter_mut().enumerate() {
+                let a = &agents[base + k];
+                if !a.combat.alive {
+                    continue;
+                }
+                let Some(position) = world.get::<Position>(a.entity) else {
+                    continue;
+                };
+                let dx = a.point.x - position.0.x;
+                let dz = a.point.z - position.0.z;
+                brain.ws.set_num(npc::N_DIST, (dx * dx + dz * dz).sqrt());
             }
-            let entity = self.agents[i].entity;
-            let Some(position) = self.world.get::<Position>(entity) else {
-                continue;
-            };
-            let pos = position.0;
-            let point = self.agents[i].point;
-            let dx = point.x - pos.x;
-            let dz = point.z - pos.z;
-            let dist = (dx * dx + dz * dz).sqrt();
-            if let Some(brain) = self.brains.brain_mut(i) {
-                brain.ws.set_num(npc::N_DIST, dist);
-            }
+        };
+        let n = agents.len().min(self.brains.len());
+        let brains = &mut self.brains.brains_mut()[..n];
+        if crowd_parallel(n) {
+            brains.par_chunks_mut(CROWD_CHUNK).enumerate().for_each(|(chunk, b)| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/distance");
+                sample(chunk * CROWD_CHUNK, b);
+            });
+        } else {
+            sample(0, brains);
         }
     }
 
@@ -1088,14 +1096,24 @@ impl WorldSim {
     fn combat_prepare_scan(&mut self) {
         let _z = gwe_profiler::zone!("combat/prepare_scan");
         let n = self.agents.len();
-        for i in 0..n {
-            let pos = self
-                .world
-                .get::<Position>(self.agents[i].entity)
-                .map(|p| Vec3::new(p.0.x, p.0.y, p.0.z))
-                .unwrap_or(Vec3::ZERO);
-            self.combat.pos[i] = pos;
-            self.combat.scan_alive[i] = self.agents[i].combat.alive as u8;
+        let (agents, world) = (&self.agents, &self.world);
+        let gather = |base: usize, pos: &mut [Vec3], alive: &mut [u8]| {
+            for (k, (p, live)) in pos.iter_mut().zip(alive).enumerate() {
+                let agent = &agents[base + k];
+                *p = Self::combat_position(world, agent.entity);
+                *live = agent.combat.alive as u8;
+            }
+        };
+        let positions = &mut self.combat.pos[..n];
+        let alive = &mut self.combat.scan_alive[..n];
+        if crowd_parallel(n) {
+            positions.par_chunks_mut(CROWD_CHUNK).zip(alive.par_chunks_mut(CROWD_CHUNK))
+                .enumerate().for_each(|(chunk, (p, live))| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/scan");
+                    gather(chunk * CROWD_CHUNK, p, live);
+                });
+        } else {
+            gather(0, positions, alive);
         }
     }
 
@@ -1377,13 +1395,15 @@ impl WorldSim {
         let facts_zone = gwe_profiler::zone!("combat/facts");
         // 1) cheap per-tick fact sync: hp, heal trigger (F_LOW_HP).
         let threshold = self.combat.heal_threshold;
-        for i in 0..n {
-            if self.combat.scan_alive[i] == 0 {
-                continue;
-            }
-            let hp = self.combat_hp(i);
-            let healing = self.combat_is_healing(i);
-            if let Some(brain) = self.brains.brain_mut(i) {
+        let (agents, world, alive) = (&self.agents, &self.world, &self.combat.scan_alive);
+        let refresh = |base: usize, brains: &mut [AgentBrain]| {
+            for (k, brain) in brains.iter_mut().enumerate() {
+                let i = base + k;
+                if alive[i] == 0 {
+                    continue;
+                }
+                let hp = world.get::<Agent>(agents[i].entity).map_or(0.0, |a| a.hp);
+                let healing = !brain.dirty && brain.has_plan() && brain.current_action() == Some(npc::ACT_HEAL);
                 if !healing {
                     brain.ws.set_num(npc::N_HP, hp);
                 }
@@ -1400,8 +1420,17 @@ impl WorldSim {
                     brain.ws.clear_fact(npc::F_LOW_HP);
                 }
             }
+        };
+        let count = n.min(self.brains.len());
+        let brains = &mut self.brains.brains_mut()[..count];
+        if crowd_parallel(count) {
+            brains.par_chunks_mut(CROWD_CHUNK).enumerate().for_each(|(chunk, b)| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/facts");
+                refresh(chunk * CROWD_CHUNK, b);
+            });
+        } else {
+            refresh(0, brains);
         }
-
         drop(facts_zone);
         let sense_zone = gwe_profiler::zone!("combat/search");
         // 2) staggered sensing (plan 58, C2): queue the current target for a

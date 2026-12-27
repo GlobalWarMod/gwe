@@ -232,6 +232,12 @@ const SENSOR_STRIDE: usize = 32;
 const SENSOR_CHUNK: usize = 256;
 /// Agents per rayon chunk of the parallel movement-request phase.
 const STEER_CHUNK: usize = 256;
+const CROWD_MIN: usize = 8192;
+const CROWD_CHUNK: usize = 512;
+
+fn crowd_parallel(n: usize) -> bool {
+    n >= CROWD_MIN && rayon::current_num_threads() > 1
+}
 /// Chance that a sensor candidate spots an enemy.
 const ALERT_CHANCE: f32 = 0.03;
 /// Chance that a sensor candidate takes a wound.
@@ -2187,7 +2193,8 @@ impl WorldSim {
             requests: Vec::new(),
             parallel_combat_moves: match std::env::var("GWE_MT_COMBAT_MOVES").as_deref() {
                 Ok("parallel") => true,
-                Ok("serial") | Err(std::env::VarError::NotPresent) => false,
+                Ok("serial") => false,
+                Err(std::env::VarError::NotPresent) => config.agents >= CROWD_MIN,
                 _ => {
                     eprintln!("Invalid GWE_MT_COMBAT_MOVES (parallel, serial), using serial");
                     false
@@ -2894,7 +2901,7 @@ impl WorldSim {
         let _z = gwe_profiler::zone!("sim/workload/after");
         let mut plan = PlanTick::default();
         for i in 0..self.agents.len() {
-            if self.agents[i].removed || !self.dirty_before.get(i) {
+            if !self.dirty_before.get(i) || self.agents[i].removed {
                 continue;
             }
             let (dirty, has_plan, goal) = match self.brains.brain(i) {
@@ -2948,9 +2955,8 @@ impl WorldSim {
 
     /// Builds the per-tick workload snapshot from the state after the commit
     /// phase (plan 53, M3; plan 62 M2: real planning participants, external
-    /// plans, eligible denominator and live-only `planned_ever`). One pass
-    /// over the agent slots, no allocation: the `(id, generation)` dedup uses
-    /// the reusable stamp arrays.
+    /// plans, eligible denominator and live-only `planned_ever`). Normal slots
+    /// use a single reduction, with a stamp fallback for remapped IDs.
     fn workload_sample(&mut self, tick: u64, plan: PlanTick, nav_processed: u64) -> Workload {
         let _z = gwe_profiler::zone!("sim/workload/sample");
         let mut w = Workload {
@@ -2972,85 +2978,130 @@ impl WorldSim {
             ecs_writes: self.phys_tick.ecs_writes,
             ..Workload::default()
         };
-        self.workload_stamp = self.workload_stamp.wrapping_add(1);
-        if self.workload_stamp == 0 {
-            for slot in &mut self.seen_stamp {
-                *slot = 0;
-            }
-            self.workload_stamp = 1;
-        }
-        let stamp = self.workload_stamp;
         let alife_on = self.alife.is_some();
-        for i in 0..self.agents.len() {
-            let agent = &mut self.agents[i];
-            if agent.removed {
-                continue;
-            }
-            // Identity `(id, generation)`: the stamp table counts every pair once.
-            let id = agent.id as usize;
-            let generation = agent.generation;
-            let seen = self.seen_stamp.get(id).copied() == Some(stamp)
-                && self.seen_generation.get(id).copied() == Some(generation);
-            if !seen {
-                if let Some(slot) = self.seen_stamp.get_mut(id) {
-                    *slot = stamp;
+        let (world, physics, brains, planned_once) =
+            (&self.world, &self.physics, &self.brains, &self.planned_once);
+        // Each job owns its navigation age updates. Dense IDs are unique by
+        // construction. Restored/non-canonical IDs use the original stamp pass.
+        let sample = |base: usize, agents: &mut [AgentSim]| {
+            let mut dense = true;
+            let mut w = Workload::default();
+            for (offset, agent) in agents.iter_mut().enumerate() {
+                if agent.removed {
+                    continue;
                 }
-                if let Some(slot) = self.seen_generation.get_mut(id) {
-                    *slot = generation;
+                let i = base + offset;
+                dense &= agent.id as usize == i;
+                w.agents_total += 1;
+                let entity = agent.entity;
+                let hp = world.get::<Agent>(entity).map(|a| a.hp);
+                let alive = matches!(hp, Some(hp) if hp > 0.0) && agent.combat.alive;
+                if alive {
+                    w.agents_alive += 1;
                 }
-                w.unique_agents += 1;
-            }
-            w.agents_total += 1;
-            let entity = agent.entity;
-            let hp = self.world.get::<Agent>(entity).map(|a| a.hp);
-            let alive = matches!(hp, Some(hp) if hp > 0.0) && agent.combat.alive;
-            if alive {
-                w.agents_alive += 1;
-            }
-            if self.physics.character_position(agent.character).is_some() {
-                w.active_bodies += 1;
-            }
-            let online = !alife_on || agent.squad.is_some();
-            if online {
-                w.agents_online += 1;
-            }
-            let (has_plan, goal, dirty, offline) = match self.brains.brain(i) {
-                Some(brain) => (
-                    brain.has_plan(),
-                    brain.goal,
-                    brain.dirty,
-                    matches!(self.brains.tier(i), Some(Tier::Offline)),
-                ),
-                None => (false, None, false, true),
-            };
-            let planned = self.planned_once.get(i);
-            if alive && planned {
-                w.planned_ever += 1;
-            }
-            if has_plan {
-                w.with_plan += 1;
-            }
-            let goal_plan = has_plan || goal.is_some();
-            let external = goal_plan && !planned;
-            if alive && external {
-                w.plan_external += 1;
-            }
-            if alive && online && !offline && !external && (dirty || goal_plan) {
-                w.plan_eligible += 1;
-            }
-            if agent.combat.target.is_some() || goal == Some(npc::GOAL_COMBAT) {
-                w.in_combat += 1;
-            }
-            if agent.nav_pending {
-                w.nav_waiting += 1;
-                if agent.nav_queued_tick == u64::MAX {
-                    agent.nav_queued_tick = tick;
+                if physics.character_position(agent.character).is_some() {
+                    w.active_bodies += 1;
                 }
-                w.nav_pending_age_max = w
-                    .nav_pending_age_max
-                    .max(tick.saturating_sub(agent.nav_queued_tick));
-            } else {
-                agent.nav_queued_tick = u64::MAX;
+                let online = !alife_on || agent.squad.is_some();
+                if online {
+                    w.agents_online += 1;
+                }
+                let (has_plan, goal, dirty, offline) = match brains.brain(i) {
+                    Some(brain) => (
+                        brain.has_plan(),
+                        brain.goal,
+                        brain.dirty,
+                        matches!(brains.tier(i), Some(Tier::Offline)),
+                    ),
+                    None => (false, None, false, true),
+                };
+                let planned = planned_once.get(i);
+                if alive && planned {
+                    w.planned_ever += 1;
+                }
+                if has_plan {
+                    w.with_plan += 1;
+                }
+                let goal_plan = has_plan || goal.is_some();
+                let external = goal_plan && !planned;
+                if alive && external {
+                    w.plan_external += 1;
+                }
+                if alive && online && !offline && !external && (dirty || goal_plan) {
+                    w.plan_eligible += 1;
+                }
+                if agent.combat.target.is_some() || goal == Some(npc::GOAL_COMBAT) {
+                    w.in_combat += 1;
+                }
+                if agent.nav_pending {
+                    w.nav_waiting += 1;
+                    if agent.nav_queued_tick == u64::MAX {
+                        agent.nav_queued_tick = tick;
+                    }
+                    w.nav_pending_age_max = w
+                        .nav_pending_age_max
+                        .max(tick.saturating_sub(agent.nav_queued_tick));
+                } else {
+                    agent.nav_queued_tick = u64::MAX;
+                }
+            }
+            (w, dense)
+        };
+        fn combine((mut a, x): (Workload, bool), (b, y): (Workload, bool)) -> (Workload, bool) {
+            a.agents_total += b.agents_total;
+            a.agents_alive += b.agents_alive;
+            a.agents_online += b.agents_online;
+            a.active_bodies += b.active_bodies;
+            a.planned_ever += b.planned_ever;
+            a.with_plan += b.with_plan;
+            a.plan_external += b.plan_external;
+            a.plan_eligible += b.plan_eligible;
+            a.in_combat += b.in_combat;
+            a.nav_waiting += b.nav_waiting;
+            a.nav_pending_age_max = a.nav_pending_age_max.max(b.nav_pending_age_max);
+            (a, x && y)
+        }
+        let totals = if crowd_parallel(self.agents.len()) {
+            self.agents.par_chunks_mut(CROWD_CHUNK).enumerate()
+                .map(|(chunk, agents)| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/workload");
+                    sample(chunk * CROWD_CHUNK, agents)
+                })
+                .reduce(|| (Workload::default(), true), combine)
+        } else {
+            sample(0, &mut self.agents)
+        };
+        let dense = totals.1;
+        w = combine((w, true), totals).0;
+        if dense {
+            w.unique_agents = w.agents_total;
+        } else {
+            self.workload_stamp = self.workload_stamp.wrapping_add(1);
+            if self.workload_stamp == 0 {
+                for slot in &mut self.seen_stamp {
+                    *slot = 0;
+                }
+                self.workload_stamp = 1;
+            }
+            let stamp = self.workload_stamp;
+            for agent in &self.agents {
+                if agent.removed {
+                    continue;
+                }
+                // Identity `(id, generation)`: the stamp table counts every pair once.
+                let id = agent.id as usize;
+                let generation = agent.generation;
+                let seen = self.seen_stamp.get(id).copied() == Some(stamp)
+                    && self.seen_generation.get(id).copied() == Some(generation);
+                if !seen {
+                    if let Some(slot) = self.seen_stamp.get_mut(id) {
+                        *slot = stamp;
+                    }
+                    if let Some(slot) = self.seen_generation.get_mut(id) {
+                        *slot = generation;
+                    }
+                    w.unique_agents += 1;
+                }
             }
         }
         w
