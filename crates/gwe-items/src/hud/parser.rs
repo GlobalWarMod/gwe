@@ -585,15 +585,16 @@ fn parse_profile(
             let visual = opt_path(store.get(name, "visual"));
             profile.monolithic = item_visual.is_none() && visual.is_some();
             let motion = |key, legacy_key| {
-                store.get(name, key)
-                    .or_else(|| store.get(name, legacy_key))
-                    .and_then(|alias| alias.split(',').next())
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_ascii_lowercase)
+                let mut alias = store.get(name, key).or_else(|| store.get(name, legacy_key))?.split(',');
+                let clip = alias.next()?.trim();
+                let speed = alias.nth(1).and_then(|raw| parse_f32(raw.trim()))
+                    .filter(|speed| *speed > 0.0).unwrap_or(1.0);
+                (!clip.is_empty()).then(|| (clip.to_ascii_lowercase(), speed))
             };
-            profile.idle_motion = motion("anm_idle", "anim_idle");
-            profile.aim_idle_motion = motion("anm_idle_aim", "anim_idle_aim");
+            profile.idle_motion = motion("anm_idle", "anim_idle").map(|(clip, _)| clip);
+            profile.aim_idle_motion = motion("anm_idle_aim", "anim_idle_aim").map(|(clip, _)| clip);
+            profile.moving_motion = motion("anm_idle_moving", "anim_idle_moving");
+            profile.sprint_motion = motion("anm_idle_sprint", "anim_idle_sprint");
             profile.visual = item_visual.or(visual);
             profile.visual_left = opt_path(store.get(name, "visual_left"));
         }

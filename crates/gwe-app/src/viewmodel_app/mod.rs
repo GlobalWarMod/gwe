@@ -90,6 +90,7 @@ pub mod model;
 pub mod offhand;
 pub mod profile;
 mod hands;
+pub(crate) use hands::GripMovement;
 #[cfg(test)]
 mod tests;
 
@@ -602,7 +603,7 @@ impl ViewModelApp {
     /// `Renderer::frame`. `aiming` is the `Aim` action (or `--viewmodel-aim`);
     /// `dt` drives the hip↔aim blend (ignored by the forced aim mode, which
     /// snaps).
-    pub fn update(&mut self, renderer: &mut Renderer, aiming: bool, dt: f32) {
+    pub fn update(&mut self, renderer: &mut Renderer, aiming: bool, dt: f32, movement: GripMovement) {
         let _z = gwe_profiler::zone!("viewmodel/update");
         self.last_applied = None;
         let Some(cam) = primary_camera(renderer.views()).filter(|_| self.visible) else {
@@ -644,7 +645,7 @@ impl ViewModelApp {
         }
         self.last_applied = Some(model);
         if let Some(hands) = &mut self.hands {
-            hands.update(renderer, model, weight);
+            hands.update(renderer, model, weight, movement, dt);
         }
     }
 

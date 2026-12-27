@@ -1,18 +1,40 @@
 use glam::{Mat4, Vec3};
-use gwe_anim::{AnimationClip, LocalPose, Skeleton, blend, sample_clip};
+use gwe_anim::{
+    blend, sample_clip, sample_clip_into, AnimationClip, LocalPose, Skeleton, TimeWrap,
+};
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::omf::OmfFile;
 use gwe_items::hud::HudOffset;
 use gwe_render::{HudLayer, Renderer, SkinnedInstance};
 use gwe_viewmodel::hpb_to_quat;
 
-use super::VIEWMODEL_TINT;
 use super::model::ViewModelModel;
 use super::profile::GripProfile;
+use super::VIEWMODEL_TINT;
 
 const SHARED_HANDS_MOTIONS: &str = "meshes/globalwar_weapons/wpn_hand_animations";
 
-/// Authored idle and ADS grips, sampled once and blended only as aim changes.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GripMovement {
+    pub speed: f32,
+    pub grounded: bool,
+    pub sprint: bool,
+}
+
+impl GripMovement {
+    pub(crate) fn from_player(player: &crate::player::PlayerSystem, sprint: bool) -> Self {
+        let player = &player.controller.player;
+        Self {
+            speed: player.horizontal_velocity.length(),
+            grounded: player.grounded,
+            sprint,
+        }
+    }
+}
+
+const GAIT_BLEND_SECONDS: f32 = 0.13;
+
+/// Authored idle, ADS and moving grips attached to the weapon's final pose.
 pub(super) struct HandsGrip {
     model: ViewModelModel,
     item_to_hands: Mat4,
@@ -21,6 +43,13 @@ pub(super) struct HandsGrip {
     hip: LocalPose,
     aim: Option<LocalPose>,
     pose: LocalPose,
+    moving: Option<AnimationClip>,
+    sprint: Option<AnimationClip>,
+    gait_pose: LocalPose,
+    sprint_pose: LocalPose,
+    gait_phase: f32,
+    gait_weight: f32,
+    sprint_weight: f32,
     weight: f32,
     uploaded: bool,
 }
@@ -33,55 +62,32 @@ impl HandsGrip {
             .skeleton
             .find_bone(&profile.anchor)
             .ok_or_else(|| format!("hands anchor '{}' missing", profile.anchor))?;
-        let paths = motion_paths(&root, &model.motion_refs);
-        let mut hip = None;
-        let mut aim = None;
-        for path in paths {
-            let Ok(bytes) = root.read(&path) else {
-                continue;
-            };
-            let contains = |name: &str| {
-                !name.is_empty()
-                    && bytes
-                        .windows(name.len())
-                        .any(|part| part.eq_ignore_ascii_case(name.as_bytes()))
-            };
-            let hip_name = hip
-                .is_none()
-                .then_some(profile.idle_motion.as_str())
-                .filter(|name| contains(name));
-            let aim_name = profile
+        let motions = [
+            Some((profile.idle_motion.as_str(), 1.0, "idle")),
+            profile
                 .aim_idle_motion
                 .as_deref()
-                .filter(|name| aim.is_none() && contains(name));
-            if hip_name.is_none() && aim_name.is_none() {
-                continue;
-            }
-            let Ok(bank) = OmfFile::parse(&bytes) else {
-                continue;
-            };
-            if let Some(name) = hip_name {
-                hip = sample_grip(&bank, &model.skeleton, bone, name);
-                if hip.is_some() {
-                    log::info!("hands grip: loaded idle '{name}' from '{path}'");
-                }
-            }
-            if let Some(name) = aim_name {
-                aim = sample_grip(&bank, &model.skeleton, bone, name);
-                if aim.is_some() {
-                    log::info!("hands grip: loaded aim '{name}' from '{path}'");
-                }
-            }
-            if hip.is_some() && (aim.is_some() || profile.aim_idle_motion.is_none()) {
-                break;
-            }
-        }
+                .map(|name| (name, 1.0, "aim")),
+            profile
+                .moving_motion
+                .as_ref()
+                .map(|(name, speed)| (name.as_str(), *speed, "moving")),
+            profile
+                .sprint_motion
+                .as_ref()
+                .map(|(name, speed)| (name.as_str(), *speed, "sprint")),
+        ];
+        let [hip, aim, moving, sprint] = load_clips(&root, &model, bone, motions);
         let hip = hip.ok_or_else(|| {
             format!(
                 "hands idle '{}' unavailable for '{}'",
                 profile.idle_motion, profile.hands_visual
             )
         })?;
+        let hip = sample_clip(&model.skeleton, &hip, 0.0);
+        let aim = aim
+            .as_ref()
+            .map(|clip| sample_clip(&model.skeleton, clip, 0.0));
         model.apply_skin_pose(&hip)?;
         let item_to_hands = inverse_attachment(model.global_bone(bone), profile.item_attach)
             .ok_or("invalid hands attachment transform")?;
@@ -91,6 +97,13 @@ impl HandsGrip {
             item_attach: profile.item_attach,
             anchor: bone,
             pose: hip.clone(),
+            gait_pose: hip.clone(),
+            sprint_pose: hip.clone(),
+            moving,
+            sprint,
+            gait_phase: 0.0,
+            gait_weight: 0.0,
+            sprint_weight: 0.0,
             hip,
             aim,
             weight: 0.0,
@@ -118,11 +131,18 @@ impl HandsGrip {
         }
     }
 
-    pub(super) fn update(&mut self, renderer: &mut Renderer, weapon_world: Mat4, weight: f32) {
+    pub(super) fn update(
+        &mut self,
+        renderer: &mut Renderer,
+        weapon_world: Mat4,
+        weight: f32,
+        movement: GripMovement,
+        dt: f32,
+    ) {
         if !self.uploaded {
             return;
         }
-        let result = self.apply_aim_weight(weight).and_then(|()| {
+        let result = self.apply_frame(weight, movement, dt).and_then(|()| {
             let instance = SkinnedInstance {
                 model: weapon_world * self.item_to_hands,
                 tint: VIEWMODEL_TINT,
@@ -139,22 +159,159 @@ impl HandsGrip {
         }
     }
 
-    fn apply_aim_weight(&mut self, weight: f32) -> Result<(), String> {
-        let Some(aim) = self.aim.as_ref().filter(|_| self.weight != weight) else {
-            return Ok(());
+    fn apply_frame(&mut self, weight: f32, movement: GripMovement, dt: f32) -> Result<(), String> {
+        let aim_weight = if self.aim.is_some() { weight } else { 0.0 };
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.05)
+        } else {
+            0.0
         };
+        let speed = if movement.speed.is_finite() {
+            movement.speed.max(0.0)
+        } else {
+            0.0
+        };
+        let sprinting = movement.sprint && self.sprint.is_some();
+        let target = if movement.grounded && (self.moving.is_some() || sprinting) {
+            ((speed - 0.15) / 0.85).clamp(0.0, 1.0) * (1.0 - weight * 0.8)
+        } else {
+            0.0
+        };
+        let previous_gait = self.gait_weight;
+        let step = dt / GAIT_BLEND_SECONDS;
+        self.gait_weight = approach(self.gait_weight, target, step);
+        if self.weight == aim_weight && previous_gait == 0.0 && self.gait_weight == 0.0 {
+            return Ok(());
+        }
+        if dt == 0.0 && self.weight == aim_weight {
+            return Ok(());
+        }
         self.pose.bones.copy_from_slice(&self.hip.bones);
-        blend(&mut self.pose, aim, weight);
+        if let Some(aim) = &self.aim {
+            blend(&mut self.pose, aim, aim_weight);
+        }
+        if self.gait_weight > 0.0 {
+            if previous_gait == 0.0 {
+                log::info!("hands movement: playing an authored locomotion clip");
+                self.sprint_weight = f32::from(sprinting);
+            }
+            self.sprint_weight = approach(self.sprint_weight, f32::from(sprinting), step);
+            self.apply_gait(movement.grounded, speed, dt);
+            blend(&mut self.pose, &self.gait_pose, self.gait_weight);
+        }
         self.model.apply_skin_pose(&self.pose)?;
         self.item_to_hands =
             inverse_attachment(self.model.global_bone(self.anchor), self.item_attach)
                 .ok_or("invalid hands attachment transform")?;
-        self.weight = weight;
+        self.weight = aim_weight;
         Ok(())
+    }
+
+    fn apply_gait(&mut self, grounded: bool, speed: f32, dt: f32) {
+        let walk = self
+            .moving
+            .as_ref()
+            .or(self.sprint.as_ref())
+            .expect("gait has a clip");
+        let sprint = self.sprint.as_ref().unwrap_or(walk);
+        let rate = |clip: &AnimationClip, nominal_speed: f32| {
+            (speed / nominal_speed).clamp(0.35, 2.0) * clip.speed / clip.duration.max(1.0 / 30.0)
+        };
+        if grounded {
+            let walk_rate = rate(walk, 4.0);
+            let sprint_rate = rate(sprint, 8.5);
+            self.gait_phase = (self.gait_phase
+                + dt * (walk_rate + (sprint_rate - walk_rate) * self.sprint_weight))
+                .rem_euclid(1.0);
+        }
+        let first = if self.sprint_weight >= 1.0 {
+            sprint
+        } else {
+            walk
+        };
+        sample_clip_into(
+            &self.model.skeleton,
+            first,
+            self.gait_phase * first.duration,
+            TimeWrap::Loop,
+            &mut self.gait_pose,
+        );
+        if self.sprint_weight > 0.0 && self.sprint_weight < 1.0 && !std::ptr::eq(walk, sprint) {
+            sample_clip_into(
+                &self.model.skeleton,
+                sprint,
+                self.gait_phase * sprint.duration,
+                TimeWrap::Loop,
+                &mut self.sprint_pose,
+            );
+            blend(&mut self.gait_pose, &self.sprint_pose, self.sprint_weight);
+        }
     }
 }
 
-fn sample_grip(bank: &OmfFile, skeleton: &Skeleton, bone: usize, alias: &str) -> Option<LocalPose> {
+fn approach(current: f32, target: f32, step: f32) -> f32 {
+    if (target - current).abs() <= step {
+        target
+    } else {
+        current + (target - current).signum() * step
+    }
+}
+
+fn load_clips(
+    root: &AssetRoot,
+    model: &ViewModelModel,
+    anchor: usize,
+    motions: [Option<(&str, f32, &str)>; 4],
+) -> [Option<AnimationClip>; 4] {
+    let mut clips: [Option<AnimationClip>; 4] = std::array::from_fn(|_| None);
+    for path in motion_paths(root, &model.motion_refs) {
+        let Ok(bytes) = root.read(&path) else {
+            continue;
+        };
+        let needed = std::array::from_fn::<_, 4, _>(|i| {
+            clips[i].is_none()
+                && motions[i].is_some_and(|(name, _, _)| {
+                    !name.is_empty()
+                        && bytes
+                            .windows(name.len())
+                            .any(|part| part.eq_ignore_ascii_case(name.as_bytes()))
+                })
+        });
+        if !needed.iter().any(|&needed| needed) {
+            continue;
+        }
+        let Ok(bank) = OmfFile::parse(&bytes) else {
+            continue;
+        };
+        for (i, motion) in motions.iter().enumerate() {
+            if !needed[i] {
+                continue;
+            }
+            if let Some((name, speed, state)) = *motion {
+                clips[i] = load_clip(&bank, &model.skeleton, anchor, name).map(|clip| {
+                    let rate = (clip.speed * speed).clamp(0.1, 4.0);
+                    log::info!("hands grip: loaded {state} '{name}' from '{path}'");
+                    clip.with_speed(rate)
+                });
+            }
+        }
+        if clips
+            .iter()
+            .zip(motions)
+            .all(|(clip, motion)| clip.is_some() || motion.is_none())
+        {
+            break;
+        }
+    }
+    clips
+}
+
+fn load_clip(
+    bank: &OmfFile,
+    skeleton: &Skeleton,
+    bone: usize,
+    alias: &str,
+) -> Option<AnimationClip> {
     let motions = &bank.motions.as_ref()?.motions;
     let find = |name: &str| motions.iter().find(|m| m.name.eq_ignore_ascii_case(name));
     let motion = find(alias).or_else(|| (1..=8).find_map(|i| find(&format!("{alias}{i}"))))?;
@@ -166,7 +323,7 @@ fn sample_grip(bank: &OmfFile, skeleton: &Skeleton, bone: usize, alias: &str) ->
         AnimationClip::from_motion_chunk_with_params(motion, bank.smparams.as_ref(), &skeleton)
             .ok()?;
     clip.track(bone)?;
-    Some(sample_clip(&skeleton, &clip, 0.0))
+    Some(clip)
 }
 
 fn motion_paths(root: &AssetRoot, refs: &[String]) -> Vec<String> {
@@ -209,7 +366,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ak74_grip_tracks_the_item_through_the_ads_blend() {
+    fn ak74_grip_tracks_the_item_during_aiming_and_locomotion() {
         let root = std::path::Path::new("D:/Games/GlobalWarRust");
         if !root.join("gamedata/meshes").is_dir() {
             return;
@@ -223,6 +380,9 @@ mod tests {
             },
         );
         let profile = profiles.grip.expect("AK-74 separate hands profile");
+        let (moving_clip, scale) = profile.moving_motion.as_ref().expect("AK-74 moving alias");
+        assert_eq!(moving_clip, "ak74_eft_ins_idle_moving");
+        assert_eq!(*scale, 0.9, "honor the hands speed in the HUD alias");
         let mut hands = HandsGrip::load(root.to_str().unwrap(), &profile).expect("AK-74 grip");
         assert!(hands.aim.is_some(), "ADS clip must be available");
         let hip = hands.model.palette.clone();
@@ -233,16 +393,71 @@ mod tests {
         let weapon = Mat4::from_translation(Vec3::new(0.1, 0.06, -0.5));
         for weight in [0.0, 0.25, 0.5, 1.0, 0.5, 0.0] {
             hands
-                .apply_aim_weight(weight)
+                .apply_frame(weight, GripMovement::default(), 0.0)
                 .expect("valid interpolated pose");
             let hand_world = weapon * hands.item_to_hands;
-            assert!(
-                (hand_world * hands.model.global_bone(hands.anchor) * item)
-                    .abs_diff_eq(weapon, 1e-5)
-            );
+            assert!((hand_world * hands.model.global_bone(hands.anchor) * item)
+                .abs_diff_eq(weapon, 1e-5));
             assert!(hands.model.palette.iter().all(|bone| bone.is_finite()));
         }
         assert_eq!(hands.model.palette, hip);
+
+        assert!(hands.moving.is_some(), "moving clip must be available");
+        assert!(hands.sprint.is_some(), "sprint clip must be available");
+        let run = GripMovement {
+            speed: 4.4,
+            grounded: true,
+            sprint: false,
+        };
+        for _ in 0..10 {
+            hands.apply_frame(0.0, run, 1.0 / 60.0).unwrap();
+        }
+        let phase = hands.gait_phase;
+        let running = hands.model.palette.clone();
+        assert_eq!(hands.gait_weight, 1.0);
+        assert_ne!(running, hip);
+        hands.apply_frame(0.0, run, 0.0).unwrap();
+        assert_eq!(hands.gait_phase, phase, "pause freezes the clip");
+        assert_eq!(hands.model.palette, running);
+
+        // A sprint changes the clip without resetting the normalized phase.
+        let sprint = GripMovement {
+            speed: 8.5,
+            sprint: true,
+            ..run
+        };
+        hands.apply_frame(0.0, sprint, 0.0).unwrap();
+        assert_eq!(hands.gait_phase, phase);
+        for _ in 0..10 {
+            hands.apply_frame(0.0, sprint, 1.0 / 60.0).unwrap();
+            assert!(
+                (weapon * hands.item_to_hands * hands.model.global_bone(hands.anchor) * item)
+                    .abs_diff_eq(weapon, 1e-5)
+            );
+        }
+        assert_eq!(hands.sprint_weight, 1.0);
+        assert_ne!(hands.model.palette, running);
+
+        // Airborne speed does not continue a ground gait.
+        let phase = hands.gait_phase;
+        let air = GripMovement {
+            grounded: false,
+            ..sprint
+        };
+        for _ in 0..10 {
+            hands.apply_frame(0.0, air, 1.0 / 60.0).unwrap();
+        }
+        assert_eq!(hands.gait_phase, phase);
+        assert_eq!(hands.gait_weight, 0.0);
+        assert_eq!(hands.model.palette, hip);
+
+        for _ in 0..10 {
+            hands.apply_frame(1.0, run, 1.0 / 60.0).unwrap();
+        }
+        assert!(
+            (hands.gait_weight - 0.2).abs() < 1e-5,
+            "ADS dampens locomotion"
+        );
     }
 
     #[test]

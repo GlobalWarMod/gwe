@@ -357,6 +357,10 @@ pub struct HudProfileDef {
     pub idle_motion: Option<String>,
     /// Hands clip declared by the weapon HUD's aim idle alias.
     pub aim_idle_motion: Option<String>,
+    /// Moving hands clip and its configured playback scale.
+    pub moving_motion: Option<(String, f32)>,
+    /// Sprinting hands clip and its configured playback scale.
+    pub sprint_motion: Option<(String, f32)>,
     /// Hands `position` (metres).
     pub position: Option<[f32; 3]>,
     /// Hands `orientation`.
@@ -389,6 +393,8 @@ impl HudProfileDef {
             monolithic: false,
             idle_motion: None,
             aim_idle_motion: None,
+            moving_motion: None,
+            sprint_motion: None,
             position: None,
             orientation: None,
             anchors: Vec::new(),

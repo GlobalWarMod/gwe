@@ -3795,7 +3795,11 @@ fn run_headless(
         drop(hud_zone);
         let equip_zone = gwe_profiler::zone!("frame/equipment");
         if let Some(vm) = viewmodel.as_mut() {
-            vm.update(&mut renderer, false, fixed_dt);
+            let movement = player.as_ref().map_or_else(
+                viewmodel_app::GripMovement::default,
+                |player| viewmodel_app::GripMovement::from_player(player, pl_input.sprint),
+            );
+            vm.update(&mut renderer, false, fixed_dt, movement);
             if vm.laser_enabled() {
                 let world = laser_world(sim.as_ref(), player.as_ref());
                 vm.update_laser(&mut renderer, world);
@@ -6548,7 +6552,15 @@ fn run_windowed(
                     if let Some(vm) = st.viewmodel.as_mut() {
                         // Plan 75 M3: no aim behind an open host panel.
                         let aiming = !paused && !controls_blocked && st.input.held(ActionId::Aim);
-                        vm.update(&mut st.renderer, aiming, dt);
+                        let sprint = !paused && !controls_blocked && !cfg.net_auto_move
+                            && st.input.held(ActionId::Sprint) && st.input.held(ActionId::Crouch);
+                        let movement = st.player.as_ref()
+                            .map(|player| viewmodel_app::GripMovement::from_player(player, sprint))
+                            .or_else(|| st.owner.as_ref().and_then(|o| o.frame.body).map(|body| {
+                                viewmodel_app::GripMovement { speed: body.speed, grounded: body.grounded, sprint }
+                            }))
+                            .unwrap_or_default();
+                        vm.update(&mut st.renderer, aiming, if paused { 0.0 } else { dt }, movement);
                         if vm.laser_enabled() {
                             if st.threaded {
                                 owner_input.ray = vm.laser_ray(&mut st.renderer);
