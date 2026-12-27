@@ -451,9 +451,10 @@ fn dedicated_save_and_load_slot_roundtrip() {
         return;
     }
     let slot = format!("gwe-test-ded-snap-{}", std::process::id());
-    let manager = gwe_save::SlotManager::for_appdata(REAL_ROOT);
-    let _ = manager.delete(&slot);
+    let profile = TempProfile::new("int-snap");
+    let manager = profile.slot_manager();
     let mut options = dedicated_options("factory");
+    options.root = profile.path_str();
     options.sim.agents = 8;
     options.sim.no_nav = true;
     options.demo_item = false;

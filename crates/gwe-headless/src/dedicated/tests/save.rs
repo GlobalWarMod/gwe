@@ -10,7 +10,7 @@ use std::time::Duration;
 use gwe_net::{Intent, PlayerState, Tick};
 use gwe_net_session::net_app::intents::ITEM_KEY_BASE;
 use gwe_net_session::net_app::NetSession;
-use gwe_save::{SaveFile, SaveMetadata, Section, SlotManager};
+use gwe_save::{SaveFile, SaveMetadata, Section};
 
 use super::*;
 
@@ -236,9 +236,10 @@ fn dedicated_save_slot_players_items_intents_and_resume_after_load() {
     }
     let level = "factory";
     let slot = unique_slot("players");
-    let manager = SlotManager::for_appdata(REAL_ROOT);
-    let _ = manager.delete(&slot);
+    let profile = TempProfile::new("save-players");
+    let manager = profile.slot_manager();
     let mut options = dedicated_options(level);
+    options.root = profile.path_str();
     options.sim.agents = 16;
     options.sim.no_nav = true;
     options.sim.combat = true;
@@ -442,9 +443,10 @@ fn dedicated_save_load_without_grace_drops_players_but_keeps_items() {
     }
     let level = "factory";
     let slot = unique_slot("nograce");
-    let manager = SlotManager::for_appdata(REAL_ROOT);
-    let _ = manager.delete(&slot);
+    let profile = TempProfile::new("save-nograce");
+    let manager = profile.slot_manager();
     let mut options = dedicated_options(level);
+    options.root = profile.path_str();
     options.sim.agents = 16;
     options.sim.no_nav = true;
     options.demo_item = true;
@@ -572,9 +574,9 @@ fn dedicated_save_load_continuation_is_deterministic() {
         return;
     }
     let slot = unique_slot("det");
-    let manager = SlotManager::for_appdata(REAL_ROOT);
-    let _ = manager.delete(&slot);
+    let profile = TempProfile::new("save-det");
     let mut options = dedicated_options("factory");
+    options.root = profile.path_str();
     options.sim.agents = 8;
     options.sim.no_nav = true;
     options.demo_item = false;
@@ -624,7 +626,6 @@ fn dedicated_save_load_continuation_is_deterministic() {
     }
     let summary2 = second.finish();
     assert_eq!(summary2.sim_tick, ref_tick);
-    let _ = manager.delete(&slot);
 }
 
 #[test]
@@ -633,10 +634,11 @@ fn dedicated_save_load_legacy_unknown_sections_and_corruption() {
         return;
     }
     let slot = unique_slot("compat");
-    let manager = SlotManager::for_appdata(REAL_ROOT);
-    let _ = manager.delete(&slot);
+    let profile = TempProfile::new("save-compat");
+    let manager = profile.slot_manager();
     let mut options = dedicated_options("factory");
     options.sim.agents = 8;
+    options.root = profile.path_str();
     options.sim.no_nav = true;
     options.demo_item = false;
     // Create a base save slot (10 ticks).
@@ -655,7 +657,7 @@ fn dedicated_save_load_legacy_unknown_sections_and_corruption() {
     let world_bytes = file.section_bytes("World").expect("world section").to_vec();
 
     // ---- legacy GWESNAP file by path: world-only load with a warning ----
-    let legacy_dir = std::env::temp_dir().join(format!("gwe-ded-legacy-{}", std::process::id()));
+    let legacy_dir = profile.root().join("legacy");
     std::fs::create_dir_all(&legacy_dir).unwrap();
     let legacy_path = legacy_dir.join("server.snap");
     std::fs::write(&legacy_path, &world_bytes).unwrap();
