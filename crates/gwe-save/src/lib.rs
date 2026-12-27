@@ -83,8 +83,9 @@ pub use container::{
 pub use crc32::crc32;
 pub use error::SaveError;
 pub use io::{
-    IoHooks, IoStats, JobId, JobOutcome, JobStatus, SaveKind, SlotIo, SubmitError, WaitSlotError,
-    CompletionSink, DEFAULT_MAX_PENDING, DEFAULT_MAX_PENDING_BYTES, MAX_RETAINED_OUTCOMES,
+    IoHooks, IoStats, JobId, JobOutcome, JobStatus, SaveKind, ShutdownOutcome, SlotIo,
+    SubmitError, WaitSlotError, CompletionSink, DEFAULT_MAX_JOB_BYTES, DEFAULT_MAX_PENDING,
+    DEFAULT_MAX_PENDING_BYTES, DEFAULT_SHUTDOWN_TIMEOUT_MS, MAX_RETAINED_OUTCOMES,
 };
 pub use lua::{LuaBlock, LuaSection, BLOCK_FORMAT_VERSION, LUA_SECTION_NAME, LUA_SECTION_VERSION};
 pub use slot::{
