@@ -300,7 +300,7 @@ pub fn validate_saved_grace(session: &SavedSession) -> Result<(), String> {
             ));
         }
         if session.grace[..index].iter().any(|other| other.token == entry.token) {
-            return Err(format!("{what}: duplicate resume token {:#018x}", entry.token));
+            return Err(format!("{what}: duplicate resume token"));
         }
         if session.grace[..index].iter().any(|other| other.peer == entry.peer) {
             return Err(format!("{what}: duplicate peer {}", entry.peer.raw()));

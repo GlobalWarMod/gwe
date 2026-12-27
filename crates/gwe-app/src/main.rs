@@ -1879,7 +1879,7 @@ fn start_net_session(
         net_app::NetSession::host(cfg.net_port, cfg.net_max_clients, &cfg.net_name, identity)
     } else {
         let addr = cfg.net_connect.as_deref().unwrap_or("");
-        net_app::NetSession::client(addr, &cfg.net_name, identity)
+        net_app::NetSession::client_resumable(addr, &cfg.net_name, identity)
     }
 }
 
@@ -10243,6 +10243,10 @@ mod tests {
         let mut client = start_net_session(&cfg, None).expect("client session");
         assert_eq!(client.identity(), &identity);
         assert_eq!(client.role(), net_app::NetRole::Client);
+        assert!(
+            client.session_resume_enabled(),
+            "application client path must request resume capability before the first exchange"
+        );
         assert_eq!(client.connect_addr(), addr.as_str());
         client.shutdown();
         host.shutdown();

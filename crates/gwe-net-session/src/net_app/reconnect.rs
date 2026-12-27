@@ -284,16 +284,20 @@ impl NetSession {
     /// grace time is clamped to the current grace window and zero-remaining entries are
     /// dropped. Returns the peer ids that are now held (resumable within the window); an empty
     /// list when the reconnect grace window is disabled (`0` s).
+    ///
+    /// Plan 100A/S1c: the restored reserves obey `max_clients`. A save whose resumable
+    /// hold count does not fit the current client limit is refused before any record is
+    /// installed (no silent deletion of held players, no over-capacity reserve table).
     pub(super) fn host_restore_grace_sessions(
         &mut self,
         saved: Vec<SavedGraceEntry>,
         now: Instant,
-    ) -> Vec<PeerId> {
+    ) -> Result<Vec<PeerId>, String> {
         if self.reconnect.grace.is_zero() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let window_ms = self.reconnect.grace.as_millis() as u64;
-        let mut held = Vec::new();
+        let mut accepted: Vec<SavedGraceEntry> = Vec::new();
         for entry in saved {
             let SavedGraceEntry {
                 token,
@@ -313,36 +317,55 @@ impl NetSession {
                 .grace_entries
                 .iter()
                 .any(|other| other.token == token)
+                || accepted.iter().any(|other| other.token == token)
             {
                 continue;
             }
             // Plan 66 C1: a restored record never shares its peer id with a live client or
             // another held record (the saved player state would be ambiguous).
             if self.host_peer_joined(peer)
-                || self
-                    .reconnect
-                    .grace_entries
-                    .iter()
-                    .any(|other| other.peer == peer)
+                || self.reconnect.grace_entries.iter().any(|other| other.peer == peer)
+                || accepted.iter().any(|other| other.peer == peer)
             {
                 log::warn!(
-                    "net: restored grace token {token:#018x} skipped: peer {} is already in use",
+                    "net: restored grace session skipped: peer {} is already in use",
                     peer.raw()
                 );
                 continue;
             }
-            let generation = self.reconnect.next_generation();
-            self.reconnect.grace_entries.push(GraceEntry {
+            accepted.push(SavedGraceEntry {
                 token,
                 name,
                 peer,
+                remaining_ms,
+            });
+        }
+        let occupied = self
+            .clients
+            .len()
+            .saturating_add(self.reconnect.grace_entries.len());
+        if occupied.saturating_add(accepted.len()) > self.max_clients {
+            return Err(format!(
+                "save holds {} resumable session(s) but this server has max_clients={} ({} slot(s) already in use); refusing to restore more reserves than the client limit (raise max_clients or use a save with fewer held sessions)",
+                accepted.len(),
+                self.max_clients,
+                occupied
+            ));
+        }
+        let mut held = Vec::new();
+        for entry in accepted {
+            let generation = self.reconnect.next_generation();
+            self.reconnect.grace_entries.push(GraceEntry {
+                token: entry.token,
+                name: entry.name,
+                peer: entry.peer,
                 generation,
                 disconnected_at: now,
-                deadline: now + Duration::from_millis(remaining_ms),
+                deadline: now + Duration::from_millis(entry.remaining_ms),
             });
-            held.push(peer);
+            held.push(entry.peer);
         }
-        held
+        Ok(held)
     }
 
     /// Client: asks the server for a session token on the next join (enables resume).
@@ -351,6 +374,24 @@ impl NetSession {
             self.reconnect.enabled = true;
             self.reconnect.resume_token = None;
         }
+    }
+
+    /// Client: starts a session that agrees on session resume before the first exchange
+    /// (`ResumeHello` capability request with `ClientHello`, keeps the issued token). This
+    /// is the constructor of the application client path (plan 100A/S1a).
+    pub fn client_resumable(
+        addr: &str,
+        name: &str,
+        identity: super::LevelIdentity,
+    ) -> Result<Self, String> {
+        let mut session = Self::client(addr, name, identity)?;
+        session.enable_session_resume();
+        Ok(session)
+    }
+
+    /// Client: `true` when the session asks the server for a resume-capable session.
+    pub fn session_resume_enabled(&self) -> bool {
+        self.reconnect.enabled
     }
 
     /// Client: reconnects with a previously issued token (`enable` + `ResumeHello{token}`).
@@ -381,9 +422,13 @@ impl NetSession {
         // A repeated hello after the join is harmless: keep/refresh the recorded intent.
         self.reconnect.pending_resume.insert(peer, hello.token);
         log::debug!(
-            "net: resume hello from peer {} (token {:#018x})",
+            "net: resume hello from peer {} ({})",
             peer.raw(),
-            hello.token
+            if hello.token == 0 {
+                "capability request"
+            } else {
+                "resume request"
+            }
         );
     }
 
@@ -399,9 +444,8 @@ impl NetSession {
         if self.reconnect.client_tokens.values().any(|t| *t == token) {
             self.reconnect.stats.rejected += 1;
             log::warn!(
-                "net: rejected resume from peer {}: token {:#018x} is already active",
-                peer.raw(),
-                token
+                "net: rejected resume from peer {}: presented token is already active",
+                peer.raw()
             );
             return JoinDecision::Rejected(ServerReject::new(
                 RejectCode::Other,
@@ -413,9 +457,8 @@ impl NetSession {
                 // Unknown token after a previous expiry: still a fresh join.
             }
             log::info!(
-                "net: peer {} presented unknown resume token {:#018x}; joining as a new client",
-                peer.raw(),
-                token
+                "net: peer {} presented an unknown resume token; joining as a new client",
+                peer.raw()
             );
             return JoinDecision::Fresh;
         };
@@ -423,9 +466,8 @@ impl NetSession {
             let generation = self.reconnect.grace_entries[index].generation;
             self.host_finalize_grace(generation, "reconnect grace expired");
             log::info!(
-                "net: peer {} presented expired resume token {:#018x}; joining as a new client",
-                peer.raw(),
-                token
+                "net: peer {} presented an expired resume token; joining as a new client",
+                peer.raw()
             );
             return JoinDecision::Fresh;
         }
@@ -567,17 +609,13 @@ impl NetSession {
             ));
         };
         let Some(index) = self.reconnect.find_grace(token) else {
-            return Err(format!(
-                "resume token {token:#018x} has no held session"
-            ));
+            return Err("resume token has no held session".to_owned());
         };
         let entry = self.reconnect.grace_entries[index].clone();
         let generation = entry.generation;
         if entry.deadline <= now {
             self.host_finalize_grace(generation, "reconnect grace expired");
-            return Err(format!(
-                "resume token {token:#018x} expired before the resume completed"
-            ));
+            return Err("resume token expired before the resume completed".to_owned());
         }
         let old_peer = entry.peer;
         let held_for = now.duration_since(entry.disconnected_at);
@@ -668,7 +706,7 @@ impl NetSession {
             .iter()
             .position(|other| other.generation == generation)
         else {
-            let error = format!("resume record {token:#018x} vanished during relocation");
+            let error = format!("resume record vanished during relocation");
             self.host_note_relocation_failure("resume", peer, &error);
             return Err(error);
         };
@@ -700,11 +738,10 @@ impl NetSession {
         self.reconnect.client_tokens.insert(peer, token);
         self.reconnect.stats.resumed += 1;
         emit_resume_info(&format!(
-            "net: client '{}' resumed (peer {} -> {}, token {:#018x}, held {:.2} s, intent boundary {}, full resync)",
+            "net: client '{}' resumed (peer {} -> {}, held {:.2} s, intent boundary {}, full resync)",
             entry.name,
             old_peer.raw(),
             peer.raw(),
-            token,
             held_for.as_secs_f64(),
             intent_boundary.map_or_else(|| "none".to_owned(), |seq| seq.to_string())
         ));
@@ -741,10 +778,8 @@ impl NetSession {
         self.reconnect.stats.tokens_issued += 1;
         if requested != 0 {
             log::info!(
-                "net: peer {} resume token {:#018x} expired or unknown; issued new token {:#018x}",
-                peer.raw(),
-                requested,
-                token
+                "net: peer {} resume token was expired or unknown; issued a new token",
+                peer.raw()
             );
         }
         if let Err(error) = self.send(
@@ -883,20 +918,18 @@ impl NetSession {
             deadline: now + self.reconnect.grace,
         });
         log::info!(
-            "net: client '{}' disconnected (peer {}, {}); holding session for {:.0} s (token {:#018x}, generation {generation})",
+            "net: client '{}' disconnected (peer {}, {}); holding session for {:.0} s (generation {generation})",
             name,
             peer.raw(),
             reason,
-            self.reconnect.grace.as_secs_f64(),
-            token
+            self.reconnect.grace.as_secs_f64()
         );
         println!(
-            "net: client '{}' disconnected (peer {}, {}); holding session for {:.0} s (token {:#018x})",
+            "net: client '{}' disconnected (peer {}, {}); holding session for {:.0} s",
             name,
             peer.raw(),
             reason,
-            self.reconnect.grace.as_secs_f64(),
-            token
+            self.reconnect.grace.as_secs_f64()
         );
         true
     }
@@ -993,17 +1026,13 @@ impl NetSession {
                 self.reconnect.enabled = true;
             }
             let line = format!(
-                "net: session resumed (previous peer {}, token {:#018x})",
-                token.previous_peer.raw(),
-                token.token
+                "net: session resumed (previous peer {})",
+                token.previous_peer.raw()
             );
             log::info!("{line}");
             println!("{line}");
         } else {
-            log::info!(
-                "net: session token issued (token {:#018x}, resume enabled)",
-                token.token
-            );
+            log::info!("net: session token issued (resume enabled)");
         }
     }
 }

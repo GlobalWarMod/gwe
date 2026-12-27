@@ -11,6 +11,7 @@ mod bench;
 mod config;
 mod coop;
 mod integration;
+mod lifecycle;
 mod save;
 
 fn temp_root(tag: &str) -> PathBuf {
