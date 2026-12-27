@@ -22,16 +22,9 @@
 //!
 //! # Presets
 //!
-//! * [`BodyMask::lower_body`] (`--body-mask lower`, the default): both thighs,
-//!   calves, feet and toes — the real `bip01_*` bones of the GlobalWar
-//!   character skeletons (`meshes/actors/*/*.ogf`: 42 bones, see
-//!   [`LOWER_BODY_BONES`]). Head, neck, chest/upper torso (`bip01_spine1/2`),
-//!   **pelvis and lowest spine (`bip01_pelvis`, `bip01_spine` — the lower
-//!   abdomen)**, clavicles, arms, hands and fingers are cut away. The pelvis
-//!   and lower abdomen are excluded on purpose: the camera sits at eye height
-//!   inside their volume, so looking down showed the interior of the torso
-//!   instead of the front of the legs (run observation 2026-12-27, `plans/48`
-//!   §7).
+//! * [`BodyMask::lower_body`] (`--body-mask lower`, the default): legs and
+//!   pelvis with the waist closed at the cut. The spine, arms and head are
+//!   hidden so the camera stays outside the mesh.
 //! * [`BodyMask::all`] (`--body-mask all`): no filtering — the whole model
 //!   (diagnostics / screenshots; the arms and head are then drawn too).
 //! * [`BodyMask::from_bones`]: any custom bone list (the mask is data, not a
@@ -44,10 +37,9 @@ pub const LOWER_BODY_PRESET: &str = "lower";
 
 /// Bone names of the `LowerBody` preset — real `bip01_*` bones of the GW
 /// character skeletons (`meshes/actors/stalker_hero/stalker_hero_1.ogf` and
-/// the `actor_visual` suit models). Legs only: `bip01_pelvis` and
-/// `bip01_spine` are deliberately absent so the eye-height camera never looks
-/// into the torso interior.
+/// the `actor_visual` suit models).
 pub const LOWER_BODY_BONES: &[&str] = &[
+    "bip01_pelvis",
     "bip01_l_thigh",
     "bip01_r_thigh",
     "bip01_l_calf",
@@ -75,8 +67,7 @@ pub struct BodyMask {
 }
 
 impl BodyMask {
-    /// Default preset: the legs (thighs, calves, feet, toes); pelvis and
-    /// lower torso are excluded; see [`LOWER_BODY_BONES`].
+    /// Default preset: legs and pelvis with a closed waist.
     pub fn lower_body() -> Self {
         Self::from_bones(LOWER_BODY_PRESET, LOWER_BODY_BONES)
     }
@@ -243,6 +234,12 @@ pub fn filter_mesh(
         .collect();
 
     // Triangle pass: vote + dominant-bone histogram of the source mesh.
+    // Match duplicate vertices across UV seams in the source mesh.
+    let waist = (mask == &BodyMask::lower_body())
+        .then(|| bone_names.iter().position(|b| b.eq_ignore_ascii_case("bip01_pelvis")))
+        .flatten();
+    let mut excluded = std::collections::HashSet::new();
+    let key = |v: &SkinnedVertex| v.position.map(|x| (x * 10000.0).round() as i32);
     let mut remap = vec![u32::MAX; vertex_count];
     let mut kept_indices: Vec<u32> = Vec::with_capacity(mesh.indices.len());
     let mut kept_vertices = 0usize;
@@ -270,6 +267,9 @@ pub fn filter_mesh(
             slot.1 += 1;
         }
         if votes < min_votes {
+            if waist.is_some() {
+                excluded.extend(idx.iter().filter_map(|&i| mesh.vertices.get(i).map(key)));
+            }
             continue;
         }
         for &i in &idx {
@@ -291,6 +291,22 @@ pub fn filter_mesh(
         let new = remap[i];
         if new != u32::MAX {
             vertices[new as usize] = *v;
+        }
+    }
+
+    // Fold the last ring of trousers to a single pelvis-bound point. Keeping
+    // each corner's original UV avoids sampling unrelated atlas regions.
+    if let Some(pelvis) = waist {
+        let rim: Vec<_> = vertices.iter_mut().filter(|v| excluded.contains(&key(v))).collect();
+        if rim.len() >= 3 {
+            let center = rim.iter().map(|v| glam::Vec3::from(v.position)).sum::<glam::Vec3>()
+                / rim.len() as f32;
+            for v in rim {
+                v.position = center.to_array();
+                v.normal = [0.0, 1.0, 0.0];
+                v.bones = [pelvis as u16, 0, 0, 0];
+                v.weights = [1.0, 0.0, 0.0, 0.0];
+            }
         }
     }
 
@@ -369,17 +385,10 @@ mod tests {
         assert_eq!(stats.kept_vertices, 3, "thigh, foot and the pelvis vertex they share");
         assert_eq!(stats.removed_vertices, 3);
         assert_eq!(stats.bones, 4);
-        // The synthetic skeleton has only 2 of the 8 LowerBody bones (thigh,
-        // foot); the pelvic/head bones are not part of the preset any more and
-        // the remaining preset bones are reported as missing.
-        assert_eq!(stats.missing_bones.len(), LOWER_BODY_BONES.len() - 2);
+        assert_eq!(stats.missing_bones.len(), LOWER_BODY_BONES.len() - 3);
         assert!(stats.missing_bones.iter().any(|b| b == "bip01_r_thigh"));
-        assert!(
-            !LOWER_BODY_BONES.contains(&"bip01_pelvis")
-                && !LOWER_BODY_BONES.contains(&"bip01_spine"),
-            "pelvis and lower spine must stay out of the legs-only preset"
-        );
-        assert!(!stats.visible_bones.contains(&"bip01_pelvis".to_string()));
+        assert!(!LOWER_BODY_BONES.contains(&"bip01_spine"));
+        assert!(stats.visible_bones.contains(&"bip01_pelvis".to_string()));
         assert!(stats.visible_bones.contains(&"bip01_l_thigh".to_string()));
         assert!(stats.visible_bones.contains(&"bip01_l_foot".to_string()));
         assert!(!stats.visible_bones.contains(&"bip01_head".to_string()));

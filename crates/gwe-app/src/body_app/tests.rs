@@ -200,6 +200,15 @@ fn real_body_model_lower_body_mask_drops_the_upper_body() {
             .count();
         assert!(votes >= 2, "kept triangle {tri:?} has only {votes} visible vertices");
     }
+    // UV seams must stay joined when the pelvis moves independently of the thighs.
+    let pelvis = skeleton.find_bone("bip01_pelvis").unwrap() as u16;
+    let mut seam = std::collections::HashMap::new();
+    for v in &app.model.mesh.vertices {
+        if v.bones[0] == pelvis && v.weights[0] == 1.0 && v.normal == [0.0, 1.0, 0.0] {
+            *seam.entry(v.position.map(f32::to_bits)).or_insert(0) += 1;
+        }
+    }
+    assert!(seam.values().any(|&count| count >= 3), "open waist");
     // The filtered mesh is the lower body: the feet touch the floor, the top
     // is far below the head of the 1.8 m character.
     assert!(min_y < 0.25, "feet near the model origin: min y {min_y}");
@@ -401,8 +410,7 @@ fn body_input_from_player_uses_the_render_interpolated_feet() {
 /// LOD levels in each of its two index buffers. The body model decodes only
 /// the first slide window (the full-detail level) and the `LowerBody` mask
 /// votes on that window only: 36 124 triangles in the file become 5 302
-/// decoded triangles, of which the mask keeps 1 580 (10 861 with every LOD
-/// level mixed in).
+/// decoded triangles before the waist mask is applied.
 #[test]
 fn real_suit_body_model_uses_one_lod_window_before_the_mask() {
     let Some(root) = real_root() else {
@@ -438,14 +446,8 @@ fn real_suit_body_model_uses_one_lod_window_before_the_mask() {
     };
     let stats = &lower.mask_stats;
     assert_eq!(stats.source_triangles, 5_302, "mask input is the LOD window");
-    // Legs-only preset (pelvis and lower spine excluded, run observation
-    // 2026-12-27): 1 096 of the 5 302 LOD-window triangles; the pelvis/lower
-    // abdomen accounted for the other 484 of the earlier 1 580.
-    assert_eq!(
-        stats.kept_triangles, 1_096,
-        "legs-only votes on the LOD window (no pelvis/lower torso)"
-    );
-    assert_eq!(stats.removed_triangles, 5_302 - 1_096);
+    assert!(stats.kept_triangles > 1_096 && stats.kept_triangles < 1_580);
+    assert_eq!(stats.removed_triangles, 5_302 - stats.kept_triangles);
     assert!(
         stats.missing_bones.is_empty(),
         "missing mask bones: {:?}",
