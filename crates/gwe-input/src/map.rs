@@ -26,6 +26,16 @@ pub type BindingSlot = u32;
 /// Priority of a binding slot added without an explicit priority.
 pub const DEFAULT_PRIORITY: i32 = 0;
 
+/// All eight Shift/Ctrl/Alt combinations (the modifier states a physical
+/// press can happen in).
+fn modifier_combinations() -> impl Iterator<Item = Modifiers> {
+    (0u8..8).map(|bits| Modifiers {
+        shift: bits & 1 != 0,
+        ctrl: bits & 2 != 0,
+        alt: bits & 4 != 0,
+    })
+}
+
 /// One resolved binding of the map (used for dumps and binding UIs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingEntry {
@@ -315,35 +325,66 @@ impl BindingMap {
         out
     }
 
-    /// Actions (in `context`) that already occupy the same raw input as
-    /// `binding` with a compatible modifier set (one is a subset of the
-    /// other, i.e. the two bindings can clash on the same key press), ordered
-    /// by priority (higher first) and [`ActionId::ALL`] order.
+    /// Actions (in `context`) that can resolve together with `binding`: all
+    /// eight Shift/Ctrl/Alt combinations are tried, and for every combination
+    /// `binding` requires it asks [`BindingMap::actions_for`] which actions
+    /// the same input resolves to (so a more specific third binding takes its
+    /// combination away from both). Ordered by priority (higher first) and
+    /// [`ActionId::ALL`] order.
     ///
     /// `conflicts_for(Binding::key(KeyE), Context::Gameplay)` returns
-    /// `[Interact, Use]` for the default layout.
+    /// `[Interact, Use]` for the default layout; `Ctrl+K` and `Shift+K` clash
+    /// under `Ctrl+Shift`, and plain `Tab` clashes with `Shift+Tab`.
     pub fn conflicts_for(&self, binding: &Binding, context: Context) -> Vec<ActionId> {
-        let mut hits: Vec<(i32, ActionId)> = Vec::new();
-        for action in ActionId::ALL {
-            let Some(list) = self.list(context).get(action) else {
+        let mut best: BTreeMap<ActionId, i32> = BTreeMap::new();
+        for combo in modifier_combinations() {
+            if !binding.modifiers.matches(combo) {
+                continue;
+            }
+            let mut matches: Vec<(u32, i32, ActionId)> = Vec::new();
+            for action in ActionId::ALL {
+                let Some(list) = self.list(context).get(action) else {
+                    continue;
+                };
+                for (index, other) in list.bindings.iter().enumerate() {
+                    if other.input != binding.input || !other.modifiers.matches(combo) {
+                        continue;
+                    }
+                    matches.push((other.modifiers.count(), list.priorities[index], *action));
+                }
+            }
+            let Some(max_specificity) = matches.iter().map(|m| m.0).max() else {
                 continue;
             };
-            for (index, other) in list.bindings.iter().enumerate() {
-                if other.input != binding.input {
+            for (specificity, priority, action) in matches {
+                if specificity != max_specificity {
                     continue;
                 }
-                let compatible = other.modifiers.matches(binding.modifiers)
-                    || binding.modifiers.matches(other.modifiers);
-                if compatible {
-                    hits.push((list.priorities[index], *action));
+                let entry = best.entry(action).or_insert(priority);
+                if priority > *entry {
+                    *entry = priority;
                 }
             }
         }
+        let mut hits: Vec<(i32, ActionId)> = best
+            .into_iter()
+            .map(|(action, priority)| (priority, action))
+            .collect();
         hits.sort_by(|a, b| b.0.cmp(&a.0));
-        let mut out: Vec<ActionId> = Vec::new();
-        for (_, action) in hits {
-            if !out.contains(&action) {
-                out.push(action);
+        hits.into_iter().map(|(_, action)| action).collect()
+    }
+
+    /// Quick save / quick load bindings in `context` that are identical (same
+    /// input and the same required modifiers): one physical press resolves to
+    /// both destructive actions at once (save before load), so the layout
+    /// should not keep them. Empty for the default F5 / F9 layout.
+    pub fn ambiguous_quick_actions(&self, context: Context) -> Vec<Binding> {
+        let saves = self.bindings(ActionId::QuickSave, context);
+        let loads = self.bindings(ActionId::QuickLoad, context);
+        let mut out: Vec<Binding> = Vec::new();
+        for save in saves {
+            if loads.contains(save) && !out.contains(save) {
+                out.push(*save);
             }
         }
         out
@@ -666,6 +707,115 @@ mod tests {
         assert!(map
             .conflicts_for(&Binding::key(Key::F7), Context::Gameplay)
             .is_empty());
+    }
+
+    #[test]
+    fn conflicts_for_covers_modifier_intersections_and_more_specific_third() {
+        let mut map = BindingMap::empty();
+        let ctrl_k = Binding::parse("Ctrl+K").expect("Ctrl+K");
+        let shift_k = Binding::parse("Shift+K").expect("Shift+K");
+        map.add_binding(ActionId::Reload, ctrl_k, 0, Context::Gameplay);
+        map.add_binding(ActionId::Inventory, shift_k, 0, Context::Gameplay);
+        // Neither modifier set contains the other, yet Ctrl+Shift resolves both.
+        assert_eq!(
+            map.conflicts_for(&ctrl_k, Context::Gameplay),
+            [ActionId::Reload, ActionId::Inventory]
+        );
+        assert_eq!(
+            map.conflicts_for(&shift_k, Context::Gameplay),
+            [ActionId::Reload, ActionId::Inventory]
+        );
+        // A more specific third command owns Ctrl+Shift: Ctrl+K and Shift+K
+        // no longer resolve together there, but both still clash with it.
+        let ctrl_shift_k = Binding::parse("Ctrl+Shift+K").expect("Ctrl+Shift+K");
+        map.add_binding(ActionId::Jump, ctrl_shift_k, 0, Context::Gameplay);
+        assert_eq!(
+            map.conflicts_for(&ctrl_k, Context::Gameplay),
+            [ActionId::Jump, ActionId::Reload]
+        );
+        assert_eq!(
+            map.conflicts_for(&shift_k, Context::Gameplay),
+            [ActionId::Jump, ActionId::Inventory]
+        );
+        assert_eq!(
+            map.conflicts_for(&ctrl_shift_k, Context::Gameplay),
+            [ActionId::Jump]
+        );
+        // Different buttons and other contexts never clash.
+        assert!(map
+            .conflicts_for(&Binding::parse("Ctrl+J").expect("Ctrl+J"), Context::Gameplay)
+            .is_empty());
+        assert!(map
+            .conflicts_for(&ctrl_shift_k, Context::Menu)
+            .is_empty());
+        assert!(map
+            .conflicts_for(&Binding::key(Key::KeyJ), Context::Gameplay)
+            .is_empty());
+    }
+
+    #[test]
+    fn conflicts_for_reports_plain_tab_from_every_combo() {
+        let map = BindingMap::defaults();
+        // Plain Tab resolves UiTab without modifiers and UiBackTab with Shift.
+        assert_eq!(
+            map.conflicts_for(&Binding::key(Key::Tab), Context::Menu),
+            [ActionId::UiTab, ActionId::UiBackTab]
+        );
+        // Ctrl+Tab reaches the same Tab bindings (Ctrl alone leaves UiTab,
+        // Ctrl+Shift resolves UiBackTab).
+        assert_eq!(
+            map.conflicts_for(&Binding::parse("Ctrl+Tab").expect("Ctrl+Tab"), Context::Menu),
+            [ActionId::UiTab, ActionId::UiBackTab]
+        );
+        // Plain F9 is QuickLoad in gameplay only.
+        assert_eq!(
+            map.conflicts_for(&Binding::key(Key::F9), Context::Gameplay),
+            [ActionId::QuickLoad]
+        );
+        assert!(map
+            .conflicts_for(&Binding::key(Key::F9), Context::Menu)
+            .is_empty());
+    }
+
+    #[test]
+    fn ambiguous_quick_actions_flags_identical_save_and_load_bindings() {
+        let defaults = BindingMap::defaults();
+        assert!(defaults
+            .ambiguous_quick_actions(Context::Gameplay)
+            .is_empty());
+        let mut map = defaults.clone();
+        map.rebind(
+            ActionId::QuickSave,
+            0,
+            Binding::key(Key::F9),
+            Context::Gameplay,
+        );
+        assert_eq!(
+            map.ambiguous_quick_actions(Context::Gameplay),
+            [Binding::key(Key::F9)]
+        );
+        assert!(map.ambiguous_quick_actions(Context::Menu).is_empty());
+        // Distinct modifiers are not ambiguous: Ctrl+F9 suppresses plain F9.
+        map.rebind(
+            ActionId::QuickSave,
+            0,
+            Binding::parse("Ctrl+F9").expect("Ctrl+F9"),
+            Context::Gameplay,
+        );
+        assert!(map
+            .ambiguous_quick_actions(Context::Gameplay)
+            .is_empty());
+        // The same combination on both destructive actions is reported once.
+        map.rebind(
+            ActionId::QuickLoad,
+            0,
+            Binding::parse("Ctrl+F9").expect("Ctrl+F9"),
+            Context::Gameplay,
+        );
+        assert_eq!(
+            map.ambiguous_quick_actions(Context::Gameplay),
+            [Binding::parse("Ctrl+F9").expect("Ctrl+F9")]
+        );
     }
 
     #[test]
