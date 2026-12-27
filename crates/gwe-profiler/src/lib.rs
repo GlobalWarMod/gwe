@@ -53,7 +53,7 @@
 //! gwe_profiler::print_table();
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -137,9 +137,8 @@ pub struct ProfileConfig {
     /// Initial per-thread record buffer capacity (records). The buffer only
     /// grows; it never allocates inside a zone once warm.
     pub thread_buffer: usize,
-    /// Maximum retained samples per zone (used for p50/p95). When a zone
-    /// exceeds the cap its sample list is thinned by half (percentiles stay
-    /// approximate, calls/total/min/max remain exact).
+    /// Percentiles use the last N samples merged per zone. The counters,
+    /// totals and extrema cover the entire measurement epoch.
     pub max_samples_per_zone: usize,
 }
 
@@ -165,6 +164,9 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static THREAD_BUFFER_HINT: AtomicUsize = AtomicUsize::new(256);
 /// Max samples kept per zone.
 static MAX_SAMPLES: AtomicUsize = AtomicUsize::new(1 << 16);
+// Linearized under the aggregate lock. A span belongs to its start epoch,
+// even if it ends after a reset on a different thread.
+static METRICS_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Hard cap of records buffered on one thread before they are merged into the
 /// global aggregate (bounded memory for long-running threads).
@@ -222,6 +224,7 @@ pub fn init(config: ProfileConfig) {
 /// Drops all collected CPU/GPU samples and resets the frame counter.
 pub fn reset() {
     let mut agg = agg_lock();
+    METRICS_EPOCH.fetch_add(1, Ordering::AcqRel);
     agg.zones.clear();
     agg.gpu.clear();
     agg.frames = 0;
@@ -308,6 +311,7 @@ fn now_ns() -> u64 {
 /// One zone measurement: interned-by-pointer static name plus duration.
 #[derive(Clone, Copy, Debug)]
 struct Record {
+    epoch: u64,
     name: &'static str,
     ns: u64,
 }
@@ -358,7 +362,7 @@ thread_local! {
 /// Appends one measurement to the calling thread's buffer. Lock is the
 /// thread-local buffer mutex only (uncontended); the global aggregate is only
 /// touched when the buffer overflows.
-fn record(name: &'static str, ns: u64) {
+fn record(name: &'static str, ns: u64, epoch: u64) {
     let _ = TLS.try_with(|slot| {
         let buf = &slot.buf;
         let overflow = {
@@ -370,14 +374,14 @@ fn record(name: &'static str, ns: u64) {
                 // Buffer is full: merge into the global aggregate right away.
                 true
             } else {
-                guard.records.push(Record { name, ns });
+                guard.records.push(Record { name, ns, epoch });
                 false
             }
         };
         if overflow {
             let _z = crate::tracy_zone!("profiler/overflow_flush");
             // push + flush: the record that did not fit must not be dropped.
-            push_record(buf, Record { name, ns });
+            push_record(buf, Record { name, ns, epoch });
             flush_buffer(buf);
         }
     });
@@ -401,8 +405,11 @@ fn flush_buffer(buf: &SharedBuffer) {
         return;
     }
     let mut agg = agg_lock();
+    let epoch = METRICS_EPOCH.load(Ordering::Acquire);
     for rec in guard.records.drain(..) {
-        agg.add(rec.name, rec.ns);
+        if rec.epoch == epoch {
+            agg.add(rec.name, rec.ns);
+        }
     }
 }
 
@@ -463,7 +470,7 @@ pub fn record_ns(name: &'static str, ns: u64) {
     if !enabled() {
         return;
     }
-    record(name, ns);
+    record(name, ns, METRICS_EPOCH.load(Ordering::Acquire));
 }
 
 // ---------------------------------------------------------------------------
@@ -480,6 +487,7 @@ pub type TracyLoc = ();
 /// RAII zone guard. Created by the [`zone!`] macro; does nothing when the
 /// profiler is off.
 pub struct Zone {
+    epoch: u64,
     name: &'static str,
     start_ns: u64,
     collects_metrics: bool,
@@ -492,6 +500,7 @@ impl Zone {
     #[inline(always)]
     pub fn disabled() -> Self {
         Self {
+            epoch: 0,
             name: "",
             start_ns: 0,
             collects_metrics: false,
@@ -506,6 +515,11 @@ impl Zone {
     pub fn start_static(name: &'static str, loc: TracyLoc) -> Self {
         let bits = MODE_BITS.load(Ordering::Relaxed);
         let metrics = bits & BIT_METRICS != 0;
+        let epoch = if metrics {
+            METRICS_EPOCH.load(Ordering::Acquire)
+        } else {
+            0
+        };
         let start_ns = if metrics { now_ns() } else { 0 };
         #[cfg(feature = "tracy")]
         let tracy = {
@@ -524,6 +538,7 @@ impl Zone {
         #[cfg(not(feature = "tracy"))]
         let _ = loc;
         Self {
+            epoch,
             name,
             start_ns,
             collects_metrics: metrics,
@@ -595,7 +610,7 @@ impl Drop for Zone {
         }
         if self.collects_metrics {
             let ns = now_ns().saturating_sub(self.start_ns);
-            record(self.name, ns);
+            record(self.name, ns, self.epoch);
         }
     }
 }
@@ -681,6 +696,7 @@ pub fn tracy_detail(
         });
     }
     Zone {
+        epoch: 0,
         name,
         start_ns: 0,
         collects_metrics: false,
@@ -734,7 +750,7 @@ struct ZoneAgg {
     total_ns: u64,
     min_ns: u64,
     max_ns: u64,
-    samples: Vec<u64>,
+    samples: VecDeque<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -743,7 +759,7 @@ struct GpuAgg {
     total_ms: f64,
     min_ms: f64,
     max_ms: f64,
-    samples: Vec<f64>,
+    samples: VecDeque<f64>,
 }
 
 #[derive(Debug, Default)]
@@ -766,16 +782,12 @@ fn agg_lock() -> MutexGuard<'static, Aggregate> {
     }
 }
 
-fn thin<T: Copy>(samples: &mut Vec<T>, keep: usize) {
-    if samples.len() <= keep {
-        return;
+fn retain_recent<T>(samples: &mut VecDeque<T>, keep: usize, value: T) {
+    // Taking every second sample can discard all even-frame spikes.
+    while samples.len() >= keep {
+        samples.pop_front();
     }
-    let mut i = 0usize;
-    samples.retain(|_| {
-        let keep_it = i % 2 == 0;
-        i += 1;
-        keep_it
-    });
+    samples.push_back(value);
 }
 
 impl Aggregate {
@@ -790,7 +802,7 @@ impl Aggregate {
                 total_ns: 0,
                 min_ns: u64::MAX,
                 max_ns: 0,
-                samples: Vec::new(),
+                samples: VecDeque::new(),
             }
         });
         agg.calls += 1;
@@ -801,10 +813,7 @@ impl Aggregate {
         if ns > agg.max_ns {
             agg.max_ns = ns;
         }
-        if agg.samples.len() >= max_samples {
-            thin(&mut agg.samples, max_samples);
-        }
-        agg.samples.push(ns);
+        retain_recent(&mut agg.samples, max_samples, ns);
     }
 
     /// Records one GPU pass duration for `view`/`pass`. The view-name map
@@ -822,7 +831,7 @@ impl Aggregate {
             total_ms: 0.0,
             min_ms: f64::MAX,
             max_ms: 0.0,
-            samples: Vec::new(),
+            samples: VecDeque::new(),
         });
         agg.count += 1;
         agg.total_ms += ms;
@@ -832,10 +841,7 @@ impl Aggregate {
         if ms > agg.max_ms {
             agg.max_ms = ms;
         }
-        if agg.samples.len() >= max_samples {
-            thin(&mut agg.samples, max_samples);
-        }
-        agg.samples.push(ms);
+        retain_recent(&mut agg.samples, max_samples, ms);
     }
 }
 
@@ -1037,8 +1043,7 @@ pub struct ZoneStat {
     pub id: u32,
     pub name: &'static str,
     pub calls: u64,
-    /// Samples retained for the percentiles (`<= max_samples_per_zone`,
-    /// halved on overflow by `thin`).
+    /// Most recently merged samples retained for percentiles.
     pub samples: usize,
     pub total_ns: u64,
     pub min_ns: u64,
@@ -1123,8 +1128,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn sorted_f64(samples: &[f64]) -> Vec<f64> {
-    let mut v = samples.to_vec();
+fn sorted_f64(mut v: Vec<f64>) -> Vec<f64> {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     v
 }
@@ -1141,7 +1145,7 @@ pub fn snapshot() -> Summary {
         .iter()
         .map(|(name, z)| {
             let samples: Vec<f64> = z.samples.iter().map(|&ns| ns as f64).collect();
-            let sorted = sorted_f64(&samples);
+            let sorted = sorted_f64(samples);
             let calls = z.calls.max(1);
             ZoneStat {
                 id: z.id,
@@ -1166,7 +1170,7 @@ pub fn snapshot() -> Summary {
     let mut gpu: Vec<GpuPassStat> = Vec::new();
     for (view, passes) in agg.gpu.iter() {
         for (pass, g) in passes.iter() {
-            let sorted = sorted_f64(&g.samples);
+            let sorted = sorted_f64(g.samples.iter().copied().collect());
             let count = g.count.max(1);
             gpu.push(GpuPassStat {
                 view: view.clone(),
@@ -1609,7 +1613,7 @@ mod tests {
     }
 
     #[test]
-    fn sample_thinning_keeps_exact_totals() {
+    fn rolling_window_keeps_exact_totals() {
         let _lock = guard();
         init(ProfileConfig {
             mode: ProfileMode::Metrics,
@@ -1624,8 +1628,52 @@ mod tests {
         assert_eq!(z.calls, 1000);
         assert_eq!(z.total_ns, 500_500);
         assert_eq!(z.max_ns, 1000);
-        // Thinned percentile is an approximation bounded by the real maximum.
-        assert!(z.p95_ns > 0.0 && z.p95_ns <= 1000.0);
+        assert_eq!(z.samples, 64);
+        assert_eq!(z.p95_ns, 997.0);
+    }
+
+    #[test]
+    fn reset_rejects_pending_tls_and_zones_open_across_the_boundary() {
+        let _lock = guard();
+        init(metrics());
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let old = crate::zone!("before/open");
+                record_ns("before/worker", 10);
+                barrier.wait();
+                barrier.wait();
+                drop(old);
+                record_ns("after/worker", 20);
+            });
+            barrier.wait();
+            record_ns("before/main", 10);
+            reset();
+            barrier.wait();
+        });
+        let s = snapshot();
+        assert_eq!(s.cpu.len(), 1);
+        assert_eq!(s.cpu[0].name, "after/worker");
+        assert_eq!(s.cpu[0].total_ns, 20);
+    }
+
+    #[test]
+    fn periodic_spikes_survive_many_cpu_and_gpu_window_wraps() {
+        let _lock = guard();
+        init(ProfileConfig { max_samples_per_zone: 96, ..metrics() });
+        for period in [2, 3, 16] {
+            reset();
+            for i in 0..3840 {
+                let value = if i % period == 1 { 100 } else { 1 };
+                record_ns("cpu", value);
+                record_gpu_pass("view", "pass", value as f64);
+            }
+            let s = snapshot();
+            assert_eq!(s.cpu[0].p95_ns, 100.0);
+            assert_eq!(s.gpu[0].p95_ms, 100.0);
+            assert_eq!(s.cpu[0].samples, 96);
+            assert_eq!(s.gpu[0].samples, 96);
+        }
     }
 
     #[test]
