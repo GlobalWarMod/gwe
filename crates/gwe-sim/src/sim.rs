@@ -1465,6 +1465,55 @@ enum MotionWrite {
     Deferred,
     MissingPosition,
     Written,
+    Finished(Vec3),
+}
+
+fn reset_unplanned(agent: &mut AgentSim) {
+    agent.moving = false;
+    agent.idle_ticks = 0;
+    agent.path.clear();
+    agent.path_cursor = 0;
+    agent.dest_node = None;
+    agent.nav_pending = false;
+    agent.nav_ticket = 0;
+    agent.nav_start = NavStartCache::invalid();
+    agent.heading = Vec3::ZERO;
+}
+
+fn explicit_order(agent: &AgentSim) -> bool {
+    agent.order.active
+        && !agent.order.paused
+        && matches!(agent.order.source, OrderSource::Lua | OrderSource::Alife)
+}
+
+// Finish only stationary actions with no path, other-agent or physics
+// dependency. Positions still become visible to Follow in slot order.
+fn finish_stationary(
+    agent: &mut AgentSim,
+    brain: Option<&AgentBrain>,
+    combat: bool,
+    out: &CharacterMoveOutcome,
+    counters: &mut TickCounters,
+) -> bool {
+    if combat && !agent.combat.alive {
+        return true;
+    }
+    if agent.moving {
+        return false;
+    }
+    if brain.is_none_or(|b| b.dirty) && !explicit_order(agent) {
+        reset_unplanned(agent);
+    } else if combat && brain.is_some_and(|b| {
+        !b.dirty && b.current_action().is_some_and(combat::is_timed_action)
+    }) {
+        agent.idle_ticks = 0;
+    } else {
+        return false;
+    }
+    counters.samples += 1;
+    counters.grounded += 1;
+    counters.collisions += out.collision_count as u64;
+    true
 }
 
 // Writes only the agent's own components, animation history and integer
@@ -3912,7 +3961,8 @@ impl WorldSim {
 
     /// Rapier owns the query world exclusively until join. Grounded
     /// successes are final after contacts (resnap only touches airborne
-    /// outcomes). Keep AI, the ordered mirror and all queries after join.
+    /// outcomes). Only settle local idle state here. Keep plan execution,
+    /// the ordered mirror and all queries after join.
     fn step_physics(
         &mut self,
         outcomes: &[CharacterMoveOutcome],
@@ -3941,7 +3991,7 @@ impl WorldSim {
                 if out.grounded {
                     pt.grounded += 1;
                     if overlap {
-                        self.motion_writes[i] = write_motion(
+                        let write = write_motion(
                             &mut self.world,
                             &mut self.agents[i],
                             self.requests.get(i),
@@ -3951,6 +4001,19 @@ impl WorldSim {
                             &mut self.moved_this_tick,
                             counters,
                         );
+                        self.motion_writes[i] = if matches!(write, MotionWrite::Written)
+                            && finish_stationary(
+                                &mut self.agents[i],
+                                self.brains.brain(i),
+                                self.combat.enabled,
+                                out,
+                                counters,
+                            )
+                        {
+                            MotionWrite::Finished(out.position)
+                        } else {
+                            write
+                        };
                     }
                 }
                 pt.collisions += out.collision_count as u64;
@@ -3992,6 +4055,13 @@ impl WorldSim {
             STUCK_TICKS
         };
         for i in 0..n {
+            if let Some(MotionWrite::Finished(pos)) = self.motion_writes.get(i) {
+                if i < self.pos_buf.len() {
+                    self.pos_buf[i] = cv(*pos);
+                    self.pos_valid[i] = 1;
+                }
+                continue;
+            }
             let out = &outcomes[i];
             if out.error.is_some() {
                 // A removed agent has no physics capsule any more: its failed
@@ -4172,16 +4242,7 @@ impl WorldSim {
                         self.agents[i].idle_ticks = 0;
                     }
                 } else {
-                    let agent = &mut self.agents[i];
-                    agent.moving = false;
-                    agent.idle_ticks = 0;
-                    agent.path.clear();
-                    agent.path_cursor = 0;
-                    agent.dest_node = None;
-                    agent.nav_pending = false;
-                    agent.nav_ticket = 0;
-                    agent.nav_start = NavStartCache::invalid();
-                    agent.heading = Vec3::ZERO;
+                    reset_unplanned(&mut self.agents[i]);
                 }
                 continue;
             }
@@ -4277,6 +4338,9 @@ impl WorldSim {
     ) {
         let n = self.agents.len().min(outcomes.len());
         for i in 0..n {
+            if self.motion_writes.get(i).is_some_and(|w| !matches!(w, MotionWrite::Deferred)) {
+                continue;
+            }
             let out = &mut outcomes[i];
             if out.error.is_some() || out.grounded {
                 continue;
@@ -4526,11 +4590,7 @@ impl WorldSim {
 
     /// Whether agent `index` follows an accepted external order (plan 58, D1).
     fn order_is_explicit(&self, index: usize) -> bool {
-        self.agents.get(index).map_or(false, |a| {
-            a.order.active
-                && !a.order.paused
-                && matches!(a.order.source, OrderSource::Lua | OrderSource::Alife)
-        })
+        self.agents.get(index).is_some_and(explicit_order)
     }
 
     /// Whether a critical action (healing or an active combat action) currently
