@@ -131,6 +131,9 @@ fn real_factory_crowd_replay() {
         sim.agents[42].generation = sim.agents[0].generation;
         samples.push(sim.workload_sample(sim.tick, PlanTick::default(), 0));
         assert_eq!(samples.last().unwrap().unique_agents, n as u64 - 1);
+        if n == 10_000 {
+            check_sparse_motion(&mut sim);
+        }
         (samples, commits, snapshot)
     }
 
@@ -147,5 +150,41 @@ fn real_factory_crowd_replay() {
         assert_eq!(parallel, reference);
         assert_eq!(bytes.len(), result.len());
         assert_eq!(bytes.iter().zip(&result).position(|(a, b)| a != b), None);
+    }
+}
+
+// A missing component at a chunk boundary must not shift history updates
+// to the next slot. Exercise both the single-thread and overlap paths.
+fn check_sparse_motion(sim: &mut WorldSim) {
+    let no_pos = CROWD_CHUNK - 1;
+    let no_vel = CROWD_CHUNK;
+    let airborne = CROWD_CHUNK + 1;
+    let left = sim.agents[no_pos].entity;
+    let right = sim.agents[no_vel].entity;
+    let air = sim.agents[airborne].entity;
+    let initial = *sim.world.get::<Position>(air).unwrap();
+    sim.build_requests();
+    let mut outcomes = sim
+        .physics
+        .move_characters_batch(&sim.requests, sim.dt)
+        .unwrap();
+    sim.world.entity_mut(left).remove::<Position>();
+    sim.world.entity_mut(right).remove::<Velocity>();
+    outcomes[no_pos].grounded = true;
+    outcomes[no_pos].velocity = Vec3::X;
+    outcomes[no_vel].grounded = true;
+    outcomes[no_vel].position.y += 0.1;
+    outcomes[airborne].grounded = false;
+    outcomes[airborne].position.y += 0.2;
+    let mut counts = TickCounters::default();
+    sim.step_physics(&outcomes, &mut counts);
+    assert_eq!(sim.world.get::<Position>(air), Some(&initial));
+    sim.commit(&outcomes, &mut counts);
+    assert_eq!(counts.ecs_writes, outcomes.len() as u64 - 1);
+    assert!(sim.world.get::<Position>(left).is_none());
+    assert!(sim.world.get::<Velocity>(right).is_none());
+    assert_eq!(sim.world.get::<Velocity>(left).unwrap().0, cv(Vec3::X));
+    for (entity, i) in [(right, no_vel), (air, airborne)] {
+        assert_eq!(sim.world.get::<Position>(entity).unwrap().0, cv(outcomes[i].position));
     }
 }
