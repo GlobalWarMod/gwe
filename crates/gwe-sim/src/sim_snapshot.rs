@@ -42,25 +42,30 @@
 //! the phase and the reason) and the reader keeps the strict check.
 //!
 //! A per-agent record holds the ECS components (`Position`, `Velocity`,
-//! `Goal`, `Agent`), the physics character id and full
-//! [`CharacterState`](gwe_physics::CharacterState) (position, accumulated
-//! vertical velocity, grounded flag), the full [`AgentSim`] state (destination
-//! point, walk/path state, RNG, squad label, speed, speed ramp step) and the
-//! GOAP brain (goal, plan, step cursor, dirty flag, world state, LOD tier). All
-//! floats are written as raw bit patterns so a load restores the exact bit state.
+//! `Goal`, `Agent`), the physics character id and the full controller resume
+//! state ([`CharacterResumeState`](gwe_physics::CharacterResumeState):
+//! capsule position, accumulated vertical velocity, grounded flag and the
+//! cached support height, plan 93/S1), the full [`AgentSim`] state (destination
+//! point, walk/path state, RNG, squad label, speed, speed ramp step), the
+//! attitude towards the player (plan 93/S3) and the GOAP brain (goal, plan,
+//! step cursor, dirty flag, world state, LOD tier). All floats are written as
+//! raw bit patterns so a load restores the exact bit state.
 //!
 //! # Known limitations (honest scope)
 //!
 //! * **Lua VM**: Lua state cannot be serialized. On load the module is opened
 //!   fresh (`scripts/<module>/main.lua`): module variables, armed timers and
 //!   bridge counters are reset. Events queued by the previous tick are gone.
-//! * **Physics characters**: the full character state exposed by the physics
-//!   contract (`position`, `vertical_velocity`, `grounded`) is stored and
-//!   restored through `set_character_state`; on a backend without that method
-//!   the trait fallback degrades to `set_character_position` (loses vertical
-//!   velocity / grounded). Dynamic rigid bodies / ragdolls are not part of the
-//!   world sim; only the static level trimesh and the kinematic character
-//!   capsules exist.
+//! * **Physics characters**: the full controller resume state
+//!   (`position`, `vertical_velocity`, `grounded`, `support_y`) is stored and
+//!   restored through `set_character_resume_state` (plan 93/S1), so the first
+//!   move after a load takes the same step / rise / head-room decision as the
+//!   continuous run. On a backend without that method the trait fallback
+//!   delegates to `set_character_state` / `set_character_position` and loses
+//!   the support height (and, without `set_character_state`, the vertical
+//!   velocity and grounded flag too). Dynamic rigid bodies / ragdolls are not
+//!   part of the world sim; only the static level trimesh and the kinematic
+//!   character capsules exist.
 //! * **`SimConfig` root path** is stored in the header for diagnostics only;
 //!   the level name, agent count, tick rate and ALife/Lua flags are checked on
 //!   load and a mismatch is an error.
@@ -73,7 +78,7 @@
 //!   a rejected import leaves the live world untouched.
 
 use gwe_alife::{AlifeConfig, AlifeStats, AlifeWorldState, SmartTerrain, Squad, SquadState};
-use gwe_physics::CharacterState;
+use gwe_physics::CharacterResumeState;
 use gwe_world::snapshot::{
     self as container, ParsedSnapshot, Reader, SnapshotError, SnapshotHeader, Writer,
 };
@@ -109,8 +114,13 @@ pub const SECTION_SCHEDULE: u32 = 11;
 /// container format version 2).
 pub const ALIFE_SECTION_VERSION: u32 = 3;
 /// Version of the `Sim` section payload (version 2 moved the planner cursor
-/// into the `Schedule` section and versioned the payload).
-pub const SIM_SECTION_VERSION: u32 = 2;
+/// into the `Schedule` section and versioned the payload; version 3 replaced
+/// the contract-level `CharacterState` with the controller resume state that
+/// also carries `support_y`, plan 93/S1 — older versions are rejected).
+pub const SIM_SECTION_VERSION: u32 = 3;
+/// Margin allowed when checking that a restored support height does not lie
+/// above the capsule centre it was captured for (plan 93/S1).
+const SUPPORT_ABOVE_CAPSULE_EPS: f32 = 1.0e-3;
 /// Version of the `Profile` section payload.
 pub const PROFILE_SECTION_VERSION: u32 = 1;
 /// Version of the `Schedule` section payload.
@@ -144,7 +154,7 @@ struct AgentRecord {
     max_hp: f32,
     agent_state: AgentState,
     character: u32,
-    character_state: CharacterState,
+    character_state: CharacterResumeState,
     point: Vec3,
     moving: bool,
     stuck_ticks: u32,
@@ -179,6 +189,7 @@ struct AgentRecord {
     nav_search_failures: u32,
     nav_exec_failures: u32,
     nav_progress_tick: u64,
+    attitude: crate::attitude::AttitudeState,
 }
 
 /// Decoded `Sim` section.
@@ -503,9 +514,10 @@ impl AgentSim {
     fn snapshot_record(
         &self,
         ecs: (CVec3, CVec3, CVec3, u64, f32, f32, AgentState),
-        char_state: CharacterState,
+        char_state: CharacterResumeState,
         brain: &AgentBrain,
         tier: Tier,
+        attitude: crate::attitude::AttitudeState,
     ) -> AgentRecord {
         let (position, velocity, goal, agent_id, hp, max_hp, agent_state) = ecs;
         AgentRecord {
@@ -550,6 +562,7 @@ impl AgentSim {
             nav_search_failures: self.nav_search_failures,
             nav_exec_failures: self.nav_exec_failures,
             nav_progress_tick: self.nav_progress_tick,
+            attitude,
         }
     }
 }
@@ -578,6 +591,16 @@ fn write_agent_record(w: &mut Writer, rec: &AgentRecord) {
     write_vec3(w, rec.character_state.position);
     w.f32(rec.character_state.vertical_velocity);
     w.bool(rec.character_state.grounded);
+    match rec.character_state.support_y {
+        Some(support_y) => {
+            w.bool(true);
+            w.f32(support_y);
+        }
+        None => {
+            w.bool(false);
+            w.f32(0.0);
+        }
+    }
     write_vec3(w, rec.point);
     w.bool(rec.moving);
     w.u32(rec.stuck_ticks);
@@ -663,6 +686,7 @@ fn write_agent_record(w: &mut Writer, rec: &AgentRecord) {
     w.u32(rec.nav_search_failures);
     w.u32(rec.nav_exec_failures);
     w.u64(rec.nav_progress_tick);
+    w.u32((rec.attitude.score() - crate::attitude::ATTITUDE_MIN) as u32);
 }
 
 /// Encodes a decoded [`SimSection`] (used by the save path and by tests that
@@ -1785,7 +1809,7 @@ impl WorldSim {
                 .ok_or_else(|| missing("Agent"))?;
             let char_state = self
                 .physics
-                .character_state(agent.character)
+                .character_resume_state(agent.character)
                 .ok_or_else(|| {
                     SnapshotError::InvalidData(format!(
                         "agent {i} has no physics character {}",
@@ -1810,6 +1834,7 @@ impl WorldSim {
                 char_state,
                 brain,
                 tier,
+                agent.attitude,
             ));
         }
         Ok(encode_sim_section_bytes(&SimSection {
@@ -2265,10 +2290,23 @@ impl WorldSim {
             let character_position = read_vec3(&mut r, "character position")?;
             let character_vertical_velocity = read_finite(&mut r, "character vertical velocity")?;
             let character_grounded = r.bool()?;
-            let character_state = CharacterState::new(
+            let has_support = r.bool()?;
+            let support_raw = r.f32()?;
+            let support_y = if has_support {
+                if !support_raw.is_finite() {
+                    return Err(SnapshotError::InvalidData(format!(
+                        "agent {i} character support height is not finite"
+                    )));
+                }
+                Some(support_raw)
+            } else {
+                None
+            };
+            let character_state = CharacterResumeState::new(
                 character_position,
                 character_vertical_velocity,
                 character_grounded,
+                support_y,
             );
             let point = read_vec3(&mut r, "agent destination point")?;
             let moving = r.bool()?;
@@ -2428,6 +2466,15 @@ impl WorldSim {
             let nav_search_failures = r.u32()?;
             let nav_exec_failures = r.u32()?;
             let nav_progress_tick = r.u64()?;
+            let attitude_code = r.u32()?;
+            if attitude_code > (crate::attitude::ATTITUDE_MAX - crate::attitude::ATTITUDE_MIN) as u32 {
+                return Err(SnapshotError::InvalidData(format!(
+                    "agent {i} attitude code {attitude_code} is out of range"
+                )));
+            }
+            let attitude = crate::attitude::AttitudeState::from_score(
+                crate::attitude::ATTITUDE_MIN + attitude_code as i32,
+            );
             if let Some(goal_node) = order.goal_node {
                 match nav_nodes {
                     Some(nodes) if (goal_node as usize) < nodes => {}
@@ -2485,6 +2532,7 @@ impl WorldSim {
                 nav_search_failures,
                 nav_exec_failures,
                 nav_progress_tick,
+                attitude,
             });
         }
         if !r.is_empty() {
@@ -3069,11 +3117,25 @@ impl WorldSim {
                     rec.character, agent.character.0
                 ));
             }
-            if self.physics.character_state(agent.character).is_none() {
+            if self.physics.character_resume_state(agent.character).is_none() {
                 return Err(format!(
                     "agent {i} physics character {} does not exist",
                     agent.character.0
                 ));
+            }
+            if !rec.character_state.is_finite() {
+                return Err(format!("agent {i} has a non-finite controller state"));
+            }
+            if let Some(support_y) = rec.character_state.support_y {
+                // The cached support is the surface under the capsule centre;
+                // a height above the capsule itself is a corrupt payload
+                // (plan 93/S1).
+                if support_y > rec.character_state.position.y + SUPPORT_ABOVE_CAPSULE_EPS {
+                    return Err(format!(
+                        "agent {i} character support height {support_y} lies above the capsule centre {}",
+                        rec.character_state.position.y
+                    ));
+                }
             }
             if !(rec.hp.is_finite()
                 && rec.max_hp.is_finite()
@@ -3541,7 +3603,13 @@ impl WorldSim {
             agent.nav_search_failures = rec.nav_search_failures;
             agent.nav_exec_failures = rec.nav_exec_failures;
             agent.nav_progress_tick = rec.nav_progress_tick;
-            if let Err(e) = self.physics.set_character_state(agent.character, &rec.character_state)
+            // Plan 93/S3: the attitude towards the player is part of the
+            // restored state (a snapshot without it made every agent
+            // `Neutral` again after a load).
+            agent.attitude = rec.attitude;
+            if let Err(e) =
+                self.physics
+                    .set_character_resume_state(agent.character, &rec.character_state)
             {
                 debug_assert!(false, "validated physics character state rejected: {e}");
             }
@@ -5255,14 +5323,13 @@ return mod
             // squads, occupancy/reservations, squad labels, binding maps,
             // bound counters and order keys.
             //
-            // Known pre-existing snapshot limitation (outside B1/V2): the
-            // Rapier character controller's cached support height
-            // (`support_y`) is not part of `CharacterState`, so one factory
-            // character can take a slightly different physical path after a
-            // restore. The comparison against the continuous reference
-            // therefore checks the ALife binding/occupancy state exactly and
-            // bounds the online-centre/position drift instead of requiring
-            // bit-identical physics for every capsule.
+            // The character controller state (position, vertical velocity,
+            // grounded, cached support height) is restored exactly since
+            // plan 93/S1. The comparison against the continuous reference
+            // still checks the ALife binding/occupancy state exactly and
+            // bounds the online-centre/position drift: a longer restored run
+            // can leave the continuous path through a different contact
+            // order, which is outside the ALife scope this test protects.
             for _ in 0..300 {
                 continuous.tick();
                 from.tick();
@@ -6421,23 +6488,35 @@ return mod
         combat_fixture(&mut sim, "own-team candidate", "own team", &|s| {
             s.agents[0].combat.los_candidate = Some(2);
         });
-        // Ally `last_attacker` (friendly fire) round-trips unchanged; the
-        // attitude towards the player is runtime state (restored `Neutral`).
+        // Ally `last_attacker` (friendly fire) round-trips unchanged, and the
+        // attitude towards the player is part of the saved state since plan
+        // 93/S3 (a hostile agent stays hostile after the load).
         {
             let saved_states: Vec<combat::AgentCombat> =
                 sim.agents.iter().map(|a| a.combat).collect();
+            let saved_attitude = sim.agents[0].attitude;
             sim.agents[0].combat.last_attacker = Some(2);
+            sim.agents[0].attitude = crate::attitude::AttitudeState::hostile();
             let ally_hit = sim.save_snapshot().expect("ally attacker snapshot writes");
             for (agent, state) in sim.agents.iter_mut().zip(saved_states) {
                 agent.combat = state;
             }
+            sim.agents[0].attitude = saved_attitude;
             let restored = WorldSim::from_snapshot(&config, &ally_hit)
                 .expect("an own-team last_attacker is a valid snapshot");
             assert_eq!(restored.agents[0].combat.team, restored.agents[2].combat.team);
             assert_eq!(restored.agents[0].combat.last_attacker, Some(2));
             assert_eq!(
+                restored.agents[0].attitude,
+                crate::attitude::AttitudeState::hostile()
+            );
+            assert_eq!(
                 restored.agents[0].attitude.attitude(),
-                crate::attitude::Attitude::Neutral
+                crate::attitude::Attitude::Hostile
+            );
+            assert_eq!(
+                restored.agents[1].attitude,
+                crate::attitude::AttitudeState::neutral()
             );
         }
         combat_fixture(&mut sim, "dead keeps target", "keeps a target", &|s| {

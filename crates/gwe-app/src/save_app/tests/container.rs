@@ -76,6 +76,7 @@ fn player_payload_roundtrips_and_rejects_non_finite() {
         pitch: -0.25,
         grounded: true,
         jump_buffer: 0.125,
+        edge_grace: 0.05,
         pending_jump: true,
         alpha: 0.5,
         clock_acc: 0.01,
@@ -121,6 +122,7 @@ fn player_payload_roundtrips_and_rejects_non_finite() {
     w.f32(data.pitch);
     w.bool(data.grounded);
     w.f32(data.jump_buffer);
+    w.f32(data.edge_grace);
     w.bool(data.pending_jump);
     w.f32(data.alpha);
     w.f64(data.clock_acc);
@@ -137,6 +139,7 @@ fn player_payload_roundtrips_and_rejects_non_finite() {
     assert_eq!(decoded.pitch, data.pitch);
     assert_eq!(decoded.grounded, data.grounded);
     assert_eq!(decoded.jump_buffer, data.jump_buffer);
+    assert_eq!(decoded.edge_grace, data.edge_grace);
     assert_eq!(decoded.pending_jump, data.pending_jump);
     assert_eq!(decoded.alpha, data.alpha);
     assert_eq!(decoded.clock_acc, data.clock_acc);

@@ -2131,6 +2131,17 @@ impl PlayerSystem {
         shared.or(self.own_world.as_ref())
     }
 
+    /// Mutable counterpart of [`Self::physics_world`] (plan 93/S2): the
+    /// shared `--sim` world when given, otherwise the standalone world owned
+    /// by the player. Used to put the player's character state back after a
+    /// rejected restore.
+    pub fn physics_world_mut<'a>(
+        &'a mut self,
+        shared: Option<&'a mut RapierPhysicsWorld>,
+    ) -> Option<&'a mut RapierPhysicsWorld> {
+        shared.or(self.own_world.as_mut())
+    }
+
     /// Advances the player by exactly one physics step; `shared` is the
     /// `WorldSim` physics world when the player does not own its world. A
     /// single step renders without interpolation (`alpha = 1`).

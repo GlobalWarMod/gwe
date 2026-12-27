@@ -346,6 +346,7 @@ fn variants(store: &mut SaveStore, base: &str) {
         w.f32(0.0); // pitch
         w.bool(false); // grounded
         w.f32(0.0); // jump buffer
+        w.f32(0.0); // post-edge jump grace (plan 93/S2, Player v2)
         w.bool(false); // pending jump
         w.f32(0.5); // interpolation alpha
         w.f64(0.0); // clock accumulator

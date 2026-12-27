@@ -109,6 +109,70 @@ impl CharacterState {
     }
 }
 
+/// Complete controller state captured by
+/// [`PhysicsWorld::character_resume_state`] and restored by
+/// [`PhysicsWorld::set_character_resume_state`] (plan 93/S1).
+///
+/// [`CharacterState`] holds the state every backend reports; a controller that
+/// caches the height of the surface the capsule last stood on needs that
+/// support height as well, otherwise the first move after a restore derives
+/// its `base_support` from the capsule position and can take a different
+/// step / rise / head-room decision than a continuous run. The field is
+/// `Option`, so a state without support (airborne or a backend that does not
+/// cache it) is still represented.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterResumeState {
+    /// Capsule-centre world position.
+    pub position: Vec3,
+    /// Accumulated vertical velocity along the controller's `up` axis (m/s).
+    pub vertical_velocity: f32,
+    /// Whether the character rested on walkable ground after its last move.
+    pub grounded: bool,
+    /// Height of the support surface the capsule last stood on (only while
+    /// grounded; `None` when airborne, freshly created or unknown).
+    pub support_y: Option<f32>,
+}
+
+impl CharacterResumeState {
+    /// Convenience constructor (`position`, `vertical_velocity`, `grounded`, `support_y`).
+    pub const fn new(
+        position: Vec3,
+        vertical_velocity: f32,
+        grounded: bool,
+        support_y: Option<f32>,
+    ) -> Self {
+        Self {
+            position,
+            vertical_velocity,
+            grounded,
+            support_y,
+        }
+    }
+
+    /// Whether every numeric field is finite.
+    pub fn is_finite(&self) -> bool {
+        self.position.is_finite()
+            && self.vertical_velocity.is_finite()
+            && self.support_y.is_none_or(f32::is_finite)
+    }
+
+    /// The contract-level [`CharacterState`] part (drops the support height).
+    pub const fn state(&self) -> CharacterState {
+        CharacterState::new(self.position, self.vertical_velocity, self.grounded)
+    }
+}
+
+impl From<CharacterState> for CharacterResumeState {
+    fn from(state: CharacterState) -> Self {
+        Self {
+            position: state.position,
+            vertical_velocity: state.vertical_velocity,
+            grounded: state.grounded,
+            support_y: None,
+        }
+    }
+}
+
 /// Error returned by fallible [`PhysicsWorld`] operations.
 ///
 /// Errors are returned by value; no operation panics on invalid input.
@@ -951,6 +1015,35 @@ pub trait PhysicsWorld {
             ));
         }
         self.set_character_position(id, state.position)
+    }
+
+    /// Returns the complete controller state needed to resume movement after a
+    /// restore (plan 93/S1): the [`CharacterState`] plus the cached support
+    /// height of the surface the capsule last stood on.
+    ///
+    /// The default implementation reports `support_y: None` (a backend that
+    /// keeps no cached support); override it together with
+    /// [`Self::set_character_resume_state`] so a restore can continue
+    /// bit-exactly on the next move.
+    fn character_resume_state(&self, id: CharacterId) -> Option<CharacterResumeState> {
+        self.character_state(id).map(CharacterResumeState::from)
+    }
+
+    /// Restores a character state captured by [`Self::character_resume_state`].
+    ///
+    /// The default fallback drops the support height and delegates to
+    /// [`Self::set_character_state`].
+    fn set_character_resume_state(
+        &mut self,
+        id: CharacterId,
+        state: &CharacterResumeState,
+    ) -> Result<(), PhysicsError> {
+        if !state.is_finite() {
+            return Err(PhysicsError::InvalidArgument(
+                "character state must be finite",
+            ));
+        }
+        self.set_character_state(id, &state.state())
     }
 
     /// Teleports a character to `position` (capsule center) and resets vertical velocity.

@@ -1358,8 +1358,8 @@ struct AgentSim {
     /// Real-combat state (wave 12; defaults when `--combat` is off).
     combat: combat::AgentCombat,
     /// Attitude of this agent towards the local player (plan 72/S1, 70/B2):
-    /// `Neutral` by default, reset on spawn, death and respawn. Runtime state —
-    /// the `Combat` snapshot section keeps its v3 layout ([`crate::attitude`]).
+    /// `Neutral` by default, reset on spawn, death and respawn. Saved in the
+    /// `Sim` snapshot record since plan 93/S3 ([`crate::attitude`]).
     attitude: crate::attitude::AttitudeState,
     /// Stable gameplay id of the slot (survives a respawn, plan 53 M3).
     id: u32,
