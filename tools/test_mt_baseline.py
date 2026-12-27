@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -96,6 +97,24 @@ class BaselineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse(old)
 
+    def test_measure_child_resources_and_check_status(self):
+        cmd = [sys.executable, "-B", "-c"]
+        usage = mt.run_measured(cmd + ["a = bytearray(1024 * 1024); sum(range(1000000))"], timeout=10)
+        if sys.platform in ("win32", "linux", "darwin"):
+            self.assertGreaterEqual(usage["cpu_seconds"], 0)
+            self.assertGreater(usage["peak_rss_bytes"], 0)
+        with self.assertRaises(subprocess.CalledProcessError) as fail:
+            mt.run_measured(cmd + ["raise SystemExit(7)"], timeout=10)
+        self.assertEqual(fail.exception.returncode, 7)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            mt.run_measured(cmd + ["import time; time.sleep(10)"], timeout=0.1)
+
+    def test_missing_counter_is_excluded_across_variants(self):
+        costs = {"serial": [{"cpu_seconds": 1, "peak_rss_bytes": 100}, {"cpu_seconds": 5}],
+                 "auto": [{"cpu_seconds": 2, "peak_rss_bytes": 200}]}
+        self.assertEqual(mt.process_summary(costs),
+                         {"serial": {"cpu_seconds": 3}, "auto": {"cpu_seconds": 2}})
+
     def test_skipped_or_changed_run(self):
         row = parse(LOG)
         with self.assertRaises(ValueError):
@@ -137,10 +156,10 @@ class BaselineTests(unittest.TestCase):
             def no_metrics(cmd, **kwargs):
                 kwargs["stdout"].write(LOG.replace("profile: off", "profile: metrics").encode())
 
-            with patch.object(subprocess, "run", side_effect=no_metrics), self.assertRaises(FileNotFoundError):
+            with patch.object(mt, "run_measured", side_effect=no_metrics), self.assertRaises(FileNotFoundError):
                 mt.run(args)
             timeout = subprocess.TimeoutExpired("dummy", 1)
-            with patch.object(subprocess, "run", side_effect=timeout), self.assertRaises(subprocess.TimeoutExpired):
+            with patch.object(mt, "run_measured", side_effect=timeout), self.assertRaises(subprocess.TimeoutExpired):
                 mt.run(args)
             records = [json.loads(p.read_text(encoding="utf-8")) for p in args.out.rglob("manifest.json")]
             self.assertEqual(len(records), 2)

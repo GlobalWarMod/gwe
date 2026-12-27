@@ -17,6 +17,11 @@ import sys
 import time
 import uuid
 
+if __package__:
+    from .mt_process import run_measured
+else:
+    from mt_process import run_measured
+
 SCENE = """
 --level factory --width 1920 --height 1080 --no-vsync --fps-cap 0
 --play --weapon wpn_ak74_n --viewmodel dynamics/weapons/wpn_ak74/wpn_ak74.ogf
@@ -184,6 +189,19 @@ def paired_summary(pairs):
             "paired": deltas, "extended": True, "warmup_included": True}
 
 
+def process_summary(costs):
+    """Report only counters available for every sample of both variants."""
+    counters = ("cpu_seconds", "peak_rss_bytes")
+    return {
+        variant: {
+            key: statistics.median(sample[key] for sample in samples)
+            for key in counters
+            if all(key in sample for group in costs.values() for sample in group)
+        }
+        for variant, samples in costs.items()
+    }
+
+
 def run(args):
     require(1 <= args.frames <= 4096 and args.repeat >= 3 and args.threads > 0 and args.timeout > 0,
             "bad series dimensions")
@@ -198,6 +216,7 @@ def run(args):
     base = dict(os.environ, RAYON_NUM_THREADS=str(args.threads))
     rows = []
     pairs = [{} for _ in range(args.repeat)] if paired else []
+    costs = {}
     for i, variant in run_order(args.repeat, paired):
         env = variant_env(base, variant)
         folder = dest / (f"pair-{i:02}-{variant}" if paired else f"run-{i:02}")
@@ -219,9 +238,10 @@ def run(args):
         write(folder / "manifest.json", manifest)
         try:
             with log.open("xb") as stream:
-                subprocess.run(cmd, env=env, stdout=stream, stderr=subprocess.STDOUT, cwd=folder,
-                               timeout=args.timeout, check=True,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                manifest["process"] = run_measured(
+                    cmd, env=env, stdout=stream, stderr=subprocess.STDOUT, cwd=folder,
+                    timeout=args.timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            costs.setdefault(variant, []).append(manifest["process"])
             require(identity(exe, root) == inputs, "inputs changed during series")
             row = parse_log(log.read_text(encoding="utf-8", errors="replace"), args.backend, args.frames,
                             args.profile, args.threads, args.legacy)
@@ -241,11 +261,13 @@ def run(args):
         print(i, variant, row["timings_ms"], row["work"], flush=True)
     if paired:
         summary = paired_summary(pairs)
+        summary["process_medians"] = process_summary(costs)
         write(dest / "series.json", summary)
         print(json.dumps(summary, indent=2))
         return
     summary = summarize(rows)
     write(dest / "series.json", {"whole_run_ms": summary, "runs": len(rows),
+                                 "process_medians": process_summary(costs),
                                 "extended": rows[0]["extended"], "warmup_included": True})
     print(json.dumps(summary, indent=2))
 
