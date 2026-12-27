@@ -1714,6 +1714,22 @@ impl WorldSim {
         let ammo = self.agents[i].combat.ammo.saturating_sub(1);
         self.agents[i].combat.ammo = ammo;
         counters.shots += 1;
+        // Plan 73 E0: surface the shot on the shared event stream (shooter eye
+        // position, direction to the target's eye) so sound/FX consumers hear
+        // combat fire with a real position.
+        let from = self.combat_ecs_pos(i);
+        let to = self.combat_ecs_pos(t);
+        let origin = [from.x, from.y + COMBAT_EYE_HEIGHT, from.z];
+        let dx = to.x - from.x;
+        let dy = (to.y + COMBAT_EYE_HEIGHT) - origin[1];
+        let dz = to.z - from.z;
+        let len = (dx * dx + dy * dy + dz * dz).sqrt();
+        let dir = if len > 1e-6 && len.is_finite() {
+            [dx / len, dy / len, dz / len]
+        } else {
+            [0.0, 0.0, -1.0]
+        };
+        self.shots.push_combat_shot(tick, i as u32, origin, dir);
         // Wave 18C: the shot is a noise event (`hear`, budgeted per tick).
         self.combat_noise(i);
         let roll = {
@@ -3579,5 +3595,63 @@ mod tests {
             b.counters.damage_total.to_bits(),
             "damage"
         );
+    }
+
+    /// Plan 73 E0: a combat-tick shot is published as `ShotEvent::ShotFired`
+    /// (shooter eye position and direction to the target eye) on the shared
+    /// shot event stream, because ALife combat fires outside the ShotManager
+    /// command queue; positional sound/FX consumers drain that stream.
+    #[test]
+    fn combat_shot_is_published_as_positional_shot_fired_event() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(2);
+        place_pair(&mut sim, 0, 1, 0.0);
+        arm_fire_step(&mut sim, 0, 1, 3, test_weapon(45.0, 10.0, 0.0, 1));
+        sim.clear_shot_events();
+
+        begin_combat_tick(&mut sim, 7);
+        let mut c = TickCounters::default();
+        sim.combat_fire(7, &mut c);
+        assert_eq!(c.shots, 1);
+
+        let fired: Vec<(u64, u32, [f32; 3], [f32; 3])> = sim
+            .shot_events()
+            .iter()
+            .filter_map(|e| match e {
+                ShotEvent::ShotFired {
+                    tick,
+                    shooter,
+                    origin,
+                    direction,
+                    ..
+                } => Some((*tick, *shooter, *origin, *direction)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fired.len(), 1, "one ShotFired per combat shot: {fired:?}");
+        let (tick, shooter, origin, direction) = fired[0];
+        assert_eq!(tick, 7);
+        assert_eq!(shooter, 0);
+        // Shooter 0 stands at (0, TEST_Y, 0); the shot starts at eye height.
+        assert!(
+            origin[0].abs() < 1e-4 && origin[2].abs() < 1e-4,
+            "origin {origin:?}"
+        );
+        assert!(
+            (origin[1] - (TEST_Y + COMBAT_EYE_HEIGHT)).abs() < 1e-4,
+            "origin {origin:?}"
+        );
+        let len =
+            (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2])
+                .sqrt();
+        assert!((len - 1.0).abs() < 1e-4, "unit direction {direction:?}");
+        assert!(direction[0] > 0.9, "aims at the +X target: {direction:?}");
+        // Draining hands the same single event over and empties the queue.
+        let mut drained = Vec::new();
+        sim.drain_shot_events_into(&mut drained);
+        assert_eq!(drained.len(), 1);
+        assert!(sim.shot_events().is_empty());
     }
 }

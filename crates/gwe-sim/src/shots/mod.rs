@@ -351,6 +351,29 @@ impl ShotManager {
         }
     }
 
+    /// Records a combat-tick shot in the same bounded event queue as
+    /// [`ShotEvent::ShotFired`] (plan 73 E0): the probabilistic ALife combat
+    /// path (`combat.rs`) fires without the ShotManager command queue, so
+    /// without this its shots would be invisible to sound/FX consumers.
+    /// Only an event is pushed: no ShotManager state or statistics change.
+    pub(crate) fn push_combat_shot(
+        &mut self,
+        tick: u64,
+        shooter: u32,
+        origin: [f32; 3],
+        direction: [f32; 3],
+    ) {
+        self.push_event(ShotEvent::ShotFired {
+            tick,
+            shooter,
+            actor: Some(shooter),
+            origin,
+            direction,
+            seed: 0,
+            ammo: 0,
+        });
+    }
+
     /// Rejects one command: counts it and queues a `Rejected` event.
     fn reject(&mut self, shooter: u32, reason: ShotReject, tick: u64) {
         self.stats.rejected += 1;
