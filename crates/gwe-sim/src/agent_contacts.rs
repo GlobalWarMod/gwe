@@ -319,6 +319,8 @@ pub struct AgentContacts {
     used_cells: Vec<u64>,
     /// Complete small cell rectangles in slot order, or empty.
     rectangles: Vec<[i32; 4]>,
+    /// Per-slot proposals from the parallel motion pass. Never a committed grid.
+    next_rectangles: Vec<[i32; 4]>,
     /// Dedup stamps for candidate enumeration.
     stamp: Vec<u32>,
     /// Stamp epoch of the current pass (0 is never valid after the first use).
@@ -452,16 +454,8 @@ impl AgentContacts {
         }
     }
 
-    fn collect_pairs(&mut self, agents: &[ContactAgent], positions: &[Vec3]) -> ContactReport {
-        let n = agents.len().min(positions.len());
-        let mut report = ContactReport::default();
-        #[cfg(test)]
-        {
-            self.workers.last_ranges = 0;
-        }
-
-        let motion = gwe_profiler::zone!("contacts/motion");
-        // --- 1) motion flags and displacements (idle tick exits here) ------------------
+    fn serial_motion(&mut self, agents: &[ContactAgent], positions: &[Vec3], report: &mut ContactReport) {
+        let n = agents.len();
         self.moved.clear();
         self.disp.clear();
         self.allowance.clear();
@@ -469,7 +463,6 @@ impl AgentContacts {
         self.in_pair.clear();
         self.valid.clear();
         self.in_long.clear();
-        self.long_agents.clear();
         for i in 0..n {
             let a = &agents[i];
             let pa = positions[i];
@@ -493,6 +486,25 @@ impl AgentContacts {
                 report.invalid_inputs += 1;
             }
         }
+    }
+
+    fn collect_pairs(&mut self, agents: &[ContactAgent], positions: &[Vec3]) -> ContactReport {
+        let n = agents.len().min(positions.len());
+        let mut report = ContactReport::default();
+        #[cfg(test)]
+        {
+            self.workers.last_ranges = 0;
+        }
+
+        let motion = gwe_profiler::zone!("contacts/motion");
+        // --- 1) motion flags and displacements (idle tick exits here) ------------------
+        self.long_agents.clear();
+        let prepared = self.prepare_large_motion(&agents[..n], positions);
+        if let Some(moved) = prepared {
+            report.moved = moved;
+        } else {
+            self.serial_motion(&agents[..n], positions, &mut report);
+        }
         // An idle tick has nothing to resolve: no sort, no grid, no queries (~zero cost).
         if report.moved == 0 {
             self.watch.clear();
@@ -505,20 +517,20 @@ impl AgentContacts {
         }
 
         drop(motion);
-        let order = gwe_profiler::zone!("contacts/order");
-        // --- 1b) identity order: the result never depends on the request order ----------
-        self.order.clear();
-        self.order.extend(0..n as u32);
-        self.order.sort_unstable_by_key(|&i| {
-            let a = &agents[i as usize];
-            (a.id, a.generation, a.agent)
-        });
-        self.rank.resize(n, 0);
-        for (r, &i) in self.order.iter().enumerate() {
-            self.rank[i as usize] = r as u32;
+        if prepared.is_none() {
+            let _order = gwe_profiler::zone!("contacts/order");
+            // --- 1b) identity order: the result never depends on the request order ----------
+            self.order.clear();
+            self.order.extend(0..n as u32);
+            self.order.sort_unstable_by_key(|&i| {
+                let a = &agents[i as usize];
+                (a.id, a.generation, a.agent)
+            });
+            self.rank.resize(n, 0);
+            for (r, &i) in self.order.iter().enumerate() {
+                self.rank[i as usize] = r as u32;
+            }
         }
-
-        drop(order);
         let grid = gwe_profiler::zone!("contacts/grid");
         // --- 2) spatial grid over the grown combined bounds -----------------------------
         self.cells.prepare(n);
@@ -526,7 +538,7 @@ impl AgentContacts {
             self.stamp.resize(n, 0);
         }
         let reach = GRID_REACH;
-        let cache = self.can_cache_grid();
+        let cache = prepared.is_some() || self.can_cache_grid();
         if !cache || !self.patch_grid(&agents[..n], positions) {
             let _z = gwe_profiler::tracy_zone!("contacts/grid_rebuild");
             self.rebuild_grid(&agents[..n], positions, &mut report, cache);
@@ -546,13 +558,8 @@ impl AgentContacts {
             return report;
         }
         let long_count = self.long_agents.len() as u64;
-        let mut short_count = 0u64;
-        for &i in &self.order {
-            let idx = i as usize;
-            if self.valid[idx] && !self.in_long[idx] {
-                short_count += 1;
-            }
-        }
+        // Long slots are a subset of valid slots, counted once by rebuild_grid.
+        let short_count = n as u64 - report.invalid_inputs - long_count;
         match fallback_pair_budget(long_count, short_count) {
             Some(pairs) if pairs <= MAX_FALLBACK_PAIRS => {}
             _ => {

@@ -71,10 +71,88 @@ impl CellMap {
 const MAX_CACHED: usize = 65_536;
 pub(super) const MAX_RECT: u64 = 16;
 const MAX_BUCKET: usize = 256;
+
+#[inline]
+fn swept_cells(old: super::Vec3, pos: super::Vec3) -> [i32; 4] {
+    let (x0, x1) = super::cell_range(
+        old.x.min(pos.x) - super::GRID_REACH,
+        old.x.max(pos.x) + super::GRID_REACH,
+    );
+    let (z0, z1) = super::cell_range(
+        old.z.min(pos.z) - super::GRID_REACH,
+        old.z.max(pos.z) + super::GRID_REACH,
+    );
+    [x0, x1, z0, z1]
+}
+
 const _: () = assert!(MAX_CACHED as u64 * MAX_RECT <= super::MAX_GRID_ENTRIES);
 const _: () = assert!(MAX_RECT <= super::MAX_CELLS_PER_AGENT);
 
 impl super::AgentContacts {
+    // A complete previous cache implies valid slots, identity rank equal
+    // to slot, and no long sweeps. Verify the new input while computing its
+    // motion and rectangles. Only the owner may mutate the cell buckets.
+    pub(super) fn prepare_large_motion(
+        &mut self,
+        agents: &[super::ContactAgent],
+        positions: &[super::Vec3],
+    ) -> Option<u64> {
+        use rayon::prelude::*;
+        let n = agents.len();
+        let additional = n.saturating_sub(self.next_rectangles.len());
+        if !(32_768..=MAX_CACHED).contains(&n)
+            || !self.workers.allows_parallel_motion()
+            || self.rectangles.len() != n
+            || rayon::current_num_threads() < 4
+            || self.next_rectangles.try_reserve_exact(additional).is_err()
+        {
+            self.next_rectangles.clear();
+            return None;
+        }
+        let _zone = gwe_profiler::zone!("contacts/prepare_motion");
+        self.next_rectangles.resize(n, [0; 4]);
+        let key = |a: &super::ContactAgent| (a.id, a.generation, a.agent);
+        const CHUNK: usize = 1024;
+        let count = self
+            .next_rectangles
+            .par_chunks_mut(CHUNK)
+            .zip(self.disp.par_chunks_mut(CHUNK))
+            .zip(self.moved.par_chunks_mut(CHUNK))
+            .enumerate()
+            .map(|(chunk, ((rects, disp), moved))| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/prepare_motion");
+                let mut count = 0u64;
+                for (offset, rect) in rects.iter_mut().enumerate() {
+                    let i = chunk * CHUNK + offset;
+                    let a = &agents[i];
+                    let pos = positions[i];
+                    if !super::coord_ok(a.old)
+                        || !super::coord_ok(pos)
+                        || (i != 0 && key(&agents[i - 1]) >= key(a))
+                    {
+                        return None;
+                    }
+                    let d = pos - a.old;
+                    let moving = d.x * d.x + d.y * d.y + d.z * d.z > super::MOVED_EPS * super::MOVED_EPS;
+                    disp[offset] = d;
+                    moved[offset] = moving;
+                    count += u64::from(moving);
+                    *rect = swept_cells(a.old, pos);
+                }
+                Some(count)
+            })
+            .try_reduce(|| 0u64, |a, b| Some(a + b));
+        let Some(count) = count else {
+            // The serial pass resets all scratch, including partially written lanes.
+            self.next_rectangles.clear();
+            return None;
+        };
+        self.in_pair.fill(false);
+        self.allowance.fill(0.);
+        self.budget.fill(0.);
+        Some(count)
+    }
+
     // All keys touched on a failed attempt are in used_cells. The ordinary
     // rebuild clears them before any worker can read a partially updated grid.
     pub(super) fn patch_grid(
@@ -93,15 +171,9 @@ impl super::AgentContacts {
             .zip(&mut self.rectangles)
             .enumerate()
         {
-            let (x0, x1) = super::cell_range(
-                a.old.x.min(pos.x) - super::GRID_REACH,
-                a.old.x.max(pos.x) + super::GRID_REACH,
-            );
-            let (z0, z1) = super::cell_range(
-                a.old.z.min(pos.z) - super::GRID_REACH,
-                a.old.z.max(pos.z) + super::GRID_REACH,
-            );
-            let next = [x0, x1, z0, z1];
+            let next = self.next_rectangles.get(i).copied()
+                .unwrap_or_else(|| swept_cells(a.old, *pos));
+            let [x0, x1, z0, z1] = next;
             if *rect == next {
                 continue;
             }
@@ -193,9 +265,19 @@ mod tests {
 
     #[test]
     fn updated_cells_match_rebuild_across_changes_and_aborted_updates() {
+        check_updates(8193);
+    }
+
+    #[test]
+    fn large_motion_checks_chunk_boundaries_and_recovers_after_fallback() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        pool.install(|| check_updates(32_769));
+    }
+
+    fn check_updates(n: usize) {
         use super::super::{AgentContacts, CharacterId, ContactAgent, Vec3};
 
-        let mut agents: Vec<_> = (0..8193)
+        let mut agents: Vec<_> = (0..n)
             .map(|i| {
                 let old = Vec3::new((i % 96) as f32 * 1.4, 1., (i / 96) as f32 * 1.4);
                 ContactAgent {
@@ -209,6 +291,7 @@ mod tests {
             })
             .collect();
         let mut patched = AgentContacts::new();
+        patched.test_grid_mode(true);
         let mut rebuild = AgentContacts::new();
         for tick in 0..12 {
             let mut end: Vec<_> = agents.iter().map(|a| a.proposed).collect();
@@ -220,8 +303,8 @@ mod tests {
                     end[8100].z += 10000.;
                 }
                 4 => end[14].y = f32::NAN,
-                6 | 7 => agents.swap(0, 57),
-                8 => end.truncate(8192),
+                6 | 7 => agents.swap(1023, 1024),
+                8 => end.truncate(n - 1),
                 9 => end.iter_mut().zip(&agents).for_each(|(p, a)| *p = a.old),
                 11 => end.iter_mut().for_each(|p| p.x += 1.),
                 _ => {}
@@ -231,6 +314,16 @@ mod tests {
             let b = patched.collect_pairs(&agents, &end);
             assert_eq!(a, b, "tick {tick}");
             rebuild.test_grid_equivalence(&patched);
+            assert_eq!(patched.disp, rebuild.disp);
+            assert_eq!(patched.moved, rebuild.moved);
+            assert_eq!(patched.valid, rebuild.valid);
+            if n > 32_768 {
+                match tick {
+                    1 | 2 | 11 => assert_eq!(patched.next_rectangles.len(), n),
+                    4 | 6 | 8 => assert!(patched.next_rectangles.is_empty()),
+                    _ => {}
+                }
+            }
             if tick < 2 {
                 assert_eq!(patched.rectangles.len(), agents.len());
             }

@@ -333,6 +333,10 @@ pub(super) fn parallel_grid(
 }
 
 impl Workers {
+    pub(super) fn allows_parallel_motion(&self) -> bool {
+        self.mode != Mode::Serial
+    }
+
     // All allowances, including the long-motion fallback, must be final
     // before filtering. Keep each block in encounter order and append
     // survivors only after all regular watch pairs have been emitted.
