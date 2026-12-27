@@ -30,10 +30,9 @@
 //! are available with the `tracy` Cargo feature and only emit when the mode
 //! includes Tracy and a client is running; without the feature, or in
 //! [`ProfileMode::Off`] / [`ProfileMode::Metrics`], they are a branch and
-//! nothing else. `tracy-client` 0.17.6 has GPU spans, but they need raw GPU
-//! timestamps (`Client::new_gpu_context` + `GpuSpan`) supplied by the graphics
-//! API, which the renderer does not expose to the profiler, so GPU timings
-//! reach Tracy through the `gpu/<view>/<pass>` plots of [`gpu_plot`].
+//! nothing else. The wgpu adapter also uses raw queue timestamps to emit a
+//! native Tracy GPU span per render submission on supported backends.
+//! The renderer reports individual passes via [`gpu_plot`].
 //!
 //! # Example
 //!
@@ -376,6 +375,7 @@ fn record(name: &'static str, ns: u64) {
             }
         };
         if overflow {
+            let _z = crate::tracy_zone!("profiler/overflow_flush");
             // push + flush: the record that did not fit must not be dropped.
             push_record(buf, Record { name, ns });
             flush_buffer(buf);
@@ -440,11 +440,13 @@ pub fn on_frame_end() {
     if !enabled() {
         return;
     }
+    let flush = crate::tracy_zone!("profiler/flush");
     flush_all();
     {
         let mut agg = agg_lock();
         agg.frames += 1;
     }
+    drop(flush);
     #[cfg(feature = "tracy")]
     {
         if mode().emits_tracy() {
@@ -641,6 +643,75 @@ macro_rules! zone {
     }};
 }
 
+// Fine-grained worker spans must never enter the per-thread metrics buffers.
+// Even in "all" mode the owner measures latency once, while Tracy sees all
+// parallel jobs. Keep the feature switch here, not in every downstream crate.
+#[cfg(feature = "tracy")]
+#[doc(hidden)]
+#[inline]
+pub fn tracy_detail(
+    name: &'static str,
+    location: impl FnOnce() -> &'static tracy_client::SpanLocation,
+    worker: Option<fn() -> Option<usize>>,
+) -> Zone {
+    if MODE_BITS.load(Ordering::Relaxed) & BIT_TRACY == 0 {
+        return Zone::disabled();
+    }
+    let Some(client) = tracy_client::Client::running() else {
+        return Zone::disabled();
+    };
+    if let Some(index) = worker {
+        // Name the actual executing worker, including stolen jobs. Don't build
+        // or resize the global pool, or override named encode / jobs pools.
+        thread_local! {
+            static NAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        NAMED.with(|named| {
+            if !named.get() {
+                if let Some(i) = index() {
+                    let thread = std::thread::current();
+                    if let Some(label) = thread.name() {
+                        client.set_thread_name(label);
+                    } else {
+                        client.set_thread_name(&format!("gwe-rayon-{i}"));
+                    }
+                    named.set(true);
+                }
+            }
+        });
+    }
+    Zone {
+        name,
+        start_ns: 0,
+        collects_metrics: false,
+        tracy: Some(client.span(location(), 0)),
+    }
+}
+
+/// Static Tracy-only detail. Use the `rayon` arm inside the executing
+/// Rayon closure (e.g. as a `for_each_init` guard for one local batch).
+#[cfg(feature = "tracy")]
+#[macro_export]
+macro_rules! tracy_zone {
+    ($name:literal) => {{
+        $crate::tracy_detail($name, || $crate::tracy_client::span_location!($name), None)
+    }};
+    (rayon, $name:literal) => {{
+        $crate::tracy_detail(
+            $name,
+            || $crate::tracy_client::span_location!($name),
+            Some(::rayon::current_thread_index),
+        )
+    }};
+}
+
+#[cfg(not(feature = "tracy"))]
+#[macro_export]
+macro_rules! tracy_zone {
+    ($name:literal) => {{ $crate::Zone::disabled() }};
+    (rayon, $name:literal) => {{ $crate::Zone::disabled() }};
+}
+
 /// Frame boundary marker: flushes buffered zone records, bumps the frame
 /// counter and emits a Tracy frame mark (with the `tracy` feature).
 #[macro_export]
@@ -769,9 +840,9 @@ impl Aggregate {
 }
 
 /// Records one GPU pass duration (milliseconds) for `view`/`pass`. Only stored
-/// when the profiler is enabled.
+/// when metrics collection is enabled.
 pub fn record_gpu_pass(view: &str, pass: &'static str, ms: f64) {
-    if !enabled() || !ms.is_finite() {
+    if !mode().collects_metrics() || !ms.is_finite() {
         return;
     }
     let mut agg = agg_lock();
@@ -781,7 +852,7 @@ pub fn record_gpu_pass(view: &str, pass: &'static str, ms: f64) {
 /// Convenience wrapper for GPU pass timings: stores `ms` in the
 /// [`record_gpu_pass`] table and, with the `tracy` feature and a Tracy mode,
 /// adds the same value to a Tracy plot named `gpu/<view>/<pass>` (milliseconds,
-/// so a pass is visible on the timeline even though no GPU zone is emitted).
+/// independent of the adapter's native GPU track).
 ///
 /// Existing callers of [`record_gpu_pass`] keep working unchanged.
 pub fn gpu_plot(view: &str, pass: &'static str, ms: f64) {
@@ -1390,6 +1461,36 @@ mod tests {
     }
 
     #[test]
+    fn detail_follows_runtime_mode_without_adding_metrics() {
+        let _lock = guard();
+        for profile in [
+            ProfileMode::Off,
+            ProfileMode::Metrics,
+            ProfileMode::All,
+            ProfileMode::Tracy,
+        ] {
+            set_mode(profile);
+            let active = cfg!(feature = "tracy") && profile.emits_tracy();
+            std::thread::spawn(move || {
+                let owner = crate::zone!("test/owner");
+                let detail = crate::tracy_zone!("test/detail");
+                assert_eq!(detail.is_active(), active);
+                assert_eq!(detail.elapsed_us(), 0.0);
+                assert_eq!(owner.is_active(), active || profile.collects_metrics());
+            })
+            .join()
+            .unwrap();
+            let summary = snapshot();
+            assert_eq!(summary.cpu.len(), usize::from(profile.collects_metrics()));
+            if let Some(entry) = summary.cpu.first() {
+                assert_eq!(entry.name, "test/owner");
+            }
+            reset();
+        }
+        set_mode(ProfileMode::Off);
+    }
+
+    #[test]
     fn disabled_guard_has_zero_duration() {
         let _lock = guard();
         set_mode(ProfileMode::Off);
@@ -1826,6 +1927,7 @@ mod tests {
         crate::tracy_message!("tracy macro {}", 3);
         gpu_plot("Primary", "Scene", 1.5);
         gpu_plot("Primary", "Scene", 2.0);
+        assert!(snapshot().gpu.is_empty());
         if cfg!(feature = "tracy") {
             // `set_mode(Tracy)` starts a client: every point and message is forwarded.
             assert_eq!(plots_emitted(), plots + 5);

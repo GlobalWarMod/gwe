@@ -263,7 +263,11 @@ impl DeviceBackend {
         let join = thread::Builder::new()
             .name("gwe-audio-out".to_owned())
             .spawn(move || {
-                match open_output_stream(&thread_config, cmd_rx, ev_tx, thread_stats) {
+                let stream = {
+                    let _z = gwe_profiler::tracy_zone!("worker/audio/open");
+                    open_output_stream(&thread_config, cmd_rx, ev_tx, thread_stats)
+                };
+                match stream {
                     Ok((stream, info)) => {
                         let _ = ready_tx.send(Ok(info));
                         // Keep the stream alive until shutdown is requested.
@@ -277,6 +281,7 @@ impl DeviceBackend {
             })
             .map_err(|e| AudioError::Stream(format!("failed to spawn audio owner thread: {e}")))?;
 
+        let _z = gwe_profiler::tracy_zone!("audio/wait_init");
         match ready_rx.recv() {
             Ok(Ok(info)) => Ok(Self {
                 info,
@@ -356,6 +361,7 @@ impl CallbackState {
     where
         T: SizedSample + FromSample<f32>,
     {
+        let _z = gwe_profiler::tracy_zone!("worker/audio/callback");
         let started = Instant::now();
         while let Ok(command) = self.cmd_rx.try_recv() {
             self.bank.apply(command);

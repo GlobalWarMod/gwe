@@ -890,6 +890,7 @@ mean **0.100 LSB**, >8 LSB 0.00 %. Wetness 1.0 на мире со specular 0.35/
 | `--root <path>` | корень контента (по умолчанию `D:\Games\GlobalWarRust`) |
 | `--level <name>` | уровень (`factory` по умолчанию/первый) |
 | `--test-scene` | процедурная тест-сцена без ассетов |
+| `--backend <auto\|vulkan\|dx12>` | `r_backend`, по умолчанию `auto`. Для окна и `gwe --headless`. Явный выбор ограничивает поиск адаптера одним API. При недоступности запуск завершается с ошибкой. Проверить выбранный API можно в строке `adapter: ... \| backend: ...` |
 | `--frames N` | число кадров (0 = бесконечно) |
 | `--width W`, `--height H` | размер Primary (по умолчанию 1280×720); побеждают `r_resolution`/`--resolution` |
 | `--resolution WxH` | разрешение окна и целей рендера, алиас `r_resolution` (320..7680 × 240..4320); со старта из архива, на лету меняет только клиентский размер окна |
@@ -1237,6 +1238,10 @@ NPC), PSNR 53.2 dB.
 `w22_level_nearstub_{before,after}.png` (scratch волны).
 
 ## 12. Шейдеры: внешние файлы WGSL, препроцессор, кэш компиляции (план 42)
+
+Для Direct3D 12 GWE передаёт wgpu исходный WGSL после препроцессора.
+Кэш готового SPIR-V для Vulkan содержит `PointSize`, который не поддерживает
+генератор HLSL. Выбор пути зависит от фактического адаптера, включая режим `auto`.
 
 * **Где лежат.** Канонические шейдеры — `gwe/shaders/gwe/*.wgsl` (36 файлов: `world`, `world_gbuffer`,
   `scene`, `scene_gbuffer`, `skinned*`, `shadow*` (`shadow`, `shadow_alpha`, `shadow_common`, `shadow_block`,

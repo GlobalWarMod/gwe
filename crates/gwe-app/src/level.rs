@@ -1630,6 +1630,7 @@ pub fn load_with_options(
             let _zr = gwe_profiler::zone!("assets/load_level/resolve");
             keys.par_iter()
                 .map(|k| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/assets/resolve");
                     let base = material_specs
                         .get(k.as_str())
                         .map(|s| s.base.as_str())
@@ -1945,7 +1946,10 @@ pub fn load_with_options(
             let _zd = gwe_profiler::zone!("assets/load_level/decode");
             unique_paths
                 .par_iter()
-                .map(|(_, path)| load_texture(&root, path))
+                .map(|(_, path)| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/assets/decode");
+                    load_texture(&root, path)
+                })
                 .collect()
         };
         let parallel_ms = t_parallel.elapsed().as_secs_f64() * 1000.0;

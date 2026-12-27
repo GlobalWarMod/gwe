@@ -399,6 +399,7 @@ impl CutawayApp {
         camera_pos: Vec3,
         time_ms: f32,
     ) {
+        let _z = gwe_profiler::zone!("cutaway/frame");
         let options = options_from_cvars(&cvars_app::lock(cvars));
         self.options = options;
         let settings = options.settings;

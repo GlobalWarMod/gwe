@@ -11,7 +11,7 @@ path = "src/main.rs"
 [features]
 default = []
 # Compiles the Tracy client into the profiler (see gwe/plans/09-profiling.md).
-tracy = ["gwe-profiler/tracy"]
+tracy = ["gwe-profiler/tracy", "gwe-rhi-wgpu/tracy"]
 
 [dependencies]
 gwe-core = { path = "../gwe-core" }

@@ -473,6 +473,7 @@ impl WeatherRuntime {
         opts_rev: u64,
         generation: u64,
     ) -> bool {
+        let _z = gwe_profiler::zone!("weather/frame");
         // Default off: visual off, dynamic off and no hourly cycle — a few
         // boolean checks, no file / cvar / renderer work at all.
         if !self.touched

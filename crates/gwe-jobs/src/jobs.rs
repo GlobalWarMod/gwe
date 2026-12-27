@@ -71,7 +71,12 @@ impl Jobs {
             return;
         }
         let _z = gwe_profiler::zone!("jobs/parallel_for");
-        self.pool.install(|| range.into_par_iter().for_each(f));
+        self.pool.install(|| {
+            range.into_par_iter().for_each_init(
+                || gwe_profiler::tracy_zone!(rayon, "worker/jobs/range"),
+                |_, i| f(i),
+            )
+        });
     }
 
     /// Splits `slice` into chunks of `chunk_size` (the last chunk may be shorter) and calls `f`
@@ -89,7 +94,13 @@ impl Jobs {
         if slice.is_empty() {
             return;
         }
-        self.pool.install(|| slice.par_chunks(chunk_size).for_each(f));
+        let _z = gwe_profiler::zone!("jobs/chunks");
+        self.pool.install(|| {
+            slice.par_chunks(chunk_size).for_each(|chunk| {
+                let _task = gwe_profiler::tracy_zone!(rayon, "worker/jobs/chunk");
+                f(chunk);
+            })
+        });
     }
 
     /// Mutable variant of [`for_each_chunk`](Self::for_each_chunk): hands out disjoint `&mut`
@@ -107,8 +118,13 @@ impl Jobs {
         if slice.is_empty() {
             return;
         }
-        self.pool
-            .install(|| slice.par_chunks_mut(chunk_size).for_each(f));
+        let _z = gwe_profiler::zone!("jobs/chunks_mut");
+        self.pool.install(|| {
+            slice.par_chunks_mut(chunk_size).for_each(|chunk| {
+                let _task = gwe_profiler::tracy_zone!(rayon, "worker/jobs/chunk_mut");
+                f(chunk);
+            })
+        });
     }
 }
 

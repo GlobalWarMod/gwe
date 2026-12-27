@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+tracy = ["gwe-profiler/tracy"]
+
 [dependencies]
 gwe-rhi = { path = "../gwe-rhi" }
 gwe-platform = { path = "../gwe-platform" }

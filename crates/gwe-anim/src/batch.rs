@@ -148,19 +148,24 @@ pub fn sample_skinning_batch_with_threshold(
         return;
     }
     if !uses_parallel_path(actors.len(), threshold) {
+        let _z = gwe_profiler::tracy_zone!("anim/skin_serial");
         sample_skinning_batch_seq(actors, out);
         return;
     }
+    let _z = gwe_profiler::tracy_zone!("anim/skin_parallel");
     actors
         .par_iter()
         .zip(out[..actors.len()].par_iter_mut())
-        .for_each(|(actor, dest)| {
-            TL_SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
-                let WrapScratch { pose, fade } = WrapScratch::from(&mut scratch);
-                skin_actor(actor, pose, fade, dest);
-            });
-        });
+        .for_each_init(
+            || gwe_profiler::tracy_zone!(rayon, "worker/anim/skin"),
+            |_, (actor, dest)| {
+                TL_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    let WrapScratch { pose, fade } = WrapScratch::from(&mut scratch);
+                    skin_actor(actor, pose, fade, dest);
+                });
+            },
+        );
 }
 
 /// Sample and skin `actors` sequentially (same result as

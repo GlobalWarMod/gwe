@@ -602,7 +602,13 @@ pub fn shader_source(
         .map_err(|e| RhiError::Backend(e))?;
     if resolver.cache_enabled() {
         if let Some(cache_dir) = resolver.cache_dir() {
-            let adapter = shader_cache::adapter_key(&device.adapter_info());
+            let info = device.adapter_info();
+            // Our Vulkan SPIR-V contains PointSize, which wgpu's HLSL
+            // writer rejects on DX12. Feed the original WGSL to that adapter.
+            if info.backend.eq_ignore_ascii_case("dx12") {
+                return Ok(ShaderSource::Wgsl(src));
+            }
+            let adapter = shader_cache::adapter_key(&info);
             match shader_cache::load_or_compile_spirv(cache_dir, file, hdr, vars, &src, &adapter)
             {
                 Ok((words, hit)) => {

@@ -1568,6 +1568,7 @@ impl WorldSim {
     /// This is an explicit call, not part of the tick: the hot path stays
     /// allocation-free.
     pub fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        let _z = gwe_profiler::zone!("save/world_snapshot");
         self.encode_snapshot(true)
     }
 
@@ -1697,6 +1698,7 @@ impl WorldSim {
         &mut self,
         parsed: &ParsedSnapshot<'_>,
     ) -> Result<(), String> {
+        let _z = gwe_profiler::zone!("save/restore_world");
         self.restore_parsed(parsed)
     }
 

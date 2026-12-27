@@ -1318,6 +1318,7 @@ dependencies = [
  "glam 0.34.4",
  "gwe-assets",
  "gwe-assets-xray",
+ "gwe-profiler",
  "rayon",
  "thiserror 2.0.23",
 ]
@@ -1383,6 +1384,7 @@ dependencies = [
 name = "gwe-audio"
 version = "0.1.0"
 dependencies = [
+ "gwe-profiler",
  "gwe-registry",
  "log",
  "thiserror 2.0.23",
@@ -1534,6 +1536,7 @@ dependencies = [
 name = "gwe-nav"
 version = "0.1.0"
 dependencies = [
+ "gwe-profiler",
  "gwe-registry",
  "rayon",
  "thiserror 2.0.23",
@@ -1628,6 +1631,7 @@ version = "0.1.0"
 name = "gwe-profiler"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "serde_json",
  "tracy-client",
 ]
@@ -1678,6 +1682,7 @@ dependencies = [
 name = "gwe-save"
 version = "0.1.0"
 dependencies = [
+ "gwe-profiler",
  "gwe-registry",
 ]
 

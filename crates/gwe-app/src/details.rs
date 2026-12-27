@@ -741,6 +741,7 @@ impl DetailsSystem {
     /// (`Renderer::set_time`), so `_time` is only kept for the call-site
     /// symmetry with the other per-frame systems.
     pub fn update(&mut self, renderer: &mut Renderer, _time: f32) -> Result<(), String> {
+        let _z = gwe_profiler::zone!("details/update");
         let t0 = Instant::now();
         let primary = renderer.primary_size();
         // Only views due on the coming frame need fresh instances (the

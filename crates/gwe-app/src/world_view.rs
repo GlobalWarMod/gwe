@@ -289,6 +289,7 @@ impl WorldViewStore {
     /// world): the completed tick, the frame `alpha` and the snapshot pair of
     /// every agent (plan 57 L2/T1). Copies positions and pair metadata only.
     pub fn publish_world(&mut self, sim: &WorldSim, alpha: f32) -> &WorldView {
+        let _z = gwe_profiler::zone!("sim/publish_world");
         let tick = sim.tick;
         let count = sim.agent_count();
         self.publish(tick, alpha, count, |index| {

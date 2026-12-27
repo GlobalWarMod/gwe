@@ -74,7 +74,7 @@ use gwe_render::{
 };
 use gwe_rhi as rhi;
 use gwe_rhi::{Capabilities, Device, DeviceDesc, RhiError, RhiInstance, TextureData};
-use gwe_rhi_wgpu::WgpuInstance;
+use gwe_rhi_wgpu::{RenderBackend, WgpuInstance};
 use gwe_ui::{PointerButton as UiPointerButton, UiEvent, UiKey};
 
 const DEFAULT_ROOT: &str = r"D:\Games\GlobalWarRust";
@@ -92,6 +92,8 @@ struct Config {
     /// Window presentation mode (`r_window_mode` / `--window-mode`,
     /// `--fullscreen`, `--borderless`, `--windowed`).
     window_mode: gwe_platform::WindowMode,
+    /// Graphics API for both windowed and offscreen rendering.
+    backend: RenderBackend,
     /// `true` when `--width` / `--height` were passed on the CLI: they
     /// override the archived `r_resolution`.
     cli_size: bool,
@@ -377,6 +379,7 @@ impl Default for Config {
             width: 1280,
             height: 720,
             window_mode: gwe_platform::WindowMode::Windowed,
+            backend: RenderBackend::Auto,
             cli_size: false,
             screenshot: None,
             headless: false,
@@ -509,6 +512,7 @@ fn print_help() {
     println!("  --net-script <spec>  client scripted intents once connected: wait:<ms>, fire[:id|nearest], reload, interact[:id|nearest][:none|dialog|trade|use], use[:id|nearest], pickup[:id|nearest]");
     println!("  --net-demo-item      host adds a demo 'medkit' item near the host spawn (scripted pickup runs)");
     println!("  --name <string>      player / host name in the session (1..32 printable chars, default player)");
+    println!("  --backend <api>      graphics API: auto (default) | vulkan | dx12 (Windows). Alias of r_backend");
     println!("  --no-vsync           disable vertical sync (window mode)");
     println!("  --fps-cap N          frame rate cap in FPS, 0 = unlimited (alias of r_fps_cap; 0..1000)");
     println!("  --profile <mode>     profiling mode: off|metrics|tracy|all (default off, env GWE_PROFILE)");
@@ -879,6 +883,11 @@ fn parse_args_from<I: Iterator<Item = String>>(
         match arg.as_str() {
             "--root" => cfg.root = next("--root")?,
             "--level" => cfg.level = Some(next("--level")?),
+            "--backend" => {
+                cfg.backend = next("--backend")?
+                    .parse()
+                    .map_err(|e| format!("bad --backend: {e}"))?;
+            }
             "--test-scene" => cfg.test_scene = true,
             "--frames" => {
                 cfg.frames = next("--frames")?
@@ -2926,7 +2935,7 @@ fn run_headless(
     save_store: &mut save_app::SaveStore,
 ) -> Result<(), String> {
     let mut cutaway = cutaway_app::CutawayApp::new(cfg.cutaway_entities.clone());
-    let instance = WgpuInstance::new().map_err(rerr)?;
+    let instance = WgpuInstance::with_backend(cfg.backend).map_err(rerr)?;
     let device: Arc<dyn Device> = Arc::from(
         instance
             .open_device(None, &DeviceDesc::default())
@@ -3001,6 +3010,7 @@ fn run_headless(
         if cfg.frames > 0 && frames_done >= cfg.frames {
             break;
         }
+        let services = gwe_profiler::zone!("frame/services");
         // Network session poll (wave 21C): non-blocking handshake / ping-pong /
         // status; a fatal error (handshake rejected, host lost) stops the run.
         if let Some(session) = net.as_mut() {
@@ -3020,6 +3030,7 @@ fn run_headless(
             }
             lua_ui.pump_net();
         }
+        drop(services);
         let _zframe = gwe_profiler::zone!("frame");
         // 1) World schedule (plan 62 §4 T1): the world clock is the single owner
         // of the fixed-step decision, exactly as in the windowed loop. The
@@ -3036,6 +3047,7 @@ fn run_headless(
             player::PlayerInput::default()
         };
         if let Some(pl) = player.as_mut() {
+            let _z = gwe_profiler::zone!("frame/player");
             let shared = sim.as_mut().map(|rt| &mut rt.sim.physics);
             let result = match net.as_mut() {
                 Some(session) => {
@@ -3064,6 +3076,7 @@ fn run_headless(
             autosave_secs = save_app::autosave_interval_secs(&cvars);
         }
         if autosave_secs > 0.0 {
+            let _z = gwe_profiler::zone!("frame/autosave");
             let tick = if sim.is_some() {
                 sim_ticks
             } else {
@@ -3138,6 +3151,7 @@ fn run_headless(
                 }
             }
         }
+        let camera_zone = gwe_profiler::zone!("frame/camera");
         // 3) camera views.
         let t = cfg.fixed_time.unwrap_or_else(|| start.elapsed().as_secs_f32());
         // Wave 20B animation clock: cloud scroll, water scroll, rain phase.
@@ -3170,6 +3184,7 @@ fn run_headless(
                 v.camera.far = far;
             }
         }
+        drop(camera_zone);
         // 2d) cutaway occlusion (plan 39): ray casts from the selected targets
         // and upload of the cut spheres (disabled/no-op while `cutaway = 0`).
         {
@@ -3196,6 +3211,7 @@ fn run_headless(
         // radius of every view camera, with the grass trample footprints of
         // the player / simulated agents / decorative NPCs.
         if let Some(d) = details.as_mut() {
+            let _z = gwe_profiler::zone!("frame/details");
             d.begin_tramplers(t);
             let cam = renderer
                 .views()
@@ -3223,6 +3239,7 @@ fn run_headless(
                 log::warn!("details update failed: {e}");
             }
         }
+        let actors_zone = gwe_profiler::zone!("frame/actors");
         // 4) NPCs: sim-driven agents, or the decorative ring.
         let now = Instant::now();
         let dt = (now - last_frame).as_secs_f32().clamp(1.0e-4, 0.25);
@@ -3266,6 +3283,8 @@ fn run_headless(
                 Err(e) => log::warn!("npc update failed: {e}"),
             }
         }
+        drop(actors_zone);
+        let hud_zone = gwe_profiler::zone!("frame/ui");
         if let Some(screen) = ui.as_mut() {
             if let Err(e) = screen.ensure_size(&mut renderer) {
                 log::warn!("ui resize rebuild failed: {e}");
@@ -3287,6 +3306,8 @@ fn run_headless(
         // Laser sight (plan 48 §4.1, `--laser`): right after the HUD transform
         // of this frame is fixed, still before `renderer.frame`; without the
         // flag `laser_enabled()` is false — no ray, no `set_laser_dot`.
+        drop(hud_zone);
+        let equip_zone = gwe_profiler::zone!("frame/equipment");
         if let Some(vm) = viewmodel.as_mut() {
             vm.update(&mut renderer, false, fixed_dt);
             if vm.laser_enabled() {
@@ -3354,6 +3375,7 @@ fn run_headless(
                 .map(|pl| body_app::BodyInput::from_player(pl, false));
             b.update(&mut renderer, input.as_ref(), fixed_dt);
         }
+        drop(equip_zone);
         let report = renderer.frame(None).map_err(rerr)?;
         frames_done += 1;
         gwe_profiler::frame_mark!();
@@ -3386,12 +3408,14 @@ fn run_headless(
             );
         }
         if frames_done % 10 == 0 || frames_done == cfg.frames {
+            let _z = gwe_profiler::zone!("frame/poll_device");
             device.poll(false);
         }
         if cfg.net_auto_move {
             let frame = std::time::Duration::from_secs_f64(1.0 / 60.0);
             let elapsed = frame_started.elapsed();
             if elapsed < frame {
+                let _z = gwe_profiler::zone!("frame/wait_network");
                 std::thread::sleep(frame - elapsed);
             }
         }
@@ -4067,6 +4091,12 @@ fn run_windowed(
 
     let handler = Box::new(
         move |wref: &WindowRef, event: PlatformEvent| -> Flow {
+            let _event = match &event {
+                PlatformEvent::Input(_) => gwe_profiler::tracy_zone!("platform/input"),
+                PlatformEvent::Resumed(_) => gwe_profiler::tracy_zone!("platform/resume"),
+                PlatformEvent::Suspended => gwe_profiler::tracy_zone!("platform/suspend"),
+                PlatformEvent::RedrawRequested => gwe_profiler::Zone::disabled(),
+            };
             let finish = |state: &mut Option<WindowedState>, wref: &WindowRef| -> Flow {
                 // Plan 53 §2 M2: the FPS wall clock stops when the loop ends,
                 // before the exit save, the slot flush and the PNG readback.
@@ -4352,7 +4382,7 @@ fn run_windowed(
                 PlatformEvent::Resumed(window) => {
                     let result: Result<WindowedState, String> = (|| {
                         let shared = SharedWindow::new(window.clone());
-                        let instance = WgpuInstance::new().map_err(rerr)?;
+                        let instance = WgpuInstance::with_backend(cfg.backend).map_err(rerr)?;
                         let surface = instance.create_surface(&shared).map_err(rerr)?;
                         let device: Arc<dyn Device> = Arc::from(
                             instance
@@ -5162,6 +5192,7 @@ fn run_windowed(
                 }
                 PlatformEvent::RedrawRequested => {
                     let _zframe = gwe_profiler::zone!("frame");
+                    let input_zone = gwe_profiler::zone!("frame/begin");
                     let Some(st) = state.as_mut() else {
                         return Flow::Continue;
                     };
@@ -5240,6 +5271,8 @@ fn run_windowed(
                     // movement, pickup, weapon fire / reload, aim and crouch
                     // stay neutral behind it.
                     let controls_blocked = host_panels(st).blocks_gameplay();
+                    drop(input_zone);
+                    let services = gwe_profiler::zone!("frame/services");
                     // Network session poll (wave 21C): non-blocking socket drain +
                     // app handshake / ping-pong / status; a fatal error ends the run.
                     if let Some(session) = st.net.as_mut() {
@@ -5310,6 +5343,8 @@ fn run_windowed(
                         );
                     }
 
+                    drop(services);
+                    let controls = gwe_profiler::zone!("frame/input");
                     // Action context of this frame: Gameplay while the cursor is
                     // captured in game, Menu otherwise (menus / paused / UI).
                     let action_context = if playing && st.input.captured {
@@ -5369,6 +5404,8 @@ fn run_windowed(
                     if let Some(ui) = st.ui_lua.as_mut() {
                         ui.poll_input_capture();
                     }
+                    drop(controls);
+                    let player_zone = gwe_profiler::zone!("frame/player");
                     // 1) player step: fixed 60 Hz steps accumulated from the real
                     // frame time (so movement speed and jump do not depend on the
                     // frame rate); the render camera interpolates between the last
@@ -5490,6 +5527,7 @@ fn run_windowed(
                     let weapon_input = frame_weapon_input(&st.input, playing, paused, controls_blocked);
                     // Consume this frame's edge flags (jump / UI keys).
                     st.input.end_frame();
+                    drop(player_zone);
                     // 1c) World simulation (plan 62 §4 T1): the world clock is the
                     // single owner of the fixed-step schedule — the raw frame
                     // delta (unclamped: the clock clips it and reports the clipped
@@ -5520,6 +5558,7 @@ fn run_windowed(
                             }
                         }
                     }
+                    let camera_zone = gwe_profiler::zone!("frame/camera");
                     // 2) camera views.
                     // Wave 20B animation clock: cloud / water scroll, rain
                     // phase. Set for every windowed frame (play and orbit) so
@@ -5588,6 +5627,7 @@ fn run_windowed(
                             v.camera.far = far;
                         }
                     }
+                    drop(camera_zone);
                     // 2d) cutaway occlusion (plan 39): ray casts from the selected
                     // targets and upload of the cut spheres (disabled/no-op
                     // while `cutaway = 0`).
@@ -5622,6 +5662,7 @@ fn run_windowed(
                     // 2c) detail objects (grass / clutter) for every view, with
                     // the trample footprints of the player / NPCs / agents.
                     if let Some(d) = st.details.as_mut() {
+                        let _z = gwe_profiler::zone!("frame/details");
                         d.begin_tramplers(t);
                         let cam = st
                             .renderer
@@ -5648,6 +5689,7 @@ fn run_windowed(
                             log::warn!("details update failed: {e}");
                         }
                     }
+                    let actors_zone = gwe_profiler::zone!("frame/actors");
                     // 4) NPCs: sim-driven agents, or the decorative ring.
                     if st.sim_view.is_some() {
                         let sdt = if paused { 0.0 } else { dt };
@@ -5712,6 +5754,8 @@ fn run_windowed(
                             Err(e) => log::warn!("npc update failed: {e}"),
                         }
                     }
+                    drop(actors_zone);
+                    let hud_zone = gwe_profiler::zone!("frame/audio_ui");
                     // 4c) sound: listener from the player camera, footsteps, positional
                     // NPC shots drained from the simulation shot events.
                     if let Some(aud) = audio_for_handler.borrow_mut().as_mut() {
@@ -5755,6 +5799,8 @@ fn run_windowed(
                             }
                         }
                     }
+                    drop(hud_zone);
+                    let equip_zone = gwe_profiler::zone!("frame/equipment");
                     // HUD weapon viewmodel (plan 48, wave 2B): after the camera
                     // views are final and before `renderer.frame`. Disabled
                     // (`--viewmodel` absent) = `None`, no HUD API calls at all.
@@ -5860,6 +5906,7 @@ fn run_windowed(
                         .started
                         .map(|t| t.elapsed().as_secs_f64() * 1000.0)
                         .unwrap_or(0.0);
+                    drop(equip_zone);
                     let autosave_t0 = if tele_metrics { Some(Instant::now()) } else { None };
                     let mut autosave_ms = 0.0f64;
                     let mut acquire_ms = 0.0f64;
@@ -5875,6 +5922,7 @@ fn run_windowed(
                     // Saving is a pure I/O side effect; the sim continuation
                     // stays bit-identical (see `save_app::autosave`).
                     {
+                        let _z = gwe_profiler::zone!("frame/autosave");
                         let secs = st.runtime.autosave_secs;
                         let tick = match st.sim.as_ref() {
                             Some(rt) => rt.ticks(),
@@ -5968,6 +6016,7 @@ fn run_windowed(
                         Ok(report) => {
                             let present_return =
                                 if tele_metrics { Some(Instant::now()) } else { None };
+                            let stats_zone = gwe_profiler::zone!("frame/statistics");
                             st.frames_done += 1;
                             // Plan 62 M1: the presented attempt metadata is
                             // taken from `FrameReport::frame_index` (the
@@ -6071,6 +6120,7 @@ fn run_windowed(
                             presented_gpu_ms = report.gpu_frame_ms as f32;
                             presented_draws = report.draw_calls;
                             presented_sim_ratio = sample.sim_ratio;
+                            drop(stats_zone);
                             gwe_profiler::frame_mark!();
                             if cfg.frames > 0 && st.frames_done >= cfg.frames {
                                 // Exit right after present: complete the
@@ -6146,6 +6196,7 @@ fn run_windowed(
                         let line = dist.line(presented_gpu_ms, presented_draws, presented_sim_ratio);
                         log::info!("{line}");
                     }
+                    let _video_zone = gwe_profiler::zone!("frame/video");
                     // Live video options (`r_window_mode`, `r_resolution`):
                     // switch presentation mode and resize the client area.
                     {
@@ -6421,10 +6472,15 @@ fn main() {
         log::info!("{line}");
     }
     init_logging(cfg.log_level.as_deref());
+    gwe_profiler::init(gwe_profiler::ProfileConfig {
+        mode: cfg.profile,
+        ..gwe_profiler::ProfileConfig::default()
+    });
     // External WGSL shaders (game resources `gamedata/shaders/gwe/`) and the
     // compilation cache; must run before the first `Renderer::new`.
     {
         let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        let _z = gwe_profiler::zone!("assets/init_shaders");
         let shader_opts =
             match gwe_render::shader_files::ShaderFileOptions::from_args(&raw_args) {
                 Ok(o) => o,
@@ -6441,10 +6497,6 @@ fn main() {
             std::process::exit(2);
         }
     }
-    gwe_profiler::init(gwe_profiler::ProfileConfig {
-        mode: cfg.profile,
-        ..gwe_profiler::ProfileConfig::default()
-    });
     if cfg.profile != ProfileMode::Off {
         println!(
             "profile: {} | metrics {} | tracy feature {} | tracy client running {}",
@@ -8764,6 +8816,37 @@ mod tests {
         assert!(parse(&["--showfps", "loud"]).is_err());
         assert!(parse(&["--exec", "  "]).is_err());
         assert!(parse(&["--showfps", "full", "--showfps", "off"]).is_ok());
+    }
+
+    #[test]
+    fn backend_selection_uses_the_effective_cvar_before_device_creation() {
+        assert_eq!(parse(&[]).unwrap().backend, RenderBackend::Auto);
+        assert!(parse(&["--backend"]).is_err());
+        assert!(parse(&["--backend", "dx11"]).is_err());
+        for (api, expected) in [
+            ("auto", RenderBackend::Auto),
+            ("vulkan", RenderBackend::Vulkan),
+            ("DX12", RenderBackend::Dx12),
+        ] {
+            let args = ["--headless", "--shader-cache-clear", "--backend", api];
+            let (cfg, reg) = cvar_setup("", &args);
+            assert_eq!(cfg.backend, expected);
+            let reg = cvars_app::lock(&reg);
+            assert_eq!(reg.get_enum("r_backend"), Some(expected.as_str()));
+            assert!(reg.is_cli_locked("r_backend"));
+        }
+        let (cfg, _) = cvar_setup("", &["--backend", "dx12", "--cvar", "r_backend=vulkan"]);
+        assert_eq!(cfg.backend, RenderBackend::Vulkan);
+        let mut cfg = Config::default();
+        let reg = cvars_app::new_registry();
+        let mut reg = cvars_app::lock(&reg);
+        assert!(reg.apply_archive("[cvars]\nr_backend = dx12\n").is_empty());
+        cvars_app::sync_cfg_from_cvars(&mut cfg, &reg);
+        assert_eq!(cfg.backend, RenderBackend::Dx12);
+        let cli = cvars_app::cli_cvars_from_args(&["--backend".into(), "auto".into()]).unwrap();
+        cvars_app::apply_cli(&mut reg, &cli, &[]).unwrap();
+        cvars_app::sync_cfg_from_cvars(&mut cfg, &reg);
+        assert_eq!(cfg.backend, RenderBackend::Auto);
     }
 
     #[test]

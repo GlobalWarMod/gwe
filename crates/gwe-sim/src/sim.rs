@@ -2510,6 +2510,7 @@ impl WorldSim {
 
     /// Number of agents that have an active walk right now.
     pub fn moving_count(&self) -> usize {
+        let _z = gwe_profiler::zone!("sim/moving_count");
         self.agents.iter().filter(|a| a.moving).count()
     }
 
@@ -2793,6 +2794,7 @@ impl WorldSim {
     /// `planned_ever` from clean brains holding a goal or a plan: that used to
     /// count external orders and restored states as planning attempts.
     fn workload_before_planning(&mut self, tick: u64) {
+        let _z = gwe_profiler::zone!("sim/workload/before");
         self.dirty_before.clear();
         for i in 0..self.agents.len() {
             if self.agents[i].removed {
@@ -2825,6 +2827,7 @@ impl WorldSim {
     /// failed attempt counts even though 58/Q3 clears the goal (`processed =
     /// solved + failed`).
     fn workload_after_planning(&mut self, tick: u64) -> PlanTick {
+        let _z = gwe_profiler::zone!("sim/workload/after");
         let mut plan = PlanTick::default();
         for i in 0..self.agents.len() {
             if self.agents[i].removed || !self.dirty_before.get(i) {
@@ -2885,6 +2888,7 @@ impl WorldSim {
     /// over the agent slots, no allocation: the `(id, generation)` dedup uses
     /// the reusable stamp arrays.
     fn workload_sample(&mut self, tick: u64, plan: PlanTick, nav_processed: u64) -> Workload {
+        let _z = gwe_profiler::zone!("sim/workload/sample");
         let mut w = Workload {
             tick,
             plan_processed: plan.processed,
@@ -3140,6 +3144,7 @@ impl WorldSim {
         // Plan 55 M1: actual query participation of this tick (what the batch
         // really did, not how many capsule slots exist in the world).
         {
+            let _z = gwe_profiler::zone!("sim/movement_stats");
             let mut pt = PhysicsTick {
                 requested: self.requests.len() as u64,
                 ..PhysicsTick::default()
@@ -3194,7 +3199,9 @@ impl WorldSim {
 
         // h) Lua mod layer: events, dispatch, commands ----------------------------------
         let t = Instant::now();
+        let lua_zone = gwe_profiler::zone!("sim/lua");
         self.run_lua_step(tick);
+        drop(lua_zone);
         let lua_ns = t.elapsed().as_nanos() as u64;
 
         let times = PhaseTimes {
@@ -3312,6 +3319,7 @@ impl WorldSim {
         // Positions come from the dense mirror kept in sync by the commit phase.
         if self.combat.enabled {
             // Real combat replaces the synthetic perception/wound slice.
+            let _z = gwe_profiler::zone!("sim/sensors/combat_distance");
             self.combat_sensors_distance();
             return;
         }
@@ -3339,11 +3347,13 @@ impl WorldSim {
         let paired = self.brains.len().min(n);
         let brains: &mut [AgentBrain] = &mut self.brains.brains_mut()[..paired];
 
+        let chunks = gwe_profiler::zone!("sim/sensors/parallel");
         let totals: Vec<SensorChunk> = agents[..paired]
             .par_chunks_mut(SENSOR_CHUNK)
             .zip(brains.par_chunks_mut(SENSOR_CHUNK))
             .enumerate()
             .map(|(c, (ag_chunk, br_chunk))| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/sensors");
                 let base = c * SENSOR_CHUNK;
                 let mut t = SensorChunk::default();
                 for k in 0..ag_chunk.len() {
@@ -3414,6 +3424,7 @@ impl WorldSim {
             })
             .collect();
 
+        drop(chunks);
         // Wounds are written back to the ECS after the parallel pass (in agent order).
         for t in &totals {
             counters.raycasts += t.raycasts;
@@ -3463,12 +3474,14 @@ impl WorldSim {
         let agents: &mut [AgentSim] = &mut self.agents;
         let brains: &mut [AgentBrain] = self.brains.brains_mut();
         let requests: &mut [CharacterMoveRequest] = &mut self.requests;
+        let _z = gwe_profiler::zone!("sim/moves/parallel");
         agents
             .par_chunks_mut(STEER_CHUNK)
             .zip(brains.par_chunks_mut(STEER_CHUNK))
             .zip(requests.par_chunks_mut(STEER_CHUNK))
             .enumerate()
             .for_each(|(c, ((ag_chunk, br_chunk), rq_chunk))| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/moves");
                 let base = c * STEER_CHUNK;
                 for k in 0..ag_chunk.len() {
                     let i = base + k;
@@ -3540,6 +3553,7 @@ impl WorldSim {
 
     /// Sequential steering loop (combat mode reads the ECS; also the defensive fallback).
     fn build_requests_seq(&mut self) {
+        let _z = gwe_profiler::zone!("sim/moves/serial");
         self.requests.clear();
         let nav = self.nav.is_some();
         let max_turn = NAV_TURN_RATE * self.dt;
@@ -3630,10 +3644,12 @@ impl WorldSim {
     /// rewritten so the commit phase and the workload counters see the real
     /// displacement of the tick.
     fn resolve_agent_contacts(&mut self, outcomes: &mut [CharacterMoveOutcome], dt: f32) {
+        let _z = gwe_profiler::zone!("sim/contacts");
         // Plan 62 M2: the external frame of the phase plus its sub-zones
         // (collect / resolve / apply); `ContactTotals::ms_total` only covers
         // the inner resolver call.
         let frame_t0 = Instant::now();
+        let collect = gwe_profiler::zone!("sim/contacts/collect");
         let n = self.agents.len().min(outcomes.len());
         self.contact_agents.clear();
         self.contact_positions.clear();
@@ -3658,17 +3674,21 @@ impl WorldSim {
             });
             self.contact_positions.push(out.position);
         }
+        drop(collect);
         let collect_ns = frame_t0.elapsed().as_nanos() as u64;
         let t = Instant::now();
+        let resolve = gwe_profiler::zone!("sim/contacts/resolve");
         let report = self.contacts.resolve(
             &self.physics,
             &self.contact_agents,
             &mut self.contact_positions,
         );
+        drop(resolve);
         let resolve_ns = t.elapsed().as_nanos() as u64;
         let elapsed_ms = resolve_ns as f64 / 1e6;
         self.contact_totals.add(&report, elapsed_ms);
         self.contact_last = report;
+        let apply = gwe_profiler::zone!("sim/contacts/apply");
         let apply_t0 = Instant::now();
         for (k, ca) in self.contact_agents.iter().enumerate() {
             let new_pos = self.contact_positions[k];
@@ -3684,6 +3704,7 @@ impl WorldSim {
             out.velocity = out.translation / dt;
             let _ = self.physics.translate_character(ca.character, new_pos);
         }
+        drop(apply);
         let apply_ns = apply_t0.elapsed().as_nanos() as u64;
         self.contact_frame_ns = [
             frame_t0.elapsed().as_nanos() as u64,
@@ -3691,6 +3712,10 @@ impl WorldSim {
             resolve_ns,
             apply_ns,
         ];
+        gwe_profiler::plot("contacts/candidates", report.candidates as f64);
+        gwe_profiler::plot("contacts/wall_checks", report.wall_checks as f64);
+        gwe_profiler::plot("contacts/corrections", report.corrections as f64);
+        gwe_profiler::plot("contacts/residual_pairs", report.residual_pairs as f64);
     }
 
     /// Writes physics outcomes into the ECS world and runs the native plan-step executor.
@@ -4348,6 +4373,7 @@ impl WorldSim {
     /// a critical action (healing / combat) runs and resumes the remembered
     /// order once the critical action is over.
     fn arbitrate_orders(&mut self, tick: u64, _counters: &mut TickCounters) {
+        let _z = gwe_profiler::zone!("sim/orders");
         let n = self.agents.len();
         for i in 0..n {
             if self.agents[i].removed {
@@ -7039,6 +7065,7 @@ impl WorldSim {
     /// Publishes the logic snapshot (`gwe.logic.get_logic/list/stats`) to the Lua
     /// layer every `LOGIC_PUBLISH_STRIDE` ticks.
     fn publish_logic_snapshot(&mut self, tick: u64) {
+        let _z = gwe_profiler::zone!("sim/publish_logic");
         let Some(lua_shared) = self.lua.as_ref().map(|lua| lua.api.logic().clone()) else {
             return;
         };

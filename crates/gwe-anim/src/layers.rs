@@ -1492,6 +1492,7 @@ pub fn sample_layered_skinning_batch_with_threshold(
         return;
     }
     if !crate::batch::uses_parallel_path(views.len(), threshold) {
+        let _z = gwe_profiler::tracy_zone!("anim/layers_serial");
         TL_LAYERED_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             for (view, dest) in views.iter().zip(out.iter_mut()) {
@@ -1500,13 +1501,17 @@ pub fn sample_layered_skinning_batch_with_threshold(
         });
         return;
     }
+    let _z = gwe_profiler::tracy_zone!("anim/layers_parallel");
     views
         .par_iter()
         .zip(out[..views.len()].par_iter_mut())
-        .for_each(|(view, dest)| {
-            TL_LAYERED_SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
-                scratch.sample_view_skinning(lib, skeleton, view, mask, dest);
-            });
-        });
+        .for_each_init(
+            || gwe_profiler::tracy_zone!(rayon, "worker/anim/layers"),
+            |_, (view, dest)| {
+                TL_LAYERED_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    scratch.sample_view_skinning(lib, skeleton, view, mask, dest);
+                });
+            },
+        );
 }

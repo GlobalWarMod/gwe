@@ -1811,6 +1811,7 @@ impl NetSession {
     /// Polls the socket (non-blocking): receives datagrams/events, runs the app-level handshake,
     /// ping/pong, timers and the periodic status line. Cheap to call every frame.
     pub fn poll(&mut self) {
+        let _z = gwe_profiler::zone!("net/poll");
         if self.closed {
             return;
         }
@@ -2615,6 +2616,7 @@ impl NetSession {
     /// authoritative player positions (`ServerPlayers`), so the interest set is centred on the
     /// real player instead of the default origin.
     pub fn replicate_world_sim(&mut self, sim: &gwe_sim::sim::WorldSim) {
+        let _z = gwe_profiler::zone!("net/replicate");
         if self.closed || self.role != NetRole::Host || self.host_rep.client_count() == 0 {
             return;
         }
@@ -2897,6 +2899,7 @@ impl NetSession {
     /// `session_ms()`, broadcasts the resulting gameplay events and returns the static visual
     /// ids of items picked up (for the host culler). No-op on a client / closed session.
     pub fn service_world(&mut self, mut sim: Option<&mut gwe_sim::sim::WorldSim>) -> Vec<u32> {
+        let _z = gwe_profiler::zone!("net/service_world");
         if self.closed || self.role != NetRole::Host {
             return Vec::new();
         }

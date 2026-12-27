@@ -270,12 +270,43 @@ pub fn runtime_archive_text(registry: &CVars) -> Option<String> {
     Some(out)
 }
 
+/// Preserve values masked by a one-run flag (e.g. `--backend dx12`) when
+/// saving other settings. Resetting the last override to its default must
+/// also be able to write an empty [cvars] section.
+fn updated_archive_text(registry: &CVars, previous: &str) -> Option<String> {
+    if previous.is_empty() {
+        return runtime_archive_text(registry);
+    }
+    let mut saved = registry.clone();
+    saved.reset_all();
+    saved.apply_archive(previous);
+    let before = saved.archive_text();
+    for name in registry.names() {
+        if !registry.is_cli_locked(name) {
+            if let Some(value) = registry.get(name) {
+                // Both registries have identical definitions.
+                saved.set(name, value).expect("validated cvar value");
+            }
+        }
+    }
+    let after = saved.archive_text();
+    (before != after).then_some(after)
+}
+
 /// Clean-exit persistence: writes the archive file when some archived cvar
 /// was changed at runtime (CLI-pinned values alone never touch the file).
 /// Returns a log line when the file was written.
 pub fn save_on_exit(registry: &SharedCVars, root: &str) -> Option<String> {
-    let text = runtime_archive_text(&lock(registry))?;
     let path = settings_path(root);
+    let previous = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            log::warn!("cvars: read {} before save: {e}", path.display());
+            return None;
+        }
+    };
+    let text = updated_archive_text(&lock(registry), &previous)?;
     if let Some(parent) = path.parent() {
         if let Err(error) = std::fs::create_dir_all(parent) {
             log::warn!("cvars: save {}: {error}", path.display());
@@ -412,6 +443,11 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
         }
     }
     // ---- render ----------------------------------------------------------
+    cfg.backend = registry
+        .get_enum("r_backend")
+        .unwrap_or("auto")
+        .parse()
+        .expect("r_backend is a validated engine enum");
     cfg.vsync = b("r_vsync");
     cfg.deferred = b("r_deferred");
     cfg.shadows = b("r_shadows");
@@ -576,6 +612,7 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
                 })?;
                 set("r_resolution", format!("{w}x{h}"));
             }
+            "--backend" => set("r_backend", take(&mut i, arg)?),
             "--no-vsync" => set("r_vsync", "0".into()),
             "--shadows" => set("r_shadows", "1".into()),
             "--shadow-res" => {
@@ -852,14 +889,14 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
             // is never mistaken for a flag).
             "--root" | "--level" | "--frames" | "--width" | "--height" | "--screenshot"
             | "--metrics-out" | "--log-level" | "--camera" | "--dialog" | "--dialog-profile"
-            | "--bind" | "--cvar" | "--exec" | "--shader-cache-clear" | "--pipeline-cache" | "--weather-cycle"
+            | "--bind" | "--cvar" | "--exec" | "--pipeline-cache" | "--weather-cycle"
             | "--cutaway-entity" | "--autosave"
             | "--connect" | "--name" => {
                 let _ = take(&mut i, arg)?;
             }
             // Value-less action flags (no cvar).
             "--headless" | "--free-cam" | "--dump-bindings" | "--reset-bindings"
-            | "--items-selftest" | "--report-shaders" | "--sync-shaders-force"
+            | "--items-selftest" | "--report-shaders" | "--shader-cache-clear" | "--sync-shaders-force"
             | "--force-sync-shaders" | "--help" | "-h" | "--host" | "--save-menu" => {}
             _ => {}
         }
@@ -926,6 +963,27 @@ mod tests {
         assert_eq!(showfps_value("full").unwrap(), "3");
         assert_eq!(showfps_value("2").unwrap(), "2");
         assert!(showfps_value("loud").is_err());
+    }
+
+    #[test]
+    fn backend_override_survives_other_edits_and_resets_to_auto() {
+        let mut reg = CVars::new();
+        register_engine_cvars(&mut reg);
+        let original = "[cvars]\nr_backend = vulkan\n";
+        assert!(reg.apply_archive(original).is_empty());
+        reg.set_from_cli("r_backend", "dx12").unwrap();
+        assert!(updated_archive_text(&reg, original).is_none());
+        reg.set("r_exposure", "2").unwrap();
+        let text = updated_archive_text(&reg, original).unwrap();
+        assert!(text.contains("r_exposure = 2"));
+        assert!(text.contains("r_backend = vulkan"));
+        assert!(!text.contains("dx12"));
+        assert_eq!(reg.get_enum("r_backend"), Some("dx12"));
+        reg.reset("r_exposure").unwrap();
+        reg.reset("r_backend").unwrap();
+        let reset = updated_archive_text(&reg, original).unwrap();
+        assert!(reset.contains("[cvars]"));
+        assert!(!reset.contains("r_backend"));
     }
 
     #[test]

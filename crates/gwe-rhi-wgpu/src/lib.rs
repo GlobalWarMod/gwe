@@ -18,6 +18,12 @@ use rhi::{
     Texture, TextureData, TextureDesc, TextureMipData, TextureResource, TextureUsage, TextureView,
 };
 
+mod backend;
+pub use backend::RenderBackend;
+
+#[cfg(feature = "tracy")]
+mod tracy_gpu;
+
 // ---------------------------------------------------------------------------
 // Conversions (contract types <-> wgpu types)
 // ---------------------------------------------------------------------------
@@ -197,7 +203,11 @@ struct WgpuShader(wgpu::ShaderModule);
 struct WgpuBindGroupLayout(wgpu::BindGroupLayout);
 struct WgpuBindGroup(wgpu::BindGroup);
 struct WgpuPipeline(wgpu::RenderPipeline);
-struct WgpuFinishedCommands(Mutex<Option<wgpu::CommandBuffer>>);
+struct WgpuFinishedCommands {
+    buffer: Mutex<Option<wgpu::CommandBuffer>>,
+    #[cfg(feature = "tracy")]
+    bounds: tracy_gpu::Bounds,
+}
 
 // ---------------------------------------------------------------------------
 // GPU timestamp timers (wgpu query set + ring of read-back buffers)
@@ -246,6 +256,8 @@ struct TimersState {
 }
 
 struct WgpuGpuTimers {
+    #[cfg(feature = "tracy")]
+    track: Option<Arc<tracy_gpu::Track>>,
     query_set: wgpu::QuerySet,
     max_marks: u32,
     /// Nanoseconds per timestamp tick (`Queue::get_timestamp_period`).
@@ -279,14 +291,32 @@ struct WgpuSurfaceFrame {
 /// `wgpu`-backed RHI instance.
 pub struct WgpuInstance {
     instance: wgpu::Instance,
+    backend: RenderBackend,
 }
 
 impl WgpuInstance {
     pub fn new() -> Result<Self, RhiError> {
-        let desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        Self::with_backend(RenderBackend::Auto)
+    }
+
+    /// Restrict discovery before creating either a surface or a device.
+    pub fn with_backend(backend: RenderBackend) -> Result<Self, RhiError> {
+        let desc = backend.descriptor().map_err(RhiError::Unsupported)?;
+        log::info!("requested graphics backend: {}", backend.as_str());
         Ok(Self {
             instance: wgpu::Instance::new(desc),
+            backend,
         })
+    }
+
+    fn init_error(&self, step: &str, error: impl std::fmt::Display) -> RhiError {
+        match self.backend {
+            RenderBackend::Auto => err(step, error),
+            backend => RhiError::Backend(format!(
+                "{step} failed with r_backend={}: {error} (try --backend auto)",
+                backend.as_str()
+            )),
+        }
     }
 }
 
@@ -295,7 +325,7 @@ impl RhiInstance for WgpuInstance {
         let surface = self
             .instance
             .create_surface(window.clone())
-            .map_err(|e| err("create_surface", e))?;
+            .map_err(|e| self.init_error("create_surface", e))?;
         Ok(Surface::new(WgpuSurface {
             surface,
             state: Mutex::new(None),
@@ -327,7 +357,7 @@ impl RhiInstance for WgpuInstance {
                 apply_limit_buckets: false,
             }),
         )
-        .map_err(|e| err("request_adapter", e))?;
+        .map_err(|e| self.init_error("request_adapter", e))?;
 
         let info = adapter.get_info();
         let features = adapter.features();
@@ -356,7 +386,9 @@ impl RhiInstance for WgpuInstance {
         // Raw SPIR-V input (shader compilation cache): passthrough shaders
         // hand precompiled SPIR-V straight to Vulkan; pipeline caches persist
         // the compiled PSOs across runs.
-        let passthrough_shaders = features.contains(wgpu::Features::PASSTHROUGH_SHADERS);
+        // DX12 advertises passthrough for HLSL/DXIL. Our cache holds SPIR-V.
+        let passthrough_shaders = info.backend == wgpu::Backend::Vulkan
+            && features.contains(wgpu::Features::PASSTHROUGH_SHADERS);
         if passthrough_shaders {
             required_features |= wgpu::Features::PASSTHROUGH_SHADERS;
         }
@@ -370,7 +402,7 @@ impl RhiInstance for WgpuInstance {
             required_limits,
             ..Default::default()
         }))
-        .map_err(|e| err("request_device", e))?;
+        .map_err(|e| self.init_error("request_device", e))?;
 
         let parallel = matches!(
             info.backend,
@@ -426,6 +458,11 @@ struct WgpuDevice {
 }
 
 fn poll_device(device: &wgpu::Device, wait: bool) {
+    let _z = if wait {
+        gwe_profiler::tracy_zone!("rhi/poll_wait")
+    } else {
+        gwe_profiler::tracy_zone!("rhi/poll")
+    };
     let poll_type = if wait {
         wgpu::PollType::wait_indefinitely()
     } else {
@@ -986,24 +1023,35 @@ impl Device for WgpuDevice {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         Ok(Box::new(WgpuEncoder {
             encoder: Some(encoder),
+            #[cfg(feature = "tracy")]
+            bounds: tracy_gpu::Bounds::default(),
         }))
     }
 
     fn submit(&self, commands: Vec<FinishedCommands>) -> Result<(), RhiError> {
         let _z = gwe_profiler::zone!("rhi/submit");
+        #[cfg(feature = "tracy")]
+        let mut bounds = tracy_gpu::Bounds::default();
         let mut buffers = Vec::with_capacity(commands.len());
         for cmd in commands {
             let c = cmd
                 .backend::<WgpuFinishedCommands>()
                 .ok_or_else(|| RhiError::Backend("commands from another adapter".into()))?;
+            #[cfg(feature = "tracy")]
+            bounds.append(&c.bounds);
             let cb = c
-                .0
+                .buffer
                 .lock()
                 .unwrap()
                 .take()
                 .ok_or_else(|| RhiError::Backend("commands already submitted".into()))?;
             buffers.push(cb);
         }
+        #[cfg(feature = "tracy")]
+        bounds.submit(|| {
+            self.queue.submit(buffers);
+        });
+        #[cfg(not(feature = "tracy"))]
         self.queue.submit(buffers);
         Ok(())
     }
@@ -1264,7 +1312,27 @@ impl Device for WgpuDevice {
             TIMER_RING,
             period_ns
         );
+        #[cfg(feature = "tracy")]
+        let track = if gwe_profiler::mode().emits_tracy() {
+            let track = tracy_gpu::Track::new(
+                &self.device,
+                &self.queue,
+                self.adapter.get_info().backend,
+                &query_set,
+                &ring[0].resolve_buf,
+            );
+            if track.is_some() {
+                log::info!("Tracy GPU track enabled ({})", self.info.backend);
+            } else {
+                log::warn!("Tracy GPU track unavailable, keeping GPU plots");
+            }
+            track
+        } else {
+            None
+        };
         Ok(Some(rhi::GpuTimers::new(WgpuGpuTimers {
+            #[cfg(feature = "tracy")]
+            track,
             query_set,
             max_marks,
             period_ns,
@@ -1311,7 +1379,17 @@ impl Device for WgpuDevice {
         encoder.copy_buffer_to_buffer(&slot.resolve_buf, 0, &slot.map_buf, 0, bytes);
         self.queue.submit(Some(encoder.finish()));
         let flag = slot.map_state.clone();
+        #[cfg(feature = "tracy")]
+        let trace = t
+            .track
+            .as_ref()
+            .and_then(|track| track.take())
+            .map(|frame| (frame, slot.map_buf.clone()));
         slot.map_buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            #[cfg(feature = "tracy")]
+            if let (Ok(()), Some((frame, buffer))) = (&res, trace) {
+                frame.upload(&buffer);
+            }
             if let Ok(mut g) = flag.lock() {
                 g.done = true;
                 g.ok = res.is_ok();
@@ -1402,6 +1480,8 @@ impl WgpuDevice {
 
 struct WgpuEncoder {
     encoder: Option<wgpu::CommandEncoder>,
+    #[cfg(feature = "tracy")]
+    bounds: tracy_gpu::Bounds,
 }
 
 struct WgpuRenderPass<'a> {
@@ -1490,6 +1570,10 @@ impl CommandEncoder for WgpuEncoder {
         };
         if index < t.max_marks {
             encoder.write_timestamp(&t.query_set, index);
+            #[cfg(feature = "tracy")]
+            if let Some(track) = &t.track {
+                self.bounds.mark(track, index);
+            }
         }
     }
 
@@ -1499,9 +1583,11 @@ impl CommandEncoder for WgpuEncoder {
             .encoder
             .take()
             .ok_or_else(|| RhiError::Backend("encoder already finished".into()))?;
-        Ok(FinishedCommands::new(WgpuFinishedCommands(Mutex::new(Some(
-            encoder.finish(),
-        )))))
+        Ok(FinishedCommands::new(WgpuFinishedCommands {
+            buffer: Mutex::new(Some(encoder.finish())),
+            #[cfg(feature = "tracy")]
+            bounds: me.bounds,
+        }))
     }
 }
 
