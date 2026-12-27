@@ -94,6 +94,7 @@ pub mod profile;
 mod tests;
 
 pub use cli::validate_model_path;
+pub use cli::resolve_hud_selection;
 pub use laser::{parse_color_hex, parse_range, LaserWorld};
 pub use model::ViewModelModel;
 pub use offhand::OffhandApp;

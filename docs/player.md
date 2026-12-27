@@ -368,8 +368,9 @@ jump .. eye .. capsule ...` (`PlayerController::summary_line`), плюс пер�
   фактор ступенчатый по клеткам (скорость сглаживается ускорением); плавания,
   ныряния и урона от воды нет.
 - В `--play` нет боя/оружия как игровой механики (урона, патронов, перезарядки):
-  HUD-вьюмодель оружия рисуется только по флагу `--viewmodel` (см. §12), рук и
-  анимаций вьюмодели пока нет; HUD и диалоги — только при `--ui-hud` / `--dialog`,
+  HUD-вьюмодель оружия рисуется только по флагу `--viewmodel` (см. §12); руки при
+  этом подтягиваются автоматически из `[actor] player_hud_section` (§15), анимаций
+  вьюмодели пока нет; HUD и диалоги — только при `--ui-hud` / `--dialog`,
   см. [gameplay.md](gameplay.md).
 - Шаг физики идёт только в окне с захваченным курсором; в `--headless` игрока нет.
 
@@ -986,7 +987,7 @@ HUD-профилей из `gwe-items::hud` (`HudSlotRegistry`, `HudHandsBindingR
 | Флаг | Что делает |
 |---|---|
 | `--viewmodel-left <ogf>` | HUD-модель левой руки / offhand, путь относительно `gamedata/meshes` (валидация как у `--viewmodel`: относительный путь, без `..`/`.`/скрытых компонент, `.ogf`, `\`→`/`). Может задаваться **без** `--viewmodel` (тогда рисуется только левая рука). Ошибка загрузки — строка `offhand: disabled (...)` в лог/stdout и работа без offhand, без паники. |
-| `--hud-suit <section>` (алиас `--hud-profile <section>`) | секция актёра/костюма для выбора профиля рук: `HudHandsBindingRegistry` (`outfit_* -> player_hud_section` / `player_hud_section_left`) → `HudSlotRegistry` (`[actor_hud*]`), fallback `actor_hud`. Требует хотя бы одного модельного/`--hud-item*` флага. |
+| `--hud-suit <section>` (алиас `--hud-profile <section>`) | секция актёра/костюма для выбора профиля рук: `HudHandsBindingRegistry` (`outfit_* -> player_hud_section` / `player_hud_section_left`) → `HudSlotRegistry` (`[actor_hud*]`), fallback `actor_hud`. Требует хотя бы одного модельного/`--hud-item*` флага. Необязателен с `--viewmodel`: без HUD-флагов профиль рук подтягивается автоматически из `[actor] player_hud_section` (`configs/creatures/actor.ltx`). |
 | `--hud-item <section>` | секция оружия/предмета правого слота: `rig` (`hud = <section>` / `<section>_hud`, `item_visual`, `hud_item_measures` с `_16x9`, `hud_fov`/`weapon_hud`, `ancor_*`). Если `--viewmodel` не задан — модель правой руки берётся из разрешённого `visual`. С `--hud-item` допустимы `--viewmodel-aim` и `--laser` (без `--viewmodel`). |
 | `--hud-item-left <section>` | то же для левого/offhand слота: профиль мер/`hud_fov` и модель (если `--viewmodel-left` не задан). |
 
@@ -1000,8 +1001,15 @@ HUD-профилей из `gwe-items::hud` (`HudSlotRegistry`, `HudHandsBindingR
 ### Профили рук и слоты (`HudProfiles`)
 
 - `HudProfiles::from_configs(root, &HudProfileRequest { suit, right_item,
-  left_item })` вызывается один раз при старте, **только** если задан
-  `--hud-suit`/`--hud-item`/`--hud-item-left`. Парсинг — `HudRegistries::
+  left_item })` вызывается один раз при старте **только** если задан
+  `--hud-suit`/`--hud-item`/`--hud-item-left`, а также при `--viewmodel` без
+  HUD-флагов (авто-подключение рук, план 48 §7 п.1: `viewmodel_app::cli::
+  resolve_hud_selection` берёт `suit` из `[actor] player_hud_section` файла
+  `configs/creatures/actor.ltx` — для GW `actor_hud` — тем же путём, что
+  `--hud-suit actor_hud`; в stdout и `log::info!` идёт строка `viewmodel: hands
+  auto-attached from actor_hud ([actor] player_hud_section)`; нет файла, секции,
+  ключа или значение не проходит `validate_section_name` — HUD-профили не
+  строятся, руки не рисуются, без падения). Парсинг — `HudRegistries::
   from_configs` из `gwe-items::hud` (реальные `gamedata/configs`, `widescreen =
   true` → `_16x9`-варианты); паника/ошибка парсера ловится
   (`catch_unwind`) и логируется, отсутствующий корень даёт пустые реестры —
@@ -1070,25 +1078,32 @@ HUD-профилей из `gwe-items::hud` (`HudSlotRegistry`, `HudHandsBindingR
   независимо от правой руки (`--laser` на правой не влияет); перезарядка
   второй руки, смена оружия и инвентарь — вне волны 2C-2.
 
-**Руки и оружие в руках (`--viewmodel` без HUD-флагов).** `--viewmodel <ogf>` рисует
-только модель оружия от камеры и **не загружает модель рук**: руки подключаются
-флагами `--hud-suit <секция актёра>` (или `--hud-profile`) и `--hud-item <секция
-оружия>` (`[actor] player_hud_section = actor_hud` → `visual =
-dynamics\weapons\wpn_hand\wpn_hand_01`; `wpn_ak74_n_hud.item_visual =
-wpn_ak74_n_hud.ogf`, `hud_fov = 0.78`, `hands_position/orientation`). Без них
-пользователь видит «оружие висит в воздухе» (наблюдение прогона 2026-12-27,
-`plans/48` §7). Даже с HUD-флагами модель оружия пока позиционируется
-камера-локальными `hands_attach`/`item_attach`/`hud_fov`, а не парентингом к кости
-руки: якорная кинематика `ancor_0 = lead_gun` / `ancor_1 = l_hand` — отдельная
-задача (см. ниже).
+**Руки и оружие в руках (`--viewmodel` без HUD-флагов).** С 2026-12-27 (решение
+владельца по `plans/48` §7 п.1) `--viewmodel <ogf>` без HUD-флагов сам подтягивает
+профиль рук: `viewmodel_app::cli::resolve_hud_selection` читает `[actor]
+player_hud_section` из `configs/creatures/actor.ltx` (для GW `actor_hud`) и
+передаёт секцию в `HudProfiles` тем же путём, что `--hud-suit actor_hud`; в stdout
+и `log::info!` выводится строка `viewmodel: hands auto-attached from actor_hud
+([actor] player_hud_section)`. Явные `--hud-suit <секция актёра>` (или
+`--hud-profile`) и `--hud-item*` по-прежнему приоритетнее (поведение не меняется).
+`--hud-item <секция оружия>` дополнительно даёт меры оружия (`[actor]
+player_hud_section = actor_hud` → `visual = dynamics\weapons\wpn_hand\wpn_hand_01`;
+`wpn_ak74_n_hud.item_visual = wpn_ak74_n_hud.ogf`, `hud_fov = 0.78`,
+`hands_position/orientation`). Если `actor.ltx` или `player_hud_section` в нём нет
+(или значение не проходит `validate_section_name`) — прежнее поведение: руки не
+подключаются, без падения. Модель оружия пока позиционируется камера-локальными
+`hands_attach`/`item_attach`/`hud_fov`, а не парентингом к кости руки: якорная
+кинематика `ancor_0 = lead_gun` / `ancor_1 = l_hand` — отдельная задача (см. ниже).
 ### Нулевая цена при выключенном режиме
 
 Без `--viewmodel-left`/`--hud-item-left` `OffhandApp::from_cli` возвращает
-`Ok(None)` до открытия `AssetRoot`; без `--hud-suit`/`--hud-item*` конфиги
-HUD не читаются вовсе. В обоих циклах `if let Some(oh) = offhand` не делает ни
-одного вызова HUD-API, слот `HudLayer::Offhand` пуст, кадр бит-в-бит как без
-фичи. Без `--viewmodel` и без `--hud-item` правая вьюмодель ведёт себя как в
-§12 (константный риг).
+`Ok(None)` до открытия `AssetRoot`; без `--hud-suit`/`--hud-item*` и без
+`--viewmodel` конфиги HUD не читаются вовсе (при `--viewmodel` без HUD-флагов
+читается `configs/creatures/actor.ltx` для `[actor] player_hud_section` и затем
+HUD-профили авто-подключённых рук). В обоих циклах `if let Some(oh) = offhand`
+не делает ни одного вызова HUD-API, слот `HudLayer::Offhand` пуст, кадр
+бит-в-бит как без фичи. Без `--viewmodel` и без `--hud-item` правая вьюмодель
+ведёт себя как в §12 (константный риг).
 
 ### Замеры (окно 1280×720, factory, `--play --no-vsync --no-audio --fixed-time 0`, 2400 кадров, debug-сборка `gwe.exe`)
 

@@ -515,7 +515,7 @@ fn print_help() {
     println!("  --metrics-out <path> write CPU zone / GPU pass metrics as JSON on exit");
     println!("  --npcs N             decorative animated skinned NPCs in front of the player (default 6, 0 = none); no physics/collisions — simulated NPCs are --sim --sim-agents N");
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
-    println!("  --viewmodel <ogf>    HUD weapon viewmodel OGF relative to gamedata/meshes (e.g. dynamics/weapons/wpn_9a91/wpn_9a91.ogf); off by default (zero cost)");
+    println!("  --viewmodel <ogf>    HUD weapon viewmodel OGF relative to gamedata/meshes (e.g. dynamics/weapons/wpn_9a91/wpn_9a91.ogf); hands profile auto-attached from [actor] player_hud_section (configs/creatures/actor.ltx) unless --hud-suit/--hud-item* is given; off by default (zero cost)");
     println!("  --viewmodel-aim      force aim mode for the viewmodel (scope bone centred in NDC 0,0; deterministic screenshots)");
     println!("  --weapon <section>   local player weapon from the item registry (e.g. wpn_ak74_n): stats + HUD model from its visual when --viewmodel is absent; Action::Fire single shot, Action::Reload, bullet FX + shot sound; off by default (zero cost)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
@@ -523,7 +523,7 @@ fn print_help() {
     println!("  --laser-color rrggbb dot tint in hex, e.g. ff2010 (default from LaserConfig: ff0000)");
     println!("  --laser-range M      effective laser range in metres, 0.1..=20000 (default 20000 from LaserConfig)");
     println!("  --viewmodel-left <ogf>  left hand / offhand HUD model OGF relative to gamedata/meshes, drawn in HudLayer::Offhand (no aim, no laser; may be used without --viewmodel; off by default, zero cost)");
-    println!("  --hud-suit <section>    actor / outfit config section (alias --hud-profile) whose hands profile (player_hud_section / player_hud_section_left) is resolved from gwe-items::hud; needs a model or --hud-item flag");
+    println!("  --hud-suit <section>    actor / outfit config section (alias --hud-profile) whose hands profile (player_hud_section / player_hud_section_left) is resolved from gwe-items::hud; needs a model or --hud-item flag; optional with --viewmodel (auto-attach from [actor] player_hud_section)");
     println!("  --hud-item <section>    weapon / item config section of the right slot: hud = <section>, hud_item_measures (hands_attach/item_attach/_16x9), hud_fov, anchors; also resolves the right model when --viewmodel is absent");
     println!("  --hud-item-left <section> weapon / item config section of the left / offhand slot (resolves its model when --viewmodel-left is absent)");
     println!("  --body-rig           first-person body rig: visible legs / lower body of the worn suit in the Primary view (off by default, zero cost)");
@@ -6717,32 +6717,48 @@ fn main() {
         }
     }
     // HUD profiles / hand slots (`--hud-suit` / `--hud-profile`, `--hud-item`,
-    // `--hud-item-left`, plan 48 wave 2C-2): the `gwe-items::hud` registries
-    // are parsed once from the game configs here (tolerant: a missing root or
-    // a parse panic is logged and degrades to the built-in rig constants) and
-    // turned into the right / left slot profiles (hands profile of the actor /
-    // outfit section, `hud = <section>` link, `hud_item_measures` + `_16x9`,
-    // `hud_fov`, `ancor_N`). Without these flags nothing is parsed and both
+    // `--hud-item-left`, plan 48 wave 2C-2; plan 48 §7 п.1): the `gwe-items::hud`
+    // registries are parsed once from the game configs here (tolerant: a
+    // missing root or a parse panic is logged and degrades to the built-in rig
+    // constants) and turned into the right / left slot profiles (hands profile
+    // of the actor / outfit section, `hud = <section>` link,
+    // `hud_item_measures` + `_16x9`, `hud_fov`, `ancor_N`). Explicit
+    // `--hud-suit` / `--hud-item*` flags keep the previous behaviour; with
+    // `--viewmodel` and no HUD flag the hands profile of the player is
+    // auto-attached from `[actor] player_hud_section` (`actor_hud` in the
+    // stock configs), resolved through the same `HudSlotRegistry` path as
+    // `--hud-suit <section>` and reported with an explicit `viewmodel:` line.
+    // Without HUD flags and without `--viewmodel` nothing is parsed and both
     // rigs keep the built-in constants (zero cost).
-    let hud_profiles: Option<viewmodel_app::HudProfiles> =
-        if cfg.hud_suit.is_some() || cfg.hud_item.is_some() || cfg.hud_item_left.is_some() {
-            let request = viewmodel_app::HudProfileRequest {
-                suit: cfg.hud_suit.as_deref(),
-                right_item: cfg.hud_item.as_deref(),
-                left_item: cfg.hud_item_left.as_deref(),
-            };
-            let profiles = viewmodel_app::HudProfiles::from_configs(
-                std::path::Path::new(&cfg.root),
-                &request,
-            );
-            for line in &profiles.report {
-                println!("  {line}");
-                log::info!("{line}");
-            }
-            Some(profiles)
-        } else {
-            None
+    let hud_selection = viewmodel_app::resolve_hud_selection(
+        std::path::Path::new(&cfg.root),
+        cfg.viewmodel.as_deref(),
+        cfg.hud_suit.as_deref(),
+        cfg.hud_item.as_deref(),
+        cfg.hud_item_left.as_deref(),
+    );
+    if let Some(line) = hud_selection.auto_log.as_deref() {
+        println!("{line}");
+        log::info!("{line}");
+    }
+    let hud_profiles: Option<viewmodel_app::HudProfiles> = if hud_selection.enabled {
+        let request = viewmodel_app::HudProfileRequest {
+            suit: hud_selection.suit.as_deref(),
+            right_item: cfg.hud_item.as_deref(),
+            left_item: cfg.hud_item_left.as_deref(),
         };
+        let profiles = viewmodel_app::HudProfiles::from_configs(
+            std::path::Path::new(&cfg.root),
+            &request,
+        );
+        for line in &profiles.report {
+            println!("  {line}");
+            log::info!("{line}");
+        }
+        Some(profiles)
+    } else {
+        None
+    };
     // `--viewmodel` wins; else the `--hud-item` HUD profile visual; else the
     // `--weapon` item visual (sibling `_hud.ogf` preferred when installed).
     let right_model = cfg
@@ -7734,6 +7750,88 @@ mod tests {
         assert!(err.contains("--viewmodel-aim requires --viewmodel"), "{err}");
         let err = parse(&["--laser"]).unwrap_err();
         assert!(err.contains("--laser requires --viewmodel"), "{err}");
+    }
+
+    /// Plan 48 §7 п.1: CLI flags -> HUD profile selection without a window,
+    /// a GPU or a real game install (synthetic `actor.ltx` fixture).
+    #[test]
+    fn viewmodel_auto_attaches_hands_profile_from_actor_ltx() {
+        let dir = std::env::temp_dir().join(format!("gwe-vm-hud-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let creatures = dir.join("gamedata/configs/creatures");
+        std::fs::create_dir_all(&creatures).expect("create fixture dir");
+        std::fs::write(
+            creatures.join("actor.ltx"),
+            "[actor]\nplayer_hud_section = actor_hud\n",
+        )
+        .expect("write actor.ltx");
+        let root = std::path::Path::new(&dir);
+        let select = |cfg: &Config| {
+            viewmodel_app::resolve_hud_selection(
+                root,
+                cfg.viewmodel.as_deref(),
+                cfg.hud_suit.as_deref(),
+                cfg.hud_item.as_deref(),
+                cfg.hud_item_left.as_deref(),
+            )
+        };
+
+        // (а) `--viewmodel` without HUD flags -> `player_hud_section`.
+        let cfg = parse(&["--viewmodel", "dynamics/weapons/wpn_ak74/wpn_ak74.ogf"])
+            .expect("viewmodel only");
+        let sel = select(&cfg);
+        assert!(sel.enabled);
+        assert_eq!(sel.suit.as_deref(), Some("actor_hud"));
+        assert_eq!(
+            sel.auto_log.as_deref(),
+            Some("viewmodel: hands auto-attached from actor_hud ([actor] player_hud_section)")
+        );
+        // (б) `--viewmodel --hud-suit X` -> X, no auto-attach line.
+        let cfg = parse(&[
+            "--viewmodel",
+            "dynamics/weapons/wpn_ak74/wpn_ak74.ogf",
+            "--hud-suit",
+            "outfit_novice_base",
+        ])
+        .expect("explicit hud-suit");
+        let sel = select(&cfg);
+        assert!(sel.enabled);
+        assert_eq!(sel.suit.as_deref(), Some("outfit_novice_base"));
+        assert!(sel.auto_log.is_none());
+        // (в) `--viewmodel --hud-item Y` -> explicit path (unchanged).
+        let cfg = parse(&[
+            "--viewmodel",
+            "dynamics/weapons/wpn_ak74/wpn_ak74.ogf",
+            "--hud-item",
+            "wpn_ak74_n",
+        ])
+        .expect("explicit hud-item");
+        let sel = select(&cfg);
+        assert!(sel.enabled);
+        assert!(sel.suit.is_none());
+        assert!(sel.auto_log.is_none());
+        // `--viewmodel-left` alone never triggers the auto-attach.
+        let cfg = parse(&["--viewmodel-left", "dynamics/weapons/wpn_9a91/wpn_9a91.ogf"])
+            .expect("viewmodel-left only");
+        let sel = select(&cfg);
+        assert!(!sel.enabled);
+        assert!(sel.auto_log.is_none());
+        // (г) no `--viewmodel` and no HUD flags -> as before (nothing built).
+        let cfg = parse(&[]).expect("defaults");
+        let sel = select(&cfg);
+        assert!(!sel.enabled);
+        assert!(sel.suit.is_none());
+        assert!(sel.auto_log.is_none());
+        // (д) `actor.ltx` without `player_hud_section` -> no hands, no panic.
+        std::fs::write(creatures.join("actor.ltx"), "[actor]\nvisual = x.ogf\n")
+            .expect("rewrite actor.ltx");
+        let cfg = parse(&["--viewmodel", "dynamics/weapons/wpn_ak74/wpn_ak74.ogf"])
+            .expect("viewmodel only");
+        let sel = select(&cfg);
+        assert!(!sel.enabled);
+        assert!(sel.suit.is_none());
+        assert!(sel.auto_log.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
