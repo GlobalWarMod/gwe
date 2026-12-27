@@ -121,6 +121,21 @@ pub enum AttachReject {
         /// Addon section.
         section: SectionId,
     },
+    /// The plan was built for an older tree generation (a node was added or
+    /// removed since): re-plan instead of applying a stale install.
+    StalePlan {
+        /// Tree revision when the plan was built.
+        plan_revision: u64,
+        /// Current tree revision.
+        tree_revision: u64,
+    },
+    /// The plan was built for another weapon section.
+    WeaponMismatch {
+        /// Weapon the plan is applied to.
+        weapon: SectionId,
+        /// Weapon the plan was built for.
+        plan_weapon: SectionId,
+    },
     /// The node id does not exist in the tree.
     UnknownNode {
         /// Missing node id.
@@ -133,7 +148,7 @@ impl AttachReject {
     /// `required_socket`, `conflict_deny`, `conflict_not_detachable`,
     /// `conflict_not_allowed`, `no_free_socket`, `occupied`,
     /// `unknown_section`, `unknown_socket`, `ort_not_supported`,
-    /// `unknown_node`).
+    /// `unknown_node`, `stale_plan`, `weapon_mismatch`).
     pub fn code(&self) -> &'static str {
         match self {
             AttachReject::UnknownSection { .. } => "unknown_section",
@@ -147,6 +162,8 @@ impl AttachReject {
             AttachReject::ConflictNotAllowed { .. } => "conflict_not_allowed",
             AttachReject::RequiredSocket { .. } => "required_socket",
             AttachReject::NoFreeSocket { .. } => "no_free_socket",
+            AttachReject::StalePlan { .. } => "stale_plan",
+            AttachReject::WeaponMismatch { .. } => "weapon_mismatch",
             AttachReject::UnknownNode { .. } => "unknown_node",
         }
     }
@@ -193,6 +210,20 @@ impl fmt::Display for AttachReject {
             AttachReject::NoFreeSocket { section } => {
                 write!(f, "no socket accepts `{section}`")
             }
+            AttachReject::StalePlan {
+                plan_revision,
+                tree_revision,
+            } => write!(
+                f,
+                "stale attach plan (tree revision {tree_revision}, plan built at {plan_revision})"
+            ),
+            AttachReject::WeaponMismatch {
+                weapon,
+                plan_weapon,
+            } => write!(
+                f,
+                "attach plan for weapon `{plan_weapon}` cannot be applied to `{weapon}`"
+            ),
             AttachReject::UnknownNode { id } => write!(f, "unknown node #{id}"),
         }
     }
@@ -297,6 +328,9 @@ pub struct AttachPlan {
     pub ort: Ort,
     /// Mount of the socket.
     pub mount: MountTypeId,
+    /// Tree revision when the plan was built ([`AttachmentTree::revision`]);
+    /// `attach` refuses the plan when the tree changed in between.
+    pub revision: u64,
     /// Node that will be replaced (detached with its children) first.
     pub replace: Option<AttachId>,
     /// Nodes evicted by conflict resolution (children detached with them).
@@ -488,6 +522,7 @@ pub fn can_attach_with(
             ort: Ort::Left,
             mount: socket.mount,
             replace,
+            revision: tree.revision(),
             evict,
             warnings: Vec::new(),
         });
@@ -501,6 +536,7 @@ pub fn can_attach_with(
         replace,
         evict: Vec::new(),
         warnings: Vec::new(),
+        revision: tree.revision(),
     })
 }
 

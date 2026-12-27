@@ -34,27 +34,39 @@ impl Inventory {
         self.slots.iter().find(|e| e.section == key)
     }
 
-    fn slot_mut(&mut self, section: &str) -> Option<&mut InvEntry> {
-        let key = Self::key(section);
-        self.slots.iter_mut().find(|e| e.section == key)
+    /// Adds `count` items of `section` (an empty section or `count == 0` is
+    /// ignored). Returns the resulting stack size of `section` (0 when
+    /// ignored).
+    ///
+    /// The arithmetic is checked: a stack never exceeds `u32::MAX`. When the
+    /// stack cannot hold `count` more items nothing changes and the current
+    /// (unchanged) stack size is returned — use [`Inventory::try_add`] to
+    /// tell a refusal from a successful add.
+    pub fn add(&mut self, section: &str, count: u32) -> u32 {
+        match self.try_add(section, count) {
+            Some(total) => total,
+            None => self.count(section),
+        }
     }
 
-    /// Adds `count` items of `section` (an empty section or `count == 0` is
-    /// ignored). Returns the new stack size of `section` (0 when ignored).
-    pub fn add(&mut self, section: &str, count: u32) -> u32 {
+    /// Checked variant of [`Inventory::add`]: adds `count` items and returns
+    /// the new stack size, or `None` (and changes nothing) when the stack
+    /// would exceed `u32::MAX`.
+    pub fn try_add(&mut self, section: &str, count: u32) -> Option<u32> {
         let key = Self::key(section);
         if key.is_empty() || count == 0 {
-            return self.count(&key);
+            return Some(self.count(&key));
         }
-        if let Some(entry) = self.slot_mut(&key) {
-            entry.count = entry.count.saturating_add(count);
-            return entry.count;
+        if let Some(entry) = self.slots.iter_mut().find(|e| e.section == key) {
+            let next = entry.count.checked_add(count)?;
+            entry.count = next;
+            return Some(next);
         }
         self.slots.push(InvEntry {
             section: key,
             count,
         });
-        count
+        Some(count)
     }
 
     /// Removes `count` items of `section`. Returns `false` (and changes
@@ -92,9 +104,12 @@ impl Inventory {
         self.slots.is_empty()
     }
 
-    /// Total number of items over all stacks.
-    pub fn total_count(&self) -> u32 {
-        self.slots.iter().map(|e| e.count).sum()
+    /// Total number of items over all stacks (summed in `u64`: never
+    /// overflows and never panics, whatever the per-stack counts are).
+    pub fn total_count(&self) -> u64 {
+        self.slots
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(u64::from(e.count)))
     }
 
     /// Items as `(section, count)` pairs in insertion order.
@@ -127,10 +142,26 @@ impl Inventory {
     }
 
     /// Adds `amount` money (negative amounts are clamped at zero) and returns
-    /// the new balance.
+    /// the new balance. A positive overflow saturates at `i64::MAX` (the
+    /// wallet contract of the Lua `gwe.inventory.add_money` API); use
+    /// [`Inventory::try_add_money`] to refuse an overflowing credit instead.
     pub fn add_money(&mut self, amount: i64) -> i64 {
         self.money = self.money.saturating_add(amount).max(0);
         self.money
+    }
+
+    /// Checked variant of [`Inventory::add_money`]: credits `amount` and
+    /// returns the new balance, or `None` (and changes nothing) when a
+    /// positive amount would exceed `i64::MAX`. Negative amounts are still
+    /// clamped at zero.
+    pub fn try_add_money(&mut self, amount: i64) -> Option<i64> {
+        let next = if amount < 0 {
+            self.money.saturating_add(amount).max(0)
+        } else {
+            self.money.checked_add(amount)?
+        };
+        self.money = next;
+        Some(next)
     }
 
     /// Spends `amount` money when the wallet holds at least `amount`;

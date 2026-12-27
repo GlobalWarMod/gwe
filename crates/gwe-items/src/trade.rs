@@ -599,6 +599,9 @@ pub enum TradeError {
         /// Minimum accepted condition.
         min_condition: f32,
     },
+    /// The operation would overflow a counter (item stack, trader stock or
+    /// wallet balance). Everything is left untouched.
+    AmountOverflow,
     /// Count must be a positive integer.
     InvalidCount,
     /// A key, list or table violates the trade state limits (key length,
@@ -646,6 +649,9 @@ impl fmt::Display for TradeError {
             ),
             Self::InvalidCount => write!(f, "count must be positive"),
             Self::InvalidState(reason) => write!(f, "invalid trade state: {reason}"),
+            Self::AmountOverflow => {
+                write!(f, "amount overflow: stack, stock or wallet limit reached")
+            }
         }
     }
 }
@@ -744,7 +750,10 @@ impl TradeMarket {
         let mut goods = BTreeMap::new();
         for good in &def.goods {
             let slot = goods.entry(good.section.clone()).or_insert(0u32);
-            *slot = slot.saturating_add(good.count);
+            let Some(sum) = slot.checked_add(good.count) else {
+                return false;
+            };
+            *slot = sum;
         }
         if let Some(old) = self.stock.remove(&id) {
             log::debug!(
@@ -912,7 +921,10 @@ impl TradeMarket {
             TradeSide::Buy => self.db.buy_price(trader_id, registry, section)?,
             TradeSide::Sell => self.db.sell_price(trader_id, registry, section, 1.0)?,
         };
-        Ok((unit, unit.saturating_mul(i64::from(count))))
+        let total = unit
+            .checked_mul(i64::from(count))
+            .ok_or(TradeError::AmountOverflow)?;
+        Ok((unit, total))
     }
 
     /// Actor buys `count` items of `section` from `trader_id`.
@@ -985,7 +997,7 @@ impl TradeMarket {
         let unit_price = unit_price(item.cost, factor, trader.discount_buy, 1.0);
         let total = unit_price
             .checked_mul(i64::from(count))
-            .ok_or(TradeError::InvalidCount)?;
+            .ok_or(TradeError::AmountOverflow)?;
         if inventory.money() < total {
             return Err(TradeError::NotEnoughMoney {
                 need: total,
@@ -999,6 +1011,10 @@ impl TradeMarket {
                 max_weight,
             });
         }
+        // The resulting stack must fit in `u32` (checked before any change).
+        if inventory.count(&item_section).checked_add(count).is_none() {
+            return Err(TradeError::AmountOverflow);
+        }
         // Transaction: apply on a clone, commit only when every step holds.
         let mut next = inventory.clone();
         if !next.spend_money(total) {
@@ -1007,7 +1023,9 @@ impl TradeMarket {
                 have: inventory.money(),
             });
         }
-        next.add(&item_section, count);
+        if next.try_add(&item_section, count).is_none() {
+            return Err(TradeError::AmountOverflow);
+        }
         let new_stock = available - count;
         if let Some(goods) = self.stock.get_mut(&trader_id) {
             if new_stock == 0 {
@@ -1102,7 +1120,17 @@ impl TradeMarket {
         let unit_price = unit_price(item.cost, factor, trader.discount_sell, condition);
         let total = unit_price
             .checked_mul(i64::from(count))
-            .ok_or(TradeError::InvalidCount)?;
+            .ok_or(TradeError::AmountOverflow)?;
+        // Check every counter before mutating anything: the wallet credit and
+        // the trader stock must both fit as well.
+        let money_after = inventory
+            .money()
+            .checked_add(total)
+            .ok_or(TradeError::AmountOverflow)?;
+        let new_stock = self
+            .stock(&trader_id, &item_section)
+            .checked_add(count)
+            .ok_or(TradeError::AmountOverflow)?;
         // Transaction: apply on a clone, commit only when every step holds.
         let mut next = inventory.clone();
         if !next.remove(&item_section, count) {
@@ -1112,11 +1140,12 @@ impl TradeMarket {
                 held,
             });
         }
-        next.add_money(total);
-        let new_stock = self.stock(&trader_id, &item_section).saturating_add(count);
+        let money = next
+            .try_add_money(total)
+            .ok_or(TradeError::AmountOverflow)?;
+        debug_assert_eq!(money, money_after);
         let goods = self.stock.entry(trader_id.clone()).or_default();
         goods.insert(item_section.clone(), new_stock);
-        let money = next.money();
         let weight = next.total_weight(registry);
         *inventory = next;
         Ok(TradeReceipt {

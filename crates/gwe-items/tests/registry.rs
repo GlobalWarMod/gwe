@@ -169,6 +169,8 @@ fn addon_item_added_overridden_and_removed_via_scope() {
         class: "ARTEFACT".into(),
         weapon: None,
         outfit: None,
+        eat_health: 0.0,
+        boost_health_restore: 0.0,
     };
     assert_eq!(
         reg.register_item(def, &mut ctx).unwrap(),

@@ -709,3 +709,119 @@ fn state_store_tracks_items_deterministically() {
     assert!(store.remove("item-a").is_some());
     assert_eq!(store.len(), 1);
 }
+
+#[test]
+fn stale_plan_is_rejected_without_duplicating_slots() {
+    let regs = regs();
+    let mut tree = AttachmentTree::new();
+    spawn_defaults(&regs, "wpn_test", &mut tree);
+    let revision = tree.revision();
+    let plan =
+        auto_select_slot(&regs, "wpn_test", &tree, "scope_b", AttachOptions::player()).unwrap();
+    assert_eq!(plan.weapon, "wpn_test");
+    assert_eq!(plan.revision, revision);
+    assert_eq!(plan.path, SocketPath::root("slot_1"));
+    assert_eq!(plan.replace, None);
+    let first = attach(&regs, "wpn_test", &mut tree, &plan).unwrap();
+    assert_eq!(first.node, 5);
+    assert!(tree.revision() > revision, "attach bumps the tree revision");
+    let len_after_first = tree.len();
+
+    // Re-applying the same plan must not put a second node on `slot_1`.
+    let err = attach(&regs, "wpn_test", &mut tree, &plan).unwrap_err();
+    assert_eq!(err.code(), "stale_plan");
+    assert!(matches!(err, AttachReject::StalePlan { .. }));
+    assert_eq!(tree.len(), len_after_first, "no duplicate node");
+    assert_eq!(tree.find_all("scope_b").len(), 1);
+    let occupants: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|n| n.parent.is_none() && n.socket == "slot_1")
+        .collect();
+    assert_eq!(
+        occupants.len(),
+        1,
+        "slot_1 holds exactly one root addon"
+    );
+
+    // A plan built for another weapon is refused and changes nothing.
+    let mut tree2 = AttachmentTree::new();
+    spawn_defaults(&regs, "wpn_test", &mut tree2);
+    let plan2 =
+        auto_select_slot(&regs, "wpn_test", &tree2, "scope_b", AttachOptions::player()).unwrap();
+    let len2 = tree2.len();
+    let err = attach(&regs, "wpn_req", &mut tree2, &plan2).unwrap_err();
+    assert_eq!(err.code(), "weapon_mismatch");
+    assert_eq!(tree2.len(), len2, "nothing installed");
+    // The plan still applies to its own weapon.
+    let ok = attach(&regs, "wpn_test", &mut tree2, &plan2).unwrap();
+    assert_eq!(ok.node, 5);
+
+    // A plan whose parent was detached in between is refused: the subtree is
+    // returned once by `detach` and never installed afterwards.
+    let mut tree3 = AttachmentTree::new();
+    spawn_defaults(&regs, "wpn_test", &mut tree3);
+    let plan3 = can_attach(
+        &regs,
+        "wpn_test",
+        &tree3,
+        "scope_b",
+        &SocketPath::nested(3, "slot_1"),
+    )
+    .unwrap();
+    assert_eq!(plan3.replace, Some(4), "replaces the nested scope_a");
+    let detached = detach(&regs, "wpn_test", &mut tree3, 3).unwrap().detached;
+    let mut ids: Vec<AttachId> = detached.iter().map(|d| d.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![3, 4], "children returned exactly once");
+    let len3 = tree3.len();
+    let err = attach(&regs, "wpn_test", &mut tree3, &plan3).unwrap_err();
+    assert_eq!(err.code(), "stale_plan");
+    assert_eq!(tree3.len(), len3, "nothing installed");
+}
+
+#[test]
+fn descendants_and_removal_on_missing_nodes_do_not_panic() {
+    // Empty tree: `descendants(1)` used to panic on `remove(0)`.
+    let mut empty = AttachmentTree::new();
+    assert!(empty.descendants(1).is_empty());
+    assert!(empty.remove_subtree(1).is_empty());
+    assert_eq!(empty.revision(), 0, "refused removal is not a mutation");
+
+    let regs = regs();
+    let mut tree = AttachmentTree::new();
+    spawn_defaults(&regs, "wpn_test", &mut tree);
+    assert_eq!(tree.descendants(3), vec![4]);
+    assert!(tree.descendants(99).is_empty());
+    assert!(tree.remove_subtree(99).is_empty());
+
+    // A restored tree with a parent/child cycle terminates instead of looping
+    // forever; every node is still returned exactly once.
+    let nodes = vec![
+        AttachNode {
+            id: 1,
+            section: "scope_a".to_owned(),
+            parent: Some(2),
+            socket: "slot_1".to_owned(),
+            ort: Ort::Left,
+            children: vec![2],
+            from_defaults: false,
+        },
+        AttachNode {
+            id: 2,
+            section: "scope_b".to_owned(),
+            parent: Some(1),
+            socket: "slot_1".to_owned(),
+            ort: Ort::Left,
+            children: vec![1],
+            from_defaults: false,
+        },
+    ];
+    let mut cyclic = AttachmentTree::from_nodes(nodes, false);
+    assert_eq!(cyclic.descendants(1), vec![2]);
+    let removed = cyclic.remove_subtree(1);
+    let mut ids: Vec<AttachId> = removed.iter().map(|d| d.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2], "each node detached exactly once");
+    assert!(cyclic.is_empty());
+}

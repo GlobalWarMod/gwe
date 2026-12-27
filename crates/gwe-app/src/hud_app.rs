@@ -10,8 +10,9 @@
 //! Interaction (`--play`):
 //! * `Tab` / `I` â€” toggle the inventory panel;
 //! * `Up` / `Down` â€” move the selection;
-//! * `Enter` / `Space` â€” use/select the highlighted item (`Item` kind items
-//!   are consumed for +10 HP, other kinds are reported as selected);
+//! * `Enter` / `Space` — use/select the highlighted item (recognized healing
+//!   consumables are consumed for `USE_HEAL` HP when health is not full; other
+//!   items and kinds are reported as selected and stay in the inventory);
 //! * `Escape` â€” close the panel;
 //! * pointer move / click / wheel â€” hover, row select, `Use` / `Close`
 //!   buttons and list scrolling (the HUD itself never intercepts input).
@@ -23,7 +24,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use gwe_items::ItemKind;
 use gwe_lua_api::{SharedActor, SharedEquipment, SharedInventory, SharedItems};
 use gwe_ui::hud::{
     build_hud, build_inventory, format_money, HintItem, HudModel, HudNodes, InventoryModel,
@@ -43,7 +43,7 @@ pub const POPUP_TTL: f32 = 2.5;
 /// equipped outfit adds its bonus on top). The inventory header shows the live
 /// limit from the equipment stats (`50 kg + outfit bonus`), not this constant.
 pub const MAX_WEIGHT: f32 = gwe_items::BASE_MAX_WEIGHT;
-/// HP restored when an `item` kind item is used.
+/// HP restored when a recognized healing consumable is used.
 pub const USE_HEAL: f32 = 10.0;
 
 /// Formats the network HUD badge of an active session: role, link state, peers `N/M`, smoothed
@@ -77,6 +77,7 @@ const TEXT_HINT_INVENTORY: &str = "Инвентарь";
 const TEXT_HINT_SELECT: &str = "Выбор";
 const TEXT_HINT_USE: &str = "Использовать";
 const TEXT_HINT_CLOSE: &str = "Закрыть";
+const TEXT_HP_FULL: &str = "здоровье уже полное";
 /// Snapshot of the gameplay values the HUD was last built from.
 ///
 /// Only the scalar vitals are read every frame (no heap allocation); the
@@ -814,8 +815,12 @@ impl HudApp {
         }
     }
 
-    /// Uses the selected row: `item` kind items are consumed for
-    /// [`USE_HEAL`] HP; anything else is reported as selected.
+    /// Uses the selected row. Only recognized healing consumables (registry
+    /// definitions with a positive health effect: medkits, medical items,
+    /// healing food) are consumed: the use is refused without spending the
+    /// item when health is already full. Everything else — documents, PDAs,
+    /// torches, detectors, weapons, outfits, unknown sections — is reported as
+    /// selected and stays in the inventory.
     fn use_selected(&mut self) {
         let stacks = self.inventory.list();
         if stacks.is_empty() {
@@ -827,21 +832,42 @@ impl HudApp {
         let (section, count) = stacks[idx].clone();
         let def = self.items.registry().get(&section).cloned();
         let name = display_name(&self.items, self.strings.as_deref(), &section);
-        let is_item = matches!(def.as_ref().map(|d| &d.kind), Some(ItemKind::Item));
+        let heals = def.as_ref().is_some_and(|d| d.is_healing_consumable());
         let kind_text = def
             .as_ref()
             .map(|d| d.kind.as_str().to_owned())
             .unwrap_or_else(|| "other".to_owned());
         self.stats.uses += 1;
-        if is_item && count > 0 && self.inventory.remove(&section, 1) {
-            let hp = self.actor.heal(USE_HEAL);
-            let snap = self.actor.snapshot();
-            self.status = format!(
-                "Использован {name} (+{USE_HEAL:.0} HP, hp {hp:.0}/{:.0})",
-                snap.max_hp
-            );
-            self.popup(format!("+ {name}"));
-            log::info!("hud: use {section} x1 -> +{USE_HEAL:.0} HP (hp {hp:.0})");
+        if heals && count > 0 {
+            let before = self.actor.snapshot();
+            if before.hp >= before.max_hp {
+                // Checked before spending anything: a full-health actor keeps
+                // the item and the inventory revision stays untouched.
+                self.status = format!(
+                    "{name}: {TEXT_HP_FULL} (hp {:.0}/{:.0})",
+                    before.hp, before.max_hp
+                );
+                log::info!("hud: refuse use {section}: hp is full");
+                self.mark_dirty();
+                return;
+            }
+            if self.inventory.remove(&section, 1) {
+                let hp = self.actor.heal(USE_HEAL);
+                let snap = self.actor.snapshot();
+                let gain = (hp - before.hp).max(0.0);
+                self.status = format!(
+                    "Использован {name} (+{gain:.1} HP, hp {hp:.0}/{:.0})",
+                    snap.max_hp
+                );
+                self.popup(format!("+ {name}"));
+                log::info!(
+                    "hud: use {section} x1 -> +{gain:.1} HP (hp {hp:.0}/{:.0})",
+                    snap.max_hp
+                );
+            } else {
+                self.status = format!("Выбрано {name} x{count} ({kind_text})");
+                log::info!("hud: select {section} x{count} ({kind_text})");
+            }
         } else {
             self.status = format!("Выбрано {name} x{count} ({kind_text})");
             log::info!("hud: select {section} x{count} ({kind_text})");
@@ -1136,6 +1162,122 @@ mod tests {
         assert_eq!(hud.stats().rows, 0);
         let draw = hud.draw();
         assert!(!draw.vertices.is_empty());
+    }
+
+    #[test]
+    fn real_registry_healing_consumable_requires_missing_hp() {
+        let Some(mut hud) = real_hud() else {
+            eprintln!("skip: no test root {ROOT}");
+            return;
+        };
+        let vp = [1920.0, 1080.0];
+        assert!(
+            hud.items
+                .registry()
+                .get("medkit")
+                .expect("medkit")
+                .is_healing_consumable(),
+            "medkit is a recognized healing consumable"
+        );
+        hud.actor.apply_damage(30.0);
+        hud.inventory.add("medkit", 2);
+        hud.set_inventory_open(true);
+        let mut shaper = test_shaper();
+        hud.sync(vp, 1.0 / 60.0, &mut shaper);
+        let rev = hud.inventory.revision();
+        let hp_before = hud.actor.snapshot().hp;
+        hud.popups.clear();
+        assert!(hud.handle_key(UiKey::Enter, true, false));
+        let snap = hud.actor.snapshot();
+        assert!(
+            (snap.hp - (hp_before + USE_HEAL)).abs() < 0.01,
+            "hp {}",
+            snap.hp
+        );
+        assert_eq!(hud.inventory.count("medkit"), 1, "one medkit consumed");
+        assert!(hud.inventory.revision() > rev, "inventory mutated");
+        assert!(hud.status.contains("+10.0 HP"), "status: {}", hud.status);
+        assert!(
+            hud.popups.iter().any(|(t, _)| t.starts_with("+ ")),
+            "use popup: {:?}",
+            hud.popups
+        );
+
+        // Partial heal: hp 95 + 10 clamps at 100, so the reported gain is the
+        // actual +5 instead of the nominal 10.
+        hud.actor.set_hp(95.0);
+        hud.popups.clear();
+        assert!(hud.handle_key(UiKey::Enter, true, false));
+        let snap = hud.actor.snapshot();
+        assert!((snap.hp - 100.0).abs() < 1e-4, "hp {}", snap.hp);
+        assert_eq!(hud.inventory.count("medkit"), 0);
+        assert!(hud.status.contains("+5.0 HP"), "status: {}", hud.status);
+
+        // Full health: refused before spending the medkit.
+        hud.inventory.add("medkit", 1);
+        hud.popups.clear();
+        let rev_full = hud.inventory.revision();
+        let uses_before = hud.stats().uses;
+        assert!(hud.handle_key(UiKey::Enter, true, false));
+        assert_eq!(hud.stats().uses, uses_before + 1);
+        assert_eq!(hud.inventory.count("medkit"), 1, "medkit kept at full hp");
+        assert_eq!(hud.inventory.revision(), rev_full, "no inventory mutation");
+        assert!((hud.actor.snapshot().hp - 100.0).abs() < 1e-4);
+        assert!(hud.status.contains("полное"), "status: {}", hud.status);
+        assert!(hud.popups.is_empty(), "no popups on refusal: {:?}", hud.popups);
+    }
+
+    #[test]
+    fn real_registry_documents_pdas_and_torches_are_not_consumed() {
+        if real_hud().is_none() {
+            eprintln!("skip: no test root {ROOT}");
+            return;
+        }
+        // `Item` kind entries without a healing effect: PDA, quest document,
+        // torch and an artefact. None of them may be spent by the use command.
+        for section in ["device_pda", "document", "device_torch", "cev_plastin_1"] {
+            let mut hud = real_hud().expect("real root");
+            let def = hud
+                .items
+                .registry()
+                .get(section)
+                .unwrap_or_else(|| panic!("{section} is a real GW section"));
+            assert!(
+                !def.is_healing_consumable(),
+                "{section} must not be a healing consumable"
+            );
+            hud.actor.apply_damage(30.0);
+            hud.inventory.add(section, 1);
+            hud.set_inventory_open(true);
+            hud.popups.clear();
+            let rev = hud.inventory.revision();
+            let hp_before = hud.actor.snapshot().hp;
+            assert!(hud.handle_key(UiKey::Enter, true, false));
+            assert_eq!(
+                hud.inventory.count(section),
+                1,
+                "{section} stays in the inventory"
+            );
+            assert_eq!(
+                hud.inventory.revision(),
+                rev,
+                "{section}: no inventory mutation"
+            );
+            assert!(
+                (hud.actor.snapshot().hp - hp_before).abs() < 1e-4,
+                "{section}: hp unchanged"
+            );
+            assert!(
+                hud.status.starts_with("Выбрано"),
+                "{section}: status {}",
+                hud.status
+            );
+            assert!(
+                hud.popups.is_empty(),
+                "{section}: no popups on select: {:?}",
+                hud.popups
+            );
+        }
     }
 
     #[test]
