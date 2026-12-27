@@ -40,6 +40,8 @@ pub struct AgentView {
     pub pair: AgentSnapshotPair,
     /// Physics capsule used by visibility selection before interpolation.
     pub capsule: Option<gwe_physics::Vec3>,
+    /// ECS position used by cutaway and headless trample, distinct from interpolation.
+    pub ecs_center: Option<glam::Vec3>,
     pub alive: bool,
     pub hp: f32,
     pub ammo: u32,
@@ -326,6 +328,7 @@ impl WorldViewStore {
                 identity: sim.agent_identity(index)?,
                 pair,
                 capsule: sim.character_position(index),
+                ecs_center: sim.agent_position(index),
                 alive: !combat || sim.agent_alive(index),
                 hp: if combat { sim.agent_hp(index) } else { 0.0 },
                 ammo: if combat { sim.agent_ammo(index) } else { 0 },
@@ -479,6 +482,7 @@ mod tests {
                     assert_eq!(Some(a.identity), sim.agent_identity(i));
                     assert_eq!(Some(a.pair), sim.agent_snapshot_pair(i));
                     assert_eq!(a.capsule, sim.character_position(i));
+                    assert_eq!(a.ecs_center, sim.agent_position(i));
                     assert_eq!(a.alive, sim.agent_alive(i));
                     assert_eq!(a.hp.to_bits(), sim.agent_hp(i).to_bits());
                     assert_eq!(a.ammo, sim.agent_ammo(i));

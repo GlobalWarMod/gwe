@@ -30,7 +30,7 @@ use gwe_render::{
 use crate::cvars_app;
 use crate::npc::NpcSystem;
 use crate::player::{PlayerSystem, CAPSULE_CENTER};
-use crate::sim_app::SimRuntime;
+use crate::world_view::WorldView;
 
 /// Ray origin height above the target's feet (chest / head), metres.
 pub const TARGET_ORIGIN_HEIGHT: f32 = 1.0;
@@ -393,7 +393,8 @@ impl CutawayApp {
         &mut self,
         renderer: &mut Renderer,
         cvars: &SharedCVars,
-        sim: Option<&SimRuntime>,
+        sim: Option<&WorldView>,
+        sim_physics: Option<&dyn PhysicsWorld>,
         npcs: Option<&NpcSystem>,
         player: Option<&PlayerSystem>,
         camera_pos: Vec3,
@@ -404,11 +405,8 @@ impl CutawayApp {
         self.options = options;
         let settings = options.settings;
         self.stats.enabled = settings.enabled;
-        let world: Option<&dyn PhysicsWorld> = match (sim, player) {
-            (Some(rt), _) => Some(&rt.sim.physics),
-            (None, Some(pl)) => pl.physics_world(None).map(|w| w as &dyn PhysicsWorld),
-            _ => None,
-        };
+        // Targets are immutable frame data. Ray casts still run on the world owner.
+        let world = sim_physics.or_else(|| player?.physics_world(None).map(|w| w as &dyn PhysicsWorld));
         if settings.enabled {
             self.gather_explicit(&options, sim, npcs, player);
             let key = RecastKey::new(&settings, options.all_npcs);
@@ -446,7 +444,7 @@ impl CutawayApp {
     fn gather_explicit(
         &mut self,
         options: &CutawayOptions,
-        sim: Option<&SimRuntime>,
+        sim: Option<&WorldView>,
         npcs: Option<&NpcSystem>,
         player: Option<&PlayerSystem>,
     ) {
@@ -466,7 +464,7 @@ impl CutawayApp {
                     npcs.and_then(|sys| sys.actor_positions().nth(index as usize))
                 }
                 CutawayEntity::Agent(index) => sim
-                    .and_then(|rt| rt.sim.agent_position(index as usize))
+                    .and_then(|view| view.agent(index as usize)?.ecs_center)
                     .map(sim_agent_feet),
                 CutawayEntity::Index(_) => None,
             };
@@ -487,7 +485,7 @@ impl CutawayApp {
     /// ring) or simulation agents, nearest to the camera first.
     fn append_nearest_live(
         &mut self,
-        sim: Option<&SimRuntime>,
+        sim: Option<&WorldView>,
         npcs: Option<&NpcSystem>,
         camera_pos: Vec3,
         max_targets: usize,
@@ -500,18 +498,16 @@ impl CutawayApp {
         }
         let mut best: [(f32, Vec3); MAX_TARGETS] = [(f32::INFINITY, Vec3::ZERO); MAX_TARGETS];
         let mut count = 0usize;
-        if let Some(rt) = sim {
-            for i in 0..rt.sim.agent_count() {
-                if let Some(center) = rt.sim.agent_position(i) {
-                    consider_live(
-                        &mut best,
-                        &mut count,
-                        slots,
-                        &self.feet,
-                        sim_agent_feet(center),
-                        camera_pos,
-                    );
-                }
+        if let Some(view) = sim {
+            for center in view.agents().iter().filter_map(|agent| agent.ecs_center) {
+                consider_live(
+                    &mut best,
+                    &mut count,
+                    slots,
+                    &self.feet,
+                    sim_agent_feet(center),
+                    camera_pos,
+                );
             }
         } else if let Some(sys) = npcs {
             for feet in sys.actor_positions() {
@@ -535,7 +531,7 @@ impl CutawayApp {
         &mut self,
         world: Option<&dyn PhysicsWorld>,
         options: CutawayOptions,
-        sim: Option<&SimRuntime>,
+        sim: Option<&WorldView>,
         npcs: Option<&NpcSystem>,
         camera_pos: Vec3,
         time_ms: f32,

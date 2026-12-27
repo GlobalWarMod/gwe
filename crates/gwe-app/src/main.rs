@@ -3208,6 +3208,12 @@ fn run_headless(
             }
         }
         drop(camera_zone);
+        let published = sim.as_ref().map(|rt| {
+            if actor_views.epoch() != rt.world_epoch() {
+                actor_views.begin_epoch(rt.world_epoch());
+            }
+            actor_views.publish_world(&rt.sim, 1.0)
+        });
         // 2d) cutaway occlusion (plan 39): ray casts from the selected targets
         // and upload of the cut spheres (disabled/no-op while `cutaway = 0`).
         {
@@ -3219,7 +3225,8 @@ fn run_headless(
             cutaway.frame(
                 &mut renderer,
                 &cvars,
-                sim.as_ref(),
+                published,
+                sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
                 npcs.as_ref(),
                 player.as_ref(),
                 camera_pos,
@@ -3246,11 +3253,9 @@ fn run_headless(
                 d.add_trampler([p.x, p.y, p.z], cam);
             }
             if sim_view.is_some() {
-                if let Some(rt) = sim.as_ref() {
-                    for i in 0..rt.sim.agent_count() {
-                        if let Some(p) = rt.sim.agent_position(i) {
-                            d.add_actor_trampler([p.x, p.y, p.z], cam);
-                        }
+                if let Some(view) = published {
+                    for p in view.agents().iter().filter_map(|agent| agent.ecs_center) {
+                        d.add_actor_trampler(p.to_array(), cam);
                     }
                 }
             } else if let Some(sys) = npcs.as_ref() {
@@ -3269,13 +3274,9 @@ fn run_headless(
         last_frame = now;
         let frame_no = frames_done + 1;
         let verbose = frame_no <= 2 || frame_no % 10 == 0 || cfg.frames == frame_no;
-        if let (Some(sv), Some(rt)) = (sim_view.as_mut(), sim.as_ref()) {
+        if let (Some(sv), Some(view)) = (sim_view.as_mut(), published) {
             let cull = sim_view::SimCull::from_primary(&renderer, cfg.sim_distance);
-            if actor_views.epoch() != rt.world_epoch() {
-                actor_views.begin_epoch(rt.world_epoch());
-            }
-            let view = actor_views.publish_world(&rt.sim, 1.0);
-            match sv.update(rt.dt, view, cull, &mut renderer) {
+            match sv.update(view.header().dt, view, cull, &mut renderer) {
                 Ok(st) => {
                     if verbose {
                         log::debug!(
@@ -5625,6 +5626,7 @@ fn run_windowed(
                     // first tick); the world physics runs exactly these ticks,
                     // then the state is committed and published (replication,
                     // readers, snapshot).
+                    let mut sim_snap = None;
                     let world_plan = st.sim.as_mut().map(|rt| rt.schedule_frame(dt_raw, paused));
                     if let Some(plan) = world_plan {
                         let WindowedState {
@@ -5639,6 +5641,12 @@ fn run_windowed(
                             // committed world (epoch / tick / seq / alpha + the
                             // snapshot pair of every agent) for NPCs and details.
                             let header = world_views.publish_world(&rt.sim, rt.alpha()).header();
+                            sim_snap = Some(stats_app::SimSnapshot {
+                                ticks: rt.ticks(),
+                                last_tick_ms: rt.last_tick_ms() as f32,
+                                dt: header.dt,
+                                agents: header.slots as u32,
+                            });
                             st.frame_stats.timeline.publish(header.seq, header.tick, st.start);
                             // Wave 22A: host replication of the simulation world (20 Hz).
                             if let Some(session) = net.as_mut() {
@@ -5723,6 +5731,7 @@ fn run_windowed(
                         let WindowedState {
                             cutaway,
                             renderer,
+                            world_views,
                             sim,
                             npcs,
                             player,
@@ -5736,7 +5745,8 @@ fn run_windowed(
                         cutaway.frame(
                             renderer,
                             &cvars_for_handler,
-                            sim.as_ref(),
+                            sim.as_ref().map(|_| world_views.published()),
+                            sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
                             npcs.as_ref(),
                             player.as_ref(),
                             camera_pos,
@@ -6129,12 +6139,6 @@ fn run_windowed(
                             // no allocation; the overlay re-formats its text
                             // at most 4 Hz while on and does nothing while off.
                             let now_secs = st.start.elapsed().as_secs_f64();
-                            let sim_snap = st.sim.as_ref().map(|rt| stats_app::SimSnapshot {
-                                ticks: rt.ticks(),
-                                last_tick_ms: rt.last_tick_ms() as f32,
-                                dt: rt.dt,
-                                agents: rt.sim.agent_count() as u32,
-                            });
                             let (visible_visuals, batches) = st
                                 .cull
                                 .as_ref()
