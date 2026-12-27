@@ -1472,7 +1472,8 @@ struct PhysicsTick {
 enum MotionWrite {
     Deferred,
     MissingPosition,
-    Written,
+    // The animation worker needs the previous ECS pose.
+    Written(Vec3),
     Finished(Vec3),
 }
 
@@ -1524,51 +1525,55 @@ fn finish_stationary(
     true
 }
 
-// Writes only the agent's own components, animation history and integer
-// counters. No access to Rapier, navigation or any other agent's position.
-fn write_motion(
-    world: &mut World,
+// Only the owner writes ECS. Save the old position in the existing result
+// slot so animation history can be updated independently of the ECS borrow.
+fn store_motion(
+    position: Option<Mut<'_, Position>>,
+    velocity: Option<Mut<'_, Velocity>>,
+    out: &CharacterMoveOutcome,
+) -> MotionWrite {
+    let written = if let Some(mut position) = position {
+        let old = position.0;
+        position.0 = cv(out.position);
+        MotionWrite::Written(Vec3::new(old.x, old.y, old.z))
+    } else {
+        MotionWrite::MissingPosition
+    };
+    if let Some(mut velocity) = velocity {
+        velocity.0 = cv(out.velocity);
+    }
+    written
+}
+
+fn commit_motion(
     agent: &mut AgentSim,
     request: Option<&CharacterMoveRequest>,
+    old: Vec3,
     out: &CharacterMoveOutcome,
     completed_tick: u64,
     dt: f32,
     moved: &mut u64,
     counters: &mut TickCounters,
-) -> MotionWrite {
-    let pos = out.position;
-    let mut result = MotionWrite::MissingPosition;
-    if let Some(mut position) = world.get_mut::<Position>(agent.entity) {
-        let old = position.0;
-        let dx = pos.x - old.x;
-        let dy = pos.y - old.y;
-        let dz = pos.z - old.z;
-        if (dx * dx + dy * dy + dz * dz).sqrt() > MOVE_EPSILON_M {
-            *moved += 1;
-        }
-        position.0 = cv(pos);
-        counters.ecs_writes += 1;
-        let requested_speed = request
-            .map(|r| {
-                let v = r.desired_velocity;
-                (v.x * v.x + v.z * v.z).sqrt()
-            })
-            .filter(|s| s.is_finite())
-            .unwrap_or(0.0);
-        agent.motion.commit(
-            Vec3::new(old.x, old.y, old.z),
-            pos,
-            completed_tick,
-            dt,
-            requested_speed,
-            agent.motion.intent,
-        );
-        result = MotionWrite::Written;
+) {
+    if dist_sq3(out.position, old).sqrt() > MOVE_EPSILON_M {
+        *moved += 1;
     }
-    if let Some(mut velocity) = world.get_mut::<Velocity>(agent.entity) {
-        velocity.0 = cv(out.velocity);
-    }
-    result
+    counters.ecs_writes += 1;
+    let requested_speed = request
+        .map(|r| {
+            let v = r.desired_velocity;
+            (v.x * v.x + v.z * v.z).sqrt()
+        })
+        .filter(|s| s.is_finite())
+        .unwrap_or(0.0);
+    agent.motion.commit(
+        old,
+        out.position,
+        completed_tick,
+        dt,
+        requested_speed,
+        agent.motion.intent,
+    );
 }
 
 /// Capsule-centre snapshots of the spawn diagnostics checkpoints (plan 55, N1).
@@ -3993,6 +3998,9 @@ impl WorldSim {
                 requested: self.requests.len() as u64,
                 ..PhysicsTick::default()
             };
+            let ecs = gwe_profiler::zone!("sim/movement_ecs");
+            let mut state = self.world.query::<(Option<&mut Position>, Option<&mut Velocity>)>();
+            let mut query = state.query_mut(&mut self.world);
             if overlap {
                 self.motion_writes.resize(outcomes.len(), MotionWrite::Deferred);
             }
@@ -4008,29 +4016,8 @@ impl WorldSim {
                 if out.grounded {
                     pt.grounded += 1;
                     if overlap {
-                        let write = write_motion(
-                            &mut self.world,
-                            &mut self.agents[i],
-                            self.requests.get(i),
-                            out,
-                            self.tick + 1,
-                            dt,
-                            &mut self.moved_this_tick,
-                            counters,
-                        );
-                        self.motion_writes[i] = if matches!(write, MotionWrite::Written)
-                            && finish_stationary(
-                                &mut self.agents[i],
-                                self.brains.brain(i),
-                                self.combat.enabled,
-                                out,
-                                counters,
-                            )
-                        {
-                            MotionWrite::Finished(out.position)
-                        } else {
-                            write
-                        };
+                        let (pos, vel) = query.get_mut(self.agents[i].entity).unwrap_or_default();
+                        self.motion_writes[i] = store_motion(pos, vel, out);
                     }
                 }
                 pt.collisions += out.collision_count as u64;
@@ -4039,6 +4026,50 @@ impl WorldSim {
                 }
             }
             self.phys_tick = pt;
+            drop(ecs);
+            if !overlap {
+                return;
+            }
+
+            // Only independent slots and integer sums here. Follow and plan
+            // execution still read the position mirror in slot order after join.
+            let _z = gwe_profiler::zone!("sim/movement_history");
+            let completed_tick = self.tick + 1;
+            let combat = self.combat.enabled;
+            let requests = &self.requests;
+            let brains = &self.brains;
+            let [moved, writes, samples, collisions] = self
+                .agents
+                .par_chunks_mut(CROWD_CHUNK)
+                .zip(self.motion_writes.par_chunks_mut(CROWD_CHUNK))
+                .enumerate()
+                .map(|(chunk, (agents, rows))| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/movement_history");
+                    let mut moved = 0;
+                    let mut local = TickCounters::default();
+                    for (j, (agent, row)) in agents.iter_mut().zip(rows).enumerate() {
+                        let MotionWrite::Written(old) = *row else {
+                            continue;
+                        };
+                        let i = chunk * CROWD_CHUNK + j;
+                        let out = &outcomes[i];
+                        commit_motion(
+                            agent, requests.get(i), old, out, completed_tick, dt,
+                            &mut moved, &mut local,
+                        );
+                        if finish_stationary(agent, brains.brain(i), combat, out, &mut local) {
+                            *row = MotionWrite::Finished(out.position);
+                        }
+                    }
+                    debug_assert_eq!(local.grounded, local.samples);
+                    [moved, local.ecs_writes, local.samples, local.collisions]
+                })
+                .reduce(|| [0; 4], |a, b| std::array::from_fn(|i| a[i] + b[i]));
+            self.moved_this_tick += moved;
+            counters.ecs_writes += writes;
+            counters.samples += samples;
+            counters.grounded += samples;
+            counters.collisions += collisions;
         };
         if !overlap {
             let _z = gwe_profiler::zone!("sim/movement_stats");
@@ -4071,6 +4102,7 @@ impl WorldSim {
         } else {
             STUCK_TICKS
         };
+        let mut motion = self.world.query::<(Option<&mut Position>, Option<&mut Velocity>)>();
         for i in 0..n {
             if let Some(MotionWrite::Finished(pos)) = self.motion_writes.get(i) {
                 if i < self.pos_buf.len() {
@@ -4098,19 +4130,26 @@ impl WorldSim {
             // Follow reads the position mirror of another slot. Update it
             // in the original order, even when ECS writes finished early.
             let write = match self.motion_writes.get(i) {
-                None | Some(MotionWrite::Deferred) => write_motion(
-                    &mut self.world,
-                    &mut self.agents[i],
-                    self.requests.get(i),
-                    out,
-                    completed_tick,
-                    self.dt,
-                    &mut self.moved_this_tick,
-                    counters,
-                ),
+                None | Some(MotionWrite::Deferred) => {
+                    let (p, v) = motion.get_mut(&mut self.world, entity).unwrap_or_default();
+                    let write = store_motion(p, v, out);
+                    if let MotionWrite::Written(old) = write {
+                        commit_motion(
+                            &mut self.agents[i],
+                            self.requests.get(i),
+                            old,
+                            out,
+                            completed_tick,
+                            self.dt,
+                            &mut self.moved_this_tick,
+                            counters,
+                        );
+                    }
+                    write
+                }
                 Some(done) => *done,
             };
-            if matches!(write, MotionWrite::Written) && i < self.pos_buf.len() {
+            if matches!(write, MotionWrite::Written(_)) && i < self.pos_buf.len() {
                 self.pos_buf[i] = cv(pos);
                 self.pos_valid[i] = 1;
             }
