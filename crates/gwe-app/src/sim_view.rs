@@ -1,4 +1,4 @@
-//! Sim-driven skinned NPCs: renders the agents of `gwe_headless::sim::WorldSim`
+//! Sim-driven skinned NPCs: renders the agents of a published world view
 //! with the hero model and the idle/run clips already used by the decorative
 //! [`crate::npc::NpcSystem`]: the same state-clip library (`gwe-anim`
 //! `AnimLibrary` decoded from `stalker_animation.omf`; idle/walk/run/aim/fire/
@@ -32,7 +32,8 @@ use gwe_anim::{
     LocomotionDirection, MIN_STRIDE_RATE, WALK_STRIDE_SPEED,
 };
 use gwe_assets_xray::skeleton::SmParams;
-use gwe_headless::sim::{AgentSnapshotPair, AgentTickSnapshot, WorldSim};
+use crate::world_view::WorldView;
+use gwe_headless::sim::{AgentSnapshotPair, AgentTickSnapshot};
 use gwe_render::{Camera, Renderer, SkinnedInstance, ViewId, WorldTexture};
 use rayon::prelude::*;
 use crate::npc::{state_counts_line, NpcModel};
@@ -300,6 +301,8 @@ struct SimActorFrame {
 /// One simulation agent's persistent animation state (indexed by agent).
 #[derive(Clone, Debug)]
 struct SimActor {
+    /// World epoch and NPC ID/generation. Remote actors have no local source.
+    source: Option<(u64, (u32, u32))>,
     tint: [f32; 4],
     /// Layered animation player (plan 57 L3): base locomotion layer with its
     /// own phase plus the upper-body overlay (aim/fire/reload/hit); with
@@ -379,6 +382,7 @@ impl SimActor {
         // Decorrelate the actors: spread them over the idle clip.
         sm.seek(lib, 0.37 * fi);
         Self {
+            source: None,
             tint,
             sm,
             direction: DirectionSelector::default(),
@@ -1004,11 +1008,11 @@ impl SimNpcView {
     pub fn update(
         &mut self,
         dt: f32,
-        sim: &WorldSim,
+        sim: &WorldView,
         cull: SimCull,
         renderer: &mut Renderer,
     ) -> Result<SimNpcFrameStats, String> {
-        self.update_with_remote(dt, 1.0, Some(sim), &[], cull, renderer)
+        self.update_with_remote(dt, Some(sim), &[], cull, renderer)
     }
 
     /// Like [`SimNpcView::update`] but also renders `remote` network player actors (wave 22B)
@@ -1022,8 +1026,7 @@ impl SimNpcView {
     pub fn update_with_remote(
         &mut self,
         dt: f32,
-        alpha: f32,
-        sim: Option<&WorldSim>,
+        sim: Option<&WorldView>,
         remote: &[RemoteActorView],
         cull: SimCull,
         renderer: &mut Renderer,
@@ -1033,17 +1036,13 @@ impl SimNpcView {
             return Ok(SimNpcFrameStats::default());
         }
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
-        let alpha = if alpha.is_finite() {
-            alpha.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+        let alpha = sim.map_or(1.0, |view| view.header().alpha);
         self.elapsed += dt;
         self.last_distance = cull.max_distance;
 
         // --- collect agent positions ---------------------------------------
         let positions_zone = gwe_profiler::zone!("npc/positions");
-        let n = sim.map_or(0, |sim| sim.agent_count());
+        let n = sim.map_or(0, |sim| sim.header().slots);
         let total = n + remote.len();
         if self.states.len() < total {
             let own_texture = self.own_texture;
@@ -1065,21 +1064,30 @@ impl SimNpcView {
         self.feet_valid.clear();
         self.feet_buf.reserve(total);
         self.feet_valid.reserve(total);
-        for i in 0..n {
-            let mut feet = Vec3::ZERO;
-            let mut ok = 0u8;
-            if let Some(pos) = sim.and_then(|sim| sim.character_position(i)) {
+        self.feet_buf.resize(n, Vec3::ZERO);
+        self.feet_valid.resize(n, 0);
+        for agent in sim.into_iter().flat_map(WorldView::agents) {
+            let i = agent.index as usize;
+            if let Some(pos) = agent.capsule {
                 if pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite() {
-                    feet = Vec3::new(pos.x, pos.y - CAPSULE_CENTER, pos.z);
-                    ok = 1;
+                    let feet = Vec3::new(pos.x, pos.y - CAPSULE_CENTER, pos.z);
+                    self.feet_buf[i] = feet;
+                    self.feet_valid[i] = 1;
                     self.positions.push((i, feet));
                 }
             }
-            self.feet_buf.push(feet);
-            self.feet_valid.push(ok);
         }
         for (k, actor) in remote.iter().enumerate() {
             let index = n + k;
+            if self.states[index].source.is_some() {
+                self.states[index] = SimActor::with_mask(
+                    index,
+                    self.own_texture,
+                    &self.model.library,
+                    self.layer_profile,
+                    Arc::clone(&self.layer_mask),
+                );
+            }
             let mut feet = Vec3::ZERO;
             let mut ok = 0u8;
             if actor.feet.x.is_finite() && actor.feet.y.is_finite() && actor.feet.z.is_finite() {
@@ -1147,10 +1155,10 @@ impl SimNpcView {
             let mut decay = 0.0f32;
             if let Some(sim) = sim {
                 if self.sim_tick_primed {
-                    let ticks = sim.tick.saturating_sub(self.last_sim_tick);
-                    decay = (ticks as f32 * sim.dt).min(MAX_PULSE_DECAY);
+                    let ticks = sim.header().tick.saturating_sub(self.last_sim_tick);
+                    decay = (ticks as f32 * sim.header().dt).min(MAX_PULSE_DECAY);
                 }
-                self.last_sim_tick = sim.tick;
+                self.last_sim_tick = sim.header().tick;
                 self.sim_tick_primed = true;
             }
             decay
@@ -1160,13 +1168,23 @@ impl SimNpcView {
             // ones outside the selection this frame: an agent that fired or
             // was hit while culled must not replay that hp/ammo drop as a fake
             // `Fire`/`Hit` pulse when it returns to view.
-            let combat = sim.combat_enabled();
-            let count = n.min(self.states.len());
-            for i in 0..count {
+            for view in sim.agents() {
+                let i = view.index as usize;
                 let actor = &mut self.states[i];
-                let alive = if combat { sim.agent_alive(i) } else { true };
-                let hp = if combat { sim.agent_hp(i) } else { 0.0 };
-                let ammo = if combat { sim.agent_ammo(i) } else { 0 };
+                let key = (sim.header().epoch, view.identity);
+                if actor.source != Some(key) {
+                    if actor.source.is_some() || actor.primed || actor.signals_primed {
+                        *actor = SimActor::with_mask(
+                            i,
+                            self.own_texture,
+                            &self.model.library,
+                            self.layer_profile,
+                            Arc::clone(&self.layer_mask),
+                        );
+                    }
+                    actor.source = Some(key);
+                }
+                let (alive, hp, ammo) = (view.alive, view.hp, view.ammo);
                 if !actor.signals_primed {
                     actor.prev_hp = hp;
                     actor.prev_ammo = ammo;
@@ -1196,28 +1214,28 @@ impl SimNpcView {
             let frame_states = &mut self.frame_states;
             let feet_valid = &self.feet_valid;
             let walk_min_speed = self.walk_min_speed;
-            let combat = sim.map_or(false, |sim| sim.combat_enabled());
+            let combat = sim.is_some_and(|sim| sim.header().combat);
             for &agent in selected.iter() {
                 if feet_valid.get(agent).copied().unwrap_or(0) == 0 {
                     continue;
                 }
                 let actor = &mut states[agent];
                 if let Some(sim) = sim.filter(|_| agent < n) {
-                    let Some(pair) = sim.agent_snapshot_pair(agent) else {
+                    let Some(view) = sim.agent(agent) else {
                         continue;
                     };
+                    let pair = &view.pair;
                     // --- combat signals of the sim (`--combat`) --------------
                     // The hp/ammo deltas and the pulse timers were refreshed
                     // for every agent above; only the state machine consumes
                     // them here (without combat every agent is alive, has no
                     // target and no weapon: only the movement signals drive
                     // the machine).
-                    let alive = if combat { sim.agent_alive(agent) } else { true };
+                    let alive = view.alive;
                     // The fire direction is held until the pulse ends: losing
                     // the target mid-burst keeps the aim overlay (plan 57 L5).
-                    let aiming =
-                        combat && (sim.agent_combat_target(agent).is_some() || actor.fire_timer > 0.0);
-                    let ammo = if combat { sim.agent_ammo(agent) } else { 0 };
+                    let aiming = combat && (view.aiming || actor.fire_timer > 0.0);
+                    let ammo = view.ammo;
                     let reloading =
                         combat && alive && aiming && ammo == 0 && actor.fire_timer <= 0.0;
                     // Walk <-> Run hysteresis around the thresholds; start and
@@ -1245,7 +1263,7 @@ impl SimNpcView {
                         ..Default::default()
                     };
                     let before_transitions = actor.sm.transitions();
-                    actor.advance_sim_pair(lib, &pair, &sig, sim.dt);
+                    actor.advance_sim_pair(lib, pair, &sig, sim.header().dt);
                     let after_transitions = actor.sm.transitions();
                     if after_transitions > before_transitions {
                         transitions[actor.sm.state().index()] +=
@@ -1317,7 +1335,7 @@ impl SimNpcView {
                     }
                     actor.actual_speed = r_speed;
                     actor.intent_speed = r_speed;
-                    actor.anim_tick = sim.map_or(0, |s| s.tick);
+                    actor.anim_tick = sim.map_or(0, |s| s.header().tick);
                 }
                 frame_states[actor.sm.state().index()] += 1;
             }

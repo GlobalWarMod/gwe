@@ -1,8 +1,7 @@
 //! Immutable published versions of the world for render-side readers
 //! (plan 62 §4 T2).
 //!
-//! Windowed detail tramplers already read this version. Other readers,
-//! including animation, are being migrated separately (plan 62 MT5).
+//! Detail tramplers and NPC animation read this version (plan 62 MT5).
 //!
 //! # Contract
 //!
@@ -24,12 +23,11 @@
 //!   epoch; the published [`AgentView::history_reset`] tells the reader to drop
 //!   its interpolation history for that agent.
 //!
-//! Only the fields the readers consume are copied (agent positions and the
-//! snapshot pair); the world itself is never cloned.
+//! The owner copies pose pairs, physics centres and combat signals only.
 
 #![allow(dead_code)] // the reader side is wired incrementally (plan 62 §4 T2)
 
-use gwe_headless::sim::WorldSim;
+use gwe_headless::sim::{AgentSnapshotPair, WorldSim};
 
 /// Read-only view of one simulation agent at one published world version.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -38,25 +36,14 @@ pub struct AgentView {
     pub index: u32,
     /// Stable (ID, generation) within the enclosing world epoch.
     pub identity: (u32, u32),
-    /// Previous completed snapshot (capsule centre, m; render `alpha = 0`).
-    pub prev_center: [f32; 3],
-    /// Current completed snapshot (capsule centre, m; render `alpha = 1`).
-    pub center: [f32; 3],
-    /// Tick number of the previous snapshot.
-    pub prev_tick: u64,
-    /// Tick number of the current snapshot.
-    pub curr_tick: u64,
-    /// Model yaw of the previous snapshot (radians).
-    pub prev_yaw: f32,
-    /// Model yaw of the current snapshot (radians).
-    pub yaw: f32,
-    /// Cumulative horizontal path of the previous snapshot (m).
-    pub prev_path: f32,
-    /// Cumulative horizontal path of the current snapshot (m).
-    pub path: f32,
-    /// Motion discontinuity epoch of the agent (bumped on teleport, recovery,
-    /// respawn and snapshot restore).
-    pub motion_epoch: u32,
+    /// Committed motion used for animation and interpolation.
+    pub pair: AgentSnapshotPair,
+    /// Physics capsule used by visibility selection before interpolation.
+    pub capsule: Option<gwe_physics::Vec3>,
+    pub alive: bool,
+    pub hp: f32,
+    pub ammo: u32,
+    pub aiming: bool,
     /// `true` when the interpolation history of this agent must be dropped at
     /// this version: the world skipped a tick / changed epoch, the agent's
     /// motion epoch changed, or its snapshot pair is not two adjacent ticks.
@@ -74,6 +61,10 @@ pub struct WorldHeader {
     pub seq: u64,
     /// Interpolation factor of this version (`0..1`).
     pub alpha: f32,
+    pub dt: f32,
+    pub combat: bool,
+    /// Occupied and vacant slots. Remote actors start after this range.
+    pub slots: usize,
     /// `true` when this version neither repeats nor immediately follows the
     /// previous tick inside the same epoch (first version, skipped tick,
     /// new epoch or a publication skipped while a reader held the buffer):
@@ -113,7 +104,7 @@ impl WorldView {
     /// Capsule-centre position of agent `index` at the current snapshot of
     /// this version (what the tramplers / cutaway targets read).
     pub fn agent_position(&self, index: usize) -> Option<[f32; 3]> {
-        self.agent(index).map(|a| a.center)
+        self.agent(index).map(|a| a.pair.curr.position.to_array())
     }
 
     /// All agents of this version.
@@ -236,7 +227,23 @@ impl WorldViewStore {
     ///
     /// Returns the published version, or the unchanged current version when a
     /// reader holds the buffer (the publication is skipped and counted).
-    pub fn publish<F>(&mut self, tick: u64, alpha: f32, count: usize, mut agent: F) -> &WorldView
+    #[cfg(test)]
+    pub fn publish<F>(&mut self, tick: u64, alpha: f32, count: usize, agent: F) -> &WorldView
+    where
+        F: FnMut(usize) -> Option<AgentView>,
+    {
+        self.publish_version(tick, alpha, count, 0.0, false, agent)
+    }
+
+    fn publish_version<F>(
+        &mut self,
+        tick: u64,
+        alpha: f32,
+        count: usize,
+        dt: f32,
+        combat: bool,
+        mut agent: F,
+    ) -> &WorldView
     where
         F: FnMut(usize) -> Option<AgentView>,
     {
@@ -272,10 +279,10 @@ impl WorldViewStore {
                 self.history[index] = None;
                 continue;
             };
-            let key = (view.identity, view.motion_epoch);
+            let key = (view.identity, view.pair.epoch);
             let changed = self.history[index].replace(key) != Some(key);
-            let pair_adjacent = view.prev_tick == view.curr_tick
-                || view.prev_tick.checked_add(1) == Some(view.curr_tick);
+            let pair_adjacent = view.pair.prev.tick == view.pair.curr.tick
+                || view.pair.prev.tick.checked_add(1) == Some(view.pair.curr.tick);
             view.index = index as u32;
             view.history_reset = discontinuity || changed || !pair_adjacent;
             slot.agents.push(view);
@@ -294,20 +301,22 @@ impl WorldViewStore {
             tick,
             seq,
             alpha,
+            dt,
+            combat,
+            slots: count,
             discontinuity,
         };
         self.published = next;
         &self.slots[self.published]
     }
 
-    /// Publishes one version from a [`WorldSim`] (the only reader of the live
-    /// world): the completed tick, the frame `alpha` and the snapshot pair of
-    /// every agent (plan 57 L2/T1). Copies positions and pair metadata only.
+    /// Gather all local NPC animation and visibility inputs after the tick.
     pub fn publish_world(&mut self, sim: &WorldSim, alpha: f32) -> &WorldView {
         let _z = gwe_profiler::zone!("sim/publish_world");
         let tick = sim.tick;
         let count = sim.agent_count();
-        self.publish(tick, alpha, count, |index| {
+        let combat = sim.combat_enabled();
+        self.publish_version(tick, alpha, count, sim.dt, combat, |index| {
             if sim.agent_removed(index) {
                 return None;
             }
@@ -315,23 +324,12 @@ impl WorldViewStore {
             Some(AgentView {
                 index: index as u32,
                 identity: sim.agent_identity(index)?,
-                prev_center: [
-                    pair.prev.position.x,
-                    pair.prev.position.y,
-                    pair.prev.position.z,
-                ],
-                center: [
-                    pair.curr.position.x,
-                    pair.curr.position.y,
-                    pair.curr.position.z,
-                ],
-                prev_tick: pair.prev.tick,
-                curr_tick: pair.curr.tick,
-                prev_yaw: pair.prev.yaw,
-                yaw: pair.curr.yaw,
-                prev_path: pair.prev.path,
-                path: pair.curr.path,
-                motion_epoch: pair.epoch,
+                pair,
+                capsule: sim.character_position(index),
+                alive: !combat || sim.agent_alive(index),
+                hp: if combat { sim.agent_hp(index) } else { 0.0 },
+                ammo: if combat { sim.agent_ammo(index) } else { 0 },
+                aiming: combat && sim.agent_combat_target(index).is_some(),
                 history_reset: false,
             })
         })
@@ -346,16 +344,22 @@ mod tests {
         AgentView {
             index: 0,
             identity: (7, 0),
-            prev_center: [x - 1.0, 0.0, 0.0],
-            center: [x, 0.0, 0.0],
-            prev_tick,
-            curr_tick: tick,
-            prev_yaw: 0.0,
-            yaw: 0.0,
-            prev_path: 0.0,
-            path: 1.0,
-            motion_epoch: epoch,
-            history_reset: false,
+            pair: AgentSnapshotPair {
+                prev: gwe_headless::sim::AgentTickSnapshot {
+                    tick: prev_tick,
+                    position: gwe_physics::Vec3::new(x - 1.0, 0., 0.),
+                    ..Default::default()
+                },
+                curr: gwe_headless::sim::AgentTickSnapshot {
+                    tick,
+                    position: gwe_physics::Vec3::new(x, 0., 0.),
+                    path: 1.0,
+                    ..Default::default()
+                },
+                epoch,
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 
@@ -371,7 +375,9 @@ mod tests {
                 tick: 10,
                 seq: 1,
                 alpha: 0.25,
+                slots: 2,
                 discontinuity: true,
+                ..Default::default()
             },
             "the first version starts a history"
         );
@@ -430,6 +436,65 @@ mod tests {
     }
 
     #[test]
+    fn published_view_can_be_shared_without_the_live_world() {
+        fn require_shared<T: Send + Sync + 'static>() {}
+        require_shared::<WorldView>();
+    }
+
+    #[test]
+    #[ignore = "requires GWE_ROOT and factory"]
+    fn factory_publication_matches_live_animation_inputs() {
+        for agents in [1_000, 10_000, 30_000] {
+            let mut sim = WorldSim::new(&gwe_headless::sim::SimConfig {
+                root: std::env::var("GWE_ROOT").unwrap(),
+                level: "factory".into(),
+                agents,
+                combat: true,
+                plan_budget_us: 0,
+                nav_budget_us: 0,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut store = WorldViewStore::new(1);
+            let mut timings = Vec::new();
+            let mut capacity = [0; 2];
+            for frame in 0..24 {
+                for _ in 0..[1, 0, 4][frame % 3] {
+                    sim.tick();
+                }
+                let start = std::time::Instant::now();
+                let view = store.publish_world(&sim, 0.25);
+                if frame < 2 {
+                    capacity[frame] = view.agents.capacity();
+                } else {
+                    timings.push(start.elapsed().as_secs_f64() * 1e3);
+                    assert_eq!(view.agents.capacity(), capacity[frame % 2]);
+                }
+                assert_eq!(view.header().slots, sim.agent_count());
+                assert_eq!(view.header().tick, sim.tick);
+                assert_eq!(view.header().dt, sim.dt);
+                assert_eq!(view.header().combat, sim.combat_enabled());
+                for i in 0..sim.agent_count() {
+                    let a = view.agent(i).unwrap();
+                    assert_eq!(Some(a.identity), sim.agent_identity(i));
+                    assert_eq!(Some(a.pair), sim.agent_snapshot_pair(i));
+                    assert_eq!(a.capsule, sim.character_position(i));
+                    assert_eq!(a.alive, sim.agent_alive(i));
+                    assert_eq!(a.hp.to_bits(), sim.agent_hp(i).to_bits());
+                    assert_eq!(a.ammo, sim.agent_ammo(i));
+                    assert_eq!(a.aiming, sim.agent_combat_target(i).is_some());
+                }
+            }
+            timings.sort_by(f64::total_cmp);
+            println!(
+                "MT5 publish agents={agents} bytes={} p50_ms={:.4} p95_ms={:.4}",
+                std::mem::size_of_val(store.published().agents()) + std::mem::size_of::<WorldHeader>(),
+                timings[10], timings[20]
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires GWE_ROOT and factory"]
     fn factory_remove_and_respawn_between_publications() {
         let mut sim = WorldSim::new(&gwe_headless::sim::SimConfig {
@@ -444,6 +509,7 @@ mod tests {
         assert!(sim.remove_agent(1));
         let view = store.publish_world(&sim, 0.3);
         assert_eq!(view.agent_count(), 15);
+        assert_eq!(view.header().slots, 16, "remote actor offset stays stable");
         assert!(view.agent(1).is_none());
         assert_eq!(
             view.agent(2).unwrap().identity,
@@ -467,7 +533,7 @@ mod tests {
         assert!(view.agent(0).unwrap().history_reset);
         // The pair itself is adjacent (12 -> 13) but the world jumped from 10;
         // the reader snaps to this version instead of gliding from tick 10.
-        assert_eq!(view.agent(0).unwrap().prev_tick, 12);
+        assert_eq!(view.agent(0).unwrap().pair.prev.tick, 12);
         // A regular next tick is clean again.
         let view = store.publish(14, 0.1, 1, |_| Some(agent_view(13, 14, 4.0, 0)));
         assert!(!view.header().discontinuity);
@@ -485,7 +551,7 @@ mod tests {
         assert!(!view.header().discontinuity);
         assert!(!view.agent(0).unwrap().history_reset);
         assert!(view.agent(1).unwrap().history_reset, "teleport resets history");
-        assert_eq!(view.agent(1).unwrap().motion_epoch, 1);
+        assert_eq!(view.agent(1).unwrap().pair.epoch, 1);
         // F9 / snapshot restore: the pair is two identical snapshots and the
         // epoch is bumped again.
         let view = store.publish(22, 0.0, 2, |_| Some(agent_view(21, 21, 5.0, 2)));

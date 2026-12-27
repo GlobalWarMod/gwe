@@ -3012,6 +3012,7 @@ fn run_headless(
 
     let start = Instant::now();
     let mut frames_done = 0u64;
+    let mut actor_views = world_view::WorldViewStore::new(1);
     let mut last_frame = Instant::now();
     // Deterministic headless stepping: one sim tick and one player step per frame.
     let fixed_dt = 1.0f32 / 60.0;
@@ -3261,7 +3262,11 @@ fn run_headless(
         let verbose = frame_no <= 2 || frame_no % 10 == 0 || cfg.frames == frame_no;
         if let (Some(sv), Some(rt)) = (sim_view.as_mut(), sim.as_ref()) {
             let cull = sim_view::SimCull::from_primary(&renderer, cfg.sim_distance);
-            match sv.update(rt.dt, &rt.sim, cull, &mut renderer) {
+            if actor_views.epoch() != rt.world_epoch() {
+                actor_views.begin_epoch(rt.world_epoch());
+            }
+            let view = actor_views.publish_world(&rt.sim, 1.0);
+            match sv.update(rt.dt, view, cull, &mut renderer) {
                 Ok(st) => {
                     if verbose {
                         log::debug!(
@@ -5623,9 +5628,8 @@ fn run_windowed(
                             rt.run_schedule(&plan);
                             // Plan 62 §4 T2: publish one immutable version of the
                             // committed world (epoch / tick / seq / alpha + the
-                            // snapshot pair of every agent); the readers below read
-                            // this version, never the live `WorldSim`.
-                            let header = world_views.publish_world(&rt.sim, plan.alpha).header();
+                            // snapshot pair of every agent) for NPCs and details.
+                            let header = world_views.publish_world(&rt.sim, rt.alpha()).header();
                             st.frame_stats.timeline.publish(header.seq, header.tick, st.start);
                             // Wave 22A: host replication of the simulation world (20 Hz).
                             if let Some(session) = net.as_mut() {
@@ -5753,7 +5757,7 @@ fn run_windowed(
                             // Plan 62 §4 T2: the tramplers read the published
                             // world version (epoch / tick / seq), not the live sim.
                             for agent in st.world_views.published().agents() {
-                                d.add_actor_trampler(agent.center, cam);
+                                d.add_actor_trampler(agent.pair.curr.position.to_array(), cam);
                             }
                         } else if let Some(sys) = st.npcs.as_ref() {
                             for p in sys.actor_positions() {
@@ -5774,12 +5778,11 @@ fn run_windowed(
                             .as_ref()
                             .map(|session| session.remote_actors(session.session_ms()))
                             .unwrap_or_default();
-                        if let (Some(sv), Some(rt)) = (st.sim_view.as_mut(), st.sim.as_ref()) {
+                        if let (Some(sv), Some(_)) = (st.sim_view.as_mut(), st.sim.as_ref()) {
                             let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
                             match sv.update_with_remote(
                                 sdt,
-                                rt.alpha(),
-                                Some(&rt.sim),
+                                Some(st.world_views.published()),
                                 &remote_actors,
                                 cull,
                                 &mut st.renderer,
@@ -5802,7 +5805,6 @@ fn run_windowed(
                             let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
                             match sv.update_with_remote(
                                 sdt,
-                                1.0,
                                 None,
                                 &remote_actors,
                                 cull,
