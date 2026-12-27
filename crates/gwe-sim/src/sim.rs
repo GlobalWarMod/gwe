@@ -3948,7 +3948,11 @@ impl WorldSim {
                     let speed_now = self.agents[i].cur_steps.min(max_plausible_steps(self.dt)) as f32
                         * speed_step(self.dt);
                     let expected_step = speed_now * self.dt;
-                    if moved < 0.25 * expected_step {
+                    if expected_step == 0.0 {
+                        // Waiting for a route is neither a blocked step nor progress.
+                        // Preserve the retry budget until the agent actually walks.
+                        self.agents[i].stuck_ticks = 0;
+                    } else if moved < 0.25 * expected_step {
                         self.agents[i].stuck_ticks += 1;
                         let blocked_ticks = self.agents[i].stuck_ticks;
                         // A followed path blocked for a short window is usually a tight corner,
@@ -10220,6 +10224,45 @@ return mod
                 sim.agents[i].motion.intent = velocity.x != 0.0 || velocity.z != 0.0;
             }
         }
+    }
+
+    #[test]
+    fn zero_speed_wait_preserves_nav_failures_until_real_progress() {
+        if !level_available() {
+            return;
+        }
+        let mut sim = WorldSim::new(&small_config(1, 4)).unwrap();
+        sim.tick = 40;
+        sim.brains.brain_mut(0).unwrap().dirty = true;
+        let pos = sim.character_position(0).unwrap();
+        let agent = &mut sim.agents[0];
+        agent.point = Vec3::new(pos.x + 100., pos.y, pos.z);
+        agent.moving = true;
+        agent.cur_steps = 0;
+        agent.nav_pending = true;
+        agent.nav_progress_tick = 21;
+        agent.nav_attempts = 2;
+        agent.nav_search_failures = 2;
+        agent.nav_exec_failures = 1;
+
+        drive_agents(&mut sim, Vec3::ZERO, 1);
+        let a = &sim.agents[0];
+        assert_eq!((a.nav_attempts, a.nav_search_failures, a.nav_exec_failures), (2, 2, 1));
+        assert_eq!(a.nav_progress_tick, 21);
+        assert_eq!(a.stuck_ticks, 0, "intentional wait is not a blocked move");
+
+        // drive_agents marks the brain dirty and releases its walk after commit.
+        sim.agents[0].moving = true;
+        sim.agents[0].nav_pending = false;
+        sim.agents[0].cur_steps = 1;
+        let mut outcomes = sim.physics.move_characters_batch(&sim.requests, sim.dt).unwrap();
+        // Inject a successful forward step so the check is independent of spawn geometry.
+        outcomes[0].translation.x = 0.05;
+        outcomes[0].position.x += 0.05;
+        sim.commit(&outcomes, &mut TickCounters::default());
+        let a = &sim.agents[0];
+        assert_eq!((a.nav_attempts, a.nav_search_failures, a.nav_exec_failures), (0, 0, 0));
+        assert_eq!(a.nav_progress_tick, 41);
     }
 
     #[test]
