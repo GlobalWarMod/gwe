@@ -3795,9 +3795,14 @@ fn run_headless(
         drop(hud_zone);
         let equip_zone = gwe_profiler::zone!("frame/equipment");
         if let Some(vm) = viewmodel.as_mut() {
-            vm.update(&mut renderer, false, fixed_dt);
+            let world = laser_world(sim.as_ref(), player.as_ref());
+            vm.update(
+                &mut renderer,
+                false,
+                fixed_dt,
+                viewmodel_app::near_wall::Source::Local(world.as_ref().map(|world| world.world)),
+            );
             if vm.laser_enabled() {
-                let world = laser_world(sim.as_ref(), player.as_ref());
                 vm.update_laser(&mut renderer, world);
             }
         }
@@ -6558,7 +6563,16 @@ fn run_windowed(
                     if let Some(vm) = st.viewmodel.as_mut() {
                         // Plan 75 M3: no aim behind an open host panel.
                         let aiming = !paused && !controls_blocked && st.input.held(ActionId::Aim);
-                        vm.update(&mut st.renderer, aiming, if paused { 0.0 } else { dt });
+                        let world = laser_world(st.sim.as_ref(), st.player.as_ref());
+                        let wall_source = if st.threaded {
+                            viewmodel_app::near_wall::Source::Worker(
+                                st.owner.as_ref().and_then(|owner| owner.frame.wall),
+                            )
+                        } else {
+                            viewmodel_app::near_wall::Source::Local(world.as_ref().map(|world| world.world))
+                        };
+                        owner_input.wall_ray =
+                            vm.update(&mut st.renderer, aiming, if paused { 0.0 } else { dt }, wall_source);
                         if vm.laser_enabled() {
                             if st.threaded {
                                 owner_input.ray = vm.laser_ray(&mut st.renderer);
@@ -6572,7 +6586,6 @@ fn run_windowed(
                                     }
                                 }
                             } else {
-                                let world = laser_world(st.sim.as_ref(), st.player.as_ref());
                                 vm.update_laser(&mut st.renderer, world);
                             }
                         }
@@ -7736,6 +7749,17 @@ fn main() {
     }
     if let (Some(vm), Some(grip)) = (viewmodel.as_mut(), grip) {
         vm.configure_grip(&cfg.root, &grip);
+    }
+    if let (Some(vm), Some(items)) = (viewmodel.as_mut(), items_app.as_ref()) {
+        let section = right_hud_item.or_else(|| weapon.as_ref().map(|weapon| weapon.setup().section.as_str()));
+        let shared = items.shared_items();
+        if let Some(item) = section.and_then(|section| shared.registry().get(section)) {
+            if item.kind == gwe_items::ItemKind::Weapon
+                && !["WP_KNIFE", "WP_BINOC"].iter().any(|class| item.class.eq_ignore_ascii_case(class))
+            {
+                vm.enable_near_wall_pose();
+            }
+        }
     }
     if let Some(vm) = viewmodel.as_ref() {
         for line in vm.report_lines() {

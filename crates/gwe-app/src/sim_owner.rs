@@ -4,7 +4,7 @@
 mod movement;
 
 use crate::{
-    audio_app, body_app, cutaway_app, player, sim_app, viewmodel_app::laser, weapon_app,
+    audio_app, body_app, cutaway_app, player, sim_app, viewmodel_app::{laser, near_wall}, weapon_app,
     world_view, WindowedState,
 };
 use glam::Vec3;
@@ -28,6 +28,7 @@ pub(super) struct Input {
     pub camera: Vec3,
     pub muzzle: Option<[f32; 3]>,
     pub ray: Option<(Vec3, Vec3)>,
+    pub wall_ray: Option<near_wall::Ray>,
     pub cuts: cutaway_app::CutawayOptions,
     pub cut_revision: u64,
     pub time_ms: f32,
@@ -179,6 +180,7 @@ pub(super) struct Frame {
     pub listener: Option<gwe_sound::PlayerState>,
     pub eye: Option<Vec3>,
     pub laser: Option<laser::LaserSolve>,
+    pub wall: Option<near_wall::Sample>,
     pub cuts: Option<cutaway_app::CutFrame>,
     pub last_ms: f32,
     pub at: Instant,
@@ -285,6 +287,7 @@ impl World {
     fn frame(
         &self,
         laser: Option<laser::LaserSolve>,
+        wall: Option<near_wall::Sample>,
         cuts: Option<cutaway_app::CutFrame>,
     ) -> Frame {
         let pl = self.player.as_ref();
@@ -303,6 +306,7 @@ impl World {
             }),
             eye: pl.map(|p| p.controller.interpolated_eye(1.) + p.view_offset()),
             laser,
+            wall,
             cuts,
             last_ms: self.rt.last_tick_ms() as f32,
             at: Instant::now(),
@@ -412,7 +416,8 @@ impl World {
                         };
                         laser::solve_laser(cam, dot, config, &w)
                     });
-                let frame = self.frame(laser, cuts);
+                let wall = input.wall_ray.map(|ray| ray.sample(&self.rt.sim.physics));
+                let frame = self.frame(laser, wall, cuts);
                 let shots = self
                     .shots
                     .as_mut()
@@ -454,7 +459,7 @@ pub(super) struct Owner {
 
 impl Owner {
     fn spawn(mut world: Box<World>, input: Input, player_tick: u64) -> Result<Self, String> {
-        let frame = world.frame(None, None);
+        let frame = world.frame(None, None, None);
         let look = world.player.as_ref().map(|p| p.controller.clone());
         let remainder = world.rt.accumulator();
         let movement = world

@@ -91,6 +91,7 @@ pub mod offhand;
 pub mod profile;
 mod hands;
 mod parts;
+pub(crate) mod near_wall;
 pub(crate) use hands::GripMovement;
 #[cfg(test)]
 mod tests;
@@ -254,6 +255,7 @@ pub struct ViewModelApp {
     model: ViewModelModel,
     hands: Option<hands::HandsGrip>,
     parts: Option<parts::WeaponParts>,
+    near_wall: Option<near_wall::Pose>,
     /// Rig without the per-frame `item_root` (corrective pose / parent bone).
     rig: ViewModelRig,
     mount: ScopeMount,
@@ -352,6 +354,7 @@ impl ViewModelApp {
             model,
             hands: None,
             parts: None,
+            near_wall: None,
             rig: ViewModelRig::new(Mat4::IDENTITY),
             // Monolithic HUD model: the `wpn_scope` bone lives on the weapon
             // model itself (no separate addon model, no parent bone).
@@ -397,11 +400,18 @@ impl ViewModelApp {
         }
     }
 
+    pub(crate) fn enable_near_wall_pose(&mut self) {
+        self.near_wall = Some(near_wall::Pose::default());
+    }
+
     /// Uploads the skinned mesh + texture into `HudLayer::Weapon` (once per
     /// renderer / model change). Nothing is drawn until the first
     /// [`ViewModelApp::update`] supplies the instance transform and palette.
     pub fn attach(&mut self, renderer: &mut Renderer) -> Result<(), String> {
         let _z = gwe_profiler::zone!("viewmodel/attach");
+        if let Some(pose) = self.near_wall.as_mut() {
+            *pose = near_wall::Pose::default();
+        }
         let stats = renderer
             .set_hud_skinned_mesh(HudLayer::Weapon, &self.model.mesh, &self.model.texture)
             .map_err(|e| format!("hud weapon mesh upload: {e}"))?;
@@ -610,19 +620,31 @@ impl ViewModelApp {
     /// `Renderer::frame`. `aiming` is the `Aim` action (or `--viewmodel-aim`);
     /// `dt` drives the hip↔aim blend (ignored by the forced aim mode, which
     /// snaps).
-    pub fn update(&mut self, renderer: &mut Renderer, aiming: bool, dt: f32) {
+    pub(crate) fn update(
+        &mut self,
+        renderer: &mut Renderer,
+        aiming: bool,
+        dt: f32,
+        wall_source: near_wall::Source<'_>,
+    ) -> Option<near_wall::Ray> {
         let _z = gwe_profiler::zone!("viewmodel/update");
         self.last_applied = None;
         let Some(cam) = primary_camera(renderer.views()).filter(|_| self.visible) else {
             renderer.clear_hud_skinned_instance(HudLayer::Weapon);
             renderer.clear_hud_skinned_instance(HudLayer::Hands);
-            return;
+            if let Some(pose) = self.near_wall.as_mut() {
+                *pose = near_wall::Pose::default();
+            }
+            return None;
         };
         let (width, height) = renderer.primary_size();
         let aiming = self.forced_aim || aiming;
         let weight = self.aim_blend.update(dt, aiming);
         let cam_world = camera_world(&cam);
         let local_root = self.rig_local;
+        let (raise, ray) = self.near_wall.as_mut().map_or((None, None), |pose| {
+            pose.update(&cam, wall_source, dt, weight)
+        });
         let model = if self.aim_blend.is_active() {
             self.aim_frames += 1;
             let aspect = width as f32 / height.max(1) as f32;
@@ -635,6 +657,7 @@ impl ViewModelApp {
             // one matrix multiply (the weapon simply follows the camera).
             cam_world * local_root
         };
+        let model = raise.map_or(model, |pose| near_wall::apply(pose, cam_world, model));
         self.frames += 1;
         if self.parts.is_some() {
             // Reserve the current transform for the muzzle and laser.
@@ -643,6 +666,7 @@ impl ViewModelApp {
         } else {
             self.upload_weapon(renderer, model);
         }
+        ray
     }
 
     fn upload_weapon(&mut self, renderer: &mut Renderer, model: Mat4) {
