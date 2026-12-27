@@ -5,6 +5,10 @@ use super::*;
 use crate::agent_contacts::AgentContacts;
 
 fn run(agents: usize, components: bool, movers: bool) {
+    compare(agents, components, movers, false);
+}
+
+fn compare(agents: usize, components: bool, movers: bool, storage: bool) {
     let mut world = WorldSim::new(&SimConfig {
         root: std::env::var("GWE_ROOT").expect("GWE_ROOT is required"),
         level: "factory".into(),
@@ -24,6 +28,10 @@ fn run(agents: usize, components: bool, movers: bool) {
     workers.test_component_mode(components);
     if movers {
         workers.test_movers();
+    }
+    if storage {
+        reference.test_sparse_only();
+        reference.test_movers();
     }
     let mut serial = Vec::new();
     let mut parallel = Vec::new();
@@ -77,6 +85,14 @@ fn run(agents: usize, components: bool, movers: bool) {
             largest = largest.max(reference.scratch_stats().max_component);
         }
     }
+    if storage {
+        assert_eq!(reference.test_direct_bytes(), 0);
+        let bytes = workers.test_direct_bytes();
+        assert_eq!(bytes > 0, agents >= 4096);
+        assert!(bytes <= 2 * 1024 * 1024);
+        assert_eq!(reference.scratch_stats(), workers.scratch_stats());
+        println!("MT3 storage n={agents} direct_bytes={bytes} A=sparse B=direct");
+    }
     assert!(serial.len() >= 8);
     if rayon::current_num_threads() > 1 {
         assert!(sampled > 0, "parallel route never ran");
@@ -86,7 +102,8 @@ fn run(agents: usize, components: bool, movers: bool) {
         let n = numbers.len();
         (numbers[(n - 1) / 2], numbers[(95 * n).div_ceil(100) - 1])
     }
-    println!("MT3 factory n={agents} width={} ranges={ranges} sampled={sampled} scratch={scratch} largest={largest} resolve_ms (p50,p95) serial={:?} parallel={:?}",
+    let (a, b) = if storage { ("sparse", "direct") } else { ("serial", "parallel") };
+    println!("MT3 factory n={agents} width={} ranges={ranges} sampled={sampled} scratch={scratch} largest={largest} resolve_ms (p50,p95) {a}={:?} {b}={:?}",
         rayon::current_num_threads(),times(serial),times(parallel));
 }
 
@@ -111,5 +128,13 @@ fn real_factory_components_ab_ba() {
 fn real_factory_movers_ab_ba() {
     for n in [256, 4096, 10_000] {
         run(n, true, true);
+    }
+}
+
+#[test]
+#[ignore = "requires GWE_ROOT and factory, exact contact grid storage comparison"]
+fn real_factory_storage_ab_ba() {
+    for n in [256, 4096, 10_000] {
+        compare(n, true, true, true);
     }
 }

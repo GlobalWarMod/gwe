@@ -75,6 +75,9 @@ mod candidates;
 mod components;
 #[path = "contact_dispatch.rs"]
 mod dispatch;
+#[path = "contact_grid.rs"]
+mod grid;
+use grid::CellMap;
 
 /// Capsule radius of a simulated human NPC (metres).
 pub const AGENT_RADIUS: f32 = 0.35;
@@ -427,9 +430,7 @@ impl AgentContacts {
             self.watch.clear();
             self.watch_extra.clear();
             for key in self.used_cells.drain(..) {
-                if let Some(bucket) = self.cells.get_mut(&key) {
-                    bucket.clear();
-                }
+                self.cells.bucket(key).clear();
             }
             return report;
         }
@@ -451,10 +452,9 @@ impl AgentContacts {
         drop(order);
         let grid = gwe_profiler::zone!("contacts/grid");
         // --- 2) spatial grid over the grown combined bounds -----------------------------
+        self.cells.prepare(n);
         for key in self.used_cells.drain(..) {
-            if let Some(bucket) = self.cells.get_mut(&key) {
-                bucket.clear();
-            }
+            self.cells.bucket(key).clear();
         }
         if self.stamp.len() < n {
             self.stamp.resize(n, 0);
@@ -497,7 +497,7 @@ impl AgentContacts {
             for cx in cx0..=cx1 {
                 for cz in cz0..=cz1 {
                     let key = cell_key(cx, cz);
-                    let bucket = self.cells.entry(key).or_default();
+                    let bucket = self.cells.bucket(key);
                     if bucket.is_empty() {
                         self.used_cells.push(key);
                     }
@@ -696,12 +696,12 @@ impl AgentContacts {
     /// largest watched-pair component and the neighbour distribution.
     pub fn scratch_stats(&self) -> ContactScratchStats {
         let mut stats = ContactScratchStats {
-            stored_cells: self.cells.len(),
             watch_len: self.watch.len(),
             watch_capacity: self.watch.capacity(),
             ..ContactScratchStats::default()
         };
         for bucket in self.cells.values() {
+            stats.stored_cells += 1;
             if !bucket.is_empty() {
                 stats.active_cells += 1;
             }
@@ -1092,9 +1092,6 @@ impl Hasher for CellHasher {
         self.0 ^= self.0 >> 32;
     }
 }
-
-/// Grid map: `u64` cell key -> bucket of agent indices.
-type CellMap = HashMap<u64, Vec<u32>, BuildHasherDefault<CellHasher>>;
 
 /// Cell index range covered by `[min, max]` on one axis.
 #[inline]
