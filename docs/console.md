@@ -424,7 +424,12 @@
   - текстуры/геометрия: `Renderer::tracked_memory_mb` (текстуры мира + вода
     `high`; VB/IB мира и скинов по их счётчикам и страйдам);
   - ОС: Windows — `GetProcessMemoryInfo` (working set / page file / peak),
-    `GetProcessTimes`, снимок потоков Toolhelp; Linux — `/proc/self/status`,
+    `GetProcessTimes`, число потоков из `PROCESSENTRY32W.cntThreads`.
+    На Windows поток `gwe-os-stats` запрашивает снимок процессов при активном
+    окне с Detailed/Full или открытой консолью. Пока результата нет,
+    `stats` показывает `threads unavailable`. В строке `memory/os` у числа
+    потоков есть своя отметка времени и возраст в секундах. Счётчик включает
+    сам сборщик. На Linux источниками служат `/proc/self/status`,
     `/proc/self/stat`. `process_cpu_pct` — процент **одного ядра** (delta
     CPU-времени процесса / wall; на многопоточном процессе может быть >100 %,
     наблюдалось 280–600 %). Опрос ОС не чаще 4 раз в секунду;

@@ -170,9 +170,11 @@ pub fn shared_summary() -> SharedStatsSummary {
 
 /// Per-frame statistics sampler (OS throttle + one-second simulation window +
 /// throttled GPU allocator walk).
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct StatsSampler {
     os: OsStats,
+    unfocused: bool,
+    ui_memory: Option<(f64, AppMemorySnapshot)>,
     window_start: Option<f64>,
     window_ticks: u64,
     window_dt: f32,
@@ -194,6 +196,37 @@ impl StatsSampler {
         self.gpu_force = true;
     }
 
+    /// Keep the cheap frame counters running but stop scheduling expensive
+    /// background queries while the application is unfocused.
+    pub fn set_focused(&mut self, focused: bool) {
+        self.unfocused = !focused;
+    }
+
+    /// Walk the UI caches only when consumed, at the OS counter cadence.
+    pub fn sample_ui_memory(
+        &mut self,
+        now: f64,
+        wanted: bool,
+        fetch: impl FnOnce() -> AppMemorySnapshot,
+    ) -> AppMemorySnapshot {
+        if self.unfocused {
+            return self.ui_memory.map(|(_, value)| value).unwrap_or_default();
+        }
+        if !wanted {
+            self.ui_memory = None;
+            return AppMemorySnapshot::default();
+        }
+        if let Some((at, cached)) = self.ui_memory {
+            if now >= at && now - at < crate::os_stats::SAMPLE_INTERVAL_SECS {
+                return cached;
+            }
+        }
+        let _zone = gwe_profiler::zone!("stats/ui_memory");
+        let value = fetch();
+        self.ui_memory = Some((now, value));
+        value
+    }
+
     /// Last cached GPU allocator snapshot (never walks the allocator).
     pub fn gpu_report(&self) -> GpuReportSnapshot {
         self.gpu
@@ -201,6 +234,9 @@ impl StatsSampler {
 
     /// Whether a full allocator walk is due at `now_secs`.
     fn gpu_report_due(&mut self, now_secs: f64, want_detail: bool) -> bool {
+        if self.unfocused {
+            return false;
+        }
         if self.gpu_force {
             self.gpu_force = false;
             return true;
@@ -241,6 +277,7 @@ impl StatsSampler {
             self.gpu.sampled_secs
         };
         if self.gpu_report_due(now, want_detail) {
+            let _zone = gwe_profiler::zone!("stats/gpu_allocator");
             let report = fetch();
             self.gpu.full_walks = self.gpu.full_walks.saturating_add(1);
             self.gpu.sampled_secs = now;
@@ -338,7 +375,7 @@ impl StatsSampler {
         sample.textures_mb = textures_mb;
         sample.geometry_mb = geometry_mb;
         // OS process counters (throttled inside).
-        let os = self.os.sample(now_secs);
+        let os = self.os.sample(now_secs, want_gpu_detail && !self.unfocused);
         sample.process_rss_mb = os.rss_mb;
         sample.process_private_mb = os.private_mb;
         sample.process_peak_mb = os.peak_mb;
@@ -419,7 +456,8 @@ pub fn memory_report_lines(summary: &StatsSummary) -> Vec<String> {
     );
     // ---- OS layer --------------------------------------------------------
     let p = &summary.process;
-    if p.available {
+    if p.available || p.private_available || p.peak_available || p.cpu_available || p.threads_available
+    {
         let rss = if p.rss_available {
             format!("{:.0} MB", p.rss_mb)
         } else {
@@ -440,10 +478,11 @@ pub fn memory_report_lines(summary: &StatsSummary) -> Vec<String> {
         } else {
             "unavailable".to_owned()
         };
-        let threads = if p.threads_available {
-            format!("{} threads", p.threads)
+        let threads = if let Some(at) = p.threads_sampled_secs.filter(|_| p.threads_available) {
+            let age = (summary.now_secs - at).max(0.0);
+            format!("{} threads @ {at:.2} s (age {age:.2} s)", p.threads)
         } else {
-            "unavailable".to_owned()
+            "threads unavailable".to_owned()
         };
         out.push(format!(
             "  memory/os [{} @ {:.2} s]: rss/working set {} | private commit/VmData {} | peak working set {} | cpu {} | {}",
@@ -566,9 +605,14 @@ pub fn report_lines(summary: &StatsSummary, mode: &str) -> Vec<String> {
         "  scene: vis {}/{} | batches {} | npcs {} | details {}",
         s.visible_visuals, s.total_visuals, s.batches, s.npcs_rendered, s.details_instances
     ));
+    let threads = if summary.process.threads_available {
+        format!("{} thr", summary.process.threads)
+    } else {
+        "threads unavailable".to_owned()
+    };
     out.push(format!(
-        "  process: rss {:.0} MB (priv {:.0}, peak {:.0}) | cpu {:.0}% | {} thr",
-        s.process_rss_mb, s.process_private_mb, s.process_peak_mb, s.process_cpu_pct, s.threads
+        "  process: rss {:.0} MB (priv {:.0}, peak {:.0}) | cpu {:.0}% | {threads}",
+        s.process_rss_mb, s.process_private_mb, s.process_peak_mb, s.process_cpu_pct
     ));
     // GPU memory summary (plan 63 M1): allocations and reserved blocks are
     // reported separately, a missing budget is `unavailable` (never 0 MB).
@@ -626,6 +670,27 @@ mod tests {
             block_count: blocks,
             budget_bytes: budget,
         }
+    }
+
+    #[test]
+    fn ui_walks_are_demand_driven_and_focus_suspends_expensive_walks() {
+        let mut sampler = StatsSampler::new();
+        let ui = AppMemorySnapshot {
+            ui_present: true,
+            ..AppMemorySnapshot::default()
+        };
+        assert!(!sampler.sample_ui_memory(0.0, false, || panic!()).ui_present);
+        assert_eq!(sampler.sample_ui_memory(0.1, true, || ui), ui);
+        assert_eq!(sampler.sample_ui_memory(0.2, true, || panic!()), ui);
+        assert_eq!(sampler.sample_ui_memory(0.4, true, || ui), ui);
+        sampler.set_focused(false);
+        sampler.request_gpu_report();
+        sampler.sample_gpu_report(1.0, true, || panic!());
+        assert_eq!(sampler.sample_ui_memory(1.0, true, || panic!()), ui);
+        sampler.set_focused(true);
+        assert_eq!(sampler.sample_ui_memory(1.1, true, || ui), ui);
+        let gpu = sampler.sample_gpu_report(1.1, true, || None);
+        assert_eq!(gpu.full_walks, 1);
     }
 
     #[test]
@@ -716,6 +781,22 @@ mod tests {
     }
 
     #[test]
+    fn thread_count_has_its_own_age_even_when_memory_is_missing() {
+        let mut summary = StatsSummary::default();
+        summary.now_secs = 9.0;
+        summary.process.cpu_available = true;
+        summary.process.sampled_secs = 8.9;
+        let missing = report_lines(&summary, "full").join("\n");
+        assert!(missing.contains("threads unavailable"));
+        assert!(!missing.contains("0 thr"));
+        summary.process.threads_available = true;
+        summary.process.threads_sampled_secs = Some(8.25);
+        summary.process.threads = 17;
+        let text = report_lines(&summary, "full").join("\n");
+        assert!(text.contains("17 threads @ 8.25 s (age 0.75 s)"), "{text}");
+    }
+
+    #[test]
     fn report_separates_blocks_and_allocations_and_never_prints_budget_zero() {
         let mut summary = StatsSummary::default();
         summary.sample.gpu_alloc_mb = 512.0;
@@ -749,6 +830,7 @@ mod tests {
             peak_available: true,
             cpu_available: true,
             threads_available: true,
+            threads_sampled_secs: Some(12.0),
             sampled_secs: 12.3,
             source: crate::os_stats::OS_SOURCE,
         };

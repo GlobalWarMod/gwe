@@ -2,13 +2,12 @@
 //! fields): RSS / private commit / peak working set, process CPU % and the OS
 //! thread count.
 //!
-//! Sampling is throttled ([`SAMPLE_INTERVAL_SECS`]): the counters cost a few
-//! syscalls, so the overlay asks at most 4 times a second and reuses the last
-//! numbers in between (zero work on the frames in between).
+//! Sampling is throttled ([`SAMPLE_INTERVAL_SECS`]). Windows thread counts
+//! are fetched asynchronously on demand and have their own timestamp.
 //!
 //! * Windows: `GetProcessMemoryInfo` (working set, page file = private commit,
 //!   peak working set), `GetProcessTimes` (kernel + user CPU time),
-//!   `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD)` (thread count).
+//!   `PROCESSENTRY32W.cntThreads` from a worker's process snapshot.
 //! * Linux: `/proc/self/status` (`VmRSS`, `VmHWM`, `VmData`, `Threads`),
 //!   `/proc/self/stat` (utime + stime) and the clock-tick rate from
 //!   `/proc/self/auxv` (`AT_CLKTCK`, 100 Hz when the file is unavailable).
@@ -25,6 +24,9 @@
 
 // Part of the sampler API is exercised by tests only.
 #![allow(dead_code)]
+
+#[cfg(any(windows, test))]
+mod thread_count;
 
 /// Minimum interval between two OS samples in seconds.
 pub const SAMPLE_INTERVAL_SECS: f64 = 0.25;
@@ -56,6 +58,8 @@ pub struct ProcessStats {
     pub cpu_available: bool,
     /// `true` when [`ProcessStats::threads`] is a real counter.
     pub threads_available: bool,
+    /// Time of the thread query, independent of CPU/memory on Windows.
+    pub threads_sampled_secs: Option<f64>,
     /// Monotonic clock (`now_secs`) of the read.
     pub sampled_secs: f64,
     /// Counter source (`"unavailable"` on unsupported platforms).
@@ -136,14 +140,17 @@ fn stats_from_raw(raw: Raw, now_secs: f64, cpu_pct: f32) -> ProcessStats {
         peak_available: raw.peak_bytes.is_some(),
         cpu_available: raw.cpu_secs.is_some(),
         threads_available: raw.threads.is_some(),
+        threads_sampled_secs: raw.threads.map(|_| now_secs),
         sampled_secs: now_secs,
         source: OS_SOURCE,
     }
 }
 
 /// Throttled OS process sampler (one per application).
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct OsStats {
+    #[cfg(windows)]
+    threads: thread_count::ThreadCount,
     last: ProcessStats,
     last_secs: f64,
     have_sample: bool,
@@ -159,8 +166,21 @@ impl OsStats {
     /// Returns the process counters for the frame at `now_secs` (monotonic
     /// seconds). Re-reads the OS at most every [`SAMPLE_INTERVAL_SECS`];
     /// between reads the cached numbers are returned.
-    pub fn sample(&mut self, now_secs: f64) -> ProcessStats {
-        self.sample_with(now_secs, raw_sample)
+    pub fn sample(&mut self, now_secs: f64, want_threads: bool) -> ProcessStats {
+        self.sample_with(now_secs, || {
+            let _zone = gwe_profiler::zone!("stats/os");
+            raw_sample()
+        });
+        #[cfg(windows)]
+        {
+            let result = self.threads.sample(now_secs, want_threads, thread_count::read_threads);
+            self.last.threads = result.map_or(0, |(count, _)| count);
+            self.last.threads_available = result.is_some();
+            self.last.threads_sampled_secs = result.map(|(_, stamp)| stamp);
+        }
+        #[cfg(not(windows))]
+        let _ = want_threads; // Linux reads Threads together with RSS.
+        self.last
     }
 
     /// [`OsStats::sample`] with an injected counter source: the throttle is
@@ -197,12 +217,9 @@ impl OsStats {
 #[cfg(windows)]
 fn raw_sample() -> Raw {
     use std::mem::size_of;
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Thread32First, Thread32Next, THREADENTRY32, TH32CS_SNAPTHREAD,
-    };
+    use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
     use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetProcessTimes};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
     let mut raw = Raw::default();
     // SAFETY: the pseudo handle needs no closing; every out-pointer is a
@@ -226,25 +243,6 @@ fn raw_sample() -> Raw {
             };
             // FILETIME is in 100 ns units.
             raw.cpu_secs = Some((ft(kernel) + ft(user)) / 1.0e7);
-        }
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if !snapshot.is_null() && snapshot as isize != -1 {
-            let pid = GetCurrentProcessId();
-            let mut entry: THREADENTRY32 = std::mem::zeroed();
-            entry.dwSize = size_of::<THREADENTRY32>() as u32;
-            let mut count = 0u32;
-            if Thread32First(snapshot, &mut entry) != 0 {
-                loop {
-                    if entry.th32OwnerProcessID == pid {
-                        count += 1;
-                    }
-                    if Thread32Next(snapshot, &mut entry) == 0 {
-                        break;
-                    }
-                }
-                raw.threads = Some(count);
-            }
-            CloseHandle(snapshot);
         }
     }
     raw
@@ -328,7 +326,7 @@ mod tests {
     #[test]
     fn samples_are_sane_and_throttled() {
         let mut os = OsStats::new();
-        let first = os.sample(10.0);
+        let first = os.sample(10.0, false);
         // Availability is per field: a real counter must be finite, a missing
         // one is flagged unavailable. Nothing here requires a host counter,
         // so the test also passes on the stub / without /proc.
@@ -349,10 +347,10 @@ mod tests {
             assert!(first.threads >= 1, "at least the test thread: {first:?}");
         }
         // Throttled: a sample inside the interval returns the cached numbers.
-        assert_eq!(os.sample(10.1), first);
+        assert_eq!(os.sample(10.1, false), first);
         assert_eq!(os.last(), first);
         // After the interval the counters are refreshed.
-        let second = os.sample(10.3);
+        let second = os.sample(10.3, false);
         assert!(second.rss_mb.is_finite());
         assert!(second.cpu_pct.is_finite());
         assert_eq!(second.sampled_secs, 10.3);
@@ -516,10 +514,32 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn toolhelp_result_arrives_without_waiting_for_the_next_cpu_sample() {
+        use std::time::{Duration, Instant};
+        let mut os = OsStats::new();
+        assert!(!os.sample(1.0, false).threads_available);
+        let first = os.sample(1.1, true);
+        assert!(!first.threads_available && first.threads_sampled_secs.is_none());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let poll = os.sample(1.2, false);
+            assert_eq!(poll.sampled_secs, 1.0);
+            if poll.threads_available {
+                assert!(poll.threads > 0);
+                assert!(poll.threads_sampled_secs.unwrap() >= 1.1);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
     fn non_finite_clock_falls_back_to_last() {
         let mut os = OsStats::new();
-        let a = os.sample(1.0);
-        let b = os.sample(f64::NAN);
+        let a = os.sample(1.0, false);
+        let b = os.sample(f64::NAN, false);
         assert_eq!(a, b);
     }
 }

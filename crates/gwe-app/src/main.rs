@@ -5200,6 +5200,9 @@ fn run_windowed(
                     Flow::Continue
                 }
                 PlatformEvent::Input(InputEvent::Focused(focused)) => {
+                    if let Some(st) = state.as_mut() {
+                        st.stats_sampler.set_focused(focused);
+                    }
                     if !focused {
                         if let Some(st) = state.as_mut() {
                             st.input.clear();
@@ -6138,24 +6141,25 @@ fn run_windowed(
                             // Plan 63 M1/M2: only Detailed/Full F3 or the open
                             // console consume the full GPU allocator report;
                             // the app snapshot feeds the unified memory report.
-                            let want_gpu_detail = st
-                                .ui_lua
-                                .as_ref()
-                                .map(|ui| {
-                                    matches!(
-                                        ui.overlays().stats().mode(),
-                                        gwe_ui::OverlayMode::Detailed
-                                            | gwe_ui::OverlayMode::Full
-                                    )
-                                })
-                                .unwrap_or(false)
-                                || st.console.visible();
-                            let app_mem = st
-                                .ui_lua
-                                .as_ref()
-                                .map(|ui| ui.memory_snapshot())
-                                .or_else(|| st.ui.as_ref().map(|ui| ui.memory_snapshot()))
-                                .unwrap_or_default();
+                            let overlay = st.ui_lua.as_ref().map(|ui| ui.overlays().stats().mode());
+                            let want_gpu_detail = st.console.visible()
+                                || matches!(
+                                    overlay,
+                                    Some(gwe_ui::OverlayMode::Detailed | gwe_ui::OverlayMode::Full)
+                                );
+                            // Even the small overlay prints the memory report on exit.
+                            let want_memory = st.console.visible() || overlay.is_some_and(|m| m.is_on());
+                            let app_mem = st.stats_sampler.sample_ui_memory(
+                                now_secs,
+                                want_memory,
+                                || {
+                                    st.ui_lua
+                                        .as_ref()
+                                        .map(|ui| ui.memory_snapshot())
+                                        .or_else(|| st.ui.as_ref().map(|ui| ui.memory_snapshot()))
+                                        .unwrap_or_default()
+                                },
+                            );
                             let sample = st.stats_sampler.sample(
                                 now_secs,
                                 frame_ms,
@@ -6168,6 +6172,7 @@ fn run_windowed(
                                 &st.stats_summary,
                             );
                             if let Some(ui) = st.ui_lua.as_mut() {
+                                let _zone = gwe_profiler::zone!("stats/overlay");
                                 ui.feed_stats(&sample, now_secs);
                             }
                             if let Some(d) = st.details.as_ref() {
