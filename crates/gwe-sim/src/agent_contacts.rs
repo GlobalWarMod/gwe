@@ -1216,6 +1216,17 @@ fn fallback_pair_budget(long: u64, short: u64) -> Option<u64> {
     };
     cross.checked_add(inner)
 }
+
+// Only reused for two exactly stationary endpoints. Pre-existing overlaps
+// need the full rule for allowances and penetration statistics.
+#[derive(Clone, Copy)]
+enum PairResult {
+    Clear,
+    Watch,
+    Extra,
+    Overlap,
+}
+
 /// Tests one candidate pair exactly (vertical bounds, pre-existing overlap
 /// allowance, swept collision report and watch list) — the shared pair rule of
 /// the grid path and the long-move fallback (plan 63/W2).
@@ -1230,12 +1241,12 @@ fn evaluate_pair(
     watch: &mut Vec<(u32, u32)>,
     watch_extra: &mut Vec<(u32, u32)>,
     report: &mut ContactReport,
-) {
+) -> PairResult {
     let idx = i as usize;
     let jj = j as usize;
     report.candidates += 1;
     let Some((d0, min_dist)) = pair_distances(idx, jj, agents, positions, disp) else {
-        return;
+        return PairResult::Clear;
     };
     if d0 < MIN_SEPARATION {
         let need = MIN_SEPARATION - d0;
@@ -1255,10 +1266,18 @@ fn evaluate_pair(
     }
     if min_dist < MIN_SEPARATION + MAX_CORRECTION_M {
         watch.push((i, j));
+        if d0 < MIN_SEPARATION {
+            PairResult::Overlap
+        } else {
+            PairResult::Watch
+        }
     } else if capsule_distance(positions[idx], positions[jj]) < MIN_SEPARATION + 2.0 * MAX_CORRECTION_M {
         // D3: two independent corrections can bring a clear pair into contact.
         // Recheck after merging the actual per-agent allowances of both sides.
         watch_extra.push((i, j));
+        PairResult::Extra
+    } else {
+        PairResult::Clear
     }
 }
 

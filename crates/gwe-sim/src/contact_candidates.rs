@@ -36,19 +36,26 @@ impl Default for Mode {
 
 // Exact, ordered broad-phase neighbours. Only canonical complete grids
 // qualify, so slots fit in u16. Dense rows still run the full search.
-// At most 5.125 MiB per world, independent of the number of workers.
-const NEIGHBOURS: usize = 40;
+// Bounded at 25 MiB per world including fixed poses, independent of
+// the number of workers. Dense clusters benefit from longer rows.
+const NEIGHBOURS: usize = 128;
 const INVALID: u16 = u16::MAX;
 
 #[derive(Clone, Copy)]
 struct Row {
     slots: [u16; NEIGHBOURS],
+    results: [PairResult; NEIGHBOURS],
     len: u16,
 }
+
+const _: () = assert!(
+    MAX_AGENTS * (size_of::<Row>() + size_of::<Vec3>() + size_of::<bool>()) <= 25 * 1024 * 1024
+);
 
 impl Row {
     const EMPTY: Self = Self {
         slots: [0; NEIGHBOURS],
+        results: [PairResult::Clear; NEIGHBOURS],
         len: INVALID,
     };
 }
@@ -56,6 +63,8 @@ impl Row {
 #[derive(Default)]
 pub(super) struct Workers {
     rows: Vec<Row>,
+    fixed: Vec<Vec3>,
+    unchanged: Vec<bool>,
     mode: Mode,
     blocks: Vec<Block>,
     // Once a world needs longer arrays, reuse that layout even if its active
@@ -83,6 +92,7 @@ struct Block {
 
 struct Grid<'a> {
     cells: &'a CellMap,
+    unchanged: &'a [bool],
     rectangles: &'a [[i32; 4]],
     rank: &'a [u32],
     valid: &'a [bool],
@@ -124,14 +134,34 @@ impl Block {
             if !grid.valid[idx] || grid.long[idx] {
                 continue;
             }
-            let row = rows.get_mut(local);
-            if let Some(cached) = row.as_deref().filter(|r| r.len != INVALID) {
-                for &j in &cached.slots[..cached.len as usize] {
+            let mut row = rows.get_mut(local);
+            if let Some(cached) = row.as_deref_mut().filter(|r| r.len != INVALID) {
+                let fixed = grid.unchanged[idx];
+                for (at, &j) in cached.slots[..cached.len as usize].iter().enumerate() {
                     if self.watch.len() == limit || self.extra.len() == limit {
                         return false;
                     }
                     self.stamps[j as usize] = stamp;
-                    evaluate_pair(
+                    if fixed && grid.unchanged[j as usize] {
+                        match cached.results[at] {
+                            PairResult::Clear => {
+                                self.report.candidates += 1;
+                                continue;
+                            }
+                            PairResult::Watch => {
+                                self.report.candidates += 1;
+                                self.watch.push((i, j as u32));
+                                continue;
+                            }
+                            PairResult::Extra => {
+                                self.report.candidates += 1;
+                                self.extra.push((i, j as u32));
+                                continue;
+                            }
+                            PairResult::Overlap => {}
+                        }
+                    }
+                    cached.results[at] = evaluate_pair(
                         i,
                         j as u32,
                         grid.agents,
@@ -148,7 +178,6 @@ impl Block {
                 }
                 continue;
             }
-            let mut row = row;
             let [x0, x1, z0, z1] = if let Some(&rect) = grid.rectangles.get(idx) {
                 rect
             } else {
@@ -177,17 +206,11 @@ impl Block {
                             continue;
                         }
                         self.stamps[other] = stamp;
-                        if let Some(row) = &mut row {
-                            let at = (self.report.candidates - before) as usize;
-                            if at < NEIGHBOURS {
-                                row.slots[at] = j as u16;
-                            }
-                        }
                         // Both lists are bounded before the rule can push.
                         if self.watch.len() == limit || self.extra.len() == limit {
                             return false;
                         }
-                        evaluate_pair(
+                        let result = evaluate_pair(
                             i,
                             j,
                             grid.agents,
@@ -198,6 +221,13 @@ impl Block {
                             &mut self.extra,
                             &mut self.report,
                         );
+                        if let Some(row) = &mut row {
+                            let at = (self.report.candidates - before - 1) as usize;
+                            if at < NEIGHBOURS {
+                                row.slots[at] = j as u16;
+                                row.results[at] = result;
+                            }
+                        }
                     }
                 }
             }
@@ -277,16 +307,6 @@ pub(super) fn parallel_grid(
     } else {
         ranges
     };
-    let grid = Grid {
-        cells: &solver.cells,
-        rectangles: &solver.rectangles,
-        rank: &solver.rank,
-        valid: &solver.valid,
-        long: &solver.in_long,
-        disp: &solver.disp,
-        agents,
-        positions,
-    };
     let order = &solver.order;
     let limit = if workers.large {
         MAX_PAIRS_PER_RANGE * MAX_RANGES / LARGE_RANGES
@@ -307,17 +327,51 @@ pub(super) fn parallel_grid(
         }
         workers.blocks.resize_with(ranges, Block::default);
     }
+    let search = gwe_profiler::zone!("contacts/grid_search");
     let mut remaining = if n >= 8192
-        && grid.rectangles.len() == n
+        && solver.rectangles.len() == n
+        && workers
+            .fixed
+            .try_reserve_exact(n.saturating_sub(workers.fixed.len()))
+            .is_ok()
+        && workers
+            .unchanged
+            .try_reserve_exact(n.saturating_sub(workers.unchanged.len()))
+            .is_ok()
         && workers
             .rows
             .try_reserve_exact(n.saturating_sub(workers.rows.len()))
             .is_ok()
     {
         workers.rows.resize(n, Row::EMPTY);
+        // Only exact old == proposed on BOTH steps is reusable. The movement
+        // epsilon is unsuitable here, as is equality of cell coordinates.
+        let invalid = Vec3::splat(f32::NAN);
+        workers.fixed.resize(n, invalid);
+        workers.unchanged.resize(n, false);
+        for i in 0..n {
+            let current = if agents[i].old == positions[i] {
+                positions[i]
+            } else {
+                invalid
+            };
+            workers.unchanged[i] = workers.fixed[i] == current;
+            workers.fixed[i] = current;
+        }
         &mut workers.rows[..]
     } else {
         &mut [][..]
+    };
+    let grid = Grid {
+        cells: &solver.cells,
+        unchanged: &workers.unchanged,
+        rectangles: &solver.rectangles,
+        rank: &solver.rank,
+        valid: &solver.valid,
+        long: &solver.in_long,
+        disp: &solver.disp,
+        agents,
+        positions,
     };
     let mut slices: [&mut [Row]; MAX_RANGES] = std::array::from_fn(|_| &mut [][..]);
     for (r, slice) in slices[..ranges].iter_mut().enumerate() {
@@ -325,7 +379,6 @@ pub(super) fn parallel_grid(
         (*slice, remaining) = remaining.split_at_mut(count.min(remaining.len()));
     }
     let blocks = &mut workers.blocks[..ranges];
-    let search = gwe_profiler::zone!("contacts/grid_search");
     let timer = dispatch::Dispatch::begin();
     let ok = blocks.par_iter_mut().zip(slices).enumerate().all(|(r, (b, rows))| {
         let start = timer.now();
@@ -335,6 +388,10 @@ pub(super) fn parallel_grid(
         result
     });
     drop(search);
+    if !ok {
+        // Some rows still describe the previous poses after cancellation.
+        workers.fixed.clear();
+    }
     // A failed range can cancel siblings, leaving stale samples in those slots.
     if ok {
         timer.finish(
@@ -411,6 +468,7 @@ pub(super) fn parallel_grid(
 impl Workers {
     pub(super) fn clear_rows(&mut self) {
         self.rows.clear();
+        self.fixed.clear();
     }
 
     // Only earlier sources can observe a changed slot in their scans.
@@ -694,6 +752,62 @@ mod tests {
             } else {
                 assert_eq!(actual.workers.rows.len(), input.len());
                 assert_eq!(actual.workers.rows[0].len == INVALID, step >= 4);
+            }
+        }
+    }
+
+    #[test]
+    fn exact_stationary_pairs_recheck_sub_epsilon_moves_and_budget_changes() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let mut reference = AgentContacts::new();
+        reference.workers.mode = Mode::Serial;
+        let mut actual = AgentContacts::new();
+        actual.workers.mode = Mode::Parallel;
+        let mut agents = scene(8192, 4.);
+        for (i, a) in agents.iter_mut().enumerate() {
+            a.id = i as u32;
+        }
+        let edge = MIN_SEPARATION + MAX_CORRECTION_M;
+        let x = f32::from_bits(edge.to_bits() - 1);
+        assert!(edge - x < MOVED_EPS);
+        agents[1].old.x = edge;
+        agents[2].old.x = 0.1;
+        agents[3].old.x = 1.65;
+        agents[4].old.x = 0.;
+        agents[4].old.y = 5.;
+        for step in 0..10 {
+            if step == 3 {
+                agents[1].old.x = x;
+            }
+            if step == 5 {
+                agents[4].old.y = agents[0].old.y;
+                agents[2].old.x = 1.2;
+                actual.workers.forced_limit = Some(1);
+            }
+            if step == 6 {
+                actual.workers.forced_limit = None;
+            }
+            let mut ends: Vec<_> = agents.iter().map(|a| a.old).collect();
+            ends[20].z += 0.1; // keep the grid active
+            if step == 2 {
+                ends[1].x = x;
+            }
+            if step == 8 {
+                ends[0].x += 0.12;
+            }
+            let expected = reference.collect_pairs(&agents, &ends);
+            let result = pool.install(|| actual.collect_pairs(&agents, &ends));
+            assert_eq!(expected, result, "step {step}");
+            reference.test_grid_equivalence(&actual);
+            assert_eq!(actual.workers.last_ranges == 0, step == 5);
+            if step == 1 || step == 2 {
+                assert_eq!(actual.workers.unchanged[1], step == 1);
+            }
+            if step == 6 {
+                assert!(!actual.workers.unchanged.iter().any(|&v| v));
             }
         }
     }
