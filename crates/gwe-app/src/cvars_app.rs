@@ -455,6 +455,7 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
         .expect("r_backend is a validated engine enum");
     cfg.vsync = b("r_vsync");
     cfg.contact_ao = b("r_contact_ao");
+    cfg.contact_shadows = b("r_contact_shadows");
     cfg.deferred = b("r_deferred");
     cfg.shadows = b("r_shadows");
     cfg.shadow_res = i("r_shadow_res").clamp(256, 8192) as u32;
@@ -653,6 +654,8 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
             "--no-hdr" => set("r_hdr", "0".into()),
             "--contact-ao" => set("r_contact_ao", "1".into()),
             "--no-contact-ao" => set("r_contact_ao", "0".into()),
+            "--contact-shadows" => set("r_contact_shadows", "1".into()),
+            "--no-contact-shadows" => set("r_contact_shadows", "0".into()),
             "--deferred" => set("r_deferred", "1".into()),
             "--no-deferred" => set("r_deferred", "0".into()),
             "--no-pbr" => set("r_pbr", "0".into()),
@@ -1103,6 +1106,8 @@ mod tests {
             ("--no-hdr", "r_hdr", "0"),
             ("--contact-ao", "r_contact_ao", "1"),
             ("--no-contact-ao", "r_contact_ao", "0"),
+            ("--contact-shadows", "r_contact_shadows", "1"),
+            ("--no-contact-shadows", "r_contact_shadows", "0"),
             ("--deferred", "r_deferred", "1"),
             ("--no-deferred", "r_deferred", "0"),
             ("--no-pbr", "r_pbr", "0"),

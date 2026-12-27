@@ -1123,6 +1123,7 @@ impl Default for RendererConfig {
 /// Multi-view renderer. Owns all GPU resources and the view list.
 #[allow(dead_code)]
 pub struct Renderer {
+    contact_shadows: bool,
     contact_ao: bool,
     device: Arc<dyn Device>,
     views: Vec<RenderView>,
@@ -1664,6 +1665,11 @@ fn make_water_bind_group(
 }
 
 impl Renderer {
+    /// Enable short-range sun shadows only for primary deferred lighting.
+    pub fn set_contact_shadows(&mut self, enabled: bool) {
+        self.contact_shadows = enabled;
+    }
+
     /// Enable short-range occlusion only for primary deferred lighting.
     pub fn set_contact_ao(&mut self, enabled: bool) {
         self.contact_ao = enabled;
@@ -4125,6 +4131,7 @@ impl Renderer {
             sky_gpu,
             sky: SkySettings::default(),
             contact_ao: false,
+            contact_shadows: false,
             deferred: false,
             gbuffer_pipelines: None,
             gbuffer: Vec::new(),
@@ -9004,6 +9011,9 @@ impl Renderer {
                 if view_index == PRIMARY_VIEW_INDEX && self.contact_ao {
                     data[168..172].copy_from_slice(&1.0_f32.to_le_bytes());
                 }
+                if view_index == PRIMARY_VIEW_INDEX && self.contact_shadows {
+                    data[172..176].copy_from_slice(&1.0_f32.to_le_bytes());
+                }
                 self.device.write_buffer(&gb.light_uniform, 0, &data);
             }
         }
@@ -10896,6 +10906,16 @@ pub(crate) mod tests {
         assert!(mean_lum(&shaded) < mean_lum(&baseline));
         r.set_contact_ao(false);
         assert_eq!(render_bytes(&mut r, &device, 4), baseline);
+
+        r.set_contact_shadows(true);
+        assert!(mean_lum(&render_bytes(&mut r, &device, 4)) < mean_lum(&baseline));
+        r.set_environment(Environment {
+            sun_intensity: 0.0,
+            ..Environment::default()
+        });
+        let unlit = render_bytes(&mut r, &device, 4);
+        r.set_contact_shadows(false);
+        assert_eq!(render_bytes(&mut r, &device, 4), unlit);
     }
 
     #[test]

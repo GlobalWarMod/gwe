@@ -97,6 +97,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_shadow_pcf",
     // Deferred / water / app state / details / cull / profiler
     "r_contact_ao",
+    "r_contact_shadows",
     "r_deferred",
     "r_water",
     "r_water_mode",
@@ -189,7 +190,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         "r_exposure" | "r_tonemap" => ChangeKind::Tonemap,
         "r_shadows" | "r_shadow_res" | "r_shadow_cascades" | "r_shadow_distance"
         | "r_shadow_pcf" => ChangeKind::Shadows,
-        "r_contact_ao" | "r_deferred" => ChangeKind::Deferred,
+        "r_contact_shadows" | "r_contact_ao" | "r_deferred" => ChangeKind::Deferred,
         "r_sky" | "r_rain" | "r_weather" | "r_weather_hour" | "r_clouds" | "r_clouds_mode"
         | "r_cloud_density" | "r_cloud_opacity" | "r_cloud_shadow"
         | "r_cloud_shadow_strength" | "r_cloud_speed" | "r_cloud_scale"
@@ -238,6 +239,7 @@ struct CvarValues {
     shadow_distance: f32,
     shadow_pcf: u32,
     deferred: bool,
+    contact_shadows: bool,
     contact_ao: bool,
     water: bool,
     water_mode: WaterMode,
@@ -280,6 +282,7 @@ impl CvarValues {
             shadow_distance: f("r_shadow_distance", 120.0),
             shadow_pcf: reg.get_i32("r_shadow_pcf").unwrap_or(1).clamp(0, 2) as u32,
             contact_ao: b("r_contact_ao", false),
+            contact_shadows: b("r_contact_shadows", false),
             deferred: b("r_deferred", false),
             water: b("r_water", true),
             water_mode: cvars_app::water_mode_from_cvar(
@@ -621,6 +624,7 @@ impl RuntimeCvars {
             );
         }
         if deferred {
+            renderer.set_contact_shadows(values.contact_shadows);
             renderer.set_contact_ao(values.contact_ao);
             let deferred_on = values.deferred;
             let changed_deferred = renderer.deferred() != deferred_on;
