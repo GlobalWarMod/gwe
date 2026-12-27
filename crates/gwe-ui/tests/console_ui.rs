@@ -152,6 +152,58 @@ fn tab_completion_inserts_and_cycles() {
 }
 
 #[test]
+fn tab_completion_handles_unicode_whitespace_cyrillic_and_mid_line_cursor() {
+    // Plan 85 C2: multi-byte whitespace (U+00A0 no-break space, U+2003 EM
+    // SPACE) is a token separator like U+0020; the old byte `rfind + 1`
+    // index landed inside the character and panicked.
+    for ws in [" ", "\u{00A0}", "\u{2003}"] {
+        let code = ws.chars().next().unwrap() as u32;
+        let mut s = open_state();
+        s.set_buffer(&format!("set{ws}r_ex"));
+        s.set_completions(sug(&["r_exposure"]));
+        assert_eq!(s.handle_input(ConsoleInput::Tab), ConsoleOutcome::Changed);
+        assert_eq!(
+            s.buffer(),
+            format!("set{ws}r_exposure"),
+            "U+{code:04X}: only the token is replaced"
+        );
+        assert_eq!(s.cursor(), s.buffer().len());
+    }
+    // Token in the middle of a line after a multi-byte separator: the tail
+    // stays untouched and the cursor lands right after the candidate.
+    let mut s = open_state();
+    s.set_buffer("set\u{2003}r_ex 5");
+    s.handle_input(ConsoleInput::Left);
+    s.handle_input(ConsoleInput::Left);
+    s.set_completions(sug(&["r_exposure"]));
+    s.handle_input(ConsoleInput::Tab);
+    assert_eq!(s.buffer(), "set\u{2003}r_exposure 5");
+    assert_eq!(s.cursor(), "set\u{2003}r_exposure".len());
+    // Cyrillic token (multi-byte characters) is replaced as a whole.
+    let mut s = open_state();
+    s.set_buffer("echo привет");
+    s.set_completions(sug(&["привет"]));
+    s.handle_input(ConsoleInput::Tab);
+    assert_eq!(s.buffer(), "echo привет");
+    let mut s = open_state();
+    s.set_buffer("set\u{2003}пр");
+    s.set_completions(sug(&["привет"]));
+    s.handle_input(ConsoleInput::Tab);
+    assert_eq!(s.buffer(), "set\u{2003}привет");
+    // Empty buffer: the candidate replaces from the start.
+    let mut s = open_state();
+    s.set_completions(sug(&["help"]));
+    s.handle_input(ConsoleInput::Tab);
+    assert_eq!(s.buffer(), "help");
+    // Tab with no token and a trailing multi-byte separator appends.
+    let mut s = open_state();
+    s.set_buffer("echo\u{2003}");
+    s.set_completions(sug(&["help"]));
+    s.handle_input(ConsoleInput::Tab);
+    assert_eq!(s.buffer(), "echo\u{2003}help");
+}
+
+#[test]
 fn scroll_and_log_window_clamp() {
     let mut s = open_state();
     assert_eq!(ConsoleUiState::window(0, 10, 0), (0, 0));

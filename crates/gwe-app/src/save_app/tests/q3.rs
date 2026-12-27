@@ -343,6 +343,7 @@ fn console_host_save_and_load_commands_use_the_ordered_writer() {
             cull: None,
             save_store: Some(store),
             registries: None,
+            mandatory_failure: None,
         };
         console.execute_line(line, &mut host);
         console

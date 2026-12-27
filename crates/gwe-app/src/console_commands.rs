@@ -89,6 +89,16 @@ pub trait ConsoleHost {
         None
     }
 
+    /// Typed mandatory failure of the last command, if any (plan 85 C1):
+    /// the loader data — not the printed output text — says the command must
+    /// stop a batch sequence, e.g. `load <slot>` restored the slot but its
+    /// Lua `on_load` hooks failed. The dispatcher takes (clears) it after
+    /// every command: a strict/batch sequence stops with it, the interactive
+    /// console only clears it. `None` = no mandatory failure.
+    fn take_mandatory_failure(&mut self) -> Option<String> {
+        None
+    }
+
     /// Receives every console output line (host `log::info!` / stdout).
     fn log(&mut self, line: &str, kind: ConsoleLineKind) {
         let _ = (line, kind);

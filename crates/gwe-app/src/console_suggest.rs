@@ -45,6 +45,41 @@ pub fn cvar_detail(row: &gwe_core::CVarRow) -> String {
     format!("[{}] = {}  {}", row.kind, row.value, row.help)
 }
 
+/// Start of the token that ends at `cursor` in `buffer`: the byte index
+/// right after the last Unicode whitespace of `buffer[..cursor]`, or `0`
+/// when there is none.
+///
+/// The search walks characters backwards (`char_indices().rev()`) and
+/// advances by the whitespace character's own UTF-8 length, so the result
+/// is always a valid UTF-8 boundary — including after multi-byte whitespace
+/// (U+00A0 no-break space, U+2003 EM SPACE, ...), where a byte `rfind + 1`
+/// index would land inside the character and panic on slicing.
+///
+/// `None` when `cursor` is past the end of `buffer` or not a character
+/// boundary; callers refuse such a cursor instead of slicing.
+pub fn token_start(buffer: &str, cursor: usize) -> Option<usize> {
+    if cursor > buffer.len() || !buffer.is_char_boundary(cursor) {
+        return None;
+    }
+    Some(
+        buffer[..cursor]
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace())
+            .map(|(i, ch)| i + ch.len_utf8())
+            .unwrap_or(0),
+    )
+}
+
+/// Splits `buffer[..cursor]` into `(head, token)`: the whitespace before the
+/// token under the cursor and the token itself (both valid UTF-8 slices).
+/// `None` for a cursor that is out of range or inside a character.
+fn split_token(buffer: &str, cursor: usize) -> Option<(&str, &str)> {
+    let start = token_start(buffer, cursor)?;
+    let before = &buffer[..cursor];
+    Some((&before[..start], &before[start..]))
+}
+
 fn push_unique(out: &mut Vec<Suggestion>, item: Suggestion) {
     if !out.iter().any(|existing| existing.text == item.text) {
         out.push(item);
@@ -157,17 +192,11 @@ pub fn suggestions(
     cursor: usize,
 ) -> Vec<Suggestion> {
     let cursor = cursor.min(buffer.len());
-    if !buffer.is_char_boundary(cursor) {
+    let Some((head, token)) = split_token(buffer, cursor) else {
         return Vec::new();
-    }
-    let before = &buffer[..cursor];
-    let token_start = before
-        .rfind(char::is_whitespace)
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let token = &before[token_start..];
+    };
     let token_lower = token.to_ascii_lowercase();
-    let words: Vec<String> = before[..token_start]
+    let words: Vec<String> = head
         .split_whitespace()
         .map(|w| w.to_ascii_lowercase())
         .collect();
@@ -274,20 +303,14 @@ pub fn hint(
     cursor: usize,
 ) -> Option<String> {
     let cursor = cursor.min(buffer.len());
-    if !buffer.is_char_boundary(cursor) {
+    let Some((head, token)) = split_token(buffer, cursor) else {
+        return None;
+    };
+    if head.trim().is_empty() && token.trim().is_empty() {
         return None;
     }
-    let before = &buffer[..cursor];
-    if before.trim().is_empty() {
-        return None;
-    }
-    let token_start = before
-        .rfind(char::is_whitespace)
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let token = &before[token_start..];
     let token_lower = token.to_ascii_lowercase();
-    let words: Vec<String> = before[..token_start]
+    let words: Vec<String> = head
         .split_whitespace()
         .map(|w| w.to_ascii_lowercase())
         .collect();

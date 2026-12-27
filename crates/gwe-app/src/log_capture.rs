@@ -175,15 +175,22 @@ pub fn snapshot() -> (Vec<LogLine>, u64) {
 }
 
 /// Lines with `seq > after_seq` and the latest sequence number.
+///
+/// Plan 85 C3: the ring keeps `seq` contiguous and ascending, so the call
+/// checks for new records under the single ring lock and returns an empty
+/// vector at once when there are none (no walk over the retained lines).
+/// When there are new records only the matching tail is cloned — the cost is
+/// proportional to the new lines, not to [`LOG_RING_CAPACITY`].
 pub fn since(after_seq: u64) -> (Vec<LogLine>, u64) {
     let ring = lock_ring();
-    let lines = ring
-        .lines
-        .iter()
-        .filter(|line| line.seq > after_seq)
-        .cloned()
-        .collect();
-    (lines, ring.last_seq())
+    let last = ring.last_seq();
+    if last <= after_seq || ring.lines.is_empty() {
+        return (Vec::new(), last);
+    }
+    let count = (last - after_seq).min(ring.lines.len() as u64) as usize;
+    let start = ring.lines.len() - count;
+    let lines = ring.lines.range(start..).cloned().collect();
+    (lines, last)
 }
 
 /// Latest sequence number (`0` when nothing was recorded yet).

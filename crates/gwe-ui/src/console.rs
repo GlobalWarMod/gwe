@@ -515,12 +515,24 @@ impl ConsoleUiState {
         self.arrow_selected = false;
     }
 
-    /// Start of the word before the cursor (for Tab completion).
-    fn token_start(&self) -> usize {
-        self.buffer[..self.cursor]
-            .rfind(char::is_whitespace)
-            .map(|i| i + 1)
-            .unwrap_or(0)
+    /// Start of the word before the cursor (for Tab completion): the byte
+    /// index right after the last Unicode whitespace of `buffer[..cursor]`.
+    /// The search walks characters backwards and advances by the whitespace
+    /// character's own UTF-8 length, so the index is a valid char boundary
+    /// even for multi-byte whitespace (U+00A0, U+2003, ...); `None` for a
+    /// cursor that is out of range or not on a char boundary.
+    fn token_start(&self) -> Option<usize> {
+        if self.cursor > self.buffer.len() || !self.buffer.is_char_boundary(self.cursor) {
+            return None;
+        }
+        Some(
+            self.buffer[..self.cursor]
+                .char_indices()
+                .rev()
+                .find(|(_, ch)| ch.is_whitespace())
+                .map(|(i, ch)| i + ch.len_utf8())
+                .unwrap_or(0),
+        )
     }
 
     /// Replaces the word before the cursor with `completions[index]`; returns
@@ -531,7 +543,9 @@ impl ConsoleUiState {
         }
         let index = index % self.completions.len();
         let candidate = self.completions[index].text.clone();
-        let start = self.token_start();
+        let Some(start) = self.token_start() else {
+            return false;
+        };
         self.buffer.replace_range(start..self.cursor, &candidate);
         self.cursor = start + candidate.len();
         self.history_index = None;

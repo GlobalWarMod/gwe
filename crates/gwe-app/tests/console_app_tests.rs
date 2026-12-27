@@ -21,6 +21,8 @@ mod tests {
         logs: Vec<String>,
         clipboard: Option<String>,
         copied: Option<String>,
+        /// Typed mandatory failure reported to the dispatcher (plan 85 C1).
+        mandatory_failure: Option<String>,
     }
 
     impl FakeHost {
@@ -33,6 +35,7 @@ mod tests {
                 logs: Vec::new(),
                 clipboard: None,
                 copied: None,
+                mandatory_failure: None,
             }
         }
     }
@@ -45,6 +48,9 @@ mod tests {
         fn execute_external(&mut self, name: &str, args: &[String]) -> Option<Result<String, String>> {
             self.external_calls.push(format!("{name} {}", args.join(" ")).trim().to_owned());
             self.external.clone()
+        }
+        fn take_mandatory_failure(&mut self) -> Option<String> {
+            self.mandatory_failure.take()
         }
         fn log(&mut self, line: &str, _kind: ConsoleLineKind) {
             self.logs.push(line.to_owned());
@@ -842,5 +848,210 @@ mod tests {
         let root = tree.root();
         let nodes = app.build_log_ui(&mut tree, root, vp).expect("log built");
         assert_eq!(tree.node(nodes.title).style.font_size, Some(28.0));
+    }
+
+    // ---- plan 85 C1: typed command outcome / stop after a failure ----------
+
+    #[test]
+    fn c1_interactive_policy_keeps_running_after_errors_and_nested_quit_stops() {
+        let (mut app, shared, mut host) = app();
+        // Interactive policy (unchanged): a failed command prints its error
+        // and the rest of the typed line still runs.
+        app.execute_line("frobnicate now ; echo still runs ; set r_sky 0", &mut host);
+        assert!(error_lines(&app)
+            .iter()
+            .any(|l| l.contains("unknown command `frobnicate`")));
+        assert!(app.log().iter().any(|l| l.text == "still runs"));
+        assert_eq!(shared.lock().unwrap().get_bool("r_sky"), Some(false));
+        // A nested `quit` inside an exec file stops the outer tail of the
+        // line (plan 85 C1: the outcome propagates through every level).
+        let dir = std::env::temp_dir().join(format!("gwe84-c1-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sub.cfg"), "quit\n").unwrap();
+        let mut app = app.with_exec_root(&dir);
+        assert!(
+            app.execute_line("exec sub.cfg ; echo outer tail", &mut host),
+            "nested quit is reported as quit"
+        );
+        assert!(
+            !app.log().iter().any(|l| l.text == "outer tail"),
+            "the outer tail after a nested quit does not run"
+        );
+        assert!(app.log().iter().any(|l| l.text.contains("quit requested")));
+        // A nested failing command keeps the interactive policy: the outer
+        // tail still runs (only the strict batch policy stops).
+        std::fs::write(dir.join("bad.cfg"), "frobnicate\n").unwrap();
+        assert!(!app.execute_line("exec bad.cfg ; echo after file", &mut host));
+        assert!(app.log().iter().any(|l| l.text == "after file"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c1_strict_line_stops_on_the_first_failure_and_on_typed_mandatory_failure() {
+        let (mut app, shared, mut host) = app();
+        // A failed command stops the strict line: the following builtin
+        // (cvar change) is not executed.
+        let outcome = app.execute_line_strict("frobnicate now ; set r_exposure 1.5", &mut host);
+        match outcome {
+            LineOutcome::Failed(reason) => {
+                assert!(reason.contains("unknown command `frobnicate`"), "{reason}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(
+            shared.lock().unwrap().get("r_exposure"),
+            Some("1"),
+            "the command after the failure did not run"
+        );
+        assert!(error_lines(&app)
+            .iter()
+            .any(|l| l.contains("unknown command `frobnicate`")));
+        // A successful strict line is unchanged: Continue and every command runs.
+        let outcome = app.execute_line_strict("set r_exposure 1.5 ; echo ok", &mut host);
+        assert_eq!(outcome, LineOutcome::Continue);
+        assert_eq!(shared.lock().unwrap().get("r_exposure"), Some("1.5"));
+        assert!(app.log().iter().any(|l| l.text == "ok"));
+        // Typed mandatory failure from the host (loader data): the command
+        // output is a plain `Ok` line with no failure text in it, yet the
+        // strict line stops on the typed signal (no text parsing).
+        host.external = Some(Ok("load: all good".to_owned()));
+        host.mandatory_failure = Some(
+            "mandatory load reported failed Lua on_load hook(s): typed failure".to_owned(),
+        );
+        let outcome = app.execute_line_strict("load slot ; echo never", &mut host);
+        assert_eq!(
+            outcome,
+            LineOutcome::Failed(
+                "mandatory load reported failed Lua on_load hook(s): typed failure".to_owned()
+            )
+        );
+        assert!(!app.log().iter().any(|l| l.text == "never"));
+        assert!(app.log().iter().any(|l| l.text == "load: all good"));
+        // Interactive policy only clears the typed signal: next command runs.
+        host.external = Some(Ok("load: all good".to_owned()));
+        host.mandatory_failure = Some("typed".to_owned());
+        assert!(!app.execute_line("load slot ; echo after", &mut host));
+        assert!(app.log().iter().any(|l| l.text == "after"));
+        assert!(host.mandatory_failure.is_none(), "the signal was taken");
+    }
+
+    // ---- plan 85 C2: Unicode token boundaries ------------------------------
+
+    #[test]
+    fn c2_token_start_uses_char_boundaries() {
+        use crate::console_app::console_suggest::token_start;
+        // ASCII separator: same as the old `rfind + 1`.
+        assert_eq!(token_start("set r_ex", 8), Some(4));
+        // Multi-byte separators advance by the character's UTF-8 length.
+        assert_eq!(token_start("set\u{00A0}r_ex", 9), Some(5));
+        assert_eq!(token_start("set\u{2003}r_ex", 10), Some(6));
+        assert_eq!(token_start("set\u{2003}", 6), Some(6));
+        // No separator / empty buffer / empty token.
+        assert_eq!(token_start("", 0), Some(0));
+        assert_eq!(token_start("set", 3), Some(0));
+        assert_eq!(token_start("привет", 12), Some(0));
+        assert_eq!(token_start("echo привет", 17), Some(5));
+        // Cursor past the end or inside a character is refused, never sliced.
+        assert_eq!(token_start("set\u{2003}r", 4), None, "inside U+2003");
+        assert_eq!(token_start("привет", 5), None, "inside a Cyrillic char");
+        assert_eq!(token_start("set", 99), None, "past the end");
+    }
+
+    #[test]
+    fn c2_unicode_whitespace_cyrillic_and_cursor_clipping_never_panic() {
+        let (mut app, _shared, mut host) = app();
+        app.open();
+        // U+0020, U+00A0 (no-break space) and U+2003 (EM SPACE) must behave
+        // the same in suggestions, the hint line and Tab completion; the
+        // multi-byte separators used to panic on the byte `rfind + 1` index.
+        let mut full_token_rows: Option<Vec<String>> = None;
+        for ws in [" ", "\u{00A0}", "\u{2003}"] {
+            let code = ws.chars().next().unwrap() as u32;
+            let buffer = format!("set{ws}");
+            app.ui_mut().set_buffer(&buffer);
+            let rows = app.suggestions();
+            assert!(!rows.is_empty(), "U+{code:04X}: cvar names after `set `");
+            assert_eq!(rows.len(), 32, "U+{code:04X}: capped at MAX_SUGGESTIONS");
+            assert!(
+                rows.windows(2).all(|w| w[0].text < w[1].text),
+                "U+{code:04X}: sorted: {rows:?}"
+            );
+            let texts: Vec<String> = rows.iter().map(|r| r.text.clone()).collect();
+            match &full_token_rows {
+                None => full_token_rows = Some(texts),
+                Some(baseline) => assert_eq!(&texts, baseline, "U+{code:04X}: same rows as U+0020"),
+            }
+            let hint = app.hint_line().expect("usage hint after `set `");
+            assert!(hint.contains("set <cvar> <value>"), "U+{code:04X}: {hint}");
+            app.ui_mut().set_buffer(&buffer);
+            app.ui_mut()
+                .set_completions(vec![gwe_ui::Suggestion::new("r_exposure", "x")]);
+            let _ = app.ui_mut().handle_input(gwe_ui::ConsoleInput::Tab);
+            assert_eq!(
+                app.ui().buffer(),
+                format!("set{ws}r_exposure"),
+                "U+{code:04X} Tab keeps the separator and fills the token"
+            );
+            // Partial token after the multi-byte separator.
+            let buffer = format!("set{ws}r_ex");
+            app.ui_mut().set_buffer(&buffer);
+            let rows = app.suggestions();
+            assert!(
+                rows.iter().any(|r| r.text == "r_exposure"),
+                "U+{code:04X} partial: {rows:?}"
+            );
+            assert!(
+                rows.iter().all(|r| r.text.starts_with("r_ex")),
+                "U+{code:04X} partial filter: {rows:?}"
+            );
+        }
+        // Cyrillic token after a multi-byte separator: no panic, no match.
+        app.ui_mut().set_buffer("set\u{2003}привет");
+        assert!(app.suggestions().is_empty());
+        assert!(app.hint_line().is_some(), "unknown cvar token -> usage hint");
+        // Cyrillic as the first word: no panic in suggestions or the hint.
+        app.ui_mut().set_buffer("привет");
+        assert!(app.suggestions().is_empty());
+        assert!(app.hint_line().is_none());
+        // Mixed input keeps the whole Cyrillic token out of the cvars.
+        app.ui_mut().set_buffer("echo привет");
+        assert!(app.suggestions().is_empty());
+        assert!(app
+            .hint_line()
+            .is_some_and(|h| h.contains("echo <text...>")));
+        // Cursor inside a character / past the end is refused, never sliced.
+        app.ui_mut().set_buffer("set\u{2003}r_ex");
+        let inside = "set".len() + 1;
+        let cvars = shared_cvars();
+        let registry = CommandRegistry::with_builtins();
+        let cvars_ref = cvars.lock().unwrap();
+        assert!(crate::console_app::console_suggest::suggestions(
+            &registry,
+            &cvars_ref,
+            None,
+            "set\u{2003}r_ex",
+            inside
+        )
+        .is_empty());
+        assert!(crate::console_app::console_suggest::hint(
+            &registry,
+            &cvars_ref,
+            "set\u{2003}r_ex",
+            inside
+        )
+        .is_none());
+        // Empty buffer and an empty token.
+        assert!(!crate::console_app::console_suggest::suggestions(
+            &registry,
+            &cvars_ref,
+            None,
+            "",
+            0
+        )
+        .is_empty());
+        assert!(crate::console_app::console_suggest::hint(&registry, &cvars_ref, "", 0).is_none());
+        drop(cvars_ref);
+        let _ = &mut host;
     }
 }
