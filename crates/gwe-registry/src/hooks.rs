@@ -546,44 +546,56 @@ impl HookRegistry {
         let mut result = Value::Null;
         if !stats.cancelled.get() {
             // 2. Base call: replace hook (if any) else the original function,
-            // wrapped by the Around chain.
+            // wrapped by the Around chain. `base_panicked` distinguishes a
+            // panic of the original implementation from a panic of a hook
+            // callback: the former is never swallowed or retried.
             let error_counter = &self.errors;
+            let base_panicked = Cell::new(false);
             let mut base = |call_args: &mut Value| -> Value {
                 if let Some(rep) = replace.first() {
-                    let callback = match rep.func.as_replace() {
-                        Some(callback) => callback,
-                        None => return original(call_args),
-                    };
-                    let snapshot = call_args.clone();
-                    match catch_unwind(AssertUnwindSafe(|| callback(call_args))) {
-                        Ok(HookOutcome::Value(value)) => {
-                            stats.ran.set(stats.ran.get() + 1);
-                            return value;
-                        },
-                        Ok(HookOutcome::Continue) => {
-                            stats.ran.set(stats.ran.get() + 1);
-                            return original(call_args);
-                        },
-                        Ok(HookOutcome::Cancel) => {
-                            stats.ran.set(stats.ran.get() + 1);
-                            return Value::Null;
-                        },
-                        Err(_) => {
-                            stats.errors.set(stats.errors.get() + 1);
-                            error_counter.fetch_add(1, Ordering::Relaxed);
-                            *call_args = snapshot;
-                            return original(call_args);
+                    if let Some(callback) = rep.func.as_replace() {
+                        let snapshot = call_args.clone();
+                        match catch_unwind(AssertUnwindSafe(|| callback(call_args))) {
+                            Ok(HookOutcome::Value(value)) => {
+                                stats.ran.set(stats.ran.get() + 1);
+                                return value;
+                            }
+                            Ok(HookOutcome::Continue) => {
+                                stats.ran.set(stats.ran.get() + 1);
+                                // Fall through to the original implementation.
+                            }
+                            Ok(HookOutcome::Cancel) => {
+                                stats.ran.set(stats.ran.get() + 1);
+                                stats.cancelled.set(true);
+                                return Value::Null;
+                            }
+                            Err(_) => {
+                                stats.errors.set(stats.errors.get() + 1);
+                                error_counter.fetch_add(1, Ordering::Relaxed);
+                                *call_args = snapshot;
+                                // Fall through to the original implementation.
+                            }
                         }
                     }
                 }
-                original(call_args)
+                base_panicked.set(true);
+                let value = original(call_args);
+                base_panicked.set(false);
+                value
             };
             if around.is_empty() {
                 result = base(args);
             } else {
-                result = run_around_chain(&around, 0, args, &mut base, &stats, &self.errors);
+                result = run_around_chain(
+                    &around,
+                    0,
+                    args,
+                    &mut base,
+                    &stats,
+                    &self.errors,
+                    &base_panicked,
+                );
             }
-
         }
 
         // 3. After hooks: may rewrite the result.
@@ -628,6 +640,17 @@ impl HookRegistry {
     }
 }
 
+/// Stage of the one-shot `next` continuation of an Around hook.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextStage {
+    /// `next` has not been called yet: the hook may call it or fall through.
+    Idle,
+    /// The continuation is running right now.
+    Running,
+    /// The continuation completed and its result is saved.
+    Done,
+}
+
 fn run_around_chain(
     chain: &[&HookEntry],
     pos: usize,
@@ -635,6 +658,7 @@ fn run_around_chain(
     base: &mut dyn FnMut(&mut Value) -> Value,
     stats: &HookStats,
     error_counter: &AtomicU64,
+    base_panicked: &Cell<bool>,
 ) -> Value {
     if pos >= chain.len() {
         return base(args);
@@ -642,17 +666,47 @@ fn run_around_chain(
     let entry = chain[pos];
     let callback = match entry.func.as_around() {
         Some(callback) => callback,
-        None => return run_around_chain(chain, pos + 1, args, base, stats, error_counter),
+        None => {
+            return run_around_chain(
+                chain,
+                pos + 1,
+                args,
+                base,
+                stats,
+                error_counter,
+                base_panicked,
+            )
+        }
     };
     let snapshot = args.clone();
-    let mut next_result: Option<Value> = None;
-    let mut next_called = false;
+    // One-shot continuation (plan 82 R3): the side effect of the base call
+    // runs at most once. A second `next` call is rejected with a panic that is
+    // isolated and counted as a hook error.
+    let mut stage = NextStage::Idle;
+    let mut saved: Option<Value> = None;
     let outcome = {
         let mut next = |a: &mut Value| -> Value {
-            next_called = true;
-            let value = run_around_chain(chain, pos + 1, a, base, stats, error_counter);
-            next_result = Some(value.clone());
-            value
+            match stage {
+                NextStage::Idle => {
+                    stage = NextStage::Running;
+                    let value = run_around_chain(
+                        chain,
+                        pos + 1,
+                        a,
+                        base,
+                        stats,
+                        error_counter,
+                        base_panicked,
+                    );
+                    stage = NextStage::Done;
+                    saved = Some(value.clone());
+                    value
+                }
+                NextStage::Running => {
+                    panic!("hook `next` was called re-entrantly before returning")
+                }
+                NextStage::Done => panic!("hook `next` was called more than once"),
+            }
         };
         catch_unwind(AssertUnwindSafe(|| callback(args, &mut next)))
     };
@@ -660,26 +714,51 @@ fn run_around_chain(
         Ok(outcome) => {
             stats.ran.set(stats.ran.get() + 1);
             outcome
-        },
-        Err(_) => {
+        }
+        Err(payload) => {
+            if base_panicked.get() {
+                // The original implementation panicked: that is its own error,
+                // not a hook failure. Never retry the original action.
+                std::panic::resume_unwind(payload);
+            }
             stats.errors.set(stats.errors.get() + 1);
             error_counter.fetch_add(1, Ordering::Relaxed);
             *args = snapshot;
-            return run_around_chain(chain, pos + 1, args, base, stats, error_counter);
+            return match stage {
+                // The hook failed before touching the continuation: the rest
+                // of the chain may still run once (reserve fallback).
+                NextStage::Idle => run_around_chain(
+                    chain,
+                    pos + 1,
+                    args,
+                    base,
+                    stats,
+                    error_counter,
+                    base_panicked,
+                ),
+                // The continuation already started: never run the base call a
+                // second time; return what the completed call produced.
+                NextStage::Running | NextStage::Done => saved.unwrap_or(Value::Null),
+            };
         }
     };
     match outcome {
         HookOutcome::Value(value) => value,
         HookOutcome::Cancel => {
             stats.cancelled.set(true);
-            next_result.unwrap_or(Value::Null)
+            saved.unwrap_or(Value::Null)
         }
-        HookOutcome::Continue => {
-            if next_called {
-                next_result.unwrap_or(Value::Null)
-            } else {
-                run_around_chain(chain, pos + 1, args, base, stats, error_counter)
-            }
-        }
+        HookOutcome::Continue => match stage {
+            NextStage::Done => saved.unwrap_or(Value::Null),
+            NextStage::Idle | NextStage::Running => run_around_chain(
+                chain,
+                pos + 1,
+                args,
+                base,
+                stats,
+                error_counter,
+                base_panicked,
+            ),
+        },
     }
 }

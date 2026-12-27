@@ -669,3 +669,352 @@ fn reg_id(reg: &HookRegistry, point: &str) -> gwe_registry::HookId {
     reg.hooks(point)[0].id
 }
 
+// ---- Plan 82 R3: side-effect counter and one-shot `next` ----
+
+/// Runs the hook point with an original that counts its calls (the side effect)
+/// and returns its result plus the number of original calls.
+fn count_original(
+    reg: &HookRegistry,
+    point: &str,
+    args: Value,
+    mut result_from: impl FnMut(&Value) -> Value,
+) -> (gwe_registry::HookRun, usize) {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&calls);
+    let mut args = args;
+    let mut original = |a: &mut Value| {
+        let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        *a = Value::Int(n as i64);
+        result_from(a)
+    };
+    let run = reg.run(point, &mut args, &mut original);
+    (run, calls.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+#[test]
+fn around_success_calls_original_once() {
+    let reg = HookRegistry::new();
+    reg.register(
+        "p",
+        HookKind::Around,
+        0,
+        owner("demo"),
+        0,
+        HookFn::around(|args, next| HookOutcome::Value(next(args))),
+    )
+    .unwrap();
+    let (run, calls) = count_original(&reg, "p", Value::Int(0), |a| a.clone());
+    assert_eq!(calls, 1);
+    assert_eq!(run.errors, 0);
+    assert_eq!(run.result, Value::Int(1));
+    assert_eq!(run.ran, 1);
+}
+
+#[test]
+fn nested_around_hooks_call_original_once() {
+    let reg = HookRegistry::new();
+    for (priority, name) in [(10, "outer"), (0, "inner")] {
+        reg.register(
+            "p",
+            HookKind::Around,
+            priority,
+            owner("demo"),
+            0,
+            HookFn::around(move |args, next| {
+                let value = next(args);
+                match (name, value) {
+                    ("outer", Value::Int(n)) => HookOutcome::Value(Value::Int(n + 100)),
+                    (_, other) => HookOutcome::Value(other),
+                }
+            }),
+        )
+        .unwrap();
+    }
+    let (run, calls) = count_original(&reg, "p", Value::Int(0), |a| a.clone());
+    assert_eq!(calls, 1);
+    assert_eq!(run.errors, 0);
+    assert_eq!(run.ran, 2);
+    assert_eq!(run.result, Value::Int(101));
+}
+
+#[test]
+fn around_continue_without_next_runs_original_once() {
+    let reg = HookRegistry::new();
+    reg.register(
+        "p",
+        HookKind::Around,
+        0,
+        owner("demo"),
+        0,
+        HookFn::around(|_args, _next| HookOutcome::Continue),
+    )
+    .unwrap();
+    let (run, calls) = count_original(&reg, "p", Value::Int(0), |a| a.clone());
+    assert_eq!(calls, 1);
+    assert_eq!(run.errors, 0);
+    assert_eq!(run.result, Value::Int(1));
+}
+
+#[test]
+fn around_continue_after_next_returns_saved_result_and_keeps_passed_args() {
+    let reg = HookRegistry::new();
+    reg.register(
+        "p",
+        HookKind::Around,
+        0,
+        owner("demo"),
+        0,
+        HookFn::around(|args, next| {
+            *args = Value::Int(5);
+            let value = next(args);
+            // After `next`, `args` holds the actually passed arguments and the
+            // value is the one produced by the single continuation.
+            match (args.clone(), value) {
+                (Value::Int(seen), Value::Int(result)) if seen == 5 && result == 10 => {
+                    HookOutcome::Continue
+                }
+                _ => HookOutcome::Value(Value::Null),
+            }
+        }),
+    )
+    .unwrap();
+    let mut args = Value::Int(0);
+    let mut original = |a: &mut Value| match a {
+        Value::Int(n) => Value::Int(*n * 2),
+        other => other.clone(),
+    };
+    let run = reg.run("p", &mut args, &mut original);
+    assert_eq!(run.result, Value::Int(10));
+    assert_eq!(run.errors, 0);
+    assert_eq!(run.ran, 1);
+}
+
+#[test]
+fn around_panic_before_next_runs_original_once() {
+    let reg = HookRegistry::new();
+    reg.register(
+        "p",
+        HookKind::Around,
+        0,
+        owner("bad"),
+        0,
+        HookFn::around(|_args, _next| panic!("before next")),
+    )
+    .unwrap();
+    let (run, calls) = count_original(&reg, "p", Value::Int(0), |a| a.clone());
+    assert_eq!(calls, 1);
+    assert_eq!(run.errors, 1);
+    assert_eq!(reg.error_count(), 1);
+    assert_eq!(run.result, Value::Int(1));
+}
+
+#[test]
+fn around_panic_after_next_does_not_repeat_original() {
+    // Reproducer plan 82 §3: panic after a successful `next` used to call the
+    // original implementation a second time.
+    let reg = HookRegistry::new();
+    reg.register(
+        "p",
+        HookKind::Around,
+        0,
+        owner("bad"),
+        0,
+        HookFn::around(|args, next| {
+            let _ = next(args);
+            panic!("after next")
+        }),
+    )
+    .unwrap();
+    let (run, calls) = count_original(&reg, "p", Value::Int(0), |a| a.clone());
+    assert_eq!(calls, 1, "the side effect must run at most once");
+    assert_eq!(run.errors, 1);
+    assert_eq!(reg.error_count(), 1);
+    assert_eq!(run.result, Value::Int(1), "the completed result is kept");
+}
+
+#[test]
+fn around_second_next_is_rejected_and_original_runs_once() {
+    // Reproducer plan 82 §3: an Around hook calling `next` twice used to run
+    // the original implementation twice.
+    let reg = HookRegistry::new();
+    reg.register(
+        "p",
+        HookKind::Around,
+        0,
+        owner("demo"),
+        0,
+        HookFn::around(|args, next| {
+            let _first = next(args);
+            let second = next(args);
+            HookOutcome::Value(second)
+        }),
+    )
+    .unwrap();
+    let (run, calls) = count_original(&reg, "p", Value::Int(0), |a| a.clone());
+    assert_eq!(calls, 1, "the second next must not re-run the original");
+    assert_eq!(run.errors, 1, "the repeated next is reported as an error");
+    assert_eq!(reg.error_count(), 1);
+    assert_eq!(run.result, Value::Int(1), "the first saved result is kept");
+}
+
+#[test]
+fn original_panic_propagates_through_around_without_retry() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reg = HookRegistry::new();
+    reg.register(
+        "p",
+        HookKind::Around,
+        0,
+        owner("demo"),
+        0,
+        HookFn::around(|args, next| HookOutcome::Value(next(args))),
+    )
+    .unwrap();
+    let counter = std::sync::Arc::clone(&calls);
+    let mut args = Value::Int(0);
+    let mut original = |_a: &mut Value| -> Value {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("original failure")
+    };
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = reg.run("p", &mut args, &mut original);
+    }))
+    .is_err();
+    assert!(panicked, "the original panic must reach the caller");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the original is not retried"
+    );
+    assert_eq!(
+        reg.error_count(),
+        0,
+        "the original panic is not counted as a hook error"
+    );
+}
+
+#[test]
+fn replace_cancel_marks_cancelled_and_skips_after() {
+    let reg = HookRegistry::new();
+    reg.register(
+        "p",
+        HookKind::Replace,
+        0,
+        owner("demo"),
+        0,
+        HookFn::replace(|_| HookOutcome::Cancel),
+    )
+    .unwrap();
+    let after_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let after_counter = std::sync::Arc::clone(&after_calls);
+    reg.register(
+        "p",
+        HookKind::After,
+        0,
+        owner("demo"),
+        0,
+        HookFn::after(move |_, result| {
+            after_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *result = Value::Int(999);
+            HookOutcome::Continue
+        }),
+    )
+    .unwrap();
+    let (run, calls) = count_original(&reg, "p", Value::Int(0), |a| a.clone());
+    assert_eq!(calls, 0, "Replace Cancel skips the original");
+    assert!(run.cancelled);
+    assert!(run.used_replace);
+    assert_eq!(run.result, Value::Null);
+    assert_eq!(run.ran, 1);
+    assert_eq!(
+        after_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "Cancel skips the After hooks"
+    );
+}
+
+#[test]
+fn around_cancel_after_next_keeps_saved_result_and_skips_after() {
+    let reg = HookRegistry::new();
+    reg.register(
+        "p",
+        HookKind::Around,
+        0,
+        owner("demo"),
+        0,
+        HookFn::around(|args, next| {
+            let _ = next(args);
+            HookOutcome::Cancel
+        }),
+    )
+    .unwrap();
+    let after_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let after_counter = std::sync::Arc::clone(&after_calls);
+    reg.register(
+        "p",
+        HookKind::After,
+        0,
+        owner("demo"),
+        0,
+        HookFn::after(move |_, _| {
+            after_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            HookOutcome::Continue
+        }),
+    )
+    .unwrap();
+    let (run, calls) = count_original(&reg, "p", Value::Int(0), |a| a.clone());
+    assert_eq!(calls, 1);
+    assert!(run.cancelled);
+    assert_eq!(run.result, Value::Int(1));
+    assert_eq!(after_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn nested_run_from_around_hook_runs_each_original_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Weak};
+
+    let reg = Arc::new(HookRegistry::new());
+    let weak: Weak<HookRegistry> = Arc::downgrade(&reg);
+    let nested_calls = Arc::new(AtomicUsize::new(0));
+    let nested_calls_hook = Arc::clone(&nested_calls);
+    reg.register(
+        "p",
+        HookKind::Around,
+        0,
+        owner("demo"),
+        0,
+        HookFn::around(move |args, next| {
+            if let Some(reg) = weak.upgrade() {
+                if nested_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let mut inner = Value::Int(100);
+                    let mut original = |a: &mut Value| a.clone();
+                    let inner_run = reg.run("p", &mut inner, &mut original);
+                    assert_eq!(inner_run.errors, 0);
+                    assert_eq!(inner_run.result, Value::Int(100));
+                }
+            }
+            HookOutcome::Value(next(args))
+        }),
+    )
+    .unwrap();
+    let original_calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&original_calls);
+    let mut args = Value::Int(1);
+    let mut original = |a: &mut Value| {
+        let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        match a {
+            Value::Int(v) => Value::Int(*v + n as i64),
+            other => other.clone(),
+        }
+    };
+    let run = reg.run("p", &mut args, &mut original);
+    assert_eq!(run.errors, 0);
+    assert_eq!(nested_calls.load(Ordering::SeqCst), 2, "outer + nested hook");
+    assert_eq!(
+        original_calls.load(Ordering::SeqCst),
+        1,
+        "the outer run calls its original exactly once"
+    );
+    assert_eq!(run.result, Value::Int(2));
+}

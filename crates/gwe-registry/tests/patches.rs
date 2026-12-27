@@ -157,10 +157,12 @@ fn remove_at_root_and_missing_field() {
         apply_op(&mut value, None, &PatchOp::Remove).unwrap(),
         PatchResult::Removed
     );
+    assert_eq!(value, Value::Null, "a removed record has no value");
     let mut map = Value::map([("a", Value::Int(1))]);
     assert_eq!(
         apply_op(&mut map, Some("a"), &PatchOp::Remove).unwrap(),
-        PatchResult::Removed
+        PatchResult::Modified,
+        "removing a field is a field change, not a record removal"
     );
     assert_eq!(map.as_map().unwrap().len(), 0);
     assert_eq!(
@@ -498,4 +500,166 @@ fn patchable_trait_object_works_for_value() {
         .unwrap();
     assert_eq!(result, PatchResult::Modified);
     assert_eq!(value.get("cost"), Some(&Value::Int(7)));
+}
+
+#[test]
+fn layer_field_remove_does_not_mark_record_removed() {
+    // Reproducer plan 82 §3/§8 R1: removing a field must leave the record
+    // present and report `removed = false`.
+    let mut layer = PatchLayer::new();
+    layer.push(Patch::new(
+        target("items:k.a"),
+        PatchOp::Remove,
+        owner_addon("demo"),
+    ));
+    let mut value = Value::map([("a", Value::Int(1)), ("b", Value::Int(2))]);
+    let report = layer.apply_record_unconditional("items", "k", &mut value).unwrap();
+    assert_eq!(value, Value::map([("b", Value::Int(2))]));
+    assert_eq!(report.trace.field.as_deref(), Some("a"));
+    assert_eq!(report.applied, 1);
+    assert!(
+        !report.removed,
+        "a field removal must not mark the whole record as removed"
+    );
+}
+
+#[test]
+fn layer_removing_last_field_keeps_record_present() {
+    let mut layer = PatchLayer::new();
+    layer.push(Patch::new(
+        target("items:k.a"),
+        PatchOp::Remove,
+        owner_addon("demo"),
+    ));
+    let mut value = Value::map([("a", Value::Int(1))]);
+    let report = layer.apply_record_unconditional("items", "k", &mut value).unwrap();
+    assert_eq!(value, Value::map([] as [(&str, Value); 0]));
+    assert_eq!(report.applied, 1);
+    assert!(!report.removed);
+}
+
+#[test]
+fn layer_removing_missing_field_is_a_noop() {
+    let mut layer = PatchLayer::new();
+    layer.push(Patch::new(
+        target("items:k.missing"),
+        PatchOp::Remove,
+        owner_addon("demo"),
+    ));
+    let mut value = Value::map([("a", Value::Int(1))]);
+    let before = value.clone();
+    let report = layer.apply_record_unconditional("items", "k", &mut value).unwrap();
+    assert_eq!(value, before);
+    assert!(!report.removed);
+}
+
+#[test]
+fn layer_root_remove_then_set_restores_the_record() {
+    let mut layer = PatchLayer::new();
+    layer.push(
+        Patch::new(target("items:k"), PatchOp::Remove, owner_addon("alpha"))
+            .with_order(Order::new(0, 0, 1)),
+    );
+    layer.push(
+        Patch::new(
+            target("items:k"),
+            PatchOp::Set(Value::Int(5)),
+            owner_addon("beta"),
+        )
+        .with_order(Order::new(0, 0, 2)),
+    );
+    let mut value = Value::map([("a", Value::Int(1))]);
+    let report = layer.apply_record_unconditional("items", "k", &mut value).unwrap();
+    assert_eq!(report.applied, 2);
+    assert!(
+        !report.removed,
+        "a later root Set recreates the record, so it is not removed"
+    );
+    assert_eq!(value, Value::Int(5));
+    assert_eq!(
+        report.trace.owners,
+        vec![owner_addon("alpha"), owner_addon("beta")]
+    );
+}
+
+#[test]
+fn layer_root_remove_then_append_fails_and_rolls_back() {
+    let mut layer = PatchLayer::new();
+    layer.push(
+        Patch::new(target("items:k"), PatchOp::Remove, owner_addon("alpha"))
+            .with_order(Order::new(0, 0, 1)),
+    );
+    layer.push(
+        Patch::new(
+            target("items:k"),
+            PatchOp::Append(Value::Int(1)),
+            owner_addon("beta"),
+        )
+        .with_order(Order::new(0, 0, 2)),
+    );
+    let mut value = record();
+    let before = value.clone();
+    let err = layer
+        .apply_record_unconditional("items", "k", &mut value)
+        .unwrap_err();
+    assert!(matches!(err, PatchError::NotAList { .. }));
+    assert_eq!(value, before, "the failed series is rolled back");
+}
+
+#[test]
+fn apply_layers_tracks_final_removal_state() {
+    let mut remove = PatchLayer::new();
+    remove.push(Patch::new(
+        target("items:flask"),
+        PatchOp::Remove,
+        owner_addon("alpha"),
+    ));
+    let mut restore = PatchLayer::new();
+    restore.push(Patch::new(
+        target("items:flask"),
+        PatchOp::Set(Value::Int(7)),
+        owner_addon("beta"),
+    ));
+    let empty = PatchLayer::new();
+
+    let mut value = record();
+    let removed = apply_layers(&[&remove], "items", "flask", &mut value, &|_| true).unwrap();
+    assert!(removed.removed);
+    assert_eq!(value, Value::Null);
+
+    // A layer without matching patches does not undo the removal.
+    let mut value = record();
+    let report =
+        apply_layers(&[&remove, &empty], "items", "flask", &mut value, &|_| true).unwrap();
+    assert!(report.removed);
+
+    // A later root Set restores the record: the final state is present.
+    let mut value = record();
+    let report = apply_layers(&[&remove, &restore], "items", "flask", &mut value, &|_| true)
+        .unwrap();
+    assert!(!report.removed);
+    assert_eq!(value, Value::Int(7));
+}
+
+#[test]
+fn apply_layers_field_removes_never_report_removed_record() {
+    let mut first = PatchLayer::new();
+    first.push(Patch::new(
+        target("items:flask.a"),
+        PatchOp::Remove,
+        owner_addon("alpha"),
+    ));
+    let mut second = PatchLayer::new();
+    second.push(Patch::new(
+        target("items:flask.b"),
+        PatchOp::Remove,
+        owner_addon("beta"),
+    ));
+    let mut value = Value::map([("a", Value::Int(1)), ("b", Value::Int(2))]);
+    let report =
+        apply_layers(&[&first, &second], "items", "flask", &mut value, &|_| true).unwrap();
+    assert!(!report.removed);
+    assert_eq!(value, Value::map([] as [(&str, Value); 0]));
+    assert_eq!(report.applied, 2);
+    assert_eq!(report.trace.owners.len(), 2);
 }
