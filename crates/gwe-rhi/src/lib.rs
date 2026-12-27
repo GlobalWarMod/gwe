@@ -1263,6 +1263,13 @@ pub trait Device: Send + Sync {
 
     // --- backend pipeline cache -----------------------------------------
 
+    /// `true` when the backend/adapter can use a pipeline cache. Callers check
+    /// this before reading a persisted blob from disk; a backend without
+    /// support also rejects [`Device::set_pipeline_cache`].
+    fn pipeline_cache_supported(&self) -> bool {
+        false
+    }
+
     /// Installs a backend pipeline cache (Vulkan `VkPipelineCache`)
     /// initialised from a previously persisted [`Device::pipeline_cache_data`]
     /// blob (`None` starts an empty cache). Returns `true` when the backend

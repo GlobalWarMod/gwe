@@ -127,7 +127,7 @@ fn cold_warm_and_corrupt_cache_on_forced_backends() {
                 let path = entry.unwrap().path();
                 if matches!(
                     path.extension().and_then(|e| e.to_str()),
-                    Some("spv") | Some("json")
+                    Some("cache")
                 ) {
                     std::fs::write(&path, b"{broken garbage").unwrap();
                     corrupted += 1;

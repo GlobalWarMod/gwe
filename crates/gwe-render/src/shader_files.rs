@@ -24,6 +24,21 @@ use crate::shader_cache;
 
 /// Maximum `#include` nesting depth.
 pub const MAX_INCLUDE_DEPTH: usize = 16;
+/// Maximum number of source files read (the requested shader plus every
+/// `#include` occurrence) while expanding one shader. Bounds repeated
+/// expansion of shared includes: a diamond graph of 17 files (double include
+/// at every level up to the depth limit) is 131 071 visits without a cap,
+/// while real shader trees need a few dozen. Exceeding it fails the load with
+/// the include chain instead of growing memory.
+pub const MAX_INCLUDE_VISITS: usize = 512;
+/// Maximum total source bytes read while expanding one shader. Complements
+/// [`MAX_INCLUDE_VISITS`] for a single huge include; the file size is checked
+/// before reading so an over-limit file is never loaded into memory.
+pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum size of the expanded (preprocessed) text produced for one shader.
+/// Safety net for the output string: repeated includes multiply the text, so
+/// it is checked before every appended line.
+pub const MAX_EXPANDED_BYTES: usize = 8 * 1024 * 1024;
 /// Working shader directory relative to a game install root (the directory
 /// that contains `gamedata/`).
 pub const SHADER_SUBDIR: &str = "gamedata/shaders/gwe";
@@ -312,6 +327,8 @@ impl ShaderResolver {
             vars,
             stack: Vec::new(),
             out: String::new(),
+            visits: 0,
+            source_bytes: 0,
         };
         pp.process_file(&path, file, 0)?;
         Ok(pp.out)
@@ -329,36 +346,79 @@ struct Preprocessor<'a> {
     dirs: &'a [PathBuf],
     hdr: bool,
     vars: &'a [(&'a str, &'a str)],
+    /// Canonical paths of the files currently being expanded (cycle check).
     stack: Vec<PathBuf>,
     out: String,
+    /// Source files read so far in this resolution session.
+    visits: usize,
+    /// Source bytes read so far in this resolution session.
+    source_bytes: u64,
 }
 
 impl Preprocessor<'_> {
+    /// File names of the active include stack, optionally ending with `tail`.
+    fn chain(&self, tail: Option<&str>) -> String {
+        let mut chain: Vec<String> = self
+            .stack
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string())
+            })
+            .collect();
+        if let Some(tail) = tail {
+            chain.push(tail.to_string());
+        }
+        chain.join(" -> ")
+    }
+
     fn process_file(&mut self, path: &Path, display: &str, depth: usize) -> Result<(), String> {
         if depth > MAX_INCLUDE_DEPTH {
             return Err(format!(
-                "{display}: include nesting exceeds the limit of {MAX_INCLUDE_DEPTH}"
+                "{display}: include nesting exceeds the limit of {MAX_INCLUDE_DEPTH} (chain: {})",
+                self.chain(Some(display))
             ));
         }
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if self.stack.iter().any(|p| p == &canonical) {
-            let mut chain: Vec<String> = self
-                .stack
-                .iter()
-                .map(|p| {
-                    p.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| p.display().to_string())
-                })
-                .collect();
-            chain.push(display.to_string());
             return Err(format!(
                 "{display}: include cycle: {}",
-                chain.join(" -> ")
+                self.chain(Some(display))
+            ));
+        }
+        self.visits += 1;
+        if self.visits > MAX_INCLUDE_VISITS {
+            return Err(format!(
+                "{display}: include expansion exceeded the limit of {MAX_INCLUDE_VISITS} file \
+                 reads (chain: {})",
+                self.chain(Some(display))
+            ));
+        }
+        // Check the declared size before reading so an oversized include is
+        // refused without being loaded into memory.
+        let declared = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if self.source_bytes.saturating_add(declared) > MAX_SOURCE_BYTES {
+            return Err(format!(
+                "{display}: include expansion exceeded the limit of {MAX_SOURCE_BYTES} source \
+                 bytes ({} already read, {declared} for this file; chain: {})",
+                self.source_bytes,
+                self.chain(Some(display))
             ));
         }
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("{display}: cannot read {}: {e}", path.display()))?;
+        // Re-check after reading in case the file grew between stat and read.
+        if self.source_bytes.saturating_add(text.len() as u64) > MAX_SOURCE_BYTES {
+            return Err(format!(
+                "{display}: include expansion exceeded the limit of {MAX_SOURCE_BYTES} source \
+                 bytes ({} already read, {} for this file; chain: {})",
+                self.source_bytes,
+                text.len(),
+                self.chain(Some(display))
+            ));
+        }
+        self.source_bytes += text.len() as u64;
         self.stack.push(canonical);
         let result = self.process_text(&text, path, display);
         self.stack.pop();
@@ -453,6 +513,19 @@ impl Preprocessor<'_> {
                 continue;
             }
             let substituted = self.substitute(line, display, line_no)?;
+            if self
+                .out
+                .len()
+                .saturating_add(substituted.len())
+                .saturating_add(1)
+                > MAX_EXPANDED_BYTES
+            {
+                return Err(format!(
+                    "{display}:{line_no}: expanded shader exceeded the limit of \
+                     {MAX_EXPANDED_BYTES} bytes (chain: {})",
+                    self.chain(None)
+                ));
+            }
             self.out.push_str(&substituted);
             self.out.push('\n');
         }
@@ -485,6 +558,11 @@ impl Preprocessor<'_> {
         Ok(out)
     }
 
+    /// Resolves an `#include "<name>"`. Search order is unchanged: first the
+    /// directory of the including file (a private include next to its parent
+    /// overrides the global one), then the resolver search directories in
+    /// priority order (`--shader-dir`, game shader directory, executor
+    /// directory, repository shaders).
     fn resolve_include(&self, from: &Path, name: &str) -> Option<PathBuf> {
         if let Some(parent) = from.parent() {
             let candidate = parent.join(name);
