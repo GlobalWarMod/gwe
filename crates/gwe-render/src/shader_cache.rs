@@ -574,6 +574,7 @@ fn worker_loop(shared: Arc<WriterShared>, path: PathBuf, write: Arc<PipelineCach
         let Some(blob) = blob else {
             return;
         };
+        let _z = gwe_profiler::zone!("worker/render/pso_cache");
         let hash = blob_hash(&blob);
         {
             let mut st = lock_shared(&shared);

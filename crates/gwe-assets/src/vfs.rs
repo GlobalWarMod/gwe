@@ -177,6 +177,7 @@ impl AssetRoot {
 
     /// Read a whole file as bytes.
     pub fn read(&self, virtual_path: &str) -> Result<Vec<u8>, AssetError> {
+        let _z = gwe_profiler::tracy_zone!("assets/read");
         let path = self.find(virtual_path)?;
         fs::read(&path).map_err(|source| AssetError::Io {
             path: path.display().to_string(),

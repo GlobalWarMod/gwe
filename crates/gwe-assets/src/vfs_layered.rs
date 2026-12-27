@@ -296,6 +296,7 @@ impl Vfs {
 
     /// Open the winning file at `vpath`.
     pub fn open(&self, vpath: &str) -> Result<VfsFile, VfsError> {
+        let _z = gwe_profiler::tracy_zone!("assets/vfs_open");
         let comps = normalize_path(vpath)?;
         let state = self.inner.state.read().expect("vfs state lock");
         let meta = resolve_meta(&state, &comps, vpath)?;
@@ -310,6 +311,7 @@ impl Vfs {
 
     /// Read the winning file as bytes.
     pub fn read(&self, vpath: &str) -> Result<Vec<u8>, VfsError> {
+        let _z = gwe_profiler::tracy_zone!("assets/vfs_read");
         let mut file = self.open(vpath)?;
         file.read_all()
     }

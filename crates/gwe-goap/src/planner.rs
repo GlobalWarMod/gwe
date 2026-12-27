@@ -577,6 +577,7 @@ pub fn plan_batch(domain: &Domain, items: &[BatchItem], limits: &PlanLimits) -> 
     let mut results: Vec<BatchResult> = items
         .par_iter()
         .map_init(Planner::new, |planner, item| {
+            let _task = gwe_profiler::tracy_zone!(rayon, "worker/goap/plan");
             let result = planner.plan(domain, &item.ws, &item.ctx, item.goal, limits);
             BatchResult {
                 id: item.id,

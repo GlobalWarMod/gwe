@@ -335,6 +335,7 @@ impl Mixer {
     /// reach the end of a non-looping sound are removed and reported via
     /// [`AudioEvent::VoiceFinished`].
     pub fn render(&mut self, out: &mut [f32]) {
+        let _z = gwe_profiler::tracy_zone!("worker/audio/mix");
         out.fill(0.0);
         let out_channels = self.config.channels.max(1) as usize;
         let frames = out.len() / out_channels;

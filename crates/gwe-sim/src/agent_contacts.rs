@@ -343,6 +343,7 @@ impl AgentContacts {
         let n = agents.len().min(positions.len());
         let mut report = ContactReport::default();
 
+        let motion = gwe_profiler::zone!("contacts/motion");
         // --- 1) motion flags and displacements (idle tick exits here) ------------------
         self.moved.clear();
         self.disp.clear();
@@ -380,6 +381,8 @@ impl AgentContacts {
             return report;
         }
 
+        drop(motion);
+        let order = gwe_profiler::zone!("contacts/order");
         // --- 1b) identity order: the result never depends on the request order ----------
         self.order.clear();
         self.order.extend(0..n as u32);
@@ -392,6 +395,8 @@ impl AgentContacts {
             self.rank[i as usize] = r as u32;
         }
 
+        drop(order);
+        let grid = gwe_profiler::zone!("contacts/grid");
         // --- 2) spatial grid over the grown combined bounds -----------------------------
         for key in self.used_cells.drain(..) {
             if let Some(bucket) = self.cells.get_mut(&key) {
@@ -468,6 +473,8 @@ impl AgentContacts {
             return report;
         }
 
+        drop(grid);
+        let pairs = gwe_profiler::zone!("contacts/candidates");
         // --- 3) candidate pairs in stable identity order ---------------------------------
         // Grid pairs (both agents have small swept rectangles).
         for &i in &self.order {
@@ -552,6 +559,8 @@ impl AgentContacts {
                 );
             }
         }
+        drop(pairs);
+        let watch = gwe_profiler::zone!("contacts/watch");
         // Per-agent correction allowance: the motion requested this tick plus any
         // pre-existing overlap, capped at [`MAX_CORRECTION_M`]. A pair that was clear at
         // the start can therefore never push a side behind its old (wall-valid)
@@ -584,6 +593,8 @@ impl AgentContacts {
             return report;
         }
 
+        drop(watch);
+        let crossing = gwe_profiler::zone!("contacts/crossing");
         // --- 4) crossing pairs: stop both sides at first contact time ---------------------
         let watch_len = self.watch.len();
         for w in 0..watch_len {
@@ -675,8 +686,11 @@ impl AgentContacts {
             }
         }
 
+        drop(crossing);
+        let project = gwe_profiler::zone!("contacts/project");
         // --- 5) position-based separation in stable pair order ---------------------------
         for iter in 0..MAX_ITERATIONS {
+            let _z = gwe_profiler::tracy_zone!("contacts/iteration");
             let mut changed = false;
             for w in 0..watch_len {
                 let (i, j) = self.watch[w];
@@ -786,6 +800,8 @@ impl AgentContacts {
             }
         }
 
+        drop(project);
+        let _residual = gwe_profiler::zone!("contacts/residual");
         // --- 6) residual diagnostics -----------------------------------------------------
         for w in 0..watch_len {
             let (i, j) = self.watch[w];

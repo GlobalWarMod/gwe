@@ -1129,9 +1129,13 @@ impl NavGraph {
         limits: PathLimits,
     ) -> Vec<Option<Path>> {
         use rayon::prelude::*;
+        let _z = gwe_profiler::zone!("nav/batch/points");
         queries
             .par_iter()
-            .map(|&(from, to)| self.find_path_points(from, to, limits))
+            .map_init(
+                || gwe_profiler::tracy_zone!(rayon, "worker/nav/points"),
+                |_, &(from, to)| self.find_path_points(from, to, limits),
+            )
             .collect()
     }
 
@@ -1144,9 +1148,13 @@ impl NavGraph {
         limits: PathLimits,
     ) -> Vec<PathResult> {
         use rayon::prelude::*;
+        let _z = gwe_profiler::zone!("nav/batch/nodes");
         queries
             .par_iter()
-            .map(|&(from, to)| self.find_path(from, to, limits))
+            .map_init(
+                || gwe_profiler::tracy_zone!(rayon, "worker/nav/nodes"),
+                |_, &(from, to)| self.find_path(from, to, limits),
+            )
             .collect()
     }
 
@@ -1160,9 +1168,13 @@ impl NavGraph {
         opts: &PathOptions,
     ) -> Vec<PathResult> {
         use rayon::prelude::*;
+        let _z = gwe_profiler::zone!("nav/batch/nodes_options");
         queries
             .par_iter()
-            .map(|&(from, to)| self.find_path_with_options(from, to, limits, opts))
+            .map_init(
+                || gwe_profiler::tracy_zone!(rayon, "worker/nav/nodes_options"),
+                |_, &(from, to)| self.find_path_with_options(from, to, limits, opts),
+            )
             .collect()
     }
 
@@ -1177,9 +1189,13 @@ impl NavGraph {
         opts: &PathOptions,
     ) -> Vec<Option<Path>> {
         use rayon::prelude::*;
+        let _z = gwe_profiler::zone!("nav/batch/points_filtered");
         queries
             .par_iter()
-            .map(|&(from, to)| self.find_path_points_filtered(from, to, limits, filter, opts))
+            .map_init(
+                || gwe_profiler::tracy_zone!(rayon, "worker/nav/points_filtered"),
+                |_, &(from, to)| self.find_path_points_filtered(from, to, limits, filter, opts),
+            )
             .collect()
     }
 

@@ -59,6 +59,7 @@ pub fn remaining_wait(elapsed: Duration, cap_fps: u32) -> Duration {
 /// Sleeps until `deadline`: `std::thread::sleep` for all but the last
 /// millisecond, then a short spin so the wake-up lands on the deadline.
 fn wait_until(deadline: Instant) {
+    let _z = gwe_profiler::zone!("frame/wait_cap");
     loop {
         let now = Instant::now();
         if now >= deadline {

@@ -12,6 +12,9 @@ path = "src/lib.rs"
 name = "gwe-headless"
 path = "src/main.rs"
 
+[features]
+tracy = ["gwe-profiler/tracy"]
+
 [dependencies]
 gwe-core = { path = "../gwe-core" }
 # Plan 45 (API-2b): `RegistryHub` + domain registry sets of the headless crates.

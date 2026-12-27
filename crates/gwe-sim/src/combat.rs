@@ -933,6 +933,7 @@ impl WorldSim {
 
     /// Fills the reused position/alive scan buffers for the current tick.
     fn combat_prepare_scan(&mut self) {
+        let _z = gwe_profiler::zone!("combat/prepare_scan");
         let n = self.agents.len();
         for i in 0..n {
             let pos = self
@@ -1205,6 +1206,7 @@ impl WorldSim {
         self.combat.alert_budget = COMBAT_ALERT_BUDGET;
         self.combat.hear_budget = COMBAT_HEAR_BUDGET;
 
+        let facts_zone = gwe_profiler::zone!("combat/facts");
         // 1) cheap per-tick fact sync: hp, heal trigger (F_LOW_HP).
         let threshold = self.combat.heal_threshold;
         for i in 0..n {
@@ -1232,6 +1234,8 @@ impl WorldSim {
             }
         }
 
+        drop(facts_zone);
+        let sense_zone = gwe_profiler::zone!("combat/search");
         // 2) staggered sensing (plan 58, C2): queue the current target for a
         //    cheap stale-contact validation, or look for a new candidate.
         let mut stale = std::mem::take(&mut self.combat.stale_reqs);
@@ -1282,11 +1286,15 @@ impl WorldSim {
             }
         }
 
+        drop(sense_zone);
+        let stale_zone = gwe_profiler::zone!("combat/stale");
         // 2a) stale-contact queue: cheap target validation (alive, team,
         //     distance, facts), oldest contact first, bounded by its own quota.
         self.combat_process_stale_queue(tick, &mut stale, counters);
         self.combat.stale_reqs = stale;
 
+        drop(stale_zone);
+        let queue_zone = gwe_profiler::zone!("combat/queue");
         // 3) target-search queue (plan 58, C2): pending candidates, oldest
         //    first, bounded by the search quota; unused rays stay for fire.
         let mut acq = std::mem::take(&mut self.combat.acquire_reqs);
@@ -1322,6 +1330,8 @@ impl WorldSim {
             acq.push((self.agents[i].combat.candidate_since_tick, i as u32));
         }
         acq.sort_unstable();
+        drop(queue_zone);
+        let acquire_zone = gwe_profiler::zone!("combat/acquire");
         // The search phase never touches the fire reserve: at most
         // `los_acquire_quota` rays and never below `los_fire_reserve`.
         let budget_after_reserve = self
@@ -1351,6 +1361,7 @@ impl WorldSim {
             }
         }
         self.combat.los_budget = self.combat.los_budget.saturating_sub(used);
+        drop(acquire_zone);
         self.combat.acquire_reqs = acq;
         // Wave 18C: refresh the ALife snapshot behind `gwe.alife.*` for Lua.
         self.combat_publish_alife();
@@ -2077,6 +2088,7 @@ impl WorldSim {
     /// their own passes. The search phase never spends the fire reserve.
     pub(crate) fn combat_fire(&mut self, tick: u64, counters: &mut TickCounters) {
         let n = self.agents.len();
+        let fire_zone = gwe_profiler::zone!("combat/prepare_fire");
         let mut fire_reqs = std::mem::take(&mut self.combat.fire_reqs);
         fire_reqs.clear();
         for i in 0..n {
@@ -2131,6 +2143,8 @@ impl WorldSim {
                 _ => {}
             }
         }
+        drop(fire_zone);
+        let _confirm = gwe_profiler::zone!("combat/confirm_fire");
         // Fire-confirmation queue: age order (earliest ready shot first),
         // deterministic tie-break by agent index, bounded by the detailed
         // combat limit and by the remaining rays of this tick.

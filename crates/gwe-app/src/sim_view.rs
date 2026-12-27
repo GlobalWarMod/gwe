@@ -211,9 +211,13 @@ fn select_agents(
         (d2, agent, class)
     };
     if positions.len() > PARALLEL_THRESHOLD {
+        let _z = gwe_profiler::zone!("npc/classify_parallel");
         positions
             .par_iter()
-            .map(classify)
+            .map_init(
+                || gwe_profiler::tracy_zone!(rayon, "worker/npc/classify"),
+                |_, pos| classify(pos),
+            )
             .collect_into_vec(&mut *classified);
     } else {
         classified.extend(positions.iter().map(classify));
@@ -1038,6 +1042,7 @@ impl SimNpcView {
         self.last_distance = cull.max_distance;
 
         // --- collect agent positions ---------------------------------------
+        let positions_zone = gwe_profiler::zone!("npc/positions");
         let n = sim.map_or(0, |sim| sim.agent_count());
         let total = n + remote.len();
         if self.states.len() < total {
@@ -1087,6 +1092,8 @@ impl SimNpcView {
         }
 
         // --- distance + frustum cull, nearest-first limit ------------------
+        drop(positions_zone);
+        let select_zone = gwe_profiler::zone!("npc/select");
         let mut select = select_agents(
             &self.positions,
             &cull,
@@ -1097,6 +1104,7 @@ impl SimNpcView {
         self.selected.clear();
         self.selected
             .extend(self.candidates.iter().map(|&(_, agent)| agent));
+        drop(select_zone);
         // Plan 63/G4: validate the storage-buffer need of the actually
         // selected count before any pose is sampled or a palette grows. On
         // rejection publish an empty batch generation (no stale matrices,
@@ -1134,6 +1142,7 @@ impl SimNpcView {
         // Simulation time elapsed since the previous frame: combat pulse
         // timers decay per accepted tick, never on a frame without a tick
         // (plan 57 T1: zero ticks is not a stop).
+        let state_zone = gwe_profiler::zone!("npc/state");
         let sim_decay_dt = {
             let mut decay = 0.0f32;
             if let Some(sim) = sim {
@@ -1335,6 +1344,8 @@ impl SimNpcView {
             });
         }
 
+        drop(state_zone);
+        let poses_zone = gwe_profiler::zone!("npc/poses");
         // --- rendered frames of the selected actors (plan 57 T1) -----------
         let lib = &self.model.library;
         self.models.clear();
@@ -1365,6 +1376,7 @@ impl SimNpcView {
             }
         }
 
+        drop(poses_zone);
         // --- skinning batch ------------------------------------------------
         if self.palettes.len() < count {
             self.palettes.resize_with(count, Vec::new);

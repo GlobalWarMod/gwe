@@ -147,6 +147,7 @@ impl LuaHost {
             })
             .map_err(|error| ScriptError::native(format!("failed to spawn Lua thread: {error}")))?;
         let vm_thread = handle.thread().id();
+        let _z = gwe_profiler::zone!("script/wait_init");
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 id,
@@ -214,6 +215,7 @@ impl LuaHost {
         self.commands
             .send(build(reply_tx))
             .map_err(|_| ScriptError::closed("VM thread is gone"))?;
+        let _z = gwe_profiler::zone!("script/wait_reply");
         reply_rx
             .recv()
             .map_err(|_| ScriptError::closed("VM thread exited before replying"))?
@@ -501,6 +503,7 @@ fn vm_main(
     events: Receiver<EventBatch>,
     ready: SyncSender<ScriptResult<()>>,
 ) {
+    let init = gwe_profiler::zone!("worker/lua/init");
     let mut runtime = match VmRuntime::new(config, id, capabilities, fs, events) {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -508,8 +511,10 @@ fn vm_main(
             return;
         }
     };
+    drop(init);
     let _ = ready.send(Ok(()));
     while let Ok(command) = commands.recv() {
+        let _z = gwe_profiler::zone!("worker/lua/command");
         match command {
             Command::Shutdown { reply } => {
                 let _ = reply.send(Ok(()));
@@ -973,6 +978,7 @@ impl VmRuntime {
     }
 
     fn op_eval(&mut self, source: &str) -> ScriptResult<ScriptValue> {
+        let _z = gwe_profiler::tracy_zone!("worker/lua/eval");
         *self.active_module.borrow_mut() = None;
         let result = self.lua.load(source).set_name("eval").eval::<Value>();
         self.collect_sub_ops();
@@ -981,6 +987,7 @@ impl VmRuntime {
     }
 
     fn op_load_module(&mut self, name: &str, source: &str) -> ScriptResult<()> {
+        let _z = gwe_profiler::tracy_zone!("worker/lua/load_module");
         validate_module_name(name)?;
         if self.modules.contains_key(name) {
             return Err(ScriptError::native(format!(
@@ -1196,6 +1203,7 @@ impl VmRuntime {
     }
 
     fn op_call(&mut self, function: &str, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+        let _z = gwe_profiler::tracy_zone!("worker/lua/call");
         let (func, module) = self.resolve_function(function)?;
         let mut lua_args = Vec::with_capacity(args.len());
         for arg in args {
@@ -1229,6 +1237,7 @@ impl VmRuntime {
     }
 
     fn op_drain(&mut self, budget: &DrainBudget) -> ScriptResult<DrainStats> {
+        let _z = gwe_profiler::tracy_zone!("worker/lua/drain");
         let started = Instant::now();
         let mut stats = DrainStats::default();
         'outer: loop {

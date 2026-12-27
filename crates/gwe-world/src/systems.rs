@@ -45,9 +45,10 @@ pub fn integrate_movement(dt: Res<FixedDelta>, mut query: Query<(&mut Position, 
         drop(iter);
         query
             .par_iter_mut()
-            .for_each(move |(mut position, velocity)| {
-                position.0 += velocity.0 * step;
-            });
+            .for_each_init(
+                || gwe_profiler::tracy_zone!("worker/ecs/integrate"),
+                move |_, (mut position, velocity)| position.0 += velocity.0 * step,
+            );
     }
 }
 
@@ -81,9 +82,10 @@ pub fn ai_step(config: Res<AiConfig>, mut query: Query<(&Position, &Goal, &mut A
         drop(iter);
         query
             .par_iter_mut()
-            .for_each(move |(position, goal, mut agent)| {
-                step(position, goal, &mut agent);
-            });
+            .for_each_init(
+                || gwe_profiler::tracy_zone!("worker/ecs/ai"),
+                move |_, (position, goal, mut agent)| step(position, goal, &mut agent),
+            );
     }
 }
 
@@ -107,9 +109,10 @@ pub fn regenerate_health(
         }
     } else {
         drop(iter);
-        query.par_iter_mut().for_each(move |mut agent| {
-            step(&mut agent);
-        });
+        query.par_iter_mut().for_each_init(
+            || gwe_profiler::tracy_zone!("worker/ecs/regen"),
+            move |_, mut agent| step(&mut agent),
+        );
     }
 }
 

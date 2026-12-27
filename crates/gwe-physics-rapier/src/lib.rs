@@ -1684,20 +1684,26 @@ impl RapierPhysicsWorld {
         // batch iff its epoch stamp matches, and `pos` maps it to its request. A stamped
         // slot without a live entry (a removed character) has no computed move and is
         // reported as failed in 2b.
+        let entries = gwe_profiler::zone!("phys/batch/apply_entries");
         characters
             .par_iter_mut()
             .enumerate()
-            .for_each(|(idx, slot)| {
-                if seen.get(idx) != Some(&epoch) {
-                    return;
-                }
-                let (Some(entry), Some(move_computed)) =
-                    (slot.as_mut(), moves[pos[idx] as usize].as_ref())
-                else {
-                    return;
-                };
-                entry.apply(move_computed);
-            });
+            .for_each_init(
+                || gwe_profiler::tracy_zone!(rayon, "worker/phys/apply_entries"),
+                |_, (idx, slot)| {
+                    if seen.get(idx) != Some(&epoch) {
+                        return;
+                    }
+                    let (Some(entry), Some(move_computed)) =
+                        (slot.as_mut(), moves[pos[idx] as usize].as_ref())
+                    else {
+                        return;
+                    };
+                    entry.apply(move_computed);
+                },
+            );
+        drop(entries);
+        let _bodies = gwe_profiler::zone!("phys/batch/apply_bodies");
         // 2b) Kinematic bodies and outcomes, in request order and in one pass: the body pass
         // has to stay sequential (`RigidBodySet` is not splittable), and building the
         // outcome vector in the same loop keeps `moves` and `outcomes` to one sequential
@@ -2189,6 +2195,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         // A character may appear at most once: the moves are resolved against one snapshot
         // of the world and applied afterwards. `CharacterId`s are dense, so the duplicate
         // check is an O(1) epoch stamp per slot instead of a hash set.
+        let validate = gwe_profiler::zone!("phys/batch/validate");
         if n > 1 {
             self.batch_epoch = self.batch_epoch.wrapping_add(1);
             if self.batch_epoch == 0 {
@@ -2224,6 +2231,8 @@ impl PhysicsWorld for RapierPhysicsWorld {
             }
         }
 
+        drop(validate);
+        let compute_batch = gwe_profiler::zone!("phys/batch/compute");
         // 1) Resolve every move against the read-only world (parallel when enabled). The
         // character entries stay in their dense slots and the resolved moves land in a
         // reusable scratch buffer: no detach/re-attach hashing and no per-tick allocation
@@ -2264,7 +2273,10 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 computed
                     .par_iter_mut()
                     .zip(requests.par_iter())
-                    .for_each(|(slot, req)| compute(slot, req));
+                    .for_each_init(
+                        || gwe_profiler::tracy_zone!(rayon, "worker/phys/compute"),
+                        |_, (slot, req)| compute(slot, req),
+                    );
             }
             #[cfg(not(feature = "parallel"))]
             {
@@ -2275,6 +2287,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
             }
         }
 
+        drop(compute_batch);
         // 2) Apply the resolved moves: update each character entry in place and advance its
         // kinematic query body. A character appears at most once in a batch (checked above),
         // so every request owns its slot: `characters`, `batch_computed` and `bodies` are
@@ -2286,6 +2299,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
             return Ok(self.apply_moves_parallel(requests, dt));
         }
 
+        let _apply = gwe_profiler::zone!("phys/batch/apply_serial");
         // Sequential path: small batches, or builds without the `parallel` feature.
         let Self {
             characters,

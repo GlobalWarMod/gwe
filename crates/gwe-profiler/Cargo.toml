@@ -20,4 +20,5 @@ default = []
 tracy = ["dep:tracy-client"]
 
 [dev-dependencies]
+rayon = "1.12"
 serde_json = "1"

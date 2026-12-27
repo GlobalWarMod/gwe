@@ -270,6 +270,7 @@ impl AudioApp {
         player: Option<PlayerState>,
         sim_shots: Option<u64>,
     ) {
+        let _z = gwe_profiler::zone!("audio/frame");
         let player = player.map(|mut p| {
             if paused {
                 p.velocity = [0.0; 3];

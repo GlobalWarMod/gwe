@@ -1000,6 +1000,7 @@ impl SlotIo {
         encoded: EncodedSlot,
         wait: WaitMode,
     ) -> Result<JobId, SubmitError> {
+        let _z = gwe_profiler::zone!("save/enqueue");
         let bytes = encoded.bytes.len() as u64;
         let slot = encoded.slot.clone();
         let thread = std::thread::current().id();
@@ -1146,6 +1147,7 @@ impl SlotIo {
     /// (a completion sink must not block on the queue; the outcome of the job
     /// it is notified about is already published, so the call returns it).
     pub fn wait(&self, id: JobId) -> Option<JobOutcome> {
+        let _z = gwe_profiler::zone!("save/wait_job");
         let mut state = lock(&self.inner.state);
         loop {
             if let Some(outcome) = state.outcomes.get(&id) {
@@ -1173,6 +1175,7 @@ impl SlotIo {
     /// Called from the IO thread the wait is refused and the current stats are
     /// returned (a completion sink must not wait for the queue tail).
     pub fn flush(&self) -> IoStats {
+        let _z = gwe_profiler::zone!("save/flush");
         let mut state = lock(&self.inner.state);
         if state.on_worker() {
             state.stats.reentrant_calls += 1;
@@ -1262,6 +1265,7 @@ impl SlotIo {
         rev: u64,
         timeout: Duration,
     ) -> Result<SlotSettle, WaitSlotError> {
+        let _z = gwe_profiler::zone!("save/wait_revision");
         if rev == 0 {
             return Ok(SlotSettle::none(slot, 0));
         }
@@ -1481,6 +1485,7 @@ fn worker_main(inner: &Arc<Inner>) {
 }
 
 fn process_op(inner: &Arc<Inner>, op: QueuedOp) {
+    let _z = gwe_profiler::zone!("worker/save/operation");
     let meta = op.running();
     let started = Instant::now();
     let queue_wait_ms = started
@@ -1524,6 +1529,11 @@ fn slot_path(inner: &Inner, slot: &str) -> String {
 }
 
 fn run_op(inner: &Inner, op: &QueuedOp, hooks: &IoHooks) -> OpResult {
+    let _z = gwe_profiler::zone!("worker/save/io");
+    let _kind = match op {
+        QueuedOp::Write(_) => gwe_profiler::tracy_zone!("save/write"),
+        QueuedOp::Delete(_) => gwe_profiler::tracy_zone!("save/delete"),
+    };
     if !hooks.write_delay.is_zero() {
         std::thread::sleep(hooks.write_delay);
     }

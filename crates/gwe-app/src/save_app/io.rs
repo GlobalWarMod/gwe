@@ -112,6 +112,7 @@ pub(super) fn prepare_save(
     let sections: Vec<String> = file.sections().iter().map(|s| s.name.clone()).collect();
     let manager = store.slot_manager();
     let t_encode = Instant::now();
+    let _z = gwe_profiler::zone!("save/encode");
     let encoded = manager
         .encode_for_slot(slot, &file)
         .map_err(|e| format!("encode save: {e}"))?;
@@ -231,6 +232,7 @@ pub fn submit_save(
     inputs: &SaveInputs<'_>,
     kind: SaveKind,
 ) -> Result<SaveJob, SubmitSaveError> {
+    let _z = gwe_profiler::zone!("save/submit");
     // Plan 62 Q2: an autosave never waits for queue space, so when the writer
     // is already out of byte budget there is no point in building (and
     // holding) a full snapshot only to reject it.

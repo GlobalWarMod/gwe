@@ -744,6 +744,7 @@ impl BrainSet {
                 break;
             }
             items.clear();
+            let fill = gwe_profiler::tracy_zone!("ai/admit");
             // Fill one chunk inside the count budget. Inspected dirty agents
             // consume a unit whether they yield a goal or not, so an empty or
             // invalid request gives the following candidate a chance. Under a
@@ -799,6 +800,7 @@ impl BrainSet {
                 });
                 self.plan_last_tick[slot] = tick;
             }
+            drop(fill);
             if items.is_empty() {
                 // The chunk inspected only empty/invalid requests. That is
                 // still one bounded chunk of work for the deadline check.
@@ -819,6 +821,7 @@ impl BrainSet {
             report.batch.failed += output.stats.failed;
             report.batch.total_expansions += output.stats.total_expansions;
             report.batch.elapsed_ns += output.stats.elapsed_ns;
+            let _apply = gwe_profiler::tracy_zone!("ai/apply_plans");
             for result in output.results {
                 let i = result.id as usize;
                 let brain = &mut self.brains[i];

@@ -189,6 +189,7 @@ impl SimRuntime {
     /// the clock already consumed the time (a cancelled step is reported as
     /// simulated, never silently replayed).
     pub fn schedule_frame(&mut self, raw_dt: f32, paused: bool) -> FrameSchedule {
+        let _z = gwe_profiler::zone!("sim/schedule");
         // `ticks` is the single tick counter: a tick executed outside the
         // schedule (`tick_once` by a deterministic one-tick driver, a save
         // restore) is reflected in the schedule numbering; the remainder of the
@@ -204,7 +205,12 @@ impl SimRuntime {
     /// many ran. Tick `k` is the `k`-th tick of the world: one `WorldSim::tick`
     /// each, numbered `plan.first_tick ..= plan.last_tick`.
     pub fn run_schedule(&mut self, plan: &FrameSchedule) -> usize {
+        let _z = gwe_profiler::zone!("sim/run_schedule");
+        gwe_profiler::plot("sim/steps_per_frame", plan.steps as f64);
+        gwe_profiler::plot("sim/dropped_steps", plan.dropped_steps as f64);
+        gwe_profiler::plot("sim/lost_ms", plan.lost_time() * 1000.0);
         let steps = plan.steps as usize;
+        gwe_profiler::plot("sim/held", u8::from(plan.held) as f64);
         for _ in 0..steps {
             self.tick_once();
         }

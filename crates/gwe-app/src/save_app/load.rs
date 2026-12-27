@@ -236,6 +236,7 @@ pub fn load_slot(
 ) -> Result<LoadSummary, String> {
     // Plan 53 N1: refuse before touching the world/file while a network session is active.
     check_local_load_allowed()?;
+    let _z = gwe_profiler::zone!("save/load");
     validate_slot_name(slot).map_err(|e| format!("bad slot name '{slot}': {e}"))?;
     let started = Instant::now();
     let raw = read_slot_version(store, slot)?;

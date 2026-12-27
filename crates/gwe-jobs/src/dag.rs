@@ -276,6 +276,7 @@ impl TaskGraph {
                     let zone = self.nodes[index].zone;
                     let results = &results;
                     scope.spawn(move |_| {
+                        let _task = gwe_profiler::tracy_zone!(rayon, "worker/jobs/dag");
                         let result = execute_task(func, zone);
                         results
                             .lock()

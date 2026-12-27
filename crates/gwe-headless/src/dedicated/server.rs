@@ -471,6 +471,7 @@ impl DedicatedServer {
     /// apply queued intents against the world, pump the Lua network bridge, step `WorldSim`
     /// and publish replication snapshots. Mirrors the application headless loop order.
     pub fn tick_once(&mut self) {
+        let _z = gwe_profiler::zone!("server/tick");
         let tick_started = Instant::now();
         let poll_started = Instant::now();
         self.session.poll();
@@ -518,9 +519,11 @@ impl DedicatedServer {
         while !stop.load(Ordering::Relaxed) && (self.frames == 0 || self.ticks < self.frames) {
             let now = Instant::now();
             if now < next {
+                let _z = gwe_profiler::tracy_zone!("server/wait");
                 std::thread::sleep(next - now);
             }
             self.tick_once();
+            gwe_profiler::frame_mark!();
             next += frame;
             let after = Instant::now();
             if next < after {

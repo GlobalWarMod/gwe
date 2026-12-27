@@ -100,6 +100,7 @@ impl NullAudioEngine {
                 let mut scratch = vec![0.0f32; quantum_frames * channels as usize];
                 let mut next_tick = Instant::now();
                 loop {
+                    let work = gwe_profiler::tracy_zone!("worker/audio/null");
                     let started = Instant::now();
                     while let Ok(command) = cmd_rx.try_recv() {
                         bank.apply(command);
@@ -109,6 +110,7 @@ impl NullAudioEngine {
                         let _ = ev_tx.send(event);
                     }
                     stats_thread.record(quantum_frames, started.elapsed(), buffer_duration);
+                    drop(work);
                     if shutdown_thread.load(Ordering::Relaxed) {
                         break;
                     }

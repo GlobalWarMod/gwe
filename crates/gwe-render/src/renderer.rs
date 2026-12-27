@@ -1628,6 +1628,7 @@ impl Renderer {
     /// Creates all shared resources, pipelines, per-view targets and per-view
     /// object uniform buffers.
     pub fn new(device: Arc<dyn Device>, config: RendererConfig) -> Result<Self, RhiError> {
+        let _z = gwe_profiler::zone!("render/init");
         crate::shader_cache::reset_stats();
         // Backend pipeline cache: feed the persisted blob (if any) before any
         // pipeline is created so the driver can reuse compiled PSOs. The PSO
@@ -3915,9 +3916,11 @@ impl Renderer {
         // passes shift the Scene/Composite/Ui marks by the cascade count.
         let present_mark_base = views.len() as u32 * GPU_SLOTS_PER_VIEW;
         let max_marks = present_mark_base + GPU_PRESENT_SLOTS;
-        // GPU timestamps exist only in metrics modes: in `Off` no timers are
-        // created at all and no mark is written.
-        let gpu_timers = if gwe_profiler::mode().collects_metrics() {
+        // A live Tracy session also needs timestamps in Tracy-only mode.
+        let profile = gwe_profiler::mode();
+        let gpu_timers = if profile.collects_metrics()
+            || (profile.emits_tracy() && gwe_profiler::tracy_running())
+        {
             match device.create_gpu_timers(max_marks) {
                 Ok(Some(t)) => {
                     log::info!("renderer: GPU timestamps enabled ({max_marks} marks)");
@@ -7972,6 +7975,7 @@ impl Renderer {
         let _zframe = gwe_profiler::zone!("render/frame");
         let frame_start = Instant::now();
         let frame_index = self.frame_index;
+        let prepare = gwe_profiler::zone!("render/prepare");
         self.maybe_persist_pipeline_cache();
         self.frame_index += 1;
         // Test-scene selection + per-frame counters (plan 52 §4.2).
@@ -8016,16 +8020,21 @@ impl Renderer {
         // allocates nothing for the per-view encode results.
         let mut results = std::mem::take(&mut self.scratch_results);
         results.clear();
+        drop(prepare);
         if self.parallel_encode
             && active.len() > 1
             && self.last_draw_hint >= PARALLEL_ENCODE_MIN_DRAW_CALLS
         {
             use rayon::prelude::*;
             let me: &Renderer = self;
+            let _z = gwe_profiler::zone!("render/parallel_views");
             let mut run = || {
                 active
                     .par_iter()
-                    .map(|&vi| me.encode_view(vi))
+                    .map(|&vi| {
+                        let _task = gwe_profiler::tracy_zone!(rayon, "worker/render/view");
+                        me.encode_view(vi)
+                    })
                     .collect_into_vec(&mut results);
             };
             match &self.encode_pool {
@@ -8033,6 +8042,7 @@ impl Renderer {
                 None => run(),
             }
         } else {
+            let _z = gwe_profiler::zone!("render/serial_views");
             for &vi in &active {
                 results.push(self.encode_view(vi));
             }
@@ -8041,6 +8051,7 @@ impl Renderer {
         // Per-view command buffers indexed by view index: they are pushed
         // into `commands` in `view_submit_order` below (secondary views
         // before Primary), not in the encode/active order.
+        let gather = gwe_profiler::zone!("render/gather_commands");
         let mut pending: Vec<Option<gwe_rhi::FinishedCommands>> =
             (0..self.views.len()).map(|_| None).collect();
         let mut view_stats: Vec<ViewFrameStat> = Vec::with_capacity(self.views.len());
@@ -8180,6 +8191,7 @@ impl Renderer {
             log::debug!("present encode {:.3} ms", p_start.elapsed().as_secs_f64() * 1000.0);
         }
 
+        drop(gather);
         let submit_start = Instant::now();
         {
             let _zsubmit = gwe_profiler::zone!("render/submit");
@@ -9336,48 +9348,59 @@ impl Renderer {
                     view_index: vi,
                     cascade,
                 } => {
+                    let _z = gwe_profiler::tracy_zone!("render/pass/shadow");
                     let (vi, cascade) = (*vi, *cascade as usize);
                     encoder.begin_render_pass(&desc, &mut |pe| {
                         self.record_shadow(pe, vi, cascade)
                     });
                 }
                 ViewPass::Scene { view_index: vi } => {
+                    let _z = gwe_profiler::tracy_zone!("render/pass/scene");
                     let vi = *vi;
                     encoder.begin_render_pass(&desc, &mut |pe| self.record_scene(pe, vi));
                 }
                 ViewPass::GBuffer { view_index: vi } => {
+                    let _z = gwe_profiler::tracy_zone!("render/pass/gbuffer");
                     let vi = *vi;
                     encoder.begin_render_pass(&desc, &mut |pe| self.record_gbuffer(pe, vi));
                 }
                 ViewPass::Lighting { view_index: vi } => {
+                    let _z = gwe_profiler::tracy_zone!("render/pass/lighting");
                     let vi = *vi;
                     encoder.begin_render_pass(&desc, &mut |pe| self.record_lighting(pe, vi));
                 }
                 ViewPass::Sky { view_index: vi } => {
+                    let _z = gwe_profiler::tracy_zone!("render/pass/sky");
                     let vi = *vi;
                     encoder.begin_render_pass(&desc, &mut |pe| self.record_sky(pe, vi));
                 }
                 ViewPass::Transparent { view_index: vi } => {
+                    let _z = gwe_profiler::tracy_zone!("render/pass/transparent");
                     let vi = *vi;
                     encoder.begin_render_pass(&desc, &mut |pe| self.record_transparent(pe, vi));
                 }
                 ViewPass::WaterDepth { view_index: vi } => {
+                    let _z = gwe_profiler::tracy_zone!("render/pass/water_depth");
                     let vi = *vi;
                     encoder.begin_render_pass(&desc, &mut |pe| self.record_water_depth(pe, vi));
                 }
                 ViewPass::Water { view_index: vi } => {
+                    let _z = gwe_profiler::tracy_zone!("render/pass/water");
                     let vi = *vi;
                     encoder.begin_render_pass(&desc, &mut |pe| self.record_water(pe, vi));
                 }
                 ViewPass::Composite { format } => {
+                    let _z = gwe_profiler::tracy_zone!("render/pass/composite");
                     let format = *format;
                     encoder.begin_render_pass(&desc, &mut |pe| self.record_insert_quads(pe, format));
                 }
                 ViewPass::Present { format } => {
+                    let _z = gwe_profiler::tracy_zone!("render/pass/present");
                     let format = *format;
                     encoder.begin_render_pass(&desc, &mut |pe| self.record_present(pe, format));
                 }
                 ViewPass::Ui { format: _ } => {
+                    let _z = gwe_profiler::tracy_zone!("render/pass/ui");
                     encoder.begin_render_pass(&desc, &mut |pe| self.record_ui(pe));
                 }
             }

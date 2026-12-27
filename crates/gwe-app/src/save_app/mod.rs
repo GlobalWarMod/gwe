@@ -320,6 +320,7 @@ pub fn build_save_file(
     slot: &str,
     inputs: &SaveInputs<'_>,
 ) -> Result<(SaveFile, usize), String> {
+    let _z = gwe_profiler::zone!("save/build");
     validate_slot_name(slot).map_err(|e| format!("bad slot name '{slot}': {e}"))?;
     let identity = store.identity()?;
     let (tick, hz) = match inputs.sim {
