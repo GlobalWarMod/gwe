@@ -328,8 +328,17 @@ pub fn save_mandatory_and_wait(
     // host does not print it twice (other events stay queued for the host).
     let _ = store.take_save_event(job.id);
     // Finish anything else that was queued (e.g. a pending autosave) so the
-    // process never exits with an unwritten background job.
-    store.flush_saves();
+    // Finish anything else that was queued (e.g. a pending autosave) with a
+    // bounded wait so the process exits complete but never hangs on a stuck
+    // disk (plan 90 L1).
+    let (_, pending) = store
+        .flush_saves_bounded(std::time::Duration::from_millis(super::EXIT_FLUSH_TIMEOUT_MS));
+    if !pending.is_empty() {
+        log::warn!(
+            "exit save: pending background write(s) still open after the bounded wait: {}",
+            pending.join(", ")
+        );
+    }
     Ok(report)
 }
 

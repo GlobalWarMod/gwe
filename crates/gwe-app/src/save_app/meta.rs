@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use gwe_core::SharedCVars;
 use gwe_lua_api::LuaApi;
@@ -312,6 +312,32 @@ impl SaveStore {
         match &self.io {
             Some(io) => io.flush(),
             None => IoStats::default(),
+        }
+    }
+
+    /// Waits (bounded by `timeout`) until every pending background write /
+    /// delete is finished (plan 90 L1): the process never hangs on a stuck
+    /// disk; writes still pending when the bound expires are returned by slot
+    /// name together with the final counters.
+    pub fn flush_saves_bounded(&mut self, timeout: Duration) -> (IoStats, Vec<String>) {
+        let Some(io) = self.io.as_ref() else {
+            return (IoStats::default(), Vec::new());
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            let pending = io.pending_slots();
+            if pending.is_empty() {
+                return (io.stats(), Vec::new());
+            }
+            for slot in &pending {
+                let now = Instant::now();
+                if now >= deadline {
+                    return (io.stats(), io.pending_slots());
+                }
+                if io.wait_slot(slot, deadline - now).is_err() {
+                    return (io.stats(), io.pending_slots());
+                }
+            }
         }
     }
 
