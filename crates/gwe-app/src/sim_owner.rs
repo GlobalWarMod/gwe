@@ -1,4 +1,4 @@
-//! MT6 B. The local world has one owner. Only immutable poses and bounded
+//! MT6. The local world has one owner. Only immutable poses and bounded
 //! input / presentation messages cross the window boundary. No graphics,
 //! Lua, save store, audio device or window handles enter the simulation.
 use crate::{
@@ -476,24 +476,6 @@ pub(super) struct Owner {
 }
 
 impl Owner {
-    pub fn requested(local: bool) -> bool {
-        match std::env::var("GWE_MT_OWNER").as_deref() {
-            Ok("thread") if local => {
-                println!("mt6: local threaded owner requested");
-                true
-            }
-            Ok("thread") => {
-                println!("mt6: using window owner (requires local --sim without networking)");
-                false
-            }
-            Ok("window") | Err(std::env::VarError::NotPresent) => false,
-            _ => {
-                log::warn!("invalid GWE_MT_OWNER (window, thread), using window");
-                false
-            }
-        }
-    }
-
     fn spawn(world: Box<World>, input: Input) -> Result<Self, String> {
         let frame = world.frame(None, None);
         let look = world.player.as_ref().map(|p| p.controller.clone());

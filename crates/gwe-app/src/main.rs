@@ -5109,7 +5109,8 @@ fn run_windowed(
                         frame_stats.timeline = mt_timeline::Timeline::from_env();
                         frame_stats.timeline.reset_world(epoch);
                         Ok(WindowedState {
-                            threaded: sim_owner::Owner::requested(sim.is_some() && net.is_none()),
+                            // The network session still owns its synchronous tick loop.
+                            threaded: sim.is_some() && net.is_none(),
                             owner: None,
                             owner_tail: None,
                             world: world_id,
