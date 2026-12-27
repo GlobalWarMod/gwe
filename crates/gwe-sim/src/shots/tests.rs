@@ -736,3 +736,141 @@ fn microbench_shots_per_tick() {
     assert_eq!(sim.shots().bullet_count(), SHOT_BULLET_POOL);
     assert!(st.bullets_evicted > 0);
 }
+
+/// Plan 98 E1: the combat path publishes the same confirmed fact pair as the
+/// bullet paths — `ShotFired` with its real FX seed and remaining magazine,
+/// then `BulletImpact` with a real bullet id — and touches only the event
+/// queue, the bullet pool and the id counter.
+#[test]
+fn combat_shot_emits_shot_fired_and_bullet_impact_pair() {
+    let mut m = ShotManager::new(60);
+    let origin = [1.0, 1.5, -2.0];
+    let dir = [0.0, 0.0, -1.0];
+    let end = [1.0, 1.5, -31.0];
+    assert!(m.push_combat_shot(
+        11,
+        3,
+        origin,
+        dir,
+        0xABCD,
+        29,
+        BulletKind::ActorHit,
+        end,
+        Some(4),
+    ));
+    let ev = m.events().to_vec();
+    assert_eq!(ev.len(), 2, "one fact pair per shot: {ev:?}");
+    assert_eq!(
+        ev[0],
+        ShotEvent::ShotFired {
+            tick: 11,
+            shooter: 3,
+            actor: Some(3),
+            origin,
+            direction: dir,
+            seed: 0xABCD,
+            ammo: 29,
+        }
+    );
+    assert_eq!(
+        ev[1],
+        ShotEvent::BulletImpact {
+            tick: 11,
+            shooter: 3,
+            bullet: 1,
+            kind: BulletKind::ActorHit,
+            point: end,
+            target: Some(4),
+        }
+    );
+    assert_eq!(m.bullet_count(), 1);
+    let rec = m.latest_bullet().expect("bullet record");
+    assert_eq!(rec.id, 1);
+    assert_eq!(rec.tick, 11);
+    assert_eq!(rec.seed, 0xABCD);
+    assert_eq!(rec.kind, BulletKind::ActorHit);
+    assert_eq!(rec.target, Some(4));
+    // Only the event queue, the pool and the id counter moved.
+    assert_eq!(m.stats.shots, 0);
+    assert_eq!(m.stats.commands, 0);
+    assert_eq!(m.stats.events_dropped, 0);
+    assert!(!m.dirty());
+    // A second shot allocates the next bullet id.
+    assert!(m.push_combat_shot(
+        12,
+        3,
+        origin,
+        dir,
+        0xABCD,
+        28,
+        BulletKind::Miss,
+        end,
+        None,
+    ));
+    assert_eq!(m.events().len(), 4);
+    assert!(matches!(
+        m.events()[3],
+        ShotEvent::BulletImpact { bullet: 2, .. }
+    ));
+}
+
+/// Plan 98 A/1: the bounded event queue refuses overflow explicitly (returns
+/// `false` and counts the dropped event), a combat fact pair is refused
+/// atomically without consuming a bullet id, and draining hands every event
+/// over exactly once.
+#[test]
+fn event_queue_refuses_explicitly_and_drains_once() {
+    let mut m = ShotManager::new(60);
+    for i in 0..SHOT_EVENT_CAP {
+        let ev = ShotEvent::DryFire {
+            tick: i as u64,
+            shooter: 0,
+            actor: None,
+        };
+        assert!(m.push_event(ev), "event {i} fits");
+    }
+    assert_eq!(m.events().len(), SHOT_EVENT_CAP);
+    assert_eq!(m.stats.events_dropped, 0);
+    assert!(!m.push_event(ShotEvent::DryFire {
+        tick: 1,
+        shooter: 0,
+        actor: None
+    }));
+    assert_eq!(m.stats.events_dropped, 1);
+    // Full queue: the whole combat fact pair is refused, no bullet id spent.
+    assert!(!m.push_combat_shot(
+        1,
+        0,
+        [0.0; 3],
+        [0.0, 0.0, -1.0],
+        7,
+        29,
+        BulletKind::Miss,
+        [0.0, 0.0, -1.0],
+        None,
+    ));
+    assert_eq!(m.stats.events_dropped, 3);
+    assert_eq!(m.bullet_count(), 0);
+    assert_eq!(m.events().len(), SHOT_EVENT_CAP);
+
+    let mut drained = Vec::new();
+    for _ in 0..2 {
+        for &ev in m.events() {
+            drained.push(ev);
+        }
+        m.clear_events();
+        m.clear_events();
+    }
+    assert_eq!(drained.len(), SHOT_EVENT_CAP, "each fact exactly once");
+    for (i, ev) in drained.iter().enumerate() {
+        assert_eq!(
+            *ev,
+            ShotEvent::DryFire {
+                tick: i as u64,
+                shooter: 0,
+                actor: None,
+            }
+        );
+    }
+    assert!(m.events().is_empty());
+}

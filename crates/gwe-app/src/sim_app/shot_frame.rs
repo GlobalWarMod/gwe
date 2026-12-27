@@ -131,10 +131,21 @@ mod tests {
             assert!(stats.shots > 0);
             assert_eq!(stats.events_dropped, 0);
             assert_eq!(delivered, if enabled { stats.shots } else { 0 });
+            // Plan 98 E1: the drain accounting is identical with and without a
+            // sound consumer — every ShotFired and BulletImpact fact is drained
+            // exactly once, none lost or duplicated.
+            let drained = rt.shot_drain_counts();
+            assert_eq!(drained.1, stats.shots, "one ShotFired per shot");
+            assert_eq!(drained.2, stats.shots, "one BulletImpact per shot");
+            assert!(drained.0 >= drained.1 + drained.2);
             stats.phase_ns_sum = 0;
-            stats
+            (stats, drained)
         };
-        assert_eq!(run(true), run(false));
+        let (sound, sound_drained) = run(true);
+        let (silent, silent_drained) = run(false);
+        assert_eq!(silent, sound);
+        assert_eq!(silent_drained, sound_drained);
+        assert_eq!(sound_drained.1, sound.shots);
     }
 
     #[test]
