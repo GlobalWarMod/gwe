@@ -72,14 +72,100 @@ diff (A vs B):
 gwe-asset-dump --root D:/Games/GlobalWarRust --level factory --samples 8
 ```
 
-Опции (`crates/gwe-tools/src/main.rs:30-36`): `--root <path>` (обязателен: каталог с `gamedata/`
+Опции (`crates/gwe-tools/src/main.rs:37-43`): `--root <path>` (обязателен: каталог с `gamedata/`
 или сам `gamedata`), `--level <name>` (по умолчанию `factory`), `--samples N` (сколько
-подробных образцов OGF/DDS печатать, по умолчанию 8), `--help`. Открывает корень через
+подробных образцов OGF/DDS печатать, по умолчанию 8), `--strict` (строгий режим проверки, см.
+ниже), `--help`. Открывает корень через
 `AssetRoot` и сообщает, что извлекают читатели: LTX-документы, контейнеры уровня (`level.geom`,
 `level`, `level.cform`, `level.ai`, `level.game`, `level.spawn`, `all.spawn`), модели OGF,
 motion-файлы OMF, текстуры DDS и описания THM; плюс сводка `MaterialResolver`/`LevelTextures`.
 Полезен, чтобы проверить, читается ли конкретный файл/формат и нет ли диагностик парсера.
-Без GPU.
+Без GPU. Информационный режим всегда возвращает код 0 и печатает не более 40 сообщений
+(`Errors`); успех/неуспех поставки он не определяет — для этого есть строгий режим.
+
+### Строгий режим `gwe-asset-dump --strict` (план 81, V1 + скелет V2 отчёта)
+
+```bash
+gwe-asset-dump --strict --root D:/Games/GlobalWarRust --level factory --json --samples 5
+```
+
+Код в `crates/gwe-tools/src/asset_dump/` (`model.rs` — модель диагностик и эталон,
+`scan.rs` — обход теми же читателями `gwe-assets`/`gwe-assets-xray`, `report.rs` — CLI,
+текстовый и JSON отчёты, коды возврата). Информационный режим не меняется; строгий — отдельный
+путь по флагу `--strict`.
+
+| Опция | Смысл |
+|---|---|
+| `--strict` | строгая проверка вместо информационного дампа |
+| `--root <path>` | корень ресурсов (каталог с `gamedata/` или сам `gamedata`) |
+| `--level <name>` | карта под `levels/` (по умолчанию `factory`); отсутствие каталога — отказ `level.not_found` (код 1) |
+| `--samples N\|all` | сколько примеров диагностик печатать (`0` — ни одного, `all` — все уникальные; по умолчанию 5). Влияет только на вывод: счётчики и JSON-список диагностик от выборки не зависят |
+| `--json` | машинно-читаемый отчёт (JSON) в stdout вместо текста |
+| `--profile <id>` | идентификатор профиля в манифесте и в сопоставлении с эталоном (по умолчанию `gw-default`) |
+| `--baseline <file>` | файл эталона/исключений (TSV, см. ниже) |
+| `--require kind:stage` | добавить обязательный этап (повторяемый), например `--require omf:parsed`; по умолчанию обязательны `level:parsed`, `ogf:parsed`, `dds:parsed` |
+| `--help` | справка (код 0) |
+
+**Единица учёта.** Пара `(ресурс, этап, вложенный ID, код причины)`. Один отказ на такую
+четвёрку; повтор того же отказа только увеличивает `occurrences` и не создаёт вторую
+диагностику. Вложенный ID — узел/чанк/движение/ссылка: `chunk:0x1234`, `motion[3]:run`,
+имя текстуры, путь include; у файловых отказов пустой. Этапы (`stage`): `discovered`,
+`read`, `parsed`, `references`, `prepared`, `values`. Тяжесть: `error` (обязательный отказ,
+влияет на вердикт) и `warning` (отклонение, вердикт не меняет).
+
+**Статусы этапа и итог файла.** У файла на каждом этапе один статус (берётся самый тяжёлый):
+`passed` → `not_checked` → `absent_profile` → `replaced` → `partial` → `skipped_limit` →
+`unsupported` → `failed`. Итог файла — самый тяжёлый статус по его этапам; диагностики хранятся
+отдельно. «Пропуск обязательного этапа» (`partial`, `skipped_limit`, `absent_profile`,
+`not_checked` на этапе из `required_stages`) даёт ошибку `stage.not_passed`; `unsupported`
+(читатель не поддерживает формат) и `failed` (уже со своей диагностикой) — нет.
+
+**Что именно проверяется (скелет V2, без полного обхода карт):** `configs/**/*.ltx`
+(чтение, разбор, `#include`; `missing_includes` — ошибка `config.missing_include`);
+`levels/<level>/level.geom|level|level.geomx|level.cform|level.ai|level.game|level.spawn`
+(отсутствующий файл — `absent_profile`; `level.geomx` — только контейнер чанков, хвост — ошибка
+`level.geomx_tail_error`; `level.ai` — только заголовок, чтение префикса `partial`; ссылки на
+текстуры и лайтмапы — `mat.texture_missing` / `mat.lmap_missing`, `LevelTextures::scan`);
+`spawns/all.spawn` (префикс 256 КиБ: `read`/`parsed` = `skipped_limit`, если файл больше);
+`meshes/**/*.ogf` (разбор, `ogf.parse_warning`, `ogf.unknown_chunk` с ID `chunk:0x..`);
+`meshes/**/*.omf` (разбор; `walk_error` движения — ошибка `omf.motion_walk_error`, файл **не**
+считается разобранным успешно); `textures/**/*.dds` + `levels/<level>/**/*.dds` +
+`meshes/**/*.dds` (только заголовок: формат вне поддержки — `unsupported` на этапе `values`,
+усечённая цепочка мипов — предупреждение `dds.mip_chain_truncated`; тело DDS в строгом режиме
+не декодируется); `textures/**/*.thm` (разбор). Каждый этап `prepared`/`values`, который
+инструмент не выполнял, помечается `not_checked`.
+
+**Коды возврата:** `0` — условия профиля выполнены (нет новых ошибок); `1` — есть новый
+обязательный отказ или регрессия (ошибка, не покрытая эталоном); `2` — неверные аргументы,
+недоступный корень, ошибка чтения эталона или незавершённое обследование (ошибка листинга
+каталога `survey.list_error`, ресурс из эталона не найден в корне `survey.missing_resource`).
+`failed <= 5` больше не критерий успеха.
+
+**JSON-отчёт** (компактный, без абсолютных локальных путей, детерминированный порядок):
+`schema` (`gwe-asset-check/1`), `schema_version`, `engine_version`, `manifest` (`profile`,
+`level`, `root` — только имя каталога, `run_id` — FNV-1a 64 от версии схемы/движка, профиля,
+карты, обязательных этапов и отсортированного списка ресурсов с размерами, `samples`,
+`required_stages`, `resources`, `bytes`, `baseline`, `verdict`), `stage_table` (строки
+`kind`/`stage`/`counts` по всем восьми статусам/`total`), `files` (итоговые статусы файлов),
+`counts` (`diagnostics_unique`, `errors`, `warnings`, `occurrences`, `excused`, `new_errors`,
+`new_warnings`, `examples`), `diagnostics` (полный список уникальных: `resource`, `stage`,
+`nested`, `code`, `severity`, `message`, `occurrences`, `excused`), `baseline` (`label`,
+`entries`, `matched`, `stale`), `verdict` (`pass`/`fail`/`incomplete`), `exit_code`.
+Время выполнения в JSON не входит.
+
+**Эталон и исключения** (`--baseline`, TSV, `#` — комментарий, колонки через табуляцию):
+`profile<TAB>stage<TAB>code<TAB>resource[<TAB>заметка]`. Совпадение — только по всем
+четырём полям сразу; счётчиков «до N пропусков» нет. Диагностика с совпавшей строкой
+помечается `excused: true` и не влияет на вердикт; строка текущего профиля, которой ничего не
+соответствует, фиксируется как предупреждение `baseline.stale_entry` (исчезнувшее исключение);
+строки других профилей игнорируются. Если ресурс из строки эталона вообще не обнаружен в
+корне, обследование считается незавершённым (`survey.missing_resource`, код 2). Без эталона
+строгий режим работает от порога (любая необъяснённая ошибка — код 1).
+
+**Не входит в эту волну:** полный обход 37 карт, раздел измерений (время/память/открытия) и
+канонический манифест поставки с хешами/ожидаемыми картами (V2 целиком), ограничение
+памяти/времени и однократная обработка без удержания выборок (V3), кэш/параллельный проход
+(R1–R3). Правила чтения игровых данных не менялись.
 
 ## 3. `tools/w20_baseline.py` — воспроизводимые прогоны и A/B
 

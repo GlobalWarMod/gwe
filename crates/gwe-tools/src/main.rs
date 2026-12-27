@@ -7,6 +7,13 @@
 //! motion files, DDS textures and THM texture descriptions.
 //!
 //! Usage: `gwe-asset-dump --root <path> [--level <name>] [--samples N]`
+//!
+//! `--strict` selects the strict check (plan 81, V1/V2 skeleton) implemented
+//! in `asset_dump/`: diagnostics counted per `(resource, stage, nested id,
+//! code)`, a stage table, a delivery manifest, baseline exceptions, a JSON
+//! report and exit codes 0/1/2. The informational dump below is unchanged.
+
+mod asset_dump;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -32,6 +39,7 @@ const USAGE: &str = "usage: gwe-asset-dump --root <path> [--level <name>] [--sam
   --root <path>   game directory containing gamedata/ (or the gamedata dir itself)
   --level <name>  level directory under gamedata/levels (default: factory)
   --samples N     number of detailed OGF/DDS samples to print (default: 8)
+  --strict        strict check mode (see `gwe-asset-dump --strict --help`)
   --help          show this help
 ";
 
@@ -145,6 +153,10 @@ impl Errors {
 }
 
 fn main() -> ExitCode {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.iter().any(|a| a == "--strict" || a == "--strict=true") {
+        return asset_dump::run(&raw);
+    }
     let args = match parse_args() {
         Ok(Some(a)) => a,
         Ok(None) => {
