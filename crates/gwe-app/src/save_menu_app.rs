@@ -25,6 +25,7 @@
 
 use std::time::Instant;
 
+use gwe_save::SlotSource;
 use gwe_ui::save_menu::{
     build_save_menu, SaveMenuModel, SaveMenuNodes, SaveSlotRow, INVALID_MARK,
 };
@@ -45,10 +46,27 @@ pub const NEW_SLOT_PREFIX: &str = "save";
 pub enum SaveMenuAction {
     /// Write the current state to the slot (existing or the new-slot name).
     Save(String),
-    /// Load an existing valid slot.
+    /// Load an existing valid slot (own namespace / default resolution).
     Load(String),
-    /// Delete an existing slot (after the in-menu confirmation).
+    /// Load an inherited legacy slot from its explicit import source
+    /// (plan 70 S2).
+    LoadSource {
+        /// Slot name (display name of the legacy file).
+        slot: String,
+        /// Explicit source choice ([`SlotSource::Legacy`]).
+        source: SlotSource,
+    },
+    /// Delete an existing slot from the own namespace (after the in-menu
+    /// confirmation).
     Delete(String),
+    /// Delete from the explicitly chosen source (plan 70 S2): a legacy row
+    /// selected by the user is removed only through this explicit choice.
+    DeleteSource {
+        /// Slot name.
+        slot: String,
+        /// Explicit source choice.
+        source: SlotSource,
+    },
     /// Apply one entry to the slot list immediately.
     Refresh,
 }
@@ -80,6 +98,13 @@ pub struct SaveMenuApp {
     model: SaveMenuModel,
     /// Generated slot name of the synthetic "new save" row.
     new_slot: String,
+    /// Source of each row in `model.rows` (row 0, the synthetic new-save row,
+    /// is always `SlotSource::Own`; plan 70 S2).
+    row_sources: Vec<SlotSource>,
+    /// Source of the row awaiting delete confirmation (`confirm_delete`
+    /// carries only the slot name, so an own and a legacy row with the same
+    /// name stay distinguishable; plan 70 S2).
+    pending_delete: Option<(String, SlotSource)>,
     tree: UiTree,
     engine: LayoutEngine,
     layout: Option<UiLayout>,
@@ -117,6 +142,8 @@ impl SaveMenuApp {
                 ..SaveMenuModel::default()
             },
             new_slot: format!("{NEW_SLOT_PREFIX}1"),
+            row_sources: Vec::new(),
+            pending_delete: None,
             tree: UiTree::new(theme),
             engine: LayoutEngine::new(),
             layout: None,
@@ -196,6 +223,7 @@ impl SaveMenuApp {
     pub fn open_with(&mut self, views: &[SlotView], status: impl Into<String>) {
         self.open = true;
         self.model.confirm_delete = None;
+        self.pending_delete = None;
         self.model.status = status.into();
         self.model.selected = 0;
         self.apply_views(views, true);
@@ -211,6 +239,7 @@ impl SaveMenuApp {
         }
         self.open = false;
         self.model.confirm_delete = None;
+        self.pending_delete = None;
         self.pointer = None;
         self.mark_dirty();
     }
@@ -235,6 +264,7 @@ impl SaveMenuApp {
     /// Cancels a pending delete confirmation (e.g. after an error).
     pub fn cancel_confirm(&mut self) {
         if self.model.confirm_delete.take().is_some() {
+            self.pending_delete = None;
             self.stats.cancelled += 1;
             self.mark_dirty();
         }
@@ -250,6 +280,8 @@ impl SaveMenuApp {
         };
         self.new_slot = next_slot_name(views);
         let mut rows = Vec::with_capacity(views.len() + 1);
+        let mut row_sources = Vec::with_capacity(views.len() + 1);
+        row_sources.push(SlotSource::Own);
         rows.push(SaveSlotRow {
             slot: self.new_slot.clone(),
             label: format!("New save: {}", self.new_slot),
@@ -264,6 +296,7 @@ impl SaveMenuApp {
         });
         for view in views {
             let slot = view.info.slot.clone();
+            row_sources.push(view.info.source);
             rows.push(SaveSlotRow {
                 label: slot_row_label(view),
                 detail: slot_detail_text(view),
@@ -277,6 +310,7 @@ impl SaveMenuApp {
             });
         }
         self.model.rows = rows;
+        self.row_sources = row_sources;
         self.model.selected = if keep_first {
             // Prefer the first existing slot (or quick / autosave) over the
             // new-slot row when there is anything to load.
@@ -298,6 +332,21 @@ impl SaveMenuApp {
         if !self.model.rows.iter().any(|row| row.slot == selected.slot && row.existing) {
             // The confirmation target disappeared (deleted elsewhere).
             self.model.confirm_delete = None;
+            self.pending_delete = None;
+        }
+        if let Some((slot, source)) = &self.pending_delete {
+            // Plan 70 S2: the confirmed row must still exist with the same
+            // source — an own and a legacy row may share the slot name.
+            if !self
+                .model
+                .rows
+                .iter()
+                .zip(&self.row_sources)
+                .any(|(row, row_source)| row.slot == *slot && row_source == source && row.existing)
+            {
+                self.model.confirm_delete = None;
+                self.pending_delete = None;
+            }
         }
     }
 
@@ -337,7 +386,8 @@ impl SaveMenuApp {
         Some(SaveMenuAction::Save(row.slot))
     }
 
-    /// Load action for the selected row (only an existing valid slot).
+    /// Load action for the selected row (only an existing valid slot). A
+    /// legacy row carries its explicit source (plan 70 S2).
     fn request_load(&mut self) -> Option<SaveMenuAction> {
         if self.model.confirm_delete.is_some() {
             return None;
@@ -351,15 +401,41 @@ impl SaveMenuApp {
             });
             return None;
         }
-        Some(SaveMenuAction::Load(row.slot))
+        let index = self.model.selected.min(self.model.rows.len() - 1);
+        let source = self
+            .row_sources
+            .get(index)
+            .copied()
+            .unwrap_or(SlotSource::Own);
+        if source == SlotSource::Own {
+            Some(SaveMenuAction::Load(row.slot))
+        } else {
+            Some(SaveMenuAction::LoadSource {
+                slot: row.slot,
+                source,
+            })
+        }
     }
 
     /// Delete action: the first activation enters the confirmation state, the
-    /// second (or the `Confirm` button) returns [`SaveMenuAction::Delete`].
+    /// second (or the `Confirm` button) returns [`SaveMenuAction::Delete`] for
+    /// an own row or [`SaveMenuAction::DeleteSource`] for a legacy row (plan
+    /// 70 S2 — an inherited legacy save is removed only through the explicit
+    /// source of the selected row).
     fn request_delete(&mut self) -> Option<SaveMenuAction> {
         if let Some(slot) = self.model.confirm_delete.clone() {
             self.model.confirm_delete = None;
-            return Some(SaveMenuAction::Delete(slot));
+            let source = self
+                .pending_delete
+                .take()
+                .filter(|(pending, _)| *pending == slot)
+                .map(|(_, source)| source)
+                .unwrap_or(SlotSource::Own);
+            return Some(if source == SlotSource::Own {
+                SaveMenuAction::Delete(slot)
+            } else {
+                SaveMenuAction::DeleteSource { slot, source }
+            });
         }
         let row = self.model.selected_row()?.clone();
         if !row.can_delete() {
@@ -369,7 +445,14 @@ impl SaveMenuApp {
             ));
             return None;
         }
+        let index = self.model.selected.min(self.model.rows.len() - 1);
+        let source = self
+            .row_sources
+            .get(index)
+            .copied()
+            .unwrap_or(SlotSource::Own);
         self.model.confirm_delete = Some(row.slot.clone());
+        self.pending_delete = Some((row.slot, source));
         self.stats.confirmations += 1;
         self.mark_dirty();
         None
@@ -377,6 +460,7 @@ impl SaveMenuApp {
 
     fn request_close(&mut self) -> Option<SaveMenuAction> {
         if self.model.confirm_delete.take().is_some() {
+            self.pending_delete = None;
             self.stats.cancelled += 1;
             self.set_status("Delete cancelled");
         } else {
