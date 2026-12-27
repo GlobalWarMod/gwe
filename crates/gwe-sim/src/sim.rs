@@ -1500,6 +1500,7 @@ pub struct WorldSim {
     aabb_min: Vec3,
     aabb_max: Vec3,
     requests: Vec<CharacterMoveRequest>,
+    parallel_combat_moves: bool,
     fallback_point: Vec3,
     wp_grid: WaypointGrid,
     pick_candidates: Vec<u32>,
@@ -2184,6 +2185,14 @@ impl WorldSim {
             aabb_min,
             aabb_max,
             requests: Vec::new(),
+            parallel_combat_moves: match std::env::var("GWE_MT_COMBAT_MOVES").as_deref() {
+                Ok("parallel") => true,
+                Ok("serial") | Err(std::env::VarError::NotPresent) => false,
+                _ => {
+                    eprintln!("Invalid GWE_MT_COMBAT_MOVES (parallel, serial), using serial");
+                    false
+                }
+            },
             fallback_point,
             wp_grid,
             pick_candidates: Vec::new(),
@@ -3508,16 +3517,28 @@ impl WorldSim {
 
     /// Builds the desired velocity of every agent for `move_characters_batch`.
     ///
-    /// Non-combat steering is pure per-agent math on the pulled position buffer, so it
-    /// runs in deterministic rayon chunks (index order); combat steering falls back to
-    /// the sequential loop (it reads the ECS).
+    /// Keep the scalar reference for small combat scenes and incomplete inputs.
     fn build_requests(&mut self) {
         let n = self.agents.len();
-        self.requests.clear();
-        if self.combat.enabled || self.brains.len() != n || self.pos_buf.len() != n {
+        if self.brains.len() != n
+            || self.pos_buf.len() != n
+            || self.pos_valid.len() != n
+            || (self.combat.enabled
+                && (!self.parallel_combat_moves
+                    || n <= STEER_CHUNK
+                    || rayon::current_num_threads() < 2))
+        {
             self.build_requests_seq();
             return;
         }
+        self.build_requests_parallel();
+    }
+
+    fn build_requests_parallel(&mut self) {
+        let n = self.agents.len();
+        let combat = self.combat.enabled;
+        let world = &self.world;
+        self.requests.clear();
         let nav = self.nav.is_some();
         let max_turn = NAV_TURN_RATE * self.dt;
         let step = speed_step(self.dt);
@@ -3544,33 +3565,41 @@ impl WorldSim {
                     // Steering direction toward the current target (unit XZ).
                     let mut dir = (0.0f32, 0.0f32);
                     let mut wants_move = false;
-                    if ag.moving && valid[i] != 0 && !ag.removed {
+                    if ag.moving && (combat || valid[i] != 0) && !ag.removed {
                         if let Some(brain) = br_chunk.get(k) {
                             if !brain.dirty && brain.current_action() == Some(npc::ACT_GO_TO_POINT)
                             {
-                                let p = pos[i];
-                                let target = if nav { ag.steer_target } else { ag.point };
-                                let dx = target.x - p.x;
-                                let dz = target.z - p.z;
-                                let dist = (dx * dx + dz * dz).sqrt();
-                                if dist > ARRIVE_RADIUS * 0.5 {
-                                    let (ux, uz) = if dist > 0.0 {
-                                        (dx / dist, dz / dist)
-                                    } else {
-                                        (0.0, 0.0)
-                                    };
-                                    if nav {
-                                        let heading = ag.heading;
-                                        let (hx, hz) =
-                                            smooth_heading(heading.x, heading.z, ux, uz, max_turn);
-                                        ag.heading = Vec3::new(hx, 0.0, hz);
-                                        dir = (hx, hz);
-                                    } else {
-                                        dir = (ux, uz);
+                                // Combat uses live ECS positions, including post-load and
+                                // script changes that may not be in the position cache.
+                                let p = if combat {
+                                    world.get::<Position>(ag.entity).map(|p| p.0)
+                                } else {
+                                    Some(pos[i])
+                                };
+                                if let Some(p) = p {
+                                    let target = if nav { ag.steer_target } else { ag.point };
+                                    let dx = target.x - p.x;
+                                    let dz = target.z - p.z;
+                                    let dist = (dx * dx + dz * dz).sqrt();
+                                    if dist > ARRIVE_RADIUS * 0.5 {
+                                        let (ux, uz) = if dist > 0.0 {
+                                            (dx / dist, dz / dist)
+                                        } else {
+                                            (0.0, 0.0)
+                                        };
+                                        if nav {
+                                            let heading = ag.heading;
+                                            let (hx, hz) =
+                                                smooth_heading(heading.x, heading.z, ux, uz, max_turn);
+                                            ag.heading = Vec3::new(hx, 0.0, hz);
+                                            dir = (hx, hz);
+                                        } else {
+                                            dir = (ux, uz);
+                                        }
+                                        wants_move = true;
+                                    } else if nav {
+                                        ag.heading = Vec3::ZERO;
                                     }
-                                    wants_move = true;
-                                } else if nav {
-                                    ag.heading = Vec3::ZERO;
                                 }
                             }
                         }
@@ -3604,6 +3633,26 @@ impl WorldSim {
                     rq_chunk[k] = CharacterMoveRequest::new(ag.character, velocity);
                 }
             });
+        if combat {
+            // The first pass has exclusive access to each heading and speed.
+            // Only after it joins can workers borrow all agents for target lookup.
+            let _z = gwe_profiler::zone!("sim/moves/combat");
+            let agents = &self.agents;
+            let brains = self.brains.brains();
+            let tick = self.tick;
+            self.requests
+                .par_chunks_mut(STEER_CHUNK)
+                .enumerate()
+                .for_each(|(chunk, requests)| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/combat_moves");
+                    for (k, request) in requests.iter_mut().enumerate() {
+                        let i = chunk * STEER_CHUNK + k;
+                        request.desired_velocity = Self::combat_velocity_for(
+                            world, agents, brains.get(i), tick, i, request.desired_velocity,
+                        );
+                    }
+                });
+        }
     }
 
     /// Sequential steering loop (combat mode reads the ECS; also the defensive fallback).
@@ -7255,6 +7304,9 @@ use workload::BitSet;
 #[cfg(test)]
 #[path = "mt3_factory.rs"]
 mod mt3_factory;
+#[cfg(test)]
+#[path = "mt4_steering.rs"]
+mod mt4_steering;
 
 #[cfg(test)]
 mod tests {

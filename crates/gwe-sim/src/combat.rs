@@ -834,8 +834,12 @@ impl WorldSim {
     /// ECS position of agent `i`.
     #[inline]
     pub(crate) fn combat_ecs_pos(&self, i: usize) -> Vec3 {
-        self.world
-            .get::<Position>(self.agents[i].entity)
+        Self::combat_position(&self.world, self.agents[i].entity)
+    }
+
+    fn combat_position(world: &World, entity: Entity) -> Vec3 {
+        world
+            .get::<Position>(entity)
             .map(|p| Vec3::new(p.0.x, p.0.y, p.0.z))
             .unwrap_or(Vec3::ZERO)
     }
@@ -966,17 +970,33 @@ impl WorldSim {
         if !self.combat.enabled {
             return current;
         }
-        let c = &self.agents[i].combat;
+        Self::combat_velocity_for(
+            &self.world, &self.agents, self.brains.brain(i), self.tick, i, current,
+        )
+    }
+
+    /// The batch only borrows immutable inputs. Steering writes neither combat
+    /// facts nor ECS components, so one request never observes another request.
+    pub(super) fn combat_velocity_for(
+        world: &World,
+        agents: &[AgentSim],
+        brain: Option<&AgentBrain>,
+        tick: u64,
+        i: usize,
+        current: Vec3,
+    ) -> Vec3 {
+        let position = |slot: usize| Self::combat_position(world, agents[slot].entity);
+        let c = &agents[i].combat;
         if !c.alive {
             return Vec3::ZERO;
         }
         // Wave 18C: panic (low hp / heavy hit) — flee from the last attacker.
-        if c.panic && self.tick < c.panic_until_tick {
+        if c.panic && tick < c.panic_until_tick {
             if let Some(att) = c.last_attacker {
                 let a = att as usize;
-                if a < self.agents.len() && self.agents[a].combat.alive {
-                    let own = self.combat_ecs_pos(i);
-                    let ap = self.combat_ecs_pos(a);
+                if a < agents.len() && agents[a].combat.alive {
+                    let own = position(i);
+                    let ap = position(a);
                     let dx = own.x - ap.x;
                     let dz = own.z - ap.z;
                     let d = (dx * dx + dz * dz).sqrt();
@@ -992,16 +1012,16 @@ impl WorldSim {
         if c.retreating {
             if let Some(att) = c.last_attacker {
                 let a = att as usize;
-                if a < self.agents.len() && self.agents[a].combat.alive {
-                    let own = self.combat_ecs_pos(i);
-                    let ap = self.combat_ecs_pos(a);
+                if a < agents.len() && agents[a].combat.alive {
+                    let own = position(i);
+                    let ap = position(a);
                     let dx = own.x - ap.x;
                     let dz = own.z - ap.z;
                     let d = (dx * dx + dz * dz).sqrt();
                     if d > 1e-3 {
                         // Wave 18C: sidestep towards the cover side while the
                         // cover timer runs, then run straight away.
-                        if c.cover_side != 0 && self.tick < c.cover_until_tick {
+                        if c.cover_side != 0 && tick < c.cover_until_tick {
                             let px = dz / d;
                             let pz = -dx / d;
                             let k = if c.cover_side > 0 { 1.0 } else { -1.0 };
@@ -1018,11 +1038,11 @@ impl WorldSim {
         }
         if let Some(t32) = c.target {
             let t = t32 as usize;
-            if t < self.agents.len() {
-                if let Some(brain) = self.brains.brain(i) {
+            if t < agents.len() {
+                if let Some(brain) = brain {
                     if !brain.dirty && brain.current_action() == Some(npc::ACT_CLOSE_DISTANCE) {
-                        let own = self.combat_ecs_pos(i);
-                        let tp = self.combat_ecs_pos(t);
+                        let own = position(i);
+                        let tp = position(t);
                         let dx = tp.x - own.x;
                         let dz = tp.z - own.z;
                         let d = (dx * dx + dz * dz).sqrt();

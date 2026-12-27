@@ -1,0 +1,104 @@
+//! Same-tick replay of the immutable world for MT4.1.
+use super::*;
+
+fn state(sim: &WorldSim) -> Vec<(Vec3, bool, u32)> {
+    sim.agents
+        .iter()
+        .map(|a| (a.heading, a.motion.intent, a.cur_steps))
+        .collect()
+}
+
+fn restore(sim: &mut WorldSim, initial: &[(Vec3, bool, u32)]) {
+    for (a, &(heading, intent, steps)) in sim.agents.iter_mut().zip(initial) {
+        (a.heading, a.motion.intent, a.cur_steps) = (heading, intent, steps);
+    }
+}
+
+fn bits(v: Vec3) -> [u32; 3] {
+    v.to_array().map(f32::to_bits)
+}
+
+fn check(sim: &mut WorldSim, reversed: bool) -> (f64, f64) {
+    let initial = state(sim);
+    let mut run = |parallel| {
+        restore(sim, &initial);
+        let start = Instant::now();
+        if parallel {
+            sim.build_requests_parallel();
+        } else {
+            sim.build_requests_seq();
+        }
+        let us = start.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(sim.requests.len(), sim.agents.len());
+        let result = sim
+            .agents
+            .iter()
+            .zip(&sim.requests)
+            .map(|(a, r)| {
+                (
+                    r.character,
+                    bits(r.desired_velocity),
+                    bits(a.heading),
+                    a.motion.intent,
+                    a.cur_steps,
+                )
+            })
+            .collect::<Vec<_>>();
+        (us, result)
+    };
+    let a = run(reversed);
+    let b = run(!reversed);
+    for (i, (x, y)) in a.1.iter().zip(&b.1).enumerate() {
+        assert_eq!(x, y, "tick {} slot {i}", sim.tick);
+    }
+    restore(sim, &initial);
+    if reversed {
+        (b.0, a.0)
+    } else {
+        (a.0, b.0)
+    }
+}
+
+#[test]
+#[ignore = "requires GWE_ROOT and factory, exact steering replay"]
+fn real_factory_steering_ab_ba() {
+    let ticks = std::env::var("GWE_MT_TEST_TICKS").map_or(128, |v| v.parse::<usize>().unwrap());
+    assert!(ticks >= 24);
+    let mut sim = WorldSim::new(&SimConfig {
+        root: std::env::var("GWE_ROOT").expect("GWE_ROOT is required"),
+        level: "factory".into(),
+        agents: 10_000,
+        combat: true,
+        hz: 60,
+        nav_budget_us: 0,
+        plan_budget_us: 0,
+        ..Default::default()
+    })
+    .expect("factory world");
+    let mut serial = Vec::new();
+    let mut parallel = Vec::new();
+    for tick in 1..=ticks {
+        sim.tick();
+        let (a, b) = check(&mut sim, tick % 2 == 0);
+        if tick > 8 {
+            serial.push(a);
+            parallel.push(b);
+        }
+    }
+    let entity = sim.agents[0].entity;
+    sim.world.entity_mut(entity).remove::<Position>();
+    sim.pos_valid.fill(0);
+    sim.nav = None;
+    check(&mut sim, false);
+    fn times(mut numbers: Vec<f64>) -> (f64, f64) {
+        numbers.sort_by(f64::total_cmp);
+        let n = numbers.len();
+        (numbers[(n - 1) / 2], numbers[(95 * n).div_ceil(100) - 1])
+    }
+    println!(
+        "MT4 steering ticks={ticks} threads={} us (p50,p95) serial={:?} parallel={:?}",
+        rayon::current_num_threads(),
+        times(serial),
+        times(parallel)
+    );
+}
