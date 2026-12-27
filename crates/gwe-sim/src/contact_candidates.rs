@@ -4,7 +4,8 @@ use super::*;
 use rayon::prelude::*;
 
 const MAX_RANGES: usize = 32;
-const MAX_AGENTS: usize = 32_768;
+const SMALL_MAX: usize = 32_768;
+const MAX_AGENTS: usize = SMALL_MAX * 2;
 const MAX_PAIRS_PER_RANGE: usize = 16_384;
 const MIN_RANGE: usize = 256;
 const AUTO_MIN: usize = 4096;
@@ -34,6 +35,9 @@ impl Default for Mode {
 pub(super) struct Workers {
     mode: Mode,
     blocks: Vec<Block>,
+    // Once a world needs longer arrays, reuse that layout even if its active
+    // population oscillates across SMALL_MAX. No extra retained small blocks.
+    large: bool,
     #[cfg(test)]
     pub(super) forced_limit: Option<usize>,
     #[cfg(test)]
@@ -144,7 +148,8 @@ fn range_count(mode: Mode, n: usize, width: usize) -> usize {
     {
         return 0;
     }
-    let ranges = (width.min(MAX_RANGES) * 2).min(MAX_RANGES);
+    let ceiling = if n > SMALL_MAX { MAX_RANGES / 2 } else { MAX_RANGES };
+    let ranges = (width.min(ceiling) * 2).min(ceiling);
     ranges.min(if mode == Mode::Auto { n / MIN_RANGE } else { n })
 }
 
@@ -170,6 +175,17 @@ pub(super) fn parallel_grid(
         return false;
     }
 
+    // Double per-range capacity, halve the number of ranges. Truncate
+    // before growing any arrays, including on an allocation failure.
+    if n > SMALL_MAX && !workers.large {
+        workers.blocks.truncate(MAX_RANGES / 2);
+        workers.large = true;
+    }
+    let ranges = if workers.large {
+        ranges.min(MAX_RANGES / 2)
+    } else {
+        ranges
+    };
     let grid = Grid {
         cells: &solver.cells,
         rank: &solver.rank,
@@ -180,7 +196,11 @@ pub(super) fn parallel_grid(
         positions,
     };
     let order = &solver.order;
-    let limit = MAX_PAIRS_PER_RANGE;
+    let limit = if workers.large {
+        2 * MAX_PAIRS_PER_RANGE
+    } else {
+        MAX_PAIRS_PER_RANGE
+    };
     #[cfg(test)]
     let limit = workers.forced_limit.unwrap_or(limit);
     if workers.blocks.len() < ranges {
@@ -390,14 +410,44 @@ mod tests {
     }
 
     #[test]
+    fn large_grid_reuses_bounded_scratch_across_population_changes() {
+        let world = world();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build().unwrap();
+        let mut reference = AgentContacts::new();
+        reference.workers.mode = Mode::Serial;
+        let mut actual = AgentContacts::new();
+        actual.workers.mode = Mode::Auto;
+        for (n, expected) in [
+            (SMALL_MAX, 32),
+            (SMALL_MAX + 1, 16),
+            (MAX_AGENTS, 16),
+            (MAX_AGENTS + 1, 0),
+            (SMALL_MAX - 1, 16),
+            (50_000, 16),
+        ] {
+            let input = scene(n, 2.0);
+            let serial = solve(&mut reference, &input, &world);
+            let parallel = pool.install(|| solve(&mut actual, &input, &world));
+            assert_eq!(serial, parallel, "population {n}");
+            let (ranges, bytes) = reference.test_grid_equivalence(&actual);
+            assert_eq!(ranges, expected, "population {n}");
+            assert!(bytes <= 17 * 1024 * 1024, "{bytes} bytes at {n}");
+        }
+    }
+
+    #[test]
     fn auto_and_hard_limits() {
         assert_eq!(range_count(Mode::Auto, AUTO_MIN - 1, 24), 0);
         assert_eq!(range_count(Mode::Auto, AUTO_MIN, 24), AUTO_MIN / MIN_RANGE);
         assert_eq!(range_count(Mode::Parallel, MAX_AGENTS + 1, 24), 0);
         assert_eq!(
-            range_count(Mode::Parallel, MAX_AGENTS, usize::MAX),
+            range_count(Mode::Parallel, SMALL_MAX, usize::MAX),
             MAX_RANGES
         );
+        assert_eq!(range_count(Mode::Auto, SMALL_MAX + 1, 24), MAX_RANGES / 2);
+        assert_eq!(range_count(Mode::Auto, 50_000, 24), MAX_RANGES / 2);
+        assert_eq!(range_count(Mode::Parallel, MAX_AGENTS, usize::MAX), MAX_RANGES / 2);
+        assert_eq!(range_count(Mode::Auto, MAX_AGENTS + 1, 24), 0);
         assert_eq!(range_count(Mode::Serial, 10000, 24), 0);
     }
 }

@@ -138,3 +138,9 @@ fn real_factory_storage_ab_ba() {
         compare(n, true, true, true);
     }
 }
+
+#[test]
+#[ignore = "requires GWE_ROOT and factory, exact pair-order replay at 50000 NPCs"]
+fn real_factory_large_grid_ab_ba() {
+    run(50_000, false, false);
+}
