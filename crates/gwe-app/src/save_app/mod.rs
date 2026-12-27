@@ -405,7 +405,10 @@ pub fn build_save_file(
         put_section(&mut file, section)?;
 
         let mut w = Writer::new();
-        api.trade().encode_state(&mut w);
+        // Plan 74 S1: the trade writer validates the whole table (key lengths,
+        // duplicates, counts, numbers) before writing and refuses instead of
+        // emitting an unreadable payload (before `put_section` / the slot).
+        api.trade().encode_state(&mut w)?;
         let mut section = Section::new(SECTION_TRADE, VERSION_TRADE, w.into_vec());
         section.flags |= SECTION_FLAG_REQUIRED;
         put_section(&mut file, section)?;

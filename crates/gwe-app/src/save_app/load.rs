@@ -656,6 +656,17 @@ pub fn load_slot(
             debug_assert!(false, "validated Trade section rejected on commit: {e}");
             log::error!(target: "gwe_save", "save '{slot}': Trade commit failed: {e}");
         }
+    } else if let Some(handle) = trade.as_ref() {
+        // Plan 74 S2 (second boundary): a compatible slot without a `Trade`
+        // section (a save of a run without the Lua gameplay pass) starts the
+        // trade state of this world from the initial state of the opened root
+        // instead of keeping the previous world's traders and stock.
+        if !handle.reset_to_configs() {
+            log::warn!(
+                target: "gwe_save",
+                "save '{slot}': section '{SECTION_TRADE}' is missing and the trade handle has no config source to reset to; keeping the current traders"
+            );
+        }
     }
     if let (Some(handle), Some(section)) = (dialogs.as_ref(), find_sec!(SECTION_DIALOGS)) {
         let mut reader = Reader::new(&section.bytes);

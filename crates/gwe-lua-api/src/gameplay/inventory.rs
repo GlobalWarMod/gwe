@@ -74,10 +74,31 @@ impl SharedInventory {
     }
 
     /// Adds `count` items (`0` = ignored); returns the resulting stack size.
+    ///
+    /// Plan 74 S1: the section name obeys the same rule as the save writer
+    /// and reader (non-empty, at most [`MAX_SECTION_BYTES`] bytes); an invalid
+    /// name is refused with a log warning before the inventory is touched
+    /// (the returned count is the current stack size, unchanged), so a bad
+    /// item can never block later saves. Use [`Self::try_add`] when the
+    /// caller needs the refusal reason.
     pub fn add(&self, section: &str, count: u32) -> u32 {
+        match self.try_add(section, count) {
+            Ok(total) => total,
+            Err(err) => {
+                log::warn!(target: "gwe_lua", "gwe.inventory.add: {err}");
+                self.count(section)
+            }
+        }
+    }
+
+    /// Checked variant of [`Self::add`]: validates the section name before
+    /// any mutation and returns `Err` with the source and the field instead
+    /// of silently ignoring an invalid item (plan 74 S1).
+    pub fn try_add(&self, section: &str, count: u32) -> Result<u32, String> {
+        validate_section_name("gwe.inventory.add", section)?;
         let total = self.lock().add(section, count);
         self.bump();
-        total
+        Ok(total)
     }
 
     /// Removes `count` items; `false` when fewer are held.
@@ -189,13 +210,18 @@ impl SharedInventory {
             ));
         }
         let mut entries: Vec<(String, u32)> = Vec::with_capacity(count.min(1024));
+        let mut seen_sections: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for index in 0..count {
             let section = r
                 .str_limited(MAX_SECTION_BYTES, "inventory stack section")
                 .map_err(|e| format!("inventory: stack {index}: {e}"))?
                 .to_owned();
-            if section.is_empty() {
-                return Err(format!("inventory: stack {index} has an empty section"));
+            validate_section_name(&format!("inventory: stack {index}"), &section)?;
+            let key = section.trim().to_ascii_lowercase();
+            if !seen_sections.insert(key.clone()) {
+                return Err(format!(
+                    "inventory: stack {index} repeats the section '{key}'"
+                ));
             }
             let n = r.u32().map_err(|e| format!("inventory: stack {index}: {e}"))?;
             entries.push((section, n));
@@ -218,6 +244,23 @@ const MAX_SAVE_ENTRIES: usize = 65_536;
 /// save payload, on input (`gwe.inventory.add` / `remove`) and on both the
 /// writer and the reader (plan 67 F1: one unit for every direction).
 pub const MAX_SECTION_BYTES: usize = 256;
+
+/// Shared byte-length / emptiness rule of one stack section name on every
+/// input path (`add`, `remove`, the save writer and the reader — plan 67 F1 /
+/// 74 S1): the name is kept as-is (never truncated), must not be empty after
+/// trimming and must fit in [`MAX_SECTION_BYTES`] bytes.
+fn validate_section_name(what: &str, section: &str) -> Result<(), String> {
+    if section.trim().is_empty() {
+        return Err(format!("{what}: section must not be empty"));
+    }
+    if section.len() > MAX_SECTION_BYTES {
+        return Err(format!(
+            "{what}: section name is {} bytes (limit {MAX_SECTION_BYTES})",
+            section.len()
+        ));
+    }
+    Ok(())
+}
 
 /// Shared byte-length rule of one stack section name (plan 67 F1): the name
 /// is kept as-is (never truncated) and a name over [`MAX_SECTION_BYTES`]
@@ -270,27 +313,13 @@ fn section_count(
             ),
         ]));
     };
-    if section.trim().is_empty() {
+    // Plan 67 F1 / 74 S1: the same rule the save writer/reader apply (not
+    // empty after trimming, at most `MAX_SECTION_BYTES` bytes); the name is
+    // refused (never truncated) before the inventory is mutated.
+    if let Err(err) = validate_section_name(&format!("gwe.inventory.{what}"), section) {
         return Err(table(vec![
             ("ok", ScriptValue::Bool(false)),
-            (
-                "err",
-                ScriptValue::Str(format!("gwe.inventory.{what}: section must not be empty")),
-            ),
-        ]));
-    }
-    // Plan 67 F1: the same byte limit the save writer/reader apply; the name
-    // is refused (never truncated) before the inventory is mutated.
-    if section.len() > MAX_SECTION_BYTES {
-        return Err(table(vec![
-            ("ok", ScriptValue::Bool(false)),
-            (
-                "err",
-                ScriptValue::Str(format!(
-                    "gwe.inventory.{what}: section name is {} bytes (limit {MAX_SECTION_BYTES})",
-                    section.len()
-                )),
-            ),
+            ("err", ScriptValue::Str(err)),
         ]));
     }
     let count = match args.get(1) {
@@ -492,3 +521,103 @@ function inv.set_money(n)
     return nil, (type(res) == "table" and res.err) or "gwe.inventory.set_money failed"
 end
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gwe_save::{Reader, Writer};
+
+    #[test]
+    fn add_enforces_the_section_rule_before_mutation() {
+        let inv = SharedInventory::empty();
+        // 255 / 256 bytes accepted; 257 / 258 refused without mutation.
+        assert_eq!(inv.add(&"a".repeat(255), 1), 1);
+        assert_eq!(inv.add(&"b".repeat(256), 1), 1);
+        let revision = inv.revision();
+        for (name, len) in [("c".repeat(257), 257usize), ("d".repeat(258), 258)] {
+            assert_eq!(inv.add(&name, 2), 0, "over-long name creates no stack");
+            let err = inv.try_add(&name, 2).unwrap_err();
+            assert!(
+                err.contains("gwe.inventory.add") && err.contains(&len.to_string()),
+                "{err}"
+            );
+            assert!(err.contains("limit 256"), "{err}");
+        }
+        // Cyrillic: 128 chars = 256 bytes ok, 129 chars = 258 bytes refused.
+        assert_eq!(inv.add(&"я".repeat(128), 1), 1);
+        let err = inv.try_add(&"я".repeat(129), 1).unwrap_err();
+        assert!(err.contains("258"), "{err}");
+        // Empty / whitespace-only names are refused.
+        for name in ["", "   "] {
+            let err = inv.try_add(name, 1).unwrap_err();
+            assert!(err.contains("empty"), "{err}");
+            assert_eq!(inv.add(name, 1), 0);
+        }
+        assert_eq!(
+            inv.revision(),
+            revision + 1,
+            "only the accepted Cyrillic stack bumped the revision"
+        );
+        assert_eq!(inv.list().len(), 3, "no refused stack reached the inventory");
+        // The live inventory still encodes and round-trips: a bad item can
+        // never block a save (plan 74 S1).
+        inv.set_money(123);
+        let mut w = Writer::new();
+        inv.encode_state(&mut w).expect("encode");
+        let bytes = w.into_vec();
+        let restored = SharedInventory::empty();
+        restored
+            .decode_state(&mut Reader::new(&bytes))
+            .expect("decode");
+        assert_eq!(restored.list(), inv.list());
+        assert_eq!(restored.money(), inv.money());
+    }
+
+    #[test]
+    fn decode_state_rejects_bad_sections_and_leaves_the_live_inventory() {
+        let inv = SharedInventory::empty();
+        inv.add("bread", 2);
+        inv.set_money(50);
+        let before = (inv.list(), inv.money());
+
+        // 257-byte section name.
+        let mut w = Writer::new();
+        w.u32(1);
+        w.str(&"s".repeat(257));
+        w.u32(1);
+        w.i64(0);
+        let long = w.into_vec();
+        let err = inv.decode_state(&mut Reader::new(&long)).unwrap_err();
+        assert!(
+            err.contains("inventory: stack 0") && err.contains("257"),
+            "{err}"
+        );
+
+        // Whitespace-only section name.
+        let mut w = Writer::new();
+        w.u32(1);
+        w.str("   ");
+        w.u32(1);
+        w.i64(0);
+        let blank = w.into_vec();
+        let err = inv.decode_state(&mut Reader::new(&blank)).unwrap_err();
+        assert!(err.contains("stack 0") && err.contains("empty"), "{err}");
+
+        // Duplicate normalized sections in the payload ("bread" / "Bread").
+        let mut w = Writer::new();
+        w.u32(2);
+        w.str("bread");
+        w.u32(1);
+        w.str("Bread");
+        w.u32(2);
+        w.i64(10);
+        let dup = w.into_vec();
+        let err = inv.decode_state(&mut Reader::new(&dup)).unwrap_err();
+        assert!(
+            err.contains("stack 1") && err.contains("repeats the section"),
+            "{err}"
+        );
+
+        assert_eq!((inv.list(), inv.money()), before);
+    }
+}

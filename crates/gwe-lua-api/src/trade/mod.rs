@@ -39,12 +39,15 @@
 //! always trade → equipment → inventory; no other layer locks the trade
 //! state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use gwe_items::{TradeError, TradeGood, TradeMarket, TradeReceipt, TradeSide, TraderDef};
+use gwe_items::{
+    validate_trade_key, validate_trader_def, TradeError, TradeGood, TradeMarket, TradeReceipt,
+    TradeSide, TraderDef,
+};
 use gwe_script::{NativeFn, ScriptError, ScriptHost, ScriptResult, ScriptValue};
 
 use crate::configs::LazyConfigs;
@@ -65,6 +68,9 @@ struct TradeInner {
     max_weight_override: Option<f32>,
     /// Pending lazy configuration source: parsed on the first use.
     pending: Option<LazyConfigs>,
+    /// Configuration source the lazy state was created from (kept after the
+    /// first parse so `reset_to_configs` can rebuild the initial traders).
+    configs: Option<LazyConfigs>,
 }
 
 impl Default for TradeInner {
@@ -75,6 +81,7 @@ impl Default for TradeInner {
             equipment: None,
             max_weight_override: None,
             pending: None,
+            configs: None,
         }
     }
 }
@@ -166,7 +173,8 @@ impl SharedTrade {
         Self {
             inner: Arc::new(Mutex::new(TradeInner {
                 items,
-                pending: Some(configs),
+                pending: Some(configs.clone()),
+                configs: Some(configs),
                 ..TradeInner::default()
             })),
         }
@@ -315,13 +323,48 @@ impl SharedTrade {
         inventory.with_lock(|inv| inner.market.sell(inv, registry, trader, item, count))
     }
 
+    /// Restores the initial trade state of the opened root: rebuilds the
+    /// market from the bound configs (config traders, their initial stock and
+    /// the default carry limit) and drops the explicit carry-limit override.
+    /// Returns `false` and changes nothing when the handle has no config
+    /// source (a host-supplied database): such state cannot be re-created.
+    pub fn reset_to_configs(&self) -> bool {
+        let mut inner = self.lock();
+        let Some(configs) = inner.pending.take().or_else(|| inner.configs.clone()) else {
+            return false;
+        };
+        inner.market = TradeMarket::new(gwe_items::TradeDb::from_config(&configs.get()));
+        inner.max_weight_override = None;
+        log::debug!(
+            target: "gwe_lua",
+            "trade: reset to the root configs ({} trader(s))",
+            inner.market.trader_ids().len()
+        );
+        true
+    }
+
     /// Writes the mutable trade state (explicit carry-limit override, market
     /// carry limit, every trader definition with its current stock) to a save
     /// section payload (plan 44A). Trader configs are derived from the level
     /// root but synthetic `register_trader` entries and stock mutations are
     /// runtime state, so the full trader table travels with the save.
-    pub fn encode_state(&self, w: &mut gwe_save::Writer) {
+    ///
+    /// Plan 74 S1: the whole payload is validated before a single byte is
+    /// written (the same key / count / number limits registration, stock
+    /// changes and the reader apply). On `Err` the error names the trader and
+    /// the field, and nothing was written to `w`.
+    pub fn encode_state(&self, w: &mut gwe_save::Writer) -> Result<(), String> {
         let inner = self.lock_loaded();
+        validate_market_for_save(&inner.market)?;
+        if let Some(value) = inner.max_weight_override {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!("trade: invalid max_weight override {value}"));
+            }
+        }
+        let market_max = inner.market.max_weight();
+        if !market_max.is_finite() || market_max < 0.0 {
+            return Err(format!("trade: invalid market max_weight {market_max}"));
+        }
         match inner.max_weight_override {
             Some(value) => {
                 w.bool(true);
@@ -329,28 +372,35 @@ impl SharedTrade {
             }
             None => w.bool(false),
         }
-        w.f32(inner.market.max_weight());
+        w.f32(market_max);
         let ids = inner.market.trader_ids();
-        w.u32(ids.len().min(u32::MAX as usize) as u32);
+        w.u32(ids.len() as u32);
         for id in ids {
             let Some(def) = inner.market.trader(id) else {
                 continue;
             };
             write_trader_def(w, def);
             let stock = inner.market.stock_list(id);
-            w.u32(stock.len().min(u32::MAX as usize) as u32);
+            w.u32(stock.len() as u32);
             for (section, count) in stock {
                 w.str(&section);
                 w.u32(count);
             }
         }
+        Ok(())
     }
 
     /// Restores the mutable trade state from a save section payload written
-    /// by [`Self::encode_state`]. The whole payload is decoded and validated
-    /// first; the live market is only touched for traders present in the save
-    /// (fresh default traders not in the save stay as loaded from the level
-    /// configs).
+    /// by [`Self::encode_state`].
+    ///
+    /// Plan 74 S2: the whole payload is decoded and validated into a new
+    /// trader table first (string lengths, keys, duplicates, counts, numbers
+    /// — the same limits as registration and writing); only a fully valid
+    /// table replaces the live one, and the replacement is complete: traders
+    /// absent from the save (synthetic or config-loaded) are dropped and the
+    /// saved stock list becomes the whole stock of its trader (positions
+    /// absent from the list are gone). Any error leaves the live market, the
+    /// carry limit and the override untouched.
     pub fn decode_state(&self, r: &mut gwe_save::Reader<'_>) -> Result<(), String> {
         let override_flag = r.bool().map_err(|e| format!("trade: max_weight override: {e}"))?;
         let max_weight_override = if override_flag {
@@ -374,8 +424,15 @@ impl SharedTrade {
         }
         let mut traders: Vec<(TraderDef, Vec<(String, u32)>)> =
             Vec::with_capacity(trader_count.min(64));
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
         for index in 0..trader_count {
             let def = read_trader_def(r, index)?;
+            let norm_id = def.id.trim().to_ascii_lowercase();
+            if !seen_ids.insert(norm_id.clone()) {
+                return Err(format!(
+                    "trade: trader {index} repeats the id '{norm_id}'"
+                ));
+            }
             let stock_count = r
                 .u32()
                 .map_err(|e| format!("trade: trader '{}' stock: {e}", def.id))?
@@ -387,11 +444,24 @@ impl SharedTrade {
                 ));
             }
             let mut stock = Vec::with_capacity(stock_count.min(256));
+            let mut seen_stock: BTreeSet<String> = BTreeSet::new();
             for stock_index in 0..stock_count {
                 let section = read_trade_str(
                     r,
                     &format!("trade: trader '{}' stock item {stock_index}", def.id),
                 )?;
+                validate_trade_key("trader stock item", &section).map_err(|e| {
+                    format!(
+                        "trade: trader '{}' stock item {stock_index}: {e}",
+                        def.id
+                    )
+                })?;
+                if !seen_stock.insert(section.trim().to_ascii_lowercase()) {
+                    return Err(format!(
+                        "trade: trader '{}' has a duplicate stock section '{section}'",
+                        def.id
+                    ));
+                }
                 let count = r
                     .u32()
                     .map_err(|e| format!("trade: trader '{}' stock '{section}': {e}", def.id))?;
@@ -400,42 +470,71 @@ impl SharedTrade {
             traders.push((def, stock));
         }
         let mut inner = self.lock_loaded();
-        for (def, stock) in traders {
-            let id = def.id.clone();
-            if id.is_empty() {
-                return Err("trade: trader definition with an empty id".to_owned());
-            }
-            if !inner.market.register_trader(def) {
-                return Err(format!("trade: cannot restore trader '{id}'"));
-            }
-            let saved: BTreeMap<&str, u32> =
-                stock.iter().map(|(s, n)| (s.as_str(), *n)).collect();
-            for (section, _) in inner.market.stock_list(&id) {
-                if !saved.contains_key(section.as_str()) {
-                    let _ = inner.market.set_stock(&id, &section, 0);
-                }
-            }
-            for (section, count) in stock {
-                inner
-                    .market
-                    .set_stock(&id, &section, count)
-                    .map_err(|e| format!("trade: trader '{id}' stock '{section}': {e}"))?;
-            }
-        }
+        inner
+            .market
+            .replace_traders(traders)
+            .map_err(|e| format!("trade: {e}"))?;
         inner.market.set_max_weight(market_max);
         inner.max_weight_override = max_weight_override;
         Ok(())
     }
 }
 
-/// Maximum traders in a save payload.
-const MAX_SAVE_TRADERS: usize = 4_096;
-/// Maximum stock entries per trader in a save payload.
-const MAX_SAVE_STOCK_ENTRIES: usize = 65_536;
-/// Maximum goods / whitelist entries per trader definition in a save payload.
-const MAX_SAVE_TRADER_LIST: usize = 65_536;
-/// Maximum byte length of a trade string field.
-const MAX_TRADE_STR: usize = 256;
+/// Maximum traders in a save payload (the same limit registration applies).
+const MAX_SAVE_TRADERS: usize = gwe_items::MAX_TRADERS;
+/// Maximum stock entries per trader in a save payload (the same limit stock
+/// changes apply).
+const MAX_SAVE_STOCK_ENTRIES: usize = gwe_items::MAX_STOCK_ENTRIES;
+/// Maximum goods / whitelist / discount entries per trader definition in a
+/// save payload.
+const MAX_SAVE_TRADER_LIST: usize = gwe_items::MAX_TRADER_LIST_ENTRIES;
+/// Maximum byte length of a trade string field (the same limit every trade
+/// key obeys on registration, stock changes, writing and reading — plan 74
+/// S1).
+const MAX_TRADE_STR: usize = gwe_items::MAX_TRADE_KEY_BYTES;
+
+/// Validates the whole trade table before a save payload is written (plan 74
+/// S1): the same limits registration, stock changes and the reader apply.
+/// Nothing is written on `Err`; the message names the trader and the field.
+fn validate_market_for_save(market: &TradeMarket) -> Result<(), String> {
+    let ids = market.trader_ids();
+    if ids.len() > MAX_SAVE_TRADERS {
+        return Err(format!(
+            "trade: {} traders exceed the limit of {MAX_SAVE_TRADERS}",
+            ids.len()
+        ));
+    }
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    for id in &ids {
+        let norm = id.trim().to_ascii_lowercase();
+        if !seen_ids.insert(norm) {
+            return Err(format!("trade: duplicate trader id '{id}'"));
+        }
+        let Some(def) = market.trader(id) else {
+            return Err(format!("trade: trader '{id}' has no definition"));
+        };
+        validate_trader_def(def).map_err(|e| format!("trade: trader '{id}': {e}"))?;
+        let stock = market.stock_list(id);
+        if stock.len() > MAX_SAVE_STOCK_ENTRIES {
+            return Err(format!(
+                "trade: trader '{id}' stock has {} entries (limit {MAX_SAVE_STOCK_ENTRIES})",
+                stock.len()
+            ));
+        }
+        let mut seen_stock: BTreeSet<String> = BTreeSet::new();
+        for (section, _) in &stock {
+            validate_trade_key("trader stock item", section)
+                .map_err(|e| format!("trade: trader '{id}': {e}"))?;
+            let key = section.trim().to_ascii_lowercase();
+            if !seen_stock.insert(key.clone()) {
+                return Err(format!(
+                    "trade: trader '{id}' has a duplicate stock section '{key}'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 
 fn read_trade_str(r: &mut gwe_save::Reader<'_>, what: &str) -> Result<String, String> {
     Ok(r.str_limited(MAX_TRADE_STR, "trade string")
@@ -491,10 +590,14 @@ fn read_factor_map(
         return Err(format!("{what}: {count} entries exceed the limit of {MAX_SAVE_TRADER_LIST}"));
     }
     let mut map = BTreeMap::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     for index in 0..count {
         let section = read_trade_str(r, &format!("{what}[{index}] section"))?;
-        if section.is_empty() {
-            return Err(format!("{what}: entry {index} has an empty section"));
+        validate_trade_key(&format!("{what}[{index}] section"), &section)?;
+        if !seen.insert(section.trim().to_ascii_lowercase()) {
+            return Err(format!(
+                "{what}: entry {index} repeats section '{section}'"
+            ));
         }
         let factor = read_factor(r, &format!("{what}[{index}] factor"), false)?;
         map.insert(section, factor);
@@ -560,9 +663,7 @@ fn read_trader_def(r: &mut gwe_save::Reader<'_>, index: usize) -> Result<TraderD
     let mut goods = Vec::with_capacity(goods_count.min(64));
     for i in 0..goods_count {
         let section = read_trade_str(r, &format!("{what} good {i} section"))?;
-        if section.is_empty() {
-            return Err(format!("{what}: good {i} has an empty section"));
-        }
+        validate_trade_key(&format!("{what} good {i} section"), &section)?;
         let count = r.u32().map_err(|e| format!("{what} good '{section}': {e}"))?;
         let probability = read_factor(r, &format!("{what} good '{section}' probability"), true)?;
         goods.push(TradeGood {
@@ -571,7 +672,7 @@ fn read_trader_def(r: &mut gwe_save::Reader<'_>, index: usize) -> Result<TraderD
             probability,
         });
     }
-    Ok(TraderDef {
+    let def = TraderDef {
         id,
         file,
         buy_condition,
@@ -586,7 +687,11 @@ fn read_trader_def(r: &mut gwe_save::Reader<'_>, index: usize) -> Result<TraderD
         buy_whitelist,
         sell_whitelist,
         goods,
-    })
+    };
+    // The same definition limits registration and writing enforce: a payload
+    // the writer would refuse is refused here before any state is touched.
+    validate_trader_def(&def).map_err(|e| format!("{what}: {e}"))?;
+    Ok(def)
 }
 
 fn native<F>(function: F) -> NativeFn
@@ -859,6 +964,10 @@ fn set_max_weight(shared: &SharedTrade, args: &[ScriptValue]) -> ScriptResult<Sc
 }
 
 /// Reads a `section -> number` Lua table (`nil` → empty map).
+///
+/// Plan 74 S1: every key must obey the trade key rule (non-empty after
+/// trimming, at most [`MAX_TRADE_STR`] bytes) and normalized duplicates
+/// (`Bread` / `bread`) are refused with the source and the field named.
 fn factor_map(args: &[ScriptValue], key: &str) -> ScriptResult<BTreeMap<String, f32>> {
     let mut out = BTreeMap::new();
     let Some(entry) = args.first().and_then(|def| def.table_get(key)) else {
@@ -883,11 +992,17 @@ fn factor_map(args: &[ScriptValue], key: &str) -> ScriptResult<BTreeMap<String, 
                 "gwe.trade.register_trader: `{key}.{section}` must be a number"
             )));
         };
-        if section.trim().is_empty() {
-            continue;
+        validate_trade_key(&format!("`{key}` section"), section)
+            .map_err(|e| ScriptError::native(format!("gwe.trade.register_trader: {e}")))?;
+        let normalized = section.trim().to_ascii_lowercase();
+        if out.contains_key(&normalized) {
+            return Err(ScriptError::native(format!(
+                "gwe.trade.register_trader: `{key}` repeats the section `{normalized}` in another case or with surrounding spaces"
+            )));
         }
         // Only finite non-negative factors are accepted: `math.huge` / NaN /
         // negative factors would make the price overflow or invert the trade.
+        let factor = factor as f32;
         if !factor.is_finite() || factor < 0.0 {
             log::warn!(
                 target: "gwe_lua",
@@ -895,12 +1010,16 @@ fn factor_map(args: &[ScriptValue], key: &str) -> ScriptResult<BTreeMap<String, 
             );
             continue;
         }
-        out.insert(section.trim().to_ascii_lowercase(), factor as f32);
+        out.insert(normalized, factor);
     }
     Ok(out)
 }
 
 /// Reads a `section -> count` Lua table (`nil` → empty map).
+///
+/// Plan 74 S1: the same trade key rule (non-empty, bounded, no duplicate
+/// normalized names) and a count that fits `u32` apply before any state is
+/// touched.
 fn goods_map(args: &[ScriptValue]) -> ScriptResult<BTreeMap<String, u32>> {
     let mut out = BTreeMap::new();
     let Some(entry) = args.first().and_then(|def| def.table_get("goods")) else {
@@ -925,10 +1044,21 @@ fn goods_map(args: &[ScriptValue]) -> ScriptResult<BTreeMap<String, u32>> {
                 "gwe.trade.register_trader: `goods.{section}` must be a non-negative integer"
             ))
         })?;
-        if section.trim().is_empty() {
-            continue;
+        validate_trade_key("`goods` section", section)
+            .map_err(|e| ScriptError::native(format!("gwe.trade.register_trader: {e}")))?;
+        let normalized = section.trim().to_ascii_lowercase();
+        if out.contains_key(&normalized) {
+            return Err(ScriptError::native(format!(
+                "gwe.trade.register_trader: `goods` repeats the section `{normalized}` in another case or with surrounding spaces"
+            )));
         }
-        out.insert(section.trim().to_ascii_lowercase(), count as u32);
+        let count = u32::try_from(count).map_err(|_| {
+            ScriptError::native(format!(
+                "gwe.trade.register_trader: `goods.{section}` count {count} exceeds the limit of {}",
+                u32::MAX
+            ))
+        })?;
+        out.insert(normalized, count);
     }
     Ok(out)
 }
@@ -958,6 +1088,9 @@ fn register_trader(shared: &SharedTrade, args: &[ScriptValue]) -> ScriptResult<S
             "gwe.trade.register_trader: `id` must be a non-empty string".to_owned(),
         ));
     }
+    if let Err(err) = validate_trade_key("`id`", id) {
+        return Ok(fail_table(format!("gwe.trade.register_trader: {err}")));
+    }
     let buy = factor_map(args, "buy")?;
     let sell = factor_map(args, "sell")?;
     let goods = goods_map(args)?;
@@ -970,11 +1103,17 @@ fn register_trader(shared: &SharedTrade, args: &[ScriptValue]) -> ScriptResult<S
         opt_number_arg(args, "discount_buy", 1.0),
         opt_number_arg(args, "discount_sell", 1.0),
     );
+    // Plan 74 S1: the normalized definition obeys the same limits the save
+    // writer and reader apply; the refusal names the field and nothing is
+    // registered.
+    if let Err(err) = validate_trader_def(&trader) {
+        return Ok(fail_table(format!("gwe.trade.register_trader: {err}")));
+    }
     if shared.register_trader(trader) {
         Ok(ScriptValue::Bool(true))
     } else {
         Ok(fail_table(format!(
-            "gwe.trade.register_trader: invalid trader id `{id}`"
+            "gwe.trade.register_trader: invalid trader id `{id}` or the trader limit of {MAX_SAVE_TRADERS} is reached"
         )))
     }
 }
@@ -1189,5 +1328,409 @@ mod tests {
             shared.buy(&inventory, "demo", "bread", 1),
             Err(TradeError::UnknownItem(_))
         ));
+    }
+
+    use gwe_save::{Reader, Writer};
+
+    fn synthetic(id: &str, goods: &[(&str, u32)]) -> TraderDef {
+        let goods: BTreeMap<String, u32> = goods
+            .iter()
+            .map(|(section, count)| ((*section).to_owned(), *count))
+            .collect();
+        TraderDef::synthetic(
+            id,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            goods,
+            0.3,
+            1.0,
+            1.0,
+        )
+    }
+
+    fn encode(shared: &SharedTrade) -> Result<Vec<u8>, String> {
+        let mut w = Writer::new();
+        shared.encode_state(&mut w)?;
+        Ok(w.into_vec())
+    }
+
+    /// Hand-built payload in the exact `write_trader_def` layout: feeds the
+    /// reader states the live API can no longer create (plan 74 S1).
+    fn payload(
+        traders: &[(TraderDef, Vec<(String, u32)>)],
+        override_weight: Option<f32>,
+        market_max: f32,
+    ) -> Vec<u8> {
+        let mut w = Writer::new();
+        match override_weight {
+            Some(value) => {
+                w.bool(true);
+                w.f32(value);
+            }
+            None => w.bool(false),
+        }
+        w.f32(market_max);
+        w.u32(traders.len() as u32);
+        for (def, stock) in traders {
+            write_trader_def(&mut w, def);
+            w.u32(stock.len() as u32);
+            for (section, count) in stock {
+                w.str(section);
+                w.u32(*count);
+            }
+        }
+        w.into_vec()
+    }
+
+    fn lua_err(value: &ScriptValue) -> String {
+        value
+            .table_get("err")
+            .and_then(ScriptValue::as_str)
+            .unwrap_or("")
+            .to_owned()
+    }
+
+    fn lua_def(id: &str, goods: Vec<(ScriptValue, ScriptValue)>) -> ScriptValue {
+        table(vec![
+            ("id", ScriptValue::Str(id.to_owned())),
+            ("goods", ScriptValue::Table(goods)),
+        ])
+    }
+
+    #[test]
+    fn encode_state_refuses_over_long_keys_before_writing() {
+        let items = SharedItems::new(ItemRegistry::empty());
+        // Boundaries through the public registration: 255 / 256 bytes pass,
+        // 257 / 258 bytes are refused at registration (plan 74 S1).
+        for len in [255usize, 256] {
+            let shared = SharedTrade::new(items.clone());
+            assert!(shared.register_trader(synthetic(&"a".repeat(len), &[("bread", 4)])));
+            assert!(encode(&shared).is_ok(), "trader id of {len} bytes encodes");
+        }
+        for len in [257usize, 258] {
+            let shared = SharedTrade::new(items.clone());
+            assert!(
+                !shared.register_trader(synthetic(&"a".repeat(len), &[("bread", 4)])),
+                "trader id of {len} bytes refused"
+            );
+            assert_eq!(shared.trader_count(), 0);
+        }
+        // Cyrillic: 128 chars = 256 bytes accepted, 129 chars = 258 bytes
+        // refused.
+        let shared = SharedTrade::new(items.clone());
+        assert!(shared.register_trader(synthetic(&"я".repeat(128), &[("bread", 4)])));
+        assert!(encode(&shared).is_ok());
+        assert!(!shared.register_trader(synthetic(&"я".repeat(129), &[("bread", 4)])));
+        assert_eq!(shared.trader_count(), 1);
+
+        // A legacy / hand-built database can still hold an over-long key (the
+        // database insert does not validate): the writer refuses it before a
+        // single byte is written.
+        for len in [257usize, 258] {
+            let mut db = gwe_items::TradeDb::empty();
+            db.insert_trader(synthetic(&"l".repeat(len), &[("bread", 4)]));
+            let shared = SharedTrade::from_db(db, items.clone());
+            let mut w = Writer::new();
+            let err = shared.encode_state(&mut w).unwrap_err();
+            assert!(
+                err.contains("trader id") && err.contains(&len.to_string()) && err.contains("256"),
+                "{err}"
+            );
+            assert!(w.is_empty(), "nothing written on refusal");
+        }
+        // An over-long / empty goods or stock section is refused the same way.
+        for key in [
+            "g".repeat(257),
+            "я".repeat(129),
+            "   ".to_owned(),
+            String::new(),
+        ] {
+            let mut def = synthetic("legacy", &[]);
+            def.goods.push(TradeGood {
+                section: key.clone(),
+                count: 1,
+                probability: 1.0,
+            });
+            let mut db = gwe_items::TradeDb::empty();
+            db.insert_trader(def);
+            let shared = SharedTrade::from_db(db, items.clone());
+            let mut w = Writer::new();
+            let err = shared.encode_state(&mut w).unwrap_err();
+            assert!(err.contains("trader 'legacy'"), "{key:?}: {err}");
+            assert!(w.is_empty(), "nothing written on refusal");
+        }
+    }
+
+    #[test]
+    fn lua_register_trader_reports_the_field_for_bad_keys() {
+        let items = SharedItems::new(ItemRegistry::empty());
+        let shared = SharedTrade::new(items);
+
+        // 257-byte id -> nil, err naming the field and the limit.
+        let def = lua_def(
+            &"i".repeat(257),
+            vec![(ScriptValue::Str("bread".to_owned()), ScriptValue::Int(1))],
+        );
+        let res = register_trader(&shared, &[def]).expect("native call");
+        let err = lua_err(&res);
+        assert!(err.contains("`id`") && err.contains("257") && err.contains("256"), "{err}");
+        // 256-byte id is accepted.
+        let def = lua_def(
+            &"j".repeat(256),
+            vec![(ScriptValue::Str("bread".to_owned()), ScriptValue::Int(1))],
+        );
+        let res = register_trader(&shared, &[def]).expect("native call");
+        assert_eq!(res.as_bool(), Some(true), "{res:?}");
+        assert_eq!(shared.trader_count(), 1);
+
+        // Cyrillic id: 129 chars = 258 bytes refused, nothing registered.
+        let def = lua_def(
+            &"я".repeat(129),
+            vec![(ScriptValue::Str("bread".to_owned()), ScriptValue::Int(1))],
+        );
+        let res = register_trader(&shared, &[def]).expect("native call");
+        let err = lua_err(&res);
+        assert!(err.contains("258") && err.contains("256"), "{err}");
+        assert_eq!(shared.trader_count(), 1);
+
+        // Over-long goods section (257 bytes) keeps the source and the field.
+        let def = lua_def("long_goods", vec![(ScriptValue::Str("g".repeat(257)), ScriptValue::Int(1))]);
+        let err = format!("{}", register_trader(&shared, &[def]).unwrap_err());
+        assert!(
+            err.contains("gwe.trade.register_trader") && err.contains("goods") && err.contains("257"),
+            "{err}"
+        );
+        assert_eq!(shared.trader_count(), 1);
+
+        // Duplicate normalized goods sections (Bread / bread) are refused.
+        let def = lua_def(
+            "dup_goods",
+            vec![
+                (ScriptValue::Str("Bread".to_owned()), ScriptValue::Int(1)),
+                (ScriptValue::Str("bread".to_owned()), ScriptValue::Int(2)),
+            ],
+        );
+        let err = format!("{}", register_trader(&shared, &[def]).unwrap_err());
+        assert!(err.contains("goods") && err.contains("bread"), "{err}");
+        assert_eq!(shared.trader_count(), 1);
+
+        // Empty goods section is refused (no longer silently skipped).
+        let def = lua_def("empty_goods", vec![(ScriptValue::Str(String::new()), ScriptValue::Int(1))]);
+        let err = format!("{}", register_trader(&shared, &[def]).unwrap_err());
+        assert!(err.contains("goods") && err.contains("empty"), "{err}");
+        assert_eq!(shared.trader_count(), 1);
+    }
+
+    #[test]
+    fn decode_state_refuses_bad_keys_and_keeps_the_live_market() {
+        let items = SharedItems::new(ItemRegistry::empty());
+        let shared = SharedTrade::new(items);
+        assert!(shared.register_trader(synthetic("live", &[("bread", 3)])));
+        shared.set_max_weight(42.0);
+        let before = (shared.trader_ids(), shared.stock("live", "bread"));
+
+        let good = synthetic("loaded", &[("bread", 5)]);
+        let cases: Vec<(Vec<u8>, &str)> = vec![
+            // Trader id 257 bytes / 258 bytes (Cyrillic).
+            (
+                payload(
+                    &[(synthetic(&"a".repeat(257), &[]), vec![])],
+                    None,
+                    50.0,
+                ),
+                "trader 0 id",
+            ),
+            (
+                payload(
+                    &[(synthetic(&"я".repeat(129), &[]), vec![])],
+                    None,
+                    50.0,
+                ),
+                "258",
+            ),
+            // Empty id.
+            (payload(&[(synthetic("", &[]), vec![])], None, 50.0), "trader id"),
+            // Stock section 257 bytes / 258 bytes (Cyrillic) on the last trader.
+            (
+                payload(
+                    &[
+                        (good.clone(), vec![("bread".to_owned(), 1)]),
+                        (synthetic("second", &[]), vec![("s".repeat(257), 1)]),
+                    ],
+                    None,
+                    50.0,
+                ),
+                "stock item 0",
+            ),
+            (
+                payload(
+                    &[(synthetic("second", &[]), vec![("я".repeat(129), 1)])],
+                    None,
+                    50.0,
+                ),
+                "258",
+            ),
+            // Empty stock section.
+            (
+                payload(
+                    &[(synthetic("second", &[]), vec![("   ".to_owned(), 1)])],
+                    None,
+                    50.0,
+                ),
+                "must not be empty",
+            ),
+            // Duplicate trader id (same name in another case).
+            (
+                payload(
+                    &[
+                        (synthetic("dup", &[]), vec![]),
+                        (synthetic("DUP", &[]), vec![]),
+                    ],
+                    None,
+                    50.0,
+                ),
+                "repeats the id",
+            ),
+            // Duplicate normalized stock sections on one trader.
+            (
+                payload(
+                    &[(
+                        synthetic("second", &[]),
+                        vec![("bread".to_owned(), 1), ("Bread".to_owned(), 2)],
+                    )],
+                    None,
+                    50.0,
+                ),
+                "duplicate stock section",
+            ),
+        ];
+        for (bytes, expected) in cases {
+            let err = shared
+                .decode_state(&mut Reader::new(&bytes))
+                .expect_err("payload must be refused");
+            assert!(err.contains("trade:"), "{err}");
+            assert!(err.contains(expected), "expected '{expected}' in: {err}");
+            assert_eq!(
+                (shared.trader_ids(), shared.stock("live", "bread")),
+                before.clone(),
+                "live market must be unchanged after a refused payload"
+            );
+            assert!((shared.max_weight() - 42.0).abs() < 1e-4, "carry limit unchanged");
+        }
+        // The control payload loads and replaces the live market.
+        let bytes = payload(&[(good, vec![("bread".to_owned(), 5)])], None, 50.0);
+        shared
+            .decode_state(&mut Reader::new(&bytes))
+            .expect("valid payload");
+        assert_eq!(shared.trader_ids(), vec!["loaded".to_owned()]);
+        assert_eq!(shared.stock("loaded", "bread"), 5);
+        assert_eq!(shared.stock("live", "bread"), 0);
+    }
+
+    #[test]
+    fn decode_encode_roundtrip_on_an_empty_market_matches() {
+        let items = SharedItems::new(ItemRegistry::empty());
+        let source = SharedTrade::new(items.clone());
+        assert!(source.register_trader(synthetic("alpha", &[("bread", 4), ("medkit", 1)])));
+        assert!(source.register_trader(synthetic("beta", &[("vodka", 2)])));
+        source.set_max_weight(61.5);
+        let bytes = encode(&source).expect("encode");
+
+        let target = SharedTrade::new(items);
+        target
+            .decode_state(&mut Reader::new(&bytes))
+            .expect("decode");
+        assert_eq!(target.trader_ids(), source.trader_ids());
+        assert_eq!(target.stock("alpha", "bread"), 4);
+        assert_eq!(target.stock("alpha", "medkit"), 1);
+        assert_eq!(target.stock("beta", "vodka"), 2);
+        assert!((target.max_weight() - 61.5).abs() < 1e-4);
+        // Re-encoding the restored state yields the same payload.
+        assert_eq!(encode(&target).expect("re-encode"), bytes);
+    }
+
+    #[test]
+    fn decode_state_replaces_the_whole_market_atomically() {
+        let items = SharedItems::new(ItemRegistry::empty());
+        let shared = SharedTrade::new(items.clone());
+        // A: bread 4, medkit 1, carry override 60.
+        assert!(shared.register_trader(synthetic("a", &[("bread", 4), ("medkit", 1)])));
+        shared.set_max_weight(60.0);
+        let saved_a = encode(&shared).expect("encode A");
+
+        // B: `a` now has 2 breads and a second synthetic trader `b` exists.
+        assert!(shared.register_trader(synthetic("a", &[("bread", 2)])));
+        assert!(shared.register_trader(synthetic("b", &[("bread", 2)])));
+        shared.set_max_weight(15.0);
+        assert_eq!(shared.trader_ids(), vec!["a".to_owned(), "b".to_owned()]);
+        assert_eq!(shared.stock("a", "bread"), 2);
+
+        // Load A back into the same live market: only A remains, with its own
+        // stock (missing positions are gone) and its own carry limit.
+        shared
+            .decode_state(&mut Reader::new(&saved_a))
+            .expect("load A");
+        assert_eq!(shared.trader_ids(), vec!["a".to_owned()]);
+        assert_eq!(shared.stock("a", "bread"), 4);
+        assert_eq!(shared.stock("a", "medkit"), 1);
+        assert_eq!(shared.stock("b", "bread"), 0, "trader B is gone");
+        assert!((shared.max_weight() - 60.0).abs() < 1e-4);
+
+        // A failure in the last trader of the payload changes nothing: the
+        // first (valid) trader of the payload must not leak into the market.
+        shared.set_max_weight(33.0);
+        let before = (
+            shared.trader_ids(),
+            shared.stock("a", "bread"),
+            shared.stock("a", "medkit"),
+        );
+        let bad = payload(
+            &[
+                (synthetic("new_one", &[("bread", 9)]), vec![("bread".to_owned(), 9)]),
+                (synthetic("new_two", &[]), vec![("s".repeat(257), 1)]),
+            ],
+            Some(77.0),
+            70.0,
+        );
+        assert!(shared.decode_state(&mut Reader::new(&bad)).is_err());
+        assert_eq!(
+            (
+                shared.trader_ids(),
+                shared.stock("a", "bread"),
+                shared.stock("a", "medkit"),
+            ),
+            before,
+            "failed load leaves the market untouched"
+        );
+        assert_eq!(shared.stock("new_one", "bread"), 0);
+        assert!((shared.max_weight() - 33.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reset_to_configs_rebuilds_the_initial_state_with_a_config_source() {
+        let items = SharedItems::new(ItemRegistry::empty());
+        // Host-supplied database without a config source: cannot be reset.
+        let host = SharedTrade::new(items.clone());
+        assert!(host.register_trader(synthetic("x", &[("bread", 1)])));
+        assert!(!host.reset_to_configs());
+        assert_eq!(host.trader_ids(), vec!["x".to_owned()]);
+
+        // Lazy handle on a missing root: reset drops synthetic traders and the
+        // carry-limit override, back to the (empty) config state.
+        let root = std::env::temp_dir().join(format!(
+            "gwe-trade-reset-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let lazy = SharedTrade::lazy(crate::configs::LazyConfigs::new(&root), items);
+        assert!(lazy.register_trader(synthetic("syn", &[("bread", 3)])));
+        lazy.set_max_weight(70.0);
+        assert!(lazy.reset_to_configs());
+        assert!(lazy.is_empty());
+        assert!((lazy.max_weight() - gwe_items::DEFAULT_MAX_WEIGHT).abs() < 1e-4);
+        // A second reset is still possible (the config source is kept).
+        assert!(lazy.register_trader(synthetic("syn2", &[("bread", 1)])));
+        assert!(lazy.reset_to_configs());
+        assert!(lazy.is_empty());
     }
 }
