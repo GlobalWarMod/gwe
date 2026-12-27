@@ -619,7 +619,7 @@ impl OgfFile {
                     Ok(t) => out.texture = Some(t),
                     Err(e) => out.warnings.push(format!("OGF_TEXTURE: {e}")),
                 },
-                chunk_id::OGF_VERTICES => match parse_vertices(payload, out.header.vtype) {
+                chunk_id::OGF_VERTICES => match parse_vertices(payload) {
                     Ok(v) => out.vertices = Some(v),
                     Err(e) => out.warnings.push(format!("OGF_VERTICES: {e}")),
                 },
@@ -848,49 +848,186 @@ fn parse_texture(payload: &[u8]) -> XrayResult<OgfTexture> {
     })
 }
 
-fn parse_vertices(payload: &[u8], vtype: u8) -> XrayResult<OgfVertices> {
+/// Kind of an OGF vertex declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VertexFormatKind {
+    /// Skeletal vertex (`vertBoned1W`..`vertBoned4W`, `vertBonedNeutral`).
+    Skeleton,
+    /// D3D9 FVF declaration (static / pre-transformed geometry).
+    Fvf,
+}
+
+/// Resolved layout of one OGF vertex: total stride and byte offsets of the
+/// fields the decoders read (`pos`, optional `normal`, optional `uv`).
+///
+/// Single source of truth shared by the OGF parser (payload length checks) and
+/// the readers in `gwe-app` (`statics`, skinned meshes), so the format
+/// declaration is never guessed from payload divisibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VertexFormatInfo {
+    pub kind: VertexFormatKind,
+    /// Vertex size in bytes.
+    pub stride: usize,
+    /// Byte offset of the 3 x f32 position.
+    pub pos: usize,
+    /// Byte offset of the 3 x f32 normal, when present.
+    pub nrm: Option<usize>,
+    /// Byte offset of the 2 x f32 texture coordinates, when present.
+    pub uv: Option<usize>,
+    /// Short format name for reports (`FVF` for FVF declarations).
+    pub name: &'static str,
+}
+
+impl VertexFormatInfo {
+    /// Report name (`skel 1L ...` / `FVF 0x00000112 (32B)`).
+    pub fn display_name(&self, format: u32) -> String {
+        match self.kind {
+            VertexFormatKind::Skeleton => self.name.to_owned(),
+            VertexFormatKind::Fvf => format!("FVF 0x{format:08X} ({}B)", self.stride),
+        }
+    }
+}
+
+/// Resolves an OGF vertex declaration (`dwVertType`) into a validated layout.
+///
+/// Skeleton formats (`1L..4L`, `NL`, both the `OGF_VERTEXFORMAT_FVF_*`
+/// constants and the legacy `1..4` marks) have fixed layouts; anything else is
+/// a D3D9 FVF whose stride and offsets follow from its bits. An unknown FVF or
+/// one without a position returns a diagnostic error.
+pub fn vertex_format_info(format: u32) -> Result<VertexFormatInfo, String> {
+    // Skeleton formats: (stride, pos, nrm, uv, name). The `1..4` literals are
+    // legacy enum marks some exporters write instead of the constants.
+    let skel: Option<(usize, usize, Option<usize>, Option<usize>, &'static str)> = match format {
+        OGF_VERTEXFORMAT_FVF_1L | 1 => {
+            Some((60, 0, Some(12), Some(48), "skel 1L (vertBoned1W, 60B)"))
+        }
+        OGF_VERTEXFORMAT_FVF_2L | 2 => {
+            Some((64, 4, Some(16), Some(56), "skel 2L (vertBoned2W, 64B)"))
+        }
+        3 | OGF_VERTEXFORMAT_FVF_3L => {
+            Some((70, 6, Some(18), Some(62), "skel 3L (vertBoned3W, 70B)"))
+        }
+        OGF_VERTEXFORMAT_FVF_4L | 4 => {
+            Some((76, 8, Some(20), Some(68), "skel 4L (vertBoned4W, 76B)"))
+        }
+        OGF_VERTEXFORMAT_FVF_NL => Some((56, 0, Some(12), Some(48), "skel NL (neutral)")),
+        _ => None,
+    };
+    if let Some((stride, pos, nrm, uv, name)) = skel {
+        return Ok(VertexFormatInfo {
+            kind: VertexFormatKind::Skeleton,
+            stride,
+            pos,
+            nrm,
+            uv,
+            name,
+        });
+    }
+
+    let stride = fvf_vertex_size(format) as usize;
+    if stride == 0 {
+        return Err(format!(
+            "unsupported vertex format 0x{format:08X} (FVF stride 0)"
+        ));
+    }
+    let pos_size = if format & 0x4002 == 0x4002 {
+        16usize
+    } else {
+        match format & 0x00e {
+            0x002 => 12,
+            0x004 => 16,
+            0x006 => 16,
+            0x008 => 20,
+            0x00a => 24,
+            0x00c => 28,
+            0x00e => 32,
+            _ => {
+                return Err(format!(
+                    "vertex format 0x{format:08X} has no position (stride {stride})"
+                ))
+            }
+        }
+    };
+    if pos_size > stride {
+        return Err(format!(
+            "vertex format 0x{format:08X} position ({pos_size}B) exceeds stride {stride}"
+        ));
+    }
+    let nrm = if format & 0x010 != 0 {
+        Some(pos_size)
+    } else {
+        None
+    };
+    let mut off = pos_size + if nrm.is_some() { 12 } else { 0 };
+    if format & 0x020 != 0 {
+        off += 4; // PSIZE
+    }
+    if format & 0x040 != 0 {
+        off += 4; // DIFFUSE
+    }
+    if format & 0x080 != 0 {
+        off += 4; // SPECULAR
+    }
+    let tex_count = (format & 0x0f00) >> 8;
+    let uv = if tex_count >= 1 && off + 8 <= stride {
+        Some(off)
+    } else {
+        None
+    };
+    Ok(VertexFormatInfo {
+        kind: VertexFormatKind::Fvf,
+        stride,
+        pos: 0,
+        nrm: nrm.filter(|o| *o + 12 <= stride),
+        uv,
+        name: "FVF",
+    })
+}
+
+/// Validates a vertex declaration and payload length without reading or
+/// allocating the payload: `raw_len` must cover `count * stride`.
+pub fn validate_vertex_payload(
+    format: u32,
+    count: u32,
+    raw_len: usize,
+) -> XrayResult<VertexFormatInfo> {
+    let info =
+        vertex_format_info(format).map_err(|reason| XrayError::invalid("ogf_vertices", reason))?;
+    let need = u64::from(count)
+        .checked_mul(info.stride as u64)
+        .ok_or_else(|| {
+            XrayError::invalid(
+                "ogf_vertices",
+                format!("vertex count {count} * stride {} overflows", info.stride),
+            )
+        })?;
+    if need > raw_len as u64 {
+        return Err(XrayError::invalid(
+            "ogf_vertices",
+            format!(
+                "truncated vertex payload: count {count} * stride {} = {need} bytes needed, have {raw_len} bytes (format 0x{format:08X}, {})",
+                info.stride,
+                info.display_name(format),
+            ),
+        ));
+    }
+    Ok(info)
+}
+
+fn parse_vertices(payload: &[u8]) -> XrayResult<OgfVertices> {
     let mut cur = Cursor::new(payload);
     let format = cur.u32()?;
     let count = cur.u32()?;
     let raw = cur.rest().to_vec();
-
-    // Stride: skeleton formats first, then D3D FVF.
-    let (mut stride, format_name) = match format {
-        OGF_VERTEXFORMAT_FVF_1L | 1 => (60u32, "skel 1L (vertBoned1W, 60B)"),
-        OGF_VERTEXFORMAT_FVF_2L | 2 => (64, "skel 2L (vertBoned2W, 64B)"),
-        3 => (70, "skel 3L (vertBoned3W, 70B)"),
-        OGF_VERTEXFORMAT_FVF_3L => (70, "skel 3L (vertBoned3W, 70B)"),
-        OGF_VERTEXFORMAT_FVF_4L | 4 => (76, "skel 4L (vertBoned4W, 76B)"),
-        OGF_VERTEXFORMAT_FVF_NL => (56, "skel NL (neutral)"),
-        other => {
-            let sz = fvf_vertex_size(other);
-            (sz, "FVF")
-        }
-    };
-    if stride == 0 && count > 0 && raw.len() as u64 % count as u64 == 0 {
-        stride = (raw.len() / count as usize) as u32;
-    }
-    // Sanity: the file chunk must hold count * stride bytes for the declared
-    // format; otherwise derive the stride from the payload when exact.
-    if stride > 0 && count > 0 {
-        let expected = stride as u64 * count as u64;
-        if expected != raw.len() as u64 && raw.len() as u64 % count as u64 == 0 {
-            let derived = (raw.len() / count as usize) as u32;
-            if derived != stride && matches!(vtype, mt_type::MT_SKELETON_GEOMDEF_PM | mt_type::MT_SKELETON_GEOMDEF_ST) {
-                stride = derived;
-            }
-        }
-    }
-    let format_name = if format_name == "FVF" {
-        format!("FVF 0x{format:08X} ({stride}B)")
-    } else {
-        format_name.to_owned()
-    };
+    // The declared format decides the stride; the payload length must cover
+    // the whole declared vertex array. Never derive the stride from
+    // divisibility: a short slice would index past its end in the decoders.
+    let info = validate_vertex_payload(format, count, raw.len())?;
     Ok(OgfVertices {
         format,
         count,
-        stride,
-        format_name,
+        stride: info.stride as u32,
+        format_name: info.display_name(format),
         raw,
     })
 }
