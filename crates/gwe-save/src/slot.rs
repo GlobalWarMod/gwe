@@ -133,13 +133,58 @@ pub fn classify_save(file: &SaveFile) -> Option<SlotKind> {
 }
 
 /// Where a slot file lives (plan 70 S2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SlotSource {
     /// The manager's own namespace directory ([`SlotManager::dir`]).
     Own,
     /// The legacy shared `<root>/appdata/saves` directory read as a fallback
     /// by the client namespace.
     Legacy,
+}
+
+impl SlotSource {
+    /// Short label used in row markers, logs and error messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            SlotSource::Own => "own",
+            SlotSource::Legacy => "legacy",
+        }
+    }
+}
+
+/// One slot as resolved by the store (plan 70 S2): a single case-insensitive
+/// key, the display name that preserves the letter case, and the source
+/// directory the version lives in.
+///
+/// [`ResolvedSlot::key`] is the one key used by the view cache, the
+/// previous-revision offer and the source-aware journal lookups;
+/// [`ResolvedSlot::name`] is the spelling shown to the user and stored on
+/// disk. Two files whose names differ only in letter case share a key, so
+/// they are never confused on a case-insensitive file system.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedSlot {
+    /// Canonical, case-insensitive slot key (ASCII lowercase).
+    pub key: String,
+    /// Display / on-disk name preserving the letter case.
+    pub name: String,
+    /// Source directory the resolved version lives in.
+    pub source: SlotSource,
+}
+
+impl ResolvedSlot {
+    /// Resolution of `name` in `source`.
+    pub fn new(name: &str, source: SlotSource) -> Self {
+        Self {
+            key: name.to_ascii_lowercase(),
+            name: name.to_owned(),
+            source,
+        }
+    }
+
+    /// Canonical key of a slot name (ASCII lowercase).
+    pub fn key_of(slot: &str) -> String {
+        slot.to_ascii_lowercase()
+    }
 }
 
 /// Why an existing slot path cannot be attributed to one save kind
@@ -340,6 +385,18 @@ pub enum SlotError {
         /// Path of the inherited file.
         path: String,
     },
+    /// The slot name differs only in ASCII letter case from an existing slot
+    /// file (plan 70 S2): on Windows the two spellings address one file and
+    /// on a case-sensitive file system they would become two files that
+    /// collide on Windows. Refused before anything is written.
+    CaseCollision {
+        /// Slot name as requested.
+        slot: String,
+        /// Existing slot file with another spelling.
+        existing: String,
+        /// Source directory of the existing file.
+        source: SlotSource,
+    },
 }
 
 impl std::fmt::Display for SlotError {
@@ -391,6 +448,15 @@ impl std::fmt::Display for SlotError {
             SlotError::LegacyOnly { slot, path } => write!(
                 f,
                 "slot '{slot}' exists only as an inherited save at {path}; removing it requires an explicit source choice"
+            ),
+            SlotError::CaseCollision {
+                slot,
+                existing,
+                source,
+            } => write!(
+                f,
+                "slot '{slot}' collides with existing slot '{existing}' in the {} directory: the names differ only in letter case and are the same file on Windows; use the existing spelling or another slot name",
+                source.label()
             ),
         }
     }
@@ -465,7 +531,7 @@ pub fn slot_file_name(slot: &str) -> Result<String, SlotError> {
 /// still listed with `metadata = None` and the parse error in `error`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SlotInfo {
-    /// Slot name (file stem).
+    /// Slot name (on-disk display name, letter case preserved).
     pub slot: String,
     /// Full path of the slot file.
     pub path: PathBuf,
@@ -475,6 +541,8 @@ pub struct SlotInfo {
     pub metadata: Option<SaveMetadata>,
     /// Parse error, when the file is not a valid save.
     pub error: Option<String>,
+    /// Source directory the file lives in (own namespace or legacy shared).
+    pub source: SlotSource,
 }
 
 impl SlotInfo {
@@ -601,15 +669,94 @@ impl SlotManager {
         }
     }
 
+    /// On-disk spelling of `slot` in `dir`: the regular file whose stem
+    /// matches `slot` ASCII case-insensitively, preferring the exact spelling.
+    /// `None` when no regular file matches; a missing directory has none.
+    fn slot_file_in(&self, dir: &Path, slot: &str) -> Result<Option<String>, SlotError> {
+        let mut matches: Vec<String> = slot_files_in(dir)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| name.eq_ignore_ascii_case(slot))
+            .collect();
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        if matches.iter().any(|name| name == slot) {
+            return Ok(Some(slot.to_owned()));
+        }
+        matches.sort();
+        Ok(matches.into_iter().next())
+    }
+
+    /// Path of a resolved slot file: its display name in the resolved source
+    /// directory. A legacy resolution on a manager without a legacy directory
+    /// is `NotFound`.
+    fn resolved_path(&self, resolved: &ResolvedSlot) -> Result<PathBuf, SlotError> {
+        match resolved.source {
+            SlotSource::Own => Ok(self.dir.join(slot_file_name(&resolved.name)?)),
+            SlotSource::Legacy => match &self.legacy_dir {
+                Some(dir) => Ok(dir.join(slot_file_name(&resolved.name)?)),
+                None => Err(SlotError::NotFound {
+                    slot: resolved.name.clone(),
+                }),
+            },
+        }
+    }
+
+    /// Resolution of `slot` against one explicitly chosen source: the
+    /// case-insensitive on-disk spelling when the file exists there, otherwise
+    /// the requested spelling.
+    fn resolve_source(&self, slot: &str, source: SlotSource) -> ResolvedSlot {
+        let dir = match source {
+            SlotSource::Own => Some(&self.dir),
+            SlotSource::Legacy => self.legacy_dir.as_ref(),
+        };
+        let name = dir
+            .and_then(|dir| self.slot_file_in(dir, slot).ok().flatten())
+            .unwrap_or_else(|| slot.to_owned());
+        ResolvedSlot::new(&name, source)
+    }
+
+    /// Resolves `slot` to its single [`ResolvedSlot`] (plan 70 S2): the
+    /// case-insensitive key, the display name found on disk and the source
+    /// directory of the version.
+    ///
+    /// The own namespace is preferred over the legacy shared directory (that
+    /// is the version a default load reads); a name that exists nowhere
+    /// resolves to the requested spelling in the own namespace (the write
+    /// target). An entry that is not a regular file still occupies the exact
+    /// own name, so reads of it keep failing with the i/o error instead of
+    /// falling through to another file.
+    pub fn resolve(&self, slot: &str) -> Result<ResolvedSlot, SlotError> {
+        validate_slot_name(slot)?;
+        if let Some(name) = self.slot_file_in(&self.dir, slot)? {
+            return Ok(ResolvedSlot::new(&name, SlotSource::Own));
+        }
+        if fs::symlink_metadata(self.dir.join(slot_file_name(slot)?)).is_ok() {
+            return Ok(ResolvedSlot::new(slot, SlotSource::Own));
+        }
+        if let Some(dir) = &self.legacy_dir {
+            if let Some(name) = self.slot_file_in(dir, slot)? {
+                return Ok(ResolvedSlot::new(&name, SlotSource::Legacy));
+            }
+        }
+        Ok(ResolvedSlot::new(slot, SlotSource::Own))
+    }
+
     /// Creates the slot directory when it does not exist yet.
     pub fn ensure_dir(&self) -> Result<(), SlotError> {
         fs::create_dir_all(&self.dir).map_err(|error| io_error(&self.dir, error))
     }
 
     /// `true` when `slot` exists on disk in this namespace (a legacy shared
-    /// file counts only when it is not of the other kind).
+    /// file counts only when it is not of the other kind). The name is
+    /// matched case-insensitively on disk (plan 70 S2).
     pub fn exists(&self, slot: &str) -> Result<bool, SlotError> {
-        let path = self.path_for(slot)?;
+        validate_slot_name(slot)?;
+        let path = match self.slot_file_in(&self.dir, slot)? {
+            Some(name) => self.dir.join(slot_file_name(&name)?),
+            None => self.path_for(slot)?,
+        };
         let own = probe_file(&path);
         if own != FileProbe::Absent {
             return Ok(match (self.kind, &own) {
@@ -623,7 +770,14 @@ impl SlotManager {
                 (None, _) => true,
             });
         }
-        if let Some(legacy) = self.legacy_path_for(slot)? {
+        let legacy = match &self.legacy_dir {
+            Some(dir) => match self.slot_file_in(dir, slot)? {
+                Some(name) => Some(dir.join(slot_file_name(&name)?)),
+                None => self.legacy_path_for(slot)?,
+            },
+            None => None,
+        };
+        if let Some(legacy) = legacy {
             let probe = probe_file(&legacy);
             if probe != FileProbe::Absent {
                 return Ok(match (self.kind, &probe) {
@@ -642,8 +796,35 @@ impl SlotManager {
     /// The returned [`EncodedSlot`] carries the bytes, the size and the
     /// metadata that were actually encoded, so callers never need a second
     /// encode for statistics or [`SlotInfo`].
+    ///
+    /// Plan 70 S2: a name that differs only in letter case from an existing
+    /// slot file of the own or the legacy directory is refused before
+    /// anything is encoded ([`SlotError::CaseCollision`]) — the two spellings
+    /// are one file on Windows and must never become two files or overwrite
+    /// each other. The exact spelling of an existing file is allowed (an
+    /// explicit re-save).
     pub fn encode_for_slot(&self, slot: &str, save: &SaveFile) -> Result<EncodedSlot, SlotError> {
         validate_slot_name(slot)?;
+        if let Some(existing) = self.slot_file_in(&self.dir, slot)? {
+            if existing != slot {
+                return Err(SlotError::CaseCollision {
+                    slot: slot.to_owned(),
+                    existing,
+                    source: SlotSource::Own,
+                });
+            }
+        }
+        if let Some(dir) = &self.legacy_dir {
+            if let Some(existing) = self.slot_file_in(dir, slot)? {
+                if existing != slot {
+                    return Err(SlotError::CaseCollision {
+                        slot: slot.to_owned(),
+                        existing,
+                        source: SlotSource::Legacy,
+                    });
+                }
+            }
+        }
         let path = self.path_for(slot)?;
         let bytes = save.encode_with_slot(slot)?;
         let mut metadata = save.metadata.clone();
@@ -708,9 +889,9 @@ impl SlotManager {
             size: encoded.bytes.len() as u64,
             metadata: Some(encoded.metadata.clone()),
             error: None,
+            source: SlotSource::Own,
         })
     }
-
     /// Encodes `save`, fills an empty `metadata.slot` with `slot`, and
     /// atomically writes `<slot>.gwesave`.
     ///
@@ -733,35 +914,47 @@ impl SlotManager {
 
     /// Reads the raw bytes of the slot `slot` without parsing them.
     ///
-    /// A kind-scoped manager reads its own directory first and then the
-    /// legacy shared directory (client namespace only); bytes of the other
-    /// kind are refused before they reach a parser / fingerprint check.
+    /// The name is resolved case-insensitively (plan 70 S2): a kind-scoped
+    /// manager reads its own directory first and then the legacy shared
+    /// directory (client namespace only); bytes of the other kind are refused
+    /// before they reach a parser / fingerprint check.
     pub fn load_bytes(&self, slot: &str) -> Result<Vec<u8>, SlotError> {
-        let own = self.path_for(slot)?;
-        let (path, bytes) = match fs::read(&own) {
-            Ok(bytes) => (own, bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match self.legacy_path_for(slot)? {
-                    Some(legacy) if legacy.is_file() => {
-                        let bytes = fs::read(&legacy).map_err(|e| io_error(&legacy, e))?;
-                        (legacy, bytes)
-                    }
-                    _ => {
-                        return Err(SlotError::NotFound {
-                            slot: slot.to_owned(),
-                        })
-                    }
+        let resolved = self.resolve(slot)?;
+        self.load_bytes_resolved(slot, &resolved)
+    }
+
+    /// Reads the raw bytes of `slot` from the explicitly chosen `source`
+    /// (plan 70 S2): the explicit legacy import never falls back to the own
+    /// namespace and its revision journal.
+    pub fn load_bytes_source(&self, slot: &str, source: SlotSource) -> Result<Vec<u8>, SlotError> {
+        validate_slot_name(slot)?;
+        let resolved = self.resolve_source(slot, source);
+        self.load_bytes_resolved(slot, &resolved)
+    }
+
+    fn load_bytes_resolved(
+        &self,
+        slot: &str,
+        resolved: &ResolvedSlot,
+    ) -> Result<Vec<u8>, SlotError> {
+        let path = self.resolved_path(resolved)?;
+        let bytes = fs::read(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                SlotError::NotFound {
+                    slot: slot.to_owned(),
                 }
+            } else {
+                io_error(&path, error)
             }
-            Err(error) => return Err(io_error(&own, error)),
-        };
+        })?;
         if let Some(expected) = self.kind {
             check_bytes_kind(slot, &path, &bytes, expected)?;
         }
         Ok(bytes)
     }
 
-    /// Deletes `slot` from this manager's own namespace directory.
+    /// Deletes `slot` from this manager's own namespace directory (the name
+    /// is matched case-insensitively on disk, plan 70 S2).
     ///
     /// A file of the other kind, and any file whose kind cannot be verified
     /// (busy, corrupt, ambiguous, not a regular file), is never removed
@@ -770,7 +963,11 @@ impl SlotManager {
     /// own file is gone reports [`SlotError::LegacyOnly`], and removing it
     /// requires [`SlotManager::delete_source`] with [`SlotSource::Legacy`].
     pub fn delete(&self, slot: &str) -> Result<(), SlotError> {
-        let path = self.path_for(slot)?;
+        validate_slot_name(slot)?;
+        let path = match self.slot_file_in(&self.dir, slot)? {
+            Some(name) => self.dir.join(slot_file_name(&name)?),
+            None => self.path_for(slot)?,
+        };
         let own = probe_file(&path);
         if own != FileProbe::Absent {
             if let Some(expected) = self.kind {
@@ -778,7 +975,14 @@ impl SlotManager {
             }
             return fs::remove_file(&path).map_err(|error| io_error(&path, error));
         }
-        if let Some(legacy) = self.legacy_path_for(slot)? {
+        let legacy = match &self.legacy_dir {
+            Some(dir) => match self.slot_file_in(dir, slot)? {
+                Some(name) => Some(dir.join(slot_file_name(&name)?)),
+                None => self.legacy_path_for(slot)?,
+            },
+            None => None,
+        };
+        if let Some(legacy) = legacy {
             let probe = probe_file(&legacy);
             if probe != FileProbe::Absent {
                 if let Some(expected) = self.kind {
@@ -797,14 +1001,29 @@ impl SlotManager {
 
     /// Deletes `slot` from the explicitly chosen source directory
     /// (plan 70 S2). [`SlotSource::Legacy`] requires a legacy directory
-    /// (client namespace). The existing file is verified as in
-    /// [`SlotManager::delete`]: a foreign or unverifiable file is refused and
-    /// stays intact (plan 70 S1).
+    /// (client namespace); the name is matched case-insensitively in that
+    /// directory. The existing file is verified as in [`SlotManager::delete`]:
+    /// a foreign or unverifiable file is refused and stays intact (plan 70
+    /// S1).
     pub fn delete_source(&self, slot: &str, source: SlotSource) -> Result<(), SlotError> {
+        validate_slot_name(slot)?;
         let path = match source {
-            SlotSource::Own => self.path_for(slot)?,
-            SlotSource::Legacy => match self.legacy_path_for(slot)? {
-                Some(path) => path,
+            SlotSource::Own => match self.slot_file_in(&self.dir, slot)? {
+                Some(name) => self.dir.join(slot_file_name(&name)?),
+                None => self.path_for(slot)?,
+            },
+            SlotSource::Legacy => match &self.legacy_dir {
+                Some(dir) => match self.slot_file_in(dir, slot)? {
+                    Some(name) => dir.join(slot_file_name(&name)?),
+                    None => match self.legacy_path_for(slot)? {
+                        Some(path) => path,
+                        None => {
+                            return Err(SlotError::NotFound {
+                                slot: slot.to_owned(),
+                            })
+                        }
+                    },
+                },
                 None => {
                     return Err(SlotError::NotFound {
                         slot: slot.to_owned(),
@@ -824,13 +1043,15 @@ impl SlotManager {
         fs::remove_file(&path).map_err(|error| io_error(&path, error))
     }
 
-    /// Lists every `*.gwesave` file of the namespace, sorted by slot name.
+    /// Lists every `*.gwesave` file of the namespace, sorted by slot name and
+    /// then source (own before legacy).
     ///
     /// A missing directory yields an empty list. Corrupt files of the own
     /// directory are listed with `error = Some(..)`; temporary files are
     /// skipped. For a kind-scoped manager files of the other kind are hidden
-    /// and old saves of this kind in the legacy shared directory are
-    /// included unless the own namespace shadows the name.
+    /// and old saves of this kind in the legacy shared directory are listed as
+    /// separate entries with [`SlotSource::Legacy`] (plan 70 S2), even when
+    /// the own namespace holds a version of the same name.
     pub fn list(&self) -> Result<Vec<SlotInfo>, SlotError> {
         let mut infos: Vec<SlotInfo> = Vec::new();
         match fs::read_dir(&self.dir) {
@@ -867,22 +1088,22 @@ impl SlotManager {
                         size,
                         metadata,
                         error,
+                        source: SlotSource::Own,
                     });
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(io_error(&self.dir, error)),
         }
-        if let (Some(legacy_dir), Some(expected)) = (&self.legacy_dir, self.kind) {
+        if let Some(legacy_dir) = &self.legacy_dir {
             for (slot, path) in slot_files_in(legacy_dir)? {
-                if infos.iter().any(|info| info.slot == slot) {
-                    continue;
-                }
                 // Only old saves of this kind are visible; a foreign save in
                 // the shared directory belongs to the other namespace, and a
                 // file whose kind cannot be verified is hidden (S1).
-                if probe_file(&path).kind() != Some(expected) {
-                    continue;
+                if let Some(expected) = self.kind {
+                    if probe_file(&path).kind() != Some(expected) {
+                        continue;
+                    }
                 }
                 let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
                 let (metadata, error) = match fs::read(&path) {
@@ -898,10 +1119,15 @@ impl SlotManager {
                     size,
                     metadata,
                     error,
+                    source: SlotSource::Legacy,
                 });
             }
         }
-        infos.sort_by(|a, b| a.slot.cmp(&b.slot));
+        infos.sort_by(|a, b| {
+            a.slot
+                .cmp(&b.slot)
+                .then_with(|| source_rank(a.source).cmp(&source_rank(b.source)))
+        });
         Ok(infos)
     }
 
@@ -909,14 +1135,13 @@ impl SlotManager {
     ///
     /// For an untyped manager the files are not read (unlike
     /// [`SlotManager::list`]); a kind-scoped manager reads the legacy shared
-    /// directory only to keep files of the other kind out.
+    /// directory only to keep files of the other kind out. Entries of the own
+    /// and the legacy directory are returned separately even when they share
+    /// a name (plan 70 S2).
     pub fn slot_files(&self) -> Result<Vec<(String, PathBuf)>, SlotError> {
         let mut out = slot_files_in(&self.dir)?;
         if let Some(legacy_dir) = &self.legacy_dir {
             for (slot, path) in slot_files_in(legacy_dir)? {
-                if out.iter().any(|(name, _)| *name == slot) {
-                    continue;
-                }
                 if let Some(expected) = self.kind {
                     if probe_file(&path).kind() != Some(expected) {
                         continue;
@@ -929,35 +1154,81 @@ impl SlotManager {
         Ok(out)
     }
 
+    /// Every listed slot file with its resolved identity (plan 70 S2): the
+    /// canonical key, the on-disk display name and the source directory.
+    ///
+    /// The own namespace comes before the legacy shared directory for the
+    /// same canonical key; a legacy file is included only when it is provably
+    /// of this manager's kind (the same rule as [`SlotManager::list`]).
+    pub fn slot_entries(&self) -> Result<Vec<(ResolvedSlot, PathBuf)>, SlotError> {
+        let mut out: Vec<(ResolvedSlot, PathBuf)> = Vec::new();
+        for (name, path) in slot_files_in(&self.dir)? {
+            out.push((ResolvedSlot::new(&name, SlotSource::Own), path));
+        }
+        if let Some(legacy_dir) = &self.legacy_dir {
+            for (name, path) in slot_files_in(legacy_dir)? {
+                if let Some(expected) = self.kind {
+                    if probe_file(&path).kind() != Some(expected) {
+                        continue;
+                    }
+                }
+                out.push((ResolvedSlot::new(&name, SlotSource::Legacy), path));
+            }
+        }
+        out.sort_by(|a, b| {
+            a.0.name
+                .cmp(&b.0.name)
+                .then_with(|| source_rank(a.0.source).cmp(&source_rank(b.0.source)))
+                .then_with(|| a.0.key.cmp(&b.0.key))
+        });
+        Ok(out)
+    }
+
     /// Reads and parses the slot `slot` **once**: the [`SlotInfo`] (size,
     /// metadata or parse error) and the parsed [`SaveFile`] when the file is a
     /// valid save.
     ///
-    /// `Err` is returned when the file cannot be read at all
-    /// ([`SlotError::NotFound`], an i/o error or a bad slot name), when a
-    /// kind-scoped manager finds a file of the other kind
+    /// The name is resolved case-insensitively on disk (plan 70 S2): the own
+    /// namespace directory is read first and then the legacy shared directory
+    /// (client namespace only). `Err` is returned when the file cannot be
+    /// read at all ([`SlotError::NotFound`], an i/o error or a bad slot
+    /// name), when a kind-scoped manager finds a file of the other kind
     /// ([`SlotError::ForeignKind`]); a corrupt file yields a [`SlotInfo`] with
     /// `metadata = None`, `error = Some(..)` and `None` for the file. Metadata
     /// and the optional `Preview` section therefore always come from the same
     /// bytes.
     pub fn read_slot(&self, slot: &str) -> Result<(SlotInfo, Option<SaveFile>), SlotError> {
-        let own = self.path_for(slot)?;
-        let (path, bytes) = match fs::read(&own) {
-            Ok(bytes) => (own, bytes),
+        let resolved = self.resolve(slot)?;
+        self.read_slot_resolved(slot, &resolved)
+    }
+
+    /// Reads and parses `slot` from the explicitly chosen `source` (plan 70
+    /// S2): listing and explicit import read each source entry separately even
+    /// when both spell it with the same name.
+    pub fn read_slot_source(
+        &self,
+        slot: &str,
+        source: SlotSource,
+    ) -> Result<(SlotInfo, Option<SaveFile>), SlotError> {
+        validate_slot_name(slot)?;
+        let resolved = self.resolve_source(slot, source);
+        self.read_slot_resolved(slot, &resolved)
+    }
+
+    fn read_slot_resolved(
+        &self,
+        slot: &str,
+        resolved: &ResolvedSlot,
+    ) -> Result<(SlotInfo, Option<SaveFile>), SlotError> {
+        let path = self.resolved_path(resolved)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match self.legacy_path_for(slot)? {
-                    Some(legacy) if legacy.is_file() => {
-                        let bytes = fs::read(&legacy).map_err(|e| io_error(&legacy, e))?;
-                        (legacy, bytes)
-                    }
-                    _ => {
-                        return Err(SlotError::NotFound {
-                            slot: slot.to_owned(),
-                        })
-                    }
-                }
+                return Err(SlotError::NotFound {
+                    slot: slot.to_owned(),
+                })
             }
-            Err(error) => return Err(io_error(&own, error)),
+            Err(error) => return Err(io_error(&path, error)),
         };
         let size = bytes.len() as u64;
         let (metadata, error, file) = match SaveFile::parse(&bytes) {
@@ -965,7 +1236,7 @@ impl SlotManager {
                 if let Some(expected) = self.kind {
                     if let Some(found) = classify_save(&file) {
                         if found != expected {
-                            return Err(foreign_kind(slot, &path, found, expected));
+                            return Err(foreign_kind(&resolved.name, &path, found, expected));
                         }
                     }
                 }
@@ -975,11 +1246,12 @@ impl SlotManager {
         };
         Ok((
             SlotInfo {
-                slot: slot.to_owned(),
+                slot: resolved.name.clone(),
                 path,
                 size,
                 metadata,
                 error,
+                source: resolved.source,
             },
             file,
         ))
@@ -1048,6 +1320,15 @@ fn slot_name_of(path: &Path) -> Option<String> {
         return None;
     }
     Some(slot.to_owned())
+}
+
+/// Ordering rank of a source: the own namespace before the legacy shared
+/// directory for the same slot name (plan 70 S2).
+fn source_rank(source: SlotSource) -> u8 {
+    match source {
+        SlotSource::Own => 0,
+        SlotSource::Legacy => 1,
+    }
 }
 
 /// Every `*.gwesave` file of `dir` with a valid slot name, sorted; a missing
@@ -2048,8 +2329,8 @@ mod tests {
             .save("anchor", &app_file("anchor", 5, b"legacy-new"))
             .unwrap();
         client.delete("anchor").unwrap();
-        // The inherited save is visible again (plan 70 S2 residual: still
-        // listed; the policy for hiding it is not chosen here).
+        // The inherited save is visible again as its own entry with the
+        // legacy source (plan 70 S2 policy: shown separately, explicit import).
         let listed = client.list().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].slot, "anchor");
@@ -2097,5 +2378,127 @@ mod tests {
             Err(SlotError::NotFound { .. })
         ));
         assert_eq!(fs::read(&foreign_path).unwrap(), foreign_bytes);
+    }
+
+    #[test]
+    fn slot_resolution_is_case_insensitive_and_lists_the_legacy_source_separately() {
+        // Plan 70 S2: one case-insensitive key per slot, the on-disk spelling
+        // as the display name and the source directory; an inherited legacy
+        // save is listed as its own entry with `SlotSource::Legacy`.
+        let temp = TempDir::new("s2-resolve");
+        let root = &temp.0;
+        let shared = SlotManager::for_appdata(root);
+        let legacy_path = shared
+            .save("anchor", &app_file("anchor", 4, b"legacy-old"))
+            .unwrap()
+            .path;
+        let legacy_bytes = fs::read(&legacy_path).unwrap();
+        let client = SlotManager::for_appdata_kind(root, SlotKind::Client);
+
+        // Resolution before the own version exists: the legacy entry, key and
+        // display name independent of the requested letter case.
+        let resolved = client.resolve("AnChOr").unwrap();
+        assert_eq!(resolved.key, "anchor");
+        assert_eq!(resolved.name, "anchor");
+        assert_eq!(resolved.source, SlotSource::Legacy);
+        assert_eq!(client.load("ANCHOR").unwrap().metadata.tick, 4);
+
+        // A name that differs only in case from the inherited file is refused
+        // before anything is written or overwritten.
+        let error = client
+            .save("Anchor", &app_file("Anchor", 9, b"own"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                SlotError::CaseCollision {
+                    existing,
+                    source: SlotSource::Legacy,
+                    ..
+                } if existing == "anchor"
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("legacy"), "{error}");
+        assert_eq!(fs::read(&legacy_path).unwrap(), legacy_bytes);
+        assert!(!client.dir().join("Anchor.gwesave").exists());
+
+        // The exact spelling of the legacy save becomes the own version; the
+        // inherited file stays untouched and is listed as a second entry.
+        let own = client
+            .save("anchor", &app_file("anchor", 5, b"own-new"))
+            .unwrap();
+        assert_eq!(own.path, client.dir().join("anchor.gwesave"));
+        assert_eq!(fs::read(&legacy_path).unwrap(), legacy_bytes);
+        let listed = client.list().unwrap();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert_eq!(
+            (listed[0].slot.as_str(), listed[0].source),
+            ("anchor", SlotSource::Own)
+        );
+        assert_eq!(listed[0].metadata.as_ref().unwrap().tick, 5);
+        assert_eq!(
+            (listed[1].slot.as_str(), listed[1].source),
+            ("anchor", SlotSource::Legacy)
+        );
+        assert_eq!(listed[1].metadata.as_ref().unwrap().tick, 4);
+        let entries = client.slot_entries().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|(resolved, path)| (
+                    resolved.key.as_str(),
+                    resolved.name.as_str(),
+                    resolved.source,
+                    path.clone()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("anchor", "anchor", SlotSource::Own, own.path.clone()),
+                ("anchor", "anchor", SlotSource::Legacy, legacy_path.clone()),
+            ]
+        );
+        // A case variant of the own version is refused as well.
+        let error = client
+            .save("ANCHOR", &app_file("ANCHOR", 6, b"x"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SlotError::CaseCollision {
+                    source: SlotSource::Own,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        // Reading resolves the spelling: own first, an explicit source always
+        // reads that source entry.
+        assert_eq!(client.load("aNcHoR").unwrap().metadata.tick, 5);
+        let (legacy_info, legacy_file) = client
+            .read_slot_source("ANCHOR", SlotSource::Legacy)
+            .unwrap();
+        assert_eq!(legacy_info.source, SlotSource::Legacy);
+        assert_eq!(legacy_info.slot, "anchor");
+        assert_eq!(legacy_info.metadata.unwrap().tick, 4);
+        assert_eq!(legacy_file.unwrap().metadata.tick, 4);
+        assert_eq!(
+            client.load_bytes_source("Anchor", SlotSource::Legacy).unwrap(),
+            legacy_bytes
+        );
+
+        // Deleting the case variant removes the own file, not the legacy one.
+        client.delete("AnChOr").unwrap();
+        assert!(!own.path.exists());
+        assert_eq!(fs::read(&legacy_path).unwrap(), legacy_bytes);
+        assert_eq!(client.resolve("anchor").unwrap().source, SlotSource::Legacy);
+        assert!(client.exists("ANCHOR").unwrap());
+        // A repeated delete needs the explicit source.
+        let error = client.delete("ANCHOR").unwrap_err();
+        assert!(matches!(error, SlotError::LegacyOnly { .. }), "{error:?}");
+        assert_eq!(fs::read(&legacy_path).unwrap(), legacy_bytes);
+        client.delete_source("Anchor", SlotSource::Legacy).unwrap();
+        assert!(!legacy_path.exists());
+        assert!(!client.exists("anchor").unwrap());
     }
 }

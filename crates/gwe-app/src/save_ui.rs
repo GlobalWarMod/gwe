@@ -338,39 +338,9 @@ pub(crate) fn apply_menu_action(
                 Err(error) => format!("Save failed: {error}"),
             }
         }
-        SaveMenuAction::Load(slot) => {
-            let result = {
-                let mut targets = save_app::LoadTargets {
-                    sim: st.sim.as_mut(),
-                    player: st.player.as_mut(),
-                    items: st.items.as_mut(),
-                    ui_lua: st.ui_lua.as_mut(),
-                    cull: st.cull.as_mut(),
-                    cvars,
-                };
-                save_app::load_slot(store, &slot, &mut targets)
-            };
-            match result {
-                Ok(summary) => {
-                    let line = format!(
-                        "save-menu: loaded '{}' ({:.2} ms, {} bytes, sim {}, player {}, items {}, {} lua hook(s), {} lua failure(s))",
-                        summary.slot,
-                        summary.load_ms,
-                        summary.bytes,
-                        summary.sim_restored,
-                        summary.player_restored,
-                        summary.items_restored,
-                        summary.lua_hooks,
-                        summary.lua_failures
-                    );
-                    log::info!("{line}");
-                    format!("Loaded slot '{}' ({:.2} ms)", summary.slot, summary.load_ms)
-                }
-                Err(e) => {
-                    log::warn!("save-menu: load '{slot}' failed: {e}");
-                    format!("Load failed: {e}")
-                }
-            }
+        SaveMenuAction::Load(slot) => load_and_report(st, store, cvars, &slot, None, &slot),
+        SaveMenuAction::LoadSource { slot, source } => {
+            load_and_report(st, store, cvars, &slot, Some(source), &slot)
         }
         SaveMenuAction::Delete(slot) => {
             // Plan 62 Q1: the delete goes through the writer's queue, so a
@@ -387,9 +357,73 @@ pub(crate) fn apply_menu_action(
                 }
             }
         }
+        SaveMenuAction::DeleteSource { slot, source } => {
+            // Plan 70 S2: an inherited legacy save is removed only through the
+            // explicit source of the selected legacy row.
+            match store.delete_slot_source(&slot, source) {
+                Ok(()) => {
+                    log::info!("save-menu: deleted slot '{slot}' ({})", source.label());
+                    format!("Deleted slot '{slot}' ({})", source.label())
+                }
+                Err(e) => {
+                    log::warn!(
+                        "save-menu: delete '{slot}' ({}) failed: {e}",
+                        source.label()
+                    );
+                    format!("Delete failed: {e}")
+                }
+            }
+        }
         SaveMenuAction::Refresh => "refreshed".to_owned(),
     };
     refresh_menu(st, store, Some(status));
+}
+
+/// Loads a slot for a save menu action (optionally from an explicit source),
+/// logs the outcome and returns the menu status line (plan 70 S2).
+fn load_and_report(
+    st: &mut WindowedState,
+    store: &mut SaveStore,
+    cvars: &SharedCVars,
+    slot: &str,
+    source: Option<gwe_save::SlotSource>,
+    label: &str,
+) -> String {
+    let result = {
+        let mut targets = save_app::LoadTargets {
+            sim: st.sim.as_mut(),
+            player: st.player.as_mut(),
+            items: st.items.as_mut(),
+            ui_lua: st.ui_lua.as_mut(),
+            cull: st.cull.as_mut(),
+            cvars,
+        };
+        match source {
+            Some(source) => save_app::load_slot_source(store, slot, source, &mut targets),
+            None => save_app::load_slot(store, slot, &mut targets),
+        }
+    };
+    match result {
+        Ok(summary) => {
+            let line = format!(
+                "save-menu: loaded '{}' ({:.2} ms, {} bytes, sim {}, player {}, items {}, {} lua hook(s), {} lua failure(s))",
+                summary.slot,
+                summary.load_ms,
+                summary.bytes,
+                summary.sim_restored,
+                summary.player_restored,
+                summary.items_restored,
+                summary.lua_hooks,
+                summary.lua_failures
+            );
+            log::info!("{line}");
+            format!("Loaded slot '{}' ({:.2} ms)", summary.slot, summary.load_ms)
+        }
+        Err(e) => {
+            log::warn!("save-menu: load '{label}' failed: {e}");
+            format!("Load failed: {e}")
+        }
+    }
 }
 
 /// Handles one key event while the save menu is open; the key is always

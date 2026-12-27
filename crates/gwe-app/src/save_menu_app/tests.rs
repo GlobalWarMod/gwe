@@ -1,5 +1,5 @@
 use super::*;
-use gwe_save::SlotInfo;
+use gwe_save::{SlotInfo, SlotSource};
 use gwe_ui::{FontBook, TextShaper};
 
 const FONT_BYTES: &[u8] = include_bytes!("../../../gwe-ui/tests/fixtures/DroidSans.ttf");
@@ -35,6 +35,7 @@ fn view(slot: &str, valid: bool) -> SlotView {
             size: 4425,
             metadata: meta,
             error: (!valid).then(|| "checksum mismatch".to_owned()),
+            source: SlotSource::Own,
         },
         preview: None,
         pending: false,
@@ -50,10 +51,20 @@ fn pending_view(slot: &str) -> SlotView {
             size: 0,
             metadata: None,
             error: None,
+            source: SlotSource::Own,
         },
         preview: None,
         pending: true,
     }
+}
+
+/// A slot that exists only as an inherited legacy save (plan 70 S2).
+fn legacy_view(slot: &str) -> SlotView {
+    let mut view = view(slot, true);
+    view.info.source = SlotSource::Legacy;
+    view.info.path = std::path::PathBuf::from(format!("appdata/saves/{slot}.gwesave"));
+    view.info.metadata.as_mut().unwrap().tick = 4;
+    view
 }
 
 fn app() -> SaveMenuApp {
@@ -495,5 +506,66 @@ fn new_slot_names_are_reserved_case_insensitively_on_windows(/* plan 75 M2 */) {
     assert_eq!(
         app.handle_key(UiKey::Enter, true, false),
         Some(SaveMenuAction::Save("save2".to_owned()))
+    );
+}
+
+#[test]
+fn a_legacy_row_loads_and_deletes_only_through_its_explicit_source(/* plan 70 S2 */) {
+    let mut app = app();
+    let mut shaper = test_shaper();
+    let vp = [1920.0, 1080.0];
+    // The same slot name from both sources: own first, then the inherited
+    // legacy save as its own row with the source marker.
+    app.open_with(&[view("anchor", true), legacy_view("anchor")], "ready");
+    app.sync(vp, 1.0 / 60.0, &mut shaper);
+    assert_eq!(app.model().rows.len(), 3, "new-save row + own + legacy");
+    assert!(
+        !app.model().rows[1].label.starts_with("[legacy] "),
+        "{}",
+        app.model().rows[1].label
+    );
+    // The own row is selected first: Enter loads it as before.
+    assert_eq!(app.selected_slot().as_deref(), Some("anchor"));
+    assert_eq!(
+        app.handle_key(UiKey::Enter, true, false),
+        Some(SaveMenuAction::Load("anchor".to_owned()))
+    );
+    // Down reaches the legacy row: Enter imports it from the explicit source.
+    assert_eq!(app.handle_key(UiKey::Down, true, false), None);
+    assert_eq!(app.selected_slot().as_deref(), Some("anchor"));
+    assert!(app.model().rows[2].label.starts_with("[legacy] "), "{}", app.model().rows[2].label);
+    assert_eq!(
+        app.handle_key(UiKey::Enter, true, false),
+        Some(SaveMenuAction::LoadSource {
+            slot: "anchor".to_owned(),
+            source: SlotSource::Legacy,
+        })
+    );
+    // Delete needs confirmation; the confirmed action carries the legacy
+    // source of the selected row.
+    assert_eq!(app.apply_button_action("delete"), None);
+    assert_eq!(app.model().confirm_delete.as_deref(), Some("anchor"));
+    assert_eq!(
+        app.handle_key(UiKey::Enter, true, false),
+        Some(SaveMenuAction::DeleteSource {
+            slot: "anchor".to_owned(),
+            source: SlotSource::Legacy,
+        })
+    );
+    assert_eq!(app.model().confirm_delete, None);
+    // A refresh that removes the confirmed legacy row (the own row of the same
+    // name stays) drops the confirmation instead of deleting another source.
+    assert_eq!(app.apply_button_action("delete"), None);
+    assert_eq!(app.model().confirm_delete.as_deref(), Some("anchor"));
+    app.refresh(&[view("anchor", true)]);
+    assert_eq!(app.model().confirm_delete, None);
+    // The own row is selected again by the slot name; it deletes without a
+    // source.
+    assert_eq!(app.model().selected, 1);
+    assert_eq!(app.selected_slot().as_deref(), Some("anchor"));
+    assert_eq!(app.apply_button_action("delete"), None);
+    assert_eq!(
+        app.handle_key(UiKey::Enter, true, false),
+        Some(SaveMenuAction::Delete("anchor".to_owned()))
     );
 }

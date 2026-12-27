@@ -183,7 +183,27 @@ actual }`, любое усечение → `Truncated { what, needed, available 
   своего каталога; унаследованный legacy-файл неявно не удаляется → `LegacyOnly`,
   явный выбор источника — `delete_source(slot, SlotSource::{Own,Legacy})`. `exists`
   считает неопознанный существующий файл занятым именем; `list`/`slot_files` скрывают
-  чужой/непроверяемый legacy как раньше.
+  чужой/непроверяемый legacy (другой тип, неопознанный файл), а свой унаследованный
+  legacy-слот виден отдельной записью (план 70 S2, ниже).
+- **Один ключ слота и явный источник (план 70 S2):** имя слота разрешается
+  регистронезависимо — `SlotManager::resolve(slot) -> ResolvedSlot { key, name, source }`:
+  `key` — канонический ключ в нижнем регистре (`CaseA`/`casea` → `casea`), `name` —
+  написание файла на диске (отображаемое имя), `source` — `SlotSource::Own` (каталог
+  `client`) или `SlotSource::Legacy` (общая папка `appdata/saves`). Свой каталог
+  предпочитается общему. `load`/`load_bytes`/`exists`/`delete`/`read_slot_source`/
+  `delete_source`/`load_bytes_source` ищут файл по имени без учёта регистра (точное
+  написание в приоритете); `slot_entries()` отдаёт `(ResolvedSlot, PathBuf)` для листинга.
+  `list()`/`slot_entries()`/`slot_files()` показывают унаследованный legacy-файл своего
+  типа **отдельной записью** с `SlotInfo::source = SlotSource::Legacy`, даже когда в
+  `client` есть своя версия того же имени (сортировка по имени, затем `Own` перед
+  `Legacy`). Конфликт имён, различающихся только регистром, обнаруживается заранее:
+  `encode_for_slot`/`save` при существующем файле с другим написанием в своём или общем
+  каталоге возвращают `SlotError::CaseCollision { slot, existing, source }` до кодирования
+  и записи (точное написание файла разрешено — это повторное сохранение). В приложении
+  то же отсечение делает `save_app::io::prepare_save` до снятия снимка (в т.ч. для
+  ожидающей записи другого написания). `delete` по-прежнему удаляет только свою версию:
+  слот, существующий лишь как legacy, → `LegacyOnly`; удалить его можно только явно —
+  `delete_source(slot, SlotSource::Legacy)` или `saves delete <slot> legacy`.
 - Временные файлы — `*.part`, они не считаются слотами.
 
 Замер (2026-12-25, тест `slot::tests::synthetic_two_megabyte_payload_encode_decode_budget`,
@@ -705,9 +725,12 @@ fingerprint v1"`. Файлы хешируются тем же `net_app::level_id
 - **Строки списка**: первая строка — синтетическая `New save: saveN`
   (`save1`, `save2`, … первый свободный слот; создаётся кнопкой Save/Enter),
   далее слоты каталога `appdata/saves` в порядке `SlotManager::list`
-  (сортировка по имени). Маркеры: `[quick]` слот `quick` (F5/F9),
-  `[auto]` слот `autosave`, `[invalid]` битый файл (ошибка разбора видна в
-  превью). Метка слота: `слот | level '…' | tick N | X.X s game | N B | дата UTC`.
+  (сортировка по имени, для одного имени `Own` перед `Legacy`). Маркеры:
+  `[quick]` слот `quick` (F5/F9), `[auto]` слот `autosave`, `[invalid]` битый
+  файл (ошибка разбора видна в превью), `[legacy]` унаследованный слот из
+  общей папки `appdata/saves` (план 70 S2 — отдельная строка даже при своей
+  версии того же имени; в превью — `source: legacy shared save …`).
+  Метка слота: `слот | level '…' | tick N | X.X s game | N B | дата UTC`.
 - **Навигация**: `Up`/`Down` — выбор слота (превью следует), `Enter`/`Space` —
   активация выбранного (Load для существующего валидного слота, Save для
   строки новой записи; для битого — статус с ошибкой), `Tab`/`Shift+Tab` —
@@ -718,16 +741,24 @@ fingerprint v1"`. Файлы хешируются тем же `net_app::level_id
 - **Удаление с подтверждением**: первое нажатие Delete (кнопка / `Delete`) —
   режим подтверждения (`Confirm` / `Cancel`, статус «Confirm delete of slot
   '…'», в превью — предупреждение); повторное подтверждение (кнопка/`Enter`)
-  возвращает действие `Delete(slot)` и удаляет файл слота; `Escape`/`Cancel`
-  отменяют. Битый слот загрузить нельзя, а kind-scoped `delete` его не удаляет
-  (`UnknownKind` с причиной — план 70 S1; для удаления битого/неопознанного файла нужен
-  отдельный recovery-API).
+  возвращает действие `Delete(slot)` / `DeleteSource { slot, source }` и
+  удаляет файл слота; `Escape`/`Cancel` отменяют. Строка legacy удаляется
+  только через `DeleteSource` с `SlotSource::Legacy` (явный выбор источника,
+  план 70 S2); подтверждение снимается, если строка с тем же именем и
+  источником исчезла при обновлении списка. Битый слот загрузить нельзя, а
+  kind-scoped `delete` его не удаляет (`UnknownKind` с причиной — план 70 S1;
+  для удаления битого/неопознанного файла нужен отдельный recovery-API).
 - **Интеграция**: `gwe-app/src/save_menu_app.rs` (`SaveMenuApp` — модель,
   retained-дерево, ревизия для кэша кадров, счётчики) встроен в UI-пас
   `ui_lua_app` (поле `save_menu`, ревизия в `FrameKey`, draw-лист
   добавляется после HUD/диалога и до панели консоли/оверлея статистики).
   Хост `gwe-app/src/save_ui.rs` выполняет действия через `save_app`
-  (`save_to_slot`/`load_slot`/`SlotManager::delete`/`delete_source`) и обновляет список.
+  (`save_to_slot`/`load_slot`/`load_slot_source`/`delete_slot`/
+  `delete_slot_source`) и обновляет список. Загрузка строки legacy-источника
+  идёт через `load_slot_source(slot, SlotSource::Legacy)`: импортируется
+  унаследованный файл даже если своя ревизия этого процесса удалена (обычная
+  загрузка по имени сообщает `the slot was deleted (revision 2)`, пока
+  журнал процесса помнит удаление).
   Панель модальная: пока открыта, она забирает все клавиши/указатель,
   отпускает захват курсора и ставит игру на паузу; при закрытии захват
   восстанавливается (`should_restore_capture`).
@@ -810,9 +841,12 @@ fingerprint v1"`. Файлы хешируются тем же `net_app::level_id
 
 ### 11.5. Консоль и тесты
 
-- Консоль: `saves` (список с `preview:`), `saves delete <slot>`, `savemenu
-  [on|off|toggle|status]` (панель в UI-пассе; без UI-паса — понятная
-  ошибка). `format_save_list` сохранена (старые поля + `preview:`).
+- Консоль: `saves` (список с `preview:`, унаследованный слот помечен
+  `[legacy]`), `saves delete <slot> [own|legacy]` (без источника удаляется
+  только своя версия; legacy-only слот → отказ с требованием явного
+  источника), `savemenu [on|off|toggle|status]` (панель в UI-пассе; без
+  UI-паса — понятная ошибка). `format_save_list` сохранена (старые поля +
+  `preview:`).
 - Тесты (2026-12-27, `cargo test --offline -p gwe-app -p gwe-ui -p gwe-input`):
   - `gwe-input`: `tests/quick_save_bindings.rs` (2) + lib 27 — F5/F9
     дефолты, отсутствие в `Menu`, `--bind`-перепривязка, roundtrip `controls.ltx`;

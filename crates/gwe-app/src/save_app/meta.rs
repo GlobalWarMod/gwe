@@ -3,7 +3,7 @@
 //! sections), `Weather/Time` and `LuaMeta` payload codecs and the slot
 //! listing used by the console `saves` command.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -11,8 +11,10 @@ use gwe_core::SharedCVars;
 use gwe_lua_api::LuaApi;
 use gwe_net_session::net_app::{self, Fnv1a64};
 use gwe_save::io::{SlotRevision, SlotSettle};
-use gwe_save::slot::SlotKind;
-use gwe_save::{IoStats, Reader, Section, SlotInfo, SlotIo, SlotManager, Writer};
+use gwe_save::slot::{SlotKind, SlotSource};
+use gwe_save::{
+    IoStats, Reader, ResolvedSlot, Section, SlotInfo, SlotIo, SlotManager, Writer,
+};
 
 use crate::cvars_app;
 
@@ -76,12 +78,14 @@ struct CachedView {
     view: SlotView,
 }
 
-/// Parsed slot views cached per revision, so a menu refresh does not re-read a
-/// slot whose file did not change, and never mixes metadata of one version
-/// with the preview of another.
+/// Parsed slot views cached per resolved slot (`(canonical key, source)`,
+/// plan 70 S2) and file identity, so a menu refresh does not re-read a slot
+/// whose file did not change, never mixes metadata of one version with the
+/// preview of another, and keeps an own and a legacy version of the same name
+/// apart.
 #[derive(Default)]
 struct ViewCache {
-    entries: BTreeMap<String, CachedView>,
+    entries: BTreeMap<(String, SlotSource), CachedView>,
     /// Slot files actually read (parsed) since the store was created.
     reads: u64,
     /// Cached views reused without reading the file.
@@ -106,8 +110,10 @@ pub struct SaveStore {
     views: Mutex<ViewCache>,
     /// Slots whose newest accepted save failed: the next load command of that
     /// slot explicitly takes the last successful version instead of failing
-    /// again (the world is never replaced silently).
-    previous_offer: Mutex<BTreeSet<String>>,
+    /// again (the world is never replaced silently). Keyed by the resolved
+    /// canonical slot key (plan 70 S2); the value is the source the offer was
+    /// made for, so a source change (`Own` <-> `Legacy`) invalidates it.
+    previous_offer: Mutex<BTreeMap<String, SlotSource>>,
 }
 
 impl SaveStore {
@@ -123,7 +129,7 @@ impl SaveStore {
             io_capacity: super::io::DEFAULT_MAX_PENDING_SAVES,
             events: Arc::new(Mutex::new(Vec::new())),
             views: Mutex::new(ViewCache::default()),
-            previous_offer: Mutex::new(BTreeSet::new()),
+            previous_offer: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -305,13 +311,32 @@ impl SaveStore {
     /// Waits (bounded by `timeout`) until no background write of `slot` is
     /// pending, so a reader never sees a stale slot file. A timeout is a
     /// readable error (`save slot '<slot>': ...`).
+    ///
+    /// Plan 70 S2: the wait uses the resolved slot — the requested spelling
+    /// and the display name `slot` resolves to on disk (a pending write of
+    /// `CaseA` is waited for when the caller asks for `casea`).
     pub fn wait_pending_slot(&self, slot: &str, timeout: Duration) -> Result<(), String> {
-        match &self.io {
-            Some(io) => io
-                .wait_slot(slot, timeout)
-                .map_err(|e| format!("save slot '{slot}': {e}")),
-            None => Ok(()),
+        let Some(io) = &self.io else {
+            return Ok(());
+        };
+        let mut names: Vec<String> = vec![slot.to_owned()];
+        if let Ok(resolved) = self.slot_manager().resolve(slot) {
+            if resolved.name != slot {
+                names.push(resolved.name);
+            }
         }
+        for name in names {
+            io.wait_slot(&name, timeout)
+                .map_err(|e| format!("save slot '{slot}': {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Resolves `slot` to its single [`ResolvedSlot`] (plan 70 S2): the
+    /// canonical case-insensitive key, the display name on disk and the
+    /// source directory of the version.
+    pub fn resolve_slot(&self, slot: &str) -> Result<ResolvedSlot, String> {
+        self.slot_manager().resolve(slot).map_err(|e| e.to_string())
     }
 
     /// Ordered operation state of `slot` (plan 62 Q1). Without a background
@@ -360,8 +385,14 @@ impl SaveStore {
     /// was already accepted for the slot lands first, so a confirmed delete is
     /// never undone by it. Without a background writer nothing is pending and
     /// the file is removed directly.
+    ///
+    /// Plan 70 S2: only the own namespace is removed. A slot that exists only
+    /// as an inherited legacy save is refused (`LegacyOnly`) — removing it
+    /// requires [`SaveStore::delete_slot_source`] with [`SlotSource::Legacy`].
+    /// The delete invalidates the cached view and the previous-revision offer
+    /// of the slot (the source may have changed, `Own` -> `Legacy`).
     pub fn delete_slot(&self, slot: &str) -> Result<(), String> {
-        match &self.io {
+        let result = match &self.io {
             Some(io) => io
                 .delete_slot(
                     slot,
@@ -372,46 +403,94 @@ impl SaveStore {
                 .slot_manager()
                 .delete(slot)
                 .map_err(|e| format!("save slot '{slot}': {e}")),
+        };
+        self.clear_previous_version_offer(slot);
+        self.invalidate_view(slot);
+        result
+    }
+
+    /// Deletes `slot` from the explicitly chosen source (plan 70 S2):
+    /// [`SlotSource::Own`] behaves like [`SaveStore::delete_slot`];
+    /// [`SlotSource::Legacy`] removes the inherited shared file after any
+    /// pending write of the slot finished. A foreign or unverifiable file is
+    /// refused and stays intact (plan 70 S1).
+    pub fn delete_slot_source(&self, slot: &str, source: SlotSource) -> Result<(), String> {
+        if source == SlotSource::Own {
+            return self.delete_slot(slot);
         }
+        let result = self
+            .wait_pending_slot(slot, Duration::from_millis(super::LOAD_WAIT_PENDING_MS))
+            .and_then(|()| {
+                self.slot_manager()
+                    .delete_source(slot, SlotSource::Legacy)
+                    .map_err(|e| format!("save slot '{slot}': {e}"))
+            });
+        self.clear_previous_version_offer(slot);
+        self.invalidate_view(slot);
+        result
+    }
+
+    /// Source the slot currently resolves to (plan 70 S2).
+    fn current_slot_source(&self, slot: &str) -> SlotSource {
+        self.slot_manager()
+            .resolve(slot)
+            .map(|resolved| resolved.source)
+            .unwrap_or(SlotSource::Own)
     }
 
     /// Remembers that the newest accepted save of `slot` failed: the next
-    /// explicit load of the slot takes the last successful version.
+    /// explicit load of the slot takes the last successful version. The offer
+    /// is keyed by the canonical slot key and remembers the resolved source
+    /// (plan 70 S2): a later source change invalidates it.
     pub fn offer_previous_version(&self, slot: &str) {
+        let key = ResolvedSlot::key_of(slot);
+        let source = self.current_slot_source(slot);
         let mut offers = match self.previous_offer.lock() {
             Ok(offers) => offers,
             Err(poison) => poison.into_inner(),
         };
-        offers.insert(slot.to_owned());
+        offers.insert(key, source);
     }
 
     /// Takes (and clears) the pending "load the last successful version"
-    /// offer of `slot`.
+    /// offer of `slot`. Returns `false` when there was no offer or when the
+    /// resolved source of the slot changed since the offer was made
+    /// (`Own` <-> `Legacy`, plan 70 S2) — a stale offer never loads another
+    /// source's version.
     pub fn take_previous_version_offer(&self, slot: &str) -> bool {
+        let key = ResolvedSlot::key_of(slot);
         let mut offers = match self.previous_offer.lock() {
             Ok(offers) => offers,
             Err(poison) => poison.into_inner(),
         };
-        offers.remove(slot)
+        let Some(offered_source) = offers.remove(&key) else {
+            return false;
+        };
+        offered_source == self.current_slot_source(slot)
     }
 
-    /// Drops a pending offer of `slot` (a newer save was accepted or the slot
-    /// was deleted).
+    /// Drops a pending offer of `slot` (a newer save was accepted, the slot
+    /// was deleted or its source changed).
     pub fn clear_previous_version_offer(&self, slot: &str) {
+        let key = ResolvedSlot::key_of(slot);
         let mut offers = match self.previous_offer.lock() {
             Ok(offers) => offers,
             Err(poison) => poison.into_inner(),
         };
-        offers.remove(slot);
+        offers.remove(&key);
     }
 
-    /// Drops the cached slot view of `slot`.
+    /// Drops the cached slot view of `slot` (all sources of the canonical
+    /// case-insensitive key, plan 70 S2).
     pub fn invalidate_view(&self, slot: &str) {
+        let key = ResolvedSlot::key_of(slot);
         let mut cache = match self.views.lock() {
             Ok(cache) => cache,
             Err(poison) => poison.into_inner(),
         };
-        cache.entries.remove(slot);
+        cache
+            .entries
+            .retain(|(entry_key, _), _| *entry_key != key);
     }
 
     /// `(reads, hits)` of the slot view cache: how many slot files were read
@@ -688,15 +767,28 @@ impl SlotView {
     }
 }
 
-/// Lists the save slots with their preview metadata (plan 62 Q1).
+/// Ordering rank of a source: the own namespace before the legacy shared
+/// directory for the same slot name (plan 70 S2).
+fn source_sort_rank(source: SlotSource) -> u8 {
+    match source {
+        SlotSource::Own => 0,
+        SlotSource::Legacy => 1,
+    }
+}
+
+/// Lists the save slots with their preview metadata (plan 62 Q1; resolved
+/// per source entry plan 70 S2).
 ///
 /// Every slot file is read and parsed **once**: the metadata of [`SlotView`]
 /// and its `Preview` section come from the same bytes, so a refresh can never
 /// show the metadata of one version next to the preview of another. A corrupt
 /// slot keeps its error and has no preview; a valid 44A slot has
-/// `preview = None`. Views are cached per slot revision (writer revision, file
-/// size and modification time) and re-parsed when the revision changes or a
-/// background write of the slot finishes.
+/// `preview = None`. The list is built from [`SlotManager::slot_entries`]:
+/// an inherited legacy save is a separate entry ([`SlotInfo::source`] =
+/// [`SlotSource::Legacy`]) even when the own namespace holds a version of the
+/// same name, and views are cached per resolved slot (canonical key + source)
+/// and file identity (writer revision, file size and modification time),
+/// re-parsed when the revision changes or a background write finishes.
 ///
 /// Slots with an accepted but unfinished write are listed as
 /// [`SlotView::pending`]: their names are reserved, so the menu never hands
@@ -712,48 +804,61 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let files = manager.slot_files().map_err(|e| format!("saves: {e}"))?;
+    let entries = manager
+        .slot_entries()
+        .map_err(|e| format!("saves: {e}"))?;
     let mut cache = match store.views.lock() {
         Ok(cache) => cache,
         Err(poison) => poison.into_inner(),
     };
-    let mut out: Vec<SlotView> = Vec::with_capacity(files.len() + revisions.len());
-    let mut listed: Vec<String> = Vec::with_capacity(files.len());
-    for (slot, path) in files {
+    let mut out: Vec<SlotView> = Vec::with_capacity(entries.len() + revisions.len());
+    let mut listed: Vec<(String, SlotSource)> = Vec::with_capacity(entries.len());
+    for (resolved, path) in entries {
+        let pending = resolved.source == SlotSource::Own
+            && revisions
+                .get(&resolved.name)
+                .is_some_and(|rev| rev.has_pending());
         let meta = std::fs::metadata(&path).ok();
         let key = ViewKey {
-            rev: revisions.get(&slot).map_or(0, |rev| rev.committed),
+            rev: revisions.get(&resolved.name).map_or(0, |rev| rev.committed),
             len: meta.as_ref().map_or(0, |m| m.len()),
             modified_ns: meta
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_nanos()),
         };
+        let cache_key = (resolved.key.clone(), resolved.source);
         let cached = cache
             .entries
-            .get(&slot)
-            .filter(|entry| entry.key == key)
+            .get(&cache_key)
+            .filter(|entry| entry.key == key && entry.view.info.path == path)
             .map(|entry| entry.view.clone());
-        if let Some(view) = cached {
+        if let Some(mut view) = cached {
+            view.pending = pending;
             cache.hits += 1;
             out.push(view);
-            listed.push(slot);
+            listed.push(cache_key);
             continue;
         }
-        // One read, one parse: metadata and preview of the same version.
-        match manager.read_slot(&slot) {
+        // One read, one parse of the resolved source entry: metadata and
+        // preview of the same version.
+        match manager.read_slot_source(&resolved.name, resolved.source) {
             Ok((info, file)) => {
                 cache.reads += 1;
                 let view = SlotView {
                     info,
                     preview: file.as_ref().and_then(preview_from_file),
-                    pending: revisions.get(&slot).is_some_and(|rev| rev.has_pending()),
+                    pending,
                 };
-                cache
-                    .entries
-                    .insert(slot.clone(), CachedView { key, view: view.clone() });
+                cache.entries.insert(
+                    cache_key.clone(),
+                    CachedView {
+                        key,
+                        view: view.clone(),
+                    },
+                );
                 out.push(view);
-                listed.push(slot);
+                listed.push(cache_key);
             }
             // The file vanished between the directory scan and the read.
             Err(_) => {}
@@ -761,7 +866,14 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
     }
     // Accepted but not yet committed slots: reserve their names.
     for (slot, rev) in &revisions {
-        if rev.pending == 0 || listed.iter().any(|name| name == slot) {
+        if rev.pending == 0 {
+            continue;
+        }
+        let key = ResolvedSlot::key_of(slot);
+        if listed
+            .iter()
+            .any(|(listed_key, source)| *source == SlotSource::Own && *listed_key == key)
+        {
             continue;
         }
         out.push(SlotView {
@@ -771,16 +883,20 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
                 size: 0,
                 metadata: None,
                 error: None,
+                source: SlotSource::Own,
             },
             preview: None,
             pending: true,
         });
-        listed.push(slot.clone());
+        listed.push((key, SlotSource::Own));
     }
-    cache
-        .entries
-        .retain(|slot, _| listed.iter().any(|name| name == slot));
-    out.sort_by(|a, b| a.info.slot.cmp(&b.info.slot));
+    cache.entries.retain(|key, _| listed.contains(key));
+    out.sort_by(|a, b| {
+        a.info
+            .slot
+            .cmp(&b.info.slot)
+            .then_with(|| source_sort_rank(a.info.source).cmp(&source_sort_rank(b.info.source)))
+    });
     Ok(out)
 }
 
@@ -813,6 +929,8 @@ pub fn format_saved_at(saved_at_ms: u64) -> String {
 ///
 /// A slot with an accepted, not yet finished write carries a `saving...`
 /// suffix (and a reserved new name is labelled as saving instead of invalid).
+/// An inherited legacy save (plan 70 S2) is labelled with the explicit
+/// `[legacy]` source marker so it is never mistaken for an own version.
 pub fn slot_row_label(view: &SlotView) -> String {
     let mut label = match &view.info.metadata {
         Some(meta) => format!(
@@ -829,6 +947,9 @@ pub fn slot_row_label(view: &SlotView) -> String {
     };
     if view.pending && view.info.metadata.is_some() {
         label.push_str(" | saving...");
+    }
+    if view.info.source == SlotSource::Legacy {
+        label = format!("{LEGACY_SOURCE_MARK} {label}");
     }
     label
 }
@@ -885,6 +1006,10 @@ pub fn preview_summary(preview: &SavePreview) -> String {
     parts.join(" | ")
 }
 
+/// Marker put in front of a slot row that comes from the legacy shared
+/// directory (an explicit import source, plan 70 S2).
+pub const LEGACY_SOURCE_MARK: &str = "[legacy]";
+
 /// Multi-line preview / metadata text of the selected save menu slot.
 pub fn slot_detail_text(view: &SlotView) -> String {
     let info = &view.info;
@@ -934,28 +1059,48 @@ pub fn slot_detail_text(view: &SlotView) -> String {
     if view.pending {
         out.push_str("\na newer save of this slot is still being written (the file above is the previous version)");
     }
+    if info.source == SlotSource::Legacy {
+        out.push_str(&format!(
+            "\nsource: legacy shared save {LEGACY_SOURCE_MARK} — load imports this version; the next save writes the application namespace; deleting it needs an explicit legacy choice",
+            ));
+        out.push_str(&format!("\nfile: {}", info.path.display()));
+    }
     out
 }
 
 /// Console `saves` command: `saves` lists the slots with metadata and preview
-/// (`saves delete <slot>` removes a slot file).
+/// (`saves delete <slot>` removes the own slot file; `saves delete <slot>
+/// legacy` removes an inherited legacy save explicitly, plan 70 S2 — without
+/// that explicit source choice a legacy-only slot is refused).
 pub fn console_saves(store: &SaveStore, args: &[String]) -> Result<String, String> {
     match args.first().map(String::as_str) {
         None => format_save_list(store),
         Some("delete") => {
             let Some(slot) = args.get(1) else {
-                return Err("usage: saves delete <slot>".to_owned());
+                return Err("usage: saves delete <slot> [own|legacy]".to_owned());
             };
-            if args.len() > 2 {
-                return Err("usage: saves delete <slot>".to_owned());
+            if args.len() > 3 {
+                return Err("usage: saves delete <slot> [own|legacy]".to_owned());
             }
+            let source = match args.get(2).map(String::as_str) {
+                None | Some("own") => SlotSource::Own,
+                Some("legacy") => SlotSource::Legacy,
+                Some(other) => {
+                    return Err(format!(
+                        "usage: saves delete <slot> [own|legacy] (unknown source '{other}')"
+                    ))
+                }
+            };
             store
-                .delete_slot(slot)
+                .delete_slot_source(slot, source)
                 .map_err(|e| format!("saves delete '{slot}': {e}"))?;
-            Ok(format!("saves: deleted slot '{slot}'"))
+            Ok(format!(
+                "saves: deleted slot '{slot}' ({})",
+                source.label()
+            ))
         }
         Some(other) => Err(format!(
-            "unknown saves option '{other}' (expected `saves` or `saves delete <slot>`)"
+            "unknown saves option '{other}' (expected `saves` or `saves delete <slot> [own|legacy]`)"
         )),
     }
 }
@@ -973,10 +1118,15 @@ pub fn format_save_list(store: &SaveStore) -> Result<String, String> {
     );
     for view in &views {
         let info = &view.info;
+        let legacy_mark = if info.source == SlotSource::Legacy {
+            format!("{LEGACY_SOURCE_MARK} ")
+        } else {
+            String::new()
+        };
         match &info.metadata {
             Some(meta) => {
                 out.push_str(&format!(
-                    "\n  {} — {} B | level '{}' | tick {} | game {:.1} s | {:.3} h | saved {} ms | engine {}",
+                    "\n  {legacy_mark}{} — {} B | level '{}' | tick {} | game {:.1} s | {:.3} h | saved {} ms | engine {}",
                     info.slot,
                     info.size,
                     meta.level,
@@ -995,11 +1145,11 @@ pub fn format_save_list(store: &SaveStore) -> Result<String, String> {
                 }
             }
             None if view.pending => {
-                out.push_str(&format!("\n  {} — saving...", info.slot));
+                out.push_str(&format!("\n  {legacy_mark}{} — saving...", info.slot));
             }
             None => {
                 out.push_str(&format!(
-                    "\n  {} — {} B | invalid: {}",
+                    "\n  {legacy_mark}{} — {} B | invalid: {}",
                     info.slot,
                     info.size,
                     info.error
@@ -1047,6 +1197,7 @@ mod tests {
             size: 4425,
             metadata: Some(meta),
             error: None,
+            source: SlotSource::Own,
         };
         // Pre-44D slot: no preview section.
         let old = SlotView {
@@ -1103,6 +1254,7 @@ mod tests {
                 size: 9,
                 metadata: None,
                 error: Some("bad magic".to_owned()),
+                source: SlotSource::Own,
             },
             preview: None,
             pending: false,

@@ -88,7 +88,7 @@ pub use io::{
 };
 pub use lua::{LuaBlock, LuaSection, BLOCK_FORMAT_VERSION, LUA_SECTION_NAME, LUA_SECTION_VERSION};
 pub use slot::{
-    validate_slot_name, EncodedSlot, SlotError, SlotInfo, SlotManager, MAX_SLOT_NAME_BYTES,
-    SAVES_DIR_NAME, SLOT_EXTENSION,
+    validate_slot_name, EncodedSlot, ResolvedSlot, SlotError, SlotInfo, SlotManager, SlotSource,
+    MAX_SLOT_NAME_BYTES, SAVES_DIR_NAME, SLOT_EXTENSION,
 };
 pub use value::{Key, NumKey, Table, TableGraph, Value};

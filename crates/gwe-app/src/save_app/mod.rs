@@ -107,7 +107,7 @@ pub use io::{
     DEFAULT_MAX_PENDING_SAVES, DEFAULT_MAX_PENDING_SAVE_BYTES, LOAD_WAIT_PENDING_MS,
     MANDATORY_QUEUE_WAIT_MS, MAX_SAVE_EVENTS,
 };
-pub use load::load_slot;
+pub use load::{load_slot, load_slot_source};
 #[allow(unused_imports)]
 pub use meta::{
     console_saves, format_save_list, list_save_views, list_saves, preview_summary,
@@ -555,6 +555,12 @@ pub fn save_to_slot(
         .write_encoded(&prepared.encoded)
         .map_err(|e| format!("write slot '{slot}': {e}"))?;
     let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
+    // A newer save was accepted: a pending "load the last successful version"
+    // offer no longer applies and the cached view of the slot is stale. The
+    // source may also have changed (`Legacy` -> `Own`), which invalidates the
+    // offer as well (plan 70 S2).
+    store.clear_previous_version_offer(slot);
+    store.invalidate_view(slot);
     let bytes = info.size;
     let line = format!(
         "save: slot '{slot}' -> {} ({} bytes, {:.2} ms build, {:.2} ms encode, {:.2} ms write, tick {}, level '{}', {} section(s))",

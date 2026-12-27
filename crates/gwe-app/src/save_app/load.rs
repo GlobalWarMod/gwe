@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use gwe_physics::PhysicsWorld;
 use gwe_save::io::{container_digest, SlotOutcomeKind};
 use gwe_save::{
-    validate_slot_name, Limits, LuaSection, Reader, SaveFile, Section, Writer,
+    validate_slot_name, Limits, LuaSection, Reader, SaveFile, Section, SlotSource, Writer,
 };
 
 use crate::cvars_app;
@@ -69,21 +69,49 @@ pub fn check_local_load_allowed() -> Result<(), String> {
 ///   error instead of substituting another version.
 /// * A revision that was superseded before it was written (a coalesced
 ///   autosave) is retried against the new accepted revision.
-fn read_slot_version(store: &mut SaveStore, slot: &str) -> Result<Vec<u8>, String> {
+///
+/// Plan 70 S2: `source` is `Some(SlotSource::Legacy)` for an explicit import
+/// of the inherited shared save (read directly, never waited for in the own
+/// journal) and `None` for the default resolved load. The journal key is the
+/// requested spelling when this process recorded operations for it (a deleted
+/// own revision is still reported as deleted, also when a legacy save of the
+/// same name is visible), otherwise the display name the slot resolves to on
+/// disk.
+fn read_slot_version(
+    store: &mut SaveStore,
+    slot: &str,
+    source: Option<SlotSource>,
+) -> Result<Vec<u8>, String> {
     let manager = store.slot_manager();
     let timeout = Duration::from_millis(super::LOAD_WAIT_PENDING_MS);
+    if source == Some(SlotSource::Legacy) {
+        return manager
+            .load_bytes_source(slot, SlotSource::Legacy)
+            .map_err(|e| format!("load slot '{slot}': {e}"));
+    }
+    let resolved = manager
+        .resolve(slot)
+        .map_err(|e| format!("load slot '{slot}': {e}"))?;
+    let key = if store.slot_revision(slot).accepted > 0
+        || resolved.name == slot
+        || store.slot_revision(&resolved.name).accepted == 0
+    {
+        slot.to_owned()
+    } else {
+        resolved.name.clone()
+    };
     let allow_previous = store.take_previous_version_offer(slot);
     let mut attempt = 0usize;
     loop {
         attempt += 1;
-        let state = store.slot_revision(slot);
+        let state = store.slot_revision(&key);
         if state.accepted == 0 {
             // Nothing of this slot went through the writer: read the file as-is.
             return manager
                 .load_bytes(slot)
                 .map_err(|e| format!("load slot '{slot}': {e}"));
         }
-        let settle = store.wait_slot_revision(slot, state.accepted, timeout)?;
+        let settle = store.wait_slot_revision(&key, state.accepted, timeout)?;
         match settle.kind {
             SlotOutcomeKind::Written => {
                 let Some(id) = settle.bytes else {
@@ -234,12 +262,36 @@ pub fn load_slot(
     slot: &str,
     targets: &mut LoadTargets<'_>,
 ) -> Result<LoadSummary, String> {
+    load_slot_inner(store, slot, None, targets)
+}
+
+/// Loads `slot` from the explicitly chosen `source` (plan 70 S2).
+///
+/// [`SlotSource::Legacy`] imports the inherited save from the shared
+/// directory even when the own revision journal of this process reports the
+/// own version as deleted; [`SlotSource::Own`] behaves as the default load
+/// (the own namespace / revision journal).
+pub fn load_slot_source(
+    store: &mut SaveStore,
+    slot: &str,
+    source: SlotSource,
+    targets: &mut LoadTargets<'_>,
+) -> Result<LoadSummary, String> {
+    load_slot_inner(store, slot, Some(source), targets)
+}
+
+fn load_slot_inner(
+    store: &mut SaveStore,
+    slot: &str,
+    source: Option<SlotSource>,
+    targets: &mut LoadTargets<'_>,
+) -> Result<LoadSummary, String> {
     // Plan 53 N1: refuse before touching the world/file while a network session is active.
     check_local_load_allowed()?;
     let _z = gwe_profiler::zone!("save/load");
     validate_slot_name(slot).map_err(|e| format!("bad slot name '{slot}': {e}"))?;
     let started = Instant::now();
-    let raw = read_slot_version(store, slot)?;
+    let raw = read_slot_version(store, slot, source)?;
     let file = SaveFile::parse(&raw).map_err(|e| format!("load slot '{slot}': {e}"))?;
     let bytes = raw.len() as u64;
 
@@ -799,6 +851,10 @@ pub fn load_slot(
 
     // ---- preserved unknown sections ---------------------------------------
     store.set_unknown_sections(unknown);
+
+    // Plan 70 S2: a successful load (including an explicit legacy import)
+    // ends any pending "load the previous revision" offer of the slot.
+    store.clear_previous_version_offer(slot);
 
     summary.load_ms = started.elapsed().as_secs_f64() * 1000.0;
     let line = format!(
