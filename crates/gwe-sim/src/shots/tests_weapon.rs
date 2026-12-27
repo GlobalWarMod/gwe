@@ -151,21 +151,48 @@ fn condition_wear_clamps_and_respects_use_condition() {
     );
     fire_n(&mut m, slot, 10, 200);
     assert_eq!(m.shooters[0].condition, 0.0, "wear clamps at 0");
-    // A negative wear value never raises the condition.
+    // A negative wear value never raises the condition. Plan 72 S4: the
+    // shared invariant validator refuses such a config at registration, so
+    // the clamp of the firing path is checked on an already registered
+    // shooter whose wear value is written directly.
     let mut neg = ShotWeaponConfig::new(60);
     neg.interval_ticks = 1;
     neg.condition_shot_dec = -0.5;
-    let s2 = m.add_shooter_with(2, 0, None, 4, neg);
-    fire_n(&mut m, s2, 0, 3);
-    assert_eq!(m.shooters[1].condition, 1.0);
-    // `use_condition = false` disables wear entirely.
+    match m.try_add_shooter_with(2, 0, None, 4, neg) {
+        Err(ShotRegisterError::InvalidState(msg)) => {
+            assert!(msg.contains("condition_shot_dec"), "{msg}");
+            assert_eq!(
+                m.shooters.len(),
+                1,
+                "a refused registration registers nothing"
+            );
+        }
+        other => panic!("negative wear must be refused at registration: {other:?}"),
+    }
+    // Register both remaining shooters while the manager state is still valid
+    // (the S4 validator checks every registered shooter before a mutation).
     let mut off = ShotWeaponConfig::new(60);
     off.interval_ticks = 1;
     off.condition_shot_dec = 0.2;
     off.use_condition = false;
-    let s3 = m.add_shooter_with(3, 0, None, 5, off);
+    let s3 = match m.try_add_shooter_with(3, 0, None, 5, off) {
+        Ok(slot) => slot,
+        Err(e) => panic!("use_condition=false registration refused: {e:?}"),
+    };
+    let mut ok_cfg = ShotWeaponConfig::new(60);
+    ok_cfg.interval_ticks = 1;
+    let s2 = match m.try_add_shooter_with(2, 0, None, 4, ok_cfg) {
+        Ok(slot) => slot,
+        Err(e) => panic!("valid registration refused: {e:?}"),
+    };
+    // The firing-path clamp is checked on an already registered shooter whose
+    // wear value is written directly (registration would refuse it).
+    m.shooters[s2 as usize].config.condition_shot_dec = -0.5;
+    fire_n(&mut m, s2, 0, 3);
+    assert_eq!(m.shooters[s2 as usize].condition, 1.0);
+    // `use_condition = false` disables wear entirely.
     fire_n(&mut m, s3, 0, 5);
-    assert_eq!(m.shooters[2].condition, 1.0);
+    assert_eq!(m.shooters[s3 as usize].condition, 1.0);
     assert_eq!(m.misfire_probability(s3), Some(0.0));
 }
 

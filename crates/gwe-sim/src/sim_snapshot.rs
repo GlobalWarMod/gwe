@@ -1568,6 +1568,20 @@ impl WorldSim {
     /// This is an explicit call, not part of the tick: the hot path stays
     /// allocation-free.
     pub fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        self.encode_snapshot(true)
+    }
+
+    /// Plan 72 S4 test helper: encodes a snapshot without the `Shots`
+    /// invariant gate, so the reader tests can craft payloads the writer
+    /// itself refuses (the reader must still reject them).
+    #[cfg(test)]
+    fn save_snapshot_without_shot_invariants(&self) -> Result<Vec<u8>, String> {
+        self.encode_snapshot(false)
+    }
+
+    /// Shared encoder behind [`Self::save_snapshot`]; `validate_shots` is only
+    /// honoured in test builds (production always validates).
+    fn encode_snapshot(&self, validate_shots: bool) -> Result<Vec<u8>, String> {
         // Plan 67 W1: refuse to encode (and therefore publish) a snapshot of
         // a route state the snapshot reader would reject: the shared
         // invariant runs on every agent before anything is serialised. The
@@ -1609,7 +1623,19 @@ impl WorldSim {
         let logic = self.encode_logic_section();
         let profile = self.encode_profile_section();
         let schedule = self.encode_schedule_section();
-        let shots_section = self.encode_shots_section();
+        #[cfg(test)]
+        let shots_section = if validate_shots {
+            self.encode_shots_section()
+                .map_err(|e| format!("cannot encode Shots section: {e}"))?
+        } else {
+            self.encode_shots_section_unchecked()
+        };
+        #[cfg(not(test))]
+        let shots_section = {
+            let _ = validate_shots;
+            self.encode_shots_section()
+                .map_err(|e| format!("cannot encode Shots section: {e}"))?
+        };
         let mut sections: Vec<(u32, &[u8])> = vec![
             (SECTION_SIM, &sim),
             (SECTION_COUNTERS, &counters),
@@ -1656,6 +1682,22 @@ impl WorldSim {
         let parsed = container::parse_container(bytes)
             .map_err(|e| format!("cannot load snapshot: {e}"))?;
         self.restore_parsed(&parsed)
+    }
+
+    /// Restores a snapshot from a container the caller already parsed once
+    /// (`gwe_world::snapshot::parse_container`) — plan 70 B5.
+    ///
+    /// The parsed representation borrows the same immutable bytes the caller
+    /// validated its external fields (level, agents, hz, tick) against, so no
+    /// second container parse or checksum pass runs. Everything else is
+    /// identical to [`Self::load_snapshot`]: the header is still checked
+    /// against this world, every section is decoded and validated before the
+    /// commit, and a rejected snapshot leaves the world untouched.
+    pub fn load_parsed_snapshot(
+        &mut self,
+        parsed: &ParsedSnapshot<'_>,
+    ) -> Result<(), String> {
+        self.restore_parsed(parsed)
     }
 
     /// Builds a fresh world from `config` and loads `bytes` into it.
@@ -6339,15 +6381,18 @@ return mod
             s.agents[0].combat.timed_action = npc::ACT_FIRE;
         });
 
-        // Shots: the saved weapon description and state.
+        // Shots: the saved weapon description and state. Plan 72 S4: the
+        // writer now runs the shared shot invariants and refuses these
+        // states, so the reader fixtures are written through the unchecked
+        // test encoder (the reader must still reject every one of them).
         let shots_fixture =
             |sim: &mut WorldSim, label: &str, expect: &str, mutate: &dyn Fn(&mut WorldSim)| {
                 let saved: Vec<Shooter> = sim.shots.shooters.clone();
                 let saved_stats = sim.shots.stats;
                 mutate(sim);
                 let bad = sim
-                    .save_snapshot()
-                    .expect("the writer encodes the fixture for the reader test");
+                    .save_snapshot_without_shot_invariants()
+                    .expect("the test encoder carries the fixture for the reader test");
                 sim.shots.shooters = saved;
                 sim.shots.stats = saved_stats;
                 assert_rejected_unchanged(sim, &bad, label, expect);
@@ -6400,25 +6445,31 @@ return mod
         shots_fixture(&mut sim, "shots last tick", "last_shot_tick", &|s| {
             s.shots.shooters[0].last_shot_tick = s.tick + 1;
         });
+        // Plan 72 S2: `end == tick` is a legal state between two ticks (the
+        // reload completes at the start of that tick), so the stale-deadline
+        // fixture uses a deadline that already passed.
         shots_fixture(&mut sim, "shots reload due", "reload ends at tick", &|s| {
             let tick = s.tick;
+            assert!(tick > 0, "the baseline ran a few ticks");
             let shooter = &mut s.shots.shooters[0];
-            shooter.reload_end_tick = tick;
+            shooter.reload_end_tick = tick - 1;
             shooter.reload_stage = ShotReloadStage::Mid;
-            shooter.reload_stage_end_tick = tick;
+            shooter.reload_stage_end_tick = tick - 1;
             shooter.reload_rounds_left = 0;
         });
         shots_fixture(&mut sim, "shots stats nan", "damage_total", &|s| {
             s.shots.stats.damage_total = f64::NAN;
         });
-        // Duplicate logical shooter id (the writer carries both records; the
-        // reader must refuse the duplicate).
+        // Duplicate logical shooter id: plan 72 S4 refuses the duplicate at
+        // registration, so the record is duplicated directly and the reader
+        // must still refuse the section.
         {
             let saved: Vec<Shooter> = sim.shots.shooters.clone();
-            let _dup = sim.add_shooter(1, 8, Some(1), 0x1234);
+            let dup = sim.shots.shooters[0];
+            sim.shots.shooters.push(dup);
             let bad = sim
-                .save_snapshot()
-                .expect("the writer encodes the duplicate for the reader test");
+                .save_snapshot_without_shot_invariants()
+                .expect("the test encoder carries the duplicate for the reader test");
             sim.shots.shooters = saved;
             assert_rejected_unchanged(
                 &mut sim,

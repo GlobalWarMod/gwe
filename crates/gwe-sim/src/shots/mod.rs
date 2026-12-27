@@ -213,13 +213,17 @@ impl ShotManager {
         self.dirty
     }
 
-    /// Registers a shooter with the default weapon; returns its slot.
+    /// Registers a shooter with the default weapon; returns its slot
+    /// (`u32::MAX` when the registration is refused — see
+    /// [`Self::try_add_shooter`] for the typed reason).
     pub fn add_shooter(&mut self, id: u64, peer: u32, actor: Option<usize>, seed: u64) -> u32 {
         self.add_shooter_with(id, peer, actor, seed, self.default_config)
     }
 
     /// Registers a shooter with an explicit weapon config; returns its slot
-    /// (`u32::MAX` when the shooter table is full).
+    /// (`u32::MAX` when the registration is refused — the table-full case,
+    /// a duplicate id and an invalid config are separate results of
+    /// [`Self::try_add_shooter_with`], plan 72 S4).
     pub fn add_shooter_with(
         &mut self,
         id: u64,
@@ -228,13 +232,75 @@ impl ShotManager {
         seed: u64,
         config: ShotWeaponConfig,
     ) -> u32 {
+        let ctx = ShotInvariantContext::standalone();
+        self.try_register(id, peer, actor, seed, config, ctx)
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Plan 72 S4: registers a shooter with the default weapon through the
+    /// shared invariant validator. The table-full case, a duplicate id, an
+    /// out-of-range owner actor and an invalid weapon config are separate
+    /// errors; nothing is registered or counted on refusal.
+    pub fn try_add_shooter(
+        &mut self,
+        id: u64,
+        peer: u32,
+        actor: Option<usize>,
+        seed: u64,
+    ) -> Result<u32, ShotRegisterError> {
+        self.try_add_shooter_with(id, peer, actor, seed, self.default_config)
+    }
+
+    /// Plan 72 S4: registers a shooter with an explicit weapon config through
+    /// the shared invariant validator (see [`Self::try_add_shooter`]).
+    pub fn try_add_shooter_with(
+        &mut self,
+        id: u64,
+        peer: u32,
+        actor: Option<usize>,
+        seed: u64,
+        config: ShotWeaponConfig,
+    ) -> Result<u32, ShotRegisterError> {
+        let ctx = ShotInvariantContext::standalone();
+        self.try_register(id, peer, actor, seed, config, ctx)
+    }
+
+    /// Shared registration path (plan 72 S4): the candidate record and the
+    /// resulting manager state run through [`validate_shot_invariants`]
+    /// before any mutation, so a refused registration leaves every counter,
+    /// the shooter table and the `dirty` flag untouched. `ctx` carries what
+    /// the manager cannot know itself (the world's tick and agent count).
+    pub(crate) fn try_register(
+        &mut self,
+        id: u64,
+        peer: u32,
+        actor: Option<usize>,
+        seed: u64,
+        config: ShotWeaponConfig,
+        ctx: ShotInvariantContext,
+    ) -> Result<u32, ShotRegisterError> {
         if self.shooters.len() >= SHOT_MAX_SHOOTERS {
-            return u32::MAX;
+            return Err(ShotRegisterError::TableFull);
+        }
+        if self.shooters.iter().any(|s| s.id == id) {
+            return Err(ShotRegisterError::DuplicateId(id));
         }
         let actor_raw = match actor {
-            Some(a) => a as u32,
+            Some(a) if a < NO_ACTOR as usize => a as u32,
+            Some(a) => {
+                return Err(ShotRegisterError::UnknownActor(
+                    a.min(u32::MAX as usize) as u32,
+                ))
+            }
             None => NO_ACTOR,
         };
+        if actor_raw != NO_ACTOR {
+            if let Some(agents) = ctx.agents {
+                if actor_raw as usize >= agents {
+                    return Err(ShotRegisterError::UnknownActor(actor_raw));
+                }
+            }
+        }
         // Seed 0 derives a stable state from the identity fields.
         let rng = if seed != 0 {
             seed
@@ -244,8 +310,7 @@ impl ShotManager {
                 ^ ((peer as u64) << 32)
                 ^ (actor_raw as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
         };
-        let slot = self.shooters.len() as u32;
-        self.shooters.push(Shooter {
+        let candidate = Shooter {
             id,
             peer,
             actor: actor_raw,
@@ -266,13 +331,39 @@ impl ShotManager {
             last_shot_tick: 0,
             shots: 0,
             hits: 0,
-        });
+        };
+        // Validate the state the registration would produce (the existing
+        // shooters plus the candidate) through the same function the
+        // snapshot writer and reader use, before any mutation.
+        let mut probe: Vec<Shooter> = Vec::with_capacity(self.shooters.len() + 1);
+        probe.extend_from_slice(&self.shooters);
+        probe.push(candidate);
+        validate_shot_invariants(
+            &probe,
+            self.reloading,
+            self.next_bullet_id,
+            &self.stats,
+            &ctx,
+        )
+        .map_err(ShotRegisterError::InvalidState)?;
+        let slot = self.shooters.len() as u32;
+        self.shooters.push(candidate);
         self.dirty = true;
-        slot
+        Ok(slot)
     }
 
-    /// Queues a command; returns `false` when the queue is full.
+    /// Queues a command; returns `false` when the queue is full or the
+    /// command names a shooter slot that is not registered.
+    ///
+    /// Plan 72 S4: the command is validated against the manager before the
+    /// mutation. A command for an unknown slot is refused with a `Rejected`
+    /// (`UnknownShooter`) event and never enters the queue, so a snapshot
+    /// never carries a command that references a missing owner.
     pub fn queue_command(&mut self, cmd: ShotCommand, tick: u64) -> bool {
+        if cmd.shooter as usize >= self.shooters.len() {
+            self.reject(cmd.shooter, ShotReject::UnknownShooter, tick);
+            return false;
+        }
         if self.commands.len() >= SHOT_COMMAND_CAP {
             self.stats.queue_dropped += 1;
             self.push_event(ShotEvent::Rejected {
@@ -286,6 +377,24 @@ impl ShotManager {
         self.stats.commands += 1;
         self.dirty = true;
         true
+    }
+
+    /// Whether the bullet id sequence is exhausted (`next_bullet_id` reached
+    /// `u64::MAX`, so no further bullet can be numbered; plan 72 S4).
+    #[inline]
+    pub fn bullet_ids_exhausted(&self) -> bool {
+        self.next_bullet_id == u64::MAX
+    }
+
+    /// Allocates the next bullet id; `None` when the sequence is exhausted
+    /// (plan 72 S4: checked arithmetic, an increment at the `u64` boundary
+    /// cannot wrap or produce a reused id).
+    #[inline]
+    pub(crate) fn take_bullet_id(&mut self) -> Option<u64> {
+        let id = self.next_bullet_id;
+        let next = id.checked_add(1)?;
+        self.next_bullet_id = next;
+        Some(id)
     }
 
     /// Queued commands not processed yet.
@@ -424,6 +533,17 @@ impl ShotManager {
             self.reject(shooter_idx, ShotReject::Cooldown, tick);
             return FireDecision::Rejected;
         }
+        // Plan 72 S4: the cooldown deadline is computed with checked
+        // arithmetic before any mutation. A sum that would reach the
+        // `NO_TICK` sentinel (or overflow) is refused instead of silently
+        // saturating; no round, no RNG draw and no cooldown is spent.
+        let Some(next_fire_tick) = tick
+            .checked_add(self.shooters[idx].config.interval_ticks.max(1))
+            .filter(|&t| t != NO_TICK)
+        else {
+            self.reject(shooter_idx, ShotReject::DeadlineOverflow, tick);
+            return FireDecision::Rejected;
+        };
         let Some(dir) = direction.try_normalize() else {
             self.reject(shooter_idx, ShotReject::BadDirection, tick);
             return FireDecision::Rejected;
@@ -456,6 +576,12 @@ impl ShotManager {
             });
             return FireDecision::DryFire;
         }
+        // Plan 72 S4: an exhausted bullet id sequence refuses the shot before
+        // the misfire roll (no RNG draw, no round, no cooldown).
+        if self.bullet_ids_exhausted() {
+            self.reject(shooter_idx, ShotReject::BulletIdExhausted, tick);
+            return FireDecision::Rejected;
+        }
         // Deterministic misfire roll (xray `CWeapon::CheckForMisfire`): one
         // SplitMix64 draw, and only when the probability is > 0, so the default
         // (misfire-free) weapon keeps the exact pre-wear RNG stream.
@@ -473,7 +599,7 @@ impl ShotManager {
                     s.misfire = true;
                     s.misfires = s.misfires.saturating_add(1);
                     s.last_shot_tick = tick;
-                    s.next_fire_tick = tick.saturating_add(s.config.interval_ticks.max(1));
+                    s.next_fire_tick = next_fire_tick;
                     Some((s.actor, s.condition, p))
                 } else {
                     None
@@ -521,7 +647,7 @@ impl ShotManager {
             s.magazine -= 1;
             s.shots = s.shots.saturating_add(1);
             s.last_shot_tick = tick;
-            s.next_fire_tick = tick.saturating_add(s.config.interval_ticks.max(1));
+            s.next_fire_tick = next_fire_tick;
             (
                 jittered,
                 seed,
@@ -574,6 +700,417 @@ impl ShotManager {
             phase_avg_us,
         }
     }
+}
+
+/// Context of one shot-invariant check (plan 72 S4).
+///
+/// `tick` is the tick the state is observed at: the tick a live world will
+/// execute next, which is exactly the tick a snapshot stores, because the
+/// world advances `tick` at the end of every tick. A running reload may end —
+/// and may end a stage — exactly at that tick (it completes at the start of
+/// that tick), so equality is legal; a deadline that already passed is stale
+/// and rejected.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShotInvariantContext {
+    /// Tick the state is observed at (`None` when the caller has no clock,
+    /// e.g. a standalone manager registering a shooter: the "not in the past"
+    /// checks are skipped, the internal deadline arithmetic is still checked).
+    pub(crate) tick: Option<u64>,
+    /// Live agent count of the owning world (`None` when the manager does not
+    /// know the world: the owner actor bound cannot be checked).
+    pub(crate) agents: Option<usize>,
+}
+
+impl ShotInvariantContext {
+    /// Context of a standalone manager (no world, no clock).
+    pub(crate) fn standalone() -> Self {
+        Self {
+            tick: None,
+            agents: None,
+        }
+    }
+}
+
+impl ShotManager {
+    /// Plan 72 S4: validates the whole manager state (unique ids, owner actor
+    /// bound, capacities, finiteness and ranges, deadline reachability and
+    /// the reload stage / magazine / reserve / jam combinations) through the
+    /// shared [`validate_shot_invariants`].
+    pub(crate) fn validate_invariants(&self, ctx: &ShotInvariantContext) -> Result<(), String> {
+        validate_shot_invariants(
+            &self.shooters,
+            self.reloading,
+            self.next_bullet_id,
+            &self.stats,
+            ctx,
+        )
+    }
+}
+
+/// Plan 72 S4: the single shot-invariant validator shared by registration
+/// ([`ShotManager::try_register`]), snapshot encoding
+/// (`WorldSim::encode_shots_section`) and snapshot decoding
+/// (`WorldSim::decode_shots_section`), so the three entry points accept
+/// exactly the same states.
+///
+/// Checks: the shooter table capacity, unique caller ids, the owner actor
+/// index against the world's agents, the magazine/reserve capacities, the
+/// finiteness and ranges of every weapon parameter, the consistency of the
+/// per-shooter counters, the reachability of the fire cooldown and of both
+/// reload deadlines (checked tick arithmetic) and the allowed combinations
+/// of reload stage, magazine/reserve remainder and jam-clear flag.
+pub(crate) fn validate_shot_invariants(
+    shooters: &[Shooter],
+    reloading: usize,
+    next_bullet_id: u64,
+    stats: &ShotStats,
+    ctx: &ShotInvariantContext,
+) -> Result<(), String> {
+    if shooters.len() > SHOT_MAX_SHOOTERS {
+        return Err(format!(
+            "Shots state holds {} shooters (limit {SHOT_MAX_SHOOTERS})",
+            shooters.len()
+        ));
+    }
+    if next_bullet_id == 0 {
+        return Err("Shots state has next_bullet_id 0 (bullet ids start at 1)".to_owned());
+    }
+    let mut reloading_count = 0usize;
+    for (i, s) in shooters.iter().enumerate() {
+        validate_shooter(i, s, ctx)?;
+        if s.reload_end_tick != NO_TICK {
+            reloading_count += 1;
+        }
+    }
+    if reloading != reloading_count {
+        return Err(format!(
+            "Shots state tracks {reloading} active reload(s) but {reloading_count} shooter(s) are reloading"
+        ));
+    }
+    for (i, s) in shooters.iter().enumerate() {
+        if shooters[..i].iter().any(|p| p.id == s.id) {
+            return Err(format!(
+                "Shots section shooter {i} duplicates shooter id {}",
+                s.id
+            ));
+        }
+    }
+    validate_shot_stats(stats)
+}
+
+/// Validates one shooter record (plan 72 S4, see
+/// [`validate_shot_invariants`]).
+fn validate_shooter(i: usize, s: &Shooter, ctx: &ShotInvariantContext) -> Result<(), String> {
+    // Owner actor bound (`NO_ACTOR` = an external shooter without an agent).
+    if s.actor != NO_ACTOR {
+        if let Some(agents) = ctx.agents {
+            if s.actor as usize >= agents {
+                return Err(format!(
+                    "Shots section shooter {i} actor {} is out of range ({agents} agents)",
+                    s.actor
+                ));
+            }
+        }
+    }
+    let c = &s.config;
+    if s.magazine > c.magazine_cap {
+        return Err(format!(
+            "Shots section shooter {i} has {} rounds (magazine {})",
+            s.magazine, c.magazine_cap
+        ));
+    }
+    if s.reserve > c.reserve_cap {
+        return Err(format!(
+            "Shots section shooter {i} has {} reserve rounds (cap {})",
+            s.reserve, c.reserve_cap
+        ));
+    }
+    if c.magazine_cap == 0 {
+        return Err(format!(
+            "Shots section shooter {i} has an empty magazine capacity"
+        ));
+    }
+    if s.reload_rounds_left > c.magazine_cap {
+        return Err(format!(
+            "Shots section shooter {i} reloads {} rounds (magazine {})",
+            s.reload_rounds_left, c.magazine_cap
+        ));
+    }
+    let check_field = |what: &str, value: f32, min: f32, max: f32| -> Result<(), String> {
+        if !value.is_finite() || value < min || value > max {
+            return Err(format!(
+                "Shots section shooter {i} has invalid {what} {value} (allowed {min}..={max})"
+            ));
+        }
+        Ok(())
+    };
+    check_field("damage", c.damage, 0.0, 1.0e6)?;
+    if c.damage <= 0.0 {
+        return Err(format!(
+            "Shots section shooter {i} has non-positive damage {}",
+            c.damage
+        ));
+    }
+    check_field("range", c.range, 0.0, 1.0e6)?;
+    if c.range <= 0.0 {
+        return Err(format!(
+            "Shots section shooter {i} has non-positive range {}",
+            c.range
+        ));
+    }
+    check_field("spread", c.spread_deg, 0.0, 180.0)?;
+    check_field("recoil step", c.recoil_step_deg, 0.0, 180.0)?;
+    check_field("recoil max", c.recoil_max_deg, 0.0, 180.0)?;
+    check_field("recoil", s.recoil_deg, 0.0, c.recoil_max_deg)?;
+    if c.interval_ticks == 0 {
+        return Err(format!("Shots section shooter {i} has a zero shot interval"));
+    }
+    if c.reload_ticks == 0 {
+        return Err(format!("Shots section shooter {i} has a zero reload time"));
+    }
+    check_field("condition_shot_dec", c.condition_shot_dec, 0.0, 1.0)?;
+    check_field(
+        "condition_queue_shot_dec",
+        c.condition_queue_shot_dec,
+        0.0,
+        1.0,
+    )?;
+    check_field(
+        "fire_dispersion_condition_factor",
+        c.fire_dispersion_condition_factor,
+        0.0,
+        1.0e6,
+    )?;
+    check_field(
+        "damage_condition_factor",
+        c.damage_condition_factor,
+        0.0,
+        1.0,
+    )?;
+    check_field(
+        "misfire_start_condition",
+        c.misfire_start_condition,
+        0.0,
+        1.0,
+    )?;
+    check_field(
+        "misfire_start_prob",
+        c.misfire_start_prob,
+        0.0,
+        SHOT_MISFIRE_MAX_PROB,
+    )?;
+    check_field("misfire_end_condition", c.misfire_end_condition, 0.0, 1.0)?;
+    check_field(
+        "misfire_end_prob",
+        c.misfire_end_prob,
+        0.0,
+        SHOT_MISFIRE_MAX_PROB,
+    )?;
+    if c.misfire_end_condition > c.misfire_start_condition {
+        return Err(format!(
+            "Shots section shooter {i} misfire end condition {} exceeds the start condition {}",
+            c.misfire_end_condition, c.misfire_start_condition
+        ));
+    }
+    check_field("condition_repair_cap", c.condition_repair_cap, 0.0, 1.0)?;
+    if c.tri_state_reload
+        && (c.reload_start_ticks == 0 || c.reload_mid_ticks == 0 || c.reload_end_ticks == 0)
+    {
+        return Err(format!(
+            "Shots section shooter {i} has a zero tri-state reload stage ({}/{}/{})",
+            c.reload_start_ticks, c.reload_mid_ticks, c.reload_end_ticks
+        ));
+    }
+    if !s.condition.is_finite() || !(0.0..=1.0).contains(&s.condition) {
+        return Err(format!(
+            "Shots section shooter {i} condition {} is out of range 0..=1",
+            s.condition
+        ));
+    }
+    if s.hits > s.shots {
+        return Err(format!(
+            "Shots section shooter {i} hits {} exceed shots {}",
+            s.hits, s.shots
+        ));
+    }
+    if let Some(tick) = ctx.tick {
+        if s.last_shot_tick > tick {
+            return Err(format!(
+                "Shots section shooter {i} last_shot_tick {} exceeds the snapshot tick {tick}",
+                s.last_shot_tick
+            ));
+        }
+    }
+    // Fire cooldown reachability: every shot and every misfire writes
+    // `next_fire_tick = tick + interval_ticks.max(1)`, a fresh shooter has 0.
+    if s.next_fire_tick != 0 {
+        let expected = s
+            .last_shot_tick
+            .checked_add(c.interval_ticks.max(1))
+            .filter(|&t| t != NO_TICK)
+            .ok_or_else(|| {
+                format!(
+                    "Shots section shooter {i} next_fire_tick {} is not reachable from last_shot_tick {} at interval {} (tick arithmetic overflows)",
+                    s.next_fire_tick, s.last_shot_tick, c.interval_ticks
+                )
+            })?;
+        if s.next_fire_tick != expected {
+            return Err(format!(
+                "Shots section shooter {i} next_fire_tick {} is not reachable from last_shot_tick {} at interval {} (expected {expected})",
+                s.next_fire_tick, s.last_shot_tick, c.interval_ticks
+            ));
+        }
+    } else if s.last_shot_tick != 0 {
+        return Err(format!(
+            "Shots section shooter {i} has next_fire_tick 0 after last_shot_tick {}",
+            s.last_shot_tick
+        ));
+    }
+    // ---- reload state machine combinations ------------------------------
+    let reloading_now = s.reload_end_tick != NO_TICK;
+    if reloading_now != (s.reload_stage != ShotReloadStage::None) {
+        return Err(format!(
+            "Shots section shooter {i} reload state is inconsistent (end tick {}, stage {:?})",
+            s.reload_end_tick, s.reload_stage
+        ));
+    }
+    if !reloading_now {
+        if s.reload_stage_end_tick != 0 || s.reload_rounds_left != 0 || s.reload_clear_jam {
+            return Err(format!(
+                "Shots section shooter {i} reload state is inconsistent (end tick {}, stage end {}, {} rounds left, clear jam {})",
+                s.reload_end_tick, s.reload_stage_end_tick, s.reload_rounds_left, s.reload_clear_jam
+            ));
+        }
+        return Ok(());
+    }
+    if s.reload_stage_end_tick > s.reload_end_tick {
+        return Err(format!(
+            "Shots section shooter {i} reload stage ends at {} after the reload end {}",
+            s.reload_stage_end_tick, s.reload_end_tick
+        ));
+    }
+    if let Some(tick) = ctx.tick {
+        // Plan 72 S2: the reload completes at the start of the tick equal to
+        // its deadline, so `end == tick` is a valid state between two ticks;
+        // only a deadline that already passed is stale.
+        if s.reload_end_tick < tick {
+            return Err(format!(
+                "Shots section shooter {i} reload ends at tick {}, before the snapshot tick {tick}",
+                s.reload_end_tick
+            ));
+        }
+        if s.reload_stage_end_tick < tick {
+            return Err(format!(
+                "Shots section shooter {i} reload stage ends at tick {}, before the snapshot tick {tick}",
+                s.reload_stage_end_tick
+            ));
+        }
+    }
+    if s.reload_clear_jam {
+        // A jam-clearing reload (`eUnMisfire`) uses the single timer, moves
+        // no ammo and ends with the jam still set.
+        if s.reload_stage != ShotReloadStage::Mid
+            || s.reload_rounds_left != 0
+            || !s.misfire
+            || s.reload_end_tick != s.reload_stage_end_tick
+        {
+            return Err(format!(
+                "Shots section shooter {i} jam-clearing reload is inconsistent (stage {:?}, end tick {}, stage end {}, {} rounds left, jam {})",
+                s.reload_stage,
+                s.reload_end_tick,
+                s.reload_stage_end_tick,
+                s.reload_rounds_left,
+                s.misfire
+            ));
+        }
+    } else if c.tri_state_reload {
+        // `Start` -> `Mid` per round -> `End`: both deadlines are exact
+        // functions of the stage end, the remaining rounds and the config.
+        let mid = c.reload_mid_ticks.max(1);
+        let end_ticks = c.reload_end_ticks.max(1);
+        let unreachable = |why: &str| {
+            format!(
+                "Shots section shooter {i} reload deadline {} is not reachable from stage {:?} ending at {} with {} round(s) left ({why})",
+                s.reload_end_tick, s.reload_stage, s.reload_stage_end_tick, s.reload_rounds_left
+            )
+        };
+        let expected = match s.reload_stage {
+            ShotReloadStage::Start => {
+                if s.reload_rounds_left == 0 || s.magazine >= c.magazine_cap || s.reserve == 0 {
+                    return Err(format!(
+                        "Shots section shooter {i} tri-state Start stage is inconsistent ({} round(s) left, magazine {}/{}, reserve {})",
+                        s.reload_rounds_left, s.magazine, c.magazine_cap, s.reserve
+                    ));
+                }
+                mid.checked_mul(u64::from(s.reload_rounds_left))
+                    .and_then(|feed| s.reload_stage_end_tick.checked_add(feed))
+                    .and_then(|end| end.checked_add(end_ticks))
+                    .ok_or_else(|| unreachable("tick arithmetic overflows"))?
+            }
+            ShotReloadStage::Mid => {
+                if s.reload_rounds_left == 0 || s.magazine >= c.magazine_cap || s.reserve == 0 {
+                    return Err(format!(
+                        "Shots section shooter {i} tri-state Mid stage is inconsistent ({} round(s) left, magazine {}/{}, reserve {})",
+                        s.reload_rounds_left, s.magazine, c.magazine_cap, s.reserve
+                    ));
+                }
+                mid.checked_mul(u64::from(s.reload_rounds_left - 1))
+                    .and_then(|feed| s.reload_stage_end_tick.checked_add(feed))
+                    .and_then(|end| end.checked_add(end_ticks))
+                    .ok_or_else(|| unreachable("tick arithmetic overflows"))?
+            }
+            ShotReloadStage::End => s.reload_stage_end_tick,
+            ShotReloadStage::None => {
+                return Err(format!(
+                    "Shots section shooter {i} reload state is inconsistent (end tick {}, stage {:?})",
+                    s.reload_end_tick, s.reload_stage
+                ))
+            }
+        };
+        if expected == NO_TICK || s.reload_end_tick != expected {
+            return Err(unreachable("expected the stage schedule"));
+        }
+    } else {
+        // Legacy single-timer reload: one deadline serves as the stage end.
+        if s.reload_stage != ShotReloadStage::Mid
+            || s.reload_end_tick != s.reload_stage_end_tick
+        {
+            return Err(format!(
+                "Shots section shooter {i} legacy reload is inconsistent (stage {:?}, end tick {}, stage end {})",
+                s.reload_stage, s.reload_end_tick, s.reload_stage_end_tick
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates the shot statistics (moved into the shared validator by plan 72
+/// S4 so registration, encode and decode agree).
+fn validate_shot_stats(stats: &ShotStats) -> Result<(), String> {
+    if !stats.condition_restored.is_finite() {
+        return Err("Shots state condition_restored is not finite".to_owned());
+    }
+    if !stats.damage_total.is_finite() || stats.damage_total < 0.0 {
+        return Err(format!(
+            "Shots state damage_total {} is invalid",
+            stats.damage_total
+        ));
+    }
+    if stats.hits > stats.shots {
+        return Err(format!(
+            "Shots state stats hits {} exceed shots {}",
+            stats.hits, stats.shots
+        ));
+    }
+    if (stats.hits == 0 && stats.damage_total != 0.0)
+        || (stats.hits > 0 && stats.damage_total <= 0.0)
+    {
+        return Err(format!(
+            "Shots state damage_total {} does not match {} hit(s)",
+            stats.damage_total, stats.hits
+        ));
+    }
+    Ok(())
 }
 
 /// Deterministic spread cone around `dir` (unit): two SplitMix64 draws pick a
