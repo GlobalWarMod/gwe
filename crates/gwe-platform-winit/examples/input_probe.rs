@@ -148,6 +148,14 @@ fn main() {
                     println!("resized: {width}x{height}");
                     Flow::Continue
                 }
+                InputEvent::Occluded(occluded) => {
+                    println!("occluded: {occluded}");
+                    Flow::Continue
+                }
+                InputEvent::PresentReset => {
+                    println!("present reset");
+                    Flow::Continue
+                }
                 InputEvent::ScaleFactorChanged { scale_factor } => {
                     println!("scale factor changed: {scale_factor}");
                     Flow::Continue
