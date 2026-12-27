@@ -836,7 +836,14 @@ fn background_saves_keep_order_coalesce_autosaves_and_report_failures() {
         AutosaveOutcome::Queued(job) => job,
         other => panic!("expected Queued, got {other:?}"),
     };
-    assert_eq!(job_a.id, job_b.id, "the queued autosave was coalesced");
+    assert_ne!(job_a.id, job_b.id, "each coalesced autosave keeps its own id");
+    let superseded = job_a
+        .wait(&store)
+        .expect_err("the replaced autosave was never written");
+    assert!(
+        superseded.contains("superseded"),
+        "the replaced autosave reports its own result: {superseded}"
+    );
     let stats = store.save_io_stats().expect("stats");
     assert_eq!(stats.coalesced, 1);
     assert!(busy.wait(&store).is_ok());

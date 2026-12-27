@@ -216,6 +216,10 @@ fn report_from_outcome(job: &SaveJob, outcome: &JobOutcome) -> Result<SaveReport
             lua_failures: job.lua_failures,
         }),
         JobStatus::Failed(error) => Err(format!("write slot '{}': {error}", job.slot)),
+        JobStatus::Superseded => Err(format!(
+            "write slot '{}': the queued autosave was superseded by a newer one before it was written",
+            job.slot
+        )),
     }
 }
 
@@ -391,6 +395,16 @@ impl SaveEvent {
                 write_ms: outcome.write_ms,
                 path: None,
                 error: Some(error.to_string()),
+            },
+            JobStatus::Superseded => Self {
+                id: outcome.id,
+                slot: outcome.slot.clone(),
+                kind: outcome.kind,
+                bytes: outcome.bytes,
+                queue_wait_ms: outcome.queue_wait_ms,
+                write_ms: outcome.write_ms,
+                path: None,
+                error: Some("superseded by a newer autosave before it was written".to_owned()),
             },
         }
     }
