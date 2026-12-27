@@ -555,7 +555,7 @@ pub struct PhaseTimes {
     pub moves_ms: f64,
     /// `move_characters_batch` call.
     pub move_batch_ms: f64,
-    /// `physics.step(dt)` call.
+    /// Wall time of the physics step including any overlapping grounded writes.
     pub world_step_ms: f64,
     /// Commit phase (ECS sync, arrivals, step execution).
     pub commit_ms: f64,
@@ -1460,6 +1460,60 @@ struct PhysicsTick {
     ecs_writes: u64,
 }
 
+#[derive(Clone, Copy)]
+enum MotionWrite {
+    Deferred,
+    MissingPosition,
+    Written,
+}
+
+// Writes only the agent's own components, animation history and integer
+// counters. No access to Rapier, navigation or any other agent's position.
+fn write_motion(
+    world: &mut World,
+    agent: &mut AgentSim,
+    request: Option<&CharacterMoveRequest>,
+    out: &CharacterMoveOutcome,
+    completed_tick: u64,
+    dt: f32,
+    moved: &mut u64,
+    counters: &mut TickCounters,
+) -> MotionWrite {
+    let pos = out.position;
+    let mut result = MotionWrite::MissingPosition;
+    if let Some(mut position) = world.get_mut::<Position>(agent.entity) {
+        let old = position.0;
+        let dx = pos.x - old.x;
+        let dy = pos.y - old.y;
+        let dz = pos.z - old.z;
+        if (dx * dx + dy * dy + dz * dz).sqrt() > MOVE_EPSILON_M {
+            *moved += 1;
+        }
+        position.0 = cv(pos);
+        counters.ecs_writes += 1;
+        let requested_speed = request
+            .map(|r| {
+                let v = r.desired_velocity;
+                (v.x * v.x + v.z * v.z).sqrt()
+            })
+            .filter(|s| s.is_finite())
+            .unwrap_or(0.0);
+        agent.motion.commit(
+            Vec3::new(old.x, old.y, old.z),
+            pos,
+            completed_tick,
+            dt,
+            requested_speed,
+            agent.motion.intent,
+        );
+        result = MotionWrite::Written;
+    }
+    if let Some(mut velocity) = world.get_mut::<Velocity>(agent.entity) {
+        velocity.0 = cv(out.velocity);
+    }
+    result
+}
+
 /// Capsule-centre snapshots of the spawn diagnostics checkpoints (plan 55, N1).
 ///
 /// Positions are copied cheaply at the checkpoint (no rays during the tick);
@@ -1662,6 +1716,8 @@ pub struct WorldSim {
     unique_planned_ever: u64,
     /// Live agents whose committed position changed this tick (set by `commit`).
     moved_this_tick: u64,
+    // Tick-local results only, cleared after the ordered commit.
+    motion_writes: Vec<MotionWrite>,
     /// Dedup stamps of the workload pass: `seen_stamp[id] == stamp` marks the
     /// `(id, generation)` identity as already counted this tick.
     seen_stamp: Vec<u64>,
@@ -2278,6 +2334,7 @@ impl WorldSim {
             contact_frame_ns: [0; 4],
             unique_planned_ever: 0,
             moved_this_tick: 0,
+            motion_writes: Vec::new(),
             seen_stamp: vec![0u64; config.agents],
             seen_generation: vec![0u32; config.agents],
             spawn_checks: SpawnCheckpoints {
@@ -3256,41 +3313,7 @@ impl WorldSim {
         // inter-character contacts now, before the proposals are applied to the
         // physics world (the corrected positions replace the proposals below).
         self.resolve_agent_contacts(&mut outcomes, dt);
-        // Plan 55 M1: actual query participation of this tick (what the batch
-        // really did, not how many capsule slots exist in the world).
-        {
-            let _z = gwe_profiler::zone!("sim/movement_stats");
-            let mut pt = PhysicsTick {
-                requested: self.requests.len() as u64,
-                ..PhysicsTick::default()
-            };
-            for out in &outcomes {
-                if out.error.is_some() {
-                    continue;
-                }
-                let tr = out.translation;
-                let dist = (tr.x * tr.x + tr.y * tr.y + tr.z * tr.z).sqrt();
-                if dist > MOVE_EPSILON_M {
-                    pt.moved += 1;
-                }
-                if out.grounded {
-                    pt.grounded += 1;
-                }
-                pt.collisions += out.collision_count as u64;
-                if out.collision_count > 0 {
-                    pt.colliding += 1;
-                }
-            }
-            self.phys_tick = pt;
-        }
-
-        // e) world step -------------------------------------------------------------------
-        let t = Instant::now();
-        {
-            let _z = gwe_profiler::zone!("sim/world_step");
-            self.physics.step(dt);
-        }
-        let world_step_ns = t.elapsed().as_nanos() as u64;
+        let world_step_ns = self.step_physics(&outcomes, &mut counters);
 
         // f) commit -----------------------------------------------------------------------
         let t = Instant::now();
@@ -3806,29 +3829,44 @@ impl WorldSim {
         let frame_t0 = Instant::now();
         let collect = gwe_profiler::zone!("sim/contacts/collect");
         let n = self.agents.len().min(outcomes.len());
-        self.contact_agents.clear();
-        self.contact_positions.clear();
-        self.contact_agents.reserve(n);
-        self.contact_positions.reserve(n);
-        for i in 0..n {
-            let agent = &self.agents[i];
-            if agent.removed {
-                continue;
-            }
+        let agents = &self.agents;
+        let sample = |i: usize| {
+            let agent = &agents[i];
             let out = &outcomes[i];
-            if out.error.is_some() {
-                continue;
-            }
-            self.contact_agents.push(agent_contacts::ContactAgent {
-                agent: i,
+            agent_contacts::ContactAgent {
+                // Invalid slots keep their place until the indexed parallel
+                // collect has finished. No resolver ever sees the sentinel.
+                agent: if agent.removed || out.error.is_some() {
+                    usize::MAX
+                } else {
+                    i
+                },
                 id: agent.id,
                 generation: agent.generation,
                 character: out.character,
                 old: out.position - out.translation,
                 proposed: out.position,
-            });
-            self.contact_positions.push(out.position);
+            }
+        };
+        if crowd_parallel(n) {
+            (0..n)
+                .into_par_iter()
+                .with_min_len(CROWD_CHUNK)
+                .map_init(
+                    || gwe_profiler::tracy_zone!(rayon, "worker/contacts/collect"),
+                    |_, i| sample(i),
+                )
+                .collect_into_vec(&mut self.contact_agents);
+            self.contact_agents.retain(|a| a.agent != usize::MAX);
+        } else {
+            self.contact_agents.clear();
+            self.contact_agents.reserve(n);
+            self.contact_agents
+                .extend((0..n).map(sample).filter(|a| a.agent != usize::MAX));
         }
+        self.contact_positions.clear();
+        self.contact_positions
+            .extend(self.contact_agents.iter().map(|a| a.proposed));
         drop(collect);
         let collect_ns = frame_t0.elapsed().as_nanos() as u64;
         let t = Instant::now();
@@ -3847,13 +3885,12 @@ impl WorldSim {
         let apply_t0 = Instant::now();
         for (k, ca) in self.contact_agents.iter().enumerate() {
             let new_pos = self.contact_positions[k];
-            let out = &mut outcomes[ca.agent];
-            if new_pos.x == out.position.x
-                && new_pos.y == out.position.y
-                && new_pos.z == out.position.z
-            {
+            // The compact proposals are still identical to the outcomes.
+            // Avoid pulling a large collision row back to the owner on a miss.
+            if new_pos == ca.proposed {
                 continue;
             }
+            let out = &mut outcomes[ca.agent];
             out.position = new_pos;
             out.translation = new_pos - ca.old;
             out.velocity = out.translation / dt;
@@ -3871,6 +3908,77 @@ impl WorldSim {
         gwe_profiler::plot("contacts/wall_checks", report.wall_checks as f64);
         gwe_profiler::plot("contacts/corrections", report.corrections as f64);
         gwe_profiler::plot("contacts/residual_pairs", report.residual_pairs as f64);
+    }
+
+    /// Rapier owns the query world exclusively until join. Grounded
+    /// successes are final after contacts (resnap only touches airborne
+    /// outcomes). Keep AI, the ordered mirror and all queries after join.
+    fn step_physics(
+        &mut self,
+        outcomes: &[CharacterMoveOutcome],
+        counters: &mut TickCounters,
+    ) -> u64 {
+        let dt = self.dt;
+        let overlap = crowd_parallel(outcomes.len());
+        let physics = &mut self.physics;
+        let mut collect = || {
+            let mut pt = PhysicsTick {
+                requested: self.requests.len() as u64,
+                ..PhysicsTick::default()
+            };
+            if overlap {
+                self.motion_writes.resize(outcomes.len(), MotionWrite::Deferred);
+            }
+            for (i, out) in outcomes.iter().enumerate() {
+                if out.error.is_some() {
+                    continue;
+                }
+                let tr = out.translation;
+                let dist = (tr.x * tr.x + tr.y * tr.y + tr.z * tr.z).sqrt();
+                if dist > MOVE_EPSILON_M {
+                    pt.moved += 1;
+                }
+                if out.grounded {
+                    pt.grounded += 1;
+                    if overlap {
+                        self.motion_writes[i] = write_motion(
+                            &mut self.world,
+                            &mut self.agents[i],
+                            self.requests.get(i),
+                            out,
+                            self.tick + 1,
+                            dt,
+                            &mut self.moved_this_tick,
+                            counters,
+                        );
+                    }
+                }
+                pt.collisions += out.collision_count as u64;
+                if out.collision_count > 0 {
+                    pt.colliding += 1;
+                }
+            }
+            self.phys_tick = pt;
+        };
+        if !overlap {
+            let _z = gwe_profiler::zone!("sim/movement_stats");
+            collect();
+        }
+        let start = Instant::now();
+        let _zone = gwe_profiler::zone!("sim/world_step");
+        if overlap {
+            rayon::in_place_scope(|scope| {
+                scope.spawn(|_| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/world_step");
+                    physics.step(dt);
+                });
+                let _z = gwe_profiler::zone!("sim/commit_grounded");
+                collect();
+            });
+        } else {
+            physics.step(dt);
+        }
+        start.elapsed().as_nanos() as u64
     }
 
     /// Writes physics outcomes into the ECS world and runs the native plan-step executor.
@@ -3900,48 +4008,24 @@ impl WorldSim {
             }
             let entity = self.agents[i].entity;
             let pos = out.position;
-            if let Some(mut position) = self.world.get_mut::<Position>(entity) {
-                // Workload `moved` (plan 53 M3): real committed displacement of
-                // this tick above the documented epsilon (`MOVE_EPSILON_M`).
-                // The `moving` walk flag is not consulted: a blocked or
-                // zero-speed walker whose position did not change is not counted.
-                let old = position.0;
-                let dx = pos.x - old.x;
-                let dy = pos.y - old.y;
-                let dz = pos.z - old.z;
-                if (dx * dx + dy * dy + dz * dz).sqrt() > MOVE_EPSILON_M {
-                    self.moved_this_tick += 1;
-                }
-                position.0 = cv(pos);
-                counters.ecs_writes += 1;
-                if i < self.pos_buf.len() {
-                    self.pos_buf[i] = cv(pos);
-                    self.pos_valid[i] = 1;
-                }
-                // Plan 57 L2: the achieved horizontal displacement of this tick
-                // (after the combat override and collisions) drives the
-                // animation path and start/stop speed.
-                let requested_speed = self
-                    .requests
-                    .get(i)
-                    .map(|r| {
-                        let v = r.desired_velocity;
-                        (v.x * v.x + v.z * v.z).sqrt()
-                    })
-                    .filter(|s| s.is_finite())
-                    .unwrap_or(0.0);
-                let intent = self.agents[i].motion.intent;
-                self.agents[i].motion.commit(
-                    Vec3::new(old.x, old.y, old.z),
-                    pos,
+            // Follow reads the position mirror of another slot. Update it
+            // in the original order, even when ECS writes finished early.
+            let write = match self.motion_writes.get(i) {
+                None | Some(MotionWrite::Deferred) => write_motion(
+                    &mut self.world,
+                    &mut self.agents[i],
+                    self.requests.get(i),
+                    out,
                     completed_tick,
                     self.dt,
-                    requested_speed,
-                    intent,
-                );
-            }
-            if let Some(mut velocity) = self.world.get_mut::<Velocity>(entity) {
-                velocity.0 = cv(out.velocity);
+                    &mut self.moved_this_tick,
+                    counters,
+                ),
+                Some(done) => *done,
+            };
+            if matches!(write, MotionWrite::Written) && i < self.pos_buf.len() {
+                self.pos_buf[i] = cv(pos);
+                self.pos_valid[i] = 1;
             }
             if self.combat.enabled && !self.agents[i].combat.alive {
                 // Dead bodies keep their ECS position in sync with the physics
@@ -4164,6 +4248,7 @@ impl WorldSim {
                 self.agents[i].idle_ticks = 0;
             }
         }
+        self.motion_writes.clear();
     }
 
     /// Fallback ground recovery run after the character batch and the physics step.
