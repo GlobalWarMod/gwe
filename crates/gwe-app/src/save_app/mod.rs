@@ -660,6 +660,24 @@ pub fn console_load(
     cull: Option<&mut crate::cull::CullContext>,
     cvars: &SharedCVars,
 ) -> Result<String, String> {
+    console_load_summary(store, slot, sim, player, items, ui_lua, cull, cvars)
+        .map(|(line, _)| line)
+}
+
+/// Same as [`console_load`], plus the typed [`LoadSummary`] so callers can
+/// react to loader data (e.g. `lua_failures > 0`, failed Lua `on_load`
+/// hooks) without parsing the output line (plan 85 C1).
+#[allow(clippy::too_many_arguments)]
+pub fn console_load_summary(
+    store: &mut SaveStore,
+    slot: &str,
+    sim: Option<&mut SimRuntime>,
+    player: Option<&mut PlayerSystem>,
+    items: Option<&mut ItemsApp>,
+    ui_lua: Option<&mut LuaUiApp>,
+    cull: Option<&mut crate::cull::CullContext>,
+    cvars: &SharedCVars,
+) -> Result<(String, LoadSummary), String> {
     let mut targets = LoadTargets {
         sim,
         player,
@@ -669,7 +687,7 @@ pub fn console_load(
         cvars,
     };
     let summary = load_slot(store, slot, &mut targets)?;
-    Ok(format!(
+    let line = format!(
         "load: slot '{}' restored in {:.2} ms ({} bytes, {} unknown section(s), sim {}, player {}, items {}, {} lua hook(s), {} lua failure(s))",
         summary.slot,
         summary.load_ms,
@@ -680,7 +698,8 @@ pub fn console_load(
         summary.items_restored,
         summary.lua_hooks,
         summary.lua_failures
-    ))
+    );
+    Ok((line, summary))
 }
 
 /// Accessor for tests / callers: the `gwe.save` layer of a Lua UI pass.

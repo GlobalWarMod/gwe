@@ -177,6 +177,52 @@ mod tests {
     }
 
     #[test]
+    fn since_returns_only_the_new_tail_after_wrap_and_clear() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_init();
+        clear();
+        // Ring wrap: more lines than the capacity (plan 85 C3: `since` takes
+        // only the tail with `seq > after_seq`).
+        let total = LOG_RING_CAPACITY + 900;
+        for i in 0..total {
+            record(log::Level::Info, "lc_test_since", &format!("s{i}"));
+        }
+        let last = last_seq();
+        let (tail, l) = since(last - 3);
+        assert_eq!(l, last);
+        assert_eq!(tail.len(), 3, "{tail:?}");
+        assert_eq!(
+            tail.iter().map(|x| x.seq).collect::<Vec<_>>(),
+            vec![last - 2, last - 1, last]
+        );
+        assert_eq!(tail[2].text, format!("s{}", total - 1));
+        // A cursor older than the retained window yields every retained line.
+        let (all, _) = since(last - LOG_RING_CAPACITY as u64 - 500);
+        assert_eq!(all.len(), LOG_RING_CAPACITY);
+        assert_eq!(all[0].seq, last + 1 - LOG_RING_CAPACITY as u64);
+        assert_eq!(all[all.len() - 1].seq, last);
+        // No new records at / past the last seq: empty, the last seq is kept.
+        let (none, l) = since(last);
+        assert!(none.is_empty());
+        assert_eq!(l, last);
+        let (none, l) = since(last + 10);
+        assert!(none.is_empty(), "{none:?}");
+        assert_eq!(l, last);
+        // After `clear` the sequence stays monotonic and `since` is empty.
+        clear();
+        let (none, l) = since(last - 1);
+        assert!(none.is_empty());
+        assert_eq!(l, last);
+        record(log::Level::Info, "lc_test_since", "fresh");
+        let (fresh, l) = since(last);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].seq, last + 1);
+        assert_eq!(fresh[0].text, "fresh");
+        assert_eq!(l, last + 1);
+        clear();
+    }
+
+    #[test]
     fn panic_hook_records_error_line_and_forwards() {
         let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         ensure_init();

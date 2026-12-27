@@ -35,7 +35,7 @@
 
 use gwe_ui::ConsoleLineKind;
 
-use super::console_app::{ConsoleApp, ConsoleHost};
+use super::console_app::{ConsoleApp, ConsoleHost, LineOutcome};
 use super::cvars_app;
 use super::net_app::NetSession;
 use super::save_app;
@@ -69,6 +69,10 @@ pub struct AppConsoleHost<'a> {
     /// Registry hub of the application (`registry_list` / `registry_owner`,
     /// plan 45 API-2b); `None` = the hub is not available in this session.
     pub registries: Option<&'a crate::registry_app::RegistryApp>,
+    /// Typed mandatory failure of the last `load` (plan 85 C1): set when the
+    /// loader summary reports failed Lua `on_load` hooks, taken by the
+    /// console dispatcher through [`ConsoleHost::take_mandatory_failure`].
+    pub mandatory_failure: Option<String>,
 }
 
 impl AppConsoleHost<'_> {
@@ -190,12 +194,16 @@ impl AppConsoleHost<'_> {
             cull,
             save_store,
             cvars,
+            mandatory_failure,
             ..
         } = self;
+        *mandatory_failure = None;
         let Some(store) = save_store.as_deref_mut() else {
             return Err("load: no save store configured for this session".to_owned());
         };
-        save_app::console_load(
+        // Typed loader data (`LoadSummary::lua_failures`) drives the strict
+        // sequence stop; the printed output line is never parsed (plan 85 C1).
+        let (line, summary) = save_app::console_load_summary(
             store,
             slot,
             sim.as_deref_mut(),
@@ -204,7 +212,13 @@ impl AppConsoleHost<'_> {
             lua.as_deref_mut(),
             cull.as_deref_mut(),
             cvars,
-        )
+        )?;
+        if summary.lua_failures > 0 {
+            *mandatory_failure = Some(format!(
+                "mandatory load reported failed Lua on_load hook(s): {line}"
+            ));
+        }
+        Ok(line)
     }
 
     fn external_saves(&mut self, args: &[String]) -> Result<String, String> {
@@ -681,145 +695,72 @@ impl ConsoleHost for AppConsoleHost<'_> {
             _ => log::info!(target: "gwe_console", "{line}"),
         }
     }
+
+    fn take_mandatory_failure(&mut self) -> Option<String> {
+        self.mandatory_failure.take()
+    }
 }
 
 /// Outcome of one start-up `--exec` spec under the strict rules of plans
-/// 67 V4 and 70 S3.
+/// 67 V4, 70 S3 and 85 C1.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecOutcome {
     /// Every command succeeded and no `quit` ran: start-up continues.
     Continue,
-    /// `quit` / `exit` ran and no mandatory command failed before it: the
-    /// process performs the optional exit `--save` and exits with code 0.
+    /// `quit` / `exit` ran (possibly inside a nested `exec` file) and no
+    /// command failed before it: the process performs the optional exit
+    /// `--save` and exits with code 0.
     Quit,
-    /// A mandatory load failed: the sequence is stopped, the dependent exit
-    /// `--save` is skipped and the process exits with a non-zero code.
+    /// A command failed: the sequence is stopped at once, the dependent exit
+    /// `--save` is skipped and the process exits with a non-zero code. The
+    /// message is the failing command's error text (or the typed mandatory
+    /// loader failure, e.g. failed Lua `on_load` hooks).
     Failed(String),
-}
-
-/// Wraps the console host of the start-up `--exec` scenario (plans 67 V4, 70
-/// S3): it records the first failed mandatory `load` so the scenario stops
-/// there, and refuses a later `save <slot>` / `load <slot>` of the same line
-/// instead of acting on a world that was not restored. The interactive
-/// console never goes through this wrapper.
-struct StrictExecHost<'a, H: ConsoleHost + ?Sized> {
-    inner: &'a mut H,
-    failure: Option<String>,
-}
-
-impl<H: ConsoleHost + ?Sized> StrictExecHost<'_, H> {
-    /// Takes the recorded mandatory failure, if any.
-    fn take_failure(&mut self) -> Option<String> {
-        self.failure.take()
-    }
-}
-
-/// `true` when the `load` result line reports failed Lua `on_load` hooks
-/// (`console_load` ends the line with `, N lua failure(s))`): such a load is
-/// not a usable restoration for the strict start-up scenario.
-fn load_reports_lua_failures(text: &str) -> bool {
-    text.rsplit_once(", ")
-        .and_then(|(_, tail)| tail.strip_suffix(" lua failure(s))"))
-        .and_then(|count| count.parse::<usize>().ok())
-        .is_some_and(|count| count > 0)
-}
-
-impl<H: ConsoleHost + ?Sized> ConsoleHost for StrictExecHost<'_, H> {
-    fn lua(&mut self, code: &str) -> Result<String, String> {
-        self.inner.lua(code)
-    }
-
-    fn execute_external(&mut self, name: &str, args: &[String]) -> Option<Result<String, String>> {
-        if self.failure.is_some() && matches!(name, "save" | "load") {
-            return Some(Err(format!(
-                "exec stopped after a failed mandatory command: {}",
-                self.failure.as_deref().unwrap_or_default()
-            )));
-        }
-        let result = self.inner.execute_external(name, args);
-        if name == "load" {
-            match &result {
-                Some(Err(error)) => {
-                    if self.failure.is_none() {
-                        self.failure = Some(error.clone());
-                    }
-                }
-                Some(Ok(text)) if load_reports_lua_failures(text) => {
-                    if self.failure.is_none() {
-                        self.failure = Some(format!(
-                            "mandatory load reported failed Lua on_load hook(s): {text}"
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
-        result
-    }
-
-    fn log(&mut self, line: &str, kind: ConsoleLineKind) {
-        self.inner.log(line, kind);
-    }
-
-    fn clipboard(&mut self) -> Option<String> {
-        self.inner.clipboard()
-    }
-
-    fn set_clipboard(&mut self, text: &str) {
-        self.inner.set_clipboard(text);
-    }
 }
 
 /// Runs one `--exec` value: an existing file path (`<root>/<spec>` or an
 /// absolute path) is read line by line, anything else is an inline command
 /// line (`cmd; cmd`).
 ///
-/// Strict start-up rules (plans 67 V4, 70 S3): a mandatory `load <slot>` that
-/// fails (missing / rejected slot, incompatible profile, failed `on_load`
-/// hook) stops the sequence at once and returns [`ExecOutcome::Failed`] —
-/// later lines and later `save <slot>` / `load <slot>` commands of the same
-/// line never run. `ExecOutcome::Quit` is only returned when no mandatory
-/// command failed before the `quit`. `Err(message)` means the exec spec file
-/// could not be read.
+/// Strict batch rules (plans 67 V4, 70 S3, 85 C1): every line runs under
+/// [`ConsoleApp::execute_line_strict`] — the first failed command (missing /
+/// rejected slot, incompatible profile, failed Lua `on_load` hook, unknown
+/// command, unreadable `exec` path, ...) stops the whole sequence at once
+/// and returns [`ExecOutcome::Failed`] with the reason. No later line, no
+/// later command of the same `;` line and no tail of an enclosing `exec`
+/// file runs after it, so the dependent exit `--save` is never performed and
+/// no later handler (cvar change, Lua, slot delete) is called.
+/// [`ExecOutcome::Quit`] is only returned when no command failed before the
+/// `quit`. `Err(message)` means the exec spec file could not be read.
 pub fn run_exec(
     console: &mut ConsoleApp,
-    host: &mut (impl ConsoleHost + ?Sized),
+    host: &mut impl ConsoleHost,
     root: &str,
     spec: &str,
 ) -> Result<ExecOutcome, String> {
-    let mut strict = StrictExecHost {
-        inner: host,
-        failure: None,
-    };
     let raw = std::path::Path::new(spec);
     let path = if raw.is_absolute() {
         raw.to_path_buf()
     } else {
         std::path::Path::new(root).join(raw)
     };
+    let to_exec = |outcome: LineOutcome| match outcome {
+        LineOutcome::Continue => ExecOutcome::Continue,
+        LineOutcome::Quit => ExecOutcome::Quit,
+        LineOutcome::Failed(reason) => ExecOutcome::Failed(reason),
+    };
     if path.is_file() {
         let text = std::fs::read_to_string(&path)
             .map_err(|error| format!("exec {}: {error}", path.display()))?;
         for line in text.lines() {
-            let quit = console.execute_line(line, &mut strict);
-            if let Some(failure) = strict.take_failure() {
-                return Ok(ExecOutcome::Failed(failure));
-            }
-            if quit {
-                return Ok(ExecOutcome::Quit);
+            match to_exec(console.execute_line_strict(line, host)) {
+                ExecOutcome::Continue => {}
+                stop => return Ok(stop),
             }
         }
         return Ok(ExecOutcome::Continue);
     }
-    let quit = console.execute_line(spec, &mut strict);
-    if let Some(failure) = strict.take_failure() {
-        return Ok(ExecOutcome::Failed(failure));
-    }
-    Ok(if quit {
-        ExecOutcome::Quit
-    } else {
-        ExecOutcome::Continue
-    })
+    Ok(to_exec(console.execute_line_strict(spec, host)))
 }
 
 #[cfg(test)]
@@ -848,6 +789,7 @@ mod tests {
             cull: None,
             save_store: None,
             registries: Some(&registries),
+            mandatory_failure: None,
         };
         let last = |console: &ConsoleApp| -> String {
             console
@@ -972,6 +914,7 @@ mod tests {
             cull: None,
             save_store: None,
             registries: None,
+            mandatory_failure: None,
         };
         // Inline: `cmd; cmd` with a quoted argument and `//` comment.
         let outcome = run_exec(
@@ -1025,6 +968,7 @@ mod tests {
             cull: None,
             save_store: Some(&mut store),
             registries: None,
+            mandatory_failure: None,
         };
         let last = |console: &ConsoleApp| -> String {
             console
@@ -1073,6 +1017,7 @@ mod tests {
             cull: None,
             save_store: None,
             registries: None,
+            mandatory_failure: None,
         };
         console2.execute_line("save", &mut host2);
         assert!(root.join("gwe_settings.ltx").is_file());
@@ -1103,6 +1048,7 @@ mod tests {
             cull: None,
             save_store: None,
             registries: Some(&registries),
+            mandatory_failure: None,
         };
         // Runs one command and returns its output lines (the `> command`
         // echo and the previous log are dropped).
@@ -1195,6 +1141,7 @@ mod tests {
             cull: None,
             save_store: None,
             registries: None,
+            mandatory_failure: None,
         };
         console.execute_line("registry_list", &mut host);
         let text = console
@@ -1231,6 +1178,7 @@ mod tests {
             cull: None,
             save_store: None,
             registries: None,
+            mandatory_failure: None,
         };
         let last = |console: &ConsoleApp| -> String {
             console
@@ -1356,6 +1304,7 @@ mod tests {
             cull: None,
             save_store: Some(store),
             registries: None,
+            mandatory_failure: None,
         };
         run_exec(console, &mut host, &root.to_string_lossy(), spec).expect("exec spec")
     }
@@ -1440,6 +1389,27 @@ mod tests {
             store.slot_manager().load_bytes("safe").expect("slot bytes"),
             before
         );
+        // Plan 85 C1: a slot deletion after the failed load never reaches the
+        // save store either (real storage, disposable slot) — the slot keeps
+        // its exact bytes.
+        let mut console = ConsoleApp::new(cvars.clone());
+        let outcome = plan70_exec(
+            &root,
+            &mut store,
+            &cvars,
+            &mut console,
+            "load missing70; saves delete safe; save other; quit",
+        );
+        assert!(matches!(outcome, ExecOutcome::Failed(_)), "{outcome:?}");
+        assert!(
+            store.slot_manager().exists("safe").unwrap(),
+            "the slot deletion after a failed load must not run"
+        );
+        assert_eq!(
+            store.slot_manager().load_bytes("safe").expect("slot bytes"),
+            before
+        );
+        assert!(!store.slot_manager().exists("other").unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1529,6 +1499,7 @@ gwe.save.on_load(function(r) r:u32(); error("boom in on_load") end)
             cull: None,
             save_store: Some(&mut store),
             registries: None,
+            mandatory_failure: None,
         };
         let outcome = run_exec(
             &mut console,
@@ -1579,5 +1550,219 @@ gwe.save.on_load(function(r) r:u32(); error("boom in on_load") end)
             .expect("exit save of the new command");
         assert!(store.slot_manager().path_for("after").unwrap().is_file());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- plan 85 C1: no command runs after a failure ------------------------
+
+    /// Records every external command the console host is asked to run and
+    /// fails `load` (the batch matrix of plan 85 C1; no real saves).
+    struct BatchRecorder {
+        calls: Vec<String>,
+        lua_calls: Vec<String>,
+    }
+
+    impl BatchRecorder {
+        fn new() -> Self {
+            Self {
+                calls: Vec::new(),
+                lua_calls: Vec::new(),
+            }
+        }
+    }
+
+    impl ConsoleHost for BatchRecorder {
+        fn lua(&mut self, code: &str) -> Result<String, String> {
+            self.lua_calls.push(code.to_owned());
+            Ok("lua ok".to_owned())
+        }
+
+        fn execute_external(
+            &mut self,
+            name: &str,
+            args: &[String],
+        ) -> Option<Result<String, String>> {
+            self.calls
+                .push(format!("{name} {}", args.join(" ")).trim().to_owned());
+            Some(if name == "load" {
+                Err("simulated load failure".to_owned())
+            } else {
+                Ok("test".to_owned())
+            })
+        }
+
+        fn log(&mut self, _line: &str, _kind: ConsoleLineKind) {}
+    }
+
+    #[test]
+    fn plan85_c1_batch_sequence_stops_at_the_first_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "gwe-plan85-c1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().to_string();
+        let cvars = cvars_app::new_registry();
+        let mut console = ConsoleApp::new(cvars.clone()).with_exec_root(&dir);
+
+        // 1) One inline line: the failed `load` stops everything after it —
+        //    no host command (`save`, `saves delete`), no Lua, no built-in
+        //    cvar change (`set r_exposure 3`) and no `echo`.
+        let mut rec = BatchRecorder::new();
+        let outcome = run_exec(
+            &mut console,
+            &mut rec,
+            &root,
+            "load missing; save blocked; saves delete sentinel; lua 1+1; set r_exposure 3; echo tail",
+        )
+        .expect("exec spec");
+        match outcome {
+            ExecOutcome::Failed(reason) => {
+                assert!(reason.contains("simulated load failure"), "{reason}")
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(rec.calls, vec!["load missing".to_owned()], "no handler after the failure");
+        assert!(rec.lua_calls.is_empty(), "lua handler not called: {:?}", rec.lua_calls);
+        assert_eq!(
+            cvars_app::lock(&cvars).get("r_exposure"),
+            Some("1"),
+            "the built-in command after the failure did not run"
+        );
+        assert!(!console.log().iter().any(|l| l.text == "tail"));
+        assert!(console
+            .log()
+            .iter()
+            .any(|l| l.kind == ConsoleLineKind::Error && l.text.contains("simulated load failure")));
+
+        // 2) A failed built-in before any host command: the host is not called.
+        let mut rec = BatchRecorder::new();
+        let outcome = run_exec(
+            &mut console,
+            &mut rec,
+            &root,
+            "set r_exposure 99; saves delete sentinel",
+        )
+        .expect("exec spec");
+        match outcome {
+            ExecOutcome::Failed(reason) => {
+                assert!(reason.contains("bad value for r_exposure"), "{reason}")
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(rec.calls.is_empty(), "{:?}", rec.calls);
+        assert_eq!(cvars_app::lock(&cvars).get("r_exposure"), Some("1"));
+
+        // 3) Wrong `exec` path: the unreadable file fails the command and the
+        //    rest of the line does not run.
+        let mut rec = BatchRecorder::new();
+        let outcome = run_exec(
+            &mut console,
+            &mut rec,
+            &root,
+            "exec missing.cfg; saves delete sentinel",
+        )
+        .expect("exec spec");
+        match outcome {
+            ExecOutcome::Failed(reason) => assert!(reason.starts_with("exec "), "{reason}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(rec.calls.is_empty(), "{:?}", rec.calls);
+
+        // 4) Script file: the failing line stops the following lines.
+        std::fs::write(
+            dir.join("lines.cfg"),
+            "set r_exposure 2\nload missing\nset r_exposure 3\nsaves delete sentinel\n",
+        )
+        .unwrap();
+        let mut rec = BatchRecorder::new();
+        let outcome = run_exec(
+            &mut console,
+            &mut rec,
+            &root,
+            &dir.join("lines.cfg").to_string_lossy(),
+        )
+        .expect("exec spec");
+        assert!(matches!(outcome, ExecOutcome::Failed(_)), "{outcome:?}");
+        assert_eq!(
+            cvars_app::lock(&cvars).get("r_exposure"),
+            Some("2"),
+            "line 1 ran, line 3 did not"
+        );
+        assert_eq!(rec.calls, vec!["load missing".to_owned()]);
+
+        // 5) Nested exec: a failure inside b.cfg stops the tail of a.cfg, the
+        //    tail of the outer line and the rest of a script file.
+        std::fs::write(dir.join("b.cfg"), "load missing\necho b-tail\n").unwrap();
+        std::fs::write(dir.join("a.cfg"), "exec b.cfg\necho a-tail\n").unwrap();
+        std::fs::write(
+            dir.join("outer.cfg"),
+            "exec a.cfg\necho outer-file-tail\n",
+        )
+        .unwrap();
+        let mut rec = BatchRecorder::new();
+        let outcome = run_exec(
+            &mut console,
+            &mut rec,
+            &root,
+            &format!("exec {}; echo line-tail", dir.join("a.cfg").display()),
+        )
+        .expect("exec spec");
+        assert!(matches!(outcome, ExecOutcome::Failed(_)), "{outcome:?}");
+        for tail in ["b-tail", "a-tail", "line-tail", "outer-file-tail"] {
+            assert!(
+                !console.log().iter().any(|l| l.text == tail),
+                "tail `{tail}` ran after the nested failure"
+            );
+        }
+        assert_eq!(rec.calls, vec!["load missing".to_owned()]);
+        let mut rec = BatchRecorder::new();
+        let outcome = run_exec(
+            &mut console,
+            &mut rec,
+            &root,
+            &dir.join("outer.cfg").to_string_lossy(),
+        )
+        .expect("exec spec");
+        assert!(matches!(outcome, ExecOutcome::Failed(_)), "{outcome:?}");
+        assert!(!console.log().iter().any(|l| l.text == "outer-file-tail"));
+        assert_eq!(rec.calls, vec!["load missing".to_owned()]);
+
+        // 6) Successful sequence is unchanged: Continue, every command runs.
+        let mut rec = BatchRecorder::new();
+        let outcome = run_exec(
+            &mut console,
+            &mut rec,
+            &root,
+            "set r_exposure 1.5; echo success-line; saves list",
+        )
+        .expect("exec spec");
+        assert_eq!(outcome, ExecOutcome::Continue);
+        assert_eq!(rec.calls, vec!["saves list".to_owned()]);
+        assert_eq!(cvars_app::lock(&cvars).get("r_exposure"), Some("1.5"));
+        assert!(console.log().iter().any(|l| l.text == "success-line"));
+
+        // 7) Nested quit: the outer tail of the line and of the enclosing
+        //    files does not run, the outcome is Quit (not Continue).
+        std::fs::write(dir.join("q.cfg"), "quit\n").unwrap();
+        std::fs::write(dir.join("qa.cfg"), "exec q.cfg\necho after-quit-a\n").unwrap();
+        let mut rec = BatchRecorder::new();
+        let outcome = run_exec(
+            &mut console,
+            &mut rec,
+            &root,
+            &format!("exec {}; echo after-quit-line", dir.join("qa.cfg").display()),
+        )
+        .expect("exec spec");
+        assert_eq!(outcome, ExecOutcome::Quit);
+        assert!(!console.log().iter().any(|l| l.text == "after-quit-a"));
+        assert!(!console.log().iter().any(|l| l.text == "after-quit-line"));
+        assert!(console.log().iter().any(|l| l.text.contains("quit requested")));
+        assert!(rec.calls.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

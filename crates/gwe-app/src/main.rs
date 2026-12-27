@@ -4371,6 +4371,7 @@ fn run_windowed(
                             cull: cull.as_mut(),
                             save_store: Some(&mut *save_store_for_handler.borrow_mut()),
                             registries: Some(registry_for_handler.as_ref()),
+                            mandatory_failure: None,
                         };
                         console.handle_input(ev, &mut host)
                     };
@@ -7538,6 +7539,7 @@ fn main() {
                 cull: None,
                 save_store: Some(&mut save_store),
                 registries: Some(&registries),
+                mandatory_failure: None,
             };
             let line = format!("exec: {spec}");
             log::info!("{line}");

@@ -88,6 +88,37 @@ pub enum ConsoleAction {
     QuitRequested,
 }
 
+/// Typed outcome of executing one console line / command sequence (plan 85
+/// C1). Returned by [`ConsoleApp::execute_line_strict`] and propagated
+/// through every nesting level (`;`-separated commands inside a line and
+/// nested `exec` files).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LineOutcome {
+    /// The line finished successfully; run the next line.
+    Continue,
+    /// `quit` / `exit` ran (possibly inside a nested `exec` file): stop the
+    /// sequence and exit. Nothing after it runs.
+    Quit,
+    /// A command failed, or a command reported a mandatory failure (typed
+    /// loader data, e.g. `load` with failed Lua `on_load` hooks): the batch
+    /// sequence stops at once with this reason. The failing command already
+    /// printed its error line.
+    Failed(String),
+}
+
+/// Result of one command of a line before its output is printed.
+enum CommandStep {
+    /// The command produced output (`Ok` / `Err` text); the caller prints it
+    /// and, under the strict policy, stops the sequence on `Err`.
+    Output(Result<String, String>),
+    /// `quit` / `exit` ran somewhere in the command's nested chain; the text
+    /// is the `exec` summary line to print before stopping.
+    Quit(String),
+    /// A nested `exec` chain already printed the failing command's error
+    /// line; the sequence stops with this reason.
+    Failed(String),
+}
+
 /// Cached copy of the engine log ring for the log window (incremental
 /// `since(seq)` updates, bounded to [`LOG_WINDOW_MAX_LINES`]).
 #[derive(Default)]
@@ -346,14 +377,37 @@ impl ConsoleApp {
 
     /// Executes a console line (may contain several `;`-separated commands).
     /// Returns `true` when the line ran `quit` / `exit`.
+    ///
+    /// Interactive policy: a failed command prints its error line and the
+    /// remaining commands of the line still run (the user types the next
+    /// line as usual). Batch callers that must stop at the first failure use
+    /// [`ConsoleApp::execute_line_strict`].
     pub fn execute_line(&mut self, line: &str, host: &mut dyn ConsoleHost) -> bool {
-        self.execute_line_depth(line, host, 0)
+        self.execute_line_depth(line, host, 0, false) == LineOutcome::Quit
     }
 
-    fn execute_line_depth(&mut self, line: &str, host: &mut dyn ConsoleHost, depth: usize) -> bool {
+    /// Executes a console line under the strict batch policy of plan 85 C1
+    /// (start-up `--exec`, `--exec <file>` scripts, nested `exec` files):
+    /// the first failed command — or a command that reports a mandatory
+    /// failure through [`ConsoleHost::take_mandatory_failure`] (typed loader
+    /// data, e.g. `load` with failed Lua `on_load` hooks) — stops the line at
+    /// once. No later command of this line, of a nested `exec` file or of the
+    /// following script lines runs; the typed [`LineOutcome`] is returned to
+    /// every nesting level so the caller stops too.
+    pub fn execute_line_strict(&mut self, line: &str, host: &mut dyn ConsoleHost) -> LineOutcome {
+        self.execute_line_depth(line, host, 0, true)
+    }
+
+    fn execute_line_depth(
+        &mut self,
+        line: &str,
+        host: &mut dyn ConsoleHost,
+        depth: usize,
+        strict: bool,
+    ) -> LineOutcome {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            return false;
+            return LineOutcome::Continue;
         }
         if depth == 0 {
             self.push_log(format!("> {trimmed}"), ConsoleLineKind::Echo);
@@ -369,15 +423,42 @@ impl ConsoleApp {
                     self.ui.scroll_down(usize::MAX);
                     continue;
                 }
-                "quit" | "exit" => return true,
+                "quit" | "exit" => return LineOutcome::Quit,
                 _ => {}
             }
-            match self.dispatch(&lower, name, &args, host, depth) {
-                Ok(text) => self.push_output(&text, ConsoleLineKind::Ok, host),
-                Err(text) => self.push_output(&text, ConsoleLineKind::Error, host),
+            match self.dispatch(&lower, name, &args, host, depth, strict) {
+                CommandStep::Output(result) => {
+                    // Print the command output; under the strict policy the
+                    // first failed command stops the whole sequence after
+                    // its error line was printed.
+                    let failure = match result {
+                        Ok(text) => {
+                            self.push_output(&text, ConsoleLineKind::Ok, host);
+                            None
+                        }
+                        Err(text) => {
+                            self.push_output(&text, ConsoleLineKind::Error, host);
+                            Some(text)
+                        }
+                    };
+                    // Typed mandatory failure reported by the host (loader
+                    // data, never the output text): the strict sequence
+                    // stops, the interactive console only clears it.
+                    let mandatory = host.take_mandatory_failure();
+                    if strict {
+                        if let Some(reason) = failure.or(mandatory) {
+                            return LineOutcome::Failed(reason);
+                        }
+                    }
+                }
+                CommandStep::Quit(text) => {
+                    self.push_output(&text, ConsoleLineKind::Ok, host);
+                    return LineOutcome::Quit;
+                }
+                CommandStep::Failed(reason) => return LineOutcome::Failed(reason),
             }
         }
-        false
+        LineOutcome::Continue
     }
 
     fn dispatch(
@@ -387,30 +468,31 @@ impl ConsoleApp {
         args: &[String],
         host: &mut dyn ConsoleHost,
         depth: usize,
-    ) -> Result<String, String> {
+        strict: bool,
+    ) -> CommandStep {
         if let Some(handler) = self.commands.handler(lower) {
-            return handler(host, args);
+            return CommandStep::Output(handler(host, args));
         }
         if CommandRegistry::is_builtin(lower) {
-            return self.run_builtin(lower, args, host, depth);
+            return self.run_builtin(lower, args, host, depth, strict);
         }
         if self.commands.contains(lower) {
-            return match host.execute_external(lower, args) {
+            return CommandStep::Output(match host.execute_external(lower, args) {
                 Some(result) => result,
                 None => Err(format!("`{lower}` is not available yet")),
-            };
+            });
         }
         if self.lock_cvars().contains(raw_name) {
-            return if args.is_empty() {
+            return CommandStep::Output(if args.is_empty() {
                 self.builtin_get(raw_name)
             } else {
                 self.cvar_set(raw_name, &args.join(" "))
-            };
+            });
         }
         let _ = raw_name;
-        Err(format!(
+        CommandStep::Output(Err(format!(
             "unknown command `{lower}`. Type `help` for a list of commands."
-        ))
+        )))
     }
 
     fn cvar_set(&self, name: &str, value: &str) -> Result<String, String> {
@@ -441,6 +523,24 @@ impl ConsoleApp {
         args: &[String],
         host: &mut dyn ConsoleHost,
         depth: usize,
+        strict: bool,
+    ) -> CommandStep {
+        if name == "exec" {
+            // `exec` runs a nested sequence: its `quit` / failure outcome
+            // propagates to the caller's line (plan 85 C1).
+            let Some(file) = args.first() else {
+                return CommandStep::Output(Err("usage: exec <file>".to_owned()));
+            };
+            return self.exec_file(file, host, depth, strict);
+        }
+        CommandStep::Output(self.run_simple_builtin(name, args, host))
+    }
+
+    fn run_simple_builtin(
+        &mut self,
+        name: &str,
+        args: &[String],
+        host: &mut dyn ConsoleHost,
     ) -> Result<String, String> {
         match name {
             "help" => self.builtin_help(args),
@@ -545,10 +645,6 @@ impl ConsoleApp {
                     }
                 })
             }
-            "exec" => {
-                let file = args.first().ok_or("usage: exec <file>")?;
-                self.exec_file(file, host, depth)
-            }
             other => Err(format!("unknown command `{other}`")),
         }
     }
@@ -603,9 +699,10 @@ impl ConsoleApp {
         file: &str,
         host: &mut dyn ConsoleHost,
         depth: usize,
-    ) -> Result<String, String> {
+        strict: bool,
+    ) -> CommandStep {
         if depth >= MAX_EXEC_DEPTH {
-            return Err("exec: recursion limit reached".to_owned());
+            return CommandStep::Output(Err("exec: recursion limit reached".to_owned()));
         }
         let raw = PathBuf::from(file);
         let path = if raw.is_absolute() {
@@ -613,19 +710,38 @@ impl ConsoleApp {
         } else {
             match &self.exec_root {
                 Some(root) => root.join(raw),
-                None => return Err(format!("exec: relative path '{file}' needs a configured root")),
+                None => {
+                    return CommandStep::Output(Err(format!(
+                        "exec: relative path '{file}' needs a configured root"
+                    )))
+                }
             }
         };
-        let text = std::fs::read_to_string(&path)
-            .map_err(|error| format!("exec {}: {error}", path.display()))?;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                return CommandStep::Output(Err(format!("exec {}: {error}", path.display())))
+            }
+        };
         let mut lines = 0usize;
         for line in text.lines() {
             lines += 1;
-            if self.execute_line_depth(line, host, depth + 1) {
-                return Ok(format!("exec {}: {lines} line(s), quit requested", path.display()));
+            // The nested line inherits the policy (interactive or strict) and
+            // its typed outcome propagates to every outer level at once: a
+            // nested `quit` or failure never runs the tail of an outer line
+            // or of a parent script (plan 85 C1).
+            match self.execute_line_depth(line, host, depth + 1, strict) {
+                LineOutcome::Continue => {}
+                LineOutcome::Quit => {
+                    return CommandStep::Quit(format!(
+                        "exec {}: {lines} line(s), quit requested",
+                        path.display()
+                    ))
+                }
+                LineOutcome::Failed(reason) => return CommandStep::Failed(reason),
             }
         }
-        Ok(format!("exec {}: {lines} line(s)", path.display()))
+        CommandStep::Output(Ok(format!("exec {}: {lines} line(s)", path.display())))
     }
 
     // ---- input ---------------------------------------------------------------
@@ -973,8 +1089,13 @@ impl ConsoleApp {
     /// `set <cvar> ` or a direct `<cvar> ` assignment (enums in declaration
     /// order, bool `0`/`1`), `exec` files; capped at 32 rows. See
     /// [`console_suggest::suggestions`].
+    ///
+    /// Plan 85 C3: only the registry snapshot is taken under the CVars lock;
+    /// the whole search (command / cvar matching, the `exec` directory scan,
+    /// sorting and the 32-row cap) runs on the copy outside the lock, so no
+    /// filesystem access or sorting happens while the shared mutex is held.
     pub fn suggestions(&self) -> Vec<Suggestion> {
-        let cvars = self.lock_cvars();
+        let cvars = self.lock_cvars().clone();
         console_suggest::suggestions(
             &self.commands,
             &cvars,
@@ -991,9 +1112,10 @@ impl ConsoleApp {
 
     /// Context hint line for the current input (expected argument type /
     /// value domain and the cvar's current value); `None` = generic key
-    /// hints. See [`console_suggest::hint`].
+    /// hints. See [`console_suggest::hint`]. The registry snapshot is taken
+    /// under the CVars lock, the hint itself is built outside it.
     pub fn hint_line(&self) -> Option<String> {
-        let cvars = self.lock_cvars();
+        let cvars = self.lock_cvars().clone();
         console_suggest::hint(&self.commands, &cvars, self.ui.buffer(), self.ui.cursor())
     }
 
