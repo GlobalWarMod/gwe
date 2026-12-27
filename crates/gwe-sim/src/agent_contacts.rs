@@ -180,7 +180,7 @@ pub struct ContactReport {
     /// Shifts rejected because the corrected position has no floor below it
     /// (would push the capsule off a ledge / into a hole).
     pub ground_rejected: u64,
-    /// Static-geometry queries issued for shifts.
+    /// Logical shift checks against the scene, including repeated targets.
     pub wall_checks: u64,
     /// Pairs still overlapping by more than [`RESIDUAL_EPS`] after the iterations.
     pub residual_pairs: u64,
@@ -700,6 +700,7 @@ impl AgentContacts {
             moved: &self.moved,
             disp: &self.disp,
             budget: &mut self.budget,
+            probes: None,
         };
         let crossing = gwe_profiler::zone!("contacts/crossing");
         pass.crossing(physics, agents, positions, report);
@@ -772,6 +773,47 @@ impl AgentContacts {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShiftCheck {
+    Blocked,
+    Unsupported,
+    Clear,
+}
+
+// Only for a single solve on one immutable scene. Shape, support distance
+// and filters are constant. The index is a hint, all bits must match.
+#[derive(Default)]
+struct ShiftProbes {
+    entries: Vec<Option<([u32; 3], ShiftCheck)>>,
+    hits: u64,
+}
+
+impl ShiftProbes {
+    const SLOTS: usize = 512;
+
+    fn reset(&mut self) {
+        self.entries.clear();
+        self.entries.resize(Self::SLOTS, None);
+        self.hits = 0;
+    }
+
+    fn get(&mut self, p: Vec3, query: impl FnOnce() -> ShiftCheck) -> ShiftCheck {
+        let key = p.to_array().map(f32::to_bits);
+        let hash = key[0] ^ key[1].rotate_left(11) ^ key[2].rotate_left(21);
+        let slot = (hash.wrapping_mul(0x9e37_79b9) >> (32 - Self::SLOTS.ilog2())) as usize;
+        let entry = &mut self.entries[slot];
+        if let Some((old, result)) = *entry {
+            if old == key {
+                self.hits += 1;
+                return result;
+            }
+        }
+        let result = query();
+        *entry = Some((key, result));
+        result
+    }
+}
+
 /// Same pair operations for the serial solver and for each disjoint group.
 /// The solver owns positions and allowances, the physics scene is read-only.
 struct Pass<'a> {
@@ -779,6 +821,7 @@ struct Pass<'a> {
     moved: &'a [bool],
     disp: &'a [Vec3],
     budget: &'a mut [f32],
+    probes: Option<&'a mut ShiftProbes>,
 }
 
 impl Pass<'_> {
@@ -839,28 +882,8 @@ impl Pass<'_> {
             }
             // Both sides stop at the same contact time; validate both against the walls
             // and for floor below the corrected position.
-            let mut a_ok = !a_moves;
-            let mut b_ok = !b_moves;
-            if a_moves {
-                report.wall_checks += 1;
-                if physics.capsule_blocked(target_a, AGENT_HALF_HEIGHT, AGENT_RADIUS) {
-                    report.wall_rejected += 1;
-                } else if !has_support(physics, target_a) {
-                    report.ground_rejected += 1;
-                } else {
-                    a_ok = true;
-                }
-            }
-            if b_moves {
-                report.wall_checks += 1;
-                if physics.capsule_blocked(target_b, AGENT_HALF_HEIGHT, AGENT_RADIUS) {
-                    report.wall_rejected += 1;
-                } else if !has_support(physics, target_b) {
-                    report.ground_rejected += 1;
-                } else {
-                    b_ok = true;
-                }
-            }
+            let a_ok = !a_moves || self.check_shift(physics, target_a, report);
+            let b_ok = !b_moves || self.check_shift(physics, target_b, report);
             if a_ok && b_ok {
                 if a_moves {
                     self.budget[ii] -= (target_a - a_new).length();
@@ -913,10 +936,9 @@ impl Pass<'_> {
             let mut rem = pen;
             let mut i_failed = false;
             if share_i > 0.0 {
-                if Self::try_shift(
+                if self.try_shift(
                     physics,
                     positions,
-                    self.budget,
                     ii,
                     nx * share_i,
                     nz * share_i,
@@ -932,10 +954,9 @@ impl Pass<'_> {
             // wall-blocked or over-budget side hands the rest over. A stationary
             // side never takes a shift (a queue or a wall is not pushed).
             if rem > 0.0 && self.moved[jj] {
-                if Self::try_shift(
+                if self.try_shift(
                     physics,
                     positions,
-                    self.budget,
                     jj,
                     -nx * rem,
                     -nz * rem,
@@ -949,10 +970,9 @@ impl Pass<'_> {
                     if share_i > 0.0
                         && share_j > 0.0
                         && share_j + PENETRATION_EPS < rem
-                        && Self::try_shift(
+                        && self.try_shift(
                             physics,
                             positions,
-                            self.budget,
                             jj,
                             -nx * share_j,
                             -nz * share_j,
@@ -968,10 +988,9 @@ impl Pass<'_> {
                     if rem > 0.0
                         && !i_failed
                         && self.moved[ii]
-                        && Self::try_shift(
+                        && self.try_shift(
                             physics,
                             positions,
-                            self.budget,
                             ii,
                             nx * rem,
                             nz * rem,
@@ -1038,12 +1057,40 @@ impl Pass<'_> {
         (0.5, 0.5)
     }
 
+    fn check_shift<P: PhysicsWorld + ?Sized>(
+        &mut self,
+        physics: &P,
+        target: Vec3,
+        report: &mut ContactReport,
+    ) -> bool {
+        report.wall_checks += 1;
+        let query = || {
+            if physics.capsule_blocked(target, AGENT_HALF_HEIGHT, AGENT_RADIUS) {
+                ShiftCheck::Blocked
+            } else if !has_support(physics, target) {
+                ShiftCheck::Unsupported
+            } else {
+                ShiftCheck::Clear
+            }
+        };
+        let result = match &mut self.probes {
+            Some(probes) => probes.get(target, query),
+            None => query(),
+        };
+        match result {
+            ShiftCheck::Blocked => report.wall_rejected += 1,
+            ShiftCheck::Unsupported => report.ground_rejected += 1,
+            ShiftCheck::Clear => return true,
+        }
+        false
+    }
+
     /// Applies one horizontal shift to agent `idx` if the remaining budget allows it
     /// and the shifted capsule does not overlap static geometry.
     fn try_shift<P: PhysicsWorld + ?Sized>(
+        &mut self,
         physics: &P,
         positions: &mut [Vec3],
-        budget: &mut [f32],
         idx: usize,
         dx: f32,
         dz: f32,
@@ -1053,22 +1100,16 @@ impl Pass<'_> {
         if !(mag > 0.0) || !mag.is_finite() {
             return false;
         }
-        if mag > budget[idx] + 1.0e-9 {
+        if mag > self.budget[idx] + 1.0e-9 {
             return false;
         }
         let p = positions[idx];
         let target = Vec3::new(p.x + dx, p.y, p.z + dz);
-        report.wall_checks += 1;
-        if physics.capsule_blocked(target, AGENT_HALF_HEIGHT, AGENT_RADIUS) {
-            report.wall_rejected += 1;
-            return false;
-        }
-        if !has_support(physics, target) {
-            report.ground_rejected += 1;
+        if !self.check_shift(physics, target, report) {
             return false;
         }
         positions[idx] = target;
-        budget[idx] = (budget[idx] - mag).max(0.0);
+        self.budget[idx] = (self.budget[idx] - mag).max(0.0);
         report.corrections += 1;
         true
     }
@@ -1350,6 +1391,31 @@ mod tests {
             old,
             proposed,
         }
+    }
+
+    #[test]
+    fn shift_probes_verify_all_coordinates_and_expire_between_solves() {
+        let mut probes = ShiftProbes::default();
+        probes.reset();
+        let p = Vec3::new(1.0, 0.92, 3.0);
+        // Same mixed hash as p, but different bits in two coordinates.
+        let q = Vec3::new(
+            f32::from_bits(p.x.to_bits() ^ 1 << 11),
+            f32::from_bits(p.y.to_bits() ^ 1),
+            p.z,
+        );
+        assert_ne!(p, q);
+        assert_eq!(probes.get(p, || ShiftCheck::Clear), ShiftCheck::Clear);
+        assert_eq!(probes.get(p, || panic!("exact repeat")), ShiftCheck::Clear);
+        assert_eq!(probes.get(q, || ShiftCheck::Blocked), ShiftCheck::Blocked);
+        assert_eq!(probes.get(q, || panic!("wall repeat")), ShiftCheck::Blocked);
+        assert_eq!(probes.get(p, || ShiftCheck::Clear), ShiftCheck::Clear);
+        assert_eq!(probes.hits, 2);
+        // Same position after a world edit may have lost its floor.
+        probes.reset();
+        assert_eq!(probes.hits, 0);
+        assert_eq!(probes.get(p, || ShiftCheck::Unsupported), ShiftCheck::Unsupported);
+        assert_eq!(probes.get(p, || panic!("floor repeat")), ShiftCheck::Unsupported);
     }
 
     #[test]
