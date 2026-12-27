@@ -944,9 +944,10 @@ fn load_slot_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::save_app::{save_to_slot, LoadTargets, SaveInputs, SaveStore};
+    use crate::save_app::{save_to_slot, LoadTargets, SaveInputs};
     use crate::sim_app::SimRuntime;
     use crate::cvars_app;
+    use crate::save_app::tests::TempSaves;
     use gwe_net::ObjectState;
     use gwe_net_session::net_app::replication::ReplicatedObject;
     use gwe_net_session::net_app::{LevelIdentity, NetSession, NetRole};
@@ -1025,7 +1026,8 @@ mod tests {
         saved.restore_clock_state(4200, 0.0);
         saved.tick_once();
         let saved_tick = saved.sim.tick;
-        let mut store = SaveStore::new(REAL_ROOT, Some(level));
+        let saves = TempSaves::new("load-policy");
+        let mut store = saves.store(REAL_ROOT, Some(level));
         let cvars = cvars_app::new_registry();
         let slot = format!("gwe-load-policy-{}", std::process::id());
         save_to_slot(

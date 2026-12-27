@@ -99,6 +99,11 @@ pub struct SaveStore {
     /// Set only after the window has mounted a concrete world.
     pub(super) world: Option<crate::world_barrier::WorldId>,
     root: String,
+    /// When set, slot files live under this directory's `appdata/saves`
+    /// instead of the game root's (plan 93 S0: tests isolate their saves in a
+    /// temporary directory while still reading the real asset root for the
+    /// level identity). `None` in the application.
+    saves_root: Option<String>,
     level: Option<String>,
     identity: Option<SaveIdentity>,
     unknown: Vec<Section>,
@@ -129,6 +134,7 @@ impl SaveStore {
         Self {
             world: None,
             root: root.to_owned(),
+            saves_root: None,
             level: level.map(str::to_owned),
             identity: None,
             unknown: Vec::new(),
@@ -158,7 +164,19 @@ impl SaveStore {
     /// dedicated server saves there are hidden and refused with a clear
     /// "dedicated server save" error instead of a fingerprint mismatch.
     pub fn slot_manager(&self) -> SlotManager {
-        SlotManager::for_appdata_kind(&self.root, SlotKind::Client)
+        let root = self.saves_root.as_deref().unwrap_or(&self.root);
+        SlotManager::for_appdata_kind(root, SlotKind::Client)
+    }
+
+    /// Redirects slot writes, deletes and reads to `root`'s `appdata/saves`
+    /// while the game root (`root()`) keeps serving the level identity.
+    ///
+    /// Plan 93 S0: tests point this at their own temporary directory so they
+    /// never write into the real profile's saves. Call before the first save
+    /// or load (the store caches nothing until then).
+    #[cfg(test)]
+    pub(crate) fn set_saves_root(&mut self, root: &str) {
+        self.saves_root = Some(root.to_owned());
     }
 
     /// Level identity of the current run (cached; computed from the level

@@ -2,7 +2,7 @@
 //! roundtrip and the 1000-agent `factory` benchmark).
 
 use super::super::*;
-use super::{real_level_ready, REAL_ROOT};
+use super::{real_level_ready, TempSaves, REAL_ROOT};
 use crate::cvars_app;
 
 /// Deterministic continuation: save at tick N -> load -> K ticks must give
@@ -21,7 +21,8 @@ fn real_level_sim_save_load_continuation_is_bit_exact() {
     }
     let saved_tick = rt.sim.tick;
     let saved_snapshot = rt.sim.save_snapshot().expect("snapshot at save");
-    let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
+    let saves = TempSaves::new("real-cont");
+    let mut store = saves.store(REAL_ROOT, Some(LEVEL));
     let cvars = cvars_app::new_registry();
     let slot = format!("gwe-test-cont-{}", std::process::id());
     let report = save_to_slot(
@@ -145,7 +146,8 @@ fn real_level_autosave_is_a_pure_side_effect() {
         ui_lua: None,
         cvars: &cvars,
     };
-    let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
+    let saves = TempSaves::new("real-autosave");
+    let mut store = saves.store(REAL_ROOT, Some(LEVEL));
     let mut timer = AutosaveTimer::new();
     // Arm at tick 0 of the timer, then fire at tick 60 (1 s interval). With a
     // simulation the timer follows the simulation tick clock; the write goes
@@ -239,7 +241,8 @@ fn real_level_player_items_weather_roundtrip() {
         reg.set("r_fixed_time", "42.5").unwrap();
         reg.set("r_water_mode", "high").unwrap();
     }
-    let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
+    let saves = TempSaves::new("real-player");
+    let mut store = saves.store(REAL_ROOT, Some(LEVEL));
     let slot = format!("gwe-test-player-{}", std::process::id());
     let report = save_to_slot(
         &mut store,
@@ -335,7 +338,8 @@ fn real_level_factory_1000_agents_timing() {
     for _ in 0..30 {
         rt.tick_once();
     }
-    let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
+    let saves = TempSaves::new("real-1000");
+    let mut store = saves.store(REAL_ROOT, Some(LEVEL));
     let cvars = cvars_app::new_registry();
     let slot = format!("gwe-test-1000-{}", std::process::id());
     let report = save_to_slot(
