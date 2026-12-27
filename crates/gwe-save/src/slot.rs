@@ -51,8 +51,31 @@
 //! leaves the directory untouched), then writes the bytes to a temporary
 //! `.part` file in the same directory, `fsync`s it and renames it over the
 //! target. On Windows the rename replaces an existing file; on any failure
-//! the temporary file is removed and a previously existing slot stays
-//! intact.
+//! before the rename the temporary file is removed and a previously existing
+//! slot stays intact.
+//!
+//! Plan 94 S3: the temporary file is created **exclusively**
+//! (`create_temp_file`): an existing file that happens to carry a candidate
+//! `.part` name (a leftover of an earlier process, another writer's file) is
+//! never opened, truncated or removed — the next candidate name is tried
+//! instead (up to `TEMP_NAME_ATTEMPTS`). Only the temporary file this call
+//! created is ever deleted. On Unix the directory entry is `fsync`ed after the
+//! rename and a failure of that step is reported as
+//! [`SlotError::PublishedUnconfirmed`] — the replacement is visible but its
+//! durability is unconfirmed — instead of being ignored.
+//!
+//! [`write_file_atomic`] exposes the same replacement primitive for raw
+//! snapshots that are not slot files (for example the headless `--save`
+//! snapshot).
+//!
+//! # Bounded reads (plan 94B F3)
+//!
+//! Every slot read goes through `read_file_limited`: the file length is
+//! checked from the open handle's metadata **before** any buffer is reserved,
+//! a buffer of the known size (plus one probe byte) is reserved with
+//! `try_reserve`, and at most [`MAX_FILE_BYTES`] bytes are read — one byte
+//! more is an immediate refusal, so a file that grew between the check and the
+//! read can never be read past the limit.
 //!
 //! # Deletion source (plan 70 S2)
 //!
@@ -72,11 +95,11 @@
 //! are ignored.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::container::{SaveFile, SaveMetadata};
+use crate::container::{SaveFile, SaveMetadata, MAX_FILE_BYTES};
 use crate::error::SaveError;
 
 /// Extension of a slot file (`<slot>.gwesave`).
@@ -233,6 +256,139 @@ impl FileProbe {
     }
 }
 
+/// Why [`read_file_limited`] returned no bytes.
+#[derive(Debug)]
+enum ReadLimitError {
+    /// The filesystem call failed.
+    Io(std::io::Error),
+    /// The file is longer than the byte limit; its bytes were not read.
+    TooLarge {
+        /// Length from the metadata or from the bounded read.
+        len: u64,
+        /// Allowed maximum in bytes.
+        max: usize,
+    },
+    /// The buffer for the known size could not be reserved (out of memory).
+    NoMemory {
+        /// Bytes that could not be reserved.
+        bytes: usize,
+        /// Allocator message.
+        message: String,
+    },
+}
+
+impl ReadLimitError {
+    /// Text used in listings and as [`FileUncertainty::Corrupt`] reason.
+    fn message(&self) -> String {
+        match self {
+            ReadLimitError::Io(error) => error.to_string(),
+            ReadLimitError::TooLarge { len, max } => SaveError::FileTooLarge {
+                len: usize::try_from(*len).unwrap_or(usize::MAX),
+                max: *max,
+            }
+            .to_string(),
+            ReadLimitError::NoMemory { bytes, message } => {
+                format!("cannot reserve {bytes} bytes for the save file: {message}")
+            }
+        }
+    }
+
+    /// Typed slot error for `path` (plan 94B F3): an oversized file is
+    /// [`SaveError::FileTooLarge`], a failed reservation is an i/o error with
+    /// [`std::io::ErrorKind::OutOfMemory`].
+    fn into_slot_error(self, path: &Path) -> SlotError {
+        match self {
+            ReadLimitError::Io(error) => io_error(path, error),
+            ReadLimitError::TooLarge { len, max } => SlotError::Save(SaveError::FileTooLarge {
+                len: usize::try_from(len).unwrap_or(usize::MAX),
+                max,
+            }),
+            ReadLimitError::NoMemory { message, .. } => SlotError::Io {
+                path: path.display().to_string(),
+                kind: std::io::ErrorKind::OutOfMemory,
+                message,
+            },
+        }
+    }
+}
+
+/// Reads `path` but never holds or reserves room for more than `max_bytes`
+/// bytes of it (plan 94B F3, slot docs "Bounded reads").
+///
+/// * the length is checked from the open handle's metadata **before** any
+///   buffer is reserved — an oversized file is refused unread;
+/// * the buffer for the known size plus one probe byte is reserved with
+///   `try_reserve`, so the bounded read below never grows it infallibly;
+/// * at most `max_bytes + 1` bytes are read: one byte beyond the limit (a
+///   file that grew after the metadata check) is a [`ReadLimitError::TooLarge`]
+///   refusal.
+fn read_file_limited(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadLimitError> {
+    let file = fs::File::open(path).map_err(ReadLimitError::Io)?;
+    let declared = file.metadata().map_err(ReadLimitError::Io)?.len();
+    if declared > max_bytes as u64 {
+        return Err(ReadLimitError::TooLarge {
+            len: declared,
+            max: max_bytes,
+        });
+    }
+    read_stream_limited(file, declared, max_bytes)
+}
+
+/// Bounded read of an already opened and size-checked stream: `declared` is
+/// the length the metadata promised, `max_bytes` the hard limit.
+///
+/// The buffer is reserved fallibly for the declared length plus one probe byte
+/// and never grows infallibly; no more than `max_bytes + 1` bytes are read, so
+/// a file that outgrew its metadata is refused as soon as it crosses the
+/// limit.
+fn read_stream_limited<R: Read>(
+    reader: R,
+    declared: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReadLimitError> {
+    /// Stack chunk used for the bounded read; no heap growth per read.
+    const CHUNK: usize = 64 * 1024;
+    let capacity = usize::try_from(declared)
+        .unwrap_or(max_bytes)
+        .min(max_bytes)
+        .saturating_add(1);
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(|error| ReadLimitError::NoMemory {
+            bytes: capacity,
+            message: error.to_string(),
+        })?;
+    let mut reader = reader.take((max_bytes as u64).saturating_add(1));
+    let mut chunk = [0u8; CHUNK];
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(ReadLimitError::Io(error)),
+        };
+        let total = bytes.len() + read;
+        if total > max_bytes {
+            return Err(ReadLimitError::TooLarge {
+                len: total as u64,
+                max: max_bytes,
+            });
+        }
+        if total > bytes.capacity() {
+            let extra = total - bytes.capacity();
+            bytes
+                .try_reserve_exact(extra)
+                .map_err(|error| ReadLimitError::NoMemory {
+                    bytes: total,
+                    message: error.to_string(),
+                })?;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    Ok(bytes)
+}
+
 /// Inspects `path` and keeps absence, a classified file and every failure
 /// apart (plan 70 S1): only `ErrorKind::NotFound` means "absent", an existing
 /// file is never collapsed into `None`.
@@ -248,14 +404,29 @@ fn probe_file(path: &Path) -> FileProbe {
             })
         }
     }
-    let bytes = match fs::read(path) {
+    let bytes = match read_file_limited(path, MAX_FILE_BYTES) {
         Ok(bytes) => bytes,
         // The file disappeared between the metadata lookup and the read.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return FileProbe::Absent,
-        Err(error) => {
+        Err(ReadLimitError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return FileProbe::Absent
+        }
+        Err(ReadLimitError::Io(error)) => {
             return FileProbe::Uncertain(FileUncertainty::Busy {
                 kind: error.kind(),
                 message: error.to_string(),
+            })
+        }
+        // A file over the size limit or a failed reservation never proves a
+        // kind: replacing or deleting it stays refused.
+        Err(ReadLimitError::NoMemory { message, .. }) => {
+            return FileProbe::Uncertain(FileUncertainty::Busy {
+                kind: std::io::ErrorKind::OutOfMemory,
+                message,
+            })
+        }
+        Err(other @ ReadLimitError::TooLarge { .. }) => {
+            return FileProbe::Uncertain(FileUncertainty::Corrupt {
+                message: other.message(),
             })
         }
     };
@@ -397,6 +568,17 @@ pub enum SlotError {
         /// Source directory of the existing file.
         source: SlotSource,
     },
+    /// Plan 94 S3: the new file was renamed over the target (the replacement
+    /// is visible on disk), but the parent directory could not be `fsync`ed
+    /// afterwards (Unix), so the durability of the rename is unconfirmed.
+    /// This is not a failed write: the rename is never repeated, and the
+    /// previous contents are gone.
+    PublishedUnconfirmed {
+        /// Path of the replaced file.
+        path: String,
+        /// Error reported by opening or syncing the directory.
+        message: String,
+    },
 }
 
 impl std::fmt::Display for SlotError {
@@ -457,6 +639,10 @@ impl std::fmt::Display for SlotError {
                 f,
                 "slot '{slot}' collides with existing slot '{existing}' in the {} directory: the names differ only in letter case and are the same file on Windows; use the existing spelling or another slot name",
                 source.label()
+            ),
+            SlotError::PublishedUnconfirmed { path, message } => write!(
+                f,
+                "the file at {path} was replaced, but the durability of the directory entry could not be confirmed ({message}); the replacement is not repeated",
             ),
         }
     }
@@ -938,14 +1124,15 @@ impl SlotManager {
         resolved: &ResolvedSlot,
     ) -> Result<Vec<u8>, SlotError> {
         let path = self.resolved_path(resolved)?;
-        let bytes = fs::read(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
+        // Plan 94B F3: bounded read — the file size is checked before the
+        // buffer is reserved and at most `MAX_FILE_BYTES` bytes are read.
+        let bytes = read_file_limited(&path, MAX_FILE_BYTES).map_err(|error| match error {
+            ReadLimitError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 SlotError::NotFound {
                     slot: slot.to_owned(),
                 }
-            } else {
-                io_error(&path, error)
             }
+            other => other.into_slot_error(&path),
         })?;
         if let Some(expected) = self.kind {
             check_bytes_kind(slot, &path, &bytes, expected)?;
@@ -1066,7 +1253,10 @@ impl SlotManager {
                         continue;
                     };
                     let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-                    let (metadata, error) = match fs::read(&path) {
+                    // Plan 94B F3: a listed file is read within the container
+                    // size limit only; an oversized one is reported with an
+                    // error instead of being loaded into memory.
+                    let (metadata, error) = match read_file_limited(&path, MAX_FILE_BYTES) {
                         Ok(bytes) => match SaveFile::parse(&bytes) {
                             Ok(file) => {
                                 if let Some(expected) = self.kind {
@@ -1080,7 +1270,7 @@ impl SlotManager {
                             }
                             Err(error) => (None, Some(error.to_string())),
                         },
-                        Err(error) => (None, Some(error.to_string())),
+                        Err(error) => (None, Some(error.message())),
                     };
                     infos.push(SlotInfo {
                         slot,
@@ -1106,12 +1296,12 @@ impl SlotManager {
                     }
                 }
                 let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                let (metadata, error) = match fs::read(&path) {
+                let (metadata, error) = match read_file_limited(&path, MAX_FILE_BYTES) {
                     Ok(bytes) => match SaveFile::parse(&bytes) {
                         Ok(file) => (Some(file.metadata), None),
                         Err(error) => (None, Some(error.to_string())),
                     },
-                    Err(error) => (None, Some(error.to_string())),
+                    Err(error) => (None, Some(error.message())),
                 };
                 infos.push(SlotInfo {
                     slot,
@@ -1221,14 +1411,30 @@ impl SlotManager {
         resolved: &ResolvedSlot,
     ) -> Result<(SlotInfo, Option<SaveFile>), SlotError> {
         let path = self.resolved_path(resolved)?;
-        let bytes = match fs::read(&path) {
+        let bytes = match read_file_limited(&path, MAX_FILE_BYTES) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(ReadLimitError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(SlotError::NotFound {
                     slot: slot.to_owned(),
                 })
             }
-            Err(error) => return Err(io_error(&path, error)),
+            // Plan 94B F3: a file over the size limit is refused before it is
+            // read and reported like a corrupt slot (no metadata, typed error
+            // text), never loaded into memory.
+            Err(error @ ReadLimitError::TooLarge { len, .. }) => {
+                return Ok((
+                    SlotInfo {
+                        slot: resolved.name.clone(),
+                        path,
+                        size: len,
+                        metadata: None,
+                        error: Some(error.message()),
+                        source: resolved.source,
+                    },
+                    None,
+                ))
+            }
+            Err(error) => return Err(error.into_slot_error(&path)),
         };
         let size = bytes.len() as u64;
         let (metadata, error, file) = match SaveFile::parse(&bytes) {
@@ -1264,49 +1470,156 @@ impl SlotManager {
         before_rename: &mut dyn FnMut() -> Result<(), std::io::Error>,
         verify_target: &mut dyn FnMut() -> Result<(), SlotError>,
     ) -> Result<(), SlotError> {
-        let temp = self.temp_path(path);
-        let write_result = (|| -> Result<(), SlotError> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-                .map_err(|error| io_error(path, error))?;
-            file.write_all(bytes)
-                .map_err(|error| io_error(path, error))?;
-            file.sync_all().map_err(|error| io_error(path, error))?;
-            drop(file);
-            before_rename().map_err(|error| io_error(path, error))?;
-            // Plan 70 S1: re-verify the target after the temporary file is
-            // written and the hook ran, right before the rename publishes it.
-            // A file changed by another writer in between is not replaced, and
-            // a retry after an error always verifies the owner again.
-            verify_target()?;
-            fs::rename(&temp, path).map_err(|error| io_error(path, error))?;
-            Ok(())
-        })();
-        if let Err(error) = write_result {
+        // Plan 94 S3: the temporary file is created exclusively and becomes
+        // ours only when `create_temp_file` returned it. A failed creation (a
+        // candidate name already taken by a leftover of an earlier process or
+        // by another writer) never removes or truncates that other file: the
+        // next candidate name is tried instead.
+        let first_index = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let (temp, file) = create_temp_file(&self.dir, path, first_index)?;
+        if let Err(error) =
+            write_and_publish(&temp, path, file, bytes, before_rename, verify_target)
+        {
+            // Only the temporary file this call created is removed; a
+            // previously existing slot stays intact.
             let _ = fs::remove_file(&temp);
             return Err(error);
         }
-        // Best effort: flush the directory entry on Unix.
-        #[cfg(unix)]
-        {
-            if let Ok(dir) = fs::File::open(&self.dir) {
-                let _ = dir.sync_all();
-            }
-        }
-        Ok(())
+        // The rename is visible now. On Unix the directory entry still has to
+        // be `fsync`ed: a failure is reported as `PublishedUnconfirmed` and
+        // the rename is never repeated.
+        sync_parent_dir(&self.dir, path)
     }
+}
 
-    fn temp_path(&self, target: &Path) -> PathBuf {
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let name = target
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("slot");
-        self.dir
-            .join(format!(".{name}.{}.{}.part", std::process::id(), counter))
+/// Number of candidate names tried when creating the temporary `.part` file
+/// (plan 94 S3): a candidate that already exists is skipped, never reused.
+const TEMP_NAME_ATTEMPTS: u64 = 16;
+
+/// Creates a new temporary file exclusively in `dir` for the target file
+/// `target`: `<dir>/.<target name>.<pid>.<n>.part` with `n` starting at
+/// `first_index` (plan 94 S3).
+///
+/// Only `create_new` is used, so a file that already carries a candidate name
+/// is never opened, truncated or removed — the next name is tried instead, up
+/// to [`TEMP_NAME_ATTEMPTS`] names. `Ok` means this call created that file.
+fn create_temp_file(
+    dir: &Path,
+    target: &Path,
+    first_index: u64,
+) -> Result<(PathBuf, fs::File), SlotError> {
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("slot");
+    let pid = std::process::id();
+    for attempt in 0..TEMP_NAME_ATTEMPTS {
+        let temp = dir.join(format!(
+            ".{name}.{pid}.{}.part",
+            first_index.wrapping_add(attempt)
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error(target, error)),
+        }
     }
+    Err(io_error(
+        target,
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "no free temporary file name after {TEMP_NAME_ATTEMPTS} attempts next to {}",
+                target.display()
+            ),
+        ),
+    ))
+}
+
+/// Writes `bytes` to the already created temporary file `temp`, `fsync`s it,
+/// runs the `before_rename` hook, re-verifies the target and renames the
+/// temporary file over `path`.
+///
+/// The caller owns the temporary file: on `Err` it removes `temp` and leaves
+/// `path` untouched.
+fn write_and_publish(
+    temp: &Path,
+    path: &Path,
+    mut file: fs::File,
+    bytes: &[u8],
+    before_rename: &mut dyn FnMut() -> Result<(), std::io::Error>,
+    verify_target: &mut dyn FnMut() -> Result<(), SlotError>,
+) -> Result<(), SlotError> {
+    file.write_all(bytes)
+        .map_err(|error| io_error(path, error))?;
+    file.sync_all().map_err(|error| io_error(path, error))?;
+    drop(file);
+    before_rename().map_err(|error| io_error(path, error))?;
+    // Plan 70 S1: re-verify the target after the temporary file is written
+    // and the hook ran, right before the rename publishes it. A file changed
+    // by another writer in between is not replaced, and a retry after an
+    // error always verifies the owner again.
+    verify_target()?;
+    fs::rename(temp, path).map_err(|error| io_error(path, error))
+}
+
+/// `fsync`s the directory entry of the renamed file (plan 94 S3).
+///
+/// The rename already happened: a failure here does not undo it and is
+/// reported as [`SlotError::PublishedUnconfirmed`]. On non-Unix platforms the
+/// rename is durable through the file system journal and no directory handle
+/// is opened.
+#[cfg(unix)]
+fn sync_parent_dir(dir: &Path, target: &Path) -> Result<(), SlotError> {
+    fs::File::open(dir)
+        .and_then(|handle| handle.sync_all())
+        .map_err(|error| SlotError::PublishedUnconfirmed {
+            path: target.display().to_string(),
+            message: error.to_string(),
+        })
+}
+
+/// Non-Unix: nothing to sync beyond the rename itself.
+#[cfg(not(unix))]
+fn sync_parent_dir(_dir: &Path, _target: &Path) -> Result<(), SlotError> {
+    Ok(())
+}
+
+/// Replaces the file at `path` with `bytes` atomically (plan 94 S3): the bytes
+/// go to an exclusively created temporary `.part` file in the same directory,
+/// are `fsync`ed and the temporary file is renamed over `path`.
+///
+/// Used for raw files that are not slot files, for example the headless
+/// `--save` snapshot: unlike a plain write, a failure never truncates the
+/// previous contents. Only the temporary file this call created is removed on
+/// error; an existing file with a candidate `.part` name is left untouched and
+/// another name is tried. On Unix the directory entry is `fsync`ed after the
+/// rename and a failure of that step is [`SlotError::PublishedUnconfirmed`]
+/// (the replacement is visible, the rename is not repeated).
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), SlotError> {
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    if path.file_name().is_none() {
+        return Err(io_error(
+            path,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"),
+        ));
+    }
+    let first_index = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let (temp, file) = create_temp_file(dir, path, first_index)?;
+    let mut no_hook = || -> Result<(), std::io::Error> { Ok(()) };
+    let mut no_verify = || -> Result<(), SlotError> { Ok(()) };
+    if let Err(error) = write_and_publish(&temp, path, file, bytes, &mut no_hook, &mut no_verify) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    sync_parent_dir(dir, path)
 }
 
 /// Slot name of a `<slot>.gwesave` path, when the name is valid.
@@ -2500,5 +2813,303 @@ mod tests {
         client.delete_source("Anchor", SlotSource::Legacy).unwrap();
         assert!(!legacy_path.exists());
         assert!(!client.exists("anchor").unwrap());
+    }
+
+    // ---- Plan 94A S3: exclusive temporary file, own cleanup, directory sync ----
+
+    #[test]
+    fn an_existing_candidate_temp_name_is_never_reused_or_removed() {
+        // Plan 94 S3: the temporary file is created exclusively; a foreign
+        // file that already carries a candidate `.part` name is skipped (the
+        // next name is tried) and stays byte-for-byte intact.
+        let temp = TempDir::new("s3-candidate");
+        let dir = &temp.0;
+        fs::create_dir_all(dir).unwrap();
+        let target = dir.join("slot.gwesave");
+        let pid = std::process::id();
+        let candidate = |index: u64| dir.join(format!(".slot.gwesave.{pid}.{index}.part"));
+        let first = 7_000_000;
+        let foreign_one = b"foreign one".to_vec();
+        let foreign_two = b"foreign two".to_vec();
+        fs::write(candidate(first), &foreign_one).unwrap();
+        fs::write(candidate(first + 1), &foreign_two).unwrap();
+
+        let (created, mut file) = create_temp_file(dir, &target, first).unwrap();
+        assert_eq!(created, candidate(first + 2), "the first free name is used");
+        file.write_all(b"own bytes").unwrap();
+        drop(file);
+        assert_eq!(fs::read(candidate(first)).unwrap(), foreign_one);
+        assert_eq!(fs::read(candidate(first + 1)).unwrap(), foreign_two);
+
+        // Every candidate name taken: the creation fails without touching any
+        // of the foreign files.
+        let base = 8_000_000;
+        for offset in 0..TEMP_NAME_ATTEMPTS {
+            fs::write(candidate(base + offset), b"occupied").unwrap();
+        }
+        let error = create_temp_file(dir, &target, base).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SlotError::Io {
+                    kind: std::io::ErrorKind::AlreadyExists,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        for offset in 0..TEMP_NAME_ATTEMPTS {
+            assert_eq!(
+                fs::read(candidate(base + offset)).unwrap(),
+                b"occupied",
+                "candidate {} must stay intact",
+                base + offset
+            );
+        }
+    }
+
+    #[test]
+    fn a_save_next_to_foreign_part_files_leaves_every_foreign_file_intact() {
+        // Plan 94 S3 (the review's `s_collision` case): foreign `.part` files
+        // that happen to carry the candidate names of this save are never
+        // truncated or deleted, and the save itself still succeeds.
+        let temp = TempDir::new("s3-collision-save");
+        let root = &temp.0;
+        let client = SlotManager::for_appdata_kind(root, SlotKind::Client);
+        fs::create_dir_all(client.dir()).unwrap();
+        let path = client.path_for("collusion").unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        let pid = std::process::id();
+        // The global counter is shared with other tests, so every other
+        // candidate name is occupied: whichever name this save starts at, it
+        // hits at least one foreign file (and a free name right after it).
+        let base = TEMP_COUNTER.load(Ordering::Relaxed);
+        let mut foreign = Vec::new();
+        for offset in (0..2 * TEMP_NAME_ATTEMPTS).step_by(2) {
+            let candidate = client
+                .dir()
+                .join(format!(".{name}.{pid}.{}.part", base + offset));
+            fs::write(&candidate, b"foreign").unwrap();
+            foreign.push(candidate);
+        }
+        client
+            .save("collusion", &app_file("collusion", 1, b"body"))
+            .unwrap();
+        for candidate in &foreign {
+            assert_eq!(
+                fs::read(candidate).unwrap(),
+                b"foreign",
+                "foreign file {} must stay intact",
+                candidate.display()
+            );
+        }
+        assert_eq!(client.load("collusion").unwrap().metadata.tick, 1);
+    }
+
+    #[test]
+    fn a_failed_rename_removes_only_the_created_temp_and_keeps_the_target() {
+        // Plan 94 S3: a rename that fails (the target is a directory) removes
+        // the temporary file this call created, leaves the target untouched
+        // and does not leave a `.part` file behind. The manager is untyped so
+        // the owner pre-check does not refuse the write earlier.
+        let temp = TempDir::new("s3-rename");
+        let slots = temp.saves();
+        slots.ensure_dir().unwrap();
+        let path = slots.path_for("blocked").unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("inner.txt"), b"target is a directory").unwrap();
+        let encoded = slots
+            .encode_for_slot("blocked", &file_for("", 1, &[1, 2, 3]))
+            .unwrap();
+        let error = slots.write_encoded(&encoded).unwrap_err();
+        assert!(matches!(error, SlotError::Io { .. }), "{error:?}");
+        assert!(path.is_dir(), "the target is left as it was");
+        assert_eq!(fs::read(path.join("inner.txt")).unwrap(), b"target is a directory");
+        assert!(
+            part_files(slots.dir()).is_empty(),
+            "the created temporary file is removed"
+        );
+    }
+
+    #[test]
+    fn directory_sync_is_checked_and_its_failure_is_reported_as_unconfirmed() {
+        // Plan 94 S3: after the rename the directory entry is synced on Unix
+        // and a failure of that step is a typed error, not ignored. On the
+        // other platforms the rename alone is durable and the helper is a
+        // no-op.
+        let temp = TempDir::new("s3-dir-sync");
+        fs::create_dir_all(&temp.0).unwrap();
+        let target = temp.0.join("slot.gwesave");
+        assert!(
+            sync_parent_dir(&temp.0, &target).is_ok(),
+            "an existing directory can be synced"
+        );
+        let missing = temp.0.join("missing");
+        let result = sync_parent_dir(&missing, &target);
+        #[cfg(unix)]
+        {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, SlotError::PublishedUnconfirmed { .. }),
+                "{error:?}"
+            );
+            let text = error.to_string();
+            assert!(text.contains("was replaced"), "{text}");
+            assert!(text.contains("not repeated"), "{text}");
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(result.is_ok(), "the rename alone is durable here");
+        }
+    }
+
+    #[test]
+    fn write_file_atomic_replaces_a_raw_file_and_keeps_a_failed_target() {
+        // Plan 94 S3: the raw-snapshot helper (`gwe-headless --save`) replaces
+        // the file through a temporary file and only removes the temporary
+        // file it created.
+        let temp = TempDir::new("s3-raw");
+        let dir = &temp.0;
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join("snapshot.gwesnap");
+        fs::write(&path, b"previous").unwrap();
+        write_file_atomic(&path, b"next").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"next");
+        assert!(part_files(dir).is_empty(), "the temporary file is renamed away");
+
+        // A directory at the target path makes the rename fail: the target is
+        // untouched and only the created temporary file is removed.
+        let blocked = dir.join("blocked.gwesnap");
+        fs::create_dir(&blocked).unwrap();
+        let error = write_file_atomic(&blocked, b"never").unwrap_err();
+        assert!(matches!(error, SlotError::Io { .. }), "{error:?}");
+        assert!(blocked.is_dir());
+        assert!(part_files(dir).is_empty());
+        // A missing parent directory is an error, not a partial file.
+        let missing = dir.join("missing").join("snapshot.gwesnap");
+        assert!(write_file_atomic(&missing, b"never").is_err());
+    }
+
+    // ---- Plan 94B F3: size limit checked before the file is read ----
+
+    #[test]
+    fn a_bounded_read_refuses_an_oversized_file_and_accepts_the_exact_limit() {
+        let temp = TempDir::new("f3-limit");
+        let dir = &temp.0;
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join("data.bin");
+        fs::write(&path, vec![7u8; 100]).unwrap();
+
+        // Over the limit: refused from the metadata, before anything is read.
+        let error = read_file_limited(&path, 64).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ReadLimitError::TooLarge { len: 100, max: 64 }
+            ),
+            "{:?}",
+            error.message()
+        );
+        // Equal to the limit: read in full.
+        let bytes = read_file_limited(&path, 100).unwrap();
+        assert_eq!(bytes.len(), 100);
+        assert!(bytes.iter().all(|byte| *byte == 7));
+        // An empty file and a missing file keep their own outcomes.
+        let empty = dir.join("empty.bin");
+        fs::write(&empty, b"").unwrap();
+        assert!(read_file_limited(&empty, 0).unwrap().is_empty());
+        let missing = dir.join("absent.bin");
+        assert!(matches!(
+            read_file_limited(&missing, 16),
+            Err(ReadLimitError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn a_bounded_read_refuses_a_file_that_grows_past_the_limit_while_reading() {
+        // Plan 94B F3 race: the metadata promised 4 bytes, the stream delivers
+        // 10. Within the limit the bytes are read; past the limit the read is
+        // refused instead of growing without bound.
+        let stream = |len: usize| std::io::Cursor::new(vec![3u8; len]);
+        let bytes = read_stream_limited(stream(10), 4, 16).unwrap();
+        assert_eq!(bytes, vec![3u8; 10], "growth within the limit is accepted");
+        let error = read_stream_limited(stream(10), 4, 8).unwrap_err();
+        assert!(
+            matches!(error, ReadLimitError::TooLarge { max: 8, .. }),
+            "{:?}",
+            error.message()
+        );
+        // The stream shrunk after the metadata check: the actual bytes win.
+        let bytes = read_stream_limited(stream(2), 4, 16).unwrap();
+        assert_eq!(bytes.len(), 2);
+    }
+
+    #[test]
+    fn a_slot_over_the_file_size_limit_is_refused_without_reading_it() {
+        // Plan 94B F3: a slot file larger than `MAX_FILE_BYTES` is refused from
+        // its metadata (the sparse file is never read or allocated in memory);
+        // it is listed and readable as a corrupt slot, and replacing or
+        // deleting it stays refused (plan 70 S1).
+        let temp = TempDir::new("f3-oversize-slot");
+        // Kind-scoped manager: replacing or deleting an existing file is
+        // refused when its kind cannot be verified (plan 70 S1).
+        let slots = SlotManager::for_appdata_kind(&temp.0, SlotKind::Client);
+        slots.ensure_dir().unwrap();
+        let path = slots.path_for("huge").unwrap();
+        let file = fs::File::create(&path).unwrap();
+        let oversized = MAX_FILE_BYTES as u64 + 1;
+        file.set_len(oversized).unwrap();
+        drop(file);
+
+        let error = slots.load_bytes("huge").unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                SlotError::Save(SaveError::FileTooLarge { len, max })
+                    if *max == MAX_FILE_BYTES && *len as u64 == oversized
+            ),
+            "{error:?}"
+        );
+        assert!(matches!(
+            slots.load("huge"),
+            Err(SlotError::Save(SaveError::FileTooLarge { .. }))
+        ));
+
+        // `read_slot` and `list` report it like a corrupt slot with its size.
+        let (info, parsed) = slots.read_slot("huge").unwrap();
+        assert!(parsed.is_none());
+        assert!(info.metadata.is_none());
+        assert_eq!(info.size, oversized);
+        let text = info.error.unwrap();
+        assert!(text.contains("maximum"), "{text}");
+        let listed = slots.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].size, oversized);
+        assert!(listed[0].metadata.is_none());
+        assert!(!listed[0].is_valid());
+
+        // The oversized file cannot be replaced or deleted.
+        let error = slots
+            .save("huge", &file_for("huge", 1, &[1, 2, 3]))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SlotError::UnknownKind {
+                    reason: FileUncertainty::Corrupt { .. },
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(matches!(
+            slots.delete("huge"),
+            Err(SlotError::UnknownKind {
+                reason: FileUncertainty::Corrupt { .. },
+                ..
+            })
+        ));
+        assert_eq!(fs::metadata(&path).unwrap().len(), oversized);
+        assert!(part_files(slots.dir()).is_empty());
     }
 }

@@ -1083,13 +1083,23 @@ fn run_demo_bench(config: &Config, pool_threads: usize) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Writes a raw snapshot file atomically through [`gwe_save::write_file_atomic`]
+/// (plan 94 S3): the bytes go to an exclusively created temporary `.part` file
+/// next to `path`, are `fsync`ed and the temporary file is renamed over
+/// `path`. Unlike a plain write a failure never truncates the previous
+/// snapshot, and only the temporary file this call created is removed.
+fn write_snapshot_bytes(path: &str, bytes: &[u8]) -> Result<(), String> {
+    gwe_save::write_file_atomic(std::path::Path::new(path), bytes)
+        .map_err(|e| format!("cannot write snapshot '{path}': {e}"))
+}
+
 /// Encodes `sim` as a snapshot, writes it to `path` and prints size/time.
 fn save_snapshot_file(sim: &WorldSim, path: &str) -> Result<(), String> {
     let t = Instant::now();
     let bytes = sim.save_snapshot()?;
     let encode_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
-    std::fs::write(path, &bytes).map_err(|e| format!("cannot write snapshot '{path}': {e}"))?;
+    write_snapshot_bytes(path, &bytes)?;
     let write_ms = t.elapsed().as_secs_f64() * 1e3;
     println!(
         "snapshot : save path={} bytes={} ({:.2} MB) encode={:.2} ms write={:.2} ms total={:.2} ms tick={}",
@@ -2662,5 +2672,56 @@ mod tests {
             let err = parse_args(&args(&bad)).unwrap_err();
             assert!(!err.is_empty(), "{bad:?} must be rejected with a reason");
         }
+    }
+
+    /// Plan 94A S3: the raw `--save` snapshot goes through the atomic
+    /// replacement helper — an existing snapshot is replaced through a
+    /// temporary `.part` file, and a failing replacement leaves the target as
+    /// it was and removes only the temporary file it created.
+    #[test]
+    fn snapshot_write_is_atomic_and_a_failed_replace_keeps_the_target() {
+        let parts = |dir: &std::path::Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| entry.ok())
+                        .filter(|entry| {
+                            entry.path().extension().and_then(|ext| ext.to_str()) == Some("part")
+                        })
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "gwe-headless-snapshot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("state.gwesnap");
+        std::fs::write(&path, b"previous").unwrap();
+        write_snapshot_bytes(path.to_str().unwrap(), b"next").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"next");
+        assert!(parts(&dir).is_empty(), "the temporary file is renamed away");
+
+        // A directory at the target path makes the rename fail: the target is
+        // untouched, the created temporary file is removed.
+        let blocked = dir.join("blocked.gwesnap");
+        std::fs::create_dir(&blocked).unwrap();
+        let error = write_snapshot_bytes(blocked.to_str().unwrap(), b"never").unwrap_err();
+        assert!(error.contains("cannot write snapshot"), "{error}");
+        assert!(blocked.is_dir());
+        assert!(
+            parts(&dir).is_empty(),
+            "only the created temporary file is removed"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
