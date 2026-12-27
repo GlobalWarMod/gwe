@@ -3599,7 +3599,10 @@ fn run_headless(
         // 3) world simulation: exactly the scheduled ticks, then replication
         // (the same order as the windowed loop's world phase).
         if let (Some(rt), Some(plan)) = (sim.as_mut(), plan) {
-            let ran = rt.run_schedule(&plan);
+            // Advance the shared pools once before any NPC or player spawns.
+            renderer.advance_bullet_fx(fixed_dt);
+            let mut fx = weapon_app::RendererFx::new(&mut renderer);
+            let ran = rt.run_schedule_with_shots(&plan, None, Some(&mut fx));
             sim_ticks += ran as u64;
             // Wave 22A: host replication of the simulation world (20 Hz wall-clock paced).
             if let Some(session) = net.as_mut() {
@@ -3866,7 +3869,7 @@ fn run_headless(
         // Local player weapon (`--weapon <section>`): 60 Hz ticks + hitscan
         // against the player's physics world; headless has no keyboard
         // (`--weapon-auto` synthetic fire only) and no audio device (sound
-        // skipped, `None`). No `--weapon` = `None`, no FX calls at all.
+        // skipped, `None`). NPC flashes use the shared world FX clock.
         if let Some(w) = weapon.as_mut() {
             if let Some(pl) = player.as_ref() {
                 let shared = sim.as_ref().map(|rt| &rt.sim.physics);
@@ -3881,7 +3884,7 @@ fn run_headless(
                         Some(plan) => {
                             w.apply_schedule(
                                 &plan,
-                                fixed_dt,
+                                0.0, // shared FX advanced before the world ticks
                                 weapon_app::WeaponInput::default(),
                                 weapon_app::aim_from_player(pl),
                                 physics,
@@ -6337,7 +6340,11 @@ fn run_windowed(
                             ..
                         } = st;
                         if let Some(rt) = sim.as_mut() {
-                            rt.run_schedule_with_shots(&plan, st.sim_shots.as_mut());
+                            if !paused {
+                                st.renderer.advance_bullet_fx(dt);
+                            }
+                            let mut fx = weapon_app::RendererFx::new(&mut st.renderer);
+                            rt.run_schedule_with_shots(&plan, st.sim_shots.as_mut(), Some(&mut fx));
                             // Plan 62 §4 T2: publish one immutable version of the
                             // committed world (epoch / tick / seq / alpha + the
                             // snapshot pair of every agent) for NPCs and details.
@@ -6690,8 +6697,7 @@ fn run_windowed(
                     // Local player weapon (`--weapon <section>`): after the HUD
                     // viewmodel update (its muzzle bone of this frame is the
                     // muzzle flash / tracer origin) and before `renderer.frame`.
-                    // `None` (flag absent) = no `ShotManager`, no `Renderer`
-                    // bullet-FX / FX-advance calls at all.
+                    // The world owns the FX clock even without a local weapon.
                     if let Some(o) = st.owner.as_mut() {
                         o.present(&mut st.renderer, audio_for_handler.borrow_mut().as_mut(), dt);
                     }
@@ -6718,7 +6724,6 @@ fn run_windowed(
                         {
                             let mut fx = weapon_app::RendererFx::new(renderer);
                             let mut audio_slot = audio_for_handler.borrow_mut();
-                            let visual_dt = if paused { 0.0 } else { dt };
                             match world_plan {
                                 // A world exists: the weapon runs the world
                                 // clock's ticks (one owner, same tick numbers
@@ -6726,7 +6731,7 @@ fn run_windowed(
                                 Some(plan) => {
                                     w.apply_schedule(
                                         &plan,
-                                        visual_dt,
+                                        0.0, // shared FX advanced before the world ticks
                                         weapon_input,
                                         aim,
                                         physics,

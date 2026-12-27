@@ -119,7 +119,7 @@ mod tests {
                     assert!(rt.sim.queue_fire(shooter, [1., 2., 3.], [1., 0., 0.]));
                 }
                 let plan = rt.schedule_frame(1. / 60., false);
-                assert_eq!(rt.run_schedule_with_shots(&plan, sink.as_mut()), 1);
+                assert_eq!(rt.run_schedule_with_shots(&plan, sink.as_mut(), None), 1);
                 assert!(rt.sim.shot_events().is_empty());
                 if let Some(frame) = &mut sink {
                     let (_, shots) = frame.take(rt.world_epoch()).unwrap();
@@ -161,7 +161,7 @@ mod tests {
             for steps in [0, 4] {
                 let plan = rt.schedule_frame(steps as f32 / 60., false);
                 let before = rt.sim.counters.shots;
-                assert_eq!(rt.run_schedule_with_shots(&plan, Some(&mut frame)), steps);
+                assert_eq!(rt.run_schedule_with_shots(&plan, Some(&mut frame), None), steps);
                 let (sim, shots) = frame.take(rt.world_epoch()).unwrap();
                 assert_eq!(sim.shots, rt.sim.counters.shots);
                 assert_eq!(

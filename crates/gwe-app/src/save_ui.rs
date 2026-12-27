@@ -408,6 +408,7 @@ fn load_and_report(
             // Plan 101A/S3/A1: a successful load starts a new world generation
             // (menu loads included), so one-shot commands reset without --sim.
             st.world_generation = st.world_generation.wrapping_add(1);
+            st.renderer.clear_bullet_fx();
             let line = format!(
                 "save-menu: loaded '{}' ({:.2} ms, {} bytes, sim {}, player {}, items {}, {} lua hook(s), {} lua failure(s))",
                 summary.slot,
@@ -539,6 +540,7 @@ pub(crate) fn quick_load(
             // Plan 101A/S3/A1: a successful load is a new world generation for
             // the windowed state (standalone weapon / autosave epoch).
             st.world_generation = st.world_generation.wrapping_add(1);
+            st.renderer.clear_bullet_fx();
             let line = format!(
                 "quick load (F9): slot '{}' restored in {:.2} ms ({} bytes, sim {}, player {}, items {}, {} lua hook(s), {} lua failure(s))",
                 summary.slot,
