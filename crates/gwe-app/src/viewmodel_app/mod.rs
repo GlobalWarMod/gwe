@@ -102,6 +102,7 @@ pub(crate) use cli::actor_hud_section;
 pub use laser::{parse_color_hex, parse_range, LaserWorld};
 pub use model::ViewModelModel;
 pub use offhand::OffhandApp;
+pub(crate) use offhand::OffhandPlacement;
 #[cfg(test)]
 pub use offhand::{classify_offhand, OffhandKind};
 pub use profile::{validate_section_name, HudProfileRequest, HudProfiles};
@@ -400,6 +401,24 @@ impl ViewModelApp {
         }
     }
 
+    pub(crate) fn configure_left_grip(&mut self, root: &str, profile: &profile::GripProfile) {
+        if let Some(hands) = &mut self.hands {
+            match hands.configure_left(root, profile) {
+                Ok(()) => log::info!("offhand: attached '{}' to the shared hands rig", profile.weapon_visual),
+                Err(error) => log::warn!("offhand grip unavailable: {error}"),
+            }
+        }
+    }
+
+    pub(crate) fn offhand_placement(&self) -> OffhandPlacement {
+        match self.hands.as_ref().filter(|hands| hands.has_left_grip()) {
+            Some(hands) => OffhandPlacement::Attached(
+                self.last_applied.and_then(|model| hands.left_item_world(model)),
+            ),
+            None => OffhandPlacement::Independent,
+        }
+    }
+
     pub(crate) fn enable_near_wall_pose(&mut self, profiled: bool) {
         self.near_wall = Some(near_wall::Pose::new(profiled));
     }
@@ -695,11 +714,12 @@ impl ViewModelApp {
         movement: GripMovement,
         dt: f32,
         visual: Option<crate::weapon_app::WeaponVisualFrame>,
+        hold_left: bool,
     ) {
         let Some(model) = self.last_applied else { return };
         let action = self.hands.as_mut().and_then(|hands| {
             let _z = gwe_profiler::zone!("viewmodel/hands");
-            hands.update(renderer, model, self.aim_blend.weight(), movement, dt, visual)
+            hands.update(renderer, model, self.aim_blend.weight(), movement, dt, visual, hold_left)
         });
         if let Some(parts) = &mut self.parts {
             let _z = gwe_profiler::zone!("viewmodel/parts");

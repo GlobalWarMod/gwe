@@ -11,8 +11,7 @@
 //! (`camera_world * rig_local`), where `rig_local` comes from the left HUD
 //! profile ([`super::profile::rig_local_for_slot`]) or the built-in
 //! [`super::hud_rig_local_left`] constants. The offhand has **no aim solver**
-//! and no laser: it follows the camera and its rest pose independently of the
-//! right-hand aim/laser state (no cross-hand coupling, no reload logic).
+//! and no laser. Profiled items can follow the animated left wrist instead.
 //!
 //! # Detector / offhand classification
 //!
@@ -32,9 +31,8 @@
 //! # Limits
 //!
 //! One instance (the single `HudLayer::Offhand` slot), rest pose only (no
-//! hand animation / reload), no anchor-bone kinematics (`ancor_1 = l_hand` is
-//! resolved and reported against the skeleton, not re-parented), no aim /
-//! laser / two-weapon switching logic, opaque skinned pipeline only
+//! item animation / reload), no aim / laser / two-weapon switching logic,
+//! opaque skinned pipeline only
 //! (receiver-only: no shadow casting).
 
 use glam::Mat4;
@@ -101,6 +99,14 @@ pub struct OffhandStats {
     pub rig_offset: [f32; 3],
     /// Frames the offhand was uploaded.
     pub frames: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum OffhandPlacement {
+    Independent,
+    /// The shared rig supplies the world transform, or hides the item while
+    /// the left hand is needed for a weapon action.
+    Attached(Option<Mat4>),
 }
 
 /// The left hand / offhand item: loaded model + rig transform + the per-frame
@@ -297,17 +303,26 @@ impl OffhandApp {
     /// Per-frame update: uploads the single `HudLayer::Offhand` instance
     /// (world transform at the camera + neutral tint + rest-pose palette)
     /// before `Renderer::frame`. No aim solver, no laser, no allocations.
-    pub fn update(&mut self, renderer: &mut Renderer) {
+    pub(crate) fn update(&mut self, renderer: &mut Renderer, placement: OffhandPlacement) {
         let _z = gwe_profiler::zone!("offhand/update");
         if !self.visible {
             renderer.clear_hud_skinned_instance(HudLayer::Offhand);
             return;
         }
-        let Some(cam) = primary_camera(renderer.views()) else {
-            renderer.clear_hud_skinned_instance(HudLayer::Offhand);
-            return;
+        let model = match placement {
+            OffhandPlacement::Attached(Some(world)) => world,
+            OffhandPlacement::Attached(None) => {
+                renderer.clear_hud_skinned_instance(HudLayer::Offhand);
+                return;
+            }
+            OffhandPlacement::Independent => {
+                let Some(cam) = primary_camera(renderer.views()) else {
+                    renderer.clear_hud_skinned_instance(HudLayer::Offhand);
+                    return;
+                };
+                camera_world(&cam) * self.rig_local
+            }
         };
-        let model = camera_world(&cam) * self.rig_local;
         self.frames += 1;
         let instance = SkinnedInstance {
             model,

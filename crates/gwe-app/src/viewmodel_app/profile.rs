@@ -217,6 +217,7 @@ pub struct HudProfiles {
     /// Left-hand slot profile.
     pub left: Option<SlotProfile>,
     pub(crate) grip: Option<GripProfile>,
+    pub(crate) left_grip: Option<GripProfile>,
     /// Two-slot runtime state (`HudRigState`): the active item of each slot
     /// (H2 hook — no reload / combat logic).
     #[allow(dead_code)]
@@ -341,30 +342,14 @@ impl HudProfiles {
                 )),
             }
         }
-        let grip = right.as_ref().and_then(|slot| {
-            let item = regs.profile(slot.hud_section.as_deref()?)?;
-            let hands = regs.hands_profile(slot.hands_section.as_deref()?)?;
-            if item.monolithic {
-                return None;
-            }
-            let anchor = hands.anchors.iter().find(|anchor| anchor.index == item.attach_place_idx)?;
-            Some(GripProfile {
-                weapon_visual: slot.visual.clone()?,
-                hands_visual: normalize_hud_visual(hands.visual.as_deref()?).ok()?,
-                idle_motion: item.idle_motion.clone()?,
-                aim_idle_motion: item.aim_idle_motion.clone(),
-                moving_motion: item.moving_motion.clone(),
-                sprint_motion: item.sprint_motion.clone(),
-                action_motions: item.action_motions.clone(),
-                anchor: anchor.bone.clone(),
-                item_attach: item.measures.as_ref().map_or(HudOffset::ZERO, |m| m.item_attach),
-            })
-        });
+        let grip = right.as_ref().and_then(|slot| resolve_grip(&regs, slot));
+        let left_grip = left.as_ref().and_then(|slot| resolve_grip(&regs, slot));
         Self {
             counts,
             right,
             left,
             grip,
+            left_grip,
             rig_state,
             report,
         }
@@ -389,6 +374,26 @@ impl HudProfiles {
     pub fn left_visual(&self) -> Option<&str> {
         self.left.as_ref().and_then(|p| p.visual.as_deref())
     }
+}
+
+fn resolve_grip(regs: &HudRegistries, slot: &SlotProfile) -> Option<GripProfile> {
+    let item = regs.profile(slot.hud_section.as_deref()?)?;
+    let hands = regs.hands_profile(slot.hands_section.as_deref()?)?;
+    if item.monolithic {
+        return None;
+    }
+    let anchor = hands.anchors.iter().find(|anchor| anchor.index == item.attach_place_idx)?;
+    Some(GripProfile {
+        weapon_visual: slot.visual.clone()?,
+        hands_visual: normalize_hud_visual(hands.visual.as_deref()?).ok()?,
+        idle_motion: item.idle_motion.clone()?,
+        aim_idle_motion: item.aim_idle_motion.clone(),
+        moving_motion: item.moving_motion.clone(),
+        sprint_motion: item.sprint_motion.clone(),
+        action_motions: item.action_motions.clone(),
+        anchor: anchor.bone.clone(),
+        item_attach: item.measures.as_ref().map_or(HudOffset::ZERO, |m| m.item_attach),
+    })
 }
 
 /// Resolves one hand slot: hands profile of `suit` (falling back to the
