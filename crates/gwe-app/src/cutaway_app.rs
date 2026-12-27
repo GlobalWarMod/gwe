@@ -409,7 +409,9 @@ impl CutawayApp {
     ) {
         let _z = gwe_profiler::zone!("cutaway/frame");
         let options = options_from_cvars(&cvars_app::lock(cvars));
-        self.compute(options, sim, sim_physics, npcs, player, camera_pos, time_ms);
+        let world = sim_physics.or_else(|| player?.physics_world(None).map(|w| w as &dyn PhysicsWorld));
+        let feet = player.map(|p| p.controller.player.position);
+        self.compute(options, sim, world, npcs, feet, camera_pos, time_ms);
         self.upload(renderer);
     }
 
@@ -437,7 +439,7 @@ impl CutawayApp {
         sim: Option<&WorldView>,
         sim_physics: Option<&dyn PhysicsWorld>,
         npcs: Option<&NpcSystem>,
-        player: Option<&PlayerSystem>,
+        feet: Option<Vec3>,
         camera_pos: Vec3,
         time_ms: f32,
     ) {
@@ -445,9 +447,9 @@ impl CutawayApp {
         let settings = options.settings;
         self.stats.enabled = settings.enabled;
         // Targets are immutable frame data. Ray casts still run on the world owner.
-        let world = sim_physics.or_else(|| player?.physics_world(None).map(|w| w as &dyn PhysicsWorld));
+        let world = sim_physics;
         if settings.enabled {
-            self.gather_explicit(&options, sim, npcs, player);
+            self.gather_explicit(&options, sim, npcs, feet);
             let key = RecastKey::new(&settings, options.all_npcs);
             let key_changed = self.last_key != Some(key);
             let moved = targets_moved(&self.last_feet, &self.feet, TARGET_MOVE_EPS);
@@ -484,7 +486,7 @@ impl CutawayApp {
         options: &CutawayOptions,
         sim: Option<&WorldView>,
         npcs: Option<&NpcSystem>,
-        player: Option<&PlayerSystem>,
+        feet: Option<Vec3>,
     ) {
         self.feet.clear();
         let max = (options.settings.max_targets as usize).min(MAX_TARGETS);
@@ -497,7 +499,7 @@ impl CutawayApp {
                 break;
             }
             let feet = match resolve_entity(raw, sim_active) {
-                CutawayEntity::Player => player.map(|p| p.controller.player.position),
+                CutawayEntity::Player => feet,
                 CutawayEntity::Npc(index) => {
                     npcs.and_then(|sys| sys.actor_positions().nth(index as usize))
                 }

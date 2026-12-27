@@ -111,10 +111,30 @@ def read_trace(path, expected=None, min_intervals=1, require_restore=False, requ
                 require(last_seq is None or seq == last_seq + 1, f"publication gap at {where}")
             require(row["published_ms"] and int(row["published_tick"]) == end, f"publication at {where}")
             last_seq = seq
-        times = [float(row[key]) for key in ("arrived_ms", "applied_by_ms", "published_ms",
-                                           "submit_ms", "present_return_ms") if row[key]]
-        require(all(math.isfinite(x) and x >= 0 for x in times) and times == sorted(times),
-                f"timestamp order at {where}")
+        # Movement and NPC poses reach submit independently. Legacy traces
+        # only have a single publication, which must follow the jump.
+        pose = row.get("player_pose_ms")
+        require(bool(pose) == bool(row.get("player_step")), f"incomplete player pose at {where}")
+        if pose:
+            step = int(row["player_step"])
+            require(owner == "thread" and step >= 0 and
+                    (not row["jump_id"] or step >= int(row["player_tick"])),
+                    f"player step at {where}")
+            if row["submit_ms"] and row["warmup"] == "0":
+                group.setdefault("player_age", []).append(float(row["submit_ms"]) - float(pose))
+            if prev and prev.get("player_pose_ms"):
+                delta = step - int(prev["player_step"])
+                span = float(pose) - float(prev["player_pose_ms"])
+                require((delta == 0 and span == 0) or (delta > 0 and span > 0),
+                        f"player progress at {where}")
+                if not int(row["warmup"]) and not int(prev["warmup"]):
+                    group["player_steps"] = group.get("player_steps", 0) + delta
+                    group["player_span_ms"] = group.get("player_span_ms", 0.) + span
+        for chain in (("published_ms",), ("arrived_ms", "applied_by_ms",
+                                         "player_pose_ms" if pose else "published_ms")):
+            times = [float(row[key]) for key in chain + ("submit_ms", "present_return_ms") if row[key]]
+            require(all(math.isfinite(x) and x >= 0 for x in times) and times == sorted(times),
+                    f"timestamp order at {where}")
         if row["submit_frame"]:
             require(row["submit_ms"] and row["seq"], f"missing submit time at {where}")
             frames[row["submit_frame"]] = e
@@ -168,6 +188,10 @@ def read_trace(path, expected=None, min_intervals=1, require_restore=False, requ
         require(len(group["interval"]) >= min_intervals and group["ticks"] > 0,
                 f"epoch {e}: insufficient active simulation")
         group["sim_real_60hz"] = group["ticks"] * 1000 / (60 * sum(group["interval"]))
+        if "player_age" in group:
+            group["player_to_submit_ms"] = distribution(group.pop("player_age"))
+            if group.get("player_span_ms", 0) > 0:
+                group["player_hz"] = group["player_steps"] * 1000 / group["player_span_ms"]
         if "view_age" in group:
             group["publication_to_submit_ms"] = distribution(group.pop("view_age"))
         for key in ("interval", "statistics", "jump_to_submit"):

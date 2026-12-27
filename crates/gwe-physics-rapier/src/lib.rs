@@ -26,6 +26,9 @@
 //! rayon for [`PhysicsWorld::move_characters_batch`] — a batch resolves the same way with
 //! any number of threads (each character only reads the world and mutates its own state).
 
+mod character_scene;
+pub use character_scene::CharacterScene;
+
 use std::collections::HashMap;
 
 use gwe_physics::{

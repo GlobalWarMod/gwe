@@ -57,6 +57,22 @@ class TraceTest(unittest.TestCase):
                 self.read()
             self.rows[2] = old
 
+    def test_player_publication_has_independent_timestamps(self):
+        for i, row in enumerate(self.rows, 1):
+            row.update(owner="thread", player_step=i * 2, player_pose_ms=i * 10 - 1.25,
+                       player_tick="", applied_attempt="")
+        row = self.rows[2]
+        row.update(jump_id=1, arrived_ms=28.1, applied_by_ms=28.5, player_tick=6, applied_attempt=3)
+        epoch = self.read(require_input=True)["epochs"][1]
+        self.assertAlmostEqual(epoch["player_hz"], 200)
+        for bad in [dict(player_step=5), dict(player_pose_ms=28.2), dict(published_ms=30),
+                    dict(player_pose_ms=30), dict(player_pose_ms=""), dict(player_step=9)]:
+            old = row.copy()
+            row.update(bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.read()
+            row.update(old)
+
     def test_owner_reuse_and_two_ticks_between_frames(self):
         for row in self.rows:
             row.update(owner="thread", accepted_ms=1000 / 60, clipped_ms=0, dropped_steps=0,

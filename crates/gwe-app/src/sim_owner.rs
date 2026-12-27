@@ -1,6 +1,8 @@
 //! MT6. The local world has one owner. Only immutable poses and bounded
 //! input / presentation messages cross the window boundary. No graphics,
 //! Lua, save store, audio device or window handles enter the simulation.
+mod movement;
+
 use crate::{
     audio_app, body_app, cutaway_app, player, sim_app, viewmodel_app::laser, weapon_app,
     world_view, WindowedState,
@@ -182,7 +184,6 @@ pub(super) struct Frame {
 
 #[derive(Default)]
 pub(super) struct Output {
-    jump: Option<(u64, f64, u64, Instant)>,
     // Replaceable presentation, independent of the one-shot streams.
     latest: Option<Frame>,
     clock: Option<FrameSchedule>,
@@ -304,7 +305,12 @@ impl World {
         }
     }
 
-    fn run(&mut self, commands: &Mutex<Commands>, output: &Mutex<Output>) -> Result<(), String> {
+    fn run(
+        &mut self,
+        commands: &Mutex<Commands>,
+        output: &Mutex<Output>,
+        movement: Option<movement::Port>,
+    ) -> Result<(), String> {
         #[cfg(feature = "tracy")]
         if let Some(c) = gwe_profiler::tracy_client::Client::running() {
             c.set_thread_name("gwe-sim-owner");
@@ -338,22 +344,7 @@ impl World {
             let raw = (now - self.time).as_secs_f32();
             self.time = now;
             let batch = self.rt.schedule_frame(raw, false);
-            // The player mirror must keep the original fractional remainder and
-            // diagnostics. Only the authoritative schedule decides how many
-            // one-step movement calls can run, interleaved with world ticks.
-            let player_clock = if let Some(p) = self.player.as_ref() {
-                let mut clock = p.player_clock().clone();
-                if clock.advance(raw, false) != batch.steps {
-                    return Err("MT6 player/world clocks diverged".into());
-                }
-                Some(clock)
-            } else {
-                None
-            };
             if batch.steps == 0 {
-                if let (Some(p), Some(clock)) = (self.player.as_mut(), player_clock) {
-                    *p.player_clock_mut() = clock;
-                }
                 continue;
             }
             let late = (now - due).as_secs_f64() * 1000.;
@@ -363,39 +354,26 @@ impl World {
                 let _step = gwe_profiler::zone!("mt6/step");
                 let plan = single_step(batch, tick);
                 let input = commands.lock().unwrap().take();
-                if let Some(pl) = self.player.as_mut() {
-                    if let Some((yaw, pitch)) = input.yaw_pitch {
-                        pl.controller.player.yaw = yaw;
-                        pl.controller.player.pitch = pitch;
-                    }
-                    *pl.player_clock_mut() = Default::default();
-                    let ran = crate::player_frame::advance(
-                        pl,
-                        None,
-                        &input.movement,
-                        plan.step as f32,
-                        false,
-                        Some(&mut self.rt.sim.physics),
-                    )?;
-                    if ran != plan.steps as usize {
-                        return Err(format!(
-                            "MT6 clock mismatch: player {ran}, world {}",
-                            plan.steps
-                        ));
-                    }
+                let pose = movement.as_ref().map(movement::Port::pose);
+                if let Some(p) = pose {
+                    p.sync(&mut self.rt.sim.physics)?;
                 }
-                let jump = input
-                    .jump_mark
-                    .map(|(id, arrived)| (id, arrived, tick, Instant::now()));
                 self.rt.run_schedule_with_shots(&plan, self.shots.as_mut());
-                if let (Some(weapon), Some(player)) = (self.weapon.as_mut(), self.player.as_ref()) {
+                if let (Some(port), Some(p)) = (&movement, pose) {
+                    port.refresh(&self.rt.sim.physics, p.id)?;
+                }
+                if let (Some(weapon), Some(p)) = (self.weapon.as_mut(), pose) {
+                    let mut aim = p.aim;
+                    if let Some((yaw, pitch)) = input.yaw_pitch {
+                        aim.direction = player::look_dir(yaw, pitch).to_array();
+                    }
                     weapon.apply_schedule(
                         &plan,
                         0.,
                         input.weapon,
-                        weapon_app::aim_from_player(player),
+                        aim,
                         &self.rt.sim.physics,
-                        Some(player.character),
+                        Some(p.id),
                         input.muzzle,
                         &mut effects,
                         None,
@@ -411,7 +389,7 @@ impl World {
                         Some(version),
                         Some(&self.rt.sim.physics),
                         None,
-                        self.player.as_ref(),
+                        pose.map(|p| p.body.feet),
                         input.camera,
                         input.time_ms,
                     );
@@ -425,7 +403,7 @@ impl World {
                     .map(|((cam, dot), config)| {
                         let w = laser::LaserWorld {
                             world: &self.rt.sim.physics,
-                            exclude_character: self.player.as_ref().map(|p| p.character),
+                            exclude_character: pose.map(|p| p.id),
                         };
                         laser::solve_laser(cam, dot, config, &w)
                     });
@@ -436,18 +414,11 @@ impl World {
                     .and_then(|s| s.take(self.rt.world_epoch()));
                 {
                     let mut out = output.lock().unwrap();
-                    if out.jump.is_none() {
-                        out.jump = jump;
-                    }
                     out.merge(plan, frame, &mut effects, shots);
                 }
                 steps += plan.steps as u64;
                 lost += plan.dropped_steps as u64;
                 clips += plan.clipped_time;
-            }
-            if let (Some(p), Some(clock)) = (self.player.as_mut(), player_clock) {
-                p.set_alpha(clock.alpha());
-                *p.player_clock_mut() = clock;
             }
         }
         let elapsed = began.elapsed().as_secs_f64();
@@ -462,6 +433,7 @@ pub(super) struct Owner {
     commands: Arc<Mutex<Commands>>,
     output: Arc<Mutex<Output>>,
     worker: Option<Worker>,
+    movement: Option<movement::Driver>,
     pub frame: Frame,
     pub look: Option<player::PlayerController>,
     effects: Effects,
@@ -476,10 +448,25 @@ pub(super) struct Owner {
 }
 
 impl Owner {
-    fn spawn(world: Box<World>, input: Input) -> Result<Self, String> {
+    fn spawn(mut world: Box<World>, input: Input, player_tick: u64) -> Result<Self, String> {
         let frame = world.frame(None, None);
         let look = world.player.as_ref().map(|p| p.controller.clone());
         let remainder = world.rt.accumulator();
+        let movement = world
+            .player
+            .take()
+            .map(|p| {
+                // No local movement debt from loading, saving or starting a world.
+                movement::Driver::spawn(
+                    p,
+                    &world.rt.sim.physics,
+                    input,
+                    player_tick,
+                    Instant::now(),
+                )
+            })
+            .transpose()?;
+        let port = movement.as_ref().map(|m| m.port.clone());
         let commands = Arc::new(Mutex::new(Commands {
             held: input.held(),
             ..Default::default()
@@ -492,7 +479,7 @@ impl Owner {
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let mut world = world;
-                let result = world.run(&inq, &out);
+                let result = world.run(&inq, &out, port);
                 gwe_profiler::flush_thread();
                 result.map(|_| world)
             })
@@ -506,6 +493,7 @@ impl Owner {
             commands,
             output,
             worker: Some(worker),
+            movement,
             frame,
             look,
             effects: Effects::default(),
@@ -522,6 +510,11 @@ impl Owner {
 
     fn send(&self, mut input: Input) -> Result<(), String> {
         input.yaw_pitch = self.look.as_ref().map(|c| (c.player.yaw, c.player.pitch));
+        if let Some(movement) = &self.movement {
+            movement.send(input)?;
+            input.movement.jump = false;
+            input.jump_mark = None;
+        }
         self.commands
             .lock()
             .map_err(|_| "MT6 input failure")?
@@ -538,13 +531,13 @@ impl Owner {
         if self.worker.as_ref().unwrap().is_finished() {
             return Err("MT6 owner ended during gameplay".into());
         }
-        let (latest, clock, jump) = {
+        let (latest, clock) = {
             let mut o = self.output.lock().map_err(|_| "MT6 publication failure")?;
             std::mem::swap(&mut self.effects.items, &mut o.effects.items);
             self.shots.clear();
             std::mem::swap(&mut self.shots, &mut o.shots);
             self.sound = o.sound.take();
-            (o.latest.take(), o.clock.take(), o.jump.take())
+            (o.latest.take(), o.clock.take())
         };
         self.fresh = latest.is_some();
         if let Some(frame) = latest {
@@ -565,7 +558,14 @@ impl Owner {
         timeline.publish_at(h.seq, h.tick, start, self.frame.at);
         gwe_profiler::plot("mt6/age_ms", age);
         gwe_profiler::plot("mt6/new_view", u8::from(self.fresh) as f64);
-        Ok(timeline.owner_frame(attempt, h.tick, start, jump))
+        let (player_tick, jump) = if let Some(movement) = &self.movement {
+            let (tick, published, jump) = movement.read(&mut self.frame)?;
+            timeline.player_pose(tick, published, start);
+            (tick, jump)
+        } else {
+            (timeline.player_tick(), None)
+        };
+        Ok(timeline.owner_frame(attempt, player_tick, start, jump))
     }
 
     pub fn sounds(&mut self) -> Option<(gwe_sound::SimSnapshot, &[gwe_sound::PositionalShot])> {
@@ -599,6 +599,9 @@ impl Owner {
         let _zone = gwe_profiler::zone!("mt6/drain");
         let handle = self.worker.take().expect("single owner join");
         self.commands.lock().unwrap_or_else(|p| p.into_inner()).stop = true;
+        if let Some(m) = &self.movement {
+            m.stop();
+        }
         handle.thread().unpark();
         let result = handle.join().map_err(|_| {
             format!(
@@ -613,7 +616,11 @@ impl Owner {
             .edges
             .len();
         println!("mt6 window: frames={} fresh={} avg_age_ms={:.3} max_age_ms={:.3} cancelled_edges={pending}",self.frames,self.fresh_frames,self.age_ms/self.frames.max(1) as f64,self.max_age);
-        result
+        let mut world = result?;
+        if let Some(m) = self.movement.take() {
+            m.finish(&mut world)?;
+        }
+        Ok(world)
     }
 }
 
@@ -656,14 +663,22 @@ impl WindowedState {
             shots: self.sim_shots.take(),
             time: self.last_frame,
         });
-        self.owner = Some(Owner::spawn(world, input)?);
+        self.owner = Some(Owner::spawn(
+            world,
+            input,
+            self.frame_stats.timeline.player_tick(),
+        )?);
         Ok(())
     }
     pub(super) fn stop_owner(&mut self) -> Result<(), String> {
         let Some(mut owner) = self.owner.take() else {
             return Ok(());
         };
+        let movement = owner.movement.as_ref().map(|m| m.port.clone());
         let mut world = owner.close()?;
+        if let Some(port) = movement {
+            self.frame_stats.timeline.finish_player(port.pose().tick);
+        }
         owner.effects.account(world.weapon.as_mut());
         let mut tail = std::mem::take(&mut *owner.output.lock().unwrap());
         // Retaining the version here would keep a writer slot pinned.
@@ -767,7 +782,7 @@ mod tests {
                 shots: Some(sim_app::ShotFrame::default()),
                 time: Instant::now(),
             });
-            let mut owner = Owner::spawn(world, Input::default()).unwrap();
+            let mut owner = Owner::spawn(world, Input::default(), 0).unwrap();
             // The window retains tick zero and never submits or reads. The
             // other two slots must keep rotating without waiting for it.
             let start = Instant::now();

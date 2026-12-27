@@ -30,6 +30,7 @@ struct ClockSample {
 #[derive(Clone, Copy, Debug, Default)]
 struct Links {
     owner: &'static str,
+    player_pose: Option<(u64, f64)>,
     drain_start: Option<u64>,
     clock: Option<ClockSample>,
     publication: Option<(u64, u64, f64)>,
@@ -181,6 +182,19 @@ impl Timeline {
         }
     }
 
+    pub fn player_pose(&mut self, step: u64, published: Instant, start: Instant) {
+        self.links.player_pose = Some((step, ms(published.saturating_duration_since(start))));
+    }
+
+    // Include the steps completed after the window pinned its last pose.
+    pub fn finish_player(&mut self, step: u64) {
+        self.player_ticks = step;
+    }
+
+    pub fn player_tick(&self) -> u64 {
+        self.player_ticks
+    }
+
     pub fn owner_input(&mut self, jump: bool) -> Option<(u64, f64)> {
         self.pending.take().filter(|_| jump)
     }
@@ -290,7 +304,7 @@ impl Timeline {
         let world = world.replace('"', "\"\"");
         writeln!(
             out,
-            "run,world,epoch,attempt,warmup,paused,skip,started_ms,tick_start,tick_end,seq,published_tick,published_ms,submit_frame,submit_ms,gpu_source_frame,present_return_ms,interval_ms,cpu_ms,limiter_ms,jump_id,arrived_ms,player_tick,applied_by_ms,applied_attempt,statistics_ms,accepted_ms,clipped_ms,dropped_steps,dropped_step_ms,remainder_ms,owner"
+            "run,world,epoch,attempt,warmup,paused,skip,started_ms,tick_start,tick_end,seq,published_tick,published_ms,submit_frame,submit_ms,gpu_source_frame,present_return_ms,interval_ms,cpu_ms,limiter_ms,jump_id,arrived_ms,player_tick,applied_by_ms,applied_attempt,statistics_ms,accepted_ms,clipped_ms,dropped_steps,dropped_step_ms,remainder_ms,owner,player_step,player_pose_ms"
         )?;
         for row in &self.rows {
             let r = &row.record;
@@ -301,7 +315,7 @@ impl Timeline {
             let j = row.links.jump.filter(|_| s.is_some());
             writeln!(
                 out,
-                "{run},\"{world}\",{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{run},\"{world}\",{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 row.epoch,
                 a.attempt,
                 row.warmup as u8,
@@ -331,7 +345,9 @@ impl Timeline {
                 opt(clock.map(|c| c.dropped_steps)),
                 opt(clock.map(|c| c.dropped_step_ms)),
                 opt(clock.map(|c| c.remainder_ms)),
-                row.links.owner
+                row.links.owner,
+                opt(row.links.player_pose.map(|v| v.0)),
+                opt(row.links.player_pose.map(|v| v.1))
             )?;
         }
         Ok(())
