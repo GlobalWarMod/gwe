@@ -10,6 +10,7 @@ const MAX_EDGES: usize = 262_144;
 
 #[derive(Default)]
 struct Group {
+    timing: dispatch::Sample,
     slots: Vec<usize>,
     agents: Vec<ContactAgent>,
     moved: Vec<bool>,
@@ -211,24 +212,45 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
         }
     }
     drop(components);
+    if gwe_profiler::enabled() {
+        let largest = groups.iter().map(|g| g.pairs.len()).max().unwrap_or(0);
+        gwe_profiler::plot("contacts/groups", count as f64);
+        gwe_profiler::plot("contacts/max_group_edges", largest as f64);
+        gwe_profiler::plot("contacts/watch_edges", solver.watch.len() as f64);
+    }
     let cross = gwe_profiler::zone!("contacts/crossing");
+    let timer = dispatch::Dispatch::begin();
     groups.par_iter_mut().for_each(|g| {
+        let start = timer.now();
         let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/crossing");
         let (mut pass, a, p, r) = g.pass();
         pass.crossing(physics, a, p, r);
+        g.timing = timer.end(start);
     });
     drop(cross);
+    timer.finish(
+        groups.iter().map(|g| g.timing),
+        dispatch::batch_names!("mt/crossing"),
+    );
     let project = gwe_profiler::zone!("contacts/project");
     for iter in 0..MAX_ITERATIONS {
         // Do not short circuit: all components must finish this sweep.
+        let timer = dispatch::Dispatch::begin();
         let changed = groups
             .par_iter_mut()
             .map(|g| {
+                let start = timer.now();
                 let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/project");
                 let (mut pass, a, p, r) = g.pass();
-                pass.project(physics, a, p, r)
+                let updated = pass.project(physics, a, p, r);
+                g.timing = timer.end(start);
+                updated
             })
             .reduce(|| false, |a, b| a | b);
+        timer.finish(
+            groups.iter().map(|g| g.timing),
+            dispatch::batch_names!("mt/project"),
+        );
         report.iterations = iter + 1;
         if !changed {
             break;
@@ -236,12 +258,19 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
     }
     drop(project);
     let residual = gwe_profiler::zone!("contacts/residual");
+    let timer = dispatch::Dispatch::begin();
     groups.par_iter_mut().for_each(|g| {
+        let start = timer.now();
         let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/residual");
         let (pass, _, p, r) = g.pass();
         pass.residual(p, r);
+        g.timing = timer.end(start);
     });
     drop(residual);
+    timer.finish(
+        groups.iter().map(|g| g.timing),
+        dispatch::batch_names!("mt/residual"),
+    );
     let _scatter = gwe_profiler::zone!("contacts/scatter");
     for g in groups {
         for (k, &idx) in g.slots.iter().enumerate() {

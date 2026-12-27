@@ -46,6 +46,7 @@ pub(super) struct Workers {
 // No per-candidate atomic counters and no N² matrix.
 #[derive(Default)]
 struct Block {
+    timing: dispatch::Sample,
     stamps: Vec<u32>,
     allowance: Vec<f32>,
     active: Vec<bool>,
@@ -196,11 +197,23 @@ pub(super) fn parallel_grid(
     }
     let blocks = &mut workers.blocks[..ranges];
     let search = gwe_profiler::zone!("contacts/grid_search");
-    let ok = blocks
-        .par_iter_mut()
-        .enumerate()
-        .all(|(r, b)| b.search(&grid, &order[n * r / ranges..n * (r + 1) / ranges], limit));
+    let timer = dispatch::Dispatch::begin();
+    let ok = blocks.par_iter_mut().enumerate().all(|(r, b)| {
+        let start = timer.now();
+        let result = b.search(&grid, &order[n * r / ranges..n * (r + 1) / ranges], limit);
+        b.timing = timer.end(start);
+        result
+    });
     drop(search);
+    // A failed range can cancel siblings, leaving stale samples in those slots.
+    if ok {
+        timer.finish(
+            blocks.iter().map(|b| b.timing),
+            dispatch::batch_names!("mt/grid"),
+        );
+        gwe_profiler::plot("contacts/input", n as f64);
+        gwe_profiler::plot("contacts/max_range", n.div_ceil(ranges) as f64);
+    }
     let watch = blocks.iter().map(|b| b.watch.len()).sum::<usize>();
     let extra = blocks.iter().map(|b| b.extra.len()).sum::<usize>();
     if !ok

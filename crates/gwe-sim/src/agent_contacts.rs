@@ -73,6 +73,8 @@ use gwe_physics::{CharacterId, PhysicsWorld, Vec3};
 mod candidates;
 #[path = "contact_components.rs"]
 mod components;
+#[path = "contact_dispatch.rs"]
+mod dispatch;
 
 /// Capsule radius of a simulated human NPC (metres).
 pub const AGENT_RADIUS: f32 = 0.35;
