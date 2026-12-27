@@ -20,16 +20,16 @@
 //! `Send + Sync`: readers take a shared lock, mount/unmount take the
 //! exclusive lock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::layers::{
-    find_exact_or_case_insensitive, find_in_root, is_excluded, is_masked, is_private,
+    find_exact_or_case_insensitive, find_in_root_cached, is_excluded, is_masked, is_private,
     normalize_layer_prefix, normalize_masks, normalize_path, parse_scoped_comps, prefix_relation,
-    relative_in_layer, validate_scope_id, Layer, LayerId, PrefixLookup, ScopedPath, VfsEntry,
-    VfsError, VfsFile, VfsMeta,
+    read_dir_index, relative_in_layer, validate_scope_id, DirCache, DirIndex, Layer, LayerId,
+    PrefixLookup, ScopedPath, VfsEntry, VfsError, VfsFile, VfsMeta,
 };
 use crate::vfs::{decode_text, AssetRoot};
 
@@ -40,8 +40,79 @@ struct State {
     next_mount_seq: u64,
 }
 
+/// Upper bound of cached negative (not found) lookups per generation.
+const MAX_NEGATIVE_ENTRIES: usize = 4096;
+/// Upper bound of cached directory listings per generation.
+const MAX_DIR_ENTRIES: usize = 4096;
+
+/// Lookup caches of one generation (plan 82 §3 A7): negative results of the
+/// global search and lazily built directory listings. Everything is dropped
+/// as soon as [`State::generation`] changes (mount, unmount, data root), so a
+/// newly installed package is always visible to the next lookup.
+#[derive(Default)]
+struct LookupCache {
+    generation: u64,
+    /// Normalized virtual paths that no visible layer provides.
+    negative: HashSet<String>,
+    /// Physical directory -> case-insensitive listing.
+    dirs: HashMap<PathBuf, Arc<DirIndex>>,
+    negative_hits: u64,
+    dir_hits: u64,
+}
+
+impl LookupCache {
+    /// Drop every entry built for another generation.
+    fn sync(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.negative.clear();
+            self.dirs.clear();
+        }
+    }
+
+    fn remember_negative(&mut self, key: String) {
+        if self.negative.len() >= MAX_NEGATIVE_ENTRIES {
+            self.negative.clear();
+        }
+        self.negative.insert(key);
+    }
+}
+
+impl DirCache for LookupCache {
+    fn dir_index(&mut self, dir: &Path) -> Arc<DirIndex> {
+        if let Some(hit) = self.dirs.get(dir) {
+            self.dir_hits += 1;
+            return Arc::clone(hit);
+        }
+        let index = Arc::new(read_dir_index(dir));
+        if self.dirs.len() >= MAX_DIR_ENTRIES {
+            self.dirs.clear();
+        }
+        self.dirs
+            .insert(dir.to_path_buf(), Arc::clone(&index));
+        index
+    }
+}
+
+/// Counters of the per-generation lookup caches of a [`Vfs`] handle
+/// (plan 82 §3 A7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VfsCacheStats {
+    /// Generation the cached entries belong to on the last lookup.
+    pub generation: u64,
+    /// Negative (not found) results currently cached.
+    pub negative_entries: usize,
+    /// Directory listings currently cached.
+    pub dir_entries: usize,
+    /// Lookups answered from the negative cache since the handle was created.
+    pub negative_hits: u64,
+    /// Case-insensitive directory lookups answered from the directory index.
+    pub dir_hits: u64,
+}
+
 struct VfsInner {
     state: RwLock<State>,
+    cache: Mutex<LookupCache>,
 }
 
 /// Layered, thread-safe virtual filesystem handle (cheap `Clone`).
@@ -84,6 +155,7 @@ impl Vfs {
                     generation: 0,
                     next_mount_seq: 1,
                 }),
+                cache: Mutex::new(LookupCache::default()),
             }),
         }
     }
@@ -262,7 +334,27 @@ impl Vfs {
     pub fn stat(&self, vpath: &str) -> Option<VfsMeta> {
         let comps = normalize_path(vpath).ok()?;
         let state = self.inner.state.read().expect("vfs state lock");
-        resolve_meta(&state, &comps, vpath).ok()
+        let mut cache = self.inner.cache.lock().expect("vfs cache lock");
+        cache.sync(state.generation);
+        resolve_meta(&state, &comps, vpath, &mut cache).ok()
+    }
+
+    /// Snapshot of the lookup cache counters (plan 82 §3 A7).
+    pub fn cache_stats(&self) -> VfsCacheStats {
+        let generation = self
+            .inner
+            .state
+            .read()
+            .expect("vfs state lock")
+            .generation;
+        let cache = self.inner.cache.lock().expect("vfs cache lock");
+        VfsCacheStats {
+            generation,
+            negative_entries: cache.negative.len(),
+            dir_entries: cache.dirs.len(),
+            negative_hits: cache.negative_hits,
+            dir_hits: cache.dir_hits,
+        }
     }
 
     /// Resolve the winning provider as metadata (`None` when missing).
@@ -277,8 +369,10 @@ impl Vfs {
     pub fn providers(&self, vpath: &str) -> Result<Vec<VfsMeta>, VfsError> {
         let comps = normalize_path(vpath)?;
         let state = self.inner.state.read().expect("vfs state lock");
+        let mut cache = self.inner.cache.lock().expect("vfs cache lock");
+        cache.sync(state.generation);
         if !matches!(classify(&state, &comps)?, Scope::Global) {
-            return Ok(vec![resolve_meta(&state, &comps, vpath)?]);
+            return Ok(vec![resolve_meta(&state, &comps, vpath, &mut cache)?]);
         }
         let mut out = Vec::new();
         for layer in &state.layers {
@@ -286,7 +380,7 @@ impl Vfs {
                 continue;
             };
             let private = is_private(layer, &rel);
-            if let Some(physical) = find_in_root(&layer.root, &rel) {
+            if let Some(physical) = find_in_root_cached(&layer.root, &rel, &mut *cache) {
                 let is_dir = physical.is_dir();
                 out.push(make_meta(layer, &comps.join("/"), physical, is_dir, private));
             }
@@ -299,7 +393,10 @@ impl Vfs {
         let _z = gwe_profiler::tracy_zone!("assets/vfs_open");
         let comps = normalize_path(vpath)?;
         let state = self.inner.state.read().expect("vfs state lock");
-        let meta = resolve_meta(&state, &comps, vpath)?;
+        let mut cache = self.inner.cache.lock().expect("vfs cache lock");
+        cache.sync(state.generation);
+        let meta = resolve_meta(&state, &comps, vpath, &mut cache)?;
+        drop(cache);
         drop(state);
         if meta.is_dir {
             return Err(VfsError::NotFound(vpath.to_string()));
@@ -335,11 +432,13 @@ impl Vfs {
     pub fn list_entries(&self, vdir: &str) -> Result<Vec<VfsEntry>, VfsError> {
         let comps = normalize_path(vdir)?;
         let state = self.inner.state.read().expect("vfs state lock");
+        let mut cache = self.inner.cache.lock().expect("vfs cache lock");
+        cache.sync(state.generation);
         let scope = classify(&state, &comps)?;
         let mut entries = match scope {
             Scope::Global => {
                 let all: Vec<usize> = (0..state.layers.len()).collect();
-                list_from_indices(&state, &all, &comps, false, &comps, vdir)?
+                list_from_indices(&state, &all, &comps, false, &comps, vdir, &mut cache)?
             }
             Scope::Addon { id, rest } => {
                 let indices = addon_indices(&state, &id);
@@ -347,7 +446,7 @@ impl Vfs {
                     return Err(VfsError::NotFound(vdir.to_string()));
                 }
                 let lookup = normalize_path(&rest)?;
-                list_from_indices(&state, &indices, &lookup, true, &comps, vdir)?
+                list_from_indices(&state, &indices, &lookup, true, &comps, vdir, &mut cache)?
             }
             Scope::Alias { layer_id, rest } => {
                 let indices = layer_indices(&state, &layer_id);
@@ -355,7 +454,7 @@ impl Vfs {
                     return Err(VfsError::NotFound(vdir.to_string()));
                 }
                 let lookup = normalize_path(&rest)?;
-                list_from_indices(&state, &indices, &lookup, true, &comps, vdir)?
+                list_from_indices(&state, &indices, &lookup, true, &comps, vdir, &mut cache)?
             }
             Scope::Data { id, rest } => list_data(&state, id.as_deref(), &rest, &comps)?,
         };
@@ -449,23 +548,40 @@ fn classify(state: &State, comps: &[String]) -> Result<Scope, VfsError> {
     })
 }
 
-fn resolve_meta(state: &State, comps: &[String], raw: &str) -> Result<VfsMeta, VfsError> {
+fn resolve_meta(
+    state: &State,
+    comps: &[String],
+    raw: &str,
+    cache: &mut LookupCache,
+) -> Result<VfsMeta, VfsError> {
     let virtual_path = comps.join("/");
     match classify(state, comps)? {
-        Scope::Global => find_global(state, comps)
-            .map(|hit| hit_meta(hit, &virtual_path))
-            .ok_or_else(|| VfsError::NotFound(raw.to_string())),
+        Scope::Global => {
+            // Negative cache: the path was already proven absent in this
+            // generation, so the whole layer stack can be skipped.
+            if cache.negative.contains(&virtual_path) {
+                cache.negative_hits += 1;
+                return Err(VfsError::NotFound(raw.to_string()));
+            }
+            match find_global(state, comps, cache) {
+                Some(hit) => Ok(hit_meta(hit, &virtual_path)),
+                None => {
+                    cache.remember_negative(virtual_path);
+                    Err(VfsError::NotFound(raw.to_string()))
+                }
+            }
+        }
         Scope::Addon { id, rest } => {
             let indices = addon_indices(state, &id);
             let lookup = normalize_path(&rest)?;
-            find_in_indices(state, &indices, &lookup, true)
+            find_in_indices(state, &indices, &lookup, true, cache)
                 .map(|hit| hit_meta(hit, &virtual_path))
                 .ok_or_else(|| VfsError::NotFound(raw.to_string()))
         }
         Scope::Alias { layer_id, rest } => {
             let indices = layer_indices(state, &layer_id);
             let lookup = normalize_path(&rest)?;
-            find_in_indices(state, &indices, &lookup, true)
+            find_in_indices(state, &indices, &lookup, true, cache)
                 .map(|hit| hit_meta(hit, &virtual_path))
                 .ok_or_else(|| VfsError::NotFound(raw.to_string()))
         }
@@ -572,7 +688,11 @@ fn layer_indices(state: &State, layer_id: &LayerId) -> Vec<usize> {
         .collect()
 }
 
-fn find_global<'a>(state: &'a State, comps: &[String]) -> Option<Hit<'a>> {
+fn find_global<'a>(
+    state: &'a State,
+    comps: &[String],
+    cache: &mut LookupCache,
+) -> Option<Hit<'a>> {
     for layer in state.layers.iter().rev() {
         let Some(rel) = relative_in_layer(layer, comps) else {
             continue;
@@ -581,7 +701,7 @@ fn find_global<'a>(state: &'a State, comps: &[String]) -> Option<Hit<'a>> {
         if private {
             continue;
         }
-        if let Some(physical) = find_in_root(&layer.root, &rel) {
+        if let Some(physical) = find_in_root_cached(&layer.root, &rel, cache) {
             let is_dir = physical.is_dir();
             return Some(Hit {
                 layer,
@@ -599,6 +719,7 @@ fn find_in_indices<'a>(
     indices: &[usize],
     comps: &[String],
     ignore_masks: bool,
+    cache: &mut LookupCache,
 ) -> Option<Hit<'a>> {
     for &idx in indices.iter().rev() {
         let layer = &state.layers[idx];
@@ -612,7 +733,7 @@ fn find_in_indices<'a>(
         if private && !ignore_masks {
             continue;
         }
-        if let Some(physical) = find_in_root(&layer.root, &rel) {
+        if let Some(physical) = find_in_root_cached(&layer.root, &rel, cache) {
             let is_dir = physical.is_dir();
             return Some(Hit {
                 layer,
@@ -633,6 +754,7 @@ fn list_from_indices(
     ignore_masks: bool,
     display: &[String],
     raw: &str,
+    cache: &mut LookupCache,
 ) -> Result<Vec<VfsEntry>, VfsError> {
     let mut map: HashMap<String, VfsEntry> = HashMap::new();
     let mut any_dir = false;
@@ -661,7 +783,7 @@ fn list_from_indices(
             }
             PrefixLookup::Outside => continue,
         };
-        let Some(physical) = find_in_root(&layer.root, &rel_base) else {
+        let Some(physical) = find_in_root_cached(&layer.root, &rel_base, cache) else {
             continue;
         };
         if !physical.is_dir() {

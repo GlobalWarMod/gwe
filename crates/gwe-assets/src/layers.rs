@@ -401,47 +401,105 @@ pub(crate) fn normalize_layer_prefix(prefix: &str) -> Result<String, VfsError> {
 /// pattern). `*` matches any run of characters inside one path segment, `**`
 /// crosses segments (`**/` also matches zero directories), `?` matches one
 /// byte.
+///
+/// The matcher is iterative with `O(len(pattern) * len(path))` time and
+/// `O(len(path))` memory; the former recursive implementation backtracked
+/// exponentially on patterns like `**a**a**a**b` (plan 82 §3 A7).
 pub fn glob_match(pattern: &str, path: &str) -> bool {
     let p = pattern.replace('\\', "/").to_lowercase();
     let s = path.replace('\\', "/").to_lowercase();
-    glob_rec(p.as_bytes(), s.as_bytes())
+    glob_rows(p.as_bytes(), s.as_bytes())
 }
 
-fn glob_rec(p: &[u8], s: &[u8]) -> bool {
-    if p.is_empty() {
-        return s.is_empty();
-    }
-    if p.len() >= 2 && p[0] == b'*' && p[1] == b'*' {
-        let mut rest = &p[2..];
-        while rest.first() == Some(&b'*') {
-            rest = &rest[1..];
-        }
-        if rest.first() == Some(&b'/') && glob_rec(&rest[1..], s) {
-            return true;
-        }
-        for i in 0..=s.len() {
-            if glob_rec(rest, &s[i..]) {
-                return true;
+/// Row-per-pattern-byte dynamic programming over the reachable path offsets.
+///
+/// `cur[j]` is true when the pattern prefix processed so far matches the
+/// first `j` bytes of `s`. Transitions mirror the former recursive matcher
+/// exactly:
+/// * `**` (a run of two or more `*`) swallows any bytes, including `/`; the
+///   following `/` may additionally be skipped so `**/` matches zero
+///   directories. That second row is carried in `pending` (a run is followed
+///   by at most one such skip, so a single slot is enough).
+/// * `*` swallows a run of non-`/` bytes.
+/// * `?` consumes one non-`/` byte, any other byte matches itself.
+fn glob_rows(p: &[u8], s: &[u8]) -> bool {
+    let (pn, sn) = (p.len(), s.len());
+    let mut cur: Vec<bool> = vec![false; sn + 1];
+    cur[0] = true;
+    let mut pending: Option<(usize, Vec<bool>)> = None;
+    let mut i = 0usize;
+    while i < pn {
+        if let Some((at, row)) = pending.take() {
+            if at == i {
+                for (c, extra) in cur.iter_mut().zip(row.iter()) {
+                    *c |= *extra;
+                }
+            } else {
+                pending = Some((at, row));
             }
         }
-        return false;
-    }
-    match p[0] {
-        b'*' => {
-            let mut i = 0;
-            loop {
-                if glob_rec(&p[1..], &s[i..]) {
-                    return true;
+        if p[i] == b'*' && i + 1 < pn && p[i + 1] == b'*' {
+            let mut e = i;
+            while e < pn && p[e] == b'*' {
+                e += 1;
+            }
+            // `**/` matches zero directories: the slash after `**` may be
+            // skipped, but only while `**` itself consumed nothing (the old
+            // recursive matcher tried `rest[1..]` against the whole remaining
+            // path). `cur` still is the pre-`**` row, so it is the row to
+            // inject at `e + 1`.
+            let skip_slash = e < pn && p[e] == b'/';
+            if skip_slash {
+                pending = Some((e + 1, cur.clone()));
+            }
+            // `**` reaches every offset at or after the lowest reachable one.
+            let mut d: Vec<bool> = vec![false; sn + 1];
+            let mut seen = false;
+            for j in 0..=sn {
+                seen |= cur[j];
+                d[j] = seen;
+            }
+            cur = d;
+            i = e;
+            continue;
+        }
+        if p[i] == b'*' {
+            let mut next = cur.clone();
+            for j in 1..=sn {
+                if next[j - 1] && s[j - 1] != b'/' {
+                    next[j] = true;
                 }
-                if i >= s.len() || s[i] == b'/' {
-                    return false;
+            }
+            cur = next;
+            i += 1;
+            continue;
+        }
+        let mut next: Vec<bool> = vec![false; sn + 1];
+        if p[i] == b'?' {
+            for j in 0..sn {
+                if cur[j] && s[j] != b'/' {
+                    next[j + 1] = true;
                 }
-                i += 1;
+            }
+        } else {
+            let c = p[i];
+            for j in 0..sn {
+                if cur[j] && s[j] == c {
+                    next[j + 1] = true;
+                }
             }
         }
-        b'?' => !s.is_empty() && s[0] != b'/' && glob_rec(&p[1..], &s[1..]),
-        c => !s.is_empty() && s[0] == c && glob_rec(&p[1..], &s[1..]),
+        cur = next;
+        i += 1;
     }
+    if let Some((at, row)) = pending {
+        if at == i {
+            for (c, extra) in cur.iter_mut().zip(row.iter()) {
+                *c |= *extra;
+            }
+        }
+    }
+    cur[sn]
 }
 
 pub(crate) fn normalize_masks(masks: &[String]) -> Vec<String> {
@@ -503,7 +561,47 @@ pub(crate) fn relative_in_layer(layer: &Layer, comps: &[String]) -> Option<Vec<S
     }
 }
 
-pub(crate) fn find_in_root(root: &Path, comps: &[String]) -> Option<PathBuf> {
+/// Case-insensitive directory listing: lowercased component name -> the
+/// on-disk spelling to use. Only UTF-8 names are indexed, exactly like
+/// [`match_case_insensitive`] (non-UTF-8 entries were ignored there too).
+pub(crate) type DirIndex = std::collections::HashMap<String, String>;
+
+/// Lazily caches [`DirIndex`] listings of the physical directories of a lookup
+/// (plan 82 §3 A7). Implementations decide on caching/invalidation.
+pub(crate) trait DirCache {
+    fn dir_index(&mut self, dir: &Path) -> std::sync::Arc<DirIndex>;
+}
+/// Read one directory into a [`DirIndex`]. When several entries differ only by
+/// case, the lexicographically smallest spelling wins (the old scan took the
+/// first entry in an unspecified `read_dir` order).
+pub(crate) fn read_dir_index(dir: &Path) -> DirIndex {
+    let mut index: DirIndex = std::collections::HashMap::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let candidate = entry.file_name();
+            let Some(name) = candidate.to_str() else {
+                continue;
+            };
+            let key = name.to_lowercase();
+            match index.get(&key) {
+                Some(existing) if existing.as_str() <= name => {}
+                _ => {
+                    index.insert(key, name.to_string());
+                }
+            }
+        }
+    }
+    index
+}
+
+/// Resolve `comps` inside a layer root: exact path first (one `exists`), then
+/// per-component exact match, then a case-insensitive lookup served from
+/// `cache` instead of a fresh `read_dir` scan per component (plan 82 §3 A7).
+pub(crate) fn find_in_root_cached(
+    root: &Path,
+    comps: &[String],
+    cache: &mut dyn DirCache,
+) -> Option<PathBuf> {
     if comps.is_empty() {
         return root.exists().then(|| root.to_path_buf());
     }
@@ -521,7 +619,8 @@ pub(crate) fn find_in_root(root: &Path, comps: &[String]) -> Option<PathBuf> {
             cur = direct;
             continue;
         }
-        match match_case_insensitive(&cur, comp).first() {
+        let index = cache.dir_index(&cur);
+        match index.get(&comp.to_lowercase()) {
             Some(name) => cur.push(name),
             None => return None,
         }
@@ -557,4 +656,135 @@ pub(crate) fn find_exact_or_case_insensitive(path: &Path) -> Option<PathBuf> {
     match_case_insensitive(parent, name)
         .first()
         .map(|found| parent.join(found))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The former recursive matcher, kept verbatim as the reference oracle of
+    /// plan 82 §3 A7: the row-based matcher must accept exactly the same
+    /// pattern/path pairs (it is only usable on short inputs).
+    fn glob_rec_reference(p: &[u8], s: &[u8]) -> bool {
+        if p.is_empty() {
+            return s.is_empty();
+        }
+        if p.len() >= 2 && p[0] == b'*' && p[1] == b'*' {
+            let mut rest = &p[2..];
+            while rest.first() == Some(&b'*') {
+                rest = &rest[1..];
+            }
+            if rest.first() == Some(&b'/') && glob_rec_reference(&rest[1..], s) {
+                return true;
+            }
+            for i in 0..=s.len() {
+                if glob_rec_reference(rest, &s[i..]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        match p[0] {
+            b'*' => {
+                let mut i = 0;
+                loop {
+                    if glob_rec_reference(&p[1..], &s[i..]) {
+                        return true;
+                    }
+                    if i >= s.len() || s[i] == b'/' {
+                        return false;
+                    }
+                    i += 1;
+                }
+            }
+            b'?' => !s.is_empty() && s[0] != b'/' && glob_rec_reference(&p[1..], &s[1..]),
+            c => !s.is_empty() && s[0] == c && glob_rec_reference(&p[1..], &s[1..]),
+        }
+    }
+
+    fn all_strings(alphabet: &[u8], max_len: usize) -> Vec<Vec<u8>> {
+        let mut out = vec![Vec::new()];
+        let mut frontier: Vec<Vec<u8>> = vec![Vec::new()];
+        for _ in 0..max_len {
+            let mut next = Vec::new();
+            for s in &frontier {
+                for &c in alphabet {
+                    let mut t = s.clone();
+                    t.push(c);
+                    next.push(t);
+                }
+            }
+            out.extend(next.iter().cloned());
+            frontier = next;
+        }
+        out
+    }
+
+    #[test]
+    fn row_matcher_matches_recursive_reference_on_short_inputs() {
+        let patterns = all_strings(b"a*?/", 4);
+        let paths = all_strings(b"ab/", 5);
+        let mut checked = 0usize;
+        for p in &patterns {
+            for s in &paths {
+                assert_eq!(
+                    glob_rows(p, s),
+                    glob_rec_reference(p, s),
+                    "pattern {:?} path {:?}",
+                    String::from_utf8_lossy(p),
+                    String::from_utf8_lossy(s)
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 50_000, "expected a dense matrix, got {checked}");
+    }
+
+    #[test]
+    fn row_matcher_matches_recursive_reference_on_random_inputs() {
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0 >> 33
+            }
+        }
+        let mut rng = Lcg(0x82_a7);
+        let pattern_alphabet = b"ab*?/";
+        let path_alphabet = b"abc/";
+        for _ in 0..4000 {
+            let plen = (rng.next() % 10) as usize;
+            let slen = (rng.next() % 12) as usize;
+            let p: Vec<u8> = (0..plen)
+                .map(|_| pattern_alphabet[(rng.next() as usize) % pattern_alphabet.len()])
+                .collect();
+            let s: Vec<u8> = (0..slen)
+                .map(|_| path_alphabet[(rng.next() as usize) % path_alphabet.len()])
+                .collect();
+            assert_eq!(
+                glob_rows(&p, &s),
+                glob_rec_reference(&p, &s),
+                "pattern {:?} path {:?}",
+                String::from_utf8_lossy(&p),
+                String::from_utf8_lossy(&s)
+            );
+        }
+    }
+
+    #[test]
+    fn pathological_star_pattern_stays_linear() {
+        // The recursive matcher backtracks exponentially on this input; the
+        // row-based matcher finishes in `O(len(pattern) * len(path))`.
+        let mut pattern = String::new();
+        for _ in 0..12 {
+            pattern.push_str("**a");
+        }
+        pattern.push_str("**b");
+        let path = "a".repeat(64);
+        assert!(!glob_match(&pattern, &path));
+        assert!(glob_match(&pattern, &format!("{path}b")));
+    }
 }

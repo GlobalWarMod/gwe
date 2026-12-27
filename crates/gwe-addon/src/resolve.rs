@@ -36,8 +36,8 @@ use crate::discovery::Discovery;
 use crate::manifest::Manifest;
 use crate::profile::Trust;
 use crate::resolve_order::{
-    add_edge, build_by_id, build_by_provides, first_ambiguous_consumer, labels_of, order_active,
-    propagate_required, resolve_target, tarjan, GraphCtx,
+    build_by_id, build_by_provides, first_ambiguous_consumer, labels_of, order_active,
+    propagate_required, resolve_target, tarjan, EdgeSet, GraphCtx,
 };
 use crate::target::{self as target_check, Target as TargetEnv};
 use crate::version::Version;
@@ -68,7 +68,7 @@ impl AddonState {
 }
 
 /// Kind of a load-order edge (`from` loads before `to`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EdgeKind {
     /// Hard `dependencies.required` edge.
     Required,
@@ -416,7 +416,7 @@ fn resolve_inner(discovery: &Discovery, target: Option<&TargetEnv>) -> Resolutio
 
     // Final edges, conflicts and optional warnings among active addons.
     let active: Vec<usize> = (0..n).filter(|&i| work[i].state == AddonState::Active).collect();
-    let mut edges: Vec<GraphEdge> = Vec::new();
+    let mut edges = EdgeSet::new();
     let mut conflicts: Vec<DependencyConflict> = Vec::new();
     let mut conflict_keys: BTreeSet<(String, String)> = BTreeSet::new();
     let profile_conflicts = discovery.profile.as_ref().map(|p| &p.conflicts);
@@ -430,8 +430,7 @@ fn resolve_inner(discovery: &Discovery, target: Option<&TargetEnv>) -> Resolutio
         for dep in &manifest.dependencies.required {
             if let Target::Found(target) = resolve_target(dep, &work, &ctx) {
                 if work[target].state == AddonState::Active {
-                    add_edge(
-                        &mut edges,
+                    edges.add(
                         discovery.candidates[target].id.clone().expect("id"),
                         own_id.clone(),
                         EdgeKind::Required,
@@ -442,8 +441,7 @@ fn resolve_inner(discovery: &Discovery, target: Option<&TargetEnv>) -> Resolutio
         for dep in &manifest.dependencies.optional {
             match resolve_target(dep, &work, &ctx) {
                 Target::Found(target) if work[target].state == AddonState::Active => {
-                    add_edge(
-                        &mut edges,
+                    edges.add(
                         discovery.candidates[target].id.clone().expect("id"),
                         own_id.clone(),
                         EdgeKind::Optional,
@@ -569,8 +567,7 @@ fn resolve_inner(discovery: &Discovery, target: Option<&TargetEnv>) -> Resolutio
         for id in &manifest.dependencies.load_after {
             if let Some(&target) = by_id.get(id.as_str()) {
                 if work[target].state == AddonState::Active {
-                    add_edge(
-                        &mut edges,
+                    edges.add(
                         id.clone(),
                         own_id.clone(),
                         EdgeKind::LoadAfter,
@@ -581,8 +578,7 @@ fn resolve_inner(discovery: &Discovery, target: Option<&TargetEnv>) -> Resolutio
         for id in &manifest.dependencies.load_before {
             if let Some(&target) = by_id.get(id.as_str()) {
                 if work[target].state == AddonState::Active {
-                    add_edge(
-                        &mut edges,
+                    edges.add(
                         own_id.clone(),
                         id.clone(),
                         EdgeKind::LoadBefore,
@@ -591,6 +587,7 @@ fn resolve_inner(discovery: &Discovery, target: Option<&TargetEnv>) -> Resolutio
             }
         }
     }
+    let mut edges = edges.into_edges();
     conflicts.sort_by(|x, y| {
         (x.a.as_str(), x.b.as_str())
             .cmp(&(y.a.as_str(), y.b.as_str()))
@@ -602,10 +599,11 @@ fn resolve_inner(discovery: &Discovery, target: Option<&TargetEnv>) -> Resolutio
     // Order active addons: required deps first, then soft edges, priority and
     // discovery order; soft cycles are broken deterministically.
     let rank_order = order_active(discovery, &work, &active, &edges, &mut diagnostics);
-    let mut rank_of: BTreeMap<usize, u16> = BTreeMap::new();
+    // Rank by candidate index (`None` when not active): O(N) instead of a map.
+    let mut rank_of: Vec<Option<u16>> = vec![None; n];
     let mut active_order: Vec<AddonId> = Vec::new();
     for (rank, &idx) in rank_order.iter().enumerate() {
-        rank_of.insert(idx, rank as u16);
+        rank_of[idx] = Some(rank as u16);
         active_order.push(
             discovery.candidates[idx]
                 .id
@@ -614,13 +612,15 @@ fn resolve_inner(discovery: &Discovery, target: Option<&TargetEnv>) -> Resolutio
         );
     }
 
-    // Applied profile rules (slots/pack) among active addons.
+    // Applied profile rules (slots/pack) among active addons: `by_id` holds
+    // the single live candidate per id, so one lookup replaces the old scan of
+    // the whole active list.
     let mut applied_slots: BTreeMap<String, String> = BTreeMap::new();
     if let Some(profile) = &discovery.profile {
         for (slot, provider) in &profile.slots {
-            let is_active = active.iter().any(|&idx| {
-                discovery.candidates[idx].id.as_ref().is_some_and(|id| id.as_str() == provider)
-            });
+            let is_active = by_id
+                .get(provider.as_str())
+                .is_some_and(|&idx| work[idx].state == AddonState::Active);
             if is_active {
                 applied_slots.insert(slot.clone(), provider.clone());
             }
@@ -631,9 +631,9 @@ fn resolve_inner(discovery: &Discovery, target: Option<&TargetEnv>) -> Resolutio
         if let Some(pack_raw) = &profile.pack {
             let pack_id = AddonId::parse(pack_raw).ok();
             let active_pack = pack_id.filter(|id| {
-                active.iter().any(|&idx| {
-                    discovery.candidates[idx].id.as_ref().is_some_and(|c| c == id)
-                })
+                by_id
+                    .get(id.as_str())
+                    .is_some_and(|&idx| work[idx].state == AddonState::Active)
             });
             match active_pack {
                 Some(id) => pack = Some(id),
@@ -667,7 +667,7 @@ fn resolve_inner(discovery: &Discovery, target: Option<&TargetEnv>) -> Resolutio
                 dir: candidate.dir.clone(),
                 state: work[i].state,
                 reason: work[i].reason.clone(),
-                rank: rank_of.get(&i).copied(),
+                rank: rank_of[i],
                 priority: effective_priority,
                 enabled: candidate.enabled,
                 trust: candidate.trust,
