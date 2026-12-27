@@ -47,6 +47,8 @@
 
 #![allow(dead_code)] // the barrier API is exercised by the tests and wired incrementally
 
+mod mailbox;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
