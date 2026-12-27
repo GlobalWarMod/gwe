@@ -175,6 +175,7 @@ def run(args):
                     "contact_search": env.get("GWE_MT_CONTACTS", "auto"),
                     "contact_projection": env.get("GWE_MT_PROJECTION", "auto"),
                     "combat_moves": env.get("GWE_MT_COMBAT_MOVES", "serial"),
+                    "body_writes": env.get("GWE_MT_BODY_WRITES", "changed"),
                     "host": platform.platform(), "cpu": platform.processor(), "logical": os.cpu_count(),
                     "conditions": args.conditions, "start_unix": time.time(), "status": "incomplete"}
         write(folder / "manifest.json", manifest)

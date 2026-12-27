@@ -340,6 +340,25 @@ struct MoveComputation {
     log: CollisionLog,
 }
 
+struct BatchMove {
+    result: MoveComputation,
+    #[cfg(feature = "parallel")]
+    target: Option<RigidBodyHandle>,
+}
+
+// Rapier 0.36.1 marks a body as modified even on get_mut. Only elide
+// set_next_kinematic_translation when it cannot wake the body and cannot
+// overwrite a pending target, including a change in the sign of zero.
+#[cfg(feature = "parallel")]
+fn unchanged_translation(bodies: &RigidBodySet, handle: RigidBodyHandle, pos: Vector) -> bool {
+    let Some(body) = bodies.get(handle) else {
+        return false;
+    };
+    body.translation() == pos
+        && body.next_position().translation.to_array().map(f32::to_bits)
+            == pos.to_array().map(f32::to_bits)
+}
+
 /// Limiting result of the horizontal ray fan of [`ControllerMode::Fast`].
 #[derive(Debug, Clone, Copy)]
 struct FanHit {
@@ -1251,7 +1270,9 @@ pub struct RapierPhysicsWorld {
     characters: Vec<Option<CharacterEntry>>,
     collider_character: HashMap<ColliderHandle, CharacterId>,
     /// Reusable batch scratch: per-request resolved move, rewritten for `[..n]` on every call.
-    batch_computed: Vec<Option<MoveComputation>>,
+    batch_computed: Vec<Option<BatchMove>>,
+    #[cfg(feature = "parallel")]
+    filter_body_writes: bool,
     /// Per-character epoch stamps for the O(1) duplicate check of a batch.
     batch_seen: Vec<u32>,
     batch_epoch: u32,
@@ -1300,6 +1321,15 @@ impl RapierPhysicsWorld {
             characters: Vec::new(),
             collider_character: HashMap::new(),
             batch_computed: Vec::new(),
+            #[cfg(feature = "parallel")]
+            filter_body_writes: match std::env::var("GWE_MT_BODY_WRITES").as_deref() {
+                Ok("changed") | Err(std::env::VarError::NotPresent) => true,
+                Ok("all") => false,
+                _ => {
+                    eprintln!("Invalid GWE_MT_BODY_WRITES (changed, all), using all");
+                    false
+                }
+            },
             batch_seen: Vec::new(),
             batch_epoch: 0,
             #[cfg(feature = "parallel")]
@@ -1699,7 +1729,7 @@ impl RapierPhysicsWorld {
                     else {
                         return;
                     };
-                    entry.apply(move_computed);
+                    entry.apply(&move_computed.result);
                 },
             );
         drop(entries);
@@ -1709,11 +1739,9 @@ impl RapierPhysicsWorld {
         // outcome vector in the same loop keeps `moves` and `outcomes` to one sequential
         // stream each.
         let mut outcomes = Vec::with_capacity(n);
+        let mut writes = 0usize;
         for (i, req) in requests.iter().enumerate() {
-            let Some(entry) = characters
-                .get(req.character.0 as usize)
-                .and_then(|slot| slot.as_ref())
-            else {
+            let Some(computed) = &moves[i] else {
                 outcomes.push(CharacterMoveOutcome::failed(
                     req.character,
                     Vec3::ZERO,
@@ -1721,14 +1749,13 @@ impl RapierPhysicsWorld {
                 ));
                 continue;
             };
-            if let Some(rb) = bodies.get_mut(entry.body) {
-                rb.set_next_kinematic_translation(entry.position);
+            if let Some(rb) = computed.target.and_then(|handle| bodies.get_mut(handle)) {
+                rb.set_next_kinematic_translation(computed.result.position);
+                writes += 1;
             }
-            let move_computed = moves[i]
-                .as_ref()
-                .expect("entry present implies a computed move");
-            outcomes.push(applied_outcome(req, move_computed, dt));
+            outcomes.push(applied_outcome(req, &computed.result, dt));
         }
+        gwe_profiler::plot("phys/batch/body_writes", writes as f64);
         outcomes
     }
 }
@@ -2240,6 +2267,10 @@ impl PhysicsWorld for RapierPhysicsWorld {
         if self.batch_computed.len() < n {
             self.batch_computed.resize_with(n, || None);
         }
+        #[cfg(feature = "parallel")]
+        let parallel_apply = n >= BATCH_APPLY_PARALLEL_THRESHOLD && rayon::current_num_threads() > 1;
+        #[cfg(feature = "parallel")]
+        let filter = parallel_apply && self.filter_body_writes;
         {
             let ctx = MoveCtx {
                 broad_phase: &self.broad_phase,
@@ -2253,18 +2284,33 @@ impl PhysicsWorld for RapierPhysicsWorld {
             };
             let characters = &self.characters;
             let computed = &mut self.batch_computed[..n];
-            let compute = |slot: &mut Option<MoveComputation>, req: &CharacterMoveRequest| {
+            let compute = |slot: &mut Option<BatchMove>, req: &CharacterMoveRequest| {
                 *slot = characters
                     .get(req.character.0 as usize)
                     .and_then(|entry| entry.as_ref())
                     .map(|entry| {
-                        ctx.compute_move(
+                        let result = ctx.compute_move(
                             &entry.setup(),
                             entry.state(),
                             to_vec(req.desired_velocity),
                             dt,
                             false,
-                        )
+                        );
+                        // The immutable query snapshot stays valid until all workers
+                        // have joined. Each live request owns a distinct body.
+                        #[cfg(feature = "parallel")]
+                        let target = if filter
+                            && unchanged_translation(ctx.bodies, entry.body, result.position)
+                        {
+                            None
+                        } else {
+                            Some(entry.body)
+                        };
+                        BatchMove {
+                            result,
+                            #[cfg(feature = "parallel")]
+                            target,
+                        }
                     });
             };
             #[cfg(feature = "parallel")]
@@ -2295,7 +2341,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         // instead of detaching it and copying it back. `outcomes` keeps the request order
         // in both paths.
         #[cfg(feature = "parallel")]
-        if n >= BATCH_APPLY_PARALLEL_THRESHOLD && rayon::current_num_threads() > 1 {
+        if parallel_apply {
             return Ok(self.apply_moves_parallel(requests, dt));
         }
 
@@ -2321,11 +2367,11 @@ impl PhysicsWorld for RapierPhysicsWorld {
             let computed = batch_computed[i]
                 .as_ref()
                 .expect("entry present implies a computed move");
-            entry.apply(computed);
+            entry.apply(&computed.result);
             if let Some(rb) = bodies.get_mut(entry.body) {
                 rb.set_next_kinematic_translation(entry.position);
             }
-            outcomes.push(applied_outcome(req, computed, dt));
+            outcomes.push(applied_outcome(req, &computed.result, dt));
         }
         Ok(outcomes)
     }
@@ -2415,3 +2461,6 @@ impl PhysicsWorld for RapierPhysicsWorld {
         }
     }
 }
+
+#[cfg(all(test, feature = "parallel"))]
+mod batch_writes;
