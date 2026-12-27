@@ -182,3 +182,83 @@ fn every_canonical_shader_compiles_to_spirv() {
         }
     }
 }
+
+#[test]
+fn entry_point_metadata_is_cached_and_repaired() {
+    use gwe_rhi::{ShaderEntryPoint, ShaderStage};
+    let dir = temp_cache("entrypoints");
+    let adapter = "test-adapter|Vulkan";
+    let (_, eps1, hit1) =
+        load_or_compile_spirv_with_entry_points(&dir, "probe.wgsl", false, &[], SAMPLE, adapter)
+            .unwrap();
+    assert!(!hit1);
+    assert_eq!(
+        eps1,
+        vec![ShaderEntryPoint {
+            name: "fs_main".to_string(),
+            stage: ShaderStage::Fragment,
+            workgroup_size: [1, 1, 1],
+        }]
+    );
+    // Warm run: metadata is read from the entry, same values.
+    let (_, eps2, hit2) =
+        load_or_compile_spirv_with_entry_points(&dir, "probe.wgsl", false, &[], SAMPLE, adapter)
+            .unwrap();
+    assert!(hit2);
+    assert_eq!(eps2, eps1);
+
+    const SAMPLE_COMPUTE: &str = "@compute @workgroup_size(8, 4, 2)\n\
+fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {}\n";
+    let (_, eps_c, hit_c) = load_or_compile_spirv_with_entry_points(
+        &dir,
+        "compute.wgsl",
+        false,
+        &[],
+        SAMPLE_COMPUTE,
+        adapter,
+    )
+    .unwrap();
+    assert!(!hit_c);
+    assert_eq!(
+        eps_c,
+        vec![ShaderEntryPoint {
+            name: "cs_main".to_string(),
+            stage: ShaderStage::Compute,
+            workgroup_size: [8, 4, 2],
+        }]
+    );
+    let (_, eps_c2, hit_c2) = load_or_compile_spirv_with_entry_points(
+        &dir,
+        "compute.wgsl",
+        false,
+        &[],
+        SAMPLE_COMPUTE,
+        adapter,
+    )
+    .unwrap();
+    assert!(hit_c2);
+    assert_eq!(eps_c2, eps_c);
+
+    // Corrupt / missing entry point metadata: the entry is stale and rebuilt.
+    let key = cache_key("probe.wgsl", false, &[], SAMPLE, adapter);
+    let meta_path = dir.join(format!("probe-{key}.json"));
+    let meta = std::fs::read_to_string(&meta_path).unwrap();
+    assert!(
+        meta.contains("\"entry_points\":\"fs_main:fragment:1,1,1\""),
+        "{meta}"
+    );
+    std::fs::write(
+        &meta_path,
+        meta.replace(
+            "\"entry_points\":\"fs_main:fragment:1,1,1\"",
+            "\"entry_points\":\"garbage\"",
+        ),
+    )
+    .unwrap();
+    let (_, eps3, hit3) =
+        load_or_compile_spirv_with_entry_points(&dir, "probe.wgsl", false, &[], SAMPLE, adapter)
+            .unwrap();
+    assert!(!hit3, "corrupt entry point metadata must rebuild");
+    assert_eq!(eps3, eps1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -332,3 +332,93 @@ fn cache_clear_wipes_the_cache_directory_and_sync_respects_options() {
     assert_eq!(off.pipeline_cache_path(), None);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn entry_points_and_workgroup_size_come_from_the_parsed_module() {
+    use gwe_rhi::ShaderStage;
+    let src = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    var p = array<vec2<f32>, 3>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    return vec4<f32>(p[i], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+
+@compute @workgroup_size(8, 4, 2)
+fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {}
+"#;
+    let eps = parse_entry_points("probe.wgsl", src).unwrap();
+    assert_eq!(eps.len(), 3, "{eps:?}");
+    assert_eq!(eps[0].name, "vs_main");
+    assert_eq!(eps[0].stage, ShaderStage::Vertex);
+    assert_eq!(eps[0].workgroup_size, [1, 1, 1]);
+    assert_eq!(eps[1].name, "fs_main");
+    assert_eq!(eps[1].stage, ShaderStage::Fragment);
+    assert_eq!(eps[1].workgroup_size, [1, 1, 1]);
+    assert_eq!(eps[2].name, "cs_main");
+    assert_eq!(eps[2].stage, ShaderStage::Compute);
+    assert_eq!(eps[2].workgroup_size, [8, 4, 2]);
+
+    // A plain function without a stage attribute is not an entry point; a
+    // module without entry points is refused with the file name.
+    let err = parse_entry_points("helper_only.wgsl", "fn helper() -> f32 { return 1.0; }\n")
+        .unwrap_err();
+    assert!(err.contains("helper_only.wgsl"), "err: {err}");
+    assert!(err.contains("no entry points"), "err: {err}");
+
+    // Parse errors carry the file name and the parse stage.
+    let err = parse_entry_points("broken.wgsl", "@vertex fn vs_main( ->").unwrap_err();
+    assert!(err.contains("broken.wgsl"), "err: {err}");
+    assert!(err.contains("parse"), "err: {err}");
+}
+
+#[test]
+fn canonical_shaders_expose_parsed_entry_points() {
+    use gwe_rhi::ShaderStage;
+    let r = ShaderResolver::new(None, &ShaderFileOptions::default()).unwrap();
+    let files = [
+        ("scene.wgsl", true, VARS_SHADOW_1),
+        ("scene.wgsl", false, VARS_SHADOW_1),
+        ("world.wgsl", true, VARS_SHADOW_2),
+        ("skinned_batch.wgsl", true, VARS_SHADOW_2),
+        ("shadow_alpha_skinned_batch.wgsl", false, VARS_NONE),
+        ("sky.wgsl", true, VARS_SKY),
+        ("quad.wgsl", false, VARS_NONE),
+        ("ui.wgsl", false, VARS_NONE),
+        ("water_high.wgsl", true, VARS_NONE),
+        ("water_depth_copy.wgsl", false, VARS_NONE),
+        ("lighting.wgsl", true, VARS_SHADOW_1),
+    ];
+    for (file, hdr, vars) in files {
+        let src = r.load(file, hdr, vars).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let eps = parse_entry_points(file, &src).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert!(!eps.is_empty(), "{file}: no entry points");
+        assert!(
+            eps.iter().any(|ep| ep.stage == ShaderStage::Vertex)
+                && eps.iter().any(|ep| ep.stage == ShaderStage::Fragment),
+            "{file}: expected vertex and fragment entry points, got {eps:?}"
+        );
+        assert!(
+            eps.iter().all(|ep| ep.workgroup_size == [1, 1, 1]),
+            "{file}: graphics entry points must keep [1, 1, 1], got {eps:?}"
+        );
+    }
+    // The renderer refers to these entry point names; they must exist in the
+    // parsed module (not guessed by string search).
+    let src = r.load("scene.wgsl", true, VARS_SHADOW_1).unwrap();
+    let names: Vec<String> = parse_entry_points("scene.wgsl", &src)
+        .unwrap()
+        .into_iter()
+        .map(|ep| ep.name)
+        .collect();
+    assert!(names.contains(&"vs_main".to_string()), "{names:?}");
+    assert!(names.contains(&"fs_main".to_string()), "{names:?}");
+}

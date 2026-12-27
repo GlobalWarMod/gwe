@@ -40,8 +40,48 @@ impl fmt::Display for RhiError {
         }
     }
 }
-
 impl std::error::Error for RhiError {}
+
+
+/// Stage of shader preparation a failure belongs to (diagnostics).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderErrorStage {
+    /// Reading, preprocessing or parsing the shader source.
+    Parse,
+    /// Creating the backend shader module (SPIR-V or WGSL).
+    Module,
+    /// Creating a pipeline from shader module(s).
+    Pipeline,
+}
+
+impl ShaderErrorStage {
+    /// Lowercase stage token used in error messages.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Parse => "parse",
+            Self::Module => "module",
+            Self::Pipeline => "pipeline",
+        }
+    }
+}
+
+impl RhiError {
+    /// Shader failure carrying the stage, shader file name, backend and
+    /// adapter name (when the adapter info is known).
+    pub fn shader(
+        stage: ShaderErrorStage,
+        file: &str,
+        info: &AdapterInfo,
+        detail: impl fmt::Display,
+    ) -> RhiError {
+        RhiError::Backend(format!(
+            "shader `{file}` failed at {} stage on backend {} (adapter `{}`): {detail}",
+            stage.as_str(),
+            info.backend,
+            info.name
+        ))
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Opaque resource handles
@@ -797,22 +837,45 @@ pub struct TextureMipData<'a> {
     pub data: &'a [u8],
 }
 
+/// Pipeline stage of a shader entry point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderStage {
+    Vertex,
+    Fragment,
+    Compute,
+}
+
+/// Entry point metadata of a shader module: name, stage and compute workgroup
+/// size (`[1, 1, 1]` for vertex and fragment entry points).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderEntryPoint {
+    pub name: String,
+    pub stage: ShaderStage,
+    pub workgroup_size: [u32; 3],
+}
+
 #[derive(Clone, Debug)]
 pub enum ShaderSource {
     /// WGSL source text.
     Wgsl(String),
     /// Precompiled SPIR-V module (4-byte words, little endian on disk) with
-    /// the entry point names it exports. Backends that support raw SPIR-V
-    /// input (Vulkan passthrough) feed it to the driver without re-parsing
-    /// WGSL; other backends may reject it.
+    /// the entry point metadata it exports (name, stage, compute workgroup
+    /// size). Backends that support raw SPIR-V input (Vulkan passthrough)
+    /// feed it to the driver without re-parsing WGSL; other backends may
+    /// reject it.
     SpirV {
         words: Vec<u32>,
-        entry_points: Vec<String>,
+        entry_points: Vec<ShaderEntryPoint>,
+        /// Original preprocessed WGSL text, kept so a backend can retry once
+        /// with it when the precompiled SPIR-V module or a pipeline built
+        /// from it is rejected by the device.
+        fallback_wgsl: Option<String>,
     },
 }
 
 #[derive(Clone, Debug)]
 pub struct ShaderDesc {
+    /// Shader file name or stable label; included in error diagnostics.
     pub label: String,
     pub source: ShaderSource,
 }

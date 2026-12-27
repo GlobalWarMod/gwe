@@ -2112,7 +2112,7 @@ impl Renderer {
             source: shader_source(device.as_ref(), "world.wgsl", hdr, VARS_SHADOW_2)?,
         })?;
         let skin_batch_shader = device.create_shader(&ShaderDesc {
-            label: "skinned-batch.wgsl".to_string(),
+            label: "skinned_batch.wgsl".to_string(),
             source: shader_source(device.as_ref(), "skinned_batch.wgsl", hdr, VARS_SHADOW_2)?,
         })?;
         let ui_shader = device.create_shader(&ShaderDesc {
@@ -2124,23 +2124,23 @@ impl Renderer {
             source: shader_source(device.as_ref(), "shadow.wgsl", false, VARS_NONE)?,
         })?;
         let shadow_alpha_shader = device.create_shader(&ShaderDesc {
-            label: "shadow-alpha.wgsl".to_string(),
+            label: "shadow_alpha.wgsl".to_string(),
             source: shader_source(device.as_ref(), "shadow_alpha.wgsl", false, VARS_NONE)?,
         })?;
         let shadow_skin_shader = device.create_shader(&ShaderDesc {
-            label: "shadow-skinned.wgsl".to_string(),
+            label: "shadow_skinned.wgsl".to_string(),
             source: shader_source(device.as_ref(), "shadow_skinned.wgsl", false, VARS_NONE)?,
         })?;
         let shadow_skin_batch_shader = device.create_shader(&ShaderDesc {
-            label: "shadow-skinned-batch.wgsl".to_string(),
+            label: "shadow_skinned_batch.wgsl".to_string(),
             source: shader_source(device.as_ref(), "shadow_skinned_batch.wgsl", false, VARS_NONE)?,
         })?;
         let shadow_skin_alpha_shader = device.create_shader(&ShaderDesc {
-            label: "shadow-alpha-skinned.wgsl".to_string(),
+            label: "shadow_alpha_skinned.wgsl".to_string(),
             source: shader_source(device.as_ref(), "shadow_alpha_skinned.wgsl", false, VARS_NONE)?,
         })?;
         let shadow_skin_batch_alpha_shader = device.create_shader(&ShaderDesc {
-            label: "shadow-alpha-skinned-batch.wgsl".to_string(),
+            label: "shadow_alpha_skinned_batch.wgsl".to_string(),
             source: shader_source(
                 device.as_ref(),
                 "shadow_alpha_skinned_batch.wgsl",
@@ -2153,7 +2153,7 @@ impl Renderer {
             source: shader_source(device.as_ref(), "sky.wgsl", hdr, VARS_SKY)?,
         })?;
         let water_shader = device.create_shader(&ShaderDesc {
-            label: "water.wgsl".to_string(),
+            label: "water_xray.wgsl".to_string(),
             source: shader_source(device.as_ref(), "water_xray.wgsl", hdr, VARS_NONE)?,
         })?;
         let rain_shader = device.create_shader(&ShaderDesc {
@@ -2169,7 +2169,7 @@ impl Renderer {
             source: shader_source(device.as_ref(), "bullet_fx.wgsl", false, VARS_NONE)?,
         })?;
         let tonemap_quad_shader = device.create_shader(&ShaderDesc {
-            label: "tonemap-quad.wgsl".to_string(),
+            label: "tonemap_quad.wgsl".to_string(),
             source: shader_source(device.as_ref(), "tonemap_quad.wgsl", false, VARS_NONE)?,
         })?;
 
@@ -5918,11 +5918,11 @@ impl Renderer {
         };
         // --- shaders -------------------------------------------------------
         let water_shader = device.create_shader(&ShaderDesc {
-            label: "water-high.wgsl".to_string(),
+            label: "water_high.wgsl".to_string(),
             source: shader_source(device.as_ref(), "water_high.wgsl", self.hdr, VARS_NONE)?,
         })?;
         let depth_shader = device.create_shader(&ShaderDesc {
-            label: "water-depth-copy.wgsl".to_string(),
+            label: "water_depth_copy.wgsl".to_string(),
             source: shader_source(device.as_ref(), "water_depth_copy.wgsl", false, VARS_NONE)?,
         })?;
         // --- group 3 layout (same 5 slots + the depth copy) ----------------
@@ -7030,19 +7030,19 @@ impl Renderer {
         let device = self.device.clone();
         // --- shaders -------------------------------------------------------
         let world_shader = device.create_shader(&ShaderDesc {
-            label: "world-gbuffer.wgsl".to_string(),
+            label: "world_gbuffer.wgsl".to_string(),
             source: shader_source(device.as_ref(), "world_gbuffer.wgsl", false, VARS_NONE)?,
         })?;
         let scene_shader = device.create_shader(&ShaderDesc {
-            label: "scene-gbuffer.wgsl".to_string(),
+            label: "scene_gbuffer.wgsl".to_string(),
             source: shader_source(device.as_ref(), "scene_gbuffer.wgsl", false, VARS_NONE)?,
         })?;
         let skin_shader = device.create_shader(&ShaderDesc {
-            label: "skinned-gbuffer.wgsl".to_string(),
+            label: "skinned_gbuffer.wgsl".to_string(),
             source: shader_source(device.as_ref(), "skinned_gbuffer.wgsl", false, VARS_NONE)?,
         })?;
         let skin_batch_shader = device.create_shader(&ShaderDesc {
-            label: "skinned-batch-gbuffer.wgsl".to_string(),
+            label: "skinned_batch_gbuffer.wgsl".to_string(),
             source: shader_source(device.as_ref(), "skinned_batch_gbuffer.wgsl", false, VARS_NONE)?,
         })?;
         let lighting_shader = device.create_shader(&ShaderDesc {

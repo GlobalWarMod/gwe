@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use gwe_rhi::{Device, RhiError, ShaderSource};
+use gwe_rhi::{Device, RhiError, ShaderEntryPoint, ShaderErrorStage, ShaderSource};
 
 use crate::shader_cache;
 
@@ -572,24 +572,25 @@ pub fn pipeline_cache_enabled() -> bool {
     active_resolver().pipeline_cache_enabled()
 }
 
-/// Entry point names declared by a shader module (vertex / fragment).
-fn entry_points(src: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for candidate in ["vs_main", "fs_main"] {
-        if src.contains(&format!("fn {candidate}(")) {
-            names.push(candidate.to_string());
-        }
-    }
-    if names.is_empty() {
-        names.push("vs_main".to_string());
-        names.push("fs_main".to_string());
-    }
-    names
+/// Entry points (name, stage, compute workgroup size) of a parsed WGSL
+/// module, taken from naga's representation rather than from source text.
+pub fn entry_points_from_module(module: &naga::Module) -> Result<Vec<ShaderEntryPoint>, String> {
+    shader_cache::entry_points_from_module(module)
+}
+
+/// Parses `src` with naga and returns its entry points. Errors (with the
+/// shader file name) when the source cannot be parsed or declares no entry
+/// points.
+pub fn parse_entry_points(file: &str, src: &str) -> Result<Vec<ShaderEntryPoint>, String> {
+    shader_cache::parse_wgsl_entry_points(file, src)
 }
 
 /// Loads + preprocesses `file` and returns the RHI shader source to pass to
 /// `Device::create_shader`: precompiled SPIR-V when the cache is enabled
-/// (and compilation succeeded), plain WGSL otherwise.
+/// (and compilation succeeded), plain WGSL otherwise. Entry points and their
+/// compute workgroup sizes come from the parsed module; the SPIR-V variant
+/// also carries the WGSL text for a one-shot backend retry. Failures report
+/// the stage, shader file name, backend and adapter.
 pub fn shader_source(
     device: &dyn Device,
     file: &str,
@@ -597,35 +598,55 @@ pub fn shader_source(
     vars: &[(&str, &str)],
 ) -> Result<ShaderSource, RhiError> {
     let resolver = active_resolver();
+    let info = device.adapter_info();
     let src = resolver
         .load(file, hdr, vars)
-        .map_err(|e| RhiError::Backend(e))?;
+        .map_err(|e| RhiError::shader(ShaderErrorStage::Parse, file, &info, e))?;
     if resolver.cache_enabled() {
         if let Some(cache_dir) = resolver.cache_dir() {
-            let info = device.adapter_info();
             // Our Vulkan SPIR-V contains PointSize, which wgpu's HLSL
             // writer rejects on DX12. Feed the original WGSL to that adapter.
             if info.backend.eq_ignore_ascii_case("dx12") {
                 return Ok(ShaderSource::Wgsl(src));
             }
             let adapter = shader_cache::adapter_key(&info);
-            match shader_cache::load_or_compile_spirv(cache_dir, file, hdr, vars, &src, &adapter)
-            {
-                Ok((words, hit)) => {
+            match shader_cache::load_or_compile_spirv_with_entry_points(
+                cache_dir, file, hdr, vars, &src, &adapter,
+            ) {
+                Ok((words, entry_points, hit)) => {
                     shader_cache::record_lookup(hit, (words.len() * 4) as u64);
                     log::debug!(
-                        "shaders: {file} ({}) {}",
+                        "shaders: {file} ({}) {} ({} entry point(s): {})",
                         if hdr { "hdr" } else { "legacy" },
-                        if hit { "cache hit" } else { "compiled" }
+                        if hit { "cache hit" } else { "compiled" },
+                        entry_points.len(),
+                        entry_points
+                            .iter()
+                            .map(|ep| ep.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     );
                     return Ok(ShaderSource::SpirV {
-                        entry_points: entry_points(&src),
                         words,
+                        entry_points,
+                        fallback_wgsl: Some(src),
                     });
                 }
                 Err(e) => {
+                    // Unparseable WGSL is a parse-stage failure with no
+                    // useful fallback: report it here with stage/file/GPU.
+                    if let Err(parse_err) = parse_entry_points(file, &src) {
+                        return Err(RhiError::shader(
+                            ShaderErrorStage::Parse,
+                            file,
+                            &info,
+                            parse_err,
+                        ));
+                    }
                     log::warn!(
-                        "shaders: SPIR-V cache path failed for {file} ({e}); using WGSL input"
+                        "shaders: SPIR-V cache path failed for {file} on backend {} (adapter `{}`): {e}; using WGSL input",
+                        info.backend,
+                        info.name
                     );
                 }
             }
