@@ -16,7 +16,34 @@
 //! `emit` without subscribers is a fast path (atomic counter check, no
 //! allocation of the subscriber list). Nested emits are allowed up to
 //! [`MAX_EMIT_DEPTH`] levels; deeper nesting returns
-//! [`EventError::RecursionLimit`].
+//!
+//! # Queue classes (plan 80A contract)
+//!
+//! [`EventBus`] is not a queue: `emit_named` / `emit_typed` call the listeners
+//! synchronously on the emitting thread. The delivery class table of plan 80
+//! §7 still applies to the events it carries, and the bus fixes three
+//! properties of the delivery (80A records them, behaviour unchanged):
+//!
+//! | class | when full | restore |
+//! |---|---|---|
+//! | mandatory fact, confirmed command | reserve space before the action, refuse the command without room | recorded result / transition id, de-duplicated |
+//! | last value wins | coalesce by key + generation, count the replacements | snapshot of the current value |
+//! | control front, ownership change | check the context, keep releases, drop only pending actions of the old context | resync the physical state |
+//! | frame effect | bounded age, evict by significance | never replay an old sound/effect |
+//! | service (completion, unsubscribe, close) | own reserve, guaranteed exit without waiting on the same thread | check token and revision |
+//!
+//! * The listener list is **cloned under the read lock before the loop**
+//!   (`emit_named` / `emit_typed`), so a subscription removed by a listener
+//!   still receives the emit in flight: the snapshot is the delivery set
+//!   (B2/B4 — the clone and the sort happen on every emit).
+//! * A `once` subscription is detached by `remove_once` **after** the loop
+//!   (B1): a nested emit inside the handler still sees it, so `once` can fire
+//!   twice; a cancelled chain leaves it registered for the next emit.
+//! * The last `Arc` of a listener can drop inside the loop (when the snapshot
+//!   is the last owner); a panicking `Drop` there escapes the `catch_unwind`
+//!   around the handler body and aborts the remaining listeners (B2).
+//! * [`EventFlags::CRITICAL`] / [`EventFlags::BATCH`] are declared on the
+//!   schema only — the delivery path does not read them yet (B3).
 
 use std::any::{Any, TypeId};
 use std::cell::Cell;

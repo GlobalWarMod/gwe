@@ -1,4 +1,34 @@
 //! `ScriptEngine` / `ScriptHost` traits: the object-safe boundary the engine uses.
+//!
+//! # Queue classes (plan 80A contract)
+//!
+//! Every queue that carries work between the world and a script VM belongs to
+//! exactly one delivery class (plan 80 §7); the class fixes what happens when
+//! the queue is full and what a snapshot has to restore:
+//!
+//! | class | when full | restore |
+//! |---|---|---|
+//! | mandatory fact, confirmed command | reserve space before the action, refuse the command without room | recorded result / transition id, de-duplicated |
+//! | last value wins | coalesce by key + generation, count the replacements | snapshot of the current value |
+//! | control front, ownership change | check the context, keep releases, drop only pending actions of the old context | resync the physical state |
+//! | frame effect | bounded age, evict by significance | never replay an old sound/effect |
+//! | service (completion, unsubscribe, close) | own reserve, guaranteed exit without waiting on the same thread | check token and revision |
+//!
+//! Mapping of this boundary (80A, behaviour unchanged):
+//!
+//! * [`ScriptHost::emit`] — one MPSC input of the VM, non-blocking; the
+//!   queued [`EventBatch`] records are **service** work carrying facts and
+//!   frame effects in arrival order. There is no cap on the input and no
+//!   reject counter (L4).
+//! * [`ScriptHost::drain_events`] with [`DrainBudget`] — a quota of the
+//!   *call*, not of the queue: events over `max_events` stay queued and
+//!   `budget_exhausted` reports it, `skipped` counts the records no handler
+//!   subscribed to (the one explicit drop), `failed` counts handler errors.
+//! * The documented promise of `emit` — "delivered on the next
+//!   `drain_events` call" — does not hold under a limited budget and when
+//!   the VM keeps generating work (L1); `has_pending_events` drains the
+//!   channel to answer (L1/L4).
+//! * [`DrainStats`] has no per-reason reject counters yet; 80C adds them.
 
 use std::path::Path;
 use std::sync::Arc;

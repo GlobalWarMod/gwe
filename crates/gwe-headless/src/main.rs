@@ -1699,10 +1699,11 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         );
         let kinds = lua.named_by_kind;
         println!(
-            "lua-named: queued {} delivered(handler calls) {} throttled {} | hit {} actor_damaged {} death {} hear {} squad_alert {} trade_started {} scheme_switched {}",
+            "lua-named: queued {} delivered(handler calls) {} throttled {} scheme_dropped {} | hit {} actor_damaged {} death {} hear {} squad_alert {} trade_started {} scheme_switched {}",
             lua.named_events,
             lua.named_delivered,
             lua.named_throttled,
+            lua.scheme_events_dropped,
             kinds[0],
             kinds[1],
             kinds[2],
