@@ -909,6 +909,28 @@ fn load_slot_inner(
                 "save '{slot}': Dialogs commit failed: {e}"
             );
         }
+    } else if let Some(handle) = dialogs.as_ref() {
+        // Plan 101A/S1: a save without a `Dialogs` section (written without
+        // the Lua gameplay pass) starts the loaded world from the initial
+        // dialogue state instead of keeping the previous world's facts,
+        // infos, relation and faction.
+        handle.reset_state();
+        log::debug!(
+            target: "gwe_save",
+            "save '{slot}': section '{SECTION_DIALOGS}' is missing; dialogue state reset to the initial state"
+        );
+    }
+    if let Some(handle) = equipment.as_ref() {
+        if find_sec!(SECTION_EQUIPMENT).is_none() {
+            // Plan 101A/S1: same initial-state rule for the equipment of a
+            // save without an `Equipment` section (nothing equipped / no
+            // installed upgrades; the previous world's gear must not remain).
+            handle.reset_state();
+            log::debug!(
+                target: "gwe_save",
+                "save '{slot}': section '{SECTION_EQUIPMENT}' is missing; equipment state reset to the initial state"
+            );
+        }
     }
     if let (Some(cull), Some(items)) = (targets.cull.as_deref_mut(), targets.items.as_deref()) {
         cull.clear_hidden_visuals();

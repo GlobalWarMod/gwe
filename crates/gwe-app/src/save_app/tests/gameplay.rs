@@ -142,7 +142,11 @@ fn items_state_roundtrip_pickups_and_validation() {
     app.encode_state(&mut w);
     let bytes = w.into_vec();
     let registry2 = gwe_items::ItemRegistry::load(std::path::Path::new(r"Z:\no\such\root"));
-    let mut app2 = crate::items_app::ItemsApp::from_parts(registry2, Vec::new(), &[]);
+    let mut app2 = crate::items_app::ItemsApp::from_parts(
+        registry2,
+        Vec::new(),
+        &[(10, 100), (10, 101)],
+    );
     app2.decode_state(&mut Reader::new(&bytes)).expect("items");
     assert_eq!(app2.total(), app.total());
     assert_eq!(app2.taken(), 1);

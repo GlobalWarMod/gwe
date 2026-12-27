@@ -175,6 +175,13 @@ impl BitSet {
             None => false,
         }
     }
+    /// Clears bit `index` (no-op out of range).
+    #[inline]
+    pub(crate) fn clear_bit(&mut self, index: usize) {
+        if let Some(w) = self.words.get_mut(index >> 6) {
+            *w &= !(1u64 << (index & 63));
+        }
+    }
 }
 
 #[cfg(test)]

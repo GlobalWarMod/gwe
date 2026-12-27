@@ -936,3 +936,44 @@ fn standalone_pause_preserves_queued_fire_reload_and_auto_cadence() {
     assert_eq!(app.shots_fired(), 2);
     assert_eq!(fx.flashes.len(), 2);
 }
+
+/// Plan 101A/S3: a fire press queued on a zero-step frame (`--play --weapon`
+/// without `--sim` is the reported case) is a one-shot command of that world;
+/// the world reset (`begin_world`, now driven by the windowed load generation
+/// even without a simulation) drops it instead of carrying it into the
+/// restored world.
+#[test]
+fn zero_step_queued_fire_is_dropped_by_the_world_reset() {
+    let Some(registry) = load_registry() else {
+        return;
+    };
+    let mut app = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).expect("pm");
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    let aim = aim_down_range();
+    let plan = app.update(
+        0.0,
+        WeaponInput {
+            fire: true,
+            reload: false,
+        },
+        aim,
+        &physics,
+        None,
+        None,
+        &mut fx,
+        None,
+    );
+    assert_eq!(plan.steps, 0, "zero-step frame queues without firing");
+    assert_eq!(app.manager.pending_commands(), 1);
+    assert_eq!(app.shots_fired(), 0);
+    // Successful load: begin_world with the standalone clock state.
+    let tick = app.tick_counter();
+    let remainder = app.remainder();
+    app.begin_world(tick, remainder).expect("world reset");
+    assert_eq!(app.manager.pending_commands(), 0, "queued fire is dropped");
+    assert_eq!(app.ammo(), (8, 24), "ammo is carried, the shot did not fire");
+    step_frames(&mut app, &physics, &mut fx, 2, None, None);
+    assert_eq!(app.shots_fired(), 0, "the old fire press never fires in the restored world");
+    assert_eq!(app.ammo(), (8, 24));
+}

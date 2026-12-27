@@ -116,8 +116,10 @@ pub const ALIFE_SECTION_VERSION: u32 = 3;
 /// Version of the `Sim` section payload (version 2 moved the planner cursor
 /// into the `Schedule` section and versioned the payload; version 3 replaced
 /// the contract-level `CharacterState` with the controller resume state that
-/// also carries `support_y`, plan 93/S1 — older versions are rejected).
-pub const SIM_SECTION_VERSION: u32 = 3;
+/// also carries `support_y`, plan 93/S1; version 4 stores the durable slot
+/// generation per agent and treats the stored physical capsule id only as a
+/// snapshot-local key, plan 101A/E2 — older versions are rejected).
+pub const SIM_SECTION_VERSION: u32 = 4;
 /// Margin allowed when checking that a restored support height does not lie
 /// above the capsule centre it was captured for (plan 93/S1).
 const SUPPORT_ABOVE_CAPSULE_EPS: f32 = 1.0e-3;
@@ -150,9 +152,15 @@ struct AgentRecord {
     velocity: CVec3,
     goal: CVec3,
     agent_id: u64,
+    /// Durable slot generation (plan 101A/E2): part of the agent identity
+    /// `(id, generation)`, restored into the slot on load.
+    generation: u32,
     hp: f32,
     max_hp: f32,
     agent_state: AgentState,
+    /// Snapshot-local physical capsule key (unique within the snapshot, used
+    /// only to cross-check the record's own identity; never compared against
+    /// the receiving world's capsule id).
     character: u32,
     character_state: CharacterResumeState,
     point: Vec3,
@@ -525,6 +533,7 @@ impl AgentSim {
             velocity,
             goal,
             agent_id,
+            generation: self.generation,
             hp,
             max_hp,
             agent_state,
@@ -579,6 +588,7 @@ fn write_agent_record(w: &mut Writer, rec: &AgentRecord) {
     w.f32(rec.goal.y);
     w.f32(rec.goal.z);
     w.u64(rec.agent_id);
+    w.u32(rec.generation);
     w.f32(rec.hp);
     w.f32(rec.max_hp);
     w.u8(match rec.agent_state {
@@ -2267,6 +2277,7 @@ impl WorldSim {
             let velocity = read_cvec3(&mut r, "agent velocity")?;
             let goal = read_cvec3(&mut r, "agent goal")?;
             let agent_id = r.u64()?;
+            let generation = r.u32()?;
             let hp = read_finite(&mut r, "agent hp")?;
             let max_hp = read_finite(&mut r, "agent max_hp")?;
             let agent_state = match r.u8()? {
@@ -2280,13 +2291,12 @@ impl WorldSim {
                     )))
                 }
             };
+            // Plan 101A/E2: the stored physical capsule id is only a
+            // snapshot-local key; the receiving world's capsule is matched by
+            // the durable slot identity (`agent_id`) and the snapshot is
+            // rebound to that live capsule, so a fresh world of the same
+            // level (with different capsule ids) accepts the snapshot.
             let character = r.u32()?;
-            if character != self.agents[i].character.0 {
-                return Err(SnapshotError::InvalidData(format!(
-                    "agent {i} character id mismatch: snapshot {}, world {}",
-                    character, self.agents[i].character.0
-                )));
-            }
             let character_position = read_vec3(&mut r, "character position")?;
             let character_vertical_velocity = read_finite(&mut r, "character vertical velocity")?;
             let character_grounded = r.bool()?;
@@ -2495,6 +2505,7 @@ impl WorldSim {
                 velocity,
                 goal,
                 agent_id,
+                generation,
                 hp,
                 max_hp,
                 agent_state,
@@ -3096,6 +3107,8 @@ impl WorldSim {
         let max_fact_bit = gwe_goap::FACT_WORDS * 64;
         let mut seen_ids: std::collections::HashSet<u64> =
             std::collections::HashSet::with_capacity(sim.agents.len());
+        let mut seen_capsules: std::collections::HashSet<u32> =
+            std::collections::HashSet::with_capacity(sim.agents.len());
         for (i, rec) in sim.agents.iter().enumerate() {
             let agent = &self.agents[i];
             let entity = agent.entity;
@@ -3111,11 +3124,19 @@ impl WorldSim {
             if self.world.get::<Agent>(entity).is_none() {
                 return Err(format!("agent {i} has no Agent component"));
             }
-            if rec.character != agent.character.0 {
+            // Plan 101A/E2: the physical capsule id is only a snapshot-local
+            // key. It must be unique in the snapshot (the old capsule table),
+            // but it is not compared with the receiving world's capsule id:
+            // the snapshot is rebound to the live capsule of the same durable
+            // slot identity (`agent_id`, checked below).
+            if !seen_capsules.insert(rec.character) {
                 return Err(format!(
-                    "agent {i} character id mismatch: snapshot {}, world {}",
-                    rec.character, agent.character.0
+                    "agent {i} repeats snapshot capsule key {} (ambiguous physical identity)",
+                    rec.character
                 ));
+            }
+            if rec.generation == 0 {
+                return Err(format!("agent {i} has generation 0"));
             }
             if self.physics.character_resume_state(agent.character).is_none() {
                 return Err(format!(
@@ -3211,17 +3232,17 @@ impl WorldSim {
                     rec.agent_id
                 ));
             }
-            if rec.order.active && rec.order.generation != agent.generation {
+            if rec.order.active && rec.order.generation != rec.generation {
                 return Err(format!(
                     "agent {i} order generation {} does not match the slot generation {}",
-                    rec.order.generation, agent.generation
+                    rec.order.generation, rec.generation
                 ));
             }
             if let Some(pending) = rec.pending_order.as_ref() {
-                if pending.generation != agent.generation {
+                if pending.generation != rec.generation {
                     return Err(format!(
                         "agent {i} pending order generation {} does not match the slot generation {}",
-                        pending.generation, agent.generation
+                        pending.generation, rec.generation
                     ));
                 }
             }
@@ -3249,10 +3270,10 @@ impl WorldSim {
             // Plan 67 T3: a valid cached navigation start belongs to the
             // current slot generation (checked after the route invariant so
             // a missing start node keeps its more specific error).
-            if rec.nav_start.valid && rec.nav_start.generation != agent.generation {
+            if rec.nav_start.valid && rec.nav_start.generation != rec.generation {
                 return Err(format!(
                     "agent {i} cached navigation start generation {} does not match the slot generation {}",
-                    rec.nav_start.generation, agent.generation
+                    rec.nav_start.generation, rec.generation
                 ));
             }
         }
@@ -3401,10 +3422,10 @@ impl WorldSim {
             slot_member[si] = member as u32;
             // The binding generation must be the live agent generation the
             // slot will have after the load (V2: wrong generation).
-            if alife.member_generations[member] != self.agents[si].generation {
+            if alife.member_generations[member] != sim.agents[si].generation {
                 return Err(format!(
                     "Alife member {member} saved generation {} does not match agent slot {slot} generation {}",
-                    alife.member_generations[member], self.agents[si].generation
+                    alife.member_generations[member], sim.agents[si].generation
                 ));
             }
             let expected_squad = member_squad.get(member).copied().unwrap_or(u32::MAX);
@@ -3577,6 +3598,9 @@ impl WorldSim {
                 comp.max_hp = rec.max_hp;
                 comp.state = rec.agent_state;
             }
+            // Plan 101A/E2: the snapshot's own durable generation is restored
+            // into the slot (identity is matched by `agent_id` above).
+            agent.generation = rec.generation;
             agent.point = rec.point;
             agent.moving = rec.moving;
             agent.stuck_ticks = rec.stuck_ticks;
@@ -6755,5 +6779,104 @@ return mod
         sim.tick();
         assert_eq!(sim.measured_ticks, 1);
         assert!(sim.avg_phase_detail().tick_ms > 0.0);
+    }
+
+    /// Plan 101A/E1 + E2: `remove_agent -> respawn_agent` releases the ALife
+    /// binding in the same operation (a snapshot right after the replacement is
+    /// accepted, no stale generation waits for the ALife step), and a fresh
+    /// instance of the same level accepts the snapshot with a changed physical
+    /// capsule id: the capsule is rebound by the durable slot identity and the
+    /// restored slot keeps the respawned generation.
+    #[test]
+    fn respawned_slot_saves_and_loads_into_a_fresh_world() {
+        if !factory_available() {
+            return;
+        }
+        let mut config = plan65_factory_config(16, 4, 60);
+        config.allow_overlap_spawn = true;
+        let mut sim = WorldSim::new(&config).expect("alife world sim must build");
+        let base = sim.agent_position(0).expect("agent 0 position");
+        let base_pos = [base.x, base.y, base.z];
+        {
+            let world = &sim.alife().expect("alife bridge").world;
+            let online: Vec<OnlineSquad> = world
+                .squads()
+                .iter()
+                .map(|squad| OnlineSquad {
+                    id: squad.id,
+                    members: squad.member_count,
+                    position: base_pos,
+                    occupying: squad.state == gwe_alife::SquadState::Occupying,
+                })
+                .collect();
+            sim.alife_online.clear();
+            sim.alife_online.extend_from_slice(&online);
+        }
+        sim.bind_and_order_alife_online();
+        let slot = (0..sim.agents.len())
+            .find(|&i| {
+                i < sim.alife_slot_member.len()
+                    && sim.alife_slot_member[i] != u32::MAX
+                    && !sim.agents[i].removed
+            })
+            .expect("a bound agent slot");
+        let member = sim.alife_slot_member[slot] as usize;
+        let pos = sim.agent_position(slot).expect("bound slot position");
+        let spawn_pos = Vec3::new(pos.x, pos.y, pos.z);
+        let old_identity = sim.agent_identity(slot).expect("identity");
+
+        assert!(sim.remove_agent(slot));
+        // E1: the binding is released immediately, not at the next ALife step.
+        assert_eq!(sim.alife_member_slot[member], u32::MAX);
+        assert_eq!(sim.alife_member_generation[member], 0);
+        assert_eq!(sim.alife_slot_member[slot], u32::MAX);
+        assert!(sim.agents[slot].squad.is_none());
+        assert!(sim.respawn_agent(slot, Some(spawn_pos)));
+        let identity = sim.agent_identity(slot).expect("identity");
+        assert_eq!(identity.0, old_identity.0);
+        assert_eq!(identity.1, old_identity.1 + 1, "generation advances");
+        // A snapshot taken before the next ALife step must encode cleanly.
+        let after_respawn = sim
+            .save_snapshot()
+            .expect("snapshot right after respawn must pass the ALife binding gate");
+
+        // Let the ALife step bind the new generation, save and load into a
+        // fresh instance of the same level (fresh capsule ids 0..n, snapshot
+        // capsule of the respawned slot has a new id).
+        for _ in 0..60 {
+            sim.tick();
+        }
+        let bytes = sim.save_snapshot().expect("snapshot after alife step");
+        let mut fresh =
+            WorldSim::from_snapshot(&config, &bytes).expect("fresh world accepts the snapshot");
+        assert_eq!(fresh.agent_identity(slot), Some(identity));
+        assert_eq!(fresh.agents[slot].generation, identity.1);
+        // A second load into an already-running world is accepted too.
+        let mut other = WorldSim::new(&config).expect("second world must build");
+        for _ in 0..7 {
+            other.tick();
+        }
+        other
+            .load_snapshot(&bytes)
+            .expect("running world accepts the snapshot");
+        assert_eq!(other.agent_identity(slot), Some(identity));
+
+        // Both restored worlds continue bit-identically to the source world.
+        for _ in 0..60 {
+            sim.tick();
+            fresh.tick();
+            other.tick();
+        }
+        let expected = sim.snapshot();
+        for i in 0..expected.len() {
+            for k in 0..3 {
+                assert_eq!(fresh.snapshot()[i][k].to_bits(), expected[i][k].to_bits(), "fresh agent {i} axis {k}");
+                assert_eq!(other.snapshot()[i][k].to_bits(), expected[i][k].to_bits(), "other agent {i} axis {k}");
+            }
+        }
+        // The snapshot right after respawn also loads into a fresh world.
+        let restored = WorldSim::from_snapshot(&config, &after_respawn)
+            .expect("intermediate respawn snapshot loads");
+        assert_eq!(restored.agent_identity(slot), Some(identity));
     }
 }

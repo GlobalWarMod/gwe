@@ -594,6 +594,13 @@ impl WeaponApp {
         plan
     }
 
+    /// Standalone weapon clock remainder (seconds within the current step),
+    /// used to carry the weapon clock across a successful load without a
+    /// world simulation (plan 101A/S3).
+    pub(crate) fn remainder(&self) -> f64 {
+        self.clock.remainder()
+    }
+
     /// Current tick number of the weapon (the last executed tick).
     #[allow(dead_code)]
     pub fn tick_counter(&self) -> u64 {

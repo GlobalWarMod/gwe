@@ -1753,6 +1753,9 @@ impl WorldSim {
         // Plan 72/S1: a dead agent is no longer hostile to the player and the
         // next life (respawn) starts `Neutral`.
         self.agents[victim].attitude = attitude::AttitudeState::neutral();
+        // Plan 101A/E1: death releases the ALife member binding immediately
+        // (the dead slot is not a live binding; no stale generation remains).
+        self.release_alife_binding(victim);
         {
             let agent = &mut self.agents[victim];
             agent.moving = false;
