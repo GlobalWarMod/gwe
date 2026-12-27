@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use gwe_rhi::{ShaderEntryPoint, ShaderStage};
+
 /// naga version the SPIR-V was generated with (`Cargo.toml`).
 pub const NAGA_VERSION: &str = "31.0.1";
 /// wgpu version the SPIR-V is fed into (`Cargo.toml`).
@@ -197,8 +199,11 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     })
 }
 
-/// Compiles preprocessed WGSL to SPIR-V with naga (parse + validate + spv-out).
-pub fn compile_wgsl(name: &str, src: &str) -> Result<Vec<u32>, String> {
+/// Parses and validates preprocessed WGSL with naga.
+fn parse_and_validate_wgsl(
+    name: &str,
+    src: &str,
+) -> Result<(naga::Module, naga::valid::ModuleInfo), String> {
     let module = naga::front::wgsl::parse_str(src)
         .map_err(|e| format!("{name}: WGSL parse error:\n{}", e.emit_to_string(src)))?;
     let mut validator = naga::valid::Validator::new(
@@ -208,6 +213,14 @@ pub fn compile_wgsl(name: &str, src: &str) -> Result<Vec<u32>, String> {
     let info = validator
         .validate(&module)
         .map_err(|e| format!("{name}: WGSL validation error:\n{}", e.emit_to_string(src)))?;
+    Ok((module, info))
+}
+
+fn write_spirv(
+    name: &str,
+    module: &naga::Module,
+    info: &naga::valid::ModuleInfo,
+) -> Result<Vec<u32>, String> {
     let options = naga::back::spv::Options {
         lang_version: (1, 0),
         flags: naga::back::spv::WriterFlags::LABEL_VARYINGS
@@ -227,8 +240,121 @@ pub fn compile_wgsl(name: &str, src: &str) -> Result<Vec<u32>, String> {
         force_loop_bounding: true,
         ..Default::default()
     };
-    naga::back::spv::write_vec(&module, &info, &options, None)
+    naga::back::spv::write_vec(module, info, &options, None)
         .map_err(|e| format!("{name}: SPIR-V generation error: {e}"))
+}
+
+/// Compiles preprocessed WGSL to SPIR-V with naga (parse + validate + spv-out).
+pub fn compile_wgsl(name: &str, src: &str) -> Result<Vec<u32>, String> {
+    let (module, info) = parse_and_validate_wgsl(name, src)?;
+    write_spirv(name, &module, &info)
+}
+
+/// Entry points of a parsed WGSL module: name, stage and compute workgroup
+/// size (`@workgroup_size` from naga's parsed representation, never guessed
+/// from source text). Errors when the module declares no entry points or an
+/// unsupported stage.
+pub fn entry_points_from_module(module: &naga::Module) -> Result<Vec<ShaderEntryPoint>, String> {
+    let mut out = Vec::with_capacity(module.entry_points.len());
+    for ep in &module.entry_points {
+        let stage = match ep.stage {
+            naga::ShaderStage::Vertex => ShaderStage::Vertex,
+            naga::ShaderStage::Fragment => ShaderStage::Fragment,
+            naga::ShaderStage::Compute => ShaderStage::Compute,
+            other => {
+                return Err(format!(
+                    "entry point `{}` has unsupported stage {other:?}",
+                    ep.name
+                ))
+            }
+        };
+        // naga stores `[0; 3]` for non-compute entry points; the contract
+        // defines `[1, 1, 1]` there and passes the compute `@workgroup_size`
+        // attribute through verbatim.
+        let workgroup_size = match stage {
+            ShaderStage::Compute => ep.workgroup_size,
+            ShaderStage::Vertex | ShaderStage::Fragment => [1, 1, 1],
+        };
+        out.push(ShaderEntryPoint {
+            name: ep.name.clone(),
+            stage,
+            workgroup_size,
+        });
+    }
+    if out.is_empty() {
+        return Err("module declares no entry points".to_string());
+    }
+    Ok(out)
+}
+
+/// Parses WGSL text with naga and returns its entry point metadata. Errors
+/// (with the shader file name) when the source does not parse or declares no
+/// entry points.
+pub fn parse_wgsl_entry_points(file: &str, src: &str) -> Result<Vec<ShaderEntryPoint>, String> {
+    let module = naga::front::wgsl::parse_str(src)
+        .map_err(|e| format!("shader `{file}`: parse error: {}", e.emit_to_string(src)))?;
+    entry_points_from_module(&module).map_err(|e| format!("shader `{file}`: parse error: {e}"))
+}
+
+fn stage_token(stage: ShaderStage) -> &'static str {
+    match stage {
+        ShaderStage::Vertex => "vertex",
+        ShaderStage::Fragment => "fragment",
+        ShaderStage::Compute => "compute",
+    }
+}
+
+/// Serializes entry points into the cache metadata field
+/// `name:stage:x,y,z;...` (WGSL identifiers never contain `:`, `,` or `;`).
+fn entry_points_field(entry_points: &[ShaderEntryPoint]) -> String {
+    entry_points
+        .iter()
+        .map(|ep| {
+            format!(
+                "{}:{}:{},{},{}",
+                ep.name,
+                stage_token(ep.stage),
+                ep.workgroup_size[0],
+                ep.workgroup_size[1],
+                ep.workgroup_size[2]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn parse_entry_points_field(text: &str) -> Option<Vec<ShaderEntryPoint>> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for part in text.split(';') {
+        let (name, rest) = part.split_once(':')?;
+        let (stage, sizes) = rest.split_once(':')?;
+        let stage = match stage {
+            "vertex" => ShaderStage::Vertex,
+            "fragment" => ShaderStage::Fragment,
+            "compute" => ShaderStage::Compute,
+            _ => return None,
+        };
+        let mut dims = sizes.split(',');
+        let x: u32 = dims.next()?.parse().ok()?;
+        let y: u32 = dims.next()?.parse().ok()?;
+        let z: u32 = dims.next()?.parse().ok()?;
+        if dims.next().is_some() || name.is_empty() {
+            return None;
+        }
+        out.push(ShaderEntryPoint {
+            name: name.to_string(),
+            stage,
+            workgroup_size: [x, y, z],
+        });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// Returns cached SPIR-V words for `src` or compiles + persists them.
@@ -241,10 +367,28 @@ pub fn load_or_compile_spirv(
     src: &str,
     adapter: &str,
 ) -> Result<(Vec<u32>, bool), String> {
+    let (words, _entry_points, hit) =
+        load_or_compile_spirv_with_entry_points(cache_dir, file, hdr, vars, src, adapter)?;
+    Ok((words, hit))
+}
+
+/// Same as [`load_or_compile_spirv`], also returning the entry point metadata
+/// (name, stage, compute workgroup size) of the cached/compiled module from
+/// the parsed representation. The metadata is stored in the entry `.json`
+/// (the cache key is unchanged); an entry without valid metadata is treated
+/// as stale and rebuilt.
+pub fn load_or_compile_spirv_with_entry_points(
+    cache_dir: &Path,
+    file: &str,
+    hdr: bool,
+    vars: &[(&str, &str)],
+    src: &str,
+    adapter: &str,
+) -> Result<(Vec<u32>, Vec<ShaderEntryPoint>, bool), String> {
     let key = cache_key(file, hdr, vars, src, adapter);
     let (spv_path, meta_path) = entry_paths(cache_dir, file, &key);
-    if let Some(words) = read_valid_entry(&spv_path, &meta_path, &key) {
-        return Ok((words, true));
+    if let Some((words, entry_points)) = read_valid_entry(&spv_path, &meta_path, &key) {
+        return Ok((words, entry_points, true));
     }
     // Missing, stale or corrupt: delete whatever is left and rebuild.
     if spv_path.exists() || meta_path.exists() {
@@ -255,22 +399,41 @@ pub fn load_or_compile_spirv(
         let _ = std::fs::remove_file(&spv_path);
         let _ = std::fs::remove_file(&meta_path);
     }
-    let words = compile_wgsl(file, src)?;
-    write_entry(cache_dir, file, hdr, vars, src, adapter, &key, &spv_path, &meta_path, &words);
-    Ok((words, false))
+    let (module, info) = parse_and_validate_wgsl(file, src)?;
+    let entry_points = entry_points_from_module(&module).map_err(|e| format!("{file}: {e}"))?;
+    let words = write_spirv(file, &module, &info)?;
+    write_entry(
+        cache_dir,
+        file,
+        hdr,
+        vars,
+        src,
+        adapter,
+        &key,
+        &spv_path,
+        &meta_path,
+        &words,
+        &entry_points,
+    );
+    Ok((words, entry_points, false))
 }
 
-fn read_valid_entry(spv_path: &Path, meta_path: &Path, key: &str) -> Option<Vec<u32>> {
+fn read_valid_entry(
+    spv_path: &Path,
+    meta_path: &Path,
+    key: &str,
+) -> Option<(Vec<u32>, Vec<ShaderEntryPoint>)> {
     let meta = std::fs::read_to_string(meta_path).ok()?;
     if json_string_field(&meta, "key").as_deref() != Some(key) {
         return None;
     }
     let expected_spv_hash = json_string_field(&meta, "spv_hash")?;
+    let entry_points = parse_entry_points_field(&json_string_field(&meta, "entry_points")?)?;
     let bytes = std::fs::read(spv_path).ok()?;
     if format!("{:016x}", fnv1a64(&bytes)) != expected_spv_hash {
         return None;
     }
-    read_spv_words(&bytes)
+    Some((read_spv_words(&bytes)?, entry_points))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,6 +448,7 @@ fn write_entry(
     spv_path: &Path,
     meta_path: &Path,
     words: &[u32],
+    entry_points: &[ShaderEntryPoint],
 ) {
     if let Err(e) = std::fs::create_dir_all(cache_dir) {
         log::warn!(
@@ -304,7 +468,7 @@ fn write_entry(
         .collect::<Vec<_>>()
         .join(",");
     let meta = format!(
-        "{{\"key\":\"{}\",\"file\":\"{}\",\"hdr\":{},\"vars\":{{{}}},\"naga\":\"{}\",\"wgpu\":\"{}\",\"adapter\":\"{}\",\"wgsl_bytes\":{},\"spv_words\":{},\"spv_bytes\":{},\"spv_hash\":\"{:016x}\"}}\n",
+        "{{\"key\":\"{}\",\"file\":\"{}\",\"hdr\":{},\"vars\":{{{}}},\"naga\":\"{}\",\"wgpu\":\"{}\",\"adapter\":\"{}\",\"wgsl_bytes\":{},\"spv_words\":{},\"spv_bytes\":{},\"spv_hash\":\"{:016x}\",\"entry_points\":\"{}\"}}\n",
         key,
         json_escape(file),
         hdr,
@@ -316,6 +480,7 @@ fn write_entry(
         words.len(),
         bytes.len(),
         fnv1a64(&bytes),
+        entry_points_field(entry_points),
     );
     if let Err(e) = write_atomic(meta_path, meta.as_bytes()) {
         log::warn!("shader cache: cannot write {}: {e}", meta_path.display());
@@ -770,5 +935,39 @@ mod tests {
         // Let the detached worker finish before cleaning up.
         let _ = release_tx.send(());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_points_metadata_field_roundtrip_and_garbage() {
+        let eps = vec![
+            ShaderEntryPoint {
+                name: "vs_main".to_string(),
+                stage: ShaderStage::Vertex,
+                workgroup_size: [1, 1, 1],
+            },
+            ShaderEntryPoint {
+                name: "cs_main".to_string(),
+                stage: ShaderStage::Compute,
+                workgroup_size: [16, 2, 1],
+            },
+        ];
+        let field = entry_points_field(&eps);
+        assert_eq!(
+            field,
+            "vs_main:vertex:1,1,1;cs_main:compute:16,2,1"
+        );
+        assert_eq!(parse_entry_points_field(&field), Some(eps));
+        for bad in [
+            "",
+            "vs_main",
+            "vs_main:vertex:1,1",
+            "vs_main:unknown:1,1,1",
+            "vs_main:vertex:1,1,1,1",
+            ":vertex:1,1,1",
+            "vs_main:vertex:a,1,1",
+            ";",
+        ] {
+            assert!(parse_entry_points_field(bad).is_none(), "{bad:?}");
+        }
     }
 }

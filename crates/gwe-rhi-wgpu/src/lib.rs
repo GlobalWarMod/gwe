@@ -5,7 +5,7 @@
 //! inside the opaque resource handles defined by the contract.
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gwe_platform::SharedWindow;
 use gwe_rhi as rhi;
@@ -14,8 +14,9 @@ use rhi::{
     BufferUsage, Capabilities, ColorAttachment, ColorTargetState, CommandEncoder, DepthAttachment,
     DepthStencilDesc, Device, DeviceDesc, FinishedCommands, IndexFormat, LoadOpColor, LoadOpDepth,
     PipelineDesc, RenderPassDesc, RenderPassEncoder, RenderPipeline, RhiError, RhiInstance, Sampler,
-    SamplerDesc, Shader, ShaderDesc, ShaderSource, ShaderStages, StoreOp, Surface, SurfaceFrame,
-    Texture, TextureData, TextureDesc, TextureMipData, TextureResource, TextureUsage, TextureView,
+    SamplerDesc, Shader, ShaderDesc, ShaderEntryPoint, ShaderErrorStage, ShaderSource, ShaderStages,
+    StoreOp, Surface, SurfaceFrame, Texture, TextureData, TextureDesc, TextureMipData,
+    TextureResource, TextureUsage, TextureView,
 };
 
 mod backend;
@@ -199,7 +200,99 @@ struct WgpuTexture {
 /// swapchain acquire path creates one view per frame).
 struct WgpuView(wgpu::TextureView);
 struct WgpuSampler(wgpu::Sampler);
-struct WgpuShader(wgpu::ShaderModule);
+/// Runs `f` inside a validation error scope so wgpu validation failures come
+/// back as values instead of reaching wgpu's panicking default error handler.
+fn guarded_validation<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> Result<T, String> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let value = f();
+    match pollster::block_on(scope.pop()) {
+        Some(e) => Err(e.to_string()),
+        None => Ok(value),
+    }
+}
+
+/// Outcome of a one-shot source fallback. The primary source (precompiled
+/// SPIR-V) is tried once; on failure the original WGSL is tried exactly once
+/// when available. There is no second retry and no recursion.
+#[derive(Debug, PartialEq, Eq)]
+enum FallbackOutcome<T, E> {
+    /// Primary attempt succeeded (no retry ran).
+    Primary(T),
+    /// Primary failed, the single WGSL retry succeeded.
+    RetriedOk { value: T, primary_error: E },
+    /// Primary failed and no WGSL source was available.
+    PrimaryFailed { primary_error: E },
+    /// Primary and the single WGSL retry both failed.
+    RetryFailed { primary_error: E, retry_error: E },
+}
+
+fn try_with_wgsl_fallback<T, E>(
+    fallback_wgsl: Option<&str>,
+    primary: impl FnOnce() -> Result<T, E>,
+    retry_wgsl: impl FnOnce(&str) -> Result<T, E>,
+) -> FallbackOutcome<T, E> {
+    match primary() {
+        Ok(value) => FallbackOutcome::Primary(value),
+        Err(primary_error) => match fallback_wgsl {
+            Some(wgsl) => match retry_wgsl(wgsl) {
+                Ok(value) => FallbackOutcome::RetriedOk {
+                    value,
+                    primary_error,
+                },
+                Err(retry_error) => FallbackOutcome::RetryFailed {
+                    primary_error,
+                    retry_error,
+                },
+            },
+            None => FallbackOutcome::PrimaryFailed { primary_error },
+        },
+    }
+}
+
+/// Shader handle payload: the active module plus the optional WGSL fallback
+/// used for one retry when the device rejects the SPIR-V module or a
+/// pipeline built from it.
+struct WgpuShader {
+    module: wgpu::ShaderModule,
+    /// Original WGSL text when `module` came from precompiled SPIR-V.
+    fallback_wgsl: Option<String>,
+    /// WGSL module built lazily for the pipeline retry (cached per handle).
+    retry_module: OnceLock<wgpu::ShaderModule>,
+}
+
+impl WgpuShader {
+    fn new(module: wgpu::ShaderModule, fallback_wgsl: Option<String>) -> Self {
+        Self {
+            module,
+            fallback_wgsl,
+            retry_module: OnceLock::new(),
+        }
+    }
+
+    /// WGSL module for the one-shot pipeline retry, created on first use.
+    /// `None` when the shader has no WGSL fallback; `Some(Err)` when the
+    /// WGSL module itself fails validation.
+    fn wgsl_retry_module(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+    ) -> Option<Result<&wgpu::ShaderModule, String>> {
+        let code = self.fallback_wgsl.as_deref()?;
+        if let Some(module) = self.retry_module.get() {
+            return Some(Ok(module));
+        }
+        let created = guarded_validation(device, || {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(code)),
+            })
+        });
+        Some(match created {
+            Ok(module) => Ok(self.retry_module.get_or_init(|| module)),
+            Err(e) => Err(e),
+        })
+    }
+}
 struct WgpuBindGroupLayout(wgpu::BindGroupLayout);
 struct WgpuBindGroup(wgpu::BindGroup);
 struct WgpuPipeline(wgpu::RenderPipeline);
@@ -482,6 +575,69 @@ fn validate_texture_desc(caps: &Capabilities, desc: &TextureDesc) -> Result<(), 
 }
 
 impl WgpuDevice {
+    /// Backend/adapter-aware shader error (stage, file name, backend, adapter).
+    fn shader_error(
+        &self,
+        stage: ShaderErrorStage,
+        label: &str,
+        detail: impl std::fmt::Display,
+    ) -> RhiError {
+        RhiError::shader(stage, label, &self.info, detail)
+    }
+
+    /// Creates a WGSL shader module under a validation error scope.
+    fn create_wgsl_module(&self, label: &str, code: &str) -> Result<wgpu::ShaderModule, String> {
+        guarded_validation(&self.device, || {
+            self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(code)),
+            })
+        })
+    }
+
+    /// Creates a shader module from precompiled SPIR-V words (raw passthrough
+    /// on Vulkan, naga's SPIR-V front-end elsewhere) under a validation error
+    /// scope. Entry point names and compute workgroup sizes come from the
+    /// shader metadata, never from hard-coded defaults.
+    fn create_spirv_module(
+        &self,
+        label: &str,
+        words: &[u32],
+        entry_points: &[ShaderEntryPoint],
+    ) -> Result<wgpu::ShaderModule, String> {
+        if self.passthrough_shaders {
+            let eps: Vec<wgpu::PassthroughShaderEntryPoint<'_>> = entry_points
+                .iter()
+                .map(|ep| wgpu::PassthroughShaderEntryPoint {
+                    name: std::borrow::Cow::Borrowed(ep.name.as_str()),
+                    workgroup_size: (
+                        ep.workgroup_size[0],
+                        ep.workgroup_size[1],
+                        ep.workgroup_size[2],
+                    ),
+                })
+                .collect();
+            let descriptor = wgpu::ShaderModuleDescriptorPassthrough {
+                label: Some(label),
+                entry_points: std::borrow::Cow::Owned(eps),
+                spirv: Some(std::borrow::Cow::Borrowed(words)),
+                ..Default::default()
+            };
+            guarded_validation(&self.device, || unsafe {
+                self.device.create_shader_module_passthrough(descriptor)
+            })
+        } else {
+            // Backends without PASSTHROUGH_SHADERS: wgpu still accepts SPIR-V
+            // input under the `spirv` feature (translated through naga).
+            guarded_validation(&self.device, || {
+                self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::SpirV(std::borrow::Cow::Borrowed(words)),
+                })
+            })
+        }
+    }
+
     fn make_texture(&self, desc: &TextureDesc) -> Result<TextureResource, RhiError> {
         let _z = gwe_profiler::zone!("rhi/create_texture");
         validate_texture_desc(&self.caps, desc)?;
@@ -666,46 +822,73 @@ impl Device for WgpuDevice {
     }
 
     fn create_shader(&self, desc: &ShaderDesc) -> Result<Shader, RhiError> {
-        let module = match &desc.source {
-            ShaderSource::Wgsl(code) => self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(desc.label.as_str()),
-                    source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(code.as_str())),
-                }),
-            ShaderSource::SpirV { words, entry_points } => {
-                if self.passthrough_shaders {
-                    // Raw SPIR-V straight to Vulkan: no naga WGSL parsing, no
-                    // naga IR validation/regeneration (the SPIR-V came from
-                    // our own validated naga build and is checksummed).
-                    let eps: Vec<wgpu::PassthroughShaderEntryPoint<'_>> = entry_points
-                        .iter()
-                        .map(|name| wgpu::PassthroughShaderEntryPoint {
-                            name: std::borrow::Cow::Borrowed(name.as_str()),
-                            workgroup_size: (1, 1, 1),
-                        })
-                        .collect();
-                    let descriptor = wgpu::ShaderModuleDescriptorPassthrough {
-                        label: Some(desc.label.as_str()),
-                        entry_points: std::borrow::Cow::Owned(eps),
-                        spirv: Some(std::borrow::Cow::Borrowed(words.as_slice())),
-                        ..Default::default()
-                    };
-                    unsafe { self.device.create_shader_module_passthrough(descriptor) }
-                } else {
-                    // Backends without PASSTHROUGH_SHADERS: wgpu still accepts
-                    // SPIR-V input under the `spirv` feature.
-                    self.device
-                        .create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some(desc.label.as_str()),
-                            source: wgpu::ShaderSource::SpirV(std::borrow::Cow::Borrowed(
-                                words.as_slice(),
-                            )),
-                        })
+        let label = desc.label.as_str();
+        match &desc.source {
+            ShaderSource::Wgsl(code) => {
+                let module = self
+                    .create_wgsl_module(label, code)
+                    .map_err(|e| self.shader_error(ShaderErrorStage::Module, label, e))?;
+                Ok(Shader::new(WgpuShader::new(module, None)))
+            }
+            ShaderSource::SpirV {
+                words,
+                entry_points,
+                fallback_wgsl,
+            } => {
+                if entry_points.is_empty() {
+                    return Err(self.shader_error(
+                        ShaderErrorStage::Module,
+                        label,
+                        "precompiled SPIR-V source carries no entry point metadata",
+                    ));
+                }
+                let outcome = try_with_wgsl_fallback(
+                    fallback_wgsl.as_deref(),
+                    || self.create_spirv_module(label, words, entry_points),
+                    |wgsl| self.create_wgsl_module(label, wgsl),
+                );
+                match outcome {
+                    FallbackOutcome::Primary(module) => Ok(Shader::new(WgpuShader::new(
+                        module,
+                        fallback_wgsl.clone(),
+                    ))),
+                    FallbackOutcome::RetriedOk {
+                        value: module,
+                        primary_error,
+                    } => {
+                        log::warn!(
+                            "shaders: {label}: SPIR-V module rejected at module stage on backend {} (adapter `{}`): {primary_error}; WGSL retry succeeded",
+                            self.info.backend,
+                            self.info.name
+                        );
+                        // Already built from WGSL: no second retry is possible.
+                        Ok(Shader::new(WgpuShader::new(module, None)))
+                    }
+                    FallbackOutcome::PrimaryFailed { primary_error } => Err(self.shader_error(
+                        ShaderErrorStage::Module,
+                        label,
+                        format!("SPIR-V failed: {primary_error}; no WGSL fallback source"),
+                    )),
+                    FallbackOutcome::RetryFailed {
+                        primary_error,
+                        retry_error,
+                    } => {
+                        log::error!(
+                            "shaders: {label}: SPIR-V module rejected at module stage on backend {} (adapter `{}`): {primary_error}; WGSL retry failed: {retry_error}",
+                            self.info.backend,
+                            self.info.name
+                        );
+                        Err(self.shader_error(
+                            ShaderErrorStage::Module,
+                            label,
+                            format!(
+                                "SPIR-V failed: {primary_error}; WGSL retry failed: {retry_error}"
+                            ),
+                        ))
+                    }
                 }
             }
-        };
-        Ok(Shader::new(WgpuShader(module)))
+        }
     }
 
     fn set_pipeline_cache(&self, blob: Option<&[u8]>) -> bool {
@@ -910,13 +1093,6 @@ impl Device for WgpuDevice {
             })
             .collect();
 
-        let vertex_state = wgpu::VertexState {
-            module: &vs_shader.0,
-            entry_point: Some(vs.entry_point.as_str()),
-            compilation_options: Default::default(),
-            buffers: &vertex_buffers,
-        };
-
         let fs_shader = match &desc.fragment {
             Some(fs) => Some((
                 fs,
@@ -955,23 +1131,6 @@ impl Device for WgpuDevice {
                 .collect(),
             None => Vec::new(),
         };
-        let fragment_state = fs_shader.as_ref().map(|(fs, shader)| wgpu::FragmentState {
-            module: &shader.0,
-            entry_point: Some(fs.entry_point.as_str()),
-            compilation_options: Default::default(),
-            targets: &targets,
-        });
-
-        let depth_stencil = desc
-            .depth
-            .as_ref()
-            .map(|d: &DepthStencilDesc| wgpu::DepthStencilState {
-                format: to_wgpu_format(d.format),
-                depth_write_enabled: Some(d.depth_write),
-                depth_compare: Some(to_wgpu_compare(d.depth_compare)),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            });
 
         // The backend pipeline cache (when installed via `set_pipeline_cache`)
         // lets the driver reuse compiled PSOs across runs.
@@ -980,41 +1139,146 @@ impl Device for WgpuDevice {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let pipeline = self
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(desc.label.as_str()),
-                layout: Some(&pipeline_layout),
-                vertex: vertex_state,
-                primitive: wgpu::PrimitiveState {
-                    topology: match desc.primitive.topology {
-                        rhi::PrimitiveTopology::TriangleList => wgpu::PrimitiveTopology::TriangleList,
-                        rhi::PrimitiveTopology::TriangleStrip => {
-                            wgpu::PrimitiveTopology::TriangleStrip
+        let build_pipeline = |vs_module: &wgpu::ShaderModule,
+                              fs_module: Option<&wgpu::ShaderModule>|
+         -> wgpu::RenderPipeline {
+            let vertex_state = wgpu::VertexState {
+                module: vs_module,
+                entry_point: Some(vs.entry_point.as_str()),
+                compilation_options: Default::default(),
+                buffers: &vertex_buffers,
+            };
+            let fragment_state = match (fs_shader.as_ref(), fs_module) {
+                (Some((fs, _)), Some(module)) => Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(fs.entry_point.as_str()),
+                    compilation_options: Default::default(),
+                    targets: &targets,
+                }),
+                _ => None,
+            };
+            let depth_stencil = desc
+                .depth
+                .as_ref()
+                .map(|d: &DepthStencilDesc| wgpu::DepthStencilState {
+                    format: to_wgpu_format(d.format),
+                    depth_write_enabled: Some(d.depth_write),
+                    depth_compare: Some(to_wgpu_compare(d.depth_compare)),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                });
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(desc.label.as_str()),
+                    layout: Some(&pipeline_layout),
+                    vertex: vertex_state,
+                    primitive: wgpu::PrimitiveState {
+                        topology: match desc.primitive.topology {
+                            rhi::PrimitiveTopology::TriangleList => {
+                                wgpu::PrimitiveTopology::TriangleList
+                            }
+                            rhi::PrimitiveTopology::TriangleStrip => {
+                                wgpu::PrimitiveTopology::TriangleStrip
+                            }
+                            rhi::PrimitiveTopology::LineList => wgpu::PrimitiveTopology::LineList,
+                        },
+                        strip_index_format: None,
+                        front_face: match desc.primitive.front_face {
+                            rhi::FrontFace::Ccw => wgpu::FrontFace::Ccw,
+                            rhi::FrontFace::Cw => wgpu::FrontFace::Cw,
+                        },
+                        cull_mode: match desc.primitive.cull {
+                            rhi::CullMode::None => None,
+                            rhi::CullMode::Front => Some(wgpu::Face::Front),
+                            rhi::CullMode::Back => Some(wgpu::Face::Back),
+                        },
+                        unclipped_depth: false,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        conservative: false,
+                    },
+                    depth_stencil,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: fragment_state,
+                    multiview_mask: None,
+                    cache: pipeline_cache.as_ref(),
+                })
+        };
+
+        let first = guarded_validation(&self.device, || {
+            build_pipeline(
+                &vs_shader.module,
+                fs_shader.as_ref().map(|(_, shader)| &shader.module),
+            )
+        });
+        match first {
+            Ok(pipeline) => Ok(RenderPipeline::new(WgpuPipeline(pipeline))),
+            Err(first_error) => {
+                let vs_has_fallback = vs_shader.fallback_wgsl.is_some();
+                let fs_has_fallback = fs_shader
+                    .as_ref()
+                    .map(|(_, shader)| shader.fallback_wgsl.is_some())
+                    .unwrap_or(false);
+                if !vs_has_fallback && !fs_has_fallback {
+                    return Err(self.shader_error(
+                        ShaderErrorStage::Pipeline,
+                        desc.label.as_str(),
+                        first_error,
+                    ));
+                }
+                // One-shot WGSL retry (never loops): rebuild the pipeline with
+                // WGSL modules for every shader that came from SPIR-V.
+                log::warn!(
+                    "shaders: pipeline `{}` rejected at pipeline stage on backend {} (adapter `{}`): {first_error}; retrying once with WGSL",
+                    desc.label,
+                    self.info.backend,
+                    self.info.name
+                );
+                let vs_module =
+                    match vs_shader.wgsl_retry_module(&self.device, desc.label.as_str()) {
+                        Some(Ok(module)) => module,
+                        Some(Err(e)) => {
+                            return Err(self.shader_error(
+                                ShaderErrorStage::Module,
+                                desc.label.as_str(),
+                                format!("WGSL retry module failed: {e}"),
+                            ))
                         }
-                        rhi::PrimitiveTopology::LineList => wgpu::PrimitiveTopology::LineList,
-                    },
-                    strip_index_format: None,
-                    front_face: match desc.primitive.front_face {
-                        rhi::FrontFace::Ccw => wgpu::FrontFace::Ccw,
-                        rhi::FrontFace::Cw => wgpu::FrontFace::Cw,
-                    },
-                    cull_mode: match desc.primitive.cull {
-                        rhi::CullMode::None => None,
-                        rhi::CullMode::Front => Some(wgpu::Face::Front),
-                        rhi::CullMode::Back => Some(wgpu::Face::Back),
-                    },
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: fragment_state,
-                multiview_mask: None,
-                cache: pipeline_cache.as_ref(),
-            });
-        Ok(RenderPipeline::new(WgpuPipeline(pipeline)))
+                        None => &vs_shader.module,
+                    };
+                let fs_module = match fs_shader.as_ref() {
+                    Some((_, shader)) => {
+                        match shader.wgsl_retry_module(&self.device, desc.label.as_str()) {
+                            Some(Ok(module)) => Some(module),
+                            Some(Err(e)) => {
+                                return Err(self.shader_error(
+                                    ShaderErrorStage::Module,
+                                    desc.label.as_str(),
+                                    format!("WGSL retry module failed: {e}"),
+                                ))
+                            }
+                            None => Some(&shader.module),
+                        }
+                    }
+                    None => None,
+                };
+                match guarded_validation(&self.device, || build_pipeline(vs_module, fs_module)) {
+                    Ok(pipeline) => {
+                        log::info!(
+                            "shaders: pipeline `{}` WGSL retry succeeded on backend {} (adapter `{}`)",
+                            desc.label,
+                            self.info.backend,
+                            self.info.name
+                        );
+                        Ok(RenderPipeline::new(WgpuPipeline(pipeline)))
+                    }
+                    Err(retry_error) => Err(self.shader_error(
+                        ShaderErrorStage::Pipeline,
+                        desc.label.as_str(),
+                        format!("{first_error}; WGSL retry failed: {retry_error}"),
+                    )),
+                }
+            }
+        }
     }
 
     fn begin_encoder(&self, label: &str) -> Result<Box<dyn CommandEncoder>, RhiError> {
@@ -2025,5 +2289,143 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             mip_levels: 1,
         };
         assert!(validate_texture_desc(&no_bc, &rgba).is_ok());
+    }
+
+    #[test]
+    fn wgsl_fallback_runs_exactly_once_and_never_loops() {
+        // Primary failure with a WGSL fallback: one retry with the WGSL text.
+        let mut primary_calls = 0;
+        let mut retry_calls = 0;
+        let mut seen = String::new();
+        let outcome = try_with_wgsl_fallback(
+            Some("@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"),
+            || {
+                primary_calls += 1;
+                Err::<String, &str>("spirv rejected")
+            },
+            |wgsl| {
+                retry_calls += 1;
+                seen = wgsl.to_string();
+                Ok("wgsl-module".to_string())
+            },
+        );
+        assert_eq!(primary_calls, 1);
+        assert_eq!(retry_calls, 1, "retry must run exactly once");
+        assert!(seen.starts_with("@fragment"), "{seen}");
+        assert_eq!(
+            outcome,
+            FallbackOutcome::RetriedOk {
+                value: "wgsl-module".to_string(),
+                primary_error: "spirv rejected",
+            }
+        );
+
+        // Primary success: the WGSL retry never runs.
+        let mut retry_calls = 0;
+        let outcome = try_with_wgsl_fallback(
+            Some("wgsl"),
+            || Ok::<&str, &str>("spirv-module"),
+            |_| {
+                retry_calls += 1;
+                Ok("wgsl-module")
+            },
+        );
+        assert_eq!(retry_calls, 0);
+        assert_eq!(outcome, FallbackOutcome::Primary("spirv-module"));
+
+        // No WGSL fallback available: error returns without any retry.
+        let mut retry_calls = 0;
+        let outcome = try_with_wgsl_fallback(
+            None,
+            || Err::<&str, &str>("broken spv"),
+            |_| {
+                retry_calls += 1;
+                Ok("never")
+            },
+        );
+        assert_eq!(retry_calls, 0);
+        assert_eq!(
+            outcome,
+            FallbackOutcome::PrimaryFailed {
+                primary_error: "broken spv"
+            }
+        );
+
+        // Failed retry: still exactly one retry, both errors are kept.
+        let mut retry_calls = 0;
+        let outcome = try_with_wgsl_fallback(
+            Some("wgsl"),
+            || Err::<&str, &str>("spirv rejected"),
+            |_| {
+                retry_calls += 1;
+                Err("wgsl rejected")
+            },
+        );
+        assert_eq!(retry_calls, 1, "a failed retry must not loop");
+        assert_eq!(
+            outcome,
+            FallbackOutcome::RetryFailed {
+                primary_error: "spirv rejected",
+                retry_error: "wgsl rejected",
+            }
+        );
+    }
+
+    #[test]
+    fn shader_errors_name_stage_file_backend_and_adapter() {
+        let info = AdapterInfo {
+            name: "Test Adapter".into(),
+            backend: "Vulkan".into(),
+            ..Default::default()
+        };
+        for (stage, token) in [
+            (ShaderErrorStage::Parse, "parse"),
+            (ShaderErrorStage::Module, "module"),
+            (ShaderErrorStage::Pipeline, "pipeline"),
+        ] {
+            let err = RhiError::shader(stage, "scene.wgsl", &info, "detail");
+            let msg = err.to_string();
+            assert!(msg.contains(token), "{msg}");
+            assert!(msg.contains("scene.wgsl"), "{msg}");
+            assert!(msg.contains("Vulkan"), "{msg}");
+            assert!(msg.contains("Test Adapter"), "{msg}");
+            assert!(msg.contains("detail"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn invalid_wgsl_and_missing_entry_points_report_module_stage_diagnostics() {
+        let Some(device) = test_device() else { return };
+        let info = device.adapter_info();
+        // Invalid WGSL: the validation error is captured through the error
+        // scope (no panic) and names stage, file, backend and adapter.
+        let err = device
+            .create_shader(&rhi::ShaderDesc {
+                label: "broken.wgsl".into(),
+                source: rhi::ShaderSource::Wgsl("not valid wgsl at all".to_string()),
+            })
+            .expect_err("invalid WGSL must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("module"), "{msg}");
+        assert!(msg.contains("broken.wgsl"), "{msg}");
+        assert!(msg.contains(&info.backend), "{msg}");
+        assert!(msg.contains(&info.name), "{msg}");
+
+        // SPIR-V source without entry point metadata is refused up front.
+        let err = device
+            .create_shader(&rhi::ShaderDesc {
+                label: "no-entry.wgsl".into(),
+                source: rhi::ShaderSource::SpirV {
+                    words: Vec::new(),
+                    entry_points: Vec::new(),
+                    fallback_wgsl: None,
+                },
+            })
+            .expect_err("empty entry point metadata must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("module"), "{msg}");
+        assert!(msg.contains("no-entry.wgsl"), "{msg}");
+        assert!(msg.contains(&info.backend), "{msg}");
+        assert!(msg.contains(&info.name), "{msg}");
     }
 }
