@@ -1,0 +1,239 @@
+//! Exact nearest hostile on the immutable sensor snapshot. Slots in a cell
+//! may occur in any order. Keep the original f32 expression and slot tie break.
+use super::*;
+
+const SIDE: f32 = 4.;
+const EMPTY: u32 = u32::MAX;
+const MAX_CELLS: usize = 262_144;
+
+#[derive(Default)]
+pub(super) struct Search {
+    pub(super) queries: Vec<(usize, Option<u32>)>,
+    grid: Grid,
+    #[cfg(test)]
+    check: bool,
+}
+
+#[derive(Default)]
+struct Grid {
+    origin: (i32, i32),
+    width: usize,
+    heads: Vec<u32>,
+    next: Vec<u32>,
+}
+
+fn cell(p: Vec3) -> (i32, i32) {
+    ((p.x / SIDE).floor() as i32, (p.z / SIDE).floor() as i32)
+}
+
+impl Grid {
+    fn build(&mut self, pos: &[Vec3], alive: &[u8]) -> bool {
+        let _zone = gwe_profiler::zone!("combat/search/grid");
+        let (mut x0, mut z0, mut x1, mut z1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for (&p, &live) in pos.iter().zip(alive) {
+            if live == 0 {
+                continue;
+            }
+            if !p.is_finite() || p.x.abs().max(p.z.abs()) > 1_000_000. {
+                return false;
+            }
+            let (x, z) = cell(p);
+            x0 = x0.min(x);
+            z0 = z0.min(z);
+            x1 = x1.max(x);
+            z1 = z1.max(z);
+        }
+        if x1 < x0 {
+            return false;
+        }
+        let w = (x1 - x0 + 1) as usize;
+        let size = w.saturating_mul((z1 - z0 + 1) as usize);
+        if size > MAX_CELLS {
+            return false;
+        }
+        self.origin = (x0, z0);
+        self.width = w;
+        self.heads.clear();
+        self.heads.resize(size, EMPTY);
+        self.next.resize(pos.len(), EMPTY);
+        for (i, &p) in pos.iter().enumerate() {
+            if alive[i] == 0 {
+                continue;
+            }
+            let (x, z) = cell(p);
+            let head = &mut self.heads[(z - z0) as usize * w + (x - x0) as usize];
+            self.next[i] = std::mem::replace(head, i as u32);
+        }
+        true
+    }
+
+    fn nearest(
+        &self,
+        indexed: bool,
+        pos: &[Vec3],
+        alive: &[u8],
+        i: usize,
+        hostile: impl Fn(usize) -> bool,
+    ) -> Option<u32> {
+        let own = pos[i];
+        let mut best = (f32::INFINITY, EMPTY);
+        let consider = |j: usize, best: &mut (f32, u32)| {
+            let p = pos[j];
+            let dx = p.x - own.x;
+            let dy = p.y - own.y;
+            let dz = p.z - own.z;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            let key = (d2, j as u32);
+            if d2 <= COMBAT_SENSE_RANGE * COMBAT_SENSE_RANGE && key < *best && hostile(j) {
+                *best = key;
+            }
+        };
+        if !indexed {
+            for (j, &live) in alive.iter().enumerate() {
+                if live != 0 {
+                    consider(j, &mut best);
+                }
+            }
+        } else {
+            let (x, z) = cell(own);
+            let (x, z) = (x - self.origin.0, z - self.origin.1);
+            let visit = |cx: i32, cz: i32, best: &mut (f32, u32)| {
+                if cx as usize >= self.width || cz < 0 {
+                    return;
+                }
+                let Some(&head) = self.heads.get(cz as usize * self.width + cx as usize) else {
+                    return;
+                };
+                let mut j = head;
+                while j != EMPTY {
+                    consider(j as usize, best);
+                    j = self.next[j as usize];
+                }
+            };
+            visit(x, z, &mut best);
+            for r in 1..=(COMBAT_SENSE_RANGE / SIDE).ceil() as i32 {
+                for dx in -r..=r {
+                    visit(x + dx, z - r, &mut best);
+                    visit(x + dx, z + r, &mut best);
+                }
+                for dz in (1 - r)..r {
+                    visit(x - r, z + dz, &mut best);
+                    visit(x + r, z + dz, &mut best);
+                }
+                // Outside the visited square at least one axis is >= r cells
+                // away. Equality may still yield a lower slot.
+                let lower = r as f32 * SIDE;
+                if best.0 < lower * lower {
+                    break;
+                }
+            }
+        }
+        (best.1 != EMPTY).then_some(best.1)
+    }
+}
+
+impl Search {
+    pub(super) fn solve(&mut self, agents: &[AgentSim], pos: &[Vec3], alive: &[u8]) {
+        if self.queries.is_empty() {
+            return;
+        }
+        let grid = &mut self.grid;
+        let indexed = self.queries.len() >= 8 && grid.build(pos, alive);
+        let query = |item: &mut (usize, Option<u32>)| {
+            let i = item.0;
+            item.1 = grid.nearest(indexed, pos, alive, i, |j| {
+                WorldSim::agents_hostile(agents, i, j)
+            });
+        };
+        if self.queries.len() >= 128 && rayon::current_num_threads() > 1 {
+            self.queries.par_chunks_mut(16).for_each(|chunk| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/search");
+                chunk.iter_mut().for_each(query);
+            });
+        } else {
+            self.queries.iter_mut().for_each(query);
+        }
+        #[cfg(test)]
+        if self.check {
+            for &(i, got) in &self.queries {
+                let mut best = None;
+                let mut distance = f32::INFINITY;
+                for (j, &live) in alive.iter().enumerate() {
+                    if live != 0 && WorldSim::agents_hostile(agents, i, j) {
+                        let d = pos[j] - pos[i];
+                        let sq = d.x * d.x + d.y * d.y + d.z * d.z;
+                        if sq <= COMBAT_SENSE_RANGE * COMBAT_SENSE_RANGE && sq < distance {
+                            best = Some(j as u32);
+                            distance = sq;
+                        }
+                    }
+                }
+                assert_eq!(got, best, "observer {i}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_rings_and_fallback() {
+        let mut g = Grid::default();
+        let mut p = vec![
+            Vec3::ZERO,
+            Vec3::X * 45.,
+            Vec3::X * (-45.),
+            Vec3::Y * 46.,
+            Vec3::X,
+            Vec3::Z,
+            Vec3::X * 45.001,
+        ];
+        let live = [1, 1, 1, 1, 0, 1, 1];
+        for origin in [-90., -4.01, -0.01, 0., 0.01, 3.999, 4.] {
+            let q: Vec<_> = p.iter().map(|v| *v + Vec3::splat(origin)).collect();
+            assert!(g.build(&q, &live));
+            let nearest = |indexed| g.nearest(indexed, &q, &live, 0, |j| j != 0 && j != 5);
+            assert_eq!(nearest(true), nearest(false));
+            if origin == 0. {
+                assert_eq!(nearest(true), Some(1));
+            }
+        }
+        p[1] = Vec3::splat(900_000.);
+        assert!(!g.build(&p, &live));
+        p[1] = Vec3::splat(f32::NAN);
+        assert!(!g.build(&p, &live));
+        assert_eq!(
+            g.nearest(false, &p, &live, 0, |j| j != 0 && j != 5),
+            Some(2)
+        );
+        assert!(g.build(&p[..1], &live[..1]));
+        assert_eq!(g.nearest(true, &p[..1], &live[..1], 0, |_| false), None);
+    }
+
+    #[test]
+    #[ignore = "requires GWE_ROOT and factory, full linear oracle"]
+    fn factory_search_oracle() {
+        for agents in [10_000, 50_000] {
+            let mut world = WorldSim::new(&SimConfig {
+                root: std::env::var("GWE_ROOT").unwrap(),
+                level: "factory".into(),
+                agents,
+                combat: true,
+                hz: 60,
+                nav_budget_us: 0,
+                plan_budget_us: 0,
+                ..Default::default()
+            })
+            .unwrap();
+            world.combat.search.check = true;
+            let mut total = 0;
+            for _ in 0..24 {
+                world.tick();
+                total += world.combat.search.queries.len();
+            }
+            assert!(total >= agents);
+            println!("search n={agents} verified={total}");
+        }
+    }
+}

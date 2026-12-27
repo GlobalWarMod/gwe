@@ -289,6 +289,9 @@ struct CombatTiming {
     cover_ticks: u64,
 }
 
+#[path = "combat_spatial.rs"]
+mod spatial;
+
 /// World-level combat context: config, weapons, reused buffers and timing sums.
 pub(crate) struct CombatCtx {
     /// `--combat`.
@@ -345,6 +348,7 @@ pub(crate) struct CombatCtx {
     pub pos: Vec<Vec3>,
     /// `1` for alive agents of the current tick (scan buffer, reused).
     pub scan_alive: Vec<u8>,
+    search: spatial::Search,
     /// Alive agents per team.
     pub alive_counts: [u32; 2],
     /// Tick constants.
@@ -561,6 +565,7 @@ impl CombatCtx {
             events: Vec::with_capacity(64),
             pos: vec![Vec3::ZERO; n],
             scan_alive: vec![0u8; n],
+            search: spatial::Search::default(),
             alive_counts: [(n + 1) as u32 / 2, (n / 2) as u32],
             timing,
             sensors_ns_sum: 0,
@@ -870,7 +875,12 @@ impl WorldSim {
     /// only attributed through `last_attacker`).
     #[inline]
     fn combat_hostile(&self, i: usize, t: usize) -> bool {
-        match (self.agents.get(i), self.agents.get(t)) {
+        Self::agents_hostile(&self.agents, i, t)
+    }
+
+    #[inline]
+    fn agents_hostile(agents: &[AgentSim], i: usize, t: usize) -> bool {
+        match (agents.get(i), agents.get(t)) {
             (Some(a), Some(b)) => attitude::is_hostile(
                 attitude::Combatant::Agent {
                     team: a.combat.team,
@@ -1401,6 +1411,7 @@ impl WorldSim {
         let slot = (tick as usize) % COMBAT_SENSE_STRIDE;
         let offset = ((tick as usize / COMBAT_SENSE_STRIDE).wrapping_mul(41)) % n;
         let sense_sq = COMBAT_SENSE_RANGE * COMBAT_SENSE_RANGE;
+        self.combat.search.queries.clear();
         for k in 0..n {
             let i = (k + offset) % n;
             if i % COMBAT_SENSE_STRIDE != slot {
@@ -1417,25 +1428,15 @@ impl WorldSim {
                 && !self.combat_is_healing(i)
                 && self.has_hostile_alive(i)
             {
-                // Nearest alive hostile agent (plan 72/S1: the single
-                // `combat_hostile` predicate decides, not the index parity),
-                // 3D distance, ties: lower index.
-                let own = self.combat.pos[i];
-                let mut best_d = f32::INFINITY;
-                let mut best: Option<u32> = None;
-                for j in 0..n {
-                    if self.combat.scan_alive[j] != 0 && self.combat_hostile(i, j) {
-                        let p = self.combat.pos[j];
-                        let dx = p.x - own.x;
-                        let dy = p.y - own.y;
-                        let dz = p.z - own.z;
-                        let d2 = dx * dx + dy * dy + dz * dz;
-                        if d2 <= sense_sq && d2 < best_d {
-                            best_d = d2;
-                            best = Some(j as u32);
-                        }
-                    }
-                }
+                self.combat.search.queries.push((i, None));
+            }
+        }
+        self.combat
+            .search
+            .solve(&self.agents, &self.combat.pos, &self.combat.scan_alive);
+        {
+            let _zone = gwe_profiler::zone!("combat/search/commit");
+            for &(i, best) in &self.combat.search.queries {
                 self.agents[i].combat.los_candidate = best;
                 if best.is_some() {
                     self.agents[i].combat.candidate_since_tick = tick;
