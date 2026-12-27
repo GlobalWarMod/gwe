@@ -1,11 +1,8 @@
 //! Immutable published versions of the world for render-side readers
 //! (plan 62 §4 T2).
 //!
-//! The windowed frame reads the world from several places: cutaway targets,
-//! grass / detail tramplers, the statistics overlay and the camera selection.
-//! They used to read the live [`WorldSim`] directly — some before the frame's
-//! steps and some after — so one frame could mix two simulation versions, and
-//! a slow consumer could observe a half-updated state.
+//! Windowed detail tramplers already read this version. Other readers,
+//! including animation, are being migrated separately (plan 62 MT5).
 //!
 //! # Contract
 //!
@@ -13,8 +10,8 @@
 //!   of the world publishes a complete [`WorldView`] — the header
 //!   (`epoch`, `tick`, `seq`, `alpha`) plus the per-agent pair of completed
 //!   snapshots (plan 57 L2/T1) the readers consume.
-//! * Readers only ever touch a published [`WorldView`], never the live
-//!   `WorldSim`. A version is never modified after publication: the next one is
+//! * Readers of this store only touch a published [`WorldView`].
+//!   A version is never modified after publication: the next one is
 //!   written into the free buffer of the two-slot store.
 //! * A slow consumer may hold a published version ([`WorldViewStore::hold`]):
 //!   its buffer stays untouched. A publication that finds no free slot is
@@ -39,6 +36,8 @@ use gwe_headless::sim::WorldSim;
 pub struct AgentView {
     /// Agent index inside the world (`WorldSim::agent_position` index).
     pub index: u32,
+    /// Stable (ID, generation) within the enclosing world epoch.
+    pub identity: (u32, u32),
     /// Previous completed snapshot (capsule centre, m; render `alpha = 0`).
     pub prev_center: [f32; 3],
     /// Current completed snapshot (capsule centre, m; render `alpha = 1`).
@@ -75,8 +74,8 @@ pub struct WorldHeader {
     pub seq: u64,
     /// Interpolation factor of this version (`0..1`).
     pub alpha: f32,
-    /// `true` when this version does not follow the previous published one by
-    /// exactly one tick inside the same epoch (first version, skipped tick,
+    /// `true` when this version neither repeats nor immediately follows the
+    /// previous tick inside the same epoch (first version, skipped tick,
     /// new epoch or a publication skipped while a reader held the buffer):
     /// readers must snap, not interpolate across the gap.
     pub discontinuity: bool,
@@ -96,20 +95,25 @@ impl WorldView {
         self.header
     }
 
-    /// Number of agents in this version.
+    /// Number of present agents. Iterate with agents() because slots can be sparse.
     pub fn agent_count(&self) -> usize {
         self.agents.len()
     }
 
     /// Agent `index` of this version (`None` when the index is out of range).
     pub fn agent(&self, index: usize) -> Option<&AgentView> {
-        self.agents.get(index)
+        let key = u32::try_from(index).ok()?;
+        if let Some(view) = self.agents.get(index).filter(|a| a.index == key) {
+            return Some(view);
+        }
+        let offset = self.agents.binary_search_by_key(&key, |a| a.index).ok()?;
+        self.agents.get(offset)
     }
 
     /// Capsule-centre position of agent `index` at the current snapshot of
     /// this version (what the tramplers / cutaway targets read).
     pub fn agent_position(&self, index: usize) -> Option<[f32; 3]> {
-        self.agents.get(index).map(|a| a.center)
+        self.agent(index).map(|a| a.center)
     }
 
     /// All agents of this version.
@@ -134,7 +138,8 @@ pub struct WorldViewStore {
     epoch: u64,
     seq: u64,
     last_tick: Option<u64>,
-    last_motion_epochs: Vec<u32>,
+    // Kept by source slot. None means the slot was absent last publication.
+    history: Vec<Option<((u32, u32), u32)>>,
     held: bool,
     skipped: u64,
     /// The next accepted publication starts a new history (a publication was
@@ -151,7 +156,7 @@ impl WorldViewStore {
             epoch,
             seq: 0,
             last_tick: None,
-            last_motion_epochs: Vec::new(),
+            history: Vec::new(),
             held: false,
             skipped: 0,
             history_break: true,
@@ -213,7 +218,7 @@ impl WorldViewStore {
     pub fn begin_epoch(&mut self, epoch: u64) {
         self.epoch = epoch;
         self.last_tick = None;
-        self.last_motion_epochs.clear();
+        self.history.clear();
         self.history_break = true;
         for slot in &mut self.slots {
             slot.agents.clear();
@@ -246,7 +251,7 @@ impl WorldViewStore {
         };
         let discontinuity = self.history_break
             || match self.last_tick {
-                Some(prev) => tick != prev + 1,
+                Some(prev) => tick != prev && prev.checked_add(1) != Some(tick),
                 None => true,
             };
         self.history_break = false;
@@ -256,24 +261,34 @@ impl WorldViewStore {
         self.last_tick = Some(tick);
 
         let next = 1 - self.published;
-        if self.last_motion_epochs.len() < count {
-            self.last_motion_epochs.resize(count, u32::MAX);
-        }
+        let history_grows = self.history.capacity() < count;
+        self.history.resize(count, None);
         let slot = &mut self.slots[next];
         slot.agents.clear();
+        let agents_grow = slot.agents.capacity() < count;
+        slot.agents.reserve(count);
         for index in 0..count {
             let Some(mut view) = agent(index) else {
+                self.history[index] = None;
                 continue;
             };
-            let prev_epoch = self.last_motion_epochs[index];
-            let epoch_changed = prev_epoch != u32::MAX && prev_epoch != view.motion_epoch;
-            self.last_motion_epochs[index] = view.motion_epoch;
-            let pair_adjacent =
-                view.prev_tick == view.curr_tick || view.prev_tick + 1 == view.curr_tick;
+            let key = (view.identity, view.motion_epoch);
+            let changed = self.history[index].replace(key) != Some(key);
+            let pair_adjacent = view.prev_tick == view.curr_tick
+                || view.prev_tick.checked_add(1) == Some(view.curr_tick);
             view.index = index as u32;
-            view.history_reset = discontinuity || epoch_changed || !pair_adjacent;
+            view.history_reset = discontinuity || changed || !pair_adjacent;
             slot.agents.push(view);
         }
+        gwe_profiler::plot(
+            "world_view/payload_bytes",
+            (std::mem::size_of::<WorldHeader>() + std::mem::size_of_val(slot.agents.as_slice()))
+                as f64,
+        );
+        gwe_profiler::plot(
+            "world_view/buffer_growths",
+            (usize::from(history_grows) + usize::from(agents_grow)) as f64,
+        );
         slot.header = WorldHeader {
             epoch,
             tick,
@@ -293,9 +308,13 @@ impl WorldViewStore {
         let tick = sim.tick;
         let count = sim.agent_count();
         self.publish(tick, alpha, count, |index| {
+            if sim.agent_removed(index) {
+                return None;
+            }
             let pair = sim.agent_snapshot_pair(index)?;
             Some(AgentView {
                 index: index as u32,
+                identity: sim.agent_identity(index)?,
                 prev_center: [
                     pair.prev.position.x,
                     pair.prev.position.y,
@@ -326,6 +345,7 @@ mod tests {
     fn agent_view(prev_tick: u64, tick: u64, x: f32, epoch: u32) -> AgentView {
         AgentView {
             index: 0,
+            identity: (7, 0),
             prev_center: [x - 1.0, 0.0, 0.0],
             center: [x, 0.0, 0.0],
             prev_tick,
@@ -369,6 +389,71 @@ mod tests {
         assert!(!view.header().discontinuity);
         assert!(!view.agent(0).unwrap().history_reset);
         assert_eq!(store.seq(), 2);
+    }
+
+    #[test]
+    fn sparse_slots_and_reuse_do_not_alias_neighbours() {
+        let mut store = WorldViewStore::new(1);
+        let make = |i: usize| agent_view(9, 10, i as f32, u32::MAX);
+        store.publish(10, 0.0, 4, |i| Some(make(i)));
+        let view = store.publish(10, 0.3, 4, |i| (i != 1).then(|| make(i)));
+        assert_eq!(view.agent_count(), 3);
+        assert_eq!(view.agent_position(1), None);
+        assert_eq!(view.agent_position(2), Some([2., 0., 0.]));
+        assert_eq!(view.agent(3).unwrap().index, 3);
+        assert!(view.agent(usize::MAX).is_none());
+        assert!(!view.header().discontinuity);
+        assert!(!view.agent(2).unwrap().history_reset);
+        assert_eq!(store.previous().agent(1).unwrap().index, 1);
+        let view = store.publish(10, 0.6, 4, |i| {
+            let mut agent = make(i);
+            if i == 2 {
+                agent.identity.1 += 1;
+            }
+            if i == 3 {
+                agent.identity.0 += 1;
+            }
+            Some(agent)
+        });
+        assert!(!view.agent(0).unwrap().history_reset);
+        assert!(view.agent(1).unwrap().history_reset);
+        assert!(view.agent(2).unwrap().history_reset);
+        assert!(view.agent(3).unwrap().history_reset);
+        store.publish(10, 0.7, 0, |_| None);
+        assert!(
+            store
+                .publish(10, 0.8, 1, |i| Some(make(i)))
+                .agent(0)
+                .unwrap()
+                .history_reset
+        );
+    }
+
+    #[test]
+    #[ignore = "requires GWE_ROOT and factory"]
+    fn factory_remove_and_respawn_between_publications() {
+        let mut sim = WorldSim::new(&gwe_headless::sim::SimConfig {
+            root: std::env::var("GWE_ROOT").unwrap(),
+            level: "factory".into(),
+            agents: 16,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut store = WorldViewStore::new(1);
+        let old = store.publish_world(&sim, 0.).agent(1).unwrap().identity;
+        assert!(sim.remove_agent(1));
+        let view = store.publish_world(&sim, 0.3);
+        assert_eq!(view.agent_count(), 15);
+        assert!(view.agent(1).is_none());
+        assert_eq!(
+            view.agent(2).unwrap().identity,
+            sim.agent_identity(2).unwrap()
+        );
+        assert!(sim.respawn_agent(1, None));
+        let new = *store.publish_world(&sim, 0.6).agent(1).unwrap();
+        assert_eq!(new.identity, (old.0, old.1 + 1));
+        assert!(new.history_reset);
+        assert!(store.previous().agent(1).is_none());
     }
 
     #[test]
