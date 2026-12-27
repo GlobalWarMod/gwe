@@ -730,6 +730,46 @@ fn layer_mask_for(
 ) -> Arc<LayerMask> {
     cache.get_or_build(&model.skeleton, model.sm_params.as_ref(), profile)
 }
+
+/// Inputs shared by frames that consume the same immutable publication.
+/// Keep no Arc or Weak here: the owner must be able to recycle its buffers.
+#[derive(Default)]
+struct NpcInputs {
+    // A tick can be republished. Compare the epoch, publication sequence
+    // and capture instant instead of the tick or the address of a recycled slot.
+    version: Option<(u64, u64, Instant)>,
+    local_len: usize,
+    positions: Vec<(usize, Vec3)>,
+}
+
+impl NpcInputs {
+    /// Returns true if both positions and combat mirrors need a refresh.
+    /// The caller always appends the current network actors afterwards.
+    fn refresh(&mut self, world: Option<&WorldView>) -> bool {
+        let version = world.and_then(|view| {
+            let h = view.header();
+            Some((h.epoch, h.seq, view.captured_at()?))
+        });
+        if version.is_some() && self.version == version {
+            self.positions.truncate(self.local_len);
+            return false;
+        }
+        let _zone = gwe_profiler::zone!("npc/positions/local");
+        self.positions.clear();
+        for agent in world.into_iter().flat_map(WorldView::agents) {
+            if let Some(pos) = agent.capsule {
+                if pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite() {
+                    let feet = Vec3::new(pos.x, pos.y - CAPSULE_CENTER, pos.z);
+                    self.positions.push((agent.index as usize, feet));
+                }
+            }
+        }
+        self.local_len = self.positions.len();
+        self.version = version;
+        true
+    }
+}
+
 /// Sim-driven skinned NPC renderer (owns the loaded model + actor states).
 pub struct SimNpcView {
     model: NpcModel,
@@ -738,12 +778,7 @@ pub struct SimNpcView {
     max_instances: usize,
     /// Per-agent animation state (grows with the simulation agent count).
     states: Vec<SimActor>,
-    /// Reused scratch: `(agent, feet)` of every agent with a finite position.
-    positions: Vec<(usize, Vec3)>,
-    /// Reused dense buffer: feet position per agent (index == agent id).
-    feet_buf: Vec<Vec3>,
-    /// `1` when `feet_buf[i]` holds a finite position this frame.
-    feet_valid: Vec<u8>,
+    inputs: NpcInputs,
     /// Reused scratch: `(distance_sq, agent, class)` of the last cull pass.
     classified: Vec<(f32, usize, u8)>,
     /// Reused scratch: nearest visible `(distance_sq, agent)` pairs.
@@ -824,9 +859,7 @@ impl SimNpcView {
             own_texture,
             max_instances,
             states: Vec::new(),
-            positions: Vec::new(),
-            feet_buf: Vec::new(),
-            feet_valid: Vec::new(),
+            inputs: NpcInputs::default(),
             classified: Vec::new(),
             candidates: Vec::new(),
             selected: Vec::new(),
@@ -869,6 +902,7 @@ impl SimNpcView {
         if profile.enabled == self.layer_profile.enabled {
             return;
         }
+        self.inputs.version = None; // Rebuilt actors need fresh combat mirrors.
         self.layer_profile = profile;
         self.layer_mask = layer_mask_for(&mut self.mask_cache, &self.model, profile);
         // Plan 63/W8: drop the superseded mask versions once no actor holds
@@ -1059,24 +1093,7 @@ impl SimNpcView {
                 ));
             }
         }
-        self.positions.clear();
-        self.feet_buf.clear();
-        self.feet_valid.clear();
-        self.feet_buf.reserve(total);
-        self.feet_valid.reserve(total);
-        self.feet_buf.resize(n, Vec3::ZERO);
-        self.feet_valid.resize(n, 0);
-        for agent in sim.into_iter().flat_map(WorldView::agents) {
-            let i = agent.index as usize;
-            if let Some(pos) = agent.capsule {
-                if pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite() {
-                    let feet = Vec3::new(pos.x, pos.y - CAPSULE_CENTER, pos.z);
-                    self.feet_buf[i] = feet;
-                    self.feet_valid[i] = 1;
-                    self.positions.push((i, feet));
-                }
-            }
-        }
+        let refresh_locals = self.inputs.refresh(sim);
         for (k, actor) in remote.iter().enumerate() {
             let index = n + k;
             if self.states[index].source.is_some() {
@@ -1088,22 +1105,16 @@ impl SimNpcView {
                     Arc::clone(&self.layer_mask),
                 );
             }
-            let mut feet = Vec3::ZERO;
-            let mut ok = 0u8;
-            if actor.feet.x.is_finite() && actor.feet.y.is_finite() && actor.feet.z.is_finite() {
-                feet = actor.feet;
-                ok = 1;
-                self.positions.push((index, feet));
+            if actor.feet.is_finite() {
+                self.inputs.positions.push((index, actor.feet));
             }
-            self.feet_buf.push(feet);
-            self.feet_valid.push(ok);
         }
 
         // --- distance + frustum cull, nearest-first limit ------------------
         drop(positions_zone);
         let select_zone = gwe_profiler::zone!("npc/select");
         let mut select = select_agents(
-            &self.positions,
+            &self.inputs.positions,
             &cull,
             self.max_instances,
             &mut self.classified,
@@ -1119,6 +1130,8 @@ impl SimNpcView {
         // palettes, index count or shadow casters) with diagnostics.
         let bone_count = self.model.skeleton.bone_count();
         if let Err(e) = check_skinned_batch_need(select.visible, bone_count) {
+            // State processing below is skipped on rejection.
+            self.inputs.version = None;
             let rejected = select.visible;
             select.visible = 0;
             self.selected.clear();
@@ -1163,7 +1176,8 @@ impl SimNpcView {
             }
             decay
         };
-        if let Some(sim) = sim {
+        if let Some(sim) = sim.filter(|_| refresh_locals) {
+            let _zone = gwe_profiler::zone!("npc/state/signals");
             // Update the combat-signal mirrors of *every* agent, including the
             // ones outside the selection this frame: an agent that fired or
             // was hit while culled must not replay that hp/ammo drop as a fake
@@ -1212,13 +1226,10 @@ impl SimNpcView {
             let selected = &self.selected;
             let transitions = &mut self.transitions;
             let frame_states = &mut self.frame_states;
-            let feet_valid = &self.feet_valid;
             let walk_min_speed = self.walk_min_speed;
             let combat = sim.is_some_and(|sim| sim.header().combat);
             for &agent in selected.iter() {
-                if feet_valid.get(agent).copied().unwrap_or(0) == 0 {
-                    continue;
-                }
+                // Selection only visits entries with finite feet positions.
                 let actor = &mut states[agent];
                 if let Some(sim) = sim.filter(|_| agent < n) {
                     let Some(view) = sim.agent(agent) else {
@@ -1565,6 +1576,40 @@ mod tests {
         // Camera at origin looking down -Z, 60 deg vertical FOV, 16:9 aspect.
         let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), 60.0);
         SimCull::from_view(&cam, 16.0 / 9.0, 100.0, CULL_RADIUS)
+    }
+
+    #[test]
+    fn repeated_publication_reuses_only_local_finite_positions() {
+        use crate::world_view::{AgentView, WorldViewStore};
+
+        let mut world = WorldViewStore::new(1);
+        let mut inputs = NpcInputs::default();
+        let row = |x| AgentView {
+            capsule: Some(gwe_physics::Vec3::new(x, CAPSULE_CENTER, -5.0)),
+            ..Default::default()
+        };
+        let view = world.publish(10, 0.0, 3, |i| match i {
+            0 => None,
+            1 => Some(row(f32::NAN)),
+            _ => Some(row(0.0)),
+        });
+        assert!(inputs.refresh(Some(view)));
+        let local = (2, Vec3::new(0.0, 0.0, -5.0));
+        assert_eq!(inputs.positions, [local]);
+        inputs.positions.push((3, Vec3::X)); // Remote actor from the previous frame.
+        assert!(!inputs.refresh(Some(view)));
+        assert_eq!(inputs.positions, [local]);
+
+        // A new publication at the same tick may replace slots or change signals.
+        let view = world.publish(10, 0.0, 1, |_| Some(row(1.0)));
+        assert!(inputs.refresh(Some(view)));
+        assert_eq!(inputs.positions, [(0, Vec3::new(1.0, 0.0, -5.0))]);
+        assert!(inputs.refresh(None));
+        assert!(inputs.positions.is_empty());
+        assert!(inputs.refresh(Some(view)));
+        world.begin_epoch(2);
+        assert!(inputs.refresh(Some(world.published())));
+        assert!(inputs.positions.is_empty());
     }
 
     #[test]
@@ -2616,7 +2661,9 @@ mod tests {
         assert_eq!(view.layer_profile(), LayerProfile::UPPER_BODY);
         assert_eq!(view.layer_mask_bones(), 34);
         assert_eq!(view.directional_gait_count(), 8);
+        view.inputs.version = Some((1, 1, Instant::now()));
         view.set_layer_profile(LayerProfile::LEGACY);
+        assert!(view.inputs.version.is_none());
         assert_eq!(view.layer_profile(), LayerProfile::LEGACY);
         assert_eq!(view.layer_mask_bones(), 0);
         assert_eq!(view.layer_mask_cache_len(), 1, "old mask released");
