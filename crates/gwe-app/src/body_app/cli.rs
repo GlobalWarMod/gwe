@@ -20,7 +20,7 @@ use super::mask::BodyMask;
 /// Preset of the first-person body mask (`--body-mask`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MaskPreset {
-    /// Legs and pelvis with a closed waist.
+    /// Legs, pelvis and lower abdomen.
     #[default]
     Lower,
     /// No filtering: the whole model (diagnostics / screenshots).

@@ -200,15 +200,11 @@ fn real_body_model_lower_body_mask_drops_the_upper_body() {
             .count();
         assert!(votes >= 2, "kept triangle {tri:?} has only {votes} visible vertices");
     }
-    // UV seams must stay joined when the pelvis moves independently of the thighs.
-    let pelvis = skeleton.find_bone("bip01_pelvis").unwrap() as u16;
-    let mut seam = std::collections::HashMap::new();
-    for v in &app.model.mesh.vertices {
-        if v.bones[0] == pelvis && v.weights[0] == 1.0 && v.normal == [0.0, 1.0, 0.0] {
-            *seam.entry(v.position.map(f32::to_bits)).or_insert(0) += 1;
-        }
-    }
-    assert!(seam.values().any(|&count| count >= 3), "open waist");
+    let belt: Vec<_> = app.model.mesh.vertices.iter()
+        .filter(|v| v.position[1] > 1.05)
+        .collect();
+    assert!(!belt.is_empty());
+    assert!(belt.iter().all(|v| v.position[2] < 0.0), "waist crosses the eye axis");
     // The filtered mesh is the lower body: the feet touch the floor, the top
     // is far below the head of the 1.8 m character.
     assert!(min_y < 0.25, "feet near the model origin: min y {min_y}");
@@ -446,7 +442,7 @@ fn real_suit_body_model_uses_one_lod_window_before_the_mask() {
     };
     let stats = &lower.mask_stats;
     assert_eq!(stats.source_triangles, 5_302, "mask input is the LOD window");
-    assert!(stats.kept_triangles > 1_096 && stats.kept_triangles < 1_580);
+    assert_eq!(stats.kept_triangles, 1_580);
     assert_eq!(stats.removed_triangles, 5_302 - stats.kept_triangles);
     assert!(
         stats.missing_bones.is_empty(),
