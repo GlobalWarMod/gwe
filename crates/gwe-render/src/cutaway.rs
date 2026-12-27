@@ -56,9 +56,9 @@ impl CutawayMode {
     }
     /// Parses `dither` / `hide` (case-insensitive).
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "dither" | "d" => Some(CutawayMode::Dither),
-            "hide" | "h" => Some(CutawayMode::Hide),
+        match text.trim() {
+            v if v.eq_ignore_ascii_case("dither") || v.eq_ignore_ascii_case("d") => Some(CutawayMode::Dither),
+            v if v.eq_ignore_ascii_case("hide") || v.eq_ignore_ascii_case("h") => Some(CutawayMode::Hide),
             _ => None,
         }
     }
@@ -89,10 +89,10 @@ impl CutawayCasts {
     }
     /// Parses `up` / `camera` / `both` (case-insensitive).
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "up" | "vertical" => Some(CutawayCasts::Up),
-            "camera" | "cam" => Some(CutawayCasts::Camera),
-            "both" | "all" => Some(CutawayCasts::Both),
+        match text.trim() {
+            v if v.eq_ignore_ascii_case("up") || v.eq_ignore_ascii_case("vertical") => Some(CutawayCasts::Up),
+            v if v.eq_ignore_ascii_case("camera") || v.eq_ignore_ascii_case("cam") => Some(CutawayCasts::Camera),
+            v if v.eq_ignore_ascii_case("both") || v.eq_ignore_ascii_case("all") => Some(CutawayCasts::Both),
             _ => None,
         }
     }
@@ -254,6 +254,24 @@ pub fn pack_cutaway_uniform(
 ) -> [f32; CUTAWAY_UNIFORM_FLOATS] {
     CutawayUniform::pack(points, settings).to_floats()
 }
+/// Mirrors the zero-initialized GPU buffer. Empty cuts share the disabled
+/// state regardless of slider values, including the first frame after reset.
+pub(crate) fn update_uniform(
+    uploaded: &mut [f32; CUTAWAY_UNIFORM_FLOATS],
+    points: &[CutPoint],
+    settings: &CutawaySettings,
+) -> bool {
+    if uploaded[0] == 0.0 && (!settings.enabled || points.is_empty()) {
+        return false;
+    }
+    let next = pack_cutaway_uniform(points, settings);
+    if next == *uploaded || (next[0] == 0.0 && uploaded[0] == 0.0) {
+        return false;
+    }
+    *uploaded = next;
+    true
+}
+
 /// Effective radius of one point: finite positive point radius clamped to the
 /// valid range, otherwise the (sanitized) default radius.
 fn effective_radius(point_radius: f32, default_radius: f32) -> f32 {
@@ -340,6 +358,28 @@ mod tests {
         CutPoint::new(Vec3::new(x, y, z), radius)
     }
     // --- CPU math ---------------------------------------------------------
+    #[test]
+    fn upload_only_on_effective_changes() {
+        let mut gpu = [0.0; CUTAWAY_UNIFORM_FLOATS];
+        let mut settings = CutawaySettings::default();
+        let points = [CutPoint::new(Vec3::ZERO, 1.0)];
+        assert!(!update_uniform(&mut gpu, &points, &settings));
+        settings.enabled = true;
+        assert!(update_uniform(&mut gpu, &points, &settings));
+        assert_eq!(gpu[0], 1.0);
+        assert!(!update_uniform(&mut gpu, &points, &settings));
+        settings.radius += 0.5;
+        assert!(update_uniform(&mut gpu, &points, &settings));
+        assert!(update_uniform(&mut gpu, &[], &settings));
+        assert_eq!(gpu[0], 0.0);
+        assert!(!update_uniform(&mut gpu, &[], &settings));
+        assert!(update_uniform(&mut gpu, &points, &settings));
+        settings.enabled = false;
+        assert!(update_uniform(&mut gpu, &points, &settings));
+        assert_eq!(gpu[0], 0.0);
+        assert!(!update_uniform(&mut gpu, &points, &settings));
+    }
+
     #[test]
     fn bayer_thresholds_match_the_table_and_wrap_every_4_pixels() {
         let table = [
