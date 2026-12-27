@@ -153,7 +153,16 @@ impl BodyModel {
         // --- visibility mask (once, at load) --------------------------------
         let t = Instant::now();
         let bone_names: Vec<&str> = skeleton.bones().iter().map(|b| b.name.as_str()).collect();
-        let (mesh, mask_stats) = filter_mesh(&full, &bone_names, mask);
+        let (mut mesh, mask_stats) = filter_mesh(&full, &bone_names, mask);
+        if mask == &BodyMask::lower_body() {
+            // The camera is directly above the capsule origin. Set the hips
+            // behind the eyes (+Z is forward), leaving boots and knees fixed.
+            // Keep the original belt triangles and atlas coordinates intact.
+            for vertex in &mut mesh.vertices {
+                let t = ((vertex.position[1] - 0.50) / 0.55).clamp(0.0, 1.0);
+                vertex.position[2] -= 0.25 * t;
+            }
+        }
         if mesh.is_empty() {
             return Err(format!(
                 "{vpath}: body mask '{}' removed every triangle ({} bones, missing [{}])",

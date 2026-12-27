@@ -23,7 +23,7 @@
 //! # Presets
 //!
 //! * [`BodyMask::lower_body`] (`--body-mask lower`, the default): legs and
-//!   pelvis with the waist closed at the cut. The spine, arms and head are
+//!   pelvis with the original belt. The chest, arms and head are
 //!   hidden so the camera stays outside the mesh.
 //! * [`BodyMask::all`] (`--body-mask all`): no filtering — the whole model
 //!   (diagnostics / screenshots; the arms and head are then drawn too).
@@ -40,6 +40,7 @@ pub const LOWER_BODY_PRESET: &str = "lower";
 /// the `actor_visual` suit models).
 pub const LOWER_BODY_BONES: &[&str] = &[
     "bip01_pelvis",
+    "bip01_spine",
     "bip01_l_thigh",
     "bip01_r_thigh",
     "bip01_l_calf",
@@ -67,7 +68,7 @@ pub struct BodyMask {
 }
 
 impl BodyMask {
-    /// Default preset: legs and pelvis with a closed waist.
+    /// Default preset: legs, pelvis and lower abdomen.
     pub fn lower_body() -> Self {
         Self::from_bones(LOWER_BODY_PRESET, LOWER_BODY_BONES)
     }
@@ -234,12 +235,6 @@ pub fn filter_mesh(
         .collect();
 
     // Triangle pass: vote + dominant-bone histogram of the source mesh.
-    // Match duplicate vertices across UV seams in the source mesh.
-    let waist = (mask == &BodyMask::lower_body())
-        .then(|| bone_names.iter().position(|b| b.eq_ignore_ascii_case("bip01_pelvis")))
-        .flatten();
-    let mut excluded = std::collections::HashSet::new();
-    let key = |v: &SkinnedVertex| v.position.map(|x| (x * 10000.0).round() as i32);
     let mut remap = vec![u32::MAX; vertex_count];
     let mut kept_indices: Vec<u32> = Vec::with_capacity(mesh.indices.len());
     let mut kept_vertices = 0usize;
@@ -267,9 +262,6 @@ pub fn filter_mesh(
             slot.1 += 1;
         }
         if votes < min_votes {
-            if waist.is_some() {
-                excluded.extend(idx.iter().filter_map(|&i| mesh.vertices.get(i).map(key)));
-            }
             continue;
         }
         for &i in &idx {
@@ -291,22 +283,6 @@ pub fn filter_mesh(
         let new = remap[i];
         if new != u32::MAX {
             vertices[new as usize] = *v;
-        }
-    }
-
-    // Fold the last ring of trousers to a single pelvis-bound point. Keeping
-    // each corner's original UV avoids sampling unrelated atlas regions.
-    if let Some(pelvis) = waist {
-        let rim: Vec<_> = vertices.iter_mut().filter(|v| excluded.contains(&key(v))).collect();
-        if rim.len() >= 3 {
-            let center = rim.iter().map(|v| glam::Vec3::from(v.position)).sum::<glam::Vec3>()
-                / rim.len() as f32;
-            for v in rim {
-                v.position = center.to_array();
-                v.normal = [0.0, 1.0, 0.0];
-                v.bones = [pelvis as u16, 0, 0, 0];
-                v.weights = [1.0, 0.0, 0.0, 0.0];
-            }
         }
     }
 
@@ -387,7 +363,7 @@ mod tests {
         assert_eq!(stats.bones, 4);
         assert_eq!(stats.missing_bones.len(), LOWER_BODY_BONES.len() - 3);
         assert!(stats.missing_bones.iter().any(|b| b == "bip01_r_thigh"));
-        assert!(!LOWER_BODY_BONES.contains(&"bip01_spine"));
+        assert!(!LOWER_BODY_BONES.contains(&"bip01_spine1"));
         assert!(stats.visible_bones.contains(&"bip01_pelvis".to_string()));
         assert!(stats.visible_bones.contains(&"bip01_l_thigh".to_string()));
         assert!(stats.visible_bones.contains(&"bip01_l_foot".to_string()));
