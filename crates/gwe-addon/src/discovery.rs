@@ -77,7 +77,13 @@ impl DiscoveredAddon {
 
     /// Manifest parsed and id not duplicated (still subject to resolution).
     pub fn is_valid(&self) -> bool {
-        self.manifest.is_some() && self.duplicate_of.is_none()
+        self.manifest.is_some() && self.duplicate_of.is_none() && !self.has_errors()
+    }
+
+    /// True when at least one error diagnostic was attached to this candidate
+    /// (manifest parse/validation error or profile/package id mismatch).
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics.iter().any(Diagnostic::is_error)
     }
 }
 
@@ -101,6 +107,8 @@ pub struct Discovery {
     pub candidates: Vec<DiscoveredAddon>,
     /// Discovery-level diagnostics (missing directories, duplicate ids).
     pub diagnostics: Vec<Diagnostic>,
+    /// Profile used for discovery (slot/conflict rules and pack).
+    pub profile: Option<Profile>,
 }
 
 impl Discovery {
@@ -244,10 +252,10 @@ pub fn discover(options: &DiscoveryOptions) -> Discovery {
             first_by_id.insert(id, index);
         }
     }
-
     Discovery {
         candidates,
         diagnostics,
+        profile: options.profile.clone(),
     }
 }
 
@@ -291,16 +299,34 @@ fn load_candidate(
     };
     let outcome: ParseOutcome = parse_manifest_with(&src, validate);
     let manifest = outcome.manifest.clone();
-    let id = manifest
-        .as_ref()
-        .map(|m| m.addon.id.clone())
-        .or(forced_id);
+    let mut diagnostics = outcome.diagnostics;
+    let mut trust = trust;
+    let mut priority_override = priority_override;
+    let id = manifest.as_ref().map(|m| m.addon.id.clone());
+    // Profile settings (trust/priority) must never be inherited by a package
+    // whose manifest declares a different id (plan 82 §3 A3).
+    if let (Some(m), Some(forced)) = (&manifest, &forced_id) {
+        if m.addon.id != *forced {
+            diagnostics.push(Diagnostic::error(
+                codes::ADDON_ID_MISMATCH,
+                "addon.id",
+                format!(
+                    "package '{}' declares id '{}', but the profile entry expects '{}'; profile settings are not applied",
+                    dir.display(),
+                    m.addon.id.as_str(),
+                    forced.as_str()
+                ),
+            ));
+            trust = None;
+            priority_override = None;
+        }
+    }
     DiscoveredAddon {
         dir,
         dir_name,
         manifest,
-        diagnostics: outcome.diagnostics,
-        id,
+        diagnostics,
+        id: id.or(forced_id),
         enabled,
         trust,
         priority_override,
@@ -309,7 +335,6 @@ fn load_candidate(
         duplicate_of: None,
     }
 }
-
 fn sorted_subdirs(dir: &Path) -> Vec<PathBuf> {
     let mut names: Vec<String> = Vec::new();
     if let Ok(rd) = fs::read_dir(dir) {

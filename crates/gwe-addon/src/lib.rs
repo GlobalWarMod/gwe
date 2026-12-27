@@ -55,6 +55,7 @@ pub mod profile;
 pub mod resolve;
 pub mod schema;
 pub mod sha256;
+pub mod target;
 pub mod version;
 
 pub use diagnostic::{codes, Diagnostic, Severity, ValidateOptions};
@@ -64,14 +65,15 @@ pub use discovery::{
 pub use gwe_registry::{AddonId, AddonIdError, ADDON_ID_MAX_LEN};
 pub use hash::{
     collect_content_files, content_hash_dir, content_hash_files, hash_bytes, hash_bytes_hex,
-    is_ignored_dir_name, is_ignored_file_name, HashError,
+    hash_file_hex, is_ignored_dir_name, is_ignored_file_name, manifest_semantic_hash, HashError,
 };
 pub use import::{
     import_xray, ImportError, ImportFileKind, ImportOptions, ImportReport, ImportedFile,
     LEGACY_MANIFEST, PACKAGE_MANIFEST,
 };
 pub use lock::{
-    verify_lock, write_lock, Lock, LockDiff, LockEntry, LockError, LockVerification, LOCK_SCHEMA,
+    verify_lock, write_lock, Lock, LockDiff, LockEntry, LockError, LockTarget, LockVerification,
+    LEGACY_LOCK_SCHEMA, LOCK_SCHEMA,
 };
 pub use manifest::{
     AddonInfo, Capabilities, Capability, CatalogSection, ConfigSection, ContentLayer,
@@ -79,7 +81,9 @@ pub use manifest::{
     PackSection, PluginSection, ProvidesSpec, SaveSection, SettingDef, SettingScope, SettingValue,
     Side, KNOWN_KINDS, SUPPORTED_SCHEMA,
 };
-pub use package::{find_case_duplicates, validate_package, PackageValidation};
+pub use package::{
+    find_case_duplicates, validate_package, validate_package_for_target, PackageValidation,
+};
 pub use parse::{parse_manifest, parse_manifest_with, parse_table, ParseOutcome};
 pub use patches::{
     extend_patch_layer, load_addon_patches, parse_patch_file, parse_patches, toml_to_value,
@@ -89,9 +93,10 @@ pub use profile::{
     parse_profile, Profile, ProfileAddon, ProfileOutcome, Trust,
 };
 pub use resolve::{
-    resolve, AddonState, Admission, DependencyConflict, EdgeKind, GraphEdge, Resolution,
-    ResolvedAddon,
+    resolve, resolve_for_target, AddonState, Admission, DependencyConflict, EdgeKind, GraphEdge,
+    Resolution, ResolvedAddon,
 };
 pub use schema::{ADDON_SCHEMA_JSON, ADDON_SCHEMA_PATH};
 pub use sha256::{sha256, sha256_hex, Sha256};
+pub use target::{check_addon, native_variants, plugin_library_path, AddonCheck, Arch, Os, Target};
 pub use version::{Comparator, ComparatorOp, Version, VersionError, VersionRange};

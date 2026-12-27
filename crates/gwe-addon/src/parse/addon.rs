@@ -336,12 +336,23 @@ fn parse_dependency_spec(raw: &str) -> Result<DependencySpec, String> {
         return Err("empty dependency specification".to_string());
     }
     let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let id = parts.next().unwrap_or("").trim();
+    let head = parts.next().unwrap_or("").trim();
     let rest = parts.next().map(str::trim).filter(|rest| !rest.is_empty());
+    let (id, tag) = match head.split_once('@') {
+        Some((name, tag)) => (name, Some(tag)),
+        None => (head, None),
+    };
     if !valid_qualified_name(id) {
         return Err(format!(
             "invalid dependency id '{id}': expected [a-z0-9_.-]{{1,64}}"
         ));
+    }
+    if let Some(tag) = tag {
+        if !valid_provides_tag(tag) {
+            return Err(format!(
+                "invalid dependency tag '@{tag}': expected [A-Za-z0-9_.+-]{{1,32}}"
+            ));
+        }
     }
     let range = match rest {
         Some(rest) => Some(
@@ -352,9 +363,18 @@ fn parse_dependency_spec(raw: &str) -> Result<DependencySpec, String> {
     };
     Ok(DependencySpec {
         id: id.to_string(),
+        tag: tag.map(str::to_string),
         range,
         raw: raw.to_string(),
     })
+}
+
+fn valid_provides_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 32
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'+'))
 }
 
 fn parse_provides_spec(raw: &str) -> Result<ProvidesSpec, String> {

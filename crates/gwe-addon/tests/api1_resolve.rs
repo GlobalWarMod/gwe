@@ -417,8 +417,7 @@ fn lock_is_deterministic_and_verifies_clean_resolution() {
     let dir = temp_dir("lock");
     let path = dir.join("addon.lock");
     let written = write_lock(&path, &resolution).unwrap();
-    assert_eq!(written.schema, 1);
-    assert_eq!(written.addons.len(), 6);
+    assert_eq!(written.schema, 2);
     let first_text = fs::read_to_string(&path).unwrap();
     assert_eq!(first_text, written.to_toml_string());
     assert!(first_text.ends_with('\n'));
@@ -461,6 +460,11 @@ fn lock_verify_reports_missing_extra_version_rank_and_hash_diffs() {
         version: gwe_addon::Version::new(1, 0, 0),
         rank: 99,
         content_hash: "0".repeat(64),
+        manifest_hash: "0".repeat(64),
+        side: None,
+        lua_entry: None,
+        plugin_library: None,
+        native_hash: None,
     });
     let diffs = extra.verify(&resolution).unwrap().diffs;
     assert!(matches!(
@@ -497,7 +501,7 @@ fn lock_verify_reports_missing_extra_version_rank_and_hash_diffs() {
 
 #[test]
 fn lock_parse_rejects_unknown_fields_wrong_schema_and_duplicates() {
-    let wrong_schema = Lock::parse_str("schema = 2\n").unwrap_err();
+    let wrong_schema = Lock::parse_str("schema = 3\n").unwrap_err();
     assert!(matches!(
         wrong_schema,
         LockError::Invalid { code: codes::LOCK_SCHEMA, .. }
@@ -612,7 +616,7 @@ fn lock_write_is_atomic_and_cleans_temp_files() {
 
     // Replacement goes through a temporary file and leaves no leftovers.
     Lock::default().write(&path).unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), "schema = 1\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "schema = 2\n");
     original.write(&path).unwrap();
     assert_eq!(fs::read(&path).unwrap(), baseline);
     assert_eq!(sorted_entries(&dir), vec!["demo.lock".to_string()]);

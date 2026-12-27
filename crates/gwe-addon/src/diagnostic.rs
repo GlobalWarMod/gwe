@@ -190,6 +190,22 @@ pub mod codes {
     pub const IMPORT_UNSUPPORTED: &str = "W_IMPORT_UNSUPPORTED";
     /// Legacy manifest field fallback applied by `import-xray`.
     pub const IMPORT_MANIFEST: &str = "W_IMPORT_MANIFEST";
+    /// Profile entry id does not match the id declared by the package.
+    pub const ADDON_ID_MISMATCH: &str = "E_ADDON_ID_MISMATCH";
+    /// Package `[addon] engine` range does not accept the target engine.
+    pub const TARGET_ENGINE_MISMATCH: &str = "E_TARGET_ENGINE_MISMATCH";
+    /// Package `api_min` is newer than the target Addon API.
+    pub const TARGET_API_UNSUPPORTED: &str = "E_TARGET_API_UNSUPPORTED";
+    /// Package `[addon] sides` does not include the target side.
+    pub const TARGET_SIDE_MISMATCH: &str = "E_TARGET_SIDE_MISMATCH";
+    /// Required native plugin denied by the target trust policy.
+    pub const PLUGIN_TRUST_DENIED: &str = "E_PLUGIN_TRUST_DENIED";
+    /// Optional native plugin disabled by the target trust policy.
+    pub const PLUGIN_TRUST_DISABLED: &str = "W_PLUGIN_TRUST_DISABLED";
+    /// Virtual package provider exists, but none declares the requested tag.
+    pub const RESOLVE_TAG_MISMATCH: &str = "E_RESOLVE_TAG_MISMATCH";
+    /// Active profile pack is not installed or not active.
+    pub const PROFILE_PACK_MISSING: &str = "W_PROFILE_PACK_MISSING";
 }
 
 /// One validator diagnostic.

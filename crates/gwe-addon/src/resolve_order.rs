@@ -1,5 +1,5 @@
 //! Target resolution, dependency propagation and deterministic load ordering
-//! helpers of the addon resolver (plan 45 §3.3).
+//! helpers of the addon resolver (plan 45 §3.3, plan 82 §3 A3).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,6 +10,19 @@ use crate::discovery::Discovery;
 use crate::manifest::DependencySpec;
 use crate::resolve::{AddonState, EdgeKind, GraphEdge, Target, Work};
 use crate::version::{Version, VersionRange};
+
+/// Providers grouped by capability name, then by unique owner index, with the
+/// set of tags declared by that owner for the capability (plan 82 §3 A3).
+pub(crate) type Providers = BTreeMap<String, BTreeMap<usize, BTreeSet<String>>>;
+
+/// Shared read-only inputs of graph resolution.
+pub(crate) struct GraphCtx<'a> {
+    pub(crate) discovery: &'a Discovery,
+    pub(crate) by_id: &'a BTreeMap<String, usize>,
+    pub(crate) providers: &'a Providers,
+    pub(crate) slots: &'a BTreeMap<String, String>,
+}
+
 pub(crate) fn build_by_id(discovery: &Discovery) -> BTreeMap<String, usize> {
     let mut map = BTreeMap::new();
     for (i, candidate) in discovery.candidates.iter().enumerate() {
@@ -23,8 +36,8 @@ pub(crate) fn build_by_id(discovery: &Discovery) -> BTreeMap<String, usize> {
     map
 }
 
-pub(crate) fn build_by_provides(discovery: &Discovery) -> BTreeMap<String, Vec<usize>> {
-    let mut map: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+pub(crate) fn build_by_provides(discovery: &Discovery) -> Providers {
+    let mut map: Providers = BTreeMap::new();
     for (i, candidate) in discovery.candidates.iter().enumerate() {
         if candidate.duplicate_of.is_some() {
             continue;
@@ -33,7 +46,14 @@ pub(crate) fn build_by_provides(discovery: &Discovery) -> BTreeMap<String, Vec<u
             continue;
         };
         for provides in &manifest.dependencies.provides {
-            map.entry(provides.name.clone()).or_default().push(i);
+            let tags = map
+                .entry(provides.name.clone())
+                .or_default()
+                .entry(i)
+                .or_default();
+            if let Some(tag) = &provides.tag {
+                tags.insert(tag.clone());
+            }
         }
     }
     map
@@ -58,33 +78,48 @@ fn range_ok(range: &Option<VersionRange>, version: &Version) -> bool {
     range.as_ref().map(|r| r.matches(version)).unwrap_or(true)
 }
 
-pub(crate) fn resolve_target(
-    dep: &DependencySpec,
-    discovery: &Discovery,
-    work: &[Work],
-    by_id: &BTreeMap<String, usize>,
-    by_provides: &BTreeMap<String, Vec<usize>>,
-) -> Target {
-    if let Some(&idx) = by_id.get(&dep.id) {
-        return check_direct(dep, discovery, work, idx);
+pub(crate) fn resolve_target(dep: &DependencySpec, work: &[Work], ctx: &GraphCtx<'_>) -> Target {
+    if let Some(&idx) = ctx.by_id.get(&dep.id) {
+        return check_direct(dep, ctx.discovery, work, idx);
     }
-    let Some(providers) = by_provides.get(&dep.id) else {
+    let Some(owners) = ctx.providers.get(&dep.id) else {
         return Target::Missing;
     };
-    let mut active_providers: Vec<usize> = providers
+    // Tag filtering is static: tags are declared by the manifest, not state.
+    let mut matching_owners: Vec<usize> = owners
+        .iter()
+        .filter(|(_, tags)| match &dep.tag {
+            None => true,
+            Some(tag) => tags.contains(tag),
+        })
+        .map(|(&idx, _)| idx)
+        .collect();
+    if matching_owners.is_empty() {
+        let mut available: Vec<String> = owners
+            .values()
+            .flat_map(|tags| tags.iter().cloned())
+            .collect();
+        available.sort();
+        available.dedup();
+        return Target::TagMismatch {
+            needed: dep.tag.clone().unwrap_or_default(),
+            available,
+        };
+    }
+    matching_owners.sort_unstable();
+    let active_providers: Vec<usize> = matching_owners
         .iter()
         .copied()
         .filter(|&idx| work[idx].state == AddonState::Active)
         .collect();
-    active_providers.sort_unstable();
     if active_providers.is_empty() {
-        if let Some(&idx) = providers
+        if let Some(&idx) = matching_owners
             .iter()
             .find(|&&idx| work[idx].state == AddonState::Disabled)
         {
             return Target::Disabled(idx);
         }
-        if let Some(&idx) = providers
+        if let Some(&idx) = matching_owners
             .iter()
             .find(|&&idx| work[idx].state == AddonState::Failed)
         {
@@ -95,17 +130,28 @@ pub(crate) fn resolve_target(
     let matching: Vec<usize> = active_providers
         .iter()
         .copied()
-        .filter(|&idx| range_ok(&dep.range, &target_version(discovery, idx)))
+        .filter(|&idx| range_ok(&dep.range, &target_version(ctx.discovery, idx)))
         .collect();
     if matching.len() == 1 {
         return Target::Found(matching[0]);
     }
     if matching.len() > 1 {
+        // Explicit profile slot choice disambiguates providers (plan 82 §3 A3/A4).
+        if let Some(choice) = ctx.slots.get(&dep.id) {
+            if let Some(&idx) = matching.iter().find(|&&idx| {
+                ctx.discovery.candidates[idx]
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| id.as_str() == choice.as_str())
+            }) {
+                return Target::Found(idx);
+            }
+        }
         return Target::Ambiguous(matching);
     }
     let first = active_providers[0];
     Target::VersionMismatch {
-        actual: target_version(discovery, first),
+        actual: target_version(ctx.discovery, first),
         needed: dep
             .range
             .as_ref()
@@ -114,7 +160,12 @@ pub(crate) fn resolve_target(
     }
 }
 
-pub(crate) fn check_direct(dep: &DependencySpec, discovery: &Discovery, work: &[Work], idx: usize) -> Target {
+pub(crate) fn check_direct(
+    dep: &DependencySpec,
+    discovery: &Discovery,
+    work: &[Work],
+    idx: usize,
+) -> Target {
     match work[idx].state {
         AddonState::Disabled => Target::Disabled(idx),
         AddonState::Failed | AddonState::Skipped => Target::Failed(idx),
@@ -136,26 +187,31 @@ pub(crate) fn check_direct(dep: &DependencySpec, discovery: &Discovery, work: &[
     }
 }
 
+/// Propagate required dependency failure to a fixed point.
+///
+/// With `ambiguity_fatal = false` ambiguous providers are skipped so that
+/// candidates can still be excluded by other failures/cycles before the final
+/// ambiguity decision (plan 82 §3 A3). Returns true when a state changed.
 pub(crate) fn propagate_required(
-    discovery: &Discovery,
     work: &mut [Work],
-    by_id: &BTreeMap<String, usize>,
-    by_provides: &BTreeMap<String, Vec<usize>>,
+    ctx: &GraphCtx<'_>,
     diagnostics: &mut Vec<Diagnostic>,
-) {
+    ambiguity_fatal: bool,
+) -> bool {
+    let mut any_changed = false;
     loop {
         let mut changed = false;
         for i in 0..work.len() {
             if work[i].state != AddonState::Active {
                 continue;
             }
-            let Some(manifest) = &discovery.candidates[i].manifest else {
+            let Some(manifest) = &ctx.discovery.candidates[i].manifest else {
                 continue;
             };
-            let label = discovery.candidates[i].label().to_string();
+            let label = ctx.discovery.candidates[i].label().to_string();
             let mut failure: Option<(&'static str, String)> = None;
             for dep in &manifest.dependencies.required {
-                match resolve_target(dep, discovery, work, by_id, by_provides) {
+                match resolve_target(dep, work, ctx) {
                     Target::Found(_) => {}
                     Target::Missing => {
                         failure = Some((
@@ -168,7 +224,7 @@ pub(crate) fn propagate_required(
                             codes::RESOLVE_DEPENDENCY_DISABLED,
                             format!(
                                 "dependency '{}' is disabled",
-                                discovery.candidates[target].label()
+                                ctx.discovery.candidates[target].label()
                             ),
                         ));
                     }
@@ -177,7 +233,7 @@ pub(crate) fn propagate_required(
                             codes::RESOLVE_DEPENDENCY_FAILED,
                             format!(
                                 "dependency '{}' is failed",
-                                discovery.candidates[target].label()
+                                ctx.discovery.candidates[target].label()
                             ),
                         ));
                     }
@@ -191,12 +247,29 @@ pub(crate) fn propagate_required(
                         ));
                     }
                     Target::Ambiguous(providers) => {
+                        if ambiguity_fatal {
+                            failure = Some((
+                                codes::RESOLVE_AMBIGUOUS_PROVIDER,
+                                format!(
+                                    "ambiguous provider for dependency '{}': {}",
+                                    dep.id,
+                                    labels_of(ctx.discovery, &providers).join(", ")
+                                ),
+                            ));
+                        }
+                    }
+                    Target::TagMismatch { needed, available } => {
                         failure = Some((
-                            codes::RESOLVE_AMBIGUOUS_PROVIDER,
+                            codes::RESOLVE_TAG_MISMATCH,
                             format!(
-                                "ambiguous provider for dependency '{}': {}",
+                                "dependency '{}' requires tag '{}' but providers declare: {}",
                                 dep.id,
-                                labels_of(discovery, &providers).join(", ")
+                                needed,
+                                if available.is_empty() {
+                                    "(none)".to_string()
+                                } else {
+                                    available.join(", ")
+                                }
                             ),
                         ));
                     }
@@ -214,20 +287,49 @@ pub(crate) fn propagate_required(
                     message,
                 ));
                 changed = true;
+                any_changed = true;
             }
         }
         if !changed {
             break;
         }
     }
+    any_changed
+}
+
+/// Find the first active addon whose required dependency is ambiguous after
+/// all determinable failures/cycles were applied. Returns
+/// `(consumer, dependency id, provider indices, message)`.
+pub(crate) fn first_ambiguous_consumer(
+    work: &[Work],
+    ctx: &GraphCtx<'_>,
+) -> Option<(usize, String, Vec<usize>, String)> {
+    for i in 0..work.len() {
+        if work[i].state != AddonState::Active {
+            continue;
+        }
+        let Some(manifest) = &ctx.discovery.candidates[i].manifest else {
+            continue;
+        };
+        for dep in &manifest.dependencies.required {
+            if let Target::Ambiguous(providers) = resolve_target(dep, work, ctx) {
+                let message = format!(
+                    "ambiguous provider for dependency '{}': {}",
+                    dep.id,
+                    labels_of(ctx.discovery, &providers).join(", ")
+                );
+                return Some((i, dep.id.clone(), providers, message));
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn add_edge(edges: &mut Vec<GraphEdge>, from: AddonId, to: AddonId, kind: EdgeKind) {
-    if let Some(existing) = edges
-        .iter_mut()
-        .find(|e| e.from == from && e.to == to && e.kind == kind)
+    if edges
+        .iter()
+        .any(|e| e.from == from && e.to == to && e.kind == kind)
     {
-        let _ = existing;
         return;
     }
     edges.push(GraphEdge { from, to, kind });
@@ -337,12 +439,7 @@ pub(crate) fn order_active(
         remaining.remove(&chosen);
         placed.insert(chosen);
         order.push(chosen);
-        for &s in succs.get(&chosen).into_iter().flatten() {
-            let _ = s;
-        }
-        // A node waiting on a soft edge to an already placed node becomes
-        // ready automatically via `placed` checks above.
-        let _ = work;
+        let _ = (&succs, work);
     }
     order
 }

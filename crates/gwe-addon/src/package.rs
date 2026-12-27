@@ -6,13 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
 
 use crate::diagnostic::{codes, Diagnostic, ValidateOptions};
 use crate::hash::{content_hash_dir, is_ignored_dir_name, is_ignored_file_name};
 use crate::manifest::{ContentLayer, Manifest};
 use crate::parse::parse_manifest_with;
-use crate::patches::load_addon_patches;
+use crate::target::{self, Target};
 
 /// Result of [`validate_package`].
 #[derive(Clone, Debug, Default)]
@@ -23,6 +24,13 @@ pub struct PackageValidation {
     pub diagnostics: Vec<Diagnostic>,
     /// Deterministic `content_hash` of the package folder (when readable).
     pub content_hash: Option<String>,
+    /// Relative path of the native library that was found (`None` when absent
+    /// or ambiguous).
+    pub plugin_library: Option<String>,
+    /// True when a declared plugin is unavailable (missing library or policy).
+    pub plugin_disabled: bool,
+    /// True when the package was checked against a concrete [`Target`].
+    pub target_checked: bool,
 }
 
 impl PackageValidation {
@@ -57,9 +65,29 @@ impl PackageValidation {
     }
 }
 
-/// Validate an addon package directory.
+/// Validate an addon package directory (target-independent layout analysis).
 pub fn validate_package(dir: &Path, options: &ValidateOptions) -> PackageValidation {
+    validate_package_inner(dir, options, None)
+}
+
+/// Validate an addon package directory against a concrete target environment
+/// (plan 82 §3 A2): engine/API versions, side, OS/architecture library variant
+/// and trust policy are checked in addition to the layout.
+pub fn validate_package_for_target(
+    dir: &Path,
+    options: &ValidateOptions,
+    target: &Target,
+) -> PackageValidation {
+    validate_package_inner(dir, options, Some(target))
+}
+
+fn validate_package_inner(
+    dir: &Path,
+    options: &ValidateOptions,
+    target: Option<&Target>,
+) -> PackageValidation {
     let mut out = PackageValidation::default();
+    out.target_checked = target.is_some();
     if !dir.is_dir() {
         out.diagnostics.push(Diagnostic::error(
             codes::PACKAGE_DIR,
@@ -165,27 +193,9 @@ pub fn validate_package(dir: &Path, options: &ValidateOptions) -> PackageValidat
         }
     }
 
-    if let Some(lua) = &manifest.lua {
-        let scripts = dir.join("scripts");
-        if let Some(entry) = &lua.entry {
-            if !scripts.join(format!("{entry}.lua")).is_file() {
-                out.diagnostics.push(Diagnostic::error(
-                    codes::LUA_ENTRY_MISSING,
-                    "lua.entry",
-                    format!("Lua entry module 'scripts/{entry}.lua' does not exist"),
-                ));
-            }
-        }
-        for (i, module) in lua.modules.iter().enumerate() {
-            if !scripts.join(format!("{module}.lua")).is_file() {
-                out.diagnostics.push(Diagnostic::error(
-                    codes::LUA_MODULE_MISSING,
-                    format!("lua.modules[{i}]"),
-                    format!("Lua module 'scripts/{module}.lua' does not exist"),
-                ));
-            }
-        }
-    } else if dir.join("scripts").is_dir() {
+    let (lua_diags, _) = target::lua_diagnostics(dir, &manifest, target.map(|t| t.side));
+    out.diagnostics.extend(lua_diags);
+    if manifest.lua.is_none() && dir.join("scripts").is_dir() {
         out.diagnostics.push(Diagnostic::warning(
             codes::SCRIPTS_UNUSED,
             "scripts",
@@ -193,65 +203,20 @@ pub fn validate_package(dir: &Path, options: &ValidateOptions) -> PackageValidat
         ));
     }
 
-    if let Some(plugin) = &manifest.plugin {
-        if !plugin_library_exists(&dir.join("native"), &plugin.name) {
-            let (code, message) = if plugin.required {
-                (
-                    codes::PLUGIN_LIBRARY_MISSING,
-                    format!(
-                        "required plugin library '{}' is missing under `native/<os>/<arch>/`",
-                        plugin.name
-                    ),
-                )
-            } else {
-                (
-                    codes::PLUGIN_LIBRARY_OPTIONAL,
-                    format!(
-                        "optional plugin library '{}' is missing under `native/<os>/<arch>/`",
-                        plugin.name
-                    ),
-                )
-            };
-            out.diagnostics
-                .push(Diagnostic::error(code, "plugin.name", message));
-        }
-    }
+    let (plugin_diags, plugin_library, plugin_disabled) =
+        target::plugin_diagnostics(dir, &manifest, target);
+    out.diagnostics.extend(plugin_diags);
+    out.plugin_library = plugin_library;
+    out.plugin_disabled = plugin_disabled;
 
-    let patches = load_addon_patches(dir);
-    out.diagnostics.extend(patches.diagnostics);
+    let patches = target::patch_diagnostics(dir);
+    out.diagnostics.extend(patches);
+    if let Some(target) = target {
+        out.diagnostics
+            .extend(target::target_env_diagnostics(&manifest, target));
+    }
 
     out
-}
-
-fn plugin_library_exists(native_dir: &Path, name: &str) -> bool {
-    if !native_dir.is_dir() {
-        return false;
-    }
-    let wanted = [
-        format!("{name}.dll"),
-        format!("{name}.so"),
-        format!("{name}.dylib"),
-    ];
-    let mut stack: Vec<PathBuf> = vec![native_dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&current) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-                if wanted
-                    .iter()
-                    .any(|w| w.eq_ignore_ascii_case(file_name))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 /// Case-insensitive duplicate relative paths inside one directory tree.

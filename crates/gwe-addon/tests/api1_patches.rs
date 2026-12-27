@@ -259,7 +259,7 @@ set = 2
         .iter()
         .map(|p| (p.order.order, p.order.rank, p.order.seq))
         .collect();
-    assert_eq!(sorted, vec![(0, 1, 2), (10, 1, 1)]);
+    assert_eq!(sorted, vec![(0, 1, 1), (0, 1, 2)]);
 }
 
 #[test]

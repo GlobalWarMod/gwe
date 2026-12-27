@@ -29,10 +29,13 @@
 //! | `remove = true` | record/field | `Remove` |
 //!
 //! Optional keys: `condition` (string evaluated by the host) and `order`
-//! (i32 added to the addon priority; default 0). The patch owner is
-//! [`gwe_registry::Owner::Addon`] and the base order is
-//! `Order::new(priority + order, rank, seq)`; `PatchLayer::push` assigns the
-//! deterministic sequence number inside one addon.
+//! (ordering offset inside the addon layer; default 0). The patch owner is
+//! [`gwe_registry::Owner::Addon`] and the order key is
+//! `Order::new(0, rank, seq)`: load `rank` decides precedence between addons
+//! (the resolver already folded `priority` into the rank, so priority is
+//! never compared a second time), and the explicit `order` only orders
+//! patches inside one addon layer. `PatchLayer::push` assigns the
+//! deterministic sequence number in that sorted order.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -370,6 +373,13 @@ pub fn load_addon_patches(addon_dir: &Path) -> PatchCollection {
 }
 
 /// Append an addon's parsed patches to a [`PatchLayer`].
+///
+/// Precedence is controlled by the resolver's final layer order `rank`
+/// (greater = higher, matching VFS layers): patches of a higher-rank addon
+/// always apply after a lower-rank one, regardless of `[addon] priority`.
+/// The explicit patch `order` only orders patches inside this addon layer.
+/// `priority` is kept in the signature for source compatibility and is
+/// deliberately not compared again (plan 82 §3 A4).
 pub fn extend_patch_layer(
     layer: &mut PatchLayer,
     addon: &AddonId,
@@ -377,9 +387,12 @@ pub fn extend_patch_layer(
     priority: i32,
     patches: &[PatchDef],
 ) {
+    let _ = priority;
     let owner = Owner::addon(addon.clone());
-    for def in patches {
-        let order = Order::new(priority.saturating_add(def.order), rank, 0);
+    let mut ordered: Vec<&PatchDef> = patches.iter().collect();
+    ordered.sort_by_key(|def| def.order);
+    for def in ordered {
+        let order = Order::new(0, rank, 0);
         let mut patch = Patch::new(def.target.clone(), def.op.clone(), owner.clone())
             .with_order(order);
         if let Some(condition) = &def.condition {
