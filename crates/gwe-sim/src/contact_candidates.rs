@@ -4,6 +4,7 @@ use super::*;
 use rayon::prelude::*;
 
 const MAX_RANGES: usize = 32;
+const LARGE_RANGES: usize = 24;
 const SMALL_MAX: usize = 32_768;
 const MAX_AGENTS: usize = SMALL_MAX * 2;
 const MAX_PAIRS_PER_RANGE: usize = 16_384;
@@ -45,15 +46,14 @@ pub(super) struct Workers {
 }
 
 // All allocations below are retained between ticks. At the hard limits the
-// three per-agent arrays take 9 MiB across *all* ranges, the two ordered lists
+// two per-agent arrays take 9 MiB across *all* ranges, the two ordered lists
 // at most 8 MiB together. The final watch lists are owned by the serial solver.
 // No per-candidate atomic counters and no N² matrix.
 #[derive(Default)]
 struct Block {
     timing: dispatch::Sample,
-    stamps: Vec<u32>,
+    stamps: Vec<u16>,
     allowance: Vec<f32>,
-    active: Vec<bool>,
     watch: Vec<(u32, u32)>,
     extra: Vec<(u32, u32)>,
     report: ContactReport,
@@ -61,6 +61,7 @@ struct Block {
 
 struct Grid<'a> {
     cells: &'a CellMap,
+    rectangles: &'a [[i32; 4]],
     rank: &'a [u32],
     valid: &'a [bool],
     long: &'a [bool],
@@ -87,34 +88,48 @@ impl Block {
         self.extra.clear();
         if !prepare(&mut self.stamps, n, 0)
             || !prepare(&mut self.allowance, n, 0.)
-            || !prepare(&mut self.active, n, false)
             || self.watch.try_reserve_exact(limit).is_err()
             || self.extra.try_reserve_exact(limit).is_err()
         {
             return false;
         }
-        // Every source occurs exactly once. Its slot + 1 is a nonzero,
-        // collision-free stamp within this pass, bounded by MAX_AGENTS.
-        for &i in order {
+        // Stamp by local ordinal, not slot. Even at MAX_AGENTS the
+        // source slice is shorter than 65536 (at least two ranges).
+        debug_assert!(order.len() <= u16::MAX as usize);
+        for (local, &i) in order.iter().enumerate() {
+            let stamp = (local + 1) as u16;
             let idx = i as usize;
             if !grid.valid[idx] || grid.long[idx] {
                 continue;
             }
-            let old = grid.agents[idx].old;
-            let new = grid.positions[idx];
-            let (x0, x1) = cell_range(old.x.min(new.x) - GRID_REACH, old.x.max(new.x) + GRID_REACH);
-            let (z0, z1) = cell_range(old.z.min(new.z) - GRID_REACH, old.z.max(new.z) + GRID_REACH);
+            let [x0, x1, z0, z1] = if let Some(&rect) = grid.rectangles.get(idx) {
+                rect
+            } else {
+                let old = grid.agents[idx].old;
+                let new = grid.positions[idx];
+                let (x0, x1) = cell_range(old.x.min(new.x) - GRID_REACH, old.x.max(new.x) + GRID_REACH);
+                let (z0, z1) = cell_range(old.z.min(new.z) - GRID_REACH, old.z.max(new.z) + GRID_REACH);
+                [x0, x1, z0, z1]
+            };
+            let before = self.report.candidates;
             for x in x0..=x1 {
                 for z in z0..=z1 {
                     let Some(bucket) = grid.cells.get(&cell_key(x, z)) else {
                         continue;
                     };
-                    for &j in bucket {
+                    // Rebuild inserts in rank order. A cached rectangle also
+                    // guarantees rank == slot, including patched buckets.
+                    let start = if grid.rectangles.is_empty() {
+                        bucket.partition_point(|&j| grid.rank[j as usize] <= grid.rank[idx])
+                    } else {
+                        bucket.partition_point(|&j| j <= i)
+                    };
+                    for &j in &bucket[start..] {
                         let other = j as usize;
-                        if grid.rank[other] <= grid.rank[idx] || self.stamps[other] == i + 1 {
+                        if self.stamps[other] == stamp {
                             continue;
                         }
-                        self.stamps[other] = i + 1;
+                        self.stamps[other] = stamp;
                         // Both lists are bounded before the rule can push.
                         if self.watch.len() == limit || self.extra.len() == limit {
                             return false;
@@ -126,7 +141,6 @@ impl Block {
                             grid.positions,
                             grid.disp,
                             &mut self.allowance,
-                            &mut self.active,
                             &mut self.watch,
                             &mut self.extra,
                             &mut self.report,
@@ -134,9 +148,24 @@ impl Block {
                     }
                 }
             }
+            // The source cannot be a neighbour of any later source.
+            // Nonzero stamps now also identify both ends of every pair.
+            if self.report.candidates != before {
+                self.stamps[idx] = stamp;
+            }
         }
         true
     }
+}
+
+// Earlier sources have more higher-ranked neighbours to test. Grow
+// successive slices from about 60% to 140% of the mean. Contiguous
+// boundaries preserve encounter order even for non-dense identities.
+fn boundary(n: usize, r: usize, ranges: usize) -> usize {
+    if n < AUTO_MIN {
+        return n * r / ranges;
+    }
+    n * r * (3 * ranges + 2 * r) / (5 * ranges * ranges)
 }
 
 fn range_count(mode: Mode, n: usize, width: usize) -> usize {
@@ -148,7 +177,7 @@ fn range_count(mode: Mode, n: usize, width: usize) -> usize {
     {
         return 0;
     }
-    let ceiling = if n > SMALL_MAX { MAX_RANGES / 2 } else { MAX_RANGES };
+    let ceiling = if n > SMALL_MAX { LARGE_RANGES } else { MAX_RANGES };
     let ranges = (width.min(ceiling) * 2).min(ceiling);
     ranges.min(if mode == Mode::Auto { n / MIN_RANGE } else { n })
 }
@@ -175,19 +204,20 @@ pub(super) fn parallel_grid(
         return false;
     }
 
-    // Double per-range capacity, halve the number of ranges. Truncate
+    // Rebalance the same 8 MiB pair budget across fewer ranges. Truncate
     // before growing any arrays, including on an allocation failure.
     if n > SMALL_MAX && !workers.large {
-        workers.blocks.truncate(MAX_RANGES / 2);
+        workers.blocks.truncate(LARGE_RANGES);
         workers.large = true;
     }
     let ranges = if workers.large {
-        ranges.min(MAX_RANGES / 2)
+        ranges.min(LARGE_RANGES)
     } else {
         ranges
     };
     let grid = Grid {
         cells: &solver.cells,
+        rectangles: &solver.rectangles,
         rank: &solver.rank,
         valid: &solver.valid,
         long: &solver.in_long,
@@ -197,7 +227,7 @@ pub(super) fn parallel_grid(
     };
     let order = &solver.order;
     let limit = if workers.large {
-        2 * MAX_PAIRS_PER_RANGE
+        MAX_PAIRS_PER_RANGE * MAX_RANGES / LARGE_RANGES
     } else {
         MAX_PAIRS_PER_RANGE
     };
@@ -220,7 +250,8 @@ pub(super) fn parallel_grid(
     let timer = dispatch::Dispatch::begin();
     let ok = blocks.par_iter_mut().enumerate().all(|(r, b)| {
         let start = timer.now();
-        let result = b.search(&grid, &order[n * r / ranges..n * (r + 1) / ranges], limit);
+        let slice = boundary(n, r, ranges)..boundary(n, r + 1, ranges);
+        let result = b.search(&grid, &order[slice], limit);
         b.timing = timer.end(start);
         result
     });
@@ -232,7 +263,11 @@ pub(super) fn parallel_grid(
             dispatch::batch_names!("mt/grid"),
         );
         gwe_profiler::plot("contacts/input", n as f64);
-        gwe_profiler::plot("contacts/max_range", n.div_ceil(ranges) as f64);
+        let longest = (0..ranges)
+            .map(|r| boundary(n, r + 1, ranges) - boundary(n, r, ranges))
+            .max()
+            .unwrap_or(0);
+        gwe_profiler::plot("contacts/max_range", longest as f64);
     }
     let watch = blocks.iter().map(|b| b.watch.len()).sum::<usize>();
     let extra = blocks.iter().map(|b| b.extra.len()).sum::<usize>();
@@ -261,8 +296,8 @@ pub(super) fn parallel_grid(
                     *dst = x;
                 }
             }
-            for (dst, &x) in active.iter_mut().zip(&b.active[span.clone()]) {
-                *dst |= x;
+            for (dst, &x) in active.iter_mut().zip(&b.stamps[span.clone()]) {
+                *dst |= x != 0;
             }
         }
     };
@@ -444,11 +479,11 @@ mod tests {
         actual.workers.mode = Mode::Auto;
         for (n, expected) in [
             (SMALL_MAX, 32),
-            (SMALL_MAX + 1, 16),
-            (MAX_AGENTS, 16),
+            (SMALL_MAX + 1, LARGE_RANGES),
+            (MAX_AGENTS, LARGE_RANGES),
             (MAX_AGENTS + 1, 0),
-            (SMALL_MAX - 1, 16),
-            (50_000, 16),
+            (SMALL_MAX - 1, LARGE_RANGES),
+            (50_000, LARGE_RANGES),
         ] {
             let input = scene(n, 2.0);
             let serial = solve(&mut reference, &input, &world);
@@ -461,6 +496,22 @@ mod tests {
     }
 
     #[test]
+    fn weighted_ranges_fit_local_stamps_and_keep_the_last_slot() {
+        for n in [2, AUTO_MIN - 1, AUTO_MIN, SMALL_MAX, 50_000, MAX_AGENTS] {
+            for ranges in 2..=MAX_RANGES.min(n) {
+                let mut start = boundary(n, 0, ranges);
+                assert_eq!(start, 0);
+                for r in 1..=ranges {
+                    let end = boundary(n, r, ranges);
+                    assert!(end > start && end - start <= u16::MAX as usize);
+                    start = end;
+                }
+                assert_eq!(start, n);
+            }
+        }
+    }
+
+    #[test]
     fn auto_and_hard_limits() {
         assert_eq!(range_count(Mode::Auto, AUTO_MIN - 1, 24), 0);
         assert_eq!(range_count(Mode::Auto, AUTO_MIN, 24), AUTO_MIN / MIN_RANGE);
@@ -469,9 +520,9 @@ mod tests {
             range_count(Mode::Parallel, SMALL_MAX, usize::MAX),
             MAX_RANGES
         );
-        assert_eq!(range_count(Mode::Auto, SMALL_MAX + 1, 24), MAX_RANGES / 2);
-        assert_eq!(range_count(Mode::Auto, 50_000, 24), MAX_RANGES / 2);
-        assert_eq!(range_count(Mode::Parallel, MAX_AGENTS, usize::MAX), MAX_RANGES / 2);
+        assert_eq!(range_count(Mode::Auto, SMALL_MAX + 1, 24), LARGE_RANGES);
+        assert_eq!(range_count(Mode::Auto, 50_000, 24), LARGE_RANGES);
+        assert_eq!(range_count(Mode::Parallel, MAX_AGENTS, usize::MAX), LARGE_RANGES);
         assert_eq!(range_count(Mode::Auto, MAX_AGENTS + 1, 24), 0);
         assert_eq!(range_count(Mode::Serial, 10000, 24), 0);
     }
@@ -497,9 +548,8 @@ impl AgentContacts {
             .blocks
             .iter()
             .map(|b| {
-                b.stamps.capacity() * 4
+                b.stamps.capacity() * 2
                     + b.allowance.capacity() * 4
-                    + b.active.capacity()
                     + (b.watch.capacity() + b.extra.capacity()) * 8
             })
             .sum();

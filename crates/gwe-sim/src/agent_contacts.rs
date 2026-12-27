@@ -610,6 +610,8 @@ impl AgentContacts {
             }
             for k in 0..self.cand.len() {
                 let j = self.cand[k];
+                self.in_pair[i as usize] = true;
+                self.in_pair[j as usize] = true;
                 evaluate_pair(
                     i,
                     j,
@@ -617,7 +619,6 @@ impl AgentContacts {
                     positions,
                     &self.disp,
                     &mut self.allowance,
-                    &mut self.in_pair,
                     &mut self.watch,
                     &mut self.watch_extra,
                     &mut report,
@@ -644,6 +645,8 @@ impl AgentContacts {
                     continue;
                 }
                 let (i, k) = if lr < self.rank[jj] { (l, j) } else { (j, l) };
+                self.in_pair[i as usize] = true;
+                self.in_pair[k as usize] = true;
                 evaluate_pair(
                     i,
                     k,
@@ -651,7 +654,6 @@ impl AgentContacts {
                     positions,
                     &self.disp,
                     &mut self.allowance,
-                    &mut self.in_pair,
                     &mut self.watch,
                     &mut self.watch_extra,
                     &mut report,
@@ -1178,7 +1180,6 @@ fn evaluate_pair(
     positions: &[Vec3],
     disp: &[Vec3],
     allowance: &mut [f32],
-    in_pair: &mut [bool],
     watch: &mut Vec<(u32, u32)>,
     watch_extra: &mut Vec<(u32, u32)>,
     report: &mut ContactReport,
@@ -1186,8 +1187,6 @@ fn evaluate_pair(
     let idx = i as usize;
     let jj = j as usize;
     report.candidates += 1;
-    in_pair[idx] = true;
-    in_pair[jj] = true;
     let Some((d0, min_dist)) = pair_distances(idx, jj, agents, positions, disp) else {
         return;
     };
