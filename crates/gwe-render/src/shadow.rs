@@ -139,14 +139,30 @@ impl TonemapMode {
     }
 }
 
+/// Smallest accepted exposure multiplier (plan 87 T1): zero or negative
+/// exposure would black out the frame and divide by zero in Reinhard, so it
+/// clamps to this floor — the same lower bound as the `r_exposure` cvar
+/// domain and the `--exposure` CLI clamp.
+pub const MIN_EXPOSURE: f32 = 0.05;
+/// Largest accepted exposure multiplier: the uniform value stays finite and
+/// the tone curves are clamped to `[0, 1]` afterwards.
+pub const MAX_EXPOSURE: f32 = 100.0;
+/// Saturation point of the tone-curve input `colour * exposure`: the product
+/// is clamped to `0..=TONEMAP_INPUT_MAX` so an `inf` can never reach
+/// `x / (1 + x)` or the ACES/X-Ray rational curves (`inf / inf = NaN`); every
+/// curve already maps this input to `1.0`.
+const TONEMAP_INPUT_MAX: f32 = 1.0e12;
+
 /// Exposure / tone mapping settings applied to all scene shaders.
 ///
 /// Default (`exposure: 1.0`, `mode: None`) is a no-op: the output is
 /// byte-identical to a renderer without tone mapping.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TonemapSettings {
-    /// Linear exposure multiplier applied before the curve (0..=100,
-    /// non-finite falls back to 1.0).
+    /// Linear exposure multiplier applied before the curve
+    /// (`MIN_EXPOSURE..=MAX_EXPOSURE` after [`Self::sanitized`]; non-finite
+    /// falls back to 1.0, `0` / negative values clamp to [`MIN_EXPOSURE`] so a
+    /// zero exposure can never zero the image or produce `-Inf` / NaN).
     pub exposure: f32,
     /// Tone mapping curve.
     pub mode: TonemapMode,
@@ -164,7 +180,7 @@ impl Default for TonemapSettings {
 impl TonemapSettings {
     pub fn sanitized(self) -> Self {
         let exposure = if self.exposure.is_finite() {
-            self.exposure.clamp(0.0, 100.0)
+            self.exposure.clamp(MIN_EXPOSURE, MAX_EXPOSURE)
         } else {
             1.0
         };
@@ -420,32 +436,52 @@ pub fn pack_shadow_uniform(cascades: &ShadowCascades, settings: &ShadowSettings)
     out
 }
 
-/// CPU reference of the shader tone mapping curve (kept in sync with
-/// `tonemap_color` in `shaders.rs`; used by tests/examples to predict values).
+/// CPU reference of the shader tone mapping curves (kept in sync with
+/// `tonemap_color` in `shaders/gwe/env.wgsl` and `tonemap_hdr` in
+/// `shaders/gwe/tonemap_quad.wgsl`; used by tests/examples to predict
+/// values).
+///
+/// Rule table shared with the shaders (plan 87 T1):
+/// * exposure is clamped to `MIN_EXPOSURE..=MAX_EXPOSURE` by
+///   [`TonemapSettings::sanitized`], so `0` / negative / huge values never
+///   reach the curve (no `-Inf` / NaN);
+/// * `None` keeps the linear `colour * exposure` product;
+/// * every curve zeroes negative and non-finite components before the curve
+///   and saturates the scaled input at `TONEMAP_INPUT_MAX`, so the rational
+///   curves cannot overflow to `inf / inf = NaN`;
+/// * curve outputs are clamped to `[0, 1]` (Reinhard is monotonic in
+///   `[0, inf)` with limit `1`, so it never needs a clamp but stays finite).
 pub fn tonemap_cpu(c: [f32; 3], settings: &TonemapSettings) -> [f32; 3] {
     let s = settings.sanitized();
-    let x = [c[0] * s.exposure, c[1] * s.exposure, c[2] * s.exposure];
+    if s.mode == TonemapMode::None {
+        return [
+            c[0] * s.exposure,
+            c[1] * s.exposure,
+            c[2] * s.exposure,
+        ];
+    }
+    // Input of the curves: negative / NaN components are zeroed and the
+    // scaled value saturates, exactly like `max(c, 0) * exposure` in WGSL
+    // with the overflow guard the shaders get for free from the FP16 target.
+    let x = [0usize, 1, 2].map(|i| {
+        let v = if c[i].is_finite() {
+            c[i].max(0.0)
+        } else if c[i] > 0.0 {
+            TONEMAP_INPUT_MAX
+        } else {
+            0.0
+        };
+        (v * s.exposure).min(TONEMAP_INPUT_MAX)
+    });
     match s.mode {
-        TonemapMode::None => [c[0] * s.exposure, c[1] * s.exposure, c[2] * s.exposure],
-        TonemapMode::Reinhard => [
-            x[0] / (1.0 + x[0]),
-            x[1] / (1.0 + x[1]),
-            x[2] / (1.0 + x[2]),
-        ],
-        TonemapMode::Aces => {
-            let f = |v: f32| {
-                let v = v.max(0.0);
-                ((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0.0, 1.0)
-            };
-            [f(x[0]), f(x[1]), f(x[2])]
-        }
+        TonemapMode::None => unreachable!("handled above"),
+        TonemapMode::Reinhard => x.map(|v| v / (1.0 + v)),
+        TonemapMode::Aces => x.map(|v| {
+            ((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0.0, 1.0)
+        }),
         TonemapMode::Xray => {
             // `common_functions.h`: white intensity 1.7 -> 1.7^2 = 2.89.
-            let f = |v: f32| {
-                let v = v.max(0.0);
-                (v * (1.0 + v / 2.89) / (v + 1.0)).clamp(0.0, 1.0)
-            };
-            [f(x[0]), f(x[1]), f(x[2])]
+            x.map(|v| (v * (1.0 + v / 2.89) / (v + 1.0)).clamp(0.0, 1.0))
         }
     }
 }
@@ -517,6 +553,8 @@ mod tests {
         }
         .sanitized();
         assert_eq!(bad.exposure, 1.0);
+        // Negative / zero exposure clamps to the floor (plan 87 T1) so a zero
+        // exposure can never zero the frame or divide by zero in Reinhard.
         assert_eq!(
             TonemapSettings {
                 exposure: -2.0,
@@ -524,7 +562,7 @@ mod tests {
             }
             .sanitized()
             .exposure,
-            0.0
+            MIN_EXPOSURE
         );
         // X-Ray white-point curve (`common_functions.h`): 1.0 -> 0.673, 0.5 -> 0.391.
         let xr = tonemap_cpu(
@@ -551,6 +589,105 @@ mod tests {
         assert_eq!(p[7], 1.5);
         assert_eq!(p[11], 2.0);
         assert_eq!(&p[0..7], &env.pack()[0..7]);
+    }
+
+    /// Plan 87 T1: exposure `0`, negative and very large values cannot
+    /// produce `-Inf` / NaN in any curve and clamp to one documented range.
+    #[test]
+    fn tonemap_exposure_extremes_stay_finite_and_clamped() {
+        // Sanitize: finite values clamp into MIN_EXPOSURE..=MAX_EXPOSURE.
+        for (raw, expected) in [
+            (0.0f32, MIN_EXPOSURE),
+            (-0.0, MIN_EXPOSURE),
+            (-1.0, MIN_EXPOSURE),
+            (-1.0e30, MIN_EXPOSURE),
+            (MIN_EXPOSURE, MIN_EXPOSURE),
+            (2.0, 2.0),
+            (MAX_EXPOSURE, MAX_EXPOSURE),
+            (1.0e30, MAX_EXPOSURE),
+            (f32::MAX, MAX_EXPOSURE),
+            (f32::MIN, MIN_EXPOSURE),
+        ] {
+            let s = TonemapSettings { exposure: raw, mode: TonemapMode::Reinhard }.sanitized();
+            assert_eq!(s.exposure, expected, "exposure {raw} sanitizes to {}", s.exposure);
+        }
+        // Non-finite exposure falls back to the neutral 1.0 (unchanged rule).
+        for raw in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let s = TonemapSettings { exposure: raw, mode: TonemapMode::Aces }.sanitized();
+            assert_eq!(s.exposure, 1.0, "exposure {raw} falls back to 1.0");
+        }
+        // Every mode stays finite for 0 / negative / huge exposure and for
+        // negative / huge colour inputs (Reinhard used to return -Inf for
+        // a negative component with x = -1).
+        let colors = [
+            [0.0f32, 0.0, 0.0],
+            [-1.0, -0.5, 0.5],
+            [1.0, 0.5, 0.25],
+            [f32::MAX, 1.0e30, -1.0e30],
+        ];
+        let exposures = [0.0f32, -1.0, MIN_EXPOSURE, 1.0, MAX_EXPOSURE, f32::MAX];
+        let modes = [TonemapMode::Reinhard, TonemapMode::Aces, TonemapMode::Xray];
+        for mode in modes {
+            for exposure in exposures {
+                for c in colors {
+                    let out = tonemap_cpu(c, &TonemapSettings { exposure, mode });
+                    for (i, v) in out.iter().enumerate() {
+                        assert!(
+                            v.is_finite(),
+                            "{mode:?} exposure {exposure} c {c:?} channel {i} = {v}"
+                        );
+                        assert!(
+                            (0.0..=1.0).contains(v),
+                            "{mode:?} exposure {exposure} c {c:?} channel {i} = {v} outside 0..1"
+                        );
+                    }
+                }
+            }
+        }
+        // Concrete: exponents that used to collapse or blow up.
+        let zero = |mode| tonemap_cpu([1.0, 0.5, 0.25], &TonemapSettings { exposure: 0.0, mode });
+        let floor = |mode| {
+            tonemap_cpu(
+                [1.0, 0.5, 0.25],
+                &TonemapSettings { exposure: MIN_EXPOSURE, mode },
+            )
+        };
+        for mode in [TonemapMode::None, TonemapMode::Reinhard, TonemapMode::Aces, TonemapMode::Xray] {
+            assert_eq!(zero(mode), floor(mode), "{mode:?}: exposure 0 == MIN_EXPOSURE");
+        }
+        // Reinhard: negative components are zeroed before the curve (WGSL
+        // rule), so [-1, -0.5, 0.5] -> [0, 0, 1/3] instead of [-Inf, -1, 0.333].
+        let neg = tonemap_cpu(
+            [-1.0, -0.5, 0.5],
+            &TonemapSettings { exposure: 1.0, mode: TonemapMode::Reinhard },
+        );
+        assert_eq!([neg[0], neg[1]], [0.0, 0.0]);
+        assert!((neg[2] - 1.0 / 3.0).abs() < 1e-6, "0.5 -> {}", neg[2]);
+        // Very large exposure: curves stay finite and bounded, no inf/NaN.
+        let big = tonemap_cpu(
+            [10.0, 1.0, 0.5],
+            &TonemapSettings { exposure: MAX_EXPOSURE, mode: TonemapMode::Reinhard },
+        );
+        assert!(big.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)), "{big:?}");
+        // Reinhard(10 * 100) = 1000 / 1001.
+        assert!(
+            (big[0] - 1000.0 / 1001.0).abs() < 1e-5,
+            "10 * 100 Reinhard = {}",
+            big[0]
+        );
+        // The uniform packed for the GPU carries the clamped exposure too:
+        // 0 never reaches the shader as `sun_color.w = 0`.
+        let env = Environment::default();
+        let p = pack_environment_with_tonemap(
+            &env,
+            &TonemapSettings { exposure: 0.0, mode: TonemapMode::Reinhard },
+        );
+        assert_eq!(p[7], MIN_EXPOSURE);
+        let p = pack_environment_with_tonemap(
+            &env,
+            &TonemapSettings { exposure: 1.0e30, mode: TonemapMode::Reinhard },
+        );
+        assert_eq!(p[7], MAX_EXPOSURE);
     }
 
     #[test]

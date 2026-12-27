@@ -95,9 +95,12 @@ struct Config {
     window_mode: gwe_platform::WindowMode,
     /// Graphics API for both windowed and offscreen rendering.
     backend: RenderBackend,
-    /// `true` when `--width` / `--height` were passed on the CLI: they
-    /// override the archived `r_resolution`.
-    cli_size: bool,
+    /// Per-axis CLI overrides: `true` when `--width` / `--height` were passed
+    /// on the CLI; the axis then wins over `r_resolution` / `--resolution`
+    /// (plan 87 R2: one priority per axis, `--width`/`--height` >
+    /// `r_resolution`).
+    cli_width: bool,
+    cli_height: bool,
     screenshot: Option<String>,
     headless: bool,
     vsync: bool,
@@ -381,7 +384,8 @@ impl Default for Config {
             height: 720,
             window_mode: gwe_platform::WindowMode::Windowed,
             backend: RenderBackend::Auto,
-            cli_size: false,
+            cli_width: false,
+            cli_height: false,
             screenshot: None,
             headless: false,
             vsync: true,
@@ -899,21 +903,28 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.width = next("--width")?
                     .parse()
                     .map_err(|e| format!("bad --width: {e}"))?;
-                cfg.cli_size = true;
+                cfg.cli_width = true;
             }
             "--height" => {
                 cfg.height = next("--height")?
                     .parse()
                     .map_err(|e| format!("bad --height: {e}"))?;
-                cfg.cli_size = true;
+                cfg.cli_height = true;
             }
             "--resolution" => {
                 let value = next("--resolution")?;
                 let (w, h) = cvars_app::parse_resolution(&value).ok_or_else(|| {
                     format!("bad --resolution: {value} (expected WIDTHxHEIGHT, e.g. 1920x1080)")
                 })?;
-                cfg.width = w;
-                cfg.height = h;
+                // Alias of `r_resolution`: it fills only the axes the explicit
+                // `--width` / `--height` flags did not set, in any flag order
+                // (plan 87 R2: one priority per axis).
+                if !cfg.cli_width {
+                    cfg.width = w;
+                }
+                if !cfg.cli_height {
+                    cfg.height = h;
+                }
             }
             "--window-mode" => {
                 let value = next("--window-mode")?;
@@ -8978,6 +8989,90 @@ mod tests {
         assert!(parse(&["--resolution", "abc"]).is_err());
         assert!(parse(&["--resolution", "100x100"]).is_err(), "below minimum");
         assert!(cvars_app::cli_cvars_from_args(&["--resolution".into(), "abc".into()]).is_err());
+    }
+
+    /// Plan 87 R2: one size priority per axis — CLI `--width`/`--height` win
+    /// over `r_resolution` / `--resolution`, in any flag order, and the
+    /// archived `r_resolution` fills only the axes the CLI left unset.
+    #[test]
+    fn size_priority_is_per_axis_and_order_independent() {
+        // `--width`/`--height` vs `--resolution` in both orders: identical.
+        for args in [
+            ["--width", "1024", "--height", "576", "--resolution", "800x600"],
+            ["--resolution", "800x600", "--width", "1024", "--height", "576"],
+        ] {
+            let cfg = parse(&args).expect("parse");
+            assert_eq!((cfg.width, cfg.height), (1024, 576), "parse {args:?}");
+            let (cfg, _) = cvar_setup("", &args);
+            assert_eq!((cfg.width, cfg.height), (1024, 576), "cvar_setup {args:?}");
+        }
+        // Only one explicit axis: the other one comes from `--resolution`.
+        for args in [
+            ["--width", "1024", "--resolution", "800x600"],
+            ["--resolution", "800x600", "--width", "1024"],
+        ] {
+            let (cfg, _) = cvar_setup("", &args);
+            assert_eq!((cfg.width, cfg.height), (1024, 600), "{args:?}");
+        }
+        for args in [
+            ["--height", "576", "--resolution", "800x600"],
+            ["--resolution", "800x600", "--height", "576"],
+        ] {
+            let (cfg, _) = cvar_setup("", &args);
+            assert_eq!((cfg.width, cfg.height), (800, 576), "{args:?}");
+        }
+        // `--cvar r_resolution=...` acts as the resolution source for the
+        // axes the explicit flags did not set; `--width` still wins its axis.
+        let (cfg, _) = cvar_setup("", &["--cvar", "r_resolution=1280x720"]);
+        assert_eq!((cfg.width, cfg.height), (1280, 720));
+        let (cfg, _) = cvar_setup(
+            "",
+            &["--cvar", "r_resolution=1280x720", "--width", "1024"],
+        );
+        assert_eq!((cfg.width, cfg.height), (1024, 720));
+        let (cfg, _) = cvar_setup(
+            "",
+            &["--cvar", "r_resolution=1280x720", "--width", "1024", "--height", "576"],
+        );
+        assert_eq!((cfg.width, cfg.height), (1024, 576));
+        // Archived `r_resolution` vs CLI: only the unset axis is filled from
+        // the CLI resolution, the archived pair never overrides `--width`.
+        let root = std::env::temp_dir().join(format!("gwe-size-priority-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("appdata")).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        std::fs::write(
+            cvars_app::settings_path(&root_str),
+            "[cvars]\nr_resolution = 1920x1080\n",
+        )
+        .unwrap();
+        let (cfg, _) = cvar_setup(&root_str, &["--root", root_str.as_str()]);
+        assert_eq!((cfg.width, cfg.height), (1920, 1080), "archive alone");
+        let (cfg, _) = cvar_setup(
+            &root_str,
+            &["--root", root_str.as_str(), "--width", "1024"],
+        );
+        assert_eq!((cfg.width, cfg.height), (1024, 1080), "archive fills height only");
+        // `--resolution` is a CLI alias of `r_resolution`: it beats the
+        // archive on both axes, `--height` still wins its axis.
+        let (cfg, _) = cvar_setup(
+            &root_str,
+            &["--root", root_str.as_str(), "--resolution", "800x600"],
+        );
+        assert_eq!((cfg.width, cfg.height), (800, 600), "--resolution beats archive");
+        let (cfg, _) = cvar_setup(
+            &root_str,
+            &[
+                "--root",
+                root_str.as_str(),
+                "--resolution",
+                "800x600",
+                "--height",
+                "576",
+            ],
+        );
+        assert_eq!((cfg.width, cfg.height), (800, 576), "--height beats --resolution");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

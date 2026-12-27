@@ -186,16 +186,76 @@ impl SleepTimer {
     fn disable(&mut self) {}
 }
 
+/// Decision of one frame-pacing step on a given `now`: when the current call
+/// should wake up (`None` = return to the caller at once) and which deadline
+/// the next call starts from (plan 88 F1, pure so it is testable on synthetic
+/// instants without sleeping).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaceStep {
+    /// Deadline to sleep until; `None` means no wait in this call.
+    pub wait_until: Option<Instant>,
+    /// Deadline remembered for the next frame (`None` only when uncapped).
+    pub next_deadline: Option<Instant>,
+}
+
+/// Plans one frame-pacing step for a cap with the given `budget` (`1 / cap`).
+///
+/// * First frame / restarted schedule (`previous == None`): anchor the next
+///   slot one budget after `now` (end of the current work) and return at once.
+/// * Work finished before the slot (`now < D`): wait until `D`, the next slot
+///   is `D + budget` (the fixed-rate cadence).
+/// * Small overrun (`0 <= now - D <= budget`): the slot `D` has passed, return
+///   at once; the next slot stays on the old phase `D + budget` while it is
+///   still in the future, so the cadence recovers without an extra sleep.
+/// * Big overrun (`now - D > budget`, a whole slot or more was missed): the
+///   frame already paid for the missed slot, so no extra wait is added in
+///   this call; the schedule restarts at `now + budget` for the next frame
+///   only (no catch-up burst, no double interval; plan 88 F1).
+pub fn plan_pace(previous: Option<Instant>, now: Instant, budget: Duration) -> PaceStep {
+    let Some(prev) = previous else {
+        return PaceStep {
+            wait_until: None,
+            next_deadline: Some(now + budget),
+        };
+    };
+    if now < prev {
+        return PaceStep {
+            wait_until: Some(prev),
+            next_deadline: Some(prev + budget),
+        };
+    }
+    if now.duration_since(prev) <= budget {
+        // Late by at most one slot: the slot `prev` is already past, so there
+        // is nothing to wait for now; keep the phase for the next frame.
+        return PaceStep {
+            wait_until: None,
+            next_deadline: Some(prev + budget),
+        };
+    }
+    // A whole slot or more was missed: never wait another full interval after
+    // an overrun, restart the schedule from `now` for the next frame.
+    PaceStep {
+        wait_until: None,
+        next_deadline: Some(now + budget),
+    }
+}
+
 /// Fixed-rate frame pacer: one call after each presented frame waits until
 /// the next slot of a schedule spaced by `1 / r_fps_cap` seconds and advances
 /// the schedule by one budget. Because the deadlines (not the frame starts)
 /// are spaced by the budget and the event-loop dispatch overhead after the
 /// wait is absorbed by the slack of the next budget, the average frame rate
 /// lands on the cap. A frame that ran longer than its budget restarts the
-/// schedule instead of spiralling (no burst of catch-up frames).
+/// schedule instead of spiralling (no burst of catch-up frames) and does not
+/// sleep another full interval after the overrun (plan 88 F1: the decision is
+/// [`plan_pace`]). Changing the cap restarts the schedule from the current
+/// frame so an old long deadline (e.g. 5 FPS -> 120 FPS) is not waited out.
 #[derive(Clone, Debug, Default)]
 pub struct FramePacer {
     next_deadline: Option<Instant>,
+    /// Budget the stored deadline was planned with (`None` while uncapped or
+    /// before the first frame); a different budget restarts the schedule.
+    budget: Option<Duration>,
     timer: SleepTimer,
 }
 
@@ -215,23 +275,29 @@ impl FramePacer {
     pub fn wait(&mut self, cap_fps: u32) {
         let Some(budget) = frame_budget(cap_fps) else {
             self.next_deadline = None;
+            self.budget = None;
             self.timer.disable();
             return;
         };
         self.timer.enable();
-        let now = Instant::now();
-        let deadline = match self.next_deadline {
-            // Keep the cadence while the schedule is at most one budget late;
-            // a larger gap (first frame, long stall, cap change) restarts it.
-            Some(d) if d >= now || now.duration_since(d) <= budget => d,
-            _ => now + budget,
+        // A cap change invalidates the stored schedule: the old deadline was
+        // computed for a different interval.
+        let previous = if self.budget == Some(budget) {
+            self.next_deadline
+        } else {
+            None
         };
-        wait_until(deadline);
-        let scheduled = deadline + budget;
+        let now = Instant::now();
+        let step = plan_pace(previous, now, budget);
+        if let Some(deadline) = step.wait_until {
+            wait_until(deadline);
+        }
+        let scheduled = step.next_deadline.unwrap_or(now + budget);
         let after = Instant::now();
         // If the wait overshot by more than the next slot (heavily loaded
         // machine), re-anchor so the following frame is not a catch-up burst.
         self.next_deadline = Some(if scheduled < after { after + budget } else { scheduled });
+        self.budget = Some(budget);
     }
 }
 
@@ -858,8 +924,8 @@ mod tests {
 
     #[test]
     fn frame_pacer_keeps_the_average_at_the_cap() {
-        // 100 FPS = 10 ms per frame; 8 frames must take ~70 ms (the first
-        // wait pads one budget up front, the remaining 7 slots add 7 budgets).
+        // 100 FPS = 10 ms per frame; 8 frames must take ~70 ms (the first call
+        // only anchors the schedule, the remaining 7 slots add 7 budgets).
         let mut pacer = FramePacer::new();
         let t = Instant::now();
         for _ in 0..8 {
@@ -883,17 +949,120 @@ mod tests {
         pacer.wait(0);
         assert!(t.elapsed() < Duration::from_millis(2));
         assert!(pacer.deadline().is_none());
-        // Over-budget work: the pacer re-anchors and waits one fresh budget
-        // (~5 ms), never bursts catch-up frames (which would be ~0 ms).
+        // Over-budget work (plan 88 F1): a frame that already overran its
+        // budget returns at once — no second full interval is slept — and the
+        // following frame waits toward the slot one budget after the overrun.
         let mut pacer = FramePacer::new();
-        pacer.wait(200); // 5 ms budget
-        std::thread::sleep(Duration::from_millis(12)); // over budget
+        pacer.wait(200); // 5 ms budget: anchors the schedule, returns at once
+        std::thread::sleep(Duration::from_millis(12)); // over budget by > 2 slots
         let t = Instant::now();
         pacer.wait(200);
         let waited = t.elapsed();
         assert!(
-            waited >= Duration::from_micros(4500) && waited < Duration::from_millis(15),
-            "late frame waited {waited:?} (expected one fresh 5 ms budget)"
+            waited < Duration::from_millis(2),
+            "late frame waited {waited:?} (must not sleep another full budget)"
+        );
+        let deadline = pacer.deadline().expect("next slot scheduled");
+        assert!(
+            deadline >= t + Duration::from_millis(4) && deadline <= t + Duration::from_millis(50),
+            "next slot {deadline:?} is not ~one 5 ms budget after the overrun"
+        );
+        let t = Instant::now();
+        pacer.wait(200);
+        let waited = t.elapsed();
+        assert!(
+            waited >= Duration::from_micros(1000) && waited < Duration::from_millis(20),
+            "frame after the overrun waited {waited:?} (expected the rest of one budget)"
+        );
+    }
+
+    /// Plan 88 F1 on synthetic instants (no real sleep): an on-time frame keeps
+    /// the cadence, an overrun pays no extra interval, a cap change does not
+    /// wait out the old schedule.
+    #[test]
+    fn plan_pace_keeps_phase_and_never_double_waits_after_overrun() {
+        let b = Duration::from_micros(16_667); // 60 FPS
+        let t0 = Instant::now();
+        // First frame: nothing to wait for now, the next slot is `now + B`.
+        let s = plan_pace(None, t0, b);
+        assert_eq!(s.wait_until, None);
+        assert_eq!(s.next_deadline, Some(t0 + b));
+        // On time (work finished 4 ms before the slot): wait for the slot and
+        // advance the schedule by exactly one budget.
+        let d = t0 + b;
+        let s = plan_pace(Some(d), d - Duration::from_millis(4), b);
+        assert_eq!(s.wait_until, Some(d));
+        assert_eq!(s.next_deadline, Some(d + b));
+        // Exactly on the slot / slightly late (<= one budget): the slot has
+        // passed, so no wait now; the next deadline keeps the old phase.
+        for late in [Duration::ZERO, Duration::from_millis(1), b] {
+            let s = plan_pace(Some(d), d + late, b);
+            assert_eq!(s.wait_until, None, "late {late:?}");
+            assert_eq!(s.next_deadline, Some(d + b), "late {late:?}");
+        }
+        // A whole slot or more missed (plan 88 F1): zero wait in the late call
+        // (no double interval), schedule restarts one budget after `now`.
+        for late in [
+            b + Duration::from_micros(1),
+            b + Duration::from_millis(8),
+            b * 2,
+            Duration::from_millis(40),
+            Duration::from_millis(200),
+        ] {
+            let now = d + late;
+            let s = plan_pace(Some(d), now, b);
+            assert_eq!(s.wait_until, None, "overrun {late:?} must not wait");
+            assert_eq!(
+                s.next_deadline,
+                Some(now + b),
+                "overrun {late:?} must schedule one budget from now"
+            );
+        }
+        // Series of 10 on-time frames: every call waits to its slot and the
+        // intervals stay exactly one budget apart (the cadence holds).
+        let mut slot = t0 + b;
+        let mut waits = 0usize;
+        for _ in 0..10 {
+            let work_end = slot - Duration::from_micros(500);
+            let s = plan_pace(Some(slot), work_end, b);
+            assert_eq!(s.wait_until, Some(slot));
+            let next = s.next_deadline.expect("deadline");
+            assert_eq!(next, slot + b);
+            slot = next;
+            waits += 1;
+        }
+        assert_eq!(waits, 10);
+    }
+
+    /// Plan 88 F1: an overrun on the pacer restarts from `now` (measured on
+    /// the real clock) and a cap change drops the old schedule instead of
+    /// waiting out a long deadline (the 5 -> 120 FPS case).
+    #[test]
+    fn frame_pacer_restarts_after_overrun_and_cap_change() {
+        let mut pacer = FramePacer::new();
+        pacer.wait(5); // 200 ms slot
+        let anchor = Instant::now();
+        assert!(pacer.deadline().is_some());
+        // Change the cap: the old 200 ms deadline must not be waited out.
+        pacer.wait(120); // 8.33 ms budget
+        let after_change = Instant::now();
+        assert!(
+            after_change.duration_since(anchor) < Duration::from_millis(30),
+            "cap change waited the old schedule ({:?})",
+            after_change.duration_since(anchor)
+        );
+        let deadline = pacer.deadline().expect("new schedule");
+        assert!(
+            deadline <= after_change + Duration::from_millis(9),
+            "new slot {deadline:?} must be ~one 120 FPS budget after the change"
+        );
+        // The next frame waits the remainder of that budget, not 200 ms.
+        let t = Instant::now();
+        pacer.wait(120);
+        let waited = t.elapsed();
+        assert!(
+            waited < Duration::from_millis(30),
+            "frame after cap change waited {waited:?}"
         );
     }
 
