@@ -3829,29 +3829,44 @@ impl WorldSim {
         let frame_t0 = Instant::now();
         let collect = gwe_profiler::zone!("sim/contacts/collect");
         let n = self.agents.len().min(outcomes.len());
-        self.contact_agents.clear();
-        self.contact_positions.clear();
-        self.contact_agents.reserve(n);
-        self.contact_positions.reserve(n);
-        for i in 0..n {
-            let agent = &self.agents[i];
-            if agent.removed {
-                continue;
-            }
+        let agents = &self.agents;
+        let sample = |i: usize| {
+            let agent = &agents[i];
             let out = &outcomes[i];
-            if out.error.is_some() {
-                continue;
-            }
-            self.contact_agents.push(agent_contacts::ContactAgent {
-                agent: i,
+            agent_contacts::ContactAgent {
+                // Invalid slots keep their place until the indexed parallel
+                // collect has finished. No resolver ever sees the sentinel.
+                agent: if agent.removed || out.error.is_some() {
+                    usize::MAX
+                } else {
+                    i
+                },
                 id: agent.id,
                 generation: agent.generation,
                 character: out.character,
                 old: out.position - out.translation,
                 proposed: out.position,
-            });
-            self.contact_positions.push(out.position);
+            }
+        };
+        if crowd_parallel(n) {
+            (0..n)
+                .into_par_iter()
+                .with_min_len(CROWD_CHUNK)
+                .map_init(
+                    || gwe_profiler::tracy_zone!(rayon, "worker/contacts/collect"),
+                    |_, i| sample(i),
+                )
+                .collect_into_vec(&mut self.contact_agents);
+            self.contact_agents.retain(|a| a.agent != usize::MAX);
+        } else {
+            self.contact_agents.clear();
+            self.contact_agents.reserve(n);
+            self.contact_agents
+                .extend((0..n).map(sample).filter(|a| a.agent != usize::MAX));
         }
+        self.contact_positions.clear();
+        self.contact_positions
+            .extend(self.contact_agents.iter().map(|a| a.proposed));
         drop(collect);
         let collect_ns = frame_t0.elapsed().as_nanos() as u64;
         let t = Instant::now();
@@ -3870,13 +3885,12 @@ impl WorldSim {
         let apply_t0 = Instant::now();
         for (k, ca) in self.contact_agents.iter().enumerate() {
             let new_pos = self.contact_positions[k];
-            let out = &mut outcomes[ca.agent];
-            if new_pos.x == out.position.x
-                && new_pos.y == out.position.y
-                && new_pos.z == out.position.z
-            {
+            // The compact proposals are still identical to the outcomes.
+            // Avoid pulling a large collision row back to the owner on a miss.
+            if new_pos == ca.proposed {
                 continue;
             }
+            let out = &mut outcomes[ca.agent];
             out.position = new_pos;
             out.translation = new_pos - ca.old;
             out.velocity = out.translation / dt;
