@@ -578,7 +578,18 @@ impl PlayerConfig {
 }
 
 /// Player input of one frame: local movement axes (`forward`/`strafe` in `-1..=1`),
-/// run modifier and jump requested this frame (edge-triggered by the app).
+/// run/sprint modifiers and the jump action (plan 96b §3, wave 96bM1).
+///
+/// Jump is delivered as an ordered press / hold / release triple instead of a
+/// single edge, so the 60 Hz controller can measure the hold duration in full
+/// input ticks (`crate::jump_input`):
+/// * `jump` — Jump pressed this frame (edge; auto-repeat never sets it);
+/// * `jump_held` — Jump is still down at this frame (not an edge);
+/// * `jump_release` — Jump released this frame (edge).
+///
+/// A click shorter than one input tick carries both edges in the same frame
+/// (`jump && jump_release`, `jump_held == false`); both are processed in
+/// physical order.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlayerInput {
     /// `+1` = forward (W), `-1` = backward (S).
@@ -591,12 +602,18 @@ pub struct PlayerInput {
     pub sprint: bool,
     /// Space pressed this frame (edge).
     pub jump: bool,
+    /// Space still held at this frame (not an edge).
+    pub jump_held: bool,
+    /// Space released this frame (edge).
+    pub jump_release: bool,
 }
 
 impl PlayerInput {
     /// Builds the input from the held-key predicate (WASD + Shift) and the
     /// edge-triggered jump flag (used by the movement unit tests; the app
-    /// itself builds `PlayerInput` from `gwe-input` action state).
+    /// itself builds `PlayerInput` from `gwe-input` action state). A synthetic
+    /// jump flag is a one-frame press: it is held for that frame and released
+    /// by the next input without a release edge.
     #[allow(dead_code)]
     pub fn from_state(held: impl Fn(gwe_platform::Key) -> bool, jump: bool) -> Self {
         use gwe_platform::Key;
@@ -611,6 +628,8 @@ impl PlayerInput {
             run: shift,
             sprint: shift && ctrl,
             jump,
+            jump_held: jump,
+            jump_release: false,
         }
     }
 }
@@ -889,6 +908,14 @@ pub struct PlayerController {
     /// apart from [`Player::grounded`] on purpose: it is read only by the
     /// jump path, never by acceleration, friction or the network state.
     edge_grace: f32,
+    /// Plan 96b §3 (M1): ordered press / hold / release accounting of the
+    /// jump action over the 60 Hz input ticks (`h` full held ticks).
+    jump_input: crate::jump_input::JumpInput,
+    /// Result of the last 60 Hz input tick (a fresh press or a closed hold).
+    jump_tick: crate::jump_input::JumpTick,
+    /// Duration in full input ticks of the last closed jump hold (diagnostics
+    /// and the one-shot jump decision of plan 96b §3; `None` before the first).
+    last_jump_ticks: Option<u8>,
 }
 
 impl PlayerController {
@@ -909,6 +936,9 @@ impl PlayerController {
             gait_cycles: [0.0; 2],
             jump_buffer: 0.0,
             edge_grace: 0.0,
+            jump_input: crate::jump_input::JumpInput::default(),
+            jump_tick: crate::jump_input::JumpTick::default(),
+            last_jump_ticks: None,
         }
     }
 
@@ -996,6 +1026,38 @@ impl PlayerController {
         };
     }
 
+    /// Plan 96b §3 (M1): result of the last 60 Hz input tick — whether a new
+    /// jump preparation started (`press`) and the duration in full held input
+    /// ticks of a preparation closed by this tick (`release`).
+    pub fn jump_tick(&self) -> crate::jump_input::JumpTick {
+        self.jump_tick
+    }
+
+    /// Whether a jump preparation (press with support) is still open.
+    pub fn jump_hold_armed(&self) -> bool {
+        self.jump_input.armed()
+    }
+
+    /// Full 60 Hz input ticks the open jump preparation has been held (`h` of
+    /// plan 96b §3; `0` when it is not armed).
+    pub fn jump_hold_ticks(&self) -> u8 {
+        self.jump_input.ticks()
+    }
+
+    /// Duration in full input ticks of the last closed jump hold (release, the
+    /// 10-tick cap or a lost hold). Not persisted: the save/network state of
+    /// the hold is plan 96b §5 (wave 96bM3).
+    pub fn last_jump_ticks(&self) -> Option<u8> {
+        self.last_jump_ticks
+    }
+
+    /// Drops an open jump preparation silently (pause, restore, teleport): the
+    /// next jump needs a fresh press and the held key alone never re-arms.
+    pub fn reset_jump_hold(&mut self) {
+        self.jump_input.reset();
+        self.jump_tick = crate::jump_input::JumpTick::default();
+    }
+
     /// Advances the player by one fixed step: the stored horizontal velocity
     /// is accelerated toward the input (on the ground), kept with limited air
     /// control (in the air) or slowed by friction (no input on the ground),
@@ -1039,6 +1101,13 @@ impl PlayerController {
             return Err(format!("invalid player dt {dt}"));
         }
         let was_grounded = self.player.grounded;
+        // Plan 96b §3 (M1): the ordered press / hold / release triple of the
+        // jump action is accounted per 60 Hz input tick before the move; the
+        // measured hold (`h` full ticks) is exposed to the impulse decision.
+        self.jump_tick = self.jump_input.tick(input, was_grounded);
+        if let Some(ticks) = self.jump_tick.release {
+            self.last_jump_ticks = Some(ticks);
+        }
         let wish = horizontal_part(wish_velocity_scaled(
             self.player.yaw,
             input,
@@ -1430,6 +1499,7 @@ impl PlayerController {
         self.player.pitch = pitch;
         self.jump_buffer = 0.0;
         self.edge_grace = 0.0;
+        self.reset_jump_hold();
     }
 
     /// One-line diagnostics for the run summary.
@@ -2208,13 +2278,20 @@ impl PlayerSystem {
     ) -> Result<usize, String> {
         if paused {
             self.pending_jump = false;
+            // Plan 96b §3: a pause drops the preparation; after resuming the
+            // key has to be released and pressed again.
+            self.controller.reset_jump_hold();
         } else if input.jump {
             self.pending_jump = true;
         }
         let steps = self.clock.advance(frame_dt, paused);
         for i in 0..steps {
             let mut step_input = *input;
+            // Edges belong to the frame: only the first fixed step consumes
+            // the press and release fronts; `jump_held` stays for every step
+            // so a hold is counted in full 60 Hz input ticks.
             step_input.jump = i == 0 && self.pending_jump;
+            step_input.jump_release = i == 0 && input.jump_release;
             if i == 0 {
                 self.pending_jump = false;
             }
@@ -2316,6 +2393,7 @@ impl PlayerSystem {
         self.controller.player.velocity =
             Vec3::new(horizontal.x, vertical, horizontal.z);
         self.controller.player.grounded = grounded;
+        self.controller.reset_jump_hold();
         self.pending_jump = false;
         self.clock.reset();
         self.alpha = 1.0;
@@ -4415,6 +4493,178 @@ jump_speed = 1\n";
             "feet {} vs ground {ground_y}",
             ctrl.player.position.y
         );
+    }
+
+    /// Plan 96b §3 (M1): a grounded press opens the preparation at `h = 0` and
+    /// takes off once with the old profile's base speed; every held 60 Hz tick
+    /// counts one full input tick without a second impulse; the release closes
+    /// the hold with the measured duration.
+    #[test]
+    fn jump_press_hold_release_measures_input_ticks_with_one_impulse() {
+        use crate::jump_input::JumpTick;
+        let cfg = PlayerConfig::default();
+        let (mut ctrl, mut phys) = settled_controller(cfg);
+        let press = PlayerInput {
+            jump: true,
+            jump_held: true,
+            ..Default::default()
+        };
+        ctrl.apply(&press, FIXED_DT, &mut phys).unwrap();
+        assert_eq!(ctrl.jump_tick(), JumpTick { press: true, release: None });
+        assert!(ctrl.jump_hold_armed());
+        assert_eq!(ctrl.jump_hold_ticks(), 0, "press tick starts at h = 0");
+        assert!(!ctrl.player.grounded, "press takes off (old profile)");
+        let takeoff_vy = ctrl.player.velocity.y;
+        assert!(takeoff_vy > 5.0, "base jump speed taken: {takeoff_vy}");
+        assert_eq!(ctrl.last_jump_ticks(), None);
+
+        let hold = PlayerInput {
+            jump_held: true,
+            ..Default::default()
+        };
+        let mut vy = takeoff_vy;
+        for expected in 1..=5u8 {
+            ctrl.apply(&hold, FIXED_DT, &mut phys).unwrap();
+            assert_eq!(ctrl.jump_tick(), JumpTick::default());
+            assert!(ctrl.jump_hold_armed());
+            assert_eq!(ctrl.jump_hold_ticks(), expected);
+            assert!(
+                ctrl.player.velocity.y < vy,
+                "holding adds no new impulse, only gravity"
+            );
+            vy = ctrl.player.velocity.y;
+        }
+        let release = PlayerInput {
+            jump_release: true,
+            ..Default::default()
+        };
+        ctrl.apply(&release, FIXED_DT, &mut phys).unwrap();
+        assert_eq!(ctrl.last_jump_ticks(), Some(5), "release keeps the duration");
+        assert!(!ctrl.jump_hold_armed());
+        assert_eq!(ctrl.jump_hold_ticks(), 0);
+        assert!(ctrl.player.velocity.y < vy, "release adds no second impulse");
+
+        // After landing the stale hold never re-triggers a jump.
+        for _ in 0..80 {
+            ctrl.apply(&PlayerInput::default(), FIXED_DT, &mut phys).unwrap();
+        }
+        assert!(ctrl.player.grounded);
+        assert_eq!(ctrl.last_jump_ticks(), Some(5));
+        for _ in 0..10 {
+            ctrl.apply(&PlayerInput::default(), FIXED_DT, &mut phys).unwrap();
+            assert!(ctrl.player.grounded, "stale hold must not jump again");
+        }
+    }
+
+    /// Plan 96b §3: a click shorter than one input tick delivers press and
+    /// release in the same frame — both are processed in physical order, the
+    /// hold is measured as 0 full ticks and one impulse is taken.
+    #[test]
+    fn jump_click_within_one_tick_measures_zero_and_jumps_once() {
+        use crate::jump_input::JumpTick;
+        let cfg = PlayerConfig::default();
+        let (mut ctrl, mut phys) = settled_controller(cfg);
+        let click = PlayerInput {
+            jump: true,
+            jump_release: true,
+            ..Default::default()
+        };
+        ctrl.apply(&click, FIXED_DT, &mut phys).unwrap();
+        assert_eq!(
+            ctrl.jump_tick(),
+            JumpTick { press: true, release: Some(0) }
+        );
+        assert_eq!(ctrl.last_jump_ticks(), Some(0));
+        assert!(!ctrl.jump_hold_armed());
+        assert!(!ctrl.player.grounded);
+        assert!(ctrl.player.velocity.y > 5.0);
+    }
+
+    /// Plan 96b §3: a press in the air never opens a preparation (the 150 ms
+    /// buffer stays the only airborne path) and that buffer lasts exactly 9
+    /// ticks at 60 Hz.
+    #[test]
+    fn air_press_does_not_arm_the_hold_and_buffer_lasts_nine_ticks() {
+        use crate::jump_input::JumpTick;
+        let cfg = PlayerConfig::default();
+        let (mut ctrl, mut phys) = settled_controller(cfg);
+        // First jump: a click in one tick.
+        let click = PlayerInput {
+            jump: true,
+            jump_release: true,
+            ..Default::default()
+        };
+        ctrl.apply(&click, FIXED_DT, &mut phys).unwrap();
+        assert_eq!(ctrl.jump_buffer(), 0.0);
+        assert!(!ctrl.player.grounded);
+        // Press + hold while airborne: no preparation, only the buffer.
+        let air_press = PlayerInput {
+            jump: true,
+            jump_held: true,
+            ..Default::default()
+        };
+        ctrl.apply(&air_press, FIXED_DT, &mut phys).unwrap();
+        assert_eq!(ctrl.jump_tick(), JumpTick::default());
+        assert!(!ctrl.jump_hold_armed(), "no charging in the air");
+        assert_eq!(ctrl.last_jump_ticks(), Some(0), "unchanged by the air press");
+        assert!(ctrl.jump_buffer() > 0.0);
+        let hold = PlayerInput {
+            jump_held: true,
+            ..Default::default()
+        };
+        // 0.15 s at 60 Hz is 9 decrements of 1/60 s: still clearly positive
+        // after 8, within float noise of zero at 9 and exactly zero at 10.
+        for tick in 1..=7 {
+            ctrl.apply(&hold, FIXED_DT, &mut phys).unwrap();
+            assert!(ctrl.jump_buffer() > 0.0, "still positive at tick {tick}");
+        }
+        ctrl.apply(&hold, FIXED_DT, &mut phys).unwrap();
+        assert!(
+            ctrl.jump_buffer() <= 1.0e-6,
+            "9th tick exhausts the 150 ms buffer: {}",
+            ctrl.jump_buffer()
+        );
+        ctrl.apply(&hold, FIXED_DT, &mut phys).unwrap();
+        assert_eq!(ctrl.jump_buffer(), 0.0);
+        assert!(!ctrl.jump_hold_armed(), "air hold never arms");
+        // Landing later with the key still held: no buffer, no auto jump.
+        let mut landed = false;
+        for tick in 0..80 {
+            ctrl.apply(&hold, FIXED_DT, &mut phys).unwrap();
+            if ctrl.player.grounded {
+                landed = true;
+            } else if landed {
+                panic!("held key auto-jumped after landing (tick {tick})");
+            }
+        }
+        assert!(landed && ctrl.player.grounded);
+    }
+
+    /// Plan 96b §3: the step assist is suppressed in the take-off tick
+    /// (`assist_on = was_grounded && !jumped`) and the free hold state can be
+    /// dropped by pause / restore without a release edge.
+    #[test]
+    fn jump_hold_drops_on_reset_and_takeoff_never_step_assists() {
+        let cfg = PlayerConfig::default();
+        let (mut ctrl, mut phys) = settled_controller(cfg);
+        let press = PlayerInput {
+            jump: true,
+            jump_held: true,
+            ..Default::default()
+        };
+        ctrl.apply(&press, FIXED_DT, &mut phys).unwrap();
+        assert!(ctrl.jump_hold_armed());
+        ctrl.reset_jump_hold();
+        assert!(!ctrl.jump_hold_armed());
+        assert_eq!(ctrl.jump_hold_ticks(), 0);
+        // Holding after the reset never re-arms without a fresh press.
+        let hold = PlayerInput {
+            jump_held: true,
+            ..Default::default()
+        };
+        ctrl.apply(&hold, FIXED_DT, &mut phys).unwrap();
+        assert!(!ctrl.jump_hold_armed());
+        assert_eq!(ctrl.jump_tick(), crate::jump_input::JumpTick::default());
     }
 
     #[test]

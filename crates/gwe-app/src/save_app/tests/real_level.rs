@@ -214,6 +214,8 @@ fn real_level_player_items_weather_roundtrip() {
         run: true,
         sprint: false,
         jump: false,
+        jump_held: false,
+        jump_release: false,
     };
     for _ in 0..20 {
         player
@@ -402,6 +404,8 @@ fn player_edge_grace_roundtrips_and_refused_restore_applies_nothing() {
         run: false,
         sprint: false,
         jump: false,
+        jump_held: false,
+        jump_release: false,
     };
     for _ in 0..10 {
         player

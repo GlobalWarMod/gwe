@@ -213,6 +213,12 @@ impl AppInput {
         self.actions.just_pressed(action)
     }
 
+    /// `true` when `action` was released this frame (edge, never on a
+    /// duplicate release; held state and auto-repeat do not produce it).
+    pub fn just_released(&self, action: ActionId) -> bool {
+        self.actions.just_released(action)
+    }
+
     /// `true` when any of `actions` was pressed this frame.
     pub fn just_pressed_any(&self, actions: &[ActionId]) -> bool {
         self.actions.just_pressed_any(actions)
@@ -247,8 +253,11 @@ impl AppInput {
 
     /// First-person player input of this frame, built from actions
     /// (`MoveForward/Back/Left/Right`, `Sprint` run, `Sprint` + `Crouch`
-    /// sprint tier, edge-triggered `Jump`). Bindings: Shift = run (7.2 m/s),
-    /// Shift + Ctrl/C = sprint (8.5 m/s).
+    /// sprint tier). Bindings: Shift = run (7.2 m/s), Shift + Ctrl/C = sprint
+    /// (8.5 m/s). Plan 96b §3 (wave 96bM1): `Jump` is no longer reduced to
+    /// `just_pressed`; the press edge, the held state and the release edge are
+    /// all passed on so the 60 Hz controller measures the hold in input ticks
+    /// and processes a click shorter than one tick in order.
     pub fn player_input(&self) -> player::PlayerInput {
         let run = self.actions.held(ActionId::Sprint);
         player::PlayerInput {
@@ -257,6 +266,8 @@ impl AppInput {
             run,
             sprint: run && self.actions.held(ActionId::Crouch),
             jump: self.actions.just_pressed(ActionId::Jump),
+            jump_held: self.actions.held(ActionId::Jump),
+            jump_release: self.actions.just_released(ActionId::Jump),
         }
     }
 }
@@ -470,5 +481,78 @@ mod tests {
         });
         assert_eq!(shared.take_captured().as_deref(), Some("Mouse0"));
         assert!(!input.player_input().jump);
+    }
+
+    /// Plan 96b §3 (wave 96bM1): the first-person input carries the ordered
+    /// Jump press / hold / release triple instead of one `just_pressed` flag,
+    /// ignores auto-repeat, delivers both edges of a sub-frame click and keeps
+    /// the sprint tier as run (Shift) + crouch (Ctrl/C).
+    #[test]
+    fn jump_press_hold_release_and_sprint_tier_reach_player_input() {
+        let mut input = AppInput::new(BindingMap::defaults());
+        input.set_context(Context::Gameplay);
+        // Shift = run; with Ctrl/C added = sprint tier (8.5 m/s); Crouch alone
+        // and Ctrl without Shift never sprint.
+        input.feed(&key_event(Key::ShiftLeft, true));
+        let run = input.player_input();
+        assert!(run.run && !run.sprint);
+        input.feed(&key_event(Key::KeyC, true));
+        let sprint = input.player_input();
+        assert!(sprint.run && sprint.sprint, "Shift + C is the sprint tier");
+        input.feed(&key_event(Key::ShiftLeft, false));
+        let crouch_only = input.player_input();
+        assert!(
+            !crouch_only.run && !crouch_only.sprint,
+            "sprint needs the run modifier"
+        );
+        input.end_frame();
+        input.feed(&key_event(Key::KeyC, false));
+        input.clear();
+
+        // Press: edge + held, no release.
+        input.feed(&key_event(Key::Space, true));
+        let press = input.player_input();
+        assert!(press.jump && press.jump_held && !press.jump_release);
+        assert!(input.held(ActionId::Jump), "free-cam keeps reading held Jump");
+        assert!(!input.just_released(ActionId::Jump));
+        // Auto-repeat while held: no new press edge, still held.
+        input.end_frame();
+        input.feed(&InputEvent::Key {
+            key: Key::Space,
+            pressed: true,
+            repeat: true,
+        });
+        let held = input.player_input();
+        assert!(!held.jump, "auto-repeat is not a new jump press");
+        assert!(held.jump_held);
+        assert!(!held.jump_release);
+        // Release: release edge, not held.
+        input.end_frame();
+        input.feed(&key_event(Key::Space, false));
+        let release = input.player_input();
+        assert!(!release.jump && !release.jump_held && release.jump_release);
+        assert!(input.just_released(ActionId::Jump));
+        assert!(!input.held(ActionId::Jump));
+        // Next frame: everything silent.
+        input.end_frame();
+        let idle = input.player_input();
+        assert!(!idle.jump && !idle.jump_held && !idle.jump_release);
+
+        // A click shorter than one frame delivers press and release together
+        // in physical order (press edge, key up, release edge).
+        input.clear();
+        input.feed(&key_event(Key::Space, true));
+        input.feed(&key_event(Key::Space, false));
+        let click = input.player_input();
+        assert!(click.jump, "press edge of the click is delivered");
+        assert!(click.jump_release, "release edge of the click is delivered");
+        assert!(!click.jump_held);
+        input.end_frame();
+        let after = input.player_input();
+        assert!(!after.jump && !after.jump_release && !after.jump_held);
+        // Re-press on the next frame is a fresh press, not a repeat.
+        input.feed(&key_event(Key::Space, true));
+        let again = input.player_input();
+        assert!(again.jump && again.jump_held && !again.jump_release);
     }
 }

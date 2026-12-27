@@ -1,6 +1,7 @@
 //! MT6. The local world has one owner. Only immutable poses and bounded
 //! input / presentation messages cross the window boundary. No graphics,
 //! Lua, save store, audio device or window handles enter the simulation.
+mod commands;
 mod movement;
 
 use crate::{
@@ -10,77 +11,19 @@ use crate::{
 use glam::Vec3;
 use gwe_core::fixed_clock::FrameSchedule;
 use gwe_render::{ImpactFx, MuzzleFlash, Tracer};
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use weapon_app::{WeaponFxSink, WeaponInput};
+use weapon_app::WeaponFxSink;
 
-const MAX_EDGES: usize = 64;
+pub(super) use commands::{Commands, Input};
+
 /// Capacity of the visual FX queue of the owner -> window channel.
 const MAX_EFFECTS: usize = 512;
 /// Separate capacity reserve of the deferred sound queue, so a full audio
 /// queue never drops visual FX (plan 98 A/1).
 const MAX_SOUND_EFFECTS: usize = 512;
 const MAX_SHOTS: usize = 4096;
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct Input {
-    pub jump_mark: Option<(u64, f64)>,
-    pub movement: player::PlayerInput,
-    pub weapon: WeaponInput,
-    pub camera: Vec3,
-    pub muzzle: Option<[f32; 3]>,
-    pub ray: Option<(Vec3, Vec3)>,
-    pub wall_ray: Option<near_wall::Ray>,
-    pub cuts: cutaway_app::CutawayOptions,
-    pub cut_revision: u64,
-    pub time_ms: f32,
-    yaw_pitch: Option<(f32, f32)>,
-}
-
-impl Input {
-    fn has_edge(&self) -> bool {
-        self.movement.jump || self.weapon.fire || self.weapon.reload
-    }
-    fn held(mut self) -> Self {
-        self.jump_mark = None;
-        self.movement.jump = false;
-        self.weapon = WeaponInput::default();
-        self
-    }
-}
-
-#[derive(Default)]
-struct Commands {
-    stop: bool,
-    held: Input,
-    edges: VecDeque<(Instant, Input)>,
-}
-
-impl Commands {
-    fn offer(&mut self, input: Input) -> Result<(), String> {
-        if self.stop {
-            return Err("MT6 owner closed".into());
-        }
-        if input.has_edge() {
-            if self.edges.len() >= MAX_EDGES {
-                return Err("MT6 input queue full".into());
-            }
-            self.edges.push_back((Instant::now(), input));
-        }
-        self.held = input.held();
-        Ok(())
-    }
-    fn take(&mut self) -> Input {
-        if let Some((at, input)) = self.edges.pop_front() {
-            gwe_profiler::plot("mt6/input_age_ms", at.elapsed().as_secs_f64() * 1000.);
-            input
-        } else {
-            self.held
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 enum Effect {
@@ -623,7 +566,11 @@ impl Owner {
         input.yaw_pitch = self.look.as_ref().map(|c| (c.player.yaw, c.player.pitch));
         if let Some(movement) = &self.movement {
             movement.send(input)?;
+            // The movement thread owns the jump triple (press / held /
+            // release); the world queue never needs it (plan 96b §3).
             input.movement.jump = false;
+            input.movement.jump_held = false;
+            input.movement.jump_release = false;
             input.jump_mark = None;
         }
         self.commands
@@ -819,33 +766,6 @@ mod tests {
     use super::*;
     use gwe_core::fixed_clock::{FixedClock, PausePolicy};
 
-    #[test]
-    fn edges_survive_overwrite_in_fifo_order_and_do_not_repeat() {
-        let mut q = Commands::default();
-        for i in 0..MAX_EDGES {
-            let mut input = Input::default();
-            input.movement.jump = true;
-            input.weapon.fire = i % 2 == 0;
-            input.time_ms = i as f32;
-            q.offer(input).unwrap();
-        }
-        let mut last = Input::default();
-        last.weapon.reload = true;
-        assert!(q.offer(last).is_err());
-        last.weapon.reload = false;
-        last.movement.strafe = -1.;
-        q.offer(last).unwrap();
-        for i in 0..MAX_EDGES {
-            let input = q.take();
-            assert!(input.movement.jump);
-            assert_eq!(input.weapon.fire, i % 2 == 0);
-            assert_eq!(input.time_ms, i as f32);
-        }
-        assert!(!q.take().has_edge());
-        assert_eq!(q.take().movement.strafe, -1.);
-        q.stop = true;
-        assert!(q.offer(last).is_err());
-    }
 
     #[test]
     fn per_tick_publications_preserve_clock_and_loss() {

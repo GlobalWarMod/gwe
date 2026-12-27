@@ -127,7 +127,12 @@ pub fn input_from_command(command: &InputCommand) -> PlayerInput {
         strafe: clamp(command.axes[1]),
         run: command.run,
         sprint: command.sprint,
+        // Plan 96b §3 (M1): the network command still carries one jump press
+        // bit; the press is held for its tick and the hold/release protocol
+        // is plan 96b §5 (wave 96bM3).
         jump: command.jump,
+        jump_held: command.jump,
+        jump_release: false,
     }
 }
 
@@ -863,6 +868,8 @@ fn step_server_peer(
             run: input.run,
             sprint: input.sprint,
             jump: false,
+            jump_held: false,
+            jump_release: false,
         };
         state.held_yaw = command.yaw;
         state.held_pitch = command.pitch;
@@ -2059,6 +2066,8 @@ mod tests {
             run,
             sprint: false,
             jump,
+            jump_held: jump,
+            jump_release: false,
         }
     }
 
@@ -2748,6 +2757,8 @@ mod tests {
             run: true,
             sprint: false,
             jump: frame % 180 == 30,
+            jump_held: frame % 180 == 30,
+            jump_release: false,
         }
     }
 
