@@ -572,3 +572,28 @@ l02_garbage 380
 ```
 
 </details>
+
+<a id="verdict76"></a>
+
+## 9. Вердикт по ревью 76 (сверка с кодом, 2026-12-27, HEAD `97efbd3` + `1c3df60`)
+
+Сверка разведчиком по `crates/` (read-only); численные стенды не повторялись. Расхождения номеров строк ≤2, смысл сохранён.
+
+| ID | Вердикт | Доказательство (файл:строка) | Решение |
+|---|---|---|---|
+| **Z1 (P0)** | Подтверждено: битый/неподдерживаемый граф молча принимается как пустой мир | `gwe-alife/src/spawn.rs:356-361` (`let _ = err;`), `:370`, `:380`, `:403`, `:214-218` (tail → только warning), `gwe-assets-xray/src/chunk.rs:76-112` (lenient возвращает префикс); сверки `header.object_count` нет (только тест `gwe-alife/tests/real_data.rs:341`); warnings `parse_level_spawn` теряются: `gwe-app/src/items_app.rs:162-171`, `gwe-headless/src/dedicated/items.rs:47-51`, `gwe-app/src/statics.rs:971-972` | 76A-1 (строгий разбор + сверка `object_count` + лимиты до `reserve` + проброс warnings) |
+| **Z2 (P0)** | Подтверждено: «радиус» `ZoneDef` — на самом деле коэффициент из LTX, геометрическая сфера лежит в пакете и не читается | `gwe-configs/src/zones.rs:21-22,48-50`; `configs/zones/zone_mine_gravitational.ltx:44,278` (`effective_radius = 0.75 ;…в процентах…`), ключа `radius =` в `configs/zones/**` нет; `gwe-alife/src/spawn.rs:132-165` (`SpawnObject` без форм/INI/мощности/времени/диапазонов блока 2), `:211-212` (chunks 2..4 не разбираются), `ALL_SPAWN_ARTEFACT_CHUNK` `:71` только объявлен; `gwe-alife/src/loader.rs:133-134,155-190` читает оба источника без отчёта о расхождении | 76A-2 (разделить коэффициент/метры, формы и параметры в типизированный импорт, отчёт локального vs глобального) |
+| **Z3 (P0)** | Подтверждено: кандидат = любая секция `zones/`, обязателен только `class`; наследование LTX копирует базы и «свой ключ» побеждает | `gwe-configs/src/lib.rs:523-524`, `zones.rs:45-47`, `raw.rs:122-127` (`-2`/`NaN`), `gwe-assets/src/ltx.rs:370-386`, `configs/lib.rs:443-449`, `raw.rs:48-61`; ленивая загрузка `lua-api/configs.rs:55-61`, `classes/mod.rs:299`, `classes/natives.rs:426-435` | 76A-2 |
+| **Z4 (P0)** | Подтверждено: INI с `;`-комментарием в начале отбрасывается целиком вместе со `story_id`/`spawn_story_id` | `gwe-alife/src/spawn.rs:526-528`; `story_name_from_spawn_ini` `:545-576` комментарии умеет пропускать; вторая половина (`actor_in_zone`) — 77/L1 | 76A-3 (`;`-префикс), вместе с 77A-3/L1 |
+| Q1 | **Требует замера**: своего индекса/замера в `gwe-sim` нет (прототип только в §8 плана) | — | 76B, первым |
+| Q2 | Подтверждено как проект: готового индекса нет, образец — `gwe-sim/src/agent_contacts.rs:13-18` (uniform XZ-сетка, порядок `(id, generation)`, idle-тик без работы), `gwe-sim/src/spawn_layout.rs:79-86` | — | 76B |
+| Q3 (P1) | Подтверждено: `overlap_sphere -> Vec<BodyId>` не видит персонажей; **дополнение:** сенсоры запрещены на динамических телах (только статика) | `gwe-physics/src/lib.rs:1098`, `gwe-physics-rapier/src/lib.rs:2374-2389`, `gwe-physics-jolt/src/lib.rs:469-473`, `rapier_world.rs:735-736`, запрет `rapier_world.rs:724-727` | 76B: капсулы из снимка движения, не через `overlap_sphere` |
+| S1–S3 (P1) | **Вне области** — кода зон в `gwe-sim` нет (проект); точки стыковки: `gwe-ai/src/scheme.rs:551-559`, `sim.rs:5248-5263`, секции сейва `save_app/sections.rs:22-47` | — | 76C (согласовать 65/67/69/70/72) |
+| **A1** | Подтверждено; HUD-часть **уже сделана** 74/I1 (`hud_app.rs:824-855`) | `gwe-items/src/registry.rs:205-240` (скан только `system.ltx` own + `weapons`, `misc/items`, `misc/outfit`, нерекурсивно; `:227-229` отсекает подкаталоги), `misc/artefacts.ltx` вне списка корней | 76D: расширить охват реестра (`artefacts.ltx`, рекурсия `misc/items/**`, `SCRPTART`) |
+| A2 | Формула мест пояса — подтверждено: отрицательная дельта обнуляется до сложения; пояс↔экземпляр — **вне области** (зависит от 74/I2, `spawn.rs:211-212`); `db.script` по имени — подтверждено (номера строк устарели) | `gwe-configs/src/upgrades.rs:123-126`, `gwe-items/src/equipment.rs:943-946` (`saturating_add(delta.round().max(0.0) as u32)`); `gwe-lua-api/src/db_lua_b.rs:450-465` (`db.add_zone/del_zone/add_anomaly/del_anomaly` по имени без идентичности/поколения) | 76D (знаковая сумма + генерация по блоку 2; привязка экземпляра — после 74/I2) |
+| A3 | Классификация второй руки — подтверждено (эвристика по пути); сканирование/профиль детектора — вне области (зависит от Q2 и A1) | `gwe-app/src/viewmodel_app/offhand.rs:71-75` | 76D |
+| A4 (P2) | **Вне области** (зависит от 68/73/75 и S1–S3) | — | 76E |
+
+**Устаревшие номера строк (кратко):** `spawn.rs` +1–2 (`213-243`, `356-419`, `423-464`, `491-539`, `526-528`, `545-576`); `configs/zones.rs:16-33,45-50`; `configs/lib.rs:443-449,596`; `raw.rs:122-127`; `assets/ltx.rs:370-386`; `db_lua_b.rs:450-465` (и `212-229`→`:226`); `items/registry.rs:187-240,584-587`; `hud_app.rs:824-855`; `statics.rs:993-1000`; `lua-api/configs.rs:55-61`; `classes/mod.rs:299`; `classes/natives.rs:387-435`; `physics/lib.rs:1078,1098`; `physics-rapier/lib.rs:2374-2389`.
+
+**Волны:** 76A-1 Z1 → 76A-2 Z2+Z3 → 76A-3 Z4 (вместе с 77A-3/L1) → 76B Q1–Q3 → 76C S1–S3 → 76D A1 (без HUD-части, сделана), A2, A3 → 76E A4. Файлы: `gwe-alife/src/{spawn.rs,loader.rs,game_graph.rs}`, `gwe-assets-xray/src/chunk.rs`, `gwe-configs/src/{zones.rs,raw.rs,lib.rs}`, `gwe-assets/src/ltx.rs`, `gwe-items/src/{registry.rs,equipment.rs,upgrades.rs}`, `gwe-app/src/{items_app.rs,statics.rs}`, `gwe-headless/src/dedicated/items.rs`; индекс контактов — новый модуль `gwe-sim` по образцу `agent_contacts.rs`. **Не дублировать:** A1-HUD (74/I1), 74/I2 (экземпляры), 74/T2 (торговля).
