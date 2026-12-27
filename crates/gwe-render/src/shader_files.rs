@@ -216,6 +216,7 @@ pub fn sync_shader_files(
 #[derive(Debug)]
 pub struct ShaderResolver {
     dirs: Vec<PathBuf>,
+    explicit_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     cache_enabled: bool,
     /// Effective PSO cache setting (`pipeline_cache.bin`); requires a known
@@ -272,6 +273,7 @@ impl ShaderResolver {
         );
         Ok(Self {
             dirs,
+            explicit_dir: opts.dir.clone(),
             cache_dir,
             cache_enabled: opts.cache,
             pipeline_cache_enabled: pipeline_enabled,
@@ -333,13 +335,19 @@ impl ShaderResolver {
         pp.process_file(&path, file, 0)?;
         // A loose shader from an older install may omit a current renderer
         // input. Use a matching shipped file without modifying the install.
-        let contract = match file {
-            "skinned_batch.wgsl" | "shadow_skinned_batch.wgsl"
-            | "shadow_alpha_skinned_batch.wgsl" | "skinned_batch_gbuffer.wgsl" => Some("visible_instances"),
-            "world.wgsl" | "world_gbuffer.wgsl" => Some("rain_exposure("),
-            _ => None,
+        let (contract, required) = match file {
+            "skinned_batch.wgsl"
+            | "shadow_skinned_batch.wgsl"
+            | "shadow_alpha_skinned_batch.wgsl"
+            | "skinned_batch_gbuffer.wgsl" => ("visible_instances", true),
+            "world.wgsl" | "world_gbuffer.wgsl" => ("rain_exposure(", false),
+            "lighting.wgsl" => ("fn sun_contact(", false),
+            "bullet_fx.wgsl" => ("fn tracer_head(", false),
+            _ => return Ok(pp.out),
         };
-        if let Some(contract) = contract.filter(|marker| !pp.out.contains(marker)) {
+        let explicit = self.explicit_dir.as_deref() == path.parent();
+        if !pp.out.contains(contract) && (required || (!explicit && pp.out.contains("fn fs_main("))) {
+            let original = std::mem::take(&mut pp.out);
             for dir in &self.dirs {
                 let candidate = dir.join(file);
                 if candidate == path || !candidate.is_file() {
@@ -352,9 +360,12 @@ impl ShaderResolver {
                     return Ok(pp.out);
                 }
             }
-            return Err(format!(
-                "outdated {file}: install the matching GWE shaders or use --shader-dir"
-            ));
+            if required {
+                return Err(format!(
+                    "outdated {file}: install the matching GWE shaders or use --shader-dir"
+                ));
+            }
+            return Ok(original);
         }
         Ok(pp.out)
     }

@@ -41,6 +41,11 @@ fn vs_main(in: BulletFxIn) -> BulletFxOut {
     return out;
 }
 
+fn tracer_head(uv: vec2<f32>, rgb: vec3<f32>, opacity: f32) -> vec4<f32> {
+    let core = (1.0 - smoothstep(0.0, 1.0, length(uv))) * opacity;
+    return vec4<f32>(rgb * core, core);
+}
+
 @fragment
 fn fs_main(in: BulletFxOut) -> @location(0) vec4<f32> {
     var a: f32;
@@ -48,8 +53,7 @@ fn fs_main(in: BulletFxOut) -> @location(0) vec4<f32> {
     if (in.misc.x < 0.5) {
         if (in.misc.y > 0.5) {
             // End-on tracer: soft circular head instead of a collapsed ribbon.
-            let core = 1.0 - smoothstep(0.0, 1.0, length(in.uv));
-            return vec4<f32>(rgb * core * in.color.a, core * in.color.a);
+            return tracer_head(in.uv, rgb, in.color.a);
         }
         // Tracer ribbon: hot core across the width, slightly brighter head.
         let across = clamp(1.0 - abs(in.uv.x), 0.0, 1.0);

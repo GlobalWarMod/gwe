@@ -614,6 +614,8 @@ struct WorldBatchGpu {
 struct WorldGpu {
     vb: Buffer,
     ib: Buffer,
+    // Keep the RHI buffer alive so its staged initialization reaches the GPU.
+    _rain_cover_grid: Buffer,
     vertex_count: u32,
     index_count: u32,
     /// Size of the largest uploaded material texture (the "primary" one).
@@ -4735,6 +4737,7 @@ impl Renderer {
         self.world = Some(WorldGpu {
             vb,
             ib,
+            _rain_cover_grid: rain_cover_grid,
             vertex_count: stats.vertices,
             index_count: stats.indices,
             texture_width: stats.texture_width,
