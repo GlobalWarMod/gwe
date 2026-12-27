@@ -420,14 +420,34 @@ pub fn memory_report_lines(summary: &StatsSummary) -> Vec<String> {
     // ---- OS layer --------------------------------------------------------
     let p = &summary.process;
     if p.available {
+        let rss = if p.rss_available {
+            format!("{:.0} MB", p.rss_mb)
+        } else {
+            "unavailable".to_owned()
+        };
+        let private = if p.private_available {
+            format!("{:.0} MB", p.private_mb)
+        } else {
+            "unavailable".to_owned()
+        };
         let peak = if p.peak_available {
             format!("{:.0} MB", p.peak_mb)
         } else {
             "unavailable".to_owned()
         };
+        let cpu = if p.cpu_available {
+            format!("{:.0}%", p.cpu_pct)
+        } else {
+            "unavailable".to_owned()
+        };
+        let threads = if p.threads_available {
+            format!("{} threads", p.threads)
+        } else {
+            "unavailable".to_owned()
+        };
         out.push(format!(
-            "  memory/os [{} @ {:.2} s]: rss/working set {:.0} MB | private commit/VmData {:.0} MB | peak working set {} | cpu {:.0}% | {} threads",
-            p.source, p.sampled_secs, p.rss_mb, p.private_mb, peak, p.cpu_pct, p.threads
+            "  memory/os [{} @ {:.2} s]: rss/working set {} | private commit/VmData {} | peak working set {} | cpu {} | {}",
+            p.source, p.sampled_secs, rss, private, peak, cpu, threads
         ));
     } else {
         out.push(format!(
@@ -724,7 +744,11 @@ mod tests {
             cpu_pct: 37.0,
             threads: 24,
             available: true,
+            rss_available: true,
+            private_available: true,
             peak_available: true,
+            cpu_available: true,
+            threads_available: true,
             sampled_secs: 12.3,
             source: crate::os_stats::OS_SOURCE,
         };

@@ -3990,6 +3990,59 @@ impl FrameAttemptGuard {
     }
 }
 
+/// Which run scenario the CLI selected: a real window or the offscreen path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunScenario {
+    /// `--headless`: offscreen rendering, no window is requested.
+    Headless,
+    /// Default: a window is requested and must really be created.
+    Windowed,
+}
+
+impl RunScenario {
+    /// Scenario selected by the parsed CLI/config.
+    fn from_config(cfg: &Config) -> Self {
+        if cfg.headless {
+            Self::Headless
+        } else {
+            Self::Windowed
+        }
+    }
+
+    /// Stable short name used in diagnostics.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Headless => "headless",
+            Self::Windowed => "windowed",
+        }
+    }
+
+    /// `true` when the scenario expects a created window.
+    fn requires_window(self) -> bool {
+        matches!(self, Self::Windowed)
+    }
+}
+
+/// Verdict of a platform run (plan 83 O1): a clean `run_app` return is only a
+/// success when the requested window was really created and resumed;
+/// `--headless` is a different scenario and never requests a window.
+fn run_outcome(
+    scenario: RunScenario,
+    window_resumed: bool,
+    error: Option<String>,
+) -> Result<(), String> {
+    if let Some(e) = error {
+        return Err(e);
+    }
+    if scenario.requires_window() && !window_resumed {
+        return Err(format!(
+            "window-resume: {} run finished without a created window (the window request got no window)",
+            scenario.as_str()
+        ));
+    }
+    Ok(())
+}
+
 fn run_windowed(
     cfg: &Config,
     assets: Option<Arc<level::LevelAssets>>,
@@ -4012,6 +4065,13 @@ fn run_windowed(
     save_store: save_app::SaveStore,
     registries: registry_app::RegistryApp,
 ) -> Result<(), String> {
+    let scenario = RunScenario::from_config(cfg);
+    if !scenario.requires_window() {
+        return Err(format!(
+            "run scenario '{}' does not request a window; use the headless path",
+            scenario.as_str()
+        ));
+    }
     let desc = WindowDesc {
         title: "GWE".to_string(),
         width: cfg.width,
@@ -4026,6 +4086,10 @@ fn run_windowed(
     let mut early_input = input_app::AppInput::from_shared(bindings.clone());
     let error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let error_out = error.clone();
+    // Set once `Resumed` created and configured the window state; a windowed
+    // process exiting with this still `false` is not a success (plan 83 O1).
+    let window_resumed: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+    let window_resumed_for_handler = window_resumed.clone();
     // Level CPU data is handed over to the renderer on window resume, then
     // released.
     let level_slot: Rc<RefCell<Option<Arc<level::LevelAssets>>>> = Rc::new(RefCell::new(assets));
@@ -4613,6 +4677,7 @@ fn run_windowed(
                                 st.input.clear();
                             }
                             state = Some(st);
+                            *window_resumed_for_handler.borrow_mut() = true;
                             window.request_redraw();
                             Flow::Continue
                         }
@@ -6373,14 +6438,17 @@ fn run_windowed(
     );
 
     let platform: Box<dyn Platform> = Box::new(WinitPlatform);
-    platform.run(desc, handler).map_err(|e| e.to_string())?;
-    let err = error_out.borrow().clone();
-    if let Some(e) = err {
-        // Surface creation failure (no display / GPU present) is reported to
-        // the caller so it can fall back to `--headless`.
-        return Err(e);
-    }
-    Ok(())
+    let platform_result = platform.run(desc, handler).map_err(|e| e.to_string());
+    let recorded = error_out.borrow().clone();
+    let error = match platform_result {
+        Err(e) => Some(e),
+        Ok(()) => recorded,
+    };
+    // Window creation/resume failure (`window-create: ...`, `no-window: ...`,
+    // surface/init error) and a clean loop return without a created window
+    // are failures, never a silent success (plan 83 O1).
+    let resumed = *window_resumed.borrow();
+    run_outcome(scenario, resumed, error)
 }
 
 /// Exit code of the start-up `--exec` sequence when a mandatory command
@@ -9964,5 +10032,42 @@ mod tests {
                 &quick_key(Key::KeyR, true, false)
             ));
         }
+    }
+
+    #[test]
+    fn window_requested_without_window_is_not_success() {
+        // `--play` / `--free-cam` are windowed scenarios: when the window is
+        // requested but never created/resumed the run must fail with a named
+        // stage, not exit as a silent success.
+        for args in [&["--play"][..], &["--free-cam"][..]] {
+            let cfg = parse(args).expect("mode flags parse");
+            let scenario = RunScenario::from_config(&cfg);
+            assert_eq!(scenario, RunScenario::Windowed, "{args:?}");
+            assert!(scenario.requires_window(), "{args:?}");
+            let err = run_outcome(scenario, false, None)
+                .expect_err("window requested without a window must not succeed");
+            assert!(err.contains("window-resume"), "{err}");
+            assert!(err.contains("windowed"), "{err}");
+            assert!(run_outcome(scenario, true, None).is_ok());
+        }
+
+        // `--headless` is a different scenario: it never requires a window.
+        let headless = parse(&["--headless"]).expect("headless");
+        let scenario = RunScenario::from_config(&headless);
+        assert_eq!(scenario, RunScenario::Headless);
+        assert!(!scenario.requires_window());
+        assert_eq!(scenario.as_str(), "headless");
+        assert!(run_outcome(scenario, false, None).is_ok());
+
+        // A recorded failure (create/surface/init/level/first frame) always
+        // wins over the window state and keeps its own stage text.
+        assert_eq!(
+            run_outcome(RunScenario::Windowed, true, Some("surface: boom".to_owned())),
+            Err("surface: boom".to_owned())
+        );
+        assert_eq!(
+            run_outcome(RunScenario::Windowed, false, Some("window-create: no display".to_owned())),
+            Err("window-create: no display".to_owned())
+        );
     }
 }
