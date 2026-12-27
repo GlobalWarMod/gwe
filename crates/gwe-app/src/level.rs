@@ -694,6 +694,22 @@ fn insert_interval(covered: &mut Vec<(usize, usize)>, start: usize, end: usize) 
     *covered = merged;
 }
 
+/// Canonical cyclic rotation of a triangle for exact-duplicate detection:
+/// keeps the winding (the reversed triangle has a different canonical form)
+/// and is a deterministic value comparison (no sorting).
+fn canonical_triangle(a: u32, b: u32, c: u32) -> (u32, u32, u32) {
+    let r0 = (a, b, c);
+    let r1 = (b, c, a);
+    let r2 = (c, a, b);
+    if r0 <= r1 && r0 <= r2 {
+        r0
+    } else if r1 <= r2 {
+        r1
+    } else {
+        r2
+    }
+}
+
 /// Statistics of the visual -> index buffer conversion.
 #[derive(Default)]
 struct VisualStats {
@@ -727,6 +743,12 @@ struct VisualStats {
     /// of `level.geom`'s SWI table and the skipped (other LOD) indices.
     tree_lod_trimmed: u64,
     tree_lod_skipped_indices: u64,
+    /// Visuals refused because a required slide window is missing or
+    /// invalid, the slide windows skipped before a valid one, and up to
+    /// eight diagnostic lines for the refused visuals.
+    swi_rejected: u64,
+    swi_windows_skipped: u64,
+    swi_diagnostics: Vec<String>,
 }
 
 /// Indices one `level` visual emitted into its material bucket: `[offset,
@@ -992,16 +1014,20 @@ fn build_indices_by_material(
     let mut buckets: HashMap<String, Vec<u32>> = HashMap::new();
     let mut spans: Vec<VisualSpan> = Vec::new();
     let mut st = VisualStats::default();
-    // (vb_id, ib_id) -> covered index intervals of that IB.
-    let mut coverage: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+    // Coverage identity -> covered absolute IB index intervals. A range is
+    // deduplicated only when the emitted output is identical: same IB, same
+    // container vertex slice, same local vertex bound (slide window) and
+    // same material bucket (see the key built in the loop).
+    let mut coverage: HashMap<(usize, usize, u32, u32, String), Vec<(usize, usize)>> =
+        HashMap::new();
     // shader_id -> material spec (`None` = no usable base texture).
     let mut material_of: HashMap<u16, Option<MaterialSpec>> = HashMap::new();
     // bucket key -> spec of every bucket that received geometry.
     let mut specs: HashMap<String, MaterialSpec> = HashMap::new();
-    // bucket key -> sorted merged vertex-id triples already emitted into it
-    // (exact duplicate triangles are dropped: a level's index buffers repeat
-    // identical triangles inside one visual / material, which only adds
-    // overdraw and z-fighting).
+    // bucket key -> canonical merged vertex-id triples already emitted into
+    // it (exact duplicate triangles of the same winding are dropped: a
+    // level's index buffers repeat identical triangles inside one visual /
+    // material, which only adds overdraw and z-fighting).
     let mut tri_seen: HashMap<String, HashSet<(u32, u32, u32)>> = HashMap::new();
     // Tree instances are baked as world-space copies of their shared VB
     // slice: reserve the vertex storage up front (one copy per instance).
@@ -1041,14 +1067,39 @@ fn build_indices_by_material(
         };
         let ib_count = ib.index_count as usize;
         let is_tree = visual.vtype == mt_type::MT_TREE_ST || visual.vtype == mt_type::MT_TREE_PM;
-        // Active index range of the visual: for `MT_PROGRESSIVE` visuals and
-        // `MT_TREE_PM` instances the container range holds every LOD window
-        // stacked; only the nearest (highest-detail) slide window is drawn
-        // (X-Ray `FProgressive` / `FTreeVisual_PM`).
-        let Some((range_base, range_count)) = visual.active_index_range_in(geom) else {
-            st.invalid += 1;
-            continue;
+        // Material of this visual (cached by shader id) resolves before the
+        // range coverage check: the output bucket is part of the coverage
+        // identity, so two visuals over the same IB range with different
+        // materials never swallow each other's triangles.
+        let spec = material_of
+            .entry(visual.shader_id)
+            .or_insert_with(|| visual_material_spec(level, visual))
+            .clone();
+        let key = spec.as_ref().map(|s| s.key()).unwrap_or_default();
+        // Active index range with validated slide windows: `MT_PROGRESSIVE`
+        // (inline SWI) and `MT_TREE_PM` (geometry SWI) draw only their
+        // highest-detail validated window; every emitted index must stay
+        // below that window's vertex bound (not the whole VB). A windowed
+        // visual with a missing or invalid window is refused instead of
+        // falling back to its whole container (which stacks every LOD).
+        let checked = match visual.active_index_range_checked(geom) {
+            Ok(r) => r,
+            Err(e) => {
+                st.invalid += 1;
+                st.swi_rejected += 1;
+                if st.swi_diagnostics.len() < 8 {
+                    st.swi_diagnostics.push(format!(
+                        "  swi rejected: visual {vi} ({}) shader {}: {e}",
+                        visual.type_name(),
+                        visual.shader_id
+                    ));
+                }
+                continue;
+            }
         };
+        st.swi_windows_skipped += checked.rejected.len() as u64;
+        let range_base = checked.index_base;
+        let range_count = checked.index_count;
         if (range_count as usize) < c.index.count as usize {
             let skipped = (c.index.count - range_count) as u64;
             if is_tree {
@@ -1084,13 +1135,12 @@ fn build_indices_by_material(
         // Vertex source of the emitted indices: tree instances draw a
         // world-space copy of their shared VB slice (one per instance, the
         // `OGF_TREEDEF2` transform applied to positions and normals);
-        // everything else draws the decoded VB vertices directly.
-        let (vsrc, rebase) = if is_tree {
-            let want = visual
-                .tree_swi_window(geom)
-                .map(|w| w.num_verts as u32)
-                .unwrap_or(c.vertex.count);
-            let vcount = want.min(slot.count.saturating_sub(vbase));
+        // everything else draws the decoded VB vertices directly. Local
+        // indices of the active range are bounded by the checked range's
+        // vertex bound (slide window `num_verts` or the container vertex
+        // slice) and by the decoded VB slot.
+        let (vsrc, rebase, local_bound) = if is_tree {
+            let vcount = checked.vertex_count.min(slot.count.saturating_sub(vbase));
             if vcount == 0 {
                 st.invalid += 1;
                 continue;
@@ -1129,18 +1179,28 @@ fn build_indices_by_material(
                     count: baked.count,
                 },
                 0u32,
+                baked.count,
             )
         } else {
-            (*slot, vbase)
+            (
+                *slot,
+                vbase,
+                checked.vertex_count.min(slot.count.saturating_sub(vbase)),
+            )
         };
 
+        // Index ranges are emitted once only when they produce identical
+        // output: same absolute IB range, same container vertex slice
+        // (`vbase`), same local vertex bound (slide window) and same material
+        // bucket. Different owners of one VB/IB container keep their range.
+        let coverage_key = (vb_id, ib_id, vbase, local_bound, key.clone());
         let pieces = if is_tree {
             // Tree instances share VB/IB ranges by design (one range per
             // model): every instance draws its own transformed copy and is
             // never treated as a duplicate range.
             vec![(start, end)]
         } else {
-            let covered = coverage.entry((vb_id, ib_id)).or_default();
+            let covered = coverage.entry(coverage_key).or_default();
             let pieces = subtract_intervals(covered, start, end);
             if pieces.is_empty() {
                 st.duplicate_ranges += 1;
@@ -1149,18 +1209,15 @@ fn build_indices_by_material(
             pieces
         };
         if !pieces.is_empty() {
-            let spec = material_of
-                .entry(visual.shader_id)
-                .or_insert_with(|| visual_material_spec(level, visual))
-                .clone();
-            let key = spec
-                .as_ref()
-                .map(|s| s.key())
-                .unwrap_or_default();
             if let Some(s) = &spec {
                 specs.entry(key.clone()).or_insert_with(|| s.clone());
             }
             let bucket = buckets.entry(key.clone()).or_default();
+            let mut seen = if is_tree {
+                None
+            } else {
+                Some(tri_seen.entry(key.clone()).or_default())
+            };
             let before = bucket.len() as u32;
             for (ps, pe) in pieces {
                 // Keep every emitted piece aligned on whole triangles of this range.
@@ -1171,29 +1228,18 @@ fn build_indices_by_material(
                 }
                 let raw = &ib.raw[ps * 2..pe * 2];
                 for tri in raw.chunks_exact(6) {
-                    let a = u16::from_le_bytes([tri[0], tri[1]]) as u32 + rebase;
-                    let b = u16::from_le_bytes([tri[2], tri[3]]) as u32 + rebase;
-                    let cc = u16::from_le_bytes([tri[4], tri[5]]) as u32 + rebase;
-                    if a < vsrc.count && b < vsrc.count && cc < vsrc.count {
-                        let ga = vsrc.base + a;
-                        let gb = vsrc.base + b;
-                        let gc = vsrc.base + cc;
-                        if is_tree {
-                            // Each instance owns its vertex copy: duplicate
-                            // triangles across instances are distinct vertex
-                            // ids, so the dedup set would only waste memory.
-                            bucket.push(ga);
-                            bucket.push(gb);
-                            bucket.push(gc);
-                            st.emitted_indices += 3;
-                        } else {
-                            let mut sort = [ga, gb, gc];
-                            sort.sort_unstable();
-                            if tri_seen
-                                .entry(key.clone())
-                                .or_default()
-                                .insert((sort[0], sort[1], sort[2]))
-                            {
+                    let a = u16::from_le_bytes([tri[0], tri[1]]) as u32;
+                    let b = u16::from_le_bytes([tri[2], tri[3]]) as u32;
+                    let cc = u16::from_le_bytes([tri[4], tri[5]]) as u32;
+                    if a < local_bound && b < local_bound && cc < local_bound {
+                        let ga = vsrc.base + rebase + a;
+                        let gb = vsrc.base + rebase + b;
+                        let gc = vsrc.base + rebase + cc;
+                        if let Some(seen) = seen.as_mut() {
+                            // Exact duplicate triangle (same winding) inside
+                            // one material bucket is dropped; winding is
+                            // preserved and the emitted order is `ga, gb, gc`.
+                            if seen.insert(canonical_triangle(ga, gb, gc)) {
                                 bucket.push(ga);
                                 bucket.push(gb);
                                 bucket.push(gc);
@@ -1201,6 +1247,14 @@ fn build_indices_by_material(
                             } else {
                                 st.duplicate_triangles += 1;
                             }
+                        } else {
+                            // Each tree instance owns its vertex copy:
+                            // duplicate triangles across instances are
+                            // distinct vertex ids, so no dedup set is kept.
+                            bucket.push(ga);
+                            bucket.push(gb);
+                            bucket.push(gc);
+                            st.emitted_indices += 3;
                         }
                     } else {
                         st.dropped_triangles += 1;
@@ -1227,7 +1281,7 @@ fn build_indices_by_material(
         st.invalid
     ));
     report.push(format!(
-        "  visual index ranges: requested {}, emitted {} (overlapping/duplicate ranges skipped: {}, dropped triangles: {}, duplicate triangles deduplicated: {}, progressive LOD visuals trimmed to nearest window: {} / {} indices skipped, TREE_PM instances trimmed to nearest SWI window: {} / {} indices skipped)",
+        "  visual index ranges: requested {}, emitted {} (overlapping/duplicate ranges skipped: {}, dropped triangles: {}, duplicate triangles deduplicated: {}, progressive LOD visuals trimmed to nearest window: {} / {} indices skipped, TREE_PM instances trimmed to nearest SWI window: {} / {} indices skipped, slide windows rejected: {}, slide windows skipped: {})",
         st.requested_indices,
         st.emitted_indices,
         st.duplicate_ranges,
@@ -1236,8 +1290,13 @@ fn build_indices_by_material(
         st.lod_trimmed,
         st.lod_skipped_indices,
         st.tree_lod_trimmed,
-        st.tree_lod_skipped_indices
+        st.tree_lod_skipped_indices,
+        st.swi_rejected,
+        st.swi_windows_skipped
     ));
+    for line in &st.swi_diagnostics {
+        report.push(line.clone());
+    }
     report.push(format!(
         "  tree instances: {} baked in world space ({} vertices transformed with OGF_TREEDEF2, {} without usable transform, {} bbox mismatches vs OGF_HEADER, max per-axis diff {:.3} m)",
         st.tree_visuals,
@@ -3362,6 +3421,192 @@ mod tests {
         assert!(report.iter().any(|l| l.contains("duplicate triangles deduplicated: 1")));
     }
 
+    #[test]
+    fn same_index_range_with_different_vertex_base_or_material_is_not_covered() {
+        use gwe_assets_xray::ogf::OgfBufferRef;
+        // One VB slot and one IB range [0,1,2]. Two visuals reference the
+        // same VB/IB pair and the same absolute index range with different
+        // container vertex bases: the indices map to different vertices, so
+        // both must be emitted.
+        let geom = LevelGeom {
+            index_buffers: vec![gwe_assets_xray::GeomIndexBuffer {
+                index_count: 6,
+                raw: [0u16, 1, 2, 0, 1, 2]
+                    .iter()
+                    .flat_map(|i| i.to_le_bytes())
+                    .collect(),
+            }],
+            ..Default::default()
+        };
+        let slots = vec![Some(VbSlot {
+            base: 100,
+            count: 12,
+        })];
+        let mut a = test_visual(2, 0, 3);
+        a.vtype = 0;
+        let mut b = test_visual(2, 0, 3);
+        b.vtype = 0;
+        b.container.as_mut().unwrap().vertex = OgfBufferRef {
+            id: 0,
+            base: 3,
+            count: 3,
+        };
+        let level = LevelFile {
+            shader_entries: test_shader_entries(),
+            visuals: vec![a, b],
+            ..Default::default()
+        };
+        let mut vertices: Vec<f32> = Vec::new();
+        let mut report = Vec::new();
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        assert_eq!(
+            build.buckets[&"mtl\\tile_b".to_string()],
+            vec![100, 101, 102, 103, 104, 105],
+            "both vertex slices are emitted"
+        );
+        assert_eq!(build.stats.emitted_indices, 6);
+        assert_eq!(build.stats.duplicate_ranges, 0);
+
+        // Same vertex base and index range, different materials: each
+        // material bucket gets its own copy of the range.
+        let mut c = test_visual(1, 0, 3);
+        c.vtype = 0;
+        let mut d = test_visual(2, 0, 3);
+        d.vtype = 0;
+        let level = LevelFile {
+            shader_entries: test_shader_entries(),
+            visuals: vec![c, d],
+            ..Default::default()
+        };
+        let mut vertices: Vec<f32> = Vec::new();
+        let mut report = Vec::new();
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        assert_eq!(
+            build.buckets[&"crete\\crete_a|lm=lmap#1_1".to_string()],
+            vec![100, 101, 102]
+        );
+        assert_eq!(
+            build.buckets[&"mtl\\tile_b".to_string()],
+            vec![100, 101, 102]
+        );
+        assert_eq!(build.stats.emitted_indices, 6);
+        assert_eq!(build.stats.duplicate_ranges, 0);
+    }
+
+    #[test]
+    fn triangle_dedup_preserves_winding_and_emitted_order() {
+        // Same triangle with opposite winding is distinct geometry and kept;
+        // a cyclic repeat of the same winding is a duplicate and dropped; the
+        // emitted order is the source order (never sorted).
+        let geom = LevelGeom {
+            index_buffers: vec![gwe_assets_xray::GeomIndexBuffer {
+                index_count: 12,
+                raw: [2u16, 0, 1, 1, 2, 0, 0, 2, 1]
+                    .iter()
+                    .flat_map(|i| i.to_le_bytes())
+                    .collect(),
+            }],
+            ..Default::default()
+        };
+        let slots = vec![Some(VbSlot {
+            base: 10,
+            count: 6,
+        })];
+        let visual = test_visual(2, 0, 9);
+        let level = LevelFile {
+            shader_entries: test_shader_entries(),
+            visuals: vec![visual],
+            ..Default::default()
+        };
+        let mut vertices: Vec<f32> = Vec::new();
+        let mut report = Vec::new();
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        assert_eq!(
+            build.buckets[&"mtl\\tile_b".to_string()],
+            vec![12, 10, 11, 10, 12, 11],
+            "cyclic duplicate dropped, winding/order preserved"
+        );
+        assert_eq!(build.stats.emitted_indices, 6);
+        assert_eq!(build.stats.duplicate_triangles, 1);
+    }
+
+    #[test]
+    fn progressive_window_vertex_bound_is_checked_instead_of_the_whole_vb() {
+        use gwe_assets_xray::ogf::{FSlideWindow, FSlideWindowItem};
+        use gwe_assets_xray::ogf::mt_type;
+        // IB: [0,1,2, 0,1,3, 0,1,2]; the VB slot holds 6 vertices, so local
+        // index 3 is inside the VB but outside a 3-vertex slide window.
+        let geom = LevelGeom {
+            index_buffers: vec![gwe_assets_xray::GeomIndexBuffer {
+                index_count: 9,
+                raw: [0u16, 1, 2, 0, 1, 3, 0, 1, 2]
+                    .iter()
+                    .flat_map(|i| i.to_le_bytes())
+                    .collect(),
+            }],
+            ..Default::default()
+        };
+        let slots = vec![Some(VbSlot {
+            base: 10,
+            count: 6,
+        })];
+        let make = |sw: Vec<FSlideWindow>| {
+            let mut v = test_visual(2, 0, 9);
+            v.vtype = mt_type::MT_PROGRESSIVE;
+            v.swi_count = sw.len();
+            v.ogf.swi = Some(FSlideWindowItem {
+                reserved: [0; 4],
+                sw,
+            });
+            v
+        };
+        let bad = FSlideWindow {
+            offset: 3,
+            num_tris: 1,
+            num_verts: 3,
+        };
+        let good = FSlideWindow {
+            offset: 0,
+            num_tris: 1,
+            num_verts: 3,
+        };
+        // Bad first window (its triangle references vertex 3) is skipped, the
+        // valid second window is emitted; the whole container is never used.
+        let level = LevelFile {
+            shader_entries: test_shader_entries(),
+            visuals: vec![make(vec![bad, good])],
+            ..Default::default()
+        };
+        let mut vertices: Vec<f32> = Vec::new();
+        let mut report = Vec::new();
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        assert_eq!(
+            build.buckets[&"mtl\\tile_b".to_string()],
+            vec![10, 11, 12]
+        );
+        assert_eq!(build.stats.emitted_indices, 3);
+        assert_eq!(build.stats.swi_windows_skipped, 1);
+        assert_eq!(build.stats.swi_rejected, 0);
+        assert!(report
+            .iter()
+            .any(|l| l.contains("slide windows skipped: 1")));
+        // Only the bad window: the visual is refused, never drawn whole.
+        let level = LevelFile {
+            shader_entries: test_shader_entries(),
+            visuals: vec![make(vec![bad])],
+            ..Default::default()
+        };
+        let mut vertices: Vec<f32> = Vec::new();
+        let mut report = Vec::new();
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        assert!(build.buckets.get(&"mtl\\tile_b".to_string()).is_none());
+        assert_eq!(build.stats.emitted_indices, 0);
+        assert_eq!(build.stats.swi_rejected, 1);
+        assert_eq!(build.stats.invalid, 1);
+        assert!(report.iter().any(|l| l.contains("slide windows rejected: 1")));
+        assert!(report.iter().any(|l| l.contains("swi rejected: visual 0")));
+    }
+
     fn test_elem(offset: u16, type_: u8, usage: u8, usage_index: u8) -> gwe_assets_xray::VertexElement {
         gwe_assets_xray::VertexElement {
             stream: 0,
@@ -4024,6 +4269,76 @@ mod tests {
         eprintln!("factory: {trees} tree visuals | {line}");
         assert!(line.contains(" 0 without usable transform"), "{line}");
         assert!(line.contains(" 0 bbox mismatches"), "{line}");
+    }
+
+    /// Real-level SWI check (G2): every progressive and `MT_TREE_PM` visual
+    /// of `factory` / `labx8` gets a validated slide window, no visual is
+    /// rejected for a bad window, and none of them loses its draw record.
+    #[test]
+    fn real_level_swi_windows_are_validated_without_rejections() {
+        use gwe_assets_xray::ogf::mt_type;
+        const ROOT: &str = r"D:\Games\GlobalWarRust";
+        for name in ["factory", "labx8"] {
+            if !std::path::Path::new(ROOT)
+                .join("gamedata")
+                .join("levels")
+                .join(name)
+                .join("level")
+                .exists()
+            {
+                eprintln!("skip: level '{name}' is not present");
+                continue;
+            }
+            let a = load(ROOT, Some(name)).unwrap_or_else(|e| panic!("load {name}: {e}"));
+            let line = a
+                .report
+                .iter()
+                .find(|l| l.contains("slide windows rejected:"))
+                .unwrap_or_else(|| panic!("{name}: no slide window report line"));
+            assert!(
+                line.contains("slide windows rejected: 0"),
+                "{name}: {line}"
+            );
+            assert!(
+                line.contains("slide windows skipped: 0"),
+                "{name}: {line}"
+            );
+            assert!(
+                !a.report.iter().any(|l| l.contains("swi rejected:")),
+                "{name}: unexpected SWI rejections: {:?}",
+                a.report
+                    .iter()
+                    .filter(|l| l.contains("swi rejected:"))
+                    .collect::<Vec<_>>()
+            );
+            let is_windowed = |b: &gwe_assets_xray::VisualBounds| {
+                b.vtype == mt_type::MT_PROGRESSIVE || b.vtype == mt_type::MT_TREE_PM
+            };
+            let windowed: Vec<u32> = a
+                .bounds
+                .visuals
+                .iter()
+                .filter(|b| is_windowed(b))
+                .map(|b| b.visual)
+                .collect();
+            assert!(!windowed.is_empty(), "{name}: no windowed visuals");
+            let mapped: HashSet<u32> = a.visuals.iter().map(|v| v.visual).collect();
+            let missing: Vec<u32> = windowed
+                .iter()
+                .copied()
+                .filter(|v| !mapped.contains(v))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "{name}: {} windowed visuals without a draw (first {:?})",
+                missing.len(),
+                &missing[..missing.len().min(8)]
+            );
+            eprintln!(
+                "{name}: {} progressive/tree-PM visuals mapped with validated windows | {line}",
+                windowed.len()
+            );
+        }
     }
 
     // --- Plan 86 M1: vertex buffer decoder robustness ----------------------

@@ -40,8 +40,7 @@ use glam::{Mat4, Vec3};
 use gwe_alife::spawn::SpawnFile;
 use gwe_assets::{decode_text, AssetRoot, LtxDocument};
 use gwe_assets_xray::ogf::{
-    mt_type, vertex_format_info, FSlideWindowItem, OgfFile, OgfIndices, OgfVertices,
-    VertexFormatInfo,
+    mt_type, vertex_format_info, OgfFile, OgfVertices, VertexFormatInfo,
 };
 use gwe_assets_xray::{
     BoundsSource, CformMesh, DdsFormatClass, LevelBounds, MaterialResolver, VisualBounds,
@@ -421,17 +420,26 @@ fn decode_static_vertices(verts: &OgfVertices) -> Result<Vec<f32>, String> {
     Ok(out)
 }
 
-/// Decodes a 16-bit OGF index buffer; out-of-range triangles are dropped.
-fn decode_static_indices(idx: &OgfIndices, vert_count: usize) -> (Vec<u32>, u32) {
-    let raw_pairs = idx.raw.len() / 2;
-    let count = (idx.count as usize).min(raw_pairs) / 3 * 3;
-    let vc = vert_count as u32;
+/// Decodes a 16-bit index window `[start, start + count)` of `raw` into
+/// triangle indices; triangles referencing a vertex `>= vertex_limit` are
+/// dropped. The window was validated on the raw buffer before any triangle
+/// was removed, so its offset is never shifted by earlier drops.
+fn decode_static_indices_window(
+    raw: &[u8],
+    start: usize,
+    count: usize,
+    vertex_limit: usize,
+) -> (Vec<u32>, u32) {
+    let avail = raw.len() / 2;
+    let start = start.min(avail);
+    let count = count.min(avail - start) / 3 * 3;
+    let vc = vertex_limit as u32;
     let mut out = Vec::with_capacity(count);
     let mut dropped = 0u32;
     if vc == 0 {
         return (out, (count / 3) as u32);
     }
-    for tri in idx.raw[..count * 2].chunks_exact(6) {
+    for tri in raw[start * 2..(start + count) * 2].chunks_exact(6) {
         let a = u16::from_le_bytes([tri[0], tri[1]]) as u32;
         let b = u16::from_le_bytes([tri[2], tri[3]]) as u32;
         let c = u16::from_le_bytes([tri[4], tri[5]]) as u32;
@@ -446,23 +454,16 @@ fn decode_static_indices(idx: &OgfIndices, vert_count: usize) -> (Vec<u32>, u32)
     (out, dropped)
 }
 
-/// Index range of the geometry actually drawn by a static OGF: for
-/// `MT_PROGRESSIVE` models the first slide window (nearest LOD), everything
-/// otherwise.
-fn active_index_range(
-    count: usize,
-    vtype: u8,
-    swi: Option<&FSlideWindowItem>,
-) -> (usize, usize) {
-    if vtype == mt_type::MT_PROGRESSIVE {
-        if let Some(w) = swi.and_then(|s| s.sw.first()) {
-            let start = (w.offset as usize).min(count);
-            let n = (w.num_tris as usize) * 3;
-            let end = (start + n).min(count);
-            return (start, end - start);
-        }
-    }
-    (0, count)
+/// Whether a static OGF node type selects its geometry through slide windows
+/// (`OGF_SWIDATA`): `MT_PROGRESSIVE` (same rule as the level path) and
+/// `MT_SKELETON_GEOMDEF_PM` children that end up in static models (explicit
+/// policy, matching the npc loader). Every other type draws its whole index
+/// buffer.
+fn static_node_uses_swi(vtype: u8) -> bool {
+    matches!(
+        vtype,
+        mt_type::MT_PROGRESSIVE | mt_type::MT_SKELETON_GEOMDEF_PM
+    )
 }
 
 /// One texture/blend group of a decoded OGF model.
@@ -512,66 +513,98 @@ fn collect_ogf_parts(
         match decode_static_vertices(v) {
             Ok(verts) => {
                 let vcount = verts.len() / 8;
-                let (mut indices, dropped) = decode_static_indices(idx, vcount);
-                model.dropped_triangles += dropped;
                 let node_vtype = node.header.vtype;
-                let (mut start, mut len) =
-                    active_index_range(indices.len(), node_vtype, node.swi.as_ref());
-                // Dropped out-of-range triangles shift every later index, so
-                // align the slide-window slice to whole triangles: a misaligned
-                // slice would corrupt all following draws of the world batch.
-                start -= start % 3;
-                len -= len % 3;
-                if start != 0 || len != indices.len() {
-                    indices = indices[start..start + len].to_vec();
-                }
-                if node_vtype == mt_type::MT_PROGRESSIVE {
-                    if let Some(w) = node.swi.as_ref().and_then(|s| s.sw.first()) {
-                        let vlimit = (w.num_verts as usize).min(vcount) as u32;
-                        if vlimit > 0 {
-                            // Filter whole triangles (never individual indices).
-                            indices = indices
-                                .chunks_exact(3)
-                                .filter(|t| t.iter().all(|&i| i < vlimit))
-                                .flatten()
-                                .copied()
-                                .collect();
-                        }
-                    }
-                }
-                if vcount > 0 && !indices.is_empty() {
-                    let (tex_name, blend) = match &tex {
-                        Some((n, b)) => (n.clone(), *b),
-                        None => (String::new(), WorldBlendMode::Opaque),
-                    };
-                    for i in 0..vcount {
-                        let p = &verts[i * 8..i * 8 + 8];
-                        for c in 0..3 {
-                            amin[c] = amin[c].min(p[c]);
-                            amax[c] = amax[c].max(p[c]);
-                        }
-                    }
-                    let part = match model
-                        .parts
-                        .iter_mut()
-                        .position(|p| p.texture == tex_name && p.blend == blend)
-                    {
-                        Some(pi) => &mut model.parts[pi],
+                // Usable indices of the raw buffer: the slide window is
+                // validated against it before any triangle is dropped, so its
+                // offset is never shifted by earlier drops.
+                let raw_count = (idx.raw.len() / 2).min(idx.count as usize);
+                let window = if static_node_uses_swi(node_vtype) {
+                    match node.swi.as_ref().filter(|s| !s.sw.is_empty()) {
                         None => {
-                            model.parts.push(ModelPart {
-                                texture: tex_name,
-                                blend,
-                                verts: Vec::new(),
-                                indices: Vec::new(),
-                            });
-                            model.parts.last_mut().unwrap()
+                            model.warnings.push(format!(
+                                "{}: slide-window data is missing; geometry skipped",
+                                node.header.type_name()
+                            ));
+                            None
                         }
-                    };
-                    let base = (part.verts.len() / 8) as u32;
-                    part.verts.extend_from_slice(&verts);
-                    part.indices.extend(indices.iter().map(|&i| base + i));
-                    model.vertices += vcount as u32;
-                    model.triangles += indices.len() as u32 / 3;
+                        Some(swi) => {
+                            let view = gwe_assets_xray::SwiIndexView {
+                                indices: &idx.raw,
+                                index_count: raw_count,
+                                vertex_count: vcount,
+                            };
+                            match gwe_assets_xray::select_swi_window(&swi.sw, &view) {
+                                Ok(sel) => {
+                                    for (lod, e) in &sel.rejected {
+                                        model.warnings.push(format!(
+                                            "{}: slide window {lod} rejected: {e}",
+                                            node.header.type_name()
+                                        ));
+                                    }
+                                    Some((
+                                        sel.window.window.offset as usize,
+                                        sel.window.index_count as usize,
+                                        sel.window.vertex_count as usize,
+                                    ))
+                                }
+                                Err(rejected) => {
+                                    let reasons = rejected
+                                        .iter()
+                                        .map(|(i, e)| format!("window {i}: {e}"))
+                                        .collect::<Vec<_>>()
+                                        .join("; ");
+                                    model.warnings.push(format!(
+                                        "{}: no valid slide window ({reasons}); geometry skipped",
+                                        node.header.type_name()
+                                    ));
+                                    None
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Windowless node type (ordinary static / skeleton ST):
+                    // the whole index buffer is the active range.
+                    Some((0, raw_count, vcount))
+                };
+                if let Some((start, count, vlimit)) = window {
+                    let (indices, dropped) =
+                        decode_static_indices_window(&idx.raw, start, count, vlimit);
+                    model.dropped_triangles += dropped;
+                    if vcount > 0 && !indices.is_empty() {
+                        let (tex_name, blend) = match &tex {
+                            Some((n, b)) => (n.clone(), *b),
+                            None => (String::new(), WorldBlendMode::Opaque),
+                        };
+                        for i in 0..vcount {
+                            let p = &verts[i * 8..i * 8 + 8];
+                            for c in 0..3 {
+                                amin[c] = amin[c].min(p[c]);
+                                amax[c] = amax[c].max(p[c]);
+                            }
+                        }
+                        let part = match model
+                            .parts
+                            .iter_mut()
+                            .position(|p| p.texture == tex_name && p.blend == blend)
+                        {
+                            Some(pi) => &mut model.parts[pi],
+                            None => {
+                                model.parts.push(ModelPart {
+                                    texture: tex_name,
+                                    blend,
+                                    verts: Vec::new(),
+                                    indices: Vec::new(),
+                                });
+                                model.parts.last_mut().unwrap()
+                            }
+                        };
+                        let base = (part.verts.len() / 8) as u32;
+                        part.verts.extend_from_slice(&verts);
+                        part.indices.extend(indices.iter().map(|&i| base + i));
+                        model.vertices += vcount as u32;
+                        model.triangles += indices.len() as u32 / 3;
+                    }
                 }
             }
             Err(e) => model
@@ -1523,11 +1556,16 @@ mod tests {
             iraw.extend_from_slice(&i.to_le_bytes());
         }
         let idx = OgfIndices { count: 9, raw: iraw };
-        let (out, dropped) = decode_static_indices(&idx, 3);
+        let (out, dropped) = decode_static_indices_window(&idx.raw, 0, 9, 3);
         assert_eq!(out, vec![0, 1, 2, 1, 2, 0]);
         assert_eq!(dropped, 1);
-        let (_, dropped) = decode_static_indices(&idx, 0);
+        let (_, dropped) = decode_static_indices_window(&idx.raw, 0, 9, 0);
         assert_eq!(dropped, 3);
+        // A window offset is applied to the raw buffer, never to an array
+        // shortened by earlier dropped triangles.
+        let (out, dropped) = decode_static_indices_window(&idx.raw, 3, 3, 3);
+        assert_eq!(out, vec![1, 2, 0]);
+        assert_eq!(dropped, 0);
     }
 
     #[test]
@@ -1611,6 +1649,115 @@ mod tests {
         assert_eq!(model.triangles, 1);
         assert_eq!(model.aabb, Some(([0.0, 0.0, 0.0], [1.0, 2.0, 0.0])));
         assert_eq!(model.vtype, mt_type::MT_SKELETON_RIGID);
+    }
+
+    /// Static SWI path: the slide window is validated against the raw index
+    /// buffer (offset not shifted by dropped triangles), an invalid first
+    /// window falls through to the next valid one, and out-of-bounds window
+    /// indices or missing SWI data skip the part instead of drawing the whole
+    /// buffer.
+    #[test]
+    fn static_swi_windows_validate_on_raw_indices_and_refuse_invalid() {
+        use gwe_assets_xray::ogf::{FSlideWindow, FSlideWindowItem};
+        fn node(vtype: u8, sw: Option<Vec<FSlideWindow>>) -> OgfFile {
+            // 4 vertices, 2 triangles: the first references vertex 3 (outside
+            // a 3-vertex window), the second uses vertices 0..3.
+            let mut raw = Vec::new();
+            for i in 0..4 {
+                let p = [i as f32, 0.0, 0.0];
+                for v in p
+                    .iter()
+                    .chain([0.0f32, 1.0, 0.0].iter())
+                    .chain([0.0f32, 0.0].iter())
+                {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            let mut iraw = Vec::new();
+            for i in [0u16, 1, 3, 0, 1, 2] {
+                iraw.extend_from_slice(&i.to_le_bytes());
+            }
+            OgfFile {
+                header: OgfHeader {
+                    vtype,
+                    ..Default::default()
+                },
+                texture: Some(OgfTexture {
+                    textures: vec!["prop/prop_box".to_string()],
+                    shader: "models\\model".to_string(),
+                    ..Default::default()
+                }),
+                vertices: Some(OgfVertices {
+                    format: 0x112,
+                    count: 4,
+                    stride: 32,
+                    format_name: "FVF".to_string(),
+                    raw,
+                }),
+                indices: Some(OgfIndices { count: 6, raw: iraw }),
+                swi: sw.map(|sw| FSlideWindowItem {
+                    reserved: [0; 4],
+                    sw,
+                }),
+                ..Default::default()
+            }
+        }
+        // Window offset 3 selects the second triangle from the raw buffer; the
+        // first triangle (out-of-range index 3 for a 3-vertex window) is
+        // outside the window and must not shift the offset.
+        let w = FSlideWindow {
+            offset: 3,
+            num_tris: 1,
+            num_verts: 3,
+        };
+        let model =
+            decode_ogf_model(&node(mt_type::MT_PROGRESSIVE, Some(vec![w]))).expect("model");
+        assert_eq!(model.parts.len(), 1);
+        assert_eq!(model.parts[0].indices, vec![0, 1, 2]);
+        assert_eq!(model.triangles, 1);
+        assert_eq!(model.dropped_triangles, 0);
+        // First window out of range, second valid: the valid one is used.
+        let bad = FSlideWindow {
+            offset: 100,
+            num_tris: 1,
+            num_verts: 3,
+        };
+        let model = decode_ogf_model(&node(mt_type::MT_PROGRESSIVE, Some(vec![bad, w])))
+            .expect("model");
+        assert_eq!(model.parts[0].indices, vec![0, 1, 2]);
+        assert!(
+            model.warnings.iter().any(|l| l.contains("slide window 0 rejected")),
+            "{:?}",
+            model.warnings
+        );
+        // Window index equal to `num_verts` -> no valid window -> the model is
+        // refused with the reason, never drawn whole.
+        let over = FSlideWindow {
+            offset: 0,
+            num_tris: 1,
+            num_verts: 3,
+        };
+        let err = decode_ogf_model(&node(mt_type::MT_PROGRESSIVE, Some(vec![over])))
+            .expect_err("no valid window");
+        assert!(err.contains("no valid slide window"), "{err}");
+        assert!(
+            err.contains("index 3 is not below its 3 vertices"),
+            "{err}"
+        );
+        // Missing SWI data on a windowed type -> refused with a diagnostic.
+        let err = decode_ogf_model(&node(mt_type::MT_PROGRESSIVE, None))
+            .expect_err("missing SWI data");
+        assert!(err.contains("slide-window data is missing"), "{err}");
+        // MT_SKELETON_GEOMDEF_PM child gets the same windowed policy ...
+        let model =
+            decode_ogf_model(&node(mt_type::MT_SKELETON_GEOMDEF_PM, Some(vec![w])))
+                .expect("model");
+        assert_eq!(model.parts[0].indices, vec![0, 1, 2]);
+        // ... while an ordinary static type ignores SWI and draws the whole
+        // index buffer.
+        let model = decode_ogf_model(&node(mt_type::MT_NORMAL, Some(vec![w]))).expect("model");
+        assert_eq!(model.parts[0].indices, vec![0, 1, 3, 0, 1, 2]);
+        assert_eq!(model.dropped_triangles, 0);
     }
 
     /// Vertex formats covered by plan 81 G1: skeleton 1L..4L / NL in both

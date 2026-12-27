@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use crate::chunk::{read_chunks_lenient, ChunkInfo, Cursor};
 use crate::error::{XrayError, XrayResult};
-use crate::ogf::{mt_type, mt_type_name, FSlideWindowItem, OgfFile, OgfGeomContainer};
+use crate::ogf::{mt_type, mt_type_name, FSlideWindow, FSlideWindowItem, OgfFile, OgfGeomContainer};
 
 /// `fsL_*` chunk ids (`Common/LevelStructure.hpp`).
 pub mod level_chunk {
@@ -429,6 +429,257 @@ impl LevelPortal {
     }
 }
 
+/// Reason a slide window (`FSlideWindow`) failed [`validate_swi_window`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwiWindowError {
+    /// The window stores no triangles.
+    ZeroTriangles,
+    /// The window stores no vertex bound (`num_verts == 0`).
+    ZeroVertices,
+    /// `offset + 3 * num_tris` overflows or leaves the index range.
+    IndexRange {
+        offset: u32,
+        num_tris: u16,
+        index_count: usize,
+    },
+    /// `num_verts` exceeds the vertex count available to the window.
+    VertexLimit {
+        num_verts: u16,
+        vertex_count: usize,
+    },
+    /// A triangle index of the window references a vertex `>= num_verts`.
+    IndexOutOfRange {
+        index: u16,
+        num_verts: u16,
+    },
+}
+
+impl std::fmt::Display for SwiWindowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ZeroTriangles => write!(f, "window has zero triangles"),
+            Self::ZeroVertices => write!(f, "window has zero vertices"),
+            Self::IndexRange {
+                offset,
+                num_tris,
+                index_count,
+            } => write!(
+                f,
+                "window range {}..{} ({num_tris} tris) exceeds the {index_count} indices",
+                offset,
+                (*offset as u64) + (*num_tris as u64) * 3
+            ),
+            Self::VertexLimit {
+                num_verts,
+                vertex_count,
+            } => write!(
+                f,
+                "window needs {num_verts} vertices, only {vertex_count} available"
+            ),
+            Self::IndexOutOfRange { index, num_verts } => write!(
+                f,
+                "window index {index} is not below its {num_verts} vertices"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SwiWindowError {}
+
+/// Index buffer region a slide window is validated against: the window's
+/// `offset` is relative to the start of `indices`, `index_count` is the
+/// usable index count of the region and `vertex_count` the vertex count its
+/// local indices may reference.
+#[derive(Debug, Clone, Copy)]
+pub struct SwiIndexView<'a> {
+    /// Raw little-endian `u16` indices starting at the region the window
+    /// offsets are relative to.
+    pub indices: &'a [u8],
+    /// Usable index count of the region.
+    pub index_count: usize,
+    /// Vertices the window's local indices may reference.
+    pub vertex_count: usize,
+}
+
+/// A slide window that passed [`validate_swi_window`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedSwiWindow {
+    /// The stored window record.
+    pub window: FSlideWindow,
+    /// Index count of the window (`3 * num_tris`).
+    pub index_count: u32,
+    /// Local vertex bound: every index of the window is below this count
+    /// (`num_verts`), so only that many vertices are drawn.
+    pub vertex_count: u32,
+}
+
+/// Outcome of [`select_swi_window`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwiWindowSelection {
+    /// Index of the selected window in the SWI list (`0` = highest detail).
+    pub lod: usize,
+    /// The validated window.
+    pub window: CheckedSwiWindow,
+    /// Windows rejected before the selected one, with the reason.
+    pub rejected: Vec<(usize, SwiWindowError)>,
+}
+
+/// Structural window checks shared by the raw and the index-less paths:
+/// nonzero triangle and vertex counts, `num_verts <= vertex_count` and
+/// `offset + 3 * num_tris <= index_count` with checked arithmetic. Returns
+/// `(offset, index_count)` of the window.
+fn check_swi_window_bounds(
+    w: &FSlideWindow,
+    index_count: usize,
+    vertex_count: usize,
+) -> Result<(usize, usize), SwiWindowError> {
+    if w.num_tris == 0 {
+        return Err(SwiWindowError::ZeroTriangles);
+    }
+    if w.num_verts == 0 {
+        return Err(SwiWindowError::ZeroVertices);
+    }
+    if w.num_verts as usize > vertex_count {
+        return Err(SwiWindowError::VertexLimit {
+            num_verts: w.num_verts,
+            vertex_count,
+        });
+    }
+    let start = w.offset as usize;
+    let count = (w.num_tris as usize) * 3;
+    match start.checked_add(count) {
+        Some(end) if end <= index_count => Ok((start, count)),
+        _ => Err(SwiWindowError::IndexRange {
+            offset: w.offset,
+            num_tris: w.num_tris,
+            index_count,
+        }),
+    }
+}
+
+/// Validates one slide window against an index buffer view: nonzero triangle
+/// and vertex counts, `offset + 3 * num_tris` inside `index_count` (checked
+/// arithmetic), `num_verts <= vertex_count`, the raw bytes cover the range
+/// and every index of the window is below `num_verts`.
+pub fn validate_swi_window(
+    w: &FSlideWindow,
+    view: &SwiIndexView<'_>,
+) -> Result<CheckedSwiWindow, SwiWindowError> {
+    let (start, count) = check_swi_window_bounds(w, view.index_count, view.vertex_count)?;
+    let end = start + count;
+    if end * 2 > view.indices.len() {
+        return Err(SwiWindowError::IndexRange {
+            offset: w.offset,
+            num_tris: w.num_tris,
+            index_count: view.index_count.min(view.indices.len() / 2),
+        });
+    }
+    for pair in view.indices[start * 2..end * 2].chunks_exact(2) {
+        let index = u16::from_le_bytes([pair[0], pair[1]]);
+        if index >= w.num_verts {
+            return Err(SwiWindowError::IndexOutOfRange {
+                index,
+                num_verts: w.num_verts,
+            });
+        }
+    }
+    Ok(CheckedSwiWindow {
+        window: *w,
+        index_count: count as u32,
+        vertex_count: w.num_verts as u32,
+    })
+}
+
+/// Selects the first (highest-detail) slide window that passes
+/// [`validate_swi_window`] and lists the rejected ones before it. Returns
+/// every rejection when no window is usable.
+pub fn select_swi_window(
+    windows: &[FSlideWindow],
+    view: &SwiIndexView<'_>,
+) -> Result<SwiWindowSelection, Vec<(usize, SwiWindowError)>> {
+    let mut rejected = Vec::new();
+    for (lod, w) in windows.iter().enumerate() {
+        match validate_swi_window(w, view) {
+            Ok(window) => {
+                return Ok(SwiWindowSelection {
+                    lod,
+                    window,
+                    rejected,
+                })
+            }
+            Err(e) => rejected.push((lod, e)),
+        }
+    }
+    Err(rejected)
+}
+
+/// Validated active index range of a visual (`MT_PROGRESSIVE` inline SWI or
+/// `MT_TREE_PM` geometry SWI, whole container for windowless types).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedIndexRange {
+    /// Absolute index offset into the index buffer its container references
+    /// (`container.index.base + window.offset`, or the container base for a
+    /// windowless visual).
+    pub index_base: u32,
+    /// Number of indices to emit (`3 * num_tris` for a window, the container
+    /// range for a windowless visual).
+    pub index_count: u32,
+    /// Local vertex bound: every index of the range is below this count
+    /// (`num_verts` of the selected window, or the container vertex slice of
+    /// a windowless visual).
+    pub vertex_count: u32,
+    /// Index of the selected slide window (`None` = windowless visual, whole
+    /// container range).
+    pub window: Option<usize>,
+    /// Windows rejected before the selected one.
+    pub rejected: Vec<(usize, SwiWindowError)>,
+}
+
+/// Why [`LevelVisual::active_index_range_checked`] refused a visual.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwiRangeError {
+    /// The visual has no `OGF_GCONTAINER`.
+    NoContainer,
+    /// The referenced index buffer is missing or the container range does
+    /// not fit it.
+    ContainerOutOfRange,
+    /// A windowed visual type has no slide-window data at all.
+    NoSwiData,
+    /// No stored slide window passed validation.
+    NoValidWindow(Vec<(usize, SwiWindowError)>),
+    /// `container.index.base + window.offset` overflows `u32`.
+    IndexOverflow,
+}
+
+impl std::fmt::Display for SwiRangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoContainer => write!(f, "no geometry container"),
+            Self::ContainerOutOfRange => {
+                write!(f, "container range does not fit the index buffer")
+            }
+            Self::NoSwiData => write!(f, "slide-window data is missing"),
+            Self::NoValidWindow(rejected) => {
+                if rejected.is_empty() {
+                    write!(f, "no slide windows")
+                } else {
+                    write!(f, "no valid slide window:")?;
+                    for (i, (lod, e)) in rejected.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ";")?;
+                        }
+                        write!(f, " sw[{lod}]: {e}")?;
+                    }
+                    Ok(())
+                }
+            }
+            Self::IndexOverflow => write!(f, "index base + window offset overflows u32"),
+        }
+    }
+}
+
+impl std::error::Error for SwiRangeError {}
+
 /// One visual of `fsL_VISUALS` (an OGF chunk stream that references shared
 /// VB/IB through `OGF_GCONTAINER`).
 #[derive(Debug, Clone)]
@@ -447,6 +698,64 @@ impl LevelVisual {
         mt_type_name(self.vtype)
     }
 
+    /// Index buffer view and local vertex bound of this visual's container
+    /// inside `geom`. Without a vertex buffer entry the declared container
+    /// vertex count is the bound (the app checks the decoded slot separately).
+    fn container_view<'a>(
+        &self,
+        geom: &'a LevelGeom,
+        c: &OgfGeomContainer,
+    ) -> Result<(SwiIndexView<'a>, u32), SwiRangeError> {
+        let ib = geom
+            .index_buffers
+            .get(c.index.id as usize)
+            .ok_or(SwiRangeError::ContainerOutOfRange)?;
+        let avail = (ib.index_count as usize).min(ib.raw.len() / 2);
+        let base = c.index.base as usize;
+        if base > avail {
+            return Err(SwiRangeError::ContainerOutOfRange);
+        }
+        let count = (c.index.count as usize).min(avail - base);
+        let vavail = match geom.vertex_buffers.get(c.vertex.id as usize) {
+            Some(vb) => (vb.vertex_count as usize).saturating_sub(c.vertex.base as usize),
+            None => usize::MAX,
+        };
+        let vertex_count = (c.vertex.count as usize).min(vavail);
+        Ok((
+            SwiIndexView {
+                indices: &ib.raw[base * 2..(base + count) * 2],
+                index_count: count,
+                vertex_count,
+            },
+            vertex_count as u32,
+        ))
+    }
+
+    /// Slide windows that apply to this visual type: `MT_PROGRESSIVE` uses
+    /// the inline `OGF_SWIDATA` of its OGF, `MT_TREE_PM` the `level.geom`
+    /// `fsL_SWIS` item its `OGF_SWICONTAINER` references; every other type
+    /// draws its whole container range (empty slice).
+    fn swi_windows<'a>(
+        &'a self,
+        geom: &'a LevelGeom,
+    ) -> Result<&'a [FSlideWindow], SwiRangeError> {
+        match self.vtype {
+            mt_type::MT_PROGRESSIVE => match self.ogf.swi.as_ref() {
+                Some(item) if !item.sw.is_empty() => Ok(item.sw.as_slice()),
+                _ => Err(SwiRangeError::NoSwiData),
+            },
+            mt_type::MT_TREE_PM => {
+                let id = self.ogf.swicontainer.ok_or(SwiRangeError::NoSwiData)? as usize;
+                let item = geom.swis.get(id).ok_or(SwiRangeError::NoSwiData)?;
+                if item.sw.is_empty() {
+                    return Err(SwiRangeError::NoSwiData);
+                }
+                Ok(item.sw.as_slice())
+            }
+            _ => Ok(&[]),
+        }
+    }
+
     /// Active (drawable) index range of this visual inside the index buffer
     /// its container references: `(index_base, index_count)` relative to the
     /// referenced IB.
@@ -455,69 +764,106 @@ impl LevelVisual {
     /// geometry stacked inside their container range as slide windows
     /// (`OGF_SWIDATA` / [`crate::ogf::FSlideWindow`]); X-Ray draws only one
     /// window per visual (`FProgressive::Render` uses `iBase + SW.offset`,
-    /// `SW.num_tris * 3`). The full container range of such a visual
-    /// therefore repeats the same surfaces many times (z-fighting and
-    /// massive overdraw if drawn whole). This returns the nearest /
-    /// highest-detail window (`sw[0]`, X-Ray `LOD = 1`) when the visual has
-    /// slide-window data and the window fits the container; otherwise the
-    /// full container range.
+    /// `SW.num_tris * 3`). The full container range therefore repeats the
+    /// same surfaces many times. This structural check (no `level.geom`
+    /// bytes here) validates the inline windows against the container counts
+    /// and returns the first usable one; a progressive visual without a
+    /// usable window is refused (`None`) instead of drawn whole. Use
+    /// [`LevelVisual::active_index_range_checked`] for the full index-level
+    /// validation and [`LevelVisual::active_index_range_in`] to include the
+    /// external `MT_TREE_PM` SWI table.
     pub fn active_index_range(&self) -> Option<(u32, u32)> {
         let c = self.container?;
-        if self.vtype == mt_type::MT_PROGRESSIVE {
-            if let Some(sw) = self
-                .ogf
-                .swi
-                .as_ref()
-                .and_then(|s| s.sw.first())
-            {
-                let count = sw.num_tris as u64 * 3;
-                if sw.num_tris > 0
-                    && sw.offset as u64 + count <= c.index.count as u64
-                    && (sw.num_verts as u32) <= c.vertex.count
-                {
-                    if let Some(base) = c.index.base.checked_add(sw.offset) {
-                        return Some((base, count as u32));
+        match self.vtype {
+            mt_type::MT_PROGRESSIVE => {
+                let windows = self.ogf.swi.as_ref()?.sw.as_slice();
+                let mut chosen = None;
+                for w in windows {
+                    if let Ok((offset, count)) = check_swi_window_bounds(
+                        w,
+                        c.index.count as usize,
+                        c.vertex.count as usize,
+                    ) {
+                        chosen = Some((offset, count));
+                        break;
                     }
-                    return None;
                 }
+                let (offset, count) = chosen?;
+                let base = c.index.base.checked_add(offset as u32)?;
+                Some((base, count as u32))
             }
+            // External SWI lives in `level.geom`: only the `_in`/checked
+            // paths can validate it.
+            mt_type::MT_TREE_PM => None,
+            _ => Some((c.index.base, c.index.count)),
         }
-        Some((c.index.base, c.index.count))
     }
 
     /// Slide window of a `MT_TREE_PM` visual: the SWI item its
-    /// `OGF_SWICONTAINER` chunk references in `level.geom`'s `fsL_SWIS`
-    /// table (`FTreeVisual_PM::Load` → `getSWI(id)`, `Render` →
-    /// `sw[lod]`). Returns the nearest (highest-detail) window `sw[0]` when
-    /// it fits the container's index/vertex range.
-    pub fn tree_swi_window(&self, geom: &LevelGeom) -> Option<crate::ogf::FSlideWindow> {
+    /// `OGF_SWICONTAINER` references in `level.geom`'s `fsL_SWIS` table
+    /// (`FTreeVisual_PM::Load` → `getSWI(id)`, `Render` → `sw[lod]`).
+    /// Returns the nearest (highest-detail) window that passes
+    /// [`validate_swi_window`] against the container's index bytes and
+    /// vertex slice; `None` when the window data is missing or unusable.
+    pub fn tree_swi_window(&self, geom: &LevelGeom) -> Option<FSlideWindow> {
         if self.vtype != mt_type::MT_TREE_PM {
             return None;
         }
         let c = self.container?;
-        let swi = geom.swis.get(self.ogf.swicontainer? as usize)?;
-        let sw = *swi.sw.first()?;
-        let count = sw.num_tris as u64 * 3;
-        if sw.num_tris == 0
-            || sw.offset as u64 + count > c.index.count as u64
-            || sw.num_verts as u32 > c.vertex.count
-        {
-            return None;
+        let (view, _) = self.container_view(geom, &c).ok()?;
+        let windows = self.swi_windows(geom).ok()?;
+        select_swi_window(windows, &view)
+            .ok()
+            .map(|s| s.window.window)
+    }
+
+    /// Active index range inside `geom`'s buffers, fully validated: slide
+    /// windows (`MT_PROGRESSIVE` inline SWI, `MT_TREE_PM` geometry SWI) must
+    /// fit the container's index range with checked arithmetic, reference at
+    /// most `num_verts` vertices and have every index of the window below
+    /// that bound. Windowless types draw their whole container range. A
+    /// windowed visual without a usable window is refused instead of falling
+    /// back to the whole container (which holds every LOD level stacked).
+    pub fn active_index_range_checked(
+        &self,
+        geom: &LevelGeom,
+    ) -> Result<CheckedIndexRange, SwiRangeError> {
+        let c = self.container.ok_or(SwiRangeError::NoContainer)?;
+        let (view, container_vertex_count) = self.container_view(geom, &c)?;
+        let windows = self.swi_windows(geom)?;
+        if windows.is_empty() {
+            return Ok(CheckedIndexRange {
+                index_base: c.index.base,
+                index_count: view.index_count as u32,
+                vertex_count: container_vertex_count,
+                window: None,
+                rejected: Vec::new(),
+            });
         }
-        Some(sw)
+        let selection =
+            select_swi_window(windows, &view).map_err(SwiRangeError::NoValidWindow)?;
+        let index_base = c
+            .index
+            .base
+            .checked_add(selection.window.window.offset)
+            .ok_or(SwiRangeError::IndexOverflow)?;
+        Ok(CheckedIndexRange {
+            index_base,
+            index_count: selection.window.index_count,
+            vertex_count: selection.window.vertex_count,
+            window: Some(selection.lod),
+            rejected: selection.rejected,
+        })
     }
 
     /// Active index range inside `geom`'s index buffers: like
-    /// [`LevelVisual::active_index_range`], and additionally trims
-    /// `MT_TREE_PM` visuals to their nearest slide window from `level.geom`
-    /// (`OGF_SWICONTAINER` → `swis[id].sw[0]`). Without usable SWI data the
-    /// full container range is returned.
+    /// [`LevelVisual::active_index_range_checked`], mapped to
+    /// `(index_base, index_count)`; `None` when the visual has no container
+    /// or its required slide window is missing/invalid.
     pub fn active_index_range_in(&self, geom: &LevelGeom) -> Option<(u32, u32)> {
-        if let Some(sw) = self.tree_swi_window(geom) {
-            let base = self.container?.index.base.checked_add(sw.offset)?;
-            return Some((base, sw.num_tris as u32 * 3));
-        }
-        self.active_index_range()
+        self.active_index_range_checked(geom)
+            .ok()
+            .map(|r| (r.index_base, r.index_count))
     }
 }
 
@@ -1301,6 +1647,10 @@ mod active_range_tests {
     use super::*;
     use crate::ogf::{mt_type, FSlideWindow, FSlideWindowItem, OgfBufferRef, OgfFile, OgfGeomContainer};
 
+    const IB_BASE: usize = 1000;
+    const IB_COUNT: usize = 400;
+    const IB_TOTAL: usize = 2000;
+
     fn visual(vtype: u8, sw: Option<Vec<FSlideWindow>>) -> LevelVisual {
         LevelVisual {
             vtype,
@@ -1315,8 +1665,8 @@ mod active_range_tests {
                 },
                 index: OgfBufferRef {
                     id: 0,
-                    base: 1000,
-                    count: 400,
+                    base: IB_BASE as u32,
+                    count: IB_COUNT as u32,
                 },
             }),
             swi_count: sw.as_ref().map_or(0, |s| s.len()),
@@ -1330,9 +1680,33 @@ mod active_range_tests {
         }
     }
 
+    /// `level.geom` with one vertex buffer (100 vertices) and one index
+    /// buffer holding `IB_TOTAL` zero indices; the visuals' containers sit
+    /// at `IB_BASE..IB_BASE + IB_COUNT`.
+    fn geom_with(raw: Vec<u8>, index_count: usize) -> LevelGeom {
+        LevelGeom {
+            vertex_buffers: vec![GeomVertexBuffer {
+                decl: Vec::new(),
+                vertex_count: 100,
+                vertex_size: 0,
+                raw: vec![0u8; 100 * 32],
+            }],
+            index_buffers: vec![GeomIndexBuffer { index_count: index_count as u32, raw }],
+            ..Default::default()
+        }
+    }
+
+    fn zero_geom() -> LevelGeom {
+        geom_with(vec![0u8; IB_TOTAL * 2], IB_TOTAL)
+    }
+
+    fn set_index(raw: &mut [u8], at: usize, value: u16) {
+        raw[at * 2..at * 2 + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
     #[test]
     fn progressive_uses_nearest_lod_window() {
-        // Full container 300 indices = all 4 LOD windows stacked; window 0 is
+        // Full container 400 indices = all LOD windows stacked; window 0 is
         // the highest detail one at offset 204 (51 tris = 153 indices).
         let sw = vec![
             FSlideWindow {
@@ -1347,54 +1721,191 @@ mod active_range_tests {
             },
         ];
         let v = visual(mt_type::MT_PROGRESSIVE, Some(sw));
+        let geom = zero_geom();
         assert_eq!(v.active_index_range(), Some((1000 + 204, 153)));
+        let r = v.active_index_range_checked(&geom).expect("valid window");
+        assert_eq!(r.index_base, 1000 + 204);
+        assert_eq!(r.index_count, 153);
+        assert_eq!(r.vertex_count, 40);
+        assert_eq!(r.window, Some(0));
+        assert!(r.rejected.is_empty());
+        assert_eq!(v.active_index_range_in(&geom), Some((1000 + 204, 153)));
     }
 
     #[test]
-    fn non_progressive_keeps_full_container() {
+    fn non_progressive_keeps_full_container_and_progressive_needs_swi() {
         let sw = vec![FSlideWindow {
             offset: 0,
             num_tris: 10,
             num_verts: 8,
         }];
+        let geom = zero_geom();
         for vtype in [mt_type::MT_NORMAL, mt_type::MT_HIERRARHY] {
             let v = visual(vtype, Some(sw.clone()));
             assert_eq!(v.active_index_range(), Some((1000, 400)));
+            let r = v.active_index_range_checked(&geom).expect("full container");
+            assert_eq!((r.index_base, r.index_count, r.vertex_count), (1000, 400, 40));
+            assert_eq!(r.window, None);
         }
-        // Progressive without slide windows also keeps the full container.
+        // A progressive visual without inline SWI data is refused instead of
+        // drawn whole (the container stacks every LOD level).
         let v = visual(mt_type::MT_PROGRESSIVE, None);
-        assert_eq!(v.active_index_range(), Some((1000, 400)));
+        assert_eq!(v.active_index_range(), None);
+        assert_eq!(
+            v.active_index_range_checked(&geom),
+            Err(SwiRangeError::NoSwiData)
+        );
+        assert_eq!(v.active_index_range_in(&geom), None);
+        // Empty window list is the same as missing data.
+        let v = visual(mt_type::MT_PROGRESSIVE, Some(Vec::new()));
+        assert_eq!(
+            v.active_index_range_checked(&geom),
+            Err(SwiRangeError::NoSwiData)
+        );
     }
 
     #[test]
-    fn progressive_bad_window_falls_back_and_no_container_is_none() {
-        // Window does not fit the container range -> full container.
-        let sw = vec![FSlideWindow {
-            offset: 380,
-            num_tris: 30,
-            num_verts: 40,
-        }];
-        let v = visual(mt_type::MT_PROGRESSIVE, Some(sw));
-        assert_eq!(v.active_index_range(), Some((1000, 400)));
-        // Window needs more vertices than the container slice has -> fallback.
-        let sw = vec![FSlideWindow {
-            offset: 0,
-            num_tris: 10,
-            num_verts: 41,
-        }];
-        let v = visual(mt_type::MT_PROGRESSIVE, Some(sw));
-        assert_eq!(v.active_index_range(), Some((1000, 400)));
+    fn progressive_bad_window_is_refused_not_expanded_to_full_container() {
+        let geom = zero_geom();
+        // Window does not fit the container index range.
+        let v = visual(
+            mt_type::MT_PROGRESSIVE,
+            Some(vec![FSlideWindow {
+                offset: 380,
+                num_tris: 30,
+                num_verts: 40,
+            }]),
+        );
+        assert_eq!(v.active_index_range(), None);
+        assert_eq!(
+            v.active_index_range_checked(&geom),
+            Err(SwiRangeError::NoValidWindow(vec![(
+                0,
+                SwiWindowError::IndexRange {
+                    offset: 380,
+                    num_tris: 30,
+                    index_count: 400,
+                }
+            )]))
+        );
+        assert_eq!(v.active_index_range_in(&geom), None);
+        // Window needs more vertices than the container slice has.
+        let v = visual(
+            mt_type::MT_PROGRESSIVE,
+            Some(vec![FSlideWindow {
+                offset: 0,
+                num_tris: 10,
+                num_verts: 41,
+            }]),
+        );
+        assert_eq!(
+            v.active_index_range_checked(&geom),
+            Err(SwiRangeError::NoValidWindow(vec![(
+                0,
+                SwiWindowError::VertexLimit {
+                    num_verts: 41,
+                    vertex_count: 40,
+                }
+            )]))
+        );
+        assert_eq!(v.active_index_range(), None);
+        // A window index equal to `num_verts` reads the neighbour vertex.
+        let mut raw = vec![0u8; IB_TOTAL * 2];
+        set_index(&mut raw, IB_BASE + 1, 3);
+        let geom_bad = geom_with(raw, IB_TOTAL);
+        let v = visual(
+            mt_type::MT_PROGRESSIVE,
+            Some(vec![FSlideWindow {
+                offset: 0,
+                num_tris: 1,
+                num_verts: 3,
+            }]),
+        );
+        assert_eq!(
+            v.active_index_range_checked(&geom_bad),
+            Err(SwiRangeError::NoValidWindow(vec![(
+                0,
+                SwiWindowError::IndexOutOfRange {
+                    index: 3,
+                    num_verts: 3,
+                }
+            )]))
+        );
+        assert_eq!(v.active_index_range_in(&geom_bad), None);
         // No geometry container -> no range.
         let mut v = visual(mt_type::MT_PROGRESSIVE, None);
         v.container = None;
         assert_eq!(v.active_index_range(), None);
+        assert_eq!(
+            v.active_index_range_checked(&geom),
+            Err(SwiRangeError::NoContainer)
+        );
+    }
+
+    #[test]
+    fn multiple_windows_skip_rejected_first_window() {
+        let geom = zero_geom();
+        let sw = vec![
+            FSlideWindow {
+                offset: 390,
+                num_tris: 10,
+                num_verts: 8,
+            },
+            FSlideWindow {
+                offset: 30,
+                num_tris: 5,
+                num_verts: 6,
+            },
+        ];
+        let v = visual(mt_type::MT_PROGRESSIVE, Some(sw));
+        let r = v
+            .active_index_range_checked(&geom)
+            .expect("second window is valid");
+        assert_eq!(r.window, Some(1));
+        assert_eq!((r.index_base, r.index_count, r.vertex_count), (1030, 15, 6));
+        assert_eq!(
+            r.rejected,
+            vec![(
+                0,
+                SwiWindowError::IndexRange {
+                    offset: 390,
+                    num_tris: 10,
+                    index_count: 400,
+                }
+            )]
+        );
+        assert_eq!(v.active_index_range_in(&geom), Some((1030, 15)));
+        // Every window rejected -> refusal with every reason.
+        let v = visual(
+            mt_type::MT_PROGRESSIVE,
+            Some(vec![
+                FSlideWindow {
+                    offset: 0,
+                    num_tris: 0,
+                    num_verts: 4,
+                },
+                FSlideWindow {
+                    offset: 0,
+                    num_tris: 4,
+                    num_verts: 0,
+                },
+            ]),
+        );
+        assert_eq!(
+            v.active_index_range_checked(&geom),
+            Err(SwiRangeError::NoValidWindow(vec![
+                (0, SwiWindowError::ZeroTriangles),
+                (1, SwiWindowError::ZeroVertices),
+            ]))
+        );
+        assert_eq!(v.active_index_range_in(&geom), None);
     }
 
     #[test]
     fn tree_pm_uses_the_geom_swi_window() {
         // `MT_TREE_PM` keeps its slide windows in `level.geom`'s `fsL_SWIS`
-        // table: `OGF_SWICONTAINER` selects the item, `sw[0]` is the nearest
-        // (highest-detail) window.
+        // table: `OGF_SWICONTAINER` selects the item, the first validated
+        // window is the nearest (highest-detail) one.
         let mut v = visual(mt_type::MT_TREE_PM, None);
         v.ogf.swicontainer = Some(1);
         let geom = LevelGeom {
@@ -1423,7 +1934,7 @@ mod active_range_tests {
                     ],
                 },
             ],
-            ..Default::default()
+            ..zero_geom()
         };
         assert_eq!(
             v.tree_swi_window(&geom),
@@ -1433,6 +1944,9 @@ mod active_range_tests {
                 num_verts: 30,
             })
         );
+        let r = v.active_index_range_checked(&geom).expect("tree window");
+        assert_eq!((r.index_base, r.index_count, r.vertex_count), (1060, 60, 30));
+        assert_eq!(r.window, Some(0));
         assert_eq!(v.active_index_range_in(&geom), Some((1000 + 60, 60)));
         // Another SWI item (id 0) selects its own window.
         v.ogf.swicontainer = Some(0);
@@ -1442,13 +1956,20 @@ mod active_range_tests {
         st.ogf.swicontainer = Some(1);
         assert_eq!(st.tree_swi_window(&geom), None);
         assert_eq!(st.active_index_range_in(&geom), Some((1000, 400)));
-        // Out-of-range SWI id or a window that does not fit the container
-        // falls back to the full container range.
+        // Missing SWI item / id / SWI data is refused, not expanded whole.
         v.ogf.swicontainer = Some(9);
         assert_eq!(v.tree_swi_window(&geom), None);
-        assert_eq!(v.active_index_range_in(&geom), Some((1000, 400)));
+        assert_eq!(
+            v.active_index_range_checked(&geom),
+            Err(SwiRangeError::NoSwiData)
+        );
+        assert_eq!(v.active_index_range_in(&geom), None);
         v.ogf.swicontainer = None;
-        assert_eq!(v.active_index_range_in(&geom), Some((1000, 400)));
+        assert_eq!(
+            v.active_index_range_checked(&geom),
+            Err(SwiRangeError::NoSwiData)
+        );
+        assert_eq!(v.active_index_range_in(&geom), None);
         let bad = LevelGeom {
             swis: vec![FSlideWindowItem {
                 reserved: [0; 4],
@@ -1458,11 +1979,263 @@ mod active_range_tests {
                     num_verts: 40,
                 }],
             }],
-            ..Default::default()
+            ..zero_geom()
         };
         v.ogf.swicontainer = Some(0);
         assert_eq!(v.tree_swi_window(&bad), None);
-        assert_eq!(v.active_index_range_in(&bad), Some((1000, 400)));
+        assert_eq!(v.active_index_range_in(&bad), None);
+        // The first window references vertex 30 while declaring 30 vertices:
+        // it is rejected and the next window of the item is used.
+        let mut raw = vec![0u8; IB_TOTAL * 2];
+        set_index(&mut raw, IB_BASE + 300, 30);
+        let geom_bad_idx = LevelGeom {
+            swis: vec![FSlideWindowItem {
+                reserved: [0; 4],
+                sw: vec![
+                    FSlideWindow {
+                        offset: 300,
+                        num_tris: 1,
+                        num_verts: 30,
+                    },
+                    FSlideWindow {
+                        offset: 0,
+                        num_tris: 10,
+                        num_verts: 12,
+                    },
+                ],
+            }],
+            ..geom_with(raw, IB_TOTAL)
+        };
+        let r = v
+            .active_index_range_checked(&geom_bad_idx)
+            .expect("second window fallback");
+        assert_eq!(r.window, Some(1));
+        assert_eq!((r.index_base, r.index_count, r.vertex_count), (1000, 30, 12));
+        assert_eq!(
+            r.rejected,
+            vec![(
+                0,
+                SwiWindowError::IndexOutOfRange {
+                    index: 30,
+                    num_verts: 30,
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn swi_validator_checks_bounds_and_indices() {
+        let indices = [0u16, 1, 2, 2, 1, 0];
+        let raw: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let view = SwiIndexView {
+            indices: &raw,
+            index_count: 6,
+            vertex_count: 8,
+        };
+        let w = FSlideWindow {
+            offset: 0,
+            num_tris: 1,
+            num_verts: 3,
+        };
+        let ok = validate_swi_window(&w, &view).expect("valid window");
+        assert_eq!(ok.index_count, 3);
+        assert_eq!(ok.vertex_count, 3);
+        // `num_verts == vertex_count` is fine, one more is not.
+        assert!(validate_swi_window(
+            &FSlideWindow {
+                offset: 0,
+                num_tris: 2,
+                num_verts: 8,
+            },
+            &view
+        )
+        .is_ok());
+        assert_eq!(
+            validate_swi_window(
+                &FSlideWindow {
+                    offset: 0,
+                    num_tris: 1,
+                    num_verts: 9,
+                },
+                &view
+            ),
+            Err(SwiWindowError::VertexLimit {
+                num_verts: 9,
+                vertex_count: 8,
+            })
+        );
+        // Index equal to `num_verts` is rejected (it would read the neighbour).
+        assert_eq!(
+            validate_swi_window(
+                &FSlideWindow {
+                    offset: 0,
+                    num_tris: 1,
+                    num_verts: 2,
+                },
+                &view
+            ),
+            Err(SwiWindowError::IndexOutOfRange {
+                index: 2,
+                num_verts: 2,
+            })
+        );
+        // Zero counts and range overflow.
+        assert_eq!(
+            validate_swi_window(
+                &FSlideWindow {
+                    offset: 0,
+                    num_tris: 0,
+                    num_verts: 3,
+                },
+                &view
+            ),
+            Err(SwiWindowError::ZeroTriangles)
+        );
+        assert_eq!(
+            validate_swi_window(
+                &FSlideWindow {
+                    offset: 0,
+                    num_tris: 1,
+                    num_verts: 0,
+                },
+                &view
+            ),
+            Err(SwiWindowError::ZeroVertices)
+        );
+        assert_eq!(
+            validate_swi_window(
+                &FSlideWindow {
+                    offset: 4,
+                    num_tris: 1,
+                    num_verts: 3,
+                },
+                &view
+            ),
+            Err(SwiWindowError::IndexRange {
+                offset: 4,
+                num_tris: 1,
+                index_count: 6,
+            })
+        );
+        assert!(matches!(
+            validate_swi_window(
+                &FSlideWindow {
+                    offset: u32::MAX,
+                    num_tris: u16::MAX,
+                    num_verts: 3,
+                },
+                &view
+            ),
+            Err(SwiWindowError::IndexRange { .. })
+        ));
+        // Raw bytes shorter than the declared index count.
+        let short = SwiIndexView {
+            indices: &raw[..2],
+            index_count: 6,
+            vertex_count: 8,
+        };
+        assert_eq!(
+            validate_swi_window(&w, &short),
+            Err(SwiWindowError::IndexRange {
+                offset: 0,
+                num_tris: 1,
+                index_count: 1,
+            })
+        );
+        // Selection keeps the first valid window and lists the rejected one.
+        let windows = [
+            FSlideWindow {
+                offset: 0,
+                num_tris: 1,
+                num_verts: 2,
+            },
+            FSlideWindow {
+                offset: 3,
+                num_tris: 1,
+                num_verts: 3,
+            },
+        ];
+        let sel = select_swi_window(&windows, &view).expect("second window valid");
+        assert_eq!(sel.lod, 1);
+        assert_eq!(sel.window.index_count, 3);
+        assert_eq!(
+            sel.rejected,
+            vec![(
+                0,
+                SwiWindowError::IndexOutOfRange {
+                    index: 2,
+                    num_verts: 2,
+                }
+            )]
+        );
+        assert!(select_swi_window(&[], &view).is_err());
+    }
+
+    /// Real levels: every visual with a container passes the checked range,
+    /// the progressive and `MT_TREE_PM` visuals select a validated window
+    /// and every emitted index stays below that window's vertex bound.
+    #[test]
+    fn real_level_swi_windows_validate_and_stay_in_vertex_bounds() {
+        const ROOT: &str = r"D:\Games\GlobalWarRust\gamedata\levels";
+        for (level, min_prog, min_tree) in [("factory", 500usize, 1000usize), ("labx8", 50, 0)] {
+            let dir = format!("{ROOT}/{level}");
+            let (Ok(level_bytes), Ok(geom_bytes)) = (
+                std::fs::read(format!("{dir}/level")),
+                std::fs::read(format!("{dir}/level.geom")),
+            ) else {
+                eprintln!("skip: level '{level}' is not present");
+                continue;
+            };
+            let file = LevelFile::parse(&level_bytes).expect("parse level");
+            let geom = LevelGeom::parse(&geom_bytes).expect("parse level.geom");
+            let mut prog = 0usize;
+            let mut trees = 0usize;
+            let mut windowed = 0usize;
+            for (vi, v) in file.visuals.iter().enumerate() {
+                if v.container.is_none() {
+                    continue;
+                }
+                let r = v
+                    .active_index_range_checked(&geom)
+                    .unwrap_or_else(|e| panic!("{level} visual {vi}: {e}"));
+                let needs_window = v.vtype == mt_type::MT_PROGRESSIVE
+                    || v.vtype == mt_type::MT_TREE_PM;
+                if needs_window {
+                    assert!(
+                        r.window.is_some(),
+                        "{level} visual {vi} ({}) has no window",
+                        v.type_name()
+                    );
+                    assert!(r.index_count > 0 && r.index_count % 3 == 0);
+                    assert!(r.vertex_count > 0);
+                    let ib = &geom.index_buffers[v.container.unwrap().index.id as usize];
+                    let start = r.index_base as usize;
+                    let end = start + r.index_count as usize;
+                    assert!(end * 2 <= ib.raw.len(), "{level} visual {vi} range");
+                    for pair in ib.raw[start * 2..end * 2].chunks_exact(2) {
+                        let index = u16::from_le_bytes([pair[0], pair[1]]) as u32;
+                        assert!(
+                            index < r.vertex_count,
+                            "{level} visual {vi}: index {index} >= {} vertices",
+                            r.vertex_count
+                        );
+                    }
+                    windowed += 1;
+                    if v.vtype == mt_type::MT_PROGRESSIVE {
+                        prog += 1;
+                    } else {
+                        trees += 1;
+                    }
+                } else {
+                    assert_eq!(r.window, None);
+                }
+            }
+            eprintln!(
+                "{level}: {prog} progressive, {trees} tree PM, {windowed} windowed visuals validated"
+            );
+            assert!(prog >= min_prog, "{level}: {prog} progressive < {min_prog}");
+            assert!(trees >= min_tree, "{level}: {trees} tree PM < {min_tree}");
+        }
     }
 }
 
