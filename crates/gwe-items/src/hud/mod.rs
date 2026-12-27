@@ -41,6 +41,6 @@ pub use state::{
     HudActiveAddon, HudActiveItem, HudRigSnapshot, HudRigState, HudSlotState,
 };
 pub use types::{
-    HudAnchor, HudHandState, HudHandsBinding, HudMeasures, HudOffset, HudProfileDef,
+    HudAction, HudActionMotion, HudAnchor, HudHandState, HudHandsBinding, HudMeasures, HudOffset, HudProfileDef,
     HudProfileKind, HudRigProfile, HudSlot,
 };

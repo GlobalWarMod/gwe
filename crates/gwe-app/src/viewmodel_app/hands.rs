@@ -4,14 +4,14 @@ use gwe_anim::{
 };
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::omf::OmfFile;
-use gwe_items::hud::HudOffset;
+use gwe_items::hud::{HudAction as Action, HudOffset};
 use gwe_render::{HudLayer, Renderer, SkinnedInstance};
 use gwe_viewmodel::hpb_to_quat;
 
 use super::model::ViewModelModel;
 use super::profile::GripProfile;
 use super::VIEWMODEL_TINT;
-use crate::weapon_app::WeaponVisualFrame;
+use crate::weapon_app::{ReloadAnimation, WeaponVisualFrame};
 
 const SHARED_HANDS_MOTIONS: &str = "meshes/globalwar_weapons/wpn_hand_animations";
 
@@ -35,25 +35,11 @@ impl GripMovement {
 
 const GAIT_BLEND_SECONDS: f32 = 0.13;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Action {
-    Shot,
-    AimShot,
-    Reload,
-    ReloadEmpty,
-}
-
-impl Action {
-    fn is_reload(self) -> bool {
-        matches!(self, Self::Reload | Self::ReloadEmpty)
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
-struct ActionFrame {
-    action: Action,
-    time: f32,
-    weight: f32,
+pub(super) struct ActionFrame {
+    pub action: Action,
+    pub phase: f32,
+    pub weight: f32,
 }
 
 /// Authored idle, ADS and moving grips attached to the weapon's final pose.
@@ -67,7 +53,7 @@ pub(super) struct HandsGrip {
     pose: LocalPose,
     moving: Option<AnimationClip>,
     sprint: Option<AnimationClip>,
-    actions: [Option<AnimationClip>; 4],
+    actions: [Option<AnimationClip>; Action::COUNT],
     action_pose: LocalPose,
     last_action: Option<ActionFrame>,
     shot_pose: Option<(u64, u64, Action)>,
@@ -88,12 +74,7 @@ impl HandsGrip {
             .skeleton
             .find_bone(&profile.anchor)
             .ok_or_else(|| format!("hands anchor '{}' missing", profile.anchor))?;
-        let alias = |index: usize, state| {
-            profile.action_motions[index]
-                .as_ref()
-                .map(|(name, speed)| (name.as_str(), *speed, state))
-        };
-        let motions = [
+        let locomotion = [
             Some((profile.idle_motion.as_str(), 1.0, "idle")),
             profile
                 .aim_idle_motion
@@ -107,13 +88,26 @@ impl HandsGrip {
                 .sprint_motion
                 .as_ref()
                 .map(|(name, speed)| (name.as_str(), *speed, "sprint")),
-            alias(Action::Shot as usize, "shot"),
-            alias(Action::AimShot as usize, "aimed shot"),
-            alias(Action::Reload as usize, "reload"),
-            alias(Action::ReloadEmpty as usize, "empty reload"),
         ];
-        let [hip, aim, moving, sprint, shot, aim_shot, reload, empty_reload] =
-            load_clips(&root, &model, bone, motions);
+        let motions = std::array::from_fn::<_, { 4 + Action::COUNT }, _>(|i| {
+            if let Some(motion) = locomotion.get(i) {
+                *motion
+            } else {
+                profile.action_motions[i - 4].as_ref().map(|alias| {
+                    (
+                        alias.hands.as_str(),
+                        alias.speed,
+                        Action::ALL[i - 4].label(),
+                    )
+                })
+            }
+        });
+        let mut clips = load_clips(&root, &model, bone, motions).into_iter();
+        let hip = clips.next().flatten();
+        let aim = clips.next().flatten();
+        let moving = clips.next().flatten();
+        let sprint = clips.next().flatten();
+        let actions = std::array::from_fn(|_| clips.next().flatten());
         let hip = hip.ok_or_else(|| {
             format!(
                 "hands idle '{}' unavailable for '{}'",
@@ -136,7 +130,7 @@ impl HandsGrip {
             gait_pose: hip.clone(),
             sprint_pose: hip.clone(),
             action_pose: hip.clone(),
-            actions: [shot, aim_shot, reload, empty_reload],
+            actions,
             last_action: None,
             shot_pose: None,
             moving,
@@ -179,9 +173,9 @@ impl HandsGrip {
         movement: GripMovement,
         dt: f32,
         visual: Option<WeaponVisualFrame>,
-    ) {
+    ) -> Option<ActionFrame> {
         if !self.uploaded {
-            return;
+            return None;
         }
         let result = self
             .apply_frame(weight, movement, dt, visual)
@@ -199,7 +193,9 @@ impl HandsGrip {
             renderer.clear_hud_skinned_instance(HudLayer::Hands);
             self.uploaded = false;
             log::warn!("hands grip disabled: {error}");
+            return None;
         }
+        self.last_action
     }
 
     fn apply_frame(
@@ -256,20 +252,13 @@ impl HandsGrip {
         }
         if let Some(frame) = action {
             if self.last_action.map(|previous| previous.action) != Some(frame.action) {
-                log::info!(
-                    "hands action: {}",
-                    if frame.action.is_reload() {
-                        "reload"
-                    } else {
-                        "shot"
-                    }
-                );
+                log::info!("hands action: {}", frame.action.label());
             }
             if let Some(clip) = self.actions[frame.action as usize].as_ref() {
                 sample_clip_into(
                     &self.model.skeleton,
                     clip,
-                    frame.time,
+                    frame.phase * clip.duration,
                     TimeWrap::Clamp,
                     &mut self.action_pose,
                 );
@@ -296,12 +285,19 @@ impl HandsGrip {
         };
         if let Some(reload) = visual.reload {
             self.shot_pose = None;
-            let action = if reload.empty && self.actions[Action::ReloadEmpty as usize].is_some() {
-                Action::ReloadEmpty
-            } else {
-                Action::Reload
+            let (action, empty, fade_in, fade_out) = match reload.animation {
+                ReloadAnimation::Standard => (Action::Reload, Action::ReloadEmpty, true, true),
+                ReloadAnimation::Open => (Action::Open, Action::OpenEmpty, true, false),
+                ReloadAnimation::Insert => (Action::Insert, Action::InsertEmpty, false, false),
+                ReloadAnimation::Close => (Action::Close, Action::CloseEmpty, false, true),
+                ReloadAnimation::ClearJam => (Action::ClearJam, Action::ClearJam, true, true),
             };
-            let clip = self.actions[action as usize].as_ref()?;
+            let action = if reload.empty && self.actions[empty as usize].is_some() {
+                empty
+            } else {
+                action
+            };
+            self.actions[action as usize].as_ref()?;
             let elapsed = visual.seconds_since(reload.started)?;
             let duration = reload.ends.checked_sub(reload.started)? as f32 * visual.tick_seconds;
             if elapsed >= duration {
@@ -311,9 +307,13 @@ impl HandsGrip {
             // and the reload deadline are owned by the weapon simulation.
             return Some(ActionFrame {
                 action,
-                time: clip.duration * (elapsed / duration),
-                weight: (elapsed / 0.05)
-                    .min((duration - elapsed) / 0.10)
+                phase: elapsed / duration,
+                weight: (if fade_in { elapsed / 0.05 } else { 1.0 })
+                    .min(if fade_out {
+                        (duration - elapsed) / 0.10
+                    } else {
+                        1.0
+                    })
                     .clamp(0.0, 1.0),
             });
         }
@@ -338,7 +338,7 @@ impl HandsGrip {
         let remaining = clip.duration / clip.speed - elapsed;
         (remaining > 0.0).then_some(ActionFrame {
             action,
-            time: elapsed * clip.speed,
+            phase: elapsed * clip.speed / clip.duration,
             weight: (remaining / 0.05).min(1.0),
         })
     }
@@ -621,16 +621,13 @@ mod tests {
             started: 20,
             ends: 140,
             empty: true,
+            animation: ReloadAnimation::Standard,
         });
         let reload = hands
             .select_action(Some(visual), 0.0)
             .expect("empty reload clip");
         assert!(reload.action == Action::ReloadEmpty);
-        let duration = hands.actions[Action::ReloadEmpty as usize]
-            .as_ref()
-            .unwrap()
-            .duration;
-        assert!((reload.time / duration - 60.25 / 120.0).abs() < 1e-5);
+        assert!((reload.phase - 60.25 / 120.0).abs() < 1e-5);
         hands
             .apply_frame(0.0, GripMovement::default(), 0.0, Some(visual))
             .unwrap();

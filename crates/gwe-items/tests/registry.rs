@@ -185,6 +185,7 @@ fn addon_item_added_overridden_and_removed_via_scope() {
         fire_modes: vec![1],
         ammo_class: vec!["ammo_mod".into()],
         mag_size: Some(10),
+        ..WeaponStats::default()
     };
     assert_eq!(
         reg.register_weapon("wpn_mod", stats, &mut ctx).unwrap(),

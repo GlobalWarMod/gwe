@@ -169,10 +169,20 @@ pub(crate) struct WeaponVisualFrame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReloadAnimation {
+    Standard,
+    Open,
+    Insert,
+    Close,
+    ClearJam,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VisualReload {
     pub started: u64,
     pub ends: u64,
     pub empty: bool,
+    pub animation: ReloadAnimation,
 }
 
 impl WeaponVisualFrame {
@@ -200,6 +210,7 @@ pub struct WeaponApp {
     visual_epoch: u64,
     visual_shot_tick: Option<u64>,
     visual_reload: Option<VisualReload>,
+    reload_started_empty: bool,
     shots_fired: u64,
     reloads_done: u64,
     dry_fires: u64,
@@ -306,6 +317,7 @@ impl WeaponApp {
             visual_epoch: 0,
             visual_shot_tick: None,
             visual_reload: None,
+            reload_started_empty: false,
             shots_fired: 0,
             reloads_done: 0,
             dry_fires: 0,
@@ -598,11 +610,61 @@ impl WeaponApp {
         if self.auto_every > 0 && self.tick % self.auto_every == 0 {
             self.auto_fire(aim);
         }
+        let first_event = self.manager.events().len();
         self.manager.step_standalone(physics, self.tick, exclude);
+        if self.manager.events().len() != first_event {
+            self.capture_visual_events(first_event);
+        }
+    }
+
+    /// Read the events of this tick while their stage deadlines and ammo are
+    /// current. The later FX drain can span several weapon ticks.
+    fn capture_visual_events(&mut self, first_event: usize) {
+        use gwe_headless::sim::ShotReloadStage;
+        let shooter = &self.manager.shooters[self.shooter as usize];
+        for &event in &self.manager.events()[first_event..] {
+            match event {
+                ShotEvent::ShotFired { tick, .. } => self.visual_shot_tick = Some(tick),
+                ShotEvent::ReloadStarted { tick, .. } => {
+                    self.visual_shot_tick = None;
+                    self.reload_started_empty = shooter.magazine == 0;
+                    let animation = if shooter.reload_clear_jam {
+                        ReloadAnimation::ClearJam
+                    } else if shooter.config.tri_state_reload {
+                        ReloadAnimation::Open
+                    } else {
+                        ReloadAnimation::Standard
+                    };
+                    self.visual_reload = Some(VisualReload {
+                        started: tick,
+                        ends: shooter.reload_stage_end_tick,
+                        empty: self.reload_started_empty,
+                        animation,
+                    });
+                }
+                ShotEvent::ReloadStage { tick, stage, .. } => {
+                    let (animation, empty) = match stage {
+                        ShotReloadStage::Mid => (ReloadAnimation::Insert, shooter.magazine == 0),
+                        ShotReloadStage::End => (ReloadAnimation::Close, self.reload_started_empty),
+                        _ => continue,
+                    };
+                    self.visual_reload = Some(VisualReload {
+                        started: tick,
+                        ends: shooter.reload_stage_end_tick,
+                        empty,
+                        animation,
+                    });
+                }
+                ShotEvent::Reloaded { .. } | ShotEvent::ReloadCancelled { .. }
+                | ShotEvent::JamCleared { .. } => self.visual_reload = None,
+                ShotEvent::Misfire { .. } => self.visual_shot_tick = None,
+                _ => {}
+            }
+        }
     }
 
     /// Synthetic benchmark/test firing (`--weapon-auto`): one fire per
-    /// `auto_every` ticks, a reload when the magazine is empty.
+    /// `auto_every` ticks, with automatic reloads and jam clearing.
     fn auto_fire(&mut self, aim: WeaponAim) {
         let Some(s) = self.manager.shooters.get(self.shooter as usize) else {
             return;
@@ -610,8 +672,8 @@ impl WeaponApp {
         if s.reload_end_tick != NO_TICK {
             return;
         }
-        if s.magazine == 0 {
-            if s.reserve == 0 {
+        if s.misfire || s.magazine == 0 {
+            if s.magazine == 0 && s.reserve == 0 {
                 return;
             }
             let cmd = ShotCommand::reload(self.shooter);
@@ -677,7 +739,6 @@ impl WeaponApp {
                     seed,
                 });
                 self.shots_fired += 1;
-                self.visual_shot_tick = Some(tick);
                 log::info!(
                     "weapon: shot #{} tick {} shooter {} seed {:#010x} ammo {} | muzzle ({:.2}, {:.2}, {:.2})",
                     self.shots_fired,
@@ -766,11 +827,6 @@ impl WeaponApp {
                 reload_end_tick,
                 ..
             } => {
-                let shooter = &self.manager.shooters[self.shooter as usize];
-                self.visual_shot_tick = None;
-                self.visual_reload = (!shooter.config.tri_state_reload && !shooter.reload_clear_jam
-                    && shooter.reload_end_tick == reload_end_tick)
-                    .then_some(VisualReload { started: tick, ends: reload_end_tick, empty: shooter.magazine == 0 });
                 self.try_click(audio.as_deref_mut(), RELOAD_SOUND_ROLE, 1, fx);
                 log::info!("weapon: reload started tick {tick}, ends at tick {reload_end_tick}");
             }
@@ -780,7 +836,6 @@ impl WeaponApp {
                 reserve,
                 ..
             } => {
-                self.visual_reload = None;
                 self.reloads_done += 1;
                 log::info!(
                     "weapon: reloaded tick {tick} | magazine {magazine} reserve {reserve}"
@@ -797,7 +852,6 @@ impl WeaponApp {
                 );
             }
             ShotEvent::ReloadCancelled { tick, stage, .. } => {
-                self.visual_reload = None;
                 log::info!("weapon: reload cancelled tick {tick} at stage {stage:?}");
             }
             ShotEvent::JamCleared {
@@ -806,7 +860,6 @@ impl WeaponApp {
                 reserve,
                 ..
             } => {
-                self.visual_reload = None;
                 log::info!(
                     "weapon: jam cleared tick {tick} | magazine {magazine} reserve {reserve}"
                 );

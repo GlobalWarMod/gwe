@@ -18,6 +18,7 @@
 //!   (default [`DEFAULT_RPM`] = 600 when absent);
 //! * `fire_modes` / `ammo_class` are parsed and kept in [`WeaponSetup`] for
 //!   later (auto / queue fire and ammo selection are out of this wave);
+//! * staged reload and condition/misfire use the weapon section keys;
 //! * the other `ShotWeaponConfig` fields keep the manager defaults
 //!   ([`ShotWeaponConfig::new`]: range 60 m, reload 2 s, spread 0.6°, no
 //!   wear/misfire).
@@ -26,13 +27,12 @@
 //! `visual` is used, preferring the sibling `*_hud.ogf` model when the
 //! `*_world.ogf` visual maps trivially to an installed file (the HUD model
 //! lives next to the world model in GW: `wpn_ak74_n_world.ogf` ->
-//! `wpn_ak74_n_hud.ogf`, `wpn_pm_world.ogf` -> `wpn_pm_hud.ogf`). The first
-//! person HUD model animations/reload stages remain out of scope.
+//! `wpn_ak74_n_hud.ogf`, `wpn_pm_world.ogf` -> `wpn_pm_hud.ogf`).
 
 use std::fmt;
 use std::path::Path;
 
-use gwe_headless::sim::{ShotWeaponConfig, SHOT_DAMAGE, SHOT_MAGAZINE};
+use gwe_headless::sim::{ShotWeaponConfig, SHOT_DAMAGE, SHOT_MAGAZINE, SHOT_MISFIRE_MAX_PROB};
 use gwe_items::{ItemDef, ItemKind, ItemRegistry};
 
 /// Tick rate of the standalone weapon clock (`--weapon` is local/SP).
@@ -181,11 +181,22 @@ pub fn config_from_stats(
         None => SHOT_MAGAZINE,
     };
     let reserve = magazine.saturating_mul(RESERVE_MULTIPLIER).max(magazine);
+    let fraction = |value: Option<f32>, default| {
+        value.filter(|v| v.is_finite()).map_or(default, |v| v.clamp(0.0, 1.0))
+    };
+    let misfire_start_condition = fraction(stats.misfire_start_condition, base.misfire_start_condition);
     Ok(ShotWeaponConfig {
         magazine_cap: magazine,
         reserve_cap: reserve,
         damage,
         interval_ticks: rpm_to_interval_ticks(rpm, hz),
+        tri_state_reload: stats.tri_state_reload,
+        use_condition: stats.use_condition.unwrap_or(base.use_condition),
+        condition_shot_dec: fraction(stats.condition_shot_dec, base.condition_shot_dec),
+        misfire_start_condition,
+        misfire_start_prob: fraction(stats.misfire_start_prob, base.misfire_start_prob).min(SHOT_MISFIRE_MAX_PROB),
+        misfire_end_condition: fraction(stats.misfire_end_condition, base.misfire_end_condition).min(misfire_start_condition),
+        misfire_end_prob: fraction(stats.misfire_end_prob, base.misfire_end_prob).min(SHOT_MISFIRE_MAX_PROB),
         ..base
     })
 }

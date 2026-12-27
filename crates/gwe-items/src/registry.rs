@@ -90,6 +90,20 @@ pub struct WeaponStats {
     pub ammo_class: Vec<String>,
     /// Magazine size (`ammo_mag_size` / `mag_size`).
     pub mag_size: Option<u32>,
+    /// Whether reload opens, inserts rounds individually and closes.
+    pub tri_state_reload: bool,
+    /// Whether weapon condition affects firing (enabled by default).
+    pub use_condition: Option<bool>,
+    /// Condition lost per shot.
+    pub condition_shot_dec: Option<f32>,
+    /// Condition below which a weapon can jam.
+    pub misfire_start_condition: Option<f32>,
+    /// Jam probability at the start threshold.
+    pub misfire_start_prob: Option<f32>,
+    /// Condition at which the maximum jam probability is reached.
+    pub misfire_end_condition: Option<f32>,
+    /// Jam probability at or below the end threshold.
+    pub misfire_end_prob: Option<f32>,
 }
 
 /// Outfit-specific stats (minimal).
@@ -535,6 +549,14 @@ fn first_token(raw: &str) -> &str {
         .unwrap_or("")
 }
 
+fn parse_bool(items: &[(String, String)], key: &str) -> Option<bool> {
+    match lookup(items, key)?.trim().to_ascii_lowercase().as_str() {
+        "on" | "yes" | "true" | "1" => Some(true),
+        "off" | "no" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 fn parse_f32(items: &[(String, String)], key: &str) -> Option<f32> {
     let raw = lookup(items, key)?;
     first_token(raw).parse::<f32>().ok().filter(|v| v.is_finite())
@@ -620,6 +642,13 @@ fn build_def(
             fire_modes: parse_i32_list(items, "fire_modes"),
             ammo_class: parse_str_list(items, "ammo_class"),
             mag_size: parse_u32(items, "ammo_mag_size").or_else(|| parse_u32(items, "mag_size")),
+            tri_state_reload: parse_bool(items, "tri_state_reload").unwrap_or(false),
+            use_condition: parse_bool(items, "use_condition"),
+            condition_shot_dec: parse_f32(items, "condition_shot_dec"),
+            misfire_start_condition: parse_f32(items, "misfire_start_condition"),
+            misfire_start_prob: parse_f32(items, "misfire_start_prob"),
+            misfire_end_condition: parse_f32(items, "misfire_end_condition"),
+            misfire_end_prob: parse_f32(items, "misfire_end_prob"),
         })
     } else {
         None

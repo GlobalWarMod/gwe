@@ -412,6 +412,56 @@ fn reload_completes_and_moves_reserve_rounds() {
 }
 
 #[test]
+fn action_windows_follow_shotgun_stages_and_jam_clear() {
+    let Some(registry) = load_registry() else { return };
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    let mut shotgun = WeaponApp::from_section(&registry, "wpn_mp153_bas", Some(ROOT), 0).unwrap();
+    assert!(shotgun.manager.shooters[0].config.tri_state_reload);
+    shotgun.manager.shooters[0].magazine = 0;
+    step_frames(&mut shotgun, &physics, &mut fx, 1, None, Some(0));
+    let open = shotgun.visual_frame().reload.expect("open stage");
+    assert_eq!(open.animation, ReloadAnimation::Open);
+    assert!(open.empty);
+    let mut inserts = Vec::new();
+    let mut close = None;
+    for _ in 0..600 {
+        step_frames(&mut shotgun, &physics, &mut fx, 1, None, None);
+        let Some(pose) = shotgun.visual_frame().reload else { break };
+        assert_eq!(pose.ends, shotgun.manager.shooters[0].reload_stage_end_tick);
+        if pose.animation == ReloadAnimation::Insert && inserts.last() != Some(&pose) {
+            inserts.push(pose);
+        }
+        if pose.animation == ReloadAnimation::Close {
+            close = Some(pose);
+        }
+    }
+    assert!(inserts.len() > 1, "each cartridge receives its own clip interval");
+    assert!(inserts[0].empty);
+    assert!(!inserts[1].empty);
+    assert_eq!(open.ends, inserts[0].started);
+    assert!(inserts.windows(2).all(|pair| pair[0].ends == pair[1].started));
+    let close = close.expect("close stage");
+    assert_eq!(inserts.last().unwrap().ends, close.started);
+    assert!(close.empty);
+    assert_eq!(shotgun.reloads_done(), 1);
+    assert!(shotgun.visual_frame().reload.is_none());
+
+    let mut jammed = WeaponApp::from_section(&registry, "wpn_ak74_n", Some(ROOT), 0).unwrap();
+    jammed.manager.shooters[0].misfire = true;
+    let ammo = jammed.ammo();
+    step_frames(&mut jammed, &physics, &mut fx, 1, None, Some(0));
+    let clear = jammed.visual_frame().reload.expect("jam clear interval");
+    assert_eq!(clear.animation, ReloadAnimation::ClearJam);
+    assert!(jammed.visual_frame().shot_tick.is_none());
+    step_frames(&mut jammed, &physics, &mut fx, (clear.ends - clear.started) as usize, None, None);
+    assert!(!jammed.manager.shooters[0].misfire);
+    assert!(jammed.visual_frame().reload.is_none());
+    assert_eq!(jammed.ammo(), ammo);
+    assert_eq!(jammed.reloads_done(), 0);
+}
+
+#[test]
 fn hitscan_against_test_physics_world_reports_level_impact() {
     let Some(registry) = load_registry() else {
         return;

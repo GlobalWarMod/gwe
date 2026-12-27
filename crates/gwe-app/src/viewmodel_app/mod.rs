@@ -90,6 +90,7 @@ pub mod model;
 pub mod offhand;
 pub mod profile;
 mod hands;
+mod parts;
 pub(crate) use hands::GripMovement;
 #[cfg(test)]
 mod tests;
@@ -252,6 +253,7 @@ pub struct ViewModelStats {
 pub struct ViewModelApp {
     model: ViewModelModel,
     hands: Option<hands::HandsGrip>,
+    parts: Option<parts::WeaponParts>,
     /// Rig without the per-frame `item_root` (corrective pose / parent bone).
     rig: ViewModelRig,
     mount: ScopeMount,
@@ -349,6 +351,7 @@ impl ViewModelApp {
         Self {
             model,
             hands: None,
+            parts: None,
             rig: ViewModelRig::new(Mat4::IDENTITY),
             // Monolithic HUD model: the `wpn_scope` bone lives on the weapon
             // model itself (no separate addon model, no parent bone).
@@ -385,7 +388,11 @@ impl ViewModelApp {
             return;
         }
         match hands::HandsGrip::load(root, profile) {
-            Ok(grip) => self.hands = Some(grip),
+            Ok(grip) => {
+                let laser_bone = self.laser.as_ref().map(|laser| laser.config.dot_bone.as_str());
+                self.parts = parts::WeaponParts::load(root, &self.model, profile, laser_bone);
+                self.hands = Some(grip);
+            }
             Err(error) => log::warn!("hands grip unavailable: {error}"),
         }
     }
@@ -629,12 +636,23 @@ impl ViewModelApp {
             cam_world * local_root
         };
         self.frames += 1;
+        if self.parts.is_some() {
+            // Reserve the current transform for the muzzle and laser.
+            // The palette is uploaded after confirmed actions are known.
+            self.last_applied = Some(model);
+        } else {
+            self.upload_weapon(renderer, model);
+        }
+    }
+
+    fn upload_weapon(&mut self, renderer: &mut Renderer, model: Mat4) {
         let instance = SkinnedInstance {
             model,
             tint: VIEWMODEL_TINT,
             skin: &self.model.palette,
         };
         if let Err(e) = renderer.set_hud_skinned_instance(HudLayer::Weapon, &instance) {
+            self.last_applied = None;
             renderer.clear_hud_skinned_instance(HudLayer::Weapon);
             renderer.clear_hud_skinned_instance(HudLayer::Hands);
             if !self.upload_error_logged {
@@ -654,9 +672,19 @@ impl ViewModelApp {
         dt: f32,
         visual: Option<crate::weapon_app::WeaponVisualFrame>,
     ) {
-        if let (Some(hands), Some(model)) = (&mut self.hands, self.last_applied) {
+        let Some(model) = self.last_applied else { return };
+        let action = self.hands.as_mut().and_then(|hands| {
             let _z = gwe_profiler::zone!("viewmodel/hands");
-            hands.update(renderer, model, self.aim_blend.weight(), movement, dt, visual);
+            hands.update(renderer, model, self.aim_blend.weight(), movement, dt, visual)
+        });
+        if let Some(parts) = &mut self.parts {
+            let _z = gwe_profiler::zone!("viewmodel/parts");
+            if let Err(error) = parts.update(&mut self.model, action) {
+                log::warn!("weapon parts disabled: {error}");
+                self.parts = None;
+                self.reset_pose();
+            }
+            self.upload_weapon(renderer, model);
         }
     }
 

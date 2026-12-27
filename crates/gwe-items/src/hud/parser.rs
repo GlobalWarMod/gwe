@@ -586,20 +586,30 @@ fn parse_profile(
             profile.monolithic = item_visual.is_none() && visual.is_some();
             let motion = |key, legacy_key| {
                 let mut alias = store.get(name, key).or_else(|| store.get(name, legacy_key))?.split(',');
-                let clip = alias.next()?.trim();
-                let speed = alias.nth(1).and_then(|raw| parse_f32(raw.trim()))
+                let hands = alias.next()?.trim();
+                let item = alias.next().map(str::trim).filter(|name| !name.is_empty()).unwrap_or(hands);
+                let speed = alias.next().and_then(|raw| parse_f32(raw.trim()))
                     .filter(|speed| *speed > 0.0).unwrap_or(1.0);
-                (!clip.is_empty()).then(|| (clip.to_ascii_lowercase(), speed))
+                (!hands.is_empty()).then(|| HudActionMotion {
+                    hands: hands.to_ascii_lowercase(), item: item.to_ascii_lowercase(), speed,
+                })
             };
-            profile.idle_motion = motion("anm_idle", "anim_idle").map(|(clip, _)| clip);
-            profile.aim_idle_motion = motion("anm_idle_aim", "anim_idle_aim").map(|(clip, _)| clip);
-            profile.moving_motion = motion("anm_idle_moving", "anim_idle_moving");
-            profile.sprint_motion = motion("anm_idle_sprint", "anim_idle_sprint");
+            profile.idle_motion = motion("anm_idle", "anim_idle").map(|clip| clip.hands);
+            profile.aim_idle_motion = motion("anm_idle_aim", "anim_idle_aim").map(|clip| clip.hands);
+            profile.moving_motion = motion("anm_idle_moving", "anim_idle_moving").map(|clip| (clip.hands, clip.speed));
+            profile.sprint_motion = motion("anm_idle_sprint", "anim_idle_sprint").map(|clip| (clip.hands, clip.speed));
             profile.action_motions = [
                 motion("anm_shots", "anim_shots"),
                 motion("anm_shots_aim", "anim_shots_aim"),
                 motion("anm_reload", "anim_reload"),
                 motion("anm_reload_empty", "anim_reload_empty"),
+                motion("anm_open", "anim_open").or_else(|| motion("anm_open", "anim_open_weapon")),
+                motion("anm_open_empty", "anim_open_empty"),
+                motion("anm_add_cartridge", "anim_add_cartridge"),
+                motion("anm_add_cartridge_empty", "anim_add_cartridge_empty"),
+                motion("anm_close", "anim_close").or_else(|| motion("anm_close", "anim_close_weapon")),
+                motion("anm_close_empty", "anim_close_empty"),
+                motion("anm_reload_misfire", "anim_reload_misfire"),
             ];
             profile.visual = item_visual.or(visual);
             profile.visual_left = opt_path(store.get(name, "visual_left"));

@@ -201,7 +201,7 @@ pub(crate) struct GripProfile {
     pub aim_idle_motion: Option<String>,
     pub moving_motion: Option<(String, f32)>,
     pub sprint_motion: Option<(String, f32)>,
-    pub action_motions: [Option<(String, f32)>; 4],
+    pub action_motions: [Option<gwe_items::hud::HudActionMotion>; gwe_items::hud::HudAction::COUNT],
     pub anchor: String,
     pub item_attach: HudOffset,
 }

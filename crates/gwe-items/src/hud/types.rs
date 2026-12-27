@@ -335,6 +335,65 @@ impl HudProfileKind {
     }
 }
 
+/// Key of a paired hand and item clip in a weapon HUD profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum HudAction {
+    /// Hip-fire recoil.
+    Shot,
+    /// Aimed recoil.
+    AimShot,
+    /// Magazine change.
+    Reload,
+    /// Magazine change from empty.
+    ReloadEmpty,
+    /// Opening the action to reload.
+    Open,
+    /// Opening an empty weapon.
+    OpenEmpty,
+    /// Inserting a round.
+    Insert,
+    /// Inserting the first round into an empty weapon.
+    InsertEmpty,
+    /// Closing the action after reloading.
+    Close,
+    /// Closing after a reload that began empty.
+    CloseEmpty,
+    /// Clearing a misfire.
+    ClearJam,
+}
+
+impl HudAction {
+    /// Number of supported action aliases.
+    pub const COUNT: usize = Self::ClearJam as usize + 1;
+    /// Actions in alias table order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Shot, Self::AimShot, Self::Reload, Self::ReloadEmpty,
+        Self::Open, Self::OpenEmpty, Self::Insert, Self::InsertEmpty,
+        Self::Close, Self::CloseEmpty, Self::ClearJam,
+    ];
+
+    /// Short action name for runtime diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shot | Self::AimShot => "shot",
+            Self::Reload | Self::ReloadEmpty => "reload",
+            Self::Open | Self::OpenEmpty => "open",
+            Self::Insert | Self::InsertEmpty => "insert",
+            Self::Close | Self::CloseEmpty => "close",
+            Self::ClearJam => "clear jam",
+        }
+    }
+}
+
+/// Separate hand and item motion names from a weapon HUD animation alias.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudActionMotion {
+    pub hands: String,
+    pub item: String,
+    pub speed: f32,
+}
+
 /// Parsed HUD section: hands profile (`[actor_hud*]`) or weapon HUD section
 /// (`[wpn_*_hud]:hud_base`).
 #[derive(Clone, Debug, PartialEq)]
@@ -361,8 +420,8 @@ pub struct HudProfileDef {
     pub moving_motion: Option<(String, f32)>,
     /// Sprinting hands clip and its configured playback scale.
     pub sprint_motion: Option<(String, f32)>,
-    /// Hands action aliases in shot, aimed shot, reload and empty reload order.
-    pub action_motions: [Option<(String, f32)>; 4],
+    /// Paired action aliases, indexed by the action key.
+    pub action_motions: [Option<HudActionMotion>; HudAction::COUNT],
     /// Hands `position` (metres).
     pub position: Option<[f32; 3]>,
     /// Hands `orientation`.
