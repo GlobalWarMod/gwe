@@ -4208,6 +4208,8 @@ struct WindowedState {
     /// Immutable published world versions for the render-side readers
     /// (plan 62 §4 T2): one publication per frame after the world steps.
     world_views: world_view::WorldViewStore,
+    /// Separate one-shot delivery. Reusing an NPC pose never repeats a sound.
+    sim_shots: Option<sim_app::ShotFrame>,
     /// Sim-driven skinned NPCs (`--sim`).
     sim_view: Option<sim_view::SimNpcView>,
     /// First-person player (`--play`).
@@ -5088,6 +5090,8 @@ fn run_windowed(
                         Ok(WindowedState {
                             world: world_id,
                             world_views,
+                            sim_shots: (sim.is_some() && audio_for_handler.borrow().is_some())
+                                .then(sim_app::ShotFrame::default),
                             surface,
                             device,
                             renderer,
@@ -6147,7 +6151,7 @@ fn run_windowed(
                             ..
                         } = st;
                         if let Some(rt) = sim.as_mut() {
-                            rt.run_schedule(&plan);
+                            rt.run_schedule_with_shots(&plan, st.sim_shots.as_mut());
                             // Plan 62 §4 T2: publish one immutable version of the
                             // committed world (epoch / tick / seq / alpha + the
                             // snapshot pair of every agent) for NPCs and details.
@@ -6370,16 +6374,11 @@ fn run_windowed(
                     drop(actors_zone);
                     let hud_zone = gwe_profiler::zone!("frame/audio_ui");
                     // 4c) sound: listener from the player camera, footsteps, positional
-                    // NPC shots drained from the simulation shot events.
+                    // NPC shots from this update's committed ticks.
                     if let Some(aud) = audio_for_handler.borrow_mut().as_mut() {
                         let pl_state = st.player.as_ref().map(audio_app::player_state);
-                        let sim_shots = match st.sim.as_mut() {
-                            Some(rt) => {
-                                aud.collect_sim_shots(&mut rt.sim);
-                                Some(rt.sim.counters.shots)
-                            }
-                            None => None,
-                        };
+                        let sim_shots = st.sim_shots.as_mut()
+                            .and_then(|shots| shots.take(st.world_views.epoch()));
                         aud.frame(dt, paused, pl_state, sim_shots);
                     }
                     if let Some(screen) = st.ui.as_mut() {

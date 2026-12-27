@@ -23,6 +23,8 @@ use gwe_core::fixed_clock::{
 use gwe_headless::sim::{SimConfig, WorldSim};
 
 mod phase_windows;
+mod shot_frame;
+pub(crate) use shot_frame::ShotFrame;
 use phase_windows::PhaseWindows;
 
 /// Maximum fixed steps run inside one windowed frame (spike guard against
@@ -179,9 +181,24 @@ impl SimRuntime {
     }
 
     /// Runs exactly one fixed tick and records its wall time (ms).
+    #[allow(dead_code)] // one-step diagnostics and tests
     pub fn tick_once(&mut self) -> f64 {
+        self.tick_collect(None)
+    }
+
+    fn tick_collect(&mut self, sounds: Option<&mut ShotFrame>) -> f64 {
         let t = Instant::now();
         self.sim.tick();
+        // Drain once per committed tick even with no sound device. Otherwise
+        // the bounded queue overflows and its saved drop counter depends on
+        // whether playback was enabled or how many ticks ran per presentation.
+        if !self.sim.shot_events().is_empty() {
+            let _z = gwe_profiler::zone!("sim/shot_events");
+            if let Some(frame) = sounds {
+                frame.collect(self.sim.shot_events());
+            }
+            self.sim.clear_shot_events();
+        }
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         self.samples.push(ms);
         self.ticks += 1;
@@ -221,14 +238,28 @@ impl SimRuntime {
     /// many ran. Tick `k` is the `k`-th tick of the world: one `WorldSim::tick`
     /// each, numbered `plan.first_tick ..= plan.last_tick`.
     pub fn run_schedule(&mut self, plan: &FrameSchedule) -> usize {
+        self.run_schedule_with_shots(plan, None)
+    }
+
+    pub(crate) fn run_schedule_with_shots(
+        &mut self,
+        plan: &FrameSchedule,
+        mut sounds: Option<&mut ShotFrame>,
+    ) -> usize {
         let _z = gwe_profiler::zone!("sim/run_schedule");
         gwe_profiler::plot("sim/steps_per_frame", plan.steps as f64);
         gwe_profiler::plot("sim/dropped_steps", plan.dropped_steps as f64);
         gwe_profiler::plot("sim/lost_ms", plan.lost_time() * 1000.0);
         let steps = plan.steps as usize;
         gwe_profiler::plot("sim/held", u8::from(plan.held) as f64);
+        if let Some(frame) = sounds.as_deref_mut() {
+            frame.begin();
+        }
         for _ in 0..steps {
-            self.tick_once();
+            self.tick_collect(sounds.as_deref_mut());
+        }
+        if let Some(frame) = sounds {
+            frame.publish(self.world_epoch, self.sim.counters.shots);
         }
         debug_assert_eq!(
             self.ticks, plan.last_tick,
@@ -454,6 +485,11 @@ impl SimRuntime {
                 pairs.invalid_inputs, pairs.budget_rejected
             ),
         ];
+        let shot_events = self.sim.shot_summary();
+        lines.push(format!(
+            "sim shot events: pending={} dropped={}",
+            shot_events.pending_events, shot_events.stats.events_dropped
+        ));
         if let Some(phases) = &self.phase_windows {
             phases.append(&mut lines, &self.sim, self.world_epoch);
         }

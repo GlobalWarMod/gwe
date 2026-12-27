@@ -26,7 +26,6 @@ use std::time::Instant;
 
 use gwe_audio::{AudioEngine, ListenerPose};
 use gwe_audio_cpal::{AudioConfig, CpalAudio};
-use gwe_headless::sim::{ShotEvent, WorldSim};
 use gwe_sound::{
     synth, BankConfig, DirectorConfig, PlayerState, PositionalShot, SimSnapshot, SoundBank,
     SoundDirector,
@@ -104,10 +103,6 @@ pub struct AudioApp {
     backend: String,
     sample_rate: u32,
     channels: u16,
-    /// Shots drained from the simulation for the next [`Self::frame`].
-    pending_shots: Vec<PositionalShot>,
-    /// Reusable event buffer for [`Self::collect_sim_shots`] (no per-frame alloc).
-    shot_events: Vec<ShotEvent>,
 }
 
 impl AudioApp {
@@ -233,42 +228,18 @@ impl AudioApp {
             backend: format!("{:?}", device.backend),
             sample_rate: device.sample_rate,
             channels: device.channels,
-            pending_shots: Vec::new(),
-            shot_events: Vec::new(),
         })
     }
 
-    /// Drains the simulation's undrained shot events and keeps the
-    /// `ShotFired` ones (shooter position) for the next [`Self::frame`].
-    /// Must be called once per frame before `frame`; the reusable buffers
-    /// mean no allocation once the queue capacity has settled.
-    pub fn collect_sim_shots(&mut self, sim: &mut WorldSim) {
-        self.pending_shots.clear();
-        self.shot_events.clear();
-        sim.drain_shot_events_into(&mut self.shot_events);
-        for event in &self.shot_events {
-            if let ShotEvent::ShotFired { origin, .. } = event {
-                if origin.iter().all(|v| v.is_finite()) {
-                    self.pending_shots.push(PositionalShot {
-                        position: *origin,
-                        volume: 1.0,
-                    });
-                }
-            }
-        }
-    }
-
-    /// Per-frame update: listener from the player camera, footsteps, the
-    /// positional NPC shots collected by [`Self::collect_sim_shots`] and voice
-    /// event polling. `paused` silences movement; `sim_shots` is the
-    /// cumulative shot counter of `WorldSim::counters.shots` (reset detection
-    /// only — it never starts a voice by itself).
+    /// Per-frame listener, footsteps, committed NPC shots and voice updates.
+    /// The simulation snapshot is only a counter. A voice always requires an
+    /// explicit shooter position in this delivery.
     pub fn frame(
         &mut self,
         dt: f32,
         paused: bool,
         player: Option<PlayerState>,
-        sim_shots: Option<u64>,
+        sim_shots: Option<(SimSnapshot, &[PositionalShot])>,
     ) {
         let _z = gwe_profiler::zone!("audio/frame");
         let player = player.map(|mut p| {
@@ -280,15 +251,11 @@ impl AudioApp {
         if let Some(p) = player.as_ref() {
             self.listener = p.listener_pose();
         }
-        let sim = sim_shots.map(|shots| SimSnapshot { shots });
-        self.director.update(
-            dt,
-            self.listener,
-            player.as_ref(),
-            sim,
-            &self.pending_shots,
-        );
-        self.pending_shots.clear();
+        let (sim, shots) = match sim_shots {
+            Some((snapshot, shots)) => (Some(snapshot), shots),
+            None => (None, &[][..]),
+        };
+        self.director.update(dt, self.listener, player.as_ref(), sim, shots);
     }
 
     /// Starts the `shot` bank voice for a local player weapon shot (`--weapon`)

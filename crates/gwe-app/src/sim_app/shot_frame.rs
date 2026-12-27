@@ -1,0 +1,172 @@
+//! MT5.3 / 73 E0. One delivery per window update, independent of how often
+//! the renderer reuses a WorldView. Only the simulation owner clears events.
+use gwe_headless::sim::{ShotEvent, SHOT_EVENT_CAP};
+use gwe_sound::{PositionalShot, SimSnapshot};
+
+/// Reuse storage between updates. Each tick contributes at most SHOT_EVENT_CAP
+/// events, and the world clock limits the number of ticks per update.
+#[derive(Default)]
+pub(crate) struct ShotFrame {
+    shots: Vec<PositionalShot>,
+    ready: Option<(u64, SimSnapshot)>,
+}
+
+impl ShotFrame {
+    pub(super) fn begin(&mut self) {
+        self.shots.clear();
+        self.ready = None;
+    }
+
+    pub(super) fn collect(&mut self, events: &[ShotEvent]) {
+        debug_assert!(events.len() <= SHOT_EVENT_CAP);
+        for event in events {
+            if let ShotEvent::ShotFired { origin, .. } = event {
+                if origin.iter().all(|v| v.is_finite()) {
+                    self.shots.push(PositionalShot {
+                        position: *origin,
+                        volume: 1.0,
+                    });
+                }
+            }
+        }
+        debug_assert!(self.shots.len() <= super::MAX_STEPS_PER_FRAME * SHOT_EVENT_CAP);
+    }
+
+    pub(super) fn publish(&mut self, epoch: u64, shots: u64) {
+        self.ready = Some((epoch, SimSnapshot { shots }));
+        gwe_profiler::plot("sim/positional_shots", self.shots.len() as f64);
+    }
+
+    /// The listener can consume a publication once, including a zero-step
+    /// update. A previous world's pending sounds cannot be played after load.
+    pub(crate) fn take(&mut self, epoch: u64) -> Option<(SimSnapshot, &[PositionalShot])> {
+        let (source, snapshot) = self.ready.take()?;
+        (source == epoch).then_some((snapshot, self.shots.as_slice()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim_app::SimRuntime;
+    use std::path::Path;
+
+    fn fired(tick: u64, x: f32) -> ShotEvent {
+        ShotEvent::ShotFired {
+            tick,
+            shooter: 7,
+            actor: Some(7),
+            origin: [x, 1., 2.],
+            direction: [1., 0., 0.],
+            seed: 1,
+            ammo: 0,
+        }
+    }
+
+    #[test]
+    fn commits_keep_order_and_are_consumed_once_in_the_same_epoch() {
+        let mut frame = ShotFrame::default();
+        frame.begin();
+        frame.collect(&[fired(42, 3.), fired(42, f32::NAN), fired(42, 4.)]);
+        frame.collect(&[fired(43, 5.)]);
+        frame.publish(1, 200);
+        let (sim, shots) = frame.take(1).unwrap();
+        assert_eq!(sim.shots, 200);
+        assert_eq!(
+            shots.iter().map(|s| s.position[0]).collect::<Vec<_>>(),
+            [3., 4., 5.]
+        );
+        assert!(frame.take(1).is_none());
+        frame.begin();
+        frame.collect(&[fired(44, 7.)]);
+        frame.publish(1, 201);
+        assert!(frame.take(2).is_none());
+        assert!(frame.take(1).is_none());
+        frame.begin();
+        frame.publish(2, 4);
+        assert_eq!(frame.take(2).unwrap().1.len(), 0);
+    }
+
+    fn game_root(level: &str) -> Option<String> {
+        let root = std::env::var("GWE_ROOT").unwrap_or_else(|_| r"D:\Games\GlobalWarRust".into());
+        if Path::new(&root)
+            .join("gamedata/levels")
+            .join(level)
+            .join("level.cform")
+            .is_file()
+        {
+            Some(root)
+        } else {
+            eprintln!("skip: no {level} under {root}");
+            None
+        }
+    }
+
+    #[test]
+    fn a_silent_run_also_retires_events_and_keeps_gameplay_identical() {
+        let Some(root) = game_root("labx8") else {
+            return;
+        };
+        let run = |enabled: bool| {
+            let mut rt = SimRuntime::new(&root, "labx8", 4).unwrap();
+            let shooter = rt.sim.try_add_shooter(7, 0, None, 123).unwrap();
+            let mut sink = enabled.then(ShotFrame::default);
+            let mut delivered = 0;
+            for _ in 0..24 {
+                // A mix of fire, impact and rejected commands. More than a
+                // queue's worth of events over the run, well under it per tick.
+                for _ in 0..200 {
+                    assert!(rt.sim.queue_fire(shooter, [1., 2., 3.], [1., 0., 0.]));
+                }
+                let plan = rt.schedule_frame(1. / 60., false);
+                assert_eq!(rt.run_schedule_with_shots(&plan, sink.as_mut()), 1);
+                assert!(rt.sim.shot_events().is_empty());
+                if let Some(frame) = &mut sink {
+                    let (_, shots) = frame.take(rt.world_epoch()).unwrap();
+                    delivered += shots.len() as u64;
+                }
+            }
+            let mut stats = rt.sim.shot_summary().stats;
+            assert!(stats.processed > SHOT_EVENT_CAP as u64);
+            assert!(stats.shots > 0);
+            assert_eq!(stats.events_dropped, 0);
+            assert_eq!(delivered, if enabled { stats.shots } else { 0 });
+            stats.phase_ns_sum = 0;
+            stats
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    #[ignore = "real factory with combat, 10000 NPC"]
+    fn factory_delivers_each_npc_shot_across_zero_and_four_step_frames() {
+        let Some(root) = game_root("factory") else {
+            return;
+        };
+        let mut rt = SimRuntime::new_with_combat(&root, "factory", 10_000, true).unwrap();
+        let mut frame = ShotFrame::default();
+        let mut delivered = 0;
+        for _ in 0..90 {
+            for steps in [0, 4] {
+                let plan = rt.schedule_frame(steps as f32 / 60., false);
+                let before = rt.sim.counters.shots;
+                assert_eq!(rt.run_schedule_with_shots(&plan, Some(&mut frame)), steps);
+                let (sim, shots) = frame.take(rt.world_epoch()).unwrap();
+                assert_eq!(sim.shots, rt.sim.counters.shots);
+                assert_eq!(
+                    shots.len() as u64,
+                    sim.shots - before,
+                    "tick {}",
+                    rt.ticks()
+                );
+                delivered += shots.len();
+            }
+        }
+        assert!(delivered > SHOT_EVENT_CAP, "delivered={delivered}");
+        assert_eq!(rt.sim.shot_summary().stats.events_dropped, 0);
+        eprintln!(
+            "factory delivered {delivered} NPC shots on {} ticks",
+            rt.ticks()
+        );
+    }
+}
