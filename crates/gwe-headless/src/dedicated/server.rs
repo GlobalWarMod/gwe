@@ -14,6 +14,8 @@ use gwe_sim::sim::{SimConfig, WorldSim};
 use super::config::*;
 use super::items::*;
 use super::save::{self, LoadedSaveInfo, SaveExpect, SaveWriteInfo};
+use super::checkpoint::{CheckpointScheduler, CheckpointStats};
+use super::lifecycle::{ServerState, ShutdownRequest};
 use super::summary::*;
 
 /// LAN beacon runtime of the dedicated server (only created when `[server] lan_beacon` is on).
@@ -50,6 +52,14 @@ pub struct DedicatedServer {
     /// Wave 23C: configured LAN beacon port (for the summary even when disabled).
     lan_port: u16,
     started: Instant,
+    /// Plan 100A/S2b, S3: lifecycle state; only `Running` may mutate the world/session.
+    state: ServerState,
+    /// Plan 100A/S2b: orderly shutdown request (service/console command or another thread).
+    shutdown: ShutdownRequest,
+    /// Plan 100A/S3: tick attempts blocked after stopping/finish (never mutate).
+    blocked_ticks: u64,
+    /// Plan 100A/S2a: periodic checkpoint scheduling and counters.
+    checkpoint: CheckpointScheduler,
     // ---- timing samples ----
     tick_ms: Vec<f64>,
     poll_us: Vec<f64>,
@@ -351,6 +361,12 @@ impl DedicatedServer {
             gwe_net::PROTOCOL_VERSION,
             settings.max_clients
         ));
+        let checkpoint = CheckpointScheduler::new(
+            settings.save_interval_s,
+            options.save.is_some(),
+            // The checkpoint interval counts from server readiness, not from world loading.
+            Instant::now(),
+        );
         Ok(Self {
             settings,
             root,
@@ -368,6 +384,10 @@ impl DedicatedServer {
             lan,
             lan_port: configured_lan_port,
             started,
+            state: ServerState::Running,
+            shutdown: ShutdownRequest::new(),
+            blocked_ticks: 0,
+            checkpoint,
             tick_ms: Vec::new(),
             poll_us: Vec::new(),
             tick_sum_ms: 0.0,
@@ -382,6 +402,33 @@ impl DedicatedServer {
     /// Resolved `[server]` settings.
     pub fn settings(&self) -> &ServerSettings {
         &self.settings
+    }
+
+    /// Current lifecycle state (plan 100A/S3).
+    pub fn state(&self) -> ServerState {
+        self.state
+    }
+
+    /// Clonable orderly-shutdown request (plan 100A/S2b): triggering it moves the server to
+    /// `Stopping` and finishes through the normal save/summary path.
+    pub fn shutdown_request(&self) -> ShutdownRequest {
+        self.shutdown.clone()
+    }
+
+    /// Requests an orderly shutdown from the owner/service/console command.
+    pub fn request_shutdown(&mut self) {
+        self.shutdown.request();
+        self.begin_stopping("shutdown requested");
+    }
+
+    /// Tick attempts blocked after `finish` (or while stopping); the world is unchanged.
+    pub fn blocked_ticks(&self) -> u64 {
+        self.blocked_ticks
+    }
+
+    /// Periodic checkpoint counters (plan 100A/S2a).
+    pub fn checkpoint_stats(&self) -> CheckpointStats {
+        self.checkpoint.stats()
     }
 
     /// Asset root.
@@ -469,8 +516,21 @@ impl DedicatedServer {
 
     /// One fixed 60 Hz server tick: poll the socket (handshake/ping/input/player pump),
     /// apply queued intents against the world, pump the Lua network bridge, step `WorldSim`
-    /// and publish replication snapshots. Mirrors the application headless loop order.
+    /// and publish replication snapshots, then run a due periodic checkpoint. Mirrors the
+    /// application headless loop order.
+    ///
+    /// Plan 100A/S3: once the server is stopping or finished no step may mutate the world or
+    /// the session; the blocked attempt is counted and the call returns immediately.
     pub fn tick_once(&mut self) {
+        if self.state != ServerState::Running {
+            self.blocked_ticks += 1;
+            return;
+        }
+        if self.shutdown.is_requested() {
+            self.begin_stopping("shutdown requested");
+            self.blocked_ticks += 1;
+            return;
+        }
         let _z = gwe_profiler::zone!("server/tick");
         let tick_started = Instant::now();
         let poll_started = Instant::now();
@@ -508,30 +568,120 @@ impl DedicatedServer {
         if self.poll_us.len() < SAMPLE_CAP {
             self.poll_us.push(poll_s);
         }
+        self.maybe_checkpoint();
     }
 
-    /// Runs the server at the fixed 60 Hz wall-clock pace until `stop` is set or the
-    /// `--frames` limit is reached, then shuts down cleanly (disconnects clients, saves the
-    /// snapshot when `--save` was given, logs `dedicated: summary`) and returns the summary.
+    /// Runs the server at the fixed 60 Hz wall-clock pace until `stop` is set, the server's
+    /// own [`ShutdownRequest`] is triggered, the `--frames` limit is reached or the server is
+    /// already stopping, then shuts down cleanly (disconnects clients, saves the snapshot
+    /// when `--save` was given, logs `dedicated: summary`) and returns the summary.
+    /// Plan 100A/S3: a completed server returns the cached summary before entering the loop.
     pub fn run_paced(&mut self, stop: &AtomicBool) -> DedicatedSummary {
-        let frame = Duration::from_secs_f64(1.0 / f64::from(self.settings.tick_rate.max(1)));
-        let mut next = Instant::now();
-        while !stop.load(Ordering::Relaxed) && (self.frames == 0 || self.ticks < self.frames) {
-            let now = Instant::now();
-            if now < next {
-                let _z = gwe_profiler::tracy_zone!("server/wait");
-                std::thread::sleep(next - now);
-            }
-            self.tick_once();
-            gwe_profiler::frame_mark!();
-            next += frame;
-            let after = Instant::now();
-            if next < after {
-                // Fell behind (hitch/start): drop the lost ticks instead of bursting.
-                next = after;
+        if let Some(summary) = &self.finished {
+            return summary.clone();
+        }
+        if self.state == ServerState::Running {
+            let frame = Duration::from_secs_f64(1.0 / f64::from(self.settings.tick_rate.max(1)));
+            let mut next = Instant::now();
+            while self.state == ServerState::Running {
+                if stop.load(Ordering::Relaxed) {
+                    self.begin_stopping("stop flag set");
+                    break;
+                }
+                if self.shutdown.is_requested() {
+                    self.begin_stopping("shutdown requested");
+                    break;
+                }
+                if self.frames != 0 && self.ticks >= self.frames {
+                    self.begin_stopping("frame limit reached");
+                    break;
+                }
+                let now = Instant::now();
+                if now < next {
+                    let _z = gwe_profiler::tracy_zone!("server/wait");
+                    std::thread::sleep(next - now);
+                }
+                self.tick_once();
+                gwe_profiler::frame_mark!();
+                next += frame;
+                let after = Instant::now();
+                if next < after {
+                    // Fell behind (hitch/start): drop the lost ticks instead of bursting.
+                    next = after;
+                }
             }
         }
         self.finish()
+    }
+
+    /// Moves a running server into [`ServerState::Stopping`] once and reports the reason.
+    fn begin_stopping(&mut self, reason: &str) {
+        if self.state == ServerState::Running {
+            self.state = ServerState::Stopping;
+            emit(&format!(
+                "dedicated: stopping ({reason}) at tick {}",
+                self.ticks
+            ));
+        }
+    }
+
+    /// Plan 100A/S2a: periodic checkpoint to the `--save` slot while the server is running.
+    /// The scheduler caps the frequency to one attempt per `[server] save_interval_s`
+    /// measured from completion; a failed attempt backs off for a full interval and leaves
+    /// the previous slot file untouched. No checkpoint starts after `Stopping`/`Finished`.
+    fn maybe_checkpoint(&mut self) {
+        if self.state != ServerState::Running || self.shutdown.is_requested() {
+            return;
+        }
+        let Some(slot) = self.save.clone() else {
+            return;
+        };
+        if !self.checkpoint.due(Instant::now()) {
+            return;
+        }
+        let started = Instant::now();
+        let result = save::save_save(
+            &self.root,
+            &self.settings,
+            &self.level,
+            &self.identity,
+            &self.sim,
+            &self.session,
+            self.ticks,
+            &slot,
+            &self.unknown_sections,
+        );
+        let duration_ms = started.elapsed().as_secs_f64() * 1e3;
+        let completed = Instant::now();
+        match result {
+            Ok(info) => {
+                self.checkpoint
+                    .record_success(completed, info.tick, duration_ms);
+                emit(&format!(
+                    "dedicated: checkpoint slot='{}' path='{}' bytes={} sections={} [{}] tick={} players={} items={} | encode={:.2} ms write={:.2} ms total={:.2} ms",
+                    info.slot,
+                    info.path,
+                    info.bytes,
+                    info.sections.len(),
+                    info.sections.join(", "),
+                    info.tick,
+                    info.players,
+                    info.items,
+                    info.encode_ms,
+                    info.write_ms,
+                    duration_ms
+                ));
+            }
+            Err(error) => {
+                self.checkpoint
+                    .record_failure(completed, duration_ms, error.clone());
+                log::error!(
+                    "dedicated: periodic checkpoint slot '{}' failed: {error}",
+                    slot
+                );
+                println!("dedicated: periodic checkpoint slot '{slot}' failed: {error}");
+            }
+        }
     }
 
     /// Clean shutdown: stops the session (sends `Disconnect` to joined clients, logs the
@@ -539,9 +689,14 @@ impl DedicatedServer {
     /// `dedicated: summary`. Idempotent: a repeated call returns the same summary,
     /// including a refused `--save` (`save_failure`, plan 66 §8 C6). The process exit code
     /// is decided by the caller (`run_cli` returns an error for a refused mandatory save).
+    /// Plan 100A/S3: after the first call the server is in the terminal `Finished` state;
+    /// world, session and summary never change again.
     pub fn finish(&mut self) -> DedicatedSummary {
         if let Some(summary) = &self.finished {
             return summary.clone();
+        }
+        if self.state == ServerState::Running {
+            self.state = ServerState::Stopping;
         }
         if let Some(lua) = self.sim.lua() {
             let report = lua.api.pump_net();
@@ -595,6 +750,7 @@ impl DedicatedServer {
         }
         let summary = self.build_summary(clients_at_shutdown, save_written, save_failure);
         emit(&format_summary(&summary, &self.settings));
+        self.state = ServerState::Finished;
         self.finished = Some(summary.clone());
         summary
     }
@@ -643,12 +799,16 @@ impl DedicatedServer {
         let reconnect_stats = self.session.reconnect_stats();
         let player_stats = self.session.server_player_stats();
         let ticks = self.ticks.max(1);
+        let checkpoint = self.checkpoint.stats();
         let mut sorted_ticks = self.tick_ms.clone();
         sorted_ticks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let mut sorted_polls = self.poll_us.clone();
         sorted_polls.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         DedicatedSummary {
             ticks: self.ticks,
+            blocked_ticks: self.blocked_ticks,
+            checkpoints_written: checkpoint.written,
+            checkpoint_failures: checkpoint.failures,
             sim_tick: self.sim.tick,
             agents: self.sim.agent_count(),
             joins,

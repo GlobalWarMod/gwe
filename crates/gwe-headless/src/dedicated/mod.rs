@@ -24,16 +24,18 @@
 //! default) runs until Ctrl+C / SIGINT. Tests drive [`DedicatedServer::tick_once`] directly
 //! and read the same [`DedicatedSummary`] as the CLI.
 
+mod checkpoint;
 mod config;
 mod items;
 mod lan;
+mod lifecycle;
 mod save;
 mod server;
 mod signals;
 mod summary;
 #[cfg(test)]
 mod tests;
-
+pub use checkpoint::CheckpointStats;
 pub use config::{
     load_settings, resolve_config_path, CliOverrides, DedicatedOptions, LoadedSettings,
     ServerSettings, SimSettings, DEFAULT_AGENTS, DEFAULT_ALIFE_RATE, DEFAULT_ALIFE_SQUADS,
@@ -42,11 +44,12 @@ pub use config::{
     DEFAULT_LAN_BEACON, DEFAULT_LAN_PORT, DEFAULT_LUA_EVENTS, DEFAULT_LUA_TICK_INTERVAL,
     DEFAULT_NAV_ANGLE_STEEP, DEFAULT_NAV_BUDGET, DEFAULT_NAV_BUDGET_US, DEFAULT_NAV_FLOOR,
     DEFAULT_NEAR_FRACTION, DEFAULT_PLAN_BUDGET, DEFAULT_PLAN_BUDGET_US, DEFAULT_RECONNECT_GRACE_S,
-    DEFAULT_SEND_BUDGET_KBPS, DEFAULT_SERVER_NAME, DEFAULT_SNAPSHOT_HZ, MAX_CLIENTS_LIMIT,
-    MAX_RECONNECT_GRACE_S, TICK_HZ,
+    DEFAULT_SAVE_INTERVAL_S, DEFAULT_SEND_BUDGET_KBPS, DEFAULT_SERVER_NAME, DEFAULT_SNAPSHOT_HZ,
+    MAX_CLIENTS_LIMIT, MAX_RECONNECT_GRACE_S, MAX_SAVE_INTERVAL_S, TICK_HZ,
 };
 pub use items::{level_focus, load_level_items, spawn_feet, DedicatedItems};
 pub use lan::run_lan_discover;
+pub use lifecycle::{ServerState, ShutdownRequest};
 pub use save::{
     decode_meta, encode_meta, load_save, save_fingerprint, save_save, validate_meta,
     validate_save_slot, validate_sections, DedicatedMeta, LoadedSave, LoadedSaveInfo,
@@ -55,6 +58,7 @@ pub use save::{
 };
 pub use server::DedicatedServer;
 pub use signals::{
-    install_signal_handler, request_stop, reset_stop_flag, run_cli, stop_flag,
+    install_signal_handler, request_stop, reset_stop_flag, run_cli, signal_handler_installed,
+    stop_flag,
 };
 pub use summary::{format_summary, DedicatedSummary, SaveFailure};

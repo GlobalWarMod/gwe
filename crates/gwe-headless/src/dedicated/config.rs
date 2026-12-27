@@ -29,6 +29,11 @@ pub const DEFAULT_IDLE_RATE_DIVISOR: u32 = replication::DEFAULT_IDLE_RATE_DIVISO
 pub const DEFAULT_RECONNECT_GRACE_S: u32 = reconnect::DEFAULT_RECONNECT_GRACE_S;
 /// Maximum accepted reconnect grace window in seconds (wave 23C).
 pub const MAX_RECONNECT_GRACE_S: u32 = reconnect::MAX_RECONNECT_GRACE_S;
+/// Default periodic checkpoint interval in seconds (`[server] save_interval_s`, plan 100A).
+/// `0` disables periodic checkpoints; an initial rollback of at most 60 s is the target.
+pub const DEFAULT_SAVE_INTERVAL_S: u32 = 60;
+/// Maximum accepted periodic checkpoint interval in seconds.
+pub const MAX_SAVE_INTERVAL_S: u32 = 3_600;
 /// Default LAN beacon switch (`[server] lan_beacon`): off unless the server opts in (wave 23C).
 pub const DEFAULT_LAN_BEACON: bool = false;
 /// Default LAN beacon/discovery UDP port (`[server] lan_port`, wave 23C).
@@ -93,6 +98,9 @@ pub struct ServerSettings {
     pub idle_rate_divisor: u32,
     /// Reconnect grace window in seconds (`0` = no session holding; wave 23C).
     pub reconnect_grace_s: u32,
+    /// Periodic checkpoint interval in seconds (`0` = off, default 60; plan 100A). A
+    /// checkpoint writes the `--save` slot while the server runs; without `--save` it is off.
+    pub save_interval_s: u32,
     /// LAN discovery beacon enabled (`[server] lan_beacon`, default off; wave 23C).
     pub lan_beacon: bool,
     /// LAN discovery beacon UDP port (`[server] lan_port`, wave 23C).
@@ -115,6 +123,7 @@ impl Default for ServerSettings {
             far_rate_divisor: DEFAULT_FAR_RATE_DIVISOR,
             idle_rate_divisor: DEFAULT_IDLE_RATE_DIVISOR,
             reconnect_grace_s: DEFAULT_RECONNECT_GRACE_S,
+            save_interval_s: DEFAULT_SAVE_INTERVAL_S,
             lan_beacon: DEFAULT_LAN_BEACON,
             lan_port: DEFAULT_LAN_PORT,
         }
@@ -374,6 +383,18 @@ fn parse_reconnect_grace_s(value: &str) -> Result<u32, String> {
     Ok(seconds)
 }
 
+fn parse_save_interval_s(value: &str) -> Result<u32, String> {
+    let seconds: u32 = value
+        .parse()
+        .map_err(|_| format!("[server] save_interval_s: '{value}' is not a number"))?;
+    if seconds > MAX_SAVE_INTERVAL_S {
+        return Err(format!(
+            "[server] save_interval_s: {seconds} out of range 0..={MAX_SAVE_INTERVAL_S}"
+        ));
+    }
+    Ok(seconds)
+}
+
 fn parse_lan_beacon(value: &str) -> Result<bool, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
@@ -430,6 +451,9 @@ fn apply_ltx_text(settings: &mut ServerSettings, text: &str) -> Result<Vec<Strin
             }
             "reconnect_grace_s" => {
                 settings.reconnect_grace_s = parse_reconnect_grace_s(value)?
+            }
+            "save_interval_s" => {
+                settings.save_interval_s = parse_save_interval_s(value)?
             }
             "lan_beacon" => settings.lan_beacon = parse_lan_beacon(value)?,
             "lan_port" => settings.lan_port = parse_lan_port(value)?,

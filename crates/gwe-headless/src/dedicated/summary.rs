@@ -16,6 +16,12 @@ pub struct SaveFailure {
 pub struct DedicatedSummary {
     /// Server ticks executed.
     pub ticks: u64,
+    /// Plan 100A/S3: tick attempts blocked after stopping/finish (the world stays unchanged).
+    pub blocked_ticks: u64,
+    /// Plan 100A/S2a: periodic checkpoints written while running.
+    pub checkpoints_written: u64,
+    /// Plan 100A/S2a: failed periodic checkpoint attempts.
+    pub checkpoint_failures: u64,
     /// `WorldSim` tick counter at shutdown.
     pub sim_tick: u64,
     /// Simulated agents.
@@ -140,8 +146,9 @@ pub fn format_summary(summary: &DedicatedSummary, settings: &ServerSettings) -> 
         (None, None) => String::new(),
     };
     format!(
-        "dedicated: summary ticks={} sim_tick={} agents={} elapsed={:.2}s | peers joins={} leaves={} rejects={} clients_at_stop={} (max {}) | intents recv={} accepted={} rejected={} [fire={} reload={} interact={} use={} pickup={}] dmg={:.1} kills={} | events tx={} in {} packet(s) | replication snapshots={} full={} spawns={} despawns={} dropped={} coalesced={} rate_skipped={} eps_skipped={} | players ticks={} avg={:.1} us/tick | lua rpc={} events={} | reconnect grace={}s resumed={} expired={} | lan_beacon {} port={} beacon_tx={} B({}) | tick avg={:.3} ms p95={:.3} ms max={:.3} ms | poll avg={:.1} us p95={:.1} us | udp tx={} pkt / {} B ({:.1} KB/s) rx={} pkt / {} B ({:.1} KB/s) retransmits={} drops={} rtt={:.1} ms | name='{}' level='{}' port={}{}",
+        "dedicated: summary ticks={} blocked={} sim_tick={} agents={} elapsed={:.2}s | peers joins={} leaves={} rejects={} clients_at_stop={} (max {}) | intents recv={} accepted={} rejected={} [fire={} reload={} interact={} use={} pickup={}] dmg={:.1} kills={} | events tx={} in {} packet(s) | replication snapshots={} full={} spawns={} despawns={} dropped={} coalesced={} rate_skipped={} eps_skipped={} | players ticks={} avg={:.1} us/tick | lua rpc={} events={} | reconnect grace={}s resumed={} expired={} | checkpoints={} failed={} | lan_beacon {} port={} beacon_tx={} B({}) | tick avg={:.3} ms p95={:.3} ms max={:.3} ms | poll avg={:.1} us p95={:.1} us | udp tx={} pkt / {} B ({:.1} KB/s) rx={} pkt / {} B ({:.1} KB/s) retransmits={} drops={} rtt={:.1} ms | name='{}' level='{}' port={}{}",
         summary.ticks,
+        summary.blocked_ticks,
         summary.sim_tick,
         summary.agents,
         elapsed,
@@ -177,6 +184,8 @@ pub fn format_summary(summary: &DedicatedSummary, settings: &ServerSettings) -> 
         summary.reconnect_grace_s,
         summary.reconnect_resumed,
         summary.reconnect_expired,
+        summary.checkpoints_written,
+        summary.checkpoint_failures,
         if summary.lan_beacon { "on" } else { "off" },
         summary.lan_port,
         summary.beacon_bytes,

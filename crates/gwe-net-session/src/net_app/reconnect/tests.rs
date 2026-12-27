@@ -2314,3 +2314,276 @@ fn held_peer_control_is_disabled_in_the_reserve_and_neutral_after_the_resume() {
     alice2.shutdown();
     host.shutdown();
 }
+
+// ---- plan 100A: client resume request, token-safe logs and capped reserve restore ----
+
+mod capture_log {
+    use std::sync::{Mutex, Once, OnceLock};
+
+    pub struct CaptureLogger;
+
+    static LOGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    static INIT: Once = Once::new();
+
+    impl log::Log for CaptureLogger {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Trace
+        }
+
+        fn log(&self, record: &log::Record) {
+            if !self.enabled(record.metadata()) {
+                return;
+            }
+            if let Some(logs) = LOGS.get() {
+                if let Ok(mut guard) = logs.lock() {
+                    guard.push(format!("{}", record.args()));
+                }
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    pub fn init() {
+        INIT.call_once(|| {
+            let _ = LOGS.get_or_init(|| Mutex::new(Vec::new()));
+            let _ = log::set_boxed_logger(Box::new(CaptureLogger));
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+    }
+
+    pub fn lines() -> Vec<String> {
+        LOGS.get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[test]
+fn client_resumable_constructor_requests_a_session_token_before_first_exchange() {
+    let (mut host, identity) = connect_host(Duration::from_secs(5));
+    let addr = loopback_addr(&host);
+    // This is the constructor used by the application client path.
+    let mut client =
+        NetSession::client_resumable(&addr, "Resumer", identity.clone()).expect("resumable client");
+    assert!(
+        client.session_resume_enabled(),
+        "working-path client must agree on resume before the first exchange"
+    );
+    let joined = pump_host_client(&mut host, &mut client, |host, client| {
+        host.joined_count() == 1 && client.is_connected() && client.session_token().is_some()
+    });
+    assert!(joined, "resumable client must receive a session token");
+    assert_eq!(host.reconnect_stats().tokens_issued, 1);
+    let peer = client.assigned_peer().expect("assigned peer");
+    assert_eq!(host.peer_session_token(peer), client.session_token());
+    client.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn resume_success_and_rejection_logs_never_contain_the_token() {
+    capture_log::init();
+    let (mut host, identity) = connect_host(Duration::from_secs(5));
+    let addr = loopback_addr(&host);
+    let mut alice = NetSession::client_resumable(&addr, "LeakProbe", identity.clone())
+        .expect("resumable client");
+    let joined = pump_host_client(&mut host, &mut alice, |host, client| {
+        host.joined_count() == 1 && client.is_connected() && client.session_token().is_some()
+    });
+    assert!(joined);
+    let token = alice.session_token().expect("session token");
+    assert_ne!(token, 0);
+
+    // Successful return inside the grace window.
+    alice.shutdown();
+    assert!(pump_host_client(&mut host, &mut alice, |host, _| {
+        host.joined_count() == 0 && host.reconnect_stats().active_grace == 1
+    }));
+    let mut alice2 = NetSession::client(&addr, "LeakProbe", identity.clone()).expect("alice2");
+    alice2.resume_with_token(token);
+    let resumed = pump_host_client(&mut host, &mut alice2, |host, client| {
+        host.joined_count() == 1
+            && host.reconnect_stats().resumed == 1
+            && client.is_connected()
+            && client.session_token().is_some()
+    });
+    assert!(resumed, "token must resume the held session");
+
+    // Rejection: the same active token is presented by another client.
+    let mut impostor =
+        NetSession::client(&addr, "LeakImpostor", identity.clone()).expect("impostor");
+    impostor.resume_with_token(token);
+    let rejected = pump_host_client(&mut host, &mut impostor, |_, client| {
+        client.fatal().is_some()
+    });
+    assert!(rejected, "active token replay must be rejected");
+
+    // Unknown token: fresh join with a new token issued.
+    let unknown = token
+        .wrapping_mul(3)
+        .wrapping_add(0x9e37_79b9_7f4a_7c15)
+        .max(1);
+    assert_ne!(unknown, token);
+    let mut stranger =
+        NetSession::client(&addr, "LeakStranger", identity.clone()).expect("stranger");
+    stranger.resume_with_token(unknown);
+    let fresh_join = pump_host_client(&mut host, &mut stranger, |_, client| {
+        client.is_connected() && client.session_token().is_some()
+    });
+    assert!(fresh_join, "unknown token must fall back to a fresh join");
+
+    let forms = |value: u64| -> Vec<String> {
+        vec![
+            format!("{value:#018x}"),
+            format!("{value:#x}"),
+            format!("{value:#X}"),
+            format!("{value:016x}"),
+            format!("{value}"),
+        ]
+    };
+    if let Some(fatal) = impostor.fatal() {
+        for form in forms(token) {
+            assert!(
+                !fatal.contains(&form),
+                "rejection error leaked the token ({form}): {fatal}"
+            );
+        }
+    }
+    let lines = capture_log::lines();
+    for (label, value) in [("resumed token", token), ("unknown token", unknown)] {
+        for form in forms(value) {
+            assert!(
+                !lines.iter().any(|line| line.contains(&form)),
+                "captured log leaked {label} ({form})"
+            );
+        }
+    }
+    alice2.shutdown();
+    impostor.shutdown();
+    stranger.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn restored_reserves_obey_max_clients_and_refuse_an_oversized_save() {
+    use super::super::server_save::{
+        DecodedServerSections, SavedAuthority, SavedItems, SavedPeer, SavedPeerActions,
+        SavedPlayers, SavedSession,
+    };
+
+    let identity = test_identity("factory");
+    let mut players = SavedPlayers::default();
+    let mut grace = Vec::new();
+    let mut authority_peers = Vec::new();
+    for index in 0..16u16 {
+        let peer = PeerId::new(index + 1);
+        let position = [f32::from(index) * 2.0 - 15.0, 0.05, 0.0];
+        players.peers.push(SavedPeer {
+            peer,
+            state: peer_state(peer, position),
+            last_accepted_seq: None,
+            last_applied_seq: 0,
+            commands_applied: 0,
+            queue: Vec::new(),
+        });
+        grace.push(SavedGraceEntry {
+            token: 0x1000 + u64::from(index),
+            name: format!("Saved{index}"),
+            peer,
+            remaining_ms: 5_000,
+        });
+        authority_peers.push(SavedPeerActions {
+            peer,
+            joined: true,
+            alive: true,
+            armed: true,
+            ammo: 30,
+            reload_until_ms: 0,
+            last_fire_ms: None,
+            last_seq: None,
+            tokens: 10.0,
+            last_token_ms: 0,
+        });
+    }
+    let decoded = DecodedServerSections {
+        session: SavedSession { players, grace },
+        items: SavedItems::default(),
+        authority: SavedAuthority {
+            now_ms: 0,
+            peers: authority_peers,
+        },
+    };
+
+    // 16 -> 2: the restore is refused before any state changes.
+    let mut small = NetSession::host(0, 2, "Small", identity.clone()).expect("small host");
+    small.set_reconnect_grace(Duration::from_secs(5));
+    small
+        .install_server_players(flat_server_players())
+        .expect("small players");
+    let err = small
+        .apply_server_sections(decoded.clone())
+        .expect_err("restoring 16 reserves into 2 slots must be refused");
+    assert!(err.contains("16 resumable session"), "{err}");
+    assert!(err.contains("max_clients=2"), "{err}");
+    assert_eq!(small.reconnect_stats().active_grace, 0);
+    assert_eq!(small.joined_count(), 0);
+    assert!(
+        small
+            .server_players()
+            .unwrap()
+            .state_of(PeerId::new(1))
+            .is_none(),
+        "a refused restore must not touch any player state"
+    );
+    let slots = small.slot_availability();
+    assert_eq!((slots.max_clients, slots.joined, slots.reserved, slots.available), (2, 0, 0, 2));
+
+    // 16 -> 16: all reserves fit the limit; the full reserve table refuses fresh joins but
+    // one of the saved sessions can still resume into its restored state.
+    let mut full = NetSession::host(0, 16, "Full", identity.clone()).expect("full host");
+    full.set_reconnect_grace(Duration::from_secs(5));
+    full.install_server_players(flat_server_players())
+        .expect("full players");
+    let applied = full
+        .apply_server_sections(decoded)
+        .expect("16 reserves fit 16 slots");
+    assert_eq!((applied.peers, applied.held, applied.dropped), (16, 16, 0));
+    let slots = full.slot_availability();
+    assert_eq!(
+        (slots.max_clients, slots.joined, slots.reserved, slots.available),
+        (16, 0, 16, 0)
+    );
+    let restored = full
+        .server_players()
+        .unwrap()
+        .state_of(PeerId::new(1))
+        .expect("saved peer restored");
+    assert_eq!(restored.position, [-15.0, 0.05, 0.0]);
+    let addr = loopback_addr(&full);
+    let mut fresh = NetSession::client(&addr, "Fresh", identity.clone()).expect("fresh client");
+    let refused = pump_host_client(&mut full, &mut fresh, |_, client| client.fatal().is_some());
+    assert!(refused, "a full reserve table must refuse a fresh join");
+    assert!(
+        fresh
+            .fatal()
+            .is_some_and(|fatal| fatal.contains("server full")),
+        "{:?}",
+        fresh.fatal()
+    );
+
+    let mut saved = NetSession::client(&addr, "Saved0", identity.clone()).expect("saved client");
+    saved.resume_with_token(0x1000);
+    let resumed = pump_host_client(&mut full, &mut saved, |host, client| {
+        host.joined_count() == 1
+            && host.reconnect_stats().resumed == 1
+            && client.is_connected()
+            && client.resumed_from_peer().is_some()
+    });
+    assert!(resumed, "a saved reserve must remain resumable within the limit");
+    assert_eq!(full.reconnect_stats().active_grace, 15);
+    fresh.shutdown();
+    saved.shutdown();
+    full.shutdown();
+}

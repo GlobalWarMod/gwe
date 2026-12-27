@@ -528,7 +528,7 @@ impl NetSession {
         let authority_peers = decoded.authority.peers.len();
         let items = decoded.items.items.len();
         // 1) held reconnect sessions first (pure state change of the reconnect table).
-        let held = self.host_restore_grace_sessions(decoded.session.grace, now);
+        let held = self.host_restore_grace_sessions(decoded.session.grace, now)?;
         // 2) player simulation (controllers restored to the saved authoritative states).
         if let Some(server) = self.server_players.as_mut() {
             server.restore_state(&decoded.session.players)?;
