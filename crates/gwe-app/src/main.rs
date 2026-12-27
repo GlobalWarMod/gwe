@@ -5679,6 +5679,11 @@ fn run_windowed(
                             }
                         }
                     }
+                    // Keep the same immutable version for every consumer of this frame.
+                    let frame_world = st.world_views.reader().pin(st.world_views.epoch());
+                    if let Some(at) = frame_world.as_ref().and_then(|v| v.captured_at()) {
+                        gwe_profiler::plot("world_view/age_at_pin_ms", at.elapsed().as_secs_f64() * 1000.0);
+                    }
                     let camera_zone = gwe_profiler::zone!("frame/camera");
                     // 2) camera views.
                     // Wave 20B animation clock: cloud / water scroll, rain
@@ -5756,7 +5761,6 @@ fn run_windowed(
                         let WindowedState {
                             cutaway,
                             renderer,
-                            world_views,
                             sim,
                             npcs,
                             player,
@@ -5770,7 +5774,7 @@ fn run_windowed(
                         cutaway.frame(
                             renderer,
                             &cvars_for_handler,
-                            sim.as_ref().map(|_| world_views.published()),
+                            frame_world.as_deref(),
                             sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
                             npcs.as_ref(),
                             player.as_ref(),
@@ -5800,8 +5804,10 @@ fn run_windowed(
                         if st.sim_view.is_some() {
                             // Plan 62 §4 T2: the tramplers read the published
                             // world version (epoch / tick / seq), not the live sim.
-                            for agent in st.world_views.published().agents() {
-                                d.add_actor_trampler(agent.pair.curr.position.to_array(), cam);
+                            if let Some(view) = frame_world.as_deref() {
+                                for agent in view.agents() {
+                                    d.add_actor_trampler(agent.pair.curr.position.to_array(), cam);
+                                }
                             }
                         } else if let Some(sys) = st.npcs.as_ref() {
                             for p in sys.actor_positions() {
@@ -5822,11 +5828,11 @@ fn run_windowed(
                             .as_ref()
                             .map(|session| session.remote_actors(session.session_ms()))
                             .unwrap_or_default();
-                        if let (Some(sv), Some(_)) = (st.sim_view.as_mut(), st.sim.as_ref()) {
+                        if let (Some(sv), Some(view)) = (st.sim_view.as_mut(), frame_world.as_deref()) {
                             let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
                             match sv.update_with_remote(
                                 sdt,
-                                Some(st.world_views.published()),
+                                Some(view),
                                 &remote_actors,
                                 cull,
                                 &mut st.renderer,

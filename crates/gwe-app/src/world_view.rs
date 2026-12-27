@@ -11,8 +11,8 @@
 //!   snapshots (plan 57 L2/T1) the readers consume.
 //! * Readers of this store only touch a published [`WorldView`].
 //!   A version is never modified after publication: the next one is
-//!   written into the free buffer of the two-slot store.
-//! * A slow consumer may hold a published version ([`WorldViewStore::hold`]):
+//!   written into a free buffer of the bounded store.
+//! * A slow consumer may pin a published version ([`WorldViewReader::pin`]):
 //!   its buffer stays untouched. A publication that finds no free slot is
 //!   skipped (`skipped()`), and the next accepted publication starts a new
 //!   history (`WorldHeader::discontinuity`).
@@ -28,6 +28,8 @@
 #![allow(dead_code)] // the reader side is wired incrementally (plan 62 §4 T2)
 
 use gwe_headless::sim::{AgentSnapshotPair, WorldSim};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Read-only view of one simulation agent at one published world version.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -78,6 +80,7 @@ pub struct WorldHeader {
 #[derive(Clone, Debug, Default)]
 pub struct WorldView {
     header: WorldHeader,
+    captured_at: Option<Instant>,
     agents: Vec<AgentView>,
 }
 
@@ -86,6 +89,11 @@ impl WorldView {
     /// version.
     pub fn header(&self) -> WorldHeader {
         self.header
+    }
+
+    /// Owner-side timestamp taken before copying a completed tick.
+    pub fn captured_at(&self) -> Option<Instant> {
+        self.captured_at
     }
 
     /// Number of present agents. Iterate with agents() because slots can be sparse.
@@ -115,25 +123,38 @@ impl WorldView {
     }
 }
 
-/// Two-slot publication store of the world versions (plan 62 §4 T2).
-///
-/// Slot policy: one slot holds the published version, the other is the free
-/// buffer the next publication is written into; the swap is one index update,
-/// so a reader holding the previous version always sees a complete one. While
-/// a slow reader holds the published version (`hold`), there is no free slot
-/// and publications are skipped and counted (`skipped()`); the next accepted
-/// publication after `release` starts a new history.
-#[derive(Clone, Debug)]
+/// The lock protects only the published pointer. Readers can keep a version
+/// across threads without holding a lock during rendering or interpolation.
+#[derive(Clone, Debug, Default)]
+pub struct WorldViewReader(Arc<Mutex<Option<Arc<WorldView>>>>);
+
+impl WorldViewReader {
+    /// An epoch fence prevents an old request from consuming the new world.
+    pub fn pin(&self, epoch: u64) -> Option<Arc<WorldView>> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|v| v.header.epoch == epoch)
+            .cloned()
+    }
+}
+
+/// Single writer. Two buffers suffice in the synchronous path. A third
+/// buffer permits continued publication while an older version is pinned.
+/// No agent buffer is allocated when all three slots are occupied.
+#[derive(Debug)]
 pub struct WorldViewStore {
-    slots: [WorldView; 2],
-    /// Index of the published slot (`1 - published` is the free buffer).
-    published: usize,
+    slots: [Arc<WorldView>; 3],
+    published: Option<usize>,
+    previous: Option<usize>,
+    empty: WorldView,
+    reader: WorldViewReader,
     epoch: u64,
     seq: u64,
     last_tick: Option<u64>,
     // Kept by source slot. None means the slot was absent last publication.
     history: Vec<Option<((u32, u32), u32)>>,
-    held: bool,
     skipped: u64,
     /// The next accepted publication starts a new history (a publication was
     /// skipped or the epoch changed).
@@ -143,19 +164,29 @@ pub struct WorldViewStore {
 impl WorldViewStore {
     /// Creates a store for world `epoch` (start with `1`).
     pub fn new(epoch: u64) -> Self {
-        let mut store = Self {
-            slots: [WorldView::default(), WorldView::default()],
-            published: 0,
+        Self {
+            slots: std::array::from_fn(|_| Arc::new(WorldView::default())),
+            published: None,
+            previous: None,
+            empty: WorldView {
+                header: WorldHeader {
+                    epoch,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            reader: WorldViewReader::default(),
             epoch,
             seq: 0,
             last_tick: None,
             history: Vec::new(),
-            held: false,
             skipped: 0,
             history_break: true,
-        };
-        store.slots[0].header.epoch = epoch;
-        store
+        }
+    }
+
+    pub fn reader(&self) -> WorldViewReader {
+        self.reader.clone()
     }
 
     /// Current world epoch of the store.
@@ -175,53 +206,30 @@ impl WorldViewStore {
 
     /// The published (current) version.
     pub fn published(&self) -> &WorldView {
-        &self.slots[self.published]
+        self.published
+            .map_or(&self.empty, |i| self.slots[i].as_ref())
     }
 
-    /// The other slot: the previously published version, or the free buffer
-    /// after a publication. Never the slot being written.
     pub fn previous(&self) -> &WorldView {
-        &self.slots[1 - self.published]
+        self.previous
+            .map_or(&self.empty, |i| self.slots[i].as_ref())
     }
 
-    /// `true` while a slow reader holds the published version.
-    pub fn is_held(&self) -> bool {
-        self.held
-    }
-
-    /// A slow reader starts reading the currently published version: its
-    /// buffer must stay untouched until [`Self::release`].
-    pub fn hold(&mut self) {
-        self.held = true;
-    }
-
-    /// The slow reader finished: the next publication has a free slot again and
-    /// starts a new history (every held version is at the old tick).
-    pub fn release(&mut self) {
-        if self.held {
-            self.held = false;
-            self.history_break = true;
-        }
-        self.last_tick = None;
-    }
-
-    /// Starts a new world epoch (the world-change barrier, a map load, a save
-    /// load): both versions are invalidated, the next publication is the first
-    /// of the new history.
+    /// Revoke the old publication. Outstanding pins remain valid until
+    /// released. Even with all slots pinned, readers see no stale agents.
     pub fn begin_epoch(&mut self, epoch: u64) {
+        *self.reader.0.lock().unwrap() = None;
         self.epoch = epoch;
         self.last_tick = None;
         self.history.clear();
         self.history_break = true;
-        for slot in &mut self.slots {
-            slot.agents.clear();
-            slot.header = WorldHeader {
-                epoch,
-                seq: self.seq,
-                ..WorldHeader::default()
-            };
-        }
-        self.published = 0;
+        self.empty.header = WorldHeader {
+            epoch,
+            seq: self.seq,
+            ..Default::default()
+        };
+        self.previous = None;
+        self.published = None;
     }
 
     /// Publishes the version at `tick` with interpolation factor `alpha`, built
@@ -249,10 +257,20 @@ impl WorldViewStore {
     where
         F: FnMut(usize) -> Option<AgentView>,
     {
-        if self.held {
+        let current = self.published;
+        let free = self.slots.iter_mut().enumerate().find_map(|(i, slot)| {
+            if Some(i) == current {
+                return None;
+            }
+            Arc::get_mut(slot).map(|view| (i, view))
+        });
+        let Some((next, slot)) = free else {
             self.skipped += 1;
-            return &self.slots[self.published];
-        }
+            self.history_break = true;
+            gwe_profiler::plot("world_view/skipped_total", self.skipped as f64);
+            return self.published();
+        };
+        slot.captured_at = Some(Instant::now());
         let alpha = if alpha.is_finite() {
             alpha.clamp(0.0, 1.0)
         } else {
@@ -269,10 +287,8 @@ impl WorldViewStore {
         let epoch = self.epoch;
         self.last_tick = Some(tick);
 
-        let next = 1 - self.published;
         let history_grows = self.history.capacity() < count;
         self.history.resize(count, None);
-        let slot = &mut self.slots[next];
         slot.agents.clear();
         let agents_grow = slot.agents.capacity() < count;
         slot.agents.reserve(count);
@@ -308,8 +324,9 @@ impl WorldViewStore {
             slots: count,
             discontinuity,
         };
-        self.published = next;
-        &self.slots[self.published]
+        self.previous = self.published.replace(next);
+        *self.reader.0.lock().unwrap() = Some(self.slots[next].clone());
+        self.published()
     }
 
     /// Gather all local NPC animation and visibility inputs after the tick.
@@ -492,8 +509,10 @@ mod tests {
             timings.sort_by(f64::total_cmp);
             println!(
                 "MT5 publish agents={agents} bytes={} p50_ms={:.4} p95_ms={:.4}",
-                std::mem::size_of_val(store.published().agents()) + std::mem::size_of::<WorldHeader>(),
-                timings[10], timings[20]
+                std::mem::size_of_val(store.published().agents())
+                    + std::mem::size_of::<WorldHeader>(),
+                timings[10],
+                timings[20]
             );
         }
     }
@@ -554,7 +573,10 @@ mod tests {
         });
         assert!(!view.header().discontinuity);
         assert!(!view.agent(0).unwrap().history_reset);
-        assert!(view.agent(1).unwrap().history_reset, "teleport resets history");
+        assert!(
+            view.agent(1).unwrap().history_reset,
+            "teleport resets history"
+        );
         assert_eq!(view.agent(1).unwrap().pair.epoch, 1);
         // F9 / snapshot restore: the pair is two identical snapshots and the
         // epoch is bumped again.
@@ -574,35 +596,99 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_reader_holds_the_published_version_and_skips_publications() {
+    fn slow_readers_pin_real_buffers_and_only_skip_when_all_slots_are_busy() {
         let mut store = WorldViewStore::new(1);
-        store.publish(40, 0.0, 1, |_| Some(agent_view(39, 40, 0.0, 0)));
-        let held_header = store.published().header();
-        let held_center = store.published().agent_position(0);
-        store.hold();
-        assert!(store.is_held());
-        // The world keeps ticking: the publication has no free slot and is
-        // skipped, the held version stays exactly as it was.
+        let reader = store.reader();
+        assert!(reader.pin(1).is_none());
+        let mut pins = Vec::new();
+        for tick in 38..=40 {
+            store.publish(tick, 0.0, 1, |_| {
+                Some(agent_view(tick - 1, tick, tick as f32, 0))
+            });
+            pins.push(reader.pin(1).unwrap());
+        }
+        let held = pins[2].clone();
         for tick in 41..=44 {
-            let view = store.publish(tick, 0.5, 1, |_| Some(agent_view(tick - 1, tick, 9.0, 0)));
-            assert_eq!(view.header(), held_header, "held version was modified");
-            assert_eq!(view.agent_position(0), held_center);
+            let view = store.publish(tick, 0.5, 1, |_| panic!("no spare slot"));
+            assert_eq!(view.header(), held.header());
+            assert_eq!(view.agent_position(0), held.agent_position(0));
         }
         assert_eq!(store.skipped(), 4);
-        assert_eq!(store.seq(), 1);
-        // Release: the next publication starts a new history at its tick.
-        store.release();
-        assert!(!store.is_held());
+        assert_eq!(store.seq(), 3);
+        let original = pins.remove(0);
+        let data = original.agents.as_ptr();
+        drop(original);
         let view = store.publish(45, 0.25, 1, |_| Some(agent_view(44, 45, 5.0, 0)));
+        assert_eq!(view.agents.as_ptr(), data);
         assert_eq!(view.header().tick, 45);
-        assert_eq!(view.header().seq, 2);
-        assert!(view.header().discontinuity, "a new history after a skip");
-        assert_eq!(view.agent_position(0), Some([5.0, 0.0, 0.0]));
+        assert_eq!(view.header().seq, 4);
+        assert!(view.header().discontinuity);
         assert!(view.agent(0).unwrap().history_reset);
-        // And the history continues from there.
+        assert_eq!(pins[0].agent_position(0), Some([39.0, 0.0, 0.0]));
+        drop(pins);
         let view = store.publish(46, 0.5, 1, |_| Some(agent_view(45, 46, 6.0, 0)));
         assert!(!view.header().discontinuity);
         assert_eq!(store.skipped(), 4);
+        assert_eq!(held.agent_position(0), Some([40.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn epoch_switch_with_three_busy_slots_cannot_expose_an_old_actor() {
+        let mut store = WorldViewStore::new(1);
+        let reader = store.reader();
+        let mut pins = Vec::new();
+        for tick in 1..=3 {
+            store.publish(tick, 0.25, 1, |_| Some(agent_view(tick - 1, tick, 2., 0)));
+            pins.push(reader.pin(1).unwrap());
+        }
+        store.begin_epoch(2);
+        let blank = store.publish(1, 0.5, 1, |_| panic!("reader still busy"));
+        assert_eq!(blank.header().epoch, 2);
+        assert_eq!(blank.agent_count(), 0);
+        assert!(reader.pin(1).is_none());
+        assert!(reader.pin(2).is_none());
+        drop(pins.pop());
+        store.publish(2, 0.5, 1, |_| Some(agent_view(1, 2, 3., 1)));
+        assert!(reader.pin(1).is_none());
+        let new = reader.pin(2).unwrap();
+        assert_eq!(new.header().seq, 4);
+        assert!(new.agent(0).unwrap().history_reset);
+        assert_eq!(pins[0].agent_position(0), Some([2., 0., 0.]));
+        assert_eq!(new.agent_position(0), Some([3., 0., 0.]));
+    }
+
+    #[test]
+    fn a_consumer_can_pin_during_extraction_without_observing_a_partial_version() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let mut store = WorldViewStore::new(7);
+        let reader = store.reader();
+        store.publish(10, 0.0, 32, |_| Some(agent_view(9, 10, 1., 0)));
+        let (start, go) = mpsc::channel();
+        let (done, ready) = mpsc::channel();
+        let slow_reader = thread::spawn(move || {
+            go.recv_timeout(Duration::from_secs(5)).unwrap();
+            let held = reader.pin(7).unwrap();
+            done.send(()).unwrap();
+            held
+        });
+        store.publish(11, 0.5, 32, |i| {
+            if i == 16 {
+                start.send(()).unwrap();
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Some(agent_view(10, 11, 2., 0))
+        });
+        let old = slow_reader.join().unwrap();
+        for tick in 12..100 {
+            store.publish(tick, 0.5, 32, |_| Some(agent_view(tick - 1, tick, 3., 0)));
+        }
+        assert_eq!(store.skipped(), 0);
+        assert_eq!(store.published().header().tick, 99);
+        assert_eq!(old.header().tick, 10);
+        assert_eq!(old.agent_count(), 32);
+        assert!(old.agents().iter().all(|a| a.pair.curr.tick == 10));
+        assert!(old.captured_at() <= store.published().captured_at());
     }
 
     #[test]
@@ -618,7 +704,10 @@ mod tests {
         let view = store.publish(1, 0.0, 1, |_| Some(agent_view(0, 1, 2.0, 0)));
         assert_eq!(view.header().epoch, 2);
         assert_eq!(view.header().seq, 3, "sequence numbers stay monotonic");
-        assert!(view.header().discontinuity, "the new epoch starts a history");
+        assert!(
+            view.header().discontinuity,
+            "the new epoch starts a history"
+        );
         assert_eq!(view.agent_count(), 1);
         // Timers of the old epoch do not leak into the new one.
         let view = store.publish(2, 0.5, 1, |_| Some(agent_view(1, 2, 3.0, 0)));
