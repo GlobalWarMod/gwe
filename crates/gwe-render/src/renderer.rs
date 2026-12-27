@@ -5542,7 +5542,7 @@ impl Renderer {
         &mut self,
         instances: &[SkinnedInstance<'_>],
     ) -> Result<(), RhiError> {
-        self.set_skinned_population(instances,&[])
+        self.set_skinned_population(instances, &[])
     }
 
     /// Configure before uploading the crowd. Existing LOD resources are immutable.
@@ -10068,14 +10068,12 @@ impl Renderer {
                         if let Some(sbg) = shadow_bg {
                             pe.set_bind_group(2, sbg, &[]);
                         }
-                        pe.set_bind_group(1, bg1, &[]);
                         // One draw per nonempty LOD.
                         for d in draws {
                             pe.draw_indexed(d.indices.clone(), 0, d.instances.clone());
                         }
                     }
                 }
-            }
             }
         }
         // HUD-skinned layers (weapon viewmodel / player body): Primary view
