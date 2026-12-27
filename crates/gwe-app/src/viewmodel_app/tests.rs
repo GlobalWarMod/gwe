@@ -208,14 +208,6 @@ fn real_hud_model_aim_centres_scope_bone() {
         ndc.length() <= NDC_EPS,
         "model * bind_global projection = {ndc:?}"
     );
-    // Add a distinct laser bone to the fixture and keep the selected sight.
-    app.model.bones.push("dot", Mat4::from_translation(Vec3::new(0.10, 0.02, 0.03)));
-    app.laser = Some(super::laser::LaserState::new(LaserConfig::dot("test")));
-    app.aim_cache.invalidate();
-    let (with_laser, applied_with_laser) = app.solve_aim(&hud_cam, item_root, 1.0);
-    assert_eq!(with_laser.status, AimStatus::Solved);
-    assert!(applied.abs_diff_eq(applied_with_laser, NDC_EPS));
-
     // The viewmodel crate's own re-evaluation agrees.
     let rig = ViewModelRig::new(item_root);
     let mount = ScopeMount::new();
@@ -256,6 +248,14 @@ fn real_hud_model_aim_centres_scope_bone() {
     assert_eq!(cache.aim_hits, 1);
     assert_eq!(cache.last_status, AimStatus::Solved);
     assert!(cache.last_applied_ndc.length() <= NDC_EPS);
+
+    // Add a distinct laser bone to the fixture and keep the selected sight.
+    app.model.bones.push("dot", Mat4::from_translation(Vec3::new(0.10, 0.02, 0.03)));
+    app.laser = Some(super::laser::LaserState::new(LaserConfig::dot("test")));
+    app.aim_cache.invalidate();
+    let (with_laser, applied_with_laser) = app.solve_aim(&hud_cam, item_root, 1.0);
+    assert_eq!(with_laser.status, AimStatus::Solved);
+    assert!(applied.abs_diff_eq(applied_with_laser, NDC_EPS));
 }
 
 #[test]
