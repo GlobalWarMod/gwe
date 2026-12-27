@@ -177,7 +177,9 @@ impl DdsFormatClass {
             }
             DdsFormatClass::Unpacked { bits } => {
                 let bpp = (*bits as u64).div_ceil(8);
-                width as u64 * height as u64 * bpp
+                (width as u64)
+                    .saturating_mul(height as u64)
+                    .saturating_mul(bpp)
             }
             DdsFormatClass::Unsupported => 0,
         }
@@ -185,10 +187,11 @@ impl DdsFormatClass {
 }
 
 /// Byte size of one BC mip level: `max(1, ceil(w/4)) * max(1, ceil(h/4)) * block_bytes`.
+/// Saturates at `u64::MAX` for out-of-range dimensions (plan 86 / M2: no overflow).
 fn bc_level_size(width: u32, height: u32, block_bytes: u64) -> u64 {
     let bw = (width.max(1) as u64).div_ceil(4).max(1);
     let bh = (height.max(1) as u64).div_ceil(4).max(1);
-    bw * bh * block_bytes
+    bw.saturating_mul(bh).saturating_mul(block_bytes)
 }
 
 /// One mip level of a DDS file.
@@ -354,33 +357,41 @@ impl DdsFile {
         {
             let (mut w, mut h) = (self.header.width, self.header.height);
             for _ in 0..levels {
-                chain.expected_bytes += self.format.level_size(w, h) as usize;
+                let size = usize::try_from(self.format.level_size(w, h)).unwrap_or(usize::MAX);
+                chain.expected_bytes = chain.expected_bytes.saturating_add(size);
                 w = (w / 2).max(1);
                 h = (h / 2).max(1);
             }
         }
-        let mut offset = self.data_offset as u64;
+        let mut offset = self.data_offset;
         let mut width = self.header.width;
         let mut height = self.header.height;
-        let file_len = file_len as u64;
         for level in 0..levels {
-            let size = self.format.level_size(width, height);
-            let end = offset + size;
+            // Checked level size / offset arithmetic (plan 86 / M2): a huge or
+            // malformed header cuts the chain instead of overflowing.
+            let Ok(size) = usize::try_from(self.format.level_size(width, height)) else {
+                chain.truncated = true;
+                break;
+            };
+            let Some(end) = offset.checked_add(size) else {
+                chain.truncated = true;
+                break;
+            };
             if end > file_len {
                 chain.truncated = true;
                 break;
             }
             if level == 0 {
-                chain.base_bytes = size as usize;
+                chain.base_bytes = size;
             }
             chain.mips.push(DdsMip {
                 level,
                 width,
                 height,
-                offset: offset as usize,
-                size: size as usize,
+                offset,
+                size,
             });
-            chain.total_bytes += size as usize;
+            chain.total_bytes = chain.total_bytes.saturating_add(size);
             offset = end;
             width = (width / 2).max(1);
             height = (height / 2).max(1);
@@ -582,6 +593,14 @@ fn parse_header_inner(data: &[u8]) -> XrayResult<(DdsFile, usize)> {
 
     // Classify.
     let (format, format_desc) = classify(&header.pixel_format, dx10.as_ref());
+    // Validate the legacy channel masks of a packed format before any pixel
+    // buffer can be allocated (plan 86 / M2): masks must fit in one pixel,
+    // be contiguous and not overlap. FourCC / DX10 layouts carry no masks.
+    if !header.pixel_format.has_fourcc() {
+        if let DdsFormatClass::Unpacked { bits } = format {
+            validate_packed_masks(&header.pixel_format, bits)?;
+        }
+    }
     let dxgi_format = dx10.as_ref().map(|d| d.dxgi_format);
 
     Ok((
@@ -600,6 +619,61 @@ fn parse_header_inner(data: &[u8]) -> XrayResult<(DdsFile, usize)> {
     ))
 }
 
+/// Validates the channel masks of a legacy packed pixel format (plan 86 / M2):
+/// every non-zero mask must fit in `bits`, be a contiguous run of bits and
+/// not overlap another channel. Runs on the header only, before any pixel
+/// buffer is allocated or the payload is decoded.
+fn validate_packed_masks(pf: &DdsPixelFormat, bits: u32) -> XrayResult<()> {
+    let channels = [
+        ("R", pf.r_bit_mask),
+        ("G", pf.g_bit_mask),
+        ("B", pf.b_bit_mask),
+        ("A", pf.a_bit_mask),
+    ];
+    if bits < 32 {
+        let limit = (1u32 << bits) - 1;
+        for (name, mask) in channels {
+            if mask & !limit != 0 {
+                return Err(XrayError::invalid(
+                    "dds pixel format",
+                    format!(
+                        "{name} channel mask 0x{mask:08X} does not fit in {bits} bpp (bits 0..{bits})"
+                    ),
+                ));
+            }
+        }
+    }
+    for (name, mask) in channels {
+        if mask != 0 && !mask_is_contiguous(mask) {
+            return Err(XrayError::invalid(
+                "dds pixel format",
+                format!("{name} channel mask 0x{mask:08X} is not contiguous"),
+            ));
+        }
+    }
+    for i in 0..channels.len() {
+        for j in (i + 1)..channels.len() {
+            let (a_name, a) = channels[i];
+            let (b_name, b) = channels[j];
+            if a & b != 0 {
+                return Err(XrayError::invalid(
+                    "dds pixel format",
+                    format!(
+                        "{a_name} mask 0x{a:08X} and {b_name} mask 0x{b:08X} overlap"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `true` when `mask` is a single contiguous run of set bits (`2^n - 1` shifted).
+fn mask_is_contiguous(mask: u32) -> bool {
+    let shifted = mask >> mask.trailing_zeros();
+    shifted & shifted.wrapping_add(1) == 0
+}
+
 fn classify(pf: &DdsPixelFormat, dx10: Option<&DdsDx10Header>) -> (DdsFormatClass, String) {
     if let Some(d) = dx10 {
         let name = dxgi_format_name(d.dxgi_format);
@@ -615,12 +689,12 @@ fn classify(pf: &DdsPixelFormat, dx10: Option<&DdsDx10Header>) -> (DdsFormatClas
             80 | 81 | 82 => DdsFormatClass::Bc4,
             83 | 84 | 85 => DdsFormatClass::Bc5,
             28 | 29 | 30 | 31 | 32 => DdsFormatClass::Unpacked { bits: 32 },
-            87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 => DdsFormatClass::Unpacked { bits: 32 },
+            88 | 89 | 90 | 91 | 92 | 93 | 94 => DdsFormatClass::Unpacked { bits: 32 },
             49 | 50 | 51 | 52 | 34 | 35 | 36 | 37 | 38 | 54 | 56 | 57 | 58 | 59 => {
                 DdsFormatClass::Unpacked { bits: 16 }
             }
             61 | 62 | 63 | 64 => DdsFormatClass::Unpacked { bits: 8 },
-            86 => DdsFormatClass::Unpacked { bits: 16 },
+            86 | 87 => DdsFormatClass::Unpacked { bits: 16 },
             _ => DdsFormatClass::Unsupported,
         };
         return (class, format!("DX10 {shown}"));
@@ -674,7 +748,10 @@ fn decode_first_mip(data: &[u8], offset: usize, file: &DdsFile) -> Result<Option
     let _z = gwe_profiler::zone!("assets/decode/dds");
     let w = file.header.width as usize;
     let h = file.header.height as usize;
-    if w * h > 64 * 1024 * 1024 {
+    // Pixel budget checked in u64 before any decode buffer is allocated
+    // (plan 86 / M2).
+    let pixels = (file.header.width as u64).saturating_mul(file.header.height as u64);
+    if pixels > 64 * 1024 * 1024 {
         return Err(format!("dimensions {w}x{h} too large to decode"));
     }
     let payload = &data[offset.min(data.len())..];
@@ -699,12 +776,14 @@ fn extract_channel(px: u32, mask: u32, fallback: u8) -> u8 {
         return fallback;
     }
     let shift = mask.trailing_zeros();
-    let max = mask >> shift;
+    let max = (mask >> shift) as u64;
     if max == 0 {
         return fallback;
     }
-    let v = (px & mask) >> shift;
-    ((v * 255 + max / 2) / max) as u8
+    // Scale in u64 with rounding (plan 86 / M2): a full-width mask such as
+    // `0xFFFFFFFF` overflows `v * 255` in u32 (panic in debug builds).
+    let v = ((px & mask) >> shift) as u64;
+    ((v * 255 + max / 2) / max).min(255) as u8
 }
 
 fn decode_unpacked(
@@ -719,7 +798,9 @@ fn decode_unpacked(
     if bpp == 0 {
         return Err("zero bytes per pixel".to_owned());
     }
-    let need = w * h * bpp;
+    let Some(need) = w.checked_mul(h).and_then(|p| p.checked_mul(bpp)) else {
+        return Err(format!("pixel data size overflow for {w}x{h}x{bpp}"));
+    };
     if payload.len() < need {
         return Err(format!(
             "pixel data truncated: need {need} bytes for {w}x{h}x{bpp}, have {}",
@@ -739,7 +820,7 @@ fn decode_unpacked(
                 bm = 0x00ff_0000;
                 am = 0xff00_0000;
             }
-            87 | 88 | 91 | 92 => {
+            88 | 91 | 92 => {
                 rm = 0x00ff_0000;
                 gm = 0x0000_ff00;
                 bm = 0x0000_00ff;
@@ -763,6 +844,20 @@ fn decode_unpacked(
                 bm = 0;
                 am = 0;
             }
+            // B5G6R5_UNORM (86): R bits 15..11, G 10..5, B 4..0.
+            86 => {
+                rm = 0xF800;
+                gm = 0x07E0;
+                bm = 0x001F;
+                am = 0;
+            }
+            // B5G5R5A1_UNORM (87): A bit 15, R bits 14..10, G 9..5, B 4..0.
+            87 => {
+                rm = 0x7C00;
+                gm = 0x03E0;
+                bm = 0x001F;
+                am = 0x8000;
+            }
             _ => {}
         }
     }
@@ -781,12 +876,13 @@ fn decode_unpacked(
             let (r, g, b, a);
             if rm == 0 && gm == 0 && bm == 0 {
                 if am != 0 {
-                    // Pure alpha texture: show as white with alpha.
-                    let av = extract_channel(px, am, 255);
-                    r = av;
-                    g = av;
-                    b = av;
-                    a = av;
+                    // Pure alpha texture (A8): white RGB with the stored value
+                    // as straight alpha (plan 86 / M2). A grey RGB would
+                    // darken twice under source-over blending.
+                    r = 255;
+                    g = 255;
+                    b = 255;
+                    a = extract_channel(px, am, 255);
                 } else {
                     r = 255;
                     g = 255;
@@ -914,7 +1010,9 @@ pub(crate) fn decode_bc(payload: &[u8], w: usize, h: usize, kind: u8) -> Result<
     };
     let bw = (w + 3) / 4;
     let bh = (h + 3) / 4;
-    let need = bw * bh * block_bytes;
+    let Some(need) = bw.checked_mul(bh).and_then(|n| n.checked_mul(block_bytes)) else {
+        return Err(format!("block data size overflow for {w}x{h} (BC{kind})"));
+    };
     if payload.len() < need {
         return Err(format!(
             "block data truncated: need {need} bytes for {w}x{h} (BC{kind}), have {}",
