@@ -1,24 +1,27 @@
 //! Raw section access over the merged config map.
 //!
-//! Sections are stored as the parser produced them per file and then merged by
-//! name (later files override / extend earlier ones, like the engine loading
-//! several `.ltx` files into one `CInifile`).  Inheritance (`[section]:base1,
-//! base2`) is resolved lazily on lookup, so it works across files:
+//! Sections are stored as the parser produced them per file (own keys only,
+//! `LtxDocument::parse_raw`) and then merged by name (later files override /
+//! extend earlier ones, like the engine loading several `.ltx` files into one
+//! `CInifile`). Inheritance (`[section]:base1,base2`) is resolved lazily on
+//! lookup with the shared policy of `gwe_assets::inheritance_chain` (review
+//! 95 C2):
 //!
 //! * `base` sections named in `[...]` are always lower-cased by the parser;
 //! * own keys win over inherited ones; later bases in the list win over
 //!   earlier bases (the same order the parser copies items in);
-//! * cycles are cut off at depth 32.
+//! * bases declared later in the config tree are visible (resolution runs
+//!   over the whole merged graph, not the file declaration order);
+//! * depth is limited to [`MAX_INHERITANCE_DEPTH`] and cycles are cut along
+//!   the current path; each section is visited once per lookup, so diamonds
+//!   and repeated missing keys do not blow up exponentially.
 
 use std::collections::BTreeMap;
 
-use gwe_assets::LtxSection;
+use gwe_assets::{inheritance_chain, LtxSection};
 
 /// Merged section table keyed by lower-case section name.
 pub type SectionMap = BTreeMap<String, LtxSection>;
-
-/// Maximum inheritance depth followed by [`lookup`] / [`resolve_items`].
-pub const MAX_INHERITANCE_DEPTH: usize = 32;
 
 /// Raw section lookup by name (case-insensitive).
 pub(crate) fn section<'a>(sections: &'a SectionMap, name: &str) -> Option<&'a LtxSection> {
@@ -26,76 +29,63 @@ pub(crate) fn section<'a>(sections: &'a SectionMap, name: &str) -> Option<&'a Lt
     sections.get(&key)
 }
 
+/// One resolved key location: `(section name, item index)`.
+pub(crate) type LookupSlot = (String, usize);
+
 /// Resolved key lookup: own key first, then `base` sections in reverse order
-/// (the last base overrides the earlier ones, matching the parser).
+/// (the last base overrides the earlier ones), following the shared
+/// [`inheritance_chain`] policy.
 pub(crate) fn lookup<'a>(sections: &'a SectionMap, name: &str, key: &str) -> Option<&'a str> {
     let key_name = name.trim().to_ascii_lowercase();
-    let mut stack = Vec::new();
-    lookup_depth(sections, &key_name, key, &mut stack, 0)
+    let chain = inheritance_chain(&key_name, |name| sections.get(name));
+    for candidate in chain {
+        if let Some(value) = sections.get(&candidate).and_then(|sec| sec.get(key)) {
+            return Some(value);
+        }
+    }
+    None
 }
 
-fn lookup_depth<'a>(
-    sections: &'a SectionMap,
-    name: &str,
-    key: &str,
-    stack: &mut Vec<String>,
-    depth: usize,
-) -> Option<&'a str> {
-    if depth > MAX_INHERITANCE_DEPTH || stack.iter().any(|visited| visited == name) {
-        return None;
-    }
-    let sec = sections.get(name)?;
-    if let Some(v) = sec.get(key) {
-        return Some(v);
-    }
-    stack.push(name.to_owned());
-    let mut found = None;
-    for base in sec.base.iter().rev() {
-        if base == name {
+/// Same resolution as [`lookup`], returning the winning section name and the
+/// item index so [`crate::ConfigDb`] can cache both found and missing keys
+/// without borrowing from a temporary (review 95 C2).
+pub(crate) fn lookup_slot(sections: &SectionMap, name: &str, key: &str) -> Option<LookupSlot> {
+    let key_name = name.trim().to_ascii_lowercase();
+    let chain = inheritance_chain(&key_name, |name| sections.get(name));
+    for candidate in chain {
+        let Some(sec) = sections.get(&candidate) else {
             continue;
+        };
+        if let Some(index) = sec.items.iter().position(|(k, _)| k == key) {
+            return Some((candidate, index));
         }
-        if let Some(v) = lookup_depth(sections, base, key, stack, depth + 1) {
-            found = Some(v);
-            break;
+        if let Some(index) = sec
+            .items
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case(key))
+        {
+            return Some((candidate, index));
         }
     }
-    stack.pop();
-    found
+    None
 }
 
 /// Fully resolved `key = value` pairs of a section (inheritance applied, own
 /// keys override bases). Keys are lower-cased and the result is sorted by key.
 pub(crate) fn resolve_items(sections: &SectionMap, name: &str) -> Vec<(String, String)> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
-    let mut stack: Vec<String> = Vec::new();
-    let key = name.trim().to_ascii_lowercase();
-    resolve_into(sections, &key, &mut out, &mut stack, 0);
-    out.into_iter().collect()
-}
-
-fn resolve_into(
-    sections: &SectionMap,
-    name: &str,
-    out: &mut BTreeMap<String, String>,
-    stack: &mut Vec<String>,
-    depth: usize,
-) {
-    if depth > MAX_INHERITANCE_DEPTH || stack.iter().any(|s| s == name) {
-        return;
-    }
-    let Some(sec) = sections.get(name) else {
-        return;
-    };
-    stack.push(name.to_owned());
-    for base in &sec.base {
-        if base != name {
-            resolve_into(sections, base, out, stack, depth + 1);
+    let key_name = name.trim().to_ascii_lowercase();
+    let chain = inheritance_chain(&key_name, |name| sections.get(name));
+    // Lowest priority first: later entries (own section, last base) override.
+    for candidate in chain.iter().rev() {
+        let Some(sec) = sections.get(candidate) else {
+            continue;
+        };
+        for (k, v) in &sec.items {
+            out.insert(k.to_ascii_lowercase(), v.clone());
         }
     }
-    for (k, v) in &sec.items {
-        out.insert(k.to_ascii_lowercase(), v.clone());
-    }
-    stack.pop();
+    out.into_iter().collect()
 }
 
 /// Trims whitespace and one surrounding pair of double quotes.

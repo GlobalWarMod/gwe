@@ -26,7 +26,7 @@ pub use layers::{
     glob_match, parse_scoped_path, Layer, LayerId, ScopedPath, VfsEntry, VfsError, VfsFile,
     VfsMeta,
 };
-pub use ltx::{LtxDocument, LtxSection};
+pub use ltx::{inheritance_chain, LtxDocument, LtxSection, MAX_INHERITANCE_DEPTH};
 pub use ltx_edit::{LtxEditError, LtxEditor};
 pub use ltx_write::{
     decode_ltx_bytes, detect_line_ending, encode_ltx_text, AppDataTarget, GamedataConfigsTarget,

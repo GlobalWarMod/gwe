@@ -147,7 +147,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use gwe_classes::{clsid_from_text, ClassRegistry};
 use gwe_configs::ConfigDb;
-use gwe_script::ScriptHost;
+use gwe_script::{ScriptHost, ScriptValue};
 
 use crate::error::LuaApiError;
 
@@ -246,10 +246,11 @@ pub(crate) struct ClassesInner {
     /// `<root>/gamedata/`, configs from `<root>/gamedata/configs/`.
     root: std::path::PathBuf,
     state: Mutex<ClassesState>,
-    /// Lazily loaded config database (`gwe-configs`) used to resolve the
-    /// `class = <CLSID text>` of a spawn section; loaded on the first
-    /// `spawn_all` call only.
-    configs: Mutex<Option<Arc<ConfigDb>>>,
+    /// Lazily loaded shared config database (`gwe-configs`) of the opened
+    /// root: the *same* [`crate::LazyConfigs`] handle used by equipment /
+    /// trade, so the whole session parses the config tree at most once
+    /// (review 95 C4: two independent lazy parses of the same root).
+    configs: crate::LazyConfigs,
 }
 
 #[derive(Debug, Default)]
@@ -310,25 +311,10 @@ impl ClassesInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The config database for [`Self::root`], loaded once on first use.
-    /// Roots without configs yield an empty database (no error, no panic).
+    /// The shared config database for [`Self::configs`], loaded once on first
+    /// use. Roots without configs yield an empty database (no error, no panic).
     pub(crate) fn configs(&self) -> Arc<ConfigDb> {
-        let mut slot = self
-            .configs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(db) = slot.as_ref() {
-            return db.clone();
-        }
-        let db = Arc::new(ConfigDb::load(&self.root));
-        log::debug!(
-            target: "gwe_lua",
-            "gwe.classes: configs loaded for spawn class lookup: {} sections ({} errors)",
-            db.len(),
-            db.errors().len()
-        );
-        *slot = Some(db.clone());
-        db
+        self.configs.get()
     }
 }
 
@@ -338,13 +324,58 @@ impl ClassesInner {
 /// `root` is the asset root passed to [`crate::LuaApi::open`]; the spawn
 /// factory reads `<root>/gamedata/spawns/all.spawn` and
 /// `<root>/gamedata/levels/<level>/level.spawn`.
-pub(crate) fn register_all(host: &Arc<dyn ScriptHost>, root: &Path) -> Result<(), LuaApiError> {
+pub(crate) fn register_all(
+    host: &Arc<dyn ScriptHost>,
+    root: &Path,
+    configs: crate::LazyConfigs,
+) -> Result<(), LuaApiError> {
     let inner = Arc::new(ClassesInner {
         root: root.to_path_buf(),
         state: Mutex::new(ClassesState::default()),
-        configs: Mutex::new(None),
+        configs,
     });
     natives::register(host, &inner)?;
     host.eval(prelude::CLASSES_PRELUDE)?;
     Ok(())
+}
+
+/// Starts a module hot-reload cycle of the classes layer: objects created by
+/// the active module generation are staged so a failed reload retires only
+/// the new attempts and a committed reload retires the old generation.
+pub(crate) fn begin_module_reload(host: &Arc<dyn ScriptHost>, module: &str) {
+    if let Err(error) = host.call(
+        "gwe.classes._begin_module_reload",
+        &[ScriptValue::Str(module.to_owned())],
+    ) {
+        log::debug!(
+            target: "gwe_lua",
+            "gwe.classes: begin_module_reload('{module}'): {error}"
+        );
+    }
+}
+
+/// Finishes a module hot-reload cycle: `commit` retires the objects of the
+/// previous generation, rollback retires the objects created by the failed
+/// attempt (both with `on_unregister` in reverse creation order).
+pub(crate) fn finish_module_reload(host: &Arc<dyn ScriptHost>, module: &str, commit: bool) {
+    if let Err(error) = host.call(
+        "gwe.classes._finish_module_reload",
+        &[ScriptValue::Str(module.to_owned()), ScriptValue::Bool(commit)],
+    ) {
+        log::debug!(
+            target: "gwe_lua",
+            "gwe.classes: finish_module_reload('{module}', {commit}): {error}"
+        );
+    }
+}
+
+/// Releases the live objects owned by `module` (failed chunk load or module
+/// unload) with `on_unregister` in reverse creation order.
+pub(crate) fn drop_module(host: &Arc<dyn ScriptHost>, module: &str) {
+    if let Err(error) = host.call(
+        "gwe.classes._drop_module",
+        &[ScriptValue::Str(module.to_owned())],
+    ) {
+        log::debug!(target: "gwe_lua", "gwe.classes: drop_module('{module}'): {error}");
+    }
 }

@@ -108,22 +108,95 @@ impl ServerItem {
     }
 }
 
+/// Why a world item record was rejected instead of entering the item store
+/// (review 95 N1: duplicate spawn ids must not create a second key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemIssueKind {
+    /// Two world item records share one `spawn_id` (same replication key).
+    DuplicateSpawnId,
+    /// A record has a zero stack count.
+    ZeroCount,
+}
+
+/// One rejected world item record with its replication key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemIssue {
+    /// Level spawn id of the rejected record.
+    pub spawn_id: u32,
+    /// Replication key (`ITEM_KEY_BASE + spawn_id`).
+    pub key: u64,
+    /// Rejection reason.
+    pub kind: ItemIssueKind,
+}
+
+/// Generation of one item key in the store: a replacement must name the
+/// generation it observed so a stale replacement cannot overwrite a newer
+/// item (review 95 N1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemGeneration(pub u64);
+
+/// Failure of [`ServerItems::replace_item`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemReplaceError {
+    /// There is no item with this key to replace.
+    MissingKey,
+    /// The item generation changed since the caller observed it.
+    StaleGeneration {
+        /// Generation the caller observed.
+        expected: ItemGeneration,
+        /// Current generation of the key.
+        actual: ItemGeneration,
+    },
+}
+
 /// Authoritative world items + per-peer inventories of the host.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ServerItems {
     items: Vec<ServerItem>,
     inventories: BTreeMap<PeerId, Vec<(String, u32)>>,
+    /// Diagnostics of rejected world item records.
+    diagnostics: Vec<ItemIssue>,
+    /// Current generation of every item key.
+    generations: BTreeMap<u64, u64>,
+    /// Next generation counter of the store.
+    next_generation: u64,
 }
 
 impl ServerItems {
     /// Builds the authoritative item list from `WorldItem`s; `visuals` maps a `spawn_id` to
     /// the static visual ids to hide when the item is picked up.
+    ///
+    /// Records with a duplicate key or a zero count are rejected into
+    /// [`Self::diagnostics`] instead of creating a second ambiguous item.
     pub fn from_world(world: &[WorldItem], visuals: impl Fn(u32) -> Vec<u32>) -> Self {
-        let items = world
-            .iter()
-            .filter(|item| !item.taken)
-            .map(|item| ServerItem {
-                key: ITEM_KEY_BASE + u64::from(item.spawn_id),
+        let mut out = Self::default();
+        let mut seen: std::collections::HashSet<u64> =
+            std::collections::HashSet::with_capacity(world.len());
+        for item in world {
+            if item.taken {
+                continue;
+            }
+            let key = ITEM_KEY_BASE + u64::from(item.spawn_id);
+            if item.count == 0 {
+                out.diagnostics.push(ItemIssue {
+                    spawn_id: item.spawn_id,
+                    key,
+                    kind: ItemIssueKind::ZeroCount,
+                });
+                continue;
+            }
+            if !seen.insert(key) {
+                out.diagnostics.push(ItemIssue {
+                    spawn_id: item.spawn_id,
+                    key,
+                    kind: ItemIssueKind::DuplicateSpawnId,
+                });
+                continue;
+            }
+            out.next_generation += 1;
+            out.generations.insert(key, out.next_generation);
+            out.items.push(ServerItem {
+                key,
                 spawn_id: item.spawn_id,
                 section: item.section.clone(),
                 count: item.count,
@@ -131,18 +204,29 @@ impl ServerItems {
                 visual_ids: visuals(item.spawn_id),
                 taken: false,
                 taken_by: None,
-            })
-            .collect();
-        Self {
-            items,
-            inventories: BTreeMap::new(),
+            });
         }
+        out
     }
 
     /// Adds a synthetic item (demo / tests); returns its replication key.
+    ///
+    /// A double spawn (`spawn_id` whose key is already present) is rejected
+    /// before mutating the store: the existing item is left untouched, the
+    /// rejection is recorded in [`Self::diagnostics`] and its key is returned.
+    /// Replacing an existing item is an explicit [`Self::replace_item`].
     pub fn add_item(&mut self, spawn_id: u32, section: &str, count: u32, position: [f32; 3]) -> u64 {
         let key = ITEM_KEY_BASE + u64::from(spawn_id);
-        self.items.retain(|item| item.key != key);
+        if self.items.iter().any(|item| item.key == key) {
+            self.diagnostics.push(ItemIssue {
+                spawn_id,
+                key,
+                kind: ItemIssueKind::DuplicateSpawnId,
+            });
+            return key;
+        }
+        self.next_generation += 1;
+        self.generations.insert(key, self.next_generation);
         self.items.push(ServerItem {
             key,
             spawn_id,
@@ -154,6 +238,61 @@ impl ServerItems {
             taken_by: None,
         });
         key
+    }
+
+    /// Explicit replacement of an item key with generation check.
+    ///
+    /// `expected` must match the key's current generation (or be `None` for
+    /// an insertion of a missing key). A stale replacement is refused before
+    /// any mutation. On success the generation is bumped and the item is
+    /// fresh in the world (`taken = false`, owner cleared).
+    pub fn replace_item(
+        &mut self,
+        spawn_id: u32,
+        section: &str,
+        count: u32,
+        position: [f32; 3],
+        expected: Option<ItemGeneration>,
+    ) -> Result<u64, ItemReplaceError> {
+        let key = ITEM_KEY_BASE + u64::from(spawn_id);
+        let current = self.generations.get(&key).copied().map(ItemGeneration);
+        match (current, expected) {
+            (Some(actual), Some(expected)) if actual != expected => {
+                return Err(ItemReplaceError::StaleGeneration { expected, actual });
+            }
+            (Some(_), None) => return Err(ItemReplaceError::MissingKey),
+            (None, Some(_)) => return Err(ItemReplaceError::MissingKey),
+            _ => {}
+        }
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        self.generations.insert(key, generation);
+        let replacement = ServerItem {
+            key,
+            spawn_id,
+            section: section.to_owned(),
+            count,
+            position: [sanitize(position[0]), sanitize(position[1]), sanitize(position[2])],
+            visual_ids: Vec::new(),
+            taken: false,
+            taken_by: None,
+        };
+        if let Some(slot) = self.items.iter_mut().find(|item| item.key == key) {
+            *slot = replacement;
+        } else {
+            self.items.push(replacement);
+        }
+        Ok(key)
+    }
+
+    /// Current generation of an item key, if the key exists.
+    pub fn generation(&self, key: u64) -> Option<ItemGeneration> {
+        self.generations.get(&key).copied().map(ItemGeneration)
+    }
+
+    /// Rejected world item records (duplicates / zero counts).
+    pub fn diagnostics(&self) -> &[ItemIssue] {
+        &self.diagnostics
     }
 
     /// Every world item (taken or not), in insertion order.
@@ -610,6 +749,9 @@ impl ServerAuthority {
         self.items = ServerItems {
             items: items.items,
             inventories: items.inventories.into_iter().collect(),
+            diagnostics: Vec::new(),
+            generations: BTreeMap::new(),
+            next_generation: 0,
         };
         // Plan 69 C1: records written before the taken-flag split (or left by an owner
         // that is no longer in the restored session) name a peer id that is not a restored
@@ -2851,3 +2993,73 @@ mod tests {
         assert!(per_event_us < 5.0, "event codec too slow: {per_event_us:.2} us/event");
     }
 }
+
+    #[test]
+    fn duplicate_world_items_are_rejected_and_replacement_checks_generation() {
+        let world = |spawn_id: u32, section: &str, count: u32| WorldItem {
+            spawn_id,
+            section: section.to_owned(),
+            count,
+            position: [0.0, 0.0, 0.0],
+            visual_index: None,
+            taken: false,
+        };
+        let items = ServerItems::from_world(
+            &[
+                world(7, "medkit", 1),
+                world(7, "bandage", 1),
+                world(8, "bread", 0),
+                world(9, "ammo_9x18_fmj", 2),
+            ],
+            |_| Vec::new(),
+        );
+        let keys: Vec<u64> = items.items().iter().map(|i| i.key).collect();
+        assert_eq!(keys, vec![ITEM_KEY_BASE + 7, ITEM_KEY_BASE + 9]);
+        assert_eq!(items.diagnostics().len(), 2);
+        assert!(items
+            .diagnostics()
+            .iter()
+            .any(|d| d.spawn_id == 7 && d.kind == ItemIssueKind::DuplicateSpawnId));
+        assert!(items
+            .diagnostics()
+            .iter()
+            .any(|d| d.spawn_id == 8 && d.kind == ItemIssueKind::ZeroCount));
+
+        let mut store = ServerItems::default();
+        let key = store.add_item(7, "medkit", 1, [1.0, 0.0, 0.0]);
+        // A double spawn is rejected before mutation: the first item stays
+        // untouched and the rejection is recorded.
+        let dup = store.add_item(7, "bandage", 5, [9.0, 9.0, 9.0]);
+        assert_eq!(dup, key);
+        assert_eq!(store.items().len(), 1);
+        assert_eq!(store.item(key).unwrap().section, "medkit");
+        assert_eq!(store.item(key).unwrap().count, 1);
+        assert_eq!(store.diagnostics().len(), 1);
+        // Explicit replacement requires the current generation.
+        let gen1 = store.generation(key).unwrap();
+        assert!(matches!(
+            store.replace_item(7, "ammo_9x18_fmj", 2, [2.0, 0.0, 0.0], None),
+            Err(ItemReplaceError::MissingKey)
+        ));
+        store
+            .replace_item(7, "ammo_9x18_fmj", 2, [2.0, 0.0, 0.0], Some(gen1))
+            .unwrap();
+        let gen2 = store.generation(key).unwrap();
+        assert_ne!(gen1, gen2);
+        assert_eq!(store.item(key).unwrap().section, "ammo_9x18_fmj");
+        assert_eq!(store.items().len(), 1);
+        // A stale replacement is refused before any mutation.
+        assert!(matches!(
+            store.replace_item(7, "medkit", 1, [0.0; 3], Some(gen1)),
+            Err(ItemReplaceError::StaleGeneration { expected, actual })
+                if expected == gen1 && actual == gen2
+        ));
+        assert_eq!(store.item(key).unwrap().section, "ammo_9x18_fmj");
+        // Replacing a missing key needs `expected = None`.
+        assert!(matches!(
+            store.replace_item(8, "bread", 1, [0.0; 3], Some(gen1)),
+            Err(ItemReplaceError::MissingKey)
+        ));
+        store.replace_item(8, "bread", 1, [0.0; 3], None).unwrap();
+        assert!(store.item(ITEM_KEY_BASE + 8).is_some());
+    }

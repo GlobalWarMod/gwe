@@ -73,14 +73,15 @@ pub use upgrades::{
 };
 pub use zones::ZoneDef;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use gwe_assets::{AssetError, AssetRoot, LtxDocument, LtxSection};
 
 use creatures::build_creatures;
-use raw::{build_spawn_sections, clean_value, lookup, resolve_items, SectionMap};
+use raw::{build_spawn_sections, clean_value, lookup_slot, resolve_items, SectionMap};
 use trade::{build_profiles, build_trades, TradeFileSnapshot};
 use upgrades::{build_upgrade_infos, build_upgrades};
 use zones::build_zones;
@@ -159,6 +160,10 @@ pub struct ConfigDb {
     upgrade_effects: BTreeMap<String, UpgradeEffectDef>,
     upgrade_infos: BTreeMap<String, UpgradeInfoDef>,
     spawn_sections: Vec<SpawnSectionDef>,
+    /// Cache of resolved `(section, key)` lookups: found values keep their
+    /// winning `(section, item index)` slot and missing keys are cached too.
+    /// Shared by clones of the immutable database (review 95 C2).
+    lookup_cache: Arc<RwLock<HashMap<String, HashMap<String, Option<raw::LookupSlot>>>>>,
     errors: Vec<String>,
     warnings: Vec<String>,
     stats: ConfigDbStats,
@@ -226,7 +231,33 @@ impl ConfigDb {
     /// only when the key exists with an empty value; use [`ConfigDb::value`]
     /// filters in callers when needed.
     pub fn value(&self, section: &str, key: &str) -> Option<&str> {
-        lookup(&self.sections, section, key).map(clean_value)
+        let slot = self.cached_slot(section, key)?;
+        let value = self.sections.get(&slot.0)?.items.get(slot.1)?.1.as_str();
+        Some(clean_value(value))
+    }
+
+    /// Resolves `(section, key)` through the shared cache: a found value is
+    /// stored as its winning slot, a missing key as `None`, so repeated
+    /// lookups of absent keys over deep base graphs do not re-walk the graph.
+    fn cached_slot(&self, section: &str, key: &str) -> Option<raw::LookupSlot> {
+        let name = section.trim().to_ascii_lowercase();
+        if let Some(cached) = self
+            .lookup_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&name)
+            .and_then(|keys| keys.get(key))
+        {
+            return cached.clone();
+        }
+        let slot = lookup_slot(&self.sections, &name, key);
+        self.lookup_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(name)
+            .or_default()
+            .insert(key.to_owned(), slot.clone());
+        slot
     }
 
     /// Resolved `key = value` pairs of `section` (inheritance applied, own keys
@@ -448,7 +479,7 @@ fn load_file(assets: &AssetRoot, ctx: &mut LoadCtx, path: &str, depth: usize) {
     };
     ctx.files_parsed += 1;
 
-    let doc = LtxDocument::parse(&text);
+    let doc = LtxDocument::parse_raw(&text);
     for warning in doc.warnings() {
         // Cross-file `base` sections are resolved by the database; only real
         // syntax/duplicate diagnostics are kept.
@@ -639,12 +670,12 @@ fn finish(mut ctx: LoadCtx, t0: Instant) -> ConfigDb {
         upgrade_effects,
         upgrade_infos,
         spawn_sections,
+        lookup_cache: Arc::new(RwLock::new(HashMap::new())),
         errors: ctx.errors,
         warnings: ctx.warnings,
         stats,
     }
 }
-
 fn dir_of(path: &str) -> String {
     let unified = path.replace('\\', "/");
     match unified.rfind('/') {

@@ -951,3 +951,107 @@ fn trade_supplies_inherit_base_sections_and_root_trader_ltx() {
     assert_eq!(vodka.count, Some(4.0));
     assert_eq!(vodka.probability, Some(0.7));
 }
+
+#[test]
+fn inheritance_semantics_are_shared_and_independent_of_declaration_order() {
+    // `[local]` is declared before the overlay, `[external]` lives in a file
+    // included after it; the last base (`external`) must win in both the
+    // config database and the asset parser (review 95 C2).
+    let tree = TempTree::new("c2-order");
+    tree.write(
+        "configs/system.ltx",
+        "[test_overlay]:local,external\n\
+         class = explicit\n\
+         [local]\n\
+         class = O_ACTOR\n\
+         local_only = yes\n\
+         #include \"external.ltx\"\n",
+    );
+    tree.write("configs/external.ltx", "[external]\nclass = II_FOOD\n");
+    let db = ConfigDb::load_configs_dir(&tree.configs_dir());
+    assert_eq!(db.class_of("test_overlay"), Some("explicit"), "own key wins");
+    assert_eq!(db.value("test_overlay", "local_only"), Some("yes"));
+
+    tree.write(
+        "configs/system.ltx",
+        "[test_overlay]:local,external\n\
+         [local]\n\
+         class = O_ACTOR\n\
+         #include \"external.ltx\"\n",
+    );
+    let db = ConfigDb::load_configs_dir(&tree.configs_dir());
+    assert_eq!(
+        db.class_of("test_overlay"),
+        Some("II_FOOD"),
+        "the last base wins even when declared later"
+    );
+    let assets = gwe_assets::AssetRoot::open(tree.configs_dir()).unwrap();
+    let doc = gwe_assets::LtxDocument::load(&assets, "system.ltx").unwrap();
+    assert_eq!(
+        doc.get("test_overlay", "class"),
+        Some("II_FOOD"),
+        "assets parser resolves the same graph identically"
+    );
+
+    // Missing keys are cached as missing and repeated lookups stay stable.
+    assert_eq!(db.value("test_overlay", "absent"), None);
+    assert_eq!(db.value("test_overlay", "absent"), None);
+    assert_eq!(db.value("test_overlay", "absent"), None);
+    assert_eq!(
+        db.resolved_items("test_overlay")
+            .into_iter()
+            .find(|(k, _)| k == "class")
+            .map(|(_, v)| v),
+        Some("II_FOOD".to_owned())
+    );
+
+    // Duplicate section headers merge their base lists as well.
+    tree.write(
+        "configs/system.ltx",
+        "[dup]:first\n\
+         [first]\n\
+         class = II_FOOD\n\
+         [dup]:second\n\
+         [second]\n\
+         class = O_ACTOR\n",
+    );
+    let db = ConfigDb::load_configs_dir(&tree.configs_dir());
+    assert_eq!(db.class_of("dup"), Some("O_ACTOR"), "later base wins");
+}
+
+#[test]
+fn inheritance_depth_limit_is_shared_between_configs_and_assets() {
+    let mut text = String::from("[chain0]\nclass = ROOT\n");
+    for depth in 1..=36 {
+        text.push_str(&format!("[chain{depth}]:chain{}\n", depth - 1));
+    }
+    let tree = TempTree::new("c2-depth");
+    tree.write("configs/system.ltx", &text);
+    let db = ConfigDb::load_configs_dir(&tree.configs_dir());
+    let doc = gwe_assets::LtxDocument::parse(&text);
+    let limit = gwe_assets::MAX_INHERITANCE_DEPTH;
+    assert_eq!(db.class_of(&format!("chain{limit}")), Some("ROOT"));
+    assert_eq!(db.class_of(&format!("chain{}", limit + 1)), None);
+    assert_eq!(
+        doc.get(&format!("chain{limit}"), "class"),
+        Some("ROOT")
+    );
+    assert_eq!(doc.get(&format!("chain{}", limit + 1), "class"), None);
+    // Every depth below the limit agrees between the two readers.
+    for depth in 0..=limit {
+        assert_eq!(
+            db.class_of(&format!("chain{depth}")),
+            doc.get(&format!("chain{depth}"), "class"),
+            "depth {depth}"
+        );
+    }
+    // A cycle terminates and keeps the own keys of every section.
+    tree.write(
+        "configs/system.ltx",
+        "[cyc_a]:cyc_b\n[cyc_b]:cyc_a\nk = own\n",
+    );
+    let db = ConfigDb::load_configs_dir(&tree.configs_dir());
+    assert_eq!(db.value("cyc_a", "k"), Some("own"));
+    let doc = gwe_assets::LtxDocument::parse("[cyc_a]:cyc_b\n[cyc_b]:cyc_a\nk = own\n");
+    assert_eq!(doc.get("cyc_a", "k"), Some("own"));
+}
