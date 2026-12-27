@@ -123,6 +123,7 @@ pub trait Window: HasWindowHandle + HasDisplayHandle + Send + Sync {
     /// log a warning when no grab works); `captured = false` releases the grab
     /// and shows the cursor again.
     ///
+    /// An inactive window cannot acquire capture.
     /// Adapters that support capture auto-release it when the window loses
     /// keyboard focus (Alt+Tab, etc.) and report the state change through
     /// [`InputEvent::CursorCaptureChanged`]; the capture is not restored

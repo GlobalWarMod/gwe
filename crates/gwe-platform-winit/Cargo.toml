@@ -9,3 +9,6 @@ gwe-platform = { path = "../gwe-platform" }
 winit = "0.30.13"
 raw-window-handle = "0.6"
 log = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

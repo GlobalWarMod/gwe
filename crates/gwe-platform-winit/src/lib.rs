@@ -12,7 +12,7 @@
 //!   (raw relative deltas) and only while the window has keyboard focus.
 //! - Cursor capture (`Window::set_cursor_capture`) hides the cursor and grabs
 //!   it with `CursorGrabMode::Locked`, falling back to `Confined`, and is
-//!   released automatically when the window loses focus.
+//!   limited to the foreground window and released on focus loss.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,6 +31,8 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, WindowAttributes, WindowId};
 
+#[cfg(windows)]
+mod windows_cursor;
 mod window_state;
 
 use window_state::{WindowAction, WindowState};
@@ -383,6 +385,8 @@ struct WinitWindow {
     window: Arc<winit::window::Window>,
     close_requested: AtomicBool,
     cursor_captured: AtomicBool,
+    #[cfg(windows)]
+    cursor_clip: windows_cursor::CursorClip,
     /// Latest hidden state from [`WindowState`] (occluded, minimized or
     /// zero-sized client area); exposed through `Window::is_occluded`.
     hidden: AtomicBool,
@@ -403,34 +407,64 @@ impl WinitWindow {
         std::mem::take(&mut *self.pending_events.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// Applies OS-side cursor visibility/grab for the requested state and
-    /// returns whether the cursor ended up captured.
-    fn apply_capture(&self, captured: bool) -> bool {
-        if captured {
-            self.window.set_cursor_visible(false);
-            if let Err(locked_err) = self.window.set_cursor_grab(CursorGrabMode::Locked) {
-                match self.window.set_cursor_grab(CursorGrabMode::Confined) {
-                    Ok(()) => log::debug!(
-                        "winit: cursor Locked grab failed ({locked_err}); using Confined"
-                    ),
-                    Err(confined_err) => {
-                        log::warn!(
-                            "winit: cursor grab failed (Locked: {locked_err}, Confined: {confined_err}); capture disabled"
-                        );
-                        let _ = self.window.set_cursor_grab(CursorGrabMode::None);
-                        self.window.set_cursor_visible(true);
-                        return false;
-                    }
+    fn can_capture_cursor(&self) -> bool {
+        if self.is_close_requested() {
+            return false;
+        }
+        #[cfg(windows)]
+        return windows_cursor::can_capture(self.window.as_ref());
+        #[cfg(not(windows))]
+        {
+            self.window.is_visible() != Some(false) && self.window.has_focus()
+        }
+    }
+
+    fn grab_cursor(&self) -> bool {
+        // On startup the native window may still belong to the background
+        // even while the app is handling Resumed or a queued focus event.
+        if !self.can_capture_cursor() {
+            log::debug!("winit: ignored cursor capture without foreground focus");
+            return false;
+        }
+        #[cfg(windows)]
+        let previous_clip = windows_cursor::current_clip();
+        self.window.set_cursor_visible(false);
+        let grabbed = match self.window.set_cursor_grab(CursorGrabMode::Locked) {
+            Ok(()) => true,
+            Err(locked_err) => match self.window.set_cursor_grab(CursorGrabMode::Confined) {
+                Ok(()) => {
+                    log::debug!("winit: cursor Locked grab failed ({locked_err}); using Confined");
+                    true
                 }
-            }
+                Err(confined_err) => {
+                    log::warn!(
+                        "winit: cursor grab failed (Locked: {locked_err}, Confined: {confined_err}); capture disabled"
+                    );
+                    false
+                }
+            },
+        };
+        #[cfg(windows)]
+        if grabbed {
+            self.cursor_clip.remember(previous_clip);
+        }
+
+        if grabbed && self.can_capture_cursor() {
             true
         } else {
-            if let Err(e) = self.window.set_cursor_grab(CursorGrabMode::None) {
-                log::debug!("winit: releasing cursor grab failed: {e}");
-            }
-            self.window.set_cursor_visible(true);
+            // Foreground ownership can change between the check and the OS grab.
+            self.ungrab_cursor();
             false
         }
+    }
+
+    fn ungrab_cursor(&self) {
+        if let Err(e) = self.window.set_cursor_grab(CursorGrabMode::None) {
+            log::debug!("winit: releasing cursor grab failed: {e}");
+        }
+        #[cfg(windows)]
+        self.cursor_clip.release();
+        self.window.set_cursor_visible(true);
     }
 
     /// Releases capture if active; returns whether it was active.
@@ -438,7 +472,7 @@ impl WinitWindow {
         if !self.cursor_captured.swap(false, Ordering::SeqCst) {
             return false;
         }
-        self.apply_capture(false);
+        self.ungrab_cursor();
         true
     }
 }
@@ -475,7 +509,12 @@ impl Window for WinitWindow {
         if was == captured {
             return;
         }
-        let actual = self.apply_capture(captured);
+        let actual = if captured {
+            self.grab_cursor()
+        } else {
+            self.ungrab_cursor();
+            false
+        };
         if actual != was {
             self.cursor_captured.store(actual, Ordering::SeqCst);
             log::debug!(
@@ -673,6 +712,7 @@ impl WinitApp {
         };
         let flow = (self.handler)(wref, event);
         if flow == Flow::Exit || win.is_close_requested() {
+            win.release_capture();
             self.exit(event_loop);
         }
     }
@@ -747,6 +787,8 @@ impl ApplicationHandler for WinitApp {
                         window: Arc::new(window),
                         close_requested: AtomicBool::new(false),
                         cursor_captured: AtomicBool::new(false),
+                        #[cfg(windows)]
+                        cursor_clip: windows_cursor::CursorClip::default(),
                         hidden: AtomicBool::new(!self.desc.visible),
                         pending_events: Mutex::new(Vec::new()),
                     });
@@ -818,21 +860,8 @@ impl ApplicationHandler for WinitApp {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
-                let released = if !focused {
-                    match &self.window {
-                        Some((win, _)) => win.release_capture(),
-                        None => false,
-                    }
-                } else {
-                    // Re-apply OS-side grab flags: a capture requested before
-                    // the window gained focus may not have been applied yet.
-                    if let Some((win, _)) = &self.window {
-                        if win.is_cursor_captured() {
-                            win.apply_capture(true);
-                        }
-                    }
-                    false
-                };
+                let released = !focused
+                    && self.window.as_ref().is_some_and(|(win, _)| win.release_capture());
                 self.dispatch(event_loop, PlatformEvent::Input(InputEvent::Focused(focused)));
                 if released {
                     log::debug!("winit: cursor capture released on focus loss");
@@ -939,8 +968,21 @@ impl ApplicationHandler for WinitApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Recover even when the OS changes foreground ownership before a
+        // Focused(false) event is delivered (for example during startup).
+        if let Some((win, _)) = &self.window {
+            if win.is_cursor_captured() && !win.can_capture_cursor() {
+                win.set_cursor_capture(false);
+            }
+        }
         self.flush_window_state(event_loop);
         self.drain_pending(event_loop);
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some((win, _)) = &self.window {
+            win.release_capture();
+        }
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
@@ -1199,6 +1241,55 @@ mod tests {
             test_window_desc(),
             Box::new(|_, _| Flow::Continue),
         )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a Windows desktop"]
+    fn a_background_window_does_not_change_the_desktop_clip() {
+        use std::{cell::Cell, rc::Rc};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, ShowWindow, SW_SHOWNOACTIVATE,
+        };
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+
+        let mut builder = EventLoop::builder();
+        builder.with_any_thread(true);
+        let event_loop = builder.build().expect("Windows event loop");
+        let result = Rc::new(Cell::new(None));
+        let output = result.clone();
+        let handler = Box::new(move |window: &WindowRef, event| {
+            if let PlatformEvent::Resumed(_) = event {
+                let handle = window.window_handle().unwrap();
+                let raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw() else {
+                    return Flow::Exit;
+                };
+                // SAFETY: this test owns the live HWND and shows it without
+                // taking focus from the user's current window.
+                let hwnd = handle.hwnd.get() as _;
+                unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                let background = unsafe { GetForegroundWindow() != hwnd };
+                let before = windows_cursor::current_clip();
+                if background {
+                    window.set_cursor_capture(true);
+                }
+                output.set(Some((
+                    background,
+                    before,
+                    windows_cursor::current_clip(),
+                    window.is_cursor_captured(),
+                )));
+                return Flow::Exit;
+            }
+            Flow::Continue
+        });
+        let mut app = WinitApp::new(test_window_desc(), handler);
+        event_loop.run_app(&mut app).unwrap();
+        let (background, before, after, captured) = result.get().expect("background window resumed");
+        assert!(background, "the smoke window never needs foreground focus");
+        assert!(before.is_some(), "desktop clip is readable");
+        assert_eq!(before, after);
+        assert!(!captured);
     }
 
     #[test]
