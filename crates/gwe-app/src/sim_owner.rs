@@ -410,7 +410,7 @@ impl World {
                 if let Some(p) = pose {
                     p.sync(&mut self.rt.sim.physics)?;
                 }
-                self.rt.run_schedule_with_shots(&plan, self.shots.as_mut());
+                self.rt.run_schedule_with_shots(&plan, self.shots.as_mut(), Some(&mut effects));
                 if let (Some(port), Some(p)) = (&movement, pose) {
                     port.refresh(&self.rt.sim.physics, p.id)?;
                 }
@@ -886,6 +886,43 @@ mod tests {
             self.visuals.push(("impact", tick));
             true
         }
+    }
+
+    #[test]
+    fn npc_flashes_follow_committed_shots_once_with_or_without_audio() {
+        let root = std::env::var("GWE_ROOT").unwrap_or_else(|_| "D:/Games/GlobalWarRust".into());
+        if !std::path::Path::new(&root).join("gamedata/levels/labx8/level.cform").is_file() {
+            eprintln!("skip: no labx8 under {root}");
+            return;
+        }
+        let run = |owner: bool| {
+            let mut rt = sim_app::SimRuntime::new_with_combat(&root, "labx8", 256, true).unwrap();
+            let mut queued = Effects::default();
+            let mut sink = RecordingSink::default();
+            let mut audio = (!owner).then(sim_app::ShotFrame::default);
+            let mut expected = 0;
+            for _ in 0..120 {
+                let plan = rt.schedule_frame(1.0 / 60.0, false);
+                let before = rt.sim.counters.shots;
+                let fx: &mut dyn WeaponFxSink = if owner { &mut queued } else { &mut sink };
+                rt.run_schedule_with_shots(&plan, audio.as_mut(), Some(fx));
+                let fired = (rt.sim.counters.shots - before) as usize;
+                if let Some(audio) = &mut audio {
+                    assert_eq!(audio.take(rt.world_epoch()).unwrap().1.len(), fired);
+                }
+                expected += fired.min(gwe_render::FLASH_MAX);
+                if owner {
+                    queued.play_into(&mut sink, None, 0.0);
+                    queued.play_into(&mut sink, None, 0.0);
+                }
+                assert_eq!(sink.visuals.len(), expected);
+                assert!(rt.sim.shot_events().is_empty());
+            }
+            assert!(expected > 0);
+            assert!(sink.visuals.iter().all(|(kind, _)| *kind == "flash"));
+            (sink.visuals, rt.shot_drain_counts())
+        };
+        assert_eq!(run(false), run(true));
     }
 
     fn flash_at(pos: [f32; 3]) -> MuzzleFlash {

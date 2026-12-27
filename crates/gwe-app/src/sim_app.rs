@@ -191,10 +191,14 @@ impl SimRuntime {
     /// Runs exactly one fixed tick and records its wall time (ms).
     #[allow(dead_code)] // one-step diagnostics and tests
     pub fn tick_once(&mut self) -> f64 {
-        self.tick_collect(None)
+        self.tick_collect(None, &mut None)
     }
 
-    fn tick_collect(&mut self, sounds: Option<&mut ShotFrame>) -> f64 {
+    fn tick_collect(
+        &mut self,
+        sounds: Option<&mut ShotFrame>,
+        fx: &mut Option<&mut dyn crate::weapon_app::WeaponFxSink>,
+    ) -> f64 {
         let t = Instant::now();
         self.sim.tick();
         // Drain once per committed tick even with no sound device. Otherwise
@@ -207,12 +211,30 @@ impl SimRuntime {
             let _z = gwe_profiler::zone!("sim/shot_events");
             let events = self.sim.shot_events();
             self.shot_events_drained += events.len() as u64;
+            // Bound visual work per committed tick even during simultaneous
+            // volleys. Sound and drain accounting still see every fact.
+            let mut attempted = 0usize;
+            let mut shown = 0usize;
             for ev in events {
                 match ev {
-                    ShotEvent::ShotFired { .. } => self.shot_fired_drained += 1,
+                    ShotEvent::ShotFired { tick, origin, direction, seed, .. } => {
+                        self.shot_fired_drained += 1;
+                        if let Some(sink) = fx.as_deref_mut() {
+                            if attempted < gwe_render::FLASH_MAX {
+                                let mut flash = gwe_render::MuzzleFlash::new(*origin, *direction);
+                                flash.seed = *seed;
+                                shown += usize::from(sink.muzzle_flash(*tick, flash));
+                            }
+                            attempted += 1;
+                        }
+                    }
                     ShotEvent::BulletImpact { .. } => self.bullet_impact_drained += 1,
                     _ => {}
                 }
+            }
+            if attempted > 0 {
+                gwe_profiler::plot("sim/shot_flashes_accepted", shown as f64);
+                gwe_profiler::plot("sim/shot_flashes_skipped", (attempted - shown) as f64);
             }
             if let Some(frame) = sounds {
                 frame.collect(events);
@@ -258,13 +280,14 @@ impl SimRuntime {
     /// many ran. Tick `k` is the `k`-th tick of the world: one `WorldSim::tick`
     /// each, numbered `plan.first_tick ..= plan.last_tick`.
     pub fn run_schedule(&mut self, plan: &FrameSchedule) -> usize {
-        self.run_schedule_with_shots(plan, None)
+        self.run_schedule_with_shots(plan, None, None)
     }
 
     pub(crate) fn run_schedule_with_shots(
         &mut self,
         plan: &FrameSchedule,
         mut sounds: Option<&mut ShotFrame>,
+        mut fx: Option<&mut dyn crate::weapon_app::WeaponFxSink>,
     ) -> usize {
         let _z = gwe_profiler::zone!("sim/run_schedule");
         gwe_profiler::plot("sim/steps_per_frame", plan.steps as f64);
@@ -276,7 +299,7 @@ impl SimRuntime {
             frame.begin();
         }
         for _ in 0..steps {
-            self.tick_collect(sounds.as_deref_mut());
+            self.tick_collect(sounds.as_deref_mut(), &mut fx);
         }
         if let Some(frame) = sounds {
             frame.publish(self.world_epoch, self.sim.counters.shots);
