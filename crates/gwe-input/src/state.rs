@@ -4,8 +4,13 @@
 //! [`BindingMap`] and [`Context`] and exposes semantic [`ActionId`] state.
 //! Auto-repeat presses are ignored (a held key never re-triggers
 //! `just_pressed`); edge flags live until [`ActionState::end_frame`].
+//!
+//! Continuous movement actions ([`is_continuous`]) follow the current
+//! modifier set on every event. One-shot commands latch the resolution of
+//! the physical press of their input: releasing or pressing a modifier while
+//! the main button stays held never produces a new impulse on that hold.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use gwe_platform::{InputEvent, Key};
 
@@ -23,9 +28,27 @@ use crate::map::BindingMap;
 pub struct ActionState {
     context: Context,
     raw: HashSet<BindingInput>,
+    /// One-shot actions resolved by the physical press of each raw input;
+    /// kept until that input is released or the context/map is rebuilt.
+    latched: HashMap<BindingInput, Vec<ActionId>>,
     held: BTreeSet<ActionId>,
     just_pressed: BTreeSet<ActionId>,
     just_released: BTreeSet<ActionId>,
+}
+
+/// Actions that follow the current modifier set on every event (movement
+/// axes and held movement modifiers). Every other action is a one-shot
+/// command whose press resolution is latched until its input is released.
+fn is_continuous(action: ActionId) -> bool {
+    matches!(
+        action,
+        ActionId::MoveForward
+            | ActionId::MoveBack
+            | ActionId::MoveLeft
+            | ActionId::MoveRight
+            | ActionId::Sprint
+            | ActionId::Crouch
+    )
 }
 
 impl Default for ActionState {
@@ -40,6 +63,7 @@ impl ActionState {
         Self {
             context,
             raw: HashSet::new(),
+            latched: HashMap::new(),
             held: BTreeSet::new(),
             just_pressed: BTreeSet::new(),
             just_released: BTreeSet::new(),
@@ -52,7 +76,9 @@ impl ActionState {
     }
 
     /// Switches the context; on a change the held actions are recomputed from
-    /// the still-held raw inputs without producing any edges.
+    /// the still-held raw inputs without producing any edges. The one-shot
+    /// press latch is reset, so every still-held input is re-resolved against
+    /// the new context and the current modifiers.
     pub fn set_context(&mut self, context: Context, map: &BindingMap) {
         if self.context == context {
             return;
@@ -60,6 +86,7 @@ impl ActionState {
         self.context = context;
         self.just_pressed.clear();
         self.just_released.clear();
+        self.rebuild_latch(map);
         self.held = self.compute_held(map);
     }
 
@@ -109,6 +136,7 @@ impl ActionState {
     /// Drops every held input and all edge flags (focus loss, pause, ...).
     pub fn clear(&mut self) {
         self.raw.clear();
+        self.latched.clear();
         self.held.clear();
         self.just_pressed.clear();
         self.just_released.clear();
@@ -116,8 +144,10 @@ impl ActionState {
 
     /// Recomputes the held actions from the still-held raw inputs against
     /// `map` without changing the context (runtime rebinding via the controls
-    /// screen). Current-frame edge flags are kept.
+    /// screen). Current-frame edge flags are kept; the one-shot press latch
+    /// is reset like on a context change.
     pub fn refresh_bindings(&mut self, map: &BindingMap) {
+        self.rebuild_latch(map);
         self.held = self.compute_held(map);
     }
 
@@ -178,21 +208,65 @@ impl ActionState {
         let mut held = BTreeSet::new();
         for input in &self.raw {
             for action in map.actions_for(input, modifiers, self.context) {
-                held.insert(action);
+                if is_continuous(action) {
+                    held.insert(action);
+                }
+            }
+            if let Some(latched) = self.latched.get(input) {
+                held.extend(latched.iter().copied());
             }
         }
         held
     }
 
+    /// One-shot actions resolved by `input` in the current context.
+    fn one_shot_for(
+        &self,
+        input: &BindingInput,
+        modifiers: Modifiers,
+        map: &BindingMap,
+    ) -> Vec<ActionId> {
+        map.actions_for(input, modifiers, self.context)
+            .into_iter()
+            .filter(|action| !is_continuous(*action))
+            .collect()
+    }
+
+    /// Rebuilds the one-shot latch for the still-held inputs from the current
+    /// context, layout and modifiers without producing any edges.
+    fn rebuild_latch(&mut self, map: &BindingMap) {
+        let modifiers = self.modifiers();
+        let mut latched = HashMap::new();
+        for input in &self.raw {
+            let actions = self.one_shot_for(input, modifiers, map);
+            if !actions.is_empty() {
+                latched.insert(*input, actions);
+            }
+        }
+        self.latched = latched;
+    }
+
     fn on_button(&mut self, input: BindingInput, pressed: bool, map: &BindingMap) {
         if pressed {
             if !self.raw.insert(input) {
-                // Already held: duplicate press is not a new edge.
+                // Already held: duplicate press (or auto-repeat) is not a new
+                // edge and keeps the existing latch.
                 return;
+            }
+            // Latch the one-shot resolution of the physical press; later
+            // modifier changes do not produce a new command on this hold.
+            let modifiers = self.modifiers();
+            let actions = self.one_shot_for(&input, modifiers, map);
+            if actions.is_empty() {
+                self.latched.remove(&input);
+            } else {
+                self.latched.insert(input, actions);
             }
         } else if !self.raw.remove(&input) {
             // Release of something not held: forget it.
             return;
+        } else {
+            self.latched.remove(&input);
         }
         let held = self.compute_held(map);
         for action in &held {
