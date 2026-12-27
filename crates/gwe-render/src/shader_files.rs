@@ -3,8 +3,10 @@
 //!
 //! Canonical files live in the repository at `gwe/shaders/gwe/*.wgsl`; at
 //! runtime the engine reads `<root>/gamedata/shaders/gwe/*.wgsl` so mods and
-//! developers can edit the shaders without rebuilding. Search order:
-//! `--shader-dir` → `<root>/gamedata/shaders/gwe/` → `<exe_dir>/shaders/gwe/`
+//! developers can edit the shaders without rebuilding. A `--root` that
+//! already points at the `gamedata` directory itself maps to
+//! `<root>/shaders/gwe` (the same rule as `gwe_assets::AssetRoot`). Search order:
+//! `--shader-dir` → the game shader directory → `<exe_dir>/shaders/gwe/`
 //! → repository `shaders/gwe/`.
 //!
 //! The preprocessor understands only:
@@ -22,10 +24,38 @@ use crate::shader_cache;
 
 /// Maximum `#include` nesting depth.
 pub const MAX_INCLUDE_DEPTH: usize = 16;
-/// Working shader directory inside the game root.
+/// Working shader directory relative to a game install root (the directory
+/// that contains `gamedata/`).
 pub const SHADER_SUBDIR: &str = "gamedata/shaders/gwe";
+/// Working shader directory relative to the game data root itself (the
+/// `gamedata/` directory, as opened by `gwe_assets::AssetRoot`).
+pub const SHADER_DATA_SUBDIR: &str = "shaders/gwe";
 /// Compilation cache directory inside the game root.
 pub const CACHE_SUBDIR: &str = "appdata/shaders_cache/gwe";
+
+/// Resolves the working shader directory for `root`.
+///
+/// Mirrors `gwe_assets::AssetRoot::open`: a `root` that contains `gamedata/`
+/// is the install directory (shaders live under `<root>/gamedata/shaders/gwe`);
+/// a `root` that is already the `gamedata` directory (named `gamedata`, or a
+/// data tree with `levels/` / `configs/`) maps to `<root>/shaders/gwe` so no
+/// nested `gamedata/gamedata` tree is ever written. An empty or not yet
+/// populated install root keeps the legacy `<root>/gamedata/shaders/gwe` path.
+pub fn shader_game_dir(root: &Path) -> PathBuf {
+    if root.join("gamedata").is_dir() {
+        return root.join(SHADER_SUBDIR);
+    }
+    let named_gamedata = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("gamedata"));
+    let looks_like_data = root.join("levels").is_dir() || root.join("configs").is_dir();
+    if named_gamedata || looks_like_data {
+        root.join(SHADER_DATA_SUBDIR)
+    } else {
+        root.join(SHADER_SUBDIR)
+    }
+}
 
 /// Template variables without shadow/cloud placeholders.
 pub const VARS_NONE: &[(&str, &str)] = &[];
@@ -62,11 +92,13 @@ pub struct ShaderFileOptions {
     pub pipeline_cache: Option<bool>,
     /// `--shader-cache-clear`: wipe the cache directory before starting.
     pub cache_clear: bool,
-    /// `--sync-shaders` / `--no-sync-shaders` (default `on`): copy canonical
-    /// files missing in `<root>/gamedata/shaders/gwe/`.
+    /// `--sync-shaders` / `--sync-shaders-force` (default `off`): copy
+    /// canonical files missing in the game shader directory. Off unless the
+    /// CLI explicitly asked for it, so a normal run never writes into the
+    /// game data tree.
     pub sync: bool,
     /// `--sync-shaders-force` (default `off`): also overwrite stale copies in
-    /// `<root>/gamedata/shaders/gwe/` with the canonical files (development:
+    /// the game shader directory with the canonical files (development:
     /// after the engine updates a shader; only files whose bytes differ are
     /// rewritten). Regular `--sync-shaders` never overwrites so mods keep
     /// their edits.
@@ -80,13 +112,13 @@ impl Default for ShaderFileOptions {
             cache: true,
             pipeline_cache: None,
             cache_clear: false,
-            sync: true,
+            sync: false,
             force_sync: false,
         }
     }
 }
 
-fn parse_on_off(flag: &str, value: &str) -> Result<bool, String> {
+pub fn parse_on_off(flag: &str, value: &str) -> Result<bool, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "on" | "true" | "1" | "yes" => Ok(true),
         "off" | "false" | "0" | "no" => Ok(false),
@@ -99,50 +131,6 @@ impl ShaderFileOptions {
     /// otherwise it follows `--shader-cache`.
     pub fn pipeline_cache_enabled(&self) -> bool {
         self.pipeline_cache.unwrap_or(self.cache)
-    }
-
-    /// Parses the shader-related flags out of a CLI argument list; unknown
-    /// arguments are ignored. Accepts both `--flag value` and `--flag=value`.
-    pub fn from_args(args: &[String]) -> Result<Self, String> {
-        let mut opts = Self::default();
-        let mut i = 0;
-        while i < args.len() {
-            let arg = args[i].as_str();
-            let (name, inline) = match arg.split_once('=') {
-                Some((n, v)) => (n, Some(v.to_string())),
-                None => (arg, None),
-            };
-            let mut take_value = |flag: &str| -> Result<String, String> {
-                if let Some(v) = inline.clone() {
-                    return Ok(v);
-                }
-                i += 1;
-                args.get(i)
-                    .cloned()
-                    .ok_or_else(|| format!("{flag} requires a value"))
-            };
-            match name {
-                "--shader-dir" => opts.dir = Some(PathBuf::from(take_value("--shader-dir")?)),
-                "--shader-cache" => {
-                    let value = take_value("--shader-cache")?;
-                    opts.cache = parse_on_off("--shader-cache", &value)?;
-                }
-                "--pipeline-cache" => {
-                    let value = take_value("--pipeline-cache")?;
-                    opts.pipeline_cache = Some(parse_on_off("--pipeline-cache", &value)?);
-                }
-                "--shader-cache-clear" => opts.cache_clear = true,
-                "--sync-shaders" => opts.sync = true,
-                "--no-sync-shaders" => opts.sync = false,
-                "--sync-shaders-force" | "--force-sync-shaders" => {
-                    opts.sync = true;
-                    opts.force_sync = true;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        Ok(opts)
     }
 }
 
@@ -158,7 +146,7 @@ pub fn search_dirs(root: Option<&Path>, opts: &ShaderFileOptions) -> Vec<PathBuf
         dirs.push(dir.clone());
     }
     if let Some(root) = root {
-        dirs.push(root.join(SHADER_SUBDIR));
+        dirs.push(shader_game_dir(root));
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -227,7 +215,7 @@ impl ShaderResolver {
         let dirs = search_dirs(root, opts);
         if opts.sync {
             if let Some(root) = root {
-                let game_dir = root.join(SHADER_SUBDIR);
+                let game_dir = shader_game_dir(root);
                 match sync_shader_files(&canonical_shader_dir(), &game_dir, opts.force_sync) {
                     Ok(0) => {}
                     Ok(n) => log::info!(
@@ -659,52 +647,52 @@ pub fn shader_source(
 mod tests {
     use super::*;
 
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
-    }
-
     #[test]
-    fn shader_options_defaults_enable_both_caches() {
+    fn shader_options_defaults_enable_caches_and_keep_sync_off() {
         let opts = ShaderFileOptions::default();
         assert!(opts.cache);
         assert_eq!(opts.pipeline_cache, None);
         assert!(opts.pipeline_cache_enabled());
+        assert!(
+            !opts.sync,
+            "sync must be opt-in: default runs never write into the game data tree"
+        );
+        assert!(!opts.force_sync);
     }
 
     #[test]
-    fn shader_cache_off_disables_both_caches_unless_pipeline_cache_is_explicit() {
-        let off = ShaderFileOptions::from_args(&args(&["gwe", "--shader-cache", "off"])).unwrap();
-        assert!(!off.cache);
+    fn pipeline_cache_follows_or_overrides_the_shader_cache() {
+        let off = ShaderFileOptions {
+            cache: false,
+            ..Default::default()
+        };
         assert!(!off.pipeline_cache_enabled());
-
-        let on = ShaderFileOptions::from_args(&args(&["gwe", "--shader-cache=on"])).unwrap();
-        assert!(on.cache);
-        assert!(on.pipeline_cache_enabled());
-
-        let split = ShaderFileOptions::from_args(&args(&[
-            "gwe",
-            "--shader-cache",
-            "off",
-            "--pipeline-cache",
-            "on",
-        ]))
-        .unwrap();
-        assert!(!split.cache);
-        assert!(split.pipeline_cache_enabled());
-
-        let pso_off =
-            ShaderFileOptions::from_args(&args(&["gwe", "--pipeline-cache=off"])).unwrap();
+        let pso_on = ShaderFileOptions {
+            cache: false,
+            pipeline_cache: Some(true),
+            ..Default::default()
+        };
+        assert!(!pso_on.cache);
+        assert!(pso_on.pipeline_cache_enabled());
+        let pso_off = ShaderFileOptions {
+            pipeline_cache: Some(false),
+            ..Default::default()
+        };
         assert!(pso_off.cache);
         assert!(!pso_off.pipeline_cache_enabled());
     }
 
     #[test]
-    fn invalid_cache_values_are_reported() {
-        let err = ShaderFileOptions::from_args(&args(&["gwe", "--shader-cache", "maybe"]))
-            .unwrap_err();
+    fn parse_on_off_accepts_switches_and_reports_bad_values() {
+        for value in ["on", "ON", "true", "1", "yes"] {
+            assert!(parse_on_off("--shader-cache", value).unwrap(), "{value}");
+        }
+        for value in ["off", "OFF", "false", "0", "no"] {
+            assert!(!parse_on_off("--shader-cache", value).unwrap(), "{value}");
+        }
+        let err = parse_on_off("--shader-cache", "maybe").unwrap_err();
         assert!(err.contains("--shader-cache"), "{err}");
-        let err = ShaderFileOptions::from_args(&args(&["gwe", "--pipeline-cache", "maybe"]))
-            .unwrap_err();
+        let err = parse_on_off("--pipeline-cache", "maybe").unwrap_err();
         assert!(err.contains("--pipeline-cache"), "{err}");
     }
 

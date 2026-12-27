@@ -138,34 +138,17 @@ fn include_errors_report_file_and_line() {
 }
 
 #[test]
-fn options_parse_cli_flags() {
-    let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let opts = ShaderFileOptions::from_args(&args(&[
-        "--root", "D:/game", "--shader-dir", "D:/mod/shaders", "--shader-cache", "off",
-        "--no-sync-shaders", "--level", "factory",
-    ]))
-    .unwrap();
-    assert_eq!(opts.dir.as_deref(), Some(Path::new("D:/mod/shaders")));
-    assert!(!opts.cache);
-    assert!(!opts.sync);
-    assert!(!opts.cache_clear);
-
-    let defaults = ShaderFileOptions::from_args(&args(&["--level", "factory"])).unwrap();
-    assert_eq!(defaults, ShaderFileOptions::default());
-    assert!(defaults.cache && defaults.sync && defaults.dir.is_none());
-
-    let inline =
-        ShaderFileOptions::from_args(&args(&["--shader-cache=on", "--shader-dir=X:/s"])).unwrap();
-    assert!(inline.cache);
-    assert_eq!(inline.dir.as_deref(), Some(Path::new("X:/s")));
-
-    let clear =
-        ShaderFileOptions::from_args(&args(&["--shader-cache-clear", "--sync-shaders"]))
-            .unwrap();
-    assert!(clear.cache_clear && clear.sync);
-
-    assert!(ShaderFileOptions::from_args(&args(&["--shader-cache", "maybe"])).is_err());
-    assert!(ShaderFileOptions::from_args(&args(&["--shader-dir"])).is_err());
+fn default_options_keep_sync_off_and_switches_parse() {
+    let defaults = ShaderFileOptions::default();
+    assert!(defaults.cache && !defaults.sync && defaults.dir.is_none());
+    assert!(!defaults.cache_clear && !defaults.force_sync);
+    assert_eq!(defaults.pipeline_cache, None);
+    assert!(defaults.pipeline_cache_enabled());
+    assert!(parse_on_off("--shader-cache", "on").unwrap());
+    assert!(!parse_on_off("--shader-cache", "off").unwrap());
+    assert!(!parse_on_off("--pipeline-cache", "0").unwrap());
+    let err = parse_on_off("--shader-cache", "maybe").unwrap_err();
+    assert!(err.contains("--shader-cache"), "{err}");
 }
 
 #[test]
@@ -266,6 +249,86 @@ fn sync_copies_only_missing_files() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn default_options_never_write_into_the_game_data_tree() {
+    // Install-root layout: `gamedata/` already exists with a level file.
+    let root = temp_dir("no-write-install");
+    let level_dir = root.join("gamedata/levels/labx8");
+    std::fs::create_dir_all(&level_dir).unwrap();
+    std::fs::write(level_dir.join("level"), b"level").unwrap();
+    let opts = ShaderFileOptions {
+        cache: false,
+        ..Default::default()
+    };
+    assert!(!opts.sync, "sync is opt-in");
+    let _r = ShaderResolver::new(Some(&root), &opts).unwrap();
+    assert!(
+        !root.join("gamedata/shaders").exists(),
+        "default options must not create shader files in the game data tree"
+    );
+    assert_eq!(std::fs::read(level_dir.join("level")).unwrap(), b"level");
+    // Direct `gamedata` root (the directory itself is the data root): no
+    // nested `gamedata/gamedata` and no writes either.
+    let base = temp_dir("no-write-direct");
+    let data = base.join("gamedata");
+    std::fs::create_dir_all(data.join("levels/labx8")).unwrap();
+    std::fs::write(data.join("levels/labx8/level"), b"level").unwrap();
+    let _r = ShaderResolver::new(Some(&data), &opts).unwrap();
+    assert!(!data.join("shaders").exists());
+    assert!(!data.join("gamedata").exists(), "no nested gamedata dir");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// Explicit `--sync-shaders` writes into the same directory tree the VFS
+// reads: `<install>/gamedata/shaders/gwe` for an install root and
+// `<gamedata>/shaders/gwe` for a root that is the `gamedata` directory.
+#[test]
+fn explicit_sync_writes_into_the_vfs_data_root() {
+    let canonical = canonical_shader_dir();
+    let canonical_count = std::fs::read_dir(&canonical)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .and_then(|x| x.to_str())
+                == Some("wgsl")
+        })
+        .count();
+    assert!(canonical_count > 10, "{canonical_count}");
+    let opts = ShaderFileOptions {
+        cache: false,
+        sync: true,
+        ..Default::default()
+    };
+    // Install root: `<root>/gamedata` exists, shaders go under it.
+    let root = temp_dir("sync-install");
+    std::fs::create_dir_all(root.join("gamedata/levels/labx8")).unwrap();
+    let _r = ShaderResolver::new(Some(&root), &opts).unwrap();
+    let game_dir = root.join("gamedata/shaders/gwe");
+    assert!(game_dir.join("world.wgsl").is_file());
+    assert!(!root.join("gamedata/gamedata").exists());
+    assert_eq!(
+        std::fs::read_dir(&game_dir).unwrap().count(),
+        canonical_count
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    // Direct `gamedata` root: `<data>/shaders/gwe`, never `<data>/gamedata`.
+    let base = temp_dir("sync-direct");
+    let data = base.join("gamedata");
+    std::fs::create_dir_all(data.join("levels/labx8")).unwrap();
+    let _r = ShaderResolver::new(Some(&data), &opts).unwrap();
+    let direct = data.join("shaders/gwe");
+    assert!(direct.join("world.wgsl").is_file());
+    assert!(
+        !data.join("gamedata").exists(),
+        "a direct gamedata root must not gain a nested gamedata directory"
+    );
+    assert_eq!(std::fs::read_dir(&direct).unwrap().count(), canonical_count);
+    let _ = std::fs::remove_dir_all(&base);
+}
 #[test]
 fn canonical_shaders_load_without_a_game_root() {
     let r = ShaderResolver::new(None, &ShaderFileOptions::default()).unwrap();

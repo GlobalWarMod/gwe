@@ -288,6 +288,11 @@ struct Config {
     /// `--report-shaders`: print the level blender-name inventory + GWE
     /// family coverage (no GPU) and exit.
     report_shaders: bool,
+    /// External shader file options (`--shader-dir`, `--shader-cache`,
+    /// `--pipeline-cache`, `--shader-cache-clear`, `--sync-shaders*`), filled
+    /// once by the CLI parser (`--sync-shaders*` default off: no writes into
+    /// the game data tree unless explicitly requested).
+    shader_files: gwe_render::shader_files::ShaderFileOptions,
     /// CLI flags explicitly given (preset values do not override them).
     cli_shadows: bool,
     cli_shadow_distance: bool,
@@ -463,6 +468,7 @@ impl Default for Config {
             rpreset: None,
             rspec: None,
             report_shaders: false,
+            shader_files: gwe_render::shader_files::ShaderFileOptions::default(),
             cli_shadows: false,
             cli_shadow_distance: false,
             cli_shadow_pcf: false,
@@ -641,12 +647,12 @@ fn print_help() {
     println!("  --rpreset <name>     X-Ray render preset gamedata/configs/rspec_<name>.ltx (+ shaders_new_<name>.ltx if present)");
     println!("                       names: minimum|low|default|high|extreme|gw_competitive");
     println!("  --rspec <file>       explicit render preset/spec file (rspec_*.ltx, shaders_new_*.ltx, shaders_vanilla.ltx)");
-    println!("  --report-shaders     print the level blender-name inventory + GWE family coverage and exit (no GPU)");
+    println!("  --report-shaders     print the level blender-name inventory + GWE family coverage and exit (no GPU; no writes)");
     println!("  --shader-dir <dir>   extra WGSL shader directory (searched first; default <root>/gamedata/shaders/gwe/)");
     println!("  --shader-cache on|off  compilation cache in <root>/appdata/shaders_cache/gwe/ (default on); --shader-cache off also disables the PSO cache; --shader-cache-clear wipes it at start");
     println!("  --pipeline-cache on|off  disk Vulkan pipeline (PSO) cache pipeline_cache.bin (default: follows --shader-cache)");
-    println!("  --sync-shaders / --no-sync-shaders  copy missing canonical .wgsl into <root>/gamedata/shaders/gwe/ (default on)");
-    println!("  --sync-shaders-force  development: overwrite stale .wgsl copies in <root>/gamedata/shaders/gwe/ with the canonical files (default off)");
+    println!("  --sync-shaders / --no-sync-shaders  copy missing canonical .wgsl into the game shader directory (default off: only an explicit flag writes)");
+    println!("  --sync-shaders-force  development: overwrite stale .wgsl copies in the game shader directory with the canonical files (default off)");
     println!("  --dump-bindings      print the input binding layout (controls.ltx format) and exit");
     println!("  --bind A=B           bind action A to B, e.g. jump=KeyJ, menu.ui_accept=F, jump=none (repeatable, saves appdata/controls.ltx)");
     println!("  --reset-bindings     restore the default binding layout and save appdata/controls.ltx");
@@ -874,6 +880,16 @@ fn normalize_args(raw: Vec<String>) -> Vec<String> {
                 }
             }
         }
+        // `--shader-dir=X`, `--shader-cache=on`, `--pipeline-cache=off`: split
+        // once here so the parser and the cvar map see the same token stream.
+        if let Some((name, value)) = raw[k].split_once('=') {
+            if matches!(name, "--shader-dir" | "--shader-cache" | "--pipeline-cache") {
+                normalized.push(name.to_string());
+                normalized.push(value.to_string());
+                k += 1;
+                continue;
+            }
+        }
         normalized.push(raw[k].clone());
         k += 1;
     }
@@ -946,22 +962,31 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--windowed" => cfg.window_mode = gwe_platform::WindowMode::Windowed,
             "--screenshot" => cfg.screenshot = Some(next("--screenshot")?),
             "--headless" => cfg.headless = true,
-            // External shaders and the compilation cache (parsed by
-            // `ShaderFileOptions::from_args`; consumed here so unknown-flag
-            // validation does not reject them).
+            // External WGSL shaders and the compilation cache: the single CLI
+            // parse fills `cfg.shader_files`; nothing rescans raw `argv` later.
             "--shader-dir" => {
-                let _ = next("--shader-dir")?;
+                let value = next("--shader-dir")?;
+                cfg.shader_files.dir = Some(std::path::PathBuf::from(value));
             }
             "--shader-cache" => {
-                let _ = next("--shader-cache")?;
+                let value = next("--shader-cache")?;
+                cfg.shader_files.cache =
+                    gwe_render::shader_files::parse_on_off("--shader-cache", &value)?;
             }
-            // 64A: parsed by `ShaderFileOptions::from_args` (gwe-render); the
-            // value is consumed here so unknown-flag validation accepts it.
             "--pipeline-cache" => {
-                let _ = next("--pipeline-cache")?;
+                let value = next("--pipeline-cache")?;
+                cfg.shader_files.pipeline_cache = Some(gwe_render::shader_files::parse_on_off(
+                    "--pipeline-cache",
+                    &value,
+                )?);
             }
-            "--shader-cache-clear" | "--sync-shaders" | "--no-sync-shaders"
-            | "--sync-shaders-force" | "--force-sync-shaders" => {}
+            "--shader-cache-clear" => cfg.shader_files.cache_clear = true,
+            "--sync-shaders" => cfg.shader_files.sync = true,
+            "--no-sync-shaders" => cfg.shader_files.sync = false,
+            "--sync-shaders-force" | "--force-sync-shaders" => {
+                cfg.shader_files.sync = true;
+                cfg.shader_files.force_sync = true;
+            }
             "--no-vsync" => cfg.vsync = false,
             "--fps-cap" => {
                 let value = next("--fps-cap")?;
@@ -6510,6 +6535,18 @@ fn exec_step(result: Result<console_host::ExecOutcome, String>) -> ExecStep {
     }
 }
 
+/// Initializes the external shader files and the compilation cache for a
+/// rendering run (`--shader-dir`, `--shader-cache`, explicit `--sync-shaders`).
+/// Report / inspection modes (`--report-shaders`, `--dump-bindings`) return
+/// before this is called; the guard here keeps them free of side effects.
+fn init_render_shader_files(cfg: &Config) -> Result<(), String> {
+    if cfg.report_shaders || cfg.dump_bindings {
+        return Ok(());
+    }
+    let _z = gwe_profiler::zone!("assets/init_shaders");
+    gwe_render::shader_files::init_shader_files(Some(Path::new(&cfg.root)), &cfg.shader_files)
+}
+
 fn main() {
     let cfg = match parse_args() {
         Ok(c) => c,
@@ -6575,27 +6612,6 @@ fn main() {
         mode: cfg.profile,
         ..gwe_profiler::ProfileConfig::default()
     });
-    // External WGSL shaders (game resources `gamedata/shaders/gwe/`) and the
-    // compilation cache; must run before the first `Renderer::new`.
-    {
-        let raw_args: Vec<String> = std::env::args().skip(1).collect();
-        let _z = gwe_profiler::zone!("assets/init_shaders");
-        let shader_opts =
-            match gwe_render::shader_files::ShaderFileOptions::from_args(&raw_args) {
-                Ok(o) => o,
-                Err(e) => {
-                    eprintln!("shader options: {e}");
-                    std::process::exit(2);
-                }
-            };
-        if let Err(e) = gwe_render::shader_files::init_shader_files(
-            Some(std::path::Path::new(&cfg.root)),
-            &shader_opts,
-        ) {
-            eprintln!("shader files: {e}");
-            std::process::exit(2);
-        }
-    }
     if cfg.profile != ProfileMode::Off {
         println!(
             "profile: {} | metrics {} | tracy feature {} | tracy client running {}",
@@ -6666,6 +6682,13 @@ fn main() {
     if cfg.dump_bindings {
         print!("{}", bindings.serialize_ltx());
         return;
+    }
+    // External WGSL shaders (game data `shaders/gwe/`) and the compilation
+    // cache; must run before the first `Renderer::new`, after the report /
+    // inspection modes have returned.
+    if let Err(e) = init_render_shader_files(&cfg) {
+        eprintln!("shader files: {e}");
+        std::process::exit(2);
     }
     // Live binding layout shared between the window input (`AppInput`) and
     // the Lua `gwe.input.*` API (controls screen rebinds apply immediately).
@@ -9104,18 +9127,111 @@ mod tests {
         for flag in ["--sync-shaders-force", "--force-sync-shaders"] {
             let cfg = parse(&[flag, "--frames", "1"]).expect("force sync flag");
             assert_eq!(cfg.frames, 1, "{flag}");
+            assert!(cfg.shader_files.sync, "{flag} enables sync explicitly");
+            assert!(cfg.shader_files.force_sync, "{flag}");
             let normalized = normalize_args(vec![flag.to_string()]);
             let cli = cvars_app::cli_cvars_from_args(&normalized).expect("cli map");
             assert!(cli.is_empty(), "{flag}: no cvar mapping, got {cli:?}");
         }
-        let opts =
-            gwe_render::shader_files::ShaderFileOptions::from_args(&["gwe".into(), "--sync-shaders-force".into()])
-                .expect("shader options");
-        assert!(opts.force_sync);
-        assert!(opts.sync);
-        let plain = gwe_render::shader_files::ShaderFileOptions::from_args(&["gwe".into()])
-            .expect("default shader options");
-        assert!(!plain.force_sync);
+        let plain = parse(&[]).expect("default shader options");
+        assert!(!plain.shader_files.force_sync);
+        assert!(!plain.shader_files.sync, "sync is off unless requested");
+    }
+
+    #[test]
+    fn shader_file_options_come_from_one_cli_parse() {
+        let defaults = parse(&[]).expect("defaults");
+        assert!(!defaults.shader_files.sync, "no implicit sync");
+        assert!(defaults.shader_files.cache);
+        assert!(defaults.shader_files.dir.is_none());
+
+        let sync = parse(&["--sync-shaders"]).expect("sync flag");
+        assert!(sync.shader_files.sync);
+        let off = parse(&["--sync-shaders", "--no-sync-shaders"]).expect("last wins");
+        assert!(!off.shader_files.sync);
+
+        // A flag-looking value of another option belongs to that option; it
+        // must not be reinterpreted as `--sync-shaders`.
+        let name = parse(&["--no-sync-shaders", "--name", "--sync-shaders"]).expect("name value");
+        assert_eq!(name.net_name, "--sync-shaders");
+        assert!(!name.shader_files.sync, "the value of --name is not a flag");
+        let control = parse(&["--no-sync-shaders", "--name", "tester"]).expect("control");
+        assert!(!control.shader_files.sync);
+        assert_eq!(control.net_name, "tester");
+
+        // A malformed value of another option is rejected before any effect.
+        assert!(parse(&["--shader-cache", "--sync-shaders"]).is_err());
+
+        // Inline `--flag=value`, duplicates (last wins) and the caches.
+        let inline = parse(&[
+            "--shader-cache=off",
+            "--shader-cache",
+            "on",
+            "--shader-dir=X:/s",
+            "--pipeline-cache=off",
+        ])
+        .expect("inline shader flags");
+        assert!(inline.shader_files.cache);
+        assert_eq!(
+            inline.shader_files.dir.as_deref(),
+            Some(std::path::Path::new("X:/s"))
+        );
+        assert_eq!(inline.shader_files.pipeline_cache, Some(false));
+        assert!(!inline.shader_files.cache_clear);
+        assert!(parse(&["--shader-dir"]).is_err());
+        assert!(parse(&["--shader-cache", "maybe"]).is_err());
+        assert!(parse(&["--pipeline-cache=maybe"]).is_err());
+
+        // `--cvar r_sync_shaders` goes through the cvar registry only and does
+        // not enable the file sync.
+        let cvar = parse(&["--cvar", "r_sync_shaders=1"]).expect("cvar");
+        assert!(!cvar.shader_files.sync);
+    }
+
+    #[test]
+    fn report_and_inspection_modes_do_not_write_into_the_game_data_tree() {
+        let root = std::env::temp_dir().join(format!(
+            "gwe-report-shaders-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("gamedata/levels/labx8")).unwrap();
+        let level = root.join("gamedata/levels/labx8/level");
+        std::fs::write(&level, b"level").unwrap();
+        let root_str = root.to_string_lossy().to_string();
+
+        // Every sync/cache writing flag is ignored in the report mode.
+        let cfg = parse(&[
+            "--root",
+            root_str.as_str(),
+            "--report-shaders",
+            "--sync-shaders",
+            "--sync-shaders-force",
+            "--shader-cache-clear",
+        ])
+        .expect("report flags");
+        assert!(cfg.report_shaders);
+        init_render_shader_files(&cfg).expect("report init");
+        assert!(
+            !root.join("gamedata/shaders").exists(),
+            "report mode must not create shader files under root/gamedata"
+        );
+        assert!(!root.join("gamedata/gamedata").exists(), "no nested gamedata");
+        assert_eq!(std::fs::read(&level).unwrap(), b"level");
+        assert!(
+            !root.join("appdata").exists(),
+            "report mode must not create the cache tree"
+        );
+
+        let cfg = parse(&["--root", root_str.as_str(), "--dump-bindings", "--sync-shaders"])
+            .expect("dump flags");
+        assert!(cfg.dump_bindings);
+        init_render_shader_files(&cfg).expect("inspection init");
+        assert!(!root.join("gamedata/shaders").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
