@@ -26,6 +26,8 @@
 //! the remaining weight; X-Ray stores one weight less than the influence
 //! count).
 
+mod outfits;
+
 use std::f32::consts::TAU;
 use std::sync::Arc;
 use std::time::Instant;
@@ -549,6 +551,7 @@ impl Actor {
 /// library (`idle`/`run` stay for API compatibility and are the library's
 /// `Idle`/`Run` clips).
 pub struct NpcModel {
+    pub(crate) outfits: outfits::Outfits,
     pub mesh: SkinnedMesh,
     pub skeleton: Skeleton,
     /// Per-state clips decoded from `HERO_OMF` (the state machine plays these).
@@ -702,6 +705,7 @@ impl NpcModel {
             idle_name,
             run_name,
             self_texture,
+            outfits: Default::default(),
             report,
             sm_params,
         })
@@ -791,7 +795,7 @@ pub(crate) fn state_counts_line<T: Copy + Into<u64>>(counts: &[T; AnimState::COU
 }
 
 pub struct NpcSystem {
-    model: NpcModel,
+    pub(crate) model: NpcModel,
     actors: Vec<Actor>,
     palettes: Vec<Vec<Mat4>>,
     /// Reused per-frame model matrices of the actors (no allocation once warm).
@@ -1029,6 +1033,7 @@ impl NpcSystem {
             stats.texture_width,
             stats.texture_height
         ));
+        self.model.outfits.attach(renderer, report);
         self.placed = true;
         self.focus = focus;
         self.ground = ground;
@@ -1216,6 +1221,7 @@ impl NpcSystem {
             tint: [1.0; 4],
             skin: &[],
         };
+        self.model.outfits.select((0..n).map(|i| i as u64));
         if n <= STACK_ACTORS {
             let mut instances = [template; STACK_ACTORS];
             for i in 0..n {
@@ -1225,11 +1231,9 @@ impl NpcSystem {
                     skin: self.palettes[i].as_slice(),
                 };
             }
-            // Batched path: one palette storage buffer + one instance buffer
-            // per frame (two `write_buffer` calls total instead of two per
-            // actor), one draw call for the whole ring.
+            // Bodies and equipment reference a single contiguous palette upload.
             renderer
-                .set_skinned_batch(&instances[..n])
+                .set_skinned_population(&instances[..n], &self.model.outfits.selection)
                 .map_err(|e| format!("set_skinned_batch: {e}"))
         } else {
             let instances: Vec<SkinnedInstance<'_>> = (0..n)
@@ -1240,7 +1244,7 @@ impl NpcSystem {
                 })
                 .collect();
             renderer
-                .set_skinned_batch(&instances)
+                .set_skinned_population(&instances, &self.model.outfits.selection)
                 .map_err(|e| format!("set_skinned_batch: {e}"))
         }
     }

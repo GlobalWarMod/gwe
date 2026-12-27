@@ -10,10 +10,8 @@
 //! sphere-vs-frustum-cone test around the Primary camera, radius ~0.7 m), the
 //! nearest `--sim-render` surviving agents are selected, their state machines
 //! advance and their skinning palettes are sampled with the cross-faded state
-//! clips. All selected instances are uploaded through
-//! [`Renderer::set_skinned_batch`]: one storage-buffer batch, one draw call for
-//! the whole visible set (palettes in one storage buffer, transforms/tints in
-//! another). The GPU does the skinning.
+//! clips. All selected instances share one pose upload. The renderer groups
+//! meshes by visible LOD separately for each camera and shadow cascade.
 //!
 //! Steady-state updates reuse the actor state/selection/palette/model buffers
 //! and build the transient `ActorAnim`/`SkinnedInstance` views on the stack
@@ -269,7 +267,7 @@ pub struct SimNpcFrameStats {
     pub culled_distance: usize,
     /// Agents culled by the frustum cone.
     pub culled_frustum: usize,
-    /// Draw calls used by the skinned batch (1 when something is drawn).
+    /// Population submissions (actual draws are reported by Renderer::crowd_stats).
     pub draw_calls: u32,
     /// Time spent animating/skinning the palettes (`gwe-anim` batch).
     pub sample_ms: f64,
@@ -772,7 +770,7 @@ impl NpcInputs {
 
 /// Sim-driven skinned NPC renderer (owns the loaded model + actor states).
 pub struct SimNpcView {
-    model: NpcModel,
+    pub(crate) model: NpcModel,
     /// `true` when the model's own DDS textures were loaded (neutral tints).
     own_texture: bool,
     max_instances: usize,
@@ -1018,6 +1016,7 @@ impl SimNpcView {
         let stats = renderer
             .set_skinned_mesh(&self.model.mesh, &texture)
             .map_err(|e| format!("set_skinned_mesh: {e}"))?;
+        self.model.outfits.attach(renderer, report);
         report.push(format!(
             "sim npc mesh uploaded: {} vertices ({} bones), {} indices ({} triangles), texture {}x{}",
             stats.vertices,
@@ -1033,7 +1032,7 @@ impl SimNpcView {
 
     /// Culls and selects agents, updates yaw/speed/run weights, samples the
     /// skinning palettes and uploads all selected instances as one skinned
-    /// batch (`Renderer::set_skinned_batch`).
+    /// batch (`Renderer::set_skinned_population`).
     /// `cull` is built from the Primary camera (see [`SimCull::from_primary`]);
     /// no allocation happens per frame once the buffers are warm and the
     /// selected count fits [`STACK_INSTANCES`].
@@ -1429,13 +1428,18 @@ impl SimNpcView {
         }
         self.last_sample_ms = t_sample.elapsed().as_secs_f64() * 1000.0;
 
-        // --- upload the instance batch (one storage-buffer draw call) ------
+        // Upload poses once, regardless of the number of views or mesh variants.
         let t_upload = Instant::now();
         {
             let states = &self.states;
             let selected = &self.selected;
             let models = &self.models;
             let palettes = &self.palettes;
+            self.model.outfits.select(selected.iter().map(|&i| {
+                states[i].source.map_or(i as u64, |(_, (id, generation))| {
+                    u64::from(id) | (u64::from(generation) << 32)
+                })
+            }));
             let template = SkinnedInstance {
                 model: Mat4::IDENTITY,
                 tint: [1.0; 4],
@@ -1452,7 +1456,7 @@ impl SimNpcView {
                     };
                 }
                 renderer
-                    .set_skinned_batch(&instances[..count])
+                    .set_skinned_population(&instances[..count], &self.model.outfits.selection)
                     .map_err(|e| format!("set_skinned_batch: {e}"))?;
             } else {
                 let mut instances: Vec<SkinnedInstance<'_>> = Vec::with_capacity(count);
@@ -1465,7 +1469,7 @@ impl SimNpcView {
                     });
                 }
                 renderer
-                    .set_skinned_batch(&instances)
+                    .set_skinned_population(&instances, &self.model.outfits.selection)
                     .map_err(|e| format!("set_skinned_batch: {e}"))?;
             }
         }
@@ -1538,7 +1542,7 @@ impl SimNpcView {
         let s = self.last_select;
         let transitions_total: u64 = self.transitions.iter().sum();
         vec![format!(
-            "sim npcs: rendered {:.1} avg (last frame {} of up to {}) of {} agents | cull: {} in distance+frustum cone, {:.1} avg culled by distance (>{:.0} m), {:.1} avg outside frustum cone (radius {:.2} m) | 1 skinned batch draw call per frame (storage-buffer instances+palettes) | anim: {} (mask {} upper bones, {} directional cycles; last frame states [{}], {} transitions since attach [{}]) clips idle='{}' run='{}' | avg CPU prep {:.3} ms/frame (sample {:.3} ms, palette+batch upload {:.3} ms over {} frames)",
+            "sim npcs: rendered {:.1} avg (last frame {} of up to {}) of {} agents | cull: {} in distance+frustum cone, {:.1} avg culled by distance (>{:.0} m), {:.1} avg outside frustum cone (radius {:.2} m) | shared skinned batch (draws by visible mesh and LOD) | anim: {} (mask {} upper bones, {} directional cycles; last frame states [{}], {} transitions since attach [{}]) clips idle='{}' run='{}' | avg CPU prep {:.3} ms/frame (sample {:.3} ms, palette+batch upload {:.3} ms over {} frames)",
             self.rendered_sum as f64 / frames,
             s.visible,
             self.max_instances,

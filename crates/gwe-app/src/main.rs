@@ -121,6 +121,9 @@ struct Config {
     log_level: Option<String>,
     /// Number of animated skinned NPC instances to render (`--npcs`, 0 = off).
     npcs: u32,
+    crowd: gwe_render::CrowdOptions,
+    npc_models: Vec<String>,
+    npc_gear: Vec<String>,
     /// First-person play mode (`--play`): player physics on `level.cform`,
     /// mouse look, WASD movement and the player camera.
     play: bool,
@@ -415,6 +418,9 @@ impl Default for Config {
             metrics_out: None,
             log_level: None,
             npcs: 6,
+            crowd: Default::default(),
+            npc_models: Vec::new(),
+            npc_gear: Vec::new(),
             play: false,
             demo_views: false,
             free_cam: false,
@@ -547,6 +553,12 @@ fn print_help() {
     println!("  --fps-cap N          frame rate cap in FPS, 0 = unlimited (alias of r_fps_cap; 0..1000)");
     println!("  --profile <mode>     profiling mode: off|metrics|tracy|all (default off, env GWE_PROFILE)");
     println!("  --metrics-out <path> write CPU zone / GPU pass metrics as JSON on exit");
+    println!(
+        "  --no-npc-lod / --no-npc-shadow-cull   disable automatic mesh reduction / caster tests"
+    );
+    println!("  --npc-vram-mib N / --npc-vertex-limit N   crowd payload / exported vertices per mesh (0 = no extra cap)");
+    println!("  --npc-model PATH      extra body OGF compatible with hero rig, repeatable");
+    println!("  --npc-gear BONE=PATH  rigid OGF attachment at the specified joint, repeatable");
     println!("  --npcs N             decorative animated skinned NPCs in front of the player (default 6, 0 = none); no physics/collisions — simulated NPCs are --sim --sim-agents N");
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
     println!("  --demo-views         show the diagnostic ScopeLens and RearView insets during play");
@@ -1022,6 +1034,21 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 profile_given = true;
             }
             "--metrics-out" => cfg.metrics_out = Some(next("--metrics-out")?),
+            "--no-npc-lod" => cfg.crowd.lod = false,
+            "--no-npc-shadow-cull" => cfg.crowd.cull = false,
+            "--npc-vertex-limit" => {
+                cfg.crowd.vertex_limit = next("--npc-vertex-limit")?
+                    .parse::<u32>()
+                    .map_err(|e| format!("bad --npc-vertex-limit: {e}"))?;
+            }
+            "--npc-vram-mib" => {
+                let mib = next("--npc-vram-mib")?
+                    .parse::<u32>()
+                    .map_err(|e| format!("bad --npc-vram-mib: {e}"))?;
+                cfg.crowd.byte_limit = u64::from(mib) << 20;
+            }
+            "--npc-model" => cfg.npc_models.push(next("--npc-model")?.to_string()),
+            "--npc-gear" => cfg.npc_gear.push(next("--npc-gear")?.to_string()),
             "--npcs" => {
                 cfg.npcs = next("--npcs")?
                     .parse()
@@ -2672,6 +2699,12 @@ fn print_summary(
             s.instances, s.bones, s.vertices, s.indices, s.triangles, s.texture_width, s.texture_height
         );
     }
+    let crowd = renderer.crowd_stats();
+    if crowd.meshes != 0 {
+        println!("skin geometry: meshes {} | exported vertices {} | bytes mesh {} textures {} storage {} total {} | last frame batch draws {} | color {} lod {:?} | shadows {:?} rejected {:?}",
+            crowd.meshes, crowd.vertices, crowd.mesh_bytes, crowd.texture_bytes, crowd.storage_bytes, crowd.bytes(),
+            crowd.draws, crowd.color_triangles, crowd.color_lods, crowd.shadow_triangles, crowd.rejected);
+    }
     if let Some(n) = npcs {
         println!(
             "npcs: {} actors | idle '{}' + run '{}' (cross-faded) | avg CPU prep {:.3} ms/frame (sample {:.3} ms, palette upload {:.3} ms over {} frames)",
@@ -2793,11 +2826,19 @@ fn new_game_renderer(
     device: Arc<dyn Device>,
     renderer: RendererConfig,
 ) -> Result<Renderer, RhiError> {
-    if use_demo_views(cfg) {
+    let mut r = if use_demo_views(cfg) {
         Renderer::new(device, renderer)
     } else {
         Renderer::new_primary(device, renderer)
-    }
+    }?;
+    let mut crowd = cfg.crowd;
+    crowd.reserve_instances = if cfg.sim || cfg.net_connect.is_some() {
+        cfg.sim_render.min(u32::MAX as usize) as u32
+    } else {
+        cfg.npcs
+    };
+    r.set_crowd_options(crowd)?;
+    Ok(r)
 }
 
 /// Uploads the decoded level mesh, its material batches and textures into the
@@ -7872,7 +7913,8 @@ fn main() {
             let _z = gwe_profiler::zone!("assets/load_npcs");
             let t = Instant::now();
             match sim_view::SimNpcView::load(&cfg.root, cfg.sim_render) {
-                Ok(v) => {
+                Ok(mut v) => {
+                    v.model.load_outfits(&cfg);
                     for line in v.report() {
                         println!("  {line}");
                         log::info!("{line}");
@@ -7899,6 +7941,7 @@ fn main() {
         let t = Instant::now();
         match npc::NpcSystem::load(&cfg.root, cfg.npcs as usize) {
             Ok(mut sys) => {
+                sys.model.load_outfits(&cfg);
                 for line in sys.report() {
                     println!("  {line}");
                     log::info!("{line}");

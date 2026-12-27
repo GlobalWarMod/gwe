@@ -331,6 +331,36 @@ impl ShaderResolver {
             source_bytes: 0,
         };
         pp.process_file(&path, file, 0)?;
+        // An older loose shader ignores the draw's indirection buffer and reads
+        // unrelated poses. Look for an updated shipped file without touching mods.
+        if matches!(
+            file,
+            "skinned_batch.wgsl"
+                | "shadow_skinned_batch.wgsl"
+                | "shadow_alpha_skinned_batch.wgsl"
+                | "skinned_batch_gbuffer.wgsl"
+        ) && !pp.out.contains("visible_instances")
+        {
+            for dir in &self.dirs {
+                let candidate = dir.join(file);
+                if candidate == path || !candidate.is_file() {
+                    continue;
+                }
+                pp.out.clear();
+                pp.process_file(&candidate, file, 0)?;
+                if pp.out.contains("visible_instances") {
+                    log::warn!(
+                        "stale skin shader {}, using {}",
+                        path.display(),
+                        candidate.display()
+                    );
+                    return Ok(pp.out);
+                }
+            }
+            return Err(format!(
+                "outdated {file}: install the matching GWE crowd shaders or use --shader-dir"
+            ));
+        }
         Ok(pp.out)
     }
 }

@@ -1,0 +1,631 @@
+//! Indexed crowd LOD and view-local draw lists. All passes share the pose upload.
+use crate::{Camera, ShadowCascades, SkinnedMesh, SkinnedVertex};
+use glam::{Mat4, Vec3};
+use std::ops::Range;
+
+const LEVELS: usize = 5;
+pub(crate) const PASSES: usize = 5;
+/// Work limits for one population of characters sharing a skeleton.
+#[derive(Clone, Copy, Debug)]
+pub struct CrowdOptions {
+    /// Screen-space colour detail and simplified shadow silhouettes.
+    pub lod: bool,
+    /// Conservative animated light-volume tests, independent per cascade.
+    pub cull: bool,
+    /// Maximum total resident mesh, texture and batch bytes. Zero disables the extra limit.
+    pub byte_limit: u64,
+    /// Maximum imported vertices per mesh, including seam splits. Zero uses the device guard.
+    pub vertex_limit: u32,
+    /// When a byte limit is set, leave space for this many posed actors at load.
+    pub reserve_instances: u32,
+}
+impl Default for CrowdOptions {
+    fn default() -> Self {
+        Self {
+            lod: true,
+            cull: true,
+            byte_limit: 0,
+            vertex_limit: 0,
+            reserve_instances: 0,
+        }
+    }
+}
+/// Last submitted work and currently allocated payload. Counts exclude HUD and legacy draws.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct CrowdStats {
+    pub meshes: u32,
+    pub vertices: u64,
+    pub mesh_bytes: u64,
+    pub texture_bytes: u64,
+    pub storage_bytes: u64,
+    pub draws: u64,
+    pub color_triangles: u64,
+    pub color_lods: [u64; LEVELS],
+    pub shadow_triangles: [u64; 4],
+    pub rejected: [u64; 4],
+}
+impl CrowdStats {
+    pub fn bytes(&self) -> u64 {
+        self.mesh_bytes + self.texture_bytes + self.storage_bytes
+    }
+}
+#[derive(Clone, Copy, Debug)]
+struct Box3 {
+    lo: Vec3,
+    hi: Vec3,
+}
+impl Box3 {
+    fn empty() -> Self {
+        Self {
+            lo: Vec3::splat(f32::INFINITY),
+            hi: Vec3::splat(f32::NEG_INFINITY),
+        }
+    }
+    fn add(&mut self, p: Vec3) {
+        self.lo = self.lo.min(p);
+        self.hi = self.hi.max(p);
+    }
+    fn center(self) -> Vec3 {
+        (self.lo + self.hi) * 0.5
+    }
+    fn half(self) -> Vec3 {
+        (self.hi - self.lo) * 0.5
+    }
+    fn transform(self, m: Mat4) -> Self {
+        let c = m.transform_point3(self.center());
+        let h = self.half();
+        let r = m.x_axis.truncate().abs() * h.x
+            + m.y_axis.truncate().abs() * h.y
+            + m.z_axis.truncate().abs() * h.z;
+        Self {
+            lo: c - r,
+            hi: c + r,
+        }
+    }
+    fn intersects(self, light: Mat4) -> bool {
+        let b = self.transform(light);
+        // Keep contact with every plane, including the caster depth extrusion.
+        !(b.lo.x > 1.0001
+            || b.lo.y > 1.0001
+            || b.lo.z > 1.0001
+            || b.hi.x < -1.0001
+            || b.hi.y < -1.0001
+            || b.hi.z < -0.0001)
+    }
+}
+
+// Edge contractions stay within a cell and use an original vertex. Never merge
+// disconnected shells. Boundary vertices (including split UV/normal seams)
+// are pinned. The same VB and skinning inputs serve every index range.
+fn root(parent: &mut [u32], mut i: u32) -> u32 {
+    while parent[i as usize] != i {
+        let p = parent[i as usize];
+        parent[i as usize] = parent[p as usize];
+        i = parent[i as usize];
+    }
+    i
+}
+fn compatible(a: &SkinnedVertex, b: &SkinnedVertex, shadow: bool) -> bool {
+    if !shadow && Vec3::from_array(a.normal).dot(Vec3::from_array(b.normal)) < 0.76 {
+        return false;
+    }
+    // Large skin-weight differences stretch even short edges in motion.
+    for (&bone, &weight) in a.bones.iter().zip(&a.weights) {
+        if weight > 0.15 {
+            let other: f32 = b
+                .bones
+                .iter()
+                .zip(b.weights)
+                .filter(|(k, _)| **k == bone)
+                .map(|(_, w)| w)
+                .sum();
+            if (weight - other).abs() > 0.15 {
+                return false;
+            }
+        }
+    }
+    true
+}
+// The depth-only proxy can weld UV and normal seams, but only where every
+// animation will place both vertices at exactly the same position.
+fn shadow_topology(mesh: &SkinnedMesh) -> Vec<u32> {
+    let mut canonical = std::collections::HashMap::with_capacity(mesh.vertices.len());
+    let mut remap = Vec::with_capacity(mesh.vertices.len());
+    for (i, v) in mesh.vertices.iter().enumerate() {
+        let key = (
+            v.position.map(f32::to_bits),
+            v.bones,
+            v.weights.map(f32::to_bits),
+        );
+        remap.push(*canonical.entry(key).or_insert(i as u32));
+    }
+    mesh.indices.iter().map(|&id| remap[id as usize]).collect()
+}
+fn boundaries(edges: &mut [u32], indices: &[u32]) {
+    edges.fill(0);
+    for t in indices.chunks_exact(3) {
+        for j in 0..3 {
+            edges[t[j] as usize] ^= t[(j + 1) % 3] ^ t[(j + 2) % 3];
+        }
+    }
+}
+fn simplify(
+    mesh: &SkinnedMesh,
+    source: &[u32],
+    edges: &[u32],
+    origin: Vec3,
+    cell: f32,
+    shadow: bool,
+    out: &mut Vec<u32>,
+) -> f32 {
+    let v = &mesh.vertices;
+    let keys: Vec<_> = v
+        .iter()
+        .map(|p| {
+            ((Vec3::from_array(p.position) - origin) / cell)
+                .floor()
+                .as_ivec3()
+        })
+        .collect();
+    let mut parent: Vec<u32> = (0..v.len() as u32).collect();
+    for t in source.chunks_exact(3) {
+        for (i, j) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            if keys[i as usize] != keys[j as usize] {
+                continue;
+            }
+            let a = root(&mut parent, i);
+            let b = root(&mut parent, j);
+            if a == b {
+                continue;
+            }
+            let (mut x, mut y) = (a.min(b) as usize, a.max(b) as usize);
+            if edges[y] != 0 {
+                std::mem::swap(&mut x, &mut y);
+            }
+            if edges[y] != 0
+                || !compatible(&v[x], &v[y], shadow)
+                || !compatible(&v[y], &v[x], shadow)
+            {
+                continue;
+            }
+            parent[y] = x as u32;
+        }
+    }
+    let mut err = 0.0f32;
+    for i in 0..parent.len() {
+        let r = root(&mut parent, i as u32);
+        if r as usize != i {
+            let a = Vec3::from_array(v[i].position);
+            err = err.max(a.distance(Vec3::from_array(v[r as usize].position)));
+        }
+    }
+    for t in source.chunks_exact(3) {
+        let [a, b, c] = [
+            parent[t[0] as usize],
+            parent[t[1] as usize],
+            parent[t[2] as usize],
+        ];
+        if a != b && b != c && a != c {
+            out.extend_from_slice(&[a, b, c]);
+        }
+    }
+    err
+}
+
+#[derive(Default, Debug, Clone)]
+pub(crate) struct Draw {
+    pub indices: Range<u32>,
+    pub instances: Range<u32>,
+}
+#[derive(Default)]
+struct Pass {
+    bins: [Vec<u32>; LEVELS],
+    draws: Vec<Draw>,
+}
+#[derive(Default)]
+pub(crate) struct Geometry {
+    ranges: [Range<u32>; LEVELS],
+    errors: [f32; LEVELS],
+    boxes: Vec<(usize, Box3)>,
+    passes: Vec<Pass>,
+    history: Vec<Vec<(u64, usize)>>,
+    pub(crate) index_bytes: u64,
+    pub(crate) texture_bytes: u64,
+    pub(crate) mask: u64,
+}
+impl Geometry {
+    pub(crate) fn build(
+        mesh: &SkinnedMesh,
+        texture_bytes: u64,
+        make_lods: bool,
+        max_indices: usize,
+    ) -> (Self, Vec<u32>) {
+        let mut g = Self {
+            texture_bytes,
+            mask: 1,
+            ..Self::default()
+        };
+        let mut indices = mesh.indices.clone();
+        g.ranges[0] = 0..indices.len() as u32;
+        let mut boxes = vec![Box3::empty(); mesh.bone_count as usize];
+        let mut bounds = Box3::empty();
+        let mut safe = true;
+        for v in &mesh.vertices {
+            let p = Vec3::from_array(v.position);
+            bounds.add(p);
+            let sum = v.weights.iter().sum::<f32>();
+            if !sum.is_finite() || v.weights.iter().any(|w| *w < 0.) {
+                safe = false;
+                break;
+            }
+            if sum <= 1e-6 {
+                boxes[v.bones[0] as usize].add(p);
+            } else {
+                for (bone, w) in v.bones.into_iter().zip(v.weights) {
+                    if w > 0. {
+                        boxes[bone as usize].add(p);
+                    }
+                }
+            }
+        }
+        if safe {
+            g.boxes = boxes
+                .into_iter()
+                .enumerate()
+                .filter(|(_, b)| b.lo.is_finite())
+                .collect();
+        }
+        let extent = (bounds.hi - bounds.lo).max_element();
+        // Skip online preprocessing for oversized imports. Keep the validated
+        // base mesh and avoid allocating an unbounded simplification workspace.
+        if make_lods
+            && safe
+            && extent.is_finite()
+            && extent > 1e-6
+            && (3600..=6_000_000).contains(&indices.len())
+            && mesh.vertices.len() <= 1_000_000
+        {
+            // XOR of neighbouring indices cancels on manifold interior edges.
+            let mut edges = vec![0; mesh.vertices.len()];
+            boundaries(&mut edges, &mesh.indices);
+            let mut prev = indices.len();
+            let mut error = 0.0f32;
+            let mut scratch = Vec::new();
+            for (i, div) in [128., 64., 32., 20.].into_iter().enumerate() {
+                let level = i + 1;
+                if indices.len() + 3 > max_indices {
+                    break;
+                }
+                scratch.clear();
+                let welded;
+                let shadow = level == LEVELS - 1;
+                let source = if shadow {
+                    welded = shadow_topology(mesh);
+                    boundaries(&mut edges, &welded);
+                    &welded
+                } else {
+                    &mesh.indices
+                };
+                let e = simplify(
+                    mesh,
+                    source,
+                    &edges,
+                    bounds.lo,
+                    extent / div,
+                    shadow,
+                    &mut scratch,
+                );
+                if scratch.len() < 3
+                    || scratch.len() * 10 > prev * 9
+                    || indices.len() + scratch.len() > max_indices
+                {
+                    continue;
+                }
+                let start = indices.len() as u32;
+                indices.extend_from_slice(&scratch);
+                g.ranges[level] = start..indices.len() as u32;
+                prev = scratch.len();
+                error = error.max(e);
+                g.errors[level] = error;
+            }
+        }
+        g.index_bytes = indices.len() as u64 * 4;
+        (g, indices)
+    }
+    pub(crate) fn draws(&self, view: usize, pass: usize) -> &[Draw] {
+        self.passes
+            .get(view * PASSES + pass)
+            .map(|p| p.draws.as_slice())
+            .unwrap_or_default()
+    }
+    pub(crate) fn counts(&self) -> [usize; LEVELS] {
+        std::array::from_fn(|i| self.ranges[i].len() / 3)
+    }
+
+    fn level(&self, px: f32, limit: usize, prev: usize) -> usize {
+        if !px.is_finite() || px <= 0. {
+            return 0;
+        }
+        (1..=limit)
+            .rev()
+            .find(|&i| {
+                !self.ranges[i].is_empty()
+                    && self.errors[i] * px
+                        <= if limit == LEVELS - 1 {
+                            1.5
+                        } else if i <= prev {
+                            1.6
+                        } else {
+                            1.15
+                        }
+            })
+            .unwrap_or(0)
+    }
+    // A convex combination of bone-transformed points lies inside the union
+    // AABB. This covers deformations, carried parts and non-uniform scales.
+    fn posed(&self, model: Mat4, pose: &[[f32; 16]]) -> Option<Box3> {
+        if self.boxes.is_empty() {
+            return None;
+        }
+        let mut b = Box3::empty();
+        for &(bone, bounds) in &self.boxes {
+            let bx = bounds.transform(Mat4::from_cols_array(&pose[bone]));
+            b.add(bx.lo);
+            b.add(bx.hi);
+        }
+        let world = b.transform(model);
+        (world.lo.is_finite() && world.hi.is_finite()).then_some(world)
+    }
+    pub(crate) fn prepare(
+        &mut self,
+        ctx: &Context<'_>,
+        out: &mut Vec<u32>,
+        stats: &mut CrowdStats,
+    ) {
+        let start = ctx.view * PASSES;
+        let n = ctx.shadows.count as usize;
+        if self.passes.len() < start + PASSES {
+            self.passes.resize_with(start + PASSES, Pass::default);
+        }
+        for p in &mut self.passes[start..start + PASSES] {
+            p.draws.clear();
+            for bin in &mut p.bins {
+                bin.clear()
+            }
+        }
+        let history = &mut self.history;
+        history.resize_with(history.len().max(ctx.view + 1), Vec::new);
+        history[ctx.view].resize(ctx.actors.len(), (u64::MAX, 0));
+        let forward = (ctx.cam.target - ctx.cam.position).normalize_or_zero();
+        let focal = ctx.height as f32 * 0.5 / (ctx.cam.fov_y_deg.to_radians() * 0.5).tan();
+        let lights = ctx.shadows.cascades.map(|c| c.view_proj);
+        let texels = lights.map(|m| m.row(0).truncate().length() * 0.5 * ctx.resolution as f32);
+        for (i, actor) in ctx.actors.iter().enumerate() {
+            if actor.mask & self.mask == 0 {
+                continue;
+            }
+            let pose = &ctx.poses[i * ctx.bones..(i + 1) * ctx.bones];
+            let model = actor.model;
+            let scale = model
+                .x_axis
+                .truncate()
+                .length()
+                .max(model.y_axis.truncate().length())
+                .max(model.z_axis.truncate().length());
+            let bounds = if ctx.options.lod || (ctx.options.cull && n > 0) {
+                self.posed(model, pose)
+            } else {
+                None
+            };
+            let mut level = 0;
+            if let Some(b) = bounds.filter(|_| ctx.options.lod) {
+                let depth =
+                    (b.center() - ctx.cam.position).dot(forward) - b.half().dot(forward.abs());
+                let (id, prior) = self.history[ctx.view][i];
+                if depth > ctx.cam.near {
+                    level = self.level(
+                        focal * scale / depth,
+                        LEVELS - 2,
+                        if id == actor.id { prior } else { 0 },
+                    );
+                }
+            }
+            self.history[ctx.view][i] = (actor.id, level);
+            self.passes[start].bins[level].push(i as u32);
+            for c in 0..n {
+                if ctx.options.cull && bounds.is_some_and(|b| !b.intersects(lights[c])) {
+                    stats.rejected[c] += 1;
+                    continue;
+                }
+                let proxy = if ctx.options.lod && !ctx.alpha_test && bounds.is_some() {
+                    self.level(texels[c] * scale, LEVELS - 1, 0)
+                } else {
+                    0
+                };
+                self.passes[start + c + 1].bins[proxy].push(i as u32);
+            }
+        }
+        for j in 0..=n {
+            let pass = &mut self.passes[start + j];
+            for (l, bin) in pass.bins.iter().enumerate() {
+                if bin.is_empty() {
+                    continue;
+                }
+                let head = out.len() as u32;
+                out.extend_from_slice(bin);
+                let indices = self.ranges[l].clone();
+                let triangles = (indices.len() / 3) as u64 * bin.len() as u64;
+                stats.draws += 1;
+                if j == 0 {
+                    stats.color_triangles += triangles;
+                    stats.color_lods[l] += bin.len() as u64;
+                } else {
+                    stats.shadow_triangles[j - 1] += triangles;
+                }
+                pass.draws.push(Draw {
+                    indices,
+                    instances: head..out.len() as u32,
+                });
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Actor {
+    pub model: Mat4,
+    pub mask: u64,
+    pub id: u64,
+}
+pub(crate) struct Context<'a> {
+    pub view: usize,
+    pub cam: &'a Camera,
+    pub height: u32,
+    pub resolution: u32,
+    pub shadows: &'a ShadowCascades,
+    pub actors: &'a [Actor],
+    pub poses: &'a [[f32; 16]],
+    pub bones: usize,
+    pub options: CrowdOptions,
+    pub alpha_test: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn grid() -> SkinnedMesh {
+        let mut m = SkinnedMesh {
+            bone_count: 1,
+            ..Default::default()
+        };
+        for y in 0..65 {
+            for x in 0..65 {
+                m.vertices.push(SkinnedVertex {
+                    position: [x as f32 / 64., y as f32 / 64., 0.],
+                    normal: [0., 0., 1.],
+                    ..Default::default()
+                });
+                if x < 64 && y < 64 {
+                    let i = y * 65 + x;
+                    m.indices
+                        .extend_from_slice(&[i, i + 1, i + 65, i + 1, i + 66, i + 65]);
+                }
+            }
+        }
+        m
+    }
+    #[test]
+    fn lod_ranges_pin_open_edges_and_stay_under_the_upload_limit() {
+        let mesh = grid();
+        let (geo, idx) = Geometry::build(&mesh, 0, true, mesh.indices.len() * 3);
+        assert_eq!(geo.counts()[0], 8192);
+        assert_eq!(&idx[..mesh.indices.len()], &mesh.indices);
+        assert!(geo.counts()[3] > 0 && geo.counts()[3] < 4096);
+        let far: Vec<_> = geo.ranges[3].clone().map(|i| idx[i as usize]).collect();
+        for x in 0..65 {
+            assert!(far.contains(&x));
+            assert!(far.contains(&(x * 65)));
+        }
+        let (_, only_base) = Geometry::build(&mesh, 0, true, mesh.indices.len());
+        assert_eq!(only_base, mesh.indices);
+    }
+    #[test]
+    fn posed_box_covers_blended_vertices_and_scaled_models() {
+        let mut mesh = grid();
+        mesh.bone_count = 2;
+        mesh.vertices[0].weights = [0.6, 0.4, 0., 0.];
+        mesh.vertices[0].bones[1] = 1;
+        let (geo, _) = Geometry::build(&mesh, 0, false, usize::MAX);
+        let pose = [
+            Mat4::IDENTITY.to_cols_array(),
+            Mat4::from_translation(Vec3::new(0., 2., 0.)).to_cols_array(),
+        ];
+        let b = geo.posed(Mat4::from_scale(Vec3::splat(2.)), &pose).unwrap();
+        assert!(b.hi.y >= 4.);
+        assert!(b.intersects(Mat4::IDENTITY));
+        assert!(b.intersects(Mat4::from_translation(-4. * Vec3::Y)));
+        assert!(!b.intersects(Mat4::from_translation(-6. * Vec3::Y)));
+        assert!(!b.intersects(Mat4::from_translation(-Vec3::Z)));
+    }
+    #[test]
+    fn per_view_bins_share_pose_ids_and_keep_alpha_shadows() {
+        let mesh = grid();
+        let (mut geo, _) = Geometry::build(&mesh, 0, true, usize::MAX);
+        let actors = [
+            Actor {
+                model: Mat4::IDENTITY,
+                mask: 1,
+                id: 7,
+            },
+            Actor {
+                model: Mat4::from_translation(Vec3::X * 4.),
+                mask: 1,
+                id: 8,
+            },
+            Actor {
+                model: Mat4::IDENTITY,
+                mask: 2,
+                id: 9,
+            },
+        ];
+        let mut lights = ShadowCascades {
+            count: 2,
+            ..Default::default()
+        };
+        lights.cascades[1].view_proj = Mat4::from_translation(-4. * Vec3::X);
+        let cam = Camera::look_at(Vec3::Z * 200., Vec3::ZERO, 65.);
+        let poses = [Mat4::IDENTITY.to_cols_array(); 3];
+        let mut ctx = Context {
+            view: 0,
+            cam: &cam,
+            height: 1080,
+            resolution: 16,
+            shadows: &lights,
+            actors: &actors,
+            poses: &poses,
+            bones: 1,
+            options: Default::default(),
+            alpha_test: false,
+        };
+        let mut stats = CrowdStats::default();
+        let mut ids = Vec::new();
+        geo.prepare(&ctx, &mut ids, &mut stats);
+        assert_eq!(ids, [0, 1, 0, 1]);
+        assert_eq!(stats.rejected, [1, 1, 0, 0]);
+        assert!(stats.color_triangles < 16384);
+        assert!(stats.shadow_triangles[0] < 8192);
+        assert_eq!(geo.draws(0, 1)[0].instances, 2..3);
+        let close = Camera::look_at(Vec3::Z * 0.5, Vec3::ZERO, 20.);
+        ctx.view = 1;
+        ctx.cam = &close;
+        ctx.alpha_test = true;
+        geo.prepare(&ctx, &mut ids, &mut stats);
+        assert_eq!(geo.draws(1, 0)[0].indices, 0..24576);
+        assert_eq!(geo.draws(1, 1)[0].indices, 0..24576);
+        assert_eq!(geo.draws(1, 2)[0].instances, 7..8);
+        ctx.options.cull = false;
+        ids.clear();
+        geo.prepare(&ctx, &mut ids, &mut CrowdStats::default());
+        assert_eq!(ids, [0, 1, 0, 1, 0, 1]);
+    }
+}
+
+#[test]
+fn shadow_weld_preserves_incompatible_poses() {
+    let mut mesh = SkinnedMesh {
+        bone_count: 2,
+        ..Default::default()
+    };
+    let a = SkinnedVertex::default();
+    let b = SkinnedVertex { uv: [1., 1.], ..a };
+    mesh.vertices = vec![
+        a,
+        b,
+        SkinnedVertex {
+            bones: [1, 0, 0, 0],
+            ..b
+        },
+    ];
+    mesh.indices = vec![0, 1, 2];
+    assert_eq!(shadow_topology(&mesh), [0, 0, 2]);
+}

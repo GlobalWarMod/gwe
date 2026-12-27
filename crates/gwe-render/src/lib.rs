@@ -7,6 +7,8 @@ pub mod bullet_fx;
 pub mod clouds;
 pub mod clouds_profile;
 pub mod cutaway;
+pub mod crowd;
+pub use crowd::{CrowdOptions, CrowdStats};
 pub mod details_render;
 pub mod clouds_wgsl;
 pub mod frame_bits;

@@ -683,6 +683,9 @@ fn source_batch_of_range(
 /// GPU side of the skinned mesh and its instances (see
 /// [`Renderer::set_skinned_mesh`] / [`Renderer::set_skinned_instances`]).
 struct SkinnedGpu {
+    geometry: crate::crowd::Geometry,
+    visibility: Option<Buffer>,
+    visibility_cap: u64,
     vb: Buffer,
     ib: Buffer,
     vertex_count: u32,
@@ -1155,7 +1158,7 @@ pub struct Renderer {
     /// Layout group 0 of the batched skinned pipeline (per-view uniform +
     /// texture + sampler + environment).
     skin_batch_layout: BindGroupLayout,
-    /// Layout group 1 of the batched skinned pipeline (two storage buffers).
+    /// Storage for transforms, palettes and pass-specific instance indices.
     skin_batch_storage_layout: BindGroupLayout,
     /// Layout group 2 of the alpha-tested skinned shadow pipelines: the
     /// skinned mesh's material base texture (binding 0) + repeat sampler
@@ -1191,6 +1194,11 @@ pub struct Renderer {
     world: Option<WorldGpu>,
     /// Optional skinned mesh + instances drawn in the scene pass of every view.
     skinned: Option<SkinnedGpu>,
+    skin_parts: Vec<SkinnedGpu>,
+    crowd_options: crate::CrowdOptions,
+    crowd_stats: crate::CrowdStats,
+    crowd_actors: Vec<crate::crowd::Actor>,
+    crowd_indices: Vec<u32>,
     /// HUD-skinned layers (weapon viewmodel / player body, `hud_skinned.rs`):
     /// two independent slots drawn only in the Primary view. Empty slots cost
     /// nothing (no draw call, no uniform write, frame unchanged).
@@ -1894,22 +1902,26 @@ impl Renderer {
                 },
             ],
         })?;
-        let skin_batch_storage_layout =
-            device.create_bind_group_layout(&BindGroupLayoutDesc {
-                label: "skin-batch-storage-layout".to_string(),
-                entries: vec![
-                    BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: ShaderStages::VERTEX,
-                        ty: BindingType::StorageBufferReadOnly,
-                    },
-                    BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: ShaderStages::VERTEX,
-                        ty: BindingType::StorageBufferReadOnly,
-                    },
-                ],
-            })?;
+        let skin_batch_storage_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "skin-batch-storage-layout".to_string(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX,
+                    ty: BindingType::StorageBufferReadOnly,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::VERTEX,
+                    ty: BindingType::StorageBufferReadOnly,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::VERTEX,
+                    ty: BindingType::StorageBufferReadOnly,
+                },
+            ],
+        })?;
         // Group 2 of the alpha-tested skinned shadow pipelines: the skinned
         // mesh's material base texture (binding 0) + repeat sampler
         // (binding 1). Group 1 stays the existing skin instance / batch
@@ -4063,6 +4075,15 @@ impl Renderer {
             ui: UiGpu::new(),
             world: None,
             skinned: None,
+            skin_parts: Vec::new(),
+            crowd_options: crate::CrowdOptions {
+                lod: false,
+                cull: false,
+                ..Default::default()
+            },
+            crowd_stats: Default::default(),
+            crowd_actors: Vec::new(),
+            crowd_indices: Vec::new(),
             hud_skinned: HudSkinnedGpu::new(),
             details: details_init,
             view_targets,
@@ -4992,6 +5013,31 @@ impl Renderer {
         mesh: &SkinnedMesh,
         texture: &WorldTexture,
     ) -> Result<SkinnedStats, RhiError> {
+        let reserve = self.crowd_reserve(mesh.bone_count, 1);
+        let (gpu, stats) = self.make_skin(mesh, texture, reserve)?;
+        self.skin_parts.clear();
+        self.crowd_actors.clear();
+        self.crowd_stats = Default::default();
+        self.skinned = Some(gpu);
+        Ok(stats)
+    }
+
+    fn crowd_reserve(&self, bones: u32, parts: u64) -> u64 {
+        let n = self.crowd_options.reserve_instances as u64;
+        if self.crowd_options.byte_limit == 0 || n == 0 {
+            return 0;
+        }
+        let ids = parts * n * self.views.len() as u64 * crate::crowd::PASSES as u64 * 4;
+        n * (crate::skinned::SKIN_INSTANCE_BYTES + u64::from(bones) * SKIN_MATRIX_BYTES as u64)
+            + ids.next_multiple_of(16)
+    }
+
+    fn make_skin(
+        &self,
+        mesh: &SkinnedMesh,
+        texture: &WorldTexture,
+        used: u64,
+    ) -> Result<(SkinnedGpu, SkinnedStats), RhiError> {
         let _z = gwe_profiler::zone!("render/skinned_upload");
         mesh.validate().map_err(RhiError::Backend)?;
         if !texture.is_valid() {
@@ -5006,7 +5052,29 @@ impl Renderer {
         }
         let vertex_count = mesh.vertices.len() as u32;
         let index_count = mesh.indices.len() as u32;
-        let index_count = mesh.indices.len() as u32;
+        let options = self.crowd_options;
+        if options.vertex_limit > 0 && vertex_count > options.vertex_limit {
+            return Err(RhiError::Backend(format!(
+                "crowd mesh: {vertex_count} exported vertices exceeds limit {}",
+                options.vertex_limit
+            )));
+        }
+        let texture_bytes = texture.data.len() as u64;
+        let fixed = used + texture_bytes + vertex_count as u64 * SKIN_VERTEX_STRIDE as u64;
+        let mut allowed = crate::skinned::SKIN_MAX_BUFFER_BYTES;
+        if options.byte_limit > 0 {
+            allowed = allowed.min(options.byte_limit.saturating_sub(fixed));
+        }
+        if allowed < index_count as u64 * 4 {
+            return Err(RhiError::Backend(format!(
+                "crowd mesh exceeds budget: {} bytes needed, limit {}",
+                fixed + index_count as u64 * 4,
+                options.byte_limit
+            )));
+        }
+        let (geometry, all_indices) =
+            crate::crowd::Geometry::build(mesh, texture_bytes, options.lod, (allowed / 4) as usize);
+        log::info!("skin mesh: {vertex_count} exported vertices, triangles per LOD {:?}, {} geometry bytes",geometry.counts(),geometry.index_bytes+vertex_count as u64*SKIN_VERTEX_STRIDE as u64);
 
         // --- vertex / index buffers -----------------------------------------
         let vb_bytes = mesh.pack_vertices();
@@ -5016,16 +5084,13 @@ impl Renderer {
             BufferUsage::VERTEX | BufferUsage::COPY_DST,
         ))?;
         self.device.write_buffer(&vb, 0, &vb_bytes);
-        let mut ib_bytes: Vec<u8> = Vec::with_capacity(mesh.indices.len() * 4);
-        for idx in &mesh.indices {
-            ib_bytes.extend_from_slice(&idx.to_le_bytes());
-        }
+        let ib_bytes: &[u8] = bytemuck::cast_slice(&all_indices);
         let ib = self.device.create_buffer(&BufferDesc::new(
             "skinned-ib",
             ib_bytes.len() as u64,
             BufferUsage::INDEX | BufferUsage::COPY_DST,
         ))?;
-        self.device.write_buffer(&ib, 0, &ib_bytes);
+        self.device.write_buffer(&ib, 0, ib_bytes);
 
         // --- texture ---------------------------------------------------------
         // Accepts RGBA8 and block-compressed textures (the NPC fallback may be
@@ -5156,7 +5221,10 @@ impl Renderer {
             stats.texture_width,
             stats.texture_height
         );
-        self.skinned = Some(SkinnedGpu {
+        let gpu = SkinnedGpu {
+            geometry,
+            visibility: None,
+            visibility_cap: 0,
             vb,
             ib,
             vertex_count,
@@ -5182,8 +5250,8 @@ impl Renderer {
             palette_scratch: Vec::new(),
             material: SkinnedMaterial::default(),
             alpha_bind_group,
-        });
-        Ok(stats)
+        };
+        Ok((gpu, stats))
     }
 
     /// Sets the material flags of the skinned mesh uploaded by
@@ -5342,6 +5410,9 @@ impl Renderer {
     /// Drops the skinned mesh and all its instances.
     pub fn clear_skinned(&mut self) {
         self.skinned = None;
+        self.skin_parts.clear();
+        self.crowd_actors.clear();
+        self.crowd_stats = Default::default();
     }
 
     /// Summary of the currently uploaded skinned mesh and instance count.
@@ -5457,11 +5528,12 @@ impl Renderer {
 
     /// Uploads the per-instance data for the batched skinned path: all
     /// instances of the mesh set by [`Renderer::set_skinned_mesh`] are drawn
-    /// with a single draw call (see [`Renderer::set_skinned_batch`]).
+    /// in one draw per populated LOD and pass.
     ///
     /// The palettes of all instances live in one read-only storage buffer
     /// (`bones * 64` bytes per instance, contiguous) and the instance
-    /// transforms/tints in a second one (80 bytes per instance). Both buffers
+    /// transforms/tints in a second one (80 bytes per instance). A third buffer
+    /// maps compact draw indices back to the shared poses. These buffers
     /// and their bind group are reused across frames and only grow when the
     /// instance count exceeds their capacity; the CPU staging buffers are
     /// reused as well, so steady-state updates allocate nothing. An empty
@@ -5470,6 +5542,142 @@ impl Renderer {
         &mut self,
         instances: &[SkinnedInstance<'_>],
     ) -> Result<(), RhiError> {
+        self.set_skinned_population(instances,&[])
+    }
+
+    /// Configure before uploading the crowd. Existing LOD resources are immutable.
+    pub fn set_crowd_options(&mut self, options: crate::CrowdOptions) -> Result<(), RhiError> {
+        if self.skinned.is_some() {
+            return Err(RhiError::Backend(
+                "set crowd options before uploading meshes".into(),
+            ));
+        }
+        self.crowd_options = options;
+        Ok(())
+    }
+
+    /// Register another body or accessory in the primary skeleton's bind space.
+    /// Bit 0 selects the original mesh. Multiple bits can share the same pose.
+    pub fn add_skinned_part(
+        &mut self,
+        bit: u64,
+        mesh: &SkinnedMesh,
+        texture: &WorldTexture,
+        material: SkinnedMaterial,
+    ) -> Result<(), RhiError> {
+        let Some(main) = self.skinned.as_ref() else {
+            return Err(RhiError::Backend("missing crowd base mesh".into()));
+        };
+        if main.bones != mesh.bone_count
+            || !bit.is_power_of_two()
+            || bit == 1
+            || self.skin_parts.iter().any(|p| p.geometry.mask == bit)
+            || main.batch_instances_count != 0
+        {
+            return Err(RhiError::Backend(
+                "invalid, duplicate or late crowd part, or incompatible palette".into(),
+            ));
+        }
+        let stats = self.crowd_stats();
+        let reserve = self.crowd_reserve(mesh.bone_count, stats.meshes as u64 + 1);
+        let used = stats.bytes() - stats.storage_bytes + reserve.max(stats.storage_bytes);
+        let (mut part, _) = self.make_skin(mesh, texture, used)?;
+        part.geometry.mask = bit;
+        part.material = material;
+        self.skin_parts.push(part);
+        Ok(())
+    }
+
+    /// Mesh and texture payload plus allocated batch storage. No double-counting instances.
+    pub fn crowd_stats(&self) -> crate::CrowdStats {
+        let mut stats = self.crowd_stats;
+        for s in self.skinned.iter().chain(&self.skin_parts) {
+            stats.meshes += 1;
+            stats.vertices += s.vertex_count as u64;
+            stats.mesh_bytes +=
+                s.vertex_count as u64 * SKIN_VERTEX_STRIDE as u64 + s.geometry.index_bytes;
+            stats.texture_bytes += s.geometry.texture_bytes;
+            stats.storage_bytes += s.batch_instances_cap + s.batch_palettes_cap + s.visibility_cap;
+        }
+        stats
+    }
+
+    fn prepare_crowd(&mut self, active: &[usize]) {
+        self.crowd_stats = Default::default();
+        let Some(main) = self.skinned.as_mut() else {
+            return;
+        };
+        if main.batch_instances_count == 0 {
+            return;
+        }
+        let _zone = gwe_profiler::zone!("render/crowd_lists");
+        let out = &mut self.crowd_indices;
+        out.clear();
+        let bones = main.bones as usize;
+        let poses = bytemuck::cast_slice(&main.batch_palettes_staging);
+        for &vi in active {
+            let target = &self.view_targets[vi];
+            let cam = &self.views[vi].camera;
+            let shadows = if self.shadow_settings.enabled && self.shadow_gpu.alloc.is_some() {
+                compute_shadow_cascades(
+                    cam,
+                    target.width as f32 / target.height.max(1) as f32,
+                    Vec3::from_array(self.environment.sun_dir),
+                    self.shadow_settings,
+                )
+            } else {
+                Default::default()
+            };
+            let mut ctx = crate::crowd::Context {
+                view: vi,
+                cam,
+                height: target.height,
+                resolution: self.shadow_settings.resolution,
+                shadows: &shadows,
+                actors: &self.crowd_actors,
+                poses,
+                bones,
+                options: self.crowd_options,
+                alpha_test: main.material.alpha_test,
+            };
+            main.geometry.prepare(&ctx, out, &mut self.crowd_stats);
+            for part in &mut self.skin_parts {
+                ctx.alpha_test = part.material.alpha_test;
+                part.geometry.prepare(&ctx, out, &mut self.crowd_stats);
+            }
+        }
+        if !out.is_empty() {
+            self.device.write_buffer(
+                main.visibility.as_ref().unwrap(),
+                0,
+                bytemuck::cast_slice(out),
+            );
+        }
+    }
+
+    /// Upload poses once. Provide one (stable actor id, mesh bit mask) per pose,
+    /// or an empty slice to render the primary mesh for every instance.
+    pub fn set_skinned_population(
+        &mut self,
+        instances: &[SkinnedInstance<'_>],
+        parts: &[(u64, u64)],
+    ) -> Result<(), RhiError> {
+        if !parts.is_empty() {
+            let allowed = self.skin_parts.iter().fold(1, |a, p| a | p.geometry.mask);
+            if parts.len() != instances.len()
+                || parts
+                    .iter()
+                    .any(|(_, mask)| *mask == 0 || mask & !allowed != 0)
+            {
+                return Err(RhiError::Backend("invalid crowd instance masks".into()));
+            }
+        }
+        let used = if self.crowd_options.byte_limit > 0 {
+            let report = self.crowd_stats();
+            report.bytes() - report.storage_bytes
+        } else {
+            0
+        };
         let _z = gwe_profiler::zone!("render/skinned_batch_update");
         let Some(skinned) = self.skinned.as_mut() else {
             return Err(RhiError::Backend(
@@ -5497,75 +5705,106 @@ impl Renderer {
         let (needed_instances, needed_palettes) =
             skin_batch_bytes(n, skinned.bones).map_err(RhiError::Backend)?;
 
-        let need_new_instances =
-            skinned.batch_instances.is_none() || skinned.batch_instances_cap < needed_instances;
-        let need_new_palettes =
-            skinned.batch_palettes.is_none() || skinned.batch_palettes_cap < needed_palettes;
-        if need_new_instances {
-            let cap = grow_skinned_capacity(
-                needed_instances,
-                skinned.batch_instances_cap,
-                crate::skinned::SKIN_MAX_STORAGE_BINDING_BYTES,
-            )
-            .ok_or_else(|| {
-                RhiError::Backend(format!(
-                    "skinned batch instance buffer of {needed_instances} bytes does not fit the storage-buffer binding limit"
-                ))
-            })?;
-            skinned.batch_instances = Some(self.device.create_buffer(&BufferDesc::new(
-                "skin-batch-instances",
-                cap,
-                BufferUsage::STORAGE | BufferUsage::COPY_DST,
-            ))?);
-            skinned.batch_instances_cap = cap;
-        }
-        if need_new_palettes {
-            let cap = grow_skinned_capacity(
-                needed_palettes,
-                skinned.batch_palettes_cap,
-                crate::skinned::SKIN_MAX_STORAGE_BINDING_BYTES,
-            )
-            .ok_or_else(|| {
-                RhiError::Backend(format!(
-                    "skinned batch palette buffer of {needed_palettes} bytes does not fit the storage-buffer binding limit"
-                ))
-            })?;
-            skinned.batch_palettes = Some(self.device.create_buffer(&BufferDesc::new(
-                "skin-batch-palettes",
-                cap,
-                BufferUsage::STORAGE | BufferUsage::COPY_DST,
-            ))?);
-            skinned.batch_palettes_cap = cap;
-        }
-        if need_new_instances || need_new_palettes || skinned.batch_bind_group.is_none() {
-            let instances_buf = skinned.batch_instances.as_ref().unwrap().clone();
-            let palettes_buf = skinned.batch_palettes.as_ref().unwrap().clone();
-            let instances_size = skinned.batch_instances_cap;
-            let palettes_size = skinned.batch_palettes_cap;
-            skinned.batch_bind_group = Some(self.device.create_bind_group(&BindGroupDesc {
-                label: "skin-batch-bg1".to_string(),
-                layout: self.skin_batch_storage_layout.clone(),
-                entries: vec![
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::StorageBuffer {
-                            buffer: instances_buf,
-                            offset: 0,
-                            size: instances_size,
-                        },
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::StorageBuffer {
-                            buffer: palettes_buf,
-                            offset: 0,
-                            size: palettes_size,
-                        },
-                    },
-                ],
-            })?);
-        }
 
+        // Build a complete replacement set before publishing any buffer.
+        let slots = if parts.is_empty() {
+            n
+        } else {
+            parts.iter().map(|(_, m)| m.count_ones() as usize).sum()
+        };
+        let ids = slots as u64 * self.views.len() as u64 * crate::crowd::PASSES as u64 * 4;
+        let cap = |need: u64, old: u64| {
+            if need <= old {
+                Ok(old)
+            } else {
+                grow_skinned_capacity(need, old, crate::skinned::SKIN_MAX_STORAGE_BINDING_BYTES)
+                    .ok_or_else(|| {
+                        RhiError::Backend(format!(
+                            "crowd storage exceeds device limit: {need} bytes"
+                        ))
+                    })
+            }
+        };
+        let mut sizes = [
+            cap(needed_instances, skinned.batch_instances_cap)?,
+            cap(needed_palettes, skinned.batch_palettes_cap)?,
+            cap(ids, skinned.visibility_cap)?,
+        ];
+        let limit = self.crowd_options.byte_limit;
+        if limit > 0 && used + sizes.iter().sum::<u64>() > limit {
+            // Forego geometric growth before refusing a population that still fits.
+            sizes = [
+                needed_instances.max(skinned.batch_instances_cap),
+                needed_palettes.max(skinned.batch_palettes_cap),
+                ids.next_multiple_of(16).max(skinned.visibility_cap),
+            ];
+        }
+        let total = used + sizes.iter().sum::<u64>();
+        if limit > 0 && total > limit {
+            return Err(RhiError::Backend(format!(
+                "crowd payload {total} exceeds budget {limit}"
+            )));
+        }
+        let old = [
+            skinned.batch_instances_cap,
+            skinned.batch_palettes_cap,
+            skinned.visibility_cap,
+        ];
+        if sizes != old || skinned.batch_bind_group.is_none() {
+            let buffer = |i: usize, prev: &Option<Buffer>, name: &str| {
+                if old[i] == sizes[i] {
+                    if let Some(buf) = prev {
+                        return Ok(buf.clone());
+                    }
+                }
+                self.device.create_buffer(&BufferDesc::new(
+                    name,
+                    sizes[i],
+                    BufferUsage::STORAGE | BufferUsage::COPY_DST,
+                ))
+            };
+            let buffers = [
+                buffer(0, &skinned.batch_instances, "skin-batch-instances")?,
+                buffer(1, &skinned.batch_palettes, "skin-batch-palettes")?,
+                buffer(2, &skinned.visibility, "skin-visible-ids")?,
+            ];
+            let group = self.device.create_bind_group(&BindGroupDesc {
+                label: "skin-batch-bg1".into(),
+                layout: self.skin_batch_storage_layout.clone(),
+                entries: buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| BindGroupEntry {
+                        binding: i as u32,
+                        resource: BindingResource::StorageBuffer {
+                            buffer: b.clone(),
+                            offset: 0,
+                            size: sizes[i],
+                        },
+                    })
+                    .collect(),
+            })?;
+            let [instances_buf, palettes, visibility] = buffers;
+            skinned.batch_instances = Some(instances_buf);
+            skinned.batch_palettes = Some(palettes);
+            skinned.visibility = Some(visibility);
+            [
+                skinned.batch_instances_cap,
+                skinned.batch_palettes_cap,
+                skinned.visibility_cap,
+            ] = sizes;
+            skinned.batch_bind_group = Some(group);
+        }
+        self.crowd_actors.clear();
+        self.crowd_actors
+            .extend(instances.iter().enumerate().map(|(i, inst)| {
+                let (id, mask) = parts.get(i).copied().unwrap_or((i as u64, 1));
+                crate::crowd::Actor {
+                    model: inst.model,
+                    mask,
+                    id,
+                }
+            }));
         // Fill the reusable float staging buffers and upload each storage
         // buffer with a single write. Each instance's model/tint and its whole
         // palette slice are copied in bulk (no per-float conversions /
@@ -8212,6 +8451,7 @@ impl Renderer {
             }
         }
 
+        self.prepare_crowd(&active);
         self.prepare_bullet_fx(&active);
 
         // Parallel CPU encoding: one FrameGraph + CommandEncoder per view.
@@ -8571,7 +8811,7 @@ impl Renderer {
 
     /// Tracked GPU payload of the uploaded meshes and textures in MB
     /// `(textures_mb, geometry_mb)` for the statistics overlay: world material
-    /// textures + `high` water targets, world / skinned vertex + index buffers
+    /// textures + skinned textures + `high` water targets, world / skinned geometry and batch storage
     /// (by their uploaded counts and vertex strides).
     pub fn tracked_memory_mb(&self) -> (f32, f32) {
         const MB: f64 = 1024.0 * 1024.0;
@@ -8582,10 +8822,9 @@ impl Renderer {
             geometry += w.vertices as u64 * WORLD_VERTEX_STRIDE as u64
                 + w.indices as u64 * std::mem::size_of::<u32>() as u64;
         }
-        if let Some(s) = self.skinned_stats() {
-            geometry += s.vertices as u64 * crate::skinned::SKIN_VERTEX_STRIDE as u64
-                + s.indices as u64 * std::mem::size_of::<u32>() as u64;
-        }
+        let crowd = self.crowd_stats();
+        textures += crowd.texture_bytes as f64;
+        geometry += crowd.mesh_bytes + crowd.storage_bytes;
         geometry += self.hud_skinned.geometry_bytes();
         // Laser dot glow: single-quad vertex buffer + its 80-byte uniform.
         geometry += (LASER_DOT_VERTEX_BYTES as u64) + BULLET_FX_UNIFORM_BYTES;
@@ -9126,7 +9365,7 @@ impl Renderer {
         );
         // Skinned mesh: per-view view_proj (the instance model matrix lives in
         // the per-instance group 1 uniform).
-        if let Some(skin) = &self.skinned {
+        for skin in self.skinned.iter().chain(&self.skin_parts) {
             if let Some(uniform) = skin.view_uniforms.get(view_index) {
                 let mut data = [0u8; 144];
                 let id = Mat4::IDENTITY.to_cols_array();
@@ -9226,14 +9465,16 @@ impl Renderer {
             }
         }
         n = n.saturating_add(self.details.draw_calls(view_index));
-        if let Some(skin) = &self.skinned {
+        for skin in self.skinned.iter().chain(&self.skin_parts) {
             if skin.view_bind_groups.get(view_index).is_some() {
                 n = n.saturating_add(skin.instance_bind_groups.len() as u32);
             }
-            if skin.batch_view_bind_groups.get(view_index).is_some()
-                && skin.batch_instances_count > 0
+            if self
+                .skinned
+                .as_ref()
+                .is_some_and(|s| s.batch_instances_count > 0)
             {
-                n = n.saturating_add(1);
+                n = n.saturating_add(skin.geometry.draws(view_index, 0).len() as u32);
             }
         }
         if view_index == 0 {
@@ -9346,14 +9587,6 @@ impl Renderer {
             0
         };
         let object_tris = objects as u64 * (self.index_count as u64 / 3);
-        let skin_draws = self.skinned.as_ref().map_or(0, |skin| {
-            skin.instance_bind_groups.len() as u32
-                + if skin.batch_instances_count > 0 { 1 } else { 0 }
-        });
-        let skin_tris = self.skinned.as_ref().map_or(0u64, |skin| {
-            (skin.index_count as u64 / 3)
-                * (skin.instance_bind_groups.len() as u64 + skin.batch_instances_count as u64)
-        });
         // HUD-skinned shadow casters: opt-in per layer, Primary cascades only.
         let hud_casters = if view_index == 0 {
             self.hud_skinned.shadow_draw_calls()
@@ -9396,6 +9629,22 @@ impl Renderer {
                         }
                     }
                 });
+            let mut skin_draws = 0;
+            let mut skin_tris = 0;
+            for skin in self.skinned.iter().chain(&self.skin_parts) {
+                skin_draws += skin.instance_bind_groups.len() as u32;
+                skin_tris += skin.instance_bind_groups.len() as u64 * (skin.index_count as u64 / 3);
+                if self
+                    .skinned
+                    .as_ref()
+                    .is_some_and(|s| s.batch_instances_count > 0)
+                {
+                    for d in skin.geometry.draws(view_index, c as usize + 1) {
+                        skin_draws += 1;
+                        skin_tris += (d.indices.len() / 3) as u64 * d.instances.len() as u64;
+                    }
+                }
+            }
             total_draws =
                 total_draws.saturating_add(objects + world_draws + skin_draws + hud_casters);
             total_tris += object_tris + world_tris + skin_tris + hud_tris;
@@ -9783,7 +10032,7 @@ impl Renderer {
         self.details.record(pe, view_index, shadow_bg);
         // Skinned instances: GPU vertex skinning, one bind group per instance
         // (group 0 = this view, group 1 = instance transform + bone palette).
-        if let Some(skin) = &self.skinned {
+        for skin in self.skinned.iter().chain(&self.skin_parts) {
             if let Some(bg0) = skin.view_bind_groups.get(view_index) {
                 if !skin.instance_bind_groups.is_empty() {
                     pe.set_pipeline(&self.skin_pipeline);
@@ -9798,22 +10047,33 @@ impl Renderer {
                         pe.draw_indexed(0..skin.index_count, 0, 0..1);
                     }
                 }
-            if skin.batch_instances_count > 0 {
-                if let (Some(bg0), Some(bg1)) = (
-                    skin.batch_view_bind_groups.get(view_index),
-                    skin.batch_bind_group.as_ref(),
-                ) {
-                    pe.set_pipeline(&self.skin_batch_pipeline);
-                    pe.set_vertex_buffer(0, &skin.vb, 0);
-                    pe.set_index_buffer(&skin.ib, IndexFormat::Uint32, 0);
-                    pe.set_bind_group(0, bg0, &[]);
-                    pe.set_bind_group(1, bg1, &[]);
-                    if let Some(sbg) = shadow_bg {
-                        pe.set_bind_group(2, sbg, &[]);
+                let draws = skin.geometry.draws(view_index, 0);
+                if !draws.is_empty()
+                    && self
+                        .skinned
+                        .as_ref()
+                        .is_some_and(|s| s.batch_instances_count > 0)
+                {
+                    if let (Some(bg0), Some(bg1)) = (
+                        skin.batch_view_bind_groups.get(view_index),
+                        self.skinned
+                            .as_ref()
+                            .and_then(|s| s.batch_bind_group.as_ref()),
+                    ) {
+                        pe.set_pipeline(&self.skin_batch_pipeline);
+                        pe.set_vertex_buffer(0, &skin.vb, 0);
+                        pe.set_index_buffer(&skin.ib, IndexFormat::Uint32, 0);
+                        pe.set_bind_group(0, bg0, &[]);
+                        pe.set_bind_group(1, bg1, &[]);
+                        if let Some(sbg) = shadow_bg {
+                            pe.set_bind_group(2, sbg, &[]);
+                        }
+                        pe.set_bind_group(1, bg1, &[]);
+                        // One draw per nonempty LOD.
+                        for d in draws {
+                            pe.draw_indexed(d.indices.clone(), 0, d.instances.clone());
+                        }
                     }
-                    pe.set_bind_group(1, bg1, &[]);
-                    // One draw call for all instances of the mesh.
-                    pe.draw_indexed(0..skin.index_count, 0, 0..skin.batch_instances_count);
                 }
             }
             }
@@ -9880,7 +10140,7 @@ impl Renderer {
         // Opaque + alpha-test world batches (same range order as forward).
         self.record_world_pass_gbuffer(pe, view_index);
         // Skinned instances, same draw order as the forward scene pass.
-        if let Some(skin) = &self.skinned {
+        for skin in self.skinned.iter().chain(&self.skin_parts) {
             if let Some(bg0) = skin.view_bind_groups.get(view_index) {
                 if !skin.instance_bind_groups.is_empty() {
                     pe.set_pipeline(&pipes.skin);
@@ -9893,17 +10153,27 @@ impl Renderer {
                     }
                 }
             }
-            if skin.batch_instances_count > 0 {
+            let draws = skin.geometry.draws(view_index, 0);
+            if !draws.is_empty()
+                && self
+                    .skinned
+                    .as_ref()
+                    .is_some_and(|s| s.batch_instances_count > 0)
+            {
                 if let (Some(bg0), Some(bg1)) = (
                     skin.batch_view_bind_groups.get(view_index),
-                    skin.batch_bind_group.as_ref(),
+                    self.skinned
+                        .as_ref()
+                        .and_then(|s| s.batch_bind_group.as_ref()),
                 ) {
                     pe.set_pipeline(&pipes.skin_batch);
                     pe.set_vertex_buffer(0, &skin.vb, 0);
                     pe.set_index_buffer(&skin.ib, IndexFormat::Uint32, 0);
                     pe.set_bind_group(0, bg0, &[]);
                     pe.set_bind_group(1, bg1, &[]);
-                    pe.draw_indexed(0..skin.index_count, 0, 0..skin.batch_instances_count);
+                    for d in draws {
+                        pe.draw_indexed(d.indices.clone(), 0, d.instances.clone());
+                    }
                 }
             }
         }
@@ -10306,7 +10576,7 @@ impl Renderer {
         // default) stays on the depth-only pipelines; alpha-tested material
         // routes to the cutout pipelines and binds the skinned albedo
         // texture + sampler in group 2.
-        if let Some(skin) = &self.skinned {
+        for skin in self.skinned.iter().chain(&self.skin_parts) {
             let alpha_test = skin.material.alpha_test;
             if !skin.instance_bind_groups.is_empty() {
                 if let Some(bg0) = self
@@ -10333,13 +10603,21 @@ impl Renderer {
                     }
                 }
             }
-            if skin.batch_instances_count > 0 {
+            let draws = skin.geometry.draws(view_index, cascade + 1);
+            if !draws.is_empty()
+                && self
+                    .skinned
+                    .as_ref()
+                    .is_some_and(|s| s.batch_instances_count > 0)
+            {
                 if let (Some(bg0), Some(bg1)) = (
                     self.shadow_gpu
                         .batch_pass_bgs
                         .get(view_index)
                         .and_then(|c| c.get(cascade)),
-                    skin.batch_bind_group.as_ref(),
+                    self.skinned
+                        .as_ref()
+                        .and_then(|s| s.batch_bind_group.as_ref()),
                 ) {
                     let pipeline = if alpha_test {
                         &self.shadow_skin_batch_alpha_pipeline
@@ -10354,7 +10632,9 @@ impl Renderer {
                     if alpha_test {
                         pe.set_bind_group(2, &skin.alpha_bind_group, &[]);
                     }
-                    pe.draw_indexed(0..skin.index_count, 0, 0..skin.batch_instances_count);
+                    for d in draws {
+                        pe.draw_indexed(d.indices.clone(), 0, d.instances.clone());
+                    }
                 }
             }
         }
@@ -12456,6 +12736,66 @@ pub(crate) mod tests {
         (mesh, tex, instances)
     }
 
+    #[test]
+    fn crowd_batches_partition_poses_and_survive_budget_errors() {
+        let _gpu = gpu_test_lock();
+        let Some((_device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, tex, inst) = skinned_test_quad();
+        // 4 vertices, 6 indices and a 2x2 RGBA texture per mesh.
+        let payload = 4 * 64 + 6 * 4 + 16;
+        r.set_crowd_options(crate::CrowdOptions {
+            vertex_limit: 3,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(r.set_skinned_mesh(&mesh, &tex).is_err());
+        r.set_crowd_options(crate::CrowdOptions {
+            vertex_limit: 4,
+            byte_limit: 2 * payload + 768,
+            lod: true,
+            cull: false,
+            reserve_instances: 0,
+        })
+        .unwrap();
+        r.set_skinned_mesh(&mesh, &tex).unwrap();
+        r.add_skinned_part(2, &mesh, &tex, SkinnedMaterial::alpha_test())
+            .unwrap();
+        assert!(r
+            .add_skinned_part(2, &mesh, &tex, SkinnedMaterial::opaque())
+            .is_err());
+        assert_eq!(r.crowd_stats().bytes(), 2 * payload);
+        let pair = [inst[0], inst[0]];
+        assert!(r.set_skinned_population(&pair, &[(7, 4), (8, 1)]).is_err());
+        r.set_skinned_population(&pair, &[(7, 2), (8, 3)]).unwrap();
+        let used = r.crowd_stats().bytes();
+        assert!(used > 2 * payload);
+        assert!(r.set_skinned_batch(&vec![inst[0]; 100]).is_err());
+        assert_eq!(r.crowd_stats().bytes(), used);
+        r.set_shadows(ShadowSettings {
+            enabled: true,
+            resolution: 128,
+            cascades: 2,
+            ..Default::default()
+        });
+        let f = r.frame(None).unwrap();
+        let views = f.views.iter().filter(|v| v.rendered).count() as u64;
+        let stats = r.crowd_stats();
+        assert_eq!(stats.color_triangles, 6 * views);
+        assert_eq!(stats.shadow_triangles, [6 * views, 6 * views, 0, 0]);
+        assert_eq!(stats.draws, 6 * views);
+        assert_eq!(&r.crowd_indices[..3], &[1, 1, 1]);
+        assert_eq!(&r.crowd_indices[3..9], &[0, 1, 0, 1, 0, 1]);
+        r.set_deferred(true).unwrap();
+        r.frame(None).unwrap();
+        assert!(r.crowd_stats().color_triangles > 0);
+        r.set_skinned_batch(&[]).unwrap();
+        r.frame(None).unwrap();
+        assert_eq!(r.crowd_stats().draws, 0);
+        r.clear_skinned();
+        assert_eq!(r.crowd_stats().bytes(), 0);
+    }
     /// R5/R6: a mesh whose vertices address a bone at/past `bone_count` or
     /// with `bone_count == 0` is rejected at upload; instances with an empty
     /// or oversized palette are rejected before any GPU write on both skinned

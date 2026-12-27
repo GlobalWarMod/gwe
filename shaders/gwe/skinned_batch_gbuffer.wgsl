@@ -13,6 +13,8 @@ struct BatchInstance {
 };
 @group(1) @binding(0) var<storage, read> instances: array<BatchInstance>;
 @group(1) @binding(1) var<storage, read> skin: array<mat4x4<f32>>;
+// The draw's first instance points into this view/LOD/cascade's compact list.
+@group(1) @binding(2) var<storage, read> visible_instances: array<u32>;
 #include "env.wgsl"
 #include "finish_identity.wgsl"
 struct VsIn {
@@ -46,10 +48,11 @@ fn vs_main(in: VsIn, @builtin(instance_index) instance_index: u32) -> VsOut {
     } else {
         w = vec4<f32>(1.0, 0.0, 0.0, 0.0);
     }
-    let inst = instances[instance_index];
+    let actor = visible_instances[instance_index];
+    let inst = instances[actor];
     let bones = scene.bones.x;
     let last = select(0u, bones - 1u, bones > 0u);
-    let base = instance_index * max(bones, 1u);
+    let base = actor * max(bones, 1u);
     let b0 = min(in.bones.x, last);
     let b1 = min(in.bones.y, last);
     let b2 = min(in.bones.z, last);

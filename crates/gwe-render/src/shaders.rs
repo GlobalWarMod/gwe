@@ -122,8 +122,8 @@ pub fn skinned_wgsl_for(hdr: bool) -> String {
 /// Batched skinned pipeline: every instance of the mesh is drawn with ONE
 /// draw call. Group 0 is the per-view scene binding (`view_proj` + palette
 /// stride in `bones.x`, albedo texture, sampler, environment); group 1 holds
-/// two read-only storage buffers: `instances` (per-instance `model` + `tint`,
-/// addressed by builtin `instance_index`) and `skin` (all palettes laid out
+/// three read-only storage buffers: `instances` (per-instance `model` + `tint`,
+/// addressed through `visible_instances`) and `skin` (all palettes laid out
 /// contiguously, `bones` matrices per instance). Group 2 = shadows.
 pub fn skinned_batch_wgsl() -> String {
     skinned_batch_wgsl_for(false)
