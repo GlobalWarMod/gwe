@@ -43,6 +43,7 @@ fn squad(section: &str, story_id: Option<&str>) -> SquadDef {
         npc: vec!["esc_wolf".to_string()],
         npc_random: Vec::new(),
         npc_in_squad: Some((1, 1)),
+        npc_in_squad_error: None,
         story_id: story_id.map(|s| s.to_string()),
     }
 }
@@ -119,6 +120,8 @@ fn data_driven_records_are_registered_in_source_order() {
         ],
         factions: vec!["stalker".to_string(), "army".to_string()],
         warnings: Vec::new(),
+        warning_groups: Vec::new(),
+        parent_bases: Vec::new(),
     };
     assert_eq!(reg.register_squads(&squads), 2);
 

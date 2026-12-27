@@ -99,7 +99,10 @@ pub use spawn::{
     STORY_OBJECT_SECTION,
 };
 pub use story::{StoryConflict, StoryIndex};
-pub use squad::{load_squad_defs, SquadDef, SquadDefs, SQUAD_DESCR_PATH};
+pub use squad::{
+    load_squad_defs, parse_npc_in_squad, SquadDef, SquadDefs, SquadWarningGroup,
+    MAX_NPC_IN_SQUAD, MAX_WARNING_EXAMPLES, SQUAD_DESCR_PATH, SQUAD_PARENT_DOCS,
+};
 pub use board::{
     job_for_terrain, SimBoard, SimBoardEntry, SimBoardStats, SquadJob, TerrainPurpose,
 };
