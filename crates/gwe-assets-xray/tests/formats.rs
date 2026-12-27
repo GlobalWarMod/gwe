@@ -8,7 +8,11 @@ use gwe_assets_xray::level::{
     level_chunk, CformMesh, GeomIndexBuffer, LevelAiHeader, LevelFile, LevelGeom, LevelGame, SpawnSummary,
     VertexElement,
 };
-use gwe_assets_xray::ogf::{chunk_id, mt_type, FSlideWindow, OgfFile, OgfHeader, OGF_VERTEXFORMAT_FVF_1L};
+use gwe_assets_xray::ogf::{
+    chunk_id, mt_type, validate_vertex_payload, vertex_format_info, FSlideWindow, OgfFile,
+    OgfHeader, OGF_VERTEXFORMAT_FVF_1L, OGF_VERTEXFORMAT_FVF_2L, OGF_VERTEXFORMAT_FVF_3L,
+    OGF_VERTEXFORMAT_FVF_4L, OGF_VERTEXFORMAT_FVF_NL,
+};
 use gwe_assets_xray::omf::OmfFile;
 use gwe_assets_xray::thm::ThmFile;
 
@@ -301,13 +305,13 @@ fn ogf_synthetic_skeleton_visual() {
 
 #[test]
 fn ogf_synthetic_children_and_gcontainer() {
-    // Child: FVF XYZ|TEX1 (0x112) => 12 + 8 = 20 bytes per vertex, 1 vert, 3 indices.
+    // Child: FVF XYZ|NORMAL|TEX1 (0x112) => 12 + 12 + 8 = 32 bytes per vertex, 1 vert, 3 indices.
     let mut child = Vec::new();
     child.push(chunk(chunk_id::OGF_HEADER, &ogf_header_bytes(mt_type::MT_NORMAL, 1)));
     let mut cv = Vec::new();
     cv.extend_from_slice(&0x112u32.to_le_bytes());
     cv.extend_from_slice(&1u32.to_le_bytes());
-    cv.extend_from_slice(&vec![0u8; 20]);
+    cv.extend_from_slice(&vec![0u8; 32]);
     child.push(chunk(chunk_id::OGF_VERTICES, &cv));
     let mut ci = Vec::new();
     ci.extend_from_slice(&3u32.to_le_bytes());
@@ -367,6 +371,168 @@ fn ogf_real_samples() {
         ok += 1;
     }
     assert!(ok > 0, "no real OGF sample found");
+}
+
+// ---------------------------------------------------------------------------
+// Wave 81A G1: truncated vertex payloads must be rejected, never panic
+// ---------------------------------------------------------------------------
+
+fn ogf_with_vertex_chunk(vtype: u8, format: u32, count: u32, raw: &[u8]) -> Vec<u8> {
+    let mut verts = Vec::new();
+    verts.extend_from_slice(&format.to_le_bytes());
+    verts.extend_from_slice(&count.to_le_bytes());
+    verts.extend_from_slice(raw);
+    cfg(&[
+        chunk(chunk_id::OGF_HEADER, &ogf_header_bytes(vtype, 0)),
+        chunk(chunk_id::OGF_VERTICES, &verts),
+    ])
+}
+
+/// Skeleton formats `1L..4L` / `NL` in both the constant and legacy literal
+/// encodings, plus a static FVF declaration (`0x112`).
+const VERTEX_FORMATS: [(u32, usize); 10] = [
+    (OGF_VERTEXFORMAT_FVF_1L, 60),
+    (1, 60),
+    (OGF_VERTEXFORMAT_FVF_2L, 64),
+    (2, 64),
+    (OGF_VERTEXFORMAT_FVF_3L, 70),
+    (3, 70),
+    (OGF_VERTEXFORMAT_FVF_4L, 76),
+    (4, 76),
+    (OGF_VERTEXFORMAT_FVF_NL, 56),
+    (0x112, 32),
+];
+
+#[test]
+fn ogf_truncated_vertex_payload_is_rejected_for_all_formats() {
+    // The reproduction from plan 81 G1: format 1L, 3 vertices, 24 bytes
+    // instead of 180. Parse stays lenient (a warning, `vertices: None`) and
+    // the validator returns a diagnostic error — neither panics.
+    let fixture = ogf_with_vertex_chunk(mt_type::MT_SKELETON_GEOMDEF_ST, 1, 3, &[0u8; 24]);
+    let ogf = OgfFile::parse(&fixture).expect("lenient parse");
+    assert!(ogf.vertices.is_none());
+    assert!(
+        ogf.warnings.iter().any(|w| w.contains("OGF_VERTICES")),
+        "warnings: {:?}",
+        ogf.warnings
+    );
+    let err = validate_vertex_payload(1, 3, 24).expect_err("short 1L payload");
+    let msg = err.to_string();
+    assert!(msg.contains("truncated") && msg.contains("180") && msg.contains("24"), "{msg}");
+
+    for (format, stride) in VERTEX_FORMATS {
+        let vtype = if format == 0x112 {
+            mt_type::MT_NORMAL
+        } else {
+            mt_type::MT_SKELETON_GEOMDEF_ST
+        };
+        let count = 3u32;
+        let exact = count as usize * stride;
+        // Short slices: 0, 1, 8 bytes and one byte short of the array.
+        for len in [0usize, 1, 8, exact - 1] {
+            let data = ogf_with_vertex_chunk(vtype, format, count, &vec![0u8; len]);
+            let ogf = OgfFile::parse(&data).unwrap_or_else(|e| panic!("0x{format:08X} len {len}: {e}"));
+            assert!(ogf.vertices.is_none(), "0x{format:08X} len {len} must not parse");
+            assert!(
+                ogf.warnings.iter().any(|w| w.contains("OGF_VERTICES")),
+                "0x{format:08X} len {len} warnings: {:?}",
+                ogf.warnings
+            );
+            let err = validate_vertex_payload(format, count, len)
+                .expect_err("short payload must be rejected");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("truncated") && msg.contains(&format!("0x{format:08X}")),
+                "0x{format:08X} len {len}: {msg}"
+            );
+        }
+
+        // Exact length parses and keeps the format-defined stride.
+        let data = ogf_with_vertex_chunk(vtype, format, count, &vec![0u8; exact]);
+        let ogf = OgfFile::parse(&data).unwrap_or_else(|e| panic!("0x{format:08X} exact: {e}"));
+        assert!(ogf.warnings.is_empty(), "0x{format:08X}: {:?}", ogf.warnings);
+        let v = ogf.vertices.as_ref().expect("exact vertices");
+        assert_eq!(v.count, count);
+        assert_eq!(v.stride as usize, stride);
+        assert_eq!(v.raw.len(), exact);
+        let info = vertex_format_info(format).unwrap_or_else(|e| panic!("0x{format:08X}: {e}"));
+        assert_eq!(info.stride, stride);
+        assert!(info.pos + 12 <= stride);
+
+        // Trailing extra bytes are tolerated (not guessed into a new stride).
+        let data = ogf_with_vertex_chunk(vtype, format, count, &vec![0u8; exact + 7]);
+        let ogf = OgfFile::parse(&data).unwrap_or_else(|e| panic!("0x{format:08X} extra: {e}"));
+        assert!(ogf.warnings.is_empty(), "0x{format:08X}: {:?}", ogf.warnings);
+        let v = ogf.vertices.as_ref().expect("extra-bytes vertices");
+        assert_eq!(v.stride as usize, stride);
+        assert_eq!(v.raw.len(), exact + 7);
+        assert_eq!(validate_vertex_payload(format, count, exact + 7).unwrap().stride, stride);
+    }
+}
+
+#[test]
+fn ogf_unknown_vertex_formats_and_large_counts_are_diagnosed() {
+    // Unknown declaration (format 0): diagnosed, no stride guessed from
+    // divisibility (3 verts x 32 bytes used to derive stride 32).
+    let data = ogf_with_vertex_chunk(mt_type::MT_SKELETON_GEOMDEF_ST, 0, 3, &[0u8; 96]);
+    let ogf = OgfFile::parse(&data).unwrap();
+    assert!(ogf.vertices.is_none());
+    assert!(ogf.warnings.iter().any(|w| w.contains("OGF_VERTICES")));
+    let msg = validate_vertex_payload(0, 3, 96).unwrap_err().to_string();
+    assert!(msg.contains("0x00000000"), "{msg}");
+
+    // FVF without position bits (only DIFFUSE -> 4 bytes): diagnosed.
+    let msg = validate_vertex_payload(0x040, 1, 4).unwrap_err().to_string();
+    assert!(msg.contains("no position"), "{msg}");
+    assert!(vertex_format_info(0x040).is_err());
+
+    // Huge counter with a tiny payload: error without allocation or overflow.
+    for (format, _) in VERTEX_FORMATS {
+        let vtype = if format == 0x112 {
+            mt_type::MT_NORMAL
+        } else {
+            mt_type::MT_SKELETON_GEOMDEF_ST
+        };
+        let data = ogf_with_vertex_chunk(vtype, format, u32::MAX, &[0u8; 8]);
+        let ogf = OgfFile::parse(&data).unwrap();
+        assert!(ogf.vertices.is_none(), "0x{format:08X}");
+        assert!(validate_vertex_payload(format, u32::MAX, 8).is_err());
+    }
+}
+
+#[test]
+fn ogf_defective_child_between_valid_children_is_isolated() {
+    let valid_a = {
+        let mut v = Vec::new();
+        v.extend_from_slice(&0x112u32.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&[0u8; 32]);
+        cfg(&[
+            chunk(chunk_id::OGF_HEADER, &ogf_header_bytes(mt_type::MT_NORMAL, 1)),
+            chunk(chunk_id::OGF_VERTICES, &v),
+        ])
+    };
+    let defective = ogf_with_vertex_chunk(mt_type::MT_SKELETON_GEOMDEF_ST, 1, 3, &[0u8; 24]);
+    let valid_b = valid_a.clone();
+    let children = cfg(&[
+        chunk(0, &valid_a),
+        chunk(0, &defective),
+        chunk(0, &valid_b),
+    ]);
+    let parent = cfg(&[
+        chunk(chunk_id::OGF_HEADER, &ogf_header_bytes(mt_type::MT_HIERRARHY, 0)),
+        chunk(chunk_id::OGF_CHILDREN, &children),
+    ]);
+    let ogf = OgfFile::parse(&parent).unwrap();
+    assert_eq!(ogf.children.len(), 3);
+    assert!(ogf.children[0].vertices.is_some());
+    assert!(ogf.children[1].vertices.is_none());
+    assert!(
+        ogf.children[1].warnings.iter().any(|w| w.contains("OGF_VERTICES")),
+        "warnings: {:?}",
+        ogf.children[1].warnings
+    );
+    assert!(ogf.children[2].vertices.is_some());
 }
 
 // ---------------------------------------------------------------------------

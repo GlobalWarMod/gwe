@@ -40,9 +40,8 @@ use glam::{Mat4, Vec3};
 use gwe_alife::spawn::SpawnFile;
 use gwe_assets::{decode_text, AssetRoot, LtxDocument};
 use gwe_assets_xray::ogf::{
-    fvf_vertex_size, mt_type, FSlideWindowItem, OgfFile, OgfIndices, OgfVertices,
-    OGF_VERTEXFORMAT_FVF_1L, OGF_VERTEXFORMAT_FVF_2L, OGF_VERTEXFORMAT_FVF_3L,
-    OGF_VERTEXFORMAT_FVF_4L, OGF_VERTEXFORMAT_FVF_NL,
+    mt_type, vertex_format_info, FSlideWindowItem, OgfFile, OgfIndices, OgfVertices,
+    VertexFormatInfo,
 };
 use gwe_assets_xray::{
     BoundsSource, CformMesh, DdsFormatClass, LevelBounds, MaterialResolver, VisualBounds,
@@ -347,118 +346,58 @@ fn resolve_section_visuals(root: &AssetRoot, wanted: &HashSet<String>) -> Sectio
     index
 }
 
-/// Static vertex layout of an OGF vertex buffer.
-struct VertexLayout {
-    stride: usize,
-    pos: usize,
-    nrm: Option<usize>,
-    uv: Option<usize>,
-}
-
-/// Layout of a static OGF vertex: skeleton formats (`1L..4L`, `NL`) and
-/// D3D FVF declarations (`0x112`: `pos(12) normal(12) uv(8)`).
-fn static_vertex_layout(verts: &OgfVertices) -> Result<VertexLayout, String> {
-    let fmt = verts.format;
-    let skel: Option<(usize, usize, Option<usize>, Option<usize>)> = match fmt {
-        OGF_VERTEXFORMAT_FVF_1L | 1 => Some((60, 0, Some(12), Some(48))),
-        OGF_VERTEXFORMAT_FVF_2L | 2 => Some((64, 4, Some(16), Some(56))),
-        3 | OGF_VERTEXFORMAT_FVF_3L => Some((70, 6, Some(18), Some(62))),
-        OGF_VERTEXFORMAT_FVF_4L | 4 => Some((76, 8, Some(20), Some(68))),
-        OGF_VERTEXFORMAT_FVF_NL => Some((56, 0, Some(12), Some(48))),
-        _ => None,
-    };
-    if let Some((stride, pos, nrm, uv)) = skel {
-        return Ok(VertexLayout {
-            stride,
-            pos,
-            nrm,
-            uv,
-        });
-    }
-    let stride = fvf_vertex_size(fmt) as usize;
-    if stride == 0 {
-        return Err(format!(
-            "unsupported vertex format 0x{fmt:08X} ({})",
-            verts.format_name
-        ));
-    }
-    let pos_size = if fmt & 0x4002 == 0x4002 {
-        16usize
-    } else {
-        match fmt & 0x00e {
-            0x002 => 12,
-            0x004 => 16,
-            0x006 => 16,
-            0x008 => 20,
-            0x00a => 24,
-            0x00c => 28,
-            0x00e => 32,
-            _ => {
-                return Err(format!(
-                    "vertex format 0x{fmt:08X} has no position ({})",
-                    verts.format_name
-                ))
-            }
-        }
-    };
-    let nrm = if fmt & 0x010 != 0 {
-        Some(pos_size)
-    } else {
-        None
-    };
-    let mut off = pos_size + if nrm.is_some() { 12 } else { 0 };
-    if fmt & 0x020 != 0 {
-        off += 4;
-    }
-    if fmt & 0x040 != 0 {
-        off += 4;
-    }
-    if fmt & 0x080 != 0 {
-        off += 4;
-    }
-    let tex_count = (fmt & 0x0f00) >> 8;
-    let uv = if tex_count >= 1 && off + 8 <= stride {
-        Some(off)
-    } else {
-        None
-    };
-    if pos_size > stride {
-        return Err(format!(
-            "vertex format 0x{fmt:08X} position exceeds stride {stride}",
-        ));
-    }
-    Ok(VertexLayout {
-        stride,
-        pos: 0,
-        nrm: nrm.filter(|o| *o + 12 <= stride),
-        uv,
-    })
+/// Layout of a static OGF vertex: resolved by the shared descriptor in
+/// `gwe_assets_xray::ogf` so the parser and the decoder agree on stride and
+/// field offsets.
+fn static_vertex_layout(verts: &OgfVertices) -> Result<VertexFormatInfo, String> {
+    vertex_format_info(verts.format).map_err(|reason| format!("{reason} [{}]", verts.format_name))
 }
 
 /// Decodes an OGF vertex buffer into `pos(3) normal(3) uv(2)` floats per
 /// vertex (8 floats, local model space).
+///
+/// The declared format and the payload length are validated before the first
+/// field read: truncated or unknown payloads are a diagnostic error, never an
+/// out-of-bounds panic.
 fn decode_static_vertices(verts: &OgfVertices) -> Result<Vec<f32>, String> {
     let layout = static_vertex_layout(verts)?;
     let count = verts.count as usize;
     if count == 0 {
         return Ok(Vec::new());
     }
-    let stride = if layout.stride * count <= verts.raw.len() {
-        layout.stride
-    } else if verts.stride > 0 && verts.stride as usize * count <= verts.raw.len() {
-        verts.stride as usize
-    } else {
-        return Err(format!(
-            "truncated vertex payload: {} bytes for {count} vertices of {} bytes ({})",
-            verts.raw.len(),
-            layout.stride,
+    let stride = layout.stride;
+    let need = count.checked_mul(stride).ok_or_else(|| {
+        format!(
+            "vertex count {count} * stride {stride} overflows ({})",
             verts.format_name
+        )
+    })?;
+    if verts.raw.len() < need {
+        return Err(format!(
+            "truncated vertex payload: {} bytes for {count} vertices of {stride} bytes ({}, format 0x{:08X})",
+            verts.raw.len(),
+            verts.format_name,
+            verts.format
         ));
-    };
-    let mut out = Vec::with_capacity(count * 8);
+    }
+    if layout.pos + 12 > stride {
+        return Err(format!(
+            "vertex format 0x{:08X} position offset {} does not fit stride {stride} ({})",
+            verts.format, layout.pos, verts.format_name
+        ));
+    }
+    let cap = count
+        .checked_mul(8)
+        .ok_or_else(|| format!("vertex count {count} * 8 overflows"))?;
+    let mut out = Vec::with_capacity(cap);
     for i in 0..count {
         let b = &verts.raw[i * stride..i * stride + stride];
-        let f = |off: usize| f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+        let f = |off: usize| -> f32 {
+            match b.get(off..off + 4) {
+                Some(s) => f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+                None => 0.0,
+            }
+        };
         let pos = [f(layout.pos), f(layout.pos + 4), f(layout.pos + 8)];
         let n = match layout.nrm {
             Some(o) if o + 12 <= stride => sane_normal([f(o), f(o + 4), f(o + 8)]),
@@ -557,6 +496,9 @@ fn collect_ogf_parts(
     amin: &mut [f32; 3],
     amax: &mut [f32; 3],
 ) {
+    for w in &node.warnings {
+        model.warnings.push(format!("{}: {w}", node.header.type_name()));
+    }
     let own_tex = node.texture.as_ref().map(|t| {
         let name = t
             .textures
@@ -632,7 +574,9 @@ fn collect_ogf_parts(
                     model.triangles += indices.len() as u32 / 3;
                 }
             }
-            Err(e) => model.warnings.push(e),
+            Err(e) => model
+                .warnings
+                .push(format!("{}: {e}", node.header.type_name())),
         }
     } else if node.vertices.is_some() || node.indices.is_some() {
         model
@@ -1443,6 +1387,10 @@ pub(crate) fn append_to_level(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gwe_assets_xray::ogf::{
+        OGF_VERTEXFORMAT_FVF_1L, OGF_VERTEXFORMAT_FVF_2L, OGF_VERTEXFORMAT_FVF_3L,
+        OGF_VERTEXFORMAT_FVF_4L, OGF_VERTEXFORMAT_FVF_NL,
+    };
     use gwe_assets_xray::ogf::OgfTexture;
     use gwe_assets_xray::level::CformFace;
     use gwe_assets_xray::ogf::{OgfHeader, OgfIndices};
@@ -1663,6 +1611,247 @@ mod tests {
         assert_eq!(model.triangles, 1);
         assert_eq!(model.aabb, Some(([0.0, 0.0, 0.0], [1.0, 2.0, 0.0])));
         assert_eq!(model.vtype, mt_type::MT_SKELETON_RIGID);
+    }
+
+    /// Vertex formats covered by plan 81 G1: skeleton 1L..4L / NL in both
+    /// constant and legacy literal encodings, plus a static FVF declaration.
+    const VERTEX_FORMATS: [(u32, usize); 10] = [
+        (OGF_VERTEXFORMAT_FVF_1L, 60),
+        (1, 60),
+        (OGF_VERTEXFORMAT_FVF_2L, 64),
+        (2, 64),
+        (OGF_VERTEXFORMAT_FVF_3L, 70),
+        (3, 70),
+        (OGF_VERTEXFORMAT_FVF_4L, 76),
+        (4, 76),
+        (OGF_VERTEXFORMAT_FVF_NL, 56),
+        (0x112, 32),
+    ];
+
+    fn fill_vertex(format: u32, raw: &mut [u8], i: usize, pos: [f32; 3], uv: [f32; 2]) {
+        let info = vertex_format_info(format).expect("format info");
+        let base = i * info.stride;
+        let b = &mut raw[base..base + info.stride];
+        for (k, v) in pos.iter().enumerate() {
+            b[info.pos + k * 4..info.pos + k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        if let Some(n) = info.nrm {
+            for (k, v) in [0.0f32, 1.0, 0.0].iter().enumerate() {
+                b[n + k * 4..n + k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        if let Some(u) = info.uv {
+            for (k, v) in uv.iter().enumerate() {
+                b[u + k * 4..u + k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+
+    fn test_ogf_node(tex: &str, format: u32, count: u32, raw: Vec<u8>, indices: &[u16]) -> OgfFile {
+        let mut iraw = Vec::new();
+        for i in indices {
+            iraw.extend_from_slice(&i.to_le_bytes());
+        }
+        OgfFile {
+            header: OgfHeader {
+                vtype: mt_type::MT_SKELETON_GEOMDEF_ST,
+                ..Default::default()
+            },
+            texture: Some(OgfTexture {
+                textures: vec![tex.to_string()],
+                shader: "models\\model".to_string(),
+                ..Default::default()
+            }),
+            vertices: Some(OgfVertices {
+                format,
+                count,
+                stride: 0,
+                format_name: format!("test 0x{format:08X}"),
+                raw,
+            }),
+            indices: Some(OgfIndices {
+                count: indices.len() as u32,
+                raw: iraw,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn truncated_vertex_slice_errors_without_panicking() {
+        // Plan 81 G1 reproduction: 1L, 3 vertices, 24 bytes instead of 180,
+        // with the stale `stride` fallback set to 8 (the old decoder picked
+        // it up and indexed `pos + 8` inside an 8-byte slice).
+        let fixture = OgfVertices {
+            format: 1,
+            count: 3,
+            stride: 8,
+            format_name: "skel 1L".to_string(),
+            raw: vec![0u8; 24],
+        };
+        let err = decode_static_vertices(&fixture).expect_err("short 1L slice");
+        assert!(err.contains("truncated") && err.contains("60") && err.contains("24"), "{err}");
+
+        for (format, stride) in VERTEX_FORMATS {
+            let count = 3u32;
+            let exact = count as usize * stride;
+            for len in [0usize, 1, 8, 24, exact - 1] {
+                let verts = OgfVertices {
+                    format,
+                    count,
+                    stride: 8,
+                    format_name: format!("test 0x{format:08X}"),
+                    raw: vec![0u8; len],
+                };
+                let err = decode_static_vertices(&verts)
+                    .expect_err(&format!("0x{format:08X} len {len} must fail"));
+                assert!(
+                    err.contains("truncated") && err.contains(&format!("{count}")),
+                    "0x{format:08X} len {len}: {err}"
+                );
+            }
+        }
+
+        // Huge counter with a tiny payload: diagnostic error, no allocation.
+        let huge = OgfVertices {
+            format: OGF_VERTEXFORMAT_FVF_1L,
+            count: u32::MAX,
+            stride: 8,
+            format_name: "huge".to_string(),
+            raw: vec![0u8; 8],
+        };
+        assert!(decode_static_vertices(&huge).is_err());
+
+        // Unknown declaration / FVF without position bits.
+        for format in [0u32, 0x040] {
+            let bad = OgfVertices {
+                format,
+                count: 1,
+                stride: 32,
+                format_name: "?".to_string(),
+                raw: vec![0u8; 32],
+            };
+            assert!(decode_static_vertices(&bad).is_err(), "0x{format:08X}");
+        }
+    }
+
+    #[test]
+    fn exact_vertex_slices_decode_all_formats_including_negative_positions() {
+        for (format, stride) in VERTEX_FORMATS {
+            let count = 2u32;
+            let exact = count as usize * stride;
+            // Extra trailing bytes must not change the format-defined stride.
+            let mut raw = vec![0u8; exact + 7];
+            fill_vertex(format, &mut raw, 0, [-1.0, 2.0, 3.5], [0.25, 0.5]);
+            fill_vertex(format, &mut raw, 1, [4.0, 5.0, 6.0], [0.75, 1.0]);
+            let verts = OgfVertices {
+                format,
+                count,
+                stride: stride as u32,
+                format_name: format!("test 0x{format:08X}"),
+                raw,
+            };
+            let out = decode_static_vertices(&verts)
+                .unwrap_or_else(|e| panic!("0x{format:08X}: {e}"));
+            assert_eq!(out.len(), 16, "0x{format:08X}");
+            assert_eq!(
+                &out[0..8],
+                &[-1.0, 2.0, 3.5, 0.0, 1.0, 0.0, 0.25, 0.5],
+                "0x{format:08X}"
+            );
+            assert_eq!(
+                &out[8..16],
+                &[4.0, 5.0, 6.0, 0.0, 1.0, 0.0, 0.75, 1.0],
+                "0x{format:08X}"
+            );
+        }
+    }
+
+    #[test]
+    fn defective_ogf_node_is_skipped_between_valid_nodes() {
+        let mut raw_a = vec![0u8; 3 * 32];
+        for i in 0..3 {
+            fill_vertex(0x112, &mut raw_a, i, [i as f32, 0.0, 0.0], [0.0, 0.0]);
+        }
+        let ok_a = test_ogf_node("tex_a", 0x112, 3, raw_a, &[0, 1, 2]);
+        let bad = test_ogf_node("tex_bad", 1, 3, vec![0u8; 24], &[0, 1, 2]);
+        let mut raw_c = vec![0u8; 2 * 60];
+        fill_vertex(OGF_VERTEXFORMAT_FVF_1L, &mut raw_c, 0, [0.0, 0.0, 0.0], [0.0, 0.0]);
+        fill_vertex(OGF_VERTEXFORMAT_FVF_1L, &mut raw_c, 1, [1.0, 0.0, 0.0], [1.0, 0.0]);
+        let ok_c = test_ogf_node("tex_c", OGF_VERTEXFORMAT_FVF_1L, 2, raw_c, &[0, 1, 1]);
+        let header = OgfHeader {
+            vtype: mt_type::MT_HIERRARHY,
+            bbox_min: [0.0, 0.0, 0.0],
+            bbox_max: [2.0, 1.0, 1.0],
+            ..Default::default()
+        };
+        let root = OgfFile {
+            header,
+            children: vec![ok_a, bad, ok_c],
+            ..Default::default()
+        };
+        let model = decode_ogf_model(&root).expect("valid children still decode");
+        assert_eq!(model.parts.len(), 2);
+        let total_verts: usize = model.parts.iter().map(|p| p.verts.len() / 8).sum();
+        assert_eq!(total_verts, 5);
+        assert_eq!(model.vertices, 5);
+        assert_eq!(model.triangles, 2);
+        assert!(
+            model
+                .warnings
+                .iter()
+                .any(|w| w.contains("truncated vertex payload") && w.contains("MT_SKELETON_GEOMDEF_ST")),
+            "warnings: {:?}",
+            model.warnings
+        );
+
+        // A model with only defective geometry fails with a diagnostic.
+        let bad_root = OgfFile {
+            header,
+            children: vec![test_ogf_node("tex_bad", 1, 3, vec![0u8; 24], &[0, 1, 2])],
+            ..Default::default()
+        };
+        let err = decode_ogf_model(&bad_root).expect_err("no geometry");
+        assert!(err.contains("no static geometry decoded") && err.contains("truncated"), "{err}");
+
+        // Parse-level warnings of a node (e.g. rejected OGF_VERTICES chunk)
+        // are surfaced in the model diagnostic too.
+        let mut parsed_node = test_ogf_node("tex_x", 0x112, 0, Vec::new(), &[]);
+        parsed_node.vertices = None;
+        parsed_node
+            .warnings
+            .push("OGF_VERTICES: truncated vertex payload".to_string());
+        let warn_root = OgfFile {
+            header,
+            children: vec![parsed_node],
+            ..Default::default()
+        };
+        let err = decode_ogf_model(&warn_root).expect_err("no geometry");
+        assert!(err.contains("OGF_VERTICES"), "{err}");
+    }
+
+    #[test]
+    fn real_static_ogf_counts_are_unchanged() {
+        const OGF: &str = r"D:\Games\GlobalWarRust\gamedata\meshes\dynamics\box\box_paper.ogf";
+        if !Path::new(OGF).exists() {
+            eprintln!("skip: {OGF} is not present");
+            return;
+        }
+        let data = std::fs::read(OGF).expect("read box_paper.ogf");
+        let ogf = OgfFile::parse(&data).expect("parse box_paper.ogf");
+        assert!(ogf.warnings.is_empty(), "parse warnings: {:?}", ogf.warnings);
+        assert!(ogf.vertices.is_none(), "geometry lives in the child node");
+        let model = decode_ogf_model(&ogf).expect("decode box_paper.ogf");
+        assert_eq!(model.parts.len(), 1);
+        assert_eq!(model.parts[0].texture, "prop/prop_box_3");
+        assert_eq!(model.parts[0].blend, WorldBlendMode::Opaque);
+        assert_eq!(model.parts[0].verts.len() / 8, 138);
+        assert_eq!(model.parts[0].indices.len(), 372);
+        assert_eq!(model.vertices, 138);
+        assert_eq!(model.triangles, 124);
+        assert_eq!(model.dropped_triangles, 0);
+        assert_eq!(model.vtype, mt_type::MT_SKELETON_RIGID);
+        assert!(model.aabb.is_some());
     }
 
     #[test]
