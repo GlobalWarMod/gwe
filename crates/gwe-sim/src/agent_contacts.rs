@@ -565,7 +565,8 @@ impl AgentContacts {
         let pairs = gwe_profiler::zone!("contacts/candidates");
         // --- 3) candidate pairs in stable identity order ---------------------------------
         // Grid pairs (both agents have small swept rectangles).
-        let serial = if candidates::parallel_grid(self, agents, positions, &mut report) {
+        let blocks = candidates::parallel_grid(self, agents, positions, &mut report);
+        let serial = if blocks.is_some() {
             &[][..]
         } else {
             self.order.as_slice()
@@ -677,17 +678,14 @@ impl AgentContacts {
         // (conservative: both sides pushed by their full budget). The filter uses
         // the real budgets, so an ordinary crowd keeps the previous watch list;
         // the appended pairs keep the identity order of `watch_extra`.
-        if !self.watch_extra.is_empty() {
-            let mut extra = std::mem::take(&mut self.watch_extra);
-            for &(i, j) in &extra {
-                let (ii, jj) = (i as usize, j as usize);
-                let reach_pair = MIN_SEPARATION + self.budget[ii] + self.budget[jj];
-                if capsule_distance(positions[ii], positions[jj]) < reach_pair {
-                    self.watch.push((i, j));
-                }
+        if let Some(ranges @ 1..) = blocks {
+            self.workers.append_extra(ranges, positions, &self.budget, &mut self.watch);
+        }
+        // Serial candidates (including long sweeps) follow the grid blocks.
+        for pair in self.watch_extra.drain(..) {
+            if can_close(pair, positions, &self.budget) {
+                self.watch.push(pair);
             }
-            extra.clear();
-            self.watch_extra = extra;
         }
         report.active = self.in_pair.iter().filter(|&&v| v).count() as u64;
         drop(watch);
@@ -1213,6 +1211,13 @@ fn evaluate_pair(
         // Recheck after merging the actual per-agent allowances of both sides.
         watch_extra.push((i, j));
     }
+}
+
+#[inline]
+fn can_close((i, j): (u32, u32), positions: &[Vec3], budget: &[f32]) -> bool {
+    let (a, b) = (i as usize, j as usize);
+    let reach = MIN_SEPARATION + budget[a] + budget[b];
+    capsule_distance(positions[a], positions[b]) < reach
 }
 
 /// Pure geometry query. Different floors still count as broad-phase pairs.
