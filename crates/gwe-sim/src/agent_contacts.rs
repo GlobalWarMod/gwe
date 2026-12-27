@@ -541,6 +541,7 @@ impl AgentContacts {
         let cache = prepared.is_some() || self.can_cache_grid();
         if !cache || !self.patch_grid(&agents[..n], positions) {
             let _z = gwe_profiler::tracy_zone!("contacts/grid_rebuild");
+            self.workers.clear_rows();
             self.rebuild_grid(&agents[..n], positions, &mut report, cache);
         }
 

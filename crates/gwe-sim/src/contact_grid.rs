@@ -197,6 +197,7 @@ impl super::AgentContacts {
                     let Ok(at) = bucket.binary_search(&slot) else {
                         return false;
                     };
+                    self.workers.changed_cell(slot, &bucket[..at]);
                     bucket.remove(at);
                 }
             }
@@ -221,6 +222,7 @@ impl super::AgentContacts {
                     let Err(at) = bucket.binary_search(&slot) else {
                         return false;
                     };
+                    self.workers.changed_cell(slot, &bucket[..at]);
                     bucket.insert(at, slot);
                 }
             }

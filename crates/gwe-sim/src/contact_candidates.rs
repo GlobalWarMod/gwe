@@ -34,8 +34,28 @@ impl Default for Mode {
     }
 }
 
+// Exact, ordered broad-phase neighbours. Only canonical complete grids
+// qualify, so slots fit in u16. Dense rows still run the full search.
+// At most 5.125 MiB per world, independent of the number of workers.
+const NEIGHBOURS: usize = 40;
+const INVALID: u16 = u16::MAX;
+
+#[derive(Clone, Copy)]
+struct Row {
+    slots: [u16; NEIGHBOURS],
+    len: u16,
+}
+
+impl Row {
+    const EMPTY: Self = Self {
+        slots: [0; NEIGHBOURS],
+        len: INVALID,
+    };
+}
+
 #[derive(Default)]
 pub(super) struct Workers {
+    rows: Vec<Row>,
     mode: Mode,
     blocks: Vec<Block>,
     // Once a world needs longer arrays, reuse that layout even if its active
@@ -82,7 +102,7 @@ fn prepare<T: Copy>(values: &mut Vec<T>, n: usize, empty: T) -> bool {
 }
 
 impl Block {
-    fn search(&mut self, grid: &Grid<'_>, order: &[u32], limit: usize) -> bool {
+    fn search(&mut self, grid: &Grid<'_>, order: &[u32], rows: &mut [Row], limit: usize) -> bool {
         let _worker = gwe_profiler::tracy_zone!(rayon, "worker/contacts/candidates");
         let n = grid.rank.len();
         self.report = ContactReport::default();
@@ -104,6 +124,31 @@ impl Block {
             if !grid.valid[idx] || grid.long[idx] {
                 continue;
             }
+            let row = rows.get_mut(local);
+            if let Some(cached) = row.as_deref().filter(|r| r.len != INVALID) {
+                for &j in &cached.slots[..cached.len as usize] {
+                    if self.watch.len() == limit || self.extra.len() == limit {
+                        return false;
+                    }
+                    self.stamps[j as usize] = stamp;
+                    evaluate_pair(
+                        i,
+                        j as u32,
+                        grid.agents,
+                        grid.positions,
+                        grid.disp,
+                        &mut self.allowance,
+                        &mut self.watch,
+                        &mut self.extra,
+                        &mut self.report,
+                    );
+                }
+                if cached.len != 0 {
+                    self.stamps[idx] = stamp;
+                }
+                continue;
+            }
+            let mut row = row;
             let [x0, x1, z0, z1] = if let Some(&rect) = grid.rectangles.get(idx) {
                 rect
             } else {
@@ -132,6 +177,12 @@ impl Block {
                             continue;
                         }
                         self.stamps[other] = stamp;
+                        if let Some(row) = &mut row {
+                            let at = (self.report.candidates - before) as usize;
+                            if at < NEIGHBOURS {
+                                row.slots[at] = j as u16;
+                            }
+                        }
                         // Both lists are bounded before the rule can push.
                         if self.watch.len() == limit || self.extra.len() == limit {
                             return false;
@@ -148,6 +199,14 @@ impl Block {
                             &mut self.report,
                         );
                     }
+                }
+            }
+            // Publish only complete rows. Cancellation and overflow leave
+            // the invalid sentinel intact, never a partial neighbour list.
+            if let Some(row) = row {
+                let found = self.report.candidates - before;
+                if found <= NEIGHBOURS as u64 {
+                    row.len = found as u16;
                 }
             }
             // The source cannot be a neighbour of any later source.
@@ -248,13 +307,30 @@ pub(super) fn parallel_grid(
         }
         workers.blocks.resize_with(ranges, Block::default);
     }
+    let mut remaining = if n >= 8192
+        && grid.rectangles.len() == n
+        && workers
+            .rows
+            .try_reserve_exact(n.saturating_sub(workers.rows.len()))
+            .is_ok()
+    {
+        workers.rows.resize(n, Row::EMPTY);
+        &mut workers.rows[..]
+    } else {
+        &mut [][..]
+    };
+    let mut slices: [&mut [Row]; MAX_RANGES] = std::array::from_fn(|_| &mut [][..]);
+    for (r, slice) in slices[..ranges].iter_mut().enumerate() {
+        let count = boundary(n, r + 1, ranges) - boundary(n, r, ranges);
+        (*slice, remaining) = remaining.split_at_mut(count.min(remaining.len()));
+    }
     let blocks = &mut workers.blocks[..ranges];
     let search = gwe_profiler::zone!("contacts/grid_search");
     let timer = dispatch::Dispatch::begin();
-    let ok = blocks.par_iter_mut().enumerate().all(|(r, b)| {
+    let ok = blocks.par_iter_mut().zip(slices).enumerate().all(|(r, (b, rows))| {
         let start = timer.now();
         let slice = boundary(n, r, ranges)..boundary(n, r + 1, ranges);
-        let result = b.search(&grid, &order[slice], limit);
+        let result = b.search(&grid, &order[slice], rows, limit);
         b.timing = timer.end(start);
         result
     });
@@ -333,6 +409,21 @@ pub(super) fn parallel_grid(
 }
 
 impl Workers {
+    pub(super) fn clear_rows(&mut self) {
+        self.rows.clear();
+    }
+
+    // Only earlier sources can observe a changed slot in their scans.
+    // The slot's own row changes even if the new cells are empty.
+    pub(super) fn changed_cell(&mut self, slot: u32, earlier: &[u32]) {
+        if !self.rows.is_empty() {
+            self.rows[slot as usize].len = INVALID;
+            for &i in earlier {
+                self.rows[i as usize].len = INVALID;
+            }
+        }
+    }
+
     pub(super) fn allows_parallel_motion(&self) -> bool {
         self.mode != Mode::Serial
     }
@@ -552,6 +643,58 @@ mod tests {
             let (ranges, bytes) = reference.test_grid_equivalence(&actual);
             assert_eq!(ranges, expected, "population {n}");
             assert!(bytes <= 17 * 1024 * 1024, "{bytes} bytes at {n}");
+        }
+    }
+
+    #[test]
+    fn neighbour_rows_follow_cell_changes_and_discard_partial_results() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let mut reference = AgentContacts::new();
+        reference.workers.mode = Mode::Serial;
+        let mut actual = AgentContacts::new();
+        actual.workers.mode = Mode::Parallel;
+        let mut input = scene(SMALL_MAX, 3.);
+        for (i, a) in input.iter_mut().enumerate() {
+            a.id = i as u32;
+        }
+        let last = input.len() - 1;
+        let origin = input[0].old;
+        for step in 0..10 {
+            match step {
+                // Add and remove a later neighbour of an unchanged source.
+                1 => input[last].old = origin,
+                2 => input[last].old = origin + Vec3::new(100., 0., 0.),
+                3 => input[0].old = input[last].old,
+                4 => {
+                    let group = input[last].old;
+                    for a in &mut input[1..=NEIGHBOURS + 1] {
+                        a.old = group;
+                    }
+                }
+                5 => actual.workers.forced_limit = Some(2),
+                6 => actual.workers.forced_limit = None,
+                7 => input.swap(0, last),
+                8 => input.swap(0, last),
+                _ => {}
+            }
+            let ends: Vec<_> = input
+                .iter()
+                .map(|a| a.old + Vec3::new(0., 0., 0.1))
+                .collect();
+            let expected = reference.collect_pairs(&input, &ends);
+            let result = pool.install(|| actual.collect_pairs(&input, &ends));
+            assert_eq!(expected, result, "step {step}");
+            reference.test_grid_equivalence(&actual);
+            assert_eq!(actual.workers.last_ranges == 0, step == 5);
+            if step == 7 {
+                assert!(actual.workers.rows.is_empty());
+            } else {
+                assert_eq!(actual.workers.rows.len(), input.len());
+                assert_eq!(actual.workers.rows[0].len == INVALID, step >= 4);
+            }
         }
     }
 
