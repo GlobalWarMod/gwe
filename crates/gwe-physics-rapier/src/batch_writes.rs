@@ -229,11 +229,14 @@ fn crowd_queries_match_full_steps_and_resume_dynamics() {
             let id = world.create_character(&desc).unwrap();
             requests.push(CharacterMoveRequest::new(id, Vec3::ZERO));
         }
+        let outside = world
+            .create_character(&CharacterControllerDesc::human(Vec3::new(-16., 1., 0.)))
+            .unwrap();
         world.step(DT);
-        (world, requests)
+        (world, requests, outside)
     };
-    let (mut reference, mut requests) = make();
-    let (mut actual, _) = make();
+    let (mut reference, mut requests, outside) = make();
+    let (mut actual, _, _) = make();
     let first = requests[0].character;
     let last = requests[CROWD_STEP_MIN - 1].character;
     requests[0].desired_velocity = Vec3::X * 3.;
@@ -241,6 +244,17 @@ fn crowd_queries_match_full_steps_and_resume_dynamics() {
     let mut dynamic = None;
     for tick in 0..14 {
         requests.rotate_right(19);
+        if tick == 2 {
+            // A restore before the batch can also be followed by a move.
+            for world in [&mut reference, &mut actual] {
+                let mut state = world.character_resume_state(first).unwrap();
+                state.position.x = -20.;
+                world.set_character_resume_state(first, &state).unwrap();
+                let mut idle = world.character_state(outside).unwrap();
+                idle.position.z = -20.;
+                world.set_character_state(outside, &idle).unwrap();
+            }
+        }
         reference.crowd.blocked = true;
         let a = reference.move_characters_batch(&requests, DT).unwrap();
         let b = actual.move_characters_batch(&requests, DT).unwrap();
@@ -257,10 +271,26 @@ fn crowd_queries_match_full_steps_and_resume_dynamics() {
                         .translate_character(requests[70].character, Vec3::new(0., 1., -12.))
                         .unwrap();
                 }
+                2 => {
+                    // Neither an invalid dt nor another correction may lose the
+                    // edit. Until commit, queries still see the previous pose.
+                    world.step(f32::NAN);
+                    let old = Vec3::new(-16., 4., 0.);
+                    assert_eq!(world.cast_ray(old, -Vec3::Y, 8.).character, Some(outside));
+                    world
+                        .translate_character(outside, Vec3::new(-16., 1., -24.))
+                        .unwrap();
+                }
                 3 => {
                     world
                         .set_character_position(last, Vec3::new(-8., 1., 0.))
                         .unwrap();
+                }
+                4 => {
+                    // Repeated direct edits end where the capsule already was.
+                    let old = world.character_position(outside).unwrap();
+                    world.translate_character(outside, old + Vec3::X).unwrap();
+                    world.translate_character(outside, old).unwrap();
                 }
                 5 => {
                     // Caller submits another move before committing the first.
@@ -295,7 +325,19 @@ fn crowd_queries_match_full_steps_and_resume_dynamics() {
             matches!(tick, 0..=4 | 6 | 8 | 9)
         );
         assert_eq!(actual.stats().steps, reference.stats().steps);
-        for id in [first, last, requests[70].character] {
+        if actual.crowd.was_query_only {
+            assert!(actual.crowd.events.is_empty());
+            let modified = &actual.crowd.modified;
+            let unique: std::collections::HashSet<_> = modified.iter().collect();
+            assert_eq!(modified.len(), unique.len());
+            let handle = actual.character(outside).unwrap().collider;
+            assert_eq!(unique.contains(&handle), tick == 2);
+        }
+        if tick == 2 {
+            let old = Vec3::new(-16., 4., 0.);
+            assert_eq!(actual.cast_ray(old, -Vec3::Y, 8.).character, None);
+        }
+        for id in [first, last, outside, requests[70].character] {
             let state = reference.character_resume_state(id);
             assert_eq!(actual.character_resume_state(id), state);
             let Some(state) = state else { continue };
@@ -303,8 +345,12 @@ fn crowd_queries_match_full_steps_and_resume_dynamics() {
             let hit = actual.cast_ray(origin, -Vec3::Y, 8.);
             assert_eq!(hit, reference.cast_ray(origin, -Vec3::Y, 8.));
             assert_eq!(hit.character, Some(id));
-            let rb = actual.character(id).unwrap().body;
-            assert_eq!(from_vec(actual.bodies[rb].translation()), state.position);
+            let excluded = actual.cast_ray_excluding(origin, -Vec3::Y, 8., None, Some(id));
+            assert_eq!(excluded, actual.cast_ray_world(origin, -Vec3::Y, 8.));
+            let ch = actual.character(id).unwrap();
+            let rb = &actual.bodies[ch.body];
+            assert_eq!(from_vec(rb.translation()), state.position);
+            assert_eq!(actual.colliders[ch.collider].position(), rb.position());
         }
         if let Some(id) = dynamic {
             assert_eq!(actual.body_transform(id), reference.body_transform(id));

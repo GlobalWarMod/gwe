@@ -236,6 +236,8 @@ struct CharacterEntry {
     sliding: bool,
     body: RigidBodyHandle,
     collider: ColliderHandle,
+    // Deduplicate direct corrections until the next successful step.
+    edited_step: u64,
     /// Height along `up` of the support surface the capsule last stood on (only while
     /// grounded; `None` when airborne, freshly created or restored from a snapshot).
     support_y: Option<f32>,
@@ -1399,11 +1401,14 @@ const CROWD_STEP_MIN: usize = 8192;
 
 // Position-controlled characters use controllers and the deterministic
 // crowd solver for movement. With just one fixed level, Rapier has no
-// dynamic pair to solve. Its collision pipeline still updates the same
-// colliders and query BVH. Never use it on a topology change.
+// dynamic pair to solve. Keep the same bodies, colliders and query BVH,
+// but propagate the final capsule poses in one pass. No topology changes.
 #[derive(Default)]
 struct CrowdStep {
-    collision: rapier3d::pipeline::CollisionPipeline,
+    // Direct edits can affect idle characters or characters outside the batch.
+    edits: Vec<CharacterId>,
+    modified: Vec<ColliderHandle>,
+    events: Vec<rapier3d::geometry::BroadPhasePairEvent>,
     // IDs with a pending next pose. The last correction wins.
     targets: Vec<CharacterId>,
     // At most one batch may be deferred between two steps.
@@ -1416,50 +1421,90 @@ struct CrowdStep {
 }
 
 impl RapierPhysicsWorld {
-    // Character IDs are monotonic. A removed slot cannot identify a new
-    // body. Reading the live slot also honours contact corrections and
-    // teleports applied since the proposals.
-    fn apply_crowd_targets(&mut self, query_only: bool) {
-        let _z = gwe_profiler::zone!("phys/rapier/query_poses");
-        for id in self.crowd.targets.drain(..) {
-            let Some(ch) = &self.characters[id.0 as usize] else {
-                continue;
-            };
-            let Some(rb) = self.bodies.get_mut(ch.body) else {
-                continue;
-            };
-            if query_only {
-                rb.set_position(Pose::from_translation(ch.position), false);
-            } else {
-                rb.set_next_kinematic_translation(ch.position);
-            }
+    // A restore, teleport or contact correction sets both poses immediately.
+    // The collider is published only on step, even for repeated edits.
+    fn sync_character_pose(&mut self, id: CharacterId) {
+        let ch = self.characters[id.0 as usize].as_mut().unwrap();
+        if self.terrain.is_some() && ch.edited_step != self.steps {
+            self.crowd.edits.push(id);
+            ch.edited_step = self.steps;
         }
-        self.crowd.pending = false;
+        self.bodies[ch.body].set_position(Pose::from_translation(ch.position), true);
     }
 
     fn flush_crowd_targets(&mut self) {
-        if self.crowd.pending {
-            self.apply_crowd_targets(false);
-            self.crowd.blocked = true;
+        if !self.crowd.pending {
+            return;
         }
+        // A full step still needs the old pose for kinematic velocity.
+        for id in self.crowd.targets.drain(..) {
+            if let Some(ch) = &self.characters[id.0 as usize] {
+                self.bodies[ch.body].set_next_kinematic_translation(ch.position);
+            }
+        }
+        self.crowd.pending = false;
+        self.crowd.blocked = true;
     }
 
     fn step_crowd(&mut self) {
         let _z = gwe_profiler::zone!("phys/rapier/query_step");
-        gwe_profiler::plot("phys/rapier/query_targets", self.crowd.targets.len() as f64);
-        self.apply_crowd_targets(true);
-        self.crowd.was_query_only = true;
+        let crowd = &mut self.crowd;
+        gwe_profiler::plot("phys/rapier/query_targets", crowd.targets.len() as f64);
+        let poses = gwe_profiler::zone!("phys/rapier/query_poses");
+        let chars = &self.characters;
+        let steps = self.steps;
+        // Creation or removal blocks this path until a full step.
+        let entry = |id: CharacterId| chars[id.0 as usize].as_ref().unwrap();
+        let edits = crowd.edits.drain(..).map(entry);
+        let moves = crowd
+            .targets
+            .drain(..)
+            .map(entry)
+            .filter(|ch| ch.edited_step != steps);
+        crowd.modified.clear();
+        // Preserve first-write order (direct edits, then unique batch targets).
+        // Each character has exactly one centred, unrotated capsule. Mirror the
+        // parent pose immediately instead of running Rapier's generic pass over
+        // all modified bodies, their attachments, mass properties and joints.
+        for ch in edits.chain(moves) {
+            let rb = &mut self.bodies[ch.body];
+            rb.set_translation(ch.position, false);
+            // A contact can return a proposed move to the committed pose.
+            // Serial batches also include all unchanged characters.
+            if self.colliders[ch.collider].translation() == rb.translation() {
+                continue;
+            }
+            let co = &mut self.colliders[ch.collider];
+            debug_assert_eq!(co.parent(), Some(ch.body));
+            debug_assert_eq!(co.position_wrt_parent(), Some(&Pose::IDENTITY));
+            co.set_translation(rb.translation());
+            crowd.modified.push(ch.collider);
+        }
+        crowd.pending = false;
+        crowd.was_query_only = true;
+        drop(poses);
+
+        // Same prediction distance and zero sweep as CollisionPipeline. Rapier
+        // tracks writes to both sets until the next full step. Only pass THIS
+        // tick's changes to the BVH, once each, including teleports.
         let _z = gwe_profiler::zone!("phys/rapier/query_collision");
-        self.crowd.collision.step(
-            self.integration_parameters.prediction_distance(),
-            &mut self.islands,
-            &mut self.broad_phase,
-            &mut self.narrow_phase,
-            &mut self.bodies,
-            &mut self.colliders,
-            &(),
-            &(),
+        gwe_profiler::plot("phys/rapier/query_colliders", crowd.modified.len() as f64);
+        let params = IntegrationParameters {
+            normalized_prediction_distance: self.integration_parameters.prediction_distance(),
+            dt: 0.0,
+            ..Default::default()
+        };
+        crowd.events.clear();
+        self.broad_phase.update(
+            &params,
+            &self.colliders,
+            &self.bodies,
+            &crowd.modified,
+            &[],
+            &mut crowd.events,
         );
+        // Default collision types exclude kinematic/kinematic and kinematic/fixed.
+        debug_assert!(crowd.events.is_empty());
     }
 }
 
@@ -2185,9 +2230,10 @@ impl PhysicsWorld for RapierPhysicsWorld {
             return;
         }
         self.flush_crowd_targets();
+        self.crowd.edits.clear();
         self.crowd.blocked = false;
         if std::mem::take(&mut self.crowd.was_query_only) {
-            // CollisionPipeline does not advance activation islands. Rejoin
+            // Query-only steps do not advance activation islands. Rejoin
             // once before the solver sees a dynamic body or a topology edit.
             let _z = gwe_profiler::zone!("phys/rapier/rejoin");
             for ch in self.characters.iter().flatten() {
@@ -2276,6 +2322,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 sliding: false,
                 body,
                 collider,
+                edited_step: u64::MAX,
                 support_y: None,
             },
         );
@@ -2330,12 +2377,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         // restores that must continue bit-exactly use
         // `set_character_resume_state`, which keeps the cached support.
         ch.support_y = None;
-        let body_handle = ch.body;
-        if let Some(rb) = self.bodies.get_mut(body_handle) {
-            // `set_position` updates both the current and the next kinematic pose,
-            // so the following `step` keeps the query body exactly here.
-            rb.set_position(Pose::from_translation(ch.position), true);
-        }
+        self.sync_character_pose(id);
         Ok(())
     }
 
@@ -2375,12 +2417,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         ch.vertical_velocity = state.vertical_velocity;
         ch.grounded = state.grounded;
         ch.support_y = state.support_y;
-        let body_handle = ch.body;
-        if let Some(rb) = self.bodies.get_mut(body_handle) {
-            // Same pose update as `set_character_state`: the following `step`
-            // keeps the query body exactly here.
-            rb.set_position(Pose::from_translation(ch.position), true);
-        }
+        self.sync_character_pose(id);
         Ok(())
     }
 
@@ -2402,10 +2439,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         ch.vertical_velocity = 0.0;
         ch.grounded = false;
         ch.support_y = None;
-        let body_handle = ch.body;
-        if let Some(rb) = self.bodies.get_mut(body_handle) {
-            rb.set_position(Pose::from_translation(ch.position), true);
-        }
+        self.sync_character_pose(id);
         Ok(())
     }
 
@@ -2426,12 +2460,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         // keeps its accumulated vertical speed and support height (plan 55 N4).
         ch.position = to_vec(position);
         ch.velocity = Vector::ZERO;
-        let body_handle = ch.body;
-        if let Some(rb) = self.bodies.get_mut(body_handle) {
-            // Updates the current and the next kinematic pose (see
-            // `set_character_state`): the following `step` keeps the query body here.
-            rb.set_position(Pose::from_translation(ch.position), true);
-        }
+        self.sync_character_pose(id);
         Ok(())
     }
 
