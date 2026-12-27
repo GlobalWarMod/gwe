@@ -1831,6 +1831,21 @@ impl SharedDialogs {
         write_dialog_opt_str(w, inner.faction.as_deref());
     }
 
+    /// Resets the mutable dialogue state to the initial state (plan 101A/S1):
+    /// no active session, empty event log, no info portions / facts, neutral
+    /// relation and no faction. Used when a save has no `Dialogs` section so
+    /// the previous world's dialogue progress does not leak into the loaded
+    /// one. The dialogue database and the script hook registries are kept.
+    pub fn reset_state(&self) {
+        let mut inner = self.lock();
+        inner.active = None;
+        inner.events.clear();
+        inner.infos.clear();
+        inner.facts.clear();
+        inner.relation = 0;
+        inner.faction = None;
+    }
+
     /// Restores the mutable dialogue state from a save section payload
     /// written by [`Self::encode_state`]. The whole payload is validated
     /// before the live state is replaced, so a decode error leaves the current

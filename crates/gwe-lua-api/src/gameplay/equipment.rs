@@ -288,6 +288,17 @@ impl SharedEquipment {
         Ok(receipt)
     }
 
+    /// Resets the runtime equipment state to the initial state (nothing
+    /// equipped, no installed upgrades, plan 101A/S1): used when a save has no
+    /// `Equipment` section, so the previous world's equipment does not leak
+    /// into the loaded one. The equipment database is kept.
+    pub fn reset_state(&self) {
+        let mut inner = self.lock();
+        inner.state = EquipmentState::new();
+        drop(inner);
+        self.bump();
+    }
+
     /// Writes the runtime equipment state (equipped slots + installed upgrade
     /// nodes) to a save section payload (plan 44A). The equipment database
     /// (outfits / upgrade catalog) is derived from level configs and is not

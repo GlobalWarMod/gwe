@@ -13,7 +13,7 @@
 //! | `Equipment` | 1 | equipped slots + installed upgrade nodes (rebuilt against the level's equipment database) |
 //! | `Trade` | 1 | carry-limit override, market carry limit, every trader definition + current stock |
 //! | `Dialogs` | 1 | active dialog session (id, phrase, steps, replies, finished/finish reason, script text), actor infos, facts, relation, faction, event log |
-//! | `Items` | 1 | world item list (spawn id, section, count, position, visual index, taken flag), hidden visual ids, taken counter |
+//! | `Items` | 2 | world item list (spawn id, section, count, position, visual index, taken flag), stable hidden-item `spawn_id` keys, taken counter |
 //! | `HUD` | 1 | HUD inventory panel state (open, selected row, scroll) |
 //! | `Weather/Time` | 1 | the weather / sky / clouds / water / rain / frozen-time cvars |
 //! | `Lua` | 1 | `gwe_save::LuaSection` payload written by the Lua `on_save` hooks / `gwe.save.write` |
@@ -147,8 +147,10 @@ pub const SECTION_DIALOGS: &str = "Dialogs";
 pub const VERSION_DIALOGS: u32 = 1;
 /// World items / pickups section.
 pub const SECTION_ITEMS: &str = "Items";
-/// Section payload version of [`SECTION_ITEMS`].
-pub const VERSION_ITEMS: u32 = 1;
+/// Section payload version of [`SECTION_ITEMS`]: version 2 (plan 101A/S2)
+/// stores the stable `spawn_id` keys of the hidden items instead of numeric
+/// visual ids of a particular layout; version 1 is rejected.
+pub const VERSION_ITEMS: u32 = 2;
 /// HUD panel UI state section.
 pub const SECTION_HUD: &str = "HUD";
 /// Section payload version of [`SECTION_HUD`].

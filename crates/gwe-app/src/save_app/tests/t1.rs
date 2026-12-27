@@ -709,3 +709,90 @@ fn rejected_late_sections_with_a_lua_ui_pass_leave_handles_and_world_unchanged()
         let _ = store.slot_manager().delete(variant);
     }
 }
+
+/// Plan 101A/S1: a save without `Dialogs` / `Equipment` sections (written by
+/// a run without the Lua gameplay pass) loaded over a world with completed
+/// dialogs and equipped gear resets both to their initial state instead of
+/// keeping the previous world's facts and equipment.
+#[test]
+fn missing_dialogs_and_equipment_sections_reset_previous_state() {
+    let Some(mut world) = World::new() else {
+        return;
+    };
+    let mut ui = match crate::ui_lua_app::LuaUiApp::load_overlay_only(
+        REAL_ROOT,
+        "rus",
+        gwe_lua_api::SharedInput::default_map(),
+        world.items.shared_items(),
+        world.items.shared_inventory(),
+        world.items.shared_actor(),
+        world.cvars.clone(),
+    ) {
+        Ok(ui) => ui,
+        Err(e) => {
+            eprintln!("skip: overlay Lua UI pass not available: {e}");
+            return;
+        }
+    };
+    let saves = TempSaves::new("t1-ui-reset");
+    let mut store = saves.store(REAL_ROOT, Some(LEVEL));
+    let base = format!("gwe-t1-ui-reset-{}", std::process::id());
+    save_to_slot(
+        &mut store,
+        &base,
+        &SaveInputs {
+            sim: Some(&world.sim),
+            player: None,
+            items: Some(&world.items),
+            ui_lua: Some(&ui),
+            cvars: &world.cvars,
+        },
+    )
+    .expect("base save with ui_lua");
+    let bare = format!("gwe-t1-ui-bare-{}", std::process::id());
+    write_variant(&mut store, &base, &bare, |file| {
+        assert!(file.remove_section(SECTION_EQUIPMENT).is_some());
+        assert!(file.remove_section(SECTION_DIALOGS).is_some());
+    });
+
+    // Dirty the live handles: equipped outfit and dialogue progress.
+    let api = ui.api();
+    let equipment = api.equipment().clone();
+    let dialogs = api.dialogs().clone();
+    world
+        .items
+        .shared_inventory()
+        .add("alfa_outfit", 1);
+    equipment
+        .equip(&world.items.shared_inventory(), "alfa_outfit")
+        .expect("alfa outfit equips on the real root");
+    assert!(!equipment.equipped().is_empty());
+    dialogs.set_info("reset_probe_info", true);
+    dialogs.set_relation(7);
+    dialogs.set_faction(Some("bandit"));
+
+    {
+        let mut targets = LoadTargets {
+            sim: Some(&mut world.sim),
+            player: None,
+            items: Some(&mut world.items),
+            ui_lua: Some(&mut ui),
+            cull: None,
+            cvars: &world.cvars,
+        };
+        load_slot(&mut store, &bare, &mut targets).expect("bare save loads");
+    }
+    assert!(
+        equipment.equipped().is_empty(),
+        "missing Equipment section must reset the equipment of the previous world"
+    );
+    assert!(
+        !dialogs.has_info("reset_probe_info"),
+        "missing Dialogs section must reset infos of the previous world"
+    );
+    assert_eq!(dialogs.relation(), 0);
+    assert_eq!(dialogs.faction(), None);
+
+    let _ = store.slot_manager().delete(&base);
+    let _ = store.slot_manager().delete(&bare);
+}

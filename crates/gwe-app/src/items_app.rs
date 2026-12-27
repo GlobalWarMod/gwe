@@ -71,7 +71,12 @@ pub struct ItemsApp {
     world: Vec<WorldItem>,
     /// Static visual ids per `spawn_id` (one per model part).
     visuals_by_spawn: HashMap<u32, Vec<u32>>,
-    /// Visual ids hidden in the culler (picked-up world items).
+    /// Stable hidden keys (plan 101A/S2): `spawn_id` of every taken world
+    /// item. This is the canonical state; the culler mask below is derived
+    /// from it through the current `visuals_by_spawn` mapping.
+    hidden_spawns: BTreeSet<u32>,
+    /// Visual ids hidden in the culler, derived from `hidden_spawns` and the
+    /// current `spawn_id -> visuals` mapping of this level.
     hidden_visuals: BTreeSet<u32>,
     taken: usize,
     registry_ms: f64,
@@ -102,6 +107,7 @@ impl ItemsApp {
             actor,
             world: Vec::new(),
             visuals_by_spawn: HashMap::new(),
+            hidden_spawns: BTreeSet::new(),
             hidden_visuals: BTreeSet::new(),
             taken: 0,
             registry_ms,
@@ -249,10 +255,28 @@ impl ItemsApp {
         &self.world
     }
 
-    /// Visual ids currently hidden (picked-up items).
+    /// Visual ids currently hidden (picked-up items), derived from the stable
+    /// `spawn_id` keys and the current static visuals of this level.
     #[allow(dead_code)]
     pub fn hidden_visuals(&self) -> &BTreeSet<u32> {
         &self.hidden_visuals
+    }
+
+    /// Stable keys (`spawn_id`) of the taken world items whose visuals are
+    /// hidden (plan 101A/S2).
+    pub fn hidden_spawns(&self) -> &BTreeSet<u32> {
+        &self.hidden_spawns
+    }
+
+    /// Recomputes the culler mask from `hidden_spawns` and the current
+    /// `visuals_by_spawn` map (stable-key rule, plan 101A/S2).
+    fn rebuild_hidden_visuals(&mut self) {
+        self.hidden_visuals.clear();
+        for spawn_id in &self.hidden_spawns {
+            if let Some(visuals) = self.visuals_by_spawn.get(spawn_id) {
+                self.hidden_visuals.extend(visuals.iter().copied());
+            }
+        }
     }
 
     /// Static visual ids of a spawn object (one per model part).
@@ -380,6 +404,7 @@ impl ItemsApp {
         let money = self.inventory.money();
 
         let visual_ids = self.visuals_for_spawn(spawn_id).to_vec();
+        self.hidden_spawns.insert(spawn_id);
         for visual in &visual_ids {
             self.hidden_visuals.insert(*visual);
         }
@@ -482,10 +507,12 @@ impl ItemsApp {
     }
 
     /// Writes the mutable item gameplay state to a save section payload (plan
-    /// 44A): the world item list (spawn id, section, count, position, visual
-    /// index, taken flag), the hidden visual ids of picked-up items and the
-    /// taken counter. The item registry and `visuals_by_spawn` map are
-    /// derived from the level and are not stored.
+    /// 44A; version 2 plan 101A/S2): the world item list (spawn id, section,
+    /// count, position, visual index, taken flag), the stable `spawn_id`
+    /// keys of the hidden items and the taken counter. The item registry and
+    /// `visuals_by_spawn` map are derived from the level and are not stored;
+    /// the culler mask is recomputed from the keys and the held level's
+    /// current static visuals on load.
     pub fn encode_state(&self, w: &mut gwe_save::Writer) {
         w.u32(self.world.len().min(u32::MAX as usize) as u32);
         for item in &self.world {
@@ -504,9 +531,9 @@ impl ItemsApp {
             }
             w.bool(item.taken);
         }
-        w.u32(self.hidden_visuals.len().min(u32::MAX as usize) as u32);
-        for visual in &self.hidden_visuals {
-            w.u32(*visual);
+        w.u32(self.hidden_spawns.len().min(u32::MAX as usize) as u32);
+        for spawn_id in &self.hidden_spawns {
+            w.u32(*spawn_id);
         }
         w.u32(self.taken.min(u32::MAX as usize) as u32);
     }
@@ -567,18 +594,22 @@ impl ItemsApp {
         }
         let hidden_count = r
             .u32()
-            .map_err(|e| format!("items: hidden visuals: {e}"))? as usize;
+            .map_err(|e| format!("items: hidden item keys: {e}"))? as usize;
         if hidden_count > MAX_SAVE_HIDDEN_VISUALS {
             return Err(format!(
-                "items: {hidden_count} hidden visuals exceed the limit of {MAX_SAVE_HIDDEN_VISUALS}"
+                "items: {hidden_count} hidden item keys exceed the limit of {MAX_SAVE_HIDDEN_VISUALS}"
             ));
         }
-        let mut hidden_visuals = BTreeSet::new();
+        let mut hidden_spawns = BTreeSet::new();
         for index in 0..hidden_count {
-            let visual = r
+            let spawn_id = r
                 .u32()
-                .map_err(|e| format!("items: hidden visual {index}: {e}"))?;
-            hidden_visuals.insert(visual);
+                .map_err(|e| format!("items: hidden item key {index}: {e}"))?;
+            if !hidden_spawns.insert(spawn_id) {
+                return Err(format!(
+                    "items: hidden item key {index} repeats spawn_id {spawn_id}"
+                ));
+            }
         }
         let taken = r.u32().map_err(|e| format!("items: taken counter: {e}"))? as usize;
         let flagged = world.iter().filter(|item| item.taken).count();
@@ -587,7 +618,29 @@ impl ItemsApp {
                 "items: taken counter {taken} does not match {flagged} taken world items"
             ));
         }
+        let taken_keys: BTreeSet<u32> = world
+            .iter()
+            .filter(|item| item.taken)
+            .map(|item| item.spawn_id)
+            .collect();
+        if hidden_spawns != taken_keys {
+            return Err(format!(
+                "items: hidden item keys ({}) do not match the taken world items ({})",
+                hidden_spawns.len(),
+                taken_keys.len()
+            ));
+        }
+        // Plan 101A/S2: the culler mask is recomputed from the stable spawn
+        // keys and the current static visuals of this level; numeric ids of a
+        // different layout are never reused.
+        let mut hidden_visuals = BTreeSet::new();
+        for spawn_id in &hidden_spawns {
+            if let Some(visuals) = self.visuals_by_spawn.get(spawn_id) {
+                hidden_visuals.extend(visuals.iter().copied());
+            }
+        }
         self.world = world;
+        self.hidden_spawns = hidden_spawns;
         self.hidden_visuals = hidden_visuals;
         self.taken = taken;
         self.spawn_items = self.world.len();
@@ -697,6 +750,7 @@ pub fn run_selftest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gwe_save::{Reader, Writer};
 
     const ROOT: &str = r"D:\Games\GlobalWarRust";
 
@@ -756,6 +810,43 @@ mod tests {
         assert_eq!(pickup.visual_ids, vec![100, 101]);
         assert_eq!(app.inventory().count("bread"), 1);
         assert!(app.try_pickup([0.0, 1.6, 0.0], 0.0).is_none());
+    }
+
+    #[test]
+    fn hidden_visuals_are_derived_from_the_stable_spawn_key() {
+        if !has_configs() {
+            eprintln!("skip: no test root {ROOT}");
+            return;
+        }
+        let registry = ItemRegistry::load(Path::new(ROOT));
+        // Spawn 7 is picked up with no static visuals known: the hidden
+        // numeric mask is empty, but the stable spawn key is recorded.
+        let mut app = ItemsApp::from_parts(registry, vec![world_item(7, "medkit", [0.0, 1.5, -1.0])], &[]);
+        let pickup = app.try_pickup([0.0, 1.6, 0.0], 0.0).expect("pickup");
+        assert_eq!(pickup.section, "medkit");
+        assert!(pickup.visual_ids.is_empty());
+        assert!(app.hidden_visuals().is_empty());
+        assert_eq!(app.hidden_spawns().iter().copied().collect::<Vec<_>>(), vec![7]);
+        let mut w = Writer::new();
+        app.encode_state(&mut w);
+        let bytes = w.into_vec();
+        // Another layout: spawn 7 now has two parts (11 and 12), while numeric
+        // visual 7 belongs to a different, untaken spawn 8.
+        let registry2 = ItemRegistry::load(Path::new(ROOT));
+        let mut app2 = ItemsApp::from_parts(
+            registry2,
+            Vec::new(),
+            &[(7, 11), (7, 12), (8, 7)],
+        );
+        app2.decode_state(&mut Reader::new(&bytes)).expect("items");
+        assert_eq!(app2.hidden_spawns().iter().copied().collect::<Vec<_>>(), vec![7]);
+        assert_eq!(
+            app2.hidden_visuals().iter().copied().collect::<Vec<_>>(),
+            vec![11, 12],
+            "only the parts of the taken spawn are hidden in the new layout"
+        );
+        assert!(!app2.hidden_visuals().contains(&7), "numeric id of a fresh layout must not be reused");
+        assert!(app2.world()[0].taken);
     }
 
     #[test]
