@@ -22,6 +22,9 @@ use gwe_core::fixed_clock::{
 };
 use gwe_headless::sim::{SimConfig, WorldSim};
 
+mod phase_windows;
+use phase_windows::PhaseWindows;
+
 /// Maximum fixed steps run inside one windowed frame (spike guard against
 /// runaway catch-up after a long hitch).
 pub const MAX_STEPS_PER_FRAME: usize = DEFAULT_MAX_STEPS_PER_FRAME as usize;
@@ -123,6 +126,7 @@ pub struct SimRuntime {
     world_epoch: u64,
     /// Wall time of the most recent [`SimRuntime::tick_once`] in ms.
     last_tick_ms: f64,
+    phase_windows: Option<PhaseWindows>,
 }
 impl SimRuntime {
     /// Builds the world sim for `level` (`level.cform` trimesh, `level.ai` nav
@@ -170,6 +174,7 @@ impl SimRuntime {
             ticks: 0,
             world_epoch: 1,
             last_tick_ms: 0.0,
+            phase_windows: PhaseWindows::from_env(),
         })
     }
 
@@ -181,6 +186,9 @@ impl SimRuntime {
         self.samples.push(ms);
         self.ticks += 1;
         self.last_tick_ms = ms;
+        if let Some(phases) = &mut self.phase_windows {
+            phases.record(&self.sim, self.world_epoch, ms);
+        }
         ms
     }
 
@@ -283,6 +291,9 @@ impl SimRuntime {
     /// The dropped-time diagnostics are not reset by a restore.
     pub fn restore_clock_state(&mut self, ticks: u64, acc: f64) {
         self.world_epoch += 1;
+        if let Some(phases) = &mut self.phase_windows {
+            phases.reset(&self.sim);
+        }
         self.samples = SampleRing::new();
         self.last_tick_ms = 0.0;
         self.ticks = ticks;
@@ -382,7 +393,7 @@ impl SimRuntime {
         let w = self.sim.workload();
         let pairs = self.sim.contact_totals();
         let grounded_pct = c.grounded as f64 / c.samples.max(1) as f64 * 100.0;
-        vec![
+        let mut lines = vec![
             format!(
                 "sim: level={} | {} agents online ({} spawned) | {} ticks @ {} Hz | tick avg {:.3} ms p95 {:.3} ms p99 {:.3} ms max {:.3} ms (window {} of {} samples)",
                 self.level,
@@ -442,7 +453,11 @@ impl SimRuntime {
                 c.shots, pairs.candidates, pairs.corrections, pairs.residual_pairs,
                 pairs.invalid_inputs, pairs.budget_rejected
             ),
-        ]
+        ];
+        if let Some(phases) = &self.phase_windows {
+            phases.append(&mut lines, &self.sim, self.world_epoch);
+        }
+        lines
     }
 }
 
