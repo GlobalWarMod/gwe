@@ -80,6 +80,27 @@ use crate::attitude;
 
 use super::*;
 
+// These queues have one entry per slot. The full (tick, slot) key is
+// unique, so selecting the oldest prefix gives the exact same service
+// order as sorting everything. Only counts are read from the remainder.
+fn prioritize(requests: &mut [(u64, u32)], quota: usize) {
+    if quota == 0 {
+        return;
+    }
+    if quota < requests.len() {
+        requests.select_nth_unstable(quota);
+    }
+    let count = quota.min(requests.len());
+    requests[..count].sort_unstable();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CandidateCheck {
+    Empty,
+    Drop,
+    Queue(u64),
+}
+
 /// Section id of the optional combat snapshot section (wave 12).
 pub(crate) const SECTION_COMBAT: u32 = 6;
 /// Version of the `Combat` section payload. Version 2 added the wave-18C
@@ -316,6 +337,7 @@ pub(crate) struct CombatCtx {
     pub stale_check_quota: usize,
     /// Ready fire requests entering detailed combat per tick (tests may override).
     pub fire_detail_limit: usize,
+    candidate_checks: Vec<CandidateCheck>,
     /// Reused target-search queue `(candidate since tick, agent index)`.
     acquire_reqs: Vec<(u64, u32)>,
     /// Reused fire-confirmation queue `(weapon ready tick, agent index)`.
@@ -545,6 +567,7 @@ impl CombatCtx {
             los_fire_reserve: COMBAT_LOS_FIRE_RESERVE,
             stale_check_quota: COMBAT_STALE_CHECK_QUOTA,
             fire_detail_limit: COMBAT_FIRE_DETAIL_LIMIT,
+            candidate_checks: Vec::new(),
             acquire_reqs: Vec::new(),
             fire_reqs: Vec::new(),
             stale_reqs: Vec::new(),
@@ -1184,6 +1207,13 @@ impl WorldSim {
             if j == victim || j == attacker {
                 continue;
             }
+            let p = self.combat.pos[j];
+            let dx = p.x - pos.x;
+            let dy = p.y - pos.y;
+            let dz = p.z - pos.z;
+            if dx * dx + dy * dy + dz * dz > r2 {
+                continue;
+            }
             {
                 let cj = &self.agents[j].combat;
                 if !cj.alive || cj.target.is_some() {
@@ -1203,13 +1233,6 @@ impl WorldSim {
                 continue;
             }
             if self.combat_is_healing(j) || self.combat_is_panicking(j) {
-                continue;
-            }
-            let p = self.combat.pos[j];
-            let dx = p.x - pos.x;
-            let dy = p.y - pos.y;
-            let dz = p.z - pos.z;
-            if dx * dx + dy * dy + dz * dz > r2 {
                 continue;
             }
             self.combat.alert_budget -= 1;
@@ -1250,22 +1273,19 @@ impl WorldSim {
             if j == shooter {
                 continue;
             }
-            let heard = {
-                let cj = &self.agents[j].combat;
-                // Plan 72/S1: only a hostile shooter is heard as a threat.
-                cj.alive
-                    && self.combat_hostile(j, shooter)
-                    && cj.target.is_none()
-                    && cj.los_candidate.is_none()
-            };
-            if !heard {
-                continue;
-            }
+            // Reject distant listeners on the dense position array
+            // before fetching a full AI record and faction relationship.
             let p = self.combat.pos[j];
             let dx = p.x - pos.x;
             let dy = p.y - pos.y;
             let dz = p.z - pos.z;
-            if dx * dx + dy * dy + dz * dz <= r2 {
+            let cj = &self.agents[j].combat;
+            if dx * dx + dy * dy + dz * dz <= r2
+                && cj.alive
+                && cj.target.is_none()
+                && cj.los_candidate.is_none()
+                && self.combat_hostile(j, shooter)
+            {
                 self.agents[j].combat.los_candidate = Some(shooter as u32);
                 // The agent heard this shot: the logic layer's `HeardRecent`
                 // (`on_signal`) rules read the tick from its scheme runtime.
@@ -1486,46 +1506,68 @@ impl WorldSim {
         //    first, bounded by the search quota; unused rays stay for fire.
         let mut acq = std::mem::take(&mut self.combat.acquire_reqs);
         acq.clear();
-        for i in 0..n {
-            let Some(c32) = self.agents[i].combat.los_candidate else {
-                continue;
+        let agents = &self.agents;
+        let brains = &self.brains;
+        let alive = &self.combat.scan_alive;
+        let positions = &self.combat.pos;
+        let check = |i: usize| {
+            let Some(c32) = agents[i].combat.los_candidate else {
+                return CandidateCheck::Empty;
             };
             let t = c32 as usize;
-            let valid = self.combat.scan_alive[i] != 0
-                && !self.combat_is_healing(i)
-                && t < n
-                && self.combat.scan_alive[t] != 0
-                && self.combat_hostile(i, t);
-            if !valid {
-                self.agents[i].combat.los_candidate = None;
-                self.agents[i].combat.candidate_since_tick = 0;
-                continue;
+            if alive[i] == 0 || t >= n || alive[t] == 0
+                || !Self::agents_hostile(agents, i, t)
+                || brains.brain(i).is_some_and(|b| {
+                    !b.dirty && b.has_plan() && b.current_action() == Some(npc::ACT_HEAL)
+                })
+            {
+                return CandidateCheck::Drop;
             }
-            let d2 = {
-                let a = self.combat.pos[i];
-                let b = self.combat.pos[t];
-                let dx = b.x - a.x;
-                let dy = b.y - a.y;
-                let dz = b.z - a.z;
-                dx * dx + dy * dy + dz * dz
-            };
-            if d2 > sense_sq * 1.1025 {
-                self.agents[i].combat.los_candidate = None;
-                self.agents[i].combat.candidate_since_tick = 0;
-                continue;
+            let a = positions[i];
+            let b = positions[t];
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let dz = b.z - a.z;
+            if dx * dx + dy * dy + dz * dz > sense_sq * 1.1025 {
+                CandidateCheck::Drop
+            } else {
+                CandidateCheck::Queue(agents[i].combat.candidate_since_tick)
             }
-            acq.push((self.agents[i].combat.candidate_since_tick, i as u32));
+        };
+        let checks = &mut self.combat.candidate_checks;
+        if crowd_parallel(n) {
+            (0..n).into_par_iter()
+                .with_min_len(CROWD_CHUNK)
+                .map_init(
+                    || gwe_profiler::tracy_zone!(rayon, "worker/combat/queue"),
+                    |_, i| check(i),
+                )
+                .collect_into_vec(checks);
+        } else {
+            checks.clear();
+            checks.extend((0..n).map(check));
         }
-        acq.sort_unstable();
-        drop(queue_zone);
-        let acquire_zone = gwe_profiler::zone!("combat/acquire");
-        // The search phase never touches the fire reserve: at most
-        // `los_acquire_quota` rays and never below `los_fire_reserve`.
+        for (i, &result) in checks.iter().enumerate() {
+            match result {
+                CandidateCheck::Empty => {}
+                CandidateCheck::Drop => {
+                    let c = &mut self.agents[i].combat;
+                    c.los_candidate = None;
+                    c.candidate_since_tick = 0;
+                }
+                CandidateCheck::Queue(since) => acq.push((since, i as u32)),
+            }
+        }
+        // Each attempt can clear only its own candidate. The queue is
+        // rebuilt next tick, so rejected items need no ordering here.
         let budget_after_reserve = self
             .combat
             .los_budget
             .saturating_sub(self.combat.los_fire_reserve);
         let quota = self.combat.los_acquire_quota.min(budget_after_reserve);
+        prioritize(&mut acq, quota);
+        drop(queue_zone);
+        let acquire_zone = gwe_profiler::zone!("combat/acquire");
         let mut used = 0usize;
         for &(_since, iu) in acq.iter() {
             let i = iu as usize;
@@ -1565,8 +1607,8 @@ impl WorldSim {
         stale: &mut [(u64, u32)],
         counters: &mut TickCounters,
     ) {
-        stale.sort_unstable();
         let stale_quota = self.combat.stale_check_quota;
+        prioritize(stale, stale_quota);
         let mut checked = 0usize;
         for &(_checked_at, iu) in stale.iter() {
             let i = iu as usize;
@@ -2344,9 +2386,11 @@ impl WorldSim {
         // Fire-confirmation queue: age order (earliest ready shot first),
         // deterministic tie-break by agent index, bounded by the detailed
         // combat limit and by the remaining rays of this tick.
-        fire_reqs.sort_unstable();
         let allowance = self.combat.los_budget;
         let detail_limit = self.combat.fire_detail_limit;
+        // A stale target can consume a detailed check without using a
+        // ray. Keep the whole detail prefix ordered even for few rays.
+        prioritize(&mut fire_reqs, detail_limit);
         let mut granted = 0usize;
         let mut detailed = 0usize;
         for &(ready_tick, iu) in fire_reqs.iter() {
@@ -2986,6 +3030,21 @@ fn los_ray_blocked<P: PhysicsWorld + ?Sized>(physics: &P, eye: Vec3, goal: Vec3)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_preserves_age_and_slot_order_including_ties() {
+        let input: Vec<_> = (0..8193).rev().map(|i| ((i % 7) as u64, i)).collect();
+        let mut sorted = input.clone();
+        sorted.sort_unstable();
+        for limit in [0, 1, 256, 512, 8192, 8193, usize::MAX] {
+            let mut queue = input.clone();
+            prioritize(&mut queue, limit);
+            let take = limit.min(queue.len());
+            assert_eq!(queue[..take], sorted[..take]);
+            queue[take..].sort_unstable();
+            assert_eq!(queue, sorted);
+        }
+    }
 
     #[test]
     fn weapons_are_deterministic_and_in_range() {
