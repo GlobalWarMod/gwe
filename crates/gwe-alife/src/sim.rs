@@ -42,7 +42,9 @@
 
 use gwe_profiler::zone;
 
-use crate::board::{job_for_terrain, SimBoard, SimBoardStats, SquadJob, TerrainPurpose};
+use crate::board::{
+    job_for_terrain, SimBoard, SimBoardEntry, SimBoardStats, SquadJob, TerrainPurpose,
+};
 use crate::error::{AlifeError, AlifeResult};
 use crate::game_graph::{GameGraph, PathScratch};
 
@@ -333,6 +335,10 @@ impl AlifeWorldState {
         }
         let terrain_count = self.terrains.len() as u32;
         let squad_count = self.squads.len() as u32;
+        // First-owner table by dense squad id for the terrain `squads` lists
+        // (plan 78/M2): `0` = not listed yet, otherwise the 1-based terrain
+        // index of the last list the squad was seen in.
+        let mut listed_by = vec![0u32; squad_count as usize];
         for (i, t) in self.terrains.iter().enumerate() {
             if t.id != i as u32 {
                 return Err(bad(format!("terrain {i} has id {}", t.id)));
@@ -361,10 +367,21 @@ impl AlifeWorldState {
                     )));
                 }
             }
-            for (a, &ia) in t.squads.iter().enumerate() {
-                if t.squads[..a].contains(&ia) {
-                    return Err(bad(format!("terrain {i} lists squad {ia} twice")));
+            // Plan 78/M2: first-owner table by dense squad id — `listed_by[sid]`
+            // is `i + 1` once squad `sid` was seen in terrain `i`'s list; a
+            // repeat in the same list is a duplicate, in O(1) per entry instead
+            // of the quadratic prefix scan. Entries are checked in the same
+            // order and with the same error as before.
+            let stamp = i as u32 + 1;
+            if t.squads.len() > 1 {
+                for &ia in &t.squads {
+                    if listed_by[ia as usize] == stamp {
+                        return Err(bad(format!("terrain {i} lists squad {ia} twice")));
+                    }
+                    listed_by[ia as usize] = stamp;
                 }
+            } else if let Some(&ia) = t.squads.first() {
+                listed_by[ia as usize] = stamp;
             }
         }
         let mut members_total = 0u64;
@@ -850,23 +867,57 @@ impl AlifeWorld {
     /// purpose, and `jobs_enabled` keeps its current value.
     pub fn import_state(&mut self, state: &AlifeWorldState) -> AlifeResult<()> {
         state.validate(&self.graph)?;
+        let owned = AlifeWorldState {
+            config: state.config.clone(),
+            terrains: state.terrains.clone(),
+            squads: state.squads.clone(),
+            next_member: state.next_member,
+            total_agents: state.total_agents,
+            online_center: state.online_center,
+            stats: state.stats.clone(),
+        };
+        self.apply_state(owned);
+        Ok(())
+    }
 
-        self.config = state.config.clone();
-        self.terrains = state.terrains.clone();
-        self.squads = state.squads.clone();
+    /// Replaces the mutable state of the world with an owned `state` (see
+    /// [`AlifeWorldState`]), moving its terrain and squad vectors instead of
+    /// cloning them (plan 78/M2). The validation is exactly the one of
+    /// [`AlifeWorld::import_state`], and a rejected state leaves the live
+    /// world untouched (checked before anything is moved).
+    pub fn import_state_owned(&mut self, state: AlifeWorldState) -> AlifeResult<()> {
+        state.validate(&self.graph)?;
+        self.apply_state(state);
+        Ok(())
+    }
+
+    /// Applies an already validated state (owned) to the live world.
+    fn apply_state(&mut self, state: AlifeWorldState) {
+        self.config = state.config;
+        self.terrains = state.terrains;
+        self.squads = state.squads;
         self.next_member = state.next_member;
         self.total_agents = state.total_agents;
         self.online_center = state.online_center;
-        self.stats = state.stats.clone();
+        self.stats = state.stats;
         // Wave 18C: the simulation board mirrors the restored terrains
-        // (purpose is a pure function of the terrain name).
-        self.board = SimBoard::new();
-        for t in &self.terrains {
-            self.board
-                .register_named(t.id, &t.name, t.capacity, t.synthetic);
-        }
+        // (purpose is a pure function of the terrain name). The validator
+        // guaranteed dense unique terrain ids `0..N`, so the checked dense
+        // constructor appends every entry at the end in O(1) amortised
+        // (plan 78/M2).
+        self.board = SimBoard::from_dense(
+            self.terrains
+                .iter()
+                .map(|t| SimBoardEntry {
+                    terrain: t.id,
+                    name: t.name.clone(),
+                    purpose: TerrainPurpose::from_name(&t.name),
+                    capacity: t.capacity,
+                    synthetic: t.synthetic,
+                })
+                .collect(),
+        );
         self.path_scratch.clear();
-        Ok(())
     }
 
     /// Set the online bubble radius in metres (`<= 0` disables switching).

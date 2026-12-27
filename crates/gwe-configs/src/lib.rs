@@ -53,9 +53,17 @@ mod raw;
 mod trade;
 mod upgrades;
 pub mod registry;
+mod relations;
 mod zones;
 
 pub use registry::ConfigRegistries;
+pub use relations::{
+    attitude, attitude_value, Attitude, CatalogDiagnostic, CatalogDocumentInfo, Community,
+    CommunityCatalog, CommunityId, Goodwill, PersonalAdjustments, RelationCatalogError,
+    RelationEntry, RelationLookupError, RelationRuleSnapshot, RelationRules, COMMUNITY_SAVE_NAMESPACE,
+    CUSTOM_RELATIONS_PATH, GAME_RELATIONS_PATH, RELATIONS_DIR, RELATION_VALUE_MAX,
+    RELATION_VALUE_MIN,
+};
 
 pub use creatures::CreatureDef;
 pub use raw::SpawnSectionDef;
@@ -325,7 +333,7 @@ impl ConfigDb {
 }
 
 /// Recognises the `configs` directory from `root`.
-fn locate_configs_dir(root: &Path) -> Option<PathBuf> {
+pub(crate) fn locate_configs_dir(root: &Path) -> Option<PathBuf> {
     let candidates = [
         root.to_path_buf(),
         root.join("configs"),

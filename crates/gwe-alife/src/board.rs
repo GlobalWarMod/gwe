@@ -41,9 +41,10 @@
 //! `online_offline_group` objects: squads are generated from the 1 408
 //! `configs/misc/squad_descr.ltx` templates (48 factions).
 
+use std::collections::BTreeMap;
+
 use crate::spawn::{SpawnFile, SpawnObject};
 use crate::sim::{SquadId, TerrainId};
-
 /// Job of a squad in the offline ALife.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SquadJob {
@@ -213,10 +214,24 @@ pub struct SimBoardEntry {
 
 /// Registry of smart terrains with their purpose: the `SimBoard` of the
 /// offline ALife (see the module docs).
+///
+/// Terrain ids are looked up through an id → slot index (plan 78/M2): a
+/// dense table for the usual `0..N` ids plus a sparse fallback for public
+/// registrations far outside that range. Registering, updating, looking up
+/// and re-appending stay O(1) instead of scanning the entry list.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SimBoard {
     entries: Vec<SimBoardEntry>,
+    /// `dense[id]` = slot in `entries`, [`NO_SLOT`] when unregistered.
+    dense: Vec<u32>,
+    /// Sparse id → slot map for ids outside the dense table.
+    sparse: BTreeMap<TerrainId, u32>,
 }
+
+/// Marker of a free slot in the dense terrain table.
+const NO_SLOT: u32 = u32::MAX;
+/// How far past the dense table an id may be before it goes to the sparse map.
+const DENSE_SLACK: usize = 1024;
 
 /// Summary of a [`SimBoard`] ([`SimBoard::stats`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -236,15 +251,70 @@ pub struct SimBoardStats {
     /// Total capacity (agents).
     pub capacity: u32,
 }
-
 impl SimBoard {
     /// Empty board.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Empty board with room for `capacity` entries.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+            dense: Vec::with_capacity(capacity),
+            sparse: BTreeMap::new(),
+        }
+    }
+
+    /// Slot of `terrain` in `entries` (O(1), no scanning).
+    #[inline]
+    fn slot_of(&self, terrain: TerrainId) -> Option<usize> {
+        match self.dense.get(terrain as usize) {
+            Some(&slot) if slot != NO_SLOT => return Some(slot as usize),
+            Some(_) => {}
+            None if self.sparse.is_empty() => return None,
+            None => {}
+        }
+        if self.sparse.is_empty() {
+            return None;
+        }
+        self.sparse.get(&terrain).map(|&slot| slot as usize)
+    }
+
+    /// Records `terrain` → `slot`, growing the dense table when the id is
+    /// close to it and falling back to the sparse map otherwise.
+    fn bind(&mut self, terrain: TerrainId, slot: u32) {
+        let idx = terrain as usize;
+        if idx <= self.dense.len().saturating_add(DENSE_SLACK) {
+            if idx >= self.dense.len() {
+                self.dense.resize(idx + 1, NO_SLOT);
+                // A previously sparse id inside the dense range migrates in.
+                if !self.sparse.is_empty() {
+                    let dense_len = self.dense.len() as u32;
+                    let migrated: Vec<TerrainId> = self
+                        .sparse
+                        .keys()
+                        .copied()
+                        .filter(|&id| id < dense_len)
+                        .collect();
+                    for id in migrated {
+                        if let Some(old) = self.sparse.remove(&id) {
+                            self.dense[id as usize] = old;
+                        }
+                    }
+                }
+            }
+            self.dense[idx] = slot;
+        } else {
+            self.sparse.insert(terrain, slot);
+        }
+    }
+
     /// Registers (or updates) a smart terrain. `terrain` is the index in the
     /// board when terrains are registered in id order (the usual case).
+    ///
+    /// Amortised O(1): the slot is found through the id table, no scan of the
+    /// entry list.
     pub fn register(
         &mut self,
         terrain: TerrainId,
@@ -260,10 +330,14 @@ impl SimBoard {
             capacity,
             synthetic,
         };
-        if let Some(slot) = self.entries.iter_mut().find(|e| e.terrain == terrain) {
-            *slot = entry;
+        if let Some(slot) = self.slot_of(terrain) {
+            self.entries[slot] = entry;
         } else {
+            let slot = self.entries.len();
             self.entries.push(entry);
+            // `MAX_ALIFE_SQUADS`/`MAX_ALIFE_TERRAINS` bound the entries to
+            // 10^6, well below `NO_SLOT`.
+            self.bind(terrain, slot as u32);
         }
     }
 
@@ -294,14 +368,14 @@ impl SimBoard {
         &self.entries
     }
 
-    /// One entry by terrain id.
     pub fn entry(&self, terrain: TerrainId) -> Option<&SimBoardEntry> {
-        self.entries.get(terrain as usize).filter(|e| e.terrain == terrain).or_else(|| self.entries.iter().find(|e| e.terrain == terrain))
+        self.slot_of(terrain).map(|slot| &self.entries[slot])
     }
 
     /// Purpose of a terrain (`Generic` when the terrain is not registered).
-    /// Uses the same linear fallback as [`Self::entry`] for boards whose
-    /// registration order does not match the terrain ids.
+    ///
+    /// Uses the id table; boards registered out of id order resolve through
+    /// the same sparse index as [`Self::entry`].
     #[inline]
     pub fn purpose(&self, terrain: TerrainId) -> TerrainPurpose {
         self.entry(terrain)
@@ -311,9 +385,9 @@ impl SimBoard {
     /// Sets the purpose of a registered terrain; returns `false` when the
     /// terrain is unknown.
     pub fn set_purpose(&mut self, terrain: TerrainId, purpose: TerrainPurpose) -> bool {
-        match self.entries.iter_mut().find(|e| e.terrain == terrain) {
-            Some(e) => {
-                e.purpose = purpose;
+        match self.slot_of(terrain) {
+            Some(slot) => {
+                self.entries[slot].purpose = purpose;
                 true
             }
             None => false,
@@ -351,12 +425,44 @@ impl SimBoard {
 
     /// Builds a board from a spawn object slice (see [`SimBoard::from_spawn`]).
     pub fn from_spawn_objects(objects: &[SpawnObject]) -> Self {
-        let mut board = SimBoard::new();
-        for o in objects.iter().filter(|o| o.is_smart_terrain()) {
-            let terrain = board.entries.len() as TerrainId;
-            board.register_named(terrain, &o.name, 0, false);
+        let entries: Vec<SimBoardEntry> = objects
+            .iter()
+            .filter(|o| o.is_smart_terrain())
+            .enumerate()
+            .map(|(i, o)| SimBoardEntry {
+                terrain: i as TerrainId,
+                purpose: TerrainPurpose::from_name(&o.name),
+                name: o.name.clone(),
+                capacity: 0,
+                synthetic: false,
+            })
+            .collect();
+        Self::from_dense(entries)
+    }
+
+    /// Builds a board from entries whose terrain ids are already dense
+    /// `0..entries.len()` in enumeration order (the checked dense
+    /// constructor, plan 78/M2): every entry is appended at the end in O(1)
+    /// amortised, without a single id lookup.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an entry id is not its slot index — a sparse or duplicate
+    /// id must go through [`SimBoard::register`] instead.
+    pub fn from_dense(entries: Vec<SimBoardEntry>) -> Self {
+        for (i, e) in entries.iter().enumerate() {
+            assert_eq!(
+                e.terrain as usize, i,
+                "SimBoard::from_dense requires dense terrain ids in order"
+            );
         }
-        board
+        let mut dense = Vec::with_capacity(entries.len());
+        dense.extend(0..entries.len() as u32);
+        Self {
+            entries,
+            dense,
+            sparse: BTreeMap::new(),
+        }
     }
 }
 
