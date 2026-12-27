@@ -21,6 +21,48 @@ def distribution(values):
                                       for p in (50, 95, 99, 100)})
 
 
+CLOCK_FIELDS = ("accepted_ms", "clipped_ms", "dropped_steps", "dropped_step_ms", "remainder_ms")
+
+
+def account_clock(row, prev, group, steps, paused, warm, where):
+    # Old captures carry no clock. Never turn missing measurements into zeros.
+    if not any(key in row for key in CLOCK_FIELDS):
+        return
+    require(all(key in row for key in CLOCK_FIELDS), f"partial clock headers at {where}")
+    if not any(row[key] for key in CLOCK_FIELDS):
+        require(not row["seq"] and steps == 0, f"missing schedule at {where}")
+        return
+    accepted, clipped, dropped_time, remainder = (float(row[key]) for key in CLOCK_FIELDS
+                                                  if key != "dropped_steps")
+    dropped = int(row["dropped_steps"])
+    step = 1000 / 60
+    require(all(math.isfinite(x) and x >= 0 for x in (accepted, clipped, dropped_time, remainder))
+            and accepted <= 250 and remainder < step and dropped >= 0 and steps <= 4,
+            f"invalid clock at {where}")
+    require(math.isclose(dropped_time, dropped * step, abs_tol=1e-6)
+            and (not dropped or steps == 4) and (not clipped or accepted == 250),
+            f"inconsistent loss at {where}")
+    require(not paused or steps == dropped == accepted == clipped == 0, f"paused clock at {where}")
+    if prev and prev["remainder_ms"]:
+        require(math.isclose(float(prev["remainder_ms"]) + accepted,
+                             steps * step + dropped_time + remainder, abs_tol=1e-5),
+                f"clock drift at {where}")
+    if paused:
+        return
+    # F9 starts a new epoch. Preserve the cost of the first frame after
+    # restoring the world even when it falls inside the new warmup window.
+    clock = group.setdefault("warmup_clock" if warm else "active_clock", dict(
+        attempts=0, ticks=0, capped=0, dropped_steps=0, dropped_step_ms=0.,
+        clipped_ms=0., accepted_ms=0.))
+    clock["attempts"] += 1
+    clock["ticks"] += steps
+    clock["capped"] += int(dropped > 0)
+    clock["dropped_steps"] += dropped
+    clock["dropped_step_ms"] += dropped_time
+    clock["clipped_ms"] += clipped
+    clock["accepted_ms"] += accepted
+
+
 def read_trace(path, expected=None, min_intervals=1, require_restore=False, require_input=False):
     with path.open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream))
@@ -71,6 +113,7 @@ def read_trace(path, expected=None, min_intervals=1, require_restore=False, requ
             group["jump_to_submit"].append(float(row["submit_ms"]) - float(row["arrived_ms"]))
         paused, warm = int(row["paused"]), int(row["warmup"])
         require(paused in (0, 1) and warm in (0, 1), f"invalid flags at {where}")
+        account_clock(row, prev, group, end - start, paused, warm, where)
         group["paused"] += paused
         group["warmup"] += warm
         group["frames"] += 1

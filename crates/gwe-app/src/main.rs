@@ -6142,6 +6142,7 @@ fn run_windowed(
                     let mut sim_snap = None;
                     let world_plan = st.sim.as_mut().map(|rt| rt.schedule_frame(dt_raw, paused));
                     if let Some(plan) = world_plan {
+                        st.frame_stats.timeline.schedule(&plan);
                         let WindowedState {
                             sim,
                             net,

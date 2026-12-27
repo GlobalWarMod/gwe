@@ -18,8 +18,18 @@ struct Jump {
     attempt: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ClockSample {
+    accepted_ms: f64,
+    clipped_ms: f64,
+    dropped_steps: u32,
+    dropped_step_ms: f64,
+    remainder_ms: f64,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Links {
+    clock: Option<ClockSample>,
     publication: Option<(u64, u64, f64)>,
     submit: Option<(u64, f64)>,
     gpu: Option<u64>,
@@ -134,6 +144,18 @@ impl Timeline {
         Some((arrived, applied))
     }
 
+    pub fn schedule(&mut self, plan: &gwe_core::fixed_clock::FrameSchedule) {
+        if self.output.is_some() {
+            self.links.clock = Some(ClockSample {
+                accepted_ms: plan.accepted_dt * 1000.,
+                clipped_ms: plan.clipped_time * 1000.,
+                dropped_steps: plan.dropped_steps,
+                dropped_step_ms: plan.dropped_step_time * 1000.,
+                remainder_ms: plan.remainder * 1000.,
+            });
+        }
+    }
+
     pub fn publish(&mut self, seq: u64, tick: u64, start: Instant) {
         if self.output.is_some() {
             self.links.publication = Some((seq, tick, ms(start.elapsed())));
@@ -209,17 +231,18 @@ impl Timeline {
         let world = world.replace('"', "\"\"");
         writeln!(
             out,
-            "run,world,epoch,attempt,warmup,paused,skip,started_ms,tick_start,tick_end,seq,published_tick,published_ms,submit_frame,submit_ms,gpu_source_frame,present_return_ms,interval_ms,cpu_ms,limiter_ms,jump_id,arrived_ms,player_tick,applied_by_ms,applied_attempt,statistics_ms"
+            "run,world,epoch,attempt,warmup,paused,skip,started_ms,tick_start,tick_end,seq,published_tick,published_ms,submit_frame,submit_ms,gpu_source_frame,present_return_ms,interval_ms,cpu_ms,limiter_ms,jump_id,arrived_ms,player_tick,applied_by_ms,applied_attempt,statistics_ms,accepted_ms,clipped_ms,dropped_steps,dropped_step_ms,remainder_ms"
         )?;
         for row in &self.rows {
             let r = &row.record;
             let a = r.attempt;
             let p = row.links.publication;
             let s = row.links.submit;
+            let clock = row.links.clock;
             let j = row.links.jump.filter(|_| s.is_some());
             writeln!(
                 out,
-                "{run},\"{world}\",{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{run},\"{world}\",{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 row.epoch,
                 a.attempt,
                 row.warmup as u8,
@@ -242,7 +265,13 @@ impl Timeline {
                 opt(j.map(|v| v.arrived)),
                 opt(j.map(|v| v.player_tick)),
                 opt(j.map(|v| v.applied)),
-                opt(j.map(|v| v.attempt)), opt(row.links.statistics_ms)
+                opt(j.map(|v| v.attempt)),
+                opt(row.links.statistics_ms),
+                opt(clock.map(|c| c.accepted_ms)),
+                opt(clock.map(|c| c.clipped_ms)),
+                opt(clock.map(|c| c.dropped_steps)),
+                opt(clock.map(|c| c.dropped_step_ms)),
+                opt(clock.map(|c| c.remainder_ms))
             )?;
         }
         Ok(())
@@ -282,6 +311,27 @@ mod tests {
             present_ms,
             ..FrameAttemptRecord::default()
         }
+    }
+
+    #[test]
+    fn hitch_loss_belongs_to_its_attempt_even_when_acquire_skips() {
+        use gwe_core::fixed_clock::{FixedClock, PausePolicy};
+        let mut clock = FixedClock::new(60, 4);
+        let mut t = trace();
+        let hitch = clock.schedule(0.5, PausePolicy::Run);
+        t.schedule(&hitch);
+        t.complete(&record(1, None));
+        t.schedule(&clock.schedule(0.5, PausePolicy::Hold));
+        t.complete(&record(2, Some(501.)));
+        t.complete(&record(3, None));
+        let mut csv = Vec::new();
+        t.write(&mut csv, "factory").unwrap();
+        let text = String::from_utf8(csv).unwrap();
+        let rows: Vec<_> = text.lines().map(|l| l.split(',').collect::<Vec<_>>()).collect();
+        assert_eq!(&rows[1][26..29], &["250", "250", "11"]);
+        assert!((rows[1][29].parse::<f64>().unwrap() - 11. * 1000. / 60.).abs() < 1e-6);
+        assert_eq!(&rows[2][26..30], &["0", "0", "0", "0"]);
+        assert_eq!(&rows[3][26..], &["", "", "", "", ""]);
     }
 
     #[test]

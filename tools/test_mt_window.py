@@ -27,12 +27,43 @@ class TraceTest(unittest.TestCase):
             writer.writerows(self.rows)
         return read_trace(self.trace, **args)
 
+    def test_hitch_loss_survives_skip_and_warmup_is_excluded(self):
+        for row in self.rows:
+            row.update(accepted_ms=1000 / 60, clipped_ms=0, dropped_steps=0,
+                       dropped_step_ms=0, remainder_ms=0)
+        for i in [0, 2]:
+            self.rows[i].update(accepted_ms=250, clipped_ms=250, dropped_steps=11,
+                                dropped_step_ms=11 * 1000 / 60)
+            for j in range(i, len(self.rows)):
+                self.rows[j]["tick_start"] += 3 * int(i != j)
+                self.rows[j]["tick_end"] += 3
+                self.rows[j]["published_tick"] += 3
+        self.rows[2].update(skip="acquire", present_return_ms="", interval_ms="", submit_frame="",
+                            submit_ms="", gpu_source_frame="")
+        self.rows[3].update(gpu_source_frame=2, interval_ms=20)
+        epoch = self.read()["epochs"][1]
+        self.assertEqual(epoch["warmup_clock"]["dropped_steps"], 11)
+        self.assertEqual(epoch["warmup_clock"]["attempts"], 1)
+        result = epoch["active_clock"]
+        self.assertEqual((result["ticks"], result["attempts"], result["capped"]), (8, 5, 1))
+        self.assertEqual(result["dropped_steps"], 11)
+        self.assertAlmostEqual(result["dropped_step_ms"], 11 * 1000 / 60)
+        self.assertEqual(result["clipped_ms"], 250)
+        for bad in [dict(dropped_steps=9), dict(accepted_ms=0), dict(remainder_ms=1),
+                    dict(clipped_ms="nan"), dict(paused=1), dict(dropped_step_ms=-1)]:
+            old = self.rows[2].copy()
+            self.rows[2].update(bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.read()
+            self.rows[2] = old
+
     def test_skip_counts_and_pause_breaks_interval(self):
         self.rows[2].update(skip="acquire", present_return_ms="", interval_ms="", submit_frame="",
                             submit_ms="", gpu_source_frame="")
         self.rows[3].update(gpu_source_frame=2, interval_ms=20)
         self.rows[4].update(paused=1)
         result = self.read()["epochs"][1]
+        self.assertNotIn("active_clock", result)
         self.assertEqual(result["skipped"], 1)
         self.assertEqual(result["interval_ms"]["count"], 1)
         self.assertEqual(result["interval_ms"]["p95"], 20)
