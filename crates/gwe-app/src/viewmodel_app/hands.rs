@@ -611,7 +611,9 @@ mod tests {
         assert!(hands.select_action(Some(visual), 0.0) == Some(shot));
         visual.epoch += 1;
         assert!(hands.select_action(Some(visual), 0.0).unwrap().action == Action::Shot);
-        visual.tick = 70;
+        let clip = hands.actions[Action::Shot as usize].as_ref().unwrap();
+        let shot_ticks = (clip.duration / clip.speed / visual.tick_seconds).ceil() as u64;
+        visual.tick += shot_ticks + 1;
         assert!(hands.select_action(Some(visual), 1.0).is_none());
         visual.shot_tick = None;
         visual.tick = 80;
