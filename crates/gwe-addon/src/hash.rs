@@ -7,12 +7,21 @@
 //! hashed as the stream
 //! `path NUL size_decimal NUL sha256_hex(file) LF` repeated;
 //! the final value is the lower-case hex SHA-256 of that stream.
+//!
+//! SHA-256 is the only supported `[integrity]` algorithm. File contents are
+//! read in bounded chunks (never `fs::read` of a whole file) and the size is
+//! re-checked after reading: a file that changes while being hashed is an
+//! explicit error (plan 82 §3 A6).
 
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::sha256::{sha256, sha256_hex};
+use crate::sha256::{sha256, sha256_hex, to_hex, Sha256};
+
+/// Chunk size used to stream file contents into SHA-256 (bounded memory).
+const HASH_BUFFER_SIZE: usize = 64 * 1024;
 
 /// Error of content hashing.
 #[derive(Debug)]
@@ -66,18 +75,49 @@ pub fn is_ignored_file_name(name: &str) -> bool {
 pub fn content_hash_files(mut entries: Vec<(String, PathBuf)>) -> Result<String, HashError> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut stream = Vec::new();
+    let mut buffer = vec![0u8; HASH_BUFFER_SIZE];
     for (rel, path) in &entries {
-        let bytes = fs::read(path).map_err(|e| io_err(path, e))?;
-        let digest = sha256_hex(&bytes);
+        let (size, digest) = hash_file(path, &mut buffer)?;
         let norm = rel.replace('\\', "/");
         stream.extend_from_slice(norm.as_bytes());
         stream.push(0);
-        stream.extend_from_slice(bytes.len().to_string().as_bytes());
+        stream.extend_from_slice(size.to_string().as_bytes());
         stream.push(0);
         stream.extend_from_slice(digest.as_bytes());
         stream.push(b'\n');
     }
     Ok(sha256_hex(&stream))
+}
+
+/// Stream a file through SHA-256 with a bounded buffer and verify that its
+/// size did not change while reading (plan 82 §3 A6). Returns
+/// `(bytes_read, lower-case hex digest)`.
+fn hash_file(path: &Path, buffer: &mut [u8]) -> Result<(u64, String), HashError> {
+    let mut file = fs::File::open(path).map_err(|e| io_err(path, e))?;
+    let before = file.metadata().map_err(|e| io_err(path, e))?.len();
+    let mut hasher = Sha256::new();
+    let mut read_total: u64 = 0;
+    loop {
+        let n = file.read(buffer).map_err(|e| io_err(path, e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        read_total = read_total.saturating_add(n as u64);
+    }
+    let after = file.metadata().map_err(|e| io_err(path, e))?.len();
+    if read_total != before || after != before {
+        return Err(HashError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!(
+                    "file size changed while hashing: expected {before} bytes, read {read_total}, now {after}"
+                ),
+            ),
+        });
+    }
+    Ok((read_total, to_hex(&hasher.finalize())))
 }
 
 /// Collect the files covered by the content hash of an addon package.

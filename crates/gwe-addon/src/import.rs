@@ -27,10 +27,18 @@
 //! order, no timestamps) and reports every unsupported legacy feature as a
 //! warning; `dry_run` performs the full planning, manifest validation and
 //! content hashing without writing files.
+//!
+//! Writing is transactional (plan 82 §3 A6): the package is staged in a
+//! sibling temporary directory, validated there and swapped into place only
+//! after validation succeeds. A failure removes the staging tree and leaves
+//! any previous output (and neighbouring files) untouched; an existing
+//! non-empty destination is refused unless `force` is set, and replacement
+//! removes stale files that are no longer produced by the source.
 
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gwe_assets::LtxDocument;
 use gwe_registry::AddonId;
@@ -40,6 +48,8 @@ use crate::hash::{content_hash_files, is_ignored_dir_name, is_ignored_file_name}
 use crate::import_meta::{build_manifest_toml, parse_legacy_meta};
 use crate::package::{validate_package, PackageValidation};
 use crate::parse::parse_manifest;
+
+static IMPORT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Legacy manifest filename.
 pub const LEGACY_MANIFEST: &str = "addon.ltx";
@@ -110,11 +120,12 @@ pub struct ImportReport {
     pub limitations: Vec<String>,
     /// Deterministic `content_hash` of the resulting package.
     pub content_hash: String,
-    /// True when files were written.
+    /// True when files were written (the staged package was published).
     pub written: bool,
     /// True when the run was a dry run.
     pub dry_run: bool,
-    /// Package validation (after write, or manifest validation in dry run).
+    /// Package validation of the staged package (before publishing in a real
+    /// run; manifest validation in a dry run).
     pub validation: Option<PackageValidation>,
 }
 
@@ -144,10 +155,11 @@ pub enum ImportError {
     },
     /// The input is not a recognisable legacy addon folder.
     NotALegacyAddon(String),
-    /// Output package already exists and `force` is not set.
+    /// Output package already exists (non-empty directory or file) and
+    /// `force` is not set; nothing was written.
     OutputExists(PathBuf),
-    /// Generated package failed validation (a converter bug or a broken
-    /// pre-existing output tree).
+    /// Generated package failed validation in the staging directory (a
+    /// converter bug or a broken source); nothing was published.
     InvalidOutput(Vec<Diagnostic>),
 }
 
@@ -241,8 +253,22 @@ pub fn import_xray(
             src_dir.display()
         )));
     }
-    if !options.dry_run && !options.force && out_dir.join(PACKAGE_MANIFEST).is_file() {
-        return Err(ImportError::OutputExists(out_dir.to_path_buf()));
+    if !options.dry_run {
+        // Default policy: refuse any non-empty destination (with or without
+        // `addon.toml`) unless `--force` is given (plan 82 §3 A6).
+        match fs::symlink_metadata(out_dir) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(ImportError::OutputExists(out_dir.to_path_buf()));
+                }
+                let mut entries = fs::read_dir(out_dir).map_err(|e| io_err(out_dir, e))?;
+                if entries.next().is_some() && !options.force {
+                    return Err(ImportError::OutputExists(out_dir.to_path_buf()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io_err(out_dir, err)),
+        }
     }
 
     let mut warnings: Vec<Diagnostic> = Vec::new();
@@ -448,24 +474,143 @@ pub fn import_xray(
         return Ok(report);
     }
 
-    fs::create_dir_all(out_dir).map_err(|e| io_err(out_dir, e))?;
-    for p in &planned {
-        let dest = out_dir.join(p.dest_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
-        }
-        let bytes = fs::read(&p.source).map_err(|e| io_err(&p.source, e))?;
-        fs::write(&dest, bytes).map_err(|e| io_err(&dest, e))?;
-    }
-    let manifest_path = out_dir.join(PACKAGE_MANIFEST);
-    fs::write(&manifest_path, &manifest_toml).map_err(|e| io_err(&manifest_path, e))?;
+    // Transactional publish: build the whole package in a sibling temporary
+    // directory, validate it there, then swap it into place. On any failure
+    // the temporary tree is removed and an existing destination (and its
+    // neighbours) stay untouched (plan 82 §3 A6).
+    let validation = publish_package(out_dir, &manifest_toml, &planned, &content_hash)?;
     report.written = true;
-    let validation = validate_package(out_dir, &ValidateOptions::default());
-    if validation.has_errors() {
-        return Err(ImportError::InvalidOutput(validation.diagnostics));
-    }
     report.validation = Some(validation);
     Ok(report)
+}
+
+/// Sibling temporary/backup prefix for transactional output publishing.
+fn import_temp_prefix(out_dir: &Path) -> Result<(PathBuf, String), ImportError> {
+    let parent = match out_dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let Some(name) = out_dir.file_name() else {
+        return Err(ImportError::Io {
+            path: out_dir.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "output directory path has no name",
+            ),
+        });
+    };
+    let prefix = format!(".{}.gwe-import-", name.to_string_lossy());
+    Ok((parent, prefix))
+}
+
+fn import_temp_path(out_dir: &Path, kind: &str) -> Result<PathBuf, ImportError> {
+    let (parent, prefix) = import_temp_prefix(out_dir)?;
+    let seq = IMPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    Ok(parent.join(format!("{prefix}{kind}-{}-{seq}", std::process::id())))
+}
+
+/// Remove stale temporary/backup trees of earlier interrupted runs for the
+/// same destination (filesystem entries are ours by their reserved prefix).
+fn cleanup_stale_import_trees(out_dir: &Path) -> Result<(), ImportError> {
+    let (parent, prefix) = import_temp_prefix(out_dir)?;
+    let Ok(rd) = fs::read_dir(&parent) else {
+        return Ok(());
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let result = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        // Best-effort: a locked stale entry must not block a new import.
+        let _ = result;
+    }
+    Ok(())
+}
+
+fn publish_package(
+    out_dir: &Path,
+    manifest_toml: &str,
+    planned: &[Planned],
+    expected_hash: &str,
+) -> Result<PackageValidation, ImportError> {
+    let (parent, _) = import_temp_prefix(out_dir)?;
+    fs::create_dir_all(&parent).map_err(|e| io_err(&parent, e))?;
+    cleanup_stale_import_trees(out_dir)?;
+    let tmp = import_temp_path(out_dir, "tmp")?;
+    let backup = import_temp_path(out_dir, "old")?;
+    let staged = (|| -> Result<PackageValidation, ImportError> {
+        fs::create_dir_all(&tmp).map_err(|e| io_err(&tmp, e))?;
+        for p in planned {
+            let dest = tmp.join(p.dest_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(dir) = dest.parent() {
+                fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
+            }
+            fs::copy(&p.source, &dest).map_err(|e| io_err(&p.source, e))?;
+        }
+        let manifest_path = tmp.join(PACKAGE_MANIFEST);
+        fs::write(&manifest_path, manifest_toml).map_err(|e| io_err(&manifest_path, e))?;
+        let validation = validate_package(&tmp, &ValidateOptions::default());
+        if validation.has_errors() {
+            return Err(ImportError::InvalidOutput(validation.diagnostics));
+        }
+        match validation.content_hash.as_deref() {
+            Some(actual) if actual == expected_hash => {}
+            Some(actual) => {
+                return Err(ImportError::Io {
+                    path: out_dir.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        format!(
+                            "source content changed during import: planned content_hash {expected_hash}, written {actual}"
+                        ),
+                    ),
+                });
+            }
+            None => {
+                return Err(ImportError::Io {
+                    path: out_dir.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "written package content_hash could not be computed",
+                    ),
+                });
+            }
+        }
+        Ok(validation)
+    })();
+    let validation = match staged {
+        Ok(validation) => validation,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(err);
+        }
+    };
+    let destination_exists = fs::symlink_metadata(out_dir).is_ok();
+    if destination_exists {
+        // Keep the previous version until the new tree is in place.
+        if let Err(err) = fs::rename(out_dir, &backup) {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(io_err(out_dir, err));
+        }
+        if let Err(err) = fs::rename(&tmp, out_dir) {
+            // Roll back to the previous version.
+            let _ = fs::rename(&backup, out_dir);
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(io_err(out_dir, err));
+        }
+        let _ = fs::remove_dir_all(&backup);
+    } else if let Err(err) = fs::rename(&tmp, out_dir) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(io_err(out_dir, err));
+    }
+    Ok(validation)
 }
 
 fn is_legacy_script(lower_rel: &str) -> bool {

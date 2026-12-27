@@ -521,3 +521,142 @@ fn lock_parse_rejects_unknown_fields_wrong_schema_and_duplicates() {
         LockError::Invalid { code: codes::LOCK_INVALID, .. }
     ));
 }
+
+fn sorted_entries(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn write_lock_refuses_failed_resolution_and_keeps_old_lock() {
+    let (good, _) = load_resolution("profiles/default.toml");
+    let (failed, _) = load_resolution("profiles/cycle.toml");
+    assert!(failed.has_failures(), "cycle profile must fail");
+    let dir = temp_dir("lock_failed");
+    let path = dir.join("demo.lock");
+    let written = write_lock(&path, &good).unwrap();
+    let baseline = fs::read(&path).unwrap();
+    assert_eq!(baseline, written.to_toml_string().into_bytes());
+
+    let err = write_lock(&path, &failed).unwrap_err();
+    assert!(
+        matches!(&err, LockError::ResolutionFailed { failed } if *failed >= 1),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        baseline,
+        "the previous lock must stay byte-for-byte intact"
+    );
+    assert_eq!(sorted_entries(&dir), vec!["demo.lock".to_string()]);
+
+    // Admission outcome of the failed resolution is not ok.
+    let discovery = discover(&DiscoveryOptions {
+        addon_dirs: Vec::new(),
+        profile: Some(Profile::load(&fixture("profiles/cycle.toml")).unwrap().profile.unwrap()),
+        validate: ValidateOptions::default(),
+    });
+    let admission = gwe_addon::Admission::evaluate(&discovery, &failed);
+    assert!(!admission.is_ok());
+    assert!(admission.resolution_failed);
+    let (good_resolution, _) = load_resolution("profiles/default.toml");
+    let good_discovery = discover(&DiscoveryOptions {
+        addon_dirs: Vec::new(),
+        profile: Some(
+            Profile::load(&fixture("profiles/default.toml"))
+                .unwrap()
+                .profile
+                .unwrap(),
+        ),
+        validate: ValidateOptions::default(),
+    });
+    let good_admission = gwe_addon::Admission::evaluate(&good_discovery, &good_resolution);
+    assert!(good_admission.is_ok());
+    assert_eq!(good_admission.errors, 0);
+    // Missing explicit addon directory is an admission error.
+    let missing = discover(&DiscoveryOptions {
+        addon_dirs: vec![fixture("profiles/does_not_exist")],
+        profile: Some(
+            Profile::load(&fixture("profiles/default.toml"))
+                .unwrap()
+                .profile
+                .unwrap(),
+        ),
+        validate: ValidateOptions::default(),
+    });
+    let missing_admission =
+        gwe_addon::Admission::evaluate(&missing, &resolve(&missing));
+    assert!(!missing_admission.is_ok());
+    assert!(missing_admission
+        .diagnostics
+        .iter()
+        .any(|d| d.code == codes::ADDON_DIR_MISSING && d.is_error()));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lock_write_is_atomic_and_cleans_temp_files() {
+    let (resolution, _) = load_resolution("profiles/default.toml");
+    let original = Lock::from_resolution(&resolution).unwrap();
+    let dir = temp_dir("lock_atomic");
+    let path = dir.join("demo.lock");
+
+    original.write(&path).unwrap();
+    let baseline = fs::read(&path).unwrap();
+    assert_eq!(baseline, original.to_toml_string().into_bytes());
+    assert_eq!(sorted_entries(&dir), vec!["demo.lock".to_string()]);
+
+    // Replacement goes through a temporary file and leaves no leftovers.
+    Lock::default().write(&path).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "schema = 1\n");
+    original.write(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), baseline);
+    assert_eq!(sorted_entries(&dir), vec!["demo.lock".to_string()]);
+
+    // Rename onto an existing directory fails: old directory content stays
+    // intact and the temporary file is removed.
+    let blocked = dir.join("blocked.lock");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::write(blocked.join("keep.txt"), "old").unwrap();
+    let err = original.write(&blocked).unwrap_err();
+    assert!(matches!(err, LockError::Io { .. }), "{err}");
+    assert_eq!(
+        fs::read_to_string(blocked.join("keep.txt")).unwrap(),
+        "old"
+    );
+    assert_eq!(
+        sorted_entries(&dir),
+        vec!["blocked.lock".to_string(), "demo.lock".to_string()]
+    );
+
+    // Destination blocked by a read-only file (Windows): replacement fails
+    // and the old bytes survive untouched.
+    #[cfg(windows)]
+    {
+        let ro = dir.join("readonly.lock");
+        fs::write(&ro, b"old-lock-bytes").unwrap();
+        let mut perms = fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms).unwrap();
+        let err = original.write(&ro).unwrap_err();
+        assert!(matches!(err, LockError::Io { .. }), "{err}");
+        let mut perms = fs::metadata(&ro).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&ro, perms).unwrap();
+        assert_eq!(fs::read(&ro).unwrap(), b"old-lock-bytes");
+        assert_eq!(
+            sorted_entries(&dir),
+            vec![
+                "blocked.lock".to_string(),
+                "demo.lock".to_string(),
+                "readonly.lock".to_string()
+            ]
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1,10 +1,23 @@
 //! Semver-ish version and version range validation for the manifest (plan 45
 //! §3.1/§3.2/§7.6).
 //!
-//! [`Version`] accepts `MAJOR.MINOR.PATCH` with optional `-prerrelease` and
+//! [`Version`] accepts `MAJOR.MINOR.PATCH` with optional `-prerelease` and
 //! `+build` suffixes. [`VersionRange`] accepts a whitespace-separated list of
 //! comparators: `>=1.0`, `<2`, `=1.2.3`, `^0.2`, `~1.2.3`; bare versions mean
 //! equality. Comparator versions may be partial (`1`, `1.0`).
+//!
+//! Ordering follows SemVer 2.0 §11: pre-release identifiers are compared
+//! identifier by identifier (numeric identifiers numerically and below
+//! alphanumeric ones), and build metadata never affects precedence
+//! ([`Version::precedence_cmp`]). [`Ord`] breaks precedence ties by the exact
+//! pre-release and build strings so it stays consistent with the derived
+//! [`PartialEq`] (safe `BTreeMap`/`BTreeSet` keys, plan 82 §3 A5). Caret and
+//! tilde bounds are computed in `u64` (checked arithmetic, no wrapping), so
+//! boundary versions near `u32::MAX` never overflow or panic.
+//!
+//! Caret ranges follow Cargo semantics, including zero components:
+//! `^1.2.3 < 2.0.0`, `^0.2.3 < 0.3.0`, `^0.0.3 < 0.0.4`, `^0.0 < 0.1.0`,
+//! `^0 < 1.0.0`.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -184,16 +197,74 @@ fn validate_identifiers(s: &str) -> Result<(), &'static str> {
 }
 
 fn cmp_versions(a: &Version, b: &Version) -> Ordering {
-    a.major
-        .cmp(&b.major)
-        .then(a.minor.cmp(&b.minor))
-        .then(a.patch.cmp(&b.patch))
-        .then(match (&a.pre, &b.pre) {
-            (None, None) => Ordering::Equal,
-            (None, Some(_)) => Ordering::Greater,
-            (Some(_), None) => Ordering::Less,
-            (Some(x), Some(y)) => x.cmp(y),
-        })
+    // Total order consistent with the derived `PartialEq`: build metadata
+    // breaks precedence ties so `BTreeMap`/`BTreeSet` keys behave.
+    a.precedence_cmp(b)
+        .then_with(|| a.pre.cmp(&b.pre))
+        .then_with(|| a.build.cmp(&b.build))
+}
+
+fn is_numeric_identifier(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Compare two numeric pre-release identifiers without integer overflow:
+/// leading zeros are stripped and the shorter digit string is smaller.
+fn cmp_numeric_identifiers(a: &str, b: &str) -> Ordering {
+    let a = a.trim_start_matches('0');
+    let b = b.trim_start_matches('0');
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+/// SemVer 2.0 §11 identifier precedence: numeric identifiers compare
+/// numerically and have lower precedence than alphanumeric ones; purely
+/// alphanumeric identifiers compare in ASCII lexical order.
+fn cmp_prerelease_identifier(a: &str, b: &str) -> Ordering {
+    match (is_numeric_identifier(a), is_numeric_identifier(b)) {
+        (true, true) => cmp_numeric_identifiers(a, b),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => a.cmp(b),
+    }
+}
+
+/// SemVer 2.0 §11 pre-release precedence: dot-separated identifier lists are
+/// compared identifier by identifier; a shorter list is lower when all shared
+/// identifiers are equal.
+fn cmp_prerelease(a: &str, b: &str) -> Ordering {
+    let mut left = a.split('.');
+    let mut right = b.split('.');
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let ord = cmp_prerelease_identifier(x, y);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+impl Version {
+    /// SemVer 2.0 precedence comparison: ignores build metadata and compares
+    /// pre-release identifiers by the numeric/lexical rules of the spec
+    /// (`1.0.0-beta.10 > 1.0.0-beta.2`, `1.0.0-alpha < 1.0.0-alpha.1`).
+    pub fn precedence_cmp(&self, other: &Self) -> Ordering {
+        self.major
+            .cmp(&other.major)
+            .then(self.minor.cmp(&other.minor))
+            .then(self.patch.cmp(&other.patch))
+            .then(match (&self.pre, &other.pre) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(x), Some(y)) => cmp_prerelease(x, y),
+            })
+    }
 }
 
 impl Ord for Version {
@@ -276,40 +347,67 @@ pub struct Comparator {
 }
 
 impl Comparator {
-    /// True when `version` satisfies this comparator.
+    /// True when `version` satisfies this comparator (build metadata is
+    /// ignored, SemVer 2.0 precedence applies).
     pub fn matches(&self, version: &Version) -> bool {
         let v = &self.version;
         match self.op {
-            ComparatorOp::Eq => cmp_versions(version, v) == Ordering::Equal,
-            ComparatorOp::Lt => cmp_versions(version, v) == Ordering::Less,
-            ComparatorOp::Le => cmp_versions(version, v) != Ordering::Greater,
-            ComparatorOp::Gt => cmp_versions(version, v) == Ordering::Greater,
-            ComparatorOp::Ge => cmp_versions(version, v) != Ordering::Less,
+            ComparatorOp::Eq => version.precedence_cmp(v) == Ordering::Equal,
+            ComparatorOp::Lt => version.precedence_cmp(v) == Ordering::Less,
+            ComparatorOp::Le => version.precedence_cmp(v) != Ordering::Greater,
+            ComparatorOp::Gt => version.precedence_cmp(v) == Ordering::Greater,
+            ComparatorOp::Ge => version.precedence_cmp(v) != Ordering::Less,
             ComparatorOp::Caret => {
-                let upper = if v.major > 0 {
-                    Version::new(v.major + 1, 0, 0)
-                } else if v.minor > 0 || self.precision >= 2 {
-                    if v.minor == 0 && self.precision >= 3 {
-                        Version::new(0, 0, v.patch + 1)
-                    } else {
-                        Version::new(0, v.minor + 1, 0)
-                    }
-                } else {
-                    Version::new(0, 1, 0)
-                };
-                cmp_versions(version, v) != Ordering::Less
-                    && cmp_versions(version, &upper) == Ordering::Less
+                let upper = caret_upper_bound(v, self.precision);
+                version.precedence_cmp(v) != Ordering::Less && below_upper(version, upper)
             }
             ComparatorOp::Tilde => {
-                let upper = if self.precision <= 1 {
-                    Version::new(v.major + 1, 0, 0)
-                } else {
-                    Version::new(v.major, v.minor + 1, 0)
-                };
-                cmp_versions(version, v) != Ordering::Less
-                    && cmp_versions(version, &upper) == Ordering::Less
+                let upper = tilde_upper_bound(v, self.precision);
+                version.precedence_cmp(v) != Ordering::Less && below_upper(version, upper)
             }
         }
+    }
+}
+
+/// Exclusive upper bound of a comparator as `(major, minor, patch)` in `u64`
+/// so bumping `u32::MAX` components never overflows (checked arithmetic).
+type UpperBound = (u64, u64, u64);
+
+/// True when `version` is strictly below an exclusive upper bound without
+/// pre-release (a pre-release of the bound itself is below it).
+fn below_upper(version: &Version, upper: UpperBound) -> bool {
+    let core = (
+        u64::from(version.major),
+        u64::from(version.minor),
+        u64::from(version.patch),
+    );
+    match core.cmp(&upper) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => version.pre.is_some(),
+    }
+}
+
+/// Exclusive upper bound of a caret requirement (Cargo semantics):
+/// `^1.2.3 < 2.0.0`, `^0.2.3 < 0.3.0`, `^0.0.3 < 0.0.4`, `^0.0 < 0.1.0`,
+/// `^0 < 1.0.0`.
+fn caret_upper_bound(v: &Version, precision: u8) -> UpperBound {
+    if v.major > 0 || precision <= 1 {
+        (u64::from(v.major) + 1, 0, 0)
+    } else if v.minor > 0 || precision == 2 {
+        (0, u64::from(v.minor) + 1, 0)
+    } else {
+        (0, 0, u64::from(v.patch) + 1)
+    }
+}
+
+/// Exclusive upper bound of a tilde requirement (Cargo semantics):
+/// `~1.2.3 < 1.3.0`, `~1.2 < 1.3.0`, `~1 < 2.0.0`.
+fn tilde_upper_bound(v: &Version, precision: u8) -> UpperBound {
+    if precision <= 1 {
+        (u64::from(v.major) + 1, 0, 0)
+    } else {
+        (u64::from(v.major), u64::from(v.minor) + 1, 0)
     }
 }
 
@@ -448,16 +546,217 @@ mod tests {
     }
 
     #[test]
-    fn version_ordering_ignores_build() {
+    fn version_ordering_breaks_build_ties_and_ignores_build_in_precedence() {
         let a = Version::parse("1.2.3+abc").unwrap();
         let b = Version::parse("1.2.3+xyz").unwrap();
-        assert_eq!(a.cmp(&b), Ordering::Equal);
+        // Precedence ignores build metadata, the total order does not.
+        assert_eq!(a.precedence_cmp(&b), Ordering::Equal);
+        assert_ne!(a, b);
+        assert_eq!(a.cmp(&b), Ordering::Less);
+        assert_eq!(b.cmp(&a), Ordering::Greater);
         assert!(Version::new(1, 2, 4) > Version::new(1, 2, 3));
         assert!(Version::new(2, 0, 0) > Version::new(1, 9, 9));
         let release = Version::parse("1.0.0").unwrap();
         let pre = Version::parse("1.0.0-alpha").unwrap();
         assert!(release > pre);
         assert!(pre < release);
+    }
+
+    #[test]
+    fn prerelease_identifiers_follow_semver_ordering() {
+        let ordered = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.10",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        let parsed: Vec<Version> = ordered.iter().map(|s| Version::parse(s).unwrap()).collect();
+        for pair in parsed.windows(2) {
+            let (low, high) = (&pair[0], &pair[1]);
+            assert!(
+                low.precedence_cmp(high) == Ordering::Less,
+                "{low} must sort before {high}"
+            );
+            assert!(high.precedence_cmp(low) == Ordering::Greater);
+            assert!(low < high, "{low} must sort before {high} in Ord");
+        }
+        // Numeric identifiers compare numerically and sort before alphanumeric.
+        let big = Version::parse("1.0.0-99999999999999999999999999999999999999").unwrap();
+        let bigger = Version::parse("1.0.0-100000000000000000000000000000000000000").unwrap();
+        assert!(big < bigger);
+        let numeric = Version::parse("1.0.0-1").unwrap();
+        let alpha = Version::parse("1.0.0-alpha").unwrap();
+        assert!(numeric < alpha);
+        // Bullet point from plan 82 §3 A5: beta.10 > beta.2.
+        let beta10 = Version::parse("1.0.0-beta.10").unwrap();
+        let beta2 = Version::parse("1.0.0-beta.2").unwrap();
+        assert!(beta10 > beta2);
+        // Build metadata and pre-release identifiers of other cores.
+        let a = Version::parse("1.0.0-beta.10+build.1").unwrap();
+        let b = Version::parse("1.0.0-beta.2+build.2").unwrap();
+        assert!(a.precedence_cmp(&b) == Ordering::Greater);
+    }
+
+    #[test]
+    fn eq_and_ord_agree_for_collections_and_sorting() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let samples = [
+            "1.0.0",
+            "1.0.0+a",
+            "1.0.0+b",
+            "1.0.0-beta.2",
+            "1.0.0-beta.10",
+            "1.0.0-01",
+            "1.0.0-1",
+            "1.0.1",
+            "0.9.9",
+            "2.0.0-rc.1+meta",
+        ];
+        let versions: Vec<Version> = samples
+            .iter()
+            .map(|s| Version::parse(s).unwrap())
+            .collect();
+        for a in &versions {
+            for b in &versions {
+                let eq = a == b;
+                let ord = a.cmp(b);
+                assert_eq!(
+                    eq,
+                    ord == Ordering::Equal,
+                    "Eq/Ord mismatch for {a} and {b}"
+                );
+                assert_eq!(ord, b.cmp(a).reverse(), "antisymmetry for {a}/{b}");
+            }
+        }
+        let mut set = BTreeSet::new();
+        for v in &versions {
+            set.insert(v.clone());
+        }
+        assert_eq!(set.len(), versions.len());
+        let mut map = BTreeMap::new();
+        for (i, v) in versions.iter().enumerate() {
+            map.insert(v.clone(), i);
+        }
+        assert_eq!(map.len(), versions.len());
+        for (i, v) in versions.iter().enumerate() {
+            assert_eq!(map.get(v), Some(&i));
+        }
+        let mut sorted = versions.clone();
+        sorted.sort();
+        for pair in sorted.windows(2) {
+            assert!(pair[0] < pair[1], "{} < {}", pair[0], pair[1]);
+        }
+        // Sorting is deterministic regardless of insertion order.
+        let mut reversed = versions.clone();
+        reversed.reverse();
+        reversed.sort();
+        assert_eq!(sorted, reversed);
+    }
+
+    #[test]
+    fn caret_zero_ranges_follow_cargo_semantics() {
+        let only_zero = VersionRange::parse("^0").unwrap();
+        assert!(only_zero.matches(&Version::new(0, 0, 0)));
+        assert!(only_zero.matches(&Version::new(0, 8, 0)));
+        assert!(!only_zero.matches(&Version::new(1, 0, 0)));
+
+        let zero_minor = VersionRange::parse("^0.0").unwrap();
+        assert!(zero_minor.matches(&Version::new(0, 0, 0)));
+        assert!(zero_minor.matches(&Version::new(0, 0, 9)));
+        assert!(!zero_minor.matches(&Version::new(0, 1, 0)));
+
+        let zero_patch = VersionRange::parse("^0.0.0").unwrap();
+        assert!(zero_patch.matches(&Version::new(0, 0, 0)));
+        assert!(!zero_patch.matches(&Version::new(0, 0, 1)));
+
+        let zero_patch_three = VersionRange::parse("^0.0.3").unwrap();
+        assert!(zero_patch_three.matches(&Version::new(0, 0, 3)));
+        assert!(!zero_patch_three.matches(&Version::new(0, 0, 4)));
+        assert!(!zero_patch_three.matches(&Version::new(0, 0, 2)));
+    }
+
+    #[test]
+    fn bounds_near_u32_max_do_not_overflow() {
+        let max = u32::MAX;
+        // Plan 82 §3 A5 reproduction: `^4294967295.0.0` on its own lower bound.
+        let caret = VersionRange::parse("^4294967295.0.0").unwrap();
+        assert!(caret.matches(&Version::new(max, 0, 0)));
+        assert!(caret.matches(&Version::new(max, 5, 5)));
+        assert!(!caret.matches(&Version::new(max - 1, 0, 0)));
+        assert!(!caret.matches(&Version::parse("4294967295.0.0-rc.1").unwrap()));
+
+        let caret_partial = VersionRange::parse("^4294967295").unwrap();
+        assert!(caret_partial.matches(&Version::new(max, 9, 9)));
+        assert!(!caret_partial.matches(&Version::new(max - 1, 9, 9)));
+
+        let zero_major = VersionRange::parse("^0.4294967295.0").unwrap();
+        assert!(zero_major.matches(&Version::new(0, max, 0)));
+        assert!(zero_major.matches(&Version::new(0, max, 7)));
+        assert!(!zero_major.matches(&Version::new(0, max - 1, 0)));
+        assert!(!zero_major.matches(&Version::new(1, 0, 0)));
+
+        let zero_minor = VersionRange::parse("^0.0.4294967295").unwrap();
+        assert!(zero_minor.matches(&Version::new(0, 0, max)));
+        assert!(!zero_minor.matches(&Version::new(0, 0, max - 1)));
+
+        let tilde_major = VersionRange::parse("~4294967295").unwrap();
+        assert!(tilde_major.matches(&Version::new(max, 5, 0)));
+        assert!(!tilde_major.matches(&Version::new(max - 1, 5, 0)));
+
+        let tilde_minor = VersionRange::parse("~4294967295.4294967295").unwrap();
+        assert!(tilde_minor.matches(&Version::new(max, max, 0)));
+        assert!(tilde_minor.matches(&Version::new(max, max, 9)));
+        assert!(!tilde_minor.matches(&Version::new(max, max - 1, 0)));
+    }
+
+    #[test]
+    fn range_matching_is_table_driven() {
+        let cases: &[(&str, &str, bool)] = &[
+            (">=1.0 <2", "1.0.0", true),
+            (">=1.0 <2", "1.99.0", true),
+            (">=1.0 <2", "2.0.0", false),
+            (">=1", "1.0.0", true),
+            (">=1", "1.0.0-alpha", false),
+            (">1", "1.0.0", false),
+            (">1", "1.0.1", true),
+            ("<=1.2", "1.2.0", true),
+            ("<=1.2", "1.2.99", false),
+            ("<=1.2", "1.3.0", false),
+            ("=1.2.3", "1.2.3", true),
+            ("=1.2.3", "1.2.3+build.5", true),
+            ("=1.2.3", "1.2.4", false),
+            ("=1.2", "1.2.0", true),
+            ("=1.2", "1.2.9", false),
+            ("^1.2.3", "1.2.3", true),
+            ("^1.2.3", "1.9.9", true),
+            ("^1.2.3", "2.0.0", false),
+            ("^1.2.3", "1.2.2", false),
+            ("^0.2.3", "0.2.9", true),
+            ("^0.2.3", "0.3.0", false),
+            ("^0.0.3", "0.0.4", false),
+            ("^0.2", "0.2.7", true),
+            ("^0.2", "0.3.0", false),
+            ("^1", "1.5.0", true),
+            ("^1", "2.0.0", false),
+            ("~1.2.3", "1.2.9", true),
+            ("~1.2.3", "1.3.0", false),
+            ("~1.2", "1.2.0", true),
+            ("~1", "1.9.0", true),
+            ("~1", "2.0.0", false),
+            (">=1.0 <2", "1.5.0-beta.2", true),
+            ("^1.0.0-beta.2", "1.0.0-beta.10", true),
+            ("^1.0.0-beta.2", "1.0.0-beta.1", false),
+        ];
+        for (range, version, expected) in cases {
+            let r = VersionRange::parse(range).unwrap();
+            let v = Version::parse(version).unwrap();
+            assert_eq!(r.matches(&v), *expected, "{range} vs {version}");
+        }
     }
 
     #[test]

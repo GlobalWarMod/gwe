@@ -11,7 +11,7 @@
 //! | [`profile`] | `profile.toml` (addon list, priority, trust, slots, conflicts, pack) |
 //! | [`discovery`] | addon discovery from explicit dirs and profile |
 //! | [`resolve`] | deterministic semver dependency resolver + load order (`rank`) |
-//! | [`hash`] / [`sha256`] | deterministic `content_hash` (pure-Rust SHA-256) |
+//! | [`hash`] / [`sha256`] | deterministic `content_hash` (pure-Rust streaming SHA-256; the only supported `[integrity]` algorithm) |
 //! | [`lock`] | deterministic `addon.lock` (`write_lock`/`verify_lock`) |
 //! | [`patches`] | declarative `patches/*.patch.toml` → [`gwe_registry::PatchLayer`] |
 //! | [`package`] | package layout validation (`validate_package`) |
@@ -89,8 +89,9 @@ pub use profile::{
     parse_profile, Profile, ProfileAddon, ProfileOutcome, Trust,
 };
 pub use resolve::{
-    resolve, AddonState, DependencyConflict, EdgeKind, GraphEdge, Resolution, ResolvedAddon,
+    resolve, AddonState, Admission, DependencyConflict, EdgeKind, GraphEdge, Resolution,
+    ResolvedAddon,
 };
 pub use schema::{ADDON_SCHEMA_JSON, ADDON_SCHEMA_PATH};
-pub use sha256::{sha256, sha256_hex};
+pub use sha256::{sha256, sha256_hex, Sha256};
 pub use version::{Comparator, ComparatorOp, Version, VersionError, VersionRange};

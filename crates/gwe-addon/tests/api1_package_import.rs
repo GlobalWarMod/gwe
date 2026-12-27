@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gwe_addon::{
-    codes, content_hash_dir, find_case_duplicates, import_xray, parse_manifest, validate_package,
-    Diagnostic, ImportError, ImportFileKind, ImportOptions, ValidateOptions,
+    codes, collect_content_files, content_hash_dir, find_case_duplicates, import_xray,
+    parse_manifest, sha256_hex, validate_package, Diagnostic, ImportError, ImportFileKind,
+    ImportOptions, ValidateOptions,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -492,4 +493,502 @@ fn import_xray_rejects_non_legacy_and_handles_manifestless_or_location_folders()
     let manifest = parse_manifest(&lua_report.manifest_toml).manifest.unwrap();
     assert!(manifest.lua.is_none());
     let _ = fs::remove_dir_all(&root);
+}
+
+/// Deterministic snapshot of a directory tree: sorted `(rel, bytes)` pairs.
+fn snapshot_tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(base: &Path, rel: &str, out: &mut Vec<(String, Vec<u8>)>) {
+        let current = if rel.is_empty() {
+            base.to_path_buf()
+        } else {
+            base.join(rel)
+        };
+        let mut entries: Vec<_> = fs::read_dir(&current)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let child = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &child, out);
+            } else {
+                out.push((child, fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, "", &mut out);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn sorted_dir_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn import_xray_refuses_non_empty_destination_without_force() {
+    let root = temp_dir("import_tx_dest");
+    let out = root.join("pkg");
+    fs::create_dir_all(&out).unwrap();
+    write(&out.join("notes.txt"), "manual notes");
+    let src = fixture("legacy_xray");
+
+    // Non-empty destination without addon.toml is refused by default.
+    let err = import_xray(
+        &src,
+        &out,
+        &ImportOptions {
+            dry_run: false,
+            force: false,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(&err, ImportError::OutputExists(p) if p == &out), "{err}");
+    assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "manual notes");
+    assert_eq!(sorted_dir_names(&root), vec!["pkg".to_string()]);
+
+    // Dry run still plans against an existing destination.
+    let dry = import_xray(
+        &src,
+        &out,
+        &ImportOptions {
+            dry_run: true,
+            force: false,
+        },
+    )
+    .unwrap();
+    assert!(dry.dry_run && !dry.written);
+    assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "manual notes");
+
+    // Force replaces the destination and removes the stale file.
+    let report = import_xray(
+        &src,
+        &out,
+        &ImportOptions {
+            dry_run: false,
+            force: true,
+        },
+    )
+    .unwrap();
+    assert!(report.written);
+    assert!(!out.join("notes.txt").exists(), "stale file must be removed");
+    assert!(out.join("addon.toml").is_file());
+    assert_eq!(sorted_dir_names(&root), vec!["pkg".to_string()]);
+
+    // An existing empty directory is accepted without force.
+    let empty = root.join("empty_pkg");
+    fs::create_dir_all(&empty).unwrap();
+    let report = import_xray(
+        &src,
+        &empty,
+        &ImportOptions {
+            dry_run: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    assert!(report.written);
+    assert_eq!(content_hash_dir(&empty).unwrap(), report.content_hash);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn import_xray_reimport_removes_files_deleted_from_source() {
+    let root = temp_dir("import_tx_reimport");
+    let src = root.join("legacy");
+    write(
+        &src.join("addon.ltx"),
+        "[addon]\nid = reimport_demo\nname = Reimport Demo\nversion = 1.0.0\ntype = content\n",
+    );
+    write(&src.join("gamedata/configs/a.ltx"), "[a]\n");
+    write(&src.join("gamedata/configs/b.ltx"), "[b]\n");
+    let out = root.join("pkg");
+    let neighbor = root.join("neighbor.txt");
+    write(&neighbor, "keep me");
+
+    let first = import_xray(
+        &src,
+        &out,
+        &ImportOptions {
+            dry_run: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    assert!(out.join("content/configs/a.ltx").is_file());
+    assert!(out.join("content/configs/b.ltx").is_file());
+    let first_hash = first.content_hash.clone();
+
+    // The source loses one file; a forced re-import must drop it in the output.
+    fs::remove_file(src.join("gamedata/configs/b.ltx")).unwrap();
+    let second = import_xray(
+        &src,
+        &out,
+        &ImportOptions {
+            dry_run: false,
+            force: true,
+        },
+    )
+    .unwrap();
+    assert!(second.written);
+    assert!(out.join("content/configs/a.ltx").is_file());
+    assert!(
+        !out.join("content/configs/b.ltx").exists(),
+        "stale file from the previous import must be gone"
+    );
+    assert_ne!(second.content_hash, first_hash);
+    assert_eq!(content_hash_dir(&out).unwrap(), second.content_hash);
+    let dests: Vec<&str> = second.files.iter().map(|f| f.dest.as_str()).collect();
+    assert_eq!(dests, vec!["content/configs/a.ltx"]);
+    // Neighbouring files and parent directory are untouched, no temp leftovers.
+    assert_eq!(fs::read_to_string(&neighbor).unwrap(), "keep me");
+    assert_eq!(
+        sorted_dir_names(&root),
+        vec![
+            "legacy".to_string(),
+            "neighbor.txt".to_string(),
+            "pkg".to_string()
+        ]
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn import_xray_validation_failure_rolls_back_and_cleans_staging() {
+    let root = temp_dir("import_tx_fail");
+    let src = fixture("legacy_xray");
+    let out = root.join("pkg");
+    let neighbor = root.join("neighbor.txt");
+    write(&neighbor, "keep me");
+    let good = import_xray(
+        &src,
+        &out,
+        &ImportOptions {
+            dry_run: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    assert!(good.written);
+    let baseline = snapshot_tree(&out);
+
+    // Legacy addon whose generated package is invalid: the [plugin] section
+    // points at a library that is not present under native/.
+    let bad_src = root.join("bad_legacy");
+    write(
+        &bad_src.join("addon.ltx"),
+        "[addon]\nid = gen_invalid\nname = Gen Invalid\nversion = 1.0.0\ntype = content\n\n[plugin]\nname = missing_native\n",
+    );
+    write(&bad_src.join("gamedata/configs/a.ltx"), "[a]\n");
+    write(&bad_src.join("bin/windows/x64/readme.txt"), "not a library");
+
+    // Forced import over a working package fails and publishes nothing.
+    let err = import_xray(
+        &bad_src,
+        &out,
+        &ImportOptions {
+            dry_run: false,
+            force: true,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ImportError::InvalidOutput(_)), "{err}");
+    assert_eq!(
+        snapshot_tree(&out),
+        baseline,
+        "previous output must stay byte-identical after a failed import"
+    );
+    assert_eq!(fs::read_to_string(&neighbor).unwrap(), "keep me");
+    let names = sorted_dir_names(&root);
+    assert!(
+        names.iter().all(|n| !n.contains("gwe-import")),
+        "no staging/backup directories may remain: {names:?}"
+    );
+    assert_eq!(
+        names,
+        vec![
+            "bad_legacy".to_string(),
+            "neighbor.txt".to_string(),
+            "pkg".to_string()
+        ]
+    );
+
+    // Fresh destination: a failed import must not leave a partial package.
+    let fresh = root.join("fresh_pkg");
+    let err = import_xray(
+        &bad_src,
+        &fresh,
+        &ImportOptions {
+            dry_run: false,
+            force: false,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ImportError::InvalidOutput(_)), "{err}");
+    assert!(!fresh.exists(), "no partial package may be left behind");
+    let names = sorted_dir_names(&root);
+    assert!(names.iter().all(|n| !n.contains("gwe-import")), "{names:?}");
+
+    // Stale staging trees from an interrupted run are cleaned on the next run.
+    let stale_tmp = root.join(".pkg.gwe-import-tmp-0-0");
+    let stale_old = root.join(".pkg.gwe-import-old-0-0");
+    fs::create_dir_all(stale_tmp.join("content")).unwrap();
+    write(&stale_tmp.join("content/partial.txt"), "partial");
+    fs::create_dir_all(&stale_old).unwrap();
+    write(&stale_old.join("junk"), "junk");
+    let recovered = import_xray(
+        &src,
+        &out,
+        &ImportOptions {
+            dry_run: false,
+            force: true,
+        },
+    )
+    .unwrap();
+    assert!(recovered.written);
+    assert_eq!(
+        snapshot_tree(&out),
+        baseline,
+        "re-run after an interrupted import reproduces the package"
+    );
+    let names = sorted_dir_names(&root);
+    assert!(names.iter().all(|n| !n.contains("gwe-import")), "{names:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn import_xray_mid_write_failure_keeps_previous_output() {
+    let root = temp_dir("import_tx_mid");
+    let src = root.join("legacy");
+    write(
+        &src.join("addon.ltx"),
+        "[addon]\nid = mid_fail\nname = Mid Fail\nversion = 1.0.0\ntype = content\n",
+    );
+    write(&src.join("gamedata/configs/a.ltx"), "[a]\n");
+    write(&src.join("gamedata/configs/z.ltx"), "[z]\n");
+    let out = root.join("pkg");
+    let first = import_xray(
+        &src,
+        &out,
+        &ImportOptions {
+            dry_run: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    assert!(first.written);
+    let baseline = snapshot_tree(&out);
+    let neighbor = root.join("neighbor.txt");
+    write(&neighbor, "keep me");
+
+    // Make the second source file unreadable so copying fails mid-way.
+    let blocked = src.join("gamedata/configs/z.ltx");
+    #[cfg(windows)]
+    let _guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&blocked)
+            .unwrap()
+    };
+    #[cfg(unix)]
+    let _guard = {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&blocked).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&blocked, perms).unwrap();
+        if fs::read(&blocked).is_ok() {
+            // Running as root: cannot simulate an unreadable file.
+            let mut perms = fs::metadata(&blocked).unwrap().permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&blocked, perms).unwrap();
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        ()
+    };
+
+    let err = import_xray(
+        &src,
+        &out,
+        &ImportOptions {
+            dry_run: false,
+            force: true,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ImportError::Io { .. }), "{err}");
+    drop(_guard);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&blocked).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&blocked, perms).unwrap();
+    }
+    assert_eq!(
+        snapshot_tree(&out),
+        baseline,
+        "mid-write failure must not corrupt the previous package"
+    );
+    assert_eq!(fs::read_to_string(&neighbor).unwrap(), "keep me");
+    let names = sorted_dir_names(&root);
+    assert!(names.iter().all(|n| !n.contains("gwe-import")), "{names:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn package_hash_reports_read_errors_with_the_path() {
+    let pkg = temp_dir("pkg_hash_io");
+    write(&pkg.join("addon.toml"), &minimal_manifest(""));
+    write(&pkg.join("content/a.txt"), "hello");
+
+    let locked_path = pkg.join("content/a.txt");
+    #[cfg(windows)]
+    let _guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_path)
+            .unwrap()
+    };
+    #[cfg(unix)]
+    let _guard = {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&locked_path).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&locked_path, perms).unwrap();
+        if fs::read(&locked_path).is_ok() {
+            let mut perms = fs::metadata(&locked_path).unwrap().permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&locked_path, perms).unwrap();
+            let _ = fs::remove_dir_all(&pkg);
+            return;
+        }
+        ()
+    };
+
+    let validation = validate_package(&pkg, &ValidateOptions::default());
+    assert!(!validation.is_valid(), "{:?}", validation.diagnostics);
+    assert!(
+        has_code(&validation.diagnostics, codes::CONTENT_HASH_IO),
+        "{:?}",
+        validation.diagnostics
+    );
+    assert_eq!(validation.content_hash, None);
+    let diag = validation
+        .diagnostics
+        .iter()
+        .find(|d| d.code == codes::CONTENT_HASH_IO)
+        .unwrap();
+    assert!(
+        diag.message.contains("a.txt"),
+        "hash error must name the unreadable path: {}",
+        diag.message
+    );
+
+    drop(_guard);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&locked_path).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&locked_path, perms).unwrap();
+    }
+    let after = validate_package(&pkg, &ValidateOptions::default());
+    assert!(after.is_valid(), "{:?}", after.diagnostics);
+    assert!(after.content_hash.is_some());
+    let _ = fs::remove_dir_all(&pkg);
+}
+
+#[test]
+fn integrity_algorithm_supports_sha256_only_and_diagnoses_blake3() {
+    let pkg = temp_dir("pkg_integrity_blake3");
+    write(&pkg.join("content/data.txt"), "hello");
+    let recorded = "b".repeat(64);
+    write(
+        &pkg.join("addon.toml"),
+        &minimal_manifest(&format!(
+            "\n[integrity]\nalgorithm = \"blake3\"\ncontent_hash = \"{recorded}\"\n"
+        )),
+    );
+    let validation = validate_package(&pkg, &ValidateOptions::default());
+    let diag = validation
+        .diagnostics
+        .iter()
+        .find(|d| d.code == codes::INTEGRITY_ALGORITHM)
+        .expect("blake3 must be diagnosed, not silently accepted");
+    assert!(diag.is_warning());
+    assert!(diag.message.contains("blake3"), "{}", diag.message);
+    assert!(diag.message.contains("not verified"), "{}", diag.message);
+    // The recorded blake3 hash is not compared against a SHA-256 digest.
+    assert!(!has_code(&validation.diagnostics, codes::CONTENT_HASH_MISMATCH));
+    let manifest = validation.manifest.as_ref().unwrap();
+    assert_eq!(manifest.integrity.as_ref().unwrap().algorithm, "blake3");
+    // SHA-256 remains verified and reported.
+    let actual = content_hash_dir(&pkg).unwrap();
+    assert_eq!(validation.content_hash.as_deref(), Some(actual.as_str()));
+    write(
+        &pkg.join("addon.toml"),
+        &minimal_manifest(&format!(
+            "\n[integrity]\nalgorithm = \"sha256\"\ncontent_hash = \"{recorded}\"\n"
+        )),
+    );
+    let sha = validate_package(&pkg, &ValidateOptions::default());
+    assert!(has_code(&sha.diagnostics, codes::CONTENT_HASH_MISMATCH));
+    let _ = fs::remove_dir_all(&pkg);
+
+    // A blake3 hash still has to be a plausible hex digest.
+    let bad = minimal_manifest(
+        "\n[integrity]\nalgorithm = \"blake3\"\ncontent_hash = \"short\"\n",
+    );
+    let outcome = parse_manifest(&bad);
+    assert!(outcome.has_code(codes::INTEGRITY_HASH));
+}
+
+#[test]
+fn content_hash_streaming_matches_the_reference_stream() {
+    let pkg = temp_dir("pkg_hash_stream");
+    write(&pkg.join("addon.toml"), &minimal_manifest(""));
+    // Files spanning several streaming buffers and block boundaries.
+    let large: Vec<u8> = (0..(300 * 1024 + 17u32))
+        .map(|i| (i.wrapping_mul(31).wrapping_add(7) & 0xff) as u8)
+        .collect();
+    fs::create_dir_all(pkg.join("content")).unwrap();
+    fs::write(pkg.join("content/large.bin"), &large).unwrap();
+    write(&pkg.join("content/small.txt"), "small");
+
+    let files = collect_content_files(&pkg).unwrap();
+    let mut stream = Vec::new();
+    for (rel, path) in &files {
+        let bytes = fs::read(path).unwrap();
+        stream.extend_from_slice(rel.replace('\\', "/").as_bytes());
+        stream.push(0);
+        stream.extend_from_slice(bytes.len().to_string().as_bytes());
+        stream.push(0);
+        stream.extend_from_slice(sha256_hex(&bytes).as_bytes());
+        stream.push(b'\n');
+    }
+    let expected = sha256_hex(&stream);
+    let actual = content_hash_dir(&pkg).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 64);
+    let _ = fs::remove_dir_all(&pkg);
 }

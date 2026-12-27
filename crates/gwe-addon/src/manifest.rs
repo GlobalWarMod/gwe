@@ -487,9 +487,13 @@ pub struct CatalogSection {
 }
 
 /// `[integrity]` section (content hash + signature placeholder, Q11).
+///
+/// Only `sha256` is implemented by this build (see [`crate::sha256`]);
+/// `blake3` and any other value are diagnosed as unsupported
+/// (`W_INTEGRITY_ALGORITHM`) and their `content_hash` is not verified.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntegritySection {
-    /// Hash algorithm (`sha256`, `blake3`).
+    /// Hash algorithm (`sha256` supported; `blake3` reserved, unsupported).
     pub algorithm: String,
     /// Content hash (empty until `gwe-addon pack` fills it).
     pub content_hash: String,

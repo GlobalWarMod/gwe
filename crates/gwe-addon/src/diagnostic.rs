@@ -154,6 +154,8 @@ pub mod codes {
     pub const CASE_DUPLICATE: &str = "W_CASE_DUPLICATE";
     /// `[integrity] content_hash` does not match the package content.
     pub const CONTENT_HASH_MISMATCH: &str = "E_CONTENT_HASH_MISMATCH";
+    /// Package content cannot be hashed (unreadable file or directory).
+    pub const CONTENT_HASH_IO: &str = "E_CONTENT_HASH_IO";
     /// Duplicate addon id during discovery (first one wins).
     pub const DUPLICATE_ID: &str = "W_DUPLICATE_ID";
     /// Required dependency is not installed.

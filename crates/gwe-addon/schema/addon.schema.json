@@ -216,7 +216,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "algorithm": { "type": "string", "examples": ["sha256", "blake3"], "default": "sha256" },
+        "algorithm": { "type": "string", "examples": ["sha256"], "default": "sha256", "description": "Only sha256 is implemented; blake3 is reserved and diagnosed as unsupported (W_INTEGRITY_ALGORITHM)." },
         "content_hash": { "type": "string" },
         "signature": { "type": "string" },
         "signed_by": { "type": "string" }

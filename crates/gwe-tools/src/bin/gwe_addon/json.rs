@@ -1,8 +1,6 @@
 //! Deterministic JSON serialization helpers for the `gwe-addon` CLI.
 
-use gwe_addon::{
-    Diagnostic, Discovery, ImportReport, LockDiff, LockVerification, Resolution,
-};
+use gwe_addon::{Admission, Diagnostic, ImportReport, LockDiff, LockVerification, Resolution};
 
 pub fn b(value: bool) -> &'static str {
     if value {
@@ -57,11 +55,11 @@ pub fn diagnostics_json(diags: &[Diagnostic]) -> String {
 
 pub fn resolve_json(
     profile_path: &std::path::Path,
-    discovery: &Discovery,
     resolution: &Resolution,
+    admission: &Admission,
     lock_written: Option<&std::path::Path>,
 ) -> String {
-    let ok = !resolution.has_failures();
+    let ok = admission.is_ok();
     let mut json = String::from("{");
     json.push_str(&format!("\"ok\":{}", b(ok)));
     json.push_str(&format!(
@@ -135,26 +133,20 @@ pub fn resolve_json(
         ",\"lock\":{}",
         opt_jstr(lock_written.map(|p| p.display().to_string()).as_deref())
     ));
-    let mut diagnostics = discovery.diagnostics.clone();
-    for candidate in &discovery.candidates {
-        let label = candidate.label().to_string();
-        for diag in &candidate.diagnostics {
-            let mut d = diag.clone();
-            d.path = format!("addon.{label}.{}", d.path);
-            diagnostics.push(d);
-        }
-    }
-    diagnostics.extend(resolution.diagnostics.clone());
     json.push_str(&format!(
         ",\"diagnostics\":{}}}",
-        diagnostics_json(&diagnostics)
+        diagnostics_json(&admission.diagnostics)
     ));
     json
 }
 
-pub fn verification_json(v: &LockVerification) -> String {
+pub fn verification_json(
+    v: &LockVerification,
+    ok: bool,
+    diagnostics: &[Diagnostic],
+) -> String {
     let mut json = String::from("{");
-    json.push_str(&format!("\"ok\":{}", b(v.is_ok())));
+    json.push_str(&format!("\"ok\":{}", b(ok)));
     json.push_str(",\"diffs\":[");
     for (i, diff) in v.diffs.iter().enumerate() {
         if i > 0 {
@@ -162,7 +154,10 @@ pub fn verification_json(v: &LockVerification) -> String {
         }
         json.push_str(&lock_diff_json(diff));
     }
-    json.push_str("]}");
+    json.push_str(&format!(
+        "],\"diagnostics\":{}}}",
+        diagnostics_json(diagnostics)
+    ));
     json
 }
 

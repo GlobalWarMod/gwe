@@ -87,24 +87,35 @@ pub fn validate_package(dir: &Path, options: &ValidateOptions) -> PackageValidat
     };
     out.manifest = Some(manifest.clone());
 
-    if let Ok(hash) = content_hash_dir(dir) {
-        if let Some(integrity) = &manifest.integrity {
-            if !integrity.content_hash.is_empty()
-                && !integrity
-                    .content_hash
-                    .eq_ignore_ascii_case(&hash)
-            {
-                out.diagnostics.push(Diagnostic::error(
-                    codes::CONTENT_HASH_MISMATCH,
-                    "integrity.content_hash",
-                    format!(
-                        "recorded content_hash '{}' does not match package content_hash '{hash}'",
-                        integrity.content_hash
-                    ),
-                ));
+    match content_hash_dir(dir) {
+        Ok(hash) => {
+            if let Some(integrity) = &manifest.integrity {
+                // Only SHA-256 is implemented; other algorithms (e.g. blake3)
+                // are diagnosed by the parser and their hash is not compared
+                // against a different algorithm's digest.
+                if integrity.algorithm == "sha256"
+                    && !integrity.content_hash.is_empty()
+                    && !integrity
+                        .content_hash
+                        .eq_ignore_ascii_case(&hash)
+                {
+                    out.diagnostics.push(Diagnostic::error(
+                        codes::CONTENT_HASH_MISMATCH,
+                        "integrity.content_hash",
+                        format!(
+                            "recorded content_hash '{}' does not match package content_hash '{hash}'",
+                            integrity.content_hash
+                        ),
+                    ));
+                }
             }
+            out.content_hash = Some(hash);
         }
-        out.content_hash = Some(hash);
+        Err(err) => out.diagnostics.push(Diagnostic::error(
+            codes::CONTENT_HASH_IO,
+            "content_hash",
+            format!("cannot compute package content_hash: {err}"),
+        )),
     }
 
     if dir.join("gamedata").is_dir() {

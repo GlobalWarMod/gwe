@@ -19,7 +19,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gwe_registry::AddonId;
 use toml::{Table, Value as Toml};
@@ -29,6 +31,8 @@ use crate::hash::{content_hash_dir, HashError};
 use crate::profile::quote;
 use crate::resolve::Resolution;
 use crate::version::Version;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Schema version written and accepted by this build (`schema = 1`).
 pub const LOCK_SCHEMA: u32 = 1;
@@ -76,6 +80,11 @@ pub enum LockError {
     },
     /// Content hashing failed.
     Hash(HashError),
+    /// Resolution has failed addons; a working lock must not be published.
+    ResolutionFailed {
+        /// Number of addons in the `failed` state.
+        failed: usize,
+    },
     /// Lock syntax/schema error with a diagnostic code.
     Invalid {
         /// Stable code (`E_LOCK_*`).
@@ -94,6 +103,10 @@ impl fmt::Display for LockError {
                 write!(f, "i/o error on '{}': {source}", path.display())
             }
             LockError::Hash(err) => write!(f, "{err}"),
+            LockError::ResolutionFailed { failed } => write!(
+                f,
+                "resolution failed ({failed} failed addon(s)); the lock file is not written"
+            ),
             LockError::Invalid {
                 code,
                 path,
@@ -373,20 +386,14 @@ impl Lock {
         Self::parse_str(&src)
     }
 
-    /// Write the lock file (creates parent directories when needed).
+    /// Write the lock file atomically (creates parent directories when
+    /// needed): the rendered lock is written to a temporary file in the same
+    /// directory, flushed, read back and verified, then renamed over `path`.
+    ///
+    /// Any failure leaves an existing lock file byte-for-byte intact and
+    /// removes the temporary file.
     pub fn write(&self, path: &Path) -> Result<(), LockError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.is_dir() {
-                fs::create_dir_all(parent).map_err(|source| LockError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
-            }
-        }
-        fs::write(path, self.to_toml_string()).map_err(|source| LockError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
+        atomic_write(path, self.to_toml_string().as_bytes())
     }
 
     /// Compare this lock against a freshly resolved set (recomputes content
@@ -461,10 +468,133 @@ fn required_string(entry: &Table, key: &str, base: &str) -> Result<String, LockE
 }
 
 /// Build and write the lock file for a resolution.
+///
+/// Refuses to publish a lock when the resolution has failed addons: the
+/// previous lock file (if any) is left untouched.
 pub fn write_lock(path: &Path, resolution: &Resolution) -> Result<Lock, LockError> {
+    let failed = resolution
+        .addons
+        .iter()
+        .filter(|a| a.state == crate::resolve::AddonState::Failed)
+        .count();
+    if failed > 0 {
+        return Err(LockError::ResolutionFailed { failed });
+    }
     let lock = Lock::from_resolution(resolution)?;
     lock.write(path)?;
     Ok(lock)
+}
+
+/// Write `data` to `path` through a temporary file in the same directory:
+/// create (exclusive) → write → flush + sync → read back and validate as a
+/// lock → rename over the destination. On failure the temporary file is
+/// removed and any existing destination file is untouched.
+fn atomic_write(path: &Path, data: &[u8]) -> Result<(), LockError> {
+    let parent: PathBuf = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    if !parent.is_dir() {
+        fs::create_dir_all(&parent).map_err(|source| LockError::Io {
+            path: parent.clone(),
+            source,
+        })?;
+    }
+    let Some(file_name) = path.file_name() else {
+        return Err(LockError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lock path has no file name",
+            ),
+        });
+    };
+    let mut tmp = PathBuf::new();
+    let mut file = None;
+    for _ in 0..16 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{}.tmp-{}-{}",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            seq
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(handle) => {
+                tmp = candidate;
+                file = Some(handle);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(LockError::Io {
+                    path: candidate,
+                    source,
+                })
+            }
+        }
+    }
+    let Some(file) = file else {
+        return Err(LockError::Io {
+            path: parent,
+            source: std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "cannot allocate a temporary lock file",
+            ),
+        });
+    };
+    let outcome = finish_atomic_write(file, &tmp, path, data);
+    if outcome.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    outcome
+}
+
+fn finish_atomic_write(
+    mut file: fs::File,
+    tmp: &Path,
+    path: &Path,
+    data: &[u8],
+) -> Result<(), LockError> {
+    file.write_all(data).map_err(|source| LockError::Io {
+        path: tmp.to_path_buf(),
+        source,
+    })?;
+    file.flush().map_err(|source| LockError::Io {
+        path: tmp.to_path_buf(),
+        source,
+    })?;
+    file.sync_all().map_err(|source| LockError::Io {
+        path: tmp.to_path_buf(),
+        source,
+    })?;
+    drop(file);
+    let read_back = fs::read(tmp).map_err(|source| LockError::Io {
+        path: tmp.to_path_buf(),
+        source,
+    })?;
+    if read_back != data {
+        return Err(LockError::Io {
+            path: tmp.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "temporary lock read-back does not match written content",
+            ),
+        });
+    }
+    let text = String::from_utf8(read_back).map_err(|err| LockError::Io {
+        path: tmp.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+    })?;
+    Lock::parse_str(&text)?;
+    fs::rename(tmp, path).map_err(|source| LockError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Load a lock file and verify it against a resolution.
