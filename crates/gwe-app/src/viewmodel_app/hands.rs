@@ -594,6 +594,53 @@ mod tests {
             (hands.gait_weight - 0.2).abs() < 1e-5,
             "ADS dampens locomotion"
         );
+
+        use crate::weapon_app::VisualReload;
+        let mut visual = WeaponVisualFrame {
+            tick: 20,
+            fraction: 0.25,
+            tick_seconds: 1.0 / 60.0,
+            epoch: 0,
+            shot_tick: Some(20),
+            reload: None,
+        };
+        let shot = hands
+            .select_action(Some(visual), 1.0)
+            .expect("aimed shot clip");
+        assert!(shot.action == Action::AimShot);
+        assert!(hands.select_action(Some(visual), 0.0) == Some(shot));
+        visual.epoch += 1;
+        assert!(hands.select_action(Some(visual), 0.0).unwrap().action == Action::Shot);
+        visual.tick = 70;
+        assert!(hands.select_action(Some(visual), 1.0).is_none());
+        visual.shot_tick = None;
+        visual.tick = 80;
+        visual.reload = Some(VisualReload {
+            started: 20,
+            ends: 140,
+            empty: true,
+        });
+        let reload = hands
+            .select_action(Some(visual), 0.0)
+            .expect("empty reload clip");
+        assert!(reload.action == Action::ReloadEmpty);
+        let duration = hands.actions[Action::ReloadEmpty as usize]
+            .as_ref()
+            .unwrap()
+            .duration;
+        assert!((reload.time / duration - 60.25 / 120.0).abs() < 1e-5);
+        hands
+            .apply_frame(0.0, GripMovement::default(), 0.0, Some(visual))
+            .unwrap();
+        assert!(
+            (weapon * hands.item_to_hands * hands.model.global_bone(hands.anchor) * item)
+                .abs_diff_eq(weapon, 1e-5)
+        );
+        assert!(hands.last_action == Some(reload));
+        visual.tick = 140;
+        assert!(hands.select_action(Some(visual), 0.0).is_none());
+        visual.reload = None;
+        assert!(hands.select_action(Some(visual), 0.0).is_none());
     }
 
     #[test]
