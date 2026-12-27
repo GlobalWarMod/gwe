@@ -4262,6 +4262,10 @@ fn run_windowed(
                         println!("{line}");
                         log::info!("{line}");
                     }
+                    if let Some(line) = st.stats_sampler.statistics_line() {
+                        println!("{line}");
+                        log::info!("{line}");
+                    }
                     if let Some(marks) = st.renderer.gpu_marks_report() {
                         let line = marks.line();
                         println!("{line}");
@@ -6191,6 +6195,12 @@ fn run_windowed(
                             presented_draws = report.draw_calls;
                             presented_sim_ratio = sample.sim_ratio;
                             drop(stats_zone);
+                            if let Some(start) = present_return {
+                                st.stats_sampler.record_statistics_ms(
+                                    attempt_no,
+                                    start.elapsed().as_secs_f64() * 1000.0,
+                                );
+                            }
                             gwe_profiler::frame_mark!();
                             if cfg.frames > 0 && st.frames_done >= cfg.frames {
                                 // Exit right after present: complete the

@@ -28,6 +28,7 @@
 //! and peaks sampled at different moments are never summed.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use gwe_render::{FrameReport, Renderer};
@@ -173,6 +174,8 @@ pub fn shared_summary() -> SharedStatsSummary {
 #[derive(Debug, Default)]
 pub struct StatsSampler {
     os: OsStats,
+    /// Successful presents only, keyed by attempt, including periodic spikes.
+    timings: VecDeque<(u64, f64)>,
     unfocused: bool,
     ui_memory: Option<(f64, AppMemorySnapshot)>,
     window_start: Option<f64>,
@@ -185,6 +188,38 @@ pub struct StatsSampler {
 }
 
 impl StatsSampler {
+    const TIMING_CAPACITY: usize = 4096;
+
+    /// Windowed MT1 probe. Called after the statistics zone, before
+    /// frame_mark / flush, only when collecting metrics.
+    pub fn record_statistics_ms(&mut self, attempt: u64, ms: f64) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        if self.timings.is_empty() {
+            self.timings.reserve(Self::TIMING_CAPACITY);
+        }
+        if self.timings.len() == Self::TIMING_CAPACITY {
+            self.timings.pop_front();
+        }
+        self.timings.push_back((attempt, ms));
+    }
+
+    /// Sort only on exit. Exact nearest ranks over the last bounded window.
+    pub fn statistics_line(&self) -> Option<String> {
+        let first = self.timings.front()?.0;
+        let last = self.timings.back()?.0;
+        let mut rows: Vec<_> = self.timings.iter().copied().collect();
+        rows.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        let n = rows.len();
+        let rank = |p: usize| rows[(n * p).div_ceil(100) - 1].1;
+        let (worst, max) = rows[n - 1];
+        Some(format!(
+            "frame/statistics: {n} samples attempts {first}..{last} | ms p50 {:.4} p95 {:.4} p99 {:.4} max {max:.4} (attempt {worst})",
+            rank(50), rank(95), rank(99)
+        ))
+    }
+
     /// Fresh sampler.
     pub fn new() -> Self {
         Self::default()
@@ -670,6 +705,29 @@ mod tests {
             block_count: blocks,
             budget_bytes: budget,
         }
+    }
+
+    #[test]
+    fn statistics_tail_includes_periodic_spikes_and_evicts_old_samples() {
+        for period in [2, 3, 16] {
+            let mut s = StatsSampler::new();
+            s.record_statistics_ms(1, f64::NAN);
+            assert!(s.statistics_line().is_none());
+            s.record_statistics_ms(2, 999.0);
+            for i in 1..=4096 {
+                let ms = if i % period == 0 { 4.0 } else { 0.1 };
+                s.record_statistics_ms(i + 2, ms);
+            }
+            let line = s.statistics_line().unwrap();
+            assert!(line.contains("4096 samples attempts 3..4098"), "{line}");
+            assert!(line.contains("p95 4.0000 p99 4.0000 max 4.0000"), "{line}");
+        }
+        let mut s = StatsSampler::new();
+        for i in 1..=100 {
+            s.record_statistics_ms(i * 2, i as f64);
+        }
+        let line = s.statistics_line().unwrap();
+        assert!(line.contains("p95 95.0000 p99 99.0000 max 100.0000 (attempt 200)"), "{line}");
     }
 
     #[test]
