@@ -390,6 +390,24 @@ impl SimRuntime {
                 ph.world_step_ms,
                 ph.commit_ms
             ),
+            {
+                let d = self.sim.avg_phase_detail();
+                format!(
+                    "sim tick detail (ms/tick): combat_sensors {:.3} combat_fire {:.3} shots {:.3} orders {:.3} workload {:.3} contacts {:.3} (collect {:.3} resolve {:.3} apply {:.3}) publish {:.3} residual {:.3} | tick wall {:.3}",
+                    d.combat_sensors_ms,
+                    d.combat_fire_ms,
+                    d.shots_ms,
+                    d.orders_ms,
+                    d.workload_ms,
+                    d.contacts_ms,
+                    d.contacts_collect_ms,
+                    d.contacts_resolve_ms,
+                    d.contacts_apply_ms,
+                    d.publish_ms,
+                    d.residual_ms,
+                    d.tick_ms
+                )
+            },
         ]
     }
 }
