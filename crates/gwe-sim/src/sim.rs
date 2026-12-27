@@ -10807,9 +10807,6 @@ return mod
         None
     }
 
-    /// Plan 58 D1: 300 identical `move_to` commands keep one start, the path
-    /// and the queue; a speed-only update keeps the route; `set_goal("patrol")`
-    /// keeps `dest_node`/path; no false arrival is reported.
     #[test]
     fn crowd_order_scan_handles_partial_chunks_and_reuse() {
         if !level_available() {
@@ -10834,8 +10831,32 @@ return mod
         }
         sim.arbitrate_orders(3, &mut counters);
         assert!(!sim.order_chunks.iter().any(|&v| v));
+
+        // A pending goal alone must reactivate a previously empty chunk.
+        // Leave the goal queued until the critical action releases the slot.
+        let i = CROWD_CHUNK * 2;
+        sim.agents[i].pending_goal = Some(npc::GOAL_PATROL);
+        let brain = sim.brains.brain_mut(i).unwrap();
+        brain.goal = None;
+        brain.ws.set_fact(npc::F_LOW_HP);
+        sim.arbitrate_orders(4, &mut counters);
+        assert_eq!(sim.agents[i].pending_goal, Some(npc::GOAL_PATROL));
+        assert_eq!(sim.brains.brain(i).unwrap().goal, None);
+        if crowd_parallel(sim.agent_count()) {
+            assert_eq!(sim.order_chunks.iter().filter(|&&v| v).count(), 1);
+            assert!(sim.order_chunks[i / CROWD_CHUNK]);
+        }
+        sim.brains.brain_mut(i).unwrap().ws.clear_fact(npc::F_LOW_HP);
+        sim.arbitrate_orders(5, &mut counters);
+        assert!(sim.agents[i].pending_goal.is_none());
+        assert_eq!(sim.brains.brain(i).unwrap().goal, Some(npc::GOAL_PATROL));
+        sim.arbitrate_orders(6, &mut counters);
+        assert!(!sim.order_chunks.iter().any(|&v| v));
     }
 
+    /// Plan 58 D1: 300 identical `move_to` commands keep one start, the path
+    /// and the queue; a speed-only update keeps the route; `set_goal("patrol")`
+    /// keeps `dest_node`/path; no false arrival is reported.
     #[test]
     fn review58_d1_repeated_orders_keep_one_route() {
         if !level_available() {
