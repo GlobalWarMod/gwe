@@ -3661,10 +3661,11 @@ fn run_headless(
                 &cvars,
                 published,
                 sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
+                sim_view.is_some(),
                 npcs.as_ref(),
                 player.as_ref(),
                 camera_pos,
-                t * 1000.0,
+                frames_done as f32 * fixed_dt * 1000.0,
             );
         }
         // 3b) per-view world culling (frustum + far distance).
@@ -6328,6 +6329,7 @@ fn run_windowed(
                             sim,
                             npcs,
                             player,
+                            sim_view,
                             ..
                         } = st;
                         let camera_pos = renderer
@@ -6337,26 +6339,23 @@ fn run_windowed(
                             .unwrap_or(glam::Vec3::ZERO);
                         if st.threaded {
                             owner_input.camera = camera_pos;
-                            owner_input.time_ms = t * 1000.;
-                            owner_input.cuts = cutaway_app::options_from_cvars(&cvars_app::lock(&cvars_for_handler));
-                        }
-                        if let Some(owner) = &st.owner {
-                            if let Some(cuts) = &owner.frame.cuts {
-                                cutaway.present(cuts, renderer);
-                            } else if !owner_input.cuts.settings.enabled {
-                                cutaway.frame(renderer, &cvars_for_handler, frame_world.as_deref(), None,
-                                    npcs.as_ref(), None, camera_pos, t * 1000.);
-                            }
+                            owner_input.time_ms = st.start.elapsed().as_secs_f32() * 1000.0;
+                            owner_input.cuts = cutaway_app::options_from_cvars(&cvars_app::lock(&cvars_for_handler))
+                                .with_sim_models(true, sim_view.is_some());
+                            owner_input.cut_revision = cutaway.request_revision(owner_input.cuts);
+                            let cuts = st.owner.as_ref().and_then(|owner| owner.frame.cuts.as_ref());
+                            cutaway.present(cuts, owner_input.cuts, renderer);
                         } else {
                             cutaway.frame(
                                 renderer,
                                 &cvars_for_handler,
                                 frame_world.as_deref(),
                                 sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
+                                sim_view.is_some(),
                                 npcs.as_ref(),
                                 player.as_ref(),
                                 camera_pos,
-                                t * 1000.0,
+                                st.start.elapsed().as_secs_f32() * 1000.0,
                             );
                         }
                     }

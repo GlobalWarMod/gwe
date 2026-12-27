@@ -29,6 +29,7 @@ pub(super) struct Input {
     pub muzzle: Option<[f32; 3]>,
     pub ray: Option<(Vec3, Vec3)>,
     pub cuts: cutaway_app::CutawayOptions,
+    pub cut_revision: u64,
     pub time_ms: f32,
     yaw_pitch: Option<(f32, f32)>,
 }
@@ -383,7 +384,10 @@ impl World {
                 // The time between render frames is independent of the owner
                 // clock. Show the committed pose instead of an old fractional pose.
                 let version = self.views.publish_world(&self.rt.sim, 1.);
-                let cuts = if input.cuts.settings.enabled {
+                let active = self.cutaway.requested(input.cuts);
+                // Clear the previous recast when the effect becomes inactive.
+                if active || self.cutaway.stats().enabled {
+                    self.cutaway.apply_request_revision(input.cut_revision);
                     self.cutaway.compute(
                         input.cuts,
                         Some(version),
@@ -393,10 +397,8 @@ impl World {
                         input.camera,
                         input.time_ms,
                     );
-                    Some(self.cutaway.result())
-                } else {
-                    None
-                };
+                }
+                let cuts = active.then(|| self.cutaway.result());
                 let laser = input
                     .ray
                     .zip(self.laser.as_ref())

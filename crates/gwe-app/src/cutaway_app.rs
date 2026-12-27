@@ -135,6 +135,21 @@ pub struct CutawayOptions {
     pub all_npcs: bool,
 }
 
+impl CutawayOptions {
+    /// Whether a cut can affect the rendered image.
+    /// Automatic targets need a presentation path for simulated actors.
+    pub(crate) fn with_sim_models(mut self, has_sim: bool, has_sim_models: bool) -> Self {
+        self.all_npcs &= !has_sim || has_sim_models;
+        self
+    }
+
+    fn active(self) -> bool {
+        self.settings.active()
+            && self.settings.max_targets > 0
+            && (self.settings.mode == CutawayMode::Hide || self.settings.alpha > 0.0)
+    }
+}
+
 impl Default for CutawayOptions {
     fn default() -> Self {
         Self {
@@ -343,6 +358,7 @@ pub struct CutawayStats {
 
 /// A bounded result of world queries, with no reference back to physics.
 pub(crate) struct CutFrame {
+    revision: u64,
     points: Vec<CutPoint>,
     options: CutawayOptions,
     stats: CutawayStats,
@@ -362,6 +378,9 @@ pub struct CutawayApp {
     options: CutawayOptions,
     last_key: Option<RecastKey>,
     last_recast_ms: Option<f32>,
+    last_camera: Option<Vec3>,
+    last_epoch: Option<u64>,
+    revision: u64,
     stats: CutawayStats,
     enabled_logged: bool,
     reported_points: u32,
@@ -380,6 +399,9 @@ impl CutawayApp {
             options: CutawayOptions::default(),
             last_key: None,
             last_recast_ms: None,
+            last_camera: None,
+            last_epoch: None,
+            revision: 0,
             stats: CutawayStats::default(),
             enabled_logged: false,
             reported_points: 0,
@@ -402,17 +424,23 @@ impl CutawayApp {
         cvars: &SharedCVars,
         sim: Option<&WorldView>,
         sim_physics: Option<&dyn PhysicsWorld>,
+        has_sim_models: bool,
         npcs: Option<&NpcSystem>,
         player: Option<&PlayerSystem>,
         camera_pos: Vec3,
         time_ms: f32,
     ) {
         let _z = gwe_profiler::zone!("cutaway/frame");
-        let options = options_from_cvars(&cvars_app::lock(cvars));
+        let options = options_from_cvars(&cvars_app::lock(cvars))
+            .with_sim_models(sim.is_some(), has_sim_models);
         let world = sim_physics.or_else(|| player?.physics_world(None).map(|w| w as &dyn PhysicsWorld));
         let feet = player.map(|p| p.controller.player.position);
         self.compute(options, sim, world, npcs, feet, camera_pos, time_ms);
         self.upload(renderer);
+    }
+
+    pub(crate) fn requested(&self, options: CutawayOptions) -> bool {
+        options.active() && (!self.entities.is_empty() || options.all_npcs)
     }
 
     pub(crate) fn for_owner(&self) -> Self {
@@ -420,16 +448,51 @@ impl CutawayApp {
     }
 
     pub(crate) fn result(&self) -> CutFrame {
-        CutFrame { points: self.points.clone(), options: self.options, stats: self.stats }
+        CutFrame {
+            revision: self.revision,
+            points: self.points.clone(),
+            options: self.options,
+            stats: self.stats,
+        }
     }
 
-    pub(crate) fn present(&mut self, frame: &CutFrame, renderer: &mut Renderer) {
-        self.last_key = None;
-        self.last_recast_ms = None;
-        self.points.clone_from(&frame.points);
-        self.stats = frame.stats;
-        self.options = frame.options;
+    pub(crate) fn request_revision(&self, options: CutawayOptions) -> u64 {
+        self.revision + u64::from(self.options != options)
+    }
+
+    pub(crate) fn apply_request_revision(&mut self, revision: u64) {
+        if self.revision != revision {
+            self.last_key = None;
+            self.last_recast_ms = None;
+            self.revision = revision;
+        }
+    }
+
+    pub(crate) fn present(
+        &mut self,
+        frame: Option<&CutFrame>,
+        options: CutawayOptions,
+        renderer: &mut Renderer,
+    ) {
+        self.update_presentation(frame, options);
         self.upload(renderer);
+    }
+
+    fn update_presentation(&mut self, frame: Option<&CutFrame>, options: CutawayOptions) {
+        self.apply_request_revision(self.request_revision(options));
+        self.options = options;
+        if let Some(frame) = frame {
+            self.stats = frame.stats;
+        }
+        let active = self.requested(options);
+        if let Some(frame) = frame.filter(|frame| active && frame.revision == self.revision && frame.options == options) {
+            self.points.clone_from(&frame.points);
+        } else {
+            self.points.clear();
+            self.stats.targets = 0;
+        }
+        self.stats.enabled = active;
+        self.stats.points = self.points.len() as u32;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -445,22 +508,29 @@ impl CutawayApp {
     ) {
         self.options = options;
         let settings = options.settings;
-        self.stats.enabled = settings.enabled;
+        self.stats.enabled = self.requested(options) && sim_physics.is_some();
         // Targets are immutable frame data. Ray casts still run on the world owner.
         let world = sim_physics;
-        if settings.enabled {
+        if self.stats.enabled {
             self.gather_explicit(&options, sim, npcs, feet);
             let key = RecastKey::new(&settings, options.all_npcs);
-            let key_changed = self.last_key != Some(key);
+            let epoch = sim.map(|view| view.header().epoch);
+            let key_changed = self.last_key != Some(key) || self.last_epoch != epoch;
+            let camera_moved = settings.casts.uses_camera()
+                && self.last_camera.is_none_or(|last| {
+                    last.distance_squared(camera_pos) > TARGET_MOVE_EPS * TARGET_MOVE_EPS
+                });
             let moved = targets_moved(&self.last_feet, &self.feet, TARGET_MOVE_EPS);
             if recast_due(
                 self.last_recast_ms,
                 time_ms,
                 settings.recast_ms,
                 key_changed,
-                moved,
+                moved || camera_moved,
             ) {
                 self.recast(world, options, sim, npcs, camera_pos, time_ms);
+                self.last_epoch = epoch;
+                self.last_camera = Some(camera_pos);
             }
         } else if self.last_key.is_some()
             || self.last_recast_ms.is_some()
@@ -504,7 +574,9 @@ impl CutawayApp {
                     npcs.and_then(|sys| sys.actor_positions().nth(index as usize))
                 }
                 CutawayEntity::Agent(index) => sim
-                    .and_then(|view| view.agent(index as usize)?.ecs_center)
+                    .and_then(|view| view.agent(index as usize))
+                    .filter(|agent| agent.alive)
+                    .and_then(|agent| agent.ecs_center)
                     .map(sim_agent_feet),
                 CutawayEntity::Index(_) => None,
             };
@@ -539,7 +611,7 @@ impl CutawayApp {
         let mut best: [(f32, Vec3); MAX_TARGETS] = [(f32::INFINITY, Vec3::ZERO); MAX_TARGETS];
         let mut count = 0usize;
         if let Some(view) = sim {
-            for center in view.agents().iter().filter_map(|agent| agent.ecs_center) {
+            for center in view.agents().iter().filter(|agent| agent.alive).filter_map(|agent| agent.ecs_center) {
                 consider_live(
                     &mut best,
                     &mut count,
@@ -561,6 +633,7 @@ impl CutawayApp {
                 );
             }
         }
+        best[..count].sort_by(|(a, _), (b, _)| a.total_cmp(b));
         for (_, p) in &best[..count] {
             self.feet.push(*p);
         }
@@ -640,13 +713,11 @@ impl CutawayApp {
 
     /// Pushes settings / points to the renderer only when they changed.
     fn upload(&mut self, renderer: &mut Renderer) {
-        let mut effective = self.options.settings;
-        if !effective.enabled {
-            effective = CutawaySettings {
-                enabled: false,
-                ..effective
-            };
-        }
+        let effective = if self.stats.enabled {
+            self.options.settings
+        } else {
+            CutawaySettings::default()
+        };
         if self.uploaded_settings != Some(effective) {
             renderer.set_cutaway_settings(effective);
             self.uploaded_settings = Some(effective);
@@ -892,6 +963,54 @@ mod tests {
         cast_target_cuts(&world, feet, camera, &s, &mut out, 2);
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].center, Vec3::new(2.0, 3.0, 0.0));
+    }
+
+    #[test]
+    fn invisible_cuts_do_not_schedule_queries() {
+        let options = CutawayOptions {
+            settings: CutawaySettings { alpha: 0.0, ..settings_enabled(CutawayCasts::Both) },
+            all_npcs: true,
+        };
+        assert!(!options.active());
+        let mut hide = options;
+        hide.settings.mode = CutawayMode::Hide;
+        assert!(hide.active());
+        hide.settings.max_targets = 0;
+        assert!(!hide.active());
+        hide.settings.max_targets = 8;
+        hide.settings.max_points = 0;
+        assert!(!hide.active());
+
+        assert!(!options.with_sim_models(true, false).all_npcs);
+        assert!(options.with_sim_models(true, true).all_npcs);
+        assert!(options.with_sim_models(false, false).all_npcs);
+    }
+
+    #[test]
+    fn delayed_owner_frame_cannot_restore_cuts_after_toggle() {
+        let options = CutawayOptions {
+            settings: settings_enabled(CutawayCasts::Both),
+            all_npcs: true,
+        };
+        let mut app = CutawayApp::new(vec![]);
+        app.update_presentation(None, options);
+        let mut frame = CutFrame {
+            revision: app.revision,
+            points: vec![CutPoint::new(Vec3::Y, 1.5)],
+            options,
+            stats: CutawayStats::default(),
+        };
+        app.update_presentation(Some(&frame), options);
+        assert_eq!(app.points.len(), 1);
+
+        app.update_presentation(Some(&frame), CutawayOptions::default());
+        assert!(app.points.is_empty());
+        app.update_presentation(Some(&frame), options);
+        assert!(app.points.is_empty());
+
+        frame.revision = app.revision;
+        app.update_presentation(Some(&frame), options);
+        assert_eq!(app.points.len(), 1);
     }
 
     #[test]
