@@ -8,7 +8,7 @@
 //!
 //! Covered configs: `configs/creatures/actor.ltx`,
 //! `configs/misc/outfit/*.ltx`, `configs/mp/mp_actor.ltx`,
-//! `configs/defines.ltx` (`[hud_base]`) and `configs/weapons/**/*.ltx`.
+//! `configs/defines.ltx` (`[hud_base]`), `configs/weapons/**/*.ltx` and detector configs.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -34,6 +34,7 @@ pub const DEFINES_CONFIG: &str = "configs/defines.ltx";
 pub const OUTFIT_CONFIG_DIR: &str = "configs/misc/outfit";
 /// Weapon config directory (weapons, HUD sections, addons).
 pub const WEAPON_CONFIG_DIR: &str = "configs/weapons";
+const DETECTOR_CONFIG_DIR: &str = "configs/misc/items/detectors";
 /// Weapon files never parsed by the HUD parser (includes / sounds / upgrades).
 pub const SKIP_FILES: &[&str] = &[
     "weapons.ltx",
@@ -150,7 +151,7 @@ impl ParsedHud {
             outfit.sort();
             paths.extend(outfit);
         }
-        let mut dirs: Vec<String> = vec![WEAPON_CONFIG_DIR.to_owned()];
+        let mut dirs = [WEAPON_CONFIG_DIR, DETECTOR_CONFIG_DIR].map(str::to_owned).to_vec();
         let mut weapons: Vec<String> = Vec::new();
         while let Some(dir) = dirs.pop() {
             let Ok(entries) = assets.list_dir(&dir) else {

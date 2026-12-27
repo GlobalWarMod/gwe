@@ -3858,13 +3858,23 @@ fn run_headless(
                 viewmodel_app::GripMovement::default,
                 |player| viewmodel_app::GripMovement::from_player(player, pl_input.sprint),
             );
-            vm.update_hands(&mut renderer, movement, fixed_dt, weapon.as_ref().map(weapon_app::WeaponApp::visual_frame));
+            vm.update_hands(
+                &mut renderer,
+                movement,
+                fixed_dt,
+                weapon.as_ref().map(weapon_app::WeaponApp::visual_frame),
+                offhand.as_ref().is_some_and(|item| item.is_visible()),
+            );
         }
         // Left hand / offhand HUD layer (plan 48, wave 2C-2): a second
         // independent model at the camera, after the right viewmodel/laser
         // and before `renderer.frame`; `None` (flags absent) = no HUD calls.
         if let Some(oh) = offhand.as_mut() {
-            oh.update(&mut renderer);
+            let placement = viewmodel.as_ref().map_or(
+                viewmodel_app::OffhandPlacement::Independent,
+                viewmodel_app::ViewModelApp::offhand_placement,
+            );
+            oh.update(&mut renderer, placement);
         }
         // First-person body rig (plan 48, wave 2C): the legs of the worn suit
         // at the player's feet, after the camera/player are final and before
@@ -6675,14 +6685,24 @@ fn run_windowed(
                             .unwrap_or_default();
                         let visual = st.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame)
                             .or_else(|| st.owner.as_ref().and_then(|owner| owner.frame.weapon_visual));
-                        vm.update_hands(&mut st.renderer, movement, if paused { 0.0 } else { dt }, visual);
+                        vm.update_hands(
+                            &mut st.renderer,
+                            movement,
+                            if paused { 0.0 } else { dt },
+                            visual,
+                            st.offhand.as_ref().is_some_and(|item| item.is_visible()),
+                        );
                     }
                     // Left hand / offhand HUD layer (plan 48, wave 2C-2): a
                     // second independent model at the camera, after the right
                     // viewmodel/laser and before `renderer.frame`. Disabled
                     // (flags absent) = `None`, no HUD API calls at all.
                     if let Some(oh) = st.offhand.as_mut() {
-                        oh.update(&mut st.renderer);
+                        let placement = st.viewmodel.as_ref().map_or(
+                            viewmodel_app::OffhandPlacement::Independent,
+                            viewmodel_app::ViewModelApp::offhand_placement,
+                        );
+                        oh.update(&mut st.renderer, placement);
                     }
                     // First-person body rig (plan 48, wave 2C): the legs of the
                     // worn suit at the player's feet, after the camera/player
@@ -7704,9 +7724,17 @@ fn main() {
         .and_then(|profiles| profiles.right.as_ref())
         .is_some_and(|profile| profile.has_measures());
     let left_profile = hud_profiles.as_ref().and_then(|p| p.left.clone());
-    let grip = hud_profiles
-        .and_then(|profiles| profiles.grip)
-        .filter(|_| left_model.is_none());
+    let (grip, left_grip) = hud_profiles.map_or((None, None), |profiles| {
+        let left = profiles.left_grip.filter(|left| {
+            left_model.as_deref().is_some_and(|model| model.eq_ignore_ascii_case(&left.weapon_visual))
+                && profiles.grip.as_ref().is_some_and(|right| {
+                    right.anchor != left.anchor
+                        && right.hands_visual.eq_ignore_ascii_case(&left.hands_visual)
+                })
+        });
+        let right = profiles.grip.filter(|_| left_model.is_none() || left.is_some());
+        (right, left)
+    });
     // HUD weapon viewmodel (`--viewmodel` or the `--hud-item` visual, plan 48
     // wave 2B / 2C-2): the model is decoded once on the CPU here and uploaded
     // to `HudLayer::Weapon` when the renderer exists (`attach_viewmodel` in
@@ -7797,6 +7825,9 @@ fn main() {
             None
         }
     };
+    if let (Some(vm), Some(left), Some(_)) = (viewmodel.as_mut(), left_grip.as_ref(), offhand.as_ref()) {
+        vm.configure_left_grip(&cfg.root, left);
+    }
     if let Some(oh) = offhand.as_ref() {
         for line in oh.report_lines() {
             println!("  {line}");
