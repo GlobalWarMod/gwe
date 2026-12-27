@@ -1821,9 +1821,10 @@ fn parse_args_from<I: Iterator<Item = String>>(
         && cfg.viewmodel_left.is_none()
         && cfg.hud_item.is_none()
         && cfg.hud_item_left.is_none()
+        && cfg.weapon.is_none()
     {
         return Err(
-            "--hud-suit requires --viewmodel, --viewmodel-left, --hud-item or --hud-item-left"
+            "--hud-suit requires --weapon, --viewmodel, --viewmodel-left, --hud-item or --hud-item-left"
                 .to_string(),
         );
     }
@@ -7590,13 +7591,26 @@ fn main() {
     // auto-attached from `[actor] player_hud_section` (`actor_hud` in the
     // stock configs), resolved through the same `HudSlotRegistry` path as
     // `--hud-suit <section>` and reported with an explicit `viewmodel:` line.
-    // Without HUD flags and without `--viewmodel` nothing is parsed and both
-    // rigs keep the built-in constants (zero cost).
+    // An active weapon supplies the right item when no right model or HUD
+    // item was requested. The actor config supplies the default suit.
+    // An empty slot does not load a separate hands mesh.
+    let hud_root = std::path::Path::new(&cfg.root);
+    let automatic_weapon = weapon.is_some() && cfg.viewmodel.is_none() && cfg.hud_item.is_none();
+    let right_hud_item = if automatic_weapon {
+        cfg.weapon.as_deref()
+    } else {
+        cfg.hud_item.as_deref()
+    };
+    let actor_suit = if automatic_weapon && cfg.hud_suit.is_none() {
+        viewmodel_app::actor_hud_section(hud_root)
+    } else {
+        None
+    };
     let hud_selection = viewmodel_app::resolve_hud_selection(
-        std::path::Path::new(&cfg.root),
+        hud_root,
         cfg.viewmodel.as_deref(),
-        cfg.hud_suit.as_deref(),
-        cfg.hud_item.as_deref(),
+        cfg.hud_suit.as_deref().or(actor_suit.as_deref()),
+        right_hud_item,
         cfg.hud_item_left.as_deref(),
     );
     if let Some(line) = hud_selection.auto_log.as_deref() {
@@ -7606,12 +7620,13 @@ fn main() {
     let hud_profiles: Option<viewmodel_app::HudProfiles> = if hud_selection.enabled {
         let request = viewmodel_app::HudProfileRequest {
             suit: hud_selection.suit.as_deref(),
-            right_item: cfg.hud_item.as_deref(),
+            right_item: right_hud_item,
             left_item: cfg.hud_item_left.as_deref(),
         };
-        let profiles = viewmodel_app::HudProfiles::from_configs(
-            std::path::Path::new(&cfg.root),
+        let profiles = viewmodel_app::HudProfiles::from_configs_with_screen_mode(
+            hud_root,
             &request,
+            viewmodel_app::widescreen_hud(cfg.width, cfg.height),
         );
         for line in &profiles.report {
             println!("  {line}");
@@ -7626,12 +7641,18 @@ fn main() {
     let right_model = cfg
         .viewmodel
         .clone()
-        .or_else(|| hud_profiles.as_ref().and_then(|p| p.right_visual().map(str::to_string)))
+        .or_else(|| {
+            right_hud_item?;
+            hud_profiles.as_ref()?.right_visual().map(str::to_owned)
+        })
         .or_else(|| weapon.as_ref().and_then(|w| w.viewmodel_model().map(str::to_owned)));
     let left_model = cfg
         .viewmodel_left
         .clone()
-        .or_else(|| hud_profiles.as_ref().and_then(|p| p.left_visual().map(str::to_string)));
+        .or_else(|| {
+            cfg.hud_item_left.as_ref()?;
+            hud_profiles.as_ref()?.left_visual().map(str::to_owned)
+        });
     let right_rig_local = hud_profiles
         .as_ref()
         .map(|p| p.rig_local(gwe_items::hud::HudSlot::Right));
@@ -7658,12 +7679,19 @@ fn main() {
     } else {
         None
     };
-    let mut viewmodel: Option<viewmodel_app::ViewModelApp> = match viewmodel_app::ViewModelApp::from_cli_with_laser(
-        &cfg.root,
-        right_model.as_deref(),
-        cfg.viewmodel_aim,
-        laser_config,
-    ) {
+    let load_right = |model| viewmodel_app::ViewModelApp::from_cli_with_laser(
+        &cfg.root, model, cfg.viewmodel_aim, laser_config.clone(),
+    );
+    let right = load_right(right_model.as_deref()).or_else(|error| {
+        let fallback = weapon.as_ref().and_then(|w| w.viewmodel_model());
+        if automatic_weapon && fallback.is_some() && fallback != right_model.as_deref() {
+            log::warn!("viewmodel: {error}; trying the weapon's fallback visual");
+            load_right(fallback)
+        } else {
+            Err(error)
+        }
+    });
+    let mut viewmodel: Option<viewmodel_app::ViewModelApp> = match right {
         Ok(v) => v,
         Err(e) => {
             log::warn!("viewmodel disabled: {e}");
@@ -8657,6 +8685,7 @@ mod tests {
         assert!(parse(&["--hud-item", "wpn bad"]).is_err());
         assert!(parse(&["--hud-item-left"]).is_err());
         assert!(parse(&["--hud-item-left", "wpn\\bad"]).is_err());
+        assert!(parse(&["--weapon", "wpn_ak74_n", "--hud-suit", "actor_hud_05"]).is_ok());
         let err = parse(&["--hud-suit", "actor_hud_05"]).unwrap_err();
         assert!(err.contains("--hud-suit requires"), "{err}");
         // The existing aim / laser requirements keep their message when no

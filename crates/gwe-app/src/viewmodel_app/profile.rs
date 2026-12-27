@@ -54,7 +54,7 @@ use std::panic::AssertUnwindSafe;
 
 use glam::{Mat4, Vec3};
 use gwe_items::hud::{
-    HudAnchor, HudCounts, HudHandState, HudMeasures, HudOffset, HudRegistries, HudRigState, HudSlot,
+    HudAnchor, HudCounts, HudHandState, HudMeasures, HudOffset, HudRegistries, HudRigState, HudSlot, ParsedHud,
 };
 use gwe_viewmodel::hpb_to_quat;
 
@@ -210,16 +210,33 @@ pub struct HudProfiles {
     pub report: Vec<String>,
 }
 
+/// X-Ray selects widescreen measures above 4:3 with a small tolerance.
+pub(crate) fn widescreen_hud(width: u32, height: u32) -> bool {
+    width as f32 / height.max(1) as f32 > 4.0 / 3.0 + 0.01
+}
+
 impl HudProfiles {
     /// Parses the HUD configs under `root` (`<game>` with `gamedata/` or the
     /// `gamedata/` directory itself) and resolves both hand slots. Never
     /// fails: a missing root yields empty registries, a parser panic is caught
     /// and logged, and unresolved sections fall back to the default hands
     /// profile (`actor_hud`) and then to the built-in rig constants.
+    #[cfg(test)]
     pub fn from_configs(root: &Path, req: &HudProfileRequest<'_>) -> Self {
-        let mut report = Vec::new();
+        Self::from_configs_with_screen_mode(root, req, true)
+    }
+
+    pub(crate) fn from_configs_with_screen_mode(
+        root: &Path,
+        req: &HudProfileRequest<'_>,
+        widescreen: bool,
+    ) -> Self {
+        let mut report = vec![format!(
+            "hud profile format: {}",
+            if widescreen { "widescreen" } else { "standard" },
+        )];
         let parsed = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            HudRegistries::from_configs(root)
+            HudRegistries::from_parsed(&ParsedHud::load_with_screen_mode(root, widescreen))
         }));
         let regs = match parsed {
             Ok(regs) => regs,
@@ -399,6 +416,8 @@ fn resolve_slot(
         return Some(profile);
     };
     profile.item_section = Some(section.to_ascii_lowercase());
+    // An unresolved item has no item visual.
+    profile.visual = None;
     // Weapon / item section -> rig (with the hands anchors merged in), else a
     // HUD profile directly, else the `<section>_hud` fallback of `resolve_item`.
     if let Some(rig) = regs
@@ -585,29 +604,30 @@ fn rig_from_base(
     profile: Option<&SlotProfile>,
 ) -> Mat4 {
     let mut pos = base_offset;
-    let mut rot = base_rot_rad;
+    let mut rot = hpb_to_quat(base_rot_rad.map(wrap_angle));
     let mut fov = 1.0f32;
     if let Some(profile) = profile {
         if let Some(measures) = profile.measures.as_ref() {
-            let hands = measures.hands_attach;
-            let item = measures.item_attach;
-            let mut delta_pos = Vec3::new(
-                hands.pos[0] + item.pos[0],
-                hands.pos[1] + item.pos[1],
-                -(hands.pos[2] + item.pos[2]),
-            );
+            let to_camera_space = |offset: HudOffset| {
+                let mut pos = Vec3::new(offset.pos[0], offset.pos[1], -offset.pos[2]);
+                let mut rot = Vec3::from_array(offset.rot).map(f32::to_radians);
+                if slot == HudSlot::Left {
+                    pos.x = -pos.x;
+                    rot.x = -rot.x;
+                    rot.z = -rot.z;
+                }
+                (pos, rot)
+            };
+            let (hands_pos, hands_rot) = to_camera_space(measures.hands_attach);
+            let (item_pos, item_rot) = to_camera_space(measures.item_attach);
             // Both `hands_orientation` and `item_orientation` are degrees in
             // the X-Ray configs (`r_sign` applies `deg2rad` in the engine).
-            let mut delta_rot =
-                (Vec3::from_array(hands.rot) + Vec3::from_array(item.rot)).map(f32::to_radians);
-            if slot == HudSlot::Left {
-                delta_pos.x = -delta_pos.x;
-                delta_rot.x = -delta_rot.x;
-                delta_rot.z = -delta_rot.z;
-            }
-            if delta_pos.is_finite() && delta_rot.is_finite() {
-                pos += delta_pos;
-                rot += delta_rot;
+            if hands_pos.is_finite() && hands_rot.is_finite()
+                && item_pos.is_finite() && item_rot.is_finite()
+            {
+                let hands_rot = hpb_to_quat(hands_rot.map(wrap_angle));
+                pos += hands_pos + hands_rot * item_pos;
+                rot = hands_rot * hpb_to_quat(item_rot.map(wrap_angle)) * rot;
             }
         }
         if let Some(raw_fov) = profile.fov {
@@ -616,11 +636,9 @@ fn rig_from_base(
             }
         }
     }
-    // `hud_fov < 1` is a narrower HUD camera (the model looks bigger): move the
-    // rig along the view ray toward the camera by `1 / fov`.
+    // Preserve the legacy scale of the HUD rig offset.
     pos /= fov;
-    let rot = Vec3::new(wrap_angle(rot.x), wrap_angle(rot.y), wrap_angle(rot.z));
-    Mat4::from_rotation_translation(hpb_to_quat(rot), pos)
+    Mat4::from_rotation_translation(rot, pos)
 }
 
 /// Wraps an angle to `(-PI, PI]` (keeps the HPB construction finite and
@@ -699,6 +717,37 @@ mod tests {
                 assert!((got.to_cols_array()[i] - base.to_cols_array()[i]).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn selects_hud_measures_using_the_render_aspect() {
+        assert!(!widescreen_hud(512, 384));
+        assert!(!widescreen_hud(1280, 960));
+        assert!(widescreen_hud(1280, 720));
+        assert!(widescreen_hud(1680, 720));
+    }
+
+    #[test]
+    fn hands_rotation_also_rotates_the_item_offset() {
+        let measures = HudMeasures {
+            hands_attach: HudOffset::new([0.0; 3], [90.0, 0.0, 0.0]),
+            item_attach: HudOffset::new([0.0, 0.0, 0.2], [0.0; 3]),
+            ..HudMeasures::new(false)
+        };
+        let profile = SlotProfile {
+            slot: HudSlot::Right,
+            hands_section: None,
+            item_section: None,
+            hud_section: None,
+            visual: None,
+            measures: Some(measures),
+            fov: None,
+            fov_addition: None,
+            anchors: Vec::new(),
+            source: String::new(),
+        };
+        let root = rig_local_for_slot(HudSlot::Right, Some(&profile));
+        assert!(root.transform_point3(Vec3::ZERO).distance(RIG_OFFSET + Vec3::X * 0.2) < 1e-5);
     }
 
     #[test]

@@ -113,6 +113,11 @@ impl ParsedHud {
     /// `gamedata/` directory itself). A missing root yields an empty result
     /// with one warning.
     pub fn load(root: &Path) -> Self {
+        Self::load_with_screen_mode(root, true)
+    }
+
+    /// Parse the game configs with the measure variants of the selected screen mode.
+    pub fn load_with_screen_mode(root: &Path, widescreen: bool) -> Self {
         let t0 = Instant::now();
         let mut warnings: Vec<String> = Vec::new();
         let assets = match AssetRoot::open(root) {
@@ -174,7 +179,7 @@ impl ParsedHud {
                 Err(e) => warnings.push(format!("{path}: {e}")),
             }
         }
-        let mut parsed = HudParser::new().parse(&files);
+        let mut parsed = Self::parse_files_with(&files, widescreen);
         warnings.extend(parsed.warnings);
         warnings.truncate(128);
         parsed.stats.warnings = warnings.len();

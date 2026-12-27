@@ -208,6 +208,14 @@ fn real_hud_model_aim_centres_scope_bone() {
         ndc.length() <= NDC_EPS,
         "model * bind_global projection = {ndc:?}"
     );
+    // Add a distinct laser bone to the fixture and keep the selected sight.
+    app.model.bones.push("dot", Mat4::from_translation(Vec3::new(0.10, 0.02, 0.03)));
+    app.laser = Some(super::laser::LaserState::new(LaserConfig::dot("test")));
+    app.aim_cache.invalidate();
+    let (with_laser, applied_with_laser) = app.solve_aim(&hud_cam, item_root, 1.0);
+    assert_eq!(with_laser.status, AimStatus::Solved);
+    assert!(applied.abs_diff_eq(applied_with_laser, NDC_EPS));
+
     // The viewmodel crate's own re-evaluation agrees.
     let rig = ViewModelRig::new(item_root);
     let mount = ScopeMount::new();
@@ -623,7 +631,7 @@ fn real_laser_model_with_dot_bone_aims_and_traces() {
         assert_eq!(dot_stats.removed_triangles, 0);
         assert_eq!(app.model.mesh.indices.len() / 3, dot_stats.source_triangles);
     }
-    // Aim centres the `dot` bone (AimSlot::Laser), not `wpn_scope`.
+    // The laser can supply the aim target when there is no primary sight.
     let cam = test_camera();
     let aspect = 16.0 / 9.0;
     let cam_world = camera_world(&cam);
@@ -635,7 +643,15 @@ fn real_laser_model_with_dot_bone_aims_and_traces() {
     let dot_bone = app.model.bones.get("dot").expect("dot bone");
     let dot_world = applied.transform_point3(dot_bone.transform_point3(Vec3::ZERO));
     let ndc = hud_cam.project(dot_world).expect("dot in front of camera");
-    assert!(ndc.length() <= NDC_EPS, "applied * dot projection {ndc:?}");
+    let has_sight = app.model.has_scope_bone;
+    if has_sight {
+        let laser = app.laser.take();
+        let (_, without_laser) = app.solve_aim(&hud_cam, item_root, 1.0);
+        app.laser = laser;
+        assert!(applied.abs_diff_eq(without_laser, NDC_EPS));
+    } else {
+        assert!(ndc.length() <= NDC_EPS, "applied * dot projection {ndc:?}");
+    }
     // `bone_world` exposes the same world matrix of the current pose.
     app.set_applied_for_test(applied);
     let bw = app.bone_world("dot").expect("bone_world(dot)");
@@ -644,8 +660,7 @@ fn real_laser_model_with_dot_bone_aims_and_traces() {
     // moves it to the screen centre (offset is non-trivial for the hip rig).
     assert!(aim.offset.length() > 1e-3, "expected a non-trivial offset, got {:?}", aim.offset);
 
-    // The laser ray from the camera through the centred dot hits a wall in
-    // front and stays in the screen centre (NDC of the hit == NDC of the bone).
+    // The wall hit projects to the laser bone, which can be off centre.
     let world = wall_world(-20.0);
     let lw = LaserWorld { world: &world, exclude_character: None };
     let cfg = LaserConfig::dot("test");
@@ -656,7 +671,7 @@ fn real_laser_model_with_dot_bone_aims_and_traces() {
     assert!((point.z + 20.0).abs() < 1e-2, "hit {point:?}");
     assert!(distance > 1.0 && distance < 25.0, "distance {distance}");
     let hit_ndc = hud_cam.project(point).expect("hit in front of camera");
-    assert!(hit_ndc.length() <= 1e-3, "hit NDC {hit_ndc:?}");
+    assert!((hit_ndc - ndc).length() <= 1e-3, "hit NDC {hit_ndc:?}, dot {ndc:?}");
     let glow_pos = Vec3::from_array(glow.position);
     assert!((glow_pos - (point + (cam.position - point).normalize() * HIT_BIAS_M)).length() < 1e-4);
     assert!(glow.sanitized().is_some());
@@ -676,7 +691,9 @@ fn real_laser_model_with_dot_bone_aims_and_traces() {
     let dot_bone2 = app.model.bones.get("dot").expect("posed dot bone");
     let dot_world2 = applied2.transform_point3(dot_bone2.transform_point3(Vec3::ZERO));
     let ndc2 = hud_cam.project(dot_world2).expect("posed dot in front");
-    assert!(ndc2.length() <= NDC_EPS, "posed projection {ndc2:?}");
+    if !has_sight {
+        assert!(ndc2.length() <= NDC_EPS, "posed projection {ndc2:?}");
+    }
     app.set_applied_for_test(applied2);
     let bw2 = app.bone_world("dot").expect("posed bone_world(dot)");
     assert!((bw2.transform_point3(Vec3::ZERO) - dot_world2).length() < 1e-4);
@@ -685,7 +702,7 @@ fn real_laser_model_with_dot_bone_aims_and_traces() {
         panic!("posed ray must hit the wall");
     };
     let hit_ndc2 = hud_cam.project(point2).expect("posed hit in front");
-    assert!(hit_ndc2.length() <= 1e-3, "posed hit NDC {hit_ndc2:?}");
+    assert!((hit_ndc2 - ndc2).length() <= 1e-3, "posed hit {hit_ndc2:?}, dot {ndc2:?}");
     // Without aim (hip) the dot bone is off-centre and the hit follows it.
     app.reset_pose();
     let hip_dot = item_root.transform_point3(
@@ -974,7 +991,7 @@ fn hud_profiles_fall_back_safely_on_missing_sections_and_roots() {
     assert_eq!(fallback.rig_state.active_slots(), 0, "unknown item is not in the rig state");
     let right = fallback.right.as_ref().expect("right profile");
     assert_eq!(right.hands_section.as_deref(), Some("actor_hud"));
-    assert!(right.visual.is_some(), "hands visual of actor_hud");
+    assert!(right.visual.is_none(), "hands cannot replace an unresolved item");
     assert!(right.measures.is_none(), "actor_hud has no measures");
     assert_eq!(
         fallback.rig_local(HudSlot::Right).to_cols_array(),

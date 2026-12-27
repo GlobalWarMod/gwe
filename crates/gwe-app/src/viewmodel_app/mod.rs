@@ -54,9 +54,8 @@
 //! ([`ViewModelApp::bone_world`]), the physics query excludes the player's own
 //! capsule, and the hit (biased [`laser::HIT_BIAS_M`] toward the camera) is
 //! passed to [`gwe_render::Renderer::set_laser_dot`] — an additive emissive
-//! billboard in the Primary view, not a dynamic light. In aim the solver uses
-//! [`gwe_viewmodel::AimSlot::Laser`] (the `dot` bone is centred, no hidden
-//! `model_3` duplicate); in hip the bone simply follows the pose. The mesh of
+//! billboard in the Primary view. The laser can supply an aim target only
+//! on models without a primary sight. The mesh of
 //! the dot itself (geometry skinned to the `dot` bone) is stripped from the
 //! uploaded mesh once at load ([`laser::strip_bone_triangles`]).
 //!
@@ -95,12 +94,14 @@ mod tests;
 
 pub use cli::validate_model_path;
 pub use cli::resolve_hud_selection;
+pub(crate) use cli::actor_hud_section;
 pub use laser::{parse_color_hex, parse_range, LaserWorld};
 pub use model::ViewModelModel;
 pub use offhand::OffhandApp;
 #[cfg(test)]
 pub use offhand::{classify_offhand, OffhandKind};
 pub use profile::{validate_section_name, HudProfileRequest, HudProfiles};
+pub(crate) use profile::widescreen_hud;
 #[cfg(test)]
 pub use model::SCOPE_BONE;
 
@@ -491,15 +492,13 @@ impl ViewModelApp {
     /// status (missing bone / behind camera / invalid camera) the model keeps
     /// the un-offset `item_root`.
     ///
-    /// With `--laser` and a `dot` bone in the skeleton the solver centres the
-    /// **`dot` bone** ([`AimSlot::Laser`]) — the laser dot sits in the screen
-    /// centre in aim and still follows the live pose (no `model_3` duplicate).
-    /// Without the laser (or without the bone) the primary `wpn_scope` slot is
-    /// used unchanged.
+    /// The primary sight stays selected with or without a laser. A laser
+    /// bone is a fallback for diagnostic models without a primary sight.
     fn solve_aim(&mut self, cam: &HudCamera, item_root: Mat4, blend: f32) -> (AimOffset, Mat4) {
         self.rig.item_root = item_root;
         let slot = match self.laser.as_ref() {
-            Some(laser) if self.model.bones.get(&laser.config.dot_bone).is_some() => AimSlot::Laser,
+            Some(laser) if !self.model.has_scope_bone
+                && self.model.bones.get(&laser.config.dot_bone).is_some() => AimSlot::Laser,
             _ => AimSlot::Primary,
         };
         let params = AimParams {
