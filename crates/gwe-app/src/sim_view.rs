@@ -942,6 +942,14 @@ impl SimNpcView {
         self.last_select.visible as u32
     }
 
+    /// Agent indices the character pass selected for rendering this frame
+    /// (nearest first, after distance / frustum culling and the model
+    /// budget; remote players are appended after the local agents). The
+    /// cutaway selection only targets these models (plan 97 T2).
+    pub fn rendered_agents(&self) -> &[usize] {
+        &self.selected
+    }
+
     pub fn idle_clip_name(&self) -> &str {
         self.model.library.clip_name(AnimState::Idle)
     }

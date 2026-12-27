@@ -29,6 +29,8 @@ pub(super) struct Input {
     pub muzzle: Option<[f32; 3]>,
     pub ray: Option<(Vec3, Vec3)>,
     pub cuts: cutaway_app::CutawayOptions,
+    /// Agents the window renders as models this frame (plan 97 T2).
+    pub rendered: cutaway_app::RenderedAgents,
     pub cut_revision: u64,
     pub time_ms: f32,
     yaw_pitch: Option<(f32, f32)>,
@@ -384,20 +386,21 @@ impl World {
                 // The time between render frames is independent of the owner
                 // clock. Show the committed pose instead of an old fractional pose.
                 let version = self.views.publish_world(&self.rt.sim, 1.);
-                let active = self.cutaway.requested(input.cuts);
-                // Clear the previous recast when the effect becomes inactive.
-                if active || self.cutaway.stats().enabled {
-                    self.cutaway.apply_request_revision(input.cut_revision);
-                    self.cutaway.compute(
-                        input.cuts,
-                        Some(version),
-                        Some(&self.rt.sim.physics),
-                        None,
-                        pose.map(|p| p.body.feet),
-                        input.camera,
-                        input.time_ms,
-                    );
-                }
+                // The request version is applied on every tick: a toggle that
+                // happened between two ticks still invalidates the schedule
+                // and the stored points immediately (plan 97 §3).
+                self.cutaway.apply_request_revision(input.cut_revision);
+                self.cutaway.compute(cutaway_app::CutawayInput {
+                    options: input.cuts,
+                    sim: Some(version),
+                    world: Some(&self.rt.sim.physics),
+                    npcs: None,
+                    rendered: Some(input.rendered),
+                    player_feet: pose.map(|p| p.body.feet),
+                    camera_pos: input.camera,
+                    time_ms: input.time_ms,
+                });
+                let active = self.cutaway.stats().enabled;
                 let cuts = active.then(|| self.cutaway.result());
                 let laser = input
                     .ray

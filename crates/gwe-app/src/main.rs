@@ -3407,6 +3407,9 @@ fn run_headless(
     status: &Rc<RefCell<RunStatus>>,
 ) -> Result<(), String> {
     let mut cutaway = cutaway_app::CutawayApp::new(cfg.cutaway_entities.clone());
+    // Presentational time of the cutaway scheduler: the fixed headless step,
+    // never the freezeable animation / weather clock (plan 97 T1).
+    let mut cutaway_clock = cutaway_app::PresentationClock::default();
     let instance = WgpuInstance::with_backend(cfg.backend).map_err(rerr)?;
     let device: Arc<dyn Device> = Arc::from(
         instance
@@ -3671,26 +3674,6 @@ fn run_headless(
             }
             actor_views.publish_world(&rt.sim, 1.0)
         });
-        // 2d) cutaway occlusion (plan 39): ray casts from the selected targets
-        // and upload of the cut spheres (disabled/no-op while `cutaway = 0`).
-        {
-            let camera_pos = renderer
-                .views()
-                .first()
-                .map(|v| v.camera.position)
-                .unwrap_or(glam::Vec3::ZERO);
-            cutaway.frame(
-                &mut renderer,
-                &cvars,
-                published,
-                sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
-                sim_view.is_some(),
-                npcs.as_ref(),
-                player.as_ref(),
-                camera_pos,
-                frames_done as f32 * fixed_dt * 1000.0,
-            );
-        }
         // 3b) per-view world culling (frustum + far distance).
         if let Some(c) = cull.as_mut() {
             c.update(&mut renderer);
@@ -3770,6 +3753,32 @@ fn run_headless(
             }
         }
         drop(actors_zone);
+        // 2d) cutaway occlusion (plan 39, plan 97 T2): after the character
+        // pass, so targets come from the models actually rendered this frame
+        // (no-op while `cutaway = 0`).
+        {
+            let camera_pos = renderer
+                .views()
+                .first()
+                .map(|v| v.camera.position)
+                .unwrap_or(glam::Vec3::ZERO);
+            let rendered = sim_view
+                .as_ref()
+                .filter(|_| published.is_some())
+                .map(|sv| cutaway_app::RenderedAgents::new(sv.rendered_agents()));
+            let cutaway_time = cutaway_clock.advance(fixed_dt);
+            cutaway.frame(
+                &mut renderer,
+                &cvars,
+                published,
+                sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
+                rendered,
+                npcs.as_ref(),
+                player.as_ref(),
+                camera_pos,
+                cutaway_time,
+            );
+        }
         let hud_zone = gwe_profiler::zone!("frame/ui");
         if let Some(screen) = ui.as_mut() {
             if let Err(e) = screen.ensure_size(&mut renderer) {
@@ -3937,11 +3946,8 @@ fn run_headless(
         log::info!("{line}");
     }
     let cs = cutaway.stats();
-    if cs.recasts > 0 {
-        let line = format!(
-            "cutaway: {} recast(s), {} cast(s), {} point(s), last recast {:.1} us",
-            cs.recasts, cs.casts, cs.points, cs.last_recast_us
-        );
+    if cs.recasts > 0 || cs.uploads > 0 {
+        let line = cs.summary_line();
         println!("{line}");
         log::info!("{line}");
     }
@@ -4835,11 +4841,8 @@ fn run_windowed(
                     }
                     {
                         let cs = st.cutaway.stats();
-                        if cs.recasts > 0 {
-                            let line = format!(
-                                "cutaway: {} recast(s), {} cast(s), {} point(s), last recast {:.1} us",
-                                cs.recasts, cs.casts, cs.points, cs.last_recast_us
-                            );
+                        if cs.recasts > 0 || cs.uploads > 0 {
+                            let line = cs.summary_line();
                             println!("{line}");
                             log::info!("{line}");
                         }
@@ -6343,46 +6346,6 @@ fn run_windowed(
                         }
                     }
                     drop(camera_zone);
-                    // 2d) cutaway occlusion (plan 39): ray casts from the selected
-                    // targets and upload of the cut spheres (disabled/no-op
-                    // while `cutaway = 0`).
-                    {
-                        let WindowedState {
-                            cutaway,
-                            renderer,
-                            sim,
-                            npcs,
-                            player,
-                            sim_view,
-                            ..
-                        } = st;
-                        let camera_pos = renderer
-                            .views()
-                            .first()
-                            .map(|v| v.camera.position)
-                            .unwrap_or(glam::Vec3::ZERO);
-                        if st.threaded {
-                            owner_input.camera = camera_pos;
-                            owner_input.time_ms = st.start.elapsed().as_secs_f32() * 1000.0;
-                            owner_input.cuts = cutaway_app::options_from_cvars(&cvars_app::lock(&cvars_for_handler))
-                                .with_sim_models(true, sim_view.is_some());
-                            owner_input.cut_revision = cutaway.request_revision(owner_input.cuts);
-                            let cuts = st.owner.as_ref().and_then(|owner| owner.frame.cuts.as_ref());
-                            cutaway.present(cuts, owner_input.cuts, renderer);
-                        } else {
-                            cutaway.frame(
-                                renderer,
-                                &cvars_for_handler,
-                                frame_world.as_deref(),
-                                sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
-                                sim_view.is_some(),
-                                npcs.as_ref(),
-                                player.as_ref(),
-                                camera_pos,
-                                st.start.elapsed().as_secs_f32() * 1000.0,
-                            );
-                        }
-                    }
                     // 2b) per-view world culling (frustum + far distance).
                     if let Some(c) = st.cull.as_mut() {
                         c.update(&mut st.renderer);
@@ -6485,6 +6448,49 @@ fn run_windowed(
                         }
                     }
                     drop(actors_zone);
+                    // 2d) cutaway occlusion (plan 39, plan 97 T2): after the
+                    // character pass, so targets come from the models actually
+                    // rendered this frame (no-op while `cutaway = 0`).
+                    {
+                        let camera_pos = st
+                            .renderer
+                            .views()
+                            .first()
+                            .map(|v| v.camera.position)
+                            .unwrap_or(glam::Vec3::ZERO);
+                        let rendered = st
+                            .sim_view
+                            .as_ref()
+                            .map(|sv| cutaway_app::RenderedAgents::new(sv.rendered_agents()));
+                        let now_ms = st.start.elapsed().as_secs_f32() * 1000.0;
+                        if st.threaded {
+                            owner_input.camera = camera_pos;
+                            owner_input.time_ms = now_ms;
+                            owner_input.rendered = rendered.unwrap_or_default();
+                            owner_input.cuts =
+                                cutaway_app::options_from_cvars(&cvars_app::lock(&cvars_for_handler))
+                                    .with_sim_models(true, st.sim_view.is_some());
+                            owner_input.cut_revision = st.cutaway.request_revision(owner_input.cuts);
+                            let cuts = st.owner.as_ref().and_then(|owner| owner.frame.cuts.as_ref());
+                            st.cutaway.present(cuts, owner_input.cuts, now_ms, &mut st.renderer);
+                        } else {
+                            let physics = st
+                                .sim
+                                .as_ref()
+                                .map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld);
+                            st.cutaway.frame(
+                                &mut st.renderer,
+                                &cvars_for_handler,
+                                frame_world.as_deref(),
+                                physics,
+                                rendered,
+                                st.npcs.as_ref(),
+                                st.player.as_ref(),
+                                camera_pos,
+                                now_ms,
+                            );
+                        }
+                    }
                     let hud_zone = gwe_profiler::zone!("frame/audio_ui");
                     // 4c) sound: listener from the player camera, footsteps, positional
                     // NPC shots from this update's committed ticks.
