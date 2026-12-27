@@ -135,12 +135,17 @@ fn with_state<R>(f: impl FnOnce(&mut RegistryState) -> R) -> R {
 /// marks the world it shows with [`set_active_world`] (a load does not set it:
 /// the mount alone must not change which world the global load policy checks).
 pub fn mount_world() -> WorldId {
+    mount_world_at(1)
+}
+
+/// A command-line load can advance the simulation before the window mounts.
+pub(crate) fn mount_world_at(epoch: Epoch) -> WorldId {
     let id = WorldId(NEXT_WORLD.fetch_add(1, Ordering::Relaxed));
     with_state(|state| {
         state.worlds.push(WorldEntry {
             transition: Transition::Idle,
             world: id,
-            epoch: 1,
+            epoch,
             session: None,
             closed: false,
         });
@@ -563,16 +568,24 @@ impl WorldSwitch {
         &mut self,
         install: impl FnOnce() -> Result<(), E>,
     ) -> Result<Epoch, CommitError<E>> {
+        let permit = self.start_install().map_err(CommitError::Switch)?;
+        install().map_err(CommitError::Install)?;
+        Ok(permit.finish())
+    }
+
+    /// The save loader needs a scope across fallible apply steps. Early returns
+    /// release the reservation and leave the old epoch intact.
+    pub(crate) fn start_install(&mut self) -> Result<WorldInstall<'_>, SwitchError> {
         if !self.is_open() {
-            return Err(CommitError::Switch(SwitchError::Closed));
+            return Err(SwitchError::Closed);
         }
         let SwitchPhase::Verified { revision: _ } = self.phase else {
             // A commit without a verified slot revision is a protocol error:
             // the old world stays alive.
-            return Err(CommitError::Switch(SwitchError::SlotMismatch {
+            return Err(SwitchError::SlotMismatch {
                 expected: 0,
                 actual: self.revision.unwrap_or(0),
-            }));
+            });
         };
         // Linearize the swap against a host starting or a world closing.
         // Past this point, a close retires the world after the admitted swap.
@@ -594,18 +607,8 @@ impl WorldSwitch {
             }
             entry.transition = Transition::Installing;
             Ok(())
-        }).map_err(CommitError::Switch)?;
-        install().map_err(CommitError::Install)?;
-        let epoch = self.to_epoch;
-        with_state(|state| {
-            // Closed entries are retained. Advancing the generation here
-            // never reopens a world retired during the callback.
-            let entry = state.worlds.iter_mut().find(|e| e.world == self.world)
-                .expect("reserved world must remain registered");
-            entry.epoch = epoch;
-        });
-        self.phase = SwitchPhase::Committed { epoch };
-        Ok(epoch)
+        })?;
+        Ok(WorldInstall { owner: self, _reservation })
     }
 
     /// Aborts an open switch: the previous world stays alive at its old epoch
@@ -628,6 +631,26 @@ impl WorldSwitch {
     /// Drain report of step 2, when it ran.
     pub fn drain_report(&self) -> Option<DrainReport> {
         self.drain
+    }
+}
+
+pub(crate) struct WorldInstall<'a> {
+    owner: &'a mut WorldSwitch,
+    _reservation: Reservation,
+}
+
+impl WorldInstall<'_> {
+    pub(crate) fn finish(self) -> Epoch {
+        let epoch = self.owner.to_epoch;
+        with_state(|state| {
+            // Closed entries are retained. Advancing the generation here
+            // never reopens a world retired during the callback.
+            let entry = state.worlds.iter_mut().find(|e| e.world == self.owner.world)
+                .expect("reserved world must remain registered");
+            entry.epoch = epoch;
+        });
+        self.owner.phase = SwitchPhase::Committed { epoch };
+        epoch
     }
 }
 

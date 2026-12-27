@@ -4592,9 +4592,11 @@ fn run_windowed(
                         // Plan 62 §4 T2/T3: this window's world identity, its first
                         // published version and the session bound to the world (not
                         // to the thread that created the session).
-                        let world_id = world_barrier::mount_world();
+                        let epoch = sim.as_ref().map_or(1, |rt| rt.world_epoch());
+                        let world_id = world_barrier::mount_world_at(epoch);
                         world_barrier::set_active_world(world_id);
-                        let mut world_views = world_view::WorldViewStore::new(1);
+                        save_store_for_handler.borrow_mut().bind_world(world_id);
+                        let mut world_views = world_view::WorldViewStore::new(epoch);
                         if let Some(rt) = sim.as_ref() {
                             world_views.publish_world(&rt.sim, rt.alpha());
                         }
@@ -4609,6 +4611,7 @@ fn run_windowed(
                         let started_at = Instant::now();
                         let mut frame_stats = frame_pace::FrameStats::new_at(started_at);
                         frame_stats.timeline = mt_timeline::Timeline::from_env();
+                        frame_stats.timeline.reset_world(epoch);
                         Ok(WindowedState {
                             world: world_id,
                             world_views,

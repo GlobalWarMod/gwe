@@ -57,6 +57,32 @@ pub fn check_local_load_allowed() -> Result<(), String> {
     Ok(())
 }
 
+/// The writer journal is owned by the save store. Legacy imports bypass it.
+struct SlotRead {
+    raw: Vec<u8>,
+    key: Option<String>,
+    revision: u64,
+}
+
+impl SlotRead {
+    fn recheck(&self, store: &SaveStore, slot: &str) -> Result<u64, String> {
+        let current = self.key.as_ref().map_or(0, |key| store.slot_revision(key).accepted);
+        // No local writer revision covers files inherited from another run.
+        // Confirm the exact selected bytes before touching the live recipients.
+        if self.revision == 0 && current == 0 {
+            let manager = store.slot_manager();
+            let raw = match self.key {
+                None => manager.load_bytes_source(slot, SlotSource::Legacy),
+                Some(_) => manager.load_bytes(slot),
+            }.map_err(|e| format!("load slot '{slot}': {e}"))?;
+            if self.raw != raw {
+                return Err(format!("load slot '{slot}': file changed during validation"));
+            }
+        }
+        Ok(current)
+    }
+}
+
 /// Reads the bytes of the slot version this load command targets (plan 62 Q1).
 ///
 /// * Waits (bounded by [`super::LOAD_WAIT_PENDING_MS`]) for the revision that
@@ -81,12 +107,13 @@ fn read_slot_version(
     store: &mut SaveStore,
     slot: &str,
     source: Option<SlotSource>,
-) -> Result<Vec<u8>, String> {
+) -> Result<SlotRead, String> {
     let manager = store.slot_manager();
     let timeout = Duration::from_millis(super::LOAD_WAIT_PENDING_MS);
     if source == Some(SlotSource::Legacy) {
         return manager
             .load_bytes_source(slot, SlotSource::Legacy)
+            .map(|raw| SlotRead { raw, key: None, revision: 0 })
             .map_err(|e| format!("load slot '{slot}': {e}"));
     }
     let resolved = manager
@@ -109,6 +136,7 @@ fn read_slot_version(
             // Nothing of this slot went through the writer: read the file as-is.
             return manager
                 .load_bytes(slot)
+                .map(|raw| SlotRead { raw, key: Some(key), revision: 0 })
                 .map_err(|e| format!("load slot '{slot}': {e}"));
         }
         let settle = store.wait_slot_revision(&key, state.accepted, timeout)?;
@@ -126,7 +154,7 @@ fn read_slot_version(
                 let len = bytes.len() as u64;
                 if len == id.bytes && container_digest(&bytes) == id.digest {
                     store.clear_previous_version_offer(slot);
-                    return Ok(bytes);
+                    return Ok(SlotRead { raw: bytes, key: Some(key), revision: settle.rev });
                 }
                 // The file is not the version this command asked for: a newer
                 // save replaced it while loading. Retry against the revision
@@ -155,7 +183,7 @@ fn read_slot_version(
                         )
                     })?;
                     store.clear_previous_version_offer(slot);
-                    return Ok(bytes);
+                    return Ok(SlotRead { raw: bytes, key: Some(key), revision: state.accepted });
                 }
                 store.offer_previous_version(slot);
                 return Err(format!(
@@ -287,12 +315,26 @@ fn load_slot_inner(
     targets: &mut LoadTargets<'_>,
 ) -> Result<LoadSummary, String> {
     // Plan 53 N1: refuse before touching the world/file while a network session is active.
-    check_local_load_allowed()?;
+    let mut transition = match store.world {
+        Some(id) => {
+            let switch = crate::world_barrier::WorldSwitch::begin(id).map_err(|e| e.to_string())?;
+            crate::world_barrier::check_local_load_for(id)?;
+            if gwe_net_session::net_app::network_session_active() {
+                return Err(LOAD_REFUSED_NETWORK_SESSION.to_owned());
+            }
+            Some(switch)
+        }
+        None => {
+            check_local_load_allowed()?;
+            None
+        }
+    };
     let _z = gwe_profiler::zone!("save/load");
     validate_slot_name(slot).map_err(|e| format!("bad slot name '{slot}': {e}"))?;
     let started = Instant::now();
-    let raw = read_slot_version(store, slot, source)?;
-    let file = SaveFile::parse(&raw).map_err(|e| format!("load slot '{slot}': {e}"))?;
+    let read = read_slot_version(store, slot, source)?;
+    let raw = &read.raw;
+    let file = SaveFile::parse(raw).map_err(|e| format!("load slot '{slot}': {e}"))?;
     let bytes = raw.len() as u64;
 
     // ---- metadata: level + fingerprint ------------------------------------
@@ -567,6 +609,21 @@ fn load_slot_inner(
             ));
         }
         present
+    };
+
+    // All detached validation is complete. A host may have started or the
+    // slot may have changed since we began. Close the race before the first
+    // live mutation. Early returns below release the world without a new epoch.
+    let permit = if let Some(switch) = transition.as_mut() {
+        let epoch = targets.sim.as_deref().map_or(switch.from_epoch(), |rt| rt.world_epoch());
+        let current = read.recheck(store, slot)?;
+        switch.verify(epoch, read.revision, current).map_err(|e| e.to_string())?;
+        if gwe_net_session::net_app::network_session_active() {
+            return Err(LOAD_REFUSED_NETWORK_SESSION.to_owned());
+        }
+        Some(switch.start_install().map_err(|e| e.to_string())?)
+    } else {
+        None
     };
 
     // ---- apply -------------------------------------------------------------
@@ -856,6 +913,10 @@ fn load_slot_inner(
     // ends any pending "load the previous revision" offer of the slot.
     store.clear_previous_version_offer(slot);
 
+    if let Some(permit) = permit {
+        let epoch = permit.finish();
+        debug_assert!(targets.sim.as_deref().is_none_or(|rt| rt.world_epoch() == epoch));
+    }
     summary.load_ms = started.elapsed().as_secs_f64() * 1000.0;
     let line = format!(
         "load: slot '{slot}' ({} bytes, {:.2} ms, level '{}', tick {}, {} section(s), {} unknown, {} lua hook(s), {} lua failure(s))",
@@ -989,6 +1050,40 @@ mod tests {
             let summary = load_slot(&mut store, &slot, &mut targets).expect("offline load");
             assert!(summary.sim_restored);
             assert_eq!(offline.sim.tick, 4201, "offline load restores saved tick");
+        }
+
+        // A window can be mounted after a successful command-line load.
+        // F9 uses the same recipients. Reject a concurrent transition before
+        // applying anything, then allow two repeated loads of this slot.
+        {
+            use crate::world_barrier::{self, WorldSwitch};
+            let world = world_barrier::mount_world_at(offline.world_epoch());
+            let epoch = offline.world_epoch();
+            store.bind_world(world);
+            let mut targets = LoadTargets {
+                sim: Some(&mut offline),
+                player: None,
+                items: None,
+                ui_lua: None,
+                cull: None,
+                cvars: &cvars,
+            };
+            let busy = WorldSwitch::begin(world).unwrap();
+            assert!(load_slot(&mut store, &slot, &mut targets).unwrap_err().contains("switching"));
+            drop(busy);
+            assert!(load_slot(&mut store, "../bad", &mut targets).is_err());
+            assert_eq!(world_barrier::world_epoch(world), Some(epoch));
+            for n in 1..=2 {
+                let summary = load_slot(&mut store, &slot, &mut targets).unwrap();
+                assert!(summary.sim_restored);
+                let rt = targets.sim.as_deref().unwrap();
+                assert_eq!(rt.sim.tick, 4201);
+                assert_eq!(rt.world_epoch(), epoch + n);
+                assert_eq!(world_barrier::world_epoch(world), Some(epoch + n));
+            }
+            world_barrier::close_world(world);
+            assert!(load_slot(&mut store, &slot, &mut targets).is_err());
+            store.world = None;
         }
 
         // Host + client session over loopback, joined.

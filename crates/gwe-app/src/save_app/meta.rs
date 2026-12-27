@@ -96,6 +96,8 @@ struct ViewCache {
 /// load/save cycle + the background write queue (plan 53 S1; ordered slot
 /// operations plan 62 Q1). One per application run.
 pub struct SaveStore {
+    /// Set only after the window has mounted a concrete world.
+    pub(super) world: Option<crate::world_barrier::WorldId>,
     root: String,
     level: Option<String>,
     identity: Option<SaveIdentity>,
@@ -117,10 +119,15 @@ pub struct SaveStore {
 }
 
 impl SaveStore {
+    pub(crate) fn bind_world(&mut self, world: crate::world_barrier::WorldId) {
+        self.world = Some(world);
+    }
+
     /// Creates a store for `root` with the loaded `level` (`None` when the
     /// run has no real level — saves then fail with a clear error).
     pub fn new(root: &str, level: Option<&str>) -> Self {
         Self {
+            world: None,
             root: root.to_owned(),
             level: level.map(str::to_owned),
             identity: None,
