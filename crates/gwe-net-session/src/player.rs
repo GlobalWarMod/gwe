@@ -835,6 +835,11 @@ pub trait PlayerPhysics {
     /// Requests a jump; returns `false` when the character is not grounded.
     fn jump(&mut self) -> Result<bool, String>;
 
+    /// Opt-in charged profile only. Existing backends retain instant jumps.
+    fn jump_at_speed(&mut self, _speed: f32) -> Result<bool, String> {
+        Err("charged jumps unsupported by player backend".into())
+    }
+
     /// Vertical downward probe (world geometry only, other character capsules
     /// ignored): height of the highest surface at or below `origin` within
     /// `max_distance`, `None` when nothing is hit. Used by the step assist;
@@ -916,9 +921,29 @@ pub struct PlayerController {
     /// Duration in full input ticks of the last closed jump hold (diagnostics
     /// and the one-shot jump decision of plan 96b §3; `None` before the first).
     last_jump_ticks: Option<u8>,
+    charged: Option<ChargedJump>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ChargedJump {
+    in_flight: bool,
+    recovery: u8,
+}
+
+fn takeoff_speed(max: f32, ticks: u8) -> f32 {
+    use crate::jump_input::{JUMP_CHARGE_TICKS, JUMP_SHORT_TICKS};
+    let t = ticks.min(JUMP_CHARGE_TICKS).saturating_sub(JUMP_SHORT_TICKS) as f32
+        / (JUMP_CHARGE_TICKS - JUMP_SHORT_TICKS) as f32;
+    let q = t * t * (3.0 - 2.0 * t);
+    max * (0.64 + 0.36 * q).sqrt()
 }
 
 impl PlayerController {
+    /// Select once at local session start. Network commands lack hold edges.
+    pub fn enable_charged_jump(&mut self) {
+        self.charged.get_or_insert_with(Default::default);
+    }
+
     /// Creates a controller with the player standing at `spawn_feet`.
     pub fn new(spawn_feet: Vec3, cfg: PlayerConfig) -> Self {
         Self {
@@ -939,6 +964,7 @@ impl PlayerController {
             jump_input: crate::jump_input::JumpInput::default(),
             jump_tick: crate::jump_input::JumpTick::default(),
             last_jump_ticks: None,
+            charged: None,
         }
     }
 
@@ -1104,7 +1130,17 @@ impl PlayerController {
         // Plan 96b §3 (M1): the ordered press / hold / release triple of the
         // jump action is accounted per 60 Hz input tick before the move; the
         // measured hold (`h` full ticks) is exposed to the impulse decision.
-        self.jump_tick = self.jump_input.tick(input, was_grounded);
+        let recovery = self.charged.as_ref().map_or(0, |state| state.recovery);
+        if self.charged.is_some() && !was_grounded && self.jump_input.armed() {
+            // Leaving support closes the preparation before another held tick.
+            self.jump_tick = crate::jump_input::JumpTick {
+                press: false,
+                release: Some(self.jump_input.ticks()),
+            };
+            self.jump_input.reset();
+        } else {
+            self.jump_tick = self.jump_input.tick(input, was_grounded && recovery == 0);
+        }
         if let Some(ticks) = self.jump_tick.release {
             self.last_jump_ticks = Some(ticks);
         }
@@ -1137,18 +1173,31 @@ impl PlayerController {
         // The post-edge grace (`edge_grace`, coyote time) is a separate timer:
         // it only lets a jump through right after the capsule walked off a
         // support, and is cleared as soon as the player jumps.
-        if input.jump {
+        let charged = self.charged.is_some();
+        let release = self.jump_tick.release;
+        if charged && self.jump_tick.press {
+            self.jump_buffer = 0.0;
+        }
+        if input.jump && (!charged || !was_grounded || recovery > 0) && recovery <= 3 {
             self.jump_buffer = JUMP_BUFFER_SECS;
         }
         let mut jumped = false;
-        if self.jump_buffer > 0.0 {
-            let mut ok = physics.jump()?;
+        let ready = !charged || (recovery == 0 && (was_grounded || self.edge_grace > 0.0));
+        if ready && (self.jump_buffer > 0.0 || (charged && release.is_some())) {
+            let attempt = |backend: &mut dyn PlayerPhysics| {
+                if charged {
+                    backend.jump_at_speed(takeoff_speed(self.cfg.jump_speed, release.unwrap_or(0)))
+                } else {
+                    backend.jump()
+                }
+            };
+            let mut ok = attempt(physics)?;
             if !ok && self.edge_grace > 0.0 {
                 // The backend already reports airborne, but the capsule left
                 // the support less than `edge_grace` ago: mark it supported
                 // for this jump request and restore the flag if it refuses.
                 physics.set_grounded(true);
-                ok = physics.jump()?;
+                ok = attempt(physics)?;
                 if !ok {
                     physics.set_grounded(false);
                 }
@@ -1157,9 +1206,16 @@ impl PlayerController {
                 self.jump_buffer = 0.0;
                 jumped = true;
                 self.edge_grace = 0.0;
+                if charged {
+                    self.jump_input.reset();
+                }
+            } else if charged {
+                self.jump_buffer = 0.0;
             } else {
                 self.jump_buffer = (self.jump_buffer - dt).max(0.0);
             }
+        } else if charged && recovery == 0 {
+            self.jump_buffer = (self.jump_buffer - dt).max(0.0);
         }
         let offset = self.cfg.capsule_center_offset();
         let half_height = self.cfg.capsule_half_height;
@@ -1443,13 +1499,34 @@ impl PlayerController {
         // flag, the backend character state (which the next jump asks) and
         // the network state all read this single value.
         physics.set_grounded(outcome.grounded);
+        if let Some(state) = self.charged.as_mut() {
+            state.recovery = state.recovery.saturating_sub(1);
+            state.in_flight |= jumped && !outcome.grounded;
+            if !was_grounded && outcome.grounded {
+                // Prior airborne velocity, before the contact solver clips it.
+                if self.player.velocity.y < -8.0 {
+                    state.recovery = 18;
+                } else if state.in_flight {
+                    state.recovery = 12;
+                }
+                state.in_flight = false;
+                if state.recovery > 0 {
+                    self.jump_buffer = 0.0;
+                }
+            }
+        }
         // Post-edge jump grace: refreshed while the capsule is supported,
         // counted down once it is airborne without jumping. A separate timer,
         // never part of the grounded flag above.
-        if outcome.grounded {
+        if outcome.grounded || (charged && was_grounded && !jumped) {
+            // The loss tick still began on support. Count six subsequent
+            // opportunities, without leaking a seventh from f32 roundoff.
             self.edge_grace = EDGE_GRACE_SECS;
         } else {
             self.edge_grace = (self.edge_grace - dt).max(0.0);
+            if charged && self.edge_grace < 1e-6 {
+                self.edge_grace = 0.0;
+            }
         }
         self.player.position =
             Vec3::new(outcome.position.x, outcome.position.y - offset, outcome.position.z);
@@ -1500,6 +1577,9 @@ impl PlayerController {
         self.jump_buffer = 0.0;
         self.edge_grace = 0.0;
         self.reset_jump_hold();
+        if let Some(state) = self.charged.as_mut() {
+            *state = ChargedJump::default();
+        }
     }
 
     /// One-line diagnostics for the run summary.
@@ -1609,6 +1689,23 @@ impl PlayerPhysics for RapierPlayerPhysics<'_> {
             velocity: from_p(res.velocity),
             grounded: res.grounded,
         })
+    }
+
+    fn jump_at_speed(&mut self, speed: f32) -> Result<bool, String> {
+        if !speed.is_finite() || speed <= 0.0 {
+            return Err(format!("invalid jump speed {speed}"));
+        }
+        if !self.jump()? {
+            return Ok(false);
+        }
+        // Keep Rapier's support check and cached support. Override only this
+        // impulse before movement, leaving the character descriptor intact.
+        let mut state = self.world.character_resume_state(self.character)
+            .ok_or_else(|| "missing player capsule after jump".to_string())?;
+        state.vertical_velocity = speed;
+        self.world.set_character_resume_state(self.character, &state)
+            .map_err(|e| format!("jump velocity: {e}"))?;
+        Ok(true)
     }
 
     fn jump(&mut self) -> Result<bool, String> {
@@ -3646,6 +3743,79 @@ mod tests {
 
     fn capsule_center(ctrl: &PlayerController) -> Vec3 {
         ctrl.player.position + Vec3::new(0.0, ctrl.cfg.capsule_center_offset(), 0.0)
+    }
+
+    #[test]
+    fn charged_jump_edge_grace_and_heavy_landing() {
+        for delay in [5, 6, 7] {
+            let (mut world, mut sys) = ledge_system(3.0);
+            sys.controller.enable_charged_jump();
+            let walk = PlayerInput { forward: 1.0, ..Default::default() };
+            for _ in 0..150 {
+                sys.apply(&walk, FIXED_DT, Some(&mut world)).unwrap();
+                if !sys.controller.player.grounded {
+                    break;
+                }
+            }
+            assert!(!sys.controller.player.grounded);
+            for i in 1..=delay {
+                let input = PlayerInput { jump: i == delay, jump_held: i == delay, ..walk };
+                sys.apply(&input, FIXED_DT, Some(&mut world)).unwrap();
+            }
+            assert_eq!(sys.controller.player.velocity.y > 0.0, delay <= 6);
+            assert!(!sys.controller.jump_hold_armed());
+            for _ in 0..150 {
+                sys.apply(&PlayerInput::default(), FIXED_DT, Some(&mut world)).unwrap();
+                if sys.controller.player.grounded {
+                    break;
+                }
+            }
+            assert_eq!(sys.controller.charged.as_ref().unwrap().recovery, 18);
+        }
+    }
+
+    #[test]
+    fn charged_jump_rapier_tap_partial_cap_and_recovery() {
+        for h in [0, 4, 7, 10] {
+            let mut world = test_world();
+            let (mut ctrl, ch) = test_player(&mut world, Vec3::new(0.0, 0.95, 0.0));
+            stand(&mut ctrl, &mut world, ch);
+            ctrl.enable_charged_jump();
+            let held = PlayerInput { jump_held: true, ..Default::default() };
+            for i in 0..=h {
+                let input = PlayerInput {
+                    jump: i == 0,
+                    jump_held: h != 0,
+                    jump_release: h == 0,
+                    ..Default::default()
+                };
+                let out = tick(&mut ctrl, &mut world, ch, &input);
+                assert_eq!(out.grounded, h != 0 && i < 10);
+            }
+            if h != 0 && h < 10 {
+                tick(&mut ctrl, &mut world, ch, &PlayerInput {
+                    jump_release: true, ..Default::default()
+                });
+            }
+            assert_eq!(ctrl.last_jump_ticks(), Some(h));
+            let expected = match h { 10 => 6.0, 7 => 29.52_f32.sqrt(), _ => 4.8 };
+            assert!((ctrl.player.velocity.y - ctrl.cfg.gravity * FIXED_DT - expected).abs() < 0.01);
+            for _ in 0..120 {
+                if tick(&mut ctrl, &mut world, ch, &held).grounded {
+                    break;
+                }
+            }
+            assert_eq!(ctrl.charged.as_ref().unwrap().recovery, 12);
+            for remaining in (1..=12).rev() {
+                let input = PlayerInput {
+                    jump: remaining == 4 || remaining == 3,
+                    jump_release: true, ..Default::default()
+                };
+                assert!(tick(&mut ctrl, &mut world, ch, &input).grounded);
+                assert_eq!(ctrl.jump_buffer() > 0.0, remaining <= 3);
+            }
+            assert!(!tick(&mut ctrl, &mut world, ch, &PlayerInput::default()).grounded);
+        }
     }
 
     #[test]
