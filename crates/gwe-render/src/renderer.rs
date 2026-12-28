@@ -4971,7 +4971,11 @@ impl Renderer {
             .collect();
         let resolver = RangeResolver::new(generation, index_count, batch_entries, material_flags);
         self.world = Some(WorldGpu {
-            floor_probes: self.floor_probes.then(|| FloorProbes::build(mesh, textures, batches)),
+            floor_probes: if self.floor_probes {
+                FloorProbes::build(mesh, textures, batches)
+            } else {
+                None
+            },
             vb,
             ib,
             _rain_cover_grid: rain_cover_grid,
