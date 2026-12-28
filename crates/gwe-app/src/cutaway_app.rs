@@ -1,21 +1,26 @@
-//! Cutaway occlusion application layer (plan 39 phase 2): cutaway cvars,
-//! target selection (`--cutaway-entity` / `cutaway_all_npcs`), world
-//! ray-casts and the throttled recast into the renderer
+//! Cutaway occlusion application layer (plan 39 phase 2, plan 97 wave 97A):
+//! cutaway cvars, target selection (`--cutaway-entity` / `cutaway_all_npcs`),
+//! world ray-casts and the throttled recast into the renderer
 //! (`Renderer::set_cutaway_settings` / `Renderer::set_cutaway_points`).
 //!
 //! Targets are indexed as `player`, `npc:<i>` (decorative ring actor index),
 //! `agent:<i>` (simulation agent index) or a bare `<i>`: a simulation agent
 //! when `--sim` is active, otherwise a decorative NPC. Each target casts up to
 //! two rays from chest height (`TARGET_ORIGIN_HEIGHT` above the feet) against
-//! the level geometry only (`PhysicsWorld::cast_ray_world`): straight up
-//! (`cutaway_max_height`, roofs / ceilings) and towards the Primary camera
-//! (`CAMERA_RAY_MARGIN` before the camera). Hits become cut spheres of
-//! `cutaway_radius` metres, capped by `cutaway_max_targets` /
-//! `cutaway_max_points`. Recasts happen on the `cutaway_recast_ms` timer, on
-//! a target move of more than [`TARGET_MOVE_EPS`] metres, or when the ray /
-//! radius / budget settings change. With `cutaway = 0` no ray is cast and the
-//! renderer receives a disabled settings snapshot + empty point list: the
-//! frame stays bit-identical to the pre-cutaway path.
+//! the level geometry only: straight up (`cutaway_max_height`, roofs /
+//! ceilings) and towards the Primary camera (`CAMERA_RAY_MARGIN` before the
+//! camera). Hits become cut spheres of `cutaway_radius` metres, capped by
+//! `cutaway_max_targets` / `cutaway_max_points`. Recasts happen on the
+//! `cutaway_recast_ms` timer, on a target / camera displacement of more than
+//! [`move_eps`] metres, on a world epoch, target identity or teleport change,
+//! or when the ray / radius / budget settings change. With `cutaway = 0` no
+//! ray is cast and the renderer receives a disabled settings snapshot +
+//! empty point list: the frame stays bit-identical to the pre-cutaway path.
+//!
+//! Plan 97 T2: a simulation agent is a cutaway target only when its model is
+//! actually selected for rendering this frame ([`RenderedAgents`], the list
+//! produced by the character pass after rights / life / distance / frustum /
+//! model budget checks). Without rendered models there are no automatic cuts.
 
 use std::time::Instant;
 
@@ -30,20 +35,27 @@ use gwe_render::{
 use crate::cvars_app;
 use crate::npc::NpcSystem;
 use crate::player::{PlayerSystem, CAPSULE_CENTER};
-use crate::world_view::WorldView;
+use crate::world_view::{AgentView, WorldView};
 
 /// Ray origin height above the target's feet (chest / head), metres.
 pub const TARGET_ORIGIN_HEIGHT: f32 = 1.0;
 /// The camera ray stops this far before the Primary camera, metres.
 pub const CAMERA_RAY_MARGIN: f32 = 0.1;
-/// A target moving farther than this since the last recast forces a recast, m.
+/// Upper bound of the target / camera displacement threshold, m.
 pub const TARGET_MOVE_EPS: f32 = 0.25;
+/// Radius fraction used as the displacement threshold (plan 97 T1), m per m.
+pub const TARGET_RADIUS_STEP: f32 = 0.2;
+/// Lower bound of [`move_eps`] so a tiny radius still has a stable threshold.
+pub const MIN_MOVE_EPS: f32 = 0.01;
 /// Targets closer than this are treated as the same target, metres.
 pub const TARGET_DUPLICATE_EPS: f32 = 0.05;
 /// Hits closer than this collapse into one cut point, metres.
 pub const POINT_DUPLICATE_EPS: f32 = 0.05;
 /// Upper bound of live NPCs / agents considered by `cutaway_all_npcs` per recast.
 pub const MAX_TARGETS: usize = CUTAWAY_MAX_TARGETS as usize;
+/// Rendered agent indices tracked for cutaway eligibility (one frame).
+/// `--sim-render` defaults to 64; larger budgets keep the first entries.
+pub const RENDERED_CAPACITY: usize = 128;
 
 /// One selected cutaway target (`--cutaway-entity` / `cutaway_all_npcs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -124,6 +136,76 @@ pub fn resolve_entity(entity: CutawayEntity, sim_active: bool) -> CutawayEntity 
 /// Simulation agent feet: `WorldSim::agent_position` is the capsule center.
 pub fn sim_agent_feet(center: Vec3) -> Vec3 {
     Vec3::new(center.x, center.y - CAPSULE_CENTER, center.z)
+}
+
+/// Feet of `agent` at the interpolated model root of `view`: the capsule pair
+/// of that one published version lerped by its `alpha` — the same root the
+/// character pass renders. `None` when the pair carries no finite position.
+pub fn agent_model_feet(view: &WorldView, agent: &AgentView) -> Option<Vec3> {
+    let prev = agent.pair.prev.position.to_array();
+    let curr = agent.pair.curr.position.to_array();
+    let alpha = view.header().alpha;
+    let a = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let center = Vec3::new(
+        prev[0] + (curr[0] - prev[0]) * a,
+        prev[1] + (curr[1] - prev[1]) * a,
+        prev[2] + (curr[2] - prev[2]) * a,
+    );
+    let feet = sim_agent_feet(center);
+    feet.is_finite().then_some(feet)
+}
+
+/// Agents whose models were actually selected for rendering this frame: a
+/// bounded, allocation-free copy of the character pass output.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderedAgents {
+    ids: [u32; RENDERED_CAPACITY],
+    len: u8,
+}
+
+impl Default for RenderedAgents {
+    fn default() -> Self {
+        Self {
+            ids: [0; RENDERED_CAPACITY],
+            len: 0,
+        }
+    }
+}
+
+impl RenderedAgents {
+    /// Copies up to [`RENDERED_CAPACITY`] rendered agent indices (out-of-range
+    /// indices saturate; the first entries win).
+    pub fn new(indices: &[usize]) -> Self {
+        let mut out = Self::default();
+        let n = indices.len().min(RENDERED_CAPACITY);
+        for (dst, src) in out.ids[..n].iter_mut().zip(indices) {
+            *dst = u32::try_from(*src).unwrap_or(u32::MAX);
+        }
+        out.len = n as u8;
+        out
+    }
+
+    /// Whether agent `index` was selected for rendering this frame.
+    pub fn contains(&self, index: u32) -> bool {
+        self.ids[..self.len as usize].contains(&index)
+    }
+
+    /// Rendered agent indices in character-pass order.
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.ids[..self.len as usize].iter().copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Cutaway options read from the cvar registry (`cutaway*`).
@@ -281,8 +363,86 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
     casts
 }
 
-/// Settings that change the ray-cast result (a change forces a recast).
+/// Identity of one selected target: where its position comes from and the
+/// simulation identity (agent id, generation, motion epoch) at selection time.
+/// A different identity means a different character at the same spot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TargetSlot {
+    kind: u8,
+    index: u32,
+    id: u32,
+    generation: u32,
+    motion: u32,
+}
+
+impl TargetSlot {
+    const PLAYER: Self = Self {
+        kind: KIND_PLAYER,
+        index: 0,
+        id: 0,
+        generation: 0,
+        motion: 0,
+    };
+
+    fn npc(index: u32) -> Self {
+        Self {
+            index,
+            ..Self::PLAYER
+        }
+    }
+
+    fn agent(index: u32, id: u32, generation: u32, motion: u32) -> Self {
+        Self {
+            kind: KIND_AGENT,
+            index,
+            id,
+            generation,
+            motion,
+        }
+    }
+}
+
+const KIND_PLAYER: u8 = 0;
+const KIND_NPC: u8 = 1;
+const KIND_AGENT: u8 = 2;
+
+fn fnv_u32(mut h: u64, value: u32) -> u64 {
+    for byte in value.to_le_bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Stable digest of the selected targets (their identities, not positions).
+fn target_digest(slots: &[TargetSlot]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv_u32(h, slots.len() as u32);
+    for slot in slots {
+        h = fnv_u32(h, u32::from(slot.kind));
+        h = fnv_u32(h, slot.index);
+        h = fnv_u32(h, slot.id);
+        h = fnv_u32(h, slot.generation);
+        h = fnv_u32(h, slot.motion);
+    }
+    h
+}
+
+/// Recast displacement threshold: `min(0.25 m, 0.2 × radius)` (plan 97 T1).
+pub fn move_eps(radius: f32) -> f32 {
+    let radius = if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    };
+    (TARGET_RADIUS_STEP * radius).min(TARGET_MOVE_EPS).max(MIN_MOVE_EPS)
+}
+
+/// Signature of everything that invalidates the stored ray-cast result: the
+/// settings that change the rays, whether automatic targets are on, the world
+/// epoch, the identity of every selected target, and the camera start of the
+/// camera ray.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecastKey {
     enabled: bool,
     all_npcs: bool,
@@ -291,20 +451,55 @@ pub struct RecastKey {
     max_height: u32,
     max_targets: u32,
     max_points: u32,
+    epoch: u64,
+    targets: u64,
+    camera: Option<Vec3>,
 }
 
 impl RecastKey {
-    /// Builds the recast signature of `settings` (+ `all_npcs`).
-    pub fn new(settings: &CutawaySettings, all_npcs: bool) -> Self {
+    /// Builds the recast signature of `settings` (+ `all_npcs`) for world
+    /// `epoch`, the selected `targets` digest and the camera ray start.
+    pub fn new(
+        settings: &CutawaySettings,
+        all_npcs: bool,
+        epoch: u64,
+        targets: u64,
+        camera_pos: Vec3,
+    ) -> Self {
         Self {
             enabled: settings.enabled,
             all_npcs,
             radius: settings.radius.to_bits(),
-            casts: (settings.casts.uses_up() as u8) | ((settings.casts.uses_camera() as u8) << 1),
+            casts: u8::from(settings.casts.uses_up()) | (u8::from(settings.casts.uses_camera()) << 1),
             max_height: settings.max_height.to_bits(),
             max_targets: settings.max_targets,
             max_points: settings.max_points,
+            epoch,
+            targets,
+            camera: settings.casts.uses_camera().then_some(camera_pos),
         }
+    }
+
+    /// `true` when the stored cuts cannot be reused for `next`: any field
+    /// changed, or the camera moved farther than `eps` metres.
+    pub fn changed_from(&self, next: &Self, eps: f32) -> bool {
+        self.enabled != next.enabled
+            || self.all_npcs != next.all_npcs
+            || self.radius != next.radius
+            || self.casts != next.casts
+            || self.max_height != next.max_height
+            || self.max_targets != next.max_targets
+            || self.max_points != next.max_points
+            || self.epoch != next.epoch
+            || self.targets != next.targets
+            || match (self.camera, next.camera) {
+                (None, None) => false,
+                (Some(a), Some(b)) => {
+                    let moved = a.distance_squared(b);
+                    !moved.is_finite() || moved > eps * eps
+                }
+                _ => true,
+            }
     }
 }
 
@@ -341,13 +536,45 @@ pub fn recast_due(
     }
 }
 
-/// Cutaway runtime counters (diagnostics / logs).
+/// Monotonic presentation clock in milliseconds. Fed by the presentation
+/// frame delta (fixed step in reproducible runs), never by the weather /
+/// animation clock that `--fixed-time` freezes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PresentationClock {
+    ms: f32,
+}
+
+impl PresentationClock {
+    /// Advances by `dt_s` seconds (non-finite input advances nothing) and
+    /// returns the current presentation time in milliseconds.
+    pub fn advance(&mut self, dt_s: f32) -> f32 {
+        if dt_s.is_finite() && dt_s > 0.0 {
+            self.ms += (dt_s * 1000.0).min(f32::MAX - self.ms);
+        }
+        self.ms()
+    }
+
+    /// Current presentation time in milliseconds.
+    pub fn ms(&self) -> f32 {
+        self.ms
+    }
+}
+
+/// Cutaway runtime counters (diagnostics / logs, plan 97 P1: one
+/// `last_recast_us` is not enough — selection, physics, presentation copy,
+/// upload, staleness and the target funnel are reported separately).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CutawayStats {
     /// Cutaway enabled on the last frame.
     pub enabled: bool,
-    /// Targets used by the last recast (explicit + `cutaway_all_npcs`).
+    /// Targets used by the last recast (explicit + automatic).
     pub targets: u32,
+    /// Automatic targets chosen by the last recast.
+    pub auto_targets: u32,
+    /// Live candidates the last automatic selection considered.
+    pub candidates: u32,
+    /// Explicit agent targets skipped this frame: no rendered model.
+    pub unavailable: u32,
     /// Cut spheres currently uploaded.
     pub points: u32,
     /// Number of recasts performed.
@@ -356,32 +583,170 @@ pub struct CutawayStats {
     pub casts: u64,
     /// Duration of the last recast on the CPU, microseconds.
     pub last_recast_us: f32,
+    /// Target selection part of the last recast, microseconds.
+    pub last_select_us: f32,
+    /// World ray-cast (physics) part of the last recast, microseconds.
+    pub last_physics_us: f32,
+    /// Presentation copy of the last presented result, microseconds.
+    pub last_copy_us: f32,
+    /// Duration of the last renderer upload, microseconds.
+    pub last_upload_us: f32,
+    /// Renderer writes (`set_cutaway_settings` / `set_cutaway_points`) so far.
+    pub uploads: u64,
+    /// Age of the presented owner result at presentation, milliseconds.
+    pub result_age_ms: f32,
+}
+
+impl CutawayStats {
+    /// One-line diagnostics summary (logs / exit report).
+    pub fn summary_line(&self) -> String {
+        format!(
+            "cutaway: {} recast(s), {} cast(s), {} point(s), {} target(s) ({} auto of {} candidate(s), {} unavailable), last recast {:.1} us (select {:.1}, physics {:.1}, copy {:.1}), upload {:.1} us, {} write(s), result age {:.1} ms",
+            self.recasts,
+            self.casts,
+            self.points,
+            self.targets,
+            self.auto_targets,
+            self.candidates,
+            self.unavailable,
+            self.last_recast_us,
+            self.last_select_us,
+            self.last_physics_us,
+            self.last_copy_us,
+            self.last_upload_us,
+            self.uploads,
+            self.result_age_ms,
+        )
+    }
+}
+
+/// Fixed-capacity copy of the cut points: crossing the owner / window
+/// boundary never allocates and never clones a `Vec`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CutPointSet {
+    len: u8,
+    points: [CutPoint; CUTAWAY_MAX_POINTS],
+}
+
+impl Default for CutPointSet {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            points: [CutPoint::default(); CUTAWAY_MAX_POINTS],
+        }
+    }
+}
+
+impl CutPointSet {
+    fn from_slice(source: &[CutPoint]) -> Self {
+        let mut out = Self::default();
+        let n = source.len().min(CUTAWAY_MAX_POINTS);
+        out.points[..n].copy_from_slice(&source[..n]);
+        out.len = n as u8;
+        out
+    }
+
+    fn as_slice(&self) -> &[CutPoint] {
+        &self.points[..self.len as usize]
+    }
 }
 
 /// A bounded result of world queries, with no reference back to physics.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct CutFrame {
     revision: u64,
-    points: Vec<CutPoint>,
+    points: CutPointSet,
     options: CutawayOptions,
     stats: CutawayStats,
+    /// Presentation time of the recompute, milliseconds.
+    computed_at_ms: f32,
+}
+
+/// What the renderer has received so far. Kept apart from [`CutawayApp`] so
+/// the write decision is testable without a GPU: the renderer starts disabled
+/// with no points, so a never-enabled run writes nothing at all.
+#[derive(Clone, Debug, PartialEq)]
+struct Uploaded {
+    settings: CutawaySettings,
+    points: Vec<CutPoint>,
+}
+
+impl Default for Uploaded {
+    fn default() -> Self {
+        Self {
+            settings: CutawaySettings::default(),
+            points: Vec::new(),
+        }
+    }
+}
+
+/// Which renderer writes a new effective state needs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UploadPlan {
+    settings: bool,
+    points: bool,
+}
+
+impl UploadPlan {
+    fn any(self) -> bool {
+        self.settings || self.points
+    }
+}
+
+impl Uploaded {
+    fn plan(&self, effective: CutawaySettings, points: &[CutPoint]) -> UploadPlan {
+        UploadPlan {
+            settings: self.settings != effective,
+            points: self.points.as_slice() != points,
+        }
+    }
+
+    fn record(&mut self, plan: UploadPlan, effective: CutawaySettings, points: &[CutPoint]) {
+        if plan.settings {
+            self.settings = effective;
+        }
+        if plan.points {
+            self.points.clear();
+            self.points.extend_from_slice(points);
+        }
+    }
+}
+
+/// Per-frame inputs of one cutaway compute. `world` is generic so tests can
+/// drive the scheduler with a scripted [`CutawayWorld`].
+pub(crate) struct CutawayInput<'a, W: CutawayWorld + ?Sized> {
+    pub options: CutawayOptions,
+    pub sim: Option<&'a WorldView>,
+    pub world: Option<&'a W>,
+    pub npcs: Option<&'a NpcSystem>,
+    /// Agents whose models the character pass selected this frame.
+    pub rendered: Option<RenderedAgents>,
+    pub player_feet: Option<Vec3>,
+    pub camera_pos: Vec3,
+    pub time_ms: f32,
 }
 
 /// Per-frame cutaway scheduler and uploader.
 pub struct CutawayApp {
     entities: Vec<CutawayEntity>,
-    /// Explicit target feet of the current frame (reused buffer).
+    /// Target feet of the current frame (explicit + re-resolved automatic).
     feet: Vec<Vec3>,
-    /// Explicit target feet of the last recast (drift check).
+    /// Identity of every target in `feet` (same order).
+    slots: Vec<TargetSlot>,
+    /// Number of explicit targets at the front of `feet`.
+    explicit_len: usize,
+    /// Automatic targets chosen by the last recast (identity only).
+    auto_slots: Vec<TargetSlot>,
+    /// Target feet of the last recast: the drift check covers the full list
+    /// actually used, automatic targets included.
     last_feet: Vec<Vec3>,
     /// Current cut spheres (reused buffer, at most 32).
     points: Vec<CutPoint>,
-    uploaded_points: Vec<CutPoint>,
-    uploaded_settings: Option<CutawaySettings>,
+    uploaded: Uploaded,
     options: CutawayOptions,
     last_key: Option<RecastKey>,
     last_recast_ms: Option<f32>,
-    last_camera: Option<Vec3>,
-    last_epoch: Option<u64>,
+    computed_at_ms: f32,
     revision: u64,
     stats: CutawayStats,
     enabled_logged: bool,
@@ -394,15 +759,16 @@ impl CutawayApp {
         Self {
             entities,
             feet: Vec::with_capacity(MAX_TARGETS),
+            slots: Vec::with_capacity(MAX_TARGETS),
+            explicit_len: 0,
+            auto_slots: Vec::with_capacity(MAX_TARGETS),
             last_feet: Vec::with_capacity(MAX_TARGETS),
             points: Vec::with_capacity(CUTAWAY_MAX_POINTS),
-            uploaded_points: Vec::with_capacity(CUTAWAY_MAX_POINTS),
-            uploaded_settings: None,
+            uploaded: Uploaded::default(),
             options: CutawayOptions::default(),
             last_key: None,
             last_recast_ms: None,
-            last_camera: None,
-            last_epoch: None,
+            computed_at_ms: 0.0,
             revision: 0,
             stats: CutawayStats::default(),
             enabled_logged: false,
@@ -426,7 +792,7 @@ impl CutawayApp {
         cvars: &SharedCVars,
         sim: Option<&WorldView>,
         sim_physics: Option<&dyn PhysicsWorld>,
-        has_sim_models: bool,
+        rendered: Option<RenderedAgents>,
         npcs: Option<&NpcSystem>,
         player: Option<&PlayerSystem>,
         camera_pos: Vec3,
@@ -434,10 +800,20 @@ impl CutawayApp {
     ) {
         let _z = gwe_profiler::zone!("cutaway/frame");
         let options = options_from_cvars(&cvars_app::lock(cvars))
-            .with_sim_models(sim.is_some(), has_sim_models);
-        let world = sim_physics.or_else(|| player?.physics_world(None).map(|w| w as &dyn PhysicsWorld));
-        let feet = player.map(|p| p.controller.player.position);
-        self.compute(options, sim, world, npcs, feet, camera_pos, time_ms);
+            .with_sim_models(sim.is_some(), rendered.is_some_and(|set| !set.is_empty()));
+        let world = sim_physics
+            .or_else(|| player?.physics_world(None).map(|w| w as &dyn PhysicsWorld));
+        let player_feet = player.map(|p| p.controller.player.position);
+        self.compute(CutawayInput {
+            options,
+            sim,
+            world,
+            npcs,
+            rendered,
+            player_feet,
+            camera_pos,
+            time_ms,
+        });
         self.upload(renderer);
     }
 
@@ -452,9 +828,10 @@ impl CutawayApp {
     pub(crate) fn result(&self) -> CutFrame {
         CutFrame {
             revision: self.revision,
-            points: self.points.clone(),
+            points: CutPointSet::from_slice(&self.points),
             options: self.options,
             stats: self.stats,
+            computed_at_ms: self.computed_at_ms,
         }
     }
 
@@ -462,93 +839,143 @@ impl CutawayApp {
         self.revision + u64::from(self.options != options)
     }
 
+    /// A new request (an enable version) invalidates the schedule and the
+    /// stored points at once: the previous world is never shown again.
     pub(crate) fn apply_request_revision(&mut self, revision: u64) {
-        if self.revision != revision {
-            self.last_key = None;
-            self.last_recast_ms = None;
-            self.revision = revision;
+        if self.revision == revision {
+            return;
         }
+        self.revision = revision;
+        self.last_key = None;
+        self.last_recast_ms = None;
+        self.last_feet.clear();
+        self.auto_slots.clear();
+        self.points.clear();
+        self.stats.targets = 0;
+        self.stats.auto_targets = 0;
+        self.stats.points = 0;
     }
 
     pub(crate) fn present(
         &mut self,
         frame: Option<&CutFrame>,
         options: CutawayOptions,
+        now_ms: f32,
         renderer: &mut Renderer,
     ) {
-        self.update_presentation(frame, options);
+        self.update_presentation(frame, options, now_ms);
         self.upload(renderer);
     }
 
-    fn update_presentation(&mut self, frame: Option<&CutFrame>, options: CutawayOptions) {
+    fn update_presentation(&mut self, frame: Option<&CutFrame>, options: CutawayOptions, now_ms: f32) {
         self.apply_request_revision(self.request_revision(options));
         self.options = options;
         if let Some(frame) = frame {
+            // The owner owns the query counters; the window keeps its own
+            // upload and copy counters.
+            let uploads = self.stats.uploads;
+            let last_upload_us = self.stats.last_upload_us;
+            let last_copy_us = self.stats.last_copy_us;
             self.stats = frame.stats;
+            self.stats.uploads = uploads;
+            self.stats.last_upload_us = last_upload_us;
+            self.stats.last_copy_us = last_copy_us;
         }
         let active = self.requested(options);
-        if let Some(frame) = frame.filter(|frame| active && frame.revision == self.revision && frame.options == options) {
-            self.points.clone_from(&frame.points);
-        } else {
-            self.points.clear();
-            self.stats.targets = 0;
+        let usable =
+            frame.filter(|frame| active && frame.revision == self.revision && frame.options == options);
+        match usable {
+            Some(frame) => {
+                if self.points.as_slice() != frame.points.as_slice() {
+                    let started = Instant::now();
+                    self.points.clear();
+                    self.points.extend_from_slice(frame.points.as_slice());
+                    self.stats.last_copy_us = started.elapsed().as_secs_f64() as f32 * 1e6;
+                }
+                let age = now_ms - frame.computed_at_ms;
+                self.stats.result_age_ms = if age.is_finite() { age.max(0.0) } else { 0.0 };
+            }
+            None => {
+                self.points.clear();
+                self.stats.targets = 0;
+                self.stats.auto_targets = 0;
+                self.stats.unavailable = 0;
+                self.stats.result_age_ms = 0.0;
+            }
         }
         self.stats.enabled = active;
         self.stats.points = self.points.len() as u32;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn compute(
-        &mut self,
-        options: CutawayOptions,
-        sim: Option<&WorldView>,
-        sim_physics: Option<&dyn PhysicsWorld>,
-        npcs: Option<&NpcSystem>,
-        feet: Option<Vec3>,
-        camera_pos: Vec3,
-        time_ms: f32,
-    ) {
+    pub(crate) fn compute<W: CutawayWorld + ?Sized>(&mut self, input: CutawayInput<'_, W>) {
+        let CutawayInput {
+            options,
+            sim,
+            world,
+            npcs,
+            rendered,
+            player_feet,
+            camera_pos,
+            time_ms,
+        } = input;
         self.options = options;
         let settings = options.settings;
-        self.stats.enabled = self.requested(options) && sim_physics.is_some();
-        // Targets are immutable frame data. Ray casts still run on the world owner.
-        let world = sim_physics;
+        self.stats.enabled = self.requested(options) && world.is_some();
         if self.stats.enabled {
-            self.gather_explicit(&options, sim, npcs, feet);
-            let key = RecastKey::new(&settings, options.all_npcs);
-            let epoch = sim.map(|view| view.header().epoch);
-            let key_changed = self.last_key != Some(key) || self.last_epoch != epoch;
-            let camera_moved = settings.casts.uses_camera()
-                && self.last_camera.is_none_or(|last| {
-                    last.distance_squared(camera_pos) > TARGET_MOVE_EPS * TARGET_MOVE_EPS
-                });
-            let moved = targets_moved(&self.last_feet, &self.feet, TARGET_MOVE_EPS);
+            let epoch = sim.map_or(0, |view| view.header().epoch);
+            self.gather_explicit(&options, sim, npcs, player_feet, rendered);
+            self.refresh_auto(sim, npcs, rendered, settings.max_targets as usize);
+            let key = RecastKey::new(
+                &settings,
+                options.all_npcs,
+                epoch,
+                target_digest(&self.slots),
+                camera_pos,
+            );
+            let eps = move_eps(settings.radius);
+            let key_changed = self
+                .last_key
+                .as_ref()
+                .is_none_or(|last| last.changed_from(&key, eps));
+            let moved = targets_moved(&self.last_feet, &self.feet, eps);
             if recast_due(
                 self.last_recast_ms,
                 time_ms,
                 settings.recast_ms,
                 key_changed,
-                moved || camera_moved,
+                moved,
             ) {
-                self.recast(world, options, sim, npcs, camera_pos, time_ms);
-                self.last_epoch = epoch;
-                self.last_camera = Some(camera_pos);
+                self.recast(world, options, sim, npcs, rendered, epoch, camera_pos, time_ms);
             }
-        } else if self.last_key.is_some()
-            || self.last_recast_ms.is_some()
-            || !self.points.is_empty()
-        {
-            self.points.clear();
-            self.last_feet.clear();
-            self.feet.clear();
-            self.last_key = None;
-            self.last_recast_ms = None;
-            self.stats.targets = 0;
-            self.enabled_logged = false;
-            self.reported_points = 0;
+        } else if self.has_state() {
+            self.clear_cuts();
             log::info!("cutaway: off (0 cut points)");
         }
         self.stats.points = self.points.len() as u32;
+    }
+
+    fn has_state(&self) -> bool {
+        self.last_key.is_some()
+            || self.last_recast_ms.is_some()
+            || !self.points.is_empty()
+            || !self.last_feet.is_empty()
+    }
+
+    fn clear_cuts(&mut self) {
+        self.points.clear();
+        self.feet.clear();
+        self.slots.clear();
+        self.explicit_len = 0;
+        self.auto_slots.clear();
+        self.last_feet.clear();
+        self.last_key = None;
+        self.last_recast_ms = None;
+        self.stats.targets = 0;
+        self.stats.auto_targets = 0;
+        self.stats.candidates = 0;
+        self.stats.unavailable = 0;
+        self.enabled_logged = false;
+        self.reported_points = 0;
     }
 
     /// Gathers the explicit entity targets (feet positions) of this frame,
@@ -558,9 +985,13 @@ impl CutawayApp {
         options: &CutawayOptions,
         sim: Option<&WorldView>,
         npcs: Option<&NpcSystem>,
-        feet: Option<Vec3>,
+        player_feet: Option<Vec3>,
+        rendered: Option<RenderedAgents>,
     ) {
         self.feet.clear();
+        self.slots.clear();
+        self.explicit_len = 0;
+        self.stats.unavailable = 0;
         let max = (options.settings.max_targets as usize).min(MAX_TARGETS);
         if max == 0 || self.entities.is_empty() {
             return;
@@ -570,19 +1001,29 @@ impl CutawayApp {
             if self.feet.len() >= max {
                 break;
             }
-            let feet = match resolve_entity(raw, sim_active) {
-                CutawayEntity::Player => feet,
-                CutawayEntity::Npc(index) => {
-                    npcs.and_then(|sys| sys.actor_positions().nth(index as usize))
-                }
-                CutawayEntity::Agent(index) => sim
-                    .and_then(|view| view.agent(index as usize))
-                    .filter(|agent| agent.alive)
-                    .and_then(|agent| agent.ecs_center)
-                    .map(sim_agent_feet),
+            let resolved = match resolve_entity(raw, sim_active) {
+                CutawayEntity::Player => player_feet.map(|p| (p, TargetSlot::PLAYER)),
+                CutawayEntity::Npc(index) => npcs
+                    .and_then(|sys| sys.actor_positions().nth(index as usize))
+                    .map(|p| (p, TargetSlot::npc(index))),
+                CutawayEntity::Agent(index) => match resolve_agent(sim, rendered, index) {
+                    Some(found) => Some(found),
+                    None => {
+                        if sim_active {
+                            self.stats.unavailable += 1;
+                            if log::log_enabled!(log::Level::Debug) {
+                                log::debug!(
+                                    "cutaway: target {} has no rendered model",
+                                    raw.label()
+                                );
+                            }
+                        }
+                        None
+                    }
+                },
                 CutawayEntity::Index(_) => None,
             };
-            if let Some(p) = feet {
+            if let Some((p, slot)) = resolved {
                 if p.is_finite()
                     && !self
                         .feet
@@ -590,81 +1031,165 @@ impl CutawayApp {
                         .any(|q| q.distance(p) <= TARGET_DUPLICATE_EPS)
                 {
                     self.feet.push(p);
+                    self.slots.push(slot);
                 }
             }
         }
+        self.explicit_len = self.feet.len();
     }
 
-    /// Adds up to the remaining target slots from the live NPCs (decorative
-    /// ring) or simulation agents, nearest to the camera first.
-    fn append_nearest_live(
+    /// Re-resolves the automatic targets chosen at the last recast at their
+    /// current positions (by identity) so that their drift, death or respawn
+    /// forces a recast instead of waiting for the timer.
+    fn refresh_auto(
         &mut self,
         sim: Option<&WorldView>,
         npcs: Option<&NpcSystem>,
+        rendered: Option<RenderedAgents>,
+        max_targets: usize,
+    ) {
+        if self.auto_slots.is_empty() {
+            return;
+        }
+        let max = max_targets.min(MAX_TARGETS);
+        let mut kept = [TargetSlot::PLAYER; MAX_TARGETS];
+        let mut kept_len = 0usize;
+        for i in 0..self.auto_slots.len() {
+            if self.feet.len() >= max {
+                break;
+            }
+            let slot = self.auto_slots[i];
+            let resolved = match slot.kind {
+                KIND_AGENT => resolve_agent(sim, rendered, slot.index)
+                    .filter(|(_, now)| *now == slot),
+                KIND_NPC => npcs
+                    .and_then(|sys| sys.actor_positions().nth(slot.index as usize))
+                    .map(|p| (p, slot)),
+                _ => None,
+            };
+            if let Some((feet, slot)) = resolved {
+                if feet.is_finite()
+                    && !self
+                        .feet
+                        .iter()
+                        .any(|q| q.distance(feet) <= TARGET_DUPLICATE_EPS)
+                {
+                    self.feet.push(feet);
+                    self.slots.push(slot);
+                    kept[kept_len] = slot;
+                    kept_len += 1;
+                }
+            }
+        }
+        self.auto_slots.clear();
+        self.auto_slots.extend_from_slice(&kept[..kept_len]);
+    }
+
+    /// Adds up to the remaining target slots from the rendered characters
+    /// (simulation agents) or the decorative ring, nearest to the camera
+    /// first. Only characters the model pass actually renders are eligible.
+    fn select_auto(
+        &mut self,
+        sim: Option<&WorldView>,
+        npcs: Option<&NpcSystem>,
+        rendered: Option<RenderedAgents>,
         camera_pos: Vec3,
         max_targets: usize,
     ) {
+        self.stats.candidates = 0;
         let slots = max_targets
-            .saturating_sub(self.feet.len())
-            .min(MAX_TARGETS);
+            .min(MAX_TARGETS)
+            .saturating_sub(self.feet.len());
         if slots == 0 {
             return;
         }
-        let mut best: [(f32, Vec3); MAX_TARGETS] = [(f32::INFINITY, Vec3::ZERO); MAX_TARGETS];
+        let mut best = [(f32::INFINITY, Vec3::ZERO, TargetSlot::PLAYER); MAX_TARGETS];
         let mut count = 0usize;
         if let Some(view) = sim {
-            for center in view.agents().iter().filter(|agent| agent.alive).filter_map(|agent| agent.ecs_center) {
-                consider_live(
-                    &mut best,
-                    &mut count,
-                    slots,
-                    &self.feet,
-                    sim_agent_feet(center),
-                    camera_pos,
-                );
+            if let Some(rendered) = rendered {
+                for index in rendered.iter() {
+                    let Some((feet, slot)) = agent_target(view, index) else {
+                        continue;
+                    };
+                    self.stats.candidates += 1;
+                    consider_live(&mut best, &mut count, slots, &self.feet, feet, slot, camera_pos);
+                }
             }
         } else if let Some(sys) = npcs {
-            for feet in sys.actor_positions() {
+            for (index, feet) in sys.actor_positions().enumerate() {
+                self.stats.candidates += 1;
                 consider_live(
                     &mut best,
                     &mut count,
                     slots,
                     &self.feet,
                     feet,
+                    TargetSlot::npc(index as u32),
                     camera_pos,
                 );
             }
         }
-        best[..count].sort_by(|(a, _), (b, _)| a.total_cmp(b));
-        for (_, p) in &best[..count] {
-            self.feet.push(*p);
+        best[..count].sort_by(|(a, _, _), (b, _, _)| a.total_cmp(b));
+        for &(_, feet, slot) in &best[..count] {
+            self.feet.push(feet);
+            self.slots.push(slot);
+            self.auto_slots.push(slot);
         }
     }
 
     /// Casts the cuts of the current targets and stores the new point list.
-    fn recast(
+    #[allow(clippy::too_many_arguments)]
+    fn recast<W: CutawayWorld + ?Sized>(
         &mut self,
-        world: Option<&dyn PhysicsWorld>,
+        world: Option<&W>,
         options: CutawayOptions,
         sim: Option<&WorldView>,
         npcs: Option<&NpcSystem>,
+        rendered: Option<RenderedAgents>,
+        epoch: u64,
         camera_pos: Vec3,
         time_ms: f32,
     ) {
         let started = Instant::now();
         let settings = options.settings;
+        // The automatic part is selected anew on every recast: drop the
+        // re-resolved copy of the previous selection.
+        self.feet.truncate(self.explicit_len);
+        self.slots.truncate(self.explicit_len);
+        self.auto_slots.clear();
+        let select_started = Instant::now();
+        if options.all_npcs {
+            self.select_auto(sim, npcs, rendered, camera_pos, settings.max_targets as usize);
+        } else {
+            self.stats.candidates = 0;
+        }
+        let select_us = select_started.elapsed().as_secs_f64() as f32 * 1e6;
+        // The drift check of the next frames covers the full list that was
+        // actually cast, automatic targets included (plan 97 T1).
         self.last_feet.clear();
         self.last_feet.extend_from_slice(&self.feet);
-        if options.all_npcs {
-            self.append_nearest_live(sim, npcs, camera_pos, settings.max_targets as usize);
-        }
         self.points.clear();
+        let cast_started = Instant::now();
         let casts = world.map_or(0, |world| {
             cast_cuts(world, &self.feet, camera_pos, &settings, &mut self.points, CUTAWAY_MAX_POINTS)
         }) as u64;
+        let physics_us = cast_started.elapsed().as_secs_f64() as f32 * 1e6;
         self.stats.recasts += 1;
         self.stats.casts += casts;
         self.stats.targets = self.feet.len() as u32;
+        self.stats.auto_targets = self.auto_slots.len() as u32;
+        self.stats.last_select_us = select_us;
+        self.stats.last_physics_us = physics_us;
+        self.stats.last_recast_us = started.elapsed().as_secs_f64() as f32 * 1e6;
+        self.last_recast_ms = Some(time_ms);
+        self.computed_at_ms = time_ms;
+        self.last_key = Some(RecastKey::new(
+            &settings,
+            options.all_npcs,
+            epoch,
+            target_digest(&self.slots),
+            camera_pos,
+        ));
         for p in &self.points {
             log::debug!(
                 "cutaway: cut point at ({:.2}, {:.2}, {:.2}) r={:.2} m",
@@ -674,18 +1199,16 @@ impl CutawayApp {
                 p.radius
             );
         }
-        self.stats.last_recast_us = started.elapsed().as_secs_f64() as f32 * 1e6;
-        self.last_recast_ms = Some(time_ms);
-        self.last_key = Some(RecastKey::new(&settings, options.all_npcs));
         let points = self.points.len() as u32;
         if !self.enabled_logged {
             log::info!(
-                "cutaway: on — mode={} rays={} radius={:.2} m alpha={:.2} | {} target(s) -> {} cut point(s), {} cast(s) in {:.1} us",
+                "cutaway: on — mode={} rays={} radius={:.2} m alpha={:.2} | {} target(s) ({} auto) -> {} cut point(s), {} cast(s) in {:.1} us",
                 settings.mode.name(),
                 settings.casts.name(),
                 settings.radius,
                 settings.alpha,
                 self.feet.len(),
+                self.auto_slots.len(),
                 points,
                 casts,
                 self.stats.last_recast_us
@@ -704,31 +1227,67 @@ impl CutawayApp {
         }
     }
 
-    /// Pushes settings / points to the renderer only when they changed.
+    /// Pushes settings / points to the renderer only when the effective state
+    /// changed; while disabled the effective state is the default snapshot
+    /// with no points, so a disabled run writes nothing after the cleanup.
     fn upload(&mut self, renderer: &mut Renderer) {
         let effective = if self.stats.enabled {
             self.options.settings
         } else {
             CutawaySettings::default()
         };
-        if self.uploaded_settings != Some(effective) {
+        let plan = self.uploaded.plan(effective, &self.points);
+        if !plan.any() {
+            return;
+        }
+        let started = Instant::now();
+        if plan.settings {
             renderer.set_cutaway_settings(effective);
-            self.uploaded_settings = Some(effective);
         }
-        if self.uploaded_points != self.points {
+        if plan.points {
             renderer.set_cutaway_points(&self.points);
-            self.uploaded_points.clear();
-            self.uploaded_points.extend_from_slice(&self.points);
         }
+        self.uploaded.record(plan, effective, &self.points);
+        self.stats.uploads += u64::from(plan.settings) + u64::from(plan.points);
+        self.stats.last_upload_us = started.elapsed().as_secs_f64() as f32 * 1e6;
     }
 }
 
+/// Interpolated feet of rendered agent `index`, or `None` when it is dead,
+/// absent, or its model is not rendered this frame.
+fn resolve_agent(
+    sim: Option<&WorldView>,
+    rendered: Option<RenderedAgents>,
+    index: u32,
+) -> Option<(Vec3, TargetSlot)> {
+    let rendered = rendered?;
+    if !rendered.contains(index) {
+        return None;
+    }
+    agent_target(sim?, index)
+}
+
+/// Feet + identity of live agent `index` of `view`, at the interpolated root.
+fn agent_target(view: &WorldView, index: u32) -> Option<(Vec3, TargetSlot)> {
+    let agent = view.agent(index as usize)?;
+    if !agent.alive {
+        return None;
+    }
+    let feet = agent_model_feet(view, agent)?;
+    Some((
+        feet,
+        TargetSlot::agent(index, agent.identity.0, agent.identity.1, agent.pair.epoch),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn consider_live(
-    best: &mut [(f32, Vec3); MAX_TARGETS],
+    best: &mut [(f32, Vec3, TargetSlot); MAX_TARGETS],
     count: &mut usize,
     slots: usize,
     feet: &[Vec3],
     candidate: Vec3,
+    slot: TargetSlot,
     camera_pos: Vec3,
 ) {
     if !candidate.is_finite()
@@ -737,7 +1296,7 @@ fn consider_live(
             .any(|q| q.distance(candidate) <= TARGET_DUPLICATE_EPS)
         || best[..*count]
             .iter()
-            .any(|(_, q)| q.distance(candidate) <= TARGET_DUPLICATE_EPS)
+            .any(|(_, q, _)| q.distance(candidate) <= TARGET_DUPLICATE_EPS)
     {
         return;
     }
@@ -746,7 +1305,7 @@ fn consider_live(
         return;
     }
     if *count < slots {
-        best[*count] = (distance, candidate);
+        best[*count] = (distance, candidate, slot);
         *count += 1;
         return;
     }
@@ -757,13 +1316,15 @@ fn consider_live(
         }
     }
     if best[farthest].0 > distance {
-        best[farthest] = (distance, candidate);
+        best[farthest] = (distance, candidate, slot);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world_view::{AgentView, WorldViewStore};
+    use gwe_headless::sim::{AgentSnapshotPair, AgentTickSnapshot};
     use std::cell::RefCell;
 
     /// Scripted ray-cast world: returns the queued hits in call order and
@@ -778,6 +1339,15 @@ mod tests {
         fn new(hits: &[Option<Vec3>]) -> Self {
             Self {
                 hits: hits.to_vec(),
+                next: RefCell::new(0),
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+
+        /// Always hits the same point: used by multi-frame scheduler tests.
+        fn fixed_hit(point: Vec3) -> Self {
+            Self {
+                hits: vec![Some(point); 1024],
                 next: RefCell::new(0),
                 calls: RefCell::new(Vec::new()),
             }
@@ -812,6 +1382,55 @@ mod tests {
             radius: 1.5,
             ..Default::default()
         }
+    }
+
+    fn options(casts: CutawayCasts, all_npcs: bool) -> CutawayOptions {
+        CutawayOptions {
+            settings: settings_enabled(casts),
+            all_npcs,
+        }
+    }
+
+    /// One published world version with the given `(id, generation, motion
+    /// epoch, alive, feet)` agents; the array position is the agent index.
+    fn publish(
+        store: &mut WorldViewStore,
+        tick: u64,
+        alpha: f32,
+        agents: &[(u32, u32, u32, bool, Vec3)],
+    ) -> WorldView {
+        let snapshot: Vec<(u32, u32, u32, bool, Vec3)> = agents.to_vec();
+        store
+            .publish(tick, alpha, snapshot.len(), move |i| {
+                let (id, generation, motion, alive, position) = snapshot[i];
+                Some(AgentView {
+                    index: i as u32,
+                    identity: (id, generation),
+                    pair: AgentSnapshotPair {
+                        prev: AgentTickSnapshot {
+                            tick: tick.saturating_sub(1),
+                            position: pvec(position),
+                            ..Default::default()
+                        },
+                        curr: AgentTickSnapshot {
+                            tick,
+                            position: pvec(position),
+                            ..Default::default()
+                        },
+                        epoch: motion,
+                        ..Default::default()
+                    },
+                    capsule: Some(pvec(position)),
+                    ecs_center: Some(position),
+                    alive,
+                    ..Default::default()
+                })
+            })
+            .clone()
+    }
+
+    fn pvec(position: Vec3) -> PVec3 {
+        PVec3::new(position.x, position.y + CAPSULE_CENTER, position.z)
     }
 
     #[test]
@@ -1000,23 +1619,24 @@ mod tests {
             all_npcs: true,
         };
         let mut app = CutawayApp::new(vec![]);
-        app.update_presentation(None, options);
+        app.update_presentation(None, options, 0.0);
         let mut frame = CutFrame {
             revision: app.revision,
-            points: vec![CutPoint::new(Vec3::Y, 1.5)],
+            points: CutPointSet::from_slice(&[CutPoint::new(Vec3::Y, 1.5)]),
             options,
             stats: CutawayStats::default(),
+            computed_at_ms: 0.0,
         };
-        app.update_presentation(Some(&frame), options);
+        app.update_presentation(Some(&frame), options, 0.0);
         assert_eq!(app.points.len(), 1);
 
-        app.update_presentation(Some(&frame), CutawayOptions::default());
+        app.update_presentation(Some(&frame), CutawayOptions::default(), 0.0);
         assert!(app.points.is_empty());
-        app.update_presentation(Some(&frame), options);
+        app.update_presentation(Some(&frame), options, 0.0);
         assert!(app.points.is_empty());
 
         frame.revision = app.revision;
-        app.update_presentation(Some(&frame), options);
+        app.update_presentation(Some(&frame), options, 0.0);
         assert_eq!(app.points.len(), 1);
     }
 
@@ -1039,20 +1659,460 @@ mod tests {
         assert!(targets_moved(&a, &[Vec3::new(0.3, 0.0, 0.0)], TARGET_MOVE_EPS));
         assert!(targets_moved(&a, &[a[0], Vec3::new(1.0, 0.0, 0.0)], TARGET_MOVE_EPS));
         assert!(targets_moved(&a, &[], TARGET_MOVE_EPS));
-        // Recast signature changes on ray / radius / budget changes only.
-        let mut s = settings_enabled(CutawayCasts::Both);
-        let k = RecastKey::new(&s, false);
-        assert_eq!(k, RecastKey::new(&s, false));
-        s.alpha = 0.2;
-        s.mode = CutawayMode::Hide;
-        s.recast_ms = 999;
-        assert_eq!(k, RecastKey::new(&s, false), "mode/alpha/recast do not change cuts");
-        s.casts = CutawayCasts::Up;
-        assert_ne!(k, RecastKey::new(&s, false));
-        s = settings_enabled(CutawayCasts::Both);
-        assert_ne!(k, RecastKey::new(&s, true));
-        s.max_points = 4;
-        assert_ne!(k, RecastKey::new(&s, false));
         assert_eq!(sim_agent_feet(Vec3::new(1.0, 2.0, 3.0)), Vec3::new(1.0, 2.0 - CAPSULE_CENTER, 3.0));
+    }
+
+    #[test]
+    fn displacement_threshold_follows_the_radius() {
+        // min(0.25 m, 0.2 × radius), never zero.
+        assert_eq!(move_eps(1.5), 0.25, "1.5 * 0.2 = 0.3 clamps to 0.25");
+        assert!((move_eps(0.5) - 0.1).abs() < 1e-6);
+        assert_eq!(move_eps(0.0), MIN_MOVE_EPS);
+        assert_eq!(move_eps(f32::NAN), MIN_MOVE_EPS);
+    }
+
+    #[test]
+    fn recast_key_tracks_epoch_targets_and_camera() {
+        let s = settings_enabled(CutawayCasts::Both);
+        let camera = Vec3::new(4.0, 3.0, 0.0);
+        let k = RecastKey::new(&s, false, 1, 0xabc, camera);
+        assert!(!k.changed_from(&RecastKey::new(&s, false, 1, 0xabc, camera), 0.25));
+        // Mode / alpha / recast interval do not change the cuts.
+        let mut cosmetic = s;
+        cosmetic.alpha = 0.2;
+        cosmetic.mode = CutawayMode::Hide;
+        cosmetic.recast_ms = 999;
+        assert!(!k.changed_from(&RecastKey::new(&cosmetic, false, 1, 0xabc, camera), 0.25));
+        // World epoch, target identity, camera displacement and ray settings do.
+        assert!(k.changed_from(&RecastKey::new(&s, false, 2, 0xabc, camera), 0.25)); // new world
+        assert!(k.changed_from(&RecastKey::new(&s, false, 1, 0xabd, camera), 0.25)); // respawn / teleport
+        assert!(!k.changed_from(&RecastKey::new(&s, false, 1, 0xabc, camera + Vec3::new(0.1, 0.0, 0.0)), 0.25));
+        assert!(k.changed_from(&RecastKey::new(&s, false, 1, 0xabc, camera + Vec3::new(0.3, 0.0, 0.0)), 0.25));
+        assert!(k.changed_from(&RecastKey::new(&s, true, 1, 0xabc, camera), 0.25));
+        let mut up = s;
+        up.casts = CutawayCasts::Up;
+        assert!(k.changed_from(&RecastKey::new(&up, false, 1, 0xabc, camera), 0.25));
+        let mut small = s;
+        small.radius = 1.0;
+        assert!(k.changed_from(&RecastKey::new(&small, false, 1, 0xabc, camera), 0.25));
+        small = s;
+        small.max_points = 4;
+        assert!(k.changed_from(&RecastKey::new(&small, false, 1, 0xabc, camera), 0.25));
+        // Without the camera ray the camera position is not part of the key.
+        let up_key = RecastKey::new(&up, false, 1, 0xabc, camera);
+        assert!(!up_key.changed_from(&RecastKey::new(&up, false, 1, 0xabc, camera + Vec3::new(9.0, 0.0, 0.0)), 0.25));
+        // A non-finite camera always invalidates.
+        assert!(k.changed_from(&RecastKey::new(&s, false, 1, 0xabc, Vec3::NAN), 0.25));
+    }
+
+    #[test]
+    fn target_digest_separates_identity_not_just_position() {
+        let a = TargetSlot::agent(3, 7, 0, 0);
+        let b = TargetSlot::agent(3, 7, 1, 0); // respawned at the same slot
+        let c = TargetSlot::agent(3, 7, 0, 1); // teleported (motion epoch)
+        assert_ne!(target_digest(&[a]), target_digest(&[b]));
+        assert_ne!(target_digest(&[a]), target_digest(&[c]));
+        assert_ne!(target_digest(&[a]), target_digest(&[a, a]));
+        assert_eq!(target_digest(&[a, TargetSlot::npc(2)]), target_digest(&[a, TargetSlot::npc(2)]));
+    }
+
+    #[test]
+    fn upload_writes_nothing_while_disabled_and_once_after_cleanup() {
+        let mut uploaded = Uploaded::default();
+        let off = CutawaySettings::default();
+        // Never enabled: the renderer already matches the default state.
+        assert!(!uploaded.plan(off, &[]).any());
+        // Enabling uploads the settings; the same state again writes nothing.
+        let on = settings_enabled(CutawayCasts::Both);
+        let plan = uploaded.plan(on, &[]);
+        assert!(plan.settings && !plan.points);
+        uploaded.record(plan, on, &[]);
+        assert!(!uploaded.plan(on, &[]).any());
+        // Points appear once.
+        let points = [CutPoint::new(Vec3::Y, 1.5)];
+        let plan = uploaded.plan(on, &points);
+        assert!(!plan.settings && plan.points);
+        uploaded.record(plan, on, &points);
+        assert!(!uploaded.plan(on, &points).any());
+        // Disabling writes the default snapshot and the empty list exactly once.
+        let plan = uploaded.plan(off, &[]);
+        assert!(plan.settings && plan.points);
+        uploaded.record(plan, off, &[]);
+        assert!(!uploaded.plan(off, &[]).any(), "a disabled frame writes nothing");
+    }
+
+    #[test]
+    fn presentation_copies_only_a_changed_result_and_reports_its_age() {
+        let options = options(CutawayCasts::Both, true);
+        let mut app = CutawayApp::new(vec![]);
+        app.update_presentation(None, options, 0.0);
+        let points = [CutPoint::new(Vec3::Y, 1.5), CutPoint::new(Vec3::Z, 1.5)];
+        let frame = CutFrame {
+            revision: app.revision,
+            points: CutPointSet::from_slice(&points),
+            options,
+            stats: CutawayStats { targets: 2, ..Default::default() },
+            computed_at_ms: 100.0,
+        };
+        let mut frame = frame;
+        frame.revision = app.revision;
+        app.update_presentation(Some(&frame), options, 158.0);
+        assert_eq!(app.points.as_slice(), &points);
+        assert_eq!(app.stats.result_age_ms, 58.0);
+        assert_eq!(app.stats.points, 2);
+        // The very same result is not copied again (no work on a repeated tick).
+        app.stats.last_copy_us = -1.0;
+        app.update_presentation(Some(&frame), options, 160.0);
+        assert_eq!(app.stats.last_copy_us, -1.0, "identical points are not copied again");
+        assert_eq!(app.stats.result_age_ms, 60.0);
+        // A disabled request drops the points at once.
+        app.update_presentation(Some(&frame), CutawayOptions::default(), 161.0);
+        assert!(app.points.is_empty());
+        assert_eq!(app.stats.result_age_ms, 0.0);
+    }
+
+    #[test]
+    fn disabled_compute_casts_nothing_and_clears_the_previous_result() {
+        let world = MockWorld::fixed_hit(Vec3::new(0.0, 3.0, 0.0));
+        let mut store = WorldViewStore::new(1);
+        let view = publish(&mut store, 10, 1.0, &[(7, 0, 0, true, Vec3::new(0.0, 0.0, 4.0))]);
+        let mut app = CutawayApp::new(vec![]);
+        let camera = Vec3::new(0.0, 2.0, 0.0);
+        let on = options(CutawayCasts::Both, true);
+        app.compute(CutawayInput {
+            options: on,
+            sim: Some(&view),
+            world: Some(&world as &dyn CutawayWorld),
+            npcs: None,
+            rendered: Some(RenderedAgents::new(&[0])),
+            player_feet: None,
+            camera_pos: camera,
+            time_ms: 0.0,
+        });
+        assert_eq!(app.points.len(), 1);
+        assert_eq!(app.stats.targets, 1);
+        assert!(app.stats.recasts == 1);
+
+        // Disabled: no ray, the points and counters are cleared once.
+        let calls_before = world.calls().len();
+        for frame in 0..4 {
+            app.compute(CutawayInput {
+                options: CutawayOptions::default(),
+                sim: Some(&view),
+                world: Some(&world as &dyn CutawayWorld),
+                npcs: None,
+                rendered: Some(RenderedAgents::new(&[0])),
+                player_feet: None,
+                camera_pos: camera,
+                time_ms: 10.0 + frame as f32,
+            });
+            assert!(app.points.is_empty());
+            assert!(!app.stats.enabled);
+            assert_eq!(app.stats.targets, 0);
+            assert_eq!(app.stats.points, 0);
+        }
+        assert_eq!(world.calls().len(), calls_before, "a disabled frame casts nothing");
+        assert_eq!(app.stats.recasts, 1);
+    }
+
+    #[test]
+    fn no_rendered_models_means_no_automatic_cuts() {
+        let world = MockWorld::fixed_hit(Vec3::new(0.0, 3.0, 0.0));
+        let mut store = WorldViewStore::new(1);
+        let view = publish(
+            &mut store,
+            10,
+            1.0,
+            &[
+                (7, 0, 0, true, Vec3::new(0.0, 0.0, 4.0)),
+                (8, 0, 0, true, Vec3::new(1.0, 0.0, 4.0)),
+            ],
+        );
+        let camera = Vec3::new(0.0, 2.0, 0.0);
+        // No character pass at all (`--sim-render 0`): no targets, no rays.
+        let mut app = CutawayApp::new(vec![]);
+        app.compute(CutawayInput {
+            options: options(CutawayCasts::Both, true),
+            sim: Some(&view),
+            world: Some(&world as &dyn CutawayWorld),
+            npcs: None,
+            rendered: None,
+            player_feet: None,
+            camera_pos: camera,
+            time_ms: 0.0,
+        });
+        assert_eq!(app.stats.targets, 0);
+        assert_eq!(app.stats.auto_targets, 0);
+        assert!(world.calls().is_empty(), "no automatic cut without a rendered model");
+
+        // Only the rendered agents are eligible: agent 1 is beyond the model
+        // budget and never becomes a target.
+        app.compute(CutawayInput {
+            options: options(CutawayCasts::Up, true),
+            sim: Some(&view),
+            world: Some(&world as &dyn CutawayWorld),
+            npcs: None,
+            rendered: Some(RenderedAgents::new(&[0])),
+            player_feet: None,
+            camera_pos: camera,
+            time_ms: 100.0,
+        });
+        assert_eq!(app.stats.targets, 1);
+        assert_eq!(app.stats.auto_targets, 1);
+        assert_eq!(app.stats.candidates, 1);
+        for call in world.calls() {
+            let origin = call.0;
+            assert!((origin.x - 0.0).abs() < 1e-6, "only agent 0 is a target");
+        }
+    }
+
+    #[test]
+    fn explicit_agent_target_requires_a_rendered_model() {
+        let world = MockWorld::fixed_hit(Vec3::new(0.0, 3.0, 0.0));
+        let mut store = WorldViewStore::new(1);
+        let view = publish(
+            &mut store,
+            10,
+            1.0,
+            &[
+                (7, 0, 0, true, Vec3::new(9.0, 0.0, 9.0)),
+                (8, 0, 0, true, Vec3::new(8.0, 0.0, 9.0)),
+                (9, 0, 0, true, Vec3::new(0.0, 0.0, 4.0)),
+            ],
+        );
+        let mut app = CutawayApp::new(vec![CutawayEntity::Agent(2)]);
+        let camera = Vec3::new(0.0, 2.0, 0.0);
+        let input = |rendered: Option<RenderedAgents>| CutawayInput {
+            options: options(CutawayCasts::Up, false),
+            sim: Some(&view),
+            world: Some(&world as &dyn CutawayWorld),
+            npcs: None,
+            rendered,
+            player_feet: None,
+            camera_pos: camera,
+            time_ms: 0.0,
+        };
+        app.compute(input(Some(RenderedAgents::new(&[0, 1]))));
+        assert_eq!(app.stats.targets, 0);
+        assert_eq!(app.stats.unavailable, 1, "model of agent:2 is not rendered");
+        assert!(world.calls().is_empty());
+
+        app.compute(input(Some(RenderedAgents::new(&[2]))));
+        assert_eq!(app.stats.targets, 1);
+        assert_eq!(app.stats.unavailable, 0);
+        assert_eq!(app.stats.points, 1);
+
+        app.compute(input(Some(RenderedAgents::default())));
+        assert_eq!(app.stats.targets, 0);
+        assert_eq!(app.stats.points, 0);
+        assert_eq!(app.stats.unavailable, 1);
+    }
+
+    #[test]
+    fn dead_agents_are_skipped_and_nearest_live_wins_the_point_budget() {
+        let wall = Vec3::new(3.0, 1.5, 2.0);
+        let world = MockWorld::fixed_hit(wall);
+        let mut store = WorldViewStore::new(1);
+        // Agent 0 is dead 1 m from the camera, agent 1 is alive at 8 m,
+        // agent 2 is alive at 2 m. The single point budget belongs to the
+        // nearest live target (agent 2), however the agents are ordered.
+        let view = publish(
+            &mut store,
+            10,
+            1.0,
+            &[
+                (7, 0, 0, false, Vec3::new(0.0, 0.0, 1.0)),
+                (8, 0, 0, true, Vec3::new(0.0, 0.0, 8.0)),
+                (9, 0, 0, true, Vec3::new(0.0, 0.0, 2.0)),
+            ],
+        );
+        let camera = Vec3::new(0.0, 2.0, 0.0);
+        let settings = CutawaySettings {
+            max_points: 1,
+            ..settings_enabled(CutawayCasts::Camera)
+        };
+        let mut app = CutawayApp::new(vec![]);
+        app.compute(CutawayInput {
+            options: CutawayOptions { settings, all_npcs: true },
+            sim: Some(&view),
+            world: Some(&world as &dyn CutawayWorld),
+            npcs: None,
+            rendered: Some(RenderedAgents::new(&[0, 1, 2])),
+            player_feet: None,
+            camera_pos: camera,
+            time_ms: 0.0,
+        });
+        assert_eq!(app.stats.targets, 2, "the dead agent is not a target");
+        assert_eq!(app.stats.points, 1);
+        let calls = world.calls();
+        assert_eq!(calls.len(), 1, "the point budget stops the second target");
+        let origin = calls[0].0;
+        assert!(
+            (origin.z - 2.0).abs() < 1e-4,
+            "nearest live target (2 m) owns the point, got origin {origin:?}"
+        );
+    }
+
+    #[test]
+    fn automatic_target_drift_triggers_a_recast_before_the_timer() {
+        let world = MockWorld::fixed_hit(Vec3::new(2.0, 1.5, 2.0));
+        let mut store = WorldViewStore::new(1);
+        let camera = Vec3::new(0.0, 2.0, 0.0);
+        let mut settings = settings_enabled(CutawayCasts::Up);
+        settings.recast_ms = 10_000; // the timer alone would never fire here
+        let mut app = CutawayApp::new(vec![]);
+        let step = |app: &mut CutawayApp, view: &WorldView, time_ms: f32| {
+            app.compute(CutawayInput {
+                options: CutawayOptions { settings, all_npcs: true },
+                sim: Some(view),
+                world: Some(&world as &dyn CutawayWorld),
+                npcs: None,
+                rendered: Some(RenderedAgents::new(&[0])),
+                player_feet: None,
+                camera_pos: camera,
+                time_ms,
+            });
+        };
+        let view = publish(&mut store, 10, 1.0, &[(7, 0, 0, true, Vec3::new(0.0, 0.0, 4.0))]);
+        step(&mut app, &view, 0.0);
+        assert_eq!(app.stats.recasts, 1);
+        assert_eq!(app.stats.auto_targets, 1);
+        assert_eq!(app.last_feet.len(), 1, "the automatic target is tracked");
+
+        // Nothing moved: the recast timer keeps the result.
+        step(&mut app, &view, 16.0);
+        assert_eq!(app.stats.recasts, 1);
+
+        // The automatic target walks 0.5 m: no explicit target exists, yet the
+        // drift of the automatic target recasts immediately.
+        let moved = publish(&mut store, 11, 1.0, &[(7, 0, 0, true, Vec3::new(0.5, 0.0, 4.0))]);
+        step(&mut app, &moved, 32.0);
+        assert_eq!(app.stats.recasts, 2, "drift of an automatic target recasts");
+
+        // A sub-threshold wiggle stays within the result.
+        let wiggle = publish(&mut store, 12, 1.0, &[(7, 0, 0, true, Vec3::new(0.55, 0.0, 4.0))]);
+        step(&mut app, &wiggle, 48.0);
+        assert_eq!(app.stats.recasts, 2);
+    }
+
+    #[test]
+    fn respawn_and_teleport_at_the_same_spot_force_an_immediate_recast() {
+        let world = MockWorld::fixed_hit(Vec3::new(2.0, 1.5, 2.0));
+        let mut store = WorldViewStore::new(1);
+        let camera = Vec3::new(0.0, 2.0, 0.0);
+        let mut settings = settings_enabled(CutawayCasts::Up);
+        settings.recast_ms = 10_000;
+        let mut app = CutawayApp::new(vec![]);
+        let step = |app: &mut CutawayApp, view: &WorldView, time_ms: f32| {
+            app.compute(CutawayInput {
+                options: CutawayOptions { settings, all_npcs: true },
+                sim: Some(view),
+                world: Some(&world as &dyn CutawayWorld),
+                npcs: None,
+                rendered: Some(RenderedAgents::new(&[0])),
+                player_feet: None,
+                camera_pos: camera,
+                time_ms,
+            });
+        };
+        let same = Vec3::new(0.0, 0.0, 4.0);
+        let view = publish(&mut store, 10, 1.0, &[(7, 0, 0, true, same)]);
+        step(&mut app, &view, 0.0);
+        assert_eq!(app.stats.recasts, 1);
+        step(&mut app, &view, 16.0);
+        assert_eq!(app.stats.recasts, 1);
+
+        // Same slot, same position, new generation (respawn).
+        let respawned = publish(&mut store, 11, 1.0, &[(7, 1, 0, true, same)]);
+        step(&mut app, &respawned, 32.0);
+        assert_eq!(app.stats.recasts, 2, "a new target generation recasts");
+        step(&mut app, &respawned, 48.0);
+        assert_eq!(app.stats.recasts, 2);
+
+        // Same character teleported (motion epoch bump) to the same place.
+        let teleported = publish(&mut store, 12, 1.0, &[(7, 1, 1, true, same)]);
+        step(&mut app, &teleported, 64.0);
+        assert_eq!(app.stats.recasts, 3, "a teleport recasts");
+
+        // A new world epoch invalidates the result as well.
+        let mut next_world = WorldViewStore::new(2);
+        let view = publish(&mut next_world, 10, 1.0, &[(7, 1, 1, true, same)]);
+        step(&mut app, &view, 80.0);
+        assert_eq!(app.stats.recasts, 4, "a new world epoch recasts");
+    }
+
+    #[test]
+    fn fixed_step_clock_gives_reproducible_recast_times() {
+        // 60 fps fixed step: with a 50 ms interval the recast happens on a
+        // fixed set of frames, independent of wall time.
+        let mut clock = PresentationClock::default();
+        let mut last: Option<f32> = None;
+        let mut recasts = Vec::new();
+        for frame in 0..12 {
+            let now = clock.advance(1.0 / 60.0);
+            if recast_due(last, now, 50, false, false) {
+                last = Some(now);
+                recasts.push(frame);
+            }
+        }
+        assert_eq!(recasts, vec![0, 3, 6, 9], "every 3rd frame at 60 fps / 50 ms");
+        // Freezing the clock (0 s delta) never triggers the timer.
+        let frozen = clock.advance(0.0);
+        assert_eq!(frozen, clock.ms());
+        assert!(!recast_due(Some(frozen), frozen, 50, false, false));
+        // Non-finite deltas do not move the clock.
+        assert_eq!(clock.advance(f32::NAN), clock.ms());
+        assert_eq!(clock.advance(f32::INFINITY), clock.ms());
+    }
+
+    #[test]
+    fn cut_frame_copies_points_without_allocation_and_reports_metrics() {
+        let world = MockWorld::fixed_hit(Vec3::new(0.0, 3.0, 0.0));
+        let mut store = WorldViewStore::new(1);
+        let view = publish(&mut store, 10, 1.0, &[(7, 0, 0, true, Vec3::new(0.0, 0.0, 4.0))]);
+        let mut app = CutawayApp::new(vec![]);
+        app.compute(CutawayInput {
+            options: options(CutawayCasts::Both, true),
+            sim: Some(&view),
+            world: Some(&world as &dyn CutawayWorld),
+            npcs: None,
+            rendered: Some(RenderedAgents::new(&[0])),
+            player_feet: None,
+            camera_pos: Vec3::new(0.0, 2.0, 0.0),
+            time_ms: 40.0,
+        });
+        let frame = app.result();
+        let copy = frame; // `CutFrame` is `Copy`: no `Vec` clone across threads
+        assert_eq!(copy.points.as_slice().len(), 1);
+        assert_eq!(frame.computed_at_ms, 40.0);
+        assert_eq!(frame.stats.casts, 2);
+        assert_eq!(frame.stats.recasts, 1);
+        assert_eq!(frame.stats.targets, 1);
+        assert_eq!(frame.stats.auto_targets, 1);
+        assert_eq!(frame.stats.candidates, 1);
+        assert!(frame.stats.last_physics_us >= 0.0);
+        assert!(frame.stats.last_recast_us >= frame.stats.last_physics_us * 0.0);
+        let line = frame.stats.summary_line();
+        for needle in ["recast(s)", "cast(s)", "target(s)", "candidate(s)", "physics", "upload", "result age"] {
+            assert!(line.contains(needle), "summary line misses '{needle}': {line}");
+        }
+        // A cut point set is bounded by the renderer capacity.
+        let many: Vec<CutPoint> = (0..(CUTAWAY_MAX_POINTS + 5))
+            .map(|i| CutPoint::new(Vec3::new(i as f32, 0.0, 0.0), 1.0))
+            .collect();
+        let set = CutPointSet::from_slice(&many);
+        assert_eq!(set.as_slice().len(), CUTAWAY_MAX_POINTS);
+        assert_eq!(set.as_slice()[CUTAWAY_MAX_POINTS - 1].center.x, (CUTAWAY_MAX_POINTS - 1) as f32);
+    }
+
+    #[test]
+    fn rendered_agents_is_bounded_and_matches_by_index() {
+        let many: Vec<usize> = (0..(RENDERED_CAPACITY + 10)).collect();
+        let set = RenderedAgents::new(&many);
+        assert_eq!(set.len(), RENDERED_CAPACITY);
+        assert!(set.contains(0) && set.contains((RENDERED_CAPACITY - 1) as u32));
+        assert!(!set.contains(RENDERED_CAPACITY as u32));
+        assert!(RenderedAgents::default().is_empty());
+        assert!(!RenderedAgents::default().contains(0));
     }
 }

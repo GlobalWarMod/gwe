@@ -42,6 +42,8 @@ pub(crate) struct Input {
     /// Near-wall ray of the camera for the cutaway path (added on master).
     pub wall_ray: Option<crate::viewmodel_app::near_wall::Ray>,
     pub cuts: cutaway_app::CutawayOptions,
+    /// Agents the window renders as models this frame (plan 97 T2).
+    pub rendered: cutaway_app::RenderedAgents,
     pub cut_revision: u64,
     pub time_ms: f32,
     /// Action number of the latest transition merged into this input (`0` when
@@ -102,6 +104,7 @@ impl Input {
             ray: later.ray,
             wall_ray: later.wall_ray,
             cuts: later.cuts,
+            rendered: later.rendered,
             cut_revision: later.cut_revision,
             time_ms: later.time_ms,
             action_seq: later.action_seq.max(self.action_seq),
