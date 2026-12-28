@@ -495,6 +495,9 @@ impl UserData for HostObject {
             let object = this.0.clone();
             let method = name.clone();
             let function = lua.create_function(move |lua, args: Variadic<Value>| {
+                if !matches!(object.type_name(), "GweSaveWriter" | "GweSaveReader") {
+                    crate::vm::check_hook_access(lua)?;
+                }
                 // `obj:method(args)` passes the receiver as the first argument;
                 // strip it when it is this very object so both call styles work.
                 let skip_self = args
@@ -511,7 +514,8 @@ impl UserData for HostObject {
             })?;
             Ok(Value::Function(function))
         });
-        methods.add_meta_method(MetaMethod::NewIndex, |_, this, (key, value): (Value, Value)| {
+        methods.add_meta_method(MetaMethod::NewIndex, |lua, this, (key, value): (Value, Value)| {
+            crate::vm::check_hook_access(lua)?;
             let name = match key {
                 Value::String(s) => s.to_str()?.to_owned(),
                 other => {

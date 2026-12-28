@@ -55,11 +55,7 @@ fn real_configs_trade_db_loads_traders_assortment_and_discounts() {
     assert!(s.goods > 500, "goods: {}", s.goods);
     assert!(s.whitelist_entries > 200, "whitelist: {}", s.whitelist_entries);
     assert!(s.discounts > 0, "discount tables");
-    assert_eq!(
-        db.len(),
-        s.traders,
-        "len() matches the stats counter"
-    );
+    assert_eq!(db.len(), s.traders, "len() matches the stats counter");
     assert!(!db.is_empty());
 
     // A real trader file: `[trader]` parameters, condition factor, discount
@@ -71,7 +67,11 @@ fn real_configs_trade_db_loads_traders_assortment_and_discounts() {
     assert_eq!(barman.sell_condition.as_deref(), Some("sell_condition_generic"));
     assert_eq!(barman.buy_supplies.as_deref(), Some("supplies_generic"));
     assert_eq!(barman.price_profile.as_deref(), Some("barman"));
-    assert!((barman.condition_factor - 0.3).abs() < 1e-6, "{}", barman.condition_factor);
+    assert!(
+        (barman.condition_factor - 0.3).abs() < 1e-6,
+        "{}",
+        barman.condition_factor
+    );
     assert!(
         barman.discounts.iter().any(|d| d == "discount_0"),
         "discount list: {:?}",
@@ -134,7 +134,8 @@ fn real_configs_buy_price_and_stock_match_the_trader_config() {
     let mut inv = Inventory::new();
     inv.set_money(100_000);
     let stock_before = market.stock("trade_barman", "bread");
-    assert!(stock_before > 1, "stock {stock_before}");
+    // The fixed campaign seed selects the whole 9-unit batch at probability 0.5.
+    assert_eq!(stock_before, 9);
     let receipt = market
         .buy(&mut inv, &registry, "trade_barman", "bread", 2)
         .expect("buy bread");
@@ -187,7 +188,11 @@ fn buy_and_sell_roundtrip_on_synthetic_trader() {
     assert_eq!(receipt.stock, 3);
     assert_eq!(inv.count("bread"), 2);
     assert_eq!(inv.money(), 1_000 - total);
-    assert!((receipt.weight - 0.6).abs() < 1e-3, "2 x 0.3 kg = {}", receipt.weight);
+    assert!(
+        (receipt.weight - 0.6).abs() < 1e-3,
+        "2 x 0.3 kg = {}",
+        receipt.weight
+    );
 
     // Selling one back at 50% condition gives the price factor 0.5.
     let sold = market
@@ -234,7 +239,14 @@ fn failed_buy_leaves_inventory_wallet_and_stock_untouched() {
         .buy(&mut inv, &registry, "test_trader", "bread", 6)
         .unwrap_err();
     assert!(
-        matches!(err, TradeError::OutOfStock { wanted: 6, available: 5, .. }),
+        matches!(
+            err,
+            TradeError::OutOfStock {
+                wanted: 6,
+                available: 5,
+                ..
+            }
+        ),
         "{err}"
     );
     assert_eq!(inv, before);
@@ -306,7 +318,14 @@ fn failed_sell_leaves_inventory_untouched() {
         .sell(&mut inv, &registry, "test_trader", "bread", 3)
         .unwrap_err();
     assert!(
-        matches!(err, TradeError::NotEnoughItems { wanted: 3, held: 2, .. }),
+        matches!(
+            err,
+            TradeError::NotEnoughItems {
+                wanted: 3,
+                held: 2,
+                ..
+            }
+        ),
         "{err}"
     );
     assert_eq!(inv, before);
@@ -325,10 +344,7 @@ fn failed_sell_leaves_inventory_untouched() {
     let err = market
         .sell_with_condition(&mut inv, &registry, "test_trader", "bread", 1, 0.2)
         .unwrap_err();
-    assert!(
-        matches!(err, TradeError::RefusedCondition { .. }),
-        "{err}"
-    );
+    assert!(matches!(err, TradeError::RefusedCondition { .. }), "{err}");
     assert_eq!(inv, before);
 
     // Non-finite condition clamps to 0.0 and is refused as well.
@@ -388,7 +404,12 @@ fn discount_and_condition_factor_scale_the_price() {
     let low = full
         .sell_with_condition(&mut inv2, &registry, "full", "bread", 1, 0.4)
         .expect("sell low condition");
-    assert!(low.unit_price < a.unit_price, "{} vs {}", low.unit_price, a.unit_price);
+    assert!(
+        low.unit_price < a.unit_price,
+        "{} vs {}",
+        low.unit_price,
+        a.unit_price
+    );
     assert!(low.unit_price > 0);
 }
 
@@ -407,23 +428,20 @@ fn stock_management_restock_and_unknown_trader() {
         market.stock_list("test_trader"),
         vec![("bread".to_owned(), 5), ("medkit".to_owned(), 1)]
     );
-    market.buy(&mut inv, &registry, "test_trader", "bread", 4).expect("buy");
+    market
+        .buy(&mut inv, &registry, "test_trader", "bread", 4)
+        .expect("buy");
     assert_eq!(market.stock("test_trader", "bread"), 1);
     assert_eq!(market.restock("test_trader").expect("restock"), 1);
     assert_eq!(market.stock("test_trader", "bread"), 5);
 
     market.set_stock("test_trader", "medkit", 0).expect("clear stock");
     assert_eq!(market.stock("test_trader", "medkit"), 0);
-    assert_eq!(
-        market.stock_list("test_trader"),
-        vec![("bread".to_owned(), 5)]
-    );
+    assert_eq!(market.stock_list("test_trader"), vec![("bread".to_owned(), 5)]);
     // Selling an emptied item adds it back to the stock.
     inv.add("medkit", 1);
     let _ = market.set_stock("test_trader", "medkit", 0);
-    market
-        .set_stock("test_trader", "bread", 1)
-        .expect("set stock");
+    market.set_stock("test_trader", "bread", 1).expect("set stock");
     assert_eq!(market.stock("test_trader", "bread"), 1);
 
     assert!(matches!(
@@ -561,7 +579,10 @@ fn synthetic_trader_drops_non_finite_and_negative_factors() {
         vec!["vodka"],
         "only the finite non-negative factor survives"
     );
-    assert_eq!(def.sell_whitelist.keys().collect::<Vec<_>>(), vec!["ak74", "vodka"]);
+    assert_eq!(
+        def.sell_whitelist.keys().collect::<Vec<_>>(),
+        vec!["ak74", "vodka"]
+    );
     assert_eq!(def.buy_whitelist["vodka"], 0.5);
     assert_eq!(def.sell_whitelist["ak74"], 1.5);
 }
@@ -688,14 +709,10 @@ fn set_stock_enforces_the_key_rule_without_mutation() {
     let mut market = market_with(&ItemRegistry::empty(), "test_trader", 1.0);
     let before = market.stock_list("test_trader");
     for len in [257usize, 258] {
-        let err = market
-            .set_stock("test_trader", &"s".repeat(len), 2)
-            .unwrap_err();
+        let err = market.set_stock("test_trader", &"s".repeat(len), 2).unwrap_err();
         assert!(matches!(err, TradeError::UnknownItem(_)), "{err}");
     }
-    let err = market
-        .set_stock("test_trader", &"я".repeat(129), 2)
-        .unwrap_err();
+    let err = market.set_stock("test_trader", &"я".repeat(129), 2).unwrap_err();
     assert!(matches!(err, TradeError::UnknownItem(_)), "{err}");
     let err = market.set_stock("test_trader", "   ", 2).unwrap_err();
     assert!(matches!(err, TradeError::UnknownItem(_)), "{err}");
@@ -896,9 +913,7 @@ fn overflowing_counters_are_refused_without_mutating_any_balance() {
     // --- sell with the stock at `u32::MAX - 1`: one unit fits, the next is refused ---
     let mut inv = Inventory::new();
     inv.add("bread", 2);
-    market
-        .set_stock("test_trader", "bread", u32::MAX - 1)
-        .unwrap();
+    market.set_stock("test_trader", "bread", u32::MAX - 1).unwrap();
     let sold = market
         .sell(&mut inv, &registry, "test_trader", "bread", 1)
         .expect("one more unit fits");
@@ -982,4 +997,30 @@ fn package_of_two_operations_refuses_the_second_only() {
     );
     assert_eq!(inv, inv_after_first);
     assert_eq!(market.stock("test_trader", "bread"), stock_after_first);
+}
+
+#[test]
+fn supply_probability_and_event_replay_survive_save() {
+    use gwe_save::{Reader, Writer};
+    let mut def = test_trader("shop", 1.0);
+    for good in &mut def.goods {
+        good.probability = if good.section == "bread" { 1.0 } else { 0.0 };
+    }
+    let mut db = TradeDb::empty();
+    db.insert_trader(def);
+    let mut market = TradeMarket::new(db.clone());
+    assert_eq!(market.stock("shop", "medkit"), 0);
+    market.set_stock("shop", "bread", 0).unwrap();
+    assert_eq!(market.restock_at("shop", 7).unwrap(), 1);
+    market.set_stock("shop", "bread", 1).unwrap();
+    let mut w = Writer::new();
+    market.write_campaign(&mut w).unwrap();
+    let mut restored = TradeMarket::new(db);
+    restored.set_stock("shop", "bread", 1).unwrap();
+    restored.read_campaign(&mut Reader::new(&w.into_vec())).unwrap();
+    assert_eq!(restored.restock_at("shop", 7).unwrap(), 0);
+    assert_eq!(restored.stock("shop", "bread"), 1);
+    assert_eq!(restored.restock_at("shop", 8).unwrap(), 1);
+    assert_eq!(restored.stock("shop", "bread"), 5);
+    assert_eq!(restored.stock("shop", "medkit"), 0);
 }

@@ -1,0 +1,6 @@
+run,agents,threads,avg_ms,p95_ms,p99_ms,resnapped,stuck,pairs_t0,max_pen_m_t0,no_support_t0,inside_static_t0,pairs_t1,max_pen_m_t1,no_support_t1,inside_static_t1,pairs_t30,max_pen_m_t30,no_support_t30,inside_static_t30,pairs_tend,max_pen_m_tend,no_support_tend,inside_static_tend
+base,1000,4,2.104,3.123,3.758,718,2,0,0.000,0,0,0,0.000,8,6,0,0.000,29,58,12,0.700,20,138
+prod1,1000,4,1.951,2.728,3.202,0,3,0,0.000,0,0,0,0.000,0,0,0,0.000,0,0,29,0.354,0,0
+prod2,1000,4,1.951,2.764,3.012,0,3,0,0.000,0,0,0,0.000,0,0,0,0.000,0,0,29,0.354,0,0
+prod3,1000,4,1.938,2.674,2.969,0,3,0,0.000,0,0,0,0.000,0,0,0,0.000,0,0,29,0.354,0,0
+prod10k,10000,24,4.161,5.358,5.881,23,80,0,0.000,0,0,0,0.000,0,0,1,0.015,2,0,520,0.601,0,0

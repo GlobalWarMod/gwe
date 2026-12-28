@@ -1580,17 +1580,14 @@ impl WorldSim {
         // Unit vector away from the attacker; perpendicular = cover direction.
         let px = dz / d;
         let pz = -dx / d;
-        let character = self.agents[i].character;
         let probe = |sx: f32, sz: f32| -> bool {
             let origin = Vec3::new(own.x, own.y + 0.6, own.z);
-            let hit = self.physics.cast_ray_excluding(
+            let hit = self.physics.cast_ray_world(
                 origin,
                 Vec3::new(sx, 0.0, sz),
                 COMBAT_COVER_PROBE,
-                None,
-                Some(character),
             );
-            hit.hit && hit.character.is_none() && hit.distance <= COMBAT_COVER_PROBE
+            hit.hit && hit.distance <= COMBAT_COVER_PROBE
         };
         if probe(px, pz) {
             1

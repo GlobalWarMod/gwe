@@ -422,6 +422,14 @@ const NAV_PICK_SAMPLES: usize = 16;
 const NAV_PICK_SNAP: f32 = 4.0;
 /// Radius (XZ) at which the follower switches to the next path node (m).
 const NAV_NODE_RADIUS: f32 = 0.9;
+// A waypoint can lie uphill within one stride, but not on the adjoining storey.
+const NAV_ARRIVAL_HEIGHT: f32 = 1.0;
+
+fn clear_arrival(physics: &RapierPhysicsWorld, pos: Vec3, goal: Vec3) -> bool {
+    let delta = goal - pos;
+    let range = delta.length();
+    range <= 0.01 || !physics.cast_ray_world(pos, delta, range - 0.01).hit
+}
 /// Failed A* requests for one destination before the agent falls back to a straight line.
 const NAV_MAX_ATTEMPTS: u32 = 3;
 /// Ticks to wait before retrying a failed path request.
@@ -2267,6 +2275,7 @@ impl WorldSim {
 
         // --- 3) physics world + static level body ---------------------------------------
         let mut physics = RapierPhysicsWorld::new();
+        physics.guard_npc_walks(true);
         let t = Instant::now();
         let level_body = physics
             .add_body(
@@ -4422,7 +4431,9 @@ impl WorldSim {
                 } else {
                     ARRIVE_RADIUS
                 };
-                if dist <= arrive_radius && dy <= 3.0 {
+                if dist <= arrive_radius && dy <= NAV_ARRIVAL_HEIGHT
+                    && clear_arrival(&self.physics, pos, point)
+                {
                     arrived = true;
                     let default_speed = self.speeds.travel_speed();
                     let agent = &mut self.agents[i];
@@ -4619,9 +4630,8 @@ impl WorldSim {
     /// reported as not grounded is probed with a character-ignoring downward ray
     /// (world geometry only, so a neighbouring NPC capsule never hides the floor):
     ///
-    /// * floor below within [`RESNAP_DOWN`]: the capsule is placed on it (lifted out
-    ///   when it sank into the floor, dropped over a gap), vertical speed is zeroed
-    ///   and the character state is marked grounded;
+    /// * walkable floor within the controller snap range: settle the capsule,
+    ///   otherwise preserve gravity across the remaining drop;
     /// * no floor below and the agent clearly fell out of the world (below the level
     ///   bounds, falling faster than [`RESNAP_FALL_SPEED`] or standing idle without
     ///   support): the agent is returned to the nearest navigation node floor (or the
@@ -4678,8 +4688,7 @@ impl WorldSim {
                     // Only settle onto the floor: a small lift out of a
                     // sunken capsule is fine, a large one would be a
                     // teleport onto the wrong surface.
-                    if (snapped_y - pos.y).abs() <= RESNAP_MAX_LIFT
-                        || snapped_y < pos.y
+                    if (-0.25..=RESNAP_MAX_LIFT).contains(&(snapped_y - pos.y))
                     {
                         let snapped = Vec3::new(pos.x, snapped_y, pos.z);
                         self.place_grounded(i, out, snapped, false, counters);
@@ -6280,7 +6289,9 @@ impl WorldSim {
                 let node = graph.node_position(self.agents[i].path[cursor]);
                 let dx = node[0] - pos.x;
                 let dz = node[2] - pos.z;
-                if dx * dx + dz * dz <= radius_sq {
+                if dx * dx + dz * dz <= radius_sq
+                    && (node[1] + y_offset - pos.y).abs() <= NAV_ARRIVAL_HEIGHT
+                {
                     cursor += 1;
                 } else {
                     break;
@@ -6295,7 +6306,8 @@ impl WorldSim {
             if cursor == last {
                 let dx = node[0] - pos.x;
                 let dz = node[2] - pos.z;
-                let near = dx * dx + dz * dz <= radius_sq;
+                let near = dx * dx + dz * dz <= radius_sq
+                    && (node[1] + y_offset - pos.y).abs() <= NAV_ARRIVAL_HEIGHT;
                 let leg_goal = {
                     let agent = &self.agents[i];
                     if near
@@ -7839,46 +7851,44 @@ impl WorldSim {
     }
     /// Returns whether the agent can walk the straight line from `origin` to `target`:
     /// no level geometry in the way, walkable ground under the whole line and no drops.
-    fn walk_line_clear(&self, origin: Vec3, target: Vec3, character: CharacterId) -> bool {
+    fn walk_line_clear(&self, origin: Vec3, target: Vec3, _character: CharacterId) -> bool {
         let dx = target.x - origin.x;
         let dz = target.z - origin.z;
         let dist = (dx * dx + dz * dz).sqrt();
-        if dist < 1e-3 {
-            return true;
-        }
-        let hit = self.physics.cast_ray_excluding(
-            origin,
-            Vec3::new(dx, 0.0, dz),
-            dist * 0.9,
-            None,
-            Some(character),
-        );
-        if hit.hit && hit.character.is_none() {
+        if (target.y - origin.y).abs() > NAV_ARRIVAL_HEIGHT {
             return false;
         }
-        for k in [2u32, 3u32] {
-            let f = k as f32 / 3.0;
-            let probe = Vec3::new(origin.x + dx * f, origin.y + 1.0, origin.z + dz * f);
-            let ground = self.physics.cast_ray_excluding(
-                probe,
-                Vec3::new(0.0, -1.0, 0.0),
-                3.0,
-                None,
-                Some(character),
+        if dist < 1e-3 {
+            return clear_arrival(&self.physics, origin, target);
+        }
+        // Occupants move independently. A nearer character must never mask
+        // a wall or supply a floor. Check the full line, including its end.
+        let side = Vec3::new(-dz / dist, 0., dx / dist) * spawn_layout::CAPSULE_RADIUS;
+        for offset in [Vec3::ZERO, side, side * -1.] {
+            if !clear_arrival(&self.physics, origin + offset, target + offset) {
+                return false;
+            }
+        }
+        // Bound the number of probes on long route candidates.
+        let samples = (dist / 0.75).ceil().clamp(2., 16.) as u32;
+        let mut previous = origin.y;
+        for k in 1..=samples {
+            let f = k as f32 / samples as f32;
+            let probe = Vec3::new(origin.x + dx * f, previous, origin.z + dz * f);
+            let ground = self.physics.cast_ray_world(
+                probe, Vec3::new(0., -1., 0.), CAPSULE_CENTER + MAX_DROP,
             );
-            if !ground.hit {
-                return false; // a hole in the floor: the agent would fall
-            }
-            if ground.character.is_some() {
-                continue; // another character below: no reliable ground sample
-            }
-            if ground.normal.y < 0.7 {
+            if !ground.hit || ground.normal.y < 0.7 {
                 return false;
             }
-            let dy = ground.point.y + CAPSULE_CENTER - origin.y;
-            if dy > MAX_STEP_UP || dy < -MAX_DROP {
+            let y = ground.point.y + CAPSULE_CENTER;
+            if !(-MAX_DROP..=MAX_STEP_UP).contains(&(y - previous)) {
                 return false;
             }
+            previous = y;
+        }
+        if (previous - target.y).abs() > MAX_STEP_UP {
+            return false;
         }
         true
     }
@@ -8387,6 +8397,19 @@ return mod
         config.alife = false;
         config.lua_tick_interval = 1;
         let mut sim = WorldSim::new(&config).expect("unified world sim must build");
+        // Spawn ordering is not a reachability guarantee. Put the Lua
+        // command's endpoints on a verified open stretch of the real level.
+        let (start, end) = sim.waypoints.iter().copied().find_map(|p| {
+            sim.waypoints.iter().copied().find(|q| {
+                let d = (*q - p).length();
+                (3.0..5.0).contains(&d) && (p.y - q.y).abs() < 0.1
+                    && sim.walk_line_clear(p, *q, sim.agents[0].character)
+                    && !sim.physics.capsule_blocked(p, 0.55, 0.35)
+                    && !sim.physics.capsule_blocked(*q, 0.55, 0.35)
+            }).map(|q| (p, q))
+        }).expect("walkable command segment");
+        place_agent(&mut sim, 0, start, 0., true);
+        place_agent(&mut sim, 7, end, 0., true);
         let before_goal = sim.agent_goal(0).expect("agent 0 goal");
         let target = sim.agent_position(7).expect("agent 7 position");
         sim.tick(); // tick 0: sim_tick -> commands -> applied at the end of the tick
@@ -9215,12 +9238,13 @@ return mod
         let mut sim = WorldSim::new(&config).expect("world sim must build");
         sim.tick();
         let spawn = sim.character_position(0).expect("character");
-        // Push the capsule 1.5 m below its floor with fall speed: the controller cannot
-        // see a surface above it, and without the fallback the agent drops forever.
+        // Put it below the whole level. A fixed drop from a sampled spawn can
+        // reach a lower storey, where normal falling must remain possible.
+        let below = sim.aabb_min.y - 2.;
         place_agent(
             &mut sim,
             0,
-            Vec3::new(spawn.x, spawn.y - 1.5, spawn.z),
+            Vec3::new(spawn.x, below, spawn.z),
             -5.0,
             false,
         );
@@ -9259,14 +9283,19 @@ return mod
     }
 
     #[test]
-    fn resnap_lifts_airborne_agent_back_onto_the_floor() {
+    fn long_drop_preserves_gravity_until_near_the_floor() {
         if !level_available() {
             return;
         }
         let config = small_config(8, 16);
         let mut sim = WorldSim::new(&config).expect("world sim must build");
         sim.tick();
-        let spawn = sim.character_position(0).expect("character");
+        // Exercise gravity in clear air, without an overhead beam or a
+        // neighbouring capsule. Drive just this controller, without AI orders.
+        let spawn = (0..sim.agents.len()).filter_map(|i| sim.character_position(i))
+            .find(|p| !sim.physics.capsule_blocked(
+                Vec3::new(p.x, p.y + 0.62, p.z), 1.13, 0.34))
+            .expect("free column for fall");
         place_agent(
             &mut sim,
             0,
@@ -9274,12 +9303,21 @@ return mod
             0.0,
             false,
         );
-        let before = sim.counters.resnapped;
-        sim.tick();
-        assert!(
-            sim.counters.resnapped > before,
-            "an airborne agent must be snapped down"
-        );
+        let id = sim.agents[0].character;
+        let mut counters = TickCounters::default();
+        sim.motion_writes.clear();
+        for tick in 0..60 {
+            let req = CharacterMoveRequest::new(id, Vec3::ZERO);
+            let mut out = sim.physics.move_characters_batch(&[req], sim.dt).unwrap();
+            sim.physics.step(sim.dt);
+            sim.resnap_grounded(&mut out, &mut counters);
+            if tick == 0 {
+                assert!(out[0].position.y > spawn.y + 1.0, "unexpected floor teleport");
+            }
+            if out[0].grounded {
+                break;
+            }
+        }
         let p = sim.character_position(0).expect("character");
         assert!(
             (p.y - spawn.y).abs() < 0.6,

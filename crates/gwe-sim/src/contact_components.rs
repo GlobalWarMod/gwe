@@ -769,7 +769,9 @@ mod tests {
         let mut reference = AgentContacts::new();
         let report = reference.resolve(&scene, &input, &mut expected);
         assert_eq!(report.iterations, 2);
-        assert_eq!((report.wall_rejected, report.ground_rejected), (2, 2));
+        // Each sweep checks both normal separation and retreat to the old XZ.
+        assert_eq!((report.wall_rejected, report.ground_rejected), (4, 4));
+        assert_eq!(&expected[2..], &initial[2..]);
         let mut actual = AgentContacts::new();
         actual.test_movers();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();

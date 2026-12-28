@@ -150,7 +150,8 @@ impl ReserveGrid {
             for dz in -r..=r {
                 if let Some(cell) = self.points.get(&(kx + dx, kz + dz)) {
                     for q in cell {
-                        if (q[1] - p.y).abs() >= CAPSULE_HEIGHT {
+                        // The high capsule can settle while the lower rises on a slope.
+                        if (q[1] - p.y).abs() >= CAPSULE_HEIGHT + 0.20 {
                             continue;
                         }
                         let ddx = q[0] - p.x;
@@ -202,6 +203,20 @@ pub fn support_ok(physics: &RapierPhysicsWorld, center: Vec3) -> bool {
     let max_dist = CAPSULE_HALF_EXTENT + SUPPORT_PROBE;
     let hit = physics.cast_ray_world(center, Vec3::new(0.0, -1.0, 0.0), max_dist);
     hit.hit && hit.normal.y >= 0.7 && hit.distance <= max_dist
+}
+
+// The initial clearance disappears on the first gravity step. Check both
+// positions, including grazing triangles missed by the sparse radial probes.
+fn valid_spawn(physics: &RapierPhysicsWorld, center: Vec3) -> bool {
+    let hit = physics.cast_ray_world(center, Vec3::new(0., -1., 0.), CAPSULE_HALF_EXTENT + SUPPORT_PROBE);
+    if !hit.hit || hit.normal.y < 0.7 || !capsule_fits(physics, center) || inside_static(physics, center) {
+        return false;
+    }
+    let rest = CAPSULE_HALF_HEIGHT + (CAPSULE_RADIUS + 0.02) / hit.normal.y;
+    let settled = Vec3::new(center.x, center.y + (rest - hit.distance), center.z);
+    support_ok(physics, settled)
+        && !physics.capsule_blocked(settled, CAPSULE_HALF_HEIGHT, CAPSULE_RADIUS)
+        && !inside_static(physics, settled)
 }
 
 /// Drops a downward ray onto the collision surface and returns the capsule
@@ -356,7 +371,7 @@ pub fn place_spawns(
     let before = spawns.len();
     let mut valid: Vec<Vec3> = Vec::with_capacity(before);
     for p in spawns.drain(..) {
-        if support_ok(physics, p) && capsule_fits(physics, p) && !inside_static(physics, p) {
+        if valid_spawn(physics, p) {
             valid.push(p);
         }
     }
@@ -375,7 +390,7 @@ pub fn place_spawns(
         // Supplemented points are validated when created; this retain only
         // guards against a dropped primary point freeing a place.
         let before = spawns.len();
-        spawns.retain(|p| support_ok(physics, *p) && capsule_fits(physics, *p) && !inside_static(physics, *p));
+        spawns.retain(|p| valid_spawn(physics, *p));
         invalid_final += before - spawns.len();
     }
     let capacity = spawns.len();
@@ -466,8 +481,7 @@ fn supplement(
             if let Some(center) = probe_floor(physics, origin, 2.4) {
                 if (center.y - pos[1]).abs() <= 1.3
                     && reserve.is_free(center, SPAWN_MIN_SEPARATION)
-                    && capsule_fits(physics, center)
-                    && !inside_static(physics, center)
+                    && valid_spawn(physics, center)
                 {
                     reserve.insert(center);
                     candidates.push(center);
@@ -516,8 +530,7 @@ fn supplement(
                         if let Some(center) = probe_floor(physics, origin, 3.0) {
                             if (center.y - layer_y).abs() <= 0.6
                                 && reserve.is_free(center, SPAWN_MIN_SEPARATION)
-                                && capsule_fits(physics, center)
-                                && !inside_static(physics, center)
+                                && valid_spawn(physics, center)
                             {
                                 reserve.insert(center);
                                 candidates.push(center);
@@ -606,12 +619,21 @@ pub fn diagnose(physics: &RapierPhysicsWorld, centres: &[Vec3]) -> SpawnDiagnost
         grid.entry((kx, kz)).or_default().push(i);
     }
 
-    for p in centres {
-        if !support_ok(physics, *p) {
-            diag.no_support += 1;
-        }
-        if inside_static(physics, *p) {
-            diag.inside_static += 1;
+    let trace = std::env::var_os("GWE_SPAWN_PROBES").is_some();
+    for (index, p) in centres.iter().enumerate() {
+        let unsupported = !support_ok(physics, *p);
+        let inside = inside_static(physics, *p);
+        diag.no_support += usize::from(unsupported);
+        diag.inside_static += usize::from(inside);
+        if trace && (inside || unsupported) {
+            let down = physics.cast_ray_world(*p, Vec3::new(0., -1., 0.), 10.);
+            let up = physics.cast_ray_world(*p, Vec3::new(0., 1., 0.), CAPSULE_HALF_EXTENT);
+            let reason = if !inside { "clear" }
+                else if down.hit && down.distance < CAPSULE_HALF_EXTENT - 0.02 { "floor" }
+                else if up.hit && up.distance < CAPSULE_HALF_EXTENT - 0.02 { "ceiling" }
+                else { "side" };
+            eprintln!("spawn-probe index={index} xyz={:.3},{:.3},{:.3} unsupported={unsupported} inside={reason} floor={} distance={:.4} normal_y={:.4}",
+                p.x, p.y, p.z, down.hit, down.distance, down.normal.y);
         }
     }
     diag

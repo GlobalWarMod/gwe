@@ -480,37 +480,18 @@ pub fn build_save_file(
     }
 
     // ---- Lua --------------------------------------------------------------
-    let mut lua_failures = 0usize;
+    let lua_failures = 0usize;
     let lua_section = match lua {
         Some(api) => {
             let save = api.save();
+            let previous = save.slot();
             save.set_slot(Some(slot));
-            let limits = save.limits();
-            match save.collect_save_sections() {
-                Ok(collection) => {
-                    lua_failures = collection.failures.len();
-                    for failure in &collection.failures {
-                        log::warn!(
-                            target: "gwe_save",
-                            "save '{slot}': on_save hook '{}' failed: {}",
-                            failure.hook,
-                            failure.error
-                        );
-                    }
-                    collection
-                        .to_section(&limits)
-                        .map_err(|e| format!("Lua section: {e}"))?
-                }
-                Err(e) => {
-                    log::warn!(
-                        target: "gwe_save",
-                        "save '{slot}': Lua save hooks could not run: {e}; saving without Lua hook data"
-                    );
-                    LuaSection::new()
-                        .to_section(&limits)
-                        .map_err(|e| format!("Lua section: {e}"))?
-                }
-            }
+            let result = save.collect_save_sections_strict();
+            save.set_slot(previous.as_deref());
+            result
+                .map_err(|e| format!("save '{slot}': Lua hooks: {e}"))?
+                .to_section(&save.limits())
+                .map_err(|e| format!("Lua section: {e}"))?
         }
         None => LuaSection::new()
             .to_section(&Limits::default())

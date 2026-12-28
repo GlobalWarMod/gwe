@@ -508,21 +508,13 @@ fn check_file_kind(slot: &str, path: &Path, expected: SlotKind) -> Result<(), Sl
     check_probe(slot, path, probe_file(path), expected)
 }
 
-/// Refuses already-read bytes of the other kind before they are used.
-fn check_bytes_kind(
-    slot: &str,
-    path: &Path,
-    bytes: &[u8],
-    expected: SlotKind,
-) -> Result<(), SlotError> {
-    let Ok(file) = SaveFile::parse(bytes) else {
-        // Corrupt container: the caller reports the parse error as before.
-        return Ok(());
-    };
-    match classify_save(&file) {
-        Some(found) if found != expected => Err(foreign_kind(slot, path, found, expected)),
-        _ => Ok(()),
-    }
+/// Bytes and their single parse result. A damaged primary remains available
+/// for explicit recovery, but a valid foreign slot is rejected at the boundary.
+pub struct CheckedSlotRead {
+    /// Original bytes for journal verification.
+    pub raw: Vec<u8>,
+    /// Container, or the error that determines recovery eligibility.
+    pub parsed: Result<SaveFile, SaveError>,
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1344,8 +1336,7 @@ impl SlotManager {
     /// found when the own namespace has no file of that name; a file of the
     /// other kind is refused with [`SlotError::ForeignKind`]).
     pub fn load(&self, slot: &str) -> Result<SaveFile, SlotError> {
-        let bytes = self.load_bytes(slot)?;
-        Ok(SaveFile::parse(&bytes)?)
+        Ok(self.read_checked(slot, None, MAX_FILE_BYTES, &|| false)?.parsed?)
     }
 
     /// Reads the raw bytes of the slot `slot` without parsing them.
@@ -1374,6 +1365,52 @@ impl SlotManager {
         max_bytes: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, SlotError> {
+        if self.kind.is_none() {
+            return Ok(self.read_for_validation(slot, source, max_bytes, cancelled)?.1);
+        }
+        Ok(self.read_checked(slot, source, max_bytes, cancelled)?.raw)
+    }
+
+    /// Reads once, retaining the container parsed for the slot kind check.
+    pub fn read_checked(
+        &self,
+        slot: &str,
+        source: Option<SlotSource>,
+        max_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<CheckedSlotRead, SlotError> {
+        let (path, raw) = self.read_for_validation(slot, source, max_bytes, cancelled)?;
+        let parsed = SaveFile::parse(&raw);
+        if let (Some(expected), Ok(file)) = (self.kind, &parsed) {
+            if let Some(found) = classify_save(file) {
+                if found != expected {
+                    return Err(foreign_kind(slot, &path, found, expected));
+                }
+            }
+        }
+        Ok(CheckedSlotRead { raw, parsed })
+    }
+
+    /// Verify a previously checked file without parsing an identical container.
+    pub fn matches_bytes(
+        &self,
+        slot: &str,
+        source: Option<SlotSource>,
+        max_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
+        expected: &[u8],
+    ) -> Result<bool, SlotError> {
+        let (_, raw) = self.read_for_validation(slot, source, max_bytes, cancelled)?;
+        Ok(raw == expected)
+    }
+
+    fn read_for_validation(
+        &self,
+        slot: &str,
+        source: Option<SlotSource>,
+        max_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(PathBuf, Vec<u8>), SlotError> {
         validate_slot_name(slot)?;
         let resolved = match source {
             Some(source) => self.resolve_source(slot, source),
@@ -1391,10 +1428,7 @@ impl SlotManager {
             }
             other => other.into_slot_error(&path),
         })?;
-        if let Some(expected) = self.kind {
-            check_bytes_kind(slot, &path, &bytes, expected)?;
-        }
-        Ok(bytes)
+        Ok((path, bytes))
     }
 
     fn remove_generations(
@@ -2114,6 +2148,24 @@ mod tests {
         // for_appdata places the directory under <root>/appdata/saves.
         let appdata = SlotManager::for_appdata(&temp.0);
         assert_eq!(appdata.dir(), temp.0.join("appdata").join("saves"));
+    }
+
+    #[test]
+    fn checked_read_retains_parse_error_and_detects_replacement() {
+        let temp = TempDir::new("checked_read");
+        let slots = temp.saves();
+        let file = file_for("good", 42, &[1, 2, 3]);
+        slots.save("good", &file).unwrap();
+        let read = || slots.read_checked("good", None, MAX_FILE_BYTES, &|| false).unwrap();
+        let first = read();
+        assert_eq!(first.parsed.unwrap().metadata.tick, 42);
+        let same = || slots.matches_bytes("good", None, MAX_FILE_BYTES, &|| false, &first.raw).unwrap();
+        assert!(same());
+        fs::write(slots.path_for("good").unwrap(), b"not a save at all").unwrap();
+        assert!(!same());
+        let damaged = read();
+        assert_eq!(damaged.raw, b"not a save at all");
+        assert_eq!(damaged.parsed, Err(SaveError::BadMagic));
     }
 
     #[test]

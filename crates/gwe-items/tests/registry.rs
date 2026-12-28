@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use gwe_items::entry_registry::BUILTIN_PROVIDER;
 use gwe_items::{ItemDef, ItemKind, ItemRegistries, ItemRegistry, WeaponStats};
 use gwe_registry::{
-    AddonId, ConflictPolicy, Ctx, Owner, PatchLayer, PatchOp, PatchTarget, RegistryError,
-    RegistryHub, RegisterOutcome, Scope, Value,
+    AddonId, ConflictPolicy, Ctx, Owner, PatchLayer, PatchOp, PatchTarget, RegisterOutcome, RegistryError,
+    RegistryHub, Scope, Value,
 };
 
 const REAL_ROOT: &str = r"D:\Games\GlobalWarRust";
@@ -112,7 +112,10 @@ fn builtins_match_the_item_registry_counts_and_order() {
     let ak = reg.lookup("wpn_ak_test").expect("wpn_ak_test");
     assert_eq!(ak.kind, ItemKind::Weapon);
     assert_eq!(ak.cost, 1500);
-    assert_eq!(reg.lookup("WPN_AK_TEST").map(|d| d.section.as_str()), Some("wpn_ak_test"));
+    assert_eq!(
+        reg.lookup("WPN_AK_TEST").map(|d| d.section.as_str()),
+        Some("wpn_ak_test")
+    );
     assert_eq!(reg.lookup("medkit_test").unwrap().kind, ItemKind::Item);
     assert_eq!(reg.lookup("outfit_test").unwrap().kind, ItemKind::Outfit);
     assert!(reg.lookup("nope").is_none());
@@ -130,7 +133,10 @@ fn builtins_match_the_item_registry_counts_and_order() {
     assert_eq!(weapon.ammo_class.len(), 2);
     assert!(reg.weapon("medkit_test").is_none());
     // Builtin owner, no conflicts.
-    assert_eq!(reg.owner_of("wpn_ak_test"), Some(&Owner::builtin(BUILTIN_PROVIDER)));
+    assert_eq!(
+        reg.owner_of("wpn_ak_test"),
+        Some(&Owner::builtin(BUILTIN_PROVIDER))
+    );
     assert!(reg.items().conflicts().is_empty());
     assert!(reg.weapons().conflicts().is_empty());
 }
@@ -316,12 +322,24 @@ fn item_registries_are_send_sync_and_fit_the_hub() {
 fn shared_item_generation_includes_external_bases_and_standalone_items() {
     use std::sync::Arc;
     let tree = TempRoot::new("generation");
-    tree.write("gamedata/configs/system.ltx", "#include \"defs/*.ltx\"\n#include \"items.ltx\"\n");
-    tree.write("gamedata/configs/defs/a.ltx", "[base]\nclass = II_FOOD\ninv_weight=1\n");
+    tree.write(
+        "gamedata/configs/system.ltx",
+        "#include \"defs/*.ltx\"\n#include \"items.ltx\"\n",
+    );
+    tree.write(
+        "gamedata/configs/defs/a.ltx",
+        "[base]\nclass = II_FOOD\ninv_weight=1\n",
+    );
     tree.write("gamedata/configs/defs/b.ltx", "[base]\ninv_weight=2\n");
     tree.write("gamedata/configs/items.ltx", "[test]:base\ninv_name=st_item\n");
-    tree.write("gamedata/configs/weapons/gun.ltx", "[scope]\nclass=WP_SCOPE\ninv_name=st_scope\n");
-    tree.write("gamedata/configs/misc/items/extra.ltx", "[ammo]\nclass=S_VOG25\ninv_name=st_ammo\n");
+    tree.write(
+        "gamedata/configs/weapons/gun.ltx",
+        "[scope]\nclass=WP_SCOPE\ninv_name=st_scope\n",
+    );
+    tree.write(
+        "gamedata/configs/misc/items/extra.ltx",
+        "[ammo]\nclass=S_VOG25\ninv_name=st_ammo\n",
+    );
     let db = Arc::new(gwe_configs::ConfigDb::load(&tree.root));
     let items = ItemRegistry::from_config(db.clone());
     assert!(Arc::ptr_eq(items.configs().unwrap(), &db));
@@ -331,7 +349,10 @@ fn shared_item_generation_includes_external_bases_and_standalone_items() {
     assert_eq!(items.get("scope").unwrap().kind, ItemKind::Item);
     assert!(items.get("scope").unwrap().weapon.is_none());
     assert_eq!(items.get("ammo").unwrap().kind, ItemKind::Ammo);
-    assert_eq!(items.defs(), ItemRegistry::load(&tree.root.join("gamedata")).defs());
+    assert_eq!(
+        items.defs(),
+        ItemRegistry::load(&tree.root.join("gamedata")).defs()
+    );
     tree.write("gamedata/configs/defs/b.ltx", "[base]\ninv_weight=3\n");
     assert_eq!(ItemRegistry::from_config(db).defs(), items.defs());
     assert_eq!(ItemRegistry::load(&tree.root).get("test").unwrap().weight, 3.0);
@@ -351,7 +372,11 @@ fn definitions_65536_are_stable_across_loads() {
     assert_eq!(first.len(), 65_536);
     assert_eq!(first.get("ITEM_65535").unwrap().cost, 65_535);
     assert_eq!(first.defs(), second.defs());
-    eprintln!("65536 definitions: {:.1} / {:.1} ms", first.stats().load_ms, second.stats().load_ms);
+    eprintln!(
+        "65536 definitions: {:.1} / {:.1} ms",
+        first.stats().load_ms,
+        second.stats().load_ms
+    );
 }
 
 #[test]
@@ -366,31 +391,124 @@ fn real_spawn_22081_and_item_classes_match_the_generation() {
     assert!(items.len() >= 1281);
     assert_eq!(items.get("bandage").unwrap().class, "II_FOOD");
     assert_eq!(items.get("animation_hit_wpn_knife").unwrap().class, "WP_KNIFE");
-    assert_eq!(db.value_owner("animation_hit_wpn_knife", "class").as_deref(), Some("wpn_knife"));
-    assert_eq!(db.value_owner("wpn_ak74_n", "hit_power").as_deref(), Some("default_weapon_params"));
-    assert_eq!(items.get("wpn_ak74_n").unwrap().weapon.as_ref().unwrap().hit_power, Some(0.08));
-    assert_eq!(items.get("wpn_m79").unwrap().weapon.as_ref().unwrap().hit_power, Some(0.95));
+    assert_eq!(
+        db.value_owner("animation_hit_wpn_knife", "class").as_deref(),
+        Some("wpn_knife")
+    );
+    assert_eq!(
+        db.value_owner("wpn_ak74_n", "hit_power").as_deref(),
+        Some("default_weapon_params")
+    );
+    assert_eq!(
+        items
+            .get("wpn_ak74_n")
+            .unwrap()
+            .weapon
+            .as_ref()
+            .unwrap()
+            .hit_power,
+        Some(0.08)
+    );
+    assert_eq!(
+        items.get("wpn_m79").unwrap().weapon.as_ref().unwrap().hit_power,
+        Some(0.95)
+    );
     let repeated = ItemRegistry::load(&Path::new(REAL_ROOT).join("gamedata"));
     assert_eq!(items.defs(), repeated.defs());
     for def in items.defs() {
-        assert_eq!(def.class, db.class_of(&def.section).unwrap_or(""), "{}", def.section);
+        assert_eq!(
+            def.class,
+            db.class_of(&def.section).unwrap_or(""),
+            "{}",
+            def.section
+        );
         if matches!(def.class.as_str(), "WP_SCOPE" | "WP_SILEN" | "WP_GLAUN") {
             assert!(def.weapon.is_none(), "{} is an attachment", def.section);
         }
         if let Some(stats) = &def.weapon {
-            let ammo: Vec<_> = db.value(&def.section, "ammo_class").unwrap_or_default()
-                .split(',').map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
-                .filter(|s| !s.is_empty()).collect();
+            let ammo: Vec<_> = db
+                .value(&def.section, "ammo_class")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
             assert_eq!(stats.ammo_class, ammo, "{}", def.section);
         }
     }
     let t = std::time::Instant::now();
     let spawn = gwe_alife::spawn::SpawnFile::load_all_spawn_file(&path).unwrap();
     assert_eq!(spawn.objects.len(), 22_081);
-    let classes = || spawn.objects.iter().map(|o| db.class_of(&o.section)).collect::<Vec<_>>();
+    let classes = || {
+        spawn
+            .objects
+            .iter()
+            .map(|o| db.class_of(&o.section))
+            .collect::<Vec<_>>()
+    };
     let first = classes();
     assert!(first.iter().any(Option::is_some));
     assert_eq!(first, classes());
-    eprintln!("{} items, {} weapons, {} ammo in {:.1} ms, {} spawn records in {:?}",
-        items.len(), items.stats().weapons, items.stats().ammo, items.stats().load_ms, first.len(), t.elapsed());
+    eprintln!(
+        "{} items, {} weapons, {} ammo in {:.1} ms, {} spawn records in {:?}",
+        items.len(),
+        items.stats().weapons,
+        items.stats().ammo,
+        items.stats().load_ms,
+        first.len(),
+        t.elapsed()
+    );
+}
+
+#[test]
+fn instance_trade_rejection_buyback_and_save_round_trip() {
+    use gwe_items::{Inventory, TradeDb, TradeMarket, TraderDef};
+    use gwe_save::{Reader, Writer};
+    let (_tree, reg) = fixture_registry();
+    let key = "wpn_ak_test";
+    let mut db = TradeDb::empty();
+    db.insert_trader(TraderDef::synthetic(
+        "shop",
+        [(key.to_string(), 0.5)].into(),
+        [(key.to_string(), 1.0)].into(),
+        Default::default(),
+        0.3,
+        1.0,
+        1.0,
+    ));
+    let mut market = TradeMarket::new(db);
+    let mut bag = Inventory::new();
+    bag.add(key, 2);
+    let a = bag.identify(key).unwrap();
+    let b = bag.identify(key).unwrap();
+    bag.wear(a, 2000);
+    bag.wear(b, 9000);
+    bag.set_money(5000);
+    let sold = market.sell(&mut bag, &reg, "shop", key, 1).unwrap().total;
+    assert!(sold > 0 && sold < 750);
+    let before = bag.clone();
+    assert!(market.sell(&mut bag, &reg, "shop", key, 1).is_err());
+    assert_eq!(bag, before);
+    let mut w = Writer::new();
+    bag.write_instances(&mut w).unwrap();
+    let mut loaded = Inventory::new();
+    loaded.add(key, 1);
+    loaded.set_money(bag.money());
+    loaded.read_instances(&mut Reader::new(&w.into_vec())).unwrap();
+    assert_eq!(loaded, bag);
+    let mut w = Writer::new();
+    market.write_campaign(&mut w).unwrap();
+    let mut restored = TradeMarket::new(market.db().clone());
+    restored.set_stock("shop", key, 1).unwrap();
+    restored.read_campaign(&mut Reader::new(&w.into_vec())).unwrap();
+    let paid = restored.buy(&mut loaded, &reg, "shop", key, 1).unwrap().total;
+    assert!(paid > sold && paid < 1500);
+    assert_eq!(
+        loaded
+            .instances()
+            .map(|v| (v.id, v.condition))
+            .collect::<Vec<_>>(),
+        vec![(a, 8000), (b, 1000)]
+    );
+    assert_eq!(loaded.money(), 5000 + sold - paid);
 }

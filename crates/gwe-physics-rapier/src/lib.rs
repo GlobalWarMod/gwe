@@ -1,4 +1,4 @@
-﻿//! Rapier 3D backend for the [`gwe_physics`] contract (spike S4).
+//! Rapier 3D backend for the [`gwe_physics`] contract (spike S4).
 //!
 //! Implements [`PhysicsWorld`] on top of `rapier3d` 0.36 (glam-based math, BVH broad-phase):
 //!
@@ -467,6 +467,7 @@ struct FanHit {
 /// builds its own [`QueryPipeline`] (four references, no allocation) per character.
 struct MoveCtx<'a> {
     broad_phase: &'a BroadPhaseBvh,
+    guard_walk: bool,
     terrain: Option<&'a BroadPhaseBvh>,
     dispatcher: &'a dyn QueryDispatcher,
     bodies: &'a RigidBodySet,
@@ -861,7 +862,38 @@ impl MoveCtx<'_> {
             queries, pos, up, dy, moved_h, look, hh, r, o, snap, step_h, cos_climb,
             base_support, state.grounded,
         );
-        if vertical.refused {
+        // The fan can miss a grazing side wall, a low ceiling or a thin edge.
+        // Test the final pose before committing either axis. Keep the low
+        // stair nose below the probe while checking the torso and head.
+        let unsafe_walk = self.guard_walk && moved_h > 1e-5 && v_up <= 0.
+            && (state.grounded || state.vertical_velocity == 0.)
+            && (vertical.sliding || !vertical.grounded || {
+                let pose = Pose::from_translation(pos + vertical.shift);
+                let shape = Capsule::new_y(hh.min(0.46), r);
+                let blocked = queries.intersect_shape(pose, &shape).next().is_some();
+                blocked
+            });
+        // At a grazing obstruction keep the admissible part of a diagonal
+        // request. Each retry has exactly one horizontal axis, so it cannot
+        // retry again. Never commit contact reports from a rejected trial.
+        if unsafe_walk && velocity.x.abs() > 1e-4 && velocity.z.abs() > 1e-4 {
+            let x = Vector::new(velocity.x, velocity.y, 0.);
+            let z = Vector::new(0., velocity.y, velocity.z);
+            let axes = if x.x.abs() >= z.z.abs() { [x, z] } else { [z, x] };
+            for axis in axes {
+                let mut trial = if log.full.is_some() {
+                    CollisionLog::unbounded()
+                } else {
+                    CollisionLog::bounded()
+                };
+                let slide = self.fast_move(setup, queries, step_queries, state, axis, dt, &mut trial);
+                if slide.translation.dot(axis - up * axis.dot(up)) > 1e-6 {
+                    *log = trial;
+                    return slide;
+                }
+            }
+        }
+        if vertical.refused || unsafe_walk {
             // The upward correction was refused (the support would rise by more than
             // `max_step_height`, or there is no head room): cancel the horizontal advance of
             // this tick and resolve the vertical pass at the starting position, so the capsule
@@ -1145,6 +1177,12 @@ impl MoveCtx<'_> {
         let accept = move |_: ColliderHandle, inter: &RayIntersection| {
             inter.normal.dot(up) > 0.1
         };
+        if self.guard_walk {
+            // A steep first face cannot be ignored in favour of a lower floor.
+            let ray = Ray::new(pos, -up);
+            return queries.cast_ray_and_get_normal(&ray, look, true)
+                .map(|(h, hit)| (hit.time_of_impact, hit.normal, h, false));
+        }
         if let Some((handle, inter)) = cast_ray_skipping(queries, pos, -up, look, accept) {
             return Some((inter.time_of_impact, inter.normal, handle, false));
         }
@@ -1363,6 +1401,7 @@ pub struct RapierPhysicsWorld {
     // The usual level has one static mesh and many character capsules.
     // Keep an index into the SAME ColliderSet for queries that exclude all
     // characters. Full controllers, shots and player snapshots use the full BVH.
+    guard_walk: bool,
     terrain: Option<Box<BroadPhaseBvh>>,
     narrow_phase: NarrowPhase,
     bodies: RigidBodySet,
@@ -1939,6 +1978,7 @@ impl RapierPhysicsWorld {
             crowd: CrowdStep::default(),
             islands: IslandManager::new(),
             broad_phase: BroadPhaseBvh::new(),
+            guard_walk: false,
             terrain: None,
             narrow_phase: NarrowPhase::new(),
             bodies: RigidBodySet::new(),
@@ -2150,10 +2190,17 @@ impl RapierPhysicsWorld {
         self.characters[idx] = Some(entry);
     }
 
+    /// Keep walking NPCs on supported, unobstructed terrain. Player and free-fall
+    /// movement retain the regular Fast controller policy.
+    pub fn guard_npc_walks(&mut self, enabled: bool) {
+        self.guard_walk = enabled;
+    }
+
     /// Read-only context for resolving character moves (usable from rayon workers).
     fn move_ctx(&self) -> MoveCtx<'_> {
         MoveCtx {
             broad_phase: &self.broad_phase,
+            guard_walk: self.guard_walk,
             terrain: self.terrain.as_deref(),
             dispatcher: self.narrow_phase.query_dispatcher(),
             bodies: &self.bodies,
@@ -3072,6 +3119,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         let outcomes = {
             let ctx = MoveCtx {
                 broad_phase: &self.broad_phase,
+                guard_walk: self.guard_walk,
                 terrain: self.terrain.as_deref(),
                 dispatcher: self.narrow_phase.query_dispatcher(),
                 bodies: &self.bodies,

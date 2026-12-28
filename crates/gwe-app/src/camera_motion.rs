@@ -1,5 +1,11 @@
 use glam::{Quat, Vec3};
+use gwe_net_session::player;
 use gwe_sound::PlayerState;
+
+pub(crate) fn gait_speeds(p: &player::PlayerSystem) -> [f32; 2] {
+    let cfg = &p.controller.cfg;
+    [cfg.run_speed, cfg.sprint_speed]
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Strength {
@@ -27,10 +33,22 @@ pub(crate) struct Motion {
     drop_m: f32,
     roll: f32,
     impact: f32,
+    lateral_m: f32,
+    surge_m: f32,
+    sprint: bool,
+    elapsed: f32,
 }
 
 impl Motion {
-    fn advance(&mut self, p: PlayerState, cycles: f64, epoch: u64, dt: f32, strength: Strength) {
+    fn advance(
+        &mut self,
+        p: PlayerState,
+        cycles: f64,
+        [run, sprint]: [f32; 2],
+        epoch: u64,
+        dt: f32,
+        strength: Strength,
+    ) {
         let Some((prev, phase, old_epoch)) = self.last else {
             self.last = Some((p, cycles, epoch));
             return;
@@ -54,13 +72,45 @@ impl Motion {
             self.impact = ((-prev.velocity[1] - 1.) / 7.).clamp(0., 1.) * 0.045;
         }
         let stride = cycles.fract() as f32 * std::f32::consts::TAU;
-        let weight = if p.grounded && cycles > phase {
+        let weight = if p.grounded {
             (p.horizontal_speed() / 4.).min(1.)
         } else {
             0.
         };
         let (s, c) = p.yaw.sin_cos();
         let lateral = (p.velocity[0] * c - p.velocity[2] * s) / 4.;
+        // Drive translation from actual velocity. Duplicate render samples between
+        // simulation ticks must neither re-arm the pulse nor interrupt a strafe.
+        let side = if p.grounded {
+            lateral.clamp(-1., 1.)
+        } else {
+            0.
+        };
+        self.lateral_m +=
+            (0.008 * side * strength.roll - self.lateral_m) * (1. - (-dt / 0.10).exp());
+        let forward = Vec3::from(p.velocity).dot(player::forward_xz(p.yaw));
+        let span = sprint - run;
+        if span <= 0. || forward <= run + 0.2 * span {
+            self.sprint = false;
+            self.elapsed = 0.;
+        } else if !self.sprint && forward >= run + 0.65 * span {
+            self.sprint = true;
+            let old = Vec3::from(prev.velocity).dot(player::forward_xz(prev.yaw));
+            // Entering a scene already sprinting is not a new start.
+            self.elapsed = if old >= run + 0.65 * span || !p.grounded {
+                0.14
+            } else {
+                0.
+            };
+        }
+        self.surge_m = if self.sprint && p.grounded {
+            self.elapsed = (self.elapsed + dt).min(0.14);
+            let pulse = (std::f32::consts::PI * self.elapsed / 0.14).sin();
+            0.018 * strength.bob * pulse * pulse
+        } else {
+            self.elapsed = 0.14;
+            0.
+        };
         let bank = weight * (0.18 * stride.sin() - 0.62 * lateral.clamp(-1., 1.));
         self.roll += (bank * strength.roll - self.roll) * (1. - (-dt / 0.11).exp());
         let bob = weight * 0.007 * (1. + (2. * stride).cos());
@@ -71,21 +121,21 @@ impl Motion {
     pub fn apply(
         &mut self,
         views: &mut [gwe_render::RenderView],
-        sample: Option<(PlayerState, f64)>,
+        sample: Option<(PlayerState, f64, [f32; 2])>,
         epoch: u64,
         dt: f32,
         ads: bool,
         strength: Strength,
     ) {
-        let Some((p, cycles)) = sample else {
+        let Some((p, cycles, speeds)) = sample else {
             *self = Self::default();
             return;
         };
-        self.advance(p, cycles, epoch, dt, strength);
+        self.advance(p, cycles, speeds, epoch, dt, strength);
         if ads {
             return;
         }
-        // Stay on the capsule axis, below the eye. No lateral wall clearance needed.
+        let side = player::right_xz(p.yaw) * self.lateral_m;
         let down = Vec3::Y
             * self
                 .drop_m
@@ -97,8 +147,9 @@ impl Motion {
             if axis == Vec3::ZERO {
                 continue;
             }
-            cam.position -= down;
-            cam.target -= down;
+            let offset = side + axis * self.surge_m - down;
+            cam.position += offset;
+            cam.target += offset;
             cam.up = Quat::from_axis_angle(axis, self.roll.clamp(-0.8, 0.8).to_radians()) * cam.up;
         }
     }
@@ -107,6 +158,7 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const SPEEDS: [f32; 2] = [7.2, 8.5];
     #[test]
     fn ads_keeps_the_base_view_and_hip_motion_preserves_forward() {
         let mut views = gwe_render::default_views((1280, 720));
@@ -124,10 +176,24 @@ mod tests {
             roll: 2.,
             ..Default::default()
         };
-        m.apply(&mut views, Some((p, 0.)), 1, 0., true, Strength::FULL);
+        m.apply(
+            &mut views,
+            Some((p, 0., SPEEDS)),
+            1,
+            0.,
+            true,
+            Strength::FULL,
+        );
         assert_eq!(views[0].camera.position, base.position);
         assert_eq!(views[0].camera.up, base.up);
-        m.apply(&mut views, Some((p, 0.)), 1, 0., false, Strength::FULL);
+        m.apply(
+            &mut views,
+            Some((p, 0., SPEEDS)),
+            1,
+            0.,
+            false,
+            Strength::FULL,
+        );
         let cam = &views[0].camera;
         assert!((base.position.y - cam.position.y - 0.05).abs() < 0.00001);
         assert!((base.target - base.position).distance(cam.target - cam.position) < 0.00001);
@@ -154,15 +220,22 @@ mod tests {
             let base = views[0].camera;
             let mut motion = Motion::default();
             let dt = 1. / 60.;
-            motion.advance(falling, 0.95, 1, dt, strength);
-            motion.apply(&mut views, Some((landed, 1.)), 1, dt, false, strength);
+            motion.advance(falling, 0.95, SPEEDS, 1, dt, strength);
+            motion.apply(
+                &mut views,
+                Some((landed, 1., SPEEDS)),
+                1,
+                dt,
+                false,
+                strength,
+            );
             let cam = views[0].camera;
             if strength.roll == 0. {
                 assert_eq!(cam.up, base.up);
             } else {
                 assert_ne!(cam.up, base.up);
             }
-            if strength.bob == 0. && strength.landing == 0. {
+            if strength == Strength::default() {
                 assert_eq!(cam.position, base.position);
                 assert_eq!(cam.target, base.target);
             }
@@ -185,6 +258,45 @@ mod tests {
     }
 
     #[test]
+    fn sprint_pulses_once_per_acceleration_and_resets_at_a_wall() {
+        for hz in [30, 60, 144, 240] {
+            let dt = 1. / hz as f32;
+            let mut m = Motion::default();
+            let mut p = PlayerState {
+                position: [0.; 3],
+                velocity: [0., 0., -3.],
+                grounded: true,
+                yaw: 0.,
+                pitch: 0.,
+                eye_height: 1.6,
+            };
+            let speeds = [3., 5.];
+            m.advance(p, 0., speeds, 1, dt, Strength::FULL);
+            for _ in 0..2 {
+                let mut peak = 0.0f32;
+                for i in 0..hz {
+                    p.velocity[2] = if i > hz / 3 && i % 2 == 0 { -4. } else { -5. };
+                    m.advance(p, 0., speeds, 1, dt, Strength::FULL);
+                    peak = peak.max(m.surge_m);
+                    if i > hz / 4 {
+                        assert!(m.surge_m < 1e-6);
+                    }
+                }
+                assert!((0.017..=0.0181).contains(&peak));
+                p.velocity = [0.; 3];
+                m.advance(p, 0., speeds, 1, dt, Strength::FULL);
+                assert_eq!(m.surge_m, 0.);
+            }
+            p.velocity[2] = -5.;
+            m.advance(p, 0., speeds, 1, dt, Strength::FULL);
+            assert!(m.surge_m > 0.);
+            m.advance(p, 0., speeds, 2, dt, Strength::FULL);
+            m.advance(p, 0., speeds, 2, dt, Strength::FULL);
+            assert!(m.surge_m < 1e-6);
+        }
+    }
+
+    #[test]
     fn bounded_strafe_landing_pause_and_reset() {
         for hz in [30, 60, 144, 240] {
             let mut m = Motion::default();
@@ -198,23 +310,30 @@ mod tests {
                 eye_height: 1.6,
             };
             for i in 0..=hz {
-                m.advance(p, i as f64 / hz as f64, 1, dt, Strength::FULL);
+                m.advance(p, i as f64 / hz as f64, SPEEDS, 1, dt, Strength::FULL);
                 assert!(m.roll.abs() <= 0.8);
             }
             assert!(m.roll < -0.4 && m.drop_m > 0.);
+            assert!((0.0079..=0.008).contains(&m.lateral_m));
+            p.velocity[0] = -6.;
+            for _ in 0..hz {
+                m.advance(p, 1., SPEEDS, 1, dt, Strength::FULL);
+                assert!(m.lateral_m.abs() <= 0.008);
+            }
+            assert!(m.lateral_m < -0.0079 && m.roll > 0.4);
             p.grounded = false;
             p.velocity = [0., -9., 0.];
-            m.advance(p, 1., 1, dt, Strength::FULL);
+            m.advance(p, 1., SPEEDS, 1, dt, Strength::FULL);
             p.grounded = true;
             p.velocity = [0.; 3];
-            m.advance(p, 1., 1, dt, Strength::FULL);
+            m.advance(p, 1., SPEEDS, 1, dt, Strength::FULL);
             let impact = m.impact;
             assert!(impact > 0.);
-            m.advance(p, 1., 1, 0., Strength::FULL);
+            m.advance(p, 1., SPEEDS, 1, 0., Strength::FULL);
             assert_eq!(impact, m.impact);
-            m.advance(p, 1., 1, dt, Strength::FULL);
+            m.advance(p, 1., SPEEDS, 1, dt, Strength::FULL);
             assert!(m.impact < impact);
-            m.advance(p, 1., 2, dt, Strength::FULL);
+            m.advance(p, 1., SPEEDS, 2, dt, Strength::FULL);
             assert_eq!((m.roll, m.drop_m, m.impact), (0., 0., 0.));
         }
     }
