@@ -512,3 +512,38 @@ fn instance_trade_rejection_buyback_and_save_round_trip() {
     );
     assert_eq!(loaded.money(), 5000 + sold - paid);
 }
+
+#[test]
+fn buyback_uses_selected_copy_even_with_matching_stock() {
+    use gwe_items::{Inventory, TradeDb, TradeMarket, TraderDef};
+    let (_tree, reg) = fixture_registry();
+    let key = "wpn_ak_test";
+    let mut db = TradeDb::empty();
+    db.insert_trader(TraderDef::synthetic(
+        "shop",
+        [(key.to_string(), 0.5)].into(),
+        [(key.to_string(), 1.0)].into(),
+        Default::default(),
+        0.3,
+        1.0,
+        1.0,
+    ));
+    let mut market = TradeMarket::new(db);
+    let mut bag = Inventory::new();
+    bag.add(key, 2);
+    let first = bag.identify(key).unwrap();
+    let second = bag.identify(key).unwrap();
+    bag.wear(second, 1000);
+    bag.set_money(5000);
+    market.sell_instance(&mut bag, &reg, "shop", second).unwrap();
+    market.sell_instance(&mut bag, &reg, "shop", first).unwrap();
+    let before = bag.clone();
+    assert!(market.buy_instance(&mut bag, &reg, "shop", second, 0.0).is_err());
+    assert_eq!(bag, before);
+    assert_eq!(market.buyback_items("shop").count(), 2);
+    market.buy_instance(&mut bag, &reg, "shop", second, 50.0).unwrap();
+    let restored = bag.instances().next().unwrap();
+    assert_eq!((restored.id, restored.condition), (second, 9000));
+    assert!(market.buy_instance(&mut bag, &reg, "shop", second, 50.0).is_err());
+    assert_eq!(market.buyback_items("shop").next().unwrap().id, first);
+}

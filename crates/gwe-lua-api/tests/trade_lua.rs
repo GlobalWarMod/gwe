@@ -956,3 +956,34 @@ fn open_defers_equipment_and_trade_configs_until_first_use() {
     assert!((stats.max_weight - 50.0).abs() < 1e-4, "{}", stats.max_weight);
     assert!(format!("{:?}", api.equipment()).contains("loaded: true"));
 }
+
+#[test]
+fn exact_copy_trade_by_opaque_id() {
+    if !have_root() {
+        return;
+    }
+    let api = open_with_items("trade-exact", 10000);
+    eval_str(&api, REGISTER_DEMO);
+    api.inventory().with_lock(|bag| {
+        bag.add("bread", 2);
+        let a = bag.identify("bread").unwrap();
+        bag.identify("bread").unwrap();
+        bag.wear(a, 1000);
+    });
+    assert_eq!(eval_int(&api, r#"
+        local t = gwe.trade
+        local items = t.instances()
+        local a,b = items[1].id, items[2].id
+        assert(type(b) == "string" and a ~= b)
+        assert(t.sell_instance("demo", b).id == b)
+        assert(t.instances()[1].id == a)
+        assert(t.sell_instance("demo", a))
+        assert(#t.instances("demo") == 2)
+        assert(not t.buy_instance("other", b))
+        assert(t.buy_instance("demo", b).id == b)
+        assert(not t.buy_instance("demo", b))
+        assert(t.instances("demo")[1].id == a)
+        assert(t.instances()[1].condition == 1)
+        return #t.instances()
+    "#), 1);
+}
