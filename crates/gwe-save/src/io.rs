@@ -3416,12 +3416,9 @@ mod tests {
         let temp = TempDir::new("bounded-wait");
         let manager = temp.manager();
         let io = SlotIo::with_limits(manager.clone(), 1, DEFAULT_MAX_PENDING_BYTES);
-        io.set_hooks(slow(120));
-        let running = io
-            .submit(SaveKind::Mandatory, encoded(&manager, "a", 1, &[0u8; 8]))
-            .unwrap();
-        // Let the worker pick the first job up so the single queue slot is free.
-        std::thread::sleep(Duration::from_millis(30));
+        // A slow write can finish before the second timeout starts under
+        // load. Hold the worker until that attempt has its own time origin.
+        let resume = hold_writer(&io);
         let queued = io
             .try_submit(SaveKind::Mandatory, encoded(&manager, "b", 1, &[0u8; 8]))
             .unwrap();
@@ -3438,6 +3435,10 @@ mod tests {
         assert!(waited < Duration::from_millis(120), "waited {waited:?}");
         // A timeout long enough for the running write to finish succeeds.
         let started = Instant::now();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            resume.send(()).unwrap();
+        });
         let late = io
             .submit_with_timeout(
                 SaveKind::Mandatory,
@@ -3446,7 +3447,8 @@ mod tests {
             )
             .expect("queue space freed in time");
         assert!(started.elapsed() >= Duration::from_millis(40), "did not wait");
-        for id in [running, queued, late] {
+        release.join().unwrap();
+        for id in [queued, late] {
             assert!(io.wait(id).unwrap().is_written());
         }
         io.flush();

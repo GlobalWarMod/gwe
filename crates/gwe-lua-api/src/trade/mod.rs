@@ -8,6 +8,8 @@
 //! | `gwe.trade.trader(id)` | trader table (`id`, `goods`, `stock`, `sell`, `buy`, discounts, `condition_factor`, ...) or `nil` |
 //! | `gwe.trade.price(trader, item[, count[, side]])` | `{ unit, total, count, side }` or `nil, err` (`side` = `"buy"` default / `"sell"`) |
 //! | `gwe.trade.buy(trader, item, count)` | receipt `{ ok, trader, item, count, unit_price, total, money, stock, weight }` or `nil, err` |
+//! | gwe.trade.instances([trader]) | bag copies or trader buybacks with opaque decimal string IDs |
+//! | gwe.trade.sell_instance(trader, id) / buy_instance(trader, id) | exact copy receipt or nil, err |
 //! | `gwe.trade.sell(trader, item, count)` | same receipt (the actor sells to the trader) or `nil, err` |
 //! | `gwe.trade.stock(trader, item)` | trader stock of one item (`0` when absent) |
 //! | `gwe.trade.max_weight()` / `gwe.trade.set_max_weight(kg)` | carry limit used by `buy`: `50 kg + outfit bonus` from the equipment stats unless explicitly overridden |
@@ -921,6 +923,19 @@ fn price(shared: &SharedTrade, args: &[ScriptValue]) -> ScriptResult<ScriptValue
     }
 }
 
+fn instance_row(v: &gwe_items::ItemInstance) -> ScriptValue {
+    // Decimal strings preserve all 64 bits even on a Lua number VM.
+    table(vec![
+        ("id", ScriptValue::Str(v.id.to_string())),
+        ("section", ScriptValue::Str(v.section.clone())),
+        ("condition", ScriptValue::Number(f64::from(v.condition) / 10000.0)),
+        ("modules", array(v.modules.iter().cloned().map(ScriptValue::Str).collect())),
+        ("upgrades", array(v.upgrades.iter().cloned().map(ScriptValue::Str).collect())),
+        ("ammo", v.magazine.as_ref().map_or(ScriptValue::Nil, |m| ScriptValue::Str(m.0.clone()))),
+        ("rounds", ScriptValue::Int(v.magazine.as_ref().map_or(0, |m| i64::from(m.1)))),
+    ])
+}
+
 fn buy(
     shared: &SharedTrade,
     inventory: &SharedInventory,
@@ -1155,6 +1170,47 @@ pub(crate) fn register_natives(
             native(move |args| sell(&shared, &inventory, args)),
         )?;
     }
+    {
+        let shared = shared.clone();
+        let inventory = inventory.clone();
+        host.register_fn("gwe.trade.instances", native(move |args| {
+            let rows = match args.first() {
+                None | Some(ScriptValue::Nil) => inventory.with_lock(|inv| {
+                    inv.instances().filter(|v| v.slot.is_none()).map(instance_row).collect()
+                }),
+                _ => {
+                    let trader = str_arg(args, 0, "trader")?;
+                    let inner = shared.lock_loaded();
+                    let rows = inner.market.buyback_items(trader).map(instance_row).collect();
+                    rows
+                }
+            };
+            Ok(array(rows))
+        }))?;
+    }
+    for (name, buying) in [("gwe.trade._buy_instance", true), ("gwe.trade._sell_instance", false)] {
+        let shared = shared.clone();
+        let inventory = inventory.clone();
+        host.register_fn(name, native(move |args| {
+            let trader = str_arg(args, 0, "trader")?;
+            let id = str_arg(args, 1, "id")?.parse::<u64>()
+                .map_err(|_| ScriptError::native("invalid instance ID"))?;
+            let mut inner = shared.lock_loaded();
+            let items = inner.items.clone();
+            let limit = inner.effective_max_weight();
+            let result = inventory.with_lock(|inv| {
+                if buying {
+                    inner.market.buy_instance(inv, items.registry(), trader, id, limit)
+                } else {
+                    inner.market.sell_instance(inv, items.registry(), trader, id)
+                }
+            });
+            Ok(match result {
+                Ok(receipt) => receipt_table(&receipt),
+                Err(err) => fail_table(err.to_string()),
+            })
+        }))?;
+    }
     Ok(())
 }
 
@@ -1241,6 +1297,22 @@ function trade.sell(trader_id, item, count)
         return res
     end
     return nil, (type(res) == "table" and res.err) or "gwe.trade.sell failed"
+end
+
+local function instance_transaction(fn, trader_id, id)
+    local res = fn(trader_id, id)
+    if not res.ok then return nil, res.err end
+    res.id = id
+    dispatch_money(res)
+    return res
+end
+
+function trade.buy_instance(trader_id, id)
+    return instance_transaction(trade._buy_instance, trader_id, id)
+end
+
+function trade.sell_instance(trader_id, id)
+    return instance_transaction(trade._sell_instance, trader_id, id)
 end
 
 function trade.stock(trader_id, item)

@@ -758,7 +758,10 @@ fn checked_generation(
     slot: &str,
     expected: SlotKind,
 ) -> Result<Option<PreviousGeneration>, SlotError> {
-    checked_generation_limited(path, slot, expected, MAX_FILE_BYTES, &|| false)
+    Ok(checked_generation_limited(path, slot, expected, MAX_FILE_BYTES, &|| false)?
+        .map(|(bytes, file)| PreviousGeneration {
+            path: path.to_owned(), bytes, metadata: file.metadata,
+        }))
 }
 
 fn checked_generation_limited(
@@ -767,7 +770,7 @@ fn checked_generation_limited(
     expected: SlotKind,
     max_bytes: usize,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Option<PreviousGeneration>, SlotError> {
+) -> Result<Option<(Vec<u8>, SaveFile)>, SlotError> {
     let unknown = |reason| SlotError::UnknownKind {
         slot: slot.to_owned(),
         path: path.display().to_string(),
@@ -794,7 +797,7 @@ fn checked_generation_limited(
     if !file.metadata.slot.eq_ignore_ascii_case(slot) {
         return Err(unknown(FileUncertainty::AmbiguousFormat));
     }
-    Ok(Some(PreviousGeneration { path: path.to_owned(), bytes, metadata: file.metadata }))
+    Ok(Some((bytes, file)))
 }
 
 /// Entry of [`SlotManager::list`].
@@ -1195,6 +1198,18 @@ impl SlotManager {
         max_bytes: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<PreviousGeneration, SlotError> {
+        let (path, bytes, file) = self.previous_generation_parsed(slot, max_bytes, cancelled)?;
+        Ok(PreviousGeneration { path, bytes, metadata: file.metadata })
+    }
+
+    /// Return the exact checked container and bytes together. Recovery callers
+    /// retain bytes for revision checks without decoding the container twice.
+    pub fn previous_generation_parsed(
+        &self,
+        slot: &str,
+        max_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(PathBuf, Vec<u8>, SaveFile), SlotError> {
         let resolved = self.resolve(slot)?;
         let Some(expected) = self.kind.filter(|_| resolved.source == SlotSource::Own) else {
             return Err(SlotError::NotFound { slot: slot.to_owned() });
@@ -1205,6 +1220,7 @@ impl SlotManager {
         }
         let path = previous_path(&path);
         checked_generation_limited(&path, slot, expected, max_bytes.min(MAX_FILE_BYTES), cancelled)?
+            .map(|(bytes, file)| (path, bytes, file))
             .ok_or_else(|| SlotError::NotFound { slot: slot.to_owned() })
     }
 
@@ -2475,6 +2491,13 @@ mod tests {
         }
         assert_eq!(part_files(manager.dir()).len(), 1);
         let previous = manager.previous_generation("quick").unwrap();
+        let (path, raw, parsed) = manager
+            .previous_generation_parsed("quick", previous.bytes.len(), &|| false)
+            .unwrap();
+        assert_eq!(path, previous.path);
+        assert_eq!(raw, previous.bytes);
+        assert_eq!(parsed.metadata.tick, previous.metadata.tick);
+        assert!(manager.previous_generation_parsed("quick", raw.len() - 1, &|| false).is_err());
         fs::write(manager.path_for("quick").unwrap(), b"broken in place").unwrap();
         assert_eq!(manager.previous_generation("quick").unwrap().bytes, previous.bytes);
         assert!(manager.save("quick", &app_file("quick", 4, b"four")).is_err());

@@ -2,9 +2,20 @@ use glam::{Quat, Vec3};
 use gwe_net_session::player;
 use gwe_sound::PlayerState;
 
-pub(crate) fn gait_speeds(p: &player::PlayerSystem) -> [f32; 2] {
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MotionSample {
+    run: f32,
+    sprint: f32,
+    preparation: f32,
+}
+
+pub(crate) fn motion_sample(p: &player::PlayerSystem) -> MotionSample {
     let cfg = &p.controller.cfg;
-    [cfg.run_speed, cfg.sprint_speed]
+    MotionSample {
+        run: cfg.run_speed,
+        sprint: cfg.sprint_speed,
+        preparation: p.controller.jump_preparation(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -45,7 +56,11 @@ impl Motion {
         &mut self,
         p: PlayerState,
         cycles: f64,
-        [run, sprint]: [f32; 2],
+        MotionSample {
+            run,
+            sprint,
+            preparation,
+        }: MotionSample,
         epoch: u64,
         dt: f32,
         strength: Strength,
@@ -123,14 +138,17 @@ impl Motion {
         let bank = weight * (0.18 * stride.sin() - 0.62 * lateral.clamp(-1., 1.));
         self.roll += (bank * strength.roll - self.roll) * (1. - (-dt / 0.11).exp());
         let bob = weight * 0.007 * (1. + (2. * stride).cos());
-        let target = (bob + self.braking) * strength.bob + self.impact * strength.landing;
+        // A tap asks for 15 mm, full preparation for 40 mm. Keep the
+        // physical camera height and authoritative weapon ray unchanged.
+        let target = (bob + self.braking + 0.040 * preparation) * strength.bob
+            + self.impact * strength.landing;
         self.drop_m += (target - self.drop_m) * (1. - (-dt / 0.04).exp());
     }
 
     pub fn apply(
         &mut self,
         views: &mut [gwe_render::RenderView],
-        sample: Option<(PlayerState, f64, [f32; 2])>,
+        sample: Option<(PlayerState, f64, MotionSample)>,
         epoch: u64,
         dt: f32,
         ads: bool,
@@ -167,7 +185,42 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const SPEEDS: [f32; 2] = [7.2, 8.5];
+    const SPEEDS: MotionSample = MotionSample {
+        run: 7.2,
+        sprint: 8.5,
+        preparation: 0.,
+    };
+    #[test]
+    fn preparation_scales_with_hold_and_decays_across_frame_rates() {
+        let p = PlayerState {
+            position: [0.; 3],
+            velocity: [0.; 3],
+            grounded: true,
+            yaw: 0.,
+            pitch: 0.,
+            eye_height: 1.6,
+        };
+        for hz in [30, 60, 120, 240] {
+            for (charge, expected) in [(0.375, 0.015), (1., 0.040)] {
+                let mut m = Motion::default();
+                let dt = 1. / hz as f32;
+                let sample = MotionSample {
+                    preparation: charge,
+                    ..SPEEDS
+                };
+                m.advance(p, 0., SPEEDS, 1, dt, Strength::FULL);
+                for _ in 0..hz / 6 {
+                    m.advance(p, 0., sample, 1, dt, Strength::FULL);
+                }
+                assert!((m.drop_m - expected).abs() < 0.001);
+                for _ in 0..hz / 5 {
+                    m.advance(p, 0., SPEEDS, 1, dt, Strength::FULL);
+                }
+                assert!(m.drop_m < 0.001);
+            }
+        }
+    }
+
     #[test]
     fn ads_keeps_the_base_view_and_hip_motion_preserves_forward() {
         let mut views = gwe_render::default_views((1280, 720));
@@ -279,13 +332,35 @@ mod tests {
                 pitch: 0.,
                 eye_height: 1.6,
             };
-            m.advance(p, 1., [3., 5.], 1, dt, Strength::FULL);
+            m.advance(
+                p,
+                1.,
+                MotionSample {
+                    run: 3.,
+                    sprint: 5.,
+                    preparation: 0.,
+                },
+                1,
+                dt,
+                Strength::FULL,
+            );
             p.velocity = [0.; 3];
             let mut peak = 0_f32;
             let mut returning = false;
             for _ in 0..hz {
                 let last = m.drop_m;
-                m.advance(p, 1., [3., 5.], 1, dt, Strength::FULL);
+                m.advance(
+                    p,
+                    1.,
+                    MotionSample {
+                        run: 3.,
+                        sprint: 5.,
+                        preparation: 0.,
+                    },
+                    1,
+                    dt,
+                    Strength::FULL,
+                );
                 returning |= m.drop_m < last;
                 assert!(!returning || m.drop_m <= last);
                 peak = peak.max(m.drop_m);
@@ -309,7 +384,11 @@ mod tests {
                 pitch: 0.,
                 eye_height: 1.6,
             };
-            let speeds = [3., 5.];
+            let speeds = MotionSample {
+                run: 3.,
+                sprint: 5.,
+                preparation: 0.,
+            };
             m.advance(p, 0., speeds, 1, dt, Strength::FULL);
             for _ in 0..2 {
                 let mut peak = 0.0f32;

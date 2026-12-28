@@ -4806,10 +4806,13 @@ impl WorldSim {
                         + RESNAP_SKIN;
                     let snapped_y = hit.point.y + rest;
                     if snapped_y <= base.y + RESNAP_MAX_LIFT {
-                        return Some(Vec3::new(base.x, snapped_y, base.z));
+                        let target = Vec3::new(base.x, snapped_y, base.z);
+                        if spawn_layout::valid_spawn(&self.physics, target) {
+                            return Some(target);
+                        }
                     }
                 }
-                return Some(base);
+                // A navigation node alone cannot establish physical support.
             }
         }
         let mut best: Option<(f32, Vec3)> = None;
@@ -4821,7 +4824,12 @@ impl WorldSim {
                 best = Some((d2, *p));
             }
         }
-        Some(best.map_or(self.fallback_point, |(_, p)| p))
+        best.map(|(_, p)| p)
+            .filter(|&p| spawn_layout::valid_spawn(&self.physics, p))
+            .or_else(|| {
+                spawn_layout::valid_spawn(&self.physics, self.fallback_point)
+                    .then_some(self.fallback_point)
+            })
     }
 
     /// Offline ALife bridge (diagnostics/reporting).

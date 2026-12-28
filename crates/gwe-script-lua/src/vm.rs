@@ -754,7 +754,68 @@ struct ModuleEntry {
     export: Table,
 }
 
+// Keep the original table identities. Replacing the global environment would
+// leave references held by other modules pointing at the rejected state.
+struct SavedTable {
+    table: Table,
+    meta: Option<Table>,
+    entries: Vec<(Value, Value)>,
+}
+
+struct LuaTableJournal(Vec<SavedTable>);
+
+impl LuaTableJournal {
+    fn capture(vm: &VmRuntime) -> mlua::Result<Self> {
+        use std::collections::HashSet;
+        const MAX_ENTRIES: usize = 262_144;
+        const MAX_TABLES: usize = 32_768;
+        let mut pending = vec![vm.lua.globals()];
+        pending.extend(vm.modules.values().map(|m| m.export.clone()));
+        let mut seen = HashSet::new();
+        let mut tables = Vec::new();
+        let mut total = 0;
+        while let Some(table) = pending.pop() {
+            if !seen.insert(table.to_pointer()) {
+                continue;
+            }
+            if seen.len() > MAX_TABLES {
+                return Err(mlua::Error::runtime("save journal table limit exceeded"));
+            }
+            let meta = table.metatable();
+            pending.extend(meta.iter().cloned());
+            let mut entries = Vec::new();
+            for pair in table.pairs::<Value, Value>() {
+                let (key, value) = pair?;
+                total += 1;
+                if total > MAX_ENTRIES {
+                    return Err(mlua::Error::runtime("save journal entry limit exceeded"));
+                }
+                for v in [&key, &value] {
+                    if let Value::Table(child) = v {
+                        pending.push(child.clone());
+                    }
+                }
+                entries.push((key, value));
+            }
+            tables.push(SavedTable { table, meta, entries });
+        }
+        Ok(Self(tables))
+    }
+
+    fn restore(self) -> mlua::Result<()> {
+        for SavedTable { table, meta, entries } in self.0 {
+            table.clear()?;
+            table.set_metatable(meta)?;
+            for (key, value) in entries {
+                table.raw_set(key, value)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct VmRuntime {
+    table_journal: Option<LuaTableJournal>,
     #[allow(dead_code)]
     id: VmId,
     #[allow(dead_code)]
@@ -799,6 +860,7 @@ impl VmRuntime {
         register_script_events(&lua, &pending_sub_ops, &active_module)
             .map_err(|error| map_lua_error("builtins", error))?;
         Ok(Self {
+            table_journal: None,
             id,
             capabilities,
             limits: config.limits,
@@ -1259,6 +1321,26 @@ impl VmRuntime {
 
     fn op_call(&mut self, function: &str, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
         let _z = gwe_profiler::tracy_zone!("worker/lua/call");
+        // Host-only dispatch, independent of globals overwritten by a hook.
+        match function {
+            "gwe.save._begin_journal" => {
+                if self.table_journal.is_some() {
+                    return Err(ScriptError::native("nested strict save/load"));
+                }
+                self.table_journal = Some(LuaTableJournal::capture(self)
+                    .map_err(|error| map_lua_error(function, error))?);
+                return Ok(ScriptValue::Nil);
+            }
+            "gwe.save._commit_journal" | "gwe.save._rollback_journal" => {
+                let journal = self.table_journal.take()
+                    .ok_or_else(|| ScriptError::native("missing save journal"))?;
+                if function == "gwe.save._rollback_journal" {
+                    journal.restore().map_err(|error| map_lua_error(function, error))?;
+                }
+                return Ok(ScriptValue::Nil);
+            }
+            _ => {}
+        }
         let (func, module) = self.resolve_function(function)?;
         let mut lua_args = Vec::with_capacity(args.len());
         for arg in args {

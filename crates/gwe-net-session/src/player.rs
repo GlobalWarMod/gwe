@@ -926,15 +926,23 @@ pub struct PlayerController {
 
 #[derive(Clone, Debug, Default)]
 struct ChargedJump {
+    // Presentation only. Count the return on simulation ticks so a click
+    // shorter than one render frame is still visible to the camera.
+    release_age: u8,
+    release_ticks: Option<u8>,
     in_flight: bool,
     recovery: u8,
 }
 
-fn takeoff_speed(max: f32, ticks: u8) -> f32 {
+fn jump_charge(ticks: u8) -> f32 {
     use crate::jump_input::{JUMP_CHARGE_TICKS, JUMP_SHORT_TICKS};
     let t = ticks.min(JUMP_CHARGE_TICKS).saturating_sub(JUMP_SHORT_TICKS) as f32
         / (JUMP_CHARGE_TICKS - JUMP_SHORT_TICKS) as f32;
-    let q = t * t * (3.0 - 2.0 * t);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn takeoff_speed(max: f32, ticks: u8) -> f32 {
+    let q = jump_charge(ticks);
     max * (0.64 + 0.36 * q).sqrt()
 }
 
@@ -958,6 +966,18 @@ pub(crate) struct PreparedMove {
 }
 
 impl PlayerController {
+    /// Normalized visual anticipation. No collision, eye ray or aim offset.
+    pub fn jump_preparation(&self) -> f32 {
+        let Some(state) = &self.charged else { return 0. };
+        let depth = |ticks| 0.375 + 0.625 * jump_charge(ticks);
+        if self.jump_input.armed() {
+            return depth(self.jump_input.ticks());
+        }
+        let Some(ticks) = state.release_ticks else { return 0. };
+        let t = (state.release_age as f32 / 6.).min(1.);
+        depth(ticks) * (1. - t * t * (3. - 2. * t))
+    }
+
     /// Select once at local session start. Network commands lack hold edges.
     pub fn enable_charged_jump(&mut self) {
         self.charged.get_or_insert_with(Default::default);
@@ -1099,6 +1119,9 @@ impl PlayerController {
     /// Drops an open jump preparation silently (pause, restore, teleport): the
     /// next jump needs a fresh press and the held key alone never re-arms.
     pub fn reset_jump_hold(&mut self) {
+        if let Some(state) = self.charged.as_mut() {
+            state.release_ticks = None;
+        }
         self.jump_input.reset();
         self.jump_tick = crate::jump_input::JumpTick::default();
     }
@@ -1550,6 +1573,14 @@ impl PlayerController {
         // the network state all read this single value.
         physics.set_grounded(outcome.grounded);
         if let Some(state) = self.charged.as_mut() {
+            if jumped {
+                state.release_ticks = Some(self.jump_tick.release.unwrap_or(0));
+                state.release_age = 0;
+            } else if outcome.grounded || state.release_age >= 5 {
+                state.release_ticks = None;
+            } else {
+                state.release_age += 1;
+            }
             state.recovery = state.recovery.saturating_sub(1);
             state.in_flight |= jumped && !outcome.grounded;
             if !was_grounded && outcome.grounded {
@@ -4025,6 +4056,8 @@ mod tests {
                 });
             }
             assert_eq!(ctrl.last_jump_ticks(), Some(h));
+            let depth = match h { 10 => 1., 7 => 0.6875, _ => 0.375 };
+            assert_eq!(ctrl.jump_preparation(), depth);
             let expected = match h { 10 => 6.0, 7 => 29.52_f32.sqrt(), _ => 4.8 };
             assert!((ctrl.player.velocity.y - ctrl.cfg.gravity * FIXED_DT - expected).abs() < 0.01);
             for _ in 0..120 {
@@ -4032,6 +4065,7 @@ mod tests {
                     break;
                 }
             }
+            assert_eq!(ctrl.jump_preparation(), 0.);
             assert_eq!(ctrl.charged.as_ref().unwrap().recovery, 12);
             for remaining in (1..=12).rev() {
                 let input = PlayerInput {
