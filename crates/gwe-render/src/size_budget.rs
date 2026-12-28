@@ -224,6 +224,8 @@ pub struct TargetPlanOptions {
     pub height: u32,
     /// Default demo views (`ScopeLens`, `RearView`) instead of primary only.
     pub demo_views: bool,
+    /// Fixed-size scope and rear glass targets during gameplay.
+    pub optic_views: bool,
     pub hdr: bool,
     /// Deferred-lite G-buffer (3 colour targets + depth per view).
     pub deferred: bool,
@@ -244,6 +246,7 @@ impl Default for TargetPlanOptions {
             width: 1280,
             height: 720,
             demo_views: true,
+            optic_views: false,
             hdr: true,
             deferred: false,
             shadow: None,
@@ -257,7 +260,9 @@ impl Default for TargetPlanOptions {
 impl TargetPlanOptions {
     fn views(&self) -> Vec<RenderView> {
         let primary = (self.width.max(1), self.height.max(1));
-        if self.demo_views {
+        if self.optic_views {
+            crate::view::optic_views(primary)
+        } else if self.demo_views {
             default_views(primary)
         } else {
             vec![primary_view()]
@@ -494,12 +499,28 @@ mod tests {
             width,
             height,
             demo_views: false,
+            optic_views: false,
             hdr: true,
             deferred: false,
             shadow: None,
             msaa_samples: 1,
             history_targets: 0,
             budget_bytes: None,
+        }
+    }
+
+    #[test]
+    fn optic_views_stay_square_after_resize() {
+        let mut plan = opts(1280, 720);
+        plan.optic_views = true;
+        for (w, h) in [(1280, 720), (640, 480)] {
+            plan.width = w;
+            plan.height = h;
+            let sizes = plan.view_sizes();
+            assert_eq!(sizes.len(), 3);
+            assert_eq!(sizes[0], ("Primary".into(), w, h));
+            assert_eq!(sizes[1], ("ScopeLens".into(), 512, 512));
+            assert_eq!(sizes[2], ("RearView".into(), 256, 256));
         }
     }
 

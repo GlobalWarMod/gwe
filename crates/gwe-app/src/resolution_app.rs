@@ -54,6 +54,7 @@ pub fn plan_options(
         width,
         height,
         demo_views,
+        optic_views: false,
         hdr,
         deferred,
         shadow,

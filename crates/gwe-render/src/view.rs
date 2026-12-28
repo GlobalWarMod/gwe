@@ -192,6 +192,16 @@ pub fn default_views(_primary: (u32, u32)) -> Vec<RenderView> {
     ]
 }
 
+/// Both optical surfaces need the current pose on their first visible frame.
+pub(crate) fn optic_views(primary: (u32, u32)) -> Vec<RenderView> {
+    let mut views = default_views(primary);
+    for (view, side) in views[1..].iter_mut().zip([512, 256]) {
+        view.target = ViewTarget::Offscreen { width: side, height: side };
+        view.frame_interval = 1;
+    }
+    views
+}
+
 /// Animate the default views around the default focus (test scene: the cube
 /// cluster at the origin) for the given time in seconds.
 pub fn animate_default_views(views: &mut [RenderView], time_s: f32) {

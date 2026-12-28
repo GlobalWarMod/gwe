@@ -136,6 +136,7 @@ struct Config {
     play: bool,
     /// Keep diagnostic inset cameras even in first-person play.
     demo_views: bool,
+    optic_views: bool,
     stress_tape: Option<String>,
     stress_trace: Option<String>,
     stress_platform: bool,
@@ -439,6 +440,7 @@ impl Default for Config {
             npc_gear: Vec::new(),
             play: false,
             demo_views: false,
+            optic_views: false,
             stress_tape: None,
             stress_trace: None,
             stress_platform: false,
@@ -590,6 +592,7 @@ fn print_help() {
     println!("  --npc-gear BONE=PATH  rigid OGF attachment at the specified joint, repeatable");
     println!("  --npcs N             decorative animated skinned NPCs in front of the player (default 6, 0 = none); no physics/collisions — simulated NPCs are --sim --sim-agents N");
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
+    println!("  --3d-scopes / --no-3d-scopes   render optical cameras for supported weapons in play (default off)");
     println!("  --demo-views         show the diagnostic ScopeLens and RearView insets during play");
     println!("  --stress-cameras 1|3 select total views for --play (one primary or all demo views)");
     println!("  --stress-platform     moving foot support in offline --headless --play --body-rig --npcs 0");
@@ -1098,6 +1101,8 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--combat" => cfg.sim_combat = true,
             "--play" => cfg.play = true,
             "--demo-views" => cfg.demo_views = true,
+            "--3d-scopes" => cfg.optic_views = true,
+            "--no-3d-scopes" => cfg.optic_views = false,
             "--stress-cameras" => {
                 stress_cameras = Some(match next("--stress-cameras")?.as_str() {
                     "1" => false,
@@ -2940,14 +2945,16 @@ fn use_demo_views(cfg: &Config) -> bool {
 
 /// Target plan of the current configuration at `width x height` (plan 94 D2).
 fn target_plan_options(cfg: &Config, width: u32, height: u32) -> gwe_render::TargetPlanOptions {
-    resolution_app::plan_options(
+    let mut plan = resolution_app::plan_options(
         width,
         height,
         use_demo_views(cfg),
         cfg.hdr,
         cfg.deferred,
         cfg.shadows.then_some((cfg.shadow_res, cfg.shadow_cascades)),
-    )
+    );
+    plan.optic_views = cfg.optic_views && cfg.play && !plan.demo_views;
+    plan
 }
 
 /// Post-device limit check (plan 94 D2): returns the render size to use.
@@ -2971,6 +2978,8 @@ fn new_game_renderer(
 ) -> Result<Renderer, RhiError> {
     let mut r = if use_demo_views(cfg) {
         Renderer::new(device, renderer)
+    } else if cfg.play && cfg.optic_views {
+        Renderer::new_optics(device, renderer)
     } else {
         Renderer::new_primary(device, renderer)
     }?;
@@ -7869,7 +7878,7 @@ fn main() {
     // the Lua `gwe.input.*` API (controls screen rebinds apply immediately).
     let shared_bindings = controls_app::shared(bindings.clone());
 
-    cpu_pools::startup(cfg.headless, cfg.sim, use_demo_views(&cfg));
+    cpu_pools::startup(cfg.headless, cfg.sim, use_demo_views(&cfg) || (cfg.play && cfg.optic_views));
 
     // Real game data: decoded once on CPU here, uploaded to the GPU when the
     // renderer is created. Strict mode rejects a failed request before
@@ -8931,6 +8940,9 @@ fn main() {
     // Fix the renderer baseline once, after all startup scripts, load and
     // console commands, including runs with no --load or --exec.
     cvars_app::sync_first_frame(&mut cfg, startup_cvars, &cvars_app::lock(&cvars));
+    // Apply the model gate after the last startup CVar synchronization.
+    cfg.optic_views &= cfg.play && !use_demo_views(&cfg)
+        && viewmodel.as_ref().is_some_and(|v| v.supports_pip());
     if cfg.charged_jump && net_session.is_none() {
         if let Some(pl) = player_state.as_mut() {
             pl.controller.enable_charged_jump();
@@ -10970,6 +10982,17 @@ mod tests {
         assert!(parse(&["--stress-tape", "x"]).is_err());
         assert!(!use_demo_views(&parse(&["--play", "--stress-cameras", "1"]).unwrap()));
         assert!(use_demo_views(&parse(&["--play", "--stress-cameras", "3"]).unwrap()));
+    }
+
+    #[test]
+    fn optic_views_are_opt_in_and_separate_from_demo_views() {
+        assert!(!parse(&["--play"]).unwrap().optic_views);
+        let cfg = parse(&["--play", "--3d-scopes"]).unwrap();
+        assert!(target_plan_options(&cfg, 640, 480).optic_views);
+        assert!(!use_demo_views(&cfg));
+        let demo = parse(&["--play", "--3d-scopes", "--demo-views"]).unwrap();
+        assert!(!target_plan_options(&demo, 640, 480).optic_views);
+        assert!(!parse(&["--3d-scopes", "--no-3d-scopes"]).unwrap().optic_views);
     }
 
     #[test]

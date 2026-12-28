@@ -1590,6 +1590,7 @@ pub struct Renderer {
     gbuffer: Vec<GbTargetGpu>,
 
     pool: TransientPool,
+    optic_views: Option<[bool; 3]>,
     frame_index: u64,
     // Window telemetry. Set only after submit succeeds, even if present fails.
     submit_stamp: Option<(u64, Instant, Option<u64>)>,
@@ -1911,18 +1912,36 @@ impl Renderer {
     /// Creates all shared resources, pipelines, per-view targets and per-view
     /// object uniform buffers.
     pub fn new(device: Arc<dyn Device>, config: RendererConfig) -> Result<Self, RhiError> {
-        Self::new_with_views(device, config, true)
+        Self::new_with_views(device, config, true, false)
     }
 
     /// Creates a gameplay renderer with just the main camera.
     pub fn new_primary(device: Arc<dyn Device>, config: RendererConfig) -> Result<Self, RhiError> {
-        Self::new_with_views(device, config, false)
+        Self::new_with_views(device, config, false, false)
+    }
+
+    /// Gameplay renderer with two initially idle, texture-only optical cameras.
+    pub fn new_optics(device: Arc<dyn Device>, config: RendererConfig) -> Result<Self, RhiError> {
+        Self::new_with_views(device, config, false, true)
+    }
+
+    pub fn has_optic_views(&self) -> bool {
+        self.optic_views.is_some()
+    }
+
+    /// Set before culling. Both enabled cameras render at the current pose
+    /// on every active frame, including the first after a visibility change.
+    pub fn set_optic_views(&mut self, forward: bool, rear: bool) {
+        if let Some(mask) = &mut self.optic_views {
+            *mask = [true, forward, rear];
+        }
     }
 
     fn new_with_views(
         device: Arc<dyn Device>,
         config: RendererConfig,
         demo_views: bool,
+        optic_views: bool,
     ) -> Result<Self, RhiError> {
         let _z = gwe_profiler::zone!("render/init");
         crate::shader_cache::reset_stats();
@@ -3610,7 +3629,9 @@ impl Renderer {
         let index_count = mesh.indices.len() as u32;
 
         // --- views + targets ------------------------------------------------
-        let views = if demo_views {
+        let views = if optic_views {
+            crate::view::optic_views(primary_size)
+        } else if demo_views {
             default_views(primary_size)
         } else {
             vec![crate::view::primary_view()]
@@ -3625,6 +3646,7 @@ impl Renderer {
                 width: primary_size.0,
                 height: primary_size.1,
                 demo_views,
+                optic_views,
                 hdr,
                 deferred: false,
                 shadow: None,
@@ -4188,8 +4210,8 @@ impl Renderer {
         for (view, target) in views.iter().zip(&view_targets) {
             let rect = match view.id {
                 ViewId::PRIMARY if hdr => [-1.0, 1.0, 2.0, 2.0],
-                ViewId::SCOPE_LENS => px_rect_ndc(sw - 308.0, 28.0, 280.0, 280.0, sw, sh),
-                ViewId::REAR_VIEW => px_rect_ndc(28.0, sh - 172.0, 256.0, 144.0, sw, sh),
+                ViewId::SCOPE_LENS if demo_views => px_rect_ndc(sw - 308.0, 28.0, 280.0, 280.0, sw, sh),
+                ViewId::REAR_VIEW if demo_views => px_rect_ndc(28.0, sh - 172.0, 256.0, 144.0, sw, sh),
                 _ => continue,
             };
             if hdr {
@@ -4474,6 +4496,7 @@ impl Renderer {
         laser_dot_gpu,
         weather_cycle: None,
         anim_time: 0.0,
+            optic_views: optic_views.then_some([true, false, false]),
             frame_index: 0,
             submit_stamp: None,
             acc,
@@ -6043,6 +6066,9 @@ impl Renderer {
     }
 
     fn view_active_at(&self, index: usize, frame_index: u64) -> bool {
+        if let Some(mask) = self.optic_views {
+            return mask.get(index).copied().unwrap_or(false);
+        }
         self.views.get(index).is_some_and(|v| {
             v.is_due(frame_index)
                 || self.world.as_ref().is_some_and(|w| w.refresh_views[index])
@@ -7797,6 +7823,9 @@ impl Renderer {
                 // the default settings this is byte-identical to the legacy
                 // single-layer buffer.
                 for vi in 0..view_count {
+                    if self.optic_views.is_some_and(|mask| !mask[vi]) {
+                        continue;
+                    }
                     let cam = self
                         .views
                         .get(vi)
@@ -7879,6 +7908,10 @@ impl Renderer {
             let mut staging = std::mem::take(&mut self.fx_gpu.staging);
             let view_count = self.views.len().min(self.fx_gpu.vbs.len());
             for vi in 0..view_count {
+                if self.optic_views.is_some_and(|mask| !mask[vi]) {
+                    self.fx_gpu.view_quads[vi] = 0;
+                    continue;
+                }
                 let view = &self.views[vi];
                 let (vw, vh) = view.render_size(self.primary_size);
                 let aspect = vw as f32 / vh.max(1) as f32;
@@ -16339,6 +16372,37 @@ pub(crate) mod tests {
             r.clear_hud_skinned(HudLayer::Weapon);
             assert!(!r.show_optic(true));
             assert_eq!(r.tracked_memory_mb().0, base_mb);
+        }
+    }
+
+    #[test]
+    fn optic_views_start_idle_refresh_immediately_and_never_draw_demo_quads() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        for hdr in [false, true] {
+            let mut r = Renderer::new_optics(
+                device.clone(),
+                RendererConfig { width: 128, height: 96, surface_format: None, hdr },
+            ).expect("optical renderer");
+            assert!(r.has_optic_views());
+            assert_eq!(r.views().len(), 3);
+            assert_eq!(r.views()[1].render_size(r.primary_size()), (512, 512));
+            assert_eq!(r.views()[2].render_size(r.primary_size()), (256, 256));
+            assert_eq!(r.tonemap_quads.len(), usize::from(hdr));
+            assert!(r.insert_quads.is_empty());
+            assert!(!r.view_active(1) && !r.view_active(2));
+            for (forward, rear) in [(false, false), (false, true), (true, false),
+                (true, true), (false, false), (true, true)] {
+                r.set_optic_views(forward, rear);
+                let frame = r.frame(None).expect("optical frame");
+                for (i, active) in [true, forward, rear].into_iter().enumerate() {
+                    let stat = frame.views.iter().find(|v| v.id == r.views()[i].id).unwrap();
+                    assert_eq!(stat.rendered, active);
+                }
+            }
+            device.poll(true);
         }
     }
 
