@@ -728,11 +728,12 @@ impl ViewModelApp {
         visual: Option<crate::weapon_app::WeaponVisualFrame>,
         hold_left: bool,
     ) {
-        let Some(model) = self.last_applied else { return };
+        let Some(mut model) = self.last_applied else { return };
         let action = self.hands.as_mut().and_then(|hands| {
             let _z = gwe_profiler::zone!("viewmodel/hands");
-            hands.update(renderer, model, self.aim_blend.weight(), movement, dt, visual, hold_left)
+            hands.update(renderer, &mut model, self.aim_blend.weight(), movement, dt, visual, hold_left)
         });
+        let needs_upload = self.parts.is_some() || self.last_applied != Some(model);
         if let Some(parts) = &mut self.parts {
             let _z = gwe_profiler::zone!("viewmodel/parts");
             if let Err(error) = parts.update(&mut self.model, action) {
@@ -740,6 +741,8 @@ impl ViewModelApp {
                 self.parts = None;
                 self.reset_pose();
             }
+        }
+        if needs_upload {
             self.upload_weapon(renderer, model);
         }
     }

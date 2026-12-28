@@ -303,6 +303,7 @@ fn lower_right_elbow(skeleton: &Skeleton, pose: &mut LocalPose, camera: Mat4, we
 pub(super) struct HandsGrip {
     model: ViewModelModel,
     item_to_hands: Mat4,
+    idle_to_hands: Mat4,
     item_attach: HudOffset,
     anchor: usize,
     hip: LocalPose,
@@ -382,6 +383,7 @@ impl HandsGrip {
         Ok(Self {
             model,
             item_to_hands,
+            idle_to_hands: item_to_hands,
             item_attach: profile.item_attach,
             anchor: bone,
             pose: hip.clone(),
@@ -450,7 +452,7 @@ impl HandsGrip {
     pub(super) fn update(
         &mut self,
         renderer: &mut Renderer,
-        weapon_world: Mat4,
+        weapon_world: &mut Mat4,
         weight: f32,
         movement: GripMovement,
         dt: f32,
@@ -462,15 +464,18 @@ impl HandsGrip {
         }
         let framing = if (hold_left && self.left.is_some()) || weight > 0.0 {
             super::primary_camera(renderer.views())
-                .map(|camera| super::camera_world(&camera).inverse() * weapon_world)
+                .map(|camera| super::camera_world(&camera).inverse() * *weapon_world)
         } else {
             None
         };
         let result = self
             .apply_frame_with_left(weight, movement, dt, visual, hold_left, framing)
             .and_then(|()| {
+                if let Some(delta) = self.reload_motion() {
+                    *weapon_world *= delta;
+                }
                 let instance = SkinnedInstance {
-                    model: weapon_world * hud_asset_transform(self.item_to_hands),
+                    model: *weapon_world * hud_asset_transform(self.item_to_hands),
                     tint: VIEWMODEL_TINT,
                     skin: &self.model.palette,
                 };
@@ -485,6 +490,24 @@ impl HandsGrip {
             return None;
         }
         self.last_action
+    }
+
+    // During a reload, let the authored wrist carry the whole weapon.
+    // The usual inverse attachment would cancel this motion. Sample the
+    // unblended action so gait and ADS cannot leak into the weapon root.
+    fn reload_motion(&self) -> Option<Mat4> {
+        let frame = self.last_action?;
+        if matches!(frame.action, Action::Shot | Action::AimShot) || frame.weight <= 0.0 {
+            return None;
+        }
+        let wrist = posed_bone(&self.model.skeleton, &self.action_pose, self.anchor);
+        let delta = self.idle_to_hands * wrist * item_attachment(self.item_attach)?;
+        let (_, rotation, translation) = delta.to_scale_rotation_translation();
+        let motion = Mat4::from_rotation_translation(
+            Quat::IDENTITY.slerp(rotation.normalize(), frame.weight),
+            translation * frame.weight,
+        );
+        motion.is_finite().then(|| hud_asset_transform(motion))
     }
 
     fn apply_frame_with_left(
@@ -1014,6 +1037,56 @@ mod tests {
         assert!(hands.select_action(Some(visual), 0.0).is_none());
         visual.reload = None;
         assert!(hands.select_action(Some(visual), 0.0).is_none());
+    }
+
+    #[test]
+    fn reload_carries_weapon_with_wrist_and_returns_to_idle() {
+        let root = std::path::Path::new("D:/Games/GlobalWarRust");
+        if !root.join("gamedata/meshes").is_dir() {
+            return;
+        }
+        for (section, animation) in [
+            ("wpn_ak74_n", ReloadAnimation::Standard),
+            ("wpn_mp153_bas", ReloadAnimation::Open),
+        ] {
+            let profile = super::super::HudProfiles::from_configs(
+                root,
+                &super::super::HudProfileRequest {
+                    suit: Some("actor"),
+                    right_item: Some(section),
+                    left_item: None,
+                },
+            )
+            .grip
+            .expect("separate hands");
+            let mut hands = HandsGrip::load(root.to_str().unwrap(), &profile).unwrap();
+            let idle = hud_asset_transform(hands.item_to_hands);
+            let mut moved = false;
+            for tick in [20, 40, 60, 80, 100] {
+                let visual = WeaponVisualFrame {
+                    tick,
+                    fraction: 0.0,
+                    tick_seconds: 1.0 / 60.0,
+                    epoch: 0,
+                    shot_tick: None,
+                    reload: Some(crate::weapon_app::VisualReload {
+                        started: 0,
+                        ends: 120,
+                        empty: true,
+                        animation,
+                    }),
+                };
+                hands.apply_frame(0.0, GripMovement::default(), 0.0, Some(visual)).unwrap();
+                let delta = hands.reload_motion().expect("reload motion");
+                moved |= !delta.abs_diff_eq(Mat4::IDENTITY, 1e-3);
+                let rig = delta * hud_asset_transform(hands.item_to_hands);
+                assert!(rig.abs_diff_eq(idle, 1e-4), "{section} at {tick}");
+            }
+            assert!(moved, "{section}");
+            hands.apply_frame(0.0, GripMovement::default(), 0.0, None).unwrap();
+            assert!(hands.reload_motion().is_none());
+            assert!(hud_asset_transform(hands.item_to_hands).abs_diff_eq(idle, 1e-5));
+        }
     }
 
     #[test]
