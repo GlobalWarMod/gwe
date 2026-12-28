@@ -391,37 +391,20 @@ pub(super) fn parallel_grid(
             .try_reserve_exact(n.saturating_sub(workers.rows.len()))
             .is_ok()
     {
+        // The large-motion pass already refreshed these exact poses unless
+        // patching failed and clear_rows discarded the cache.
+        let prepared = solver.next_rectangles.len() == n && workers.fixed.len() == n;
         workers.rows.resize(n, Row::EMPTY);
         // Only exact old == proposed on BOTH steps is reusable. The movement
         // epsilon is unsuitable here, as is equality of cell coordinates.
         let invalid = Vec3::splat(f32::NAN);
         workers.fixed.resize(n, invalid);
         workers.unchanged.resize(n, false);
-        let refresh = |base: usize, poses: &mut [Vec3], flags: &mut [bool]| {
-            for (offset, (prev, flag)) in poses.iter_mut().zip(flags).enumerate() {
-                let i = base + offset;
-                let current = if agents[i].old == positions[i] {
-                    positions[i]
-                } else {
-                    invalid
-                };
-                *flag = *prev == current;
-                *prev = current;
+        if !prepared {
+            let _z = gwe_profiler::tracy_zone!("contacts/poses");
+            for (i, (prev, flag)) in workers.fixed.iter_mut().zip(&mut workers.unchanged).enumerate() {
+                update_pose(prev, flag, agents[i].old, positions[i]);
             }
-        };
-        if n >= SMALL_MAX {
-            const SIZE: usize = 2048;
-            workers
-                .fixed
-                .par_chunks_mut(SIZE)
-                .zip(workers.unchanged.par_chunks_mut(SIZE))
-                .enumerate()
-                .for_each(|(i, (poses, flags))| {
-                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/poses");
-                    refresh(i * SIZE, poses, flags);
-                });
-        } else {
-            refresh(0, &mut workers.fixed, &mut workers.unchanged);
         }
         &mut workers.rows[..]
     } else {
@@ -546,7 +529,19 @@ pub(super) fn parallel_grid(
     Some(if parallel_extra { ranges } else { 0 })
 }
 
+#[inline]
+pub(super) fn update_pose(previous: &mut Vec3, unchanged: &mut bool, old: Vec3, pos: Vec3) {
+    let current = if old == pos { pos } else { Vec3::splat(f32::NAN) };
+    *unchanged = *previous == current;
+    *previous = current;
+}
+
 impl Workers {
+    pub(super) fn motion_poses(&mut self, n: usize) -> Option<(&mut [Vec3], &mut [bool])> {
+        (self.fixed.len() == n && self.unchanged.len() == n)
+            .then_some((&mut self.fixed, &mut self.unchanged))
+    }
+
     pub(super) fn clear_rows(&mut self) {
         self.measured_ranges = 0;
         self.rows.clear();

@@ -110,6 +110,10 @@ impl super::AgentContacts {
             self.next_rectangles.clear();
             return None;
         }
+        let Some((fixed, unchanged)) = self.workers.motion_poses(n) else {
+            self.next_rectangles.clear();
+            return None;
+        };
         let _zone = gwe_profiler::zone!("contacts/prepare_motion");
         self.next_rectangles.resize(n, [0; 4]);
         let key = |a: &super::ContactAgent| (a.id, a.generation, a.agent);
@@ -119,8 +123,9 @@ impl super::AgentContacts {
             .par_chunks_mut(CHUNK)
             .zip(self.disp.par_chunks_mut(CHUNK))
             .zip(self.moved.par_chunks_mut(CHUNK))
+            .zip(fixed.par_chunks_mut(CHUNK).zip(unchanged.par_chunks_mut(CHUNK)))
             .enumerate()
-            .map(|(chunk, ((rects, disp), moved))| {
+            .map(|(chunk, (((rects, disp), moved), (poses, flags)))| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/prepare_motion");
                 let mut count = 0u64;
                 for (offset, rect) in rects.iter_mut().enumerate() {
@@ -133,6 +138,11 @@ impl super::AgentContacts {
                     {
                         return None;
                     }
+                    // Feed the pair cache while the motion inputs are hot.
+                    // Sub-epsilon motion still invalidates a cached result.
+                    super::candidates::update_pose(
+                        &mut poses[offset], &mut flags[offset], a.old, pos,
+                    );
                     let d = pos - a.old;
                     let moving = d.x * d.x + d.y * d.y + d.z * d.z > super::MOVED_EPS * super::MOVED_EPS;
                     disp[offset] = d;
@@ -144,7 +154,9 @@ impl super::AgentContacts {
             })
             .try_reduce(|| 0u64, |a, b| Some(a + b));
         let Some(count) = count else {
-            // The serial pass resets all scratch, including partially written lanes.
+            // A cancelled pass may have overwritten only some previous
+            // poses. Rebuild the affected cache before reusing any pairs.
+            self.workers.clear_rows();
             self.next_rectangles.clear();
             return None;
         };
@@ -311,6 +323,12 @@ mod tests {
                 9 => end.iter_mut().zip(&agents).for_each(|(p, a)| *p = a.old),
                 11 => end.iter_mut().for_each(|p| p.x += 1.),
                 _ => {}
+            }
+            if tick < 8 {
+                end[1025] = agents[1025].old;
+                if tick == 3 {
+                    end[1025].y = f32::from_bits(agents[1025].old.y.to_bits() + 1);
+                }
             }
             rebuild.test_rebuild_grid();
             let a = rebuild.collect_pairs(&agents, &end);
