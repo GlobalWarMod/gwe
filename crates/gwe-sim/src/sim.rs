@@ -252,6 +252,65 @@ const CROWD_CHUNK: usize = 512;
 fn crowd_parallel(n: usize) -> bool {
     n >= CROWD_MIN && rayon::current_num_threads() > 1
 }
+
+fn apply_contact_results(
+    agents: &[agent_contacts::ContactAgent],
+    positions: &[Vec3],
+    outcomes: &mut [CharacterMoveOutcome],
+    dt: f32,
+    parallel: bool,
+    mut translate: impl FnMut(CharacterId, Vec3),
+) {
+    let n = outcomes.len();
+    let rewrite = |out: &mut CharacterMoveOutcome, ca: &agent_contacts::ContactAgent, pos| {
+        out.position = pos;
+        out.translation = pos - ca.old;
+        out.velocity = out.translation / dt;
+    };
+    if parallel {
+        // Collection preserves request order even when failed or removed
+        // slots are missing. Split the writable outcomes, not the physics
+        // world. Only the owner touches Rapier, in the original order.
+        rayon::in_place_scope(|scope| {
+            scope.spawn(|_| {
+                outcomes
+                    .par_chunks_mut(CROWD_CHUNK)
+                    .enumerate()
+                    .for_each(|(chunk, rows)| {
+                        let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/apply");
+                        let base = chunk * CROWD_CHUNK;
+                        let first = if agents.len() == n {
+                            base
+                        } else {
+                            agents.partition_point(|a| a.agent < base)
+                        };
+                        for (ca, &pos) in agents[first..].iter().zip(&positions[first..]) {
+                            if ca.agent >= base + rows.len() {
+                                break;
+                            }
+                            if pos != ca.proposed {
+                                rewrite(&mut rows[ca.agent - base], ca, pos);
+                            }
+                        }
+                    });
+            });
+            let _z = gwe_profiler::tracy_zone!("sim/contacts/translate");
+            for (ca, &pos) in agents.iter().zip(positions) {
+                if pos != ca.proposed {
+                    translate(ca.character, pos);
+                }
+            }
+        });
+    } else {
+        for (ca, &pos) in agents.iter().zip(positions) {
+            if pos != ca.proposed {
+                rewrite(&mut outcomes[ca.agent], ca, pos);
+                translate(ca.character, pos);
+            }
+        }
+    }
+}
+
 /// Chance that a sensor candidate spots an enemy.
 const ALERT_CHANCE: f32 = 0.03;
 /// Chance that a sensor candidate takes a wound.
@@ -4000,7 +4059,8 @@ impl WorldSim {
                 proposed: out.position,
             }
         };
-        if crowd_parallel(n) {
+        let parallel = crowd_parallel(n);
+        if parallel {
             (0..n)
                 .into_par_iter()
                 .with_min_len(CROWD_CHUNK)
@@ -4008,7 +4068,8 @@ impl WorldSim {
                     || gwe_profiler::tracy_zone!(rayon, "worker/contacts/collect"),
                     |_, i| sample(i),
                 )
-                .collect_into_vec(&mut self.contact_agents);
+                .map(|a| (a, a.proposed))
+                .unzip_into_vecs(&mut self.contact_agents, &mut self.contact_positions);
             self.contact_agents.retain(|a| a.agent != usize::MAX);
         } else {
             self.contact_agents.clear();
@@ -4016,9 +4077,13 @@ impl WorldSim {
             self.contact_agents
                 .extend((0..n).map(sample).filter(|a| a.agent != usize::MAX));
         }
-        self.contact_positions.clear();
-        self.contact_positions
-            .extend(self.contact_agents.iter().map(|a| a.proposed));
+        // The parallel gather already copied positions while hot. Compaction
+        // changes their indices, so rebuild only for sparse or serial input.
+        if !parallel || self.contact_agents.len() != n {
+            self.contact_positions.clear();
+            self.contact_positions
+                .extend(self.contact_agents.iter().map(|a| a.proposed));
+        }
         drop(collect);
         let collect_ns = frame_t0.elapsed().as_nanos() as u64;
         let t = Instant::now();
@@ -4035,19 +4100,17 @@ impl WorldSim {
         self.contact_last = report;
         let apply = gwe_profiler::zone!("sim/contacts/apply");
         let apply_t0 = Instant::now();
-        for (k, ca) in self.contact_agents.iter().enumerate() {
-            let new_pos = self.contact_positions[k];
-            // The compact proposals are still identical to the outcomes.
-            // Avoid pulling a large collision row back to the owner on a miss.
-            if new_pos == ca.proposed {
-                continue;
-            }
-            let out = &mut outcomes[ca.agent];
-            out.position = new_pos;
-            out.translation = new_pos - ca.old;
-            out.velocity = out.translation / dt;
-            let _ = self.physics.translate_character(ca.character, new_pos);
-        }
+        let physics = &mut self.physics;
+        apply_contact_results(
+            &self.contact_agents,
+            &self.contact_positions,
+            &mut outcomes[..n],
+            dt,
+            self.contact_agents.len() >= 32_768 && rayon::current_num_threads() > 1,
+            |id, pos| {
+                let _ = physics.translate_character(id, pos);
+            },
+        );
         drop(apply);
         let apply_ns = apply_t0.elapsed().as_nanos() as u64;
         self.contact_frame_ns = [
@@ -10308,6 +10371,48 @@ return mod
         assert_eq!(w.plan_eligible, 6);
         assert!(w.planned_ever >= w.plan_eligible);
         assert_eq!(sim.counters.move_errors, 0);
+    }
+
+    #[test]
+    fn contact_results_keep_sparse_slots_and_owner_order() {
+        let n = CROWD_CHUNK * 3 + 3;
+        let mut serial = Vec::new();
+        let mut agents = Vec::new();
+        let mut positions = Vec::new();
+        for i in 0..n {
+            let id = CharacterId(i as u32 + 3);
+            let mut out = CharacterMoveOutcome::failed(
+                id,
+                Vec3::ZERO,
+                gwe_physics::PhysicsError::InvalidCharacter(id),
+            );
+            if i != 0 && i != CROWD_CHUNK && !(2 * CROWD_CHUNK..3 * CROWD_CHUNK).contains(&i) {
+                out.error = None;
+                agents.push(agent_contacts::ContactAgent {
+                    agent: i,
+                    id: i as u32,
+                    generation: 1,
+                    character: id,
+                    old: Vec3::X,
+                    proposed: out.position,
+                });
+                positions.push(if i % 3 == 0 { Vec3::ZERO } else { Vec3::Y });
+            }
+            serial.push(out);
+        }
+        let mut parallel = serial.clone();
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        apply_contact_results(&agents, &positions, &mut serial, 0.5, false, |id, p| {
+            expected.push((id, p));
+        });
+        apply_contact_results(&agents, &positions, &mut parallel, 0.5, true, |id, p| {
+            actual.push((id, p));
+        });
+        assert_eq!(serial, parallel);
+        assert_eq!(expected, actual);
+        assert_eq!(parallel[CROWD_CHUNK].position, Vec3::ZERO);
+        assert_eq!(parallel[n - 1].velocity, (Vec3::Y - Vec3::X) * 2.0);
     }
 
     #[test]
