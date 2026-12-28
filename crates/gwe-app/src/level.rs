@@ -4202,6 +4202,12 @@ mod tests {
             assert_eq!(b.detail_scale, TERRAIN_DETAIL_SCALE, "{name}: terrain detail scale");
             let t = &a.textures[b.detail as usize];
             assert_eq!((t.width, t.height), (512, 512), "{name}: terrain detail texture size");
+            // A 600 m terrain UV span needs at least 50 texels/m for
+            // the nearby asphalt grain. The old 16 repeats gave only 14.
+            if name == "factory" {
+                let density = t.width as f32 * b.detail_scale / 600.0;
+                assert!(density >= 50.0, "factory: only {density:.1} detail texels/m");
+            }
         }
         eprintln!(
             "{name}: {} terrain batches, {} with detail (scale {})",

@@ -987,6 +987,11 @@ fn material_contacts_use_real_normal_and_preserve_unknown_fallback() {
     let metal = fx(Some(Metal), Some([1.0, 0.0, 0.0]));
     assert_eq!(metal.kind, gwe_render::ImpactKind::Sparks);
     assert_eq!(metal.normal, [1.0, 0.0, 0.0]);
+    let glass = fx(Some(Glass), Some([0.0; 3]));
+    assert_eq!(glass.kind, gwe_render::ImpactKind::Sparks);
+    assert_eq!(glass.normal, [0.0, 1.0, 0.0]);
+    assert!(glass.size < metal.size && glass.life < metal.life);
+    assert!(glass.color[2] > glass.color[0] && metal.color[0] > metal.color[2]);
     for surface in [Wood, Masonry, Soil] {
         let dust = fx(Some(surface), None);
         assert_eq!(dust.kind, gwe_render::ImpactKind::Dust);
