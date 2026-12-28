@@ -85,6 +85,19 @@ use crate::world_ranges::{
 #[path = "visibility_probe.rs"]
 pub mod visibility_probe;
 
+#[path = "floor_probes.rs"]
+mod floor_probes;
+use floor_probes::FloorProbes;
+
+fn skin_tint(world: Option<&WorldGpu>, inst: &SkinnedInstance<'_>) -> [f32; 4] {
+    if let Some(probes) = world.and_then(|w| w.floor_probes.as_ref()) {
+        return probes.tint(inst.model.w_axis.truncate(), inst.tint);
+    }
+    let mut tint = inst.tint;
+    tint[3] = tint[3].max(0.0);
+    tint
+}
+
 /// Maximum number of rain streak quads per frame (`dxRainRender.cpp`
 /// `max_desired_items`).
 pub const RAIN_MAX_QUADS: usize = 2500;
@@ -662,6 +675,7 @@ struct WorldBatchGpu {
 /// GPU side of the world mesh (static level geometry) uploaded via
 /// [`Renderer::set_world`] / [`Renderer::set_world_batches`].
 struct WorldGpu {
+    floor_probes: Option<FloorProbes>,
     vb: Buffer,
     ib: Buffer,
     // Keep the RHI buffer alive so its staged initialization reaches the GPU.
@@ -1216,6 +1230,7 @@ pub struct Renderer {
     contact_ao: bool,
     gtao: bool,
     local_bounce: bool,
+    floor_probes: bool,
     device: Arc<dyn Device>,
     views: Vec<RenderView>,
     primary_size: (u32, u32),
@@ -1825,6 +1840,11 @@ impl Renderer {
     /// skinned models in the primary deferred view. Off by default.
     pub fn set_local_bounce(&mut self, enabled: bool) {
         self.local_bounce = enabled;
+    }
+
+    /// Build floor probes on the next world upload for deferred skin lighting.
+    pub fn set_floor_probes(&mut self, enabled: bool) {
+        self.floor_probes = enabled;
     }
 
     /// Creates all shared resources, pipelines, per-view targets and per-view
@@ -4322,6 +4342,7 @@ impl Renderer {
             gtao: false,
             contact_shadows: false,
             local_bounce: false,
+            floor_probes: false,
             deferred: false,
             gbuffer_pipelines: None,
             gbuffer: Vec::new(),
@@ -4936,6 +4957,7 @@ impl Renderer {
             .collect();
         let resolver = RangeResolver::new(generation, index_count, batch_entries, material_flags);
         self.world = Some(WorldGpu {
+            floor_probes: self.floor_probes.then(|| FloorProbes::build(mesh, textures, batches)),
             vb,
             ib,
             _rain_cover_grid: rain_cover_grid,
@@ -5649,8 +5671,9 @@ impl Renderer {
             for c in 0..16 {
                 uniform[c * 4..c * 4 + 4].copy_from_slice(&model[c].to_le_bytes());
             }
+            let tint = skin_tint(self.world.as_ref(), inst);
             for c in 0..4 {
-                uniform[64 + c * 4..64 + c * 4 + 4].copy_from_slice(&inst.tint[c].to_le_bytes());
+                uniform[64 + c * 4..64 + c * 4 + 4].copy_from_slice(&tint[c].to_le_bytes());
             }
             self.device
                 .write_buffer(&skinned.instance_uniforms[i], 0, &uniform);
@@ -6162,7 +6185,7 @@ impl Renderer {
             for inst in instances {
                 let model: &[f32; 16] = inst.model.as_ref();
                 inst_stage.extend_from_slice(model);
-                inst_stage.extend_from_slice(&inst.tint);
+                inst_stage.extend_from_slice(&skin_tint(self.world.as_ref(), inst));
                 let skin = inst.skin;
                 let have = skin.len().min(bones);
                 if have > 0 {
@@ -11731,6 +11754,58 @@ pub(crate) mod tests {
                 assert!(off.0 == on.0, "occlusion crossed an 80 cm gap");
             }
             assert!(off.1 == on.1 && off.2 == on.2, "secondary views changed");
+        }
+    }
+
+    #[test]
+    fn floor_probes_light_both_skin_paths_from_offscreen() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        r.set_deferred(true).unwrap();
+        r.views_mut()[0].camera.position = Vec3::new(0.0, 1.0, 2.0);
+        r.set_environment(Environment { sun_intensity: 0.0, ..Environment::default() });
+        let (mut mesh, mut textures, mut batches) = flat_world_quad(-0.4, 0, WorldBlendMode::Opaque);
+        for v in mesh.vertices.chunks_exact_mut(10) {
+            v[0] *= 0.01;
+            v[2] *= 0.01;
+        }
+        textures[1] = solid_texture([255, 0, 0, 255]);
+        batches[0].lightmap = 1;
+        let (mut skin, tex, mut instances) = skinned_test_quad();
+        for v in &mut skin.vertices {
+            v.position = [v.position[0] / 4.0, 1.0 + v.position[2] / 4.0, 0.0];
+            v.normal = [0.0, 0.0, 1.0];
+        }
+        instances[0].model = Mat4::IDENTITY;
+        r.set_skinned_mesh(&skin, &tex).unwrap();
+        for batch in [false, true] {
+            let mut draw = |enabled| {
+                r.set_floor_probes(enabled);
+                r.set_world_batches(&mesh, &textures, &batches).unwrap();
+                if batch {
+                    r.set_skinned_instances(&[]).unwrap();
+                    r.set_skinned_batch(&instances).unwrap();
+                } else {
+                    r.set_skinned_instances(&instances).unwrap();
+                }
+                render_bytes(&mut r, &device, 2)
+            };
+            let off = draw(false);
+            let on = draw(true);
+            assert!(off != on);
+            for (a, b) in off.chunks_exact(4).zip(on.chunks_exact(4)) {
+                assert_eq!(&a[1..], &b[1..]);
+                assert!(b[0] >= a[0]);
+            }
+            assert!(off == draw(false));
         }
     }
 

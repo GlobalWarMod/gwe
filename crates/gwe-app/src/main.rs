@@ -230,6 +230,7 @@ struct Config {
     contact_ao: bool,
     gtao: bool,
     local_bounce: bool,
+    floor_probes: bool,
     /// Detail objects (X-Ray `level.details`: grass / clutter; `--details
     /// on|off` / `--no-details`): on by default when the level ships the file.
     details: bool,
@@ -476,6 +477,7 @@ impl Default for Config {
             contact_ao: false,
             gtao: false,
             local_bounce: false,
+            floor_probes: false,
             details: true,
             detail_radius: details::DEFAULT_RADIUS,
             detail_density: gwe_assets_xray::details::DEFAULT_DETAIL_DENSITY,
@@ -646,6 +648,7 @@ fn print_help() {
     println!("  --contact-shadows / --no-contact-shadows   sun contact shadows (primary deferred view, default off)");
     println!("  --local-bounce / --no-local-bounce   indirect light on nearby characters (primary deferred view, default off)");
     println!("  --no-deferred        forward scene pass (default)");
+    println!("  --floor-probes / --no-floor-probes   baked floor bounce on characters (deferred, default off)");
     println!("  --details on|off     detail objects (level.details grass / clutter): on = draw when the level has the file (default), off = disabled");
     println!("  --no-details         same as `--details off`");
     println!("  --detail-radius M    detail radius / fade distance in meters, 5..60 (default 30)");
@@ -1358,6 +1361,8 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--no-hdr" => cfg.hdr = false,
             "--local-bounce" => cfg.local_bounce = true,
             "--no-local-bounce" => cfg.local_bounce = false,
+            "--floor-probes" => cfg.floor_probes = true,
+            "--no-floor-probes" => cfg.floor_probes = false,
             "--contact-ao" => cfg.contact_ao = true,
             "--no-contact-ao" => cfg.contact_ao = false,
             "--gtao" => cfg.gtao = true,
@@ -2459,6 +2464,7 @@ fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
     // Deferred-lite (`--deferred`): allocates the per-view G-buffers and the
     // GBuffer / lighting pipelines once; the default stays the forward pass.
     renderer.set_local_bounce(cfg.local_bounce);
+    renderer.set_floor_probes(cfg.deferred && cfg.floor_probes);
     renderer.set_contact_ao(cfg.contact_ao);
     renderer.set_gtao(cfg.gtao);
     renderer.set_contact_shadows(cfg.contact_shadows);
@@ -10039,6 +10045,9 @@ mod tests {
         let cfg = parse(&[]).expect("defaults");
         assert!(!cfg.deferred, "forward must stay the default pipeline");
         assert!(!parse(&[]).unwrap().local_bounce);
+        assert!(!parse(&[]).unwrap().floor_probes);
+        assert!(parse(&["--floor-probes"]).unwrap().floor_probes);
+        assert!(!parse(&["--floor-probes", "--no-floor-probes"]).unwrap().floor_probes);
         assert!(parse(&["--local-bounce"]).unwrap().local_bounce);
         assert!(!parse(&["--local-bounce", "--no-local-bounce"]).unwrap().local_bounce);
         assert!(!parse(&[]).unwrap().gtao);

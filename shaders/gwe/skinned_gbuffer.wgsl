@@ -70,6 +70,13 @@ fn fs_main(in: VsOut) -> GbOut {
     var o: GbOut;
     o.g0 = vec4<f32>(albedo.rgb * inst.tint.rgb, 0.0);
     o.g1 = vec4<f32>(safe_normalize(in.normal), 1.0);
-    o.g2 = vec4<f32>(env.ambient.rgb, 0.0);
+    // Negative alpha encodes the first opaque floor hit as RGB8.
+    var indirect = env.ambient.rgb;
+    if (inst.tint.a < 0.0) {
+        let floor_light = unpack4x8unorm(u32(-inst.tint.a)).rgb;
+        let facing = 0.5 - 0.5 * o.g1.y;
+        indirect += floor_light * facing * 0.25;
+    }
+    o.g2 = vec4<f32>(indirect, 0.0);
     return o;
 }
