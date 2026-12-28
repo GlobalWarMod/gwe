@@ -311,7 +311,8 @@ fn resting_batch_matches_fresh_queries_on_stop_jump_and_restart() {
 
 #[test]
 fn crowd_filter_keeps_escaping_leaves_in_request_order() {
-    for n in [2_051, 8_203] {
+    // At 547 entries the bulk minimum is 35, leaving exactly 512.
+    for n in [546, 547, 2_051, 8_203] {
         check_filter_order(n);
     }
 }
@@ -394,7 +395,7 @@ fn check_filter_order(n: usize) {
                     &params,
                 )
             });
-            let want = if pool.current_num_threads() == 1 {
+            let want = if pool.current_num_threads() == 1 || n == 546 {
                 &handles
             } else {
                 &expected
