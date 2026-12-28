@@ -12336,6 +12336,32 @@ pub(crate) mod tests {
             assert!(render_bytes(&mut r, &device, 2) == baseline);
         }
 
+        // A dark lightmap with a sun aperture should reflect red sunlight
+        // onto the shaded receiver. Closing the aperture must remove that gain.
+        textures.push(solid_texture([0, 0, 0, 0]));
+        textures.push(solid_texture([0, 255, 0, 0]));
+        batches[0].lightmap = 3;
+        batches[0].hemi = 3;
+        r.set_environment(Environment {
+            sun_dir: [-1.0, 0.0, 0.0],
+            ..Environment::default()
+        });
+        r.set_local_bounce(true);
+        r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
+        let sheltered = render_bytes(&mut r, &device, 2);
+        batches[0].hemi = 4;
+        r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
+        let sunny = render_bytes(&mut r, &device, 2);
+        assert!(sheltered.chunks_exact(4).zip(sunny.chunks_exact(4))
+            .enumerate().any(|(i, (a, b))| i % 128 < 64 && b[0] > a[0]));
+        r.set_local_bounce(false);
+        r.set_environment(Environment {
+            sun_intensity: 0.0,
+            ..Environment::default()
+        });
+        batches[0].lightmap = 2;
+        batches[0].hemi = 2;
+
         let check_no_bounce = |r: &mut Renderer, reason: &str| {
             let baseline = render_bytes(r, &device, 2);
             r.set_local_bounce(true);
