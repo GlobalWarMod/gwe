@@ -21,7 +21,7 @@ use gwe_core::fixed_clock::{
     FixedClock, FrameSchedule, PausePolicy, DEFAULT_MAX_STEPS_PER_FRAME,
 };
 use gwe_headless::sim::{BulletKind, ShotEvent, SimConfig, WorldSim};
-use gwe_render::{ImpactFx, ImpactKind, Tracer, IMPACT_DEFAULT_COLOR};
+use gwe_render::Tracer;
 
 mod phase_windows;
 mod shot_frame;
@@ -243,7 +243,7 @@ impl SimRuntime {
                             attempted += 1;
                         }
                     }
-                    ShotEvent::BulletImpact { tick, shooter, kind, point, .. } => {
+                    ShotEvent::BulletImpact { tick, shooter, kind, point, normal, surface, .. } => {
                         self.bullet_impact_drained += 1;
                         // The authoritative stream emits the two facts together. Drop an
                         // orphan (queue overflow) rather than invent a start or a contact.
@@ -255,12 +255,9 @@ impl SimRuntime {
                             {
                                 contacts += 1;
                                 self.npc_tracers_submitted += u64::from(sink.tracer(*tick, Tracer::new(*origin, *point)));
-                                // Simulation supplies the point and shot direction. Use the same
-                                // view-facing approximation as player FX until surface normals arrive.
-                                let mut impact = ImpactFx::new(*point, direction.map(|x| -x), IMPACT_DEFAULT_COLOR);
-                                if *kind == BulletKind::ActorHit {
-                                    impact.kind = ImpactKind::Sparks;
-                                }
+                                let impact = crate::weapon_app::contact_fx(
+                                    *point, direction.map(|x| -x), *normal, *surface, *kind,
+                                );
                                 self.npc_impacts_submitted += u64::from(sink.impact(*tick, impact));
                             }
                         }

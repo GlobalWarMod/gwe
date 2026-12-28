@@ -1736,3 +1736,21 @@ fn character_resume_state_restore_continues_bit_exact_on_slope() {
         assert_resume_state_eq(&sa, &sb, &format!("tick {tick} after step"));
     }
 }
+
+#[test]
+fn material_contacts_follow_triangle_order_on_both_sides() {
+    use gwe_physics::ImpactSurface::*;
+    let mut world = RapierPhysicsWorld::new();
+    let body = world.add_body(&BodyDesc::static_body(flat_ground())).unwrap();
+    world.set_triangle_materials(body, [4, 9].into_iter(), [(9, "materials/wood"), (4, "metal_plate")].into_iter());
+    world.step(DT);
+    for y in [-1.0, 1.0] {
+        for (x, surface) in [(-5.0, Metal), (5.0, Wood)] {
+            let hit = world.cast_ray(Vec3::new(x, y, x), Vec3::new(0.0, -y, 0.0), 2.0);
+            assert_eq!(hit.surface, Some(surface));
+            assert_eq!(hit.normal.y, y);
+        }
+    }
+    world.set_triangle_materials(body, [4].into_iter(), [(4, "metal")].into_iter());
+    assert_eq!(world.cast_ray(Vec3::new(-5.0, 1.0, -5.0), -Vec3::Y, 2.0).surface, None);
+}

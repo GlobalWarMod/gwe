@@ -977,3 +977,22 @@ fn zero_step_queued_fire_is_dropped_by_the_world_reset() {
     assert_eq!(app.shots_fired(), 0, "the old fire press never fires in the restored world");
     assert_eq!(app.ammo(), (8, 24));
 }
+
+#[test]
+fn material_contacts_use_real_normal_and_preserve_unknown_fallback() {
+    use gwe_physics::ImpactSurface::*;
+    let fx = |surface, normal| super::contact_fx(
+        [1.0; 3], [0.0, 1.0, 0.0], normal, surface, super::BulletKind::LevelImpact,
+    );
+    let metal = fx(Some(Metal), Some([1.0, 0.0, 0.0]));
+    assert_eq!(metal.kind, gwe_render::ImpactKind::Sparks);
+    assert_eq!(metal.normal, [1.0, 0.0, 0.0]);
+    for surface in [Wood, Masonry, Soil] {
+        let dust = fx(Some(surface), None);
+        assert_eq!(dust.kind, gwe_render::ImpactKind::Dust);
+        assert!(dust.life > metal.life);
+    }
+    let unknown = fx(None, Some([f32::NAN; 3]));
+    assert_eq!(unknown.normal, [0.0, 1.0, 0.0]);
+    assert_eq!(unknown.color, super::IMPACT_DEFAULT_COLOR);
+}

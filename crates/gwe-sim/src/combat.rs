@@ -4126,6 +4126,8 @@ mod tests {
         assert!((len - 1.0).abs() < 1e-4, "unit direction {direction:?}");
         assert!(direction[0] > 0.9, "aims at the +X target: {direction:?}");
         let ShotEvent::BulletImpact {
+            normal: None,
+            surface: None,
             tick: itick,
             shooter: ishooter,
             bullet,

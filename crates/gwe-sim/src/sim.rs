@@ -1969,7 +1969,7 @@ impl WorldSim {
         // in `gamemtl.xr`) are kept out of the physics trimesh so agents and the
         // player walk through bushes; a voxel field of those cards stays for the
         // "walking through foliage" slowdown.
-        let (verts, indices, foliage) = {
+        let (verts, indices, foliage, surfaces, materials) = {
             let _z = gwe_profiler::zone!("sim/load_trimesh");
             let t = Instant::now();
             // Plan 55 G2: "no table" / "table parsed" / "table unreadable" stay
@@ -2037,7 +2037,7 @@ impl WorldSim {
             build.geometry_mode = "game";
             build.geometry_revision = geometry_revision(&verts, &tris);
             build.trimesh_prep_ms = ms(t);
-            (verts, tris, field)
+            (verts, tris, field, trimesh.surfaces, parsed)
         };
         build.tris_used = indices.len();
         build.verts_used = verts.len();
@@ -2048,12 +2048,20 @@ impl WorldSim {
         // --- 3) physics world + static level body ---------------------------------------
         let mut physics = RapierPhysicsWorld::new();
         let t = Instant::now();
-        physics
+        let level_body = physics
             .add_body(
                 &BodyDesc::static_body(ColliderShape::trimesh(verts, indices))
                     .with_material(0.9, 0.0),
             )
             .map_err(|e| format!("trimesh body rejected: {e}"))?;
+        if let Some(table) = materials {
+            physics.set_triangle_materials(
+                level_body,
+                surfaces.iter().map(|s| s.material),
+                table.materials.iter().map(|m| (m.id, m.name.as_str())),
+            );
+        }
+        drop(surfaces);
         build.body_ms = ms(t);
         // One step so that the broad-phase BVH sees the new terrain.
         physics.step(dt);

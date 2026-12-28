@@ -519,6 +519,8 @@ impl ShotManager {
         });
         let impact = self.push_event(ShotEvent::BulletImpact {
             tick,
+            normal: None,
+            surface: None,
             shooter,
             bullet,
             kind,

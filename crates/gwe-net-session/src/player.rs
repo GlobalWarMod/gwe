@@ -27,7 +27,7 @@ use std::path::Path;
 use glam::Vec3;
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::{
-    build_solid_trimesh, classify_cform, parse_gamemtl_lenient, CformMesh, FoliageField,
+    build_cform_trimesh, classify_cform, parse_gamemtl_lenient, CformMesh, FoliageField,
     FOLIAGE_MARGIN,
 };
 use gwe_physics::{
@@ -1795,7 +1795,8 @@ pub fn load_level_physics_with_foliage(
         .ok()
         .and_then(|b| parse_gamemtl_lenient(&b));
     let veg = classify_cform(&mesh, materials.as_ref());
-    let (solid_verts, indices) = build_solid_trimesh(&mesh, &veg.solid_faces);
+    let trimesh = build_cform_trimesh(&mesh, &veg.solid_faces);
+    let (solid_verts, indices) = (trimesh.vertices, trimesh.indices);
     if indices.is_empty() {
         return Err(format!("cform '{vpath}': no valid triangles"));
     }
@@ -1804,12 +1805,20 @@ pub fn load_level_physics_with_foliage(
         .map(|v| PVec3::new(v[0], v[1], v[2]))
         .collect();
     let mut world = RapierPhysicsWorld::with_gravity(PVec3::new(0.0, cfg.gravity, 0.0));
-    world
+    let level_body = world
         .add_body(
             &BodyDesc::static_body(ColliderShape::trimesh(verts, indices))
                 .with_material(0.9, 0.0),
         )
         .map_err(|e| format!("trimesh body rejected: {e}"))?;
+    if let Some(table) = materials {
+        world.set_triangle_materials(
+            level_body,
+            trimesh.surfaces.iter().map(|s| s.material),
+            table.materials.iter().map(|m| (m.id, m.name.as_str())),
+        );
+    }
+    drop(trimesh.surfaces);
     world.step(1.0 / 60.0);
     let foliage = FoliageField::from_cform(&mesh, &veg.foliage_faces, FOLIAGE_MARGIN);
     Ok((world, foliage))
