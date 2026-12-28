@@ -8,11 +8,11 @@
 //! |---|---|---|
 //! | `World/Sim` | 1 | `SimRuntime`: level, agents, hz, dt, tick counter, accumulator + the deterministic `WorldSim` snapshot (`GWESNAP\0` v2 container: agents/ECS/physics, nav, ALife, Lua metadata, combat, logic, counters) |
 //! | `Player` | 2 | `--play` player: config tuning (19 floats), feet/velocity/horizontal velocity/spawn/previous position, yaw, pitch, grounded, jump buffer, post-edge jump grace (`edge_grace`, plan 93/S2), pending jump, interpolation alpha, fixed clock. Version 1 (no `edge_grace`) is rejected by the section version check instead of loading a controller with a reset timer |
-//! | `Actor` | 1 | actor vitals (`hp`, `max_hp`, `stamina`, `max_stamina`, `ammo`, `max_ammo`) |
+//! | `Actor` | 2 | conditions and actor vitals (`hp`, `max_hp`, `stamina`, `max_stamina`, `ammo`, `max_ammo`) |
 //! | `Inventory` | 1 | item stacks (insertion order) + money wallet |
 //! | `Equipment` | 1 | equipped slots + installed upgrade nodes (rebuilt against the level's equipment database) |
 //! | `Trade` | 1 | carry-limit override, market carry limit, every trader definition + current stock |
-//! | `Dialogs` | 1 | active dialog session (id, phrase, steps, replies, finished/finish reason, script text), actor infos, facts, relation, faction, event log |
+//! | `Dialogs` | 2 | graph identity, active dialog session (id, phrase, steps, replies, finished/finish reason, script text), actor infos, facts, relation, faction, event log |
 //! | `Items` | 2 | world item list (spawn id, section, count, position, visual index, taken flag), stable hidden-item `spawn_id` keys, taken counter |
 //! | `HUD` | 1 | HUD inventory panel state (open, selected row, scroll) |
 //! | `Weather/Time` | 1 | the weather / sky / clouds / water / rain / frozen-time cvars |
@@ -128,7 +128,7 @@ pub const VERSION_PLAYER: u32 = 2;
 /// Actor vitals section.
 pub const SECTION_ACTOR: &str = "Actor";
 /// Section payload version of [`SECTION_ACTOR`].
-pub const VERSION_ACTOR: u32 = 1;
+pub const VERSION_ACTOR: u32 = 2;
 /// Inventory + wallet section.
 pub const SECTION_INVENTORY: &str = "Inventory";
 /// Section payload version of [`SECTION_INVENTORY`].
@@ -144,7 +144,7 @@ pub const VERSION_TRADE: u32 = 1;
 /// Dialogue state section.
 pub const SECTION_DIALOGS: &str = "Dialogs";
 /// Section payload version of [`SECTION_DIALOGS`].
-pub const VERSION_DIALOGS: u32 = 1;
+pub const VERSION_DIALOGS: u32 = 2;
 /// World items / pickups section.
 pub const SECTION_ITEMS: &str = "Items";
 /// Section payload version of [`SECTION_ITEMS`]: version 2 (plan 101A/S2)

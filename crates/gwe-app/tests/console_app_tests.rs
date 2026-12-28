@@ -338,6 +338,24 @@ mod tests {
     }
 
     #[test]
+    fn russian_toggle_does_not_eat_the_next_character_and_motion_is_free() {
+        let (mut console, _, mut host) = app();
+        let press = |key| InputEvent::Key { key, pressed: true, repeat: false };
+        console.handle_input(&press(Key::Backquote), &mut host);
+        console.handle_input(&InputEvent::Text("ё".into()), &mut host);
+        assert!(console.ui().buffer().is_empty());
+        console.handle_input(&press(Key::KeyF), &mut host);
+        console.handle_input(&InputEvent::Text("Ё".into()), &mut host);
+        assert_eq!(console.ui().buffer(), "Ё");
+        let revision = console.revision();
+        for x in 0..1000 {
+            let motion = InputEvent::MouseMoved { x: x as f64, y: 1. };
+            assert_ne!(console.handle_input(&motion, &mut host), ConsoleAction::None);
+        }
+        assert_eq!(console.revision(), revision);
+    }
+
+    #[test]
     fn input_events_open_type_complete_submit_and_close() {
         let (mut app, shared, mut host) = app();
         let key = |key: Key, pressed: bool| InputEvent::Key {

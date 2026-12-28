@@ -1247,6 +1247,7 @@ impl ClientPredictor {
             let seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1).max(1);
             self.tick = self.tick.wrapping_add(1);
+            let step_input = player.sampled_input(u64::from(self.tick), step_input);
             let command = command_from_input(
                 &step_input,
                 player.controller.player.yaw,

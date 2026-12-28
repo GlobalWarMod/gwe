@@ -514,11 +514,7 @@ impl LuaUi {
             .screens
             .get(name)
             .ok_or_else(|| LuaUiError::ScreenNotFound(name.to_owned()))?;
-        Ok(screen
-            .tree
-            .nodes()
-            .iter()
-            .any(|node| matches!(&node.kind, gwe_ui::NodeKind::Modal(modal) if modal.open)))
+        Ok(screen.tree.has_open_modal())
     }
 
     /// Whether an `EditBox` / `ComboBox` of `screen` owns the keyboard focus
@@ -567,6 +563,19 @@ impl LuaUi {
     /// and reported in [`UiActionResult::callback_errors`]; it never aborts
     /// the remaining actions and never panics.
     pub fn send_event(&self, name: &str, event: UiEvent) -> Result<UiActionResult, LuaUiError> {
+        self.dispatch_input(name, |tree, layout| tree.handle_event(event, layout).consumed)
+    }
+
+    /// Commit a complete text event before running any on_change callback.
+    pub fn send_text(&self, name: &str, text: &str) -> Result<UiActionResult, LuaUiError> {
+        self.dispatch_input(name, |tree, layout| tree.insert_focused(layout, text))
+    }
+
+    fn dispatch_input(
+        &self,
+        name: &str,
+        apply: impl FnOnce(&mut UiTree, &gwe_ui::UiLayout) -> bool,
+    ) -> Result<UiActionResult, LuaUiError> {
         let (named_actions, dispatches, consumed) = {
             let mut reg = self.inner.lock();
             if !reg.screens.contains_key(name) {
@@ -582,7 +591,7 @@ impl LuaUi {
                 } = screen;
                 // The tree decides `consumed` from its own input state, before
                 // and independent of any Lua callback (plan 54 UI1).
-                let consumed = tree.handle_event(event, cached_layout).consumed;
+                let consumed = apply(tree, cached_layout);
                 let actions = tree.take_actions();
                 let mut named = Vec::with_capacity(actions.len());
                 let mut dispatches: Vec<(String, String, &'static str, ScriptValue)> = Vec::new();
@@ -963,11 +972,7 @@ impl<'a> UiScreenRef<'a> {
     /// it to decide whether a click leaves the menu (e.g. captures the cursor
     /// for first-person play) or stays inside the modal.
     pub fn has_open_modal(&self) -> bool {
-        self.screen()
-            .tree
-            .nodes()
-            .iter()
-            .any(|node| matches!(&node.kind, gwe_ui::NodeKind::Modal(modal) if modal.open))
+        self.screen().tree.has_open_modal()
     }
 
     /// Snapshot of the glyph atlas compared against `since_rev` (see

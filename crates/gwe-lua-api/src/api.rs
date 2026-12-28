@@ -628,6 +628,7 @@ impl LuaApi {
         host.eval(logic::LOGIC_PRELUDE)?;
         trade::register_natives(&host, &trade, &config.inventory)?;
         host.eval(trade::TRADE_PRELUDE)?;
+        dialogs.bind_world(&world);
         dialogs::register_natives(&host, &dialogs, &registrations)?;
         host.eval(dialogs::DIALOGS_PRELUDE)?;
         let save = save::register(&host)?;

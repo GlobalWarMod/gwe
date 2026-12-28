@@ -67,6 +67,14 @@ impl FixedClock {
         Self::default()
     }
 
+    /// Mirror the owner's single scheduling decision without consuming dt twice.
+    pub(crate) fn follow(&mut self, plan: &gwe_core::fixed_clock::FrameSchedule) {
+        self.acc = plan.remainder;
+        self.alpha = plan.alpha as f32;
+        self.dropped_steps += u64::from(plan.dropped_steps);
+        self.dropped_time += plan.lost_time();
+    }
+
     /// Adds `frame_dt` real seconds and returns how many fixed steps to run
     /// (`0..=MAX_STEPS_PER_FRAME`).
     ///

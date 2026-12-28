@@ -243,10 +243,6 @@ pub(crate) const COMBAT_COVER_PROBE: f32 = 6.0;
 pub(crate) const COMBAT_ALERT_BUDGET: usize = 8;
 /// Noise (`hear`) events processed per tick (budget).
 pub(crate) const COMBAT_HEAR_BUDGET: usize = 8;
-/// Agent index acting as the `actor` stand-in of the headless world (the
-/// `actor_damaged` event is emitted when agent 0 takes damage).
-pub(crate) const COMBAT_ACTOR_AGENT: usize = 0;
-
 /// Per-agent weapon parameters (derived from the agent index, not serialized).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Weapon {
@@ -1871,11 +1867,15 @@ impl WorldSim {
             brain.step = 0;
             brain.dirty = false;
         }
-        // Wave 18C: `death` named event (entity = victim, killer = attacker).
-        self.combat_emit_named(SimNamedEvent::Death {
-            entity: victim as u32,
-            killer: killer as u32,
-        });
+        if self.lua.is_some() {
+            self.facts.push(super::WorldFact {
+                slot: victim as u32,
+                generation: self.agents[victim].generation,
+                kind: super::FactKind::Death {
+                    killer: self.agents.get(killer).map(|a| (killer as u32, a.generation)),
+                },
+            });
+        }
         counters.kills += 1;
         counters.deaths += 1;
     }
@@ -2162,20 +2162,12 @@ impl WorldSim {
             let hp_after = (hp_before - wpn.damage).max(0.0);
             self.combat_set_hp(t, hp_after);
             self.combat.events.push((t as u64, wpn.damage as f64));
-            // Wave 18C: `hit` (and `actor_damaged` for the actor stand-in).
+            // All simulation slots are NPCs. Player damage is owned by Actor.
             self.combat_emit_named(SimNamedEvent::Hit {
                 attacker: i as u32,
                 victim: t as u32,
                 damage: wpn.damage,
             });
-            if t == COMBAT_ACTOR_AGENT {
-                self.combat_emit_named(SimNamedEvent::ActorDamaged {
-                    entity: t as u32,
-                    attacker: i as u32,
-                    damage: wpn.damage,
-                    hp: hp_after,
-                });
-            }
             self.combat_on_damaged(i, t, hp_before, hp_after, tick, counters);
         }
         // Plan 58 C1: the actual result (`hit / miss / target killed`) is
@@ -3111,10 +3103,15 @@ impl WorldSim {
         if target >= self.agents.len() || !amount.is_finite() || amount <= 0.0 {
             return None;
         }
-        if !self.agents[target].combat.alive {
+        if !self.agent_alive(target) {
             return None;
         }
         let hp_before = self.combat_hp(target);
+        // Reject lethal ingress before mutation. The subsequent simulation
+        // still has a separate reservation for each agent and selector.
+        if amount >= hp_before && self.lua.is_some() && self.facts.len() >= super::MAX_EXTERNAL_FACTS {
+            return None;
+        }
         let hp_after = (hp_before - amount).max(0.0);
         self.combat_set_hp(target, hp_after);
         self.counters.shots += 1;
@@ -3126,7 +3123,7 @@ impl WorldSim {
         let killed = hp_after <= 0.0;
         if killed {
             let mut tmp = TickCounters::default();
-            self.combat_kill(target, target, &mut tmp);
+            self.combat_kill(target, usize::MAX, &mut tmp);
             self.counters.kills += tmp.kills;
             self.counters.deaths += tmp.deaths;
         }

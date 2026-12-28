@@ -23,6 +23,7 @@ gwe-assets-xray = { path = "../gwe-assets-xray" }
 # Wave 6: unified world - offline ALife squads (`gwe-alife`) + mod scripting (`gwe-lua-api`).
 gwe-alife = { path = "../gwe-alife" }
 gwe-lua-api = { path = "../gwe-lua-api" }
+gwe-save = { path = "../gwe-save" }
 gwe-script = { path = "../gwe-script" }
 # Deterministic chunked parallelism for the sequential simulation phases (sensors,
 # steering, commit helpers): results land in index order, so a 1-thread run is

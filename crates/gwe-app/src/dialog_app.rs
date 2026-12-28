@@ -303,7 +303,7 @@ impl DialogApp {
             return;
         }
         let engine_index = row.index;
-        match self.dialogs.select(engine_index) {
+        match self.dialogs.select_presented(engine_index, snapshot.revision) {
             Ok(step) => {
                 self.stats.selections += 1;
                 log::info!(
@@ -545,6 +545,8 @@ impl DialogApp {
         }
         if let UiEvent::PointerMove { x, y } = event {
             self.pointer = Some([x, y]);
+        } else if matches!(event, UiEvent::FocusLost) {
+            self.pointer = None;
         }
         self.viewport = [viewport[0].max(1.0), viewport[1].max(1.0)];
         let Some(layout) = self.layout.clone() else {

@@ -490,25 +490,115 @@ impl BindingMap {
         Ok(())
     }
 
-    /// Loads the map from an LTX file (see [`BindingMap::deserialize_ltx`]).
+    /// Legacy files written by GWE contained both sections. Partial layouts
+    /// are still accepted by deserialize_ltx for intentional import.
+    fn parse_profile(text: &str) -> Result<Self, InputError> {
+        let body = if text.starts_with("; gwe-controls") {
+            let (header, body) = text.split_once('\n')
+                .ok_or_else(|| InputError::Parse("truncated controls header".into()))?;
+            if header != format!("; gwe-controls v1 bytes={}", body.len()) {
+                return Err(InputError::Parse("invalid controls version or length".into()));
+            }
+            body
+        } else {
+            text
+        };
+        if !Context::ALL.iter().all(|ctx| {
+            let header = format!("[{}]", ctx.name());
+            body.lines().any(|line| line.trim().eq_ignore_ascii_case(&header))
+        }) {
+            return Err(InputError::Parse("incomplete controls profile, expected both sections".into()));
+        }
+        let mut map = Self::empty();
+        map.deserialize_ltx(body)?;
+        map.validate_inputs()?;
+        Ok(map)
+    }
+
+    fn validate_inputs(&self) -> Result<(), InputError> {
+        for &ctx in Context::ALL {
+            for entry in self.entries(ctx) {
+                if matches!(entry.binding.input, BindingInput::WheelDown | BindingInput::WheelUp)
+                    && crate::state::is_continuous(entry.action)
+                {
+                    return Err(InputError::Parse(format!("{} needs a held button", entry.action.name())));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<(), InputError> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)
             .map_err(|error| InputError::Io(format!("{}: {error}", path.display())))?;
-        self.deserialize_ltx(&text)
+        *self = Self::parse_profile(&text)?;
+        Ok(())
     }
 
-    /// Writes the map to an LTX file, creating the parent directory if needed.
     pub fn save_file(&self, path: impl AsRef<Path>) -> Result<(), InputError> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|error| InputError::Io(format!("{}: {error}", parent.display())))?;
+        self.save_checked(path.as_ref(), None, false)
+    }
+
+    /// The lock covers validation through publication. Reject edits based on
+    /// another window's stale map. Only an explicit reset may replace bad data.
+    pub fn save_checked(&self, path: &Path, expected: Option<&Self>, reset: bool) -> Result<(), InputError> {
+        use std::{fs, io::Write};
+        fn io(e: std::io::Error) -> InputError { InputError::Io(e.to_string()) }
+
+        self.validate_inputs()?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(io)?;
+        }
+        let sibling = |suffix: &str| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            std::path::PathBuf::from(name)
+        };
+        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(sibling(".lock")).map_err(io)?;
+        lock.try_lock().map_err(|e| InputError::Io(format!("controls busy: {e}")))?;
+        let prior = match fs::read(path) {
+            Ok(raw) => Some(raw),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(io(e)),
+        };
+        let previous = prior.as_deref().map(|bytes| {
+            let raw = std::str::from_utf8(bytes).map_err(|e| InputError::Parse(e.to_string()))?;
+            Self::parse_profile(raw)
+        }).transpose();
+        if !reset {
+            let current = previous.as_ref().map_err(|e| InputError::Parse(format!(
+                "controls unchanged ({e}), use --reset-bindings to recover"
+            )))?;
+            if expected.zip(current.as_ref()).is_some_and(|(base, actual)| actual != base) {
+                return Err(InputError::Io("controls changed by another writer, reload before editing".into()));
             }
         }
-        std::fs::write(path, self.serialize_ltx())
-            .map_err(|error| InputError::Io(format!("{}: {error}", path.display())))
+        let body = self.serialize_ltx();
+        let text = format!("; gwe-controls v1 bytes={}\n{body}", body.len());
+        let publish = |target: &Path, bytes: &[u8], check: bool| -> Result<(), InputError> {
+            let temp = sibling(&format!(".{}.tmp", std::process::id()));
+            let mut file = fs::File::create_new(&temp).map_err(io)?;
+            let result = (|| {
+                file.write_all(bytes).map_err(io)?;
+                file.sync_all().map_err(io)?;
+                drop(file);
+                let read = fs::read(&temp).map_err(io)?;
+                if read != bytes || (check && Self::parse_profile(std::str::from_utf8(&read)
+                    .map_err(|e| InputError::Parse(e.to_string()))?)? != *self) {
+                    return Err(InputError::Io("controls read-back mismatch".into()));
+                }
+                fs::rename(&temp, target).map_err(io)
+            })();
+            if result.is_err() { let _ = fs::remove_file(temp); }
+            result
+        };
+        if let Some(bytes) = prior {
+            let backup = if previous.is_ok() { ".previous" } else { ".invalid" };
+            publish(&sibling(backup), &bytes, false)?;
+        }
+        publish(path, text.as_bytes(), true)
     }
 
     /// Loads `path`; a missing or unreadable/corrupt file yields the default
@@ -981,5 +1071,48 @@ mod tests {
         std::fs::write(&path, "total garbage\n").expect("corrupt");
         assert_eq!(BindingMap::load_or_default(&path), BindingMap::defaults());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn updates_reject_corrupt_stale_and_truncated_profiles() {
+        let root = std::env::temp_dir().join(format!("gwe-profile-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("controls.ltx");
+        let defaults = BindingMap::defaults();
+        for bad in ["[gameplay]", "[gameplay]
+jump|0|0|KeyJ", "[gameplay]
+jump|0|0|KeyJ
+move_forward|"] {
+            fs::write(&path, bad).unwrap();
+            assert!(defaults.save_file(&path).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        }
+        fs::write(&path, [0xff]).unwrap();
+        assert!(defaults.save_file(&path).is_err());
+        defaults.save_checked(&path, None, true).unwrap();
+        assert_eq!(fs::read(root.join("controls.ltx.invalid")).unwrap(), [0xff]);
+        let raw = fs::read_to_string(&path).unwrap();
+        for (i, _) in raw.match_indices(char::from(10)) {
+            assert!(BindingMap::parse_profile(&raw[..i]).is_err());
+        }
+        let lock = fs::File::options().write(true).open(root.join("controls.ltx.lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(BindingMap::empty().save_file(&path).is_err());
+        drop(lock);
+        BindingMap::empty().save_checked(&path, Some(&defaults), false).unwrap();
+        assert_eq!(BindingMap::load_or_default(&path), BindingMap::empty());
+        assert_eq!(fs::read_to_string(root.join("controls.ltx.previous")).unwrap(), raw);
+        assert!(defaults.save_checked(&path, Some(&defaults), false).is_err());
+        let mut map = defaults.clone();
+        map.rebind(ActionId::MoveForward, 0, Binding::parse("WheelUp").unwrap(), Context::Gameplay);
+        assert!(map.save_file(&path).is_err());
+        assert_eq!(BindingMap::load_or_default(&path), BindingMap::empty());
+        fs::remove_dir_all(root).unwrap();
     }
 }

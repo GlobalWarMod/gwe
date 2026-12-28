@@ -328,6 +328,14 @@ impl ScriptFields {
                     }
                     MirrorKind::Str => matches!(scalar, ScriptScalar::Str(_)),
                 };
+                if matches!(field.key(), "health" | "power" | "bleeding" | "radiation" | "satiety" | "psy_health") {
+                    let value = match scalar {
+                        ScriptScalar::Int(n) => n as f64,
+                        ScriptScalar::Float(n) => n,
+                        _ => return false,
+                    };
+                    if !(0.0..=1.0).contains(&value) { return false; }
+                }
                 if !compatible {
                     return false;
                 }

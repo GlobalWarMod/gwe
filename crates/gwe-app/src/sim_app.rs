@@ -24,6 +24,8 @@ use gwe_headless::sim::{BulletKind, ShotEvent, SimConfig, WorldSim};
 use gwe_render::Tracer;
 
 mod phase_windows;
+#[cfg(test)]
+mod tick_tape;
 mod shot_frame;
 pub(crate) use shot_frame::ShotFrame;
 use phase_windows::PhaseWindows;
@@ -321,9 +323,33 @@ impl SimRuntime {
     pub(crate) fn run_schedule_with_shots(
         &mut self,
         plan: &FrameSchedule,
+        sounds: Option<&mut ShotFrame>,
+        fx: Option<&mut dyn crate::weapon_app::WeaponFxSink>,
+    ) -> usize {
+        self.run_ticks(plan, None, sounds, fx).expect("no local movement")
+    }
+
+    pub(crate) fn run_ticks(
+        &mut self,
+        plan: &FrameSchedule,
+        input: Option<crate::player_frame::WorldInput<'_>>,
+        sounds: Option<&mut ShotFrame>,
+        fx: Option<&mut dyn crate::weapon_app::WeaponFxSink>,
+    ) -> Result<usize, String> {
+        self.run_ticks_observed(plan, input, sounds, fx, |_, _, _| {})
+    }
+
+    fn run_ticks_observed(
+        &mut self,
+        plan: &FrameSchedule,
+        mut input: Option<crate::player_frame::WorldInput<'_>>,
         mut sounds: Option<&mut ShotFrame>,
         mut fx: Option<&mut dyn crate::weapon_app::WeaponFxSink>,
-    ) -> usize {
+        mut committed: impl FnMut(u64, &mut WorldSim, Option<&crate::player::PlayerSystem>),
+    ) -> Result<usize, String> {
+        if let Some(input) = &mut input {
+            input.prepare(plan);
+        }
         let _z = gwe_profiler::zone!("sim/run_schedule");
         gwe_profiler::plot("sim/steps_per_frame", plan.steps as f64);
         gwe_profiler::plot("sim/dropped_steps", plan.dropped_steps as f64);
@@ -333,8 +359,15 @@ impl SimRuntime {
         if let Some(frame) = sounds.as_deref_mut() {
             frame.begin();
         }
-        for _ in 0..steps {
+        for tick in plan.ticks() {
+            if let Some(input) = &mut input {
+                input.before(&mut self.sim, tick, self.hz)?;
+            }
             self.tick_collect(sounds.as_deref_mut(), &mut fx);
+            if let Some(input) = &mut input {
+                input.after(&self.sim);
+            }
+            committed(tick, &mut self.sim, input.as_ref().and_then(|i| i.player.as_deref()));
         }
         if let Some(frame) = sounds {
             frame.publish(self.world_epoch, self.sim.counters.shots);
@@ -344,7 +377,7 @@ impl SimRuntime {
             "ticks executed ({}) must match the schedule ({})",
             self.ticks, plan.last_tick
         );
-        steps
+        Ok(steps)
     }
 
     /// Windowed loop: feeds `frame_dt` seconds into the shared fixed-step rule

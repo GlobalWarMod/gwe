@@ -992,3 +992,73 @@ fn hover_pressed_focus_disabled_colors_and_keyboard_focus() {
     let actions = tree.take_actions();
     assert!(actions.iter().any(|a| matches!(a, UiAction::FocusChanged(None))));
 }
+
+#[test]
+fn modal_focus_is_scoped_restored_and_revoked_before_dispatch() {
+    let mut tree = UiTree::new(test_theme());
+    let root = tree.root();
+    let props = || NodeProps::new().size(Dimension::dp(120.), Dimension::dp(40.));
+    let bg = tree.button(root, "background", props());
+    let a = tree.modal(root, ModalData::new(false), props());
+    let row = tree.view(a, props());
+    let edit = tree.edit_box(row, EditBoxData::new("x"), props());
+    let b = tree.modal(root, ModalData::new(false), props());
+    let mut engine = LayoutEngine::new();
+    let mut shaper = test_shaper();
+    let layout = lay(&mut engine, &tree, &mut shaper);
+    let [x, y] = layout.rect(bg).center();
+    move_to(&mut tree, &layout, x, y);
+    let left = PointerButton::Left;
+    tree.handle_event(UiEvent::PointerDown { button: left }, &layout);
+    assert_eq!(tree.pressed(), Some(bg));
+    tree.take_actions();
+    tree.set_modal_open(a, true);
+    assert!(!tree.set_focus(Some(bg)));
+    key(&mut tree, &layout, UiKey::Enter);
+    let layout = lay(&mut engine, &tree, &mut shaper);
+    key(&mut tree, &layout, UiKey::Enter);
+    assert!(!tree.take_actions().iter().any(|a| matches!(a, UiAction::Click(_))));
+    assert_eq!(tree.pressed(), None);
+    key(&mut tree, &layout, UiKey::BackTab);
+    assert_eq!(tree.focused(), Some(edit));
+    tree.set_modal_open(b, true);
+    let layout = lay(&mut engine, &tree, &mut shaper);
+    key(&mut tree, &layout, UiKey::Tab);
+    assert_eq!(tree.focused(), None);
+    assert!(tree.handle_event(UiEvent::Text(TextInput::Insert('z')), &layout).consumed);
+    assert_eq!(tree.edit_text(edit), Some("x"));
+    tree.set_modal_open(b, false);
+    assert_eq!(tree.focused(), Some(edit));
+    tree.set_visible(row, false);
+    assert_eq!(tree.focused(), None);
+    assert!(!tree.set_focus(Some(edit)));
+    tree.set_modal_open(a, false);
+    assert_eq!(tree.focused(), Some(bg));
+    let layout = lay(&mut engine, &tree, &mut shaper);
+    tree.handle_event(UiEvent::PointerUp { button: left }, &layout);
+    assert!(!tree.take_actions().iter().any(|a| matches!(a, UiAction::Click(_))));
+    tree.set_modal_open(a, true);
+    tree.handle_event(UiEvent::FocusLost, &layout);
+    tree.set_modal_open(a, false);
+    assert_eq!(tree.focused(), None);
+}
+
+#[test]
+fn bulk_edit_is_bounded_and_publishes_one_change() {
+    let mut tree = UiTree::new(test_theme());
+    let root = tree.root();
+    let mut box_data = EditBoxData::new("АБВ").max_chars(2);
+    assert_eq!((&*box_data.text, box_data.cursor), ("АБ", 4));
+    box_data.cursor = 2;
+    let edit = tree.edit_box(root, box_data.max_chars(16_384).allowed("Ж"), NodeProps::new());
+    let text = "XЖ".repeat(32_768);
+    let start = std::time::Instant::now();
+    assert!(tree.edit_insert(edit, &text));
+    eprintln!("bulk edit 16384 chars {:.3}ms", start.elapsed().as_secs_f64() * 1000.);
+    let full = tree.edit_text(edit).unwrap();
+    assert!(full.starts_with("АЖ") && full.ends_with("ЖБ"));
+    assert_eq!(full.chars().count(), 16_384);
+    assert_eq!(tree.edit_cursor(edit), Some(full.len() - 2));
+    assert!(!tree.edit_insert(edit, "Ж"));
+    assert_eq!(tree.take_widget_events().len(), 1);
+}

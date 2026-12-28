@@ -1,10 +1,4 @@
-//! Plan 80A (P0): the initial facts of plan 80 §8/§9 pinned as tests.
-//!
-//! None of these tests fixes a defect of plan 80 (S1–S3) — they record what
-//! the current code does, so the 80B changes must flip the assertions marked
-//! `S1`/`S2`/`S3`. The one exception is the new `scheme_events_dropped`
-//! counter (80A), which turns a silent loss into an observable one.
-//!
+//! Plan 111/2A. Lifecycle facts survive budget exhaustion and save boundaries.
 //! The world-sim tests need the real game assets (`D:\Games\GlobalWarRust` or
 //! the workspace `GlobalWar`); they print a skip line and return when the
 //! `labx8` level is absent, like the in-crate tests of `gwe-sim`.
@@ -26,7 +20,8 @@ function m.on_load()
     end)
     gwe.events.on('death', function(e)
         m.deaths = m.deaths + 1
-        m.death_ids = m.death_ids .. e.entity .. ':' .. e.killer .. ' '
+        m.death_ids = m.death_ids .. tostring(e.entity) .. ':' .. tostring(e.killer) .. ' '
+        m.death_key = e.event_id
     end)
     gwe.on('sim_tick', function(e) m.ticks = m.ticks + 1 end)
 end
@@ -129,11 +124,8 @@ fn eval_i64(lua: &LuaBridge, source: &str) -> i64 {
         .unwrap_or(-1)
 }
 
-/// Plan 80A item 1 / S3: the 17..20th `scheme_switched` of one tick used to
-/// vanish silently (`named_throttled = 0`). Now `scheme_events_dropped`
-/// counts them; delivery is unchanged (16 of 20 reach Lua).
 #[test]
-fn plan80a_scheme_event_overflow_is_counted_16_of_20() {
+fn scheme_events_preserve_all_twenty_transitions() {
     let Some(root) = game_root("labx8") else {
         return;
     };
@@ -155,8 +147,7 @@ fn plan80a_scheme_event_overflow_is_counted_16_of_20() {
     let lua = sim.lua().expect("lua bridge");
     assert_eq!(sim.counters.scheme_switches, 20, "20 transitions applied");
     assert_eq!(
-        lua.scheme_events_dropped, 4,
-        "16 accepted (SCHEME_EVENT_BUDGET), 4 dropped and counted"
+        lua.scheme_events_dropped, 0
     );
     assert_eq!(
         lua.named_throttled, 0,
@@ -172,20 +163,15 @@ fn plan80a_scheme_event_overflow_is_counted_16_of_20() {
     let lua = sim.lua().expect("lua bridge");
     assert_eq!(
         eval_i64(lua, "return demo.count"),
-        16,
-        "only the 16 buffered `scheme_switched` events reach Lua"
+        20
     );
     assert_eq!(
-        lua.scheme_events_dropped, 4,
-        "the counter is cumulative and does not grow on the flush tick"
+        lua.scheme_events_dropped, 0
     );
 }
 
-/// S1 (P0): a kill before the first tick leaves HP at 0 but the `death`
-/// event is dropped by the empty quota; after one warm-up tick the same call
-/// is delivered. 80B makes both paths identical.
 #[test]
-fn plan80a_death_before_the_first_tick_is_dropped_by_the_empty_quota() {
+fn lethal_damage_before_the_first_tick_and_between_ticks_delivers_once() {
     let Some(root) = game_root("labx8") else {
         return;
     };
@@ -205,17 +191,15 @@ fn plan80a_death_before_the_first_tick_is_dropped_by_the_empty_quota() {
     let lua = sim.lua().expect("lua bridge");
     assert_eq!(
         eval_i64(lua, "return demo.deaths"),
-        0,
-        "S1: the death event never reached the script"
+        1
     );
     assert_eq!(
-        lua.named_throttled, 1,
-        "S1: only named_throttled counts the lost death"
+        lua.named_throttled, 0
     );
     assert_eq!(
         eval_i64(lua, "return demo.ticks"),
         1,
-        "the script only saw sim_tick"
+        "sim_tick also arrived"
     );
 
     // Warm: one tick resets the quota, the same call is delivered.
@@ -235,15 +219,12 @@ fn plan80a_death_before_the_first_tick_is_dropped_by_the_empty_quota() {
     assert_eq!(lua.named_throttled, 0);
     assert_eq!(
         eval_str(lua, "return demo.death_ids"),
-        "0:0 ",
-        "S1: the victim is passed as its own killer (killer == entity)"
+        "0:nil "
     );
 }
 
-/// S2 (P0): the pending `scheme_switched` tail is not part of the snapshot —
-/// a restored world sees nothing where a plain continuation sees `0/camper`.
 #[test]
-fn plan80a_scheme_switched_tail_is_not_restored_from_a_snapshot() {
+fn pending_scheme_tail_survives_restore() {
     let Some(root) = game_root("labx8") else {
         return;
     };
@@ -283,17 +264,66 @@ fn plan80a_scheme_switched_tail_is_not_restored_from_a_snapshot() {
     restored.tick();
     assert_eq!(
         eval_str(restored.lua().expect("lua bridge"), "return demo.trace"),
-        "",
-        "S2: the pending scheme_switched tail is lost on load"
+        "0/camper "
     );
 }
 
-/// S3: a repeating host timer recharges from the tick it was executed at
-/// (`fire_tick = tick + interval`), not from its previous due tick. With a
-/// late service at tick 10 a fixed schedule would fire again at 10; today the
-/// next fire is 15.
 #[test]
-fn plan80a_repeating_timer_recharges_from_the_tick_it_was_executed_at() {
+fn historical_death_cannot_target_a_new_life_or_repeat_after_save() {
+    let Some(root) = game_root("labx8") else { return };
+    let vfs = TempVfs::new("historical");
+    vfs.write_module("demo", DEMO_MODULE);
+    let cfg = config(&root, &vfs, 2, 0);
+    let mut sim = WorldSim::new(&cfg).unwrap();
+    assert!(sim.apply_net_damage(0, 100000.).unwrap().killed);
+    assert!(sim.apply_net_damage(0, 100000.).is_none());
+    assert!(sim.remove_agent(0));
+    assert!(sim.respawn_agent(0, None));
+    let bytes = sim.save_snapshot().unwrap();
+    sim.load_snapshot(&bytes).unwrap();
+    sim.tick();
+    sim.tick();
+    let lua = sim.lua().unwrap();
+    assert_eq!(eval_str(lua, "return demo.death_ids"), "nil:nil ");
+    assert_eq!(eval_str(lua, "return demo.death_key"), "2:1:0:1:0");
+    assert!(sim.agent_alive(0));
+    let bytes = sim.save_snapshot().unwrap();
+    sim.load_snapshot(&bytes).unwrap();
+    sim.tick();
+    assert_eq!(eval_i64(sim.lua().unwrap(), "return demo.deaths"), 0);
+}
+
+#[test]
+fn due_timers_share_one_slot_with_the_heartbeat_and_reject_overflow() {
+    let vfs = TempVfs::new("timer_fair");
+    vfs.write_module("timers", TIMER_MODULE);
+    let mut lua = LuaBridge::open(&vfs.root_string(), "timers", 1, 1, 60).unwrap();
+    assert!(lua.arm_timer("a", 0., true, 0));
+    assert!(lua.arm_timer("b", 0., true, 0));
+    for tick in 1..=8 {
+        lua.reset_event_budget();
+        lua.begin_tick(tick);
+        lua.queue_timers(tick);
+        lua.flush_and_dispatch();
+    }
+    assert_eq!(eval_str(&lua, "return timers.fired"), "a b a b ");
+    assert_eq!(lua.sim_tick_events, 4);
+    for _ in 0..1000 {
+        lua.arm_timer("x", 0., false, 8);
+    }
+    assert_eq!(lua.pending_timers(), 512);
+    assert_eq!(lua.timers_rejected, 490);
+    for tick in 9..=1040 {
+        lua.reset_event_budget();
+        lua.begin_tick(tick);
+        lua.queue_timers(tick);
+        lua.flush_and_dispatch();
+    }
+    assert_eq!(lua.pending_timers(), 2);
+}
+
+#[test]
+fn late_repeating_timer_skips_missed_deadlines_without_drift() {
     let vfs = TempVfs::new("timer_repeat");
     vfs.write_module("timers", "local m = {}\nreturn m\n");
     // hz 4 keeps the delays exact in binary floating point: 1.25 s = 5 ticks.
@@ -303,12 +333,12 @@ fn plan80a_repeating_timer_recharges_from_the_tick_it_was_executed_at() {
 
     // The timer was due at tick 5 but the VM only services it at tick 10.
     bridge.reset_event_budget();
-    bridge.queue_timers(10);
+    bridge.queue_timers(11);
     assert_eq!(bridge.timer_events, 1, "the late timer fires once");
 
     // S3: a fixed schedule (due 5, 10, 15, ...) would fire again at 10.
     bridge.reset_event_budget();
-    bridge.queue_timers(10);
+    bridge.queue_timers(11);
     assert_eq!(
         bridge.timer_events, 1,
         "S3: no second fire at the old due tick 10"
@@ -320,15 +350,12 @@ fn plan80a_repeating_timer_recharges_from_the_tick_it_was_executed_at() {
     bridge.queue_timers(15);
     assert_eq!(
         bridge.timer_events, 2,
-        "the next fire is execution tick 10 + interval 5"
+        "the next fire stays on tick 15 even after servicing at tick 11"
     );
 }
 
-/// S3: one-shot timers are removed from the middle of the insertion-ordered
-/// vector, and the scan order (insertion), not the due tick, decides who
-/// fires first when several timers are due.
 #[test]
-fn plan80a_one_shot_timers_are_removed_from_the_middle_in_insertion_order() {
+fn one_shot_timers_run_in_deadline_order() {
     let vfs = TempVfs::new("timer_oneshot");
     vfs.write_module("timers", TIMER_MODULE);
     let mut bridge = LuaBridge::open(&vfs.root_string(), "timers", 64, 0, 4).expect("lua bridge");
@@ -349,8 +376,7 @@ fn plan80a_one_shot_timers_are_removed_from_the_middle_in_insertion_order() {
     bridge.flush_and_dispatch();
     assert_eq!(
         eval_str(&bridge, "return timers.fired"),
-        "a b ",
-        "S3: insertion order decides, not the due tick (b was due at tick 1 yet fires after a)"
+        "b a "
     );
     bridge.reset_event_budget();
     bridge.queue_timers(5);

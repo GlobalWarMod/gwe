@@ -412,7 +412,22 @@ impl World {
                 if let Some(p) = pose {
                     p.sync(&mut self.rt.sim.physics)?;
                 }
-                self.rt.run_schedule_with_shots(&plan, self.shots.as_mut(), Some(&mut effects));
+                let local = self.player.as_mut().map(|pl| crate::player_frame::WorldInput {
+                    player: Some(pl),
+                    input: input.movement,
+                    auto: input.auto,
+                    host: None,
+                    cull: None,
+                });
+                self.rt.run_ticks(&plan, local, self.shots.as_mut(), Some(&mut effects))?;
+                let pose = if let Some(pl) = self.player.as_ref() {
+                    use gwe_physics::PhysicsWorld;
+                    let state = self.rt.sim.physics.character_resume_state(pl.character)
+                        .ok_or("lost scheduled player capsule")?;
+                    Some(movement::Pose::new(pl, state, tick, now))
+                } else {
+                    pose
+                };
                 if let (Some(port), Some(p)) = (&movement, pose) {
                     port.refresh(&self.rt.sim.physics, p.id)?;
                 }
@@ -509,9 +524,9 @@ impl Owner {
         let frame = world.frame(None, None, None);
         let look = world.player.as_ref().map(|p| p.controller.clone());
         let remainder = world.rt.accumulator();
-        let movement = world
-            .player
-            .take()
+        // Recorded commands must sample the authoritative world at their
+        // assigned tick. Live controls retain independent MT6 late movement.
+        let movement = (if input.tape { None } else { world.player.take() })
             .map(|p| {
                 // No local movement debt from loading, saving or starting a world.
                 movement::Driver::spawn(
@@ -624,6 +639,9 @@ impl Owner {
             let (tick, published, jump) = movement.read(&mut self.frame)?;
             timeline.player_pose(tick, published, start);
             (tick, jump)
+        } else if self.frame.eye.is_some() {
+            timeline.player_pose(h.tick, self.frame.at, start);
+            (h.tick, None)
         } else {
             (timeline.player_tick(), None)
         };

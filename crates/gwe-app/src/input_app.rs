@@ -20,7 +20,16 @@ pub fn controls_path(root: &str) -> PathBuf {
 
 /// Loads the saved layout; a missing or corrupt file falls back to defaults.
 pub fn load_map(root: &str) -> BindingMap {
-    BindingMap::load_or_default(controls_path(root))
+    let path = controls_path(root);
+    let mut map = BindingMap::defaults();
+    if path.try_exists().unwrap_or(true) {
+        if let Err(e) = map.load_file(&path) {
+            let previous = path.with_file_name("controls.ltx.previous");
+            let source = if map.load_file(previous).is_ok() { "previous layout" } else { "defaults" };
+            log::warn!("{}: {e}. Using {source} in memory. Use --reset-bindings to replace.", path.display());
+        }
+    }
+    map
 }
 
 /// Applies `--reset-bindings` and the `--bind` entries and saves the result
@@ -37,6 +46,7 @@ pub fn apply_cli(root: &str, binds: &[String], reset: bool) -> Result<BindingMap
         load_map(root)
     };
     let changed = reset || !binds.is_empty();
+    let base = changed.then(|| map.clone());
     for spec in binds {
         let parsed = parse_bind_spec(spec).map_err(|error| format!("--bind '{spec}': {error}"))?;
         let context = parsed
@@ -53,7 +63,7 @@ pub fn apply_cli(root: &str, binds: &[String], reset: bool) -> Result<BindingMap
     }
     if changed {
         let path = controls_path(root);
-        map.save_file(&path)
+        map.save_checked(&path, base.as_ref(), reset)
             .map_err(|error| format!("save {}: {error}", path.display()))?;
     }
     Ok(map)
@@ -135,9 +145,12 @@ impl AppInput {
         self.actions.refresh_bindings(&self.map);
     }
 
-    /// Switches between Menu and Gameplay; a change recomputes held actions.
+    /// Context transitions cancel held buttons. A new press must restart input.
     pub fn set_context(&mut self, context: Context) {
         self.sync_map();
+        if self.context != context {
+            self.clear();
+        }
         self.context = context;
         self.shared.set_context(context);
         self.actions.set_context(context, &self.map);
@@ -208,6 +221,19 @@ impl AppInput {
         self.space_edges.clear();
     }
 
+
+    pub fn context(&self) -> Context {
+        self.context
+    }
+
+    pub fn pressed_now(&self) -> &[ActionId] {
+        self.actions.pressed_now()
+    }
+
+    pub fn inventory_key(&self, key: gwe_platform::Key) -> bool {
+        self.map.bindings(ActionId::Inventory, Context::Gameplay).iter()
+            .any(|b| b.input == gwe_input::BindingInput::Key(key) && b.modifiers == gwe_input::Modifiers::NONE)
+    }
 
     pub fn just_pressed(&self, action: ActionId) -> bool {
         self.actions.just_pressed(action)
@@ -384,6 +410,24 @@ mod tests {
         input.feed(&key_event(Key::Space, true));
         assert!(input.player_input().jump);
         assert!(input.ui_key_edges().is_empty());
+    }
+
+    #[test]
+    fn wheel_menu_actions_and_context_cancellation_are_event_local() {
+        let mut map = BindingMap::defaults();
+        map.rebind(ActionId::UiCancel, 0, gwe_input::Binding::parse("WheelUp").unwrap(), Context::Menu);
+        let mut input = AppInput::new(map);
+        input.feed(&InputEvent::MouseWheel { delta_y: -0.5 });
+        assert!(input.ui_key_edges().is_empty());
+        input.end_frame();
+        input.feed(&InputEvent::MouseWheel { delta_y: -0.5 });
+        assert_eq!(input.ui_key_edges(), [(UiKey::Escape, true), (UiKey::Escape, false)]);
+        input.set_context(Context::Gameplay);
+        input.feed(&key_event(Key::KeyW, true));
+        assert!(input.held(ActionId::MoveForward));
+        input.set_context(Context::Menu);
+        input.set_context(Context::Gameplay);
+        assert!(!input.held(ActionId::MoveForward));
     }
 
     #[test]

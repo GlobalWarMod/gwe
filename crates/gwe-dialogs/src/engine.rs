@@ -929,6 +929,14 @@ impl<'a> DialogSession<'a> {
                             action: label,
                             ok,
                         });
+                    } else if matches!(expr.name.as_str(), "actor_take_money" | "actor_add_money" | "actor_take_item" | "actor_give_item") {
+                        // A malformed price/quantity is a failed mandatory action.
+                        self.log.push(DialogEvent::BuiltinAction {
+                            dialog: self.dialog_id.clone(),
+                            phrase: phrase.to_string(),
+                            action: expr.raw.clone(),
+                            ok: false,
+                        });
                     } else if expr.is_script() {
                         let name = expr.name.trim_start_matches('=').to_string();
                         let args: Vec<&str> = expr.args.iter().map(String::as_str).collect();
@@ -984,8 +992,8 @@ fn apply_builtin_action(action: &BuiltinAction, host: &mut dyn DialogHost) -> (b
             // `i64::MIN` has no negated value: refuse instead of panicking on
             // `-delta` in debug builds (and wrapping around in release).
             let ok = match delta.checked_neg() {
-                Some(amount) => host.add_money(amount),
-                None => false,
+                Some(amount) if *delta >= 0 => host.add_money(amount),
+                _ => false,
             };
             (ok, format!("actor_take_money({delta})"))
         }

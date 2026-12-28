@@ -876,3 +876,61 @@ fn stale_record_and_nested_proxy_never_reach_a_reused_id() {
     api.eval("db.storage[12] = {}; assert(db.storage[12].enemy_id == 55)").unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+
+#[test]
+fn actor_v2_fractional_caps_and_non_finite_deltas_are_checked_before_mutation() {
+    let root = temp_root("actor-profile");
+    let store = Arc::new(TestStore::new());
+    let api = open_with_shim(&root, Some(store.clone()));
+    let actor = api.actor();
+    let mut legacy = gwe_save::Writer::new();
+    for x in [0.25, 0.5, 0.25, 0.5] { legacy.f32(x); }
+    legacy.u32(1);
+    legacy.u32(50);
+    actor.decode_state(&mut gwe_save::Reader::new(legacy.as_slice())).unwrap();
+    api.eval(r#"
+        local a = gwe.actor
+        local hit = 0
+        gwe.events.on("player_damaged", function() hit = hit + 1 end)
+        assert(a.heal(1) == 0.5 and a.change_stamina(1) == 0.5)
+        for _, fn in ipairs({a.apply_damage, a.set_hp, a.change_hp, a.heal, a.change_stamina}) do
+            assert(not pcall(fn, 1e100))
+            assert(not pcall(fn, 0/0))
+        end
+        assert(not pcall(a.set_ammo, 4294967296))
+        assert(not pcall(a.set_ammo, 1.5))
+        assert(a.set_ammo(4294967295) == 50)
+        assert(not pcall(function() db.actor.bleeding = 0/0 end))
+        assert(not pcall(function() db.actor.radiation = 1.1 end))
+        assert(not pcall(function() db.actor.satiety = math.huge end))
+        assert(not pcall(function() db.actor.health = 1e100 end))
+        assert(hit == 0 and db.actor.health == 1 and db.actor.power == 1)
+        db.actor.health = -0.5
+        db.actor.power = -0.25
+        db.actor.radiation = 0.3
+        assert(db.actor.health == 0.5 and db.actor.power == 0.75)
+    "#).unwrap();
+    assert_eq!(store.get(7, "bleeding"), None);
+    let mut encoded = gwe_save::Writer::new();
+    actor.encode_state(&mut encoded);
+    let bytes = encoded.into_vec();
+    let before = actor.snapshot();
+    for value in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
+        let mut bad = bytes.clone();
+        bad[4..8].copy_from_slice(&value.to_le_bytes());
+        assert!(actor.decode_state(&mut gwe_save::Reader::new(&bad)).is_err());
+        assert_eq!(actor.snapshot(), before);
+    }
+    for value in [f64::NAN, -0.1, 1.1] {
+        let mut bad = bytes.clone();
+        bad[28..36].copy_from_slice(&value.to_le_bytes());
+        assert!(actor.decode_state(&mut gwe_save::Reader::new(&bad)).is_err());
+        api.eval("assert(db.actor.radiation == 0.3)").unwrap();
+    }
+    actor.decode_state(&mut gwe_save::Reader::new(legacy.as_slice())).unwrap();
+    api.eval("assert(db.actor.radiation == 0)").unwrap();
+    actor.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
+    api.eval("assert(db.actor.radiation == 0.3 and db.actor.power == 0.75)").unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}

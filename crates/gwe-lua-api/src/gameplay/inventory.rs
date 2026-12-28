@@ -66,6 +66,20 @@ impl SharedInventory {
         Self::new(self.lock().clone())
     }
 
+    /// Run only the built-in exchange against a private copy. Lua executes
+    /// outside this scope. Failed staging leaves the wallet and revision intact.
+    pub(crate) fn exchange<T>(&self, apply: impl FnOnce(Self) -> Result<T, String>) -> Result<T, String> {
+        let mut live = self.lock();
+        let staged = Self::new(live.clone());
+        let result = apply(staged.clone())?;
+        let mut next = staged.lock();
+        if *next != *live {
+            std::mem::swap(&mut *live, &mut *next);
+            self.bump();
+        }
+        Ok(result)
+    }
+
     /// Change counter of the live inventory: bumped on every mutation
     /// (`add`, `remove`, `add_money`, `spend_money`, `set_money`,
     /// `with_lock`). Read it once per frame to detect changes without
@@ -101,7 +115,12 @@ impl SharedInventory {
     /// of silently ignoring an invalid item (plan 74 S1).
     pub fn try_add(&self, section: &str, count: u32) -> Result<u32, String> {
         validate_section_name("gwe.inventory.add", section)?;
-        let total = self.lock().add(section, count);
+        let mut inv = self.lock();
+        let old = inv.count(section);
+        if count > 0 && old == 0 && inv.entries().len() >= MAX_SAVE_ENTRIES {
+            return Err("inventory: stack limit reached".into());
+        }
+        let total = inv.add(section, count);
         self.bump();
         Ok(total)
     }

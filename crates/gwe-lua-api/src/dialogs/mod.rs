@@ -96,7 +96,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use crate::world::WorldView;
 
 use gwe_dialogs::{
     ConditionFailure, DialogCondition, DialogDb, DialogError, DialogEvent, DialogHost,
@@ -150,6 +151,8 @@ impl DialogReplyInfo {
 /// State of the open dialog session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DialogSnapshot {
+    /// Opaque identity of this presentation. Never reused after load or reopen.
+    pub revision: u64,
     /// Dialog id.
     pub id: String,
     /// Current phrase id (`""` when none).
@@ -266,6 +269,9 @@ impl DialogHost for HostState<'_> {
 
     fn add_money(&mut self, delta: i64) -> bool {
         if delta >= 0 {
+            if self.inventory.money().checked_add(delta).is_none() {
+                return false;
+            }
             self.inventory.add_money(delta);
             true
         } else {
@@ -281,6 +287,9 @@ impl DialogHost for HostState<'_> {
     fn give_item(&mut self, section: &str, count: u32) -> bool {
         // Plan 74 S1: the same section-name rule as the save writer applies
         // before the item is added; an invalid item is refused (no mutation).
+        if count == 0 || self.inventory.count(section).checked_add(count).is_none() {
+            return false;
+        }
         match self.inventory.try_add(section, count) {
             Ok(_) => true,
             Err(err) => {
@@ -339,6 +348,8 @@ fn relation_add(current: i32, delta: i32) -> i32 {
 /// every call ([`DialogSession::resume`]).
 #[derive(Clone, Debug)]
 struct ActiveDialog {
+    speaker: Option<(u64, u64)>,
+    revision: u64,
     id: String,
     phrase: String,
     steps: usize,
@@ -348,10 +359,37 @@ struct ActiveDialog {
     script_text: Option<String>,
 }
 
+fn next_revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl ActiveDialog {
+    fn validate(&self) -> Result<(), String> {
+        if self.id.is_empty() || self.id.len() > MAX_DIALOG_ID_BYTES ||
+            self.phrase.len() > MAX_DIALOG_ID_BYTES || self.replies.len() > MAX_SAVE_REPLIES ||
+            self.script_text.as_deref().is_some_and(|s| s.len() > MAX_DIALOG_TEXT_BYTES) ||
+            self.finish_reason.as_deref().is_some_and(|s| s.len() > MAX_DIALOG_TEXT_BYTES) {
+            return Err("dialog session exceeds save limits".into());
+        }
+        for (index, reply) in self.replies.iter().enumerate() {
+            if reply.index != index || reply.phrase.len() > MAX_DIALOG_ID_BYTES ||
+                reply.text.len() > MAX_DIALOG_TEXT_BYTES ||
+                reply.to_dialog.as_deref().is_some_and(|s| s.len() > MAX_DIALOG_TEXT_BYTES) ||
+                reply.script_text.as_deref().is_some_and(|s| s.len() > MAX_DIALOG_TEXT_BYTES) ||
+                reply.blocked_by.len() > MAX_SAVE_BLOCKED_BY ||
+                reply.blocked_by.iter().any(|reason| reason.len() > MAX_DIALOG_ID_BYTES) {
+                return Err(format!("dialog reply {index} exceeds save limits"));
+            }
+        }
+        Ok(())
+    }
+
     fn snapshot(&self, db: &DialogDb) -> DialogSnapshot {
         let dialog = db.dialog(&self.id);
         DialogSnapshot {
+            revision: self.revision,
             id: self.id.clone(),
             phrase: self.phrase.clone(),
             text: dialog
@@ -378,6 +416,7 @@ struct HookReload {
 }
 
 struct DialogInner {
+    world: Weak<RwLock<Arc<WorldView>>>,
     root: Option<PathBuf>,
     db: Option<Arc<DialogDb>>,
     load_ms: f64,
@@ -398,6 +437,7 @@ struct DialogInner {
 impl DialogInner {
     fn new(root: Option<PathBuf>, inventory: SharedInventory) -> Self {
         Self {
+            world: Weak::new(),
             root,
             db: None,
             load_ms: 0.0,
@@ -412,6 +452,40 @@ impl DialogInner {
             actions: BTreeMap::new(),
             reload: None,
         }
+    }
+
+    /// Only run engine code while holding both locks. Built-ins either
+    /// commit wallet, stacks, flags and relation together, or change nothing.
+    fn transact<T>(&mut self, speaker: Option<(u64, u64)>, resolved: &BTreeMap<String, bool>,
+        run: impl FnOnce(&mut HostState<'_>) -> Result<T, String>) -> Result<T, String> {
+        // The entity can retire during Lua predicates, but cannot disappear
+        // between this validation and the built-in exchange.
+        let world = self.world.upgrade();
+        let view = world.as_ref().map(|world| world.read().unwrap_or_else(|e| e.into_inner()));
+        let _participant = speaker.map(|key| {
+            view.as_ref().ok_or("dialog world retired")?.hold_speaker(key)
+        }).transpose()?;
+        let mut infos = self.infos.clone();
+        let mut facts = self.facts.clone();
+        let mut relation = self.relation;
+        self.inventory.exchange(|inventory| {
+            let result = run(&mut HostState {
+                infos: &mut infos,
+                facts: &mut facts,
+                relation: &mut relation,
+                faction: &self.faction,
+                inventory: &inventory,
+                resolved,
+                actions: &self.actions,
+                calls: Vec::new(),
+            })?;
+            check_flags(&infos)?;
+            check_flags(&facts)?;
+            self.infos = infos;
+            self.facts = facts;
+            self.relation = relation;
+            Ok(result)
+        })
     }
 
     /// Splits the mutable state into a [`HostState`] for one engine call.
@@ -526,6 +600,10 @@ impl SharedDialogs {
         load_locked(&mut inner)
     }
 
+    pub(crate) fn bind_world(&self, view: &Arc<RwLock<Arc<WorldView>>>) {
+        self.lock().world = Arc::downgrade(view);
+    }
+
     /// Number of dialogs in the loaded database (loads it on demand).
     pub fn dialog_count(&self) -> usize {
         self.load_db().len()
@@ -536,7 +614,9 @@ impl SharedDialogs {
     /// Sets (`on = true`) or clears an actor info portion.
     pub fn set_info(&self, id: &str, on: bool) {
         let mut inner = self.lock();
-        set_info_locked(&mut inner.infos, id, on);
+        if let Err(error) = set_info_locked(&mut inner.infos, id, on) {
+            log::warn!("dialog info refused: {error}");
+        }
     }
 
     /// Whether the actor holds the info portion.
@@ -571,7 +651,9 @@ impl SharedDialogs {
 
     /// Sets the faction id (`{actor_faction_is(...)}`).
     pub fn set_faction(&self, faction: Option<&str>) {
-        self.lock().faction = faction.map(str::to_owned);
+        if faction.is_none_or(|id| id.len() <= MAX_DIALOG_TEXT_BYTES) {
+            self.lock().faction = faction.map(str::to_owned);
+        }
     }
 
     /// Formatted session log lines accumulated since the dialog was opened.
@@ -764,7 +846,7 @@ impl SharedDialogs {
         id: &str,
         resolved: &BTreeMap<String, bool>,
     ) -> Result<DialogSnapshot, String> {
-        Ok(self.open_with_calls(id, resolved)?.0)
+        Ok(self.open_with_calls(id, resolved, None)?.0)
     }
 
     /// State of the open session, if any.
@@ -790,6 +872,16 @@ impl SharedDialogs {
         index: usize,
         resolved: &BTreeMap<String, bool>,
     ) -> Result<DialogStepInfo, String> {
+        Ok(self.select_checked(index, resolved, None)?.0)
+    }
+
+    /// Reject events from a panel which displayed a previous presentation.
+    pub fn select_presented(&self, index: usize, revision: u64) -> Result<DialogStepInfo, String> {
+        Ok(self.select_checked(index, &BTreeMap::new(), Some(revision))?.0)
+    }
+
+    fn select_checked(&self, index: usize, resolved: &BTreeMap<String, bool>, expected: Option<u64>)
+        -> Result<(DialogStepInfo, Vec<(String, Vec<String>, bool)>), String> {
         let mut guard = self.lock();
         let db = load_locked(&mut guard);
         let db_ref: &DialogDb = &db;
@@ -797,15 +889,24 @@ impl SharedDialogs {
             .active
             .clone()
             .ok_or_else(|| "no open dialog".to_owned())?;
+        if expected.is_some_and(|rev| rev != active.revision) {
+            return Err("stale dialog reply".into());
+        }
         if active.finished {
             return Err("dialog session already finished".to_owned());
         }
-        let outcome = {
-            let mut host = guard.host(resolved);
+        let (info, next, calls) = guard.transact(active.speaker, resolved, |host| {
             let mut session =
-                DialogSession::resume(db_ref, &mut host, &active.id, &active.phrase, active.steps)
+                DialogSession::resume(db_ref, host, &active.id, &active.phrase, active.steps)
                     .map_err(error_text)?;
-            let step = session.select(&mut host, index).map_err(error_text)?;
+            if let Some(shown) = active.replies.get(index) {
+                let current = session.replies().get(index).ok_or("dialog reply disappeared")?;
+                if shown.index != index || shown.phrase != current.phrase_id || shown.to_dialog != current.to_dialog {
+                    return Err("dialog reply changed".into());
+                }
+            }
+            let step = session.select(host, index).map_err(error_text)?;
+            require_exchange(session.log().events())?;
             let events = format_events(session.log().events());
             let calls: Vec<(String, bool)> = host
                 .calls
@@ -813,6 +914,8 @@ impl SharedDialogs {
                 .map(|(name, _, ok)| (name.clone(), *ok))
                 .collect();
             let next = ActiveDialog {
+                speaker: active.speaker,
+                revision: next_revision(),
                 id: session.dialog_id().to_owned(),
                 phrase: session.current_phrase_id().unwrap_or("").to_owned(),
                 steps: session.steps(),
@@ -838,12 +941,12 @@ impl SharedDialogs {
                 events,
                 snapshot,
             };
-            (info, next)
-        };
-        let (info, next) = outcome;
-        guard.events.extend(info.events.iter().cloned());
+            next.validate()?;
+            Ok((info, next, take_calls(host)))
+        })?;
+        append_events(&mut guard.events, &info.events);
         guard.active = Some(next);
-        Ok(info)
+        Ok((info, calls))
     }
 
     /// Closes the open session (`true` when one was open).
@@ -901,12 +1004,59 @@ fn collect_condition(cond: &DialogCondition, push: &mut impl FnMut(String, Vec<S
     }
 }
 
-fn set_info_locked(infos: &mut BTreeSet<String>, id: &str, on: bool) {
+fn check_flags(flags: &BTreeSet<String>) -> Result<(), String> {
+    if flags.len() > MAX_SAVE_DIALOG_LIST || flags.iter().any(|id| id.len() > MAX_DIALOG_TEXT_BYTES) {
+        return Err("dialog flags exceed save limits".into());
+    }
+    Ok(())
+}
+
+fn set_info_locked(infos: &mut BTreeSet<String>, id: &str, on: bool) -> Result<(), String> {
     if on {
+        if id.len() > MAX_DIALOG_TEXT_BYTES || (infos.len() >= MAX_SAVE_DIALOG_LIST && !infos.contains(id)) {
+            return Err("dialog info exceeds save limits".into());
+        }
         infos.insert(id.to_owned());
     } else {
         infos.remove(id);
     }
+    Ok(())
+}
+
+fn require_exchange(events: &[DialogEvent]) -> Result<(), String> {
+    for event in events {
+        if let DialogEvent::BuiltinAction { ok: false, action, .. } = event {
+            return Err(format!("dialog transaction refused: {action}"));
+        }
+    }
+    Ok(())
+}
+
+// Keep diagnostics bounded independently of the durable flags. Trim in
+// chunks to avoid shifting the entire log on every step of a long session.
+fn diagnostic(mut label: String) -> String {
+    label.truncate(label.floor_char_boundary(MAX_DIALOG_ID_BYTES));
+    label
+}
+
+fn append_events(events: &mut Vec<String>, lines: &[String]) {
+    const HISTORY: usize = 1024;
+    let tail = &lines[lines.len().saturating_sub(HISTORY)..];
+    if events.len() + tail.len() > HISTORY {
+        let keep = (HISTORY - tail.len()).min(HISTORY / 2);
+        events.drain(..events.len().saturating_sub(keep));
+    }
+    events.extend(tail.iter().cloned().map(diagnostic));
+}
+
+fn graph_key(db: &DialogDb, id: &str) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let d = db.dialog(id)?;
+    let mut hash = DefaultHasher::new();
+    // Source paths and rendered translations do not participate. If the
+    // hash implementation changes, safely close the unverified session.
+    (&d.id, &d.init_func, &d.conditions, &d.actions, &d.phrases).hash(&mut hash);
+    Some(hash.finish())
 }
 
 fn load_locked(inner: &mut DialogInner) -> Arc<DialogDb> {
@@ -1056,7 +1206,7 @@ fn reply_info(option: &ReplyOption) -> DialogReplyInfo {
         is_final: option.is_final,
         is_dummy: option.is_dummy(),
         available: option.available,
-        blocked_by: option.blocked_by.iter().map(ConditionFailure::label).collect(),
+        blocked_by: option.blocked_by.iter().take(MAX_SAVE_BLOCKED_BY).map(ConditionFailure::label).map(diagnostic).collect(),
     }
 }
 
@@ -1204,6 +1354,7 @@ fn opt_str(value: &Option<String>) -> ScriptValue {
 fn snapshot_table(snapshot: &DialogSnapshot) -> ScriptValue {
     table(vec![
         ("id", ScriptValue::Str(snapshot.id.clone())),
+        ("revision", ScriptValue::Int(snapshot.revision as i64)),
         ("phrase", ScriptValue::Str(snapshot.phrase.clone())),
         ("text", ScriptValue::Str(snapshot.text.clone())),
         ("script_text", opt_str(&snapshot.script_text)),
@@ -1289,16 +1440,28 @@ fn predicts_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult
     Ok(array(calls))
 }
 
+fn speaker_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let id = index_arg(args, 0)? as u64;
+    let world = shared.lock().world.upgrade();
+    let generation = world.and_then(|w| w.read().unwrap_or_else(|e| e.into_inner()).speaker(id));
+    Ok(generation.map(|n| ScriptValue::Int(n as i64)).unwrap_or(ScriptValue::Nil))
+}
+
 fn open_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
     let id = str_arg(args, 0, "id")?;
     let resolved = env_predicates(args, 1);
     // `open_with` needs the action calls too: re-open through the shared
     // helper that returns both.
-    match shared.open_with_calls(id, &resolved) {
+    let speaker = match args.get(2) {
+        None | Some(ScriptValue::Nil) => None,
+        _ => Some((index_arg(args, 2)? as u64, index_arg(args, 3)? as u64)),
+    };
+    match shared.open_with_calls(id, &resolved, speaker) {
         Ok((snapshot, calls)) => {
             let entries = vec![
                 ("ok", ScriptValue::Bool(true)),
                 ("id", ScriptValue::Str(snapshot.id.clone())),
+        ("revision", ScriptValue::Int(snapshot.revision as i64)),
                 ("phrase", ScriptValue::Str(snapshot.phrase.clone())),
                 ("text", ScriptValue::Str(snapshot.text.clone())),
                 ("script_text", opt_str(&snapshot.script_text)),
@@ -1321,15 +1484,13 @@ fn open_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<Scr
 fn select_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
     let index = index_arg(args, 0)?;
     let resolved = env_predicates(args, 1);
-    match shared.select_with(index, &resolved) {
-        Ok(step) => {
-            let calls: Vec<(String, Vec<String>, bool)> = step
-                .actions
-                .iter()
-                .map(|(name, ok)| (name.clone(), Vec::new(), *ok))
-                .collect();
+    let revision = index_arg(args, 2)? as u64;
+    let id = str_arg(args, 3, "id")?;
+    match shared.select_checked(index, &resolved, Some(revision)) {
+        Ok((step, calls)) => {
             Ok(table(vec![
                 ("ok", ScriptValue::Bool(true)),
+                ("id", ScriptValue::Str(id.to_owned())),
                 ("index", ScriptValue::Int(step.index as i64)),
                 ("phrase", ScriptValue::Str(step.phrase.clone())),
                 ("text", ScriptValue::Str(step.text.clone())),
@@ -1368,6 +1529,7 @@ fn context_native(shared: &SharedDialogs, _args: &[ScriptValue]) -> ScriptResult
     let guard = shared.lock();
     let active = guard.active.clone();
     Ok(table(vec![
+        ("revision", ScriptValue::Int(active.as_ref().map_or(0, |a| a.revision as i64))),
         ("money", ScriptValue::Int(guard.inventory.money())),
         ("relation", ScriptValue::Int(i64::from(guard.relation))),
         (
@@ -1486,7 +1648,7 @@ fn set_info_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult
             ))
         }
     };
-    shared.set_info(id, on);
+    set_info_locked(&mut shared.lock().infos, id, on).map_err(ScriptError::native)?;
     Ok(ScriptValue::Bool(on))
 }
 
@@ -1550,6 +1712,7 @@ pub(crate) fn register_natives(
     reg!("gwe.dialogs._has", has_native);
     reg!("gwe.dialogs._available", available_native);
     reg!("gwe.dialogs._predicts", predicts_native);
+    reg!("gwe.dialogs._speaker", speaker_native);
     reg!("gwe.dialogs._open", open_native);
     reg!("gwe.dialogs._select", select_native);
     reg!("gwe.dialogs._current", current_native);
@@ -1577,6 +1740,9 @@ gwe.dialogs._actions = gwe.dialogs._actions or {}
 gwe.dialogs._errors = gwe.dialogs._errors or {}
 
 local dl = gwe.dialogs
+local native_open, native_select, native_close = dl._open, dl._select, dl._close
+dl._open, dl._select, dl._close = nil, nil, nil
+local checking = false
 local owner, bind = __gwe_owner, gwe._bind
 
 local function dl_str(value, what, fname, level)
@@ -1605,7 +1771,9 @@ local function collect_env(id)
         if type(fn) == "function" then
             ctx.name = call.name
             ctx.args = call.args or {}
+            checking = true
             local ok, result = pcall(fn, ctx)
+            checking = false
             if ok then
                 env.preds[call.key] = (result == true) or (result ~= nil and result ~= false)
             else
@@ -1658,6 +1826,7 @@ function dl.has(id)
 end
 
 function dl.available(id, profile)
+    if checking then return false, { "recursive predicate" } end
     dl_str(id, "dialog id", "gwe.dialogs.available")
     if profile ~= nil then
         dl_str(profile, "profile", "gwe.dialogs.available")
@@ -1672,10 +1841,16 @@ function dl.available(id, profile)
     return false, res.reasons or {}
 end
 
-function dl.open(id)
+function dl.open(id, speaker)
+    if checking then return nil, "predicate cannot change dialog" end
     dl_str(id, "dialog id", "gwe.dialogs.open")
     dl._errors = {}
-    local res, err = result(dl._open(id, collect_env(id)), "gwe.dialogs.open")
+    local generation
+    if speaker ~= nil then
+        generation = dl._speaker(speaker)
+        if generation == nil then return nil, "missing dialog participant" end
+    end
+    local res, err = result(native_open(id, collect_env(id), speaker, generation), "gwe.dialogs.open")
     if not res then
         return nil, err
     end
@@ -1683,12 +1858,15 @@ function dl.open(id)
     return res
 end
 
-function dl.select(index)
+function dl.select(index, revision)
+    if checking then return nil, "predicate cannot change dialog" end
     if type(index) ~= "number" or index ~= math.floor(index) or index < 0 then
         error("gwe.dialogs.select: index must be a non-negative integer", 2)
     end
     local ctx = dl._context() or {}
-    local res, err = result(dl._select(index, collect_env(ctx.dialog)), "gwe.dialogs.select")
+    if not ctx.dialog then return nil, "no open dialog" end
+    if revision ~= nil and revision ~= ctx.revision then return nil, "stale dialog reply" end
+    local res, err = result(native_select(index, collect_env(ctx.dialog), ctx.revision, ctx.dialog), "gwe.dialogs.select")
     if not res then
         return nil, err
     end
@@ -1701,7 +1879,8 @@ function dl.current()
 end
 
 function dl.close()
-    local closed = dl._close()
+    if checking then return false, "predicate cannot change dialog" end
+    local closed = native_close()
     return closed == true
 end
 
@@ -1715,6 +1894,7 @@ function dl.info()
 end
 
 function dl.set_info(id, on)
+    if checking then return nil, "predicate cannot change dialog" end
     dl_str(id, "info id", "gwe.dialogs.set_info")
     if on ~= nil and type(on) ~= "boolean" then
         error("gwe.dialogs.set_info: on must be a boolean", 2)
@@ -1782,19 +1962,22 @@ end
 impl SharedDialogs {
     /// [`Self::open_with`] plus the script action calls the engine performed
     /// during the call (`(name, ok)`), used by the Lua native.
-    pub(crate) fn open_with_calls(
+    fn open_with_calls(
         &self,
         id: &str,
         resolved: &BTreeMap<String, bool>,
+        speaker: Option<(u64, u64)>,
     ) -> Result<(DialogSnapshot, Vec<(String, Vec<String>, bool)>), String> {
         let mut guard = self.lock();
         let db = load_locked(&mut guard);
         let db_ref: &DialogDb = &db;
-        let (snapshot, events, active, calls) = {
-            let mut host = guard.host(resolved);
-            let session = DialogSession::start(db_ref, &mut host, id).map_err(error_text)?;
+        let (snapshot, events, active, calls) = guard.transact(speaker, resolved, |host| {
+            let session = DialogSession::start(db_ref, host, id).map_err(error_text)?;
+            require_exchange(session.log().events())?;
             let events = format_events(session.log().events());
             let active = ActiveDialog {
+                speaker,
+                revision: next_revision(),
                 id: session.dialog_id().to_owned(),
                 phrase: session.current_phrase_id().unwrap_or("").to_owned(),
                 steps: session.steps(),
@@ -1804,11 +1987,13 @@ impl SharedDialogs {
                 script_text: session.current_phrase().and_then(|p| p.script_text.clone()),
             };
             let snapshot = active.snapshot(db_ref);
-            let calls = take_calls(&mut host);
-            (snapshot, events, active, calls)
-        };
+            let calls = take_calls(host);
+            active.validate()?;
+            Ok((snapshot, events, active, calls))
+        })?;
         guard.active = Some(active);
-        guard.events = events;
+        guard.events.clear();
+        append_events(&mut guard.events, &events);
         Ok((snapshot, calls))
     }
 }
@@ -1822,7 +2007,10 @@ impl SharedDialogs {
     /// derived from the level configs and the Lua modules and are not stored.
     pub fn encode_state(&self, w: &mut gwe_save::Writer) {
         let inner = self.lock();
-        match &inner.active {
+        // A live NPC lease has no stable identity across world installation.
+        // Save its confirmed flags and inventory, never a resumable old reply.
+        let saved = inner.active.as_ref().filter(|a| a.speaker.is_none());
+        match saved {
             Some(active) => {
                 w.bool(true);
                 w.str(&active.id);
@@ -1856,6 +2044,8 @@ impl SharedDialogs {
         write_dialog_str_refs(w, &facts);
         w.i32(inner.relation);
         write_dialog_opt_str(w, inner.faction.as_deref());
+        let key = saved.and_then(|a| graph_key(inner.db.as_deref()?, &a.id));
+        w.u64(key.unwrap_or(0));
     }
 
     /// Resets the mutable dialogue state to the initial state (plan 101A/S1):
@@ -1878,6 +2068,12 @@ impl SharedDialogs {
     /// before the live state is replaced, so a decode error leaves the current
     /// dialogue state untouched.
     pub fn decode_state(&self, r: &mut gwe_save::Reader<'_>) -> Result<(), String> {
+        self.decode_version(r, None)
+    }
+
+    /// The enclosing save supplies the version. A truncated v2 must never
+    /// be mistaken for an older session lacking its graph identity.
+    pub fn decode_version(&self, r: &mut gwe_save::Reader<'_>, version: Option<u32>) -> Result<(), String> {
         let active_flag = r.bool().map_err(|e| format!("dialogs: active flag: {e}"))?;
         let active = if active_flag {
             Some(read_dialog_active(r)?)
@@ -1889,9 +2085,23 @@ impl SharedDialogs {
         let facts = read_dialog_str_list(r, "dialogs: facts")?;
         let relation = r.i32().map_err(|e| format!("dialogs: relation: {e}"))?;
         let faction = read_dialog_opt_str(r, "dialogs: faction")?;
+        let key = if version == Some(2) || (version.is_none() && !r.is_empty()) {
+            Some(r.u64().map_err(|e| format!("dialogs: graph identity: {e}"))?)
+        } else {
+            None
+        };
         let mut inner = self.lock();
-        inner.active = active;
-        inner.events = events;
+        inner.active = active.filter(|a| {
+            let Some(key) = key else { return false };
+            let db = load_locked(&mut inner);
+            let matches = graph_key(&db, &a.id) == Some(key) &&
+                db.dialog(&a.id).is_some_and(|d| d.phrase(&a.phrase).is_some()) &&
+                a.validate().is_ok();
+            if !matches { log::warn!("closed stale dialogue '{}' on load", a.id); }
+            matches
+        });
+        inner.events.clear();
+        append_events(&mut inner.events, &events);
         inner.infos = infos.into_iter().collect();
         inner.facts = facts.into_iter().collect();
         inner.relation = relation;
@@ -2037,6 +2247,8 @@ fn read_dialog_active(r: &mut gwe_save::Reader<'_>) -> Result<ActiveDialog, Stri
     }
     let script_text = read_dialog_opt_str(r, "dialogs: active script_text")?;
     Ok(ActiveDialog {
+        speaker: None,
+        revision: next_revision(),
         id,
         phrase,
         steps,

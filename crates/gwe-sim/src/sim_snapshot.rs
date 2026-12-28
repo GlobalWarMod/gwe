@@ -13,7 +13,7 @@
 //! | 2 | `Counters` | [`TickCounters`], [`PhaseTimes`], `measured_ticks`; the trailing `u64 resnapped` and the navigation counter extension are optional for readers (older snapshots without them load as 0; older builds cannot read newer snapshots). Since plan 79/E5 the profiler fields (`PhaseTimes`, `measured_ticks`) are written as zeros: the window is not gameplay state and is reset after a load |
 //! | 3 | `Nav` | nav presence, budgets, floor tolerance, picker, y offset, `PathLimits`, `PathOptions`, ticket counter, graph revision and the age-ordered ticket queue (plan 58 D3) |
 //! | 4 | `Alife` | ALife section version, bridge counters, `alife_rate`, full offline ALife world state, member bindings and squad order keys (plan 58 A1/A2) |
-//! | 5 | `Lua` | Lua presence and module name (VM state is not serializable) |
+//! | 5 | `Lua` | Lua presence, module name, and versioned Actor / Inventory / Dialogs progress |
 //! | 6 | `Combat` | real-combat state (`--combat`, wave 12); payload version 3 (plan 67 W2) stores the per-agent scheduling age marks `candidate_since_tick` / `contact_checked_tick`; older versions are rejected |
 //! | 7 | `Logic` | scheme/selector logic state (wave 18A): per-agent scheme runtime and logic counters (optional on load: absent means a fresh walker at the restored pose and tick) |
 //! | 8 | `Shots` | shot/bullet manager state (optional: written only when the manager was used; absent in old snapshots) |
@@ -55,7 +55,7 @@
 //!
 //! * **Lua VM**: Lua state cannot be serialized. On load the module is opened
 //!   fresh (`scripts/<module>/main.lua`): module variables, armed timers and
-//!   bridge counters are reset. Events queued by the previous tick are gone.
+//!   bridge counters are reset. Pending world facts are restored from section 13.
 //! * **Physics characters**: the full controller resume state
 //!   (`position`, `vertical_velocity`, `grounded`, `support_y`) is stored and
 //!   restored through `set_character_resume_state` (plan 93/S1), so the first
@@ -87,6 +87,10 @@ use gwe_world::AgentState;
 use super::*;
 use gwe_goap::WorldState;
 use gwe_goap::{ActionId, GoalId};
+
+#[path = "fact_snapshot.rs"]
+mod fact_snapshot;
+use fact_snapshot::SECTION_FACTS;
 
 /// Section id of the per-agent simulation state.
 pub const SECTION_SIM: u32 = 1;
@@ -248,6 +252,7 @@ struct DataProfile {
 /// Complete decoded payload of a snapshot, ready for validation before any
 /// mutation of the live world.
 struct DecodedSnapshot {
+    facts: Vec<WorldFact>,
     sim: SimSection,
     counters: TickCounters,
     times: PhaseTimes,
@@ -311,6 +316,7 @@ struct AlifeSection {
 
 /// Decoded `Lua` section.
 struct LuaSection {
+    progress: Option<Vec<u8>>,
     present: bool,
     module: String,
     event_budget: u64,
@@ -1696,7 +1702,7 @@ impl WorldSim {
         let counters = encode_counters(&self.counters, &PhaseTimes::default(), 0);
         let nav = self.encode_nav_section();
         let alife = self.encode_alife_section();
-        let lua = self.encode_lua_section();
+        let lua = self.encode_lua_section()?;
         let combat = self
             .encode_combat_section()
             .map_err(|e| format!("cannot encode Combat section: {e}"))?;
@@ -1742,6 +1748,10 @@ impl WorldSim {
             .map(|lua| lua.script_store.snapshot());
         if let Some(data) = script_section.as_ref() {
             sections.push((SECTION_SCRIPT, data));
+        }
+        let facts = fact_snapshot::encode(self)?;
+        if let Some(ref data) = facts {
+            sections.push((SECTION_FACTS, data));
         }
         container::encode_container(&header, &sections)
             .map_err(|e| format!("cannot encode snapshot container: {e}"))
@@ -2209,7 +2219,7 @@ impl WorldSim {
     }
 
 
-    fn encode_lua_section(&self) -> Vec<u8> {
+    fn encode_lua_section(&self) -> Result<Vec<u8>, String> {
         let mut w = Writer::with_capacity(64);
         let bridge = self.lua.as_ref();
         w.bool(bridge.is_some());
@@ -2217,7 +2227,15 @@ impl WorldSim {
         w.u64(bridge.map_or(0, |l| l.event_budget as u64));
         w.u64(bridge.map_or(0, |l| l.tick_interval));
         w.u64(bridge.map_or(0, |l| l.command_budget as u64));
-        w.finish()
+        if let Some(bridge) = bridge {
+            let progress = bridge.encode_progress()?;
+            if progress.len() > u32::MAX as usize {
+                return Err("Lua progress exceeds snapshot limits".into());
+            }
+            w.u32(1); // First standalone Actor / Inventory / Dialogs payload.
+            w.bytes(&progress);
+        }
+        Ok(w.finish())
     }
 
     /// Encodes the per-agent scheme runtimes and logic counters (`Logic` section).
@@ -2812,6 +2830,14 @@ impl WorldSim {
         let event_budget = r.u64()?;
         let tick_interval = r.u64()?;
         let command_budget = r.u64()?;
+        let progress = if present && !r.is_empty() {
+            if r.u32()? != 1 {
+                return Err(SnapshotError::InvalidData("unsupported Lua progress version".into()));
+            }
+            Some(r.bytes()?.to_vec())
+        } else {
+            None
+        };
         if !r.is_empty() {
             return Err(SnapshotError::InvalidData(format!(
                 "Lua section has {} trailing bytes",
@@ -2826,6 +2852,7 @@ impl WorldSim {
             )));
         }
         Ok(LuaSection {
+            progress,
             present,
             module,
             event_budget,
@@ -2925,6 +2952,7 @@ impl WorldSim {
                 && *id != SECTION_LOGIC
                 && *id != shots::SECTION_SHOTS
                 && *id != SECTION_SCRIPT
+                && *id != SECTION_FACTS
                 && *id != SECTION_PROFILE
                 && *id != SECTION_SCHEDULE
             {
@@ -2987,7 +3015,13 @@ impl WorldSim {
             Some(data) => Some(self.decode_logic_section(data).map_err(snap_err)?),
             None => None,
         };
-        let decoded = DecodedSnapshot {
+        let facts = match parsed.section(SECTION_FACTS) {
+            None => Vec::new(),
+            Some(data) if lua.present => fact_snapshot::decode(data, &sim, &self.logic).map_err(snap_err)?,
+            Some(_) => return Err("Facts section without Lua".into()),
+        };
+        let mut decoded = DecodedSnapshot {
+            facts,
             sim,
             counters,
             times,
@@ -3033,7 +3067,7 @@ impl WorldSim {
             agent.entity = spawn_npc(&mut self.world, agent.id, character, pos);
             agent.character = character;
         }
-        self.apply_decoded(&decoded, prepared);
+        self.apply_decoded(&mut decoded, prepared);
         Ok(())
     }
 
@@ -3629,7 +3663,10 @@ impl WorldSim {
                 .config_lua_root
                 .clone()
                 .unwrap_or_else(|| self.config_root.clone());
-            let fresh = LuaBridge::open(&root, &module, event_budget, tick_interval, self.hz)
+            let fresh = LuaBridge::open_restored(
+                &root, &module, event_budget, tick_interval, self.hz,
+                d.lua.progress.as_deref(), parsed.section(SECTION_SCRIPT),
+            )
                 .map_err(|e| format!("cannot reopen Lua module '{module}': {e}"))?;
             if let Some(data) = parsed.section(SECTION_SCRIPT) {
                 fresh
@@ -3692,7 +3729,7 @@ impl WorldSim {
     /// bullet ring and RNG intact.
     fn apply_decoded(
         &mut self,
-        d: &DecodedSnapshot,
+        d: &mut DecodedSnapshot,
         prepared: PreparedSnapshot,
     ) {
         let PreparedSnapshot {
@@ -3960,7 +3997,8 @@ impl WorldSim {
         self.goal_events.clear();
         self.alife_online.clear();
         self.alife_members_scratch.clear();
-        self.scheme_events.clear();
+        self.facts = std::mem::take(&mut d.facts);
+        self.fact_epoch = self.fact_epoch.saturating_add(1);
         self.lua_rules.clear();
         self.lua_selector_names.clear();
         self.lua_selector_cache.clear();
@@ -4659,6 +4697,75 @@ return mod
         let ids: Vec<u32> = parsed.sections().iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 10, 11]);
         // 8 fixed fields in the Sim prefix; header is 40+4+4+4 bytes = 52 + strings.
+    }
+
+    #[test]
+    fn progress_actor_and_dialogs_survive_cold_warm_and_legacy_loads() {
+        if !level_available() { return; }
+        let root = std::env::temp_dir().join(format!("gwe-sim-progress-{}", std::process::id()));
+        let module = root.join("gamedata/scripts/progress");
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::write(module.join("main.lua"), r#"
+            local mod = {}
+            function mod.on_load()
+                observed = db.actor.health
+                db.actor.radiation = 0
+                gwe.actor.set_hp(100)
+                gwe.actor.set_money(0)
+                db.actor:disable_info_portion("paid")
+            end
+            return mod
+        "#).unwrap();
+        let cfg = SimConfig {
+            lua_module: Some("progress".to_owned()),
+            lua_root: Some(root.to_string_lossy().replace('\\', "/")),
+            ..determinism_config(16, 8)
+        };
+        let mut world = WorldSim::new(&cfg).unwrap();
+        world.lua().unwrap().eval(r#"
+            db.actor.health = -0.5
+            db.actor.power = -0.25
+            db.actor.radiation = 0.3
+            db.actor:give_info_portion("paid")
+            gwe.actor.set_money(50)
+            gwe.inventory.add("bread", 1)
+        "#).unwrap();
+        for _ in 0..120 { world.tick(); }
+        let bytes = world.save_snapshot().unwrap();
+        let mut cold = WorldSim::from_snapshot(&cfg, &bytes).unwrap();
+        world.lua().unwrap().eval("db.actor.health = -0.2; db.actor.radiation = 1").unwrap();
+        world.load_snapshot(&bytes).unwrap();
+        for sim in [&mut world, &mut cold] {
+            for ticks in [0, 1, 599] {
+                for _ in 0..ticks { sim.tick(); }
+                sim.lua().unwrap().eval(r#"
+                    assert(observed == 0.5 and db.actor.health == 0.5 and db.actor.power == 0.75)
+                    assert(db.actor.radiation == 0.3 and db.actor:has_info("paid"))
+                    assert(gwe.inventory.money() == 50 and gwe.inventory.count("bread") == 1)
+                "#).unwrap();
+            }
+        }
+        let parsed = container::parse_container(&bytes).unwrap();
+        let lua = parsed.section(SECTION_LUA).unwrap();
+        let legacy_len = 1 + 4 + "progress".len() + 3 * 8;
+        let replace_lua = |payload: &[u8]| {
+            let sections: Vec<_> = parsed.sections().iter().map(|(id, data)| {
+                (*id, if *id == SECTION_LUA { payload } else { *data })
+            }).collect();
+            container::encode_container(&parsed.header, &sections).unwrap()
+        };
+        let mut malformed = lua.to_vec();
+        // Metadata, progress version, outer size, actor size, then HP.
+        malformed[legacy_len+12..legacy_len+16].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(world.load_snapshot(&replace_lua(&malformed)).is_err());
+        assert_eq!(world.tick, 720);
+        world.lua().unwrap().eval("assert(db.actor:has_info('paid'))").unwrap();
+        world.load_snapshot(&replace_lua(&lua[..legacy_len])).unwrap();
+        world.lua().unwrap().eval(r#"
+            assert(db.actor.health == 0.5 and db.actor.power == 0.75 and db.actor.radiation == 0.3)
+            assert(not db.actor:has_info("paid"))
+        "#).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

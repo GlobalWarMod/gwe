@@ -2219,10 +2219,27 @@ pub struct PlayerSystem {
     /// Jump press latched across render frames that ran zero physics steps
     /// (high FPS): the edge is consumed by the first 60 Hz step that runs.
     pending_jump: bool,
+    auto_move: Option<bool>,
+    standalone_tick: u64,
     /// Plan 66 I3: display-only reconciliation offset added to the rendered
     /// eye position. The physical capsule always holds the reconciled pose;
     /// the residual kept here only smooths the camera transition.
     view_offset: Vec3,
+}
+
+/// Stable for large save ticks as well as a fresh world. Tick one is the
+/// first command. Fractional render frames never advance this tape.
+pub fn synthetic_input(tick: u64, charged: bool) -> PlayerInput {
+    let phase = tick % 360;
+    PlayerInput {
+        forward: 1.0,
+        strafe: if tick % 240 > 120 { 0.5 } else { 0.0 },
+        run: true,
+        sprint: false,
+        jump: tick % 180 == 30,
+        jump_held: if charged { (210..=220).contains(&phase) } else { tick % 180 == 30 },
+        jump_release: charged && matches!(phase, 30 | 221),
+    }
 }
 
 impl PlayerSystem {
@@ -2382,6 +2399,44 @@ impl PlayerSystem {
         Ok(out)
     }
 
+    /// Synthetic acceptance tape, sampled only when a step is actually consumed.
+    pub fn automate(&mut self, charged: Option<bool>) {
+        self.auto_move = charged;
+    }
+
+    pub(crate) fn sampled_input(&self, tick: u64, input: PlayerInput) -> PlayerInput {
+        self.auto_move.map_or(input, |charged| synthetic_input(tick, charged))
+    }
+
+    /// Local 60 Hz simulation: consume the common schedule once, including
+    /// paused and zero-step frames. Prediction keeps its independent clock.
+    pub fn prepare_world_frame(
+        &mut self,
+        plan: &gwe_core::fixed_clock::FrameSchedule,
+        press: bool,
+    ) {
+        self.clock.follow(plan);
+        if plan.held {
+            self.pending_jump = false;
+            self.controller.reset_jump_hold();
+        } else {
+            self.pending_jump |= press;
+            self.alpha = self.clock.alpha();
+        }
+    }
+
+    /// Move the shared capsule immediately before the matching world tick.
+    /// The world alone advances shared physics.
+    pub fn step_world_input(
+        &mut self,
+        mut input: PlayerInput,
+        physics: &mut RapierPhysicsWorld,
+    ) -> Result<(), String> {
+        input.jump |= std::mem::take(&mut self.pending_jump);
+        self.apply_once(&input, crate::player_clock::FIXED_DT, Some(physics), true)?;
+        Ok(())
+    }
+
     /// Windowed frame: feeds `frame_dt` real seconds into the fixed-step clock
     /// and runs one `1/60 s` physics step per due step (at most
     /// [`crate::player_clock::MAX_STEPS_PER_FRAME`]; surplus time of a hitch is
@@ -2413,6 +2468,7 @@ impl PlayerSystem {
         }
         let steps = self.clock.advance(frame_dt, paused);
         for i in 0..steps {
+            self.standalone_tick = self.standalone_tick.saturating_add(1);
             let mut step_input = *input;
             // Edges belong to the frame: only the first fixed step consumes
             // the press and release fronts; `jump_held` stays for every step
@@ -2422,6 +2478,7 @@ impl PlayerSystem {
             if i == 0 {
                 self.pending_jump = false;
             }
+            let step_input = self.sampled_input(self.standalone_tick, step_input);
             self.apply_once(
                 &step_input,
                 crate::player_clock::FIXED_DT,
@@ -2840,6 +2897,8 @@ fn create_player_system(
         clock: FixedClock::new(),
         alpha: 1.0,
         pending_jump: false,
+        auto_move: None,
+        standalone_tick: 0,
         view_offset: Vec3::ZERO,
     })
 }
@@ -5534,6 +5593,8 @@ jump_speed = 1\n";
                 clock: FixedClock::new(),
                 alpha: 1.0,
                 pending_jump: false,
+        auto_move: None,
+        standalone_tick: 0,
                 view_offset: Vec3::ZERO,
             };
             sys.controller.player.yaw = yaw;

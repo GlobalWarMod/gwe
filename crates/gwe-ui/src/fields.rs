@@ -91,6 +91,12 @@ impl EditBoxData {
     /// Maximum length in characters (`0` = unlimited).
     pub fn max_chars(mut self, n: usize) -> Self {
         self.max_chars = n;
+        if n != 0 {
+            if let Some((at, _)) = self.text.char_indices().nth(n) {
+                self.text.truncate(at);
+                self.cursor = self.clamped_cursor();
+            }
+        }
         self
     }
 
@@ -149,17 +155,16 @@ impl EditBoxData {
     /// Replace the text programmatically: truncated to `max_chars`, caret
     /// kept inside the new text. Returns `true` when the text changed.
     pub fn set_text(&mut self, text: &str) -> bool {
-        let mut new_text = text.to_string();
-        if self.max_chars > 0 {
-            if let Some((byte, _)) = new_text.char_indices().nth(self.max_chars) {
-                new_text.truncate(byte);
-            }
-        }
+        let new_text = if self.max_chars > 0 {
+            text.char_indices().nth(self.max_chars).map_or(text, |(at, _)| &text[..at])
+        } else {
+            text
+        };
         if new_text == self.text {
             self.cursor = self.clamped_cursor();
             return false;
         }
-        self.text = new_text;
+        self.text = new_text.to_owned();
         self.cursor = self.clamped_cursor();
         true
     }
@@ -182,11 +187,19 @@ impl EditBoxData {
     /// [`EditBoxData::accepts`] and `max_chars`. Returns `true` when anything
     /// was inserted.
     pub fn insert_str(&mut self, text: &str) -> bool {
-        let mut inserted = false;
-        for ch in text.chars() {
-            inserted |= self.insert_char(ch);
+        let remaining = if self.max_chars == 0 {
+            usize::MAX
+        } else {
+            self.max_chars.saturating_sub(self.char_count())
+        };
+        let filtered: String = text.chars().filter(|&ch| self.accepts(ch)).take(remaining).collect();
+        if filtered.is_empty() {
+            return false;
         }
-        inserted
+        let at = self.clamped_cursor();
+        self.text.insert_str(at, &filtered);
+        self.cursor = at + filtered.len();
+        true
     }
 
     /// Delete the character before the caret.

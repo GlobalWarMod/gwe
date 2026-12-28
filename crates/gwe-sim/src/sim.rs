@@ -372,8 +372,23 @@ const SCHEME_EVAL_STRIDE: usize = 8;
 const LUA_SELECTOR_TTL_TICKS: u64 = 32;
 /// Maximum Lua selector evaluations per tick (zero when no selector is registered).
 const LUA_SELECTOR_EVAL_BUDGET: usize = 64;
-/// Maximum `scheme_switched` Lua events emitted per tick.
-const SCHEME_EVENT_BUDGET: usize = 16;
+// One accepted logic-command batch plus at most one automatic switch per slot.
+// Reserve one death per live slot separately from inter-tick network damage.
+const MAX_EXTERNAL_FACTS: usize = 8192;
+
+#[derive(Clone, Copy, Debug)]
+enum FactKind {
+    Death { killer: Option<(u32, u32)> },
+    Scheme { section: u32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WorldFact {
+    slot: u32,
+    generation: u32,
+    kind: FactKind,
+}
+
 /// Ticks between logic snapshot publications to Lua (`gwe.logic.*`).
 const LOGIC_PUBLISH_STRIDE: u64 = 8;
 /// Maximum patrol waypoint distance (m) of the `patrol` scheme picker.
@@ -1755,9 +1770,9 @@ pub struct WorldSim {
     logic: LogicDb,
     /// Per-agent scheme runtime (index == agent index).
     scheme_rt: Vec<SchemeRuntime>,
-    /// Scheme switches of the current tick for Lua `scheme_switched`
-    /// (`(agent index, scheme name, section id)`), drained by `run_lua_step`.
-    scheme_events: Vec<(u64, &'static str, u32)>,
+    /// One FIFO per world. Its index is the sequence within the next delivery tick.
+    facts: Vec<WorldFact>,
+    fact_epoch: u64,
     /// Lua switch rules synced from `LuaApi::logic` (`from section`, selector index, `to`).
     lua_rules: Vec<(u32, usize, u32)>,
     /// Lua selector names referenced by `lua_rules`.
@@ -2398,7 +2413,8 @@ impl WorldSim {
             shots: shots::ShotManager::new(config.hz),
             logic,
             scheme_rt,
-            scheme_events: Vec::new(),
+            facts: Vec::new(),
+            fact_epoch: 1,
             lua_rules: Vec::new(),
             lua_selector_names: Vec::new(),
             lua_rules_version: 0,
@@ -2841,7 +2857,7 @@ impl WorldSim {
     fn retire_script_agent(&mut self, index: usize) {
         let id = index as u64;
         self.goal_events.retain(|(entity, _)| *entity != id);
-        self.scheme_events.retain(|(entity, _, _)| *entity != id);
+        // Historical facts keep their original generation until delivery.
         if let Some(lua) = self.lua.as_mut() {
             lua.retire_agent(index as u32);
             self.logic_published_tick = u64::MAX;
@@ -3315,7 +3331,7 @@ impl WorldSim {
         // here, before the combat/logic phases queue named events, and never
         // inside `run_lua_step`.
         if let Some(lua) = self.lua.as_mut() {
-            lua.reset_event_budget();
+            lua.start_world_tick(tick);
         }
 
         // a) sensors ---------------------------------------------------------------------
@@ -5790,22 +5806,42 @@ impl WorldSim {
                     .unwrap_or([0.0; 3]);
                 lua.queue_goal_reached(entity, goal, pos);
             }
-            // Scheme switches of this tick go through the same named-event
-            // batch as the combat events: they are charged to the shared
-            // per-tick budget and counted in `named_events` / `named_by_kind`.
-            for &(entity, scheme, section) in &self.scheme_events {
-                let name = self
-                    .logic
-                    .section(section)
-                    .map(|def| def.name.clone())
-                    .unwrap_or_default();
-                lua.queue_named(SimNamedEvent::SchemeSwitched {
-                    entity: entity.min(u64::from(u32::MAX)) as u32,
-                    scheme,
-                    section: name,
+            // One generation-checked delivery per committed transition. The
+            // command phase below can only append facts for the following tick.
+            for (seq, fact) in self.facts.drain(..).enumerate() {
+                let current = |slot: u32, generation: u32| {
+                    let a = &self.agents[slot as usize];
+                    !a.removed && a.generation == generation
+                };
+                let live = current(fact.slot, fact.generation);
+                let mut source = None;
+                let event = match fact.kind {
+                    FactKind::Death { killer } => {
+                        source = killer;
+                        SimNamedEvent::Death {
+                            entity: fact.slot,
+                            killer: killer.filter(|&(id, g)| current(id, g))
+                                .map_or(u32::MAX, |(id, _)| id),
+                        }
+                    }
+                    FactKind::Scheme { section } => {
+                        if !live {
+                            lua.scheme_events_dropped += 1;
+                            continue;
+                        }
+                        let def = self.logic.section(section).expect("validated scheme fact");
+                        SimNamedEvent::SchemeSwitched {
+                            entity: fact.slot,
+                            scheme: def.scheme.name(),
+                            section: def.name.clone(),
+                        }
+                    }
+                };
+                lua.queue_fact(event, crate::lua_bridge::FactStamp {
+                    epoch: self.fact_epoch, tick: tick.saturating_add(1),
+                    seq: seq as u32, generation: fact.generation, live, source,
                 });
             }
-            self.scheme_events.clear();
             lua.flush_scoped()
         };
         // Scheme/selector layer: apply commands queued by `gwe.logic.*`. The
@@ -7215,7 +7251,6 @@ impl WorldSim {
         } else {
             LUA_SELECTOR_EVAL_BUDGET
         };
-        let mut events = std::mem::take(&mut self.scheme_events);
         let mut i = offset;
         while i < n {
             if self.agents[i].removed || !self.agents[i].combat.alive {
@@ -7289,20 +7324,12 @@ impl WorldSim {
                     if self.scheme_rt[i].switch_to(scheme, next, tick, [pos.x, pos.y, pos.z]) {
                         counters.scheme_switches += 1;
                         self.invalidate_agent_selector_cache(i);
-                        if let Some(lua) = self.lua.as_mut() {
-                            if events.len() < SCHEME_EVENT_BUDGET {
-                                events.push((i as u64, scheme.name(), next));
-                            } else {
-                                // Plan 80 S3: the overflow used to vanish silently.
-                                lua.scheme_events_dropped += 1;
-                            }
-                        }
+                        self.record_scheme(i, next);
                     }
                 }
             }
             i += SCHEME_EVAL_STRIDE;
         }
-        self.scheme_events = events;
     }
 
     /// Syncs the Lua switch rules / selector names from `LuaApi::logic` when the
@@ -7567,32 +7594,32 @@ impl WorldSim {
             } else {
                 CVEC_ZERO
             };
+            // The producer normally caps the batch at 4096. Refuse before
+            // mutation even if a future producer bypasses that bound.
+            if self.facts.len() >= MAX_EXTERNAL_FACTS {
+                if let Some(lua) = self.lua.as_mut() {
+                    lua.scheme_events_dropped += 1;
+                    lua.commands_rejected += 1;
+                }
+                continue;
+            }
             if self.scheme_rt[idx].switch_to(family, section_id, tick, [pos.x, pos.y, pos.z]) {
                 self.counters.scheme_switches += 1;
                 self.invalidate_agent_selector_cache(idx);
-                self.push_scheme_event(entity, family, section_id);
+                self.record_scheme(idx, section_id);
             }
         }
     }
 
     /// Records a `scheme_switched` event of this tick (`(entity, scheme name,
-    /// section id)`), bounded to [`SCHEME_EVENT_BUDGET`] events per tick.
-    /// `run_lua_step` forwards the buffered events through
-    /// [`LuaBridge::queue_named`] (+ [`SimNamedEvent::SchemeSwitched`]) so they
-    /// share the per-tick event budget and the named-event counters with the
-    /// combat events.
-    ///
-    /// Plan 80 S3: the events over the cap are dropped (behaviour unchanged)
-    /// and counted in [`LuaBridge::scheme_events_dropped`] instead of vanishing
-    /// silently.
-    fn push_scheme_event(&mut self, entity: u64, scheme: Scheme, section: u32) {
-        let Some(lua) = self.lua.as_mut() else {
-            return;
-        };
-        if self.scheme_events.len() < SCHEME_EVENT_BUDGET {
-            self.scheme_events.push((entity, scheme.name(), section));
-        } else {
-            lua.scheme_events_dropped += 1;
+    /// section id). One selector per slot and one bounded command batch per tick.
+    fn record_scheme(&mut self, slot: usize, section: u32) {
+        if self.lua.is_some() {
+            self.facts.push(WorldFact {
+                slot: slot as u32,
+                generation: self.agents[slot].generation,
+                kind: FactKind::Scheme { section },
+            });
         }
     }
 

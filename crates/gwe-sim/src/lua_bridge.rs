@@ -33,27 +33,12 @@
 //!
 //! Current mapping (80A, behaviour unchanged):
 //!
-//! * `pending_named` ([`SimNamedEvent`]) — one shared per-tick quota
-//!   (`--lua-events`). `death` is a **mandatory fact** (S1: before the first
-//!   tick `budget_left == 0`, the transition is dropped and only
-//!   [`LuaBridge::named_throttled`] counts it). `hit`, `actor_damaged`,
-//!   `hear`, `squad_alert` are history/frame effects; `trade_started` is
-//!   reserved.
-//! * `scheme_switched` ([`SimNamedEvent::SchemeSwitched`], fed from
-//!   `WorldSim::scheme_events`) — transition history, capped per tick by
-//!   `SCHEME_EVENT_BUDGET` in [`crate::sim`]; the overflow used to vanish
-//!   silently and is now counted in [`LuaBridge::scheme_events_dropped`] (S3).
-//!   The payload addresses the agent slot, not an identity (S2), and the
-//!   pending tail is not restored from a snapshot (S2).
-//! * `pending_events` (`sim_tick`, `goal_reached`) and `pending_timers`
-//!   (`timer`) — `sim_tick` is a frame heartbeat, yet it may take the whole
-//!   quota (with `--lua-events 1` nothing else fits, S3); timers are
-//!   **service** triggers. All of them share `budget_left`, so earlier kinds
-//!   starve the later ones (S3).
-//! * `timers` (host timer table) — **service**: a repeating timer recharges
-//!   from the tick it was actually executed at, a one-shot is removed from the
-//!   middle of the vector (S3). The table is not serialised: the VM is
-//!   reopened fresh on load.
+//! * Death and scheme facts use a separate bounded FIFO in WorldSim.
+//!   The outstanding tail is saved by name and generation. Only ephemeral
+//!   notifications compete for the regular named-event budget.
+//! * Timers are service callbacks ordered by deadline then creation sequence.
+//!   A late repeat fires once and resumes at its original phase. The VM is
+//!   reopened on restore, so timer callbacks do not survive a world switch.
 //! * `log` (the `log` command) — frame-effect diagnostics, silently
 //!   rate-limited by `LOG_PER_TICK` / `LOG_TOTAL`.
 
@@ -77,6 +62,7 @@ const LOG_TOTAL: u64 = 20;
 struct HostTimer {
     owner: Option<std::sync::Weak<()>>,
     name: String,
+    created: u64,
     fire_tick: u64,
     interval: u64,
     repeat: bool,
@@ -278,7 +264,22 @@ impl SimNamedEvent {
 /// Appends `gwe.events._dispatch("name", { field = value, ... })` for `event`
 /// as a Lua expression (`Str` values are quoted and escaped, non-finite
 /// numbers become `0`).
+#[cfg(test)]
 fn push_lua_dispatch(out: &mut String, event: &SimNamedEvent) {
+    append_dispatch(out, event, None);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FactStamp {
+    pub epoch: u64,
+    pub tick: u64,
+    pub seq: u32,
+    pub generation: u32,
+    pub live: bool,
+    pub source: Option<(u32, u32)>,
+}
+
+fn append_dispatch(out: &mut String, event: &SimNamedEvent, stamp: Option<FactStamp>) {
     use std::fmt::Write;
     let _ = write!(out, "gwe.events._dispatch(\"{}\", {{", event.name());
     for (i, (key, value)) in event.fields().iter().enumerate() {
@@ -286,6 +287,13 @@ fn push_lua_dispatch(out: &mut String, event: &SimNamedEvent) {
             out.push(',');
         }
         let _ = write!(out, "{key}=");
+        if let Some(meta) = stamp {
+            if *key == "entity" && !meta.live || *key == "killer" &&
+                matches!(event, SimNamedEvent::Death { killer: u32::MAX, .. }) {
+                out.push_str("nil");
+                continue;
+            }
+        }
         match value {
             EventValue::Num(n) => {
                 if n.is_finite() {
@@ -308,6 +316,19 @@ fn push_lua_dispatch(out: &mut String, event: &SimNamedEvent) {
                 out.push('"');
             }
         }
+    }
+    if let Some(meta) = stamp {
+        let entity = match event {
+            SimNamedEvent::Death { entity, .. } | SimNamedEvent::SchemeSwitched { entity, .. } => entity,
+            _ => unreachable!("only world transitions have a fact stamp"),
+        };
+        let source = if let Some((id, generation)) = meta.source {
+            let _ = write!(out, ",source_id={id},source_generation={generation}");
+            "npc"
+        } else if matches!(event, SimNamedEvent::Death { .. }) { "unknown" } else { "logic" };
+        let _ = write!(out, ",epoch={},tick={},sequence={},entity_id={},generation={},source='{source}',event_id='{}:{}:{}:{}:{}'",
+            meta.epoch, meta.tick, meta.seq, entity, meta.generation,
+            meta.epoch, meta.tick, entity, meta.generation, meta.seq);
     }
     out.push_str("})");
 }
@@ -420,6 +441,7 @@ pub struct LuaBridge {
     current_tick: u64,
     /// Remaining event budget of the current tick.
     budget_left: usize,
+    timer_reserve: usize,
     /// Events queued in the current tick.
     events_this_tick: usize,
     /// Typed events (`sim_tick`, `goal_reached`) of the current tick.
@@ -475,7 +497,7 @@ pub struct LuaBridge {
     /// Emit/dispatch errors.
     pub errors: u64,
     /// Named gameplay events queued for the current tick (reused buffer).
-    pending_named: Vec<SimNamedEvent>,
+    pending_named: Vec<(SimNamedEvent, Option<FactStamp>)>,
     /// Named events queued within the per-tick budget (cumulative).
     pub named_events: u64,
     /// Named-event handlers invoked (`sum` of the handler counts reported by
@@ -502,6 +524,37 @@ pub struct LuaBridge {
 }
 
 impl LuaBridge {
+    pub(crate) fn encode_progress(&self) -> Result<Vec<u8>, String> {
+        let mut out = gwe_save::Writer::new();
+        let mut part = gwe_save::Writer::new();
+        self.api.actor().encode_state(&mut part);
+        out.bytes(part.as_slice());
+        part.clear();
+        self.api.inventory().encode_state(&mut part)?;
+        out.bytes(part.as_slice());
+        part.clear();
+        self.api.dialogs().encode_state(&mut part);
+        out.bytes(part.as_slice());
+        Ok(out.into_vec())
+    }
+
+    fn restore_progress(api: &LuaApi, bytes: &[u8]) -> Result<(), String> {
+        let mut data = gwe_save::Reader::new(bytes);
+        for kind in ["Actor", "Inventory", "Dialogs"] {
+            let part = data.bytes().map_err(|e| format!("Lua {kind}: {e}"))?;
+            let mut reader = gwe_save::Reader::new(part);
+            match kind {
+                "Actor" if part.len() <= 24 => return Err("Lua Actor: missing v2 conditions".into()),
+                "Actor" => api.actor().decode_state(&mut reader)?,
+                "Inventory" => api.inventory().decode_state(&mut reader)?,
+                _ => api.dialogs().decode_version(&mut reader, Some(2))?,
+            }
+            if !reader.is_empty() { return Err(format!("Lua {kind}: trailing bytes")); }
+        }
+        if !data.is_empty() { return Err("Lua progress: trailing bytes".into()); }
+        Ok(())
+    }
+
     /// Opens the Lua API on `root` and loads `module` from
     /// `scripts/<module>/main.lua`.
     pub fn open(
@@ -510,6 +563,20 @@ impl LuaBridge {
         event_budget: usize,
         tick_interval: u64,
         hz: u32,
+    ) -> Result<Self, String> {
+        Self::open_restored(root, module, event_budget, tick_interval, hz, None, None)
+    }
+
+    /// The module runs in a private VM. Its initialization can inspect the
+    /// loaded progress, but startup defaults must not overwrite earned rewards.
+    pub(crate) fn open_restored(
+        root: &str,
+        module: &str,
+        event_budget: usize,
+        tick_interval: u64,
+        hz: u32,
+        progress: Option<&[u8]>,
+        legacy_store: Option<&[u8]>,
     ) -> Result<Self, String> {
         let script_store = SharedScriptStore::new();
         let config = LuaApiConfig::new()
@@ -524,9 +591,27 @@ impl LuaBridge {
             .map_err(|e| format!("lua api root '{root}': {e}"))?;
         api.eval(ALIFE_PRELUDE)
             .map_err(|e| format!("lua alife prelude: {e}"))?;
+        let restore = || -> Result<(), String> {
+            if let Some(data) = progress {
+                Self::restore_progress(&api, data)?;
+            } else if let Some(data) = legacy_store {
+                let legacy = SharedScriptStore::new();
+                legacy.restore(data)?;
+                let fields = ["health", "power", "radiation", "bleeding", "satiety", "psy_health"];
+                let values = fields.map(|key| match legacy.get_field(0, key) {
+                    Some(gwe_lua_api::ScriptScalar::Float(value)) => Some(value),
+                    Some(gwe_lua_api::ScriptScalar::Int(value)) => Some(value as f64),
+                    _ => None,
+                });
+                api.actor().migrate_conditions(values)?;
+            }
+            Ok(())
+        };
+        restore()?;
         let vfs_path = format!("scripts/{module}/main.lua");
         api.load_module_vfs(module, &vfs_path)
             .map_err(|e| format!("lua module '{module}' ({vfs_path}): {e}"))?;
+        restore()?;
         let command_budget = event_budget.max(1);
         Ok(Self {
             api,
@@ -538,6 +623,7 @@ impl LuaBridge {
             hz: hz.max(1),
             current_tick: 0,
             budget_left: 0,
+            timer_reserve: 0,
             events_this_tick: 0,
             pending_events: Vec::new(),
             pending_timers: Vec::new(),
@@ -579,8 +665,27 @@ impl LuaBridge {
     /// of [`crate::sim::WorldSim::tick`] — before the combat/logic phases queue
     /// named events — so every event of the tick (typed, named and
     /// `scheme_switched`) is charged to the same `--lua-events` budget.
+    pub(crate) fn start_world_tick(&mut self, tick: u64) {
+        self.reset_event_budget();
+        self.reserve_timers(tick);
+    }
+
+    fn reserve_timers(&mut self, tick: u64) {
+        if self.timers.is_empty() || self.timer_reserve != 0 || self.budget_left == 0 {
+            return;
+        }
+        // At budget one alternate with normal notifications, including sim_tick.
+        let quota = if self.event_budget == 1 { (tick & 1) as usize }
+            else { self.event_budget.div_ceil(4) };
+        let due = self.timers.iter().filter(|t| t.fire_tick <= tick &&
+            t.owner.as_ref().is_none_or(|o| o.strong_count() > 0));
+        self.timer_reserve = due.take(quota.min(self.budget_left)).count();
+        self.budget_left -= self.timer_reserve;
+    }
+
     pub fn reset_event_budget(&mut self) {
         self.budget_left = self.event_budget;
+        self.timer_reserve = 0;
         self.events_this_tick = 0;
     }
 
@@ -589,6 +694,7 @@ impl LuaBridge {
     /// is *not* reset here (see [`Self::reset_event_budget`]); `sim_tick`
     /// consumes one unit of the remaining budget.
     pub fn begin_tick(&mut self, tick: u64) {
+        self.reserve_timers(tick);
         self.api.set_tick(tick);
         self.current_tick = tick;
         self.pending_events.clear();
@@ -606,34 +712,31 @@ impl LuaBridge {
     /// (within the remaining event budget; due timers that do not fit are
     /// retried on the next tick).
     pub fn queue_timers(&mut self, tick: u64) {
-        self.timers.retain(|t| t.owner.as_ref().is_none_or(|o| o.strong_count() > 0));
-        let mut i = 0usize;
-        while i < self.timers.len() {
-            if self.timers[i].fire_tick > tick {
-                i += 1;
-                continue;
+        self.budget_left += std::mem::take(&mut self.timer_reserve);
+        if self.timers.is_empty() {
+            return;
+        }
+        self.timers.sort_unstable_by_key(|t| (t.fire_tick, t.created));
+        self.timers.retain_mut(|timer| {
+            if timer.owner.as_ref().is_some_and(|o| o.strong_count() == 0) {
+                return false;
             }
-            if self.budget_left == 0 {
-                break;
+            if timer.fire_tick > tick || self.budget_left == 0 {
+                return true;
             }
-            let name = self.timers[i].name.clone();
-            let interval = self.timers[i].interval.max(1);
-            let repeat = self.timers[i].repeat;
-            self.pending_timers.push((name, self.timers[i].owner.clone()));
+            self.pending_timers.push((timer.name.clone(), timer.owner.clone()));
             self.budget_left -= 1;
             self.events_this_tick += 1;
             self.timer_events += 1;
-            if repeat {
-                self.timers[i].fire_tick = tick.saturating_add(interval);
-                i += 1;
-            } else {
-                self.timers.remove(i);
+            if timer.repeat {
+                let interval = timer.interval.max(1);
+                let until_next = interval - (tick - timer.fire_tick) % interval;
+                timer.fire_tick = tick.saturating_add(until_next);
             }
-        }
+            timer.repeat
+        });
     }
 
-    /// Queues a `goal_reached` event when the per-tick budget allows it
-    /// (excess events are dropped and counted in [`Self::events_throttled`]).
     pub fn queue_goal_reached(&mut self, entity: u64, goal: &str, pos: [f32; 3]) {
         self.goal_events += 1;
         if self.budget_left == 0 {
@@ -687,6 +790,7 @@ impl LuaBridge {
         self.timers.push(HostTimer {
             owner,
             name: name.to_owned(),
+            created: self.timers_armed,
             fire_tick: tick.saturating_add(delay_ticks),
             interval: delay_ticks,
             repeat,
@@ -714,7 +818,13 @@ impl LuaBridge {
         self.named_events += 1;
         let kind = event.kind_index();
         self.named_by_kind[kind] += 1;
-        self.pending_named.push(event);
+        self.pending_named.push((event, None));
+    }
+
+    pub(crate) fn queue_fact(&mut self, event: SimNamedEvent, meta: FactStamp) {
+        self.named_events += 1;
+        self.named_by_kind[event.kind_index()] += 1;
+        self.pending_named.push((event, Some(meta)));
     }
 
     /// Publishes the offline ALife snapshot to Lua (`gwe.alife.squads()`,
@@ -797,17 +907,22 @@ impl LuaBridge {
             // number of handler calls (one VM roundtrip per tick, not per
             // event — keeps the tick budget flat when combat is dense).
             let events = std::mem::take(&mut self.pending_named);
-            let mut source = String::with_capacity(32 + events.len() * 72);
-            source.push_str("local __n = 0\n");
-            for event in &events {
-                source.push_str("__n = __n + ");
-                push_lua_dispatch(&mut source, event);
-                source.push('\n');
-            }
-            source.push_str("return __n\n");
-            match self.api.eval(&source) {
-                Ok(value) => self.named_delivered += value.as_i64().unwrap_or(0).max(0) as u64,
-                Err(_) => self.errors += 1,
+            // Bound bytecode size even if a large battle generates thousands
+            // of mandatory facts. Handlers enqueue commands for one later drain.
+            let mut source = String::with_capacity(32 + events.len().min(128) * 128);
+            for chunk in events.chunks(128) {
+                source.clear();
+                source.push_str("local __n = 0\n");
+                for (event, stamp) in chunk {
+                    source.push_str("__n = __n + ");
+                    append_dispatch(&mut source, event, *stamp);
+                    source.push('\n');
+                }
+                source.push_str("return __n\n");
+                match self.api.eval(&source) {
+                    Ok(value) => self.named_delivered += value.as_i64().unwrap_or(0).max(0) as u64,
+                    Err(_) => self.errors += 1,
+                }
             }
             self.pending_named = events;
             self.pending_named.clear();
@@ -913,7 +1028,7 @@ impl LuaBridge {
         let rejected = self.api.retire_entity(id) as u64;
         self.commands_rejected += rejected;
         self.commands_total += rejected;
-        self.pending_named.retain(|event| match *event {
+        self.pending_named.retain(|(event, _)| match *event {
             Hit { attacker, victim, .. } => attacker != slot && victim != slot,
             ActorDamaged { entity, attacker, .. } => entity != slot && attacker != slot,
             Death { entity, killer } => entity != slot && killer != slot,

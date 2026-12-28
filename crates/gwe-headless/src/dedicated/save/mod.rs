@@ -160,9 +160,13 @@ pub struct SaveWriteInfo {
     pub players: usize,
     /// Items saved (taken or not).
     pub items: usize,
+    /// Consistent section capture on the owner thread, milliseconds.
+    pub capture_ms: f64,
+    /// Queue wait before encoder dispatch, milliseconds.
+    pub queue_ms: f64,
     /// Time spent encoding the container (`SaveFile::encode`), milliseconds.
     pub encode_ms: f64,
-    /// Time spent in `SlotManager::save` (encode + atomic write + fsync), milliseconds.
+    /// Time spent verifying, rotating and publishing the file, milliseconds.
     pub write_ms: f64,
 }
 
@@ -183,6 +187,8 @@ pub struct LoadedSave {
     pub unknown_sections: Vec<String>,
     /// `true` for a legacy `GWESNAP\0` world-only load.
     pub legacy: bool,
+    /// Error in the damaged primary when a previous generation was restored.
+    pub recovered_from: Option<String>,
     /// Decoded `Meta` payload (`None` for a legacy snapshot).
     pub meta: Option<DedicatedMeta>,
     /// `WorldSim` tick after the world was restored.
@@ -300,13 +306,29 @@ pub fn load_save(
     expect: &SaveExpect<'_>,
     sim: &mut WorldSim,
 ) -> Result<LoadedSave, String> {
+    load_generation(root, raw, expect, sim, None)
+}
+
+fn load_generation(
+    root: &str,
+    raw: &str,
+    expect: &SaveExpect<'_>,
+    sim: &mut WorldSim,
+    recovery: Option<(gwe_save::slot::PreviousGeneration, String)>,
+) -> Result<LoadedSave, String> {
     let read_started = Instant::now();
+    let mut recovered_from = None;
     let slot_name = if validate_slot_name(raw).is_ok() {
         Some(raw.to_owned())
     } else {
         None
     };
     let (slot, path, bytes) = match &slot_name {
+        Some(slot) if recovery.is_some() => {
+            let (previous, reason) = recovery.expect("guard checked");
+            recovered_from = Some(reason);
+            (slot.clone(), previous.path, previous.bytes)
+        }
         Some(slot) => {
             let manager = SlotManager::for_appdata_kind(root, gwe_save::slot::SlotKind::Server);
             let path = manager
@@ -328,7 +350,7 @@ pub fn load_save(
             } else {
                 std::path::Path::new(root).join(path)
             };
-            let bytes = std::fs::read(&path)
+            let bytes = gwe_save::slot::read_snapshot_file(&path)
                 .map_err(|e| format!("cannot read save '{raw}' ('{}'): {e}", path.display()))?;
             (raw.to_owned(), path, bytes)
         }
@@ -355,6 +377,7 @@ pub fn load_save(
             unknown: Vec::new(),
             unknown_sections: Vec::new(),
             legacy: true,
+            recovered_from: None,
             meta: None,
             tick: sim.tick,
             agents: sim.agent_count(),
@@ -368,7 +391,25 @@ pub fn load_save(
     }
     // ---- GWESAVE container ----
     let decode_started = Instant::now();
-    let file = SaveFile::parse(&bytes).map_err(|e| format!("save '{raw}': {e}"))?;
+    let file = match SaveFile::parse(&bytes) {
+        Ok(file) => file,
+        Err(error) if slot_name.is_some() && recovered_from.is_none()
+            && !matches!(error, gwe_save::SaveError::UnsupportedVersion { .. }) => {
+            // Only physical container damage triggers automatic rollback. A
+            // profile mismatch or future required section must fail closed.
+            drop(bytes);
+            let manager = SlotManager::for_appdata_kind(root, gwe_save::slot::SlotKind::Server);
+            let previous = manager.previous_generation(&slot).map_err(|why| {
+                format!("save '{raw}': {error}, no usable previous generation: {why}")
+            })?;
+            let age_ms = unix_ms().saturating_sub(previous.metadata.saved_at_ms);
+            let reason = format!("{error}, previous tick {}, snapshot age {} ms",
+                previous.metadata.tick, age_ms);
+            return load_generation(root, raw, expect, sim, Some((previous, reason.clone())))
+                .map_err(|why| format!("save '{raw}': {reason}, recovery refused: {why}"));
+        }
+        Err(error) => return Err(format!("save '{raw}': {error}")),
+    };
     // Plan 67 Q1: refuse a save of the other kind before the level / fingerprint checks, so
     // a client save is reported as such instead of a misleading fingerprint mismatch.
     match gwe_save::slot::classify_save(&file) {
@@ -503,6 +544,7 @@ pub fn load_save(
         unknown,
         unknown_sections,
         legacy: false,
+        recovered_from,
         meta: Some(meta),
         tick: sim.tick,
         agents: sim.agent_count(),
@@ -534,6 +576,35 @@ pub fn save_save(
     slot_raw: &str,
     unknown: &[Section],
 ) -> Result<SaveWriteInfo, String> {
+    let (file, mut info) = capture_save(settings, level, identity, sim, session, server_ticks, slot_raw, unknown)?;
+    let manager = SlotManager::for_appdata_kind(root, gwe_save::slot::SlotKind::Server);
+    let started = Instant::now();
+    let encoded = manager.encode_for_slot(&info.slot, &file)
+        .map_err(|e| format!("encode save '{}': {e}", info.slot))?;
+    info.encode_ms = started.elapsed().as_secs_f64() * 1e3;
+    let started = Instant::now();
+    let written = manager.write_encoded(&encoded)
+        .map_err(|e| format!("cannot write save slot '{}': {e}", info.slot))?;
+    info.write_ms = started.elapsed().as_secs_f64() * 1e3;
+    info.path = written.path.display().to_string();
+    info.bytes = written.size as usize;
+    Ok(info)
+}
+
+/// Capture only sections while the owner has a coherent, completed tick.
+/// Encoding the envelope, calculating the CRC and all I/O belong to SlotIo.
+pub(super) fn capture_save(
+    settings: &ServerSettings,
+    level: &str,
+    identity: &net_app::LevelIdentity,
+    sim: &WorldSim,
+    session: &NetSession,
+    server_ticks: u64,
+    slot_raw: &str,
+    unknown: &[Section],
+) -> Result<(SaveFile, SaveWriteInfo), String> {
+    let _z = gwe_profiler::zone!("server/save/capture");
+    let started = Instant::now();
     let slot = validate_save_slot(slot_raw)?;
     let fingerprint = save_fingerprint(identity);
     let world = sim.save_snapshot().map_err(|e| format!("world snapshot: {e}"))?;
@@ -617,31 +688,13 @@ pub fn save_save(
             .map_err(|e| format!("unknown section '{}': {e}", section.name))?;
         written_unknown.push(section.name.clone());
     }
-    let encode_started = Instant::now();
-    file.encode().map_err(|e| format!("encode save '{slot}': {e}"))?;
-    let encode_ms = encode_started.elapsed().as_secs_f64() * 1e3;
-    let manager = SlotManager::for_appdata_kind(root, gwe_save::slot::SlotKind::Server);
-    let path = manager
-        .path_for(&slot)
-        .map_err(|e| format!("save slot '{slot}': {e}"))?;
-    let write_started = Instant::now();
-    let info = manager
-        .save(&slot, &file)
-        .map_err(|e| format!("cannot write save slot '{slot}': {e}"))?;
-    let write_ms = write_started.elapsed().as_secs_f64() * 1e3;
-    let sections: Vec<String> = file.sections().iter().map(|s| s.name.clone()).collect();
-    Ok(SaveWriteInfo {
-        slot,
-        path: path.display().to_string(),
-        bytes: info.size as usize,
-        sections,
-        unknown_sections: written_unknown,
-        tick: sim.tick,
-        players: player_count,
-        items: item_count,
-        encode_ms,
-        write_ms,
-    })
+    let sections = file.sections().iter().map(|s| s.name.clone()).collect();
+    Ok((file, SaveWriteInfo {
+        slot, sections, unknown_sections: written_unknown, tick: sim.tick,
+        players: player_count, items: item_count,
+        capture_ms: started.elapsed().as_secs_f64() * 1e3,
+        ..Default::default()
+    }))
 }
 
 /// Compact summary of a loaded save (logged at startup and kept in the summary).
@@ -659,6 +712,8 @@ pub struct LoadedSaveInfo {
     pub unknown_sections: Vec<String>,
     /// `true` for a legacy `GWESNAP\0` world-only load.
     pub legacy: bool,
+    /// Error in the damaged primary when a previous generation was restored.
+    pub recovered_from: Option<String>,
     /// `WorldSim` tick after the world restore.
     pub tick: u64,
     /// Simulated agents after the world restore.
@@ -691,6 +746,7 @@ impl LoadedSave {
             sections: self.sections.clone(),
             unknown_sections: self.unknown_sections.clone(),
             legacy: self.legacy,
+            recovered_from: self.recovered_from.clone(),
             tick: self.tick,
             agents: self.agents,
             players: self.players,

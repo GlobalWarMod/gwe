@@ -63,6 +63,8 @@ struct SlotRead {
     key: Option<String>,
     revision: u64,
     confirmed_source: Option<SlotSource>,
+    recovery: Option<super::meta::PreviousOffer>,
+    failed: Option<String>,
 }
 
 impl SlotRead {
@@ -81,6 +83,16 @@ impl SlotRead {
                 None => manager.load_bytes_source(slot, SlotSource::Legacy),
                 Some(_) => manager.load_bytes(slot),
             }.map_err(|e| format!("load slot '{slot}': {e}"))?;
+            let raw = if let Some(recovery) = &self.recovery {
+                let previous = manager.previous_generation(slot)
+                    .map_err(|e| format!("load slot '{slot}': previous generation changed: {e}"))?;
+                if &super::meta::PreviousOffer::recovery(current, &previous.bytes, &raw) != recovery {
+                    return Err(format!("load slot '{slot}': recovery source changed during validation"));
+                }
+                previous.bytes
+            } else {
+                raw
+            };
             if self.raw != raw {
                 return Err(format!("load slot '{slot}': file changed during validation"));
             }
@@ -114,9 +126,10 @@ fn read_slot_version(
     let manager = store.slot_manager();
     let deadline = Instant::now() + Duration::from_millis(super::LOAD_WAIT_PENDING_MS);
     if source == Some(SlotSource::Legacy) {
+        store.clear_previous_version_offer(slot);
         return manager
             .load_bytes_source(slot, SlotSource::Legacy)
-            .map(|raw| SlotRead { raw, key: None, revision: 0, confirmed_source: None })
+            .map(|raw| SlotRead { raw, key: None, revision: 0, confirmed_source: None, recovery: None, failed: None })
             .map_err(|e| format!("load slot '{slot}': {e}"));
     }
     let key = gwe_save::ResolvedSlot::key_of(slot);
@@ -126,9 +139,13 @@ fn read_slot_version(
         let state = store.slot_revision(&key);
         if state.accepted == 0 {
             // Nothing of this slot went through the writer: read the file as-is.
+            let selected = source.unwrap_or(store.resolve_slot(slot)?.source);
+            if selected != SlotSource::Own {
+                store.clear_previous_version_offer(slot);
+            }
             return manager
-                .load_bytes(slot)
-                .map(|raw| SlotRead { raw, key: Some(key), revision: 0, confirmed_source: None })
+                .load_bytes_source(slot, selected)
+                .map(|raw| SlotRead { raw, key: Some(key), revision: 0, confirmed_source: Some(selected), recovery: None, failed: None })
                 .map_err(|e| format!("load slot '{slot}': {e}"));
         }
         let settle = store.wait_slot_revision(
@@ -141,12 +158,12 @@ fn read_slot_version(
             match store.slot_io_opt().and_then(|io| io.last_file_operation(&key)) {
                 Some(file_op) => file_op,
                 None => {
-                    let source = store.resolve_slot(slot)?.source;
+                    let source = source.unwrap_or(store.resolve_slot(slot)?.source);
                     let raw = manager.load_bytes_source(slot, source)
                         .map_err(|e| format!("load slot '{slot}': {e}"))?;
                     return Ok(SlotRead {
                         raw, key: Some(key), revision: state.accepted,
-                        confirmed_source: Some(source),
+                        confirmed_source: Some(source), recovery: None, failed: None,
                     });
                 }
             }
@@ -162,12 +179,16 @@ fn read_slot_version(
                     ));
                 };
                 let bytes = manager
-                    .load_bytes(slot)
+                    .load_bytes_source(slot, SlotSource::Own)
                     .map_err(|e| format!("load slot '{slot}': {e}"))?;
                 let len = bytes.len() as u64;
-                if len == id.bytes && container_digest(&bytes) == id.digest {
-                    store.clear_previous_version_offer(slot);
-                    return Ok(SlotRead { raw: bytes, key: Some(key), revision: state.accepted, confirmed_source: None });
+                if (len == id.bytes && container_digest(&bytes) == id.digest)
+                    || SaveFile::parse(&bytes).is_err()
+                {
+                    return Ok(SlotRead {
+                        raw: bytes, key: Some(key), revision: state.accepted,
+                        confirmed_source: Some(SlotSource::Own), recovery: None, failed: None,
+                    });
                 }
                 // The file is not the version this command asked for: a newer
                 // save replaced it while loading. Retry against the revision
@@ -187,20 +208,15 @@ fn read_slot_version(
                     .map(|error| error.to_string())
                     .unwrap_or_else(|| "unknown error".to_owned());
                 let resolved = store.resolve_slot(slot)?;
-                let raw = manager.load_bytes_source(&resolved.name, resolved.source).map_err(|e| {
+                let selected = source.unwrap_or(resolved.source);
+                let raw = manager.load_bytes_source(&resolved.name, selected).map_err(|e| {
                     format!("load slot '{slot}': newest save failed ({detail}), no previous version to load: {e}")
                 })?;
-                let version = super::meta::PreviousOffer::new(resolved.source, settle.rev, &raw);
-                if store.confirm_previous(slot, version) {
-                    return Ok(SlotRead {
-                        raw, key: Some(key), revision: state.accepted,
-                        confirmed_source: Some(resolved.source),
-                    });
-                }
-                return Err(format!(
-                    "load slot '{slot}': the newest save (revision {}) failed: {detail}; the previous version of the slot is still on disk and was NOT loaded — repeat the load to take the last successful version",
-                    settle.rev
-                ));
+                return Ok(SlotRead {
+                    raw, key: Some(key), revision: state.accepted,
+                    confirmed_source: Some(selected), recovery: None,
+                    failed: Some(format!("revision {} failed: {detail}", settle.rev)),
+                });
             }
             SlotOutcomeKind::DeleteFailed => {
                 let reason = settle.error.map(|e| e.to_string()).unwrap_or_default();
@@ -476,10 +492,45 @@ fn load_slot_inner(
     let _z = gwe_profiler::zone!("save/load");
     validate_slot_name(slot).map_err(|e| format!("bad slot name '{slot}': {e}"))?;
     let started = Instant::now();
-    let read = read_slot_version(store, slot, source)?;
-    let raw = &read.raw;
-    let file = SaveFile::parse(raw).map_err(|e| format!("load slot '{slot}': {e}"))?;
-    let bytes = raw.len() as u64;
+    let mut read = read_slot_version(store, slot, source)
+        .inspect_err(|_| store.clear_previous_version_offer(slot))?;
+    let file = match SaveFile::parse(&read.raw) {
+        Ok(file) => {
+            if let (Some(detail), Some(source)) = (&read.failed, read.confirmed_source) {
+                let offer = super::meta::PreviousOffer::new(source, read.revision, &read.raw);
+                if !store.confirm_previous(slot, offer) {
+                    return Err(format!(
+                        "load slot '{slot}': the newest save ({detail}), the previous version of the slot is still on disk at tick {} and was NOT loaded — repeat the load to take the last successful version",
+                        file.metadata.tick
+                    ));
+                }
+            }
+            store.clear_previous_version_offer(slot);
+            file
+        }
+        Err(error) if read.confirmed_source == Some(SlotSource::Own)
+            && !matches!(error, gwe_save::SaveError::UnsupportedVersion { .. }) => {
+            let previous = store.slot_manager().previous_generation(slot).map_err(|why| {
+                store.clear_previous_version_offer(slot);
+                format!("load slot '{slot}': {error}, no usable previous generation: {why}")
+            })?;
+            let offer = super::meta::PreviousOffer::recovery(read.revision, &previous.bytes, &read.raw);
+            if !store.confirm_previous(slot, offer) {
+                return Err(format!(
+                    "load slot '{slot}': {error}, previous generation tick {} (revision {}) was NOT loaded — repeat the load to confirm recovery",
+                    previous.metadata.tick, read.revision
+                ));
+            }
+            read.recovery = Some(super::meta::PreviousOffer::recovery(read.revision, &previous.bytes, &read.raw));
+            read.raw = previous.bytes;
+            SaveFile::parse(&read.raw).map_err(|e| format!("load slot '{slot}': {e}"))?
+        }
+        Err(error) => {
+            store.clear_previous_version_offer(slot);
+            return Err(format!("load slot '{slot}': {error}"));
+        }
+    };
+    let bytes = read.raw.len() as u64;
 
     // ---- metadata: level + fingerprint ------------------------------------
     let identity = store.identity()?;
@@ -508,7 +559,9 @@ fn load_slot_inner(
             .find(|(name, _)| *name == section.name.as_str())
         {
             Some((_, version)) => {
-                if section.version != *version {
+                let legacy_progress = matches!(section.name.as_str(), SECTION_ACTOR | SECTION_DIALOGS)
+                    && section.version == 1;
+                if section.version != *version && !legacy_progress {
                     return Err(format!(
                         "save '{slot}': section '{}' has payload version {} (supported {})",
                         section.name, section.version, version
@@ -672,6 +725,10 @@ fn load_slot_inner(
     // validation does not depend on the live state), so the commit below is
     // guaranteed to accept the same bytes.
     if let Some(section) = find_sec!(SECTION_ACTOR) {
+        if (section.version == 2 && section.bytes.len() == 24)
+            || (section.version == 1 && section.bytes.len() > 24) {
+            return Err(format!("save '{slot}': actor: payload does not match version {}", section.version));
+        }
         let mut reader = Reader::new(&section.bytes);
         let probe = gwe_lua_api::SharedActor::new(
             gwe_lua_api::ActorState::default(),
@@ -711,7 +768,7 @@ fn load_slot_inner(
         let mut reader = Reader::new(&section.bytes);
         let probe = gwe_lua_api::SharedDialogs::empty();
         probe
-            .decode_state(&mut reader)
+            .decode_version(&mut reader, Some(section.version))
             .map_err(|e| format!("save '{slot}': {e}"))?;
         ensure_consumed(slot, SECTION_DIALOGS, &reader)?;
     }
@@ -922,7 +979,7 @@ fn load_slot_inner(
     }
     if let (Some(handle), Some(section)) = (dialogs.as_ref(), find_sec!(SECTION_DIALOGS)) {
         let mut reader = Reader::new(&section.bytes);
-        if let Err(e) = handle.decode_state(&mut reader) {
+        if let Err(e) = handle.decode_version(&mut reader, Some(section.version)) {
             debug_assert!(false, "validated Dialogs section rejected on commit: {e}");
             log::error!(
                 target: "gwe_save",

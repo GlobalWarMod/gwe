@@ -56,6 +56,7 @@ fn dedicated_periodic_checkpoint_writes_the_slot_with_a_frequency_cap() {
     assert!(initial.enabled, "periodic checkpoint must be active with --save");
     assert_eq!(initial.interval_s, 1);
     assert_eq!(initial.written, 0);
+    let starting_tick = server.sim().tick;
     // Not due immediately after start.
     server.tick_once();
     assert_eq!(server.checkpoint_stats().written, 0);
@@ -85,7 +86,9 @@ fn dedicated_periodic_checkpoint_writes_the_slot_with_a_frequency_cap() {
     let file = manager.load(&slot).expect("periodic checkpoint slot loads");
     let meta = decode_meta(file.section_bytes("Meta").expect("Meta section")).expect("meta");
     assert_eq!(meta.sim_tick, checkpoint_tick);
-    assert_eq!(meta.server_ticks, server.ticks());
+    // The owner progresses while the worker verifies the published generation.
+    assert_eq!(starting_tick + meta.server_ticks, checkpoint_tick);
+    assert!(meta.server_ticks < server.ticks());
     assert!(
         file.section_bytes("World").is_some()
             && file.section_bytes("Players").is_some()
@@ -114,7 +117,22 @@ fn dedicated_periodic_checkpoint_writes_the_slot_with_a_frequency_cap() {
     let final_save = summary.save.clone().expect("final save written");
     assert!(final_save.tick >= checkpoint_tick);
     assert_eq!(manager.load(&slot).expect("final slot loads").metadata.tick, final_save.tick);
-    let _ = manager.delete(&slot);
+    assert_eq!(manager.previous_generation(&slot).unwrap().metadata.tick, checkpoint_tick);
+    // After damage in place, a new process must select the verified previous
+    // generation before opening for clients, preserving the damaged evidence.
+    let mut damaged = manager.load_bytes(&slot).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    let path = manager.path_for(&slot).unwrap();
+    std::fs::write(&path, &damaged).unwrap();
+    let mut restored = DedicatedServer::start(&DedicatedOptions {
+        save: None, load: Some(slot.clone()), ..options.clone()
+    }).expect("previous generation");
+    let info = restored.loaded_save().unwrap();
+    assert_eq!(restored.sim().tick, checkpoint_tick);
+    assert!(info.recovered_from.as_deref().unwrap().contains("checksum"));
+    assert!(info.path.ends_with(".gwesave.previous"));
+    assert_eq!(std::fs::read(path).unwrap(), damaged);
+    restored.finish();
 }
 
 #[test]

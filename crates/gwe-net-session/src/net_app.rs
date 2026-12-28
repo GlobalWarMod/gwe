@@ -1093,6 +1093,8 @@ pub struct NetSession {
     started: Instant,
     /// Host: accumulator of real time towards 60 Hz player ticks.
     player_accum: f64,
+    /// Fractional player steps in units of 1/world_hz on fixed-tick hosts.
+    player_phase: u64,
     /// Last poll instant used for the player tick accumulator.
     last_player_poll: Instant,
     /// Host: player ticks since the last `PlayerStates` broadcast.
@@ -1141,6 +1143,43 @@ impl NetSession {
         Self::start_inner(cfg, rep_config, base_transport, false)
     }
 
+    /// The callback owns a private host with no socket, activity marker or
+    /// listening notice. A rejected restore never accepts an incoming packet.
+    pub fn start_restored_host(
+        cfg: NetConfig,
+        rep_config: replication::ReplicationConfig,
+        restore: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        if cfg.role != NetRole::Host {
+            return Err("server restoration requires a host".into());
+        }
+        let port = cfg.port;
+        let mut session = Self::start_inner(cfg, rep_config, TransportConfig::new(), true)?;
+        restore(&mut session)?;
+        session.listen(port)?;
+        Ok(session)
+    }
+
+    fn listen(&mut self, port: u16) -> Result<(), String> {
+        let bind = format!("0.0.0.0:{port}");
+        self.transport.start_listening(&bind).map_err(|error| format!("bind {bind}: {error}"))?;
+        let now = Instant::now();
+        // Authority deadlines have already been rebased against session_ms().
+        // Reset only the poll clocks, never the session timeline.
+        self.last_player_poll = now;
+        self.last_ping = now;
+        self.last_status = now;
+        self.last_stats_at = now;
+        self.closed = false;
+        let addr = self.transport.local_addr().unwrap_or(bind);
+        self.emit_info(&format!(
+            "net: listening on {addr} (udp, max clients {}, name '{}', {})",
+            self.max_clients, self.name, self.identity.summary_line()
+        ));
+        self.activity = activity_register();
+        Ok(())
+    }
+
     fn start_inner(
         cfg: NetConfig,
         rep_config: replication::ReplicationConfig,
@@ -1152,11 +1191,9 @@ impl NetSession {
         match cfg.role {
             NetRole::Host => {
                 let max_clients = cfg.max_clients.clamp(1, MAX_CLIENTS_LIMIT);
-                let bind = format!("0.0.0.0:{}", cfg.port);
                 let mut transport_config = base_transport.with_max_peers(max_clients);
                 transport_config.half_open_timeout_ms = HALF_OPEN_TIMEOUT_MS;
-                let transport = UdpTransport::bind_with(&bind, transport_config)
-                    .map_err(|error| format!("bind {bind}: {error}"))?;
+                let transport = UdpTransport::prepare_server(transport_config);
                 let stats = transport.stats();
                 let payload_limit = transport.max_payload();
                 let mut host_rep = replication::HostReplication::new(rep_config);
@@ -1167,7 +1204,7 @@ impl NetSession {
                     identity: cfg.identity,
                     transport,
                     connect_addr: String::new(),
-                    closed: false,
+                    closed: true,
                     fatal: None,
                     max_clients,
                     clients: Vec::new(),
@@ -1194,6 +1231,7 @@ impl NetSession {
                     remote_players: players::RemotePlayers::new(),
                     started: now,
                     player_accum: 0.0,
+                    player_phase: 0,
                     last_player_poll: now,
                     player_ticks_since_broadcast: 0,
                     player_broadcasts: 0,
@@ -1204,15 +1242,9 @@ impl NetSession {
                     activity: 0,
                     map: None,
                 };
-                let addr = session
-                    .transport
-                    .local_addr()
-                    .unwrap_or_else(|| bind.clone());
-                session.emit_info(&format!(
-                    "net: listening on {addr} (udp, max clients {max_clients}, name '{name}', {})",
-                    session.identity.summary_line()
-                ));
-                session.activity = activity_register();
+                if !defer_connect {
+                    session.listen(cfg.port)?;
+                }
                 Ok(session)
             }
             NetRole::Client => {
@@ -1267,6 +1299,7 @@ impl NetSession {
                     remote_players: players::RemotePlayers::new(),
                     started: now,
                     player_accum: 0.0,
+                    player_phase: 0,
                     last_player_poll: now,
                     player_ticks_since_broadcast: 0,
                     player_broadcasts: 0,
@@ -2033,6 +2066,16 @@ impl NetSession {
     /// Polls the socket (non-blocking): receives datagrams/events, runs the app-level handshake,
     /// ping/pong, timers and the periodic status line. Cheap to call every frame.
     pub fn poll(&mut self) {
+        self.poll_inner(true);
+    }
+
+    /// Service transport without consuming a second wall-clock player schedule.
+    /// Pair with begin_world_tick / commit_world_tick on the simulation owner.
+    pub fn poll_for_world(&mut self) {
+        self.poll_inner(false);
+    }
+
+    fn poll_inner(&mut self, standalone: bool) {
         let _z = gwe_profiler::zone!("net/poll");
         if self.closed {
             return;
@@ -2058,7 +2101,11 @@ impl NetSession {
         match self.role {
             NetRole::Host => {
                 self.host_timers(now);
-                self.host_player_pump(now);
+                if standalone {
+                    self.host_player_pump(now);
+                } else {
+                    self.last_player_poll = now;
+                }
             }
             NetRole::Client => {
                 self.client_timers(now);
@@ -3120,7 +3167,55 @@ impl NetSession {
     /// Host: applies every queued client intent against the authoritative world at
     /// `session_ms()`, broadcasts the resulting gameplay events and returns the static visual
     /// ids of items picked up (for the host culler). No-op on a client / closed session.
-    pub fn service_world(&mut self, mut sim: Option<&mut gwe_sim::sim::WorldSim>) -> Vec<u32> {
+    pub fn service_world(&mut self, sim: Option<&mut gwe_sim::sim::WorldSim>) -> Vec<u32> {
+        let picked = self.apply_intents(sim);
+        self.host_flush_game_events();
+        picked
+    }
+
+    /// After local movement and before the NPC world step. Keep the 60 Hz
+    /// authoritative player rate for dedicated worlds running at other rates.
+    pub fn begin_world_tick(
+        &mut self,
+        hz: u32,
+        local: Option<&crate::player::PlayerSystem>,
+        sim: &mut gwe_sim::sim::WorldSim,
+    ) -> Vec<u32> {
+        if self.closed || self.role != NetRole::Host {
+            return Vec::new();
+        }
+        if let Some(server) = self.server_players.as_mut() {
+            if let Some(local) = local {
+                let state = players::state_from_player_opt(
+                    PeerId::SERVER, 0, local, Some(&sim.physics),
+                );
+                server.set_host_state(Some(state));
+            }
+            self.player_phase += u64::from(PLAYER_TICK_HZ);
+            let scale = u64::from(hz.max(1));
+            while self.player_phase >= scale {
+                self.player_phase -= scale;
+                server.step();
+                self.player_ticks += 1;
+                self.player_ticks_since_broadcast += 1;
+            }
+        }
+        self.apply_intents(Some(sim))
+    }
+
+    /// Expose confirmations and replication only after completing the world step.
+    pub fn commit_world_tick(&mut self, sim: &gwe_sim::sim::WorldSim) {
+        if self.closed || self.role != NetRole::Host {
+            return;
+        }
+        self.host_flush_game_events();
+        if self.player_ticks_since_broadcast >= (PLAYER_TICK_HZ / PLAYER_STATE_HZ.max(1)).max(1) {
+            self.host_broadcast_players();
+        }
+        self.replicate_world_sim(sim);
+    }
+
+    fn apply_intents(&mut self, mut sim: Option<&mut gwe_sim::sim::WorldSim>) -> Vec<u32> {
         let _z = gwe_profiler::zone!("net/service_world");
         if self.closed || self.role != NetRole::Host {
             return Vec::new();
@@ -3171,8 +3266,6 @@ impl NetSession {
                 }
             }
         }
-        drop(sim);
-        self.host_flush_game_events();
         picked_visuals
     }
 
@@ -4425,6 +4518,24 @@ mod tests {
     }
 
     // ---- loopback integration -------------------------------------------------------
+
+    #[test]
+    fn generation_restore_failure_precedes_udp_bind_and_listening() {
+        let occupied = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let cfg = NetConfig {
+            role: NetRole::Host, connect: None,
+            port: occupied.local_addr().unwrap().port(), max_clients: 2,
+            name: "restore".into(), identity: test_identity("factory"),
+        };
+        let result = NetSession::start_restored_host(
+            cfg, replication::ReplicationConfig::default(), |session| {
+                assert!(session.local_addr().is_none());
+                assert!(!session.is_connected());
+                Err("rejected session snapshot".into())
+            },
+        );
+        assert_eq!(result.err().as_deref(), Some("rejected session snapshot"));
+    }
 
     #[test]
     fn host_client_handshake_join_leave_and_ping() {

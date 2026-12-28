@@ -104,13 +104,22 @@ pub(super) struct PreviousOffer {
     rev: u64,
     len: usize,
     digest: u64,
+    damaged: Option<(usize, u64)>,
 }
 
 impl PreviousOffer {
     pub(super) fn new(source: SlotSource, rev: u64, raw: &[u8]) -> Self {
         let mut hash = Fnv1a64::new();
         hash.update(raw);
-        Self { source, rev, len: raw.len(), digest: hash.finish() }
+        Self { source, rev, len: raw.len(), digest: hash.finish(), damaged: None }
+    }
+
+    pub(super) fn recovery(rev: u64, raw: &[u8], damaged: &[u8]) -> Self {
+        let mut offer = Self::new(SlotSource::Own, rev, raw);
+        let mut hash = Fnv1a64::new();
+        hash.update(damaged);
+        offer.damaged = Some((damaged.len(), hash.finish()));
+        offer
     }
 }
 

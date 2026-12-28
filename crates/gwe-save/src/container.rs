@@ -241,6 +241,17 @@ impl SaveFile {
         Some(self.sections.remove(index))
     }
 
+    /// Serialized size for admission control, without encoding the payload.
+    /// The worker still validates the complete metadata and section table.
+    pub(crate) fn encoded_size(&self) -> u64 {
+        self.sections.iter().fold(
+            (header_fixed_bytes(&self.metadata) + CHECKSUM_BYTES) as u64,
+            |n, section| n.saturating_add(24)
+                .saturating_add(section.name.len() as u64)
+                .saturating_add(section.bytes.len() as u64),
+        )
+    }
+
     /// Encodes the container (canonical, deterministic bytes).
     pub fn encode(&self) -> Result<Vec<u8>, SaveError> {
         self.encode_impl(None)

@@ -35,6 +35,9 @@ pub(crate) const MAX_EDGES: usize = 64;
 pub(crate) struct Input {
     pub jump_mark: Option<(u64, f64)>,
     pub movement: player::PlayerInput,
+    /// Deterministic tape is sampled at the world boundary, even during catch-up.
+    pub tape: bool,
+    pub auto: Option<bool>,
     pub weapon: WeaponInput,
     pub camera: Vec3,
     pub muzzle: Option<[f32; 3]>,
@@ -98,6 +101,8 @@ impl Input {
             reload: self.weapon.reload || later.weapon.reload,
         };
         *self = Input {
+            tape: later.tape,
+            auto: later.auto,
             jump_mark,
             movement,
             weapon,

@@ -46,7 +46,7 @@ pub enum RecvOutcome {
 
 /// Non-blocking UDP socket wrapper with optional simulated faults.
 pub struct DatagramSocket {
-    socket: UdpSocket,
+    socket: Option<UdpSocket>,
     local_addr: SocketAddr,
     faults: LinkFaults,
     rng: SplitMix64,
@@ -54,6 +54,21 @@ pub struct DatagramSocket {
 }
 
 impl DatagramSocket {
+    /// A staged server owns no OS socket until application restoration succeeds.
+    pub(crate) fn unbound(faults: LinkFaults) -> Self {
+        Self {
+            socket: None,
+            local_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            faults,
+            rng: SplitMix64::new(faults.seed),
+            delayed: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn is_bound(&self) -> bool {
+        self.socket.is_some()
+    }
+
     /// Resolves `addr` (`"127.0.0.1:27015"`, `"example.org:27015"`) and binds a non-blocking
     /// UDP socket to it. `":0"` picks a free ephemeral port.
     pub fn bind(addr: &str, faults: LinkFaults) -> Result<Self, TransportError> {
@@ -72,7 +87,7 @@ impl DatagramSocket {
             .local_addr()
             .map_err(|err| TransportError::Other(format!("udp local_addr {addr}: {err}")))?;
         Ok(Self {
-            socket,
+            socket: Some(socket),
             local_addr,
             faults,
             rng: SplitMix64::new(faults.seed),
@@ -90,6 +105,7 @@ impl DatagramSocket {
     /// Returns `false` when the simulated link dropped the datagram (loss fault); real socket
     /// errors are ignored (UDP is best-effort).
     pub fn send(&mut self, addr: SocketAddr, bytes: Vec<u8>, now_ms: u64) -> bool {
+        let Some(socket) = &self.socket else { return false };
         if self.faults.loss > 0.0 && self.rng.chance(self.faults.loss) {
             return false;
         }
@@ -101,7 +117,7 @@ impl DatagramSocket {
         };
         let duplicate = self.faults.duplicate > 0.0 && self.rng.chance(self.faults.duplicate);
         if delay == 0 {
-            let _ = self.socket.send_to(&bytes, addr);
+            let _ = socket.send_to(&bytes, addr);
             if duplicate {
                 self.delayed.push_back(DelayedDatagram {
                     deliver_at_ms: now_ms
@@ -132,6 +148,7 @@ impl DatagramSocket {
 
     /// Releases every delayed datagram that is due at `now_ms`.
     pub fn flush_delayed(&mut self, now_ms: u64) {
+        let Some(socket) = &self.socket else { return };
         if self.delayed.is_empty() {
             return;
         }
@@ -146,7 +163,7 @@ impl DatagramSocket {
         }
         due.sort_by_key(|datagram| datagram.deliver_at_ms);
         for datagram in due {
-            let _ = self.socket.send_to(&datagram.bytes, datagram.addr);
+            let _ = socket.send_to(&datagram.bytes, datagram.addr);
         }
         self.delayed = pending;
     }
@@ -157,8 +174,9 @@ impl DatagramSocket {
     /// [`RecvOutcome::Pending`]; every other error is returned as [`RecvOutcome::Error`] (the
     /// caller counts it and may keep receiving).
     pub fn recv(&self, buf: &mut [u8]) -> RecvOutcome {
+        let Some(socket) = &self.socket else { return RecvOutcome::Pending };
         loop {
-            match self.socket.recv_from(buf) {
+            match socket.recv_from(buf) {
                 Ok((len, from)) => return RecvOutcome::Datagram { len, from },
                 Err(err) => match err.kind() {
                     ErrorKind::Interrupted => continue,

@@ -99,6 +99,10 @@ end
 local function push_backing(id, key, value)
   if type(key) ~= "string" then return false end
   if id == actor_id() then
+    if key == "radiation" or key == "bleeding" or key == "psy_health" or key == "satiety" then
+      local default = (key == "psy_health" or key == "satiety") and 1 or 0
+      gwe.actor._vital(key, value == nil and default or value)
+    end
     actor_fields[key] = value
   end
   local backing = backings[id]

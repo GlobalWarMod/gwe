@@ -34,12 +34,15 @@ pub struct ActionState {
     held: BTreeSet<ActionId>,
     just_pressed: BTreeSet<ActionId>,
     just_released: BTreeSet<ActionId>,
+    // Per-event edges for the host (frame flags deliberately persist longer).
+    pressed_now: Vec<ActionId>,
+    wheel_remainder: f64,
 }
 
 /// Actions that follow the current modifier set on every event (movement
 /// axes and held movement modifiers). Every other action is a one-shot
 /// command whose press resolution is latched until its input is released.
-fn is_continuous(action: ActionId) -> bool {
+pub(crate) fn is_continuous(action: ActionId) -> bool {
     matches!(
         action,
         ActionId::MoveForward
@@ -67,6 +70,8 @@ impl ActionState {
             held: BTreeSet::new(),
             just_pressed: BTreeSet::new(),
             just_released: BTreeSet::new(),
+            pressed_now: Vec::new(),
+            wheel_remainder: 0.0,
         }
     }
 
@@ -84,6 +89,8 @@ impl ActionState {
             return;
         }
         self.context = context;
+        self.wheel_remainder = 0.0;
+        self.pressed_now.clear();
         self.just_pressed.clear();
         self.just_released.clear();
         self.rebuild_latch(map);
@@ -97,6 +104,7 @@ impl ActionState {
     pub fn update(&mut self, events: &[InputEvent], map: &BindingMap, context: Context) {
         self.set_context(context, map);
         for event in events {
+            self.pressed_now.clear();
             match event {
                 InputEvent::Key {
                     key,
@@ -115,10 +123,17 @@ impl ActionState {
                 InputEvent::MouseWheel { delta_y } => {
                     // `gwe-platform`: positive `delta_y` scrolls content down
                     // (the wheel is rolled towards the user) = `WheelDown`.
-                    if *delta_y > 0.0 {
-                        self.on_wheel(BindingInput::WheelDown, map);
-                    } else if *delta_y < 0.0 {
-                        self.on_wheel(BindingInput::WheelUp, map);
+                    if !delta_y.is_finite() {
+                        continue;
+                    }
+                    // Preserve fractions across render frames. Bound work for a
+                    // single OS event even if a device sends an extreme delta.
+                    let total = self.wheel_remainder + delta_y.clamp(-32.0, 32.0);
+                    let count = (total.abs() + 1e-7).floor() as u32;
+                    self.wheel_remainder = total - count as f64 * total.signum();
+                    let input = if total > 0.0 { BindingInput::WheelDown } else { BindingInput::WheelUp };
+                    for _ in 0..count {
+                        self.on_wheel(input, map);
                     }
                 }
                 _ => {}
@@ -131,11 +146,19 @@ impl ActionState {
     pub fn end_frame(&mut self) {
         self.just_pressed.clear();
         self.just_released.clear();
+        self.pressed_now.clear();
+    }
+
+    /// Newly pressed actions for the last raw event. Wheel notches can repeat.
+    pub fn pressed_now(&self) -> &[ActionId] {
+        &self.pressed_now
     }
 
     /// Drops every held input and all edge flags (focus loss, pause, ...).
     pub fn clear(&mut self) {
         self.raw.clear();
+        self.wheel_remainder = 0.0;
+        self.pressed_now.clear();
         self.latched.clear();
         self.held.clear();
         self.just_pressed.clear();
@@ -272,6 +295,7 @@ impl ActionState {
         for action in &held {
             if !self.held.contains(action) {
                 self.just_pressed.insert(*action);
+                self.pressed_now.push(*action);
             }
         }
         for action in &self.held {
@@ -288,6 +312,7 @@ impl ActionState {
         let modifiers = self.modifiers();
         for action in map.actions_for(&input, modifiers, self.context) {
             self.just_pressed.insert(action);
+            self.pressed_now.push(action);
             self.just_released.insert(action);
         }
     }

@@ -103,9 +103,15 @@ impl UdpTransport {
 
     /// Binds a server socket to `addr` with custom limits and timers.
     pub fn bind_with(addr: &str, config: TransportConfig) -> Result<Self, TransportError> {
-        let socket = DatagramSocket::bind(addr, config.faults)?;
-        Ok(Self {
-            socket,
+        let mut server = Self::prepare_server(config);
+        server.start_listening(addr)?;
+        Ok(server)
+    }
+
+    /// Build a server without admitting or buffering datagrams during restore.
+    pub fn prepare_server(config: TransportConfig) -> Self {
+        Self {
+            socket: DatagramSocket::unbound(config.faults),
             role: Role::Server,
             config,
             started: Instant::now(),
@@ -120,7 +126,17 @@ impl UdpTransport {
             closed: false,
             connect_window_start_ms: 0,
             connect_window_count: 0,
-        })
+        }
+    }
+
+    /// Publish once, only after the world and the player session agree.
+    pub fn start_listening(&mut self, addr: &str) -> Result<(), TransportError> {
+        if self.closed || self.socket.is_bound() || !matches!(self.role, Role::Server) {
+            return Err(TransportError::Other("not an unbound server".to_owned()));
+        }
+        self.socket = DatagramSocket::bind(addr, self.config.faults)?;
+        self.started = Instant::now();
+        Ok(())
     }
 
     /// Binds a client socket (`0.0.0.0:0` / `[::]:0`) and starts the handshake with `peer_addr`
@@ -788,7 +804,7 @@ fn parse_connect_ack(extra: &[u8]) -> Option<u16> {
 
 impl Transport for UdpTransport {
     fn local_addr(&self) -> Option<String> {
-        Some(self.socket.local_addr().to_string())
+        self.socket.is_bound().then(|| self.socket.local_addr().to_string())
     }
 
     fn max_payload(&self) -> usize {

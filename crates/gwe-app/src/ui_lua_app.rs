@@ -899,6 +899,9 @@ impl LuaUiApp {
     /// Feeds one input event into the presented screen (ensures the layout
     /// matches `viewport` first). Returns the actions/callback summary.
     pub fn send_event(&mut self, viewport: [f32; 2], event: UiEvent) -> Option<UiActionResult> {
+        if self.screen.is_empty() {
+            return None;
+        }
         {
             let api = &self.api;
             let shaper = &mut self.shaper;
@@ -944,10 +947,35 @@ impl LuaUiApp {
         }
     }
 
+    pub fn editing_text(&self) -> bool {
+        !self.screen.is_empty() && self.api.ui().access(&self.screen).is_ok_and(|screen| {
+            let tree = screen.tree();
+            tree.focused().is_some_and(|id| tree.node(id).edit_box().is_some())
+        })
+    }
+
+    pub fn send_text(&mut self, viewport: [f32; 2], text: &str) {
+        if !self.editing_text() {
+            return;
+        }
+        if let Ok(mut screen) = self.api.ui().access(&self.screen) {
+            let _ = screen.layout(viewport, 1.0, &mut self.shaper);
+        }
+        match self.api.ui().send_text(&self.screen, text) {
+            Ok(result) => {
+                self.stats.events_sent += 1;
+                self.stats.actions += result.actions.len() as u64;
+                self.stats.callbacks += result.callbacks as u64;
+                self.stats.callback_errors += result.callback_errors as u64;
+            }
+            Err(e) => log::warn!(target: "ui_lua", "send_text failed: {e}"),
+        }
+    }
+
     /// Whether the presented screen has an open `Modal` node (host menu/play
     /// switching: a click outside modals may capture the cursor).
     pub fn has_open_modal(&self) -> bool {
-        self.api
+        !self.screen.is_empty() && self.api
             .ui()
             .has_open_modal(&self.screen)
             .unwrap_or(false)
@@ -958,7 +986,7 @@ impl LuaUiApp {
     /// cursor with the UI instead of restoring gameplay capture (plan 54 UI1
     /// temporary measure until text/focus routing lands in UI2).
     pub fn focus_holds_capture(&self) -> bool {
-        self.api
+        !self.screen.is_empty() && self.api
             .ui()
             .focus_holds_capture(&self.screen)
             .unwrap_or(false)

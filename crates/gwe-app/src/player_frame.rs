@@ -1,5 +1,5 @@
-//! MT5.1. Both graphical loops use the same local player phase. The session
-//! retains its prediction clock. This is separate from interleaving world ticks.
+//! Both graphical loops share tick-addressed local movement. A network client
+//! keeps its prediction clock, independent of any local simulation.
 use crate::{
     net_app::NetSession,
     player::{PlayerInput, PlayerSystem},
@@ -20,6 +20,45 @@ pub(crate) fn advance(
         // remainder and a jump latched before a save. A forced single step
         // would clear both and override the interpolation factor.
         None => player.apply_frame(input, raw_dt, paused, shared),
+    }
+}
+
+/// Borrowed only for one schedule. Zero-step frames retain edges. Catch-up
+/// frames consume them once, with a different pose for each world step.
+pub(crate) struct WorldInput<'a> {
+    pub player: Option<&'a mut PlayerSystem>,
+    pub host: Option<&'a mut NetSession>,
+    pub cull: Option<&'a mut crate::cull::CullContext>,
+    pub input: PlayerInput,
+    pub auto: Option<bool>,
+}
+
+impl WorldInput<'_> {
+    pub fn prepare(&mut self, plan: &gwe_core::fixed_clock::FrameSchedule) {
+        if let Some(player) = self.player.as_mut() {
+            player.prepare_world_frame(plan, self.input.jump);
+        }
+    }
+
+    pub fn before(&mut self, world: &mut gwe_headless::sim::WorldSim, tick: u64, hz: u32) -> Result<(), String> {
+        if let Some(pl) = self.player.as_mut() {
+            let _zone = gwe_profiler::zone!("player/fixed_step");
+            let input = self.auto.map_or(self.input, |charged| crate::net_auto_input(tick, charged));
+            pl.step_world_input(input, &mut world.physics)?;
+            self.input.jump = false;
+            self.input.jump_release = false;
+        }
+        if let Some(host) = self.host.as_mut() {
+            let picked = host.begin_world_tick(hz, self.player.as_deref(), world);
+            crate::cull::CullContext::picked(self.cull.as_deref_mut(), &picked);
+        }
+        Ok(())
+    }
+
+    pub fn after(&mut self, world: &gwe_headless::sim::WorldSim) {
+        if let Some(host) = self.host.as_mut() {
+            host.commit_world_tick(world);
+        }
     }
 }
 

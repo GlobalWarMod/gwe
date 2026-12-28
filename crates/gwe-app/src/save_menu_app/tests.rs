@@ -570,3 +570,23 @@ fn a_legacy_row_loads_and_deletes_only_through_its_explicit_source(/* plan 70 S2
         Some(SaveMenuAction::Delete("anchor".to_owned()))
     );
 }
+
+#[test]
+fn focus_loss_breaks_a_pending_save_menu_click() {
+    let mut panel = app();
+    let mut shaper = test_shaper();
+    let vp = [1920., 1080.];
+    panel.open_with(&[view("quick", true)], "ready");
+    panel.sync(vp, 1.0 / 60.0, &mut shaper);
+    let load = panel.nodes.as_ref().unwrap().load_button;
+    let [x, y] = panel.layout.as_ref().unwrap().rect(load).center();
+    let button = PointerButton::Left;
+    for event in [
+        UiEvent::PointerMove {x, y}, UiEvent::PointerDown {button},
+        UiEvent::FocusLost, UiEvent::PointerMove {x, y}, UiEvent::PointerUp {button},
+    ] {
+        assert_eq!(panel.send_event(vp, event), None);
+    }
+    assert_eq!(panel.tree.focused(), None);
+    assert_eq!(panel.click_point(x,y), Some(SaveMenuAction::Load("quick".into())));
+}

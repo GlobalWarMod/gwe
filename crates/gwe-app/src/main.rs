@@ -19,6 +19,7 @@ mod cutaway_app;
 mod details;
 mod free_cam;
 mod input_app;
+mod window_input;
 mod items_app;
 mod level;
 mod npc;
@@ -3095,19 +3096,8 @@ fn camera_point(player: &Option<player::PlayerSystem>, focus: Option<ViewFocus>)
 
 /// Deterministic synthetic player input for automated network runs (`--net-auto-move`):
 /// walks forward with run held, strafes periodically and jumps once per 3 s window.
-fn net_auto_input(frame: u64, charged: bool) -> player::PlayerInput {
-    // Offline profile alternates a same-frame tap with an automatic takeoff.
-    let phase = frame % 360;
-    let t = frame as f32 / 60.0;
-    player::PlayerInput {
-        forward: 1.0,
-        strafe: if (t % 4.0) > 2.0 { 0.5 } else { 0.0 },
-        run: true,
-        sprint: false,
-        jump: frame % 180 == 30,
-        jump_held: if charged { (210..=220).contains(&phase) } else { frame % 180 == 30 },
-        jump_release: charged && matches!(phase, 30 | 221),
-    }
+fn net_auto_input(tick: u64, charged: bool) -> player::PlayerInput {
+    player::synthetic_input(tick, charged)
 }
 
 // ---------------------------------------------------------------------------
@@ -3600,7 +3590,7 @@ fn run_headless(
         // Network session poll (wave 21C): non-blocking handshake / ping-pong /
         // status; a fatal error (handshake rejected, host lost) stops the run.
         if let Some(session) = net.as_mut() {
-            session.poll();
+            if sim.is_some() { session.poll_for_world(); } else { session.poll(); }
             if let Some(err) = session.take_fatal() {
                 session.shutdown();
                 // Accepted background writes still finish with the bounded
@@ -3617,9 +3607,8 @@ fn run_headless(
                 return Err(err);
             }
         }
-        if let Some(session) = net.as_mut() {
-            let sim_world = sim.as_mut().map(|rt| &mut rt.sim);
-            let picked = session.service_world(sim_world);
+        if let Some(session) = net.as_mut().filter(|_| sim.is_none()) {
+            let picked = session.service_world(None);
             cull::CullContext::picked(cull.as_mut(), &picked);
         }
         if let Some(lua_ui) = ui_lua.as_mut() {
@@ -3643,12 +3632,13 @@ fn run_headless(
             let rt = sim.as_ref().ok_or("stress run missing simulation")?;
             let pl = player.as_mut().ok_or("stress run missing player")?;
             replay.input(rt.ticks(), pl)?
-        } else if cfg.net_auto_move {
-            net_auto_input(frames_done + 1, cfg.charged_jump)
         } else {
             player::PlayerInput::default()
         };
-        if let Some(pl) = player.as_mut() {
+        let automatic = (cfg.net_auto_move && stress.is_none()).then_some(cfg.charged_jump);
+        let predicted = net.as_ref().is_some_and(|s| s.role() == net_app::NetRole::Client);
+        if let Some(pl) = player.as_mut().filter(|_| sim.is_none() || predicted) {
+            pl.automate(automatic);
             let _z = gwe_profiler::zone!("frame/player");
             let shared = sim.as_mut().map(|rt| &mut rt.sim.physics);
             let result = player_frame::advance(pl, net.as_mut(), &pl_input, fixed_dt, false, shared);
@@ -3665,14 +3655,17 @@ fn run_headless(
             // Advance the shared pools once before any NPC or player spawns.
             renderer.advance_bullet_fx(fixed_dt);
             let mut fx = weapon_app::RendererFx::new(&mut renderer);
-            let ran = rt.run_schedule_with_shots(&plan, None, Some(&mut fx));
+            let input = player_frame::WorldInput {
+                player: player.as_mut().filter(|_| !predicted),
+                host: net.as_mut().filter(|_| !predicted),
+                cull: cull.as_mut(),
+                input: pl_input,
+                auto: automatic,
+            };
+            let ran = rt.run_ticks(&plan, Some(input), None, Some(&mut fx))?;
             sim_ticks += ran as u64;
             if let Some(replay) = stress.as_mut() {
                 replay.after_tick(rt.ticks(), ran as u64)?;
-            }
-            // Wave 22A: host replication of the simulation world (20 Hz wall-clock paced).
-            if let Some(session) = net.as_mut() {
-                session.replicate_world_sim(&rt.sim);
             }
         }
         // Autosave (44D): due on the simulation tick interval (`save_autosave`
@@ -4189,6 +4182,14 @@ fn run_headless(
 /// Interactive input state of `--play` (windowed mode): the action state
 /// (`gwe-input`) plus cursor capture / pause flags of the window.
 struct PlayInput {
+    focused: bool,
+    shift: bool,
+    blocked: bool,
+    cursor: Option<[f64; 2]>,
+    // Physical edges collected before a render frame. The simulation owns
+    // commands once handed off, including on zero-tick presentation frames.
+    commands: std::collections::VecDeque<ActionId>,
+    jumps: u8,
     /// Action state evaluated in the current binding context (Menu / Gameplay).
     input: input_app::AppInput,
     /// Cursor capture is active (mouse deltas steer the camera).
@@ -4212,6 +4213,12 @@ impl PlayInput {
             captured: false,
             paused: false,
             quick_events: Vec::new(),
+            focused: true,
+            shift: false,
+            blocked: false,
+            cursor: None,
+            commands: Default::default(),
+            jumps: 0,
             quick_seq: 0,
             quick_epoch: 0,
         }
@@ -4221,15 +4228,26 @@ impl PlayInput {
     fn clear(&mut self) {
         self.input.clear();
         self.quick_events.clear();
+        self.commands.clear();
+        self.jumps = 0;
     }
 
     /// Builds the frame input from the action state.
     fn input(&mut self) -> player::PlayerInput {
-        self.input.player_input()
+        let mut state = self.input.player_input();
+        if self.jumps > 0 {
+            self.jumps -= 1;
+            state.jump = true;
+            state.jump_release |= !state.jump_held;
+        }
+        state
     }
 
     /// Selects the binding context (Menu / Gameplay) of the action state.
     fn set_context(&mut self, context: Context) {
+        if self.input.context() != context {
+            self.clear();
+        }
         self.input.set_context(context);
     }
 
@@ -4239,6 +4257,25 @@ impl PlayInput {
         let save_before = self.input.held(ActionId::QuickSave);
         let load_before = self.input.held(ActionId::QuickLoad);
         self.input.feed(event);
+        for i in 0..self.input.pressed_now().len() {
+            let action = self.input.pressed_now()[i];
+            match action {
+                ActionId::Interact | ActionId::Fire | ActionId::Reload => {
+                    if self.commands.len() < 32 {
+                        self.commands.push_back(action);
+                    } else {
+                        log::warn!("input: action queue full, rejected {action:?}");
+                    }
+                }
+                ActionId::Jump if self.jumps < 8 => self.jumps += 1,
+                ActionId::Jump => log::warn!("input: jump queue full"),
+                ActionId::QuickSave if matches!(event, InputEvent::MouseWheel { .. }) =>
+                    self.push_quick(save_ui::QuickAction::Save),
+                ActionId::QuickLoad if matches!(event, InputEvent::MouseWheel { .. }) =>
+                    self.push_quick(save_ui::QuickAction::Load),
+                _ => {}
+            }
+        }
         let save_after = self.input.held(ActionId::QuickSave);
         let load_after = self.input.held(ActionId::QuickLoad);
         // A new physical press is the `held` transition caused by this event:
@@ -4256,11 +4293,12 @@ impl PlayInput {
     /// Records one quick press with its input event number and world epoch.
     fn push_quick(&mut self, action: save_ui::QuickAction) {
         if self.quick_events.len() >= save_ui::MAX_QUICK_ACTIONS_PER_FRAME {
-            // Bounded queue: drop the oldest pending press of this frame.
-            self.quick_events.remove(0);
+            // Never replace an accepted save with a later load on overflow.
+            log::warn!("input: quick action queue full, rejected {action:?}");
+            return;
         }
         let seq = self.quick_seq;
-        self.quick_seq += 1;
+        self.quick_seq = self.quick_seq.wrapping_add(1);
         self.quick_events.push(save_ui::QuickActionEvent {
             action,
             seq,
@@ -4283,12 +4321,17 @@ impl PlayInput {
     /// frame boundary consumed are dropped like the other frame edges.
     fn end_frame(&mut self) {
         self.input.end_frame();
+        self.commands.pop_front();
         self.quick_events.clear();
     }
 
     /// `true` when `action` was pressed this frame.
     fn just_pressed(&self, action: ActionId) -> bool {
-        self.input.just_pressed(action)
+        if matches!(action, ActionId::Interact | ActionId::Fire | ActionId::Reload) {
+            self.commands.front() == Some(&action)
+        } else {
+            self.input.just_pressed(action)
+        }
     }
 
     /// `true` while `action` is held down (free-cam up/down/boost).
@@ -4351,7 +4394,7 @@ impl ui_router::UiScreenInput for WindowUiSink<'_> {
         self.app.has_open_modal()
     }
     fn focus_holds_capture(&self) -> bool {
-        self.app.focus_holds_capture()
+        self.app.is_capturing_input() || self.app.focus_holds_capture()
     }
 }
 
@@ -4463,6 +4506,7 @@ struct WindowedState {
     /// Fixed-rate frame pacer of `r_fps_cap` (deadlines keep the average
     /// frame rate on the cap despite the event-loop dispatch overhead).
     frame_pacer: frame_pace::FramePacer,
+    last_cap: Option<u32>,
     /// Sequential frame attempts of the windowed loop (plan 53 §2 M2 item 1).
     frame_attempts: u64,
     /// Whether gameplay wants the cursor captured (play / free-cam): re-applied
@@ -4542,10 +4586,12 @@ impl WindowedState {
     fn detach_window(&mut self) -> Result<(), String> {
         self.surface = None;
         self.presented_since_attach = false;
+        self.drop_ui_gesture();
         self.input.clear();
         self.input.captured = false;
         self.router = ui_router::WindowInputRouter::new();
         self.stop_owner()?;
+        self.cancel_local_input();
         self.owner_tail = None;
         self.sim_shots = self.sim_shots.take().map(|_| Default::default());
         Ok(())
@@ -4571,10 +4617,8 @@ impl WindowedState {
         self.surface = Some(surface);
         self.frame_pacer = frame_pace::FramePacer::new();
         self.motion = Default::default();
-        let capture = self.cursor_capture_wanted && !self.input.paused
-            && !host_panels(self).blocks_gameplay() && !save_ui::menu_is_open(self);
-        window.set_cursor_capture(capture);
-        self.input.captured = window.is_cursor_captured();
+        self.input.focused = true;
+        self.reconcile_input(window, true)?;
         self.last_frame = Instant::now();
         window.request_redraw();
         log::info!("window reattached: epoch {} tick {}", self.world_generation, self.visible_tick());
@@ -5138,19 +5182,63 @@ fn run_windowed(
             } else {
                 None
             };
-            if let PlatformEvent::Input(ev) = &event {
-                if let Some(st) = state.as_mut() {
-                    if st.owner.is_some() && (st.console.visible()
-                        || save_ui::menu_is_open(st)
-                        || matches!(ev, InputEvent::Focused(false) | InputEvent::CursorCaptureChanged { captured: false }))
-                    {
-                        if let Err(e) = st.stop_owner() {
+            macro_rules! route_input {
+                ($operation:expr) => {
+                    match $operation {
+                        Ok(value) => value,
+                        Err(e) => {
                             record_first_error(&error, e);
                             return finish(&mut state, wref, ExitReason::Fatal);
                         }
                     }
+                };
+            }
+            if let PlatformEvent::Input(ev) = &event {
+                if let Some(st) = state.as_mut() {
+                    let is_device = matches!(ev, InputEvent::Key { .. } | InputEvent::Text(_)
+                        | InputEvent::MouseButton { .. } | InputEvent::MouseWheel { .. }
+                        | InputEvent::MouseMoved { .. } | InputEvent::MouseDelta { .. });
+                    match ev {
+                        InputEvent::Focused(focused) => {
+                            st.input.focused = *focused;
+                            if !focused {
+                                st.input.shift = false;
+                                st.drop_ui_gesture();
+                            }
+                            route_input!(st.reconcile_input(wref, *focused));
+                        }
+                        InputEvent::ModifiersChanged { shift, .. } => st.input.shift = *shift,
+                        InputEvent::CursorCaptureChanged { captured } => {
+                            // A queued notification may refer to a superseded request.
+                            if *captured != wref.is_cursor_captured() {
+                                return Flow::Continue;
+                            }
+                            route_input!(st.reconcile_input(wref, false));
+                        }
+                        _ if is_device && !st.input.focused => return Flow::Continue,
+                        _ if is_device && !matches!(ev, InputEvent::MouseMoved { .. } | InputEvent::MouseDelta { .. }) => {
+                            route_input!(st.reconcile_input(wref, false));
+                        }
+                        _ => {}
+                    }
+                    if is_device && !st.console.visible() && !save_ui::menu_is_open(st)
+                        && st.ui_lua.as_ref().is_some_and(|ui| ui.is_capturing_input()) {
+                        st.input.feed(ev);
+                        st.input.clear();
+                        if let Some(ui) = st.ui_lua.as_mut() {
+                            ui.poll_input_capture();
+                        }
+                        return Flow::Continue;
+                    }
+                    // Overlay motion consumes no visible state and needs no redraw.
+                    if st.console.visible() && matches!(ev, InputEvent::MouseMoved { .. }
+                        | InputEvent::MouseDelta { .. } | InputEvent::MouseButton { .. }) {
+                        return Flow::Continue;
+                    }
                     let was_closed = !st.console.visible();
-                    let action = {
+                    let action = if was_closed && save_ui::menu_is_open(st) {
+                        console_app::ConsoleAction::None
+                    } else {
                         let WindowedState {
                             console,
                             ui_lua,
@@ -5198,41 +5286,10 @@ fn run_windowed(
                                 Err(e) => log::warn!("console: UI pass not started: {e}"),
                             }
                         }
-                        // Console just opened: release the cursor so it is
-                        // visible/usable; gameplay input pauses.
                         if st.console.visible() && was_closed {
-                            wref.set_cursor_capture(false);
-                            st.input.captured = false;
-                            st.input.paused = true;
-                            st.input.clear();
+                            st.drop_ui_gesture();
                         }
-                        // Console just closed: restore gameplay capture.
-                        if action == console_app::ConsoleAction::CloseRequested
-                            && (cfg.free_cam || cfg.play)
-                        {
-                            let dialog_open = st.ui_lua.as_ref().map_or(false, |ui| {
-                                ui.has_open_modal() || ui.dialog().map_or(false, |d| d.is_open())
-                            });
-                            let focus_holds = st
-                                .ui_lua
-                                .as_ref()
-                                .map_or(false, |ui| ui.focus_holds_capture());
-                            if should_restore_capture(
-                                st.cursor_capture_wanted,
-                                st.console.visible(),
-                                dialog_open,
-                                focus_holds,
-                            ) {
-                                wref.set_cursor_capture(true);
-                                st.input.captured = wref.is_cursor_captured();
-                                st.input.paused = !st.input.captured;
-                                log::info!(
-                                    "console closed: cursor capture restored -> captured {} (paused {})",
-                                    st.input.captured,
-                                    st.input.paused
-                                );
-                            }
-                        }
+                        route_input!(st.reconcile_input(wref, true));
                         return match action {
                             console_app::ConsoleAction::QuitRequested => {
                                 finish(&mut state, wref, ExitReason::Normal)
@@ -5421,6 +5478,7 @@ fn run_windowed(
                             stats_summary: stats_for_handler.clone(),
                             frame_stats,
                             frame_pacer: frame_pace::FramePacer::new(),
+                            last_cap: None,
                             frame_attempts: 0,
                             cursor_capture_wanted: false,
                             router: ui_router::WindowInputRouter::new(),
@@ -5517,6 +5575,19 @@ fn run_windowed(
                 PlatformEvent::Input(InputEvent::CloseRequested) => {
                     finish(&mut state, wref, ExitReason::WindowClose)
                 }
+                PlatformEvent::Input(InputEvent::Text(text)) => {
+                    if let Some(st) = state.as_mut() {
+                        if !st.input.captured && !host_panels(st).blocks_gameplay()
+                            && !save_ui::menu_is_open(st)
+                        {
+                            let (w, h) = st.renderer.primary_size();
+                            if let Some(ui) = st.ui_lua.as_mut() {
+                                ui.send_text([w as f32, h as f32], &text);
+                            }
+                        }
+                    }
+                    Flow::Continue
+                }
                 PlatformEvent::Input(InputEvent::Key { key, pressed, repeat }) => {
                     let event = InputEvent::Key {
                         key,
@@ -5531,10 +5602,11 @@ fn run_windowed(
                             // Explicit save origin (plan 68 D1): the state
                             // of the completed tick goes into the cvar first.
                             st.weather.sync_state(&cvars_for_handler);
+                            let shift = st.input.shift;
                             crate::save_ui::handle_menu_key(
                                 st,
                                 key,
-                                false,
+                                shift,
                                 pressed,
                                 repeat,
                                 &mut store,
@@ -5581,29 +5653,12 @@ fn run_windowed(
                         }
                         return Flow::Continue;
                     }
-                    // Key capture (`gwe.input.capture_key`): while armed the
-                    // host swallows input; the next press completes the
-                    // capture and is delivered to the Lua callback.
-                    if let Some(st) = state.as_mut() {
-                        if st
-                            .ui_lua
-                            .as_ref()
-                            .map_or(false, |ui| ui.is_capturing_input())
-                        {
-                            st.input.feed(&event);
-                            st.input.end_frame();
-                            if let Some(ui) = st.ui_lua.as_mut() {
-                                ui.poll_input_capture();
-                            }
-                            return Flow::Continue;
-                        }
-                    }
                     // Free camera (`--free-cam`): the gameplay action state
                     // drives WASD / Space / Ctrl / Shift; Escape releases and
                     // re-captures the cursor (never exits the app).
                     if cfg.free_cam {
                         if let Some(st) = state.as_mut() {
-                            if st.free_cam.is_some() {
+                            if st.free_cam.is_some() && !st.input.blocked {
                                 if key == gwe_platform::Key::Escape && pressed && !repeat {
                                     let captured = !wref.is_cursor_captured();
                                     wref.set_cursor_capture(captured);
@@ -5621,8 +5676,11 @@ fn run_windowed(
                                     );
                                     return Flow::Continue;
                                 }
-                                st.input.set_context(Context::Gameplay);
-                                st.input.feed(&event);
+                                if st.input.captured {
+                                    st.input.set_context(Context::Gameplay);
+                                    st.input.feed(&event);
+                                    route_input!(st.apply_host_command(wref));
+                                }
                                 return Flow::Continue;
                             }
                         }
@@ -5636,12 +5694,10 @@ fn run_windowed(
                             .ui_lua
                             .as_ref()
                             .map_or(false, |ui| ui.dialog().map_or(false, |d| d.is_open()));
-                        let hud_active = st.ui_lua.as_ref().map_or(false, |ui| ui.has_hud());
+                        let hud_active = host_panels(st).hud_inventory;
                         if hud_active || dialog_active {
                             let overlay_key = match key {
-                                gwe_platform::Key::Tab | gwe_platform::Key::KeyI => {
-                                    Some(UiKey::Tab)
-                                }
+                                k if hud_active && st.input.input.inventory_key(k) => Some(UiKey::Tab),
                                 gwe_platform::Key::ArrowUp => Some(UiKey::Up),
                                 gwe_platform::Key::ArrowDown => Some(UiKey::Down),
                                 gwe_platform::Key::Enter => Some(UiKey::Enter),
@@ -5660,7 +5716,7 @@ fn run_windowed(
                                     None => false,
                                 };
                                 if consumed {
-                                    st.input.end_frame();
+                                    route_input!(st.reconcile_input(wref, true));
                                     return Flow::Continue;
                                 }
                             }
@@ -5712,99 +5768,41 @@ fn run_windowed(
                         // `end_frame`, so checking it here per key event fired again
                         // for every later event of the same physical press (F9 down
                         // then up, F9 followed by another key, OS auto-repeat).
-                        // Escape (Pause) releases the capture and pauses the sim.
-                        if st.input.just_pressed(ActionId::Pause) {
-                            st.input.paused = true;
-                            st.input.clear();
-                            st.cursor_capture_wanted = false;
-                            wref.set_cursor_capture(false);
-                            log::info!("play: paused (cursor released); Escape again exits");
-                        }
+                        route_input!(st.apply_host_command(wref));
                         return Flow::Continue;
                     }
-                    st.input.feed(&event);
                     if panels.blocks_gameplay() {
-                        // Plan 75 M3: the open HUD inventory / dialogue panel
-                        // is the top blocking layer in the menu context too:
-                        // no key reaches the Lua screen or player input.
-                        st.input.end_frame();
                         return Flow::Continue;
                     }
-                    // Menu context: one ordering — the Lua UI screen (modal &
-                    // popup → focused widget) first, then player input and the
-                    // explicit exit (plan 54 UI1). A key the screen consumed
-                    // never exits the app or changes the cursor capture; one
-                    // physical key press is one screen event.
-                    let lua_menu = st.ui_lua.is_some() && !st.input.captured;
-                    if lua_menu {
-                        let route_state = ui_router::RouteState {
-                            play: cfg.play && st.playing(),
-                            captured: st.input.captured,
-                            ui_present: true,
+                    if st.ui_lua.as_ref().is_some_and(|ui| ui.editing_text()) {
+                        use gwe_platform::Key;
+                        use gwe_ui::TextInput;
+                        let command = match key {
+                            Key::Backspace => Some(TextInput::Backspace),
+                            Key::Delete => Some(TextInput::Delete),
+                            Key::Home => Some(TextInput::Home),
+                            Key::End => Some(TextInput::End),
+                            Key::ArrowLeft => Some(TextInput::Left),
+                            Key::ArrowRight => Some(TextInput::Right),
+                            _ => None,
                         };
-                        let edges = st.input.ui_key_edges();
-                        let mut exit = false;
-                        let mut capture = false;
-                        if !edges.is_empty() {
-                            let (w, h) = st.renderer.primary_size();
-                            let viewport = [w.max(1) as f32, h.max(1) as f32];
-                            match st.ui_lua.as_mut() {
-                                Some(ui) => {
-                                    let mut sink = WindowUiSink { app: ui, viewport };
-                                    for (key, pressed) in edges {
-                                        let decision = st.router.route_key(
-                                            route_state,
-                                            key,
-                                            pressed,
-                                            &mut sink,
-                                        );
-                                        exit |= decision.exit;
-                                        capture |= decision.capture;
-                                    }
-                                }
-                                None => {
-                                    let mut sink = ui_router::NoUiScreen;
-                                    for (key, pressed) in edges {
-                                        let decision = st.router.route_key(
-                                            route_state,
-                                            key,
-                                            pressed,
-                                            &mut sink,
-                                        );
-                                        exit |= decision.exit;
-                                        capture |= decision.capture;
-                                    }
+                        if let Some(cmd) = command {
+                            if pressed {
+                                let (w,h) = st.renderer.primary_size();
+                                if let Some(ui) = st.ui_lua.as_mut() {
+                                    ui.send_event([w as f32, h as f32], UiEvent::Text(cmd));
                                 }
                             }
+                            return Flow::Continue;
                         }
-                        st.input.end_frame();
-                        if exit {
-                            // Explicit exit: Escape that no focused field, open
-                            // list or modal claimed.
-                            return finish(&mut state, wref, ExitReason::Escape);
+                        // Printable input follows as a translated Text event.
+                        if !matches!(key, Key::Enter | Key::NumpadEnter | Key::Escape | Key::Tab
+                            | Key::ShiftLeft | Key::ShiftRight) {
+                            return Flow::Continue;
                         }
-                        if capture {
-                            // Enter with nothing focused (no modal, no field or
-                            // list holding the keyboard) enters the game as an
-                            // alternative to clicking.
-                            wref.set_cursor_capture(true);
-                            st.cursor_capture_wanted = true;
-                            st.input.captured = wref.is_cursor_captured();
-                            st.input.paused = !st.input.captured;
-                            log::info!(
-                                "play+ui_lua: Enter -> capture {} (paused {})",
-                                st.input.captured,
-                                st.input.paused
-                            );
-                        }
-                        return Flow::Continue;
                     }
-                    // Menu context without a Lua menu: Escape (UiCancel / Pause)
-                    // leaves a paused game or exits.
-                    if st
-                        .input
-                        .just_pressed_any(&[ActionId::UiCancel, ActionId::Pause])
-                    {
+                    let decision = st.menu_device(&event, cfg.play, wref);
+                    if decision.exit {
                         return finish(&mut state, wref, ExitReason::Escape);
                     }
                     Flow::Continue
@@ -5816,23 +5814,6 @@ fn run_windowed(
                         MouseButton::Middle => Some(UiPointerButton::Middle),
                         _ => None,
                     };
-                    // Key capture also captures mouse buttons (`Mouse0`..);
-                    // the click is not delivered to the Lua UI meanwhile.
-                    if let Some(st) = state.as_mut() {
-                        if st
-                            .ui_lua
-                            .as_ref()
-                            .map_or(false, |ui| ui.is_capturing_input())
-                        {
-                            let event = InputEvent::MouseButton { button, pressed };
-                            st.input.feed(&event);
-                            st.input.end_frame();
-                            if let Some(ui) = st.ui_lua.as_mut() {
-                                ui.poll_input_capture();
-                            }
-                            return Flow::Continue;
-                        }
-                    }
                     // Save / load menu (44D): while open the panel consumes
                     // every pointer press (modal overlay).
                     if let Some(st) = state.as_mut() {
@@ -5892,7 +5873,7 @@ fn run_windowed(
                         // Captured in game: mouse buttons are Fire / Aim actions.
                         // Plan 75 M3: never behind an open host panel.
                         if let Some(st) = state.as_mut() {
-                            if cfg.play && st.playing() && st.input.captured {
+                            if (cfg.play && st.playing() || cfg.free_cam) && st.input.captured {
                                 let event = InputEvent::MouseButton { button, pressed };
                                 let jump_before = st.input.just_pressed(ActionId::Jump);
                                 if feed_gameplay_input(&mut st.input, panels, &event)
@@ -5902,7 +5883,20 @@ fn run_windowed(
                                         st.frame_stats.timeline.jump_pressed(at);
                                     }
                                 }
+                                if route_input!(st.apply_host_command(wref)) {
+                                    return Flow::Continue;
+                                }
                             }
+                        }
+                    }
+                    if let Some(st) = state.as_mut().filter(|st| !st.input.captured && !panels.blocks_gameplay()) {
+                        let event = InputEvent::MouseButton { button, pressed };
+                        let decision = st.menu_device(&event, cfg.play, wref);
+                        if decision.exit {
+                            return finish(&mut state, wref, ExitReason::Escape);
+                        }
+                        if decision.capture || decision.consumed {
+                            return Flow::Continue;
                         }
                     }
                     if lua_menu {
@@ -6022,69 +6016,10 @@ fn run_windowed(
                     }
                     Flow::Continue
                 }
-                PlatformEvent::Input(InputEvent::CursorCaptureChanged { captured }) => {
-                    if let Some(st) = state.as_mut() {
-                        st.input.captured = captured;
-                        if captured {
-                            st.input.paused = false;
-                        } else {
-                            st.input.paused = true;
-                            st.input.clear();
-                        }
-                        log::info!(
-                            "play: cursor capture changed -> captured {} (paused {})",
-                            st.input.captured,
-                            st.input.paused
-                        );
-                    }
-                    Flow::Continue
-                }
+                PlatformEvent::Input(InputEvent::CursorCaptureChanged { .. }) => Flow::Continue,
                 PlatformEvent::Input(InputEvent::Focused(focused)) => {
                     if let Some(st) = state.as_mut() {
                         st.stats_sampler.set_focused(focused);
-                    }
-                    if !focused {
-                        if let Some(st) = state.as_mut() {
-                            st.input.clear();
-                            if st.free_cam.is_some() {
-                                // Free camera: stop moving while unfocused.
-                                st.input.paused = true;
-                            }
-                            let (w, h) = st.renderer.primary_size();
-                            let viewport = [w.max(1) as f32, h.max(1) as f32];
-                            if let Some(ui) = st.ui_lua.as_mut() {
-                                ui.send_event(viewport, UiEvent::FocusLost);
-                            }
-                        }
-                    } else if cfg.free_cam || cfg.play {
-                        if let Some(st) = state.as_mut() {
-                            // Focus regained (Alt+Tab back): re-capture for
-                            // mouse look unless the console / a dialog / a
-                            // cursor-free menu owns the pointer.
-                            let dialog_open = st.ui_lua.as_ref().map_or(false, |ui| {
-                                ui.has_open_modal()
-                                    || ui.dialog().map_or(false, |d| d.is_open())
-                            });
-                            let focus_holds = st
-                                .ui_lua
-                                .as_ref()
-                                .map_or(false, |ui| ui.focus_holds_capture());
-                            if should_restore_capture(
-                                st.cursor_capture_wanted,
-                                st.console.visible(),
-                                dialog_open,
-                                focus_holds,
-                            ) {
-                                wref.set_cursor_capture(true);
-                                st.input.captured = wref.is_cursor_captured();
-                                st.input.paused = !st.input.captured;
-                                log::info!(
-                                    "focus: cursor capture restored -> captured {} (paused {})",
-                                    st.input.captured,
-                                    st.input.paused
-                                );
-                            }
-                        }
                     }
                     Flow::Continue
                 }
@@ -6112,12 +6047,10 @@ fn run_windowed(
                                     height,
                                     cfg.vsync,
                                 ) {
-                                    Ok(fmt) => log::info!(
-                                        "surface resized: {}x{} ({:?})",
-                                        width,
-                                        height,
-                                        fmt
-                                    ),
+                                    Ok(fmt) => {
+                                        st.update_pointer((width, height));
+                                        log::info!("surface resized: {}x{} ({:?})", width, height, fmt);
+                                    }
                                     Err(e) => log::warn!("surface reconfigure failed: {e}"),
                                 }
                             }
@@ -6155,59 +6088,29 @@ fn run_windowed(
                         0.0
                     };
                     st.last_frame = now;
-                    // Save / load menu (44D): modal panel — release the cursor
-                    // capture and pause gameplay while open, restore on close.
                     let menu_open = crate::save_ui::menu_is_open(st);
                     if menu_open && !st.save_menu_was_open {
-                        st.input.paused = true;
-                        st.input.clear();
-                        wref.set_cursor_capture(false);
-                        st.input.captured = wref.is_cursor_captured();
-                        log::info!("save-menu: opened (cursor released, game paused)");
-                    } else if !menu_open && st.save_menu_was_open {
-                        let dialog_open = st.ui_lua.as_ref().map_or(false, |ui| {
-                            ui.has_open_modal()
-                                || ui.dialog().map_or(false, |d| d.is_open())
-                        });
-                        let focus_holds = st
-                            .ui_lua
-                            .as_ref()
-                            .map_or(false, |ui| ui.focus_holds_capture());
-                        if should_restore_capture(
-                            st.cursor_capture_wanted,
-                            st.console.visible(),
-                            dialog_open,
-                            focus_holds,
-                        ) {
-                            wref.set_cursor_capture(true);
-                            st.input.captured = wref.is_cursor_captured();
-                            st.input.paused = !st.input.captured;
-                        }
-                        log::info!(
-                            "save-menu: closed (capture restored -> captured {} paused {})",
-                            st.input.captured,
-                            st.input.paused
-                        );
+                        st.drop_ui_gesture();
                     }
+                    route_input!(st.reconcile_input(wref, false));
                     st.save_menu_was_open = menu_open;
                     let playing = st.playing();
-                    let paused = if cfg.net_auto_move {
-                        false
-                    } else {
-                        playing && (st.input.paused || !st.input.captured)
-                    };
+                    let paused = (playing || menu_open)
+                        && (!cfg.net_auto_move || st.input.blocked)
+                        && st.net.is_none() && (st.input.paused || !st.input.captured);
                     attempt.attempt.paused = paused;
                     // Plan 75 M3: an open host panel (HUD inventory, dialogue,
                     // console) blocks every gameplay control of the frame:
                     // movement, pickup, weapon fire / reload, aim and crouch
                     // stay neutral behind it.
-                    let controls_blocked = host_panels(st).blocks_gameplay();
+                    let controls_blocked = st.input.blocked
+                        || (!cfg.net_auto_move && playing && !st.input.captured);
                     drop(input_zone);
                     let services = gwe_profiler::zone!("frame/services");
                     // Network session poll (wave 21C): non-blocking socket drain +
                     // app handshake / ping-pong / status; a fatal error ends the run.
                     if let Some(session) = st.net.as_mut() {
-                        session.poll();
+                        if st.sim.is_some() { session.poll_for_world(); } else { session.poll(); }
                         if let Some(err) = session.take_fatal() {
                             log::error!("{err}");
                             record_first_error(&error, err);
@@ -6226,9 +6129,8 @@ fn run_windowed(
                     }
                     // Wave 22C: apply queued client intents to the authoritative world and
                     // broadcast the resulting gameplay events; hide picked item visuals.
-                    if let Some(session) = st.net.as_mut() {
-                        let sim_world = st.sim.as_mut().map(|rt| &mut rt.sim);
-                        let picked = session.service_world(sim_world);
+                    if let Some(session) = st.net.as_mut().filter(|_| st.sim.is_none()) {
+                        let picked = session.service_world(None);
                         cull::CullContext::picked(st.cull.as_mut(), &picked);
                     }
                     {
@@ -6267,7 +6169,7 @@ fn run_windowed(
                     let controls = gwe_profiler::zone!("frame/input");
                     // Action context of this frame: Gameplay while the cursor is
                     // captured in game, Menu otherwise (menus / paused / UI).
-                    let action_context = if playing && st.input.captured {
+                    let action_context = if (playing || cfg.free_cam) && st.input.captured && !controls_blocked {
                         Context::Gameplay
                     } else {
                         Context::Menu
@@ -6395,43 +6297,30 @@ fn run_windowed(
                     let (dt_raw, dt) = if switched { (0.0, 0.0) } else { (dt_raw, dt) };
                     let controls_blocked = switched || controls_blocked;
                     let mut owner_input = sim_owner::Input::default();
+                    owner_input.tape = cfg.net_auto_move;
                     let player_zone = gwe_profiler::zone!("frame/player");
-                    // 1) player step: fixed 60 Hz steps accumulated from the real
-                    // frame time (so movement speed and jump do not depend on the
-                    // frame rate); the render camera interpolates between the last
-                    // two physics positions with the clock's alpha.
+                    let predicted = st.net.as_ref().is_some_and(|s| s.role() == net_app::NetRole::Client);
+                    let scheduled = st.sim.is_some() && !predicted;
+                    let mut moved = None;
                     if playing {
-                        // `--net-auto-move` drives a deterministic synthetic
-                        // walk/jump input. Plan 75 M3: an open host panel
-                        // (HUD inventory / dialogue / console) neutralises the
-                        // player controls of the frame.
-                        let input = if cfg.net_auto_move {
-                            net_auto_input(st.frames_done + 1, cfg.charged_jump)
-                        } else if controls_blocked {
+                        let input = if controls_blocked || cfg.net_auto_move {
                             player::PlayerInput::default()
                         } else {
                             st.input.input()
                         };
-                        let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
                         owner_input.movement = input;
-                        let moved = match st.player.as_mut() {
-                            Some(pl) => player_frame::advance(
-                                pl, st.net.as_mut(), &input, dt_raw, paused, shared,
-                            ),
-                            None => Ok(0),
-                        };
-                        if let Err(e) = &moved {
-                            log::warn!("player move failed: {e}");
+                        owner_input.auto = (cfg.net_auto_move && !controls_blocked && !paused)
+                            .then_some(cfg.charged_jump);
+                        if let Some(pl) = st.player.as_mut().filter(|_| !scheduled) {
+                            pl.automate(owner_input.auto);
+                            let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
+                            match player_frame::advance(pl, st.net.as_mut(), &input, dt_raw, paused, shared) {
+                                Ok(n) => moved = Some(n),
+                                Err(e) => log::warn!("player move failed: {e}"),
+                            }
                         }
                         if tele_metrics && st.owner.is_some() {
-                            owner_input.jump_mark = st.frame_stats.timeline.owner_input(input.jump && !cfg.net_auto_move);
-                        } else if tele_metrics {
-                            if let Some((arrived, applied)) = st.frame_stats.timeline.player(
-                                attempt_no, input.jump && !cfg.net_auto_move, paused, moved.ok(), st.start,
-                            ) {
-                                attempt.attempt.input_arrived_ms = Some(arrived);
-                                attempt.attempt.input_consumed_ms = Some(applied);
-                            }
+                            owner_input.jump_mark = st.frame_stats.timeline.owner_input(input.jump);
                         }
                     }
                     // 1b) pickup (`Interact` / E): nearest world item within
@@ -6506,15 +6395,8 @@ fn run_windowed(
                     // Consume this frame's edge flags (jump / UI keys).
                     st.input.end_frame();
                     drop(player_zone);
-                    // 1c) World simulation (plan 62 §4 T1): the world clock is the
-                    // single owner of the fixed-step schedule — the raw frame
-                    // delta (unclamped: the clock clips it and reports the clipped
-                    // part) and the pause policy go in; the exact step count, tick
-                    // numbers, remainder, alpha and the lost time come out. The
-                    // player/actions above already ran (one-shots bound to the
-                    // first tick); the world physics runs exactly these ticks,
-                    // then the state is committed and published (replication,
-                    // readers, snapshot).
+                    // Consume each local player step immediately before its matching
+                    // world step. Only the final committed view is pinned for rendering.
                     let mut sim_snap = None;
                     let world_plan = st.sim.as_mut().map(|rt| rt.schedule_frame(dt_raw, paused));
                     if let Some(plan) = world_plan {
@@ -6530,7 +6412,21 @@ fn run_windowed(
                                 st.renderer.advance_bullet_fx(dt);
                             }
                             let mut fx = weapon_app::RendererFx::new(&mut st.renderer);
-                            rt.run_schedule_with_shots(&plan, st.sim_shots.as_mut(), Some(&mut fx));
+                            let input = player_frame::WorldInput {
+                                player: st.player.as_mut().filter(|_| !predicted),
+                                host: net.as_mut().filter(|_| !predicted),
+                                cull: st.cull.as_mut(),
+                                input: owner_input.movement,
+                                auto: owner_input.auto,
+                            };
+                            match rt.run_ticks(&plan, Some(input), st.sim_shots.as_mut(), Some(&mut fx)) {
+                                Ok(n) if scheduled => moved = Some(n),
+                                Ok(_) => {}
+                                Err(e) => {
+                                    record_first_error(&error, e);
+                                    return finish(&mut state, wref, ExitReason::Fatal);
+                                }
+                            }
                             // Plan 62 §4 T2: publish one immutable version of the
                             // committed world (epoch / tick / seq / alpha + the
                             // snapshot pair of every agent) for NPCs and details.
@@ -6542,10 +6438,14 @@ fn run_windowed(
                                 agents: header.slots as u32,
                             });
                             st.frame_stats.timeline.publish(header.seq, header.tick, st.start);
-                            // Wave 22A: host replication of the simulation world (20 Hz).
-                            if let Some(session) = net.as_mut() {
-                                session.replicate_world_sim(&rt.sim);
-                            }
+                        }
+                    }
+                    if tele_metrics && playing && st.owner.is_none() {
+                        if let Some((arrived, applied)) = st.frame_stats.timeline.player(
+                            attempt_no, owner_input.movement.jump, paused, moved, st.start,
+                        ) {
+                            attempt.attempt.input_arrived_ms = Some(arrived);
+                            attempt.attempt.input_consumed_ms = Some(applied);
                         }
                     }
                     // Keep the same immutable version for every consumer of this frame.
@@ -7340,15 +7240,19 @@ fn run_windowed(
                     // wait would halve the frame rate (60 Hz + cap 60 -> 30).
                     // Read live from the registry, so a console / `--cvar`
                     // change applies without a restart.
-                    let fps_cap = if cfg.vsync {
-                        0
-                    } else {
-                        frame_pace::sanitize_cap(
-                            cvars_app::lock(&cvars_for_handler)
-                                .get_i32("r_fps_cap")
-                                .unwrap_or(0),
-                        )
-                    };
+                    let requested = frame_pace::sanitize_cap(
+                        cvars_app::lock(&cvars_for_handler).get_i32("r_fps_cap").unwrap_or(0),
+                    );
+                    let fps_cap = frame_pace::effective_cap(requested, cfg.vsync);
+                    if st.last_cap != Some(requested) {
+                        let reason = match (cfg.vsync, requested) {
+                            (true, _) => "vsync",
+                            (false, 0) => "uncapped",
+                            _ => "software",
+                        };
+                        println!("frame pacing: requested={requested} effective={fps_cap} reason={reason}");
+                        st.last_cap = Some(requested);
+                    }
                     let limiter_ms = if tele_metrics {
                         let lim_t0 = Instant::now();
                         st.frame_pacer.wait(fps_cap);
@@ -7408,54 +7312,15 @@ fn run_windowed(
                 }
                 PlatformEvent::Input(InputEvent::MouseMoved { x, y }) => {
                     if let Some(st) = state.as_mut() {
-                        // Save / load menu (44D): pointer hover routing.
-                        if crate::save_ui::menu_is_open(st) {
-                            let mut store = save_store_for_handler.borrow_mut();
-                            crate::save_ui::handle_menu_event(
-                                st,
-                                UiEvent::PointerMove {
-                                    x: x as f32,
-                                    y: y as f32,
-                                },
-                                &mut store,
-                                &cvars_for_handler,
-                            );
-                            return Flow::Continue;
-                        }
-                        let capturing = st
-                            .ui_lua
-                            .as_ref()
-                            .map_or(false, |ui| ui.is_capturing_input());
-                        if st.ui_lua.is_some() && !st.input.captured && !capturing {
-                            let (w, h) = st.renderer.primary_size();
-                            let viewport = [w.max(1) as f32, h.max(1) as f32];
-                            let overlay_consumed = match st.ui_lua.as_mut() {
-                                Some(ui) => {
-                                    let event = UiEvent::PointerMove {
-                                        x: x as f32,
-                                        y: y as f32,
-                                    };
-                                    ui.send_dialog_event(viewport, event)
-                                        || ui.send_hud_event(viewport, event)
-                                }
-                                None => false,
-                            };
-                            if !overlay_consumed {
-                                if let Some(ui) = st.ui_lua.as_mut() {
-                                    ui.send_event(
-                                        viewport,
-                                        UiEvent::PointerMove {
-                                            x: x as f32,
-                                            y: y as f32,
-                                        },
-                                    );
-                                }
-                            }
-                        }
+                        st.input.cursor = Some([x, y]);
+                        st.update_pointer(wref.inner_size());
                     }
                     Flow::Continue
                 }
                 PlatformEvent::Input(InputEvent::MouseWheel { delta_y }) => {
+                    if !delta_y.is_finite() {
+                        return Flow::Continue;
+                    }
                     if let Some(st) = state.as_mut() {
                         // Save / load menu (44D): wheel scrolls the open panel.
                         if crate::save_ui::menu_is_open(st) {
@@ -7490,23 +7355,25 @@ fn run_windowed(
                             wref.request_redraw();
                             return Flow::Continue;
                         }
-                        // Free camera: the wheel scales the flight speed
-                        // (`0.5..=100` m/s).
-                        if let Some(fc) = st.free_cam.as_mut() {
-                            fc.speed_step(delta_y as f32);
-                            log::debug!("free-cam: speed {:.2} m/s", fc.speed);
+                        let event = InputEvent::MouseWheel { delta_y };
+                        if (cfg.play && st.playing() || cfg.free_cam) && st.input.captured {
+                            st.input.set_context(Context::Gameplay);
+                            st.input.feed(&event);
+                            if route_input!(st.apply_host_command(wref)) {
+                                return Flow::Continue;
+                            }
+                            if let Some(fc) = st.free_cam.as_mut() {
+                                fc.speed_step(delta_y as f32);
+                            }
+                            return Flow::Continue;
                         }
-                        // Wheel notches are bindable inputs (`WheelUp` /
-                        // `WheelDown` in `gwe-input`); feed them before the
-                        // Lua UI scroll handling below.
-                        let wheel_context =
-                            if cfg.play && st.playing() && st.input.captured {
-                                Context::Gameplay
-                            } else {
-                                Context::Menu
-                            };
-                        st.input.set_context(wheel_context);
-                        st.input.feed(&InputEvent::MouseWheel { delta_y });
+                        let decision = st.menu_device(&event, cfg.play, wref);
+                        if decision.exit {
+                            return finish(&mut state, wref, ExitReason::Escape);
+                        }
+                        if decision.capture || decision.consumed {
+                            return Flow::Continue;
+                        }
                         let capturing = st
                             .ui_lua
                             .as_ref()
@@ -11437,6 +11304,42 @@ mod tests {
         assert_eq!(host.live, 42);
         assert_eq!(host.slot, Some(42));
         assert_eq!(host.calls, vec!["save:1", "load:1", "save:42", "load:42"]);
+    }
+
+    #[test]
+    fn input_edges_are_device_local_ordered_and_cancelled_on_leave() {
+        let mut map = gwe_input::BindingMap::defaults();
+        map.rebind(ActionId::Pause, 0, gwe_input::Binding::parse("Mouse3").unwrap(), Context::Gameplay);
+        map.rebind(ActionId::QuickSave, 0, gwe_input::Binding::parse("WheelUp").unwrap(), Context::Gameplay);
+        let mut input = quick_input(map);
+        for i in 0..10 {
+            input.feed(&InputEvent::MouseWheel { delta_y: -0.1 });
+            assert_eq!(input.quick_actions().events.len(), usize::from(i == 9));
+            input.end_frame();
+        }
+        input.feed(&InputEvent::MouseWheel { delta_y: -2.0 });
+        assert_eq!(input.quick_actions().events.len(), 2);
+        input.feed(&InputEvent::MouseButton { button: MouseButton::Back, pressed: true });
+        assert!(input.input.pressed_now().contains(&ActionId::Pause));
+        input.feed(&quick_key(Key::KeyW, true, false));
+        assert!(!input.input.pressed_now().contains(&ActionId::Pause));
+        input.clear();
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                input.feed(&InputEvent::MouseButton { button: MouseButton::Left, pressed });
+                input.feed(&quick_key(Key::Space, pressed, false));
+            }
+        }
+        input.feed(&quick_key(Key::KeyR, true, false));
+        for _ in 0..2 {
+            assert!(input.input().jump);
+            assert!(frame_weapon_input(&input, true, false, false).fire);
+            input.end_frame();
+        }
+        assert!(frame_weapon_input(&input, true, false, false).reload);
+        input.clear();
+        assert!(!frame_weapon_input(&input, true, false, false).reload);
+        assert!(!input.input().jump);
     }
 
     /// Plan 75 M3: an open HUD inventory panel blocks gameplay input.

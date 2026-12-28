@@ -683,16 +683,201 @@ fn extreme_money_actions_are_refused_without_panicking() {
     let out = api
         .eval(
             r#"
-            local state = assert(gwe.dialogs.open('extreme'))
-            assert(state.phrase == '0', 'opened')
+            local state, err = gwe.dialogs.open('extreme')
+            assert(not state and err:find('transaction'))
             return gwe.inventory.money()
             "#,
         )
         .unwrap_or_else(|e| panic!("extreme money actions panicked/failed: {e}"));
-    // The two impossible negative deltas are refused (no panic from negating
-    // `i64::MIN`); the huge positive one saturates the wallet at `i64::MAX`
-    // instead of overflowing.
-    assert_eq!(out.as_i64(), Some(i64::MAX));
-    assert_eq!(inventory.money(), i64::MAX);
+    // One rejected debit rolls back the full step, including later credits.
+    assert_eq!(out.as_i64(), Some(100));
+    assert_eq!(inventory.money(), 100);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+
+#[test]
+fn paid_reply_is_atomic_and_uses_the_shown_revision_and_action_arguments() {
+    let root = temp_root("exchange");
+    write_dialogs(&root, r#"<game_dialogs>
+      <dialog id="shop"><phrase_list>
+        <phrase id="0"><text>buy</text><next>1</next></phrase>
+        <phrase id="1"><text>paid</text><give_info>received</give_info>
+          <action>{actor_take_money(60)}</action><action>{actor_give_item(bread)}</action>
+          <action>{actor_take_money(40)}</action><action>{actor_take_item(ticket)}</action>
+          <action>{=shop.done(bread,1)}</action>
+        </phrase>
+      </phrase_list></dialog></game_dialogs>"#);
+    let api = LuaApi::open(&root, LuaApiConfig::new()).unwrap();
+    let inv = api.inventory();
+    inv.set_money(100);
+    api.eval(r#"
+        d = gwe.dialogs
+        calls = 0
+        d.register_action("shop.done", function(ctx)
+            assert(ctx.dialog == "shop" and ctx.phrase == "1")
+            assert(ctx.args[1] == "bread" and ctx.args[2] == "1")
+            calls = calls + 1
+        end)
+        shown = assert(d.open("shop"))
+    "#).unwrap();
+    let revision = inv.revision();
+    api.eval("assert(not d.select(0, shown.revision))").unwrap();
+    assert_eq!(inv.money(), 100);
+    assert_eq!(inv.revision(), revision);
+    inv.add("ticket", 1);
+    inv.set_money(99);
+    api.eval("assert(not d.select(0, shown.revision))").unwrap();
+    assert_eq!(inv.money(), 99);
+    assert_eq!(inv.count("ticket"), 1);
+    assert_eq!(inv.count("bread"), 0);
+    assert!(!api.dialogs().has_info("received"));
+    inv.set_money(100);
+    api.eval(r#"
+        assert(calls == 0)
+        assert(d.select(0, shown.revision))
+        assert(calls == 1, table.concat(d.info().errors, ";"))
+        assert(not d.select(0, shown.revision))
+        assert(d.open("shop"))
+        assert(not d.select(0, shown.revision))
+        assert(calls == 1)
+    "#).unwrap();
+    assert_eq!(inv.money(), 0);
+    assert_eq!(inv.count("bread"), 1);
+    assert_eq!(inv.count("ticket"), 0);
+    assert!(api.dialogs().has_info("received"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn malformed_prices_and_quantities_never_grant_a_reward() {
+    let root = temp_root("bad-amounts");
+    let mut xml = String::from("<game_dialogs>");
+    let bad = [
+        "actor_take_money(-5)", "actor_take_money(nan)", "actor_take_money(1,2)",
+        "actor_take_item(bread,0)", "actor_take_item(bread,)", "actor_give_item(bread,no)",
+        "actor_give_item(bread,4294967296)", "actor_give_item(,3)", "actor_add_money(9223372036854775807)",
+    ];
+    for (i, action) in bad.iter().enumerate() {
+        xml.push_str(&format!(r#"<dialog id="bad{i}"><phrase_list><phrase id="0"><text>trade</text>
+           <give_info>paid</give_info><action>{{{action}}}</action><action>{{actor_give_item(gift)}}</action>
+           </phrase></phrase_list></dialog>"#));
+    }
+    write_dialogs(&root, &(xml + "</game_dialogs>"));
+    let api = LuaApi::open(&root, LuaApiConfig::new()).unwrap();
+    api.inventory().set_money(100);
+    api.inventory().add("bread", 3);
+    for (i, action) in bad.iter().enumerate() {
+        assert!(api.dialogs().open(&format!("bad{i}")).is_err(), "{action}");
+        assert_eq!(api.inventory().money(), 100);
+        assert_eq!(api.inventory().count("bread"), 3);
+        assert_eq!(api.inventory().count("gift"), 0);
+        assert!(!api.dialogs().has_info("paid"));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn predicates_cannot_retarget_the_session() {
+    let root = temp_root("nested");
+    write_dialogs(&root, r#"<game_dialogs>
+        <dialog id="a"><phrase_list>
+          <phrase id="0"><text>A</text><next>1</next></phrase>
+          <phrase id="1"><text>A1</text><precondition>x.check</precondition><give_info>a1</give_info></phrase>
+        </phrase_list></dialog>
+        <dialog id="b"><phrase_list>
+          <phrase id="0"><text>B</text><next>1</next></phrase>
+          <phrase id="1"><text>B1</text><give_info>b1</give_info></phrase>
+        </phrase_list></dialog>
+    </game_dialogs>"#);
+    let api = LuaApi::open(&root, LuaApiConfig::new()).unwrap();
+    api.eval(r#"
+        local d = gwe.dialogs
+        local n = 0
+        d.register_predicate("x.check", function()
+            n = n + 1
+            if n > 1 then
+                assert(d.current().id == "a")
+                assert(not d.close() and not d.open("b") and not d.select(0))
+            end
+            return true
+        end)
+        local shown = assert(d.open("a"))
+        assert(d.select(0, shown.revision))
+        assert(n == 2 and d.has_info("a1") and not d.has_info("b1"))
+    "#).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+
+#[test]
+fn dialog_history_is_bounded_and_changed_graph_does_not_execute_old_indices() {
+    let root = temp_root("restore");
+    let xml = format!(r#"<game_dialogs>
+        <dialog id="loop"><phrase_list>
+          <phrase id="0"><text>repeat</text><next>0</next><next>1</next><next>2</next></phrase>
+          <phrase id="1"><text>locked</text><has_info>{}</has_info></phrase>
+          <phrase id="2"><text>take</text><action>{{actor_give_item(gift)}}</action></phrase>
+        </phrase_list></dialog>
+    </game_dialogs>"#, "ы".repeat(124));
+    write_dialogs(&root, &xml);
+    let inv = SharedInventory::empty();
+    let d = SharedDialogs::from_root(&root, inv.clone());
+    d.set_info("earned", true);
+    d.open("loop").unwrap();
+    for _ in 0..500 { d.select(0).unwrap(); }
+    assert!(d.events().len() <= 1024);
+    let shown = d.current().unwrap();
+    assert!(shown.replies[1].reason().unwrap().len() <= 256);
+    let mut w = gwe_save::Writer::new();
+    d.encode_state(&mut w);
+    let bytes = w.into_vec();
+    let same = SharedDialogs::from_root(&root, inv.clone());
+    same.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
+    assert!(same.current().is_some());
+    assert!(same.select_presented(2, shown.revision).is_err());
+    let mut legacy = gwe_save::Reader::new(&bytes[..bytes.len() - 8]);
+    same.decode_version(&mut legacy, Some(1)).unwrap();
+    assert!(same.current().is_none() && same.has_info("earned"));
+    for changed in [
+        xml.replace("<next>1</next><next>2</next>", "<next>2</next><next>1</next>"),
+        xml.replace("(gift)", "(other)"),
+        xml.replace(r#"<dialog id="loop">"#, r#"<dialog id="gone">"#),
+    ] {
+        write_dialogs(&root, &changed);
+        let fresh = SharedDialogs::from_root(&root, inv.clone());
+        fresh.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
+        assert!(fresh.current().is_none());
+        assert!(fresh.has_info("earned"));
+        assert!(fresh.select(2).is_err());
+        assert_eq!(inv.count("gift"), 0);
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+
+#[test]
+fn retired_or_reused_dialog_participant_cannot_grant_rewards() {
+    let root = temp_root("retire");
+    write_dialogs(&root, r#"<game_dialogs>
+        <dialog id="npc"><phrase_list>
+          <phrase id="0"><text>start</text><next>1</next></phrase>
+          <phrase id="1"><text>accept</text><give_info>reward</give_info></phrase>
+        </phrase_list></dialog>
+    </game_dialogs>"#);
+    let api = LuaApi::open(&root, LuaApiConfig::new()).unwrap();
+    api.eval("assert(not gwe.dialogs.open('npc', 7))").unwrap();
+    api.world().set_name(7, "guide");
+    api.eval("shown = assert(gwe.dialogs.open('npc', 7))").unwrap();
+    api.retire_entity(7);
+    api.world().set_name(7, "replacement");
+    api.eval(r#"
+        assert(not gwe.dialogs.select(0, shown.revision))
+        assert(not gwe.dialogs.has_info("reward"))
+        local fresh = assert(gwe.dialogs.open("npc", 7))
+        assert(fresh.revision ~= shown.revision)
+        assert(gwe.dialogs.select(0, fresh.revision))
+        assert(gwe.dialogs.has_info("reward"))
+    "#).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }

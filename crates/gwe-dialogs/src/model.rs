@@ -46,7 +46,7 @@ impl fmt::Display for ScriptCall {
 /// `<precondition>`/`<has_info>`/`<dont_has_info>` only), but the X-Ray mod
 /// dialect allows inline `cond`/`condlist` expressions.  Names that are not
 /// listed here stay unresolved and are counted in [`DialogStats`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltinCondition {
     /// `{actor_has_info(id)}` — actor has the info portion.
     HasInfo(String),
@@ -78,7 +78,7 @@ impl BuiltinCondition {
 
 /// An inline condition expression parsed from `cond` / `condlist` (or a `{...}`
 /// token inside `<precondition>` / `<next cond="...">`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ConditionExpr {
     /// Original expression text with outer braces stripped and trimmed.
     pub raw: String,
@@ -132,7 +132,7 @@ impl fmt::Display for ConditionExpr {
 }
 
 /// Built-in action recognized in `{actor_...}` action expressions.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltinAction {
     /// `{actor_give_item(section[, count])}`.
     GiveItem { section: String, count: u32 },
@@ -169,7 +169,7 @@ impl BuiltinAction {
 }
 
 /// An inline action expression parsed from `{...}`/`action` tokens.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ActionExpr {
     /// Original expression text with outer braces stripped and trimmed.
     pub raw: String,
@@ -186,7 +186,11 @@ impl ActionExpr {
     pub fn parse(raw: &str) -> Self {
         let inner = strip_braces(raw);
         let (name, args) = split_call(inner);
-        let builtin = builtin_action(&name, &args);
+        let builtin = if inner.contains('(') && !inner.ends_with(')') {
+            None
+        } else {
+            builtin_action(&name, &args)
+        };
         ActionExpr {
             raw: inner.to_string(),
             name,
@@ -218,7 +222,7 @@ impl fmt::Display for ActionExpr {
 }
 
 /// A condition attached to a dialog, a phrase or a reply.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DialogCondition {
     /// `<has_info>id</has_info>` — actor must have the info portion.
     HasInfo(String),
@@ -255,7 +259,7 @@ impl DialogCondition {
 }
 
 /// An action attached to a dialog, a phrase or a reply.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DialogAction {
     /// `<give_info>id</give_info>` — enable the info portion.
     GiveInfo(String),
@@ -294,7 +298,7 @@ impl DialogAction {
 /// GW files only use `<next>target_phrase_id</next>`.  The `to`, `tdisp` and
 /// `cond`/`action` parts cover the wider X-Ray mod dialect and are not present
 /// in the GW data.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Reply {
     /// Target phrase id within the same dialog (empty for a `to` jump).
     pub next: String,
@@ -320,7 +324,7 @@ impl Reply {
 }
 
 /// One phrase (graph node) of a dialog.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Phrase {
     /// Phrase id (`"0"` is the start phrase; ids are strings, numeric in GW).
     pub id: String,
@@ -357,7 +361,7 @@ impl Phrase {
 }
 
 /// A dialogue definition (`<dialog id="...">`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Dialog {
     /// Dialog id (`<dialog id="...">`).
     pub id: String,
@@ -697,7 +701,7 @@ pub(crate) fn split_call(inner: &str) -> (String, Vec<String>) {
                             .trim()
                             .to_string()
                     })
-                    .filter(|a| !a.is_empty())
+                    .filter(|_| !args_src.trim().is_empty())
                     .collect();
                 return (name, args);
             }
@@ -714,12 +718,20 @@ fn parse_i64(s: &str) -> Option<i64> {
     s.trim().parse::<i64>().ok()
 }
 
+fn item_count(args: &[String]) -> Option<u32> {
+    match args {
+        [_] => Some(1),
+        [_, value] => parse_u32(value).filter(|n| *n > 0),
+        _ => None,
+    }
+}
+
 fn builtin_condition(name: &str, args: &[String]) -> Option<BuiltinCondition> {
     match name {
         "actor_has_info" => args.first().map(|a| BuiltinCondition::HasInfo(a.clone())),
         "actor_has_item" => {
-            let section = args.first()?.clone();
-            let count = args.get(1).and_then(|c| parse_u32(c)).unwrap_or(1).max(1);
+            let section = args.first().filter(|s| !s.is_empty())?.clone();
+            let count = item_count(args)?;
             Some(BuiltinCondition::HasItem { section, count })
         }
         "actor_has_money" => args
@@ -739,27 +751,26 @@ fn builtin_condition(name: &str, args: &[String]) -> Option<BuiltinCondition> {
 fn builtin_action(name: &str, args: &[String]) -> Option<BuiltinAction> {
     match name {
         "actor_give_item" => {
-            let section = args.first()?.clone();
-            let count = args.get(1).and_then(|c| parse_u32(c)).unwrap_or(1).max(1);
+            let section = args.first().filter(|s| !s.is_empty())?.clone();
+            let count = item_count(args)?;
             Some(BuiltinAction::GiveItem { section, count })
         }
         "actor_take_item" => {
-            let section = args.first()?.clone();
-            let count = args.get(1).and_then(|c| parse_u32(c)).unwrap_or(1).max(1);
+            let section = args.first().filter(|s| !s.is_empty())?.clone();
+            let count = item_count(args)?;
             Some(BuiltinAction::TakeItem { section, count })
         }
-        "actor_add_money" => args
+        "actor_add_money" if args.len() == 1 => args
             .first()
             .and_then(|a| parse_i64(a))
             .map(BuiltinAction::AddMoney),
-        "actor_take_money" => args
-            .first()
-            .and_then(|a| parse_i64(a))
+        "actor_take_money" if args.len() == 1 => parse_i64(&args[0])
+            .filter(|value| *value >= 0)
             .map(BuiltinAction::TakeMoney),
         "actor_give_info" => args.first().map(|a| BuiltinAction::GiveInfo(a.clone())),
         "actor_disable_info" => args.first().map(|a| BuiltinAction::DisableInfo(a.clone())),
         "actor_set_fact" => {
-            let name = args.first()?.clone();
+            let name = args.first().filter(|s| !s.is_empty())?.clone();
             let value = args
                 .get(1)
                 .map(|v| {

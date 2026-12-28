@@ -892,6 +892,8 @@ impl HudApp {
         }
         if let UiEvent::PointerMove { x, y } = event {
             self.pointer = Some([x, y]);
+        } else if matches!(event, UiEvent::FocusLost) {
+            self.pointer = None;
         }
         let Some(layout) = self.layout.clone() else {
             return true;

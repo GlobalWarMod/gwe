@@ -30,6 +30,8 @@ pub struct EntityInfo {
 #[derive(Debug, Default)]
 pub struct WorldView {
     entities: RwLock<HashMap<u64, EntityInfo>>,
+    // Allocate identities only for participants, never on a position update.
+    speakers: RwLock<HashMap<u64, u64>>,
 }
 
 impl WorldView {
@@ -106,12 +108,34 @@ impl WorldView {
 
     /// Removes an entity from the snapshot.
     pub fn remove(&self, id: u64) -> Option<EntityInfo> {
-        self.write().remove(&id)
+        let mut entities = self.write();
+        self.speakers.write().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        entities.remove(&id)
     }
 
     /// Drops every entity from the snapshot.
     pub fn clear(&self) {
-        self.write().clear();
+        let mut entities = self.write();
+        self.speakers.write().unwrap_or_else(|e| e.into_inner()).clear();
+        entities.clear();
+    }
+
+    pub(crate) fn speaker(&self, id: u64) -> Option<u64> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let entities = self.read();
+        if !entities.contains_key(&id) { return None; }
+        let mut speakers = self.speakers.write().unwrap_or_else(|e| e.into_inner());
+        Some(*speakers.entry(id).or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    pub(crate) fn hold_speaker(&self, (id, generation): (u64, u64))
+        -> Result<RwLockReadGuard<'_, HashMap<u64, u64>>, String> {
+        let speakers = self.speakers.read().unwrap_or_else(|e| e.into_inner());
+        if speakers.get(&id) != Some(&generation) {
+            return Err("dialog participant retired".into());
+        }
+        Ok(speakers)
     }
 
     /// Number of entities in the snapshot.

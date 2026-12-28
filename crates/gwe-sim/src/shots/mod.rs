@@ -397,6 +397,12 @@ impl ShotManager {
         Some(id)
     }
 
+    /// Discard local input that has not reached a tick. In-flight projectiles,
+    /// reloads and other shooters belong to the simulation and stay intact.
+    pub fn cancel_input(&mut self, shooter: u32) {
+        self.commands.retain(|cmd| cmd.shooter != shooter);
+    }
+
     /// Queued commands not processed yet.
     #[inline]
     pub fn pending_commands(&self) -> usize {

@@ -334,6 +334,11 @@ fn read_file_limited(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadLimit
     read_stream_limited(file, declared, max_bytes)
 }
 
+/// Applies the same size and growth limits to explicitly requested imports.
+pub fn read_snapshot_file(path: &Path) -> Result<Vec<u8>, SlotError> {
+    read_file_limited(path, MAX_FILE_BYTES).map_err(|e| e.into_slot_error(path))
+}
+
 /// Bounded read of an already opened and size-checked stream: `declared` is
 /// the length the metadata promised, `max_bytes` the hard limit.
 ///
@@ -709,6 +714,58 @@ fn is_reserved_device_name(slot: &str) -> bool {
 pub fn slot_file_name(slot: &str) -> Result<String, SlotError> {
     validate_slot_name(slot)?;
     Ok(format!("{slot}.{SLOT_EXTENSION}"))
+}
+
+/// A validated, named copy of the preceding generation. Never substituted
+/// by an ordinary read. The caller must report/confirm the rollback.
+#[derive(Debug)]
+pub struct PreviousGeneration {
+    /// Physical origin, including the preserved spelling of the extension.
+    pub path: PathBuf,
+    /// Full container bytes, including any optional sections.
+    pub bytes: Vec<u8>,
+    /// Metadata of the preceding generation.
+    pub metadata: SaveMetadata,
+}
+
+fn previous_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".previous");
+    name.into()
+}
+
+fn checked_generation(
+    path: &Path,
+    slot: &str,
+    expected: SlotKind,
+) -> Result<Option<PreviousGeneration>, SlotError> {
+    let unknown = |reason| SlotError::UnknownKind {
+        slot: slot.to_owned(),
+        path: path.display().to_string(),
+        reason,
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err(unknown(FileUncertainty::NotAFile)),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_error(path, e)),
+    }
+    let bytes = read_file_limited(path, MAX_FILE_BYTES).map_err(|e| match e {
+        ReadLimitError::Io(e) => unknown(FileUncertainty::Busy {
+            kind: e.kind(), message: e.to_string(),
+        }),
+        other => unknown(FileUncertainty::Corrupt { message: other.message() }),
+    })?;
+    let file = SaveFile::parse(&bytes)
+        .map_err(|e| unknown(FileUncertainty::Corrupt { message: e.to_string() }))?;
+    let found = classify_save(&file).ok_or_else(|| unknown(FileUncertainty::AmbiguousFormat))?;
+    if found != expected {
+        return Err(foreign_kind(slot, path, found, expected));
+    }
+    if !file.metadata.slot.eq_ignore_ascii_case(slot) {
+        return Err(unknown(FileUncertainty::AmbiguousFormat));
+    }
+    Ok(Some(PreviousGeneration { path: path.to_owned(), bytes, metadata: file.metadata }))
 }
 
 /// Entry of [`SlotManager::list`].
@@ -1096,6 +1153,51 @@ impl SlotManager {
         Ok(file)
     }
 
+    /// Recovery is opt-in. A disappeared primary is a deleted slot. Neither
+    /// legacy imports nor a different namespace can revive a stale backup.
+    pub fn previous_generation(&self, slot: &str) -> Result<PreviousGeneration, SlotError> {
+        let resolved = self.resolve(slot)?;
+        let Some(expected) = self.kind.filter(|_| resolved.source == SlotSource::Own) else {
+            return Err(SlotError::NotFound { slot: slot.to_owned() });
+        };
+        let path = self.resolved_path(&resolved)?;
+        if !path.is_file() {
+            return Err(SlotError::NotFound { slot: slot.to_owned() });
+        }
+        let path = previous_path(&path);
+        checked_generation(&path, slot, expected)?
+            .ok_or_else(|| SlotError::NotFound { slot: slot.to_owned() })
+    }
+
+    /// The caller holds the publication lock. Stage a full *copy*, never
+    /// a hard link to bytes another process might edit in place. The main
+    /// name remains valid throughout the backup rotation.
+    fn rotate_previous(
+        &self,
+        slot: &str,
+        path: &Path,
+        expected: SlotKind,
+        begin_commit: &mut dyn FnMut() -> Result<(), SlotError>,
+    ) -> Result<(), SlotError> {
+        let Some(old) = checked_generation(path, slot, expected)? else {
+            return begin_commit();
+        };
+        let previous = previous_path(path);
+        self.write_atomic(&previous, &old.bytes, &mut || Ok(()), &mut |temp| {
+            verify_written_bytes(temp, &old.bytes).map_err(|e| io_error(&previous, e))?;
+            checked_generation(&previous, slot, expected)?;
+            // A non-GWE writer does not participate in our namespace lock.
+            verify_written_bytes(path, &old.bytes).map_err(|e| io_error(path, e))?;
+            // No cancellation after beginning either namespace mutation.
+            begin_commit()?;
+            fs::rename(temp, &previous).map_err(|e| io_error(&previous, e))
+        }).map_err(|e| match e {
+            SlotError::PublishedUnconfirmed { .. } => io_error(&previous,
+                std::io::Error::other(format!("previous generation sync failed, primary unchanged: {e}"))),
+            other => other,
+        })
+    }
+
     pub(crate) fn publish_encoded(
         &self,
         encoded: &EncodedSlot,
@@ -1118,7 +1220,29 @@ impl SlotManager {
         }
         self.ensure_dir()?;
         let mut publish = |temp: &Path| {
+            verify_written_bytes(temp, &encoded.bytes).map_err(|e| io_error(&path, e))?;
+            // EncodedSlot can also be supplied by an external producer.
+            // Verify the exact candidate before either name can change.
+            if let Some(expected) = self.kind {
+                let file = SaveFile::parse(&encoded.bytes)?;
+                if let Some(found) = classify_save(&file) {
+                    if found != expected {
+                        return Err(foreign_kind(&encoded.slot, &path, found, expected));
+                    }
+                }
+            }
             let _guard = self.publication_guard()?;
+            if self.kind.is_some() && !path.try_exists().map_err(|e| io_error(&path, e))? {
+                // Refuse to attach files from a previous lifetime to a fresh slot.
+                let backup = previous_path(&path);
+                match fs::symlink_metadata(&backup) {
+                    Ok(_) => return Err(io_error(&backup, std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists, "orphan previous generation occupies this slot",
+                    ))),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_error(&backup, e)),
+                }
+            }
             if create_only {
                 if self.occupied_names()?.iter().any(|name| name.eq_ignore_ascii_case(&encoded.slot)) {
                     return Err(io_error(&path, std::io::Error::new(
@@ -1141,9 +1265,10 @@ impl SlotManager {
                 }
             }
             if let Some(expected) = self.kind {
-                check_file_kind(&encoded.slot, &path, expected)?;
+                self.rotate_previous(&encoded.slot, &path, expected, begin_commit)?;
+            } else {
+                begin_commit()?;
             }
-            begin_commit()?;
             fs::rename(temp, &path).map_err(|e| io_error(&path, e))
         };
         self.write_atomic(&path, &encoded.bytes, before_rename, &mut publish)?;
@@ -1218,6 +1343,29 @@ impl SlotManager {
         Ok(bytes)
     }
 
+    fn remove_generations(
+        &self,
+        slot: &str,
+        path: &Path,
+        begin_commit: impl FnOnce() -> Result<(), SlotError>,
+    ) -> Result<(), SlotError> {
+        let _guard = self.publication_guard()?;
+        let probe = probe_file(path);
+        if probe == FileProbe::Absent {
+            return Err(SlotError::NotFound { slot: slot.to_owned() });
+        }
+        let mut previous = None;
+        if let Some(expected) = self.kind {
+            check_probe(slot, path, probe, expected)?;
+            previous = checked_generation(&previous_path(path), slot, expected)?;
+        }
+        begin_commit()?;
+        if let Some(previous) = previous {
+            fs::remove_file(&previous.path).map_err(|error| io_error(&previous.path, error))?;
+        }
+        fs::remove_file(path).map_err(|error| io_error(path, error))
+    }
+
     /// Deletes `slot` from this manager's own namespace directory (the name
     /// is matched case-insensitively on disk, plan 70 S2).
     ///
@@ -1241,13 +1389,8 @@ impl SlotManager {
             Some((_, path)) => path,
             None => self.path_for(slot)?,
         };
-        let own = probe_file(&path);
-        if own != FileProbe::Absent {
-            if let Some(expected) = self.kind {
-                check_probe(slot, &path, own, expected)?;
-            }
-            begin_commit()?;
-            return fs::remove_file(&path).map_err(|error| io_error(&path, error));
+        if probe_file(&path) != FileProbe::Absent {
+            return self.remove_generations(slot, &path, begin_commit);
         }
         let legacy = match &self.legacy_dir {
             Some(dir) => match self.slot_file_in(dir, slot)? {
@@ -1305,6 +1448,9 @@ impl SlotManager {
                 }
             },
         };
+        if source == SlotSource::Own && path.exists() {
+            return self.remove_generations(slot, &path, || Ok(()));
+        }
         let probe = probe_file(&path);
         if probe == FileProbe::Absent {
             return Err(SlotError::NotFound {
@@ -2170,6 +2316,83 @@ mod tests {
                 .unwrap();
         }
         file
+    }
+
+    #[test]
+    fn generation_rotation_survives_process_exit_at_publication_boundaries() {
+        // A subprocess exits without cleanup. The parent reopens the same
+        // directory as a fresh application, including stale .part files.
+        const CHILD: &str = "GWE_SAVE_TEST_2C_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let mode = std::env::var("GWE_SAVE_TEST_2C_STEP").unwrap();
+            let manager = SlotManager::for_appdata_kind(root, SlotKind::Client);
+            let next = manager.encode_for_slot("quick", &app_file("quick", 3, b"three")).unwrap();
+            match mode.as_str() {
+                "temporary" => {
+                    let _ = manager.write_encoded_with_hook(&next, &mut || std::process::exit(76));
+                    panic!("temporary hook not reached");
+                }
+                "backup" => {
+                    let _guard = manager.publication_guard().unwrap();
+                    manager.rotate_previous("quick", &next.path, SlotKind::Client, &mut || Ok(())).unwrap();
+                }
+                "published" => { manager.write_encoded(&next).unwrap(); }
+                _ => panic!("unexpected mode"),
+            }
+            std::process::exit(76);
+        }
+        let temp = TempDir::new("generation-crash");
+        let open = || SlotManager::for_appdata_kind(&temp.0, SlotKind::Client);
+        let manager = open();
+        manager.save("quick", &app_file("quick", 1, b"one")).unwrap();
+        manager.save("quick", &app_file("quick", 2, b"two")).unwrap();
+        for (step, current, previous) in [("temporary", 2, 1), ("backup", 2, 2), ("published", 3, 2)] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "slot::tests::generation_rotation_survives_process_exit_at_publication_boundaries"])
+                .env(CHILD, &temp.0)
+                .env("GWE_SAVE_TEST_2C_STEP", step)
+                .status().unwrap();
+            assert_eq!(status.code(), Some(76), "{step}");
+            let reopened = open();
+            assert_eq!(reopened.load("quick").unwrap().metadata.tick, current);
+            assert_eq!(reopened.previous_generation("QUICK").unwrap().metadata.tick, previous);
+            assert_eq!(reopened.list().unwrap().len(), 1);
+        }
+        assert_eq!(part_files(manager.dir()).len(), 1);
+        let previous = manager.previous_generation("quick").unwrap();
+        fs::write(manager.path_for("quick").unwrap(), b"broken in place").unwrap();
+        assert_eq!(manager.previous_generation("quick").unwrap().bytes, previous.bytes);
+        assert!(manager.save("quick", &app_file("quick", 4, b"four")).is_err());
+    }
+
+    #[test]
+    fn generation_verifies_synced_temp_and_protects_prior_backup_and_owner() {
+        let temp = TempDir::new("generation-check");
+        let manager = SlotManager::for_appdata_kind(&temp.0, SlotKind::Server);
+        manager.save("auto", &server_file("auto", 1, b"one")).unwrap();
+        manager.save("auto", &server_file("auto", 2, b"two")).unwrap();
+        let prior = manager.previous_generation("auto").unwrap();
+        let next = manager.encode_for_slot("auto", &server_file("auto", 3, b"three")).unwrap();
+        assert!(manager.write_encoded_with_hook(&next, &mut || {
+            let temp = part_files(manager.dir());
+            fs::write(manager.dir().join(&temp[0]), b"damaged")
+        }).is_err());
+        assert_eq!(manager.load("auto").unwrap().metadata.tick, 2);
+        assert_eq!(manager.previous_generation("auto").unwrap().metadata.tick, 1);
+        let lock = manager.publication_guard().unwrap();
+        assert!(manager.write_encoded(&next).is_err());
+        assert!(manager.delete("auto").is_err());
+        drop(lock);
+        let foreign = app_file("auto", 9, b"client").encode().unwrap();
+        fs::write(&prior.path, &foreign).unwrap();
+        assert!(manager.write_encoded(&next).is_err());
+        assert!(manager.delete("auto").is_err());
+        assert_eq!(fs::read(&prior.path).unwrap(), foreign);
+        assert_eq!(manager.load("auto").unwrap().metadata.tick, 2);
+        fs::write(&prior.path, &prior.bytes).unwrap();
+        manager.delete("auto").unwrap();
+        assert!(!prior.path.exists());
+        assert!(!next.path.exists());
     }
 
     #[test]

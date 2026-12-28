@@ -54,26 +54,55 @@ impl Default for ActorState {
 }
 
 impl ActorState {
+    fn validate(&self) -> Result<(), String> {
+        let Self { hp, max_hp, stamina, max_stamina, ammo, max_ammo } = *self;
+        for (what, value) in [
+            ("hp", hp),
+            ("max_hp", max_hp),
+            ("stamina", stamina),
+            ("max_stamina", max_stamina),
+        ] {
+            if !value.is_finite() {
+                return Err(format!("actor: {what} is not finite ({value})"));
+            }
+        }
+        if max_hp <= 0.0 || max_stamina <= 0.0 {
+            return Err(format!(
+                "actor: max_hp {max_hp} / max_stamina {max_stamina} must be positive"
+            ));
+        }
+        if !(0.0..=max_hp).contains(&hp) {
+            return Err(format!("actor: hp {hp} outside 0..={max_hp}"));
+        }
+        if !(0.0..=max_stamina).contains(&stamina) {
+            return Err(format!("actor: stamina {stamina} outside 0..={max_stamina}"));
+        }
+        if ammo > max_ammo {
+            return Err(format!("actor: ammo {ammo} exceeds max_ammo {max_ammo}"));
+        }
+        Ok(())
+    }
+
     /// Applies `amount` damage (negative values are ignored); returns the
     /// damage actually dealt.
     pub fn apply_damage(&mut self, amount: f32) -> f32 {
         let amount = if amount.is_finite() { amount.max(0.0) } else { 0.0 };
         let before = self.hp;
-        self.hp = (self.hp - amount).clamp(0.0, self.max_hp.max(1.0));
+        self.hp = (self.hp - amount).clamp(0.0, self.max_hp.max(0.0));
         (before - self.hp).max(0.0)
     }
 
     /// Heals `amount` (negative values are ignored); returns the new hp.
     pub fn heal(&mut self, amount: f32) -> f32 {
         let amount = if amount.is_finite() { amount.max(0.0) } else { 0.0 };
-        self.hp = (self.hp + amount).clamp(0.0, self.max_hp.max(1.0));
+        self.hp = (self.hp + amount).clamp(0.0, self.max_hp.max(0.0));
         self.hp
     }
 
     /// Sets hp (clamped to `0..=max_hp`); returns the stored value.
     pub fn set_hp(&mut self, hp: f32) -> f32 {
-        let hp = if hp.is_finite() { hp } else { 0.0 };
-        self.hp = hp.clamp(0.0, self.max_hp.max(1.0));
+        if !hp.is_finite() { return self.hp; }
+        self.hp = hp.clamp(0.0, self.max_hp.max(0.0));
         self.hp
     }
 
@@ -81,14 +110,14 @@ impl ActorState {
     /// negative hurts), clamped to `0..=max_hp`; returns the new hp.
     pub fn change_hp(&mut self, delta: f32) -> f32 {
         let delta = if delta.is_finite() { delta } else { 0.0 };
-        self.hp = (self.hp + delta).clamp(0.0, self.max_hp.max(1.0));
+        self.hp = (self.hp + delta).clamp(0.0, self.max_hp.max(0.0));
         self.hp
     }
 
     /// Sets stamina (clamped to `0..=max_stamina`); returns the stored value.
     pub fn set_stamina(&mut self, stamina: f32) -> f32 {
-        let stamina = if stamina.is_finite() { stamina } else { 0.0 };
-        self.stamina = stamina.clamp(0.0, self.max_stamina.max(1.0));
+        if !stamina.is_finite() { return self.stamina; }
+        self.stamina = stamina.clamp(0.0, self.max_stamina.max(0.0));
         self.stamina
     }
 
@@ -96,7 +125,7 @@ impl ActorState {
     /// `0..=max_stamina`; returns the new stamina.
     pub fn change_stamina(&mut self, delta: f32) -> f32 {
         let delta = if delta.is_finite() { delta } else { 0.0 };
-        self.stamina = (self.stamina + delta).clamp(0.0, self.max_stamina.max(1.0));
+        self.stamina = (self.stamina + delta).clamp(0.0, self.max_stamina.max(0.0));
         self.stamina
     }
 
@@ -132,11 +161,28 @@ pub struct ActorSnapshot {
     pub money: i64,
 }
 
+const CONDITION_TAG: u32 = u32::from_le_bytes(*b"ACT2");
+const CONDITION_KEYS: [&str; 4] = ["radiation", "bleeding", "satiety", "psy_health"];
+const DEFAULT_CONDITIONS: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
+
+fn validate_fraction(name: &str, value: f64) -> Result<(), String> {
+    if !(0.0..=1.0).contains(&value) {
+        return Err(format!("actor: {name} outside 0..=1"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct ActorData {
+    vitals: ActorState,
+    conditions: [f64; 4],
+}
+
 /// Live actor state shared between the application and the Lua `gwe.actor.*`
 /// API; the wallet (`money`) is the shared inventory's.
 #[derive(Clone, Debug)]
 pub struct SharedActor {
-    state: Arc<Mutex<ActorState>>,
+    state: Arc<Mutex<ActorData>>,
     inventory: SharedInventory,
 }
 
@@ -149,10 +195,35 @@ impl Default for SharedActor {
 impl SharedActor {
     /// Wraps actor vitals + the wallet inventory.
     pub fn new(state: ActorState, inventory: SharedInventory) -> Self {
+        let vitals = match state.validate() {
+            Ok(()) => state,
+            Err(error) => {
+                log::warn!("invalid actor profile, using defaults: {error}");
+                ActorState::default()
+            }
+        };
         Self {
-            state: Arc::new(Mutex::new(state)),
+            state: Arc::new(Mutex::new(ActorData { vitals, conditions: DEFAULT_CONDITIONS })),
             inventory,
         }
+    }
+
+    /// Legacy snapshots had normalized fields in the actor mirror only.
+    pub fn migrate_conditions(&self, fractions: [Option<f64>; 6]) -> Result<(), String> {
+        let mut state = self.lock();
+        let mut next = state.clone();
+        let keys = ["health", "power", "radiation", "bleeding", "satiety", "psy_health"];
+        for (index, value) in fractions.into_iter().enumerate() {
+            let Some(value) = value else { continue };
+            validate_fraction(keys[index], value)?;
+            match index {
+                0 => next.vitals.hp = value as f32 * next.vitals.max_hp,
+                1 => next.vitals.stamina = value as f32 * next.vitals.max_stamina,
+                _ => next.conditions[index - 2] = value,
+            }
+        }
+        *state = next;
+        Ok(())
     }
 
     /// Shared inventory used for the wallet (`money`).
@@ -160,7 +231,7 @@ impl SharedActor {
         &self.inventory
     }
 
-    fn lock(&self) -> MutexGuard<'_, ActorState> {
+    fn lock(&self) -> MutexGuard<'_, ActorData> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -168,12 +239,15 @@ impl SharedActor {
 
     /// Startup UI code must see its own writes without borrowing the live wallet.
     pub(crate) fn detached(&self) -> Self {
-        Self::new(self.lock().clone(), self.inventory.detached())
+        Self {
+            state: Arc::new(Mutex::new(self.lock().clone())),
+            inventory: self.inventory.detached(),
+        }
     }
 
     /// Current vitals + wallet snapshot.
     pub fn snapshot(&self) -> ActorSnapshot {
-        let s = self.lock();
+        let s = &self.lock().vitals;
         ActorSnapshot {
             hp: s.hp,
             max_hp: s.max_hp,
@@ -187,56 +261,61 @@ impl SharedActor {
 
     /// Applies damage; returns `(dealt, hp, max_hp)`.
     pub fn apply_damage(&self, amount: f32) -> (f32, f32, f32) {
-        let mut s = self.lock();
+        let s = &mut self.lock().vitals;
         let dealt = s.apply_damage(amount);
         (dealt, s.hp, s.max_hp)
     }
 
     /// Heals; returns the new hp.
     pub fn heal(&self, amount: f32) -> f32 {
-        self.lock().heal(amount)
+        self.lock().vitals.heal(amount)
     }
 
     /// Sets hp (clamped); returns the stored value.
     pub fn set_hp(&self, hp: f32) -> f32 {
-        self.lock().set_hp(hp)
+        self.lock().vitals.set_hp(hp)
     }
 
     /// Applies a health delta (clamped); returns the new hp.
     pub fn change_hp(&self, delta: f32) -> f32 {
-        self.lock().change_hp(delta)
+        self.lock().vitals.change_hp(delta)
     }
 
     /// Sets stamina (clamped); returns the stored value.
     pub fn set_stamina(&self, stamina: f32) -> f32 {
-        self.lock().set_stamina(stamina)
+        self.lock().vitals.set_stamina(stamina)
     }
 
     /// Applies a stamina delta (clamped); returns the new stamina.
     pub fn change_stamina(&self, delta: f32) -> f32 {
-        self.lock().change_stamina(delta)
+        self.lock().vitals.change_stamina(delta)
     }
 
     /// Sets loaded ammo (clamped); returns the stored value.
     pub fn set_ammo(&self, ammo: u32) -> u32 {
-        self.lock().set_ammo(ammo)
+        self.lock().vitals.set_ammo(ammo)
     }
 
     /// Refills the magazine; returns the stored ammo.
     pub fn reload_ammo(&self) -> u32 {
-        self.lock().reload_ammo()
+        self.lock().vitals.reload_ammo()
     }
 
     /// Writes the actor vitals (`hp`, `max_hp`, `stamina`, `max_stamina`,
     /// `ammo`, `max_ammo`) to a save section payload (plan 44A).
     pub fn encode_state(&self, w: &mut gwe_save::Writer) {
-        let s = self.lock();
+        let data = self.lock();
+        let s = &data.vitals;
         w.f32(s.hp);
         w.f32(s.max_hp);
         w.f32(s.stamina);
         w.f32(s.max_stamina);
         w.u32(s.ammo);
         w.u32(s.max_ammo);
+        w.u32(CONDITION_TAG);
+        for value in data.conditions {
+            w.f64(value);
+        }
     }
 
     /// Restores the actor vitals from a save section payload written by
@@ -249,37 +328,19 @@ impl SharedActor {
         let max_stamina = r.f32().map_err(|e| format!("actor: max_stamina: {e}"))?;
         let ammo = r.u32().map_err(|e| format!("actor: ammo: {e}"))?;
         let max_ammo = r.u32().map_err(|e| format!("actor: max_ammo: {e}"))?;
-        for (what, value) in [
-            ("hp", hp),
-            ("max_hp", max_hp),
-            ("stamina", stamina),
-            ("max_stamina", max_stamina),
-        ] {
-            if !value.is_finite() {
-                return Err(format!("actor: {what} is not finite ({value})"));
+        let vitals = ActorState { hp, max_hp, stamina, max_stamina, ammo, max_ammo };
+        vitals.validate()?;
+        let mut conditions = DEFAULT_CONDITIONS;
+        if !r.is_empty() {
+            if r.u32().map_err(|e| e.to_string())? != CONDITION_TAG {
+                return Err("actor: unknown condition payload".into());
+            }
+            for (key, value) in CONDITION_KEYS.iter().zip(&mut conditions) {
+                *value = r.f64().map_err(|e| format!("actor: {key}: {e}"))?;
+                validate_fraction(key, *value)?;
             }
         }
-        if max_hp <= 0.0 || max_stamina <= 0.0 {
-            return Err(format!(
-                "actor: max_hp {max_hp} / max_stamina {max_stamina} must be positive"
-            ));
-        }
-        if !(0.0..=max_hp).contains(&hp) {
-            return Err(format!("actor: hp {hp} outside 0..={max_hp}"));
-        }
-        if !(0.0..=max_stamina).contains(&stamina) {
-            return Err(format!("actor: stamina {stamina} outside 0..={max_stamina}"));
-        }
-        if ammo > max_ammo {
-            return Err(format!("actor: ammo {ammo} exceeds max_ammo {max_ammo}"));
-        }
-        let mut s = self.lock();
-        s.hp = hp;
-        s.max_hp = max_hp;
-        s.stamina = stamina;
-        s.max_stamina = max_stamina;
-        s.ammo = ammo;
-        s.max_ammo = max_ammo;
+        *self.lock() = ActorData { vitals, conditions };
         Ok(())
     }
 }
@@ -295,7 +356,7 @@ where
 
 fn number_arg(args: &[ScriptValue], what: &str) -> ScriptResult<f32> {
     match args.first() {
-        Some(ScriptValue::Number(n)) if n.is_finite() => Ok(*n as f32),
+        Some(ScriptValue::Number(n)) if (*n as f32).is_finite() => Ok(*n as f32),
         Some(ScriptValue::Int(n)) => Ok(*n as f32),
         _ => Err(ScriptError::native(format!(
             "gwe.actor.{what}: expected a number"
@@ -307,7 +368,7 @@ fn count_arg(args: &[ScriptValue], what: &str) -> ScriptResult<u32> {
     match args.first() {
         Some(ScriptValue::Int(n)) if *n >= 0 => u32::try_from(*n)
             .map_err(|_| ScriptError::native(format!("gwe.actor.{what}: number out of range"))),
-        Some(ScriptValue::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
+        Some(ScriptValue::Number(n)) if (0.0..=f64::from(u32::MAX)).contains(n) && n.fract() == 0.0 => {
             Ok(*n as u32)
         }
         _ => Err(ScriptError::native(format!(
@@ -320,6 +381,37 @@ pub(crate) fn register(
     host: &Arc<dyn ScriptHost>,
     actor: &SharedActor,
 ) -> Result<(), LuaApiError> {
+    let vitals = actor.clone();
+    wrap(host, "gwe.actor._vital", move |args| {
+        let Some(ScriptValue::Str(key)) = args.first() else {
+            return Err(ScriptError::native("expected actor vital name"));
+        };
+        let mut data = vitals.lock();
+        let value = match key.as_str() {
+            "health" => f64::from(data.vitals.hp) / f64::from(data.vitals.max_hp),
+            "power" => f64::from(data.vitals.stamina) / f64::from(data.vitals.max_stamina),
+            "hp" => f64::from(data.vitals.hp),
+            "max_hp" => f64::from(data.vitals.max_hp),
+            "stamina" => f64::from(data.vitals.stamina),
+            "max_stamina" => f64::from(data.vitals.max_stamina),
+            _ => {
+                let index = CONDITION_KEYS.iter().position(|k| *k == key.as_str())
+                    .ok_or_else(|| ScriptError::native("unknown actor condition"))?;
+                if let Some(value) = args.get(1) {
+                    let n = match value {
+                        ScriptValue::Number(n) => *n,
+                        ScriptValue::Int(n) => *n as f64,
+                        _ => return Err(ScriptError::native("expected actor condition number")),
+                    };
+                    validate_fraction(key, n).map_err(ScriptError::native)?;
+                    data.conditions[index] = n;
+                }
+                data.conditions[index]
+            }
+        };
+        Ok(ScriptValue::Number(value))
+    })?;
+
     let state_actor = actor.clone();
     wrap(host, "gwe.actor._state", move |_args| {
         let s = state_actor.snapshot();

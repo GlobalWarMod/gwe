@@ -102,6 +102,7 @@ local handle = gwe.ui.screen("{SCREEN}", function(v)
         root:edit_box({{
             id = "name_edit",
             text = "hero",
+            {change}
             width = 240,
             height = 32,
             {cancel}
@@ -146,6 +147,7 @@ mod.handle = handle
 return mod
 "##,
         SCREEN = SCREEN,
+        change = body("change"),
         cancel = body("cancel"),
         submit = body("submit"),
         click = body("click"),
@@ -422,4 +424,19 @@ fn pointer_move_over_widget_is_consumed() {
     );
     assert!(!press.consumed, "background press is not consumed");
     assert!(!release.consumed, "background release is not consumed");
+}
+
+#[test]
+fn platform_paste_uses_one_callback_and_never_targets_a_hidden_field() {
+    let (_vfs, api, mut shaper) = load("paste", Handlers::Counting);
+    click(&api, &mut shaper, "name_edit");
+    let batch = "Ж".repeat(16_384);
+    let result = api.ui().send_text(SCREEN, &batch).unwrap();
+    assert!(result.consumed);
+    assert_eq!(result.callbacks, 1);
+    let full = eval_str(&api, "return gwe.ui.get_edit_text('scr', 'name_edit')");
+    assert_eq!(full, format!("hero{batch}"));
+    eval_str(&api, "gwe.ui.set_modal_open('scr', 'dlg', true) return 'opened'");
+    assert_eq!(api.ui().send_text(SCREEN, "x").unwrap().callbacks, 0);
+    assert_eq!(eval_str(&api, "return gwe.ui.get_edit_text('scr', 'name_edit')"), full);
 }

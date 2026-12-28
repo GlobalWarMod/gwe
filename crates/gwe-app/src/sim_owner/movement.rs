@@ -27,7 +27,7 @@ pub(super) struct Pose {
 }
 
 impl Pose {
-    fn new(p: &player::PlayerSystem, state: CharacterResumeState, tick: u64, at: Instant) -> Self {
+    pub(super) fn new(p: &player::PlayerSystem, state: CharacterResumeState, tick: u64, at: Instant) -> Self {
         Self {
             id: p.character,
             state,

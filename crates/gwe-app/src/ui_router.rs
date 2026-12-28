@@ -109,6 +109,8 @@ pub struct WindowInputRouter {
     /// Left-button press was consumed by the UI layer (paired with its
     /// release, so the whole gesture stays consumed).
     press_consumed: bool,
+    left_down: bool,
+    modal_press: bool,
 }
 
 impl WindowInputRouter {
@@ -219,6 +221,9 @@ impl WindowInputRouter {
             }
             return RouteDecision::default();
         }
+        if left && pressed {
+            self.modal_press = ui.has_open_modal();
+        }
         let result = ui.ui_event(if pressed {
             UiEvent::PointerDown { button }
         } else {
@@ -228,6 +233,7 @@ impl WindowInputRouter {
         let hold = ui.has_open_modal() || ui.focus_holds_capture();
         if pressed {
             if left {
+                self.left_down = true;
                 self.press_consumed = consumed;
             }
             return RouteDecision {
@@ -237,6 +243,7 @@ impl WindowInputRouter {
             };
         }
         // Release: pair with the press of the same gesture.
+        let matched = left && std::mem::take(&mut self.left_down);
         let gesture_consumed = if left {
             let paired = consumed || self.press_consumed;
             self.press_consumed = false;
@@ -257,7 +264,10 @@ impl WindowInputRouter {
                 .iter()
                 .any(|event| matches!(event.action, UiAction::Click(_)))
         });
-        let capture = state.play && !hold && (clicked || !gesture_consumed);
+        // A callback may close the modal or arm binding capture synchronously.
+        // Its release still belongs to the old layer, even after it vanished.
+        let capture = matched && !std::mem::take(&mut self.modal_press) && state.play
+            && !hold && (clicked || !gesture_consumed);
         RouteDecision {
             consumed: gesture_consumed && !capture,
             exit: false,

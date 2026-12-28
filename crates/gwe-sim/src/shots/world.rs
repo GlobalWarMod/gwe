@@ -374,7 +374,7 @@ impl WorldSim {
             self.agents[target].combat.last_damaged_tick = tick;
             self.agents[target].combat.last_attacker = shooter.map(|s| s as u32);
             if killed {
-                let killer = shooter.unwrap_or(target);
+                let killer = shooter.unwrap_or(usize::MAX);
                 self.combat_kill(target, killer, counters);
             }
         }

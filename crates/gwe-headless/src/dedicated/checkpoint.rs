@@ -1,11 +1,11 @@
 //! Plan 100A/S2a: periodic world checkpoint scheduling for the dedicated server.
 //!
-//! A periodic checkpoint rewrites the `--save` slot while the server runs, so an abrupt
-//! process loss only rolls the world back by at most one interval (default 60 s). The
+//! A checkpoint targets the `--save` slot while the server runs. Recovery age
+//! also includes encode, disk and polling delays (default interval 60 s). The
 //! scheduler enforces the frequency limit: at most one checkpoint attempt per
 //! `[server] save_interval_s`, measured from the end of the previous attempt, so a slow or
 //! failing write never queues a burst of extra saves. The server runs one checkpoint at a
-//! time (synchronous on the tick thread), and a checkpoint never starts once the server has
+//! time (section capture on the owner, envelope and disk on the writer), and never starts once it has
 //! left [`ServerState::Running`](super::lifecycle::ServerState::Running).
 
 use std::time::{Duration, Instant};

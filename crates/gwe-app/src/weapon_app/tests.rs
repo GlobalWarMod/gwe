@@ -1001,3 +1001,19 @@ fn material_contacts_use_real_normal_and_preserve_unknown_fallback() {
     assert_eq!(unknown.normal, [0.0, 1.0, 0.0]);
     assert_eq!(unknown.color, super::IMPACT_DEFAULT_COLOR);
 }
+
+#[test]
+fn ui_takeover_cancels_the_zero_tick_shot_and_reload() {
+    let Some(registry) = load_registry() else { return };
+    let mut app = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).expect("pm");
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    let aim = aim_down_range();
+    let input = WeaponInput { fire: true, reload: true };
+    app.update(0., input, aim, &physics, None, None, &mut fx, None);
+    assert_eq!(app.manager.pending_commands(), 2);
+    app.cancel_input();
+    assert_eq!(app.manager.pending_commands(), 0);
+    app.update(0.05, WeaponInput::default(), aim, &physics, None, None, &mut fx, None);
+    assert_eq!(app.shots_fired(), 0);
+}

@@ -17,6 +17,11 @@ pub use crate::frame_telemetry::{FramePhases, FrameTelemetrySummary};
 
 /// Maximum accepted `r_fps_cap` value (FPS).
 pub const MAX_FPS_CAP: u32 = 1000;
+
+/// FIFO is the sole pacing source while VSync is active.
+pub fn effective_cap(requested: u32, vsync: bool) -> u32 {
+    if vsync { 0 } else { requested.min(MAX_FPS_CAP) }
+}
 /// Frames between two distribution log lines.
 pub const FRAME_STATS_EVERY: u32 = 300;
 /// Samples kept for the distribution (bounded ring per series).
@@ -868,6 +873,14 @@ impl FrameStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vsync_owns_pacing_until_disabled() {
+        for requested in [0, 10, 30, 60, 120, 144, 1000] {
+            assert_eq!(effective_cap(requested, true), 0);
+            assert_eq!(effective_cap(requested, false), requested);
+        }
+    }
 
     #[test]
     fn cap_budget_and_remaining_wait() {

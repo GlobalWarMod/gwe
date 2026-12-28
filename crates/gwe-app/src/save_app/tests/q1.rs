@@ -599,3 +599,35 @@ fn only_successful_world_installations_restart_the_autosave_deadline() {
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn generation_recovery_requires_confirmation_of_both_exact_files() {
+    let root = fake_level_root("2c-recovery");
+    let cvars = cvars_app::new_registry();
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    for (name, hour) in [("first", "1"), ("second", "2")] {
+        set_weather(&cvars, name, hour);
+        save_to_slot(&mut store, QUICK_SLOT, &inputs(&cvars)).unwrap();
+    }
+    let manager = store.slot_manager();
+    let path = manager.path_for(QUICK_SLOT).unwrap();
+    let previous = manager.previous_generation(QUICK_SLOT).unwrap();
+    let mut t = targets(&cvars);
+    set_weather(&cvars, "live", "3");
+    for damage in [b"damage-1", b"damage-2"] {
+        std::fs::write(&path, damage).unwrap();
+        let error = load_slot(&mut store, QUICK_SLOT, &mut t).unwrap_err();
+        assert!(error.contains("previous generation tick"), "{error}");
+        assert_eq!(weather(&cvars), ("live".to_owned(), 3));
+    }
+    let mut replacement = gwe_save::SaveFile::parse(&previous.bytes).unwrap();
+    replacement.metadata.display_name.push('X');
+    std::fs::write(&previous.path, replacement.encode().unwrap()).unwrap();
+    assert!(load_slot(&mut store, QUICK_SLOT, &mut t).unwrap_err().contains("NOT loaded"));
+    load_slot(&mut store, QUICK_SLOT, &mut t).unwrap();
+    assert_eq!(weather(&cvars), ("first".to_owned(), 1));
+    assert_eq!(std::fs::read(&path).unwrap(), b"damage-2");
+    assert!(load_slot(&mut store, QUICK_SLOT, &mut t).is_err());
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}

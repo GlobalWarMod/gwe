@@ -177,6 +177,8 @@ pub struct JobOutcome {
     pub queue_wait_ms: f64,
     /// Time of the disk write itself (temp file + fsync + rename, ms).
     pub write_ms: f64,
+    /// Worker container encode time included in write_ms. Zero for pre-encoded jobs.
+    pub encode_ms: f64,
 }
 
 impl JobOutcome {
@@ -530,11 +532,32 @@ enum OpKind {
     Delete,
 }
 
+enum SavePayload {
+    Encoded(EncodedSlot),
+    Captured(Box<crate::SaveFile>),
+}
+
+impl SavePayload {
+    fn slot(&self) -> &str {
+        match self {
+            Self::Encoded(encoded) => &encoded.slot,
+            Self::Captured(file) => &file.metadata.slot,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Encoded(encoded) => encoded.bytes.len() as u64,
+            Self::Captured(file) => file.encoded_size(),
+        }
+    }
+}
+
 struct PendingJob {
     id: JobId,
     kind: SaveKind,
     rev: u64,
-    encoded: EncodedSlot,
+    payload: SavePayload,
     create_only: bool,
     submitted_at: Instant,
 }
@@ -565,7 +588,7 @@ impl QueuedOp {
 
     fn slot(&self) -> &str {
         match self {
-            QueuedOp::Write(job) => &job.encoded.slot,
+            QueuedOp::Write(job) => job.payload.slot(),
             QueuedOp::Delete(op) => &op.slot,
         }
     }
@@ -587,7 +610,7 @@ impl QueuedOp {
     /// Payload bytes of a write or the owned name of a delete.
     fn bytes(&self) -> u64 {
         match self {
-            QueuedOp::Write(job) => job.encoded.bytes.len() as u64,
+            QueuedOp::Write(job) => job.payload.bytes(),
             QueuedOp::Delete(op) => op.slot.len() as u64,
         }
     }
@@ -1168,9 +1191,38 @@ impl SlotIo {
         wait: WaitMode,
         create_only: bool,
     ) -> Result<JobId, SubmitError> {
+        self.enqueue(kind, SavePayload::Encoded(encoded), wait, create_only)
+    }
+
+    /// Moves an immutable capture to this writer. No directory lookup, CRC or
+    /// container encoding on the owner thread. Reuses all ordering, cancellation,
+    /// byte budget, backpressure and shutdown rules of pre-encoded jobs.
+    pub fn submit_captured(
+        &self,
+        kind: SaveKind,
+        file: crate::SaveFile,
+        timeout: Duration,
+    ) -> Result<JobId, String> {
+        validate_slot_name(&file.metadata.slot).map_err(|e| e.to_string())?;
+        let wait = if kind.coalesces() || timeout.is_zero() {
+            WaitMode::Never
+        } else {
+            WaitMode::Until(Instant::now() + timeout)
+        };
+        self.enqueue(kind, SavePayload::Captured(Box::new(file)), wait, false)
+            .map_err(|e| e.to_string())
+    }
+
+    fn enqueue(
+        &self,
+        kind: SaveKind,
+        payload: SavePayload,
+        wait: WaitMode,
+        create_only: bool,
+    ) -> Result<JobId, SubmitError> {
         let _z = gwe_profiler::zone!("save/enqueue");
-        let bytes = encoded.bytes.len() as u64;
-        let slot = encoded.slot.clone();
+        let bytes = payload.bytes();
+        let slot = payload.slot().to_owned();
         let thread = std::thread::current().id();
         let mut state = lock(&self.inner.state);
         loop {
@@ -1224,7 +1276,7 @@ impl SlotIo {
                 if let Some(index) = coalesce_index {
                     let (old_id, replaced_rev, old_bytes) = match &state.queue[index] {
                         QueuedOp::Write(job) => {
-                            (job.id, job.rev, job.encoded.bytes.len() as u64)
+                            (job.id, job.rev, job.payload.bytes())
                         }
                         QueuedOp::Delete(_) => unreachable!("coalesce index is a write"),
                     };
@@ -1253,6 +1305,7 @@ impl SlotIo {
                         bytes: old_bytes,
                         queue_wait_ms: 0.0,
                         write_ms: 0.0,
+                        encode_ms: 0.0,
                     });
                     let id = state.next_id;
                     state.next_id += 1;
@@ -1261,7 +1314,7 @@ impl SlotIo {
                         QueuedOp::Delete(_) => unreachable!("coalesce index is a write"),
                     };
                     job.id = id;
-                    job.encoded = encoded;
+                    job.payload = payload;
                     job.submitted_at = Instant::now();
                     job.rev = rev;
                     state.stats.submitted += 1;
@@ -1281,7 +1334,7 @@ impl SlotIo {
                     id,
                     kind,
                     rev,
-                    encoded,
+                    payload,
                     create_only,
                     submitted_at: Instant::now(),
                 }));
@@ -1769,7 +1822,7 @@ pub fn container_digest(bytes: &[u8]) -> u32 {
 
 /// Result of executing one operation on the worker.
 enum OpResult {
-    Written { info: SlotInfo, digest: u32 },
+    Written { info: SlotInfo, digest: u32, encode_ms: f64 },
     Failed(SlotError),
     Deleted,
 }
@@ -1940,8 +1993,22 @@ fn run_op(inner: &Inner, op: &QueuedOp, hooks: &IoHooks) -> OpResult {
     }
     match op {
         QueuedOp::Write(job) => {
+            let staged;
+            let (encoded, encode_ms) = match &job.payload {
+                SavePayload::Encoded(bytes) => (bytes, 0.0),
+                SavePayload::Captured(file) => {
+                    let _z = gwe_profiler::zone!("worker/save/encode");
+                    let started = Instant::now();
+                    staged = match inner.manager.encode_for_slot(&file.metadata.slot, file) {
+                        Ok(slot) => slot,
+                        Err(error) => return OpResult::Failed(error),
+                    };
+                    debug_assert_eq!(file.encoded_size(), staged.bytes.len() as u64);
+                    (&staged, started.elapsed().as_secs_f64() * 1e3)
+                }
+            };
             let result = inner.manager.publish_encoded(
-                &job.encoded,
+                encoded,
                 job.create_only,
                 &mut || {
                     if hooks.fail_before_rename {
@@ -1954,7 +2021,8 @@ fn run_op(inner: &Inner, op: &QueuedOp, hooks: &IoHooks) -> OpResult {
             match result {
                 Ok(info) => OpResult::Written {
                     info,
-                    digest: container_digest(&job.encoded.bytes),
+                    digest: container_digest(&encoded.bytes),
+                    encode_ms,
                 },
                 Err(error) => OpResult::Failed(error),
             }
@@ -2025,8 +2093,10 @@ impl State {
         let slot = meta.slot.clone();
         let outcome = match meta.kind {
             OpKind::Write(save_kind) => {
+                let mut encode_ms = 0.0;
                 let (status, settled) = match result {
-                    OpResult::Written { info, digest } => {
+                    OpResult::Written { info, digest, encode_ms: measured } => {
+                        encode_ms = measured;
                         let bytes = SlotBytesId {
                             rev: meta.rev,
                             bytes: meta.bytes,
@@ -2074,6 +2144,7 @@ impl State {
                     bytes: meta.bytes,
                     queue_wait_ms,
                     write_ms,
+                    encode_ms,
                 };
                 match &outcome.status {
                     JobStatus::Written(_) => {
@@ -2281,6 +2352,34 @@ mod tests {
                 .collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    #[test]
+    fn captured_generation_obeys_budget_and_cancels_before_commit_on_timeout() {
+        let temp = TempDir::new("captured");
+        let manager = SlotManager::for_appdata_kind(&temp.0, crate::slot::SlotKind::Client);
+        let mut io = SlotIo::with_limits(manager.clone(), 1, 2048);
+        io.set_max_job_bytes(2048);
+        let first = file_for("world", 1, &[1; 16]);
+        let bytes = first.encode().unwrap();
+        assert_eq!(first.encoded_size(), bytes.len() as u64);
+        let id = io.submit_captured(SaveKind::Mandatory, first, Duration::ZERO).unwrap();
+        let outcome = io.wait(id).unwrap();
+        assert!(outcome.is_written());
+        assert_eq!(outcome.bytes, bytes.len() as u64);
+        assert!(io.submit_captured(SaveKind::Autosave,
+            file_for("world", 2, &[2; 2048]), Duration::ZERO).is_err());
+        io.set_hooks(slow(200));
+        let id = io.submit_captured(SaveKind::Mandatory,
+            file_for("world", 3, &[3; 16]), Duration::ZERO).unwrap();
+        assert!(io.wait_timeout(id, Duration::from_millis(5)).is_err());
+        io.set_shutdown_timeout(Duration::from_millis(5));
+        assert!(matches!(io.shutdown(), ShutdownOutcome::Detached {
+            pending_commit: None, failed_ops: 1, ..
+        }));
+        std::thread::sleep(Duration::from_millis(230));
+        assert_eq!(manager.load_bytes("world").unwrap(), bytes);
+        assert!(manager.previous_generation("world").is_err());
     }
 
     #[test]

@@ -278,11 +278,15 @@ impl ScriptStore {
         let Some(field) = MirrorField::parse(key) else {
             return false;
         };
-        self.acquire(id);
-        match self.records.get_mut(&id) {
-            Some(record) => record.fields.set(field, value),
-            None => false,
+        if let Some(record) = self.records.get_mut(&id) {
+            return record.fields.set(field, value);
         }
+        let mut fields = ScriptFields::default();
+        if !fields.set(field, value) || !self.acquire(id) {
+            return false;
+        }
+        self.records.get_mut(&id).unwrap().fields = fields;
+        true
     }
 
     /// Reads a white-listed mirror field (`None` when unset, unknown or the

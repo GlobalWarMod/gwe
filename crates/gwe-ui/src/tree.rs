@@ -589,6 +589,8 @@ pub struct UiTree {
     dirty_list: Vec<u32>,
     /// Open `Modal` nodes in open order (last = topmost).
     modal_stack: Vec<NodeId>,
+    // Parallel to modal_stack. Arena IDs live only within this tree.
+    return_focus: Vec<Option<NodeId>>,
     /// Pending widget events (text / combo payloads) queued by input handling.
     widget_events: Vec<UiWidgetEvent>,
 }
@@ -634,6 +636,7 @@ impl UiTree {
             dirty_flags: vec![true],
             dirty_list: vec![0],
             modal_stack: Vec::new(),
+            return_focus: Vec::new(),
             widget_events: Vec::new(),
         }
     }
@@ -824,7 +827,12 @@ impl UiTree {
     }
 
     pub fn modal(&mut self, parent: NodeId, data: ModalData, props: NodeProps) -> NodeId {
-        self.alloc(parent, NodeKind::Modal(data), props)
+        let open = data.open;
+        let id = self.alloc(parent, NodeKind::Modal(data), props);
+        if open {
+            self.push_modal(id);
+        }
+        id
     }
 
     pub fn tooltip(&mut self, parent: NodeId, data: TooltipData, props: NodeProps) -> NodeId {
@@ -999,6 +1007,7 @@ impl UiTree {
         if enabled {
             self.refresh_visual(id);
         }
+        self.validate_targets(None);
         true
     }
 
@@ -1012,6 +1021,7 @@ impl UiTree {
         }
         node.visible = visible;
         self.touch(id);
+        self.validate_targets(None);
         true
     }
 
@@ -1175,10 +1185,20 @@ impl UiTree {
         }
         // Opening pushes the modal on top of the modal stack; closing removes
         // it so the previously opened modal becomes the topmost again.
-        self.modal_stack.retain(|&m| m != id);
         if open {
-            self.modal_stack.push(id);
+            self.push_modal(id);
+        } else if let Some(i) = self.modal_stack.iter().position(|&m| m == id) {
+            self.modal_stack.remove(i);
+            let restore = self.return_focus.remove(i);
+            if i == self.modal_stack.len() {
+                self.cancel_pointer();
+                self.set_focus(restore.filter(|&n| self.allowed(n, self.input_modal())));
+            } else {
+                // A lower layer closed out of order. Never restore its children.
+                self.return_focus[i] = restore;
+            }
         }
+        self.validate_targets(None);
         self.touch(id);
         self.bump_visual();
         true
@@ -1191,9 +1211,48 @@ impl UiTree {
 
     /// Whether any `Modal` node is currently open (does not need a layout).
     pub fn has_open_modal(&self) -> bool {
-        self.nodes
-            .iter()
-            .any(|n| matches!(&n.kind, NodeKind::Modal(m) if m.open))
+        self.input_modal().is_some()
+    }
+
+    fn push_modal(&mut self, id: NodeId) {
+        self.modal_stack.push(id);
+        self.return_focus.push(self.focused);
+        if self.input_modal() == Some(id) {
+            // Require explicit navigation before activating a confirmation.
+            self.cancel_pointer();
+            self.set_focus(None);
+            self.close_open_combos(None);
+        }
+    }
+
+    fn input_modal(&self) -> Option<NodeId> {
+        self.modal_stack.iter().rev().copied().find(|&id| self.allowed(id, None))
+    }
+
+    // Layout can lag behind a script change. Check the live ancestors too.
+    fn allowed(&self, mut id: NodeId, owner: Option<NodeId>) -> bool {
+        let mut inside = owner.is_none();
+        loop {
+            let Some(node) = self.nodes.get(id.index()) else { return false };
+            if !node.visible || node.state == State::Disabled || node.modal().is_some_and(|m| !m.open) {
+                return false;
+            }
+            inside |= Some(id) == owner;
+            let Some(parent) = node.parent else { return inside };
+            id = parent;
+        }
+    }
+
+    fn validate_targets(&mut self, layout: Option<&UiLayout>) {
+        let modal = self.input_modal();
+        let invalid = |id| !self.allowed(id, modal) || layout.is_some_and(|l| !l.is_visible(id));
+        let drop_focus = self.focused.is_some_and(invalid);
+        if self.pressed.is_some_and(invalid) || self.hovered.is_some_and(invalid) {
+            self.cancel_pointer();
+        }
+        if drop_focus {
+            self.set_focus(None);
+        }
     }
 
     /// Whether a keyboard-focus widget owns the pointer: the focused node is
@@ -1215,7 +1274,7 @@ impl UiTree {
         }
         self.nodes
             .iter()
-            .any(|n| matches!(&n.kind, NodeKind::ComboBox(c) if c.open))
+            .any(|n| matches!(&n.kind, NodeKind::ComboBox(c) if c.open) && self.allowed(n.id, self.input_modal()))
     }
 
     pub fn modal_open(&self, id: NodeId) -> Option<bool> {
@@ -1299,6 +1358,17 @@ impl UiTree {
             self.touch(id);
         }
         changed
+    }
+
+    /// Send a platform paste to the current field, respecting the modal stack
+    /// and the same visibility policy as single-character input.
+    pub fn insert_focused(&mut self, layout: &UiLayout, text: &str) -> bool {
+        self.validate_targets(Some(layout));
+        if let Some(id) = self.focused.filter(|&n| self.node(n).edit_box().is_some()) {
+            self.edit_insert(id, text);
+            return true;
+        }
+        self.input_modal().is_some()
     }
 
     /// Insert `text` at the caret of an `EditBox` (paste path): every
@@ -1458,6 +1528,9 @@ impl UiTree {
     /// resets the caret blink of an `EditBox` and closes the popup of a
     /// `ComboBox`; gaining focus shows the caret immediately.
     pub fn set_focus(&mut self, id: Option<NodeId>) -> bool {
+        if id.is_some_and(|n| !self.allowed(n, self.input_modal()) || !self.node(n).focusable) {
+            return false;
+        }
         if self.focused == id {
             return false;
         }
@@ -1548,8 +1621,9 @@ impl UiTree {
         if self.focused == new {
             return;
         }
-        self.set_focus(new);
-        self.actions.push(UiAction::FocusChanged(new));
+        if self.set_focus(new) {
+            self.actions.push(UiAction::FocusChanged(new));
+        }
     }
 
     fn set_hover(&mut self, new: Option<NodeId>, layout: &UiLayout) {
@@ -1797,6 +1871,8 @@ impl UiTree {
     /// whether a callback succeeded (plan 54 UI1).
     pub fn handle_event(&mut self, event: UiEvent, layout: &UiLayout) -> UiEventResult {
         let actions_before = self.actions.len();
+        self.validate_targets(Some(layout));
+        let modal = self.input_modal();
         let widget_events_before = self.widget_events.len();
         let consumed = match event {
             UiEvent::PointerMove { x, y } => {
@@ -1827,7 +1903,7 @@ impl UiTree {
             UiEvent::FocusLost => self.on_focus_lost(),
         };
         UiEventResult {
-            consumed,
+            consumed: consumed || modal.is_some(),
             actions: self.actions.len().saturating_sub(actions_before),
             widget_events: self
                 .widget_events
@@ -2503,6 +2579,15 @@ impl UiTree {
             || self.pressed.is_some()
             || self.hovered.is_some()
             || self.focused.is_some();
+        self.cancel_pointer();
+        self.return_focus.fill(None);
+        if self.set_focus(None) {
+            self.actions.push(UiAction::FocusChanged(None));
+        }
+        had_state
+    }
+
+    fn cancel_pointer(&mut self) {
         self.pressed_button = None;
         let pressed = self.pressed.take();
         if let Some(pid) = pressed {
@@ -2522,22 +2607,13 @@ impl UiTree {
             }
         }
         let old_hover = self.hovered.take();
-        let old_focus = self.focused.take();
         if let Some(o) = old_hover {
             self.clear_pointer_parts(o);
-            self.refresh_visual(o);
-        }
-        if let Some(o) = old_focus {
-            self.on_focus_released(o);
             self.refresh_visual(o);
         }
         if let Some(p) = pressed {
             self.refresh_visual(p);
         }
-        if old_focus.is_some() {
-            self.actions.push(UiAction::FocusChanged(None));
-        }
-        had_state
     }
 
     /// Advance time-driven state (hover highlight fade, modal backdrop fade,
@@ -2639,7 +2715,10 @@ impl UiTree {
         if !point[0].is_finite() || !point[1].is_finite() {
             return None;
         }
-        if let Some(m) = self.top_modal(layout) {
+        if let Some(m) = self.input_modal() {
+            if !layout.is_visible(m) {
+                return None;
+            }
             if let Some(hit) = self.hit_rec(m, layout, point) {
                 return Some(hit);
             }
@@ -2657,6 +2736,9 @@ impl UiTree {
             return None;
         }
         let node = &self.nodes[id.index()];
+        if !node.visible || node.state == State::Disabled || node.modal().is_some_and(|m| !m.open) {
+            return None;
+        }
         let inside = layout.rect(id).contains(point)
             || combo_popup_contains(node, layout.rect(id), layout.scale.scale, point);
         if !inside {
@@ -2723,11 +2805,11 @@ impl UiTree {
     }
 
     fn focus_root(&self, layout: &UiLayout) -> NodeId {
-        self.top_modal(layout).unwrap_or(self.root)
+        self.input_modal().or_else(|| self.top_modal(layout)).unwrap_or(self.root)
     }
 
     fn focus_walk(&self, id: NodeId, layout: &UiLayout, out: &mut Vec<NodeId>) {
-        if !layout.is_visible(id) {
+        if !layout.is_visible(id) || !self.allowed(id, None) {
             return;
         }
         if self.focusable(id, layout) {

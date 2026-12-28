@@ -728,6 +728,11 @@ impl WinitApp {
             None => return,
         };
         for event in events {
+            if let InputEvent::CursorCaptureChanged { captured } = &event {
+                if !self.window.as_ref().is_some_and(|(win, _)| win.is_cursor_captured() == *captured) {
+                    continue;
+                }
+            }
             self.dispatch(event_loop, PlatformEvent::Input(event));
         }
     }
@@ -912,7 +917,9 @@ impl ApplicationHandler for WinitApp {
                 let shortcut = self.modifiers.control_key()
                     || self.modifiers.alt_key()
                     || self.modifiers.super_key();
-                if let Some(text) = translate_text(event.text.as_deref(), pressed, shortcut) {
+                // The physical console toggle also emits text on some layouts
+                // (e.g. Russian Ё). Suppress only this exact key, including repeats.
+                if let Some(text) = translate_text(event.text.as_deref(), pressed && key != Key::Backquote, shortcut) {
                     self.dispatch(event_loop, PlatformEvent::Input(InputEvent::Text(text)));
                 }
             }

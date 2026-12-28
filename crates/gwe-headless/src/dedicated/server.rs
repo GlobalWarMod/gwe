@@ -6,7 +6,7 @@ use gwe_lua_api::SharedNet;
 use gwe_net_session::net_app::discovery::{Beacon, LanBeacon, DEFAULT_BEACON_INTERVAL_MS};
 use gwe_net_session::net_app::server_save::DecodedServerSections;
 use gwe_net_session::net_app::{self, replication, NetConfig, NetRole, NetSession};
-use gwe_save::Section;
+use gwe_save::{JobId, JobOutcome, SaveKind, Section, SlotIo, SlotManager, WaitSlotError};
 use gwe_net_session::player::PlayerConfig;
 use gwe_net_session::water_field::WaterField;
 use gwe_sim::sim::{SimConfig, WorldSim};
@@ -17,6 +17,29 @@ use super::save::{self, LoadedSaveInfo, SaveExpect, SaveWriteInfo};
 use super::checkpoint::{CheckpointScheduler, CheckpointStats};
 use super::lifecycle::{ServerState, ShutdownRequest};
 use super::summary::*;
+
+struct PendingWrite {
+    id: JobId,
+    started: Instant,
+    info: SaveWriteInfo,
+}
+
+impl PendingWrite {
+    fn complete(mut self, result: Result<Option<JobOutcome>, WaitSlotError>) -> Result<SaveWriteInfo, String> {
+        let job = result.map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("save job {} lost its completion", self.id))?;
+        let info = job.slot_info().ok_or_else(|| {
+            format!("cannot write save slot '{}': {}", self.info.slot,
+                job.error().map_or_else(|| "superseded".to_owned(), |e| e.to_string()))
+        })?;
+        self.info.path = info.path.display().to_string();
+        self.info.bytes = info.size as usize;
+        self.info.queue_ms = job.queue_wait_ms;
+        self.info.encode_ms = job.encode_ms;
+        self.info.write_ms = (job.write_ms - job.encode_ms).max(0.0);
+        Ok(self.info)
+    }
+}
 
 /// LAN beacon runtime of the dedicated server (only created when `[server] lan_beacon` is on).
 struct DedicatedLan {
@@ -60,6 +83,8 @@ pub struct DedicatedServer {
     blocked_ticks: u64,
     /// Plan 100A/S2a: periodic checkpoint scheduling and counters.
     checkpoint: CheckpointScheduler,
+    writer: Option<SlotIo>,
+    pending: Option<PendingWrite>,
     // ---- timing samples ----
     tick_ms: Vec<f64>,
     poll_us: Vec<f64>,
@@ -156,7 +181,7 @@ impl DedicatedServer {
         };
         let mut sim = WorldSim::new(&sim_cfg).map_err(|e| format!("world init: {e}"))?;
         emit(&format!(
-            "dedicated: world ready level='{}' agents={} alife={} lua={} combat={} | load {:.1} ms",
+            "dedicated: world initialized level='{}' agents={} alife={} lua={} combat={} | load {:.1} ms",
             level,
             sim.agent_count(),
             sim.alife().is_some(),
@@ -189,6 +214,9 @@ impl DedicatedServer {
             };
             let loaded = save::load_save(&root, raw, &expect, &mut sim)
                 .map_err(|e| format!("--load {raw}: {e}"))?;
+            if let Some(reason) = &loaded.recovered_from {
+                emit(&format!("dedicated: rolling back slot '{raw}' to '{}': {reason}", loaded.path));
+            }
             if loaded.legacy {
                 emit(&format!(
                     "dedicated: legacy GWESNAP snapshot loaded path='{}' bytes={} tick={} agents={} | world only: players/items/intents are not restored",
@@ -212,10 +240,10 @@ impl DedicatedServer {
                     loaded.apply_world_ms
                 ));
             }
-            unknown_sections = loaded.unknown.clone();
-            pending_sections = loaded.server_sections.clone();
-            load_raw = Some(raw.to_owned());
             loaded_save = Some(loaded.info());
+            unknown_sections = loaded.unknown;
+            pending_sections = loaded.server_sections;
+            load_raw = Some(raw.to_owned());
         }
         // ---- host session with the shared replication config ----
         let rep_config = replication::ReplicationConfig::default()
@@ -224,7 +252,7 @@ impl DedicatedServer {
             .with_send_budget_kbps(settings.send_budget_kbps)
             .with_near_fraction(settings.near_fraction)
             .with_rate_divisors(settings.far_rate_divisor, settings.idle_rate_divisor);
-        let mut session = NetSession::start_with_replication(
+        let mut session = NetSession::start_restored_host(
             NetConfig {
                 role: NetRole::Host,
                 connect: None,
@@ -234,10 +262,68 @@ impl DedicatedServer {
                 identity: identity.clone(),
             },
             rep_config,
+            |session| {
+                // ---- wave 23C: reconnect grace window ----
+                session.set_reconnect_grace(Duration::from_secs(u64::from(settings.reconnect_grace_s)));
+                emit(&format!(
+                    "dedicated: reconnect grace {:.0} s (resume tokens issued on request; 0 = disabled)",
+                    settings.reconnect_grace_s
+                ));
+                // ---- authoritative player layer (22B) ----
+                let player_cfg = PlayerConfig::from_root(&root);
+                let focus = level_focus(&root, &level);
+                session
+                    .configure_players(&root, &level, player_cfg, focus, WaterField::default())
+                    .map_err(|e| format!("player layer: {e}"))?;
+                emit(&format!(
+                    "dedicated: player layer enabled (tick {} Hz, state {} Hz, spawn [{:.2}, {:.2}, {:.2}])",
+                    net_app::PLAYER_TICK_HZ,
+                    net_app::PLAYER_STATE_HZ,
+                    focus.center.x,
+                    focus.center.y - player_cfg.capsule_center_offset(),
+                    focus.center.z
+                ));
+                // ---- authoritative items (22C): level.spawn items, no static visuals ----
+                let (world_items, item_warning) = load_level_items(&root, &level);
+                let item_count = world_items.len();
+                let items = DedicatedItems { world: world_items };
+                session.configure_items(&items);
+                if let Some(warning) = item_warning {
+                    emit(&format!("dedicated: items: level.spawn unavailable ({warning})"));
+                }
+                emit(&format!(
+                    "dedicated: items {item_count} world item(s) replicated as kind {}",
+                    replication::KIND_ITEM
+                ));
+                // ---- wave 44E: apply the decoded server sections to the session ----
+                if let Some(decoded) = pending_sections {
+                    let apply_started = Instant::now();
+                    let applied = session.apply_server_sections(decoded).map_err(|e| {
+                        format!(
+                            "--load {}: server sections: {e}",
+                            load_raw.as_deref().unwrap_or("?")
+                        )
+                    })?;
+                    let apply_session_ms = apply_started.elapsed().as_secs_f64() * 1e3;
+                    emit(&format!(
+                        "dedicated: save session restored players={} held={} dropped={} items={} authority_peers={} | apply={:.2} ms",
+                        applied.peers,
+                        applied.held,
+                        applied.dropped,
+                        applied.items,
+                        applied.authority_peers,
+                        apply_session_ms
+                    ));
+                    if let Some(info) = loaded_save.as_mut() {
+                        info.held_players = applied.held;
+                        info.dropped_players = applied.dropped;
+                        info.apply_session_ms = apply_session_ms;
+                    }
+                }
+                Ok(())
+            },
         )
         .map_err(|e| format!("host session: {e}"))?;
-        // ---- wave 23C: reconnect grace window ----
-        session.set_reconnect_grace(Duration::from_secs(u64::from(settings.reconnect_grace_s)));
         // ---- wave 23C: optional LAN beacon (no socket / timer when disabled) ----
         let actual_port = session
             .local_addr()
@@ -289,61 +375,6 @@ impl DedicatedServer {
             log::error!("dedicated: LAN beacon disabled: {error}");
             println!("dedicated: LAN beacon disabled: {error}");
         }
-        emit(&format!(
-            "dedicated: reconnect grace {:.0} s (resume tokens issued on request; 0 = disabled)",
-            settings.reconnect_grace_s
-        ));
-        // ---- authoritative player layer (22B) ----
-        let player_cfg = PlayerConfig::from_root(&root);
-        let focus = level_focus(&root, &level);
-        session
-            .configure_players(&root, &level, player_cfg, focus, WaterField::default())
-            .map_err(|e| format!("player layer: {e}"))?;
-        emit(&format!(
-            "dedicated: player layer enabled (tick {} Hz, state {} Hz, spawn [{:.2}, {:.2}, {:.2}])",
-            net_app::PLAYER_TICK_HZ,
-            net_app::PLAYER_STATE_HZ,
-            focus.center.x,
-            focus.center.y - player_cfg.capsule_center_offset(),
-            focus.center.z
-        ));
-        // ---- authoritative items (22C): level.spawn items, no static visuals ----
-        let (world_items, item_warning) = load_level_items(&root, &level);
-        let item_count = world_items.len();
-        let items = DedicatedItems { world: world_items };
-        session.configure_items(&items);
-        if let Some(warning) = item_warning {
-            emit(&format!("dedicated: items: level.spawn unavailable ({warning})"));
-        }
-        emit(&format!(
-            "dedicated: items {item_count} world item(s) replicated as kind {}",
-            replication::KIND_ITEM
-        ));
-        // ---- wave 44E: apply the decoded server sections to the session ----
-        if let Some(decoded) = pending_sections {
-            let apply_started = Instant::now();
-            let applied = session.apply_server_sections(decoded).map_err(|e| {
-                format!(
-                    "--load {}: server sections: {e}",
-                    load_raw.as_deref().unwrap_or("?")
-                )
-            })?;
-            let apply_session_ms = apply_started.elapsed().as_secs_f64() * 1e3;
-            emit(&format!(
-                "dedicated: save session restored players={} held={} dropped={} items={} authority_peers={} | apply={:.2} ms",
-                applied.peers,
-                applied.held,
-                applied.dropped,
-                applied.items,
-                applied.authority_peers,
-                apply_session_ms
-            ));
-            if let Some(info) = loaded_save.as_mut() {
-                info.held_players = applied.held;
-                info.dropped_players = applied.dropped;
-                info.apply_session_ms = apply_session_ms;
-            }
-        }
         if options.demo_item && loaded_save.is_some() {
             emit("dedicated: --net-demo-item ignored for a loaded save (the saved Items section already holds the demo item if it existed)");
         }
@@ -356,10 +387,16 @@ impl DedicatedServer {
         if lua_net.is_some() {
             emit("dedicated: Lua gwe.net bridge installed");
         }
+        let writer = options.save.as_ref().map(|_| {
+            let manager = SlotManager::for_appdata_kind(&root, gwe_save::slot::SlotKind::Server);
+            SlotIo::with_limits(manager, 1, gwe_save::DEFAULT_MAX_PENDING_BYTES)
+        });
         emit(&format!(
-            "dedicated: protocol v{} | ready for {} client(s)",
+            "dedicated: protocol v{} | ready for {} client(s) | tick={} startup_ms={:.2}",
             gwe_net::PROTOCOL_VERSION,
-            settings.max_clients
+            settings.max_clients,
+            sim.tick,
+            started.elapsed().as_secs_f64() * 1e3
         ));
         let checkpoint = CheckpointScheduler::new(
             settings.save_interval_s,
@@ -388,6 +425,8 @@ impl DedicatedServer {
             shutdown: ShutdownRequest::new(),
             blocked_ticks: 0,
             checkpoint,
+            writer,
+            pending: None,
             tick_ms: Vec::new(),
             poll_us: Vec::new(),
             tick_sum_ms: 0.0,
@@ -534,14 +573,14 @@ impl DedicatedServer {
         let _z = gwe_profiler::zone!("server/tick");
         let tick_started = Instant::now();
         let poll_started = Instant::now();
-        self.session.poll();
+        self.session.poll_for_world();
         if let Some(fatal) = self.session.take_fatal() {
             // Host sessions never fail fatally on their own; keep serving and log it.
             log::error!("dedicated: session fatal: {fatal}");
         }
         let poll_s = poll_started.elapsed().as_secs_f64() * 1e6;
         self.place_pending_demo_item();
-        let _ = self.session.service_world(Some(&mut self.sim));
+        let _ = self.session.begin_world_tick(self.settings.tick_rate, None, &mut self.sim);
         if let Some(shared) = self.lua_net.as_ref() {
             // Drain queued outgoing RPCs and publish session state to Lua (`poll` also
             // calls `sync_net_shared`; this is a cheap idempotent sync for the first tick).
@@ -553,7 +592,7 @@ impl DedicatedServer {
             self.lua_events += report.events as u64;
         }
         self.sim.tick();
-        self.session.replicate_world_sim(&self.sim);
+        self.session.commit_world_tick(&self.sim);
         self.tick_lan_beacon();
         let tick_ms = tick_started.elapsed().as_secs_f64() * 1e3;
         self.ticks += 1;
@@ -625,32 +664,48 @@ impl DedicatedServer {
         }
     }
 
-    /// Plan 100A/S2a: periodic checkpoint to the `--save` slot while the server is running.
-    /// The scheduler caps the frequency to one attempt per `[server] save_interval_s`
-    /// measured from completion; a failed attempt backs off for a full interval and leaves
-    /// the previous slot file untouched. No checkpoint starts after `Stopping`/`Finished`.
+    fn submit_snapshot(&self, kind: SaveKind, timeout: Duration) -> Result<PendingWrite, String> {
+        let started = Instant::now();
+        let writer = self.writer.as_ref().ok_or("save writer unavailable")?;
+        let slot = self.save.as_deref().ok_or("missing save slot")?;
+        let (file, info) = save::capture_save(
+            &self.settings, &self.level, &self.identity, &self.sim,
+            &self.session, self.ticks, slot, &self.unknown_sections,
+        )?;
+        let id = writer.submit_captured(kind, file, timeout.saturating_sub(started.elapsed()))?;
+        Ok(PendingWrite { id, started, info })
+    }
+
+    /// Keep a single immutable capture in flight. Start the next interval
+    /// after observation of a terminal result, including failed writes.
     fn maybe_checkpoint(&mut self) {
         if self.state != ServerState::Running || self.shutdown.is_requested() {
             return;
         }
-        let Some(slot) = self.save.clone() else {
-            return;
-        };
-        if !self.checkpoint.due(Instant::now()) {
+        self.poll_checkpoint(Duration::ZERO);
+        if self.pending.is_some() || !self.checkpoint.due(Instant::now()) {
             return;
         }
         let started = Instant::now();
-        let result = save::save_save(
-            &self.root,
-            &self.settings,
-            &self.level,
-            &self.identity,
-            &self.sim,
-            &self.session,
-            self.ticks,
-            &slot,
-            &self.unknown_sections,
-        );
+        match self.submit_snapshot(SaveKind::Autosave, Duration::ZERO) {
+            Ok(pending) => self.pending = Some(pending),
+            Err(error) => self.record_checkpoint(started, Err(error)),
+        }
+    }
+
+    fn poll_checkpoint(&mut self, timeout: Duration) {
+        let Some(pending) = self.pending.take() else { return };
+        let writer = self.writer.as_ref().expect("pending checkpoint has a writer");
+        let outcome = writer.wait_timeout(pending.id, timeout);
+        if timeout.is_zero() && matches!(outcome, Err(WaitSlotError::Timeout { .. })) {
+            self.pending = Some(pending);
+            return;
+        }
+        self.record_checkpoint(pending.started, pending.complete(outcome));
+    }
+
+    fn record_checkpoint(&mut self, started: Instant, result: Result<SaveWriteInfo, String>) {
+        let slot = self.save.as_deref().unwrap_or_default();
         let duration_ms = started.elapsed().as_secs_f64() * 1e3;
         let completed = Instant::now();
         match result {
@@ -658,7 +713,7 @@ impl DedicatedServer {
                 self.checkpoint
                     .record_success(completed, info.tick, duration_ms);
                 emit(&format!(
-                    "dedicated: checkpoint slot='{}' path='{}' bytes={} sections={} [{}] tick={} players={} items={} | encode={:.2} ms write={:.2} ms total={:.2} ms",
+                    "dedicated: checkpoint slot='{}' path='{}' bytes={} sections={} [{}] tick={} players={} items={} | capture={:.2} ms queue={:.2} ms encode={:.2} ms write={:.2} ms total={:.2} ms",
                     info.slot,
                     info.path,
                     info.bytes,
@@ -667,6 +722,8 @@ impl DedicatedServer {
                     info.tick,
                     info.players,
                     info.items,
+                    info.capture_ms,
+                    info.queue_ms,
                     info.encode_ms,
                     info.write_ms,
                     duration_ms
@@ -682,6 +739,30 @@ impl DedicatedServer {
                 println!("dedicated: periodic checkpoint slot '{slot}' failed: {error}");
             }
         }
+    }
+
+    /// Periodic and final writes share one deadline. Only the mandatory
+    /// job's own receipt can acknowledge the last completed world tick.
+    fn finish_writer(&mut self) -> Result<SaveWriteInfo, String> {
+        let timeout = self.writer.as_ref().ok_or("save writer unavailable")?.shutdown_timeout();
+        let deadline = Instant::now() + timeout;
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        self.poll_checkpoint(remaining());
+        let result = if remaining().is_zero() {
+            Err("save deadline expired draining periodic publication".to_owned())
+        } else {
+            self.submit_snapshot(SaveKind::Mandatory, remaining()).and_then(|pending| {
+                let writer = self.writer.as_ref().expect("writer retained through finish");
+                let outcome = writer.wait_timeout(pending.id, remaining());
+                pending.complete(outcome)
+            })
+        };
+        let mut writer = self.writer.take().expect("writer retained through finish");
+        writer.set_shutdown_timeout(remaining());
+        if let gwe_save::ShutdownOutcome::Detached { pending_commit: Some(id), .. } = writer.shutdown() {
+            return Err(format!("save deadline expired, pending_commit={id}, publication unconfirmed"));
+        }
+        result
     }
 
     /// Clean shutdown: stops the session (sends `Disconnect` to joined clients, logs the
@@ -708,21 +789,11 @@ impl DedicatedServer {
         self.session.shutdown();
         let mut save_written: Option<SaveWriteInfo> = None;
         let mut save_failure: Option<SaveFailure> = None;
-        if let Some(slot) = self.save.as_deref() {
-            match save::save_save(
-                &self.root,
-                &self.settings,
-                &self.level,
-                &self.identity,
-                &self.sim,
-                &self.session,
-                self.ticks,
-                slot,
-                &self.unknown_sections,
-            ) {
+        if let Some(slot) = self.save.clone() {
+            match self.finish_writer() {
                 Ok(info) => {
                     emit(&format!(
-                        "dedicated: save written slot='{}' path='{}' bytes={} sections={} [{}] tick={} players={} items={} unknown={} [{}] | encode={:.2} ms write={:.2} ms",
+                        "dedicated: save written slot='{}' path='{}' bytes={} sections={} [{}] tick={} players={} items={} unknown={} [{}] | capture={:.2} ms queue={:.2} ms encode={:.2} ms write={:.2} ms",
                         info.slot,
                         info.path,
                         info.bytes,
@@ -733,6 +804,8 @@ impl DedicatedServer {
                         info.items,
                         info.unknown_sections.len(),
                         info.unknown_sections.join(", "),
+                        info.capture_ms,
+                        info.queue_ms,
                         info.encode_ms,
                         info.write_ms
                     ));

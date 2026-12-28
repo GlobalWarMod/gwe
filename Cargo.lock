@@ -1724,6 +1724,7 @@ dependencies = [
  "gwe-physics",
  "gwe-physics-rapier",
  "gwe-profiler",
+ "gwe-save",
  "gwe-script",
  "gwe-world",
  "rayon",

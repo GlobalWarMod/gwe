@@ -758,7 +758,9 @@ impl ConsoleApp {
     /// non-`None` action; everything else is [`ConsoleAction::None`].
     pub fn handle_input(&mut self, event: &InputEvent, host: &mut dyn ConsoleHost) -> ConsoleAction {
         let action = self.handle_input_inner(event, host);
-        if action != ConsoleAction::None {
+        if action != ConsoleAction::None && !matches!(event,
+            InputEvent::MouseMoved { .. } | InputEvent::MouseDelta { .. } | InputEvent::MouseButton { .. }
+        ) {
             self.bump();
         }
         action
@@ -770,6 +772,12 @@ impl ConsoleApp {
         host: &mut dyn ConsoleHost,
     ) -> ConsoleAction {
         match event {
+            InputEvent::Focused(false) => {
+                self.shift_down = false;
+                self.ctrl_down = false;
+                self.swallow_text = false;
+                ConsoleAction::None
+            }
             InputEvent::ModifiersChanged { shift, ctrl, .. } => {
                 self.shift_down = *shift;
                 self.ctrl_down = *ctrl;
@@ -784,7 +792,7 @@ impl ConsoleApp {
                 // the first character the user actually types.
                 if self.swallow_text {
                     self.swallow_text = false;
-                    if text == "`" || text == "~" {
+                    if matches!(text.as_str(), "`" | "~" | "ё" | "Ё") {
                         return if self.visible() {
                             ConsoleAction::Redraw
                         } else {
@@ -865,6 +873,7 @@ impl ConsoleApp {
         }
         let command_visible = self.ui.is_visible();
         let log_visible = self.log_ui.is_visible();
+        self.swallow_text = false;
         if key == Key::Backquote {
             if !pressed || repeat {
                 return if self.visible() {

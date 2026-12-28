@@ -520,3 +520,15 @@ fn typed_text_and_space_do_not_leak_in_play_mode() {
     assert!(tab.consumed, "Tab moves the focus inside the screen");
     assert!(!tab.capture && !tab.exit);
 }
+
+#[test]
+fn detached_gesture_never_reenters_play_on_a_lone_release() {
+    let mut ui = LuaScreen::new("dropped_press", true);
+    let st = state(true);
+    ui.move_to([2., 2.]);
+    let mut router = WindowInputRouter::new();
+    left_down(&mut router, st, &mut ui);
+    let mut after_focus_loss = WindowInputRouter::new();
+    let up = left_up(&mut after_focus_loss, st, &mut ui);
+    assert!(!up.capture && !up.exit);
+}

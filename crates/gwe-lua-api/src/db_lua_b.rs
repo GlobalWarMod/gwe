@@ -107,13 +107,6 @@ local function actor_field_set(key, value)
   return value
 end
 
-local function actor_state_snapshot()
-  if gwe and gwe.actor and gwe.actor.state then
-    return gwe.actor.state()
-  end
-  return nil
-end
-
 -- A new actor object starts with an empty condition mirror: the previous
 -- actor's values must not leak into the next one.
 local function set_actor_object(obj)
@@ -123,110 +116,39 @@ local function set_actor_object(obj)
   end
 end
 
-local function clamp01(value)
-  local number = tonumber(value) or 0
-  if number < 0 then return 0 end
-  if number > 1 then return 1 end
-  return number
-end
-
--- Positive host maximum of an actor vitals field (`max_hp` / `max_stamina`),
--- with the GWE default scale (100) when the host does not report one.
-local function host_max(value)
-  if type(value) == "number" and value > 0 then return value end
-  return 100
-end
-
--- Confirmed fraction (`current / max`, 0..1) of an actor vitals field read
--- from the host (`gwe.actor.state()`); `nil` when the host state is missing.
-local function host_fraction(current_key, max_key)
-  local state = actor_state_snapshot()
-  if state == nil then return nil end
-  local current = state[current_key]
-  local maximum = state[max_key]
-  if type(current) ~= "number" or type(maximum) ~= "number" or maximum <= 0 then
-    return nil
-  end
-  return current / maximum
-end
-
--- X-Ray condition properties are `Change*` DELTAS (plan 54 X4): the value
--- assigned is a normalized 0..1 delta added to the confirmed host value
--- (`actor.health = 0.005` heals 0.5 HP at 50/100), never an absolute set.
--- Reads always return the confirmed fraction, not a cached mirror value.
-actor_props.health = {
-  get = function()
-    local fraction = host_fraction("hp", "max_hp")
-    if fraction ~= nil then return fraction end
-    local value = actor_fields.health
-    if value == nil then value = field_get_n(actor_id(), "health") end
-    if value == nil then return 1.0 end
-    return value
-  end,
-  set = function(_, value)
-    local delta = tonumber(value) or 0
-    local state = actor_state_snapshot()
-    if state and gwe and gwe.actor and gwe.actor.change_hp then
-      local max_hp = host_max(state.max_hp)
-      local hp = gwe.actor.change_hp(delta * max_hp)
-      if type(hp) == "number" then
-        actor_field_set("health", hp / max_hp)
-      end
-      return
-    end
-    -- No host actor state: additive mirror clamped to 0..1.
-    local base = actor_fields.health
-    if base == nil then base = field_get_n(actor_id(), "health") end
-    if base == nil then base = 1.0 end
-    actor_field_set("health", clamp01(base + delta))
-  end,
-}
-
-actor_props.power = {
-  get = function()
-    local fraction = host_fraction("stamina", "max_stamina")
-    if fraction ~= nil then return fraction end
-    local value = actor_fields.power
-    if value == nil then value = field_get_n(actor_id(), "power") end
-    if value == nil then return 1.0 end
-    return value
-  end,
-  set = function(_, value)
-    local delta = tonumber(value) or 0
-    local state = actor_state_snapshot()
-    if state and gwe and gwe.actor and gwe.actor.change_stamina then
-      local max_stamina = host_max(state.max_stamina)
-      local stamina = gwe.actor.change_stamina(delta * max_stamina)
-      if type(stamina) == "number" then
-        actor_field_set("power", stamina / max_stamina)
-      end
-      return
-    end
-    local base = actor_fields.power
-    if base == nil then base = field_get_n(actor_id(), "power") end
-    if base == nil then base = 1.0 end
-    actor_field_set("power", clamp01(base + delta))
-  end,
-}
-
-local function make_number_prop(key, default)
+-- Keep one native owner. The Script store is an output mirror, not a second
+-- source on load. One native read skips the full equipment snapshot.
+local function delta_prop(key, maximum, change)
   return {
-    get = function()
-      local value = actor_fields[key]
-      if value == nil then value = field_get_n(actor_id(), key) end
-      if value == nil then return default end
-      return value
-    end,
-    set = function(_, value)
-      actor_field_set(key, tonumber(value) or 0)
+    get = function() return gwe.actor._vital(key) end,
+    set = function(_, delta)
+      if type(delta) ~= "number" or delta ~= delta or math.abs(delta) == math.huge then
+        error("db.actor." .. key .. ": expected finite delta")
+      end
+      local cap = gwe.actor._vital(maximum)
+      local current = change(delta * cap)
+      actor_field_set(key, current / cap)
     end,
   }
 end
 
-actor_props.radiation = make_number_prop("radiation", 0.0)
-actor_props.bleeding = make_number_prop("bleeding", 0.0)
-actor_props.satiety = make_number_prop("satiety", 1.0)
-actor_props.psy_health = make_number_prop("psy_health", 1.0)
+actor_props.health = delta_prop("health", "max_hp", gwe.actor.change_hp)
+actor_props.power = delta_prop("power", "max_stamina", gwe.actor.change_stamina)
+
+local function condition_prop(key)
+  return {
+    get = function() return gwe.actor._vital(key) end,
+    set = function(_, value)
+      if type(value) ~= "number" then error("db.actor." .. key .. ": expected number") end
+      actor_field_set(key, gwe.actor._vital(key, value))
+    end,
+  }
+end
+
+actor_props.radiation = condition_prop("radiation")
+actor_props.bleeding = condition_prop("bleeding")
+actor_props.satiety = condition_prop("satiety")
+actor_props.psy_health = condition_prop("psy_health")
 
 local function actor_proxy_table()
   if actor_proxy ~= nil then return actor_proxy end

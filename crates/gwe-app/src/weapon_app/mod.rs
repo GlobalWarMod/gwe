@@ -269,6 +269,10 @@ pub struct WeaponApp {
 }
 
 impl WeaponApp {
+    pub(crate) fn cancel_input(&mut self) {
+        self.manager.cancel_input(self.shooter);
+    }
+
     /// The standalone HUD weapon is outside the save container. Carry over
     /// its existing inventory, wear and random stream, never absolute tick
     /// deadlines, pending commands or impacts from the superseded world.

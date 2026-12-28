@@ -28,6 +28,33 @@ fn main() {
         std::process::exit(1);
     }
     let gamedata = normalize_gamedata_root(&root);
+    if std::env::args().skip(2).any(|s| s == "--strings") {
+        // Count own keys before fallback. Only the diagnostic tool reads
+        // multiple languages, never the app's input or rendering path.
+        let english = StringTable::load(&root, "eng");
+        let eng_keys = english.ids();
+        println!("language files own empty duplicates missing_english_ids extra_ids warnings");
+        for lang in ["rus", "eng", "ger", "pol"] {
+            let other;
+            let table = if lang == "eng" {
+                &english
+            } else {
+                other = StringTable::load(&root, lang);
+                &other
+            };
+            let ids = table.ids();
+            let missing = eng_keys.iter().filter(|id| table.resolve(id).is_none()).count();
+            let extra = ids.iter().filter(|id| english.resolve(id).is_none()).count();
+            let empty = ids.iter().filter(|id| table.resolve(id) == Some("")).count();
+            println!("{lang} {} {} {empty} {} {missing} {extra} {}", table.files_loaded,
+                ids.len(), table.duplicates, table.warnings.len());
+        }
+        if eng_keys.is_empty() {
+            eprintln!("no English string keys for comparison");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // ---- resources ----
     let t0 = Instant::now();

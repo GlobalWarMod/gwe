@@ -591,6 +591,8 @@ impl SaveMenuApp {
         }
         if let UiEvent::PointerMove { x, y } = event {
             self.pointer = Some([x, y]);
+        } else if matches!(event, UiEvent::FocusLost) {
+            self.pointer = None;
         }
         self.viewport = [viewport[0].max(1.0), viewport[1].max(1.0)];
         let Some(layout) = self.layout.clone() else {

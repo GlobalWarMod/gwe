@@ -102,9 +102,10 @@ fn commit_map<R>(
     if inner.registering_ui.load(Ordering::Acquire) {
         return Err("cannot save controls while registering a UI screen".into());
     }
-    let mut map = inner.shared.map();
+    let base = inner.shared.map();
+    let mut map = base.clone();
     let value = mutate(&mut map);
-    map.save_file(&inner.controls_path)
+    map.save_checked(&inner.controls_path, Some(&base), false)
         .map_err(|error| format!("save {}: {error}", inner.controls_path.display()))?;
     inner.shared.replace_map(map);
     Ok(value)
@@ -284,7 +285,7 @@ fn save(inner: &InputInner, _args: &[ScriptValue]) -> ScriptResult<ScriptValue> 
     if inner.registering_ui.load(Ordering::Acquire) {
         return Ok(ScriptValue::Bool(false));
     }
-    match map.save_file(&inner.controls_path) {
+    match map.save_checked(&inner.controls_path, Some(&map), false) {
         Ok(()) => Ok(ScriptValue::Bool(true)),
         Err(error) => {
             log::warn!(
