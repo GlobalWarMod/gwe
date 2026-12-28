@@ -42,6 +42,7 @@ fn interleave(surface: &super::lens::Surface) -> Vec<[f32; 5]> {
 
 pub(super) struct Optic {
     pip: Option<Box<Pip>>,
+    pip_enabled: bool,
     root: String,
     texture: String,
     fov: f32,
@@ -80,6 +81,7 @@ impl Optic {
             fov,
             mounted: None,
             pip: None,
+            pip_enabled: false,
         })
     }
 
@@ -220,20 +222,29 @@ impl Optic {
                 self.fov,
                 lens.glass.texture
             );
+            // Cache both GPU paths before the first frame. A missing flat
+            // mask must not disable a valid 3D sight.
+            if let Err(e) = self.attach_mask(renderer) {
+                log::warn!("optic: no 2D mask, using normal ADS when PiP is off: {e}");
+            }
             return Ok(());
         }
-        let root = AssetRoot::open(&self.root).map_err(|e| e.to_string())?;
-        let path = format!("wpn/{}", self.texture);
-        let mut notes = Vec::new();
-        let (_, tex) = crate::npc::load_ogf_texture(&root, &[path], &mut notes)
-            .ok_or_else(|| format!("no standalone DDS for {} ({notes:?})", self.texture))?;
-        renderer.set_optic_mask(&tex).map_err(|e| e.to_string())?;
         if let Some((model, local)) = self.sight() {
             renderer
                 .set_hud_weapon_optic(&model.mesh, &model.texture, local)
                 .map_err(|e| e.to_string())?;
             println!("optic model: {}", model.path);
         }
+        self.attach_mask(renderer)
+    }
+
+    fn attach_mask(&self, renderer: &mut Renderer) -> Result<(), String> {
+        let root = AssetRoot::open(&self.root).map_err(|e| e.to_string())?;
+        let path = format!("wpn/{}", self.texture);
+        let mut notes = Vec::new();
+        let (_, tex) = crate::npc::load_ogf_texture(&root, &[path], &mut notes)
+            .ok_or_else(|| format!("no standalone DDS for {} ({notes:?})", self.texture))?;
+        renderer.set_optic_mask(&tex).map_err(|e| e.to_string())?;
         println!(
             "optic: {} ({}x{}, FOV {:.1} deg)",
             self.texture, tex.width, tex.height, self.fov
@@ -305,6 +316,9 @@ impl ViewModelApp {
 
     pub(super) fn pip_eye(&self) -> Option<(Vec3, Vec3, f32)> {
         let optic = self.optic.as_ref()?;
+        if !optic.pip_enabled {
+            return None;
+        }
         let lens = &optic.pip.as_ref()?.lens;
         let local = optic.sight().map_or(Mat4::IDENTITY, |(_, local)| local);
         Some((
@@ -341,13 +355,14 @@ impl ViewModelApp {
     /// Called after the live player camera is reset, before culling and
     /// building the HUD. A missing mask must never produce a naked zoom.
     pub(crate) fn prepare_optic(
-        &self,
+        &mut self,
         renderer: &mut Renderer,
+        pip_enabled: bool,
         ready: bool,
         aim: bool,
         visual: Option<WeaponVisualFrame>,
     ) -> bool {
-        let Some(optic) = &self.optic else {
+        let Some(optic) = self.optic.as_mut() else {
             return false;
         };
         let active = engaged(
@@ -357,7 +372,8 @@ impl ViewModelApp {
             self.aim_blend.weight(),
             visual.is_some_and(|v| v.reload.is_some()),
         );
-        if optic.pip.is_some() && renderer.has_optic_views() {
+        optic.pip_enabled = pip_enabled && optic.pip.is_some() && renderer.has_optic_views();
+        if optic.pip_enabled {
             renderer.show_optic(false);
             let primary = renderer.views()[0].camera;
             for view in renderer.views_mut() {
@@ -370,6 +386,7 @@ impl ViewModelApp {
             renderer.set_optic_views(active, ready && self.visible && !active);
             return active;
         }
+        renderer.set_optic_views(false, false);
         if !renderer.show_optic(active) {
             return false;
         }

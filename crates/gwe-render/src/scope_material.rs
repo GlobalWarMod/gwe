@@ -8,11 +8,13 @@ struct Surface {
     vertices: Buffer,
     indices: Buffer,
     count: u32,
+    diagonal: f32,
 }
 
 pub(super) struct Materials {
     forward: Surface,
     rear: Surface,
+    static_glass: BindGroup,
     uniform: Buffer,
     local: Mat4,
     pub(super) texture_bytes: u64,
@@ -21,7 +23,35 @@ pub(super) struct Materials {
     pub(super) reflection: Option<(u64, crate::Camera)>,
 }
 
+// Texture coordinates interpolate inside the UV triangles. The support
+// of |x|+|y| in clip space is bounded by the largest vertex value.
+// Include a filtering guard. RearView bends its UVs; its rim is opaque
+// black at radius 1 and its maximum radial scale there is 0.96.
+fn aperture_diagonal(vertices: &[[f32; 5]], rear: bool) -> f32 {
+    let edge = vertices
+        .iter()
+        .map(|v| (2.0 * v[3] - 1.0).abs() + (2.0 * v[4] - 1.0).abs())
+        .fold(0.0_f32, f32::max);
+    if rear {
+        edge.min(std::f32::consts::SQRT_2) * 0.96 + 0.04
+    } else {
+        edge + 0.04
+    }
+}
+
 impl Renderer {
+    /// Diagonal clip limit of the actual lens triangles. No extra planes
+    /// for the player, demo cameras, or square UVs.
+    pub fn optic_diagonal(&self, index: usize) -> Option<f32> {
+        let materials = self.scope_materials.as_ref()?;
+        let limit = match index {
+            1 => materials.forward.diagonal,
+            2 => materials.rear.diagonal,
+            _ => return None,
+        };
+        (limit < 2.0).then_some(limit)
+    }
+
     /// Bind the two original OGF surfaces to their offscreen views. Each
     /// vertex is [x, y, z, u, v] in the optic model's local space.
     pub fn set_scope_materials(
@@ -72,7 +102,7 @@ impl Renderer {
                      id: ViewId,
                      albedo: &WorldTexture,
                      (vertices, indices): (&[[f32; 5]], &[u32])|
-         -> Result<Surface, RhiError> {
+         -> Result<(Surface, Option<BindGroup>), RhiError> {
             if vertices.is_empty()
                 || indices.is_empty()
                 || indices.len() % 3 != 0
@@ -138,32 +168,40 @@ impl Renderer {
                     depth_compare: CompareFunction::LessEqual,
                 }),
             })?;
-            let group = device.create_bind_group(&BindGroupDesc {
-                label: file.into(),
-                layout: layout.clone(),
-                entries: vec![
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::UniformBuffer {
-                            buffer: uniform.clone(),
-                            offset: 0,
-                            size: 64,
+            let bind = |input: &TextureResource| {
+                device.create_bind_group(&BindGroupDesc {
+                    label: file.into(),
+                    layout: layout.clone(),
+                    entries: vec![
+                        BindGroupEntry {
+                            binding: 0,
+                            resource: BindingResource::UniformBuffer {
+                                buffer: uniform.clone(),
+                                offset: 0,
+                                size: 64,
+                            },
                         },
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::Texture(target.clone()),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: BindingResource::Sampler(self.sampler.clone()),
-                    },
-                    BindGroupEntry {
-                        binding: 3,
-                        resource: BindingResource::Texture(texture.clone()),
-                    },
-                ],
-            })?;
+                        BindGroupEntry {
+                            binding: 1,
+                            resource: BindingResource::Texture(input.clone()),
+                        },
+                        BindGroupEntry {
+                            binding: 2,
+                            resource: BindingResource::Sampler(self.sampler.clone()),
+                        },
+                        BindGroupEntry {
+                            binding: 3,
+                            resource: BindingResource::Texture(texture.clone()),
+                        },
+                    ],
+                })
+            };
+            let group = bind(target)?;
+            // No camera read or stale reflection in the 2D hip pose. Use
+            // the authored glass in both shader inputs with the same UVs.
+            let static_glass = (id == ViewId::REAR_VIEW)
+                .then(|| bind(&texture))
+                .transpose()?;
             let upload = |usage: BufferUsage, bytes: &[u8]| -> Result<Buffer, RhiError> {
                 let b = device.create_buffer(&BufferDesc::new(
                     file,
@@ -173,24 +211,30 @@ impl Renderer {
                 device.write_buffer(&b, 0, bytes);
                 Ok(b)
             };
-            Ok(Surface {
-                pipeline,
-                group,
-                vertices: upload(BufferUsage::VERTEX, bytemuck::cast_slice(vertices))?,
-                indices: upload(BufferUsage::INDEX, bytemuck::cast_slice(indices))?,
-                count: indices.len() as u32,
-            })
+            Ok((
+                Surface {
+                    pipeline,
+                    group,
+                    vertices: upload(BufferUsage::VERTEX, bytemuck::cast_slice(vertices))?,
+                    indices: upload(BufferUsage::INDEX, bytemuck::cast_slice(indices))?,
+                    count: indices.len() as u32,
+                    diagonal: aperture_diagonal(vertices, id == ViewId::REAR_VIEW),
+                },
+                static_glass,
+            ))
         };
-        let forward = build(
+        let (forward, _) = build(
             "models_lense_scope.wgsl",
             ViewId::SCOPE_LENS,
             reticle,
             scope,
         )?;
-        let rear = build("models_scope_glass.wgsl", ViewId::REAR_VIEW, coating, glass)?;
+        let (rear, static_glass) =
+            build("models_scope_glass.wgsl", ViewId::REAR_VIEW, coating, glass)?;
         self.scope_materials = Some(Materials {
             forward,
             rear,
+            static_glass: static_glass.expect("rear material"),
             uniform,
             local,
             visible: false,
@@ -237,18 +281,18 @@ impl Renderer {
             || old.near != now.near
     }
 
-    fn active_lens(&self) -> Option<&Surface> {
+    fn active_lens(&self) -> Option<(&Surface, &BindGroup)> {
         let mask = self.optic_views?;
         let m = self.scope_materials.as_ref()?;
         if !m.visible || self.optic_visible {
             return None;
         }
         if mask[1] {
-            Some(&m.forward)
+            Some((&m.forward, &m.forward.group))
         } else if mask[2] {
-            Some(&m.rear)
+            Some((&m.rear, &m.rear.group))
         } else {
-            None
+            Some((&m.rear, &m.static_glass))
         }
     }
 
@@ -260,13 +304,13 @@ impl Renderer {
         if index != PRIMARY_VIEW_INDEX {
             return;
         }
-        let Some(lens) = self.active_lens() else {
+        let Some((lens, group)) = self.active_lens() else {
             return;
         };
         pe.set_pipeline(&lens.pipeline);
         pe.set_vertex_buffer(0, &lens.vertices, 0);
         pe.set_index_buffer(&lens.indices, IndexFormat::Uint32, 0);
-        pe.set_bind_group(0, &lens.group, &[]);
+        pe.set_bind_group(0, group, &[]);
         pe.draw_indexed(0..lens.count, 0, 0..1);
     }
 }

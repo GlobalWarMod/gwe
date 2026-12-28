@@ -405,8 +405,9 @@ fn validate_world_ranges(
 /// GPU timestamp marks reserved per view: start mark, up to
 /// `MAX_SHADOW_CASCADES` (4) shadow pass marks, then either the forward
 /// Scene / Composite / Ui marks or the deferred GBuffer / Lighting / Sky /
-/// Transparent / Composite / Ui marks — at most 12 marks.
-const GPU_SLOTS_PER_VIEW: u32 = 1 + MAX_SHADOW_CASCADES + 5 + 2;
+/// Transparent / Composite / Ui marks. A separate start mark after
+/// shared cascades keeps optical rendering out of Primary's scene timing.
+const GPU_SLOTS_PER_VIEW: u32 = 1 + MAX_SHADOW_CASCADES + 1 + 5 + 2;
 /// GBuffer albedo + packed gloss target (`Rgba8UnormSrgb`: colour channels
 /// are sRGB encoded so the albedo keeps 8 significant bits; alpha is linear
 /// gloss / 256).
@@ -534,7 +535,7 @@ pub struct ShadowFrameStat {
     pub cascades: u32,
     /// Shadow map resolution per cascade.
     pub resolution: u32,
-    /// Shadow depth passes encoded this frame (active views × cascades).
+    /// Shadow depth passes encoded this frame, counting shared cascades once.
     pub passes: u32,
     /// Draw calls issued by the shadow depth passes.
     pub draw_calls: u32,
@@ -1115,6 +1116,7 @@ struct ViewEncoded {
     view_index: usize,
     id: ViewId,
     commands: gwe_rhi::FinishedCommands,
+    shadow_prefix: Option<gwe_rhi::FinishedCommands>,
     build_ms: f64,
     encode_ms: f64,
     /// Draw calls recorded for this view (scene + compositing + shadow).
@@ -1685,6 +1687,9 @@ pub struct Renderer {
 
     pool: TransientPool,
     optic_views: Option<[bool; 3]>,
+    // This also selects the GPU query layout. Do not change it on ADS
+    // transitions when the lens and camera remain coaxial.
+    shared_scope_csm: bool,
     frame_index: u64,
     // Window telemetry. Set only after submit succeeds, even if present fails.
     submit_stamp: Option<(u64, Instant, Option<u64>)>,
@@ -2057,6 +2062,26 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// Only a narrower view from the very same eye is covered by the
+    /// Primary cascades. Keep separate maps for mirrors and demo cameras.
+    pub fn uses_primary_shadows(&self, index: usize) -> bool {
+        if index != 1 || self.optic_views.is_none() {
+            return false;
+        }
+        let eye = self.views[PRIMARY_VIEW_INDEX].camera;
+        let scope = self.views[index].camera;
+        let (w, h) = self.primary_size;
+        let half_y = (0.5 * eye.fov_y_deg.to_radians()).tan();
+        let limit = half_y * (w as f32 / h as f32).min(1.0);
+        eye.position == scope.position && eye.target == scope.target && eye.up == scope.up
+            && eye.near == scope.near && eye.far == scope.far
+            && (0.5 * scope.fov_y_deg.to_radians()).tan() <= limit
+    }
+
+    fn shadow_source(&self, index: usize) -> usize {
+        if self.shared_scope_csm && index == 1 { PRIMARY_VIEW_INDEX } else { index }
     }
 
     fn new_with_views(
@@ -4621,6 +4646,7 @@ impl Renderer {
         weather_cycle: None,
         anim_time: 0.0,
             optic_views: optic_views.then_some([true, false, false]),
+            shared_scope_csm: optic_views,
             frame_index: 0,
             submit_stamp: None,
             acc,
@@ -6236,7 +6262,8 @@ impl Renderer {
             let target = &self.view_targets[vi];
             let cam = &self.views[vi].camera;
             let aspect = target.width as f32 / target.height.max(1) as f32;
-            let shadows = if self.shadow_settings.enabled && self.shadow_gpu.alloc.is_some() {
+            let shadows = if self.shadow_settings.enabled && self.shadow_gpu.alloc.is_some()
+                && !(self.shared_scope_csm && vi == 1) {
                 compute_shadow_cascades(
                     cam,
                     aspect,
@@ -7924,7 +7951,7 @@ impl Renderer {
     /// Per-frame weather work before the views are encoded: the water
     /// uniform, the hourly weather cycle, the CPU rain streak vertices and
     /// the weather-effects v2 quads (lightning + flares; `low` = none).
-    fn prepare_frame_weather(&mut self) {
+    fn prepare_frame_weather(&mut self, frame_index: u64) {
         // `--weather-cycle`: resample the hourly weather before packing the
         // water / rain / FX state so every pass sees the same hour.
         if self.weather_cycle.is_some() {
@@ -7958,8 +7985,7 @@ impl Renderer {
         let max_bytes = RAIN_BUFFER_QUADS * 4 * RAIN_VERTEX_STRIDE as usize;
         let view_count = self.views.len().min(self.rain_gpu.vbs.len());
         {
-            let rg = &mut self.rain_gpu;
-            rg.quads = quads;
+            self.rain_gpu.quads = quads;
             if quads > 0 {
                 // One streak cloud per view: every view builds its own vertices
                 // around its own camera (`encode_view` draws `vbs[view_index]`),
@@ -7967,9 +7993,10 @@ impl Renderer {
                 // the default settings this is byte-identical to the legacy
                 // single-layer buffer.
                 for vi in 0..view_count {
-                    if self.optic_views.is_some_and(|mask| !mask[vi]) {
+                    if self.has_optic_views() && !self.view_active_at(vi, frame_index) {
                         continue;
                     }
+                    let rg = &mut self.rain_gpu;
                     let cam = self
                         .views
                         .get(vi)
@@ -7993,7 +8020,7 @@ impl Renderer {
                 }
             }
         }
-        self.prepare_weather_fx();
+        self.prepare_weather_fx(frame_index);
     }
 
     /// Packs and uploads the cutaway uniform (`CutawayUniform`, 544 bytes)
@@ -8018,7 +8045,7 @@ impl Renderer {
     /// buffer, and the short environment flash (fog / ambient / sun tint
     /// written to the shared environment uniform and restored when it fades).
     /// `low` mode only clears the per-view quad counts: the frame is identical.
-    fn prepare_weather_fx(&mut self) {
+    fn prepare_weather_fx(&mut self, frame_index: u64) {
         let flash = if self.fx.lightning_enabled() {
             flash_at(
                 self.anim_time,
@@ -8052,7 +8079,7 @@ impl Renderer {
             let mut staging = std::mem::take(&mut self.fx_gpu.staging);
             let view_count = self.views.len().min(self.fx_gpu.vbs.len());
             for vi in 0..view_count {
-                if self.optic_views.is_some_and(|mask| !mask[vi]) {
+                if self.has_optic_views() && !self.view_active_at(vi, frame_index) {
                     self.fx_gpu.view_quads[vi] = 0;
                     continue;
                 }
@@ -8914,6 +8941,7 @@ impl Renderer {
         for (i, view) in self.views.iter().enumerate() {
             let base = i as u32 * GPU_SLOTS_PER_VIEW;
             let mut mark = base;
+            let split = self.shared_scope_csm && i == PRIMARY_VIEW_INDEX;
             let mut push = |slots: &mut Vec<MarkSlot>, pass: &'static str, marks: u32| {
                 if marks == 0 {
                     return;
@@ -8928,9 +8956,14 @@ impl Renderer {
                     optional: pass == "Ui",
                 });
                 mark += marks;
+                if split && pass == "Shadow" {
+                    mark += 1;
+                }
             };
             // One mark per shadow cascade (all cascades form the Shadow span).
-            push(&mut slots, "Shadow", s);
+            if self.shadow_source(i) == i {
+                push(&mut slots, "Shadow", s);
+            }
             if deferred {
                 // Every deferred pass emits exactly one timestamp mark.
                 push(&mut slots, "GBuffer", 1);
@@ -9342,7 +9375,7 @@ impl Renderer {
         // Wave 20B: upload the shared water uniform and this frame's CPU rain
         // streak vertices before the views are encoded (both are view
         // independent; the per-view uniforms are written in `encode_view`).
-        self.prepare_frame_weather();
+        self.prepare_frame_weather(frame_index);
         self.prepare_laser_dot();
         self.prepare_cutaway();
         // `high` water: frame-boundary commit / rebuild / retry of the
@@ -9360,6 +9393,13 @@ impl Renderer {
             world.refresh_views.fill(false);
         }
 
+        if self.shadow_settings.enabled && self.has_optic_views() && active.contains(&1) {
+            let shared = self.uses_primary_shadows(1);
+            if self.shared_scope_csm != shared {
+                self.shared_scope_csm = shared;
+                self.rebuild_gpu_slots();
+            }
+        }
         self.prepare_crowd(&active);
         self.prepare_bullet_fx(&active);
 
@@ -9406,6 +9446,7 @@ impl Renderer {
         // into `commands` in `view_submit_order` below (secondary views
         // before Primary), not in the encode/active order.
         let gather = gwe_profiler::zone!("render/gather_commands");
+        let mut shadow_prefix = None;
         let mut pending: Vec<Option<gwe_rhi::FinishedCommands>> =
             (0..self.views.len()).map(|_| None).collect();
         let mut view_stats: Vec<ViewFrameStat> = Vec::with_capacity(self.views.len());
@@ -9441,6 +9482,9 @@ impl Renderer {
                 acc.encode_ms_sum += encoded.encode_ms;
                 acc.frames_rendered += 1;
             }
+            if let Some(prefix) = encoded.shadow_prefix {
+                shadow_prefix = Some(prefix);
+            }
             pending[encoded.view_index] = Some(encoded.commands);
         }
         self.scratch_results = results;
@@ -9450,7 +9494,10 @@ impl Renderer {
         // same frame (a view skipped by its `frame_interval` keeps its last
         // published image). View indices, uniforms and GPU mark slots do not
         // change; the present blit is appended after all views below.
-        let mut commands = Vec::with_capacity(active.len() + 1);
+        // The lens reads this frame's maps. Primary in turn samples the
+        // completed lens. Keep all three command buffers in a single submit.
+        let mut commands = Vec::with_capacity(active.len() + 1 + usize::from(shadow_prefix.is_some()));
+        commands.extend(shadow_prefix);
         for vi in view_submit_order(&active) {
             if let Some(cmd) = pending.get_mut(vi).and_then(Option::take) {
                 commands.push(cmd);
@@ -9466,7 +9513,7 @@ impl Renderer {
                 enabled: true,
                 cascades: casc,
                 resolution: self.shadow_settings.resolution,
-                passes: casc.saturating_mul(active.len() as u32),
+                passes: casc.saturating_mul(active.iter().filter(|&&i| self.shadow_source(i) == i).count() as u32),
                 draw_calls: shadow_draw_calls,
                 triangles: shadow_triangles,
             }
@@ -9785,7 +9832,8 @@ impl Renderer {
             (true, Some((_, casc))) => casc.clamp(1, MAX_SHADOW_CASCADES),
             _ => 0,
         };
-        if shadow_cascade_count > 0 {
+        let shadow_source = self.shadow_source(view_index);
+        if shadow_cascade_count > 0 && shadow_source == view_index {
             let sun = Vec3::from_array(self.environment.sun_dir);
             let shadow_cascades =
                 compute_shadow_cascades(&view.camera, aspect, sun, self.shadow_settings);
@@ -9981,16 +10029,29 @@ impl Renderer {
         } else {
             None
         };
-        // Depth-only shadow passes first; the scene passes read their maps.
+        // Shared depth maps are imported into both scene graphs. Their only
+        // writer is a short prefix executed before either scene. The prefix
+        // needs no transient textures and shares the normal encoder at hip.
+        let mut shadow_graph = (self.shared_scope_csm && view_index == PRIMARY_VIEW_INDEX
+            && shadow_cascade_count > 0).then(|| FrameGraph::new("primary-cascades"));
         let mut shadow_ids: Vec<crate::framegraph::ResourceId> =
             Vec::with_capacity(shadow_cascade_count as usize);
         if shadow_cascade_count > 0 {
-            if let Some(maps) = self.shadow_gpu.cascade_textures.get(view_index) {
+            if let Some(maps) = self.shadow_gpu.cascade_textures.get(shadow_source) {
                 let n = (shadow_cascade_count as usize).min(maps.len());
                 for c in 0..n {
                     let id = fg.import_texture(maps[c].view().clone());
                     shadow_ids.push(id);
-                    fg.add_pass(PassNode {
+                    if shadow_source != view_index {
+                        continue;
+                    }
+                    let (writer, id) = if let Some(graph) = &mut shadow_graph {
+                        let map = graph.import_texture(maps[c].view().clone());
+                        (graph, map)
+                    } else {
+                        (&mut fg, id)
+                    };
+                    writer.add_pass(PassNode {
                         name: format!("{}-shadow-{c}", view.name),
                         color: None,
                         extra_colors: Vec::new(),
@@ -10370,7 +10431,25 @@ impl Renderer {
         } else {
             None
         };
-        let submitted = self.execute_graph_with_schedule(&fg, &sched, &mut *encoder, gpu_base)?;
+        let mut submitted = Vec::new();
+        let mut shadow_prefix = None;
+        let mut scene_base = gpu_base;
+        if let Some(graph) = shadow_graph {
+            if self.optic_views.is_some_and(|mask| mask[1]) {
+                let mut prefix = self.device.begin_encoder("primary-cascades")?;
+                submitted = self.execute_graph(&graph, &mut *prefix, gpu_base)?;
+                shadow_prefix = Some(prefix.finish()?);
+            } else {
+                submitted = self.execute_graph(&graph, &mut *encoder, gpu_base)?;
+            }
+            scene_base = gpu_base.map(|base| base + shadow_cascade_count + 1);
+        }
+        let scene = self.execute_graph_with_schedule(&fg, &sched, &mut *encoder, scene_base)?;
+        if submitted.is_empty() {
+            submitted = scene;
+        } else {
+            submitted.extend(scene);
+        }
         let commands = encoder.finish()?;
         let counts = if submitted.is_empty() {
             self.count_view_draws(view_index)
@@ -10388,6 +10467,7 @@ impl Renderer {
             view_index,
             id: view.id,
             commands,
+            shadow_prefix,
             build_ms,
             encode_ms,
             draw_calls: counts.total,
@@ -10486,7 +10566,8 @@ impl Renderer {
             n = n.saturating_add(1);
         }
         let (shadow_draw_calls, shadow_triangles) =
-            if self.shadow_settings.enabled && self.shadow_gpu.alloc.is_some() {
+            if self.shadow_settings.enabled && self.shadow_gpu.alloc.is_some()
+                && self.shadow_source(view_index) == view_index {
                 self.view_shadow_counts(view_index)
             } else {
                 (0, 0)
@@ -10652,7 +10733,8 @@ impl Renderer {
                 GPU_SLOTS_PER_VIEW
             };
             // Never overwrite another view's start mark, even in release.
-            self.gpu_timers.is_some() && sched.order.len() < capacity as usize
+            let offset = if base == self.present_mark_base { 0 } else { base % GPU_SLOTS_PER_VIEW };
+            self.gpu_timers.is_some() && sched.order.len() < (capacity - offset) as usize
         });
         if let (Some(base), Some(timers)) = (gpu_base, self.gpu_timers.as_ref()) {
             encoder.write_timestamp(timers, base);
@@ -10990,7 +11072,7 @@ impl Renderer {
         pe.set_vertex_buffer(0, &world.vb, 0);
         pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
         pe.set_bind_group(0, bg0, &[]);
-        if let Some(sbg) = self.shadow_gpu.sample_bind_groups.get(view_index) {
+        if let Some(sbg) = self.shadow_gpu.sample_bind_groups.get(self.shadow_source(view_index)) {
             pe.set_bind_group(2, sbg, &[]);
         }
         // A view with a culled range list draws exactly its pass-partitioned
@@ -11037,7 +11119,7 @@ impl Renderer {
     }
 
     fn record_scene(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
-        let shadow_bg = self.shadow_gpu.sample_bind_groups.get(view_index);
+        let shadow_bg = self.shadow_gpu.sample_bind_groups.get(self.shadow_source(view_index));
         if self.test_scene_active() {
             pe.set_pipeline(&self.scene_pipeline);
             pe.set_vertex_buffer(0, &self.mesh_vb, 0);
@@ -11300,7 +11382,7 @@ impl Renderer {
         };
         pe.set_pipeline(pipeline);
         pe.set_bind_group(0, &gb.light_bind_group, &[]);
-        if let Some(sbg) = self.shadow_gpu.sample_bind_groups.get(view_index) {
+        if let Some(sbg) = self.shadow_gpu.sample_bind_groups.get(self.shadow_source(view_index)) {
             pe.set_bind_group(1, sbg, &[]);
         }
         pe.draw(0..3, 0..1);
@@ -11312,7 +11394,7 @@ impl Renderer {
     fn record_sky(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
         // Forward-shaded cutouts write depth before WaterDepth. Drawing
         // them before sky also works with the procedural sky disabled.
-        self.details.record(pe, view_index, self.shadow_gpu.sample_bind_groups.get(view_index));
+        self.details.record(pe, view_index, self.shadow_gpu.sample_bind_groups.get(self.shadow_source(view_index)));
         if !self.sky.enabled {
             return;
         }
@@ -11377,7 +11459,7 @@ impl Renderer {
         pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
         pe.set_bind_group(0, bg0, &[]);
         pe.set_bind_group(3, wbg, &[]);
-        if let Some(sbg) = self.shadow_gpu.sample_bind_groups.get(view_index) {
+        if let Some(sbg) = self.shadow_gpu.sample_bind_groups.get(self.shadow_source(view_index)) {
             pe.set_bind_group(2, sbg, &[]);
         }
         let ranges = self.world_view_list(view_index);
@@ -16648,6 +16730,51 @@ pub(crate) mod tests {
             r.clear_hud_skinned_instance(HudLayer::Weapon);
             assert_eq!(render_bytes(&mut r, &device, 1), base);
         }
+    }
+
+    #[test]
+    fn aligned_scope_shares_current_cascades_and_falls_back_when_displaced() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_optics(device.clone(), RendererConfig {
+            width: 128, height: 96, surface_format: None, hdr: true,
+        }).unwrap();
+        let primary = r.views()[0].camera;
+        r.views_mut()[1].camera = crate::Camera { fov_y_deg: 10.0, ..primary };
+        assert!(r.uses_primary_shadows(1));
+        assert!(!r.uses_primary_shadows(0));
+        assert!(!r.uses_primary_shadows(2));
+        r.set_shadows(ShadowSettings {
+            enabled: true, resolution: 256, cascades: 2, ..ShadowSettings::default()
+        });
+        r.set_optic_views(true, false);
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            render_bytes(&mut r, &device, 1);
+            let one = r.shadow_frame_stat();
+            assert_eq!(one.passes, 2);
+            assert!(one.draw_calls > 0);
+            let read = |r: &Renderer| {
+                device.read_texture(r.view_targets[1].texture.texture()).unwrap().data
+            };
+            let warm = read(&r);
+            render_bytes(&mut r, &device, 1);
+            assert_eq!(warm, read(&r), "first frame sampled stale shadow maps");
+            r.views_mut()[1].camera.position.x += 1.0;
+            assert!(!r.uses_primary_shadows(1));
+            render_bytes(&mut r, &device, 1);
+            assert_eq!(r.shadow_frame_stat().passes, 4);
+            r.views_mut()[1].camera.position = primary.position;
+            render_bytes(&mut r, &device, 1);
+            assert_eq!(r.shadow_frame_stat().passes, 2);
+            assert_eq!(warm, read(&r));
+        }
+        r.set_optic_views(false, true);
+        render_bytes(&mut r, &device, 1);
+        assert_eq!(r.shadow_frame_stat().passes, 4);
+        r.set_optic_views(false, false);
+        render_bytes(&mut r, &device, 1);
+        assert_eq!(r.shadow_frame_stat().passes, 2);
     }
 
     #[test]

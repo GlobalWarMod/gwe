@@ -39,13 +39,18 @@ pub(super) fn validate_config(cfg: &Config) -> Result<(), String> {
 struct Command {
     input: PlayerInput,
     look_x: f32,
+    scopes: Option<bool>,
 }
 
 fn commands(text: &str, count: usize) -> Result<Vec<Command>, String> {
     let mut lines = text.lines();
-    if lines.next() != Some(HEADER) {
-        return Err(format!("expected stress tape header {HEADER}"));
-    }
+    // A replay can exercise the same live cvar path as console input.
+    // Old seven-column recordings keep the configured mode.
+    let with_scopes = match lines.next() {
+        Some(HEADER) => false,
+        Some("tick,forward,strafe,run,sprint,jump,look_x,g_3d_scopes") => true,
+        _ => return Err(format!("expected stress tape header {HEADER}[,g_3d_scopes]")),
+    };
     let mut out = Vec::with_capacity(count);
     let mut held = false;
     for (i, line) in lines.enumerate() {
@@ -59,6 +64,15 @@ fn commands(text: &str, count: usize) -> Result<Vec<Command>, String> {
         let sprint = number().ok_or_else(invalid)?;
         let jump = number().ok_or_else(invalid)?;
         let dx = number().ok_or_else(invalid)?;
+        let scopes = if with_scopes {
+            match fields.next() {
+                Some("0") => Some(false),
+                Some("1") => Some(true),
+                _ => return Err(invalid()),
+            }
+        } else {
+            None
+        };
         if i >= count
             || tick != (i + 1) as i32
             || fields.next().is_some()
@@ -82,6 +96,7 @@ fn commands(text: &str, count: usize) -> Result<Vec<Command>, String> {
                 jump_release: held && !pressed,
             },
             look_x: dx as f32,
+            scopes,
         });
         held = pressed;
     }
@@ -165,6 +180,7 @@ impl Replay {
         &mut self,
         completed: u64,
         pl: &mut PlayerSystem,
+        cvars: &gwe_core::SharedCVars,
     ) -> Result<PlayerInput, String> {
         if completed != self.rows.len() as u64 {
             return Err("stress tape/world tick mismatch".into());
@@ -173,6 +189,13 @@ impl Replay {
             .tape
             .get(self.rows.len())
             .ok_or("stress tape exhausted")?;
+        if let Some(enabled) = cmd.scopes {
+            let mut registry = crate::cvars_app::lock(cvars);
+            if registry.get_bool("g_3d_scopes") != Some(enabled) {
+                registry.set("g_3d_scopes", if enabled { "1" } else { "0" })
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         self.input_at = Instant::now();
         if cmd.look_x != 0.0 {
             pl.controller.look(cmd.look_x, 0.0);
@@ -304,6 +327,20 @@ mod tests {
         assert!(commands(&text, 2).is_err());
         assert!(commands(&text, 4).is_err());
     }
+    #[test]
+    fn scope_column_is_optional_and_strict() {
+        let row = "1,0,0,0,0,0,0";
+        let old = commands(&format!("{HEADER}\n{row}"), 1).unwrap();
+        assert_eq!(old[0].scopes, None);
+        let prefix = format!("{HEADER},g_3d_scopes\n{row}");
+        for (suffix, value) in [(",0", false), (",1", true)] {
+            assert_eq!(commands(&format!("{prefix}{suffix}"), 1).unwrap()[0].scopes, Some(value));
+        }
+        for suffix in ["", ",", ",2", ",0,1"] {
+            assert!(commands(&format!("{prefix}{suffix}"), 1).is_err());
+        }
+    }
+
     #[test]
     fn reject_gaps_and_malformed_commands() {
         for row in [
