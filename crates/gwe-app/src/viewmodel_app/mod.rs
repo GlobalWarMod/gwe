@@ -279,6 +279,7 @@ pub struct ViewModelApp {
     /// Laser sight state (`--laser`); `None` = disabled (zero cost: no ray,
     /// no `set_laser_dot` / `clear_laser_dot` call).
     laser: Option<LaserState>,
+    laser_mount: Option<Box<optic::MountedSight>>,
     /// Applied HUD model transform (`applied` item_root) of the last
     /// [`ViewModelApp::update`] frame — the frame the laser bone is read in.
     last_applied: Option<Mat4>,
@@ -374,6 +375,7 @@ impl ViewModelApp {
             aim_frames: 0,
             upload_error_logged: false,
             laser: None,
+            laser_mount: None,
             last_applied: None,
             rig_local: hud_rig_local(),
         }
@@ -453,6 +455,14 @@ impl ViewModelApp {
             hands.attach(renderer);
         }
         renderer.show_optic(false);
+        if let Some(module) = &self.laser_mount {
+            if let Err(e) = renderer.set_hud_weapon_optic(
+                &module.model.mesh, &module.model.texture, module.local,
+            ) {
+                log::warn!("laser module upload failed: {e}");
+                self.laser_mount = None;
+            }
+        }
         if let Some(optic) = &self.optic {
             if let Err(e) = optic.attach(renderer, &self.model) {
                 log::warn!("optic: {e}, using normal ADS");
@@ -856,7 +866,12 @@ impl ViewModelApp {
             renderer.clear_laser_dot();
             return None;
         };
-        let Some(bone) = self.model.bones.get(&laser.config.dot_bone) else {
+        let name = &laser.config.dot_bone;
+        let bone = match &self.laser_mount {
+            Some(module) => module.model.bones.get(name).map(|bone| module.local * bone),
+            None => self.model.bones.get(name),
+        };
+        let Some(bone) = bone else {
             laser.set_status(LaserStatus::MissingBone);
             renderer.clear_laser_dot();
             return None;

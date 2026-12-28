@@ -21,9 +21,14 @@ fn mount_local(parent: Mat4, socket: Transform, offset: [f32; 3], scale: f32) ->
     local.is_finite().then_some(local)
 }
 
-struct MountedSight {
-    model: ViewModelModel,
-    local: Mat4,
+enum Attachment {
+    Sight(Optic),
+    Laser(Box<MountedSight>),
+}
+
+pub(super) struct MountedSight {
+    pub(super) model: ViewModelModel,
+    pub(super) local: Mat4,
 }
 
 struct Pip {
@@ -87,12 +92,26 @@ impl Optic {
 
     // Only resolve attachment tables for an explicit request. A socket in
     // the weapon config on its own must never enable a zoom.
+    #[cfg(test)]
     fn removable(
         root: &str,
         section: &str,
         requested: &str,
         weapon: &ViewModelModel,
     ) -> Result<Self, String> {
+        match Self::attachment(root, section, requested, weapon, None)? {
+            Attachment::Sight(optic) => Ok(optic),
+            Attachment::Laser(_) => Err("expected sight".into()),
+        }
+    }
+
+    fn attachment(
+        root: &str,
+        section: &str,
+        requested: &str,
+        weapon: &ViewModelModel,
+        laser: Option<&str>,
+    ) -> Result<Attachment, String> {
         let regs = AttachmentRegistries::from_configs(std::path::Path::new(root));
         let mut state = WeaponAttachmentState::with_defaults(&regs, section);
         if state.find(requested).is_none() {
@@ -103,19 +122,9 @@ impl Optic {
         let node = state
             .find(requested)
             .ok_or("missing scope node after installation")?;
-        if main_scope_node(&regs, section, &state.tree) != Some(node.id) {
-            return Err(format!("{requested} is not the active sight on {section}"));
-        }
         let def = regs
             .attachment(&node.section)
             .ok_or("missing addon definition")?;
-        let scope = def.scope.as_ref().ok_or("addon has no sight")?;
-        let mut optic = Self::mask(
-            root,
-            scope.scope_texture.as_deref().ok_or("missing reticle")?,
-            scope.zoom_factor.ok_or("missing field of view")?,
-        )
-        .ok_or("invalid scope mask or field of view")?;
         let mounts = regs.weapon(section).ok_or("missing weapon sockets")?;
         if node.parent.is_some() {
             return Err("this optic needs a separate adapter model".into());
@@ -146,6 +155,25 @@ impl Optic {
         };
         let local =
             mount_local(parent, socket.hud, offset, scale).ok_or("invalid scope transform")?;
+        if def.kind == gwe_items::attachment::AddonKind::Lsa {
+            let bone = laser.ok_or("laser attachment requires --laser")?;
+            let model = ViewModelModel::load_with_laser_bone(root, visual, Some(bone))?;
+            if model.bones.get(bone).is_none() {
+                return Err(format!("{} has no {bone} bone", model.path));
+            }
+            log::info!("laser mount: {requested} on {section}/{}", node.socket);
+            return Ok(Attachment::Laser(Box::new(MountedSight { model, local })));
+        }
+        if main_scope_node(&regs, section, &state.tree) != Some(node.id) {
+            return Err(format!("{requested} is not the active sight on {section}"));
+        }
+        let scope = def.scope.as_ref().ok_or("addon has no sight")?;
+        let mut optic = Self::mask(
+            root,
+            scope.scope_texture.as_deref().ok_or("missing reticle")?,
+            scope.zoom_factor.ok_or("missing field of view")?,
+        )
+        .ok_or("invalid scope mask or field of view")?;
         let model = ViewModelModel::load(root, visual)?;
         if !model.has_scope_bone {
             return Err(format!("{} has no sight bone", model.path));
@@ -157,7 +185,7 @@ impl Optic {
             local.w_axis.truncate()
         );
         optic.mounted = Some(Box::new(MountedSight { model, local }));
-        Ok(optic)
+        Ok(Attachment::Sight(optic))
     }
 
     pub(super) fn sight(&self) -> Option<(&ViewModelModel, Mat4)> {
@@ -343,8 +371,10 @@ impl ViewModelApp {
                 log::warn!("optic: {section} already has an integrated sight");
                 return;
             }
-            match Optic::removable(root, section, requested, &self.model) {
-                Ok(optic) => self.optic = Some(optic),
+            let laser = self.laser.as_ref().map(|l| l.config.dot_bone.as_str());
+            match Optic::attachment(root, section, requested, &self.model, laser) {
+                Ok(Attachment::Sight(optic)) => self.optic = Some(optic),
+                Ok(Attachment::Laser(module)) => self.laser_mount = Some(module),
                 Err(e) => log::warn!(
                     "optic: cannot mount {requested} on {section}: {e}; using normal ADS"
                 ),
@@ -431,6 +461,29 @@ mod tests {
         for bad in [0., -1., f32::NAN, f32::INFINITY] {
             assert!(mount_local(root, socket, [0.; 3], bad).is_none());
         }
+    }
+
+    #[test]
+    fn laser_module_uses_its_own_dot_on_the_m4_rail() {
+        let root =
+            std::env::var("GWE_GAME_ROOT").unwrap_or_else(|_| "D:/Games/GlobalWarRust".into());
+        if !std::path::Path::new(&root).join("gamedata/meshes").is_dir() {
+            return;
+        }
+        let weapon = ViewModelModel::load(
+            &root,
+            "dynamics/weapons/wpn_bas/wpn_ru556/wpn_ru556_hud.ogf",
+        )
+        .unwrap();
+        assert!(weapon.bones.get("dot").is_none());
+        let Attachment::Laser(module) =
+            Optic::attachment(&root, "wpn_m4_ru556", "lsa_1", &weapon, Some("dot")).unwrap()
+        else {
+            panic!("laser changed ADS")
+        };
+        let dot = module.local * module.model.bones.get("dot").unwrap();
+        assert!(dot.is_finite());
+        module.model.mesh.validate().unwrap();
     }
 
     #[test]
