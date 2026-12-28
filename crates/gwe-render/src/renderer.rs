@@ -13370,6 +13370,12 @@ pub(crate) mod tests {
             return;
         };
         let (mesh, tex, inst) = skinned_test_quad();
+        // This fixture counts every part in every pass. The default rear
+        // camera faces away from the quad and correctly culls its colour.
+        let camera = r.views()[0].camera.clone();
+        for view in r.views_mut() {
+            view.camera = camera.clone();
+        }
         // 4 vertices, 6 indices and a 2x2 RGBA texture per mesh.
         let payload = 4 * 64 + 6 * 4 + 16;
         r.set_crowd_options(crate::CrowdOptions {

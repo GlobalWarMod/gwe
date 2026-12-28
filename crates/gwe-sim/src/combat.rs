@@ -710,7 +710,6 @@ impl ListenerBlock {
 
     #[inline]
     fn mask<const ALERT: bool>(&self, origin: Vec3, r2: f32) -> u32 {
-        use wide::{CmpGt, CmpLe};
         let dx = self.x - origin.x;
         let dy = self.y - origin.y;
         let dz = self.z - origin.z;

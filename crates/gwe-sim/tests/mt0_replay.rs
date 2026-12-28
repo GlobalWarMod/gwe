@@ -131,6 +131,12 @@ fn factory_10k_replays_the_same_commits_across_pool_widths() {
 }
 
 #[test]
+#[ignore = "requires GWE_ROOT with factory, explicit scalar versus SIMD replay"]
+fn factory_30k_replays_listener_commits_across_pool_widths() {
+    compare_replays(30_000);
+}
+
+#[test]
 #[ignore = "requires GWE_ROOT with factory, explicit MT0 lifecycle run"]
 fn factory_lifecycle_save_breaks_8_through_13() {
     let config = SimConfig {
