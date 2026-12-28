@@ -155,6 +155,25 @@ fn fs_main(in: BulletFxOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_dust(in: BulletFxOut) -> @location(0) vec4<f32> {
     let z = textureLoad(scene_depth, vec2<i32>(in.clip.xy), 0);
+    // Static mark (kind 5). Match the receiver on either side of the
+    // contact plane, allowing for depth quantisation and collision mesh error.
+    if (in.misc.x > 4.5) {
+        let n = fx.params.x;
+        let f = fx.params.y;
+        let depth = n * f / (n + (1.0 - z) * (f - n));
+        let error = abs(depth - 1.0 / in.clip.w);
+        if (z >= 1.0 || error > 0.012) {
+            discard;
+        }
+        let p = in.uv;
+        let chip = 0.09 * sin(13.0 * p.x + 4.0 * p.y) * cos(17.0 * p.y);
+        let radius = length(p) + chip;
+        let hole = 1.0 - smoothstep(0.25, 0.42, radius);
+        let rim = 1.0 - smoothstep(0.42, 0.88, radius);
+        let color = mix(in.color.rgb, vec3<f32>(0.006), hole);
+        let alpha = max(hole, rim * in.misc.y) * in.color.a;
+        return vec4<f32>(color, alpha * (1.0 - smoothstep(0.006, 0.012, error)));
+    }
     if (in.clip.z >= z) {
         discard;
     }
