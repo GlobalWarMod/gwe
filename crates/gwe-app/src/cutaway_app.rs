@@ -330,6 +330,13 @@ pub trait CutawayWorld {
     fn cast_cutaway_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<(Vec3, bool)>;
 }
 
+// Match cutaway_fade in cutaway.wgsl even for unnormalized ramp normals.
+// A degenerate hit has no reliable surface class and must not open a wall.
+fn wall_contact(normal: Vec3) -> Option<bool> {
+    let squared = normal.length_squared();
+    (squared.is_finite() && squared > 0.0).then_some(normal.y * normal.y < 0.36 * squared)
+}
+
 impl<T: PhysicsWorld + ?Sized> CutawayWorld for T {
     fn cast_cutaway_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<(Vec3, bool)> {
         if !origin.is_finite()
@@ -348,7 +355,8 @@ impl<T: PhysicsWorld + ?Sized> CutawayWorld for T {
             return None;
         }
         let point = Vec3::new(hit.point.x, hit.point.y, hit.point.z);
-        point.is_finite().then_some((point, hit.normal.y.abs() < 0.6))
+        let normal = Vec3::new(hit.normal.x, hit.normal.y, hit.normal.z);
+        point.is_finite().then_some((point, wall_contact(normal)?))
     }
 }
 
@@ -1527,6 +1535,19 @@ fn consider_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ramp_and_stair_contacts_match_shader_for_either_winding() {
+        for scale in [-2.0, -0.125, 0.125, 2.0] {
+            assert_eq!(wall_contact(Vec3::Y * scale), Some(false));
+            assert_eq!(wall_contact(Vec3::X * scale), Some(true));
+            assert_eq!(wall_contact(Vec3::new(4.0, 3.0, 0.0) * scale), Some(false));
+            assert_eq!(wall_contact(Vec3::new(4.0, 2.9, 0.0) * scale), Some(true));
+        }
+        assert_eq!(wall_contact(Vec3::ZERO), None);
+        assert_eq!(wall_contact(Vec3::NAN), None);
+    }
+
     use crate::world_view::{AgentView, WorldViewStore};
     use gwe_headless::sim::{AgentSnapshotPair, AgentTickSnapshot};
     use std::cell::RefCell;
