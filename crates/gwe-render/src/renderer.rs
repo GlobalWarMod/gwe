@@ -1384,6 +1384,7 @@ pub struct Renderer {
     /// buffer bound as group 1 binding 8 of every world material.
     cutaway: CutawaySettings,
     cutaway_points: Vec<CutPoint>,
+    cutaway_contacts: bool,
     cutaway_uniform: Buffer,
     cutaway_uploaded: [f32; crate::cutaway::CUTAWAY_UNIFORM_FLOATS],
     environment: Environment,
@@ -4468,6 +4469,7 @@ impl Renderer {
             env_buffer,
             cutaway: CutawaySettings::default(),
             cutaway_points: Vec::new(),
+            cutaway_contacts: false,
             cutaway_uniform,
             cutaway_uploaded: [0.0; crate::cutaway::CUTAWAY_UNIFORM_FLOATS],
             environment: Environment::default(),
@@ -6506,6 +6508,7 @@ impl Renderer {
     /// [`crate::cutaway::CUTAWAY_MAX_POINTS`] points are kept (the effective
     /// count is further capped by `CutawaySettings::max_points`).
     pub fn set_cutaway_points(&mut self, points: &[CutPoint]) {
+        self.cutaway_contacts = false;
         self.cutaway_points.clear();
         for p in points {
             if self.cutaway_points.len() >= crate::cutaway::CUTAWAY_MAX_POINTS {
@@ -6515,6 +6518,13 @@ impl Renderer {
                 self.cutaway_points.push(*p);
             }
         }
+    }
+
+    /// The app classifies every world hit using the collision normal.
+    /// Unlike manual spheres, non-wall contacts may only cut slabs.
+    pub fn set_cutaway_contacts(&mut self, points: &[CutPoint]) {
+        self.set_cutaway_points(points);
+        self.cutaway_contacts = true;
     }
 
     /// Cut spheres currently stored for upload.
@@ -7987,6 +7997,7 @@ impl Renderer {
             &mut self.cutaway_uploaded,
             &self.cutaway_points,
             &self.cutaway,
+            self.cutaway_contacts,
         ) {
             return;
         }
