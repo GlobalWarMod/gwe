@@ -101,6 +101,17 @@ enum CandidateCheck {
     Queue(u64),
 }
 
+// Per-slot checks read only inputs that cannot change during preparation.
+// HP, GOAP mutations and actions that look at another agent's current
+// target stay ordered on the owner. Healing in an earlier slot can change HP.
+#[derive(Clone, Copy)]
+struct TimedStep {
+    slot: usize,
+    action: ActionId,
+    target: Option<(usize, f32)>,
+    ready_tick: u64,
+}
+
 const LOS_CHUNK: usize = 1024;
 
 // Each slot contributes at most one acquisition request. Only the oldest
@@ -387,6 +398,7 @@ pub(crate) struct CombatCtx {
     acquire_reqs: Vec<(u64, u32)>,
     /// Reused fire-confirmation queue `(weapon ready tick, agent index)`.
     fire_reqs: Vec<(u64, u32)>,
+    timed_steps: Vec<Vec<TimedStep>>,
     /// Reused stale-contact queue `(last validation tick, agent index)`.
     stale_reqs: Vec<(u64, u32)>,
     /// LOS rays requested / granted / rejected by the target-search queue.
@@ -615,6 +627,7 @@ impl CombatCtx {
             los_chunks: Vec::new(),
             acquire_reqs: Vec::new(),
             fire_reqs: Vec::new(),
+            timed_steps: Vec::new(),
             stale_reqs: Vec::new(),
             los_requests_acquire: 0,
             los_granted_acquire: 0,
@@ -975,8 +988,13 @@ impl WorldSim {
     /// Distance between agents `i` and `j` from the scan buffer.
     #[inline]
     fn combat_pos_dist(&self, i: usize, j: usize) -> f32 {
-        let a = self.combat.pos[i];
-        let b = self.combat.pos[j];
+        Self::scan_distance(&self.combat.pos, i, j)
+    }
+
+    #[inline]
+    fn scan_distance(pos: &[Vec3], i: usize, j: usize) -> f32 {
+        let a = pos[i];
+        let b = pos[j];
         let dx = b.x - a.x;
         let dy = b.y - a.y;
         let dz = b.z - a.z;
@@ -1827,39 +1845,89 @@ impl WorldSim {
         counters.deaths += 1;
     }
 
+    fn prepare_timed_step(
+        agents: &[AgentSim],
+        brains: &BrainSet,
+        combat: &CombatCtx,
+        now: u64,
+        tick: u64,
+        i: usize,
+    ) -> Option<TimedStep> {
+        if combat.scan_alive[i] == 0 {
+            return None;
+        }
+        let brain = brains.brain(i)?;
+        let c = &agents[i].combat;
+        let action = brain
+            .current_action()
+            .filter(|&a| !brain.dirty && brain.has_plan() && is_timed_action(a))
+            .filter(|&a| a == npc::ACT_HEAL || !(c.panic && now < c.panic_until_tick))
+            .unwrap_or(NO_ACTION);
+        let entering = c.timed_action != action;
+        let mut step = TimedStep {
+            slot: i,
+            action,
+            target: None,
+            ready_tick: 0,
+        };
+        match action {
+            NO_ACTION if !entering => return None,
+            npc::ACT_FIRE | npc::ACT_CLOSE_DISTANCE => {
+                let Some(t) = c.target.map(|t| t as usize).filter(|&t| {
+                    t < agents.len() && agents[t].combat.alive && Self::agents_hostile(agents, i, t)
+                }) else {
+                    return Some(step);
+                };
+                let distance = Self::scan_distance(&combat.pos, i, t);
+                let weapon = combat.weapons[i];
+                step.target = Some((t, distance));
+                // No state change for an ongoing action that is still waiting.
+                // New actions must always run their entry code, even on cooldown.
+                if action == npc::ACT_FIRE {
+                    step.ready_tick = c.last_shot_tick.saturating_add(weapon.interval_ticks);
+                    if !entering
+                        && distance <= weapon.range
+                        && c.ammo != 0
+                        && tick < step.ready_tick
+                    {
+                        return None;
+                    }
+                } else if !entering
+                    && distance > weapon.range
+                    && tick.saturating_sub(c.action_start_tick)
+                        < combat.timing.approach_timeout_ticks
+                {
+                    return None;
+                }
+            }
+            npc::ACT_RELOAD
+                if !entering
+                    && tick.saturating_sub(c.action_start_tick) < combat.timing.reload_ticks =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        Some(step)
+    }
+
     /// Per-agent `ACT_FIRE` pass before the fire queue (plan 58, C1/C2):
     /// cheap target/range/ammo transitions that need no ray, and enqueueing of
     /// a ready shot with its weapon-ready tick (age priority in the queue).
     fn combat_prepare_fire(
         &mut self,
-        i: usize,
+        step: TimedStep,
         tick: u64,
         counters: &mut TickCounters,
         fire_reqs: &mut Vec<(u64, u32)>,
     ) {
-        let n = self.agents.len();
-        let t = match self.agents[i].combat.target {
-            Some(t32) => {
-                let t = t32 as usize;
-                if t < n
-                    && self.agents[t].combat.alive
-                    && self.combat_hostile(i, t)
-                {
-                    t
-                } else {
-                    self.combat_drop_target(i, true);
-                    self.combat.replan_other += 1;
-                    return;
-                }
-            }
-            None => {
-                self.combat_drop_target(i, true);
-                self.combat.replan_other += 1;
-                return;
-            }
+        let i = step.slot;
+        let Some((t, dist)) = step.target else {
+            self.combat_drop_target(i, true);
+            self.combat.replan_other += 1;
+            return;
         };
         let wpn = self.combat.weapons[i];
-        let dist = self.combat_pos_dist(i, t);
         if dist > wpn.range {
             // The enemy slipped out of range: replan (close_distance).
             let t_hp = self.combat_hp(t);
@@ -1885,10 +1953,7 @@ impl WorldSim {
             self.step_brain(i, counters);
             return;
         }
-        let ready_tick = self.agents[i]
-            .combat
-            .last_shot_tick
-            .saturating_add(wpn.interval_ticks);
+        let ready_tick = step.ready_tick;
         if tick < ready_tick {
             return;
         }
@@ -2178,30 +2243,14 @@ impl WorldSim {
     }
 
     /// `ACT_CLOSE_DISTANCE` step: completes in range, times out otherwise.
-    fn combat_step_close(&mut self, i: usize, tick: u64, counters: &mut TickCounters) {
-        let n = self.agents.len();
-        let t = match self.agents[i].combat.target {
-            Some(t32) => {
-                let t = t32 as usize;
-                if t < n
-                    && self.agents[t].combat.alive
-                    && self.combat_hostile(i, t)
-                {
-                    t
-                } else {
-                    self.combat_drop_target(i, true);
-                    self.combat.replan_other += 1;
-                    return;
-                }
-            }
-            None => {
-                self.combat_drop_target(i, true);
-                self.combat.replan_other += 1;
-                return;
-            }
+    fn combat_step_close(&mut self, step: TimedStep, tick: u64, counters: &mut TickCounters) {
+        let i = step.slot;
+        let Some((t, dist)) = step.target else {
+            self.combat_drop_target(i, true);
+            self.combat.replan_other += 1;
+            return;
         };
         let wpn = self.combat.weapons[i];
-        let dist = self.combat_pos_dist(i, t);
         if dist <= wpn.range {
             let t_hp = self.combat_hp(t);
             let ammo = self.agents[i].combat.ammo as f32;
@@ -2388,6 +2437,47 @@ impl WorldSim {
         }
     }
 
+    fn apply_timed_step(
+        &mut self,
+        step: TimedStep,
+        tick: u64,
+        counters: &mut TickCounters,
+        fire_reqs: &mut Vec<(u64, u32)>,
+    ) {
+        let i = step.slot;
+        let action = step.action;
+        if action == NO_ACTION {
+            self.agents[i].combat.timed_action = NO_ACTION;
+            return;
+        }
+        if self.agents[i].combat.timed_action != action {
+            self.agents[i].combat.timed_action = action;
+            self.agents[i].combat.action_start_tick = tick;
+            // Timed combat actions run in place: stop any leftover walk so the
+            // commit-phase stuck detector does not interrupt an active plan.
+            {
+                let agent = &mut self.agents[i];
+                agent.moving = false;
+                agent.stuck_ticks = 0;
+                agent.path.clear();
+                agent.path_cursor = 0;
+                agent.dest_node = None;
+                agent.nav_pending = false;
+                agent.heading = Vec3::ZERO;
+            }
+            if action == npc::ACT_HEAL {
+                self.combat_enter_heal(i, counters);
+            }
+        }
+        match action {
+            npc::ACT_FIRE => self.combat_prepare_fire(step, tick, counters, fire_reqs),
+            npc::ACT_CLOSE_DISTANCE => self.combat_step_close(step, tick, counters),
+            npc::ACT_RELOAD => self.combat_step_reload(i, tick, counters),
+            npc::ACT_HEAL => self.combat_step_heal(i, tick, counters),
+            _ => {}
+        }
+    }
+
     /// Executor phase of the timed combat actions (`sim/combat_fire`).
     ///
     /// Plan 58, C2: ready shots go through the fire-confirmation queue (oldest
@@ -2399,56 +2489,35 @@ impl WorldSim {
         let fire_zone = gwe_profiler::zone!("combat/prepare_fire");
         let mut fire_reqs = std::mem::take(&mut self.combat.fire_reqs);
         fire_reqs.clear();
-        for i in 0..n {
-            if self.combat.scan_alive[i] == 0 {
-                continue;
+        // Each chunk owns a reusable ordered list. Nothing written by a
+        // previous action can affect another slot's plan, team or range.
+        let now = self.tick;
+        if crowd_parallel(n) {
+            let mut chunks = std::mem::take(&mut self.combat.timed_steps);
+            chunks.resize_with(n.div_ceil(CROWD_CHUNK), Vec::new);
+            let agents = &self.agents;
+            let brains = &self.brains;
+            let combat = &self.combat;
+            chunks.par_iter_mut().enumerate().for_each(|(chunk, out)| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/prepare_fire");
+                let start = chunk * CROWD_CHUNK;
+                out.clear();
+                out.extend((start..(start + CROWD_CHUNK).min(n)).filter_map(|i| {
+                    Self::prepare_timed_step(agents, brains, combat, now, tick, i)
+                }));
+            });
+            let _apply = gwe_profiler::zone!("combat/apply_prepared");
+            for &step in chunks.iter().flatten() {
+                self.apply_timed_step(step, tick, counters, &mut fire_reqs);
             }
-            let (dirty, action, has_plan) = match self.brains.brain(i) {
-                Some(b) => (b.dirty, b.current_action(), b.has_plan()),
-                None => continue,
-            };
-            if dirty || !has_plan {
-                self.agents[i].combat.timed_action = NO_ACTION;
-                continue;
-            }
-            let Some(action) = action else {
-                self.agents[i].combat.timed_action = NO_ACTION;
-                continue;
-            };
-            if !is_timed_action(action) {
-                self.agents[i].combat.timed_action = NO_ACTION;
-                continue;
-            }
-            // Wave 18C: a panicking agent flees; only healing keeps running.
-            if action != npc::ACT_HEAL && self.combat_is_panicking(i) {
-                self.agents[i].combat.timed_action = NO_ACTION;
-                continue;
-            }
-            if self.agents[i].combat.timed_action != action {
-                self.agents[i].combat.timed_action = action;
-                self.agents[i].combat.action_start_tick = tick;
-                // Timed combat actions run in place: stop any leftover walk so the
-                // commit-phase stuck detector does not interrupt an active plan.
+            self.combat.timed_steps = chunks;
+        } else {
+            for i in 0..n {
+                if let Some(step) =
+                    Self::prepare_timed_step(&self.agents, &self.brains, &self.combat, now, tick, i)
                 {
-                    let agent = &mut self.agents[i];
-                    agent.moving = false;
-                    agent.stuck_ticks = 0;
-                    agent.path.clear();
-                    agent.path_cursor = 0;
-                    agent.dest_node = None;
-                    agent.nav_pending = false;
-                    agent.heading = Vec3::ZERO;
+                    self.apply_timed_step(step, tick, counters, &mut fire_reqs);
                 }
-                if action == npc::ACT_HEAL {
-                    self.combat_enter_heal(i, counters);
-                }
-            }
-            match action {
-                npc::ACT_FIRE => self.combat_prepare_fire(i, tick, counters, &mut fire_reqs),
-                npc::ACT_CLOSE_DISTANCE => self.combat_step_close(i, tick, counters),
-                npc::ACT_RELOAD => self.combat_step_reload(i, tick, counters),
-                npc::ACT_HEAL => self.combat_step_heal(i, tick, counters),
-                _ => {}
             }
         }
         drop(fire_zone);
@@ -3407,6 +3476,50 @@ mod tests {
         brain.ws.set_num(npc::N_AMMO, ammo as f32);
         brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
         brain.apply_plan(npc::GOAL_COMBAT, TEST_FIRE_PLAN.to_vec());
+    }
+
+    #[test]
+    fn fire_queue_orders_chunks_by_ready_tick_then_slot() {
+        if !combat_assets_available() {
+            return;
+        }
+        let run = |threads| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let mut sim = combat_test_world(CROWD_MIN + 2);
+                // The last partial chunk has the oldest request. Two other
+                // chunks tie, and one action starts while still on cooldown.
+                let shooters = [0, CROWD_CHUNK - 2, CROWD_CHUNK, CROWD_MIN];
+                for (j, (&i, delay)) in shooters.iter().zip([5, 99, 5, 3]).enumerate() {
+                    place_pair(&mut sim, i, i + 1, 200. * j as f32);
+                    arm_fire_step(&mut sim, i, i + 1, 30, test_weapon(45., 1., 1., delay));
+                }
+                let mut history = Vec::new();
+                for tick in 10..=12 {
+                    begin_combat_tick(&mut sim, tick);
+                    sim.combat.los_budget = 1;
+                    let mut counts = TickCounters::default();
+                    sim.combat_fire(tick, &mut counts);
+                    assert_eq!(counts.shots, 1);
+                    let waiting = &sim.agents[CROWD_CHUNK - 2].combat;
+                    assert_eq!(
+                        (waiting.timed_action, waiting.action_start_tick),
+                        (npc::ACT_FIRE, 10)
+                    );
+                    history.push(shooters.map(|i| sim.agent_ammo(i)));
+                }
+                history
+            })
+        };
+        let single = run(1);
+        assert_eq!(
+            single,
+            [[30, 30, 30, 29], [29, 30, 30, 29], [29, 30, 29, 29]]
+        );
+        assert_eq!(run(4), single);
     }
 
     fn place_pair(sim: &mut WorldSim, a: usize, b: usize, z: f32) {
