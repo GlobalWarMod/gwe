@@ -7698,8 +7698,8 @@ impl Renderer {
         self.bullet_fx.push_impact(impact)
     }
 
-    /// Advances the bullet FX ages by `dt` seconds and expires the finished
-    /// items (`age >= life`). Non-finite / non-positive `dt` is ignored. Call
+    /// Advances the bullet FX ages by `dt` seconds, including the smoke
+    /// after a flash. Non-finite / non-positive `dt` is ignored. Call
     /// once per frame with the simulation step before [`Renderer::frame`].
     pub fn advance_bullet_fx(&mut self, dt: f32) {
         self.bullet_fx.advance(dt);
@@ -16048,10 +16048,15 @@ pub(crate) mod tests {
         assert!(flash_px > 20, "muzzle flash must be visible ({flash_px} px)");
         r.advance_bullet_fx(0.1);
         assert_eq!(r.bullet_fx_counts(), (0, 0, 0));
+        let smoke_img = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(r.bullet_fx_quads(), 1);
+        assert_eq!(r.bullet_fx_gpu.dust_quads[0], 1);
+        assert!(changed_pixels(&base, &smoke_img) > 0, "muzzle smoke must be visible");
+        r.advance_bullet_fx(0.2);
         assert_eq!(
             render_scene_bytes(&mut r, &device, 2),
             base,
-            "expired muzzle flash restores the baseline"
+            "expired muzzle smoke restores the baseline"
         );
         // Impact dust puff.
         let mut d = ImpactFx::new([2.6, 2.2, 0.3], [-1.0, 0.0, 0.0], [0.9, 0.8, 0.65]);
@@ -16096,6 +16101,12 @@ pub(crate) mod tests {
         assert!(r.push_bullet_impact(dust));
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base, "pillar hides dust");
         assert_eq!(r.count_view_draw_calls(0), draws + 1);
+        r.clear_bullet_fx();
+
+        assert!(r.push_muzzle_flash(MuzzleFlash::new(dust.pos, [1.0, 0.0, 0.0])));
+        r.advance_bullet_fx(0.10);
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base, "pillar hides muzzle smoke");
+        assert_eq!(r.bullet_fx_gpu.dust_quads[0], 1);
         r.clear_bullet_fx();
 
         // A black puff can only darken a bright flash through alpha blending.
@@ -16547,7 +16558,7 @@ pub(crate) mod tests {
             x1 <= 28 && y1 <= 28,
             "corner FX must stay inside the inset-free corner ({x0},{y0})..({x1},{y1})"
         );
-        r.advance_bullet_fx(0.2);
+        r.advance_bullet_fx(0.4); // includes the smoke phase
         assert_eq!(r.bullet_fx_counts(), (0, 0, 0));
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
     }

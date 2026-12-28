@@ -3,15 +3,15 @@
 // billboards built on the CPU per view (`build_bullet_fx_vertices`), plus the
 // laser dot glow (`laser_dot.rs`, kind `3`: one camera-facing additive
 // billboard at the laser world hit). Lights use additive blending, sorted
-// dust uses straight alpha. Both batches test depth without writing it.
+// dust and muzzle smoke use straight alpha. Both batches test depth without writing it.
 //
 // Group 0: per-view `BulletFxUniform` (`view_proj` + near/far planes, 80 B).
 // Vertex layout (44 B): `pos.xyz` (world), `uv.xy` (tracer ribbon: `x` across
 // `-1..1`, `y` `0` tail .. `1` head; billboards: both `-1..1`), `color.rgba`
 // (`rgb` tint, `a` = faded intensity; laser dot: `a` = emissive intensity),
 // `misc.xy` (`x` = kind `0` tracer / `1` muzzle flash / `2` impact / `3`
-// laser dot, `y` = tracer variant `0` ribbon / `1` head, signed flash shape
-// or impact variant `0` dust puff / `1` sparks).
+// laser dot / `4` muzzle smoke, `y` = tracer variant `0` ribbon / `1` head,
+// signed flash shape, impact variant `0` dust puff / `1` sparks or smoke phase).
 struct BulletFxUniform {
     view_proj: mat4x4<f32>,
     params: vec4<f32>,
@@ -87,6 +87,17 @@ fn dust_cloud(uv: vec2<f32>, tint: vec3<f32>, opacity: f32) -> vec4<f32> {
     return vec4<f32>(tint * (0.32 + 0.12 * wisps), density * opacity);
 }
 
+// The powder plume splits as it expands. Keep the centre thin so that
+// successive shots do not obscure a sight aimed down the barrel.
+fn muzzle_smoke(uv: vec2<f32>, phase: f32) -> f32 {
+    let spread = 0.45 + 0.55 * phase;
+    let veil = soft_lobe(uv, 1.15);
+    let wisps = soft_lobe(uv - spread * vec2<f32>(0.38, 0.22), 3.4)
+              + soft_lobe(uv - spread * vec2<f32>(-0.42, 0.30), 4.0)
+              + soft_lobe(uv - spread * vec2<f32>(-0.18, -0.44), 4.2);
+    return 0.26 * veil + 0.54 * wisps;
+}
+
 // One moving, tapered ember. The axes below are unit vectors in the
 // randomly rolled billboard, so the streaks stay attached across frames.
 fn ember(uv: vec2<f32>, axis: vec2<f32>, travel: f32) -> f32 {
@@ -153,6 +164,10 @@ fn fs_dust(in: BulletFxOut) -> @location(0) vec4<f32> {
     let scene = near * far / (near + (1.0 - z) * (far - near));
     let gap = scene - 1.0 / in.clip.w;
     let fade = select(smoothstep(0.0, 0.04, gap), 1.0, z >= 1.0);
+    if (in.misc.x > 3.5) {
+        let density = muzzle_smoke(in.uv, in.misc.y);
+        return vec4<f32>(in.color.rgb, density * in.color.a * fade);
+    }
     let cloud = dust_cloud(in.uv, in.color.rgb, in.color.a);
     return vec4<f32>(cloud.rgb, cloud.a * fade);
 }
