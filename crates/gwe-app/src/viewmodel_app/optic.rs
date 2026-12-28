@@ -155,7 +155,11 @@ impl Optic {
         };
         let local =
             mount_local(parent, socket.hud, offset, scale).ok_or("invalid scope transform")?;
-        if def.kind == gwe_items::attachment::AddonKind::Lsa {
+        // Legacy rail modules can inherit a generic scope type. Require a
+        // physical laser bone before accepting a reticle-less module.
+        if def.kind == gwe_items::attachment::AddonKind::Lsa
+            || def.scope.as_ref().is_some_and(|scope| scope.scope_texture.is_none())
+        {
             // Keep the mount visible even when the beam is switched off.
             let bone = laser.unwrap_or("dot");
             let model = ViewModelModel::load_with_laser_bone(root, visual, Some(bone))?;
