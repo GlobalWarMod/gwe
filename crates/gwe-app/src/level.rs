@@ -451,6 +451,7 @@ fn decode_one_vertex_buffer(
     let bin_e = element_at(vb, 7, 0);
     let uv_e = element_at(vb, 5, 0);
     let lm_e = element_at(vb, 5, 1);
+    let color_e = element_at(vb, 10, 0).filter(|e| lm_e.is_none() && e.type_ == 4);
     // No POSITION, zero stride/vertices or an undecodable POSITION type:
     // nothing this decoder can publish (declaration skip, not damage).
     let Some(pos_e) = pos_e else {
@@ -460,7 +461,7 @@ fn decode_one_vertex_buffer(
         return Ok(None);
     }
     // Every decoded element must fit into one vertex record.
-    for e in [Some(pos_e), nrm_e, uv_e, lm_e, tan_e, bin_e]
+    for e in [Some(pos_e), nrm_e, uv_e, lm_e, tan_e, bin_e, color_e]
         .into_iter()
         .flatten()
     {
@@ -557,7 +558,14 @@ fn decode_one_vertex_buffer(
                 },
             };
             let lm_uv = match lm_e {
-                None => [0.0, 0.0],
+                // Vertex-lit meshes carry BGRA instead of TEXCOORD1. RGB24 fits
+                // exactly in f32. Tag it outside the packed UV range so the
+                // vertex shader can unpack before raster interpolation.
+                None => color_e.map_or([0.0, 0.0], |e| {
+                    let i = e.offset as usize;
+                    let rgb = u32::from_le_bytes([raw[i + 2], raw[i + 1], raw[i], 0]);
+                    [rgb as f32, -65536.0]
+                }),
                 Some(e) => match unpack_tc_lmap(raw, &e) {
                     Ok(v) => v,
                     Err(kind) => {
@@ -3811,6 +3819,31 @@ mod tests {
             usage,
             usage_index,
         }
+    }
+
+    #[test]
+    fn vertex_light_preserves_rgb_and_never_replaces_lightmap_uv() {
+        let mut vb = GeomVertexBuffer {
+            decl: vec![test_elem(0, 2, 0, 0), test_elem(12, 4, 10, 0)],
+            vertex_count: 1,
+            vertex_size: 20,
+            raw: vec![0; 20],
+        };
+        let decode = |vb: &GeomVertexBuffer| {
+            let mut out = Vec::new();
+            decode_one_vertex_buffer(0, "test", vb, &mut out).unwrap().unwrap();
+            [out[8], out[9]]
+        };
+        assert_eq!(decode(&vb), [0.0, -65536.0]);
+        vb.raw[12..16].copy_from_slice(&[0x12, 0x34, 0x56, 0xff]);
+        assert_eq!(decode(&vb), [0x123456 as f32, -65536.0]);
+        vb.raw[12..16].fill(255);
+        assert_eq!(decode(&vb), [16777215.0, -65536.0]);
+        vb.decl.push(test_elem(16, 6, 5, 1));
+        vb.raw[16..18].copy_from_slice(&(-16384i16).to_le_bytes());
+        assert_eq!(decode(&vb), [-0.5, 0.0]);
+        vb.decl.truncate(1);
+        assert_eq!(decode(&vb), [0.0, 0.0]);
     }
 
     #[test]

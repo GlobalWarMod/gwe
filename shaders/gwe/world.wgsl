@@ -35,6 +35,7 @@ struct VsOut {
     @location(2) normal: vec3<f32>,
     @location(3) depth: f32,
     @location(4) world_pos: vec3<f32>,
+    @location(5) baked: vec4<f32>,
 };
 
 @vertex
@@ -43,7 +44,8 @@ fn vs_main(in: VsIn) -> VsOut {
     let world = obj.model * vec4<f32>(in.pos, 1.0);
     out.clip = obj.view_proj * world;
     out.uv = in.uv;
-    out.lm_uv = in.lm_uv;
+    out.baked = vertex_light(in.lm_uv);
+    out.lm_uv = select(in.lm_uv, vec2<f32>(0.0), out.baked.a > 0.5);
     out.normal = (obj.model * vec4<f32>(in.normal, 0.0)).xyz;
     out.depth = max(out.clip.w, 0.0);
     out.world_pos = world.xyz;
@@ -157,6 +159,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // own `L_ambient`/hemi term on top of the baked light).
         let light = 2.0 * (lm.rgb + env.ambient.rgb * (0.6 + 0.4 * hm.a) + sun * hm.g);
         color = albedo * light;
+    } else if (env.torch_dir.w > 0.0 && in.baked.a > 0.5) {
+        color = albedo * in.baked.rgb;
     } else {
         color = albedo * (env.ambient.rgb + sun);
     }
