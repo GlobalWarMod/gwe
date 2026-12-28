@@ -16199,6 +16199,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bullet_fx_glass_survives_without_receiver_depth_but_not_behind_wall() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        r.views_mut()[0].camera = crate::Camera::look_at(
+            Vec3::new(4.0, 1.2, 0.0),
+            Vec3::new(0.0, 1.2, 0.0),
+            55.0,
+        );
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            let base = render_scene_bytes(&mut r, &device, 2);
+            for x in [-3.0, 3.0] {
+                let mut hit = ImpactFx::new([x, 1.2, 0.0], [1.0, 0.0, 0.0], [0.0; 3]);
+                hit.mark = Some(crate::bullet_fx::MarkMaterial::Glass);
+                assert!(r.push_bullet_impact(hit));
+                for _ in 0..60 {
+                    r.advance_bullet_fx(0.05);
+                }
+                let marked = render_scene_bytes(&mut r, &device, 2);
+                assert_eq!(marked != base, x > 0.0, "glass x={x}, deferred={deferred}");
+                r.clear_bullet_fx();
+            }
+        }
+    }
+
+    #[test]
     fn bullet_fx_dust_absorbs_light_and_respects_scene_depth() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
