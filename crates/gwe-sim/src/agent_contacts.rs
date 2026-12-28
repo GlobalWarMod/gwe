@@ -296,6 +296,9 @@ pub struct ContactScratchStats {
 /// once warm).
 #[derive(Default)]
 pub struct AgentContacts {
+    /// Final position changes by contact slot, valid only after group
+    /// scatter with finite inputs. Empty selects the full comparison.
+    corrected: Vec<u64>,
     workers: candidates::Workers,
     components: components::Components,
     /// Agent indices sorted by the logical identity `(id, generation, agent)`.
@@ -386,6 +389,10 @@ impl AgentContacts {
             self.serial_passes(physics, agents, positions, &mut report);
         }
         report
+    }
+
+    pub(crate) fn corrected_slots(&self) -> &[u64] {
+        &self.corrected
     }
 
     fn rebuild_grid(
@@ -490,6 +497,7 @@ impl AgentContacts {
 
     fn collect_pairs(&mut self, agents: &[ContactAgent], positions: &[Vec3]) -> ContactReport {
         let n = agents.len().min(positions.len());
+        self.corrected.clear();
         let mut report = ContactReport::default();
         #[cfg(test)]
         {

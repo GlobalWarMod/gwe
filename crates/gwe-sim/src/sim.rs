@@ -259,6 +259,7 @@ fn apply_contact_results(
     outcomes: &mut [CharacterMoveOutcome],
     dt: f32,
     parallel: bool,
+    corrected: &[u64],
     mut translate: impl FnMut(CharacterId, Vec3),
 ) {
     let n = outcomes.len();
@@ -267,7 +268,23 @@ fn apply_contact_results(
         out.translation = pos - ca.old;
         out.velocity = out.translation / dt;
     };
-    if parallel {
+    if !corrected.is_empty() {
+        // Slot order is request order even when failed requests left
+        // holes in outcomes. Translate each changed character just once.
+        let _z = gwe_profiler::tracy_zone!("sim/contacts/translate");
+        debug_assert_eq!(corrected.len(), agents.len().div_ceil(64));
+        for (word, &bits) in corrected.iter().enumerate() {
+            let mut pending = bits;
+            while pending != 0 {
+                let slot = word * 64 + pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                let ca = &agents[slot];
+                let pos = positions[slot];
+                rewrite(&mut outcomes[ca.agent], ca, pos);
+                translate(ca.character, pos);
+            }
+        }
+    } else if parallel {
         // Collection preserves request order even when failed or removed
         // slots are missing. Split the writable outcomes, not the physics
         // world. Only the owner touches Rapier, in the original order.
@@ -4117,6 +4134,7 @@ impl WorldSim {
             &mut outcomes[..n],
             dt,
             self.contact_agents.len() >= 32_768 && rayon::current_num_threads() > 1,
+            self.contacts.corrected_slots(),
             |id, pos| {
                 let _ = physics.translate_character(id, pos);
             },
@@ -10411,15 +10429,28 @@ return mod
             serial.push(out);
         }
         let mut parallel = serial.clone();
+        let mut sparse = serial.clone();
         let mut expected = Vec::new();
         let mut actual = Vec::new();
-        apply_contact_results(&agents, &positions, &mut serial, 0.5, false, |id, p| {
+        apply_contact_results(&agents, &positions, &mut serial, 0.5, false, &[], |id, p| {
             expected.push((id, p));
         });
-        apply_contact_results(&agents, &positions, &mut parallel, 0.5, true, |id, p| {
+        apply_contact_results(&agents, &positions, &mut parallel, 0.5, true, &[], |id, p| {
             actual.push((id, p));
         });
         assert_eq!(serial, parallel);
+        assert_eq!(expected, actual);
+        let mut corrected = vec![0u64; agents.len().div_ceil(64)];
+        for (i, ca) in agents.iter().enumerate() {
+            if ca.proposed != positions[i] {
+                corrected[i / 64] |= 1 << (i % 64);
+            }
+        }
+        actual.clear();
+        apply_contact_results(&agents, &positions, &mut sparse, 0.5, true, &corrected, |id, p| {
+            actual.push((id, p));
+        });
+        assert_eq!(serial, sparse);
         assert_eq!(expected, actual);
         assert_eq!(parallel[CROWD_CHUNK].position, Vec3::ZERO);
         assert_eq!(parallel[n - 1].velocity, (Vec3::Y - Vec3::X) * 2.0);

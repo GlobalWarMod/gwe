@@ -656,6 +656,14 @@ mod tests {
     ) -> (ContactReport, Vec<[u32; 3]>) {
         let mut end: Vec<_> = input.iter().map(|a| a.proposed).collect();
         let report = solver.resolve_game(world, input, &mut end);
+        let mask = solver.corrected_slots();
+        if !mask.is_empty() {
+            assert_eq!(report.invalid_inputs, 0);
+            for (slot, (a, &pos)) in input.iter().zip(&end).enumerate() {
+                let changed = mask[slot / 64] & (1 << (slot % 64)) != 0;
+                assert_eq!(changed, a.proposed != pos);
+            }
+        }
         (
             report,
             end.iter()
