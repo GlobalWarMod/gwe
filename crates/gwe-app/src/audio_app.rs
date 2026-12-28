@@ -94,16 +94,18 @@ pub fn player_state(player: &PlayerSystem) -> PlayerState {
 
 #[derive(Default)]
 struct FootstepCursor {
-    contact: Option<u64>,
+    contact: Option<(u64, u64)>,
 }
 
 impl FootstepCursor {
-    fn crossed(&mut self, gait_cycles: Option<f64>, paused: bool) -> bool {
-        let contact = gait_cycles.map(|cycles| (cycles * 2.0) as u64);
+    fn crossed(&mut self, gait_cycles: Option<(u64, f64)>, paused: bool) -> bool {
+        let contact = gait_cycles.map(|(epoch, cycles)| (epoch, (cycles * 2.0) as u64));
         let previous = std::mem::replace(&mut self.contact, contact);
         // A late frame consumes the newest contact once. Entering a level,
         // rewinding prediction or unpausing must not replay old voices.
-        !paused && previous.zip(contact).is_some_and(|(before, after)| before < after)
+        !paused && previous.zip(contact).is_some_and(|((old, before), (new, after))| {
+            old == new && before < after
+        })
     }
 }
 
@@ -255,7 +257,7 @@ impl AudioApp {
         &mut self,
         paused: bool,
         player: Option<PlayerState>,
-        gait_cycles: Option<f64>,
+        gait_cycles: Option<(u64, f64)>,
         sim_shots: Option<(SimSnapshot, &[PositionalShot])>,
     ) {
         let footstep = if self.footstep_cursor.crossed(gait_cycles, paused) {
@@ -375,8 +377,16 @@ mod tests {
             (None, false, false),
             (Some(10.0), false, false),
         ] {
-            assert_eq!(cursor.crossed(cycles, paused), expected, "{cycles:?}");
+            assert_eq!(cursor.crossed(cycles.map(|c| (1, c)), paused), expected, "{cycles:?}");
         }
+    }
+
+    #[test]
+    fn loaded_world_does_not_replay_contacts() {
+        let mut cursor = FootstepCursor::default();
+        assert!(!cursor.crossed(Some((1, 0.1)), false));
+        assert!(!cursor.crossed(Some((2, 8.3)), false));
+        assert!(cursor.crossed(Some((2, 8.5)), false));
     }
 
     #[test]

@@ -23,6 +23,7 @@ mod items_app;
 mod level;
 mod npc;
 mod player_frame;
+mod camera_motion;
 mod shader_report;
 mod sim_app;
 mod sim_view;
@@ -334,6 +335,7 @@ struct Config {
     /// input and pace the headless loop at 60 Hz (automated host+client runs/tests, wave 22B).
     net_auto_move: bool,
     charged_jump: bool,
+    camera_motion: bool,
     /// `--net-script <spec>`: client-side scripted intents sent once connected (wave 22C),
     /// e.g. `wait:500,fire:nearest,wait:500,reload,pickup:nearest`.
     net_script: Option<String>,
@@ -506,6 +508,7 @@ impl Default for Config {
             net_name: net_app::DEFAULT_NAME.to_string(),
             net_auto_move: false,
             charged_jump: false,
+            camera_motion: false,
             net_script: None,
             net_demo_item: false,
             save: None,
@@ -551,6 +554,7 @@ fn print_help() {
     println!("  --connect <ip:port>  join a host session, e.g. 127.0.0.1:27015 (mutually exclusive with --host)");
     println!("  --port N             UDP port of --host (alias of net_port, 1..65535, default 27015)");
     println!("  --max-clients N      client slots of --host (alias of net_max_clients, 1..64, default 8)");
+    println!("  --camera-motion      enable gait, strafe roll and landing motion outside ADS");
     println!("  --charged-jump       offline: release to jump, hold 10 ticks for full height");
     println!("  --net-auto-move      automate host+client runs: synthetic walk/jump input, 60 Hz headless pacing");
     println!("  --net-script <spec>  client scripted intents once connected: wait:<ms>, fire[:id|nearest], reload, interact[:id|nearest][:none|dialog|trade|use], use[:id|nearest], pickup[:id|nearest]");
@@ -1719,6 +1723,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
             // cvars (`cvars_app::cli_cvars_from_args`); `--name` is CLI-only.
             "--host" => cfg.net_host = true,
             "--charged-jump" => cfg.charged_jump = true,
+            "--camera-motion" => cfg.camera_motion = true,
             "--net-auto-move" => cfg.net_auto_move = true,
             "--net-script" => {
                 let value = next("--net-script")?;
@@ -3574,6 +3579,7 @@ fn run_headless(
 
     let start = Instant::now();
     let mut frames_done = 0u64;
+    let mut motion = camera_motion::Motion::default();
     let mut actor_views = world_view::WorldViewStore::new(1);
     let mut last_frame = Instant::now();
     // Deterministic headless stepping: one sim tick and one player step per frame.
@@ -3762,6 +3768,10 @@ fn run_headless(
                 Some(focus) => animate_views(renderer.views_mut(), focus, t),
                 None => animate_default_views(renderer.views_mut(), t),
             }
+        }
+        if cfg.camera_motion && cfg.camera.is_none() {
+            let sample = player.as_ref().map(|p| (audio_app::player_state(p), p.controller.gait_cycles_at(p.alpha())));
+            motion.apply(renderer.views_mut(), sample, 0, fixed_dt, cfg.viewmodel_aim);
         }
         apply_camera_override(renderer.views_mut(), cfg.camera);
         if let Some(far) = cfg.view_far {
@@ -4400,6 +4410,7 @@ struct WindowedState {
     runtime: cvars_runtime::RuntimeCvars,
     /// Camera override pose (`--camera` / console `cam`), applied to every view.
     camera_override: Option<[f32; 5]>,
+    motion: camera_motion::Motion,
     /// Statistics overlay sampler + the summary shared with the console.
     stats_sampler: stats_app::StatsSampler,
     stats_summary: stats_app::SharedStatsSummary,
@@ -5312,6 +5323,7 @@ fn run_windowed(
                                 .unwrap_or_else(|| console_app::ConsoleApp::new(cvars_for_handler.clone())),
                             runtime: cvars_runtime::RuntimeCvars::new(&cvars_for_handler),
                             camera_override: cfg.camera,
+                            motion: Default::default(),
                             stats_sampler: stats_app::StatsSampler::new(),
                             stats_summary: stats_for_handler.clone(),
                             frame_stats,
@@ -6536,6 +6548,18 @@ fn run_windowed(
                                 None => animate_default_views(st.renderer.views_mut(), t),
                             }
                         }
+                        if cfg.camera_motion && st.camera_override.is_none() {
+                            let sample = st.player.as_ref()
+                                .map(|p| (audio_app::player_state(p), p.controller.gait_cycles_at(p.alpha())))
+                                .or_else(|| {
+                                    let frame = &st.owner.as_ref()?.frame;
+                                    Some((frame.listener?, frame.body?.gait_cycles))
+                                });
+                            let ads = cfg.viewmodel_aim || st.input.held(ActionId::Aim)
+                                || st.viewmodel.as_ref().is_some_and(|vm| vm.aim_active());
+                            st.motion.apply(st.renderer.views_mut(), sample, st.world_views.epoch(),
+                                if paused { 0. } else { dt }, ads);
+                        }
                         apply_camera_override(st.renderer.views_mut(), st.camera_override);
                     }
                     if let Some(far) = st.runtime.view_far.or(cfg.view_far) {
@@ -6713,7 +6737,8 @@ fn run_windowed(
                         } else {
                             st.sim_shots.as_mut().and_then(|shots| shots.take(st.world_views.epoch()))
                         };
-                        aud.frame(paused, pl_state, gait_cycles, sim_shots);
+                        let gait = gait_cycles.map(|cycles| (st.world_views.epoch(), cycles));
+                        aud.frame(paused, pl_state, gait, sim_shots);
                     }
                     if let Some(screen) = st.ui.as_mut() {
                         if let Err(e) = screen.ensure_size(&mut st.renderer) {
