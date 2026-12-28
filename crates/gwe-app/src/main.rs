@@ -3123,6 +3123,37 @@ struct DisplayAssets {
     details: Option<details::DetailsSystem>,
 }
 
+// The map catalogue owns the indoor/outdoor classification. Read only
+// section and key names so legacy CP1251 comments do not affect parsing.
+fn underground_map(catalogue: &[u8], level: &str) -> bool {
+    let mut matched = false;
+    for raw in String::from_utf8_lossy(catalogue).lines() {
+        let line = raw.split(';').next().unwrap_or_default().trim();
+        if let Some(header) = line.strip_prefix('[') {
+            matched = header.split_once(']').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case(level));
+        } else if matched {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("pda_map_layer") {
+                    return value.trim().eq_ignore_ascii_case("underground");
+                }
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn underground_maps_are_selected_by_section_and_layer() {
+    let data = b"[labx8]
+
+pda_map_layer = underground ; comment
+[factory]
+";
+    assert!(underground_map(data, "LABX8"));
+    assert!(!underground_map(data, "factory"));
+    assert!(!underground_map(data, "lab"));
+}
+
 #[inline(never)]
 fn upload_scene(
     renderer: &mut Renderer,
@@ -3134,6 +3165,17 @@ fn upload_scene(
     cancel.check()?;
     let quota = startup::mib("GWE_UPLOAD_MIB", 64)?;
     let mut budget = startup::Upload::new(cancel, quota);
+    if let Some(level) = assets {
+        let catalogue = std::path::Path::new(&cfg.root).join("gamedata/configs/game_maps_single.ltx");
+        let underground = std::fs::read(catalogue)
+            .is_ok_and(|data| underground_map(&data, &level.level_name));
+        renderer.set_underground(underground);
+        if underground {
+            renderer.set_indoor_lamps(&level.indoor_lamps);
+            renderer.set_floor_probes(cfg.deferred);
+            println!("underground lighting: {} local lamps, no daylight", level.indoor_lamps.len());
+        }
+    }
     let focus = assets.map(|a| upload_paced(renderer, a, &mut budget)).transpose()?;
     // Continue the last partial world round. No extra allowance for a
     // different material class or for each individual model.

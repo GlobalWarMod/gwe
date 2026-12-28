@@ -139,12 +139,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let fresnel = clamp(dot(vreflect, v2point), 0.0, 1.0);
     let power = pow(fresnel, 9.0);
     let amount = 0.15 + 0.25 * power;
-    let c_reflection = refl_env * amount;
+    let c_reflection = refl_env * amount * (1.0 - env.torch_dir.w);
     let l = safe_normalize(env.sun_dir.xyz);
     let ndl = max(dot(n, l), 0.0);
     let surf_light = env.ambient.rgb + env.sun_color.rgb * (env.sun_dir.w * ndl);
     let body = base.rgb * surf_light;
     var color = mix(c_reflection, body, base.a);
+    color += base.rgb * torch_light(in.world_pos, n, env);
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * max(in.depth, 0.0)), 0.0, 1.0);
     color = mix(color, env.fog_color.rgb, fog);

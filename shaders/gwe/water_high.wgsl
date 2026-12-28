@@ -296,7 +296,7 @@ fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
     let refl_weight = clamp(fresnel * (1.0 - 0.85 * roughness) * 0.16, 0.0, 0.20);
     let r = reflect(-view_dir, n);
     let rs = safe_normalize(vec3<f32>(r.x, max(r.y, 0.02), r.z));
-    let refl = water_sky(rs) * 0.72;
+    let refl = water_sky(rs) * (0.72 * (1.0 - env.torch_dir.w));
 
     // --- Sun glint (normalised Blinn-Phong, roughness widens the lobe) -----
     // Kept intentionally subtle: the harsh glint was the main glare source.
@@ -370,6 +370,7 @@ fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
 #endif
     color = mix(color, foam_col, foam_mask);
     var alpha = clamp(max(max(body_opacity, refl_weight), foam_mask), 0.0, 1.0) * shore;
+    color += base.rgb * torch_light(in.world_pos, n, env);
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * max(in.depth, 0.0)), 0.0, 1.0);
     color = mix(color, env.fog_color.rgb, fog);

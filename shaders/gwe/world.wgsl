@@ -160,6 +160,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     } else {
         color = albedo * (env.ambient.rgb + sun);
     }
+    if (blend_code < 2.5) {
+        color += albedo * torch_light(in.world_pos, safe_normalize(n), env);
+    }
     if (spec_weight > 0.0 && blend_code < 2.5) {
         // Blinn-Phong sun highlight (`material_weight` = strength, material
         // class = exponent): only where the static sun mask allows sun.
