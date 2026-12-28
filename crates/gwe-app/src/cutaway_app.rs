@@ -23,6 +23,8 @@
 //! actually selected for rendering this frame ([`RenderedAgents`], the list
 //! produced by the character pass after rights / life / distance / frustum /
 //! model budget checks). Without rendered models there are no automatic cuts.
+//! Near eye level, automatic targets must also be on the camera's floor.
+//! Explicit selections and elevated downward views can span multiple floors.
 
 use std::time::Instant;
 
@@ -37,7 +39,7 @@ use gwe_render::{
 
 use crate::cvars_app;
 use crate::npc::NpcSystem;
-use crate::player::{PlayerSystem, CAPSULE_CENTER};
+use crate::player::{PlayerSystem, CAPSULE_CENTER, EYE_HEIGHT};
 use crate::world_view::{AgentView, WorldView};
 
 /// Ray origin height above the target's feet (chest / head), metres.
@@ -59,6 +61,14 @@ pub const MAX_TARGETS: usize = CUTAWAY_MAX_TARGETS as usize;
 /// Rendered agent indices tracked for cutaway eligibility (one frame).
 /// `--sim-render` defaults to 64; larger budgets keep the first entries.
 pub const RENDERED_CAPACITY: usize = 128;
+/// Allow a stair landing or a ramp within one standing capsule height.
+/// Compare feet to the estimated camera floor, never to the previous NPC:
+/// a chain of NPCs on stairs must not extend the band to the next storey.
+const AUTO_FLOOR_TOLERANCE: f32 = 2.0 * CAPSULE_CENTER;
+
+fn on_auto_floor(floor: Option<f32>, feet: Vec3) -> bool {
+    floor.is_none_or(|y| (feet.y - y).abs() <= AUTO_FLOOR_TOLERANCE)
+}
 
 /// One selected cutaway target (`--cutaway-entity` / `cutaway_all_npcs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -218,9 +228,30 @@ pub struct CutawayOptions {
     pub settings: CutawaySettings,
     /// `cutaway_all_npcs`: also target the live NPCs / agents nearest to the camera.
     pub all_npcs: bool,
+    /// Only this discrete view change needs a new MT6 request revision.
+    looking_down: bool,
 }
 
 impl CutawayOptions {
+    pub(crate) fn with_view(mut self, renderer: &Renderer) -> Self {
+        self.looking_down = self.all_npcs && renderer.views().first().is_some_and(|view| {
+            let camera = &view.camera;
+            // At least 30 degrees below the horizon.
+            (camera.target - camera.position).normalize_or_zero().y <= -0.5
+        });
+        self
+    }
+
+    fn auto_floor(self, camera: Vec3, player_feet: Option<Vec3>) -> Option<f32> {
+        if !self.all_npcs {
+            return None;
+        }
+        let floor = camera - Vec3::Y * EYE_HEIGHT;
+        // Looking down at the player's boots is not an overhead view.
+        let attached = player_feet.is_some_and(|p| p.distance_squared(floor) <= 1.0);
+        (!self.looking_down || attached).then_some(floor.y)
+    }
+
     /// Whether a cut can affect the rendered image.
     /// Automatic targets need a presentation path for simulated actors.
     pub(crate) fn with_sim_models(mut self, has_sim: bool, has_sim_models: bool) -> Self {
@@ -240,6 +271,7 @@ impl Default for CutawayOptions {
         Self {
             settings: CutawaySettings::default(),
             all_npcs: false,
+            looking_down: false,
         }
     }
 }
@@ -279,6 +311,7 @@ pub fn options_from_cvars(reg: &CVars) -> CutawayOptions {
     CutawayOptions {
         settings,
         all_npcs: b("cutaway_all_npcs"),
+        looking_down: false,
     }
 }
 
@@ -527,6 +560,7 @@ pub fn move_eps(radius: f32) -> f32 {
 pub struct RecastKey {
     enabled: bool,
     all_npcs: bool,
+    local_floor: bool,
     radius: u32,
     casts: u8,
     max_height: u32,
@@ -550,6 +584,7 @@ impl RecastKey {
         Self {
             enabled: settings.enabled,
             all_npcs,
+            local_floor: all_npcs,
             radius: settings.radius.to_bits(),
             casts: u8::from(settings.casts.uses_up()) | (u8::from(settings.casts.uses_camera()) << 1),
             max_height: settings.max_height.to_bits(),
@@ -557,7 +592,8 @@ impl RecastKey {
             max_points: settings.max_points,
             epoch,
             targets,
-            camera: settings.casts.uses_camera().then_some(camera_pos),
+            // Even Up chooses the nearest automatic targets relative to the camera.
+            camera: (settings.casts.uses_camera() || all_npcs).then_some(camera_pos),
         }
     }
 
@@ -566,6 +602,7 @@ impl RecastKey {
     pub fn changed_from(&self, next: &Self, eps: f32) -> bool {
         self.enabled != next.enabled
             || self.all_npcs != next.all_npcs
+            || self.local_floor != next.local_floor
             || self.radius != next.radius
             || self.casts != next.casts
             || self.max_height != next.max_height
@@ -654,6 +691,8 @@ pub struct CutawayStats {
     pub auto_targets: u32,
     /// Live candidates the last automatic selection considered.
     pub candidates: u32,
+    /// Automatic candidates rejected by height before applying the target cap.
+    other_floor: u32,
     /// Explicit agent targets skipped this frame: no rendered model.
     pub unavailable: u32,
     /// Cut spheres currently uploaded.
@@ -682,7 +721,7 @@ impl CutawayStats {
     /// One-line diagnostics summary (logs / exit report).
     pub fn summary_line(&self) -> String {
         format!(
-            "cutaway: {} recast(s), {} cast(s), {} point(s), {} target(s) ({} auto of {} candidate(s), {} unavailable), last recast {:.1} us (select {:.1}, physics {:.1}, copy {:.1}), upload {:.1} us, {} write(s), result age {:.1} ms",
+            "cutaway: {} recast(s), {} cast(s), {} point(s), {} target(s) ({} auto of {} candidate(s), {} unavailable), last recast {:.1} us (select {:.1}, physics {:.1}, copy {:.1}), upload {:.1} us, {} write(s), result age {:.1} ms, {} other floor",
             self.recasts,
             self.casts,
             self.points,
@@ -697,6 +736,7 @@ impl CutawayStats {
             self.last_upload_us,
             self.uploads,
             self.result_age_ms,
+            self.other_floor,
         )
     }
 }
@@ -739,8 +779,19 @@ pub(crate) struct CutFrame {
     points: CutPointSet,
     options: CutawayOptions,
     stats: CutawayStats,
+    /// Camera floor interval in which all selected automatic roots still qualify.
+    floor_range: Option<(f32, f32)>,
     /// Presentation time of the recompute, milliseconds.
     computed_at_ms: f32,
+}
+
+impl CutFrame {
+    fn matches_height(&self, eye_y: f32) -> bool {
+        self.floor_range.is_none_or(|(low, high)| {
+            let floor = eye_y - EYE_HEIGHT;
+            (low..=high).contains(&floor)
+        })
+    }
 }
 
 /// What the renderer has received so far. Kept apart from [`CutawayApp`] so
@@ -881,7 +932,8 @@ impl CutawayApp {
     ) {
         let _z = gwe_profiler::zone!("cutaway/frame");
         let options = options_from_cvars(&cvars_app::lock(cvars))
-            .with_sim_models(sim.is_some(), rendered.is_some_and(|set| !set.is_empty()));
+            .with_sim_models(sim.is_some(), rendered.is_some_and(|set| !set.is_empty()))
+            .with_view(renderer);
         let world = sim_physics
             .or_else(|| player?.physics_world(None).map(|w| w as &dyn PhysicsWorld));
         let player_feet = player.map(|p| p.controller.player.position);
@@ -907,11 +959,18 @@ impl CutawayApp {
     }
 
     pub(crate) fn result(&self) -> CutFrame {
+        let floor_range = self.last_key.filter(|key| key.local_floor).and_then(|_| {
+            self.feet[self.explicit_len..]
+                .iter()
+                .map(|p| (p.y - AUTO_FLOOR_TOLERANCE, p.y + AUTO_FLOOR_TOLERANCE))
+                .reduce(|(a, b), (c, d)| (a.max(c), b.min(d)))
+        });
         CutFrame {
             revision: self.revision,
             points: CutPointSet::from_slice(&self.points),
             options: self.options,
             stats: self.stats,
+            floor_range,
             computed_at_ms: self.computed_at_ms,
         }
     }
@@ -934,6 +993,8 @@ impl CutawayApp {
         self.points.clear();
         self.stats.targets = 0;
         self.stats.auto_targets = 0;
+        self.stats.candidates = 0;
+        self.stats.other_floor = 0;
         self.stats.points = 0;
     }
 
@@ -944,6 +1005,11 @@ impl CutawayApp {
         now_ms: f32,
         renderer: &mut Renderer,
     ) {
+        // A delayed owner frame may come from the previous storey even
+        // when the pitch mode and all cvars still match.
+        let frame = frame.filter(|f| {
+            renderer.views().first().is_none_or(|v| f.matches_height(v.camera.position.y))
+        });
         self.update_presentation(frame, options, now_ms);
         self.upload(renderer);
     }
@@ -980,6 +1046,8 @@ impl CutawayApp {
                 self.points.clear();
                 self.stats.targets = 0;
                 self.stats.auto_targets = 0;
+                self.stats.candidates = 0;
+                self.stats.other_floor = 0;
                 self.stats.unavailable = 0;
                 self.stats.result_age_ms = 0.0;
             }
@@ -1005,14 +1073,16 @@ impl CutawayApp {
         if self.stats.enabled {
             let epoch = sim.map_or(0, |view| view.header().epoch);
             self.gather_explicit(&options, sim, npcs, player_feet, rendered);
-            self.refresh_auto(sim, npcs, rendered, settings.max_targets as usize);
-            let key = RecastKey::new(
+            let floor = options.auto_floor(camera_pos, player_feet);
+            self.refresh_auto(sim, npcs, rendered, settings.max_targets as usize, floor);
+            let mut key = RecastKey::new(
                 &settings,
                 options.all_npcs,
                 epoch,
                 target_digest(&self.slots),
                 camera_pos,
             );
+            key.local_floor = floor.is_some();
             let eps = move_eps(settings.radius);
             let key_changed = self
                 .last_key
@@ -1026,7 +1096,7 @@ impl CutawayApp {
                 key_changed,
                 moved,
             ) {
-                self.recast(world, options, sim, npcs, rendered, epoch, camera_pos, time_ms);
+                self.recast(world, sim, npcs, rendered, key, camera_pos, floor, time_ms);
             }
         } else if self.has_state() {
             self.clear_cuts();
@@ -1054,6 +1124,7 @@ impl CutawayApp {
         self.stats.targets = 0;
         self.stats.auto_targets = 0;
         self.stats.candidates = 0;
+        self.stats.other_floor = 0;
         self.stats.unavailable = 0;
         self.enabled_logged = false;
         self.reported_points = 0;
@@ -1128,6 +1199,7 @@ impl CutawayApp {
         npcs: Option<&NpcSystem>,
         rendered: Option<RenderedAgents>,
         max_targets: usize,
+        floor: Option<f32>,
     ) {
         if self.auto_slots.is_empty() {
             return;
@@ -1150,6 +1222,7 @@ impl CutawayApp {
             };
             if let Some((feet, slot)) = resolved {
                 if feet.is_finite()
+                    && on_auto_floor(floor, feet)
                     && !self
                         .feet
                         .iter()
@@ -1176,8 +1249,8 @@ impl CutawayApp {
         rendered: Option<RenderedAgents>,
         camera_pos: Vec3,
         max_targets: usize,
+        floor: Option<f32>,
     ) {
-        self.stats.candidates = 0;
         let slots = max_targets
             .min(MAX_TARGETS)
             .saturating_sub(self.feet.len());
@@ -1186,28 +1259,28 @@ impl CutawayApp {
         }
         let mut best = [(f32::INFINITY, Vec3::ZERO, TargetSlot::PLAYER); MAX_TARGETS];
         let mut count = 0usize;
+        let mut consider = |feet: Vec3, slot: TargetSlot| {
+            self.stats.candidates += 1;
+            if !on_auto_floor(floor, feet) {
+                if !self.slots.contains(&slot) {
+                    self.stats.other_floor += 1;
+                }
+                return;
+            }
+            consider_live(&mut best, &mut count, slots, &self.feet, feet, slot, camera_pos);
+        };
         if let Some(view) = sim {
             if let Some(rendered) = rendered {
                 for index in rendered.iter() {
                     let Some((feet, slot)) = agent_target(view, index) else {
                         continue;
                     };
-                    self.stats.candidates += 1;
-                    consider_live(&mut best, &mut count, slots, &self.feet, feet, slot, camera_pos);
+                    consider(feet, slot);
                 }
             }
         } else if let Some(sys) = npcs {
             for (index, feet) in sys.actor_positions().enumerate() {
-                self.stats.candidates += 1;
-                consider_live(
-                    &mut best,
-                    &mut count,
-                    slots,
-                    &self.feet,
-                    feet,
-                    TargetSlot::npc(index as u32),
-                    camera_pos,
-                );
+                consider(feet, TargetSlot::npc(index as u32));
             }
         }
         best[..count].sort_by(|(a, _, _), (b, _, _)| a.total_cmp(b));
@@ -1223,26 +1296,26 @@ impl CutawayApp {
     fn recast<W: CutawayWorld + ?Sized>(
         &mut self,
         world: Option<&W>,
-        options: CutawayOptions,
         sim: Option<&WorldView>,
         npcs: Option<&NpcSystem>,
         rendered: Option<RenderedAgents>,
-        epoch: u64,
+        mut key: RecastKey,
         camera_pos: Vec3,
+        floor: Option<f32>,
         time_ms: f32,
     ) {
         let started = Instant::now();
-        let settings = options.settings;
+        let settings = self.options.settings;
         // The automatic part is selected anew on every recast: drop the
         // re-resolved copy of the previous selection.
         self.feet.truncate(self.explicit_len);
         self.slots.truncate(self.explicit_len);
         self.auto_slots.clear();
         let select_started = Instant::now();
-        if options.all_npcs {
-            self.select_auto(sim, npcs, rendered, camera_pos, settings.max_targets as usize);
-        } else {
-            self.stats.candidates = 0;
+        self.stats.candidates = 0;
+        self.stats.other_floor = 0;
+        if self.options.all_npcs {
+            self.select_auto(sim, npcs, rendered, camera_pos, settings.max_targets as usize, floor);
         }
         let select_us = select_started.elapsed().as_secs_f64() as f32 * 1e6;
         // The drift check of the next frames covers the full list that was
@@ -1264,13 +1337,8 @@ impl CutawayApp {
         self.stats.last_recast_us = started.elapsed().as_secs_f64() as f32 * 1e6;
         self.last_recast_ms = Some(time_ms);
         self.computed_at_ms = time_ms;
-        self.last_key = Some(RecastKey::new(
-            &settings,
-            options.all_npcs,
-            epoch,
-            target_digest(&self.slots),
-            camera_pos,
-        ));
+        key.targets = target_digest(&self.slots);
+        self.last_key = Some(key);
         for p in &self.points {
             log::debug!(
                 "cutaway: cut point at ({:.2}, {:.2}, {:.2}) r={:.2} m",
@@ -1469,11 +1537,12 @@ mod tests {
         CutawayOptions {
             settings: settings_enabled(casts),
             all_npcs,
+            ..Default::default()
         }
     }
 
     /// One published world version with the given `(id, generation, motion
-    /// epoch, alive, feet)` agents; the array position is the agent index.
+    /// epoch, alive, capsule center)` agents; the array position is the agent index.
     fn publish(
         store: &mut WorldViewStore,
         tick: u64,
@@ -1784,6 +1853,7 @@ mod tests {
         let options = CutawayOptions {
             settings: CutawaySettings { alpha: 0.0, ..settings_enabled(CutawayCasts::Both) },
             all_npcs: true,
+            ..Default::default()
         };
         assert!(!options.active());
         let mut hide = options;
@@ -1802,10 +1872,7 @@ mod tests {
 
     #[test]
     fn delayed_owner_frame_cannot_restore_cuts_after_toggle() {
-        let options = CutawayOptions {
-            settings: settings_enabled(CutawayCasts::Both),
-            all_npcs: true,
-        };
+        let options = options(CutawayCasts::Both, true);
         let mut app = CutawayApp::new(vec![]);
         app.update_presentation(None, options, 0.0);
         let mut frame = CutFrame {
@@ -1813,6 +1880,7 @@ mod tests {
             points: CutPointSet::from_slice(&[CutPoint::new(Vec3::Y, 1.5)]),
             options,
             stats: CutawayStats::default(),
+            floor_range: None,
             computed_at_ms: 0.0,
         };
         app.update_presentation(Some(&frame), options, 0.0);
@@ -1940,6 +2008,7 @@ mod tests {
             points: CutPointSet::from_slice(&points),
             options,
             stats: CutawayStats { targets: 2, ..Default::default() },
+            floor_range: None,
             computed_at_ms: 100.0,
         };
         let mut frame = frame;
@@ -2121,7 +2190,7 @@ mod tests {
         };
         let mut app = CutawayApp::new(vec![]);
         app.compute(CutawayInput {
-            options: CutawayOptions { settings, all_npcs: true },
+            options: CutawayOptions { settings, all_npcs: true, ..Default::default() },
             sim: Some(&view),
             world: Some(&world as &dyn CutawayWorld),
             npcs: None,
@@ -2142,6 +2211,135 @@ mod tests {
     }
 
     #[test]
+    fn other_storeys_do_not_steal_a_wall_cut_but_explicit_targets_can_open_the_slab() {
+        use gwe_physics::{BodyDesc, ColliderShape};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+        let mut world = RapierPhysicsWorld::new();
+        world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(10.0, 0.05, 2.0))
+            .at(PVec3::new(0.0, -0.05, 0.0))).unwrap();
+        world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(0.05, 1.5, 2.0))
+            .at(PVec3::new(4.0, 1.5, 0.0))).unwrap();
+        world.step(1.0 / 60.0);
+        let center = Vec3::Y * CAPSULE_CENTER;
+        let view = publish(&mut WorldViewStore::new(1), 1, 1.0, &[
+            (7, 0, 0, true, center - Vec3::Y * 3.5),
+            (8, 0, 0, true, center + Vec3::Y * 3.5),
+            (9, 0, 0, true, center + Vec3::X * 8.0),
+        ]);
+        let input = |limit| {
+            let mut opts = options(CutawayCasts::Both, true);
+            opts.settings.max_targets = limit;
+            CutawayInput {
+                options: opts,
+                sim: Some(&view),
+                world: Some(&world),
+                npcs: None,
+                rendered: Some(RenderedAgents::new(&[0, 1, 2])),
+                player_feet: None,
+                camera_pos: Vec3::Y * EYE_HEIGHT,
+                time_ms: 0.0,
+            }
+        };
+        for limit in [1, 3, 8] {
+            let mut app = CutawayApp::new(vec![]);
+            app.compute(input(limit));
+            assert_eq!(app.stats.other_floor, 2);
+            assert_eq!(app.stats.targets, 1);
+            assert_eq!(app.auto_slots[0].index, 2);
+            assert!(app.stats.casts <= 4);
+            assert!(!app.points.is_empty() && app.points.iter().all(|p| p.wall));
+        }
+        let mut app = CutawayApp::new(vec![CutawayEntity::Agent(0)]);
+        app.compute(input(2));
+        assert_eq!(app.stats.other_floor, 1);
+        assert_eq!(app.stats.targets, 2);
+        assert_eq!(app.slots[0].index, 0);
+        assert!(app.points.iter().any(|p| !p.wall));
+        assert!(app.points.iter().any(|p| p.wall));
+        assert!(app.result().matches_height(EYE_HEIGHT));
+    }
+
+    #[test]
+    fn stairs_stay_in_range_and_up_rechecks_eligibility_before_the_timer() {
+        let world = MockWorld::fixed_hit(Vec3::Y * 4.0);
+        let center = Vec3::Y * CAPSULE_CENTER;
+        let view = publish(&mut WorldViewStore::new(1), 1, 1.0, &[
+            (7, 0, 0, true, center - Vec3::Y * (AUTO_FLOOR_TOLERANCE - 0.05)),
+            (8, 0, 0, true, center + Vec3::Y * 1.5),
+            (9, 0, 0, true, center + Vec3::Y * 3.0),
+        ]);
+        let mut opts = options(CutawayCasts::Up, true);
+        opts.settings.recast_ms = 10_000;
+        let input = |dy| CutawayInput {
+            options: opts,
+            sim: Some(&view),
+            world: Some(&world),
+            npcs: None,
+            rendered: Some(RenderedAgents::new(&[0, 1, 2])),
+            player_feet: None,
+            camera_pos: Vec3::new(0.0, EYE_HEIGHT + dy, 0.0),
+            time_ms: 0.0,
+        };
+        let mut app = CutawayApp::new(vec![]);
+        app.compute(input(0.0));
+        let frame = app.result();
+        assert_eq!(frame.stats.auto_targets, 2);
+        assert!(frame.matches_height(EYE_HEIGHT));
+        assert!(!frame.matches_height(EYE_HEIGHT + 0.1));
+        assert!(!frame.matches_height(EYE_HEIGHT - 3.0));
+        app.compute(input(0.02));
+        assert_eq!(app.stats.recasts, 1);
+        app.compute(input(0.1));
+        assert_eq!(app.stats.recasts, 2, "one root left the band below the movement epsilon");
+        assert_eq!(app.stats.auto_targets, 1);
+        app.compute(input(1.5));
+        assert_eq!(app.stats.recasts, 3, "Up also depends on camera height");
+        assert_eq!(app.stats.auto_targets, 2);
+        assert_eq!(world.calls().len(), 5);
+    }
+
+    #[test]
+    fn overhead_selection_invalidates_cached_and_delayed_results() {
+        let world = MockWorld::fixed_hit(Vec3::Y * 3.0);
+        let view = publish(&mut WorldViewStore::new(1), 1, 1.0, &[
+            (7, 0, 0, true, Vec3::Y * CAPSULE_CENTER),
+        ]);
+        let camera_pos = Vec3::Y * 9.0;
+        let level = options(CutawayCasts::Camera, true);
+        let overhead = CutawayOptions { looking_down: true, ..level };
+        let input = |options, player_feet| CutawayInput {
+            options,
+            sim: Some(&view),
+            world: Some(&world),
+            npcs: None,
+            rendered: Some(RenderedAgents::new(&[0])),
+            player_feet,
+            camera_pos,
+            time_ms: 0.0,
+        };
+        let mut window = CutawayApp::new(vec![]);
+        let mut owner = window.for_owner();
+        owner.apply_request_revision(window.request_revision(overhead));
+        owner.compute(input(overhead, None));
+        let frame = owner.result();
+        assert_eq!(frame.stats.auto_targets, 1);
+        window.update_presentation(Some(&frame), overhead, 0.0);
+        assert!(!window.points.is_empty());
+        window.update_presentation(Some(&frame), level, 0.0);
+        assert!(window.points.is_empty());
+        window.update_presentation(Some(&frame), overhead, 0.0);
+        assert!(window.points.is_empty(), "old overhead revision stays invalid");
+
+        owner.compute(input(level, None));
+        assert_eq!(owner.stats.other_floor, 1);
+        assert!(owner.points.is_empty());
+        owner.compute(input(overhead, None));
+        assert_eq!(owner.stats.auto_targets, 1);
+        owner.compute(input(overhead, Some(camera_pos - Vec3::Y * EYE_HEIGHT)));
+        assert!(owner.points.is_empty(), "looking down in first person protects the floor");
+    }
+
+    #[test]
     fn automatic_target_drift_triggers_a_recast_before_the_timer() {
         let world = MockWorld::fixed_hit(Vec3::new(2.0, 1.5, 2.0));
         let mut store = WorldViewStore::new(1);
@@ -2151,7 +2349,7 @@ mod tests {
         let mut app = CutawayApp::new(vec![]);
         let step = |app: &mut CutawayApp, view: &WorldView, time_ms: f32| {
             app.compute(CutawayInput {
-                options: CutawayOptions { settings, all_npcs: true },
+                options: CutawayOptions { settings, all_npcs: true, ..Default::default() },
                 sim: Some(view),
                 world: Some(&world as &dyn CutawayWorld),
                 npcs: None,
@@ -2193,7 +2391,7 @@ mod tests {
         let mut app = CutawayApp::new(vec![]);
         let step = |app: &mut CutawayApp, view: &WorldView, time_ms: f32| {
             app.compute(CutawayInput {
-                options: CutawayOptions { settings, all_npcs: true },
+                options: CutawayOptions { settings, all_npcs: true, ..Default::default() },
                 sim: Some(view),
                 world: Some(&world as &dyn CutawayWorld),
                 npcs: None,
