@@ -14009,6 +14009,30 @@ pub(crate) mod tests {
             }
         }
         assert!(reflected > 100, "missing red bank reflection ({reflected} pixels)");
+        // A wind of 20.5 m/s yields roughness 0.78. Applying the full
+        // roughness fade twice used to suppress even a bright bank.
+        for (wind_velocity, expect_reflection) in [(20.5, true), (30.0, false)] {
+            r.set_rain(RainSettings {
+                wind_velocity,
+                ..RainSettings::default()
+            });
+            let sky_only = render_scene_bytes(&mut r, &device, 2);
+            r.set_water_ssr(true);
+            let reflected = render_scene_bytes(&mut r, &device, 2);
+            let changed = sky_only
+                .chunks_exact(4)
+                .zip(reflected.chunks_exact(4))
+                .skip(30 * 128)
+                .filter(|(a, b)| b[0] > a[0].saturating_add(5))
+                .count();
+            if expect_reflection {
+                assert!(changed > 100, "wind erased the bank ({changed} pixels)");
+            } else {
+                assert!(sky_only == reflected, "rough water should skip the trace");
+            }
+            r.set_water_ssr(false);
+        }
+        r.set_rain(RainSettings::default());
         fault.arm_texture_failure("water-ssr-opaque");
         r.set_water_ssr(true);
         assert!(base == render_scene_bytes(&mut r, &device, 2));
