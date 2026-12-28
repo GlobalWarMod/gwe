@@ -1435,7 +1435,7 @@ pub struct Renderer {
     /// Default = empty pools: nothing built, no draw call, frame unchanged.
     bullet_fx: BulletFx,
     /// Additive bullet FX pipeline (`bullet_fx.wgsl`): tracer ribbons,
-    /// muzzle flash stars, impact sparks (depth-tested, no depth write).
+    /// muzzle flares, impact sparks (depth-tested, no depth write).
     bullet_fx_pipeline: Pipeline,
     /// Straight alpha for impact dust, sharing the bullet vertex layout.
     bullet_dust_pipeline: Pipeline,
@@ -7748,7 +7748,7 @@ impl Renderer {
     }
 
     /// Builds and uploads this frame's bullet visual FX for every view:
-    /// camera-facing tracer ribbons, muzzle flash stars and impact billboards
+    /// camera-facing tracer ribbons, muzzle flares and impact billboards
     /// from the live CPU pools (`bullet_fx`), one shared vertex buffer +
     /// `BulletFxUniform` per view rendered this frame. Empty pools / disabled settings clear the
     /// per-view quad counts and upload nothing (`0` draw calls, frame
@@ -15028,6 +15028,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bullet_fx_axial_tracer_lights_the_projected_head() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (w, h) = r.primary_size();
+        let base = render_scene_bytes(&mut r, &device, 2);
+        let (x, y) = (w / 2, h / 2);
+        let at = |distance| world_at_pixel(&r, 0, w, h, x as f32 + 0.5, y as f32 + 0.5, distance);
+        let mut tracer = Tracer::new(at(0.5), at(4.0));
+        tracer.speed = 50.0;
+        assert!(r.push_tracer(tracer));
+        r.advance_bullet_fx(0.02);
+        let on = render_scene_bytes(&mut r, &device, 2);
+        let pixel = ((y * w + x) * 4) as usize;
+        assert!(
+            (pixel..pixel + 3).any(|i| on[i] > base[i]),
+            "head must illuminate the target pixel"
+        );
+        assert_eq!(r.bullet_fx_quads(), 1);
+        let (_, _, _, _, count, _) = changed_bbox(&base, &on, w);
+        assert!(count <= 16, "head must stay compact ({count} pixels)");
+    }
+
+    #[test]
     fn bullet_fx_tracer_is_occluded_by_scene_depth() {
         let _gpu = gpu_test_lock();
         // Hidden tracer behind the central pillar: from the Primary camera at
@@ -15087,6 +15112,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bullet_fx_flash_has_a_short_hot_core_and_a_stable_seeded_outline() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base = render_scene_bytes(&mut r, &device, 2);
+        let draws = r.count_view_draw_calls(0);
+        let (w, h) = r.primary_size();
+        let center = world_at_pixel(&r, 0, w, h, w as f32 * 0.5, h as f32 * 0.5, 1.0);
+        let mut flash = MuzzleFlash::new(center, [0.0; 3]);
+        // Isolate the broadband core in blue and the tinted halo in red.
+        flash.color = [1.0, 0.0, 0.0];
+        flash.seed = 0x0001_4000;
+        assert!(r.push_muzzle_flash(flash));
+        let hot = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(r.bullet_fx_quads(), 1);
+        assert_eq!(r.count_view_draw_calls(0), draws + 1);
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), hot, "paused flare must not flicker");
+        let brighter = |img: &[u8], channel: usize| {
+            img.chunks_exact(4).zip(base.chunks_exact(4))
+                .filter(|(p, b)| p[channel] > b[channel])
+                .count()
+        };
+        assert!(brighter(&hot, 2) > 5);
+        r.advance_bullet_fx(flash.life * 0.5);
+        let warm = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(brighter(&warm, 2), 0, "core must already be gone");
+        assert!(brighter(&warm, 0) > 5, "halo must outlive the core");
+
+        r.clear_bullet_fx();
+        flash.seed = 0xffff_4000; // same roll, different jet lengths
+        assert!(r.push_muzzle_flash(flash));
+        let other = render_scene_bytes(&mut r, &device, 2);
+        // Compare the footprint, so merely changing brightness cannot pass.
+        let outline = hot.chunks_exact(4).zip(other.chunks_exact(4)).zip(base.chunks_exact(4))
+            .filter(|((a, b), bg)| (a[2] > bg[2]) != (b[2] > bg[2]))
+            .count();
+        assert!(outline > 3, "shot seed must change the hot silhouette");
+    }
+
+    #[test]
     fn bullet_fx_flash_and_impact_show_then_expire() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
@@ -15094,7 +15160,7 @@ pub(crate) mod tests {
         };
         let w = r.primary_size().0;
         let base = render_scene_bytes(&mut r, &device, 2);
-        // Muzzle flash: bright star billboard, fades fast.
+        // Muzzle flash: one additive billboard, fades fast.
         let mut f = MuzzleFlash::new([3.0, 2.6, 0.0], [-1.0, 0.0, 0.0]);
         f.size = 0.8;
         f.life = 0.06;
