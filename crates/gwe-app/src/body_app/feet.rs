@@ -20,7 +20,7 @@ pub(crate) struct Surface {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Platform {
-    id: BodyId,
+    id: Option<BodyId>,
     position: Vec3,
     rotation: Quat,
     point: Vec3,
@@ -111,9 +111,20 @@ impl ProbeCache {
                         return None;
                     }
                     Some(Platform {
-                        id,
+                        id: Some(id),
                         position,
                         rotation,
+                        point,
+                    })
+                }
+                // Inclined terrain has a fixed world frame, including mesh
+                // hits without a body handle. Ignore flat-ground normal noise.
+                _ if n.y < 0.999 => {
+                    let point = Vec3::from_array(hit.point.to_array());
+                    point.is_finite().then_some(Platform {
+                        id: None,
+                        position: Vec3::ZERO,
+                        rotation: Quat::IDENTITY,
                         point,
                     })
                 }
@@ -127,8 +138,12 @@ impl ProbeCache {
         });
         self.age = 0.0;
         // An idle player's probes can stand still while the deck moves.
-        self.last = (!input.support.iter().flatten().any(|s| s.platform.is_some()))
-            .then_some((points, input.support));
+        self.last = (!input
+            .support
+            .iter()
+            .flatten()
+            .any(|s| s.platform.and_then(|p| p.id).is_some()))
+        .then_some((points, input.support));
     }
 }
 
@@ -137,7 +152,7 @@ impl ProbeCache {
 // several presents share a single MT6 world snapshot.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Lock {
-    id: BodyId,
+    id: Option<BodyId>,
     local_ankle: Vec3,
     local_rotation: Quat,
     ankle: Vec3,
@@ -581,6 +596,40 @@ mod tests {
         assert!(input.support[0].unwrap().normal.x < -0.40);
     }
 
+    #[test]
+    fn stance_ankle_stays_in_world_space_while_walking_uphill() {
+        let mut world = RapierPhysicsWorld::with_gravity(V::ZERO);
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(2., 0.1, 2.))
+                    .at(V::new(0., -0.1, 0.))
+                    .with_rotation(Q::from_rotation_x(0.25)),
+            )
+            .unwrap();
+        world.step(DT);
+        let mut input = BodyInput {
+            feet: Vec3::ZERO,
+            yaw: 0.,
+            gait_cycles: 0.,
+            advancing: true,
+            ..idle_input()
+        };
+        let mut previous = None;
+        for tick in 0..=4 {
+            input.gait_cycles = tick as f64 * 0.02;
+            input.feet = Vec3::new(0., 0.25_f32.tan(), -1.) * (tick as f32 * 0.03);
+            sample(&world, &mut input);
+            let surface = input.support[0].unwrap();
+            let frame = surface.platform.unwrap();
+            assert!(frame.id.is_none());
+            let (lock, _, acquired) = Lock::track(previous, frame, &input, surface.normal, 0.12);
+            assert_eq!(acquired, tick == 0);
+            let world_ankle = body_model_matrix(input.feet, input.yaw).transform_point3(lock.ankle);
+            assert!(world_ankle.distance(lock.local_ankle) < 1e-5);
+            previous = Some(lock);
+        }
+    }
+
     fn deck() -> BodyDesc {
         BodyDesc::kinematic(ColliderShape::cuboid(1.0, 0.1, 1.0)).at(V::new(0.0, -0.1, 0.0))
     }
@@ -632,7 +681,7 @@ mod tests {
                 }
                 let s = input.support[0].unwrap();
                 let p = s.platform.unwrap();
-                assert_eq!(p.id, id);
+                assert_eq!(p.id, Some(id));
                 let (lock, _, acquired) =
                     Lock::track(previous, p, &input, s.normal, probes.ankles[0].y);
                 assert_eq!(acquired, tick == 0);
@@ -713,7 +762,11 @@ mod tests {
         world.step(DT);
         app.step_gait(input, DT, Some(&world));
         assert_eq!(app.feet.relocks, 2);
-        assert!(app.feet.contacts.iter().all(|c| c.lock.unwrap().id == next));
+        assert!(app
+            .feet
+            .contacts
+            .iter()
+            .all(|c| c.lock.unwrap().id == Some(next)));
         world
             .set_body_transform(next, Transform::new(V::new(0.5, -0.1, 0.0), Q::IDENTITY))
             .unwrap();
