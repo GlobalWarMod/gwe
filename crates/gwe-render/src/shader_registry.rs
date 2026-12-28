@@ -308,7 +308,8 @@ mod tests {
         let names = reg.names();
         assert_eq!(names.len(), 37);
         assert_eq!(names[0], "bullet_fx.wgsl");
-        assert_eq!(names[35], "world_gbuffer.wgsl");
+        assert_eq!(names.last().unwrap(), "world_gbuffer.wgsl");
+        assert!(reg.lookup("rain_cover").is_some());
         assert!(names.windows(2).all(|w| w[0] < w[1]), "sorted by key");
         let world = reg.lookup("world").unwrap();
         assert_eq!(world.name, "world.wgsl");
@@ -331,6 +332,7 @@ mod tests {
     #[test]
     fn virtual_override_and_scope_cleanup() {
         let mut reg = ShaderSourceRegistry::builtin();
+        let builtins = reg.len();
         let mut ctx = Ctx::addon(addon());
         assert_eq!(
             reg.register_virtual("world", "addons/test_addon", "// mod", true, 5, &mut ctx)
@@ -341,7 +343,7 @@ mod tests {
         assert!(def.is_virtual());
         assert_eq!(def.layer, "addons/test_addon");
         assert_eq!(def.source.as_deref(), Some("// mod"));
-        assert_eq!(reg.len(), 37, "override replaces the record");
+        assert_eq!(reg.len(), builtins, "override replaces the record");
         assert_eq!(reg.owner_of("world"), Some(&Owner::addon(addon())));
         assert_eq!(reg.registry().conflicts().len(), 1);
         // A brand-new virtual source.
@@ -350,13 +352,13 @@ mod tests {
                 .unwrap(),
             RegisterOutcome::Inserted
         );
-        assert_eq!(reg.len(), 37);
+        assert_eq!(reg.len(), builtins + 1);
         assert!(reg.validate().is_empty(), "{:?}", reg.validate());
         let scope = Scope::new(Owner::addon(addon()));
         assert_eq!(reg.remove_owner(scope.owner()), 2);
         // The overridden builtin record was transferred to the addon owner and
         // is removed together with the scope (gwe-registry ownership rules).
-        assert_eq!(reg.len(), 35);
+        assert_eq!(reg.len(), builtins - 1);
         assert!(reg.lookup("mod_bloom").is_none());
         assert!(reg.lookup("world").is_none());
         assert!(reg.lookup("skinned").is_some(), "untouched builtins stay");

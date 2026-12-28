@@ -617,7 +617,7 @@ mod tests {
         assert_eq!(summary.registries, 48, "sub-registries");
         assert_eq!(summary.registries, catalog.views().len());
         assert_eq!(summary.issues, 0);
-        // Built-in records are present: engine cvars, 34 ai records, 78
+        // Built-in records are present: engine cvars, 34 ai records, 79
         // render records, 5 alife jobs, 45 goap actions, ...
         assert!(summary.records > 350, "records: {}", summary.records);
         assert!(catalog.summary_line().starts_with("registries: 11 set(s), "));

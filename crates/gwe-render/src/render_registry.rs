@@ -343,7 +343,7 @@ mod tests {
         assert_eq!(counts.water_presets, 2);
         assert_eq!(counts.fx, 6);
         assert_eq!(counts.views, 3);
-        assert_eq!(counts.total(), 78);
+        assert_eq!(counts.total(), 79);
         assert!(reg.validate().is_empty(), "{:?}", reg.validate());
         let empty = RenderRegistries::empty();
         assert_eq!(empty.counts(), RenderRegistryCounts::default());
