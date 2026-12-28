@@ -1482,9 +1482,9 @@ impl CrowdStep {
         // leaves. Keep the original policy and hence the ray tie order.
         // On this path the tree contains every collider, with no removals.
         let minimum = colliders.len().div_ceil(16);
-        // Filter when at least one full Rapier precompute batch can
-        // be saved, including medium-sized crowds with few escapes.
-        if modified.len() < minimum + 1024 || rayon::current_num_threads() == 1 {
+        // Count only the potential savings above the bulk threshold.
+        // Require room for at least two blocks of 256 colliders.
+        if modified.len() < minimum + 512 || rayon::current_num_threads() == 1 {
             return;
         }
 
