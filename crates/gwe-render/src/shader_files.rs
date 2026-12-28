@@ -11,7 +11,7 @@
 //!
 //! The preprocessor understands only:
 //! * `#include "name.wgsl"` — recursive (cycle + depth checked);
-//! * `#if local_bounce` � optional deferred lighting variant,
+//! * `#if local_bounce` selects the optional deferred lighting variant;
 //! * `#if hdr` / `#if !hdr` / `#else` / `#endif` — HDR vs legacy variant;
 //! * `{{name}}` template variables (bind group / binding numbers) passed by
 //!   the Rust builder.
