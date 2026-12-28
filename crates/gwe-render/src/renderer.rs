@@ -11486,7 +11486,9 @@ pub(crate) mod tests {
         assert!(r.gbuffer_pipelines.as_ref().unwrap().gtao.is_some());
         let capture = |r: &mut Renderer, enabled| {
             r.set_gtao(enabled);
-            let primary = render_bytes(r, &device, 2);
+            // At 128x72 the scope and rear insets together cover the entire
+            // central seam. Inspect the primary scene before composition.
+            let primary = render_scene_bytes(r, &device, 2);
             let read = |vi: usize| device.read_texture(r.view_targets[vi].texture.texture()).unwrap().data;
             (primary, read(1), read(2))
         };
@@ -11497,7 +11499,20 @@ pub(crate) mod tests {
             r.set_world_batches(&mesh, &textures, &batches).unwrap();
             let off = capture(&mut r, false);
             let on = capture(&mut r, true);
-            assert_eq!(off.0 != on.0, step < 0.42, "step {step}");
+            if step < 0.42 {
+                let mut darkened = 0;
+                for (i, (a, b)) in off.0.chunks_exact(4).zip(on.0.chunks_exact(4)).enumerate() {
+                    if a != b {
+                        // Only the recessed red panel can see the raised blue one.
+                        assert!((48..64).contains(&(i % 128)), "unexpected contact at pixel {i}");
+                        assert!(b[0] < a[0] && b[1..] == a[1..], "unexpected colour at pixel {i}");
+                        darkened += 1;
+                    }
+                }
+                assert!(darkened > 0, "missing 10 cm contact");
+            } else {
+                assert!(off.0 == on.0, "occlusion crossed an 80 cm gap");
+            }
             assert!(off.1 == on.1 && off.2 == on.2, "secondary views changed");
         }
     }
