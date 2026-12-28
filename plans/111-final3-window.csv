@@ -1,0 +1,4 @@
+run,rayon,bg_mean,bg_max,ticks,hz,lost,clipped_ms,outside_steps,tick_p95_ms,step_p95_ms,interval_p95_ms,age_p95_ms,effects_dropped,first_loss_attempt,last_loss_attempt
+1,24,3.753,8.374,3548,57.943,123,27.401,0,18.948,20.0728,19.147,19.528,0,4,3456
+2,24,2.654,3.782,3666,59.806,11,0.000,0,16.643,17.5315,17.935,18.64,639,4,856
+3,20,2.489,11.943,3603,59.060,57,0.000,0,17.453,18.3919,18.086,19.912,0,10,3376
