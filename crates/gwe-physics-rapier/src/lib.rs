@@ -1434,6 +1434,9 @@ struct CrowdStep {
     pending: bool,
     // A scheduled player uses Rapier's kinematic friction on the next tick.
     single_move: bool,
+    // Nonzero linvel at the last player step, indexed by CharacterId.
+    // Empty after a full step, which can change any body's velocity.
+    velocity_masks: Vec<u64>,
     // Motion after a batch, an invalid pose or a topology edit forces
     // normal kinematic interpolation for this step.
     blocked: bool,
@@ -1442,6 +1445,75 @@ struct CrowdStep {
 }
 
 impl CrowdStep {
+    // The Full controller samples velocity_at_point on nearby capsules.
+    // Visit the union of pending moves and previous movers, in slot order.
+    // Post-batch corrections set both poses, so only a previous mover can
+    // need a write there. Steps without a player leave velocities intact.
+    fn interpolate<'a>(
+        masks: &mut Vec<u64>,
+        chars: &[Option<CharacterEntry>],
+        bodies: &mut RigidBodySet,
+        pending: impl Iterator<Item = &'a CharacterId>,
+        inv_dt: f32,
+    ) {
+        use rapier3d::dynamics::{RigidBodyPosition, RigidBodyType};
+        let _z = gwe_profiler::zone!("phys/rapier/query_velocity");
+        if masks.is_empty() {
+            // The solver last owned these velocities. Seed once, including
+            // any character now stationary or outside the current batch.
+            masks.resize(chars.len().div_ceil(64), u64::MAX);
+        } else {
+            for id in pending {
+                let i = id.0 as usize;
+                masks[i / 64] |= 1 << (i % 64);
+            }
+        }
+        for (mask, slots) in masks.iter_mut().zip(chars.chunks(64)) {
+            let mut active = std::mem::take(mask);
+            while active != 0 {
+                let index = active.trailing_zeros() as usize;
+                let bit = 1u64 << index;
+                active &= active - 1;
+                let Some(Some(ch)) = slots.get(index) else { continue };
+                let body = &bodies[ch.body];
+                // Use the same pose arithmetic as the solver, including
+                // rounding around the centre of mass.
+                let velocity = if body.translation() == ch.position {
+                    Vector::ZERO
+                } else {
+                    RigidBodyPosition {
+                        position: *body.position(),
+                        next_position: Pose::from_translation(ch.position),
+                    }
+                    .interpolate_velocity(inv_dt, body.local_center_of_mass())
+                    .linvel
+                };
+                if velocity != Vector::ZERO {
+                    *mask |= bit;
+                }
+                let changed = velocity != body.linvel();
+                if !changed && body.translation() == ch.position
+                    && body.next_position().translation == ch.position
+                {
+                    continue;
+                }
+                // Consume the old pose before publishing the new one. Do
+                // both writes while this body is still hot in the cache.
+                let body = &mut bodies[ch.body];
+                body.set_translation(ch.position, false);
+                if !changed {
+                    continue;
+                }
+                // Rapier 0.36 ignores set_linvel for position-based bodies.
+                // Restore position control before any query or solver step.
+                debug_assert_eq!(body.body_type(), RigidBodyType::KinematicPositionBased);
+                body.set_body_type(RigidBodyType::KinematicVelocityBased, false);
+                body.set_linvel(velocity, false);
+                body.set_body_type(RigidBodyType::KinematicPositionBased, false);
+            }
+        }
+    }
+
     // The prefix before a batch is published to both bodies and colliders.
     // Repeated edits, even a later batch move of the same character, must
     // publish the final pose exactly once.
@@ -1685,36 +1757,22 @@ impl RapierPhysicsWorld {
                 modified.push(ch.collider);
             }
         };
-        // The Full controller uses velocity_at_point on nearby capsules.
-        // Match Rapier's interpolation for centred, translation-only bodies.
-        // Include stopped bodies and corrections (both poses already equal).
-        let interpolate = |bodies: &mut RigidBodySet| {
-            use rapier3d::dynamics::{RigidBodyPosition, RigidBodyType};
-            let _z = gwe_profiler::zone!("phys/rapier/query_velocity");
-            for ch in chars.iter().flatten() {
-                let body = &bodies[ch.body];
-                // Use the same pose arithmetic as the solver, including
-                // rounding around the centre of mass.
-                let velocity = if body.translation() == ch.position {
-                    Vector::ZERO
-                } else {
-                    RigidBodyPosition {
-                        position: *body.position(),
-                        next_position: Pose::from_translation(ch.position),
-                    }
-                    .interpolate_velocity(inv_dt, body.local_center_of_mass())
-                    .linvel
-                };
-                if velocity == body.linvel() {
-                    continue;
+        let masks = &mut crowd.velocity_masks;
+        let prefix = &crowd.edits[..crowd.edits_before_batch];
+        let publish_bodies = |bodies: &mut RigidBodySet| {
+            if single_move {
+                CrowdStep::interpolate(
+                    masks,
+                    chars,
+                    bodies,
+                    prefix.iter().chain(&crowd.targets),
+                    inv_dt,
+                );
+            } else {
+                // sync_character_pose already wrote the post-batch edits.
+                for ch in prefix.iter().map(entry).chain(targets) {
+                    bodies[ch.body].set_translation(ch.position, false);
                 }
-                // Rapier 0.36 ignores set_linvel for position-based bodies.
-                // Restore position control before any query or solver step.
-                let body = &mut bodies[ch.body];
-                debug_assert_eq!(body.body_type(), RigidBodyType::KinematicPositionBased);
-                body.set_body_type(RigidBodyType::KinematicVelocityBased, false);
-                body.set_linvel(velocity, false);
-                body.set_body_type(RigidBodyType::KinematicPositionBased, false);
             }
         };
         let bodies = &mut self.bodies;
@@ -1724,21 +1782,10 @@ impl RapierPhysicsWorld {
         #[cfg(not(feature = "parallel"))]
         let split = false;
         let moved = if split {
-            // sync_character_pose wrote the suffix after the last batch.
-            // Colliders still need every edit, including that suffix.
-            let body_order = crowd.edits[..crowd.edits_before_batch]
-                .iter()
-                .map(entry)
-                .chain(targets);
             let (_, moved) = rayon::join(
                 || {
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_bodies");
-                    if single_move {
-                        interpolate(bodies);
-                    }
-                    for ch in body_order {
-                        bodies[ch.body].set_translation(ch.position, false);
-                    }
+                    publish_bodies(bodies);
                 },
                 || {
                     {
@@ -1774,13 +1821,9 @@ impl RapierPhysicsWorld {
             );
             moved
         } else {
-            if single_move {
-                interpolate(bodies);
-            }
+            publish_bodies(bodies);
             for ch in ordered {
-                let rb = &mut bodies[ch.body];
-                rb.set_translation(ch.position, false);
-                publish(colliders, modified, ch, rb.translation());
+                publish(colliders, modified, ch, ch.position);
             }
             modified.len()
         };
@@ -2551,6 +2594,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         }
         self.flush_crowd_targets();
         self.crowd.edits.clear();
+        self.crowd.velocity_masks.clear();
         self.crowd.blocked = false;
         if std::mem::take(&mut self.crowd.was_query_only) {
             // Query-only steps do not advance activation islands. Rejoin
