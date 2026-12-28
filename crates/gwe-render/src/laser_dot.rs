@@ -4,7 +4,7 @@
 //! No dynamic light, no second shadow / lighting pass: the dot is a single
 //! additive quad built on the CPU (radial profile evaluated in
 //! `bullet_fx.wgsl`, kind `3`) and drawn through the existing
-//! `bullet_fx_pipeline` in the **Primary** view only. `None` (the default)
+//! `bullet_fx_pipeline` in Primary and active gameplay optics. `None` (the default)
 //! builds nothing, writes no uniform / vertex data and records no draw call —
 //! the frame stays bit-identical to one without the feature.
 //!
