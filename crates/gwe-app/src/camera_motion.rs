@@ -1,6 +1,26 @@
 use glam::{Quat, Vec3};
 use gwe_sound::PlayerState;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Strength {
+    pub bob: f32,
+    pub roll: f32,
+    pub landing: f32,
+}
+
+impl Strength {
+    pub const FULL: Self = Self {
+        bob: 1.,
+        roll: 1.,
+        landing: 1.,
+    };
+    pub const MINIMAL: Self = Self {
+        bob: 0.25,
+        roll: 0.,
+        landing: 0.25,
+    };
+}
+
 #[derive(Default)]
 pub(crate) struct Motion {
     last: Option<(PlayerState, f64, u64)>,
@@ -10,7 +30,7 @@ pub(crate) struct Motion {
 }
 
 impl Motion {
-    fn advance(&mut self, p: PlayerState, cycles: f64, epoch: u64, dt: f32) {
+    fn advance(&mut self, p: PlayerState, cycles: f64, epoch: u64, dt: f32, strength: Strength) {
         let Some((prev, phase, old_epoch)) = self.last else {
             self.last = Some((p, cycles, epoch));
             return;
@@ -42,8 +62,9 @@ impl Motion {
         let (s, c) = p.yaw.sin_cos();
         let lateral = (p.velocity[0] * c - p.velocity[2] * s) / 4.;
         let bank = weight * (0.18 * stride.sin() - 0.62 * lateral.clamp(-1., 1.));
-        self.roll += (bank - self.roll) * (1. - (-dt / 0.11).exp());
-        let target = weight * 0.007 * (1. + (2. * stride).cos()) + self.impact;
+        self.roll += (bank * strength.roll - self.roll) * (1. - (-dt / 0.11).exp());
+        let bob = weight * 0.007 * (1. + (2. * stride).cos());
+        let target = bob * strength.bob + self.impact * strength.landing;
         self.drop_m += (target - self.drop_m) * (1. - (-dt / 0.04).exp());
     }
 
@@ -54,12 +75,13 @@ impl Motion {
         epoch: u64,
         dt: f32,
         ads: bool,
+        strength: Strength,
     ) {
         let Some((p, cycles)) = sample else {
             *self = Self::default();
             return;
         };
-        self.advance(p, cycles, epoch, dt);
+        self.advance(p, cycles, epoch, dt, strength);
         if ads {
             return;
         }
@@ -102,14 +124,64 @@ mod tests {
             roll: 2.,
             ..Default::default()
         };
-        m.apply(&mut views, Some((p, 0.)), 1, 0., true);
+        m.apply(&mut views, Some((p, 0.)), 1, 0., true, Strength::FULL);
         assert_eq!(views[0].camera.position, base.position);
         assert_eq!(views[0].camera.up, base.up);
-        m.apply(&mut views, Some((p, 0.)), 1, 0., false);
+        m.apply(&mut views, Some((p, 0.)), 1, 0., false, Strength::FULL);
         let cam = &views[0].camera;
         assert!((base.position.y - cam.position.y - 0.05).abs() < 0.00001);
         assert!((base.target - base.position).distance(cam.target - cam.position) < 0.00001);
         assert_ne!(cam.up, base.up);
+    }
+
+    #[test]
+    fn step_roll_and_impact_scale_independently_on_the_same_landing() {
+        let run = |strength| {
+            let falling = PlayerState {
+                position: [0.; 3],
+                velocity: [4., -8., 0.],
+                grounded: false,
+                yaw: 0.,
+                pitch: 0.,
+                eye_height: 1.6,
+            };
+            let landed = PlayerState {
+                velocity: [4., 0., 0.],
+                grounded: true,
+                ..falling
+            };
+            let mut views = gwe_render::default_views((1280, 720));
+            let base = views[0].camera;
+            let mut motion = Motion::default();
+            let dt = 1. / 60.;
+            motion.advance(falling, 0.95, 1, dt, strength);
+            motion.apply(&mut views, Some((landed, 1.)), 1, dt, false, strength);
+            let cam = views[0].camera;
+            if strength.roll == 0. {
+                assert_eq!(cam.up, base.up);
+            } else {
+                assert_ne!(cam.up, base.up);
+            }
+            if strength.bob == 0. && strength.landing == 0. {
+                assert_eq!(cam.position, base.position);
+                assert_eq!(cam.target, base.target);
+            }
+            (motion.drop_m, motion.roll)
+        };
+
+        let off = Strength::default();
+        assert_eq!(run(off), (0., 0.));
+        let bob = run(Strength { bob: 1., ..off });
+        let roll = run(Strength { roll: 1., ..off });
+        let landing = run(Strength { landing: 1., ..off });
+        let full = run(Strength::FULL);
+        let minimal = run(Strength::MINIMAL);
+        let damp = 1. - (-1.0f32 / 60. / 0.04).exp();
+        assert!((bob.0 - 0.014 * damp).abs() < 1e-7);
+        assert!((landing.0 - 0.045 * damp).abs() < 1e-7);
+        assert!((full.0 - bob.0 - landing.0).abs() < 1e-7);
+        assert_eq!(full.1, roll.1);
+        assert_eq!(minimal, (0.25 * full.0, 0.));
     }
 
     #[test]
@@ -126,23 +198,23 @@ mod tests {
                 eye_height: 1.6,
             };
             for i in 0..=hz {
-                m.advance(p, i as f64 / hz as f64, 1, dt);
+                m.advance(p, i as f64 / hz as f64, 1, dt, Strength::FULL);
                 assert!(m.roll.abs() <= 0.8);
             }
             assert!(m.roll < -0.4 && m.drop_m > 0.);
             p.grounded = false;
             p.velocity = [0., -9., 0.];
-            m.advance(p, 1., 1, dt);
+            m.advance(p, 1., 1, dt, Strength::FULL);
             p.grounded = true;
             p.velocity = [0.; 3];
-            m.advance(p, 1., 1, dt);
+            m.advance(p, 1., 1, dt, Strength::FULL);
             let impact = m.impact;
             assert!(impact > 0.);
-            m.advance(p, 1., 1, 0.);
+            m.advance(p, 1., 1, 0., Strength::FULL);
             assert_eq!(impact, m.impact);
-            m.advance(p, 1., 1, dt);
+            m.advance(p, 1., 1, dt, Strength::FULL);
             assert!(m.impact < impact);
-            m.advance(p, 1., 2, dt);
+            m.advance(p, 1., 2, dt, Strength::FULL);
             assert_eq!((m.roll, m.drop_m, m.impact), (0., 0., 0.));
         }
     }

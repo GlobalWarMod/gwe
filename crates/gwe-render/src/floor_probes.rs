@@ -18,15 +18,55 @@ pub(super) struct FloorProbes {
     ids: Vec<u32>,
     positions: Vec<Vec3>,
     faces: Vec<Face>,
+    // Faces with lightmaps occupy the prefix. Unlit faces block the same
+    // rays but need no colour or sun data.
+    lighting: Vec<Lighting>,
 }
 
 struct Face {
-    vertices: [u32; 3],
+    vertices: [Index; 3],
+}
+
+struct Lighting {
     energy: [[u8; 3]; 3],
     // Albedo times slope and the second lightmap's static sun visibility
     // are stored separately. Weather can change without rebuilding probes.
     diffuse: [u8; 3],
     sun_mask: [u8; 3],
+}
+
+// Keep geometry and all lighting samples at their original precision. The
+// budget allows fewer than 2^24 live vertices (12 bytes + at least a third
+// of a 9-byte face and a 4-byte link per vertex).
+#[derive(Clone, Copy, Default)]
+struct Index([u8; 3]);
+
+impl Index {
+    fn new(index: u32) -> Self {
+        debug_assert!(index < 1 << 24);
+        let [a, b, c, _] = index.to_le_bytes();
+        Self([a, b, c])
+    }
+
+    fn get(self) -> usize {
+        let [a, b, c] = self.0;
+        u32::from_le_bytes([a, b, c, 0]) as usize
+    }
+}
+
+// Transient source -> compact index map at two bits per mesh vertex.
+#[derive(Clone, Copy, Default)]
+struct VertexBlock {
+    used: u32,
+    start: u32,
+}
+
+impl VertexBlock {
+    fn index(self, source: u32) -> Index {
+        let bit = 1u32 << (source % 32);
+        debug_assert_ne!(self.used & bit, 0);
+        Index::new(self.start + (self.used & (bit - 1)).count_ones())
+    }
 }
 
 fn cell(p: Vec3) -> (i32, i32) {
@@ -117,22 +157,35 @@ fn rgb(t: &WorldTexture, uv: Vec2) -> Vec3 {
 }
 
 impl FloorProbes {
+    fn retained_bytes(&self) -> usize {
+        self.positions.capacity() * size_of::<Vec3>()
+            + self.faces.capacity() * size_of::<Face>()
+            + self.lighting.capacity() * size_of::<Lighting>()
+            + self.ids.capacity() * size_of::<u32>()
+            + self.offsets.capacity() * size_of::<u32>()
+    }
+
     pub(super) fn build(
         mesh: &WorldMesh,
         textures: &[WorldTexture],
         batches: &[MaterialBatch],
     ) -> Option<Self> {
+        let started = std::time::Instant::now();
         let mut bytes = 0;
         match Self::try_build(mesh, textures, batches, BUDGET, &mut bytes) {
             Ok(out) => {
                 log::info!(
-                    "floor probes: vertices={} faces={} links={} large={} bytes={} limit={}",
+                    "floor probes: vertices={} faces={} links={} large={} bytes={} limit={} source_vertices={} lit_faces={} peak_bytes={} build_ms={:.2}",
                     out.positions.len(),
                     out.faces.len(),
                     out.ids.len(),
                     out.ids.len() - out.offsets[LARGE] as usize,
+                    out.retained_bytes(),
+                    BUDGET,
+                    mesh.vertex_count(),
+                    out.lighting.len(),
                     bytes,
-                    BUDGET
+                    started.elapsed().as_secs_f64() * 1000.
                 );
                 Some(out)
             }
@@ -152,22 +205,24 @@ impl FloorProbes {
         bytes: &mut usize,
     ) -> Result<Self, &'static str> {
         let mut out = Self::default();
-        reserve(&mut out.positions, mesh.vertex_count(), bytes, limit)?;
-        out.positions.extend(
-            mesh.vertices
-                .chunks_exact(WORLD_VERTEX_FLOATS)
-                .map(Vec3::from_slice),
-        );
+        let mut blocks = Vec::new();
+        let block_count = mesh.vertex_count().div_ceil(32);
+        reserve(&mut blocks, block_count, bytes, limit)?;
+        blocks.resize(block_count, VertexBlock::default());
         reserve(&mut out.offsets, LARGE + 2, bytes, limit)?;
         out.offsets.resize(LARGE + 2, 0);
         let mut count = 0usize;
+        let mut lit_count = 0usize;
         for b in batches.iter().filter(|b| b.blend == WorldBlendMode::Opaque) {
             let start = b.index_start as usize;
+            let lit = textures.get(b.lightmap as usize).is_some();
             for tri in mesh.indices[start..start + b.index_count as usize].chunks_exact(3) {
-                if tri.iter().any(|&v| v as usize >= out.positions.len()) {
+                if tri.iter().any(|&v| v as usize >= mesh.vertex_count()) {
                     return Err("invalid vertex index");
                 }
-                let p = [0, 1, 2].map(|i| out.positions[tri[i] as usize]);
+                let p = [0, 1, 2].map(|i| {
+                    Vec3::from_slice(&mesh.vertices[tri[i] as usize * WORLD_VERTEX_FLOATS..])
+                });
                 let normal = (p[1] - p[0]).cross(p[2] - p[0]);
                 if !normal.is_finite() {
                     return Err("invalid triangle");
@@ -176,14 +231,28 @@ impl FloorProbes {
                     continue;
                 }
                 count += 1;
+                lit_count += lit as usize;
                 // Under the budget even the densest single bucket fits u32.
                 if count > limit / size_of::<Face>() {
                     return Err("budget exceeded");
                 }
+                for &v in tri {
+                    blocks[v as usize / 32].used |= 1 << (v % 32);
+                }
                 visit_cells(p, |i| out.offsets[i] += 1);
             }
         }
+        let mut vertex_count = 0u32;
+        for block in &mut blocks {
+            block.start = vertex_count;
+            vertex_count += block.used.count_ones();
+        }
+        if vertex_count > 1 << 24 {
+            return Err("budget exceeded");
+        }
+        reserve(&mut out.positions, vertex_count as usize, bytes, limit)?;
         reserve(&mut out.faces, count, bytes, limit)?;
+        reserve(&mut out.lighting, lit_count, bytes, limit)?;
         // Inclusive ends become starts by filling backwards in the second pass.
         let mut links = 0u32;
         for end in &mut out.offsets {
@@ -192,14 +261,38 @@ impl FloorProbes {
         }
         reserve(&mut out.ids, links as usize, bytes, limit)?;
         out.ids.resize(links as usize, 0);
+        for (i, block) in blocks.iter().enumerate() {
+            let mut used = block.used;
+            while used != 0 {
+                let v = 32 * i + used.trailing_zeros() as usize;
+                out.positions
+                    .push(Vec3::from_slice(&mesh.vertices[v * WORLD_VERTEX_FLOATS..]));
+                used &= used - 1;
+            }
+        }
+        // Assign separate ranges without changing insertion order inside
+        // each bucket. Coplanar ties still go to the first submitted face.
+        out.faces.resize_with(count, || Face {
+            vertices: Default::default(),
+        });
+        let mut unlit = lit_count;
         for b in batches.iter().filter(|b| b.blend == WorldBlendMode::Opaque) {
             let start = b.index_start as usize;
-            let base = &textures[b.texture as usize];
+            let lightmap = textures.get(b.lightmap as usize);
+            let hemi = textures.get(b.hemi as usize);
             // Low-frequency material colour avoids copying texture detail onto actors.
             let mut diffuse = Vec3::ZERO;
-            for i in 0..16 {
-                diffuse += rgb(base, (Vec2::new((i % 4) as f32, (i / 4) as f32) + 0.5) / 4.) / 16.;
+            if lightmap.is_some() {
+                let base = &textures[b.texture as usize];
+                for i in 0..16 {
+                    diffuse +=
+                        rgb(base, (Vec2::new((i % 4) as f32, (i / 4) as f32) + 0.5) / 4.) / 16.;
+                }
             }
+            // Reuse atlas decodes across adjacent triangles in this material.
+            // Cache before slope weighting and quantization: a vertex can be
+            // shared between a horizontal floor and a ramp.
+            let mut cache = [(u32::MAX, Vec3::ZERO, 0u8); 64];
             for tri in mesh.indices[start..start + b.index_count as usize].chunks_exact(3) {
                 let verts =
                     [0, 1, 2].map(|i| &mesh.vertices[tri[i] as usize * WORLD_VERTEX_FLOATS..]);
@@ -208,41 +301,45 @@ impl FloorProbes {
                 if !normal.is_finite() || normal.y.abs() < 1e-8 {
                     continue;
                 }
-                let mut energy = [[0; 3]; 3];
-                let mut sun_mask = [0; 3];
-                let slope = normal.normalize().y.abs();
-                if let Some(lm) = textures.get(b.lightmap as usize) {
+                let source = [tri[0], tri[1], tri[2]];
+                let id = if let Some(lm) = lightmap {
+                    let slope = normal.normalize().y.abs();
                     let k = if b.lightmap_base_uv { 3 } else { 8 };
-                    let uvs = verts.map(|v| {
-                        let uv = Vec2::from_slice(&v[k..]);
-                        if b.lightmap_base_uv {
-                            uv - uv.floor()
-                        } else {
-                            uv
+                    let samples = [0, 1, 2].map(|i| {
+                        let v = source[i];
+                        let slot = &mut cache[v as usize % 64];
+                        if slot.0 != v {
+                            let mut uv = Vec2::from_slice(&verts[i][k..]);
+                            if b.lightmap_base_uv {
+                                uv -= uv.floor();
+                            }
+                            // Never invent sunlight without a visibility page.
+                            let mask = hemi.map_or(0, |t| (rgb(t, uv).y * 255.).round() as u8);
+                            *slot = (v, diffuse * rgb(lm, uv), mask);
                         }
+                        (slot.1, slot.2)
                     });
-                    // Match world_gbuffer.wgsl. Without a visibility page,
-                    // avoid inventing sunlight under an unlit roof.
-                    if let Some(hemi) = textures.get(b.hemi as usize) {
-                        sun_mask = uvs.map(|uv| (rgb(hemi, uv).y * 255.).round() as u8);
-                    }
-                    energy = uvs.map(|uv| {
-                        let e = diffuse * rgb(lm, uv) * slope * 2.;
-                        e.to_array().map(|x| (x * 255.).round() as u8)
+                    let id = out.lighting.len();
+                    out.lighting.push(Lighting {
+                        energy: samples.map(|(e, _)| {
+                            (e * slope * 2.)
+                                .to_array()
+                                .map(|x| (x * 255.).round() as u8)
+                        }),
+                        diffuse: (diffuse * slope)
+                            .to_array()
+                            .map(|x| (x * 255.).round() as u8),
+                        sun_mask: samples.map(|(_, mask)| mask),
                     });
-                }
-                let id = out.faces.len() as u32;
-                out.faces.push(Face {
-                    vertices: [tri[0], tri[1], tri[2]],
-                    energy,
-                    diffuse: (diffuse * slope)
-                        .to_array()
-                        .map(|x| (x * 255.).round() as u8),
-                    sun_mask,
-                });
+                    id
+                } else {
+                    unlit += 1;
+                    unlit - 1
+                };
+                out.faces[id].vertices = source.map(|v| blocks[v as usize / 32].index(v));
                 visit_cells(p, |i| {
                     out.offsets[i] -= 1;
-                    out.ids[out.offsets[i] as usize] = id;
+                    out.ids[out.offsets[i] as usize] = id as u32;
                 });
             }
         }
@@ -251,7 +348,7 @@ impl FloorProbes {
 
     fn sample(&self, pos: Vec3, sunlight: Vec3) -> Vec3 {
         let mut nearest = 1.5;
-        let mut light = Vec3::ZERO;
+        let mut hit = None;
         let bucket_ids =
             |i: usize| &self.ids[self.offsets[i] as usize..self.offsets[i + 1] as usize];
         for &id in bucket_ids(bucket(cell(pos)))
@@ -259,13 +356,9 @@ impl FloorProbes {
             .rev()
             .chain(bucket_ids(LARGE).iter().rev())
         {
-            let Face {
-                vertices,
-                energy,
-                diffuse,
-                sun_mask,
-            } = &self.faces[id as usize];
-            let p = vertices.map(|i| self.positions[i as usize]);
+            let p = self.faces[id as usize]
+                .vertices
+                .map(|i| self.positions[i.get()]);
             let a = (p[1] - p[0]).xz();
             let b = (p[2] - p[0]).xz();
             let d = (pos - p[0]).xz();
@@ -281,14 +374,19 @@ impl FloorProbes {
                 continue;
             }
             nearest = distance;
-            let [r, s, t] = energy.map(|e| Vec3::from_array(e.map(f32::from)) / 255.);
-            let visibility =
-                Vec3::from_array(sun_mask.map(f32::from)).dot(Vec3::new(w, u, v)) * (2. / 255.);
-            let reflected =
-                sunlight * Vec3::from_array(diffuse.map(f32::from)) * (visibility / 255.);
-            light = (r * w + s * u + t * v + reflected) * (1. - distance.max(0.) / 1.5);
+            hit = self.lighting.get(id as usize).map(|light| (light, w, u, v));
         }
-        light
+        let Some((light, w, u, v)) = hit else {
+            return Vec3::ZERO;
+        };
+        let [r, s, t] = light
+            .energy
+            .map(|e| Vec3::from_array(e.map(f32::from)) / 255.);
+        let visibility =
+            Vec3::from_array(light.sun_mask.map(f32::from)).dot(Vec3::new(w, u, v)) * (2. / 255.);
+        let reflected =
+            sunlight * Vec3::from_array(light.diffuse.map(f32::from)) * (visibility / 255.);
+        (r * w + s * u + t * v + reflected) * (1. - nearest.max(0.) / 1.5)
     }
 
     // Skin shaders ignore alpha. Transport RGB8 as an exact negative integer
@@ -308,6 +406,133 @@ impl FloorProbes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floor_probes_compact_sparse_vertices_and_bound_peak_storage() {
+        for id in [0, 0xff, 0x100, 0xffff, 0x10000, 0xffffff] {
+            assert_eq!(Index::new(id).get(), id as usize);
+        }
+        let mut mesh = WorldMesh {
+            vertices: vec![0.; 4097 * WORLD_VERTEX_FLOATS],
+            // Shared vertices across block boundaries, unused holes,
+            // a vertical face and a degenerate triangle.
+            indices: vec![31, 32, 4096, 31, 4096, 0, 1, 2, 3, 5, 5, 5],
+        };
+        for (v, p) in [
+            (31, [-1., 0., -1.]),
+            (32, [1., 0., -1.]),
+            (4096, [1., 0., 1.]),
+            (0, [-1., 0., 1.]),
+            (2, [1., 0., 0.]),
+            (3, [0., 1., 0.]),
+        ] {
+            let i = v * WORLD_VERTEX_FLOATS;
+            mesh.vertices[i..i + 3].copy_from_slice(&p);
+        }
+        let batches = [MaterialBatch {
+            index_count: 12,
+            ..Default::default()
+        }];
+        let textures = [WorldTexture::rgba8(1, 1, vec![255; 4])];
+        let mut peak = 0;
+        let probes = FloorProbes::try_build(&mesh, &textures, &batches, BUDGET, &mut peak).unwrap();
+        assert_eq!(probes.positions.len(), 4);
+        assert_eq!(probes.faces.len(), 2);
+        assert!(probes.lighting.is_empty());
+        assert_eq!(probes.faces[0].vertices.map(Index::get), [1, 2, 3]);
+        assert_eq!(probes.faces[1].vertices.map(Index::get), [1, 3, 0]);
+        assert_eq!(
+            probes.retained_bytes(),
+            4 * (LARGE + 2) + 4 * 12 + 2 * 9 + 8 * 4
+        );
+        assert_eq!(peak, probes.retained_bytes() + 129 * 8);
+        assert!(FloorProbes::try_build(&mesh, &textures, &batches, peak, &mut 0).is_ok());
+        assert!(matches!(
+            FloorProbes::try_build(&mesh, &textures, &batches, peak - 1, &mut 0),
+            Err("budget exceeded")
+        ));
+        mesh.indices[11] = 4097;
+        assert!(matches!(
+            FloorProbes::try_build(&mesh, &textures, &batches, BUDGET, &mut 0),
+            Err("invalid vertex index")
+        ));
+    }
+
+    #[test]
+    fn floor_probes_reuse_samples_without_sharing_slope_or_material() {
+        let mut mesh = WorldMesh::default();
+        for [x, y, z] in [
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 0., 1.],
+            [0., 1., -1.],
+            [-1., 0., 0.],
+        ] {
+            mesh.vertices
+                .extend_from_slice(&[x, y, z, 0., 0., 0., 1., 0., 0., 0.]);
+        }
+        mesh.indices = vec![0, 1, 2, 0, 1, 3, 0, 2, 4];
+        let textures = [
+            WorldTexture::rgba8(1, 1, vec![255; 4]),
+            WorldTexture::rgba8(1, 1, vec![100, 0, 0, 255]),
+            WorldTexture::rgba8(1, 1, vec![0, 0, 100, 255]),
+        ];
+        let batches = [
+            MaterialBatch {
+                index_count: 6,
+                lightmap: 1,
+                ..Default::default()
+            },
+            MaterialBatch {
+                index_start: 6,
+                index_count: 3,
+                lightmap: 2,
+                ..Default::default()
+            },
+        ];
+        let probes = FloorProbes::build(&mesh, &textures, &batches).unwrap();
+        assert_eq!(probes.lighting[0].energy, [[200, 0, 0]; 3]);
+        assert_eq!(probes.lighting[1].energy, [[141, 0, 0]; 3]);
+        assert_eq!(probes.lighting[2].energy, [[0, 0, 200]; 3]);
+        for (pos, expected) in [
+            (Vec3::new(0.25, 0., 0.25), Vec3::X * 200.),
+            (Vec3::new(0.25, 0.25, -0.25), Vec3::X * 141.),
+            (Vec3::new(-0.25, 0., 0.25), Vec3::Z * 200.),
+        ] {
+            assert!((probes.sample(pos, Vec3::ZERO) * 255. - expected).length() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn floor_probes_preserve_coplanar_order_and_large_blockers() {
+        let mut mesh = WorldMesh::default();
+        for (y, extent) in [(0., 1.), (0.25, 100.)] {
+            for (x, z) in [(-extent, -extent), (extent, -extent), (0., extent)] {
+                mesh.vertices
+                    .extend_from_slice(&[x, y, z, 0., 0., 0., 1., 0., 0., 0.]);
+            }
+        }
+        mesh.indices = vec![0, 1, 2, 0, 1, 2, 3, 4, 5];
+        let textures = [WorldTexture::rgba8(1, 1, vec![255; 4])];
+        let slab = MaterialBatch {
+            index_count: 3,
+            ..Default::default()
+        };
+        let floor = MaterialBatch {
+            index_start: 3,
+            lightmap: 0,
+            ..slab
+        };
+        let roof = MaterialBatch {
+            index_start: 6,
+            ..slab
+        };
+        let first = FloorProbes::build(&mesh, &textures, &[slab, floor, roof]).unwrap();
+        assert_eq!(first.sample(Vec3::ZERO, Vec3::ZERO), Vec3::ZERO);
+        let second = FloorProbes::build(&mesh, &textures, &[floor, slab, roof]).unwrap();
+        assert_eq!(second.sample(Vec3::ZERO, Vec3::ZERO), Vec3::ONE);
+        assert_eq!(second.sample(Vec3::Y * 0.25, Vec3::ONE), Vec3::ZERO);
+    }
 
     #[test]
     fn floor_probes_decode_rgb_blocks() {

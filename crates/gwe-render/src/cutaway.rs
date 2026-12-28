@@ -275,11 +275,18 @@ pub(crate) fn update_uniform(
     uploaded: &mut [f32; CUTAWAY_UNIFORM_FLOATS],
     points: &[CutPoint],
     settings: &CutawaySettings,
+    contacts: bool,
 ) -> bool {
     if uploaded[0] == 0.0 && (!settings.enabled || points.is_empty()) {
         return false;
     }
-    let next = pack_cutaway_uniform(points, settings);
+    let mut next = pack_cutaway_uniform(points, settings);
+    // Each point already carries its resolved radius. Reserve zero in
+    // params.y (normally a positive default radius) for physics contacts.
+    // Keep the 544-byte layout and the manual sphere API unchanged.
+    if contacts {
+        next[1] = 0.0;
+    }
     if next == *uploaded || (next[0] == 0.0 && uploaded[0] == 0.0) {
         return false;
     }
@@ -384,21 +391,26 @@ mod tests {
         let mut gpu = [0.0; CUTAWAY_UNIFORM_FLOATS];
         let mut settings = CutawaySettings::default();
         let points = [CutPoint::new(Vec3::ZERO, 1.0)];
-        assert!(!update_uniform(&mut gpu, &points, &settings));
+        assert!(!update_uniform(&mut gpu, &points, &settings, false));
         settings.enabled = true;
-        assert!(update_uniform(&mut gpu, &points, &settings));
+        assert!(update_uniform(&mut gpu, &points, &settings, false));
         assert_eq!(gpu[0], 1.0);
-        assert!(!update_uniform(&mut gpu, &points, &settings));
+        assert!(update_uniform(&mut gpu, &points, &settings, true));
+        assert_eq!(gpu[1], 0.0);
+        assert!(!update_uniform(&mut gpu, &points, &settings, true));
+        assert!(update_uniform(&mut gpu, &points, &settings, false));
+        assert_eq!(gpu[1], settings.radius);
+        assert!(!update_uniform(&mut gpu, &points, &settings, false));
         settings.radius += 0.5;
-        assert!(update_uniform(&mut gpu, &points, &settings));
-        assert!(update_uniform(&mut gpu, &[], &settings));
+        assert!(update_uniform(&mut gpu, &points, &settings, false));
+        assert!(update_uniform(&mut gpu, &[], &settings, false));
         assert_eq!(gpu[0], 0.0);
-        assert!(!update_uniform(&mut gpu, &[], &settings));
-        assert!(update_uniform(&mut gpu, &points, &settings));
+        assert!(!update_uniform(&mut gpu, &[], &settings, false));
+        assert!(update_uniform(&mut gpu, &points, &settings, false));
         settings.enabled = false;
-        assert!(update_uniform(&mut gpu, &points, &settings));
+        assert!(update_uniform(&mut gpu, &points, &settings, false));
         assert_eq!(gpu[0], 0.0);
-        assert!(!update_uniform(&mut gpu, &points, &settings));
+        assert!(!update_uniform(&mut gpu, &points, &settings, false));
     }
 
     #[test]
@@ -791,6 +803,40 @@ mod tests {
                 let center = pixel(&render_bytes(&mut r, &device, 2), CX, CY);
                 assert!(if wall { is_red(center) } else { is_green(center) },
                     "last={last} wall={wall} center={center:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn slab_contacts_preserve_adjoining_walls_and_manual_spheres_stay_unrestricted() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        for deferred in [false, true] {
+            let mut r = test_renderer(&device, deferred);
+            let (mut mesh, textures, batches, cut) = cutaway_test_world();
+            r.set_cutaway_settings(CutawaySettings { max_points: 32, ..settings_hide(1.5) });
+            // A ceiling ends at the red wall. Only a separate wall contact
+            // may reveal the green marker. Mix classes across the high bits.
+            let mut hits = [CutPoint::new(Vec3::splat(500.0), 1.5); 32];
+            hits[0] = cut;
+            hits[31].wall = true;
+            let center = |r: &mut crate::Renderer| pixel(&render_bytes(r, &device, 2), CX, CY);
+            r.set_cutaway_contacts(&hits);
+            assert!(is_red(center(&mut r)));
+            hits[31] = cut.with_wall(true);
+            r.set_cutaway_contacts(&hits);
+            assert!(is_green(center(&mut r)));
+            r.set_cutaway_contacts(&[cut]);
+            assert!(is_red(center(&mut r)));
+            r.set_cutaway_points(&[cut]);
+            assert!(is_green(center(&mut r)));
+            r.set_cutaway_contacts(&[cut]);
+            for normal in [Vec3::Y, -Vec3::Y, Vec3::new(0.6, 0.8, 0.0)] {
+                for vertex in mesh.vertices.chunks_exact_mut(10).skip(4) {
+                    vertex[5..8].copy_from_slice(&normal.to_array());
+                }
+                r.set_world_batches(&mesh, &textures, &batches).unwrap();
+                assert!(is_green(center(&mut r)), "deferred={deferred}, normal={normal:?}");
             }
         }
     }

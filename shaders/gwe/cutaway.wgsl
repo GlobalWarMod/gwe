@@ -10,7 +10,7 @@
 // `CutawayUniform` layout (544 bytes, vec4 aligned, packed by
 // `gwe_render::cutaway::CutawayUniform`):
 //   params.x = active cut point count (0 = disabled: no discard at all)
-//   params.y = default radius in metres (informational; points carry w)
+//   params.y = default radius for manual spheres, zero for classified contacts
 //   params.z = mode: 0 = dither (screen-door), 1 = hide (discard in radius)
 //   params.w = dither alpha (0..1, share of discarded pixels inside a cut)
 //   height.x = maximum ray height in metres (app scheduler; reserved here)
@@ -55,11 +55,17 @@ fn cutaway_fade(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
     let walls = u32(cutaway.height.y) | (u32(cutaway.height.z) << 16u);
     let normal_sq = dot(normal, normal);
     let floor_or_ceiling = normal.y * normal.y >= 0.36 * normal_sq;
+    // A wall cut must not remove a floor. A slab cut at a corner must
+    // not open a neighbouring wall either. Keep unclassified tool spheres.
+    let contacts = cutaway.params.y == 0.0;
+    let steep_mask = select(0xffffffffu, walls, contacts);
+    let eligible = select(steep_mask, ~walls, floor_or_ceiling);
     let plane_limit_sq = cutaway.height.w * normal_sq;
     var fade: f32 = 0.0;
     // Every wall ellipsoid fits in its sphere. Test four bounds at once
     // before applying shape and falloff. The 32 slots have zero-radius padding.
     for (var base: i32 = 0; base < n; base += 4) {
+        if (((eligible >> u32(base)) & 15u) == 0u) { continue; }
         let hits = vec4<bool>(
             cutaway_in_sphere(world_pos, cutaway.points[base]),
             cutaway_in_sphere(world_pos, cutaway.points[base + 1]),
@@ -67,7 +73,7 @@ fn cutaway_fade(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
             cutaway_in_sphere(world_pos, cutaway.points[base + 3]));
         if (!any(hits)) { continue; }
         for (var i = base; i < min(base + 4, n); i += 1) {
-            if (!hits[i - base]) { continue; }
+            if (!hits[i - base] || (eligible & (1u << u32(i))) == 0u) { continue; }
             let p = cutaway.points[i];
             let r = max(p.w, 1e-4);
             var delta = world_pos - p.xyz;
@@ -77,7 +83,6 @@ fn cutaway_fade(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
             let offset = dot(delta, normal);
             if (offset * offset > plane_limit_sq) { continue; }
             if ((walls & (1u << u32(i))) != 0u) {
-                if (floor_or_ceiling) { continue; }
                 delta = delta * vec3<f32>(2.0, 1.0, 2.0);
             }
             let d = length(delta);

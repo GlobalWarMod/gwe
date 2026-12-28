@@ -1435,7 +1435,7 @@ impl CutawayApp {
             renderer.set_cutaway_settings(effective);
         }
         if plan.points {
-            renderer.set_cutaway_points(&self.points);
+            renderer.set_cutaway_contacts(&self.points);
         }
         self.uploaded.record(plan, effective, &self.points);
         self.stats.uploads += u64::from(plan.settings) + u64::from(plan.points);

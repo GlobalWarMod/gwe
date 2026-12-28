@@ -347,7 +347,7 @@ struct Config {
     /// input and pace the headless loop at 60 Hz (automated host+client runs/tests, wave 22B).
     net_auto_move: bool,
     charged_jump: bool,
-    camera_motion: bool,
+    camera_motion: Option<camera_motion::Strength>,
     /// `--net-script <spec>`: client-side scripted intents sent once connected (wave 22C),
     /// e.g. `wait:500,fire:nearest,wait:500,reload,pickup:nearest`.
     net_script: Option<String>,
@@ -529,7 +529,7 @@ impl Default for Config {
             net_name: net_app::DEFAULT_NAME.to_string(),
             net_auto_move: false,
             charged_jump: false,
-            camera_motion: false,
+            camera_motion: None,
             net_script: None,
             net_demo_item: false,
             save: None,
@@ -576,7 +576,11 @@ fn print_help() {
     println!("  --connect <ip:port>  join a host session, e.g. 127.0.0.1:27015 (mutually exclusive with --host)");
     println!("  --port N             UDP port of --host (alias of net_port, 1..65535, default 27015)");
     println!("  --max-clients N      client slots of --host (alias of net_max_clients, 1..64, default 8)");
-    println!("  --camera-motion      enable gait, strafe roll and landing motion outside ADS");
+    println!("  --camera-motion      enable full camera motion outside ADS (off by default)");
+    println!("  --camera-minimal     enable 25% bob and landing, no roll (takes priority over --camera-motion)");
+    println!("  --camera-bob N       step motion, 0..1 (overrides either enabled profile in any order)");
+    println!("  --camera-roll N      gait and strafe roll, 0..1 (same override rules)");
+    println!("  --camera-landing N   landing motion, 0..1 (same override rules)");
     println!("  --charged-jump       offline: release to jump, hold 10 ticks for full height");
     println!("  --net-auto-move      automate host+client runs: synthetic walk/jump input, 60 Hz headless pacing");
     println!("  --net-script <spec>  client scripted intents once connected: wait:<ms>, fire[:id|nearest], reload, interact[:id|nearest][:none|dialog|trade|use], use[:id|nearest], pickup[:id|nearest]");
@@ -979,6 +983,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
 ) -> Result<Config, String> {
     let mut cfg = Config::default();
     let mut profile_given = false;
+    let mut camera_bob = None;
+    let mut camera_roll = None;
+    let mut camera_landing = None;
     let mut stress_cameras = None;
     let normalized = normalize_args(args.collect());
     let mut args = normalized.into_iter();
@@ -1785,7 +1792,18 @@ fn parse_args_from<I: Iterator<Item = String>>(
             // cvars (`cvars_app::cli_cvars_from_args`); `--name` is CLI-only.
             "--host" => cfg.net_host = true,
             "--charged-jump" => cfg.charged_jump = true,
-            "--camera-motion" => cfg.camera_motion = true,
+            "--camera-motion" => {
+                cfg.camera_motion.get_or_insert(camera_motion::Strength::FULL);
+            }
+            "--camera-minimal" => cfg.camera_motion = Some(camera_motion::Strength::MINIMAL),
+            "--camera-bob" | "--camera-roll" | "--camera-landing" => {
+                let value = Some(parse_flag_float(&arg, &next(&arg)?, 0.0, 1.0)?);
+                match arg.as_str() {
+                    "--camera-bob" => camera_bob = value,
+                    "--camera-roll" => camera_roll = value,
+                    _ => camera_landing = value,
+                }
+            }
             "--net-auto-move" => cfg.net_auto_move = true,
             "--net-script" => {
                 let value = next("--net-script")?;
@@ -1874,6 +1892,17 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+    // Explicit amplitudes always override the profile, even if they came first.
+    if let Some(strength) = &mut cfg.camera_motion {
+        strength.bob = camera_bob.unwrap_or(strength.bob);
+        strength.roll = camera_roll.unwrap_or(strength.roll);
+        strength.landing = camera_landing.unwrap_or(strength.landing);
+        if *strength == camera_motion::Strength::default() {
+            cfg.camera_motion = None;
+        }
+    } else if camera_bob.is_some() || camera_roll.is_some() || camera_landing.is_some() {
+        return Err("camera amplitudes require --camera-motion or --camera-minimal".into());
     }
     // `GWE_PROFILE` is the default source of the mode; `--profile` wins.
     if !profile_given {
@@ -3941,9 +3970,9 @@ fn run_headless(
             let materials = player.as_ref().map_or([None; 2], player::PlayerSystem::step_materials);
             audio.frame(false, player.as_ref().map(audio_app::player_state), gait, materials, None);
         }
-        if cfg.camera_motion && cfg.camera.is_none() {
+        if let Some(strength) = cfg.camera_motion.filter(|_| cfg.camera.is_none()) {
             let sample = player.as_ref().map(|p| (audio_app::player_state(p), p.controller.gait_cycles_at(p.alpha())));
-            motion.apply(renderer.views_mut(), sample, 0, fixed_dt, cfg.viewmodel_aim);
+            motion.apply(renderer.views_mut(), sample, 0, fixed_dt, cfg.viewmodel_aim, strength);
         }
         apply_camera_override(renderer.views_mut(), cfg.camera);
         if let Some(vm) = viewmodel.as_mut() {
@@ -3951,8 +3980,13 @@ fn run_headless(
                 rt.apply(&cvars, &mut renderer, details.as_mut(), cfg);
                 rt.scopes_3d
             });
+            let world = laser_world(sim.as_ref(), player.as_ref());
+            vm.prepare_aim(
+                renderer.views(), false, fixed_dt,
+                viewmodel_app::near_wall::Source::Local(world.as_ref().map(|world| world.world)),
+            );
             let optic_visible = vm.prepare_optic(
-                &mut renderer, pip, player.is_some(), false,
+                &mut renderer, pip, player.is_some(),
                 weapon.as_ref().map(weapon_app::WeaponApp::visual_frame),
             );
             if let Some(hud) = ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
@@ -4102,12 +4136,7 @@ fn run_headless(
         let equip_zone = gwe_profiler::zone!("frame/equipment");
         if let Some(vm) = viewmodel.as_mut() {
             let world = laser_world(sim.as_ref(), player.as_ref());
-            vm.update(
-                &mut renderer,
-                false,
-                fixed_dt,
-                viewmodel_app::near_wall::Source::Local(world.as_ref().map(|world| world.world)),
-            );
+            vm.update(&mut renderer, fixed_dt);
             if vm.laser_enabled() {
                 vm.update_laser(&mut renderer, world);
             }
@@ -6782,7 +6811,7 @@ fn run_windowed(
                                 None => animate_default_views(st.renderer.views_mut(), t),
                             }
                         }
-                        if cfg.camera_motion && st.camera_override.is_none() {
+                        if let Some(strength) = cfg.camera_motion.filter(|_| st.camera_override.is_none()) {
                             let sample = st.player.as_ref()
                                 .map(|p| (audio_app::player_state(p), p.controller.gait_cycles_at(p.alpha())))
                                 .or_else(|| {
@@ -6792,17 +6821,28 @@ fn run_windowed(
                             let ads = cfg.viewmodel_aim || st.input.held(ActionId::Aim)
                                 || st.viewmodel.as_ref().is_some_and(|vm| vm.aim_active());
                             st.motion.apply(st.renderer.views_mut(), sample, st.world_views.epoch(),
-                                if paused { 0. } else { dt }, ads);
+                                if paused { 0. } else { dt }, ads, strength);
                         }
                         apply_camera_override(st.renderer.views_mut(), st.camera_override);
                     }
                     if let Some(vm) = st.viewmodel.as_mut() {
                         let player_view = st.player.is_some()
                             || st.owner.as_ref().is_some_and(|o| o.look.is_some());
+                        let aiming = !paused && !controls_blocked && st.input.held(ActionId::Aim);
+                        let world = laser_world(st.sim.as_ref(), st.player.as_ref());
+                        let wall_source = if st.threaded {
+                            viewmodel_app::near_wall::Source::Worker(
+                                st.owner.as_ref().and_then(|owner| owner.frame.wall),
+                            )
+                        } else {
+                            viewmodel_app::near_wall::Source::Local(world.as_ref().map(|world| world.world))
+                        };
+                        owner_input.wall_ray = vm.prepare_aim(
+                            st.renderer.views(), aiming, if paused { 0.0 } else { dt }, wall_source,
+                        );
                         let optic_visible = vm.prepare_optic(
                             &mut st.renderer, st.runtime.scopes_3d,
                             player_view && st.free_cam.is_none() && !paused && !controls_blocked,
-                            st.input.held(ActionId::Aim),
                             st.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame)
                                 .or_else(|| st.owner.as_ref().and_then(|o| o.frame.weapon_visual)),
                         );
@@ -7030,18 +7070,8 @@ fn run_windowed(
                     // camera through the `dot` bone + additive glow at the hit;
                     // without the flag `laser_enabled()` is false (zero work).
                     if let Some(vm) = st.viewmodel.as_mut() {
-                        // Plan 75 M3: no aim behind an open host panel.
-                        let aiming = !paused && !controls_blocked && st.input.held(ActionId::Aim);
+                        vm.update(&mut st.renderer, if paused { 0.0 } else { dt });
                         let world = laser_world(st.sim.as_ref(), st.player.as_ref());
-                        let wall_source = if st.threaded {
-                            viewmodel_app::near_wall::Source::Worker(
-                                st.owner.as_ref().and_then(|owner| owner.frame.wall),
-                            )
-                        } else {
-                            viewmodel_app::near_wall::Source::Local(world.as_ref().map(|world| world.world))
-                        };
-                        owner_input.wall_ray =
-                            vm.update(&mut st.renderer, aiming, if paused { 0.0 } else { dt }, wall_source);
                         if vm.laser_enabled() {
                             if st.threaded {
                                 owner_input.ray = vm.laser_ray(&mut st.renderer);
@@ -9163,6 +9193,31 @@ mod tests {
 
     fn parse_env(args: &[&str], env: Option<&str>) -> Result<Config, String> {
         parse_args_from(args.iter().map(|s| s.to_string()), env.map(str::to_string))
+    }
+
+    #[test]
+    fn camera_profiles_are_opt_in_and_explicit_strengths_win_in_any_order() {
+        use camera_motion::Strength;
+        let motion = |args: &[&str]| parse(args).unwrap().camera_motion;
+        assert_eq!(motion(&[]), None);
+        assert_eq!(motion(&["--camera-motion"]), Some(Strength::FULL));
+        assert_eq!(motion(&["--camera-minimal"]), Some(Strength::MINIMAL));
+        let tuned = Some(Strength { bob: 0.5, roll: 0., landing: 0.25 });
+        assert_eq!(motion(&["--camera-bob", "0.5", "--camera-minimal", "--camera-motion"]), tuned);
+        assert_eq!(motion(&["--camera-motion", "--camera-minimal", "--camera-bob", "0.5"]), tuned);
+        assert_eq!(motion(&[
+            "--camera-minimal", "--camera-bob", "1", "--camera-roll", "1", "--camera-landing", "1",
+        ]), Some(Strength::FULL));
+        assert_eq!(motion(&[
+            "--camera-motion", "--camera-bob", "0", "--camera-roll", "0", "--camera-landing", "0",
+        ]), None);
+        for flag in ["--camera-bob", "--camera-roll", "--camera-landing"] {
+            assert!(parse(&[flag, "0.5"]).is_err());
+            assert!(parse(&["--camera-motion", flag]).is_err());
+            for bad in ["-0.01", "1.01", "NaN", "inf", "bad"] {
+                assert!(parse(&["--camera-motion", flag, bad]).is_err());
+            }
+        }
     }
 
     #[test]

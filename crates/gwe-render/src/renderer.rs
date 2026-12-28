@@ -1441,6 +1441,7 @@ pub struct Renderer {
     /// buffer bound as group 1 binding 8 of every world material.
     cutaway: CutawaySettings,
     cutaway_points: Vec<CutPoint>,
+    cutaway_contacts: bool,
     cutaway_uniform: Buffer,
     cutaway_uploaded: [f32; crate::cutaway::CUTAWAY_UNIFORM_FLOATS],
     environment: Environment,
@@ -4525,6 +4526,7 @@ impl Renderer {
             env_buffer,
             cutaway: CutawaySettings::default(),
             cutaway_points: Vec::new(),
+            cutaway_contacts: false,
             cutaway_uniform,
             cutaway_uploaded: [0.0; crate::cutaway::CUTAWAY_UNIFORM_FLOATS],
             environment: Environment::default(),
@@ -6559,6 +6561,7 @@ impl Renderer {
     /// [`crate::cutaway::CUTAWAY_MAX_POINTS`] points are kept (the effective
     /// count is further capped by `CutawaySettings::max_points`).
     pub fn set_cutaway_points(&mut self, points: &[CutPoint]) {
+        self.cutaway_contacts = false;
         self.cutaway_points.clear();
         for p in points {
             if self.cutaway_points.len() >= crate::cutaway::CUTAWAY_MAX_POINTS {
@@ -6568,6 +6571,13 @@ impl Renderer {
                 self.cutaway_points.push(*p);
             }
         }
+    }
+
+    /// The app classifies every world hit using the collision normal.
+    /// Unlike manual spheres, non-wall contacts may only cut slabs.
+    pub fn set_cutaway_contacts(&mut self, points: &[CutPoint]) {
+        self.set_cutaway_points(points);
+        self.cutaway_contacts = true;
     }
 
     /// Cut spheres currently stored for upload.
@@ -7751,8 +7761,8 @@ impl Renderer {
         self.bullet_fx.push_impact(impact)
     }
 
-    /// Advances the bullet FX ages by `dt` seconds and expires the finished
-    /// items (`age >= life`). Non-finite / non-positive `dt` is ignored. Call
+    /// Advances the bullet FX ages by `dt` seconds, including the smoke
+    /// after a flash. Non-finite / non-positive `dt` is ignored. Call
     /// once per frame with the simulation step before [`Renderer::frame`].
     pub fn advance_bullet_fx(&mut self, dt: f32) {
         self.bullet_fx.advance(dt);
@@ -8040,6 +8050,7 @@ impl Renderer {
             &mut self.cutaway_uploaded,
             &self.cutaway_points,
             &self.cutaway,
+            self.cutaway_contacts,
         ) {
             return;
         }
@@ -16115,10 +16126,15 @@ pub(crate) mod tests {
         assert!(flash_px > 20, "muzzle flash must be visible ({flash_px} px)");
         r.advance_bullet_fx(0.1);
         assert_eq!(r.bullet_fx_counts(), (0, 0, 0));
+        let smoke_img = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(r.bullet_fx_quads(), 1);
+        assert_eq!(r.bullet_fx_gpu.dust_quads[0], 1);
+        assert!(changed_pixels(&base, &smoke_img) > 0, "muzzle smoke must be visible");
+        r.advance_bullet_fx(0.2);
         assert_eq!(
             render_scene_bytes(&mut r, &device, 2),
             base,
-            "expired muzzle flash restores the baseline"
+            "expired muzzle smoke restores the baseline"
         );
         // Impact dust puff.
         let mut d = ImpactFx::new([2.6, 2.2, 0.3], [-1.0, 0.0, 0.0], [0.9, 0.8, 0.65]);
@@ -16163,6 +16179,12 @@ pub(crate) mod tests {
         assert!(r.push_bullet_impact(dust));
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base, "pillar hides dust");
         assert_eq!(r.count_view_draw_calls(0), draws + 1);
+        r.clear_bullet_fx();
+
+        assert!(r.push_muzzle_flash(MuzzleFlash::new(dust.pos, [1.0, 0.0, 0.0])));
+        r.advance_bullet_fx(0.10);
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base, "pillar hides muzzle smoke");
+        assert_eq!(r.bullet_fx_gpu.dust_quads[0], 1);
         r.clear_bullet_fx();
 
         // A black puff can only darken a bright flash through alpha blending.
@@ -16614,7 +16636,7 @@ pub(crate) mod tests {
             x1 <= 28 && y1 <= 28,
             "corner FX must stay inside the inset-free corner ({x0},{y0})..({x1},{y1})"
         );
-        r.advance_bullet_fx(0.2);
+        r.advance_bullet_fx(0.4); // includes the smoke phase
         assert_eq!(r.bullet_fx_counts(), (0, 0, 0));
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
     }
