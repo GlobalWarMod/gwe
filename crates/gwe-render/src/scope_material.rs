@@ -13,6 +13,7 @@ struct Surface {
 pub(super) struct Materials {
     forward: Surface,
     rear: Surface,
+    static_glass: BindGroup,
     uniform: Buffer,
     local: Mat4,
     pub(super) texture_bytes: u64,
@@ -72,7 +73,7 @@ impl Renderer {
                      id: ViewId,
                      albedo: &WorldTexture,
                      (vertices, indices): (&[[f32; 5]], &[u32])|
-         -> Result<Surface, RhiError> {
+         -> Result<(Surface, Option<BindGroup>), RhiError> {
             if vertices.is_empty()
                 || indices.is_empty()
                 || indices.len() % 3 != 0
@@ -138,32 +139,40 @@ impl Renderer {
                     depth_compare: CompareFunction::LessEqual,
                 }),
             })?;
-            let group = device.create_bind_group(&BindGroupDesc {
-                label: file.into(),
-                layout: layout.clone(),
-                entries: vec![
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::UniformBuffer {
-                            buffer: uniform.clone(),
-                            offset: 0,
-                            size: 64,
+            let bind = |input: &TextureResource| {
+                device.create_bind_group(&BindGroupDesc {
+                    label: file.into(),
+                    layout: layout.clone(),
+                    entries: vec![
+                        BindGroupEntry {
+                            binding: 0,
+                            resource: BindingResource::UniformBuffer {
+                                buffer: uniform.clone(),
+                                offset: 0,
+                                size: 64,
+                            },
                         },
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::Texture(target.clone()),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: BindingResource::Sampler(self.sampler.clone()),
-                    },
-                    BindGroupEntry {
-                        binding: 3,
-                        resource: BindingResource::Texture(texture.clone()),
-                    },
-                ],
-            })?;
+                        BindGroupEntry {
+                            binding: 1,
+                            resource: BindingResource::Texture(input.clone()),
+                        },
+                        BindGroupEntry {
+                            binding: 2,
+                            resource: BindingResource::Sampler(self.sampler.clone()),
+                        },
+                        BindGroupEntry {
+                            binding: 3,
+                            resource: BindingResource::Texture(texture.clone()),
+                        },
+                    ],
+                })
+            };
+            let group = bind(target)?;
+            // No camera read or stale reflection in the 2D hip pose. Use
+            // the authored glass in both shader inputs with the same UVs.
+            let static_glass = (id == ViewId::REAR_VIEW)
+                .then(|| bind(&texture))
+                .transpose()?;
             let upload = |usage: BufferUsage, bytes: &[u8]| -> Result<Buffer, RhiError> {
                 let b = device.create_buffer(&BufferDesc::new(
                     file,
@@ -173,24 +182,29 @@ impl Renderer {
                 device.write_buffer(&b, 0, bytes);
                 Ok(b)
             };
-            Ok(Surface {
-                pipeline,
-                group,
-                vertices: upload(BufferUsage::VERTEX, bytemuck::cast_slice(vertices))?,
-                indices: upload(BufferUsage::INDEX, bytemuck::cast_slice(indices))?,
-                count: indices.len() as u32,
-            })
+            Ok((
+                Surface {
+                    pipeline,
+                    group,
+                    vertices: upload(BufferUsage::VERTEX, bytemuck::cast_slice(vertices))?,
+                    indices: upload(BufferUsage::INDEX, bytemuck::cast_slice(indices))?,
+                    count: indices.len() as u32,
+                },
+                static_glass,
+            ))
         };
-        let forward = build(
+        let (forward, _) = build(
             "models_lense_scope.wgsl",
             ViewId::SCOPE_LENS,
             reticle,
             scope,
         )?;
-        let rear = build("models_scope_glass.wgsl", ViewId::REAR_VIEW, coating, glass)?;
+        let (rear, static_glass) =
+            build("models_scope_glass.wgsl", ViewId::REAR_VIEW, coating, glass)?;
         self.scope_materials = Some(Materials {
             forward,
             rear,
+            static_glass: static_glass.expect("rear material"),
             uniform,
             local,
             visible: false,
@@ -237,18 +251,18 @@ impl Renderer {
             || old.near != now.near
     }
 
-    fn active_lens(&self) -> Option<&Surface> {
+    fn active_lens(&self) -> Option<(&Surface, &BindGroup)> {
         let mask = self.optic_views?;
         let m = self.scope_materials.as_ref()?;
         if !m.visible || self.optic_visible {
             return None;
         }
         if mask[1] {
-            Some(&m.forward)
+            Some((&m.forward, &m.forward.group))
         } else if mask[2] {
-            Some(&m.rear)
+            Some((&m.rear, &m.rear.group))
         } else {
-            None
+            Some((&m.rear, &m.static_glass))
         }
     }
 
@@ -260,13 +274,13 @@ impl Renderer {
         if index != PRIMARY_VIEW_INDEX {
             return;
         }
-        let Some(lens) = self.active_lens() else {
+        let Some((lens, group)) = self.active_lens() else {
             return;
         };
         pe.set_pipeline(&lens.pipeline);
         pe.set_vertex_buffer(0, &lens.vertices, 0);
         pe.set_index_buffer(&lens.indices, IndexFormat::Uint32, 0);
-        pe.set_bind_group(0, &lens.group, &[]);
+        pe.set_bind_group(0, group, &[]);
         pe.draw_indexed(0..lens.count, 0, 0..1);
     }
 }

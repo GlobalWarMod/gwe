@@ -60,6 +60,8 @@ pub enum ChangeKind {
     WaterMode,
     /// Frozen clock (`r_fixed_time`).
     FixedTime,
+    /// Choose between the two preloaded sight materials.
+    Scopes3d,
     /// Far plane override (`r_view_far`).
     ViewFar,
     /// Detail objects (`r_detail*`).
@@ -102,6 +104,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_water_ssr",
     "r_water_mode",
     "r_fixed_time",
+    "g_3d_scopes",
     "r_view_far",
     "r_detail_radius",
     "r_detail_scale",
@@ -205,6 +208,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         "r_water" | "r_water_ssr" => ChangeKind::Water,
         "r_water_mode" => ChangeKind::WaterMode,
         "r_fixed_time" => ChangeKind::FixedTime,
+        "g_3d_scopes" => ChangeKind::Scopes3d,
         "r_view_far" => ChangeKind::ViewFar,
         "r_detail_radius" | "r_detail_scale" | "r_details" | "r_detail_density"
         | "r_detail_height" => ChangeKind::Details,
@@ -229,6 +233,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
 #[derive(Clone, Debug)]
 struct CvarValues {
     fixed_time: Option<f32>,
+    scopes_3d: bool,
     view_far: Option<f32>,
     autosave_secs: f32,
     exposure: f32,
@@ -269,6 +274,7 @@ impl CvarValues {
         let b = |name: &str, default: bool| reg.get_bool(name).unwrap_or(default);
         Self {
             fixed_time: cvars_app::fixed_time_from_cvars(reg),
+            scopes_3d: reg.get_bool("g_3d_scopes").unwrap_or(true),
             view_far: cvars_app::view_far_from_cvars(reg),
             autosave_secs: cvars_app::autosave_secs_from_cvars(reg),
             exposure: f("r_exposure", 1.0),
@@ -342,6 +348,8 @@ pub struct RuntimeCvars {
     warned: HashSet<String>,
     /// Frozen animation clock (`r_fixed_time`; `None` = off).
     pub fixed_time: Option<f32>,
+    /// Live selection. Only a compatible weapon reserves the two views.
+    pub scopes_3d: bool,
     /// Far plane override for every view (`r_view_far`; `None` = camera own).
     pub view_far: Option<f32>,
     /// Autosave interval in seconds (`save_autosave`; `0` = off).
@@ -382,6 +390,7 @@ impl RuntimeCvars {
             seen,
             warned: HashSet::new(),
             fixed_time: values.fixed_time,
+            scopes_3d: values.scopes_3d,
             view_far: values.view_far,
             autosave_secs: values.autosave_secs,
             weather_opts: values.weather_opts,
@@ -476,7 +485,7 @@ impl RuntimeCvars {
                 ChangeKind::WaterMode => water_mode = true,
                 ChangeKind::Details => detail_live = true,
                 ChangeKind::Profile => profile = true,
-                ChangeKind::FixedTime | ChangeKind::ViewFar => {}
+                ChangeKind::FixedTime | ChangeKind::ViewFar | ChangeKind::Scopes3d => {}
                 ChangeKind::Console => {}
                 ChangeKind::Restart => {
                     if self.warned.insert(name.clone()) {
@@ -488,6 +497,7 @@ impl RuntimeCvars {
         }
         // App-level values of this change set.
         self.fixed_time = values.fixed_time;
+        self.scopes_3d = values.scopes_3d;
         self.view_far = values.view_far;
         self.autosave_secs = values.autosave_secs;
         if weather || weather_visual || weather_dynamic {
@@ -677,6 +687,7 @@ mod tests {
         assert_eq!(classify_change("r_water_ssr"), ChangeKind::Water);
         assert_eq!(classify_change("r_water_mode"), ChangeKind::WaterMode);
         assert_eq!(classify_change("r_fixed_time"), ChangeKind::FixedTime);
+        assert_eq!(classify_change("g_3d_scopes"), ChangeKind::Scopes3d);
         assert_eq!(classify_change("r_view_far"), ChangeKind::ViewFar);
         assert_eq!(classify_change("r_detail_scale"), ChangeKind::Details);
         assert_eq!(classify_change("r_portal_cull"), ChangeKind::Ignored);
@@ -873,13 +884,16 @@ mod tests {
             assert!(!rt.apply(&registry, &mut renderer, None, &cfg));
         }
         assert_eq!((rt.builds, rt.applies, rt.checks), (0, 0, 100));
+        assert!(rt.scopes_3d);
 
         {
             let mut reg = cvars_app::lock(&registry);
             reg.set("r_exposure", "0.5").unwrap();
+            reg.set("g_3d_scopes", "0").unwrap();
         }
         assert!(rt.apply(&registry, &mut renderer, None, &cfg));
         assert_eq!(renderer.tonemap().exposure, 0.5);
+        assert!(!rt.scopes_3d);
         assert_eq!((rt.builds, rt.applies), (1, 1));
         for _ in 0..10 {
             assert!(!rt.apply(&registry, &mut renderer, None, &cfg));
@@ -891,13 +905,15 @@ mod tests {
             reg.set("r_fixed_time", "12.5").unwrap();
             reg.set("r_shadows", "1").unwrap();
             reg.set("r_shadow_distance", "30").unwrap();
+            reg.toggle("g_3d_scopes").unwrap();
         }
         assert!(rt.apply(&registry, &mut renderer, None, &cfg));
         assert_eq!(rt.fixed_time, Some(12.5));
+        assert!(rt.scopes_3d);
         assert_eq!(renderer.shadows().max_distance, 30.0);
         assert!(!rt.apply(&registry, &mut renderer, None, &cfg));
         assert_eq!((rt.builds, rt.applies), (2, 2));
-        assert_eq!(rt.applied_changes, 1 + 3);
+        assert_eq!(rt.applied_changes, 2 + 4);
 
         // Plan 68 §7 W1: the water mode cvar goes through the atomic mode
         // switch; the log/status report the effective mode, and the repeated
