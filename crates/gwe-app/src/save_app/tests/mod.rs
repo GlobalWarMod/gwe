@@ -62,7 +62,7 @@ impl Drop for TempSaves {
 }
 
 /// Minimal synthetic level root (the identity only hashes the four files).
-fn fake_level_root(tag: &str) -> PathBuf {
+pub(crate) fn fake_level_root(tag: &str) -> PathBuf {
     let root = temp_root(tag);
     let level_dir = root.join("gamedata").join("levels").join("testlevel");
     std::fs::create_dir_all(&level_dir).unwrap();

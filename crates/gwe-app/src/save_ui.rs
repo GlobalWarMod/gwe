@@ -28,6 +28,7 @@
 
 use gwe_core::SharedCVars;
 use gwe_platform::Key;
+#[cfg(test)]
 use gwe_save::SaveKind;
 use gwe_ui::{UiEvent, UiKey};
 
@@ -259,17 +260,17 @@ impl QuickActionHost for WindowQuickHost<'_, '_> {
 ///
 /// The frame only captures and encodes the state; the disk write happens on
 /// the IO thread and its result is reported by [`poll_save_events`] on a later
-/// frame. A full write queue waits at most `MANDATORY_QUEUE_WAIT_MS` (250 ms)
-/// and then fails with a readable error instead of stalling the frame.
+/// frame. Queue admission never waits on the interactive path.
 fn submit_mandatory_save(
     st: &mut WindowedState,
     store: &mut SaveStore,
     cvars: &SharedCVars,
     slot: &str,
     origin: &str,
+    create_only: bool,
 ) -> Result<save_app::SaveJob, String> {
     let inputs = save_inputs(st, cvars);
-    match save_app::submit_save(store, slot, &inputs, SaveKind::Mandatory) {
+    match save_app::submit_interactive_save(store, slot, &inputs, create_only) {
         Ok(job) => {
             let line = format!(
                 "{origin}: slot '{}' queued ({} B, {:.2} ms build, {:.2} ms encode, {:.2} ms submit, tick {}, level '{}') — writing in background",
@@ -301,9 +302,10 @@ fn submit_mandatory_save(
 /// prints the same line to the console and moves the menu from
 /// `Saving slot '...'...` to `Saved slot '...' (N B)` or
 /// `Save failed: <error>`. Called every frame from [`poll_autosave`].
-pub(crate) fn poll_save_events(st: &mut WindowedState, store: &SaveStore) {
+pub(crate) fn poll_save_events(st: &mut WindowedState, store: &mut SaveStore) {
     let events = store.take_save_events();
-    if events.is_empty() {
+    let deletes = store.take_delete_results();
+    if events.is_empty() && deletes.is_empty() {
         return;
     }
     let menu_open = menu_is_open(st);
@@ -315,7 +317,19 @@ pub(crate) fn poll_save_events(st: &mut WindowedState, store: &SaveStore) {
         } else {
             eprintln!("{line}");
         }
-        last_status = Some(event.menu_status());
+        if store.is_current_job(event.id) {
+            last_status = Some(event.menu_status());
+        }
+    }
+    for (slot, receipt) in deletes {
+        let status = match receipt.result().expect("drained a settled delete") {
+            Ok(()) => format!("Deleted slot '{slot}'"),
+            Err(e) => format!("Delete failed: {e}"),
+        };
+        log::info!("save-menu: job {}: {status}", receipt.id);
+        if store.is_current_job(receipt.id) {
+            last_status = Some(status);
+        }
     }
     if menu_open {
         // A finished write changes the slot list (new slot / new metadata).
@@ -331,9 +345,10 @@ pub(crate) fn apply_menu_action(
     store: &mut SaveStore,
     cvars: &SharedCVars,
 ) {
+    let create_only = matches!(&action, SaveMenuAction::Create(_));
     let status = match action {
-        SaveMenuAction::Save(slot) => {
-            match submit_mandatory_save(st, store, cvars, &slot, "save-menu") {
+        SaveMenuAction::Create(slot) | SaveMenuAction::Save(slot) => {
+            match submit_mandatory_save(st, store, cvars, &slot, "save-menu", create_only) {
                 Ok(job) => format!("Saving slot '{}'...", job.slot),
                 Err(error) => format!("Save failed: {error}"),
             }
@@ -346,11 +361,8 @@ pub(crate) fn apply_menu_action(
             // Plan 62 Q1: the delete goes through the writer's queue, so a
             // write of the slot that was already accepted lands first and the
             // confirmed delete is never undone by it.
-            match store.delete_slot(&slot) {
-                Ok(()) => {
-                    log::info!("save-menu: deleted slot '{slot}'");
-                    format!("Deleted slot '{slot}'")
-                }
+            match store.queue_menu_delete(&slot) {
+                Ok(id) => format!("Deleting slot '{slot}' (job {id})..."),
                 Err(e) => {
                     log::warn!("save-menu: delete '{slot}' failed: {e}");
                     format!("Delete failed: {e}")
@@ -489,7 +501,7 @@ pub(crate) fn quick_save(
     store: &mut SaveStore,
     cvars: &SharedCVars,
 ) -> Result<u64, String> {
-    match submit_mandatory_save(st, store, cvars, QUICK_SLOT, "quick save (F5)") {
+    match submit_mandatory_save(st, store, cvars, QUICK_SLOT, "quick save (F5)", false) {
         Ok(job) => {
             let status = format!("Saving slot '{}'...", job.slot);
             if menu_is_open(st) {
@@ -585,7 +597,10 @@ pub(crate) fn poll_autosave(
         timer.set_interval(0.0);
         return;
     }
-    let busy = menu_is_open(st) || st.console.visible();
+    let busy = st.input.paused || menu_is_open(st) || st.console.visible()
+        || st.ui_lua.as_ref().is_some_and(|ui| {
+            ui.has_open_modal() || ui.dialog().is_some_and(|dialog| dialog.is_open())
+        });
     let inputs = save_inputs(st, cvars);
     let _ = save_app::autosave_if_due(store, timer, secs, tick, busy, &inputs);
 }

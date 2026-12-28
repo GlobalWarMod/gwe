@@ -208,7 +208,6 @@ fn inherited_legacy_save_is_listed_and_imported_after_the_own_version_is_deleted
 }
 
 #[test]
-#[cfg(windows)]
 fn case_only_spellings_address_one_file_and_survive_a_restart() {
     // Plan 70 S2, run B on a case-insensitive file system.
     let root = fake_level_root("s2-case-b");
@@ -243,16 +242,14 @@ fn case_only_spellings_address_one_file_and_survive_a_restart() {
     assert_eq!(resolved.key, "casea");
     assert_eq!(resolved.name, "CaseA");
 
-    // `CaseA` is loadable in this process; the journal still reports the
-    // delete under the other spelling.
+    // Every spelling resolves to the same latest accepted revision.
     let summary = load_slot(&mut store, "CaseA", &mut t).expect("CaseA loads");
     assert_eq!(summary.slot, "CaseA");
     assert_eq!(weather(&cvars), ("weather_second".to_owned(), 2));
-    let error = load_slot(&mut store, "casea", &mut t).expect_err("deleted spelling reported");
-    assert!(
-        error.contains("the slot was deleted (revision 2)"),
-        "{error}"
-    );
+    assert_eq!(store.slot_revision("casea").accepted, 3);
+    set_weather(&cvars, "weather_live", "0");
+    load_slot(&mut store, "casea", &mut t).expect("casea loads the same revision");
+    assert_eq!(weather(&cvars), ("weather_second".to_owned(), 2));
 
     // Restart: the fresh store has no journal and `casea` loads the same file.
     set_weather(&cvars, "weather_live", "0");
@@ -337,51 +334,25 @@ fn a_previous_revision_offer_is_invalidated_by_a_source_change() {
     let (legacy_path, legacy_bytes) = stage_legacy_save(&mut store, &root, &cvars, "anchor", 4);
     let own_path = store.slot_manager().dir().join("anchor.gwesave");
 
-    // Only the legacy save exists: an offer is made for the legacy source and
-    // stays valid while the slot keeps resolving to it.
-    assert_eq!(
-        store.resolve_slot("anchor").expect("resolve").source,
-        SlotSource::Legacy
-    );
-    store.offer_previous_version("anchor");
-    assert!(store.take_previous_version_offer("anchor"));
-    store.offer_previous_version("anchor");
-    // An own version appears (another process wrote the client namespace): the
-    // offer made for `Legacy` must not load the own file.
+    let confirm = |slot: &str| {
+        let source = store.resolve_slot(slot).expect("resolve").source;
+        let raw = store.slot_manager().load_bytes(slot).unwrap();
+        store.confirm_previous(slot, super::super::meta::PreviousOffer::new(source, 1, &raw))
+    };
+    assert!(!confirm("anchor"));
+    assert!(confirm("anchor"));
+    assert!(!confirm("anchor"));
+    // An own file with identical bytes is still a different source.
     std::fs::create_dir_all(store.slot_manager().dir()).expect("client directory");
     std::fs::write(&own_path, &legacy_bytes).expect("write own version");
-    assert_eq!(
-        store.resolve_slot("anchor").expect("resolve").source,
-        SlotSource::Own
-    );
-    assert!(
-        !store.take_previous_version_offer("anchor"),
-        "a Legacy offer is dropped when Own resolves"
-    );
-
-    // The reverse: an offer made for `Own` is dropped when only the legacy
-    // save remains.
-    store.offer_previous_version("anchor");
-    assert!(store.take_previous_version_offer("anchor"));
-    store.offer_previous_version("anchor");
+    assert!(!confirm("anchor"));
+    assert!(confirm("anchor"));
+    assert!(!confirm("anchor"));
     std::fs::remove_file(&own_path).expect("remove own version");
-    assert_eq!(
-        store.resolve_slot("anchor").expect("resolve").source,
-        SlotSource::Legacy
-    );
-    assert!(
-        !store.take_previous_version_offer("anchor"),
-        "an Own offer is dropped when Legacy resolves"
-    );
+    assert!(!confirm("anchor"));
     assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes);
-
-    // Offers are keyed by the canonical case-insensitive slot key.
-    store.offer_previous_version("anchor");
-    assert!(store.take_previous_version_offer("ANCHOR"));
-    assert!(
-        !store.take_previous_version_offer("anchor"),
-        "the offer was taken once"
-    );
+    assert!(confirm("ANCHOR"), "all spellings use the same key");
+    assert!(!confirm("anchor"), "the previous offer was consumed");
 
     let _ = std::fs::remove_dir_all(&root);
 }

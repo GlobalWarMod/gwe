@@ -11,6 +11,8 @@
 //! Both modes report wall-clock tick time (no sleeping) and can dump `gwe-profiler` zone
 //! metrics (`--profile metrics --metrics-out <path>`).
 
+mod checkpoint;
+
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -1099,7 +1101,7 @@ fn save_snapshot_file(sim: &WorldSim, path: &str) -> Result<(), String> {
     let bytes = sim.save_snapshot()?;
     let encode_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
-    write_snapshot_bytes(path, &bytes)?;
+    checkpoint::publish(path, &bytes, sim.tick, write_snapshot_bytes)?;
     let write_ms = t.elapsed().as_secs_f64() * 1e3;
     println!(
         "snapshot : save path={} bytes={} ({:.2} MB) encode={:.2} ms write={:.2} ms total={:.2} ms tick={}",

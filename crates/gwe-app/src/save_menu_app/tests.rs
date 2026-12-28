@@ -130,13 +130,13 @@ fn keyboard_selection_activation_and_confirmation() {
     assert_eq!(app.handle_key(UiKey::Enter, true, false), None);
     assert!(app.model().status.contains("invalid"));
     assert!(app.selected_is_invalid());
-    // Up to the new-save row (index 0): Enter returns Save("save1").
+    // Up to the new-save row (index 0): Enter returns Create("save1").
     assert_eq!(app.handle_key(UiKey::Up, true, false), None);
     assert_eq!(app.handle_key(UiKey::Up, true, false), None);
     assert_eq!(app.selected_slot().as_deref(), Some("save1"));
     assert_eq!(
         app.handle_key(UiKey::Enter, true, false),
-        Some(SaveMenuAction::Save("save1".to_owned()))
+        Some(SaveMenuAction::Create("save1".to_owned()))
     );
     // Down through the list; Tab focus cycling is consumed without an action.
     assert_eq!(app.handle_key(UiKey::Down, true, false), None);
@@ -443,7 +443,7 @@ fn without_button_focus_enter_and_space_activate_the_row_once(/* plan 75 M1 */) 
         app.sync(vp, 0.0, &mut shaper);
         assert_eq!(
             app.handle_key(key, true, false),
-            Some(SaveMenuAction::Save("save1".to_owned()))
+            Some(SaveMenuAction::Create("save1".to_owned()))
         );
     }
 }
@@ -505,7 +505,7 @@ fn new_slot_names_are_reserved_case_insensitively_on_windows(/* plan 75 M2 */) {
     assert_eq!(app.selected_slot().as_deref(), Some("save2"));
     assert_eq!(
         app.handle_key(UiKey::Enter, true, false),
-        Some(SaveMenuAction::Save("save2".to_owned()))
+        Some(SaveMenuAction::Create("save2".to_owned()))
     );
 }
 
@@ -541,6 +541,7 @@ fn a_legacy_row_loads_and_deletes_only_through_its_explicit_source(/* plan 70 S2
             source: SlotSource::Legacy,
         })
     );
+    assert_eq!(app.apply_button_action("save"), None, "legacy cannot replace own");
     // Delete needs confirmation; the confirmed action carries the legacy
     // source of the selected row.
     assert_eq!(app.apply_button_action("delete"), None);

@@ -119,6 +119,11 @@ pub struct AutosaveTimer {
     manual_ms: Option<u64>,
     saves: u64,
     skips: u64,
+    due_count: u64,
+    written: u64,
+    failed: u64,
+    installations: u64,
+    pending: Vec<gwe_save::JobId>,
     /// Plan 101A/A1: earliest retry after a refused/failed due moment.
     retry_at_tick: Option<u64>,
     retry_at_ms: Option<u64>,
@@ -138,6 +143,11 @@ impl Default for AutosaveTimer {
             manual_ms: None,
             saves: 0,
             skips: 0,
+            due_count: 0,
+            written: 0,
+            failed: 0,
+            installations: 0,
+            pending: Vec::new(),
             retry_at_tick: None,
             retry_at_ms: None,
             retries_left: AUTOSAVE_MAX_RETRIES,
@@ -211,7 +221,49 @@ impl AutosaveTimer {
         self.last_ms
     }
 
-    /// Number of autosaves triggered (successful or failed attempts).
+    /// (due, queued, skipped, written, failed). Queued does not imply durable.
+    pub fn counts(&self) -> (u64, u64, u64, u64, u64) {
+        (self.due_count, self.saves, self.skips, self.written, self.failed)
+    }
+
+    /// The load path publishes this counter only after installation commits.
+    /// Drop any pending retries and receipts of the old world before polling
+    /// either clock, including after console loads without a simulation.
+    pub fn observe_store(&mut self, store: &SaveStore, tick: u64) {
+        if store.installations != self.installations {
+            self.installations = store.installations;
+            self.reset_world(tick);
+        }
+        if self.pending.is_empty() {
+            return;
+        }
+        let Some(io) = store.slot_io_opt() else { return };
+        let mut retry = false;
+        self.pending.retain(|&id| {
+            match io.wait_timeout(id, std::time::Duration::ZERO) {
+                Err(_) => return true,
+                Ok(Some(outcome)) => match outcome.status {
+                    gwe_save::JobStatus::Written(_) => {
+                        self.written += 1;
+                        self.retries_left = AUTOSAVE_MAX_RETRIES;
+                        retry = false;
+                    }
+                    gwe_save::JobStatus::Failed(_) => {
+                        self.failed += 1;
+                        retry = true;
+                    }
+                    gwe_save::JobStatus::Superseded => self.skips += 1,
+                },
+                Ok(None) => self.failed += 1,
+            }
+            false
+        });
+        if retry && self.pending.is_empty() && self.enabled() {
+            self.schedule_retry(tick);
+        }
+    }
+
+    /// Number of autosaves queued.
     pub fn saves(&self) -> u64 {
         self.saves
     }
@@ -245,9 +297,7 @@ impl AutosaveTimer {
             return false;
         }
         if let Some(retry) = self.retry_at_tick {
-            if tick >= retry {
-                return true;
-            }
+            return tick >= retry;
         }
         match self.last_tick {
             Some(last) if tick >= last => tick - last >= self.interval_ticks,
@@ -279,8 +329,9 @@ impl AutosaveTimer {
     /// the world, so a pending due moment / retry of the previous world is
     /// dropped and the countdown starts at `tick`.
     pub fn reset_world(&mut self, tick: u64) {
+        self.pending.clear();
         self.last_tick = Some(tick);
-        self.last_ms = None;
+        self.last_ms = Some(self.now_ms());
         self.retry_at_tick = None;
         self.retry_at_ms = None;
         self.retries_left = AUTOSAVE_MAX_RETRIES;
@@ -327,6 +378,9 @@ impl AutosaveTimer {
             }
             Some(_) => {
                 if due {
+                    if self.retry_at_tick.is_none() {
+                        self.retries_left = AUTOSAVE_MAX_RETRIES;
+                    }
                     self.last_tick = Some(tick);
                     self.retry_at_tick = None;
                     true
@@ -337,6 +391,17 @@ impl AutosaveTimer {
         }
     }
 
+    /// Includes a delayed retry, using the same clock as the poll.
+    pub fn due_at_ms(&self, now_ms: u64) -> bool {
+        if self.interval_ms == 0 || self.mode != Some(AutosaveClock::Monotonic) {
+            return false;
+        }
+        match self.retry_at_ms {
+            Some(retry) => now_ms >= retry,
+            None => self.last_ms.is_some_and(|last| now_ms.saturating_sub(last) >= self.interval_ms),
+        }
+    }
+
     /// Polls the timer at monotonic time `now_ms` (no-simulation clock).
     /// Returns `true` when an autosave is due. Zero work while disabled.
     pub fn poll_monotonic(&mut self, now_ms: u64) -> bool {
@@ -344,11 +409,7 @@ impl AutosaveTimer {
             return false;
         }
         self.switch_clock(AutosaveClock::Monotonic);
-        let due = self.retry_at_ms.is_some_and(|r| now_ms >= r)
-            || match self.last_ms {
-                Some(last) if now_ms >= last => now_ms - last >= self.interval_ms,
-                _ => false,
-            };
+        let due = self.due_at_ms(now_ms);
         match self.last_ms {
             None => {
                 self.last_ms = Some(now_ms);
@@ -361,6 +422,9 @@ impl AutosaveTimer {
             }
             Some(_) => {
                 if due {
+                    if self.retry_at_ms.is_none() {
+                        self.retries_left = AUTOSAVE_MAX_RETRIES;
+                    }
                     self.last_ms = Some(now_ms);
                     self.retry_at_ms = None;
                     true
@@ -374,6 +438,7 @@ impl AutosaveTimer {
     fn switch_clock(&mut self, clock: AutosaveClock) {
         if self.mode != Some(clock) {
             self.mode = Some(clock);
+            self.retries_left = AUTOSAVE_MAX_RETRIES;
             self.last_tick = None;
             self.last_ms = None;
             self.retry_at_tick = None;
@@ -438,6 +503,7 @@ pub fn autosave_if_due(
     inputs: &SaveInputs<'_>,
 ) -> AutosaveOutcome {
     timer.set_interval(interval_secs);
+    timer.observe_store(store, tick);
     let due = if inputs.sim.is_some() {
         timer.poll(tick)
     } else {
@@ -447,6 +513,7 @@ pub fn autosave_if_due(
     if !due {
         return AutosaveOutcome::Idle;
     }
+    timer.due_count += 1;
     if busy {
         timer.record_skip();
         timer.schedule_retry(tick);
@@ -459,7 +526,8 @@ pub fn autosave_if_due(
     }
     match submit_save(store, AUTOSAVE_SLOT, inputs, SaveKind::Autosave) {
         Ok(job) => {
-            timer.record_save();
+            timer.saves += 1;
+            timer.pending.push(job.id);
             log::info!(
                 target: "gwe_save",
                 "autosave: slot '{}' queued at tick {} ({} bytes, {:.2} ms build, {:.2} ms encode, {:.2} ms submit)",
@@ -482,6 +550,7 @@ pub fn autosave_if_due(
             AutosaveOutcome::Skipped("write queue full")
         }
         Err(error) => {
+            timer.failed += 1;
             timer.schedule_retry(tick);
             log::warn!(
                 target: "gwe_save",
@@ -661,6 +730,22 @@ mod tests {
         assert!(!timer.retry_pending());
         assert!(!timer.due_at(109));
         assert!(timer.due_at(110));
+    }
+
+    #[test]
+    fn f9_rearms_the_whole_interval_for_forward_backward_and_same_tick_loads() {
+        for restored in [5000, 1550, 1500, 100] {
+            let mut timer = AutosaveTimer::new();
+            timer.set_interval(10.0);
+            assert!(!timer.poll(400));
+            assert!(timer.poll(1000));
+            assert!(!timer.poll(1550));
+            timer.schedule_retry(1550);
+            timer.reset_world(restored);
+            assert!(!timer.poll(restored));
+            assert!(!timer.poll(restored + 599));
+            assert!(timer.poll(restored + 600));
+        }
     }
 
     /// Plan 101A/A1: a refused / failed autosave retries a bounded number of

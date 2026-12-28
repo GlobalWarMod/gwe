@@ -44,7 +44,9 @@ pub const NEW_SLOT_PREFIX: &str = "save";
 /// One action requested by the save menu; the host performs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveMenuAction {
-    /// Write the current state to the slot (existing or the new-slot name).
+    /// Publish the synthetic new row without replacing an occupied name.
+    Create(String),
+    /// Replace the selected existing slot.
     Save(String),
     /// Load an existing valid slot (own namespace / default resolution).
     Load(String),
@@ -321,6 +323,7 @@ impl SaveMenuApp {
                 .unwrap_or(0)
         } else {
             previous_selected
+                .filter(|_| self.model.selected != 0)
                 .and_then(|slot| self.model.rows.iter().position(|row| row.slot == slot))
                 .unwrap_or_else(|| {
                     self.model
@@ -381,6 +384,14 @@ impl SaveMenuApp {
     fn request_save(&mut self) -> Option<SaveMenuAction> {
         let row = self.model.selected_row()?.clone();
         if self.model.confirm_delete.is_some() {
+            return None;
+        }
+        if !row.existing {
+            return Some(SaveMenuAction::Create(row.slot));
+        }
+        // A legacy row is an explicit import, never permission to replace
+        // an own file of the same name.
+        if self.row_sources[self.model.selected] == SlotSource::Legacy || !row.valid {
             return None;
         }
         Some(SaveMenuAction::Save(row.slot))

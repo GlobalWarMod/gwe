@@ -188,6 +188,10 @@ impl SaveJob {
     /// over the slot; a failed write returns the error and leaves the previous
     /// slot file intact.
     pub fn wait(&self, store: &SaveStore) -> Result<SaveReport, String> {
+        self.wait_for(store, Duration::from_millis(LOAD_WAIT_PENDING_MS))
+    }
+
+    fn wait_for(&self, store: &SaveStore, timeout: Duration) -> Result<SaveReport, String> {
         let Some(io) = store.slot_io_opt() else {
             return Err(format!(
                 "save slot '{}': no background writer (the save was never submitted)",
@@ -195,7 +199,8 @@ impl SaveJob {
             ));
         };
         let outcome = io
-            .wait(self.id)
+            .wait_timeout(self.id, timeout)
+            .map_err(|e| format!("save slot '{}': job {} is still pending ({e})", self.slot, self.id))?
             .ok_or_else(|| format!("save slot '{}': write job {} was lost", self.slot, self.id))?;
         report_from_outcome(self, &outcome)
     }
@@ -236,6 +241,33 @@ pub fn submit_save(
     inputs: &SaveInputs<'_>,
     kind: SaveKind,
 ) -> Result<SaveJob, SubmitSaveError> {
+    submit_with_policy(store, slot, inputs, kind, false, Duration::from_millis(MANDATORY_QUEUE_WAIT_MS))
+}
+
+/// A menu or F5 press must neither wait for queue space nor downgrade a
+/// failed create to an overwrite.
+pub fn submit_interactive_save(
+    store: &mut SaveStore,
+    slot: &str,
+    inputs: &SaveInputs<'_>,
+    create_only: bool,
+) -> Result<SaveJob, SubmitSaveError> {
+    if create_only && store.slot_manager().occupied_names()
+        .map_err(|e| SubmitSaveError::Build(e.to_string()))?
+        .iter().any(|name| name.eq_ignore_ascii_case(slot)) {
+        return Err(SubmitSaveError::Build(format!("slot '{slot}' already exists")));
+    }
+    submit_with_policy(store, slot, inputs, SaveKind::Mandatory, create_only, Duration::ZERO)
+}
+
+fn submit_with_policy(
+    store: &mut SaveStore,
+    slot: &str,
+    inputs: &SaveInputs<'_>,
+    kind: SaveKind,
+    create_only: bool,
+    queue_wait: Duration,
+) -> Result<SaveJob, SubmitSaveError> {
     let _z = gwe_profiler::zone!("save/submit");
     // Plan 62 Q2: an autosave never waits for queue space, so when the writer
     // is already out of byte budget there is no point in building (and
@@ -257,16 +289,14 @@ pub fn submit_save(
         // twice by the submit).
         let _staged = io.stage_snapshot(bytes);
         match kind {
-            SaveKind::Mandatory => io.submit_with_timeout(
-                kind,
-                prepared.encoded,
-                Duration::from_millis(MANDATORY_QUEUE_WAIT_MS),
-            ),
+            SaveKind::Mandatory if create_only => io.try_create(prepared.encoded),
+            SaveKind::Mandatory => io.submit_with_timeout(kind, prepared.encoded, queue_wait),
             SaveKind::Autosave => io.try_submit(kind, prepared.encoded),
         }
     };
     let submit_ms = t_submit.elapsed().as_secs_f64() * 1000.0;
     let id = submitted.map_err(|error| match error {
+        SubmitError::Occupied => SubmitSaveError::Build(format!("slot '{slot}' already reserved")),
         SubmitError::QueueFull => SubmitSaveError::QueueFull,
         SubmitError::Closed => SubmitSaveError::Closed,
     })?;
@@ -301,42 +331,19 @@ pub fn save_mandatory_and_wait(
     slot: &str,
     inputs: &SaveInputs<'_>,
 ) -> Result<SaveReport, String> {
-    let prepared = prepare_save(store, slot, inputs)?;
-    let bytes = prepared.encoded.bytes.len() as u64;
-    let path = prepared.encoded.path.clone();
-    let metadata = prepared.encoded.metadata.clone();
-    let id = {
-        let io = store.slot_io();
-        // Unbounded wait for queue space: an exiting process can afford it.
-        io.submit(SaveKind::Mandatory, prepared.encoded)
-            .map_err(|error| format!("write slot '{slot}': {error}"))?
-    };
-    // A newer save was accepted: a pending "load the last successful version"
-    // offer no longer applies.
-    store.clear_previous_version_offer(slot);
-    let job = SaveJob {
-        id,
-        slot: slot.to_owned(),
-        path,
-        bytes,
-        kind: SaveKind::Mandatory,
-        build_ms: prepared.build_ms,
-        encode_ms: prepared.encode_ms,
-        submit_ms: 0.0,
-        metadata,
-        sections: prepared.sections,
-        lua_failures: prepared.lua_failures,
-    };
-    let report = job.wait(store)?;
+    let deadline = Instant::now() + Duration::from_millis(super::EXIT_FLUSH_TIMEOUT_MS);
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let job = submit_with_policy(store, slot, inputs, SaveKind::Mandatory, false, remaining())
+        .map_err(|e| format!("write slot '{slot}': {e}"))?;
+    let report = job.wait_for(store, remaining())?;
     // The report carries this job's result; drop its mailbox event so the
     // host does not print it twice (other events stay queued for the host).
     let _ = store.take_save_event(job.id);
-    // Finish anything else that was queued (e.g. a pending autosave) so the
     // Finish anything else that was queued (e.g. a pending autosave) with a
     // bounded wait so the process exits complete but never hangs on a stuck
     // disk (plan 90 L1).
     let (_, pending) = store
-        .flush_saves_bounded(std::time::Duration::from_millis(super::EXIT_FLUSH_TIMEOUT_MS));
+        .flush_saves_bounded(remaining());
     if !pending.is_empty() {
         log::warn!(
             "exit save: pending background write(s) still open after the bounded wait: {}",

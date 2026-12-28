@@ -466,3 +466,136 @@ fn a_slot_name_that_differs_only_in_letter_case_is_refused(/* plan 75 M2 */) {
     assert!(job.wait(&store).is_ok());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+
+#[test]
+fn menu_create_reserves_occupied_names_and_never_replaces_a_new_arrival() {
+    let root = fake_level_root("q2-menu-create");
+    let cvars = cvars_app::new_registry();
+    let ins = inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    let manager = store.slot_manager();
+    manager.ensure_dir().unwrap();
+    let occupied = manager.path_for("Save1").unwrap();
+    std::fs::create_dir(&occupied).unwrap();
+    let views = list_save_views(&store).unwrap();
+    let name = crate::save_menu_app::next_slot_name(&views);
+    assert_eq!(name, "save2");
+    assert!(submit_interactive_save(&mut store, "save1", &ins, true).is_err());
+    set_weather(&cvars, "original", "5");
+    save_to_slot(&mut store, &name, &ins).unwrap();
+    let before = manager.load_bytes(&name).unwrap();
+    set_weather(&cvars, "late", "7");
+    assert!(submit_interactive_save(&mut store, &name, &ins, true).is_err());
+    assert_eq!(manager.load_bytes(&name).unwrap(), before);
+    let next = crate::save_menu_app::next_slot_name(&list_save_views(&store).unwrap());
+    assert_eq!(next, "save3");
+    let job = submit_interactive_save(&mut store, &next, &ins, true).unwrap();
+    job.wait(&store).unwrap();
+    assert!(occupied.is_dir());
+    assert_eq!(manager.load_bytes(&name).unwrap(), before);
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn menu_delete_during_a_write_reports_one_result_and_does_not_remove_the_next_write() {
+    let root = fake_level_root("q5-menu-delete");
+    let cvars = cvars_app::new_registry();
+    let ins = inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    set_weather(&cvars, "before", "5");
+    let a = submit_interactive_save(&mut store, "quick", &ins, false).unwrap();
+    let deletion = store.queue_menu_delete("Quick").unwrap();
+    set_weather(&cvars, "after", "9");
+    let b = submit_interactive_save(&mut store, "quick", &ins, false).unwrap();
+    assert_eq!(store.queue_menu_delete("quick").unwrap(), deletion);
+    assert!(a.id < deletion && deletion < b.id);
+    a.wait(&store).unwrap();
+    b.wait(&store).unwrap();
+    let receipts = store.take_delete_results();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].1.result(), Some(Ok(())));
+    assert!(store.take_delete_results().is_empty());
+    assert_eq!(store.slot_revision("QUICK").committed, 3);
+    set_weather(&cvars, "live", "0");
+    load_slot(&mut store, "QUICK", &mut targets(&cvars)).unwrap();
+    assert_eq!(weather(&cvars), ("after".into(), 9));
+    // A failed deletion must not be reported as a failed write or consume
+    // a second F9 confirmation when the original file becomes readable.
+    let path = store.slot_manager().path_for("quick").unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    store.queue_menu_delete("quick").unwrap();
+    store.flush_saves();
+    let failure = store.take_delete_results();
+    assert!(failure[0].1.result().unwrap().is_err());
+    std::fs::write(&path, saved).unwrap();
+    load_slot(&mut store, "Quick", &mut targets(&cvars)).unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_new_file_between_failed_save_and_second_f9_requires_fresh_confirmation() {
+    let root = fake_level_root("q5-confirm");
+    let cvars = cvars_app::new_registry();
+    let ins = inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    set_weather(&cvars, "first", "1");
+    save_to_slot(&mut store, QUICK_SLOT, &ins).unwrap();
+    store.slot_io().set_hooks(failing(0));
+    set_weather(&cvars, "lost", "2");
+    let failed = submit_interactive_save(&mut store, QUICK_SLOT, &ins, false).unwrap();
+    assert!(failed.wait(&store).is_err());
+    assert!(load_slot(&mut store, "Quick", &mut targets(&cvars)).is_err());
+    let mut other = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    set_weather(&cvars, "third", "3");
+    save_to_slot(&mut other, QUICK_SLOT, &ins).unwrap();
+    set_weather(&cvars, "live", "4");
+    let error = load_slot(&mut store, QUICK_SLOT, &mut targets(&cvars)).unwrap_err();
+    assert!(error.contains("NOT loaded"), "{error}");
+    assert_eq!(weather(&cvars), ("live".into(), 4));
+    load_slot(&mut store, QUICK_SLOT, &mut targets(&cvars)).unwrap();
+    assert_eq!(weather(&cvars), ("third".into(), 3));
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn only_successful_world_installations_restart_the_autosave_deadline() {
+    let root = fake_level_root("q7-autosave");
+    let cvars = cvars_app::new_registry();
+    let ins = inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    save_to_slot(&mut store, QUICK_SLOT, &ins).unwrap();
+    let mut timer = AutosaveTimer::new();
+    let poll = |timer: &mut AutosaveTimer, store: &mut SaveStore, ms: u64| {
+        timer.set_now_ms(Some(ms));
+        autosave_if_due(store, timer, 10.0, 0, false, &ins)
+    };
+    assert!(matches!(poll(&mut timer, &mut store, 0), AutosaveOutcome::Idle));
+    store.slot_io().set_hooks(failing(0));
+    let AutosaveOutcome::Queued(old) = poll(&mut timer, &mut store, 10_000) else { panic!() };
+    assert!(old.wait(&store).is_err());
+    load_slot(&mut store, QUICK_SLOT, &mut targets(&cvars)).unwrap();
+    assert!(!store.is_current_job(old.id));
+    assert!(matches!(poll(&mut timer, &mut store, 20_000), AutosaveOutcome::Idle));
+    assert!(!timer.retry_pending());
+    assert_eq!(timer.counts(), (1, 1, 0, 0, 0));
+    assert!(load_slot(&mut store, "missing", &mut targets(&cvars)).is_err());
+    assert!(matches!(poll(&mut timer, &mut store, 29_999), AutosaveOutcome::Idle));
+    let AutosaveOutcome::Queued(failed) = poll(&mut timer, &mut store, 30_000) else { panic!() };
+    assert!(failed.wait(&store).is_err());
+    assert!(matches!(poll(&mut timer, &mut store, 30_001), AutosaveOutcome::Idle));
+    assert_eq!(timer.counts(), (2, 2, 0, 0, 1));
+    assert!(timer.retry_pending());
+    store.slot_io().set_hooks(IoHooks::default());
+    assert!(matches!(poll(&mut timer, &mut store, 30_250), AutosaveOutcome::Idle));
+    let AutosaveOutcome::Queued(retry) = poll(&mut timer, &mut store, 30_251) else { panic!() };
+    retry.wait(&store).unwrap();
+    assert!(matches!(poll(&mut timer, &mut store, 30_252), AutosaveOutcome::Idle));
+    assert_eq!(timer.counts(), (3, 3, 0, 1, 1));
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}

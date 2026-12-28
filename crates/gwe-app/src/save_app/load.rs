@@ -62,6 +62,7 @@ struct SlotRead {
     raw: Vec<u8>,
     key: Option<String>,
     revision: u64,
+    confirmed_source: Option<SlotSource>,
 }
 
 impl SlotRead {
@@ -69,8 +70,13 @@ impl SlotRead {
         let current = self.key.as_ref().map_or(0, |key| store.slot_revision(key).accepted);
         // No local writer revision covers files inherited from another run.
         // Confirm the exact selected bytes before touching the live recipients.
-        if self.revision == 0 && current == 0 {
+        if (self.revision == 0 && current == 0) || self.confirmed_source.is_some() {
             let manager = store.slot_manager();
+            if let Some(expected) = self.confirmed_source {
+                if store.resolve_slot(slot)?.source != expected {
+                    return Err(format!("load slot '{slot}': source changed during validation"));
+                }
+            }
             let raw = match self.key {
                 None => manager.load_bytes_source(slot, SlotSource::Legacy),
                 Some(_) => manager.load_bytes(slot),
@@ -98,36 +104,22 @@ impl SlotRead {
 ///
 /// Plan 70 S2: `source` is `Some(SlotSource::Legacy)` for an explicit import
 /// of the inherited shared save (read directly, never waited for in the own
-/// journal) and `None` for the default resolved load. The journal key is the
-/// requested spelling when this process recorded operations for it (a deleted
-/// own revision is still reported as deleted, also when a legacy save of the
-/// same name is visible), otherwise the display name the slot resolves to on
-/// disk.
+/// journal) and `None` for the default resolved load. All spellings use
+/// the same case-insensitive journal key.
 fn read_slot_version(
     store: &mut SaveStore,
     slot: &str,
     source: Option<SlotSource>,
 ) -> Result<SlotRead, String> {
     let manager = store.slot_manager();
-    let timeout = Duration::from_millis(super::LOAD_WAIT_PENDING_MS);
+    let deadline = Instant::now() + Duration::from_millis(super::LOAD_WAIT_PENDING_MS);
     if source == Some(SlotSource::Legacy) {
         return manager
             .load_bytes_source(slot, SlotSource::Legacy)
-            .map(|raw| SlotRead { raw, key: None, revision: 0 })
+            .map(|raw| SlotRead { raw, key: None, revision: 0, confirmed_source: None })
             .map_err(|e| format!("load slot '{slot}': {e}"));
     }
-    let resolved = manager
-        .resolve(slot)
-        .map_err(|e| format!("load slot '{slot}': {e}"))?;
-    let key = if store.slot_revision(slot).accepted > 0
-        || resolved.name == slot
-        || store.slot_revision(&resolved.name).accepted == 0
-    {
-        slot.to_owned()
-    } else {
-        resolved.name.clone()
-    };
-    let allow_previous = store.take_previous_version_offer(slot);
+    let key = gwe_save::ResolvedSlot::key_of(slot);
     let mut attempt = 0usize;
     loop {
         attempt += 1;
@@ -136,10 +128,31 @@ fn read_slot_version(
             // Nothing of this slot went through the writer: read the file as-is.
             return manager
                 .load_bytes(slot)
-                .map(|raw| SlotRead { raw, key: Some(key), revision: 0 })
+                .map(|raw| SlotRead { raw, key: Some(key), revision: 0, confirmed_source: None })
                 .map_err(|e| format!("load slot '{slot}': {e}"));
         }
-        let settle = store.wait_slot_revision(&key, state.accepted, timeout)?;
+        let settle = store.wait_slot_revision(
+            &key, state.accepted, deadline.saturating_duration_since(Instant::now())
+        )?;
+        // A refused removal is not a failed save. Keep the prior file's
+        // validation (and any unacknowledged failure), but bind installation
+        // to the latest *accepted* revision, including the failed delete.
+        let settle = if settle.kind == SlotOutcomeKind::DeleteFailed {
+            match store.slot_io_opt().and_then(|io| io.last_file_operation(&key)) {
+                Some(file_op) => file_op,
+                None => {
+                    let source = store.resolve_slot(slot)?.source;
+                    let raw = manager.load_bytes_source(slot, source)
+                        .map_err(|e| format!("load slot '{slot}': {e}"))?;
+                    return Ok(SlotRead {
+                        raw, key: Some(key), revision: state.accepted,
+                        confirmed_source: Some(source),
+                    });
+                }
+            }
+        } else {
+            settle
+        };
         match settle.kind {
             SlotOutcomeKind::Written => {
                 let Some(id) = settle.bytes else {
@@ -154,12 +167,12 @@ fn read_slot_version(
                 let len = bytes.len() as u64;
                 if len == id.bytes && container_digest(&bytes) == id.digest {
                     store.clear_previous_version_offer(slot);
-                    return Ok(SlotRead { raw: bytes, key: Some(key), revision: settle.rev });
+                    return Ok(SlotRead { raw: bytes, key: Some(key), revision: state.accepted, confirmed_source: None });
                 }
                 // The file is not the version this command asked for: a newer
                 // save replaced it while loading. Retry against the revision
                 // that is accepted now; never substitute silently.
-                if attempt < 3 {
+                if attempt < 3 && store.slot_revision(&key).accepted != state.accepted {
                     continue;
                 }
                 return Err(format!(
@@ -173,23 +186,25 @@ fn read_slot_version(
                     .as_ref()
                     .map(|error| error.to_string())
                     .unwrap_or_else(|| "unknown error".to_owned());
-                if allow_previous {
-                    // Explicitly requested (the previous load reported the
-                    // failure): take the last successful version. A failed
-                    // write never renames, so the file is still that version.
-                    let bytes = manager.load_bytes(slot).map_err(|e| {
-                        format!(
-                            "load slot '{slot}': the newest save failed ({detail}) and there is no previous version to load: {e}"
-                        )
-                    })?;
-                    store.clear_previous_version_offer(slot);
-                    return Ok(SlotRead { raw: bytes, key: Some(key), revision: state.accepted });
+                let resolved = store.resolve_slot(slot)?;
+                let raw = manager.load_bytes_source(&resolved.name, resolved.source).map_err(|e| {
+                    format!("load slot '{slot}': newest save failed ({detail}), no previous version to load: {e}")
+                })?;
+                let version = super::meta::PreviousOffer::new(resolved.source, settle.rev, &raw);
+                if store.confirm_previous(slot, version) {
+                    return Ok(SlotRead {
+                        raw, key: Some(key), revision: state.accepted,
+                        confirmed_source: Some(resolved.source),
+                    });
                 }
-                store.offer_previous_version(slot);
                 return Err(format!(
                     "load slot '{slot}': the newest save (revision {}) failed: {detail}; the previous version of the slot is still on disk and was NOT loaded — repeat the load to take the last successful version",
                     settle.rev
                 ));
+            }
+            SlotOutcomeKind::DeleteFailed => {
+                let reason = settle.error.map(|e| e.to_string()).unwrap_or_default();
+                return Err(format!("load slot '{slot}': delete failed (revision {}): {reason}", settle.rev));
             }
             SlotOutcomeKind::Deleted => {
                 return Err(format!(
@@ -726,6 +741,10 @@ fn load_slot_inner(
     // All detached validation is complete. A host may have started or the
     // slot may have changed since we began. Close the race before the first
     // live mutation. Early returns below release the world without a new epoch.
+    if transition.is_none() && read.confirmed_source.is_some()
+        && read.recheck(store, slot)? != read.revision {
+        return Err(format!("load slot '{slot}': revision changed during validation"));
+    }
     let permit = if let Some(switch) = transition.as_mut() {
         let epoch = targets.sim.as_deref().map_or(switch.from_epoch(), |rt| rt.world_epoch());
         let current = read.recheck(store, slot)?;
@@ -933,8 +952,7 @@ fn load_slot_inner(
         }
     }
     if let (Some(cull), Some(items)) = (targets.cull.as_deref_mut(), targets.items.as_deref()) {
-        cull.clear_hidden_visuals();
-        cull.hide_visuals(items.hidden_visuals().iter().copied());
+        cull.restore_items(items);
     }
 
     // ---- apply: HUD -------------------------------------------------------
@@ -1061,6 +1079,7 @@ fn load_slot_inner(
         let epoch = permit.finish();
         debug_assert!(targets.sim.as_deref().is_none_or(|rt| rt.world_epoch() == epoch));
     }
+    store.world_installed();
     summary.load_ms = started.elapsed().as_secs_f64() * 1000.0;
     let line = format!(
         "load: slot '{slot}' ({} bytes, {:.2} ms, level '{}', tick {}, {} section(s), {} unknown, {} lua hook(s), {} lua failure(s))",

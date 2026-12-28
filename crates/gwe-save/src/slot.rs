@@ -858,35 +858,34 @@ impl SlotManager {
     /// On-disk spelling of `slot` in `dir`: the regular file whose stem
     /// matches `slot` ASCII case-insensitively, preferring the exact spelling.
     /// `None` when no regular file matches; a missing directory has none.
-    fn slot_file_in(&self, dir: &Path, slot: &str) -> Result<Option<String>, SlotError> {
-        let mut matches: Vec<String> = slot_files_in(dir)?
+    fn slot_file_in(
+        &self,
+        dir: &Path,
+        slot: &str,
+    ) -> Result<Option<(String, PathBuf)>, SlotError> {
+        // Preserve the actual extension too. On a case-sensitive filesystem
+        // reconstructing `Foo.gwesave` would lose a listed `Foo.GWESAVE`.
+        Ok(slot_files_in(dir)?
             .into_iter()
-            .map(|(name, _)| name)
-            .filter(|name| name.eq_ignore_ascii_case(slot))
-            .collect();
-        if matches.is_empty() {
-            return Ok(None);
-        }
-        if matches.iter().any(|name| name == slot) {
-            return Ok(Some(slot.to_owned()));
-        }
-        matches.sort();
-        Ok(matches.into_iter().next())
+            .filter(|(name, _)| name.eq_ignore_ascii_case(slot))
+            .min_by_key(|(name, path)| {
+                (name != slot, path.extension().and_then(|e| e.to_str()) != Some(SLOT_EXTENSION))
+            }))
     }
 
-    /// Path of a resolved slot file: its display name in the resolved source
-    /// directory. A legacy resolution on a manager without a legacy directory
-    /// is `NotFound`.
     fn resolved_path(&self, resolved: &ResolvedSlot) -> Result<PathBuf, SlotError> {
-        match resolved.source {
-            SlotSource::Own => Ok(self.dir.join(slot_file_name(&resolved.name)?)),
-            SlotSource::Legacy => match &self.legacy_dir {
-                Some(dir) => Ok(dir.join(slot_file_name(&resolved.name)?)),
-                None => Err(SlotError::NotFound {
-                    slot: resolved.name.clone(),
-                }),
-            },
+        let dir = match resolved.source {
+            SlotSource::Own => &self.dir,
+            SlotSource::Legacy => self.legacy_dir.as_ref().ok_or_else(|| SlotError::NotFound {
+                slot: resolved.name.clone(),
+            })?,
+        };
+        let canonical = dir.join(slot_file_name(&resolved.name)?);
+        if canonical.is_file() {
+            return Ok(canonical);
         }
+        Ok(self.slot_file_in(dir, &resolved.name)?
+            .map_or(canonical, |(_, path)| path))
     }
 
     /// Resolution of `slot` against one explicitly chosen source: the
@@ -899,6 +898,7 @@ impl SlotManager {
         };
         let name = dir
             .and_then(|dir| self.slot_file_in(dir, slot).ok().flatten())
+            .map(|(name, _)| name)
             .unwrap_or_else(|| slot.to_owned());
         ResolvedSlot::new(&name, source)
     }
@@ -915,14 +915,14 @@ impl SlotManager {
     /// falling through to another file.
     pub fn resolve(&self, slot: &str) -> Result<ResolvedSlot, SlotError> {
         validate_slot_name(slot)?;
-        if let Some(name) = self.slot_file_in(&self.dir, slot)? {
+        if let Some((name, _)) = self.slot_file_in(&self.dir, slot)? {
             return Ok(ResolvedSlot::new(&name, SlotSource::Own));
         }
         if fs::symlink_metadata(self.dir.join(slot_file_name(slot)?)).is_ok() {
             return Ok(ResolvedSlot::new(slot, SlotSource::Own));
         }
         if let Some(dir) = &self.legacy_dir {
-            if let Some(name) = self.slot_file_in(dir, slot)? {
+            if let Some((name, _)) = self.slot_file_in(dir, slot)? {
                 return Ok(ResolvedSlot::new(&name, SlotSource::Legacy));
             }
         }
@@ -940,7 +940,7 @@ impl SlotManager {
     pub fn exists(&self, slot: &str) -> Result<bool, SlotError> {
         validate_slot_name(slot)?;
         let path = match self.slot_file_in(&self.dir, slot)? {
-            Some(name) => self.dir.join(slot_file_name(&name)?),
+            Some((_, path)) => path,
             None => self.path_for(slot)?,
         };
         let own = probe_file(&path);
@@ -958,7 +958,7 @@ impl SlotManager {
         }
         let legacy = match &self.legacy_dir {
             Some(dir) => match self.slot_file_in(dir, slot)? {
-                Some(name) => Some(dir.join(slot_file_name(&name)?)),
+                Some((_, path)) => Some(path),
                 None => self.legacy_path_for(slot)?,
             },
             None => None,
@@ -991,7 +991,9 @@ impl SlotManager {
     /// explicit re-save).
     pub fn encode_for_slot(&self, slot: &str, save: &SaveFile) -> Result<EncodedSlot, SlotError> {
         validate_slot_name(slot)?;
-        if let Some(existing) = self.slot_file_in(&self.dir, slot)? {
+        let mut path = self.path_for(slot)?;
+        if let Some((existing, actual)) = self.slot_file_in(&self.dir, slot)? {
+            path = actual;
             if existing != slot {
                 return Err(SlotError::CaseCollision {
                     slot: slot.to_owned(),
@@ -1001,7 +1003,7 @@ impl SlotManager {
             }
         }
         if let Some(dir) = &self.legacy_dir {
-            if let Some(existing) = self.slot_file_in(dir, slot)? {
+            if let Some((existing, _)) = self.slot_file_in(dir, slot)? {
                 if existing != slot {
                     return Err(SlotError::CaseCollision {
                         slot: slot.to_owned(),
@@ -1011,7 +1013,6 @@ impl SlotManager {
                 }
             }
         }
-        let path = self.path_for(slot)?;
         let bytes = save.encode_with_slot(slot)?;
         let mut metadata = save.metadata.clone();
         if metadata.slot.is_empty() {
@@ -1053,8 +1054,60 @@ impl SlotManager {
         encoded: &EncodedSlot,
         before_rename: &mut dyn FnMut() -> Result<(), std::io::Error>,
     ) -> Result<SlotInfo, SlotError> {
+        self.publish_encoded(encoded, false, before_rename, &mut || Ok(()))
+    }
+
+    /// Lists occupied names, excluding identifiable foreign legacy files.
+    /// Unreadable files,
+    /// symlinks and directories with a slot name also reserve that name.
+    pub fn occupied_names(&self) -> Result<Vec<String>, SlotError> {
+        let mut names = Vec::new();
+        for dir in std::iter::once(&self.dir).chain(&self.legacy_dir) {
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_error(dir, e)),
+            };
+            for entry in entries {
+                let path = entry.map_err(|e| io_error(dir, e))?.path();
+                if let Some(name) = slot_name_of(&path) {
+                    if dir != &self.dir && self.kind.is_some() {
+                        if let FileProbe::Kind(found) = probe_file(&path) {
+                            if Some(found) != self.kind {
+                                continue;
+                            }
+                        }
+                    }
+                    names.push(name);
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    /// Serialize the final case-insensitive lookup and publication across
+    /// GWE processes. Keep the lock file: removing it would let another writer
+    /// lock a different inode while an earlier handle was still open.
+    fn publication_guard(&self) -> Result<fs::File, SlotError> {
+        let path = self.dir.join(".gwe-publish.lock");
+        let file = fs::OpenOptions::new().create(true).truncate(false)
+            .read(true).write(true).open(&path).map_err(|e| io_error(&path, e))?;
+        file.try_lock().map_err(|e| io_error(&path, e.into()))?;
+        Ok(file)
+    }
+
+    pub(crate) fn publish_encoded(
+        &self,
+        encoded: &EncodedSlot,
+        create_only: bool,
+        before_rename: &mut dyn FnMut() -> Result<(), std::io::Error>,
+        begin_commit: &mut dyn FnMut() -> Result<(), SlotError>,
+    ) -> Result<SlotInfo, SlotError> {
         validate_slot_name(&encoded.slot)?;
-        let path = self.path_for(&encoded.slot)?;
+        let path = match self.slot_file_in(&self.dir, &encoded.slot)? {
+            Some((_, actual)) => actual,
+            None => self.path_for(&encoded.slot)?,
+        };
         // Plan 67 Q1 + plan 70 S1: a kind-scoped namespace never overwrites a
         // file of the other kind (e.g. a legacy application save in the shared
         // root next to a server save of the same name) nor an existing file
@@ -1064,11 +1117,36 @@ impl SlotManager {
             check_file_kind(&encoded.slot, &path, expected)?;
         }
         self.ensure_dir()?;
-        let mut verify_before_publish = || match self.kind {
-            Some(expected) => check_file_kind(&encoded.slot, &path, expected),
-            None => Ok(()),
+        let mut publish = |temp: &Path| {
+            let _guard = self.publication_guard()?;
+            if create_only {
+                if self.occupied_names()?.iter().any(|name| name.eq_ignore_ascii_case(&encoded.slot)) {
+                    return Err(io_error(&path, std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists, "slot name already in use",
+                    )));
+                }
+                // Link the synced file without replacement. Even an external
+                // creator racing the lookup cannot have its file overwritten.
+                // Filesystems without hard links fail closed.
+                begin_commit()?;
+                fs::hard_link(temp, &path).map_err(|e| io_error(&path, e))?;
+                let _ = fs::remove_file(temp);
+                return Ok(());
+            }
+            if let Some((existing, actual)) = self.slot_file_in(&self.dir, &encoded.slot)? {
+                if existing != encoded.slot || actual != path {
+                    return Err(SlotError::CaseCollision {
+                        slot: encoded.slot.clone(), existing, source: SlotSource::Own,
+                    });
+                }
+            }
+            if let Some(expected) = self.kind {
+                check_file_kind(&encoded.slot, &path, expected)?;
+            }
+            begin_commit()?;
+            fs::rename(temp, &path).map_err(|e| io_error(&path, e))
         };
-        self.write_atomic(&path, &encoded.bytes, before_rename, &mut verify_before_publish)?;
+        self.write_atomic(&path, &encoded.bytes, before_rename, &mut publish)?;
         Ok(SlotInfo {
             slot: encoded.slot.clone(),
             path,
@@ -1150,9 +1228,17 @@ impl SlotManager {
     /// own file is gone reports [`SlotError::LegacyOnly`], and removing it
     /// requires [`SlotManager::delete_source`] with [`SlotSource::Legacy`].
     pub fn delete(&self, slot: &str) -> Result<(), SlotError> {
+        self.delete_with_gate(slot, || Ok(()))
+    }
+
+    pub(crate) fn delete_with_gate(
+        &self,
+        slot: &str,
+        begin_commit: impl FnOnce() -> Result<(), SlotError>,
+    ) -> Result<(), SlotError> {
         validate_slot_name(slot)?;
         let path = match self.slot_file_in(&self.dir, slot)? {
-            Some(name) => self.dir.join(slot_file_name(&name)?),
+            Some((_, path)) => path,
             None => self.path_for(slot)?,
         };
         let own = probe_file(&path);
@@ -1160,11 +1246,12 @@ impl SlotManager {
             if let Some(expected) = self.kind {
                 check_probe(slot, &path, own, expected)?;
             }
+            begin_commit()?;
             return fs::remove_file(&path).map_err(|error| io_error(&path, error));
         }
         let legacy = match &self.legacy_dir {
             Some(dir) => match self.slot_file_in(dir, slot)? {
-                Some(name) => Some(dir.join(slot_file_name(&name)?)),
+                Some((_, path)) => Some(path),
                 None => self.legacy_path_for(slot)?,
             },
             None => None,
@@ -1196,12 +1283,12 @@ impl SlotManager {
         validate_slot_name(slot)?;
         let path = match source {
             SlotSource::Own => match self.slot_file_in(&self.dir, slot)? {
-                Some(name) => self.dir.join(slot_file_name(&name)?),
+                Some((_, path)) => path,
                 None => self.path_for(slot)?,
             },
             SlotSource::Legacy => match &self.legacy_dir {
                 Some(dir) => match self.slot_file_in(dir, slot)? {
-                    Some(name) => dir.join(slot_file_name(&name)?),
+                    Some((_, path)) => path,
                     None => match self.legacy_path_for(slot)? {
                         Some(path) => path,
                         None => {
@@ -1468,7 +1555,7 @@ impl SlotManager {
         path: &Path,
         bytes: &[u8],
         before_rename: &mut dyn FnMut() -> Result<(), std::io::Error>,
-        verify_target: &mut dyn FnMut() -> Result<(), SlotError>,
+        publish: &mut dyn FnMut(&Path) -> Result<(), SlotError>,
     ) -> Result<(), SlotError> {
         // Plan 94 S3: the temporary file is created exclusively and becomes
         // ours only when `create_temp_file` returned it. A failed creation (a
@@ -1478,7 +1565,7 @@ impl SlotManager {
         let first_index = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let (temp, file) = create_temp_file(&self.dir, path, first_index)?;
         if let Err(error) =
-            write_and_publish(&temp, path, file, bytes, before_rename, verify_target)
+            write_and_publish(&temp, path, file, bytes, before_rename, publish)
         {
             // Only the temporary file this call created is removed; a
             // previously existing slot stays intact.
@@ -1552,7 +1639,7 @@ fn write_and_publish(
     mut file: fs::File,
     bytes: &[u8],
     before_rename: &mut dyn FnMut() -> Result<(), std::io::Error>,
-    verify_target: &mut dyn FnMut() -> Result<(), SlotError>,
+    publish: &mut dyn FnMut(&Path) -> Result<(), SlotError>,
 ) -> Result<(), SlotError> {
     file.write_all(bytes)
         .map_err(|error| io_error(path, error))?;
@@ -1563,8 +1650,7 @@ fn write_and_publish(
     // and the hook ran, right before the rename publishes it. A file changed
     // by another writer in between is not replaced, and a retry after an
     // error always verifies the owner again.
-    verify_target()?;
-    fs::rename(temp, path).map_err(|error| io_error(path, error))
+    publish(temp)
 }
 
 /// `fsync`s the directory entry of the renamed file (plan 94 S3).
@@ -1614,18 +1700,42 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), SlotError> {
     let first_index = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let (temp, file) = create_temp_file(dir, path, first_index)?;
     let mut no_hook = || -> Result<(), std::io::Error> { Ok(()) };
-    let mut no_verify = || -> Result<(), SlotError> { Ok(()) };
-    if let Err(error) = write_and_publish(&temp, path, file, bytes, &mut no_hook, &mut no_verify) {
+    let mut publish = |temp: &Path| {
+        // Raw checkpoints have no writer journal. Verify the finished file
+        // before switching the public directory entry, with bounded scratch.
+        verify_written_bytes(temp, bytes).map_err(|e| io_error(path, e))?;
+        fs::rename(temp, path).map_err(|e| io_error(path, e))
+    };
+    if let Err(error) = write_and_publish(&temp, path, file, bytes, &mut no_hook, &mut publish) {
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
     sync_parent_dir(dir, path)
 }
 
+fn verify_written_bytes(path: &Path, expected: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::File::open(path)?;
+    let mut scratch = [0; 32 * 1024];
+    for chunk in expected.chunks(scratch.len()) {
+        file.read_exact(&mut scratch[..chunk.len()])?;
+        if &scratch[..chunk.len()] != chunk {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData, "checkpoint verification mismatch",
+            ));
+        }
+    }
+    if file.read(&mut scratch[..1])? != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData, "checkpoint grew during verification",
+        ));
+    }
+    Ok(())
+}
+
 /// Slot name of a `<slot>.gwesave` path, when the name is valid.
 fn slot_name_of(path: &Path) -> Option<String> {
     let extension = path.extension().and_then(|ext| ext.to_str())?;
-    if extension != SLOT_EXTENSION {
+    if !extension.eq_ignore_ascii_case(SLOT_EXTENSION) {
         return None;
     }
     let slot = path.file_stem().and_then(|stem| stem.to_str())?;
@@ -1721,6 +1831,24 @@ mod tests {
             .unwrap();
         file.set_section(Section::new("Lua", 1, vec![1, 2, 3])).unwrap();
         file
+    }
+
+    #[test]
+    fn mixed_case_extension_is_preserved_through_read_replace_and_delete() {
+        let temp = TempDir::new("mixed-extension");
+        let manager = temp.saves();
+        manager.ensure_dir().unwrap();
+        let path = manager.dir().join("Foo.GWESAVE");
+        let original = manager.encode_for_slot("Foo", &file_for("Foo", 1, &[1])).unwrap();
+        fs::write(&path, &original.bytes).unwrap();
+        assert_eq!(manager.load("foo").unwrap().metadata.tick, 1);
+        assert!(manager.exists("FOO").unwrap());
+        let next = manager.save("Foo", &file_for("Foo", 2, &[2])).unwrap();
+        assert_eq!(next.path, path);
+        assert_eq!(manager.slot_files().unwrap(), vec![("Foo".to_owned(), path.clone())]);
+        assert_eq!(manager.load("Foo").unwrap().metadata.tick, 2);
+        manager.delete("foo").unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

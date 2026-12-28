@@ -98,6 +98,22 @@ struct ViewCache {
     hits: u64,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct PreviousOffer {
+    source: SlotSource,
+    rev: u64,
+    len: usize,
+    digest: u64,
+}
+
+impl PreviousOffer {
+    pub(super) fn new(source: SlotSource, rev: u64, raw: &[u8]) -> Self {
+        let mut hash = Fnv1a64::new();
+        hash.update(raw);
+        Self { source, rev, len: raw.len(), digest: hash.finish() }
+    }
+}
+
 /// Save directory + level identity + unknown sections preserved across a
 /// load/save cycle + the background write queue (plan 53 S1; ordered slot
 /// operations plan 62 Q1). One per application run.
@@ -126,7 +142,11 @@ pub struct SaveStore {
     /// again (the world is never replaced silently). Keyed by the resolved
     /// canonical slot key (plan 70 S2); the value is the source the offer was
     /// made for, so a source change (`Own` <-> `Legacy`) invalidates it.
-    previous_offer: Mutex<BTreeMap<String, SlotSource>>,
+    previous_offer: Mutex<BTreeMap<String, PreviousOffer>>,
+    /// Updated only after successful installation, including console loads.
+    pub(super) installations: u64,
+    prior_world_jobs: u64,
+    menu_deletes: BTreeMap<String, gwe_save::io::DeleteReceipt>,
 }
 
 impl SaveStore {
@@ -149,6 +169,9 @@ impl SaveStore {
             events: Arc::new(Mutex::new(Vec::new())),
             views: Mutex::new(ViewCache::default()),
             previous_offer: Mutex::new(BTreeMap::new()),
+            installations: 0,
+            prior_world_jobs: 0,
+            menu_deletes: BTreeMap::new(),
         }
     }
 
@@ -273,9 +296,6 @@ impl SaveStore {
         // reported slot so the next refresh parses the new file.
         for event in &events {
             self.invalidate_view(&event.slot);
-            if event.is_written() {
-                self.clear_previous_version_offer(&event.slot);
-            }
         }
         events
     }
@@ -376,17 +396,8 @@ impl SaveStore {
         let Some(io) = &self.io else {
             return Ok(());
         };
-        let mut names: Vec<String> = vec![slot.to_owned()];
-        if let Ok(resolved) = self.slot_manager().resolve(slot) {
-            if resolved.name != slot {
-                names.push(resolved.name);
-            }
-        }
-        for name in names {
-            io.wait_slot(&name, timeout)
-                .map_err(|e| format!("save slot '{slot}': {e}"))?;
-        }
-        Ok(())
+        io.wait_slot(slot, timeout)
+            .map_err(|e| format!("save slot '{slot}': {e}"))
     }
 
     /// Resolves `slot` to its single [`ResolvedSlot`] (plan 70 S2): the
@@ -438,6 +449,51 @@ impl SaveStore {
         }
     }
 
+    pub(super) fn world_installed(&mut self) {
+        self.installations = self.installations.wrapping_add(1);
+        if let Some(io) = &self.io {
+            let stats = io.stats();
+            self.prior_world_jobs = stats.submitted + stats.delete_submitted;
+        }
+        self.previous_offer.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    pub fn is_current_job(&self, id: gwe_save::JobId) -> bool {
+        id > self.prior_world_jobs
+    }
+
+    /// The frame polls the same receipt until completion, even if a newer
+    /// write is accepted before the next refresh.
+    pub fn queue_menu_delete(&mut self, slot: &str) -> Result<u64, String> {
+        let key = ResolvedSlot::key_of(slot);
+        if let Some(receipt) = self.menu_deletes.get(&key) {
+            return Ok(receipt.id);
+        }
+        let receipt = self.slot_io().try_delete(
+            slot, Duration::from_millis(super::LOAD_WAIT_PENDING_MS)
+        ).map_err(|e| format!("save slot '{slot}': {e}"))?;
+        let id = receipt.id;
+        self.menu_deletes.insert(key, receipt);
+        self.clear_previous_version_offer(slot);
+        self.invalidate_view(slot);
+        Ok(id)
+    }
+
+    pub fn take_delete_results(&mut self) -> Vec<(String, gwe_save::io::DeleteReceipt)> {
+        let mut done = Vec::new();
+        self.menu_deletes.retain(|slot, receipt| {
+            if receipt.result().is_some() {
+                done.push((slot.clone(), receipt.clone()));
+                return false;
+            }
+            true
+        });
+        for (slot, _) in &done {
+            self.invalidate_view(slot);
+        }
+        done
+    }
+
     /// Deletes `slot` in the writer's queue order (plan 62 Q1): a write that
     /// was already accepted for the slot lands first, so a confirmed delete is
     /// never undone by it. Without a background writer nothing is pending and
@@ -487,43 +543,18 @@ impl SaveStore {
         result
     }
 
-    /// Source the slot currently resolves to (plan 70 S2).
-    fn current_slot_source(&self, slot: &str) -> SlotSource {
-        self.slot_manager()
-            .resolve(slot)
-            .map(|resolved| resolved.source)
-            .unwrap_or(SlotSource::Own)
-    }
-
-    /// Remembers that the newest accepted save of `slot` failed: the next
-    /// explicit load of the slot takes the last successful version. The offer
-    /// is keyed by the canonical slot key and remembers the resolved source
-    /// (plan 70 S2): a later source change invalidates it.
-    pub fn offer_previous_version(&self, slot: &str) {
+    pub(super) fn confirm_previous(&self, slot: &str, version: PreviousOffer) -> bool {
         let key = ResolvedSlot::key_of(slot);
-        let source = self.current_slot_source(slot);
-        let mut offers = match self.previous_offer.lock() {
-            Ok(offers) => offers,
-            Err(poison) => poison.into_inner(),
-        };
-        offers.insert(key, source);
-    }
-
-    /// Takes (and clears) the pending "load the last successful version"
-    /// offer of `slot`. Returns `false` when there was no offer or when the
-    /// resolved source of the slot changed since the offer was made
-    /// (`Own` <-> `Legacy`, plan 70 S2) — a stale offer never loads another
-    /// source's version.
-    pub fn take_previous_version_offer(&self, slot: &str) -> bool {
-        let key = ResolvedSlot::key_of(slot);
-        let mut offers = match self.previous_offer.lock() {
-            Ok(offers) => offers,
-            Err(poison) => poison.into_inner(),
-        };
-        let Some(offered_source) = offers.remove(&key) else {
-            return false;
-        };
-        offered_source == self.current_slot_source(slot)
+        let mut offers = self.previous_offer.lock().unwrap_or_else(|e| e.into_inner());
+        if offers.remove(&key).as_ref() == Some(&version) {
+            return true;
+        }
+        // Keep only a bounded set of unconfirmed offers.
+        if offers.len() >= gwe_save::io::MAX_TRACKED_SLOTS {
+            offers.pop_first();
+        }
+        offers.insert(key, version);
+        false
     }
 
     /// Drops a pending offer of `slot` (a newer save was accepted, the slot
@@ -857,13 +888,17 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
         .map(|io| {
             io.slot_revisions()
                 .into_iter()
-                .map(|rev| (rev.slot.clone(), rev))
+                .map(|rev| (ResolvedSlot::key_of(&rev.slot), rev))
                 .collect()
         })
         .unwrap_or_default();
     let entries = manager
         .slot_entries()
         .map_err(|e| format!("saves: {e}"))?;
+    // Keep unavailable entries out of automatic names even when they are
+    // directories or cannot be opened for classification. Scan before taking
+    // the cache lock so enumeration failure cannot yield an empty menu.
+    let occupied = manager.occupied_names().map_err(|e| format!("saves: {e}"))?;
     let mut cache = match store.views.lock() {
         Ok(cache) => cache,
         Err(poison) => poison.into_inner(),
@@ -873,11 +908,11 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
     for (resolved, path) in entries {
         let pending = resolved.source == SlotSource::Own
             && revisions
-                .get(&resolved.name)
+                .get(&resolved.key)
                 .is_some_and(|rev| rev.has_pending());
         let meta = std::fs::metadata(&path).ok();
         let key = ViewKey {
-            rev: revisions.get(&resolved.name).map_or(0, |rev| rev.committed),
+            rev: revisions.get(&resolved.key).map_or(0, |rev| rev.committed),
             len: meta.as_ref().map_or(0, |m| m.len()),
             modified_ns: meta
                 .and_then(|m| m.modified().ok())
@@ -917,12 +952,23 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
                 out.push(view);
                 listed.push(cache_key);
             }
-            // The file vanished between the directory scan and the read.
-            Err(_) => {}
+            // The name remains occupied on a transient sharing/permission
+            // error, even when the file has no readable metadata.
+            Err(error) => {
+                listed.push(cache_key);
+                out.push(SlotView {
+                    info: SlotInfo {
+                        slot: resolved.name, path, size: key.len, metadata: None,
+                        error: Some(error.to_string()), source: resolved.source,
+                    },
+                    preview: None, pending,
+                });
+            }
         }
     }
     // Accepted but not yet committed slots: reserve their names.
-    for (slot, rev) in &revisions {
+    for rev in revisions.values() {
+        let slot = &rev.slot;
         if rev.pending == 0 {
             continue;
         }
@@ -946,6 +992,21 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
             pending: true,
         });
         listed.push((key, SlotSource::Own));
+    }
+    for slot in occupied {
+        if listed.iter().any(|(name, _)| name.eq_ignore_ascii_case(&slot)) {
+            continue;
+        }
+        out.push(SlotView {
+            info: SlotInfo {
+                path: manager.path_for(&slot).unwrap_or_default(),
+                slot, size: 0, metadata: None,
+                error: Some("slot name occupied by an unavailable entry".to_owned()),
+                source: SlotSource::Own,
+            },
+            preview: None,
+            pending: false,
+        });
     }
     cache.entries.retain(|key, _| listed.contains(key));
     out.sort_by(|a, b| {
