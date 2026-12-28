@@ -33,6 +33,7 @@ pub(crate) struct Motion {
     drop_m: f32,
     roll: f32,
     impact: f32,
+    braking: f32,
     lateral_m: f32,
     surge_m: f32,
     sprint: bool,
@@ -71,6 +72,14 @@ impl Motion {
         if p.grounded && !prev.grounded {
             self.impact = ((-prev.velocity[1] - 1.) / 7.).clamp(0., 1.) * 0.045;
         }
+        // Feed ground speed loss into a short dip. The eye filter below
+        // rounds the onset without changing aim or pushing through walls.
+        self.braking = if p.grounded && prev.grounded {
+            let loss = (prev.horizontal_speed() - p.horizontal_speed()).max(0.);
+            (self.braking * (-dt / 0.1).exp() + loss * 0.003).min(0.018)
+        } else {
+            0.
+        };
         let stride = cycles.fract() as f32 * std::f32::consts::TAU;
         let weight = if p.grounded {
             (p.horizontal_speed() / 4.).min(1.)
@@ -114,7 +123,7 @@ impl Motion {
         let bank = weight * (0.18 * stride.sin() - 0.62 * lateral.clamp(-1., 1.));
         self.roll += (bank * strength.roll - self.roll) * (1. - (-dt / 0.11).exp());
         let bob = weight * 0.007 * (1. + (2. * stride).cos());
-        let target = bob * strength.bob + self.impact * strength.landing;
+        let target = (bob + self.braking) * strength.bob + self.impact * strength.landing;
         self.drop_m += (target - self.drop_m) * (1. - (-dt / 0.04).exp());
     }
 
@@ -255,6 +264,36 @@ mod tests {
         assert!((full.0 - bob.0 - landing.0).abs() < 1e-7);
         assert_eq!(full.1, roll.1);
         assert_eq!(minimal, (0.25 * full.0, 0.));
+    }
+
+    #[test]
+    fn ground_stop_dips_once_without_stride_progress() {
+        for hz in [30, 60, 144, 240] {
+            let mut m = Motion::default();
+            let dt = 1. / hz as f32;
+            let mut p = PlayerState {
+                position: [0.; 3],
+                velocity: [0., 0., 6.],
+                grounded: true,
+                yaw: 0.,
+                pitch: 0.,
+                eye_height: 1.6,
+            };
+            m.advance(p, 1., [3., 5.], 1, dt, Strength::FULL);
+            p.velocity = [0.; 3];
+            let mut peak = 0_f32;
+            let mut returning = false;
+            for _ in 0..hz {
+                let last = m.drop_m;
+                m.advance(p, 1., [3., 5.], 1, dt, Strength::FULL);
+                returning |= m.drop_m < last;
+                assert!(!returning || m.drop_m <= last);
+                peak = peak.max(m.drop_m);
+            }
+            assert!((0.009..0.014).contains(&peak));
+            assert!(m.drop_m < 0.00001);
+            assert_eq!(m.roll, 0.);
+        }
     }
 
     #[test]

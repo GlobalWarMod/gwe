@@ -177,13 +177,18 @@ fn fs_dust(in: BulletFxOut) -> @location(0) vec4<f32> {
         let p = in.uv;
         let r = length(p);
         let a = atan2(p.y, p.x + 0.00001);
-        let edge = r + 0.025 * sin(9.0 * a) + 0.017 * cos(13.0 * a);
+        let shape = in.misc.y;
+        let phase = shape * 6.2831853;
+        let edge = r + 0.025 * sin(9.0 * a + phase) + 0.017 * cos(13.0 * a);
         let core = 1.0 - smoothstep(0.13, 0.21, edge);
         let frost = 1.0 - smoothstep(0.23, 0.41, edge);
-        let ray = abs(sin(4.0 * a + 0.57 * sin(3.0 * a) + 0.25 * sin(16.0 * r))) * r;
-        let cracks = (1.0 - smoothstep(0.015, 0.085, ray)) * (1.0 - smoothstep(0.39, 0.98, r));
+        let spokes = 3.0 + round(2.0 * shape);
+        let bend = 0.25 * sin(16.0 * r + phase) + 0.57 * sin(3.0 * a + phase);
+        let ray = abs(sin(spokes * a + bend)) * r;
+        let tip = 0.82 + 0.16 * sin(5.0 * a + phase);
+        let cracks = (1.0 - smoothstep(0.015, 0.085, ray)) * (1.0 - smoothstep(0.39, tip, r));
         let color = mix(in.color.rgb, vec3<f32>(0.018), core);
-        return vec4<f32>(color, max(frost, cracks) * in.misc.y * in.color.a);
+        return vec4<f32>(color, max(frost, cracks) * 0.73 * in.color.a);
     }
     // Static mark (kind 5). Match the receiver on either side of the
     // contact plane, allowing for depth quantisation and collision mesh error.

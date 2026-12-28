@@ -15648,6 +15648,21 @@ pub(crate) mod tests {
                 .expect("upload world with roof");
             let sheltered = render_bytes(&mut r, &device, 2);
             assert_eq!(changed_pixels(&dry, &sheltered), 0, "roof must keep quad dry (deferred={deferred})");
+
+            // End the roof halfway across the right panel at x=2.
+            let mut half = crate::rain_cover::RainCover::from_triangles(
+                [-8.0, 0.0, -8.0, 8.0, 4.0, 8.0], [[a, b, c], [a, c, d]],
+            ).unwrap();
+            let split = ((2.0 - half.grid[0]) * half.grid[2]) as usize;
+            for row in half.heights.chunks_exact_mut(half.size[0] as usize) {
+                row[split..].fill(0.0);
+            }
+            r.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&half)).unwrap();
+            let edge = render_bytes(&mut r, &device, 2);
+            let mixed = edge.chunks_exact(4).zip(dry.chunks_exact(4)).zip(wet.chunks_exact(4))
+                .filter(|((pixel, dry), wet)| dry != wet && pixel != dry && pixel != wet)
+                .count();
+            assert!(mixed > 0, "missing partial wetness, deferred={deferred}");
         }
     }
 
