@@ -192,6 +192,7 @@ impl JoltPhysicsWorld {
                     .get(&hit.body.to_raw())
                     .copied();
                 RaycastResult {
+                    surface: None,
                     hit: true,
                     body,
                     character: None,

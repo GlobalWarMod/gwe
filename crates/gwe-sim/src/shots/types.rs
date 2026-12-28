@@ -496,6 +496,8 @@ pub enum ShotEvent {
         tick: u64,
         shooter: u32,
         bullet: u64,
+        normal: Option<[f32; 3]>,
+        surface: Option<gwe_physics::ImpactSurface>,
         kind: BulletKind,
         point: [f32; 3],
         target: Option<u32>,

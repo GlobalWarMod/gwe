@@ -776,6 +776,8 @@ fn combat_shot_emits_shot_fired_and_bullet_impact_pair() {
         ev[1],
         ShotEvent::BulletImpact {
             tick: 11,
+            normal: None,
+            surface: None,
             shooter: 3,
             bullet: 1,
             kind: BulletKind::ActorHit,

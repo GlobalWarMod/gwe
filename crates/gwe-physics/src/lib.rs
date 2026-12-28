@@ -841,6 +841,8 @@ impl CharacterMoveOutcome {
 /// Result of a ray cast against the world.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RaycastResult {
+    /// Cosmetic triangle metadata.
+    pub surface: Option<ImpactSurface>,
     /// `true` when the ray hit something within the requested distance.
     pub hit: bool,
     /// Rigid body that owns the hit collider, if any.
@@ -855,10 +857,21 @@ pub struct RaycastResult {
     pub distance: f32,
 }
 
+/// Cosmetic surface class, independent of friction and gameplay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImpactSurface {
+    Metal,
+    Wood,
+    Masonry,
+    Soil,
+    Glass,
+}
+
 impl RaycastResult {
     /// Creates a "no hit" result.
     pub const fn miss() -> Self {
         Self {
+            surface: None,
             hit: false,
             body: None,
             character: None,
