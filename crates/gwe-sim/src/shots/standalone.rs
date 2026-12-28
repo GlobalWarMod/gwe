@@ -114,6 +114,8 @@ impl ShotManager {
         });
         self.push_event(ShotEvent::BulletImpact {
             tick,
+            normal: hit.hit.then_some(hit.normal.to_array()),
+            surface: hit.surface,
             shooter: cmd.shooter,
             bullet: bullet_id,
             kind,

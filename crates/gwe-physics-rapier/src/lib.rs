@@ -1344,6 +1344,7 @@ pub struct RapierPhysicsWorld {
 
     bodies_by_id: HashMap<BodyId, BodyEntry>,
     body_id_by_handle: HashMap<RigidBodyHandle, BodyId>,
+    triangle_surfaces: HashMap<ColliderHandle, Vec<Option<gwe_physics::ImpactSurface>>>,
     collider_body: HashMap<ColliderHandle, BodyId>,
     joints: HashMap<JointId, rapier3d::prelude::ImpulseJointHandle>,
 
@@ -1479,6 +1480,39 @@ impl CrowdStep {
 }
 
 impl RapierPhysicsWorld {
+    /// Attach cosmetic material names in accepted triangle order.
+    pub fn set_triangle_materials<'a>(
+        &mut self,
+        body: BodyId,
+        ids: impl Iterator<Item = u16>,
+        names: impl Iterator<Item = (u32, &'a str)>,
+    ) {
+        use gwe_physics::ImpactSurface::*;
+        let Some(entry) = self.bodies_by_id.get(&body) else { return };
+        let handle = entry.collider;
+        let Some(mesh) = self.colliders[handle].shape().as_trimesh() else { return };
+        self.triangle_surfaces.remove(&handle);
+        let mut classes = HashMap::new();
+        for (id, name) in names {
+            let lower = name.to_ascii_lowercase();
+            let leaf = lower.rsplit(['/', '\\']).next().unwrap_or("");
+            let class = match leaf {
+                "metal" | "metal_pipe" | "metal_plate" | "tin" | "setka_rabica" => Metal,
+                "wood" | "wooden_board" | "tree_trunk" => Wood,
+                "concrete" | "bricks" | "asphalt" | "flooring_tile" | "stucco" | "shifer" => Masonry,
+                "earth" | "earth_death" | "earth_slide" | "sand" | "grass" | "gravel" | "dirt" => Soil,
+                "glass" => Glass,
+                _ => continue,
+            };
+            classes.insert(id, class);
+        }
+        if classes.is_empty() { return }
+        let surfaces: Vec<_> = ids.map(|id| classes.get(&u32::from(id)).copied()).collect();
+        if surfaces.len() == mesh.indices().len() {
+            self.triangle_surfaces.insert(handle, surfaces);
+        }
+    }
+
     // A restore, teleport or contact correction sets both poses immediately.
     // The collider is published only on step, even for repeated edits.
     fn sync_character_pose(&mut self, id: CharacterId) {
@@ -1640,6 +1674,7 @@ impl RapierPhysicsWorld {
             ccd_solver: CCDSolver::new(),
             bodies_by_id: HashMap::new(),
             body_id_by_handle: HashMap::new(),
+            triangle_surfaces: HashMap::new(),
             collider_body: HashMap::new(),
             joints: HashMap::new(),
             characters: Vec::new(),
@@ -1877,6 +1912,11 @@ impl RapierPhysicsWorld {
             Some((handle, hit)) => {
                 let distance = hit.time_of_impact;
                 RaycastResult {
+                    // The subshape identifies the triangle. FeatureId::Face
+                    // only distinguishes sides within that triangle.
+                    surface: self.triangle_surfaces.get(&handle)
+                        .and_then(|faces| faces.get(hit.subshape as usize))
+                        .copied().flatten(),
                     hit: true,
                     body: self.collider_body.get(&handle).copied(),
                     character: self.collider_character.get(&handle).copied(),
@@ -2173,6 +2213,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         let entry = self.bodies_by_id.remove(&id).ok_or(PhysicsError::InvalidBody(id))?;
         self.invalidate_terrain();
         self.body_id_by_handle.remove(&entry.handle);
+        self.triangle_surfaces.remove(&entry.collider);
         self.collider_body.remove(&entry.collider);
         // Also drops attached colliders and joints.
         self.bodies.remove(

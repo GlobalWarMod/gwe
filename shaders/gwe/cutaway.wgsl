@@ -14,6 +14,7 @@
 //   params.z = mode: 0 = dither (screen-door), 1 = hide (discard in radius)
 //   params.w = dither alpha (0..1, share of discarded pixels inside a cut)
 //   height.x = maximum ray height in metres (app scheduler; reserved here)
+//   height.yz = wall flags for points 0..15 and 16..31 (integer values)
 //   points[i].xyz = world-space cut sphere centre
 //   points[i].w   = cut sphere radius in metres
 const CUTAWAY_MAX_POINTS: i32 = 32;
@@ -37,21 +38,44 @@ fn cutaway_bayer4x4(x: u32, y: u32) -> f32 {
     return (m[(y & 3u) * 4u + (x & 3u)] + 0.5) / 16.0;
 }
 
+fn cutaway_in_sphere(pos: vec3<f32>, point: vec4<f32>) -> bool {
+    let delta = pos - point.xyz;
+    return dot(delta, delta) < point.w * point.w;
+}
+
 // Cut strength at `world_pos`: maximum over the active cut spheres of
 // `1 - smoothstep(0.65 r, r, d)` (0 outside every sphere, 1 inside 0.65 r).
-fn cutaway_fade(world_pos: vec3<f32>) -> f32 {
+fn cutaway_fade(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
     let count = i32(cutaway.params.x);
     if (count <= 0) {
         return 0.0;
     }
     let n = min(count, CUTAWAY_MAX_POINTS);
+    let walls = u32(cutaway.height.y) | (u32(cutaway.height.z) << 16u);
+    let floor_or_ceiling = normal.y * normal.y >= 0.36 * dot(normal, normal);
     var fade: f32 = 0.0;
-    for (var i: i32 = 0; i < n; i = i + 1) {
-        let p = cutaway.points[i];
-        let r = max(p.w, 1e-4);
-        let d = distance(world_pos, p.xyz);
-        if (d < r) {
-            fade = max(fade, 1.0 - smoothstep(r * CUTAWAY_FALLOFF_INNER, r, d));
+    // Every wall ellipsoid fits in its sphere. Test four bounds at once
+    // before applying shape and falloff. The 32 slots have zero-radius padding.
+    for (var base: i32 = 0; base < n; base += 4) {
+        let hits = vec4<bool>(
+            cutaway_in_sphere(world_pos, cutaway.points[base]),
+            cutaway_in_sphere(world_pos, cutaway.points[base + 1]),
+            cutaway_in_sphere(world_pos, cutaway.points[base + 2]),
+            cutaway_in_sphere(world_pos, cutaway.points[base + 3]));
+        if (!any(hits)) { continue; }
+        for (var i = base; i < min(base + 4, n); i += 1) {
+            if (!hits[i - base]) { continue; }
+            let p = cutaway.points[i];
+            let r = max(p.w, 1e-4);
+            var delta = world_pos - p.xyz;
+            if ((walls & (1u << u32(i))) != 0u) {
+                if (floor_or_ceiling) { continue; }
+                delta = delta * vec3<f32>(2.0, 1.0, 2.0);
+            }
+            let d = length(delta);
+            if (d < r) {
+                fade = max(fade, 1.0 - smoothstep(r * CUTAWAY_FALLOFF_INNER, r, d));
+            }
         }
     }
     return clamp(fade, 0.0, 1.0);
@@ -61,11 +85,11 @@ fn cutaway_fade(world_pos: vec3<f32>) -> f32 {
 // Bayer screen-door (`threshold < fade * alpha`) in `dither` mode. With zero
 // cut points (`params.x < 0.5`) the uniform branch returns immediately, so a
 // frame without cuts is bit-identical to the pre-cutaway shader.
-fn cutaway_discard(world_pos: vec3<f32>, frag_xy: vec2<f32>) -> bool {
+fn cutaway_discard(world_pos: vec3<f32>, frag_xy: vec2<f32>, normal: vec3<f32>) -> bool {
     if (cutaway.params.x < 0.5) {
         return false;
     }
-    let fade = cutaway_fade(world_pos);
+    let fade = cutaway_fade(world_pos, normal);
     if (fade <= 0.0) {
         return false;
     }

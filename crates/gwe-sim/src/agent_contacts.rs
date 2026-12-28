@@ -675,9 +675,10 @@ impl AgentContacts {
         // pre-existing overlap, capped at [`MAX_CORRECTION_M`]. A pair that was clear at
         // the start can therefore never push a side behind its old (wall-valid)
         // position; only separating a spawn / previous-tick overlap goes beyond it.
-        for i in 0..n {
-            self.budget[i] =
-                (self.disp[i].length() + self.allowance[i] + BUDGET_EPS).min(MAX_CORRECTION_M);
+        // Parallel grid lanes finish this during reduction unless the long
+        // sweep above can still raise a slot's allowance.
+        if blocks.is_none() || !self.long_agents.is_empty() {
+            fill_budgets(&self.disp, &self.allowance, &mut self.budget);
         }
         // Plan 62 §5 D3: a pair whose proposals are apart along its own motion can
         // still be pressed together by the projections of other pairs — each side
@@ -1278,6 +1279,12 @@ fn evaluate_pair(
         PairResult::Extra
     } else {
         PairResult::Clear
+    }
+}
+
+fn fill_budgets(disp: &[Vec3], allowance: &[f32], budget: &mut [f32]) {
+    for ((d, &extra), dst) in disp.iter().zip(allowance).zip(budget) {
+        *dst = (d.length() + extra + BUDGET_EPS).min(MAX_CORRECTION_M);
     }
 }
 

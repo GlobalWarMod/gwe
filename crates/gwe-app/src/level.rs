@@ -911,15 +911,11 @@ fn visual_material_key(level: &LevelFile, visual: &LevelVisual) -> Option<String
     visual_material_spec(level, visual).map(|s| s.base)
 }
 
-/// UV multiplier of the terrain detail map. X-Ray samples the detail map
-/// with `tcdbump = uv * dt_params.xy`, where `dt_params` carries the THM
-/// `detail_scale` (standard GW materials store `8`; the terrain THMs in
-/// `textures/terrain/*.thm` store `64..170`, because a terrain base UV spans
-/// the whole level). The level terrain base UV is `0..1` over the whole
-/// level (2048 px / ~600 m = 3.4 texel/m), so `16` tiles the 512 px detail
-/// map 16x across the level: 13.6 texel/m = ~4x the base density
-/// (0.073 m/texel vs 0.293 m/texel).
-const TERRAIN_DETAIL_SCALE: f32 = 16.0;
+/// UV multiplier for the fallback detail map. Terrain UVs span the level,
+/// unlike the UVs of authored tiled materials. Tiling the existing 512 px
+/// texture 64 times gives about 55 texels/m over a 600 m map, within the
+/// 64..170 scale range used by the source terrain THMs.
+const TERRAIN_DETAIL_SCALE: f32 = 64.0;
 
 /// Candidate terrain detail maps, first existing wins. The SoC terrain
 /// texture of the original level has no `.thm` (and `levels/<level>/terrain/`
@@ -4206,6 +4202,12 @@ mod tests {
             assert_eq!(b.detail_scale, TERRAIN_DETAIL_SCALE, "{name}: terrain detail scale");
             let t = &a.textures[b.detail as usize];
             assert_eq!((t.width, t.height), (512, 512), "{name}: terrain detail texture size");
+            // A 600 m terrain UV span needs at least 50 texels/m for
+            // the nearby asphalt grain. The old 16 repeats gave only 14.
+            if name == "factory" {
+                let density = t.width as f32 * b.detail_scale / 600.0;
+                assert!(density >= 50.0, "factory: only {density:.1} detail texels/m");
+            }
         }
         eprintln!(
             "{name}: {} terrain batches, {} with detail (scale {})",

@@ -986,3 +986,18 @@ mod d1_load_state {
         assert!(fx.lightning_enabled());
     }
 }
+
+#[test]
+fn surface_wetness_accumulates_and_drains_independently_of_frame_rate() {
+    use crate::weather_app::math::advance_surface_wetness as step;
+    let wet = step(0.0, 0.85, 12.0);
+    let finer = (0..720).fold(0.0, |value, _| step(value, 0.85, 1.0 / 60.0));
+    assert!((wet - finer).abs() < 1e-5);
+    assert!(wet > 0.5 && wet < 0.85);
+    let after_rain = step(wet, 0.0, 12.0);
+    assert!(after_rain < wet && after_rain > 0.4);
+    assert!(step(after_rain, 0.0, 300.0) < 0.01);
+    for dt in [0.0, -1.0, f32::NAN] {
+        assert_eq!(step(wet, 0.0, dt), wet);
+    }
+}

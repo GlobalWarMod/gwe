@@ -349,14 +349,31 @@ pub(super) fn parallel_grid(
         let invalid = Vec3::splat(f32::NAN);
         workers.fixed.resize(n, invalid);
         workers.unchanged.resize(n, false);
-        for i in 0..n {
-            let current = if agents[i].old == positions[i] {
-                positions[i]
-            } else {
-                invalid
-            };
-            workers.unchanged[i] = workers.fixed[i] == current;
-            workers.fixed[i] = current;
+        let refresh = |base: usize, poses: &mut [Vec3], flags: &mut [bool]| {
+            for (offset, (prev, flag)) in poses.iter_mut().zip(flags).enumerate() {
+                let i = base + offset;
+                let current = if agents[i].old == positions[i] {
+                    positions[i]
+                } else {
+                    invalid
+                };
+                *flag = *prev == current;
+                *prev = current;
+            }
+        };
+        if n >= SMALL_MAX {
+            const SIZE: usize = 2048;
+            workers
+                .fixed
+                .par_chunks_mut(SIZE)
+                .zip(workers.unchanged.par_chunks_mut(SIZE))
+                .enumerate()
+                .for_each(|(i, (poses, flags))| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/poses");
+                    refresh(i * SIZE, poses, flags);
+                });
+        } else {
+            refresh(0, &mut workers.fixed, &mut workers.unchanged);
         }
         &mut workers.rows[..]
     } else {
@@ -425,9 +442,15 @@ pub(super) fn parallel_grid(
     let _merge = gwe_profiler::zone!("contacts/merge");
     // Each lane owns its destination slots. Fold the blocks in encounter
     // order, including for agents that occurred only as a neighbour.
-    let reduce = |base: usize, allowance: &mut [f32], active: &mut [bool]| {
+    let canonical = grid.rectangles.len() == n;
+    let reduce = |base: usize, allowance: &mut [f32], active: &mut [bool], budget: &mut [f32]| {
         let span = base..base + allowance.len();
-        for b in blocks.iter() {
+        for (r, b) in blocks.iter().enumerate() {
+            // Complete grids guarantee slot == rank. Each pair visits its
+            // source and a strictly later neighbour, never an earlier slot.
+            if canonical && boundary(n, r, ranges) >= span.end {
+                break;
+            }
             for (dst, &x) in allowance.iter_mut().zip(&b.allowance[span.clone()]) {
                 if x > *dst {
                     *dst = x;
@@ -437,6 +460,9 @@ pub(super) fn parallel_grid(
                 *dst |= x != 0;
             }
         }
+        if solver.long_agents.is_empty() {
+            fill_budgets(&solver.disp[span], allowance, budget);
+        }
     };
     const CHUNK: usize = 2048;
     if n >= 8192 {
@@ -444,13 +470,14 @@ pub(super) fn parallel_grid(
             .allowance
             .par_chunks_mut(CHUNK)
             .zip(solver.in_pair.par_chunks_mut(CHUNK))
+            .zip(solver.budget.par_chunks_mut(CHUNK))
             .enumerate()
-            .for_each(|(i, (a, v))| {
+            .for_each(|(i, ((a, v), budget))| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/merge");
-                reduce(i * CHUNK, a, v);
+                reduce(i * CHUNK, a, v, budget);
             });
     } else {
-        reduce(0, &mut solver.allowance, &mut solver.in_pair);
+        reduce(0, &mut solver.allowance, &mut solver.in_pair, &mut solver.budget);
     }
     // Keep ordered pairs separate from extra pairs until budgets are ready.
     for block in blocks {
@@ -753,6 +780,33 @@ mod tests {
                 assert_eq!(actual.workers.rows.len(), input.len());
                 assert_eq!(actual.workers.rows[0].len == INVALID, step >= 4);
             }
+        }
+    }
+
+    #[test]
+    fn reduction_keeps_earlier_slots_when_rank_differs_from_slot() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        let mut reference = AgentContacts::new();
+        reference.workers.mode = Mode::Serial;
+        let mut actual = AgentContacts::new();
+        actual.workers.mode = Mode::Parallel;
+        let mut input = scene(8193, 5.);
+        // An overlap in the first chunk and a neighbour in the short tail.
+        // On the second pass the first two slots belong to the last block.
+        input[1].old = input[0].old;
+        input[8192].old = input[2047].old;
+        for reverse in [false, true, false] {
+            for (i, a) in input.iter_mut().enumerate() {
+                a.id = if reverse { 8192 - i } else { i } as u32;
+            }
+            let ends: Vec<_> = input.iter().map(|a| a.old + Vec3::X * 0.1).collect();
+            let expected = reference.collect_pairs(&input, &ends);
+            let result = pool.install(|| actual.collect_pairs(&input, &ends));
+            assert_eq!(expected, result);
+            reference.test_grid_equivalence(&actual);
+            assert!(actual.workers.last_ranges > 1);
+            assert_eq!(actual.rectangles.is_empty(), reverse);
+            assert!(actual.allowance[0] > 0. && actual.allowance[8192] > 0.);
         }
     }
 

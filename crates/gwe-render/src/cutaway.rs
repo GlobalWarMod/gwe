@@ -7,7 +7,8 @@
 //!   [`crate::Renderer::set_cutaway_points`].
 //! * [`CutawayUniform`] — fixed 544-byte uniform (`shaders/gwe/cutaway.wgsl`,
 //!   group 1 binding 8): `params = { count, default_radius, mode, alpha }`,
-//!   `height = { max_height, 0, 0, 0 }`, `points[32] = { center.xyz, radius }`.
+//!   `height = { max_height, wall_mask_low16, wall_mask_high16, 0 }`,
+//!   `points[32] = { center.xyz, radius }`.
 //! * [`cutout_fade`] / [`cutout_should_discard`] — CPU reference of the WGSL
 //!   cutout: `1 - smoothstep(0.65 r, r, d)` per sphere; `Hide` discards where
 //!   `fade > 0`, `Dither` when the 4x4 Bayer threshold is `< fade * alpha`.
@@ -169,11 +170,18 @@ pub struct CutPoint {
     /// Radius in metres (`<= 0` / non-finite falls back to
     /// [`CutawaySettings::radius`]).
     pub radius: f32,
+    /// Narrow the cut around the standing silhouette on steep surfaces.
+    pub wall: bool,
 }
 impl CutPoint {
     /// New cut point at `center` with `radius` metres.
     pub fn new(center: Vec3, radius: f32) -> Self {
-        Self { center, radius }
+        Self { center, radius, wall: false }
+    }
+
+    pub fn with_wall(mut self, wall: bool) -> Self {
+        self.wall = wall;
+        self
     }
 }
 /// Fixed-layout uniform uploaded to `CutawayUniform` in `cutaway.wgsl`
@@ -183,7 +191,7 @@ impl CutPoint {
 pub struct CutawayUniform {
     /// `{ count, default_radius, mode, alpha }`.
     pub params: [f32; 4],
-    /// `{ max_height, 0, 0, 0 }` (reserved in the shader).
+    /// `{ max_height, wall_mask_low16, wall_mask_high16, 0 }`.
     pub height: [f32; 4],
     /// `32 × { center.xyz, radius }`.
     pub points: [[f32; 4]; CUTAWAY_MAX_POINTS],
@@ -219,6 +227,9 @@ impl CutawayUniform {
                 continue;
             }
             let r = effective_radius(p.radius, s.radius);
+            if p.wall {
+                out.height[1 + n / 16] += (1u32 << (n % 16)) as f32;
+            }
             out.points[n] = [p.center.x, p.center.y, p.center.z, r];
             n += 1;
         }
@@ -313,7 +324,12 @@ pub fn cutout_fade(world_pos: Vec3, points: &[CutPoint], settings: &CutawaySetti
         }
         taken += 1;
         let r = effective_radius(p.radius, s.radius).max(1e-4);
-        let d = world_pos.distance(p.center);
+        let mut delta = world_pos - p.center;
+        if p.wall {
+            delta.x *= 2.0;
+            delta.z *= 2.0;
+        }
+        let d = delta.length();
         if d < r {
             fade = fade.max(1.0 - smoothstep(r * CUTAWAY_FALLOFF_INNER, r, d));
         }
@@ -600,8 +616,8 @@ mod tests {
             "struct CutawayUniform {",
             "@group(1) @binding(8) var<uniform> cutaway: CutawayUniform;",
             "fn cutaway_bayer4x4(x: u32, y: u32) -> f32 {",
-            "fn cutaway_fade(world_pos: vec3<f32>) -> f32 {",
-            "fn cutaway_discard(world_pos: vec3<f32>, frag_xy: vec2<f32>) -> bool {",
+            "fn cutaway_fade(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {",
+            "fn cutaway_discard(world_pos: vec3<f32>, frag_xy: vec2<f32>, normal: vec3<f32>) -> bool {",
             "if (cutaway.params.x < 0.5) {",
             "1.0 - smoothstep(r * CUTAWAY_FALLOFF_INNER, r, d)",
             "return threshold < fade * clamp(cutaway.params.w, 0.0, 1.0);",
@@ -615,7 +631,7 @@ mod tests {
         ] {
             for needle in [
                 "@group(1) @binding(8) var<uniform> cutaway: CutawayUniform;",
-                "if (obj.cam_pos.w > 0.5 && cutaway_discard(in.world_pos, in.clip.xy)) {",
+                "if (obj.cam_pos.w > 0.5 && cutaway_discard(in.world_pos, in.clip.xy, in.normal)) {",
                 "discard;",
             ] {
                 assert!(src.contains(needle), "{name}: missing {needle}");
@@ -735,6 +751,67 @@ mod tests {
     const CX: u32 = W / 2;
     const CY: u32 = H / 2;
     const BORDER: (u32, u32) = (CX, CY - 340);
+    #[test]
+    fn wall_mask_covers_both_halves_and_keeps_shadow_casters() {
+        let mut points = [CutPoint::new(Vec3::ZERO, 1.5); 32];
+        for i in [0, 15, 16, 31] {
+            points[i].wall = true;
+        }
+        let settings = CutawaySettings { max_points: 32, ..settings_hide(1.5) };
+        let uniform = CutawayUniform::pack(&points, &settings);
+        assert_eq!(&uniform.height[1..3], &[32769.0, 32769.0]);
+        assert_eq!(cutout_fade(Vec3::X, &points[..1], &settings), 0.0);
+        assert!(cutout_fade(Vec3::Y, &points[..1], &settings) > 0.9);
+        assert!(!crate::shaders::SHADOW_WGSL.contains("cutaway"));
+        assert!(!crate::shaders::shadow_alpha_wgsl().contains("cutaway"));
+    }
+
+    #[test]
+    fn gpu_cutaway_handles_partial_groups_and_high_wall_bits() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return; };
+        let mut r = test_renderer(&device, true);
+        let (_, _, _, cut) = cutaway_test_world();
+        r.set_cutaway_settings(CutawaySettings { max_points: 32, ..settings_hide(1.5) });
+        let far = CutPoint::new(Vec3::splat(500.0), 1.5);
+        // A 1 m horizontal offset lies inside the sphere but outside the
+        // 0.75 m half-width of the wall cut. Only the last slot is nearby.
+        let near = CutPoint::new(cut.center + Vec3::Z, 1.5);
+        for last in [3, 4, 15, 16, 29, 30, 31] {
+            let mut points = [far; 32];
+            for wall in [false, true] {
+                points[last] = near.with_wall(wall);
+                r.set_cutaway_points(&points[..=last]);
+                let center = pixel(&render_bytes(&mut r, &device, 2), CX, CY);
+                assert!(if wall { is_red(center) } else { is_green(center) },
+                    "last={last} wall={wall} center={center:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_cutaway_wall_preserves_floor_and_sloped_normals() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return; };
+        for deferred in [false, true] {
+            let mut r = test_renderer(&device, deferred);
+            let (mut mesh, textures, batches, cut) = cutaway_test_world();
+            r.set_cutaway_settings(settings_hide(1.5));
+            r.set_cutaway_points(&[cut.with_wall(true)]);
+            for (normal, visible) in [(Vec3::X, true), (Vec3::Y, false),
+                (Vec3::new(0.6, 0.8, 0.0), false), (Vec3::new(0.8, 0.6 - 0.01, 0.0), true)] {
+                for vertex in mesh.vertices.chunks_exact_mut(10).skip(4) {
+                    vertex[5..8].copy_from_slice(&normal.to_array());
+                }
+                r.set_world_batches(&mesh, &textures, &batches).unwrap();
+                let img = render_bytes(&mut r, &device, 2);
+                let centre = pixel(&img, CX, CY);
+                assert!(if visible { is_green(centre) } else { is_red(centre) },
+                    "deferred={deferred} normal={normal:?} centre={centre:?}");
+            }
+        }
+    }
+
     #[test]
     fn gpu_cutaway_hide_reveals_marker_and_disabled_is_bit_identical() {
         let _gpu = gpu_test_lock();

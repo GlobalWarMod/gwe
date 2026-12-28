@@ -285,6 +285,10 @@ pub struct ViewModelApp {
 }
 
 impl ViewModelApp {
+    pub(crate) fn aim_active(&self) -> bool {
+        self.aim_blend.is_active()
+    }
+
     /// `--viewmodel` / `--viewmodel-aim` entry point: `None` (zero work, no
     /// asset access) when the flag is absent, otherwise the loaded viewmodel.
     /// A load failure is a plain `Err` message (the caller logs it and keeps

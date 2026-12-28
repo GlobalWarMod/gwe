@@ -41,6 +41,38 @@ pub mod muzzle;
 #[cfg(test)]
 mod tests;
 
+pub(crate) fn contact_fx(
+    point: [f32; 3],
+    fallback: [f32; 3],
+    normal: Option<[f32; 3]>,
+    surface: Option<gwe_physics::ImpactSurface>,
+    kind: BulletKind,
+) -> ImpactFx {
+    use gwe_physics::ImpactSurface::*;
+    let normal = normal.filter(|v| {
+        let len2 = v.iter().map(|x| x * x).sum::<f32>();
+        len2.is_finite() && len2 > 1e-8
+    }).unwrap_or(fallback);
+    let mut fx = ImpactFx::new(point, normal, IMPACT_DEFAULT_COLOR);
+    if kind == BulletKind::ActorHit {
+        fx.kind = ImpactKind::Sparks;
+        return fx;
+    }
+    let Some(surface) = surface else { return fx };
+    let (variant, tint, size, life) = match surface {
+        Metal => (ImpactKind::Sparks, [1.0, 0.62, 0.19], 0.26, 0.11),
+        Glass => (ImpactKind::Sparks, [0.58, 0.83, 1.0], 0.18, 0.08),
+        Wood => (ImpactKind::Dust, [0.67, 0.38, 0.16], 0.21, 0.22),
+        Masonry => (ImpactKind::Dust, [0.61, 0.59, 0.55], 0.29, 0.29),
+        Soil => (ImpactKind::Dust, [0.44, 0.31, 0.17], 0.38, 0.38),
+    };
+    fx.kind = variant;
+    fx.color = tint;
+    fx.size = size;
+    fx.life = life;
+    fx
+}
+
 use gwe_core::fixed_clock::{FixedClock, FrameSchedule, PausePolicy};
 use gwe_headless::sim::{
     BulletKind, ShotCommand, ShotEvent, ShotManager, ShotReject, NO_TICK,
@@ -782,6 +814,8 @@ impl WeaponApp {
                 bullet,
                 kind,
                 point,
+                normal: contact_normal,
+                surface,
                 ..
             } => {
                 let pending = self.pending_shot.take();
@@ -803,10 +837,7 @@ impl WeaponApp {
                 }
                 let mut impact_ok = false;
                 if kind != BulletKind::Miss {
-                    let mut impact = ImpactFx::new(point, normal, IMPACT_DEFAULT_COLOR);
-                    if kind == BulletKind::ActorHit {
-                        impact.kind = ImpactKind::Sparks;
-                    }
+                    let impact = contact_fx(point, normal, contact_normal, surface, kind);
                     impact_ok = fx.impact(tick, impact);
                     if impact_ok {
                         self.impacts_spawned += 1;
@@ -815,7 +846,7 @@ impl WeaponApp {
                     }
                 }
                 log::info!(
-                    "weapon: impact bullet {} tick {} {:?} at ({:.2}, {:.2}, {:.2}) | tracer {} | impact {}",
+                    "weapon: impact bullet {} tick {} {:?} at ({:.2}, {:.2}, {:.2}) | material {surface:?} | tracer {} | impact {}",
                     bullet,
                     tick,
                     kind,
