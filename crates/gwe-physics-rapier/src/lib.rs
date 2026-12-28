@@ -1525,6 +1525,34 @@ impl CrowdStep {
         (((to - com) - from) + com) * inv_dt
     }
 
+    // Character IDs are compact, but the corresponding Rapier bodies
+    // are scattered across a much larger arena. Warm only the next
+    // non-overlapping set of body fields while processing a mask word.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
+    #[inline]
+    fn prefetch_velocities(
+        mut bits: u64,
+        slots: &[Option<CharacterEntry>],
+        bodies: &RigidBodySet,
+    ) {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            // The first step also seeds unused bits in the last word.
+            let Some(Some(ch)) = slots.get(i) else { continue };
+            let body = &bodies[ch.body];
+            // SAFETY: SSE is enabled at compile time. Every address comes
+            // from a live shared reference. These hints do not write data.
+            unsafe {
+                _mm_prefetch(std::ptr::from_ref(body.position()).cast(), _MM_HINT_T0);
+                _mm_prefetch(std::ptr::from_ref(body.vels()).cast(), _MM_HINT_T0);
+                _mm_prefetch(std::ptr::from_ref(body.mass_properties()).cast(), _MM_HINT_T0);
+            }
+        }
+    }
+
     // The Full controller samples velocity_at_point on nearby capsules.
     // Visit the union of pending moves and previous movers, in slot order.
     // Post-batch corrections set both poses, so only a previous mover can
@@ -1547,7 +1575,13 @@ impl CrowdStep {
                 masks[i / 64] |= 1 << (i % 64);
             }
         }
-        for (mask, slots) in masks.iter_mut().zip(chars.chunks(64)) {
+        for word in 0..masks.len() {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
+            if let Some(&next) = masks.get(word + 1) {
+                Self::prefetch_velocities(next, &chars[(word + 1) * 64..], bodies);
+            }
+            let mask = &mut masks[word];
+            let slots = &chars[word * 64..];
             let mut active = std::mem::take(mask);
             while active != 0 {
                 let index = active.trailing_zeros() as usize;
