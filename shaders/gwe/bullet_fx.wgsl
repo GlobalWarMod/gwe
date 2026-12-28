@@ -5,7 +5,7 @@
 // billboard at the laser world hit). Lights use additive blending, sorted
 // dust uses straight alpha. Both batches test depth without writing it.
 //
-// Group 0: per-view `BulletFxUniform` (`view_proj` + reserved params, 80 B).
+// Group 0: per-view `BulletFxUniform` (`view_proj` + near/far planes, 80 B).
 // Vertex layout (44 B): `pos.xyz` (world), `uv.xy` (tracer ribbon: `x` across
 // `-1..1`, `y` `0` tail .. `1` head; billboards: both `-1..1`), `color.rgba`
 // (`rgb` tint, `a` = faded intensity; laser dot: `a` = emissive intensity),
@@ -115,9 +115,6 @@ fn fs_main(in: BulletFxOut) -> @location(0) vec4<f32> {
     } else if (in.misc.x < 1.5) {
         return muzzle_flash(in.uv, rgb, in.color.a, in.misc.y);
     } else if (in.misc.x < 2.5) {
-        if (in.misc.y < 0.5) {
-            return dust_cloud(in.uv, rgb, in.color.a);
-        }
         // Impact alpha = (1 - age/life)^2. The hot contact dies before
         // the ejected fragments, which retain the metal or glass tint.
         let phase = 1.0 - sqrt(in.color.a);
@@ -140,4 +137,22 @@ fn fs_main(in: BulletFxOut) -> @location(0) vec4<f32> {
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 1.0, 1.0), core * 0.65);
     }
     return vec4<f32>(rgb * a, a);
+}
+
+@group(1) @binding(0) var scene_depth: texture_depth_2d;
+
+@fragment
+fn fs_dust(in: BulletFxOut) -> @location(0) vec4<f32> {
+    let z = textureLoad(scene_depth, vec2<i32>(in.clip.xy), 0);
+    if (in.clip.z >= z) {
+        discard;
+    }
+    // Perspective depth in metres. Clear depth represents open sky.
+    let near = fx.params.x;
+    let far = fx.params.y;
+    let scene = near * far / (near + (1.0 - z) * (far - near));
+    let gap = scene - 1.0 / in.clip.w;
+    let fade = select(smoothstep(0.0, 0.04, gap), 1.0, z >= 1.0);
+    let cloud = dust_cloud(in.uv, in.color.rgb, in.color.a);
+    return vec4<f32>(cloud.rgb, cloud.a * fade);
 }
