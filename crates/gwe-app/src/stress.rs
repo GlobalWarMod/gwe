@@ -330,11 +330,9 @@ mod tests {
     #[test]
     fn scope_column_is_optional_and_strict() {
         let row = "1,0,0,0,0,0,0";
-        let old = commands(&format!("{HEADER}
-{row}"), 1).unwrap();
+        let old = commands(&format!("{HEADER}\n{row}"), 1).unwrap();
         assert_eq!(old[0].scopes, None);
-        let prefix = format!("{HEADER},g_3d_scopes
-{row}");
+        let prefix = format!("{HEADER},g_3d_scopes\n{row}");
         for (suffix, value) in [(",0", false), (",1", true)] {
             assert_eq!(commands(&format!("{prefix}{suffix}"), 1).unwrap()[0].scopes, Some(value));
         }

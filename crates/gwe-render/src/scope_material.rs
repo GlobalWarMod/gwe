@@ -8,6 +8,7 @@ struct Surface {
     vertices: Buffer,
     indices: Buffer,
     count: u32,
+    diagonal: f32,
 }
 
 pub(super) struct Materials {
@@ -22,7 +23,35 @@ pub(super) struct Materials {
     pub(super) reflection: Option<(u64, crate::Camera)>,
 }
 
+// Texture coordinates interpolate inside the UV triangles. The support
+// of |x|+|y| in clip space is bounded by the largest vertex value.
+// Include a filtering guard. RearView bends its UVs; its rim is opaque
+// black at radius 1 and its maximum radial scale there is 0.96.
+fn aperture_diagonal(vertices: &[[f32; 5]], rear: bool) -> f32 {
+    let edge = vertices
+        .iter()
+        .map(|v| (2.0 * v[3] - 1.0).abs() + (2.0 * v[4] - 1.0).abs())
+        .fold(0.0_f32, f32::max);
+    if rear {
+        edge.min(std::f32::consts::SQRT_2) * 0.96 + 0.04
+    } else {
+        edge + 0.04
+    }
+}
+
 impl Renderer {
+    /// Diagonal clip limit of the actual lens triangles. No extra planes
+    /// for the player, demo cameras, or square UVs.
+    pub fn optic_diagonal(&self, index: usize) -> Option<f32> {
+        let materials = self.scope_materials.as_ref()?;
+        let limit = match index {
+            1 => materials.forward.diagonal,
+            2 => materials.rear.diagonal,
+            _ => return None,
+        };
+        (limit < 2.0).then_some(limit)
+    }
+
     /// Bind the two original OGF surfaces to their offscreen views. Each
     /// vertex is [x, y, z, u, v] in the optic model's local space.
     pub fn set_scope_materials(
@@ -189,6 +218,7 @@ impl Renderer {
                     vertices: upload(BufferUsage::VERTEX, bytemuck::cast_slice(vertices))?,
                     indices: upload(BufferUsage::INDEX, bytemuck::cast_slice(indices))?,
                     count: indices.len() as u32,
+                    diagonal: aperture_diagonal(vertices, id == ViewId::REAR_VIEW),
                 },
                 static_glass,
             ))
