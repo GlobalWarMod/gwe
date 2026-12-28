@@ -105,6 +105,7 @@ impl Optic {
         }
     }
 
+    #[cfg(test)]
     fn attachment(
         root: &str,
         section: &str,
@@ -114,11 +115,23 @@ impl Optic {
     ) -> Result<Attachment, String> {
         let regs = AttachmentRegistries::from_configs(std::path::Path::new(root));
         let mut state = WeaponAttachmentState::with_defaults(&regs, section);
+        Self::mount(root, &regs, &mut state, requested, weapon, laser)
+    }
+
+    fn mount(
+        root: &str,
+        regs: &AttachmentRegistries,
+        state: &mut WeaponAttachmentState,
+        requested: &str,
+        weapon: &ViewModelModel,
+        laser: Option<&str>,
+    ) -> Result<Attachment, String> {
         if state.find(requested).is_none() {
             state
-                .attach_auto(&regs, requested, Ort::Left)
-                .map_err(|why| format!("{} on {section}: {}", requested, why.code()))?;
+                .attach_auto(regs, requested, Ort::Left)
+                .map_err(|why| format!("{requested} on {}: {}", state.weapon, why.code()))?;
         }
+        let section = state.weapon.as_str();
         let node = state
             .find(requested)
             .ok_or("missing scope node after installation")?;
@@ -169,7 +182,7 @@ impl Optic {
             log::info!("laser mount: {requested} on {section}/{}", node.socket);
             return Ok(Attachment::Laser(Box::new(MountedSight { model, local })));
         }
-        if main_scope_node(&regs, section, &state.tree) != Some(node.id) {
+        if main_scope_node(regs, section, &state.tree) != Some(node.id) {
             return Err(format!("{requested} is not the active sight on {section}"));
         }
         let scope = def.scope.as_ref().ok_or("addon has no sight")?;
@@ -367,22 +380,43 @@ impl ViewModelApp {
         registry: &gwe_items::ItemRegistry,
         section: &str,
         requested: Option<&str>,
+        requested_laser: Option<&str>,
     ) {
         self.optic = registry
             .configs()
             .and_then(|db| Optic::resolve(root, |key| db.value(section, key)));
-        if let Some(requested) = requested {
+        self.laser_mount = None;
+        if requested.is_none() && requested_laser.is_none() {
+            return;
+        }
+        let regs = AttachmentRegistries::from_configs(std::path::Path::new(root));
+        let mut state = WeaponAttachmentState::with_defaults(&regs, section);
+        let laser = self.laser.as_ref().map(|l| l.config.dot_bone.as_str());
+        // Resolve the sight first regardless of CLI order. Only successful
+        // mounts reserve sockets for the next request.
+        if let Some(name) = requested {
             if self.optic.is_some() {
                 log::warn!("optic: {section} already has an integrated sight");
-                return;
+            } else {
+                let mut candidate = state.clone();
+                match Optic::mount(root, &regs, &mut candidate, name, &self.model, laser) {
+                    Ok(Attachment::Sight(optic)) => {
+                        self.optic = Some(optic);
+                        state = candidate;
+                    }
+                    Ok(Attachment::Laser(module)) if requested_laser.is_none() => {
+                        self.laser_mount = Some(module);
+                    }
+                    Ok(Attachment::Laser(_)) => log::warn!("optic: {name} is a laser"),
+                    Err(e) => log::warn!("optic: cannot mount {name} on {section}: {e}"),
+                }
             }
-            let laser = self.laser.as_ref().map(|l| l.config.dot_bone.as_str());
-            match Optic::attachment(root, section, requested, &self.model, laser) {
-                Ok(Attachment::Sight(optic)) => self.optic = Some(optic),
+        }
+        if let Some(name) = requested_laser {
+            match Optic::mount(root, &regs, &mut state, name, &self.model, laser) {
                 Ok(Attachment::Laser(module)) => self.laser_mount = Some(module),
-                Err(e) => log::warn!(
-                    "optic: cannot mount {requested} on {section}: {e}; using normal ADS"
-                ),
+                Ok(Attachment::Sight(_)) => log::warn!("laser: {name} is a sight"),
+                Err(e) => log::warn!("laser: cannot mount {name} on {section}: {e}"),
             }
         }
     }
@@ -481,13 +515,26 @@ mod tests {
         )
         .unwrap();
         assert!(weapon.bones.get("dot").is_none());
+        let regs = AttachmentRegistries::from_configs(std::path::Path::new(&root));
+        let mut state = WeaponAttachmentState::with_defaults(&regs, "wpn_m4_ru556");
+        let Attachment::Sight(optic) =
+            Optic::mount(&root, &regs, &mut state, "acog", &weapon, Some("dot")).unwrap()
+        else {
+            panic!("missing ACOG")
+        };
+        // Keep the ACOG mounted in both cases so the first rail stays occupied.
+        let mut unlit = state.clone();
         let Attachment::Laser(module) =
-            Optic::attachment(&root, "wpn_m4_ru556", "lsa_1", &weapon, Some("dot")).unwrap()
+            Optic::mount(&root, &regs, &mut state, "lsa_1", &weapon, Some("dot")).unwrap()
         else {
             panic!("laser changed ADS")
         };
+        let sight = state.find("acog").unwrap();
+        assert_eq!(main_scope_node(&regs, &state.weapon, &state.tree), Some(sight.id));
+        assert_ne!(sight.socket, state.find("lsa_1").unwrap().socket);
+        assert!(optic.sight().is_some());
         let Attachment::Laser(off) =
-            Optic::attachment(&root, "wpn_m4_ru556", "lsa_1", &weapon, None).unwrap()
+            Optic::mount(&root, &regs, &mut unlit, "lsa_1", &weapon, None).unwrap()
         else {
             panic!("unlit laser changed ADS")
         };

@@ -47,7 +47,7 @@ use crate::shaders::{LIGHT_UNIFORM_BYTES, WATER_UNIFORM_BYTES};
 use crate::sky::{
     pack_sky_uniform_ex, SkySettings, WeatherDay, SKY_UNIFORM_BYTES, SKY_UNIFORM_FLOATS,
 };
-use crate::hud_skinned::{HudLayer, HudSkinnedGpu, HudSkinnedStats, HudUploadContext};
+use crate::hud_skinned::{HudLayer, HudSkinnedGpu, HudSkinnedStats, HudUploadContext, WeaponAttachment};
 use crate::skinned::{
     check_skin_palette, grow_skinned_capacity, skin_batch_bytes, SkinnedInstance, SkinnedMaterial,
     SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_VERTEX_STRIDE,
@@ -1670,8 +1670,9 @@ pub struct Renderer {
     /// Active laser dot glow (sanitized); `None` (default) = off: nothing is
     /// built, written or drawn.
     laser_dot: Option<LaserDot>,
-    /// Primary-only additive laser dot billboard GPU state (`bullet_fx_pipeline`).
+    /// Primary additive laser dot billboard GPU state (`bullet_fx_pipeline`).
     laser_dot_gpu: LaserDotGpu,
+    lens_dot_gpu: Option<LaserDotGpu>,
     /// Hourly weather cycle (`--weather-cycle`); `None` = frozen hour.
     weather_cycle: Option<WeatherCycleGpu>,
 
@@ -4297,41 +4298,45 @@ impl Renderer {
             view_quads: vec![0; views.len()],
             dust_quads: vec![0; views.len()],
         };
-        // --- laser dot glow GPU state (Primary view only) --------------------
+        // --- laser dot glow GPU state (Primary and gameplay lens) --------------------
         // One single-quad vertex buffer + one 80-byte uniform (shared
         // `fx_layout`) and its bind group; the index buffer is the shared quad
         // one (`rain_ib`). Nothing is written or drawn while no dot is set.
-        let laser_dot_vb = device.create_buffer(&BufferDesc::new(
-            "laser-dot-vb",
-            LASER_DOT_VERTEX_BYTES as u64,
-            BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        ))?;
-        let laser_dot_uniform = device.create_buffer(&BufferDesc::new(
-            "laser-dot-uniform",
-            BULLET_FX_UNIFORM_BYTES,
-            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-        ))?;
-        device.write_buffer(&laser_dot_uniform, 0, &[0u8; BULLET_FX_UNIFORM_BYTES as usize]);
-        let laser_dot_bg = device.create_bind_group(&BindGroupDesc {
-            label: "laser-dot-bg".to_string(),
-            layout: fx_layout.clone(),
-            entries: vec![BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::UniformBuffer {
-                    buffer: laser_dot_uniform.clone(),
-                    offset: 0,
-                    size: BULLET_FX_UNIFORM_BYTES,
-                },
-            }],
-        })?;
-        let laser_dot_gpu = LaserDotGpu {
-            vb: laser_dot_vb,
-            uniform: laser_dot_uniform,
-            bind_group: laser_dot_bg,
-            staging: Vec::new(),
-            staging_bytes: Vec::new(),
-            quads: 0,
+        let make_dot = || -> Result<LaserDotGpu, RhiError> {
+            let laser_dot_vb = device.create_buffer(&BufferDesc::new(
+                "laser-dot-vb",
+                LASER_DOT_VERTEX_BYTES as u64,
+                BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            ))?;
+            let laser_dot_uniform = device.create_buffer(&BufferDesc::new(
+                "laser-dot-uniform",
+                BULLET_FX_UNIFORM_BYTES,
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            ))?;
+            device.write_buffer(&laser_dot_uniform, 0, &[0u8; BULLET_FX_UNIFORM_BYTES as usize]);
+            let laser_dot_bg = device.create_bind_group(&BindGroupDesc {
+                label: "laser-dot-bg".to_string(),
+                layout: fx_layout.clone(),
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::UniformBuffer {
+                        buffer: laser_dot_uniform.clone(),
+                        offset: 0,
+                        size: BULLET_FX_UNIFORM_BYTES,
+                    },
+                }],
+            })?;
+            Ok(LaserDotGpu {
+                vb: laser_dot_vb,
+                uniform: laser_dot_uniform,
+                bind_group: laser_dot_bg,
+                staging: Vec::new(),
+                staging_bytes: Vec::new(),
+                quads: 0,
+            })
         };
+        let laser_dot_gpu = make_dot()?;
+        let lens_dot_gpu = optic_views.then(make_dot).transpose()?;
         let rain_gpu = RainGpu {
             vbs: rain_vbs,
             ib: rain_ib,
@@ -4645,6 +4650,7 @@ impl Renderer {
         bullet_fx_gpu,
         laser_dot: None,
         laser_dot_gpu,
+        lens_dot_gpu,
         weather_cycle: None,
         anim_time: 0.0,
             optic_views: optic_views.then_some([true, false, false]),
@@ -6021,6 +6027,30 @@ impl Renderer {
         texture: &WorldTexture,
         local: glam::Mat4,
     ) -> Result<(), RhiError> {
+        self.set_hud_weapon_attachment(WeaponAttachment::Optic, mesh, texture, local)
+    }
+
+    /// Mount a rigid laser independently of the weapon optic.
+    pub fn set_hud_weapon_laser(
+        &mut self,
+        mesh: &SkinnedMesh,
+        texture: &WorldTexture,
+        local: glam::Mat4,
+    ) -> Result<(), RhiError> {
+        self.set_hud_weapon_attachment(WeaponAttachment::Laser, mesh, texture, local)
+    }
+
+    pub fn clear_hud_weapon_laser(&mut self) {
+        self.hud_skinned.clear_weapon_laser();
+    }
+
+    fn set_hud_weapon_attachment(
+        &mut self,
+        kind: WeaponAttachment,
+        mesh: &SkinnedMesh,
+        texture: &WorldTexture,
+        local: glam::Mat4,
+    ) -> Result<(), RhiError> {
         let ctx = HudUploadContext {
             writes: &self.startup_writes,
             device: &*self.device,
@@ -6030,7 +6060,7 @@ impl Renderer {
             sampler: &self.world_sampler,
             env_buffer: &self.env_buffer,
         };
-        self.hud_skinned.set_weapon_optic(mesh, texture, local, &ctx)
+        self.hud_skinned.set_weapon_attachment(kind, mesh, texture, local, &ctx)
     }
 
     /// Bind consecutive index ranges of an optic assembly to their OGF albedos.
@@ -7792,7 +7822,7 @@ impl Renderer {
 
     /// Sets (or clears with `None`) the laser dot glow: one additive emissive
     /// camera-facing billboard at the laser world hit (`laser_dot.rs`, drawn
-    /// through the existing `bullet_fx_pipeline` in the **Primary** view only,
+    /// through the existing `bullet_fx_pipeline` in Primary and the active gameplay lens,
     /// depth-tested against the scene with no depth write — no dynamic light,
     /// no second shadow / lighting pass).
     ///
@@ -7808,7 +7838,7 @@ impl Renderer {
     /// Zero cost when off (`None`, the default): no uniform / vertex writes,
     /// no draw call, the frame stays bit-identical. An active dot adds one
     /// additive indexed draw call in the Primary Scene / Transparent pass
-    /// (2 triangles); `ScopeLens` / `RearView` never draw it.
+    /// (2 triangles) and one in the active gameplay lens.
     pub fn set_laser_dot(&mut self, dot: Option<LaserDot>) {
         self.laser_dot = dot.and_then(|d| d.sanitized());
     }
@@ -8228,31 +8258,50 @@ impl Renderer {
 
     /// Builds and uploads the Primary-view laser dot billboard (`laser_dot.rs`,
     /// kind `3` of `bullet_fx.wgsl`) when a dot is set: one camera-facing quad
-    /// sized from `radius_m` with the `min_px` / `max_px` clamp for the Primary
-    /// view target height and FOV, plus the Primary `view_proj` uniform.
+    /// sized from `radius_m` with the `min_px` / `max_px` clamp for each
+    /// view target height and FOV, plus its own `view_proj` uniform.
     /// No dot: `quads = 0`, no buffer writes, no draw call (frame unchanged).
-    /// Secondary views (`ScopeLens`, `RearView`) never build the dot.
+    /// Gameplay optics use their own projection. Never submit to the rear camera.
     fn prepare_laser_dot(&mut self) {
         self.laser_dot_gpu.quads = 0;
-        let Some(dot) = self.laser_dot else {
-            return;
-        };
-        // Primary view only (view index 0), like the HUD layers.
-        let Some(view) = self.views.first() else {
-            return;
+        if let Some(lens) = &mut self.lens_dot_gpu {
+            lens.quads = 0;
+        }
+        let Some(dot) = self.laser_dot else { return };
+        self.upload_dot(0, dot);
+        if self.optic_views.is_some_and(|mask| mask[1]) {
+            self.upload_dot(1, dot);
+        }
+    }
+
+    fn dot_for_view(&self, index: usize) -> Option<&LaserDotGpu> {
+        match index {
+            0 => Some(&self.laser_dot_gpu),
+            1 => self.lens_dot_gpu.as_ref(),
+            _ => None,
+        }.filter(|gpu| gpu.quads > 0)
+    }
+
+    fn upload_dot(&mut self, index: usize, dot: LaserDot) {
+        let view = &self.views[index];
+        let gpu = if index == 0 {
+            &mut self.laser_dot_gpu
+        } else {
+            let Some(lens) = &mut self.lens_dot_gpu else { return };
+            lens
         };
         let cam_pos = view.camera.position.to_array();
         let fov_y_rad = view.camera.fov_y_deg.to_radians();
         let (vw, vh) = view.render_size(self.primary_size);
         let aspect = vw as f32 / vh.max(1) as f32;
         let vp = view.camera.view_proj(aspect).to_cols_array();
-        let mut staging = std::mem::take(&mut self.laser_dot_gpu.staging);
+        let mut staging = std::mem::take(&mut gpu.staging);
         let quads = build_laser_dot_vertices(&mut staging, Some(dot), cam_pos, fov_y_rad, vh as f32);
         if quads == 0 {
-            self.laser_dot_gpu.staging = staging;
+            gpu.staging = staging;
             return;
         }
-        let mut bytes = std::mem::take(&mut self.laser_dot_gpu.staging_bytes);
+        let mut bytes = std::mem::take(&mut gpu.staging_bytes);
         bytes.clear();
         bytes.reserve(staging.len() * 4);
         for v in &staging {
@@ -8260,16 +8309,16 @@ impl Renderer {
         }
         let len = bytes.len().min(LASER_DOT_VERTEX_BYTES);
         self.device
-            .write_buffer(&self.laser_dot_gpu.vb, 0, &bytes[..len]);
+            .write_buffer(&gpu.vb, 0, &bytes[..len]);
         let mut data = [0u8; BULLET_FX_UNIFORM_BYTES as usize];
         for i in 0..16 {
             data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
         }
         self.device
-            .write_buffer(&self.laser_dot_gpu.uniform, 0, &data);
-        self.laser_dot_gpu.staging = staging;
-        self.laser_dot_gpu.staging_bytes = bytes;
-        self.laser_dot_gpu.quads = quads;
+            .write_buffer(&gpu.uniform, 0, &data);
+        gpu.staging = staging;
+        gpu.staging_bytes = bytes;
+        gpu.quads = quads;
     }
 
     // Keep horizon searches out of the default shader module. Compile the
@@ -10579,7 +10628,7 @@ impl Renderer {
             let dust = self.bullet_fx_gpu.dust_quads[view_index];
             n = n.saturating_add(u32::from(quads > dust) + u32::from(dust > 0));
         }
-        if view_index == 0 && self.laser_dot_gpu.quads > 0 {
+        if self.dot_for_view(view_index).is_some() {
             // Laser dot glow: one additive indexed draw call in the Primary
             // Scene / Transparent pass (Primary only).
             n = n.saturating_add(1);
@@ -11243,7 +11292,7 @@ impl Renderer {
         // Bullet visual FX (tracers, muzzle flashes, impacts) last, additive
         // over the finished scene, depth-tested (no depth write).
         self.record_bullet_fx(pe, view_index);
-        // Laser dot glow (Primary only): one more additive draw call after
+        // Laser dot glow (Primary and gameplay lens): one more additive draw call after
         // the bullet FX, same pipeline / depth test.
         self.record_laser_dot(pe, view_index);
         self.record_scope_material(pe, view_index);
@@ -11606,17 +11655,15 @@ impl Renderer {
 
     /// Draws the frame's laser dot glow: one additive indexed draw call of the
     /// single camera-facing quad through `bullet_fx_pipeline` / `bullet_fx.wgsl`
-    /// (kind `3`). Primary view only (`view_index == 0`): `ScopeLens` and
-    /// `RearView` never draw it. `0` quads (no dot) records nothing.
+    /// (kind `3`). Primary and active gameplay lens only.
+    /// Rear and demo views skip it. `0` quads (no dot) records nothing.
     fn record_laser_dot(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
-        if view_index != 0 || self.laser_dot_gpu.quads == 0 {
-            return;
-        }
+        let Some(gpu) = self.dot_for_view(view_index) else { return };
         pe.set_pipeline(&self.bullet_fx_pipeline);
-        pe.set_bind_group(0, &self.laser_dot_gpu.bind_group, &[]);
-        pe.set_vertex_buffer(0, &self.laser_dot_gpu.vb, 0);
+        pe.set_bind_group(0, &gpu.bind_group, &[]);
+        pe.set_vertex_buffer(0, &gpu.vb, 0);
         pe.set_index_buffer(&self.bullet_fx_gpu.ib, IndexFormat::Uint32, 0);
-        pe.draw_indexed(0..self.laser_dot_gpu.quads * 6, 0, 0..1);
+        pe.draw_indexed(0..gpu.quads * 6, 0, 0..1);
     }
     /// Records one depth-only shadow pass of `cascade` for `view_index`: the
     /// test-scene cubes, the world mesh ranges visible in this view, skinned
@@ -16906,7 +16953,10 @@ pub(crate) mod tests {
             for (forward, rear) in [(false, false), (false, true), (true, false),
                 (true, true), (false, false), (true, true)] {
                 r.set_optic_views(forward, rear);
+                r.set_laser_dot(Some(LaserDot::new([2.8, 2.6, 0.0])));
                 let frame = r.frame(None).expect("optical frame");
+                assert_eq!(r.dot_for_view(1).is_some(), forward);
+                assert!(r.dot_for_view(2).is_none());
                 for (i, active) in [true, forward, rear].into_iter().enumerate() {
                     let stat = frame.views.iter().find(|v| v.id == r.views()[i].id).unwrap();
                     assert_eq!(stat.rendered, active);
@@ -17653,6 +17703,19 @@ pub(crate) mod tests {
         assert_eq!(r.hud_skinned.scene_draw_calls(), 2);
         let both = render_scene_bytes(&mut r, &device, 2);
         assert!(changed_pixels(&single, &both) > 100);
+        let laser = Mat4::from_translation(Vec3::Y);
+        r.set_hud_weapon_laser(&mesh, &tex, laser).unwrap();
+        r.set_hud_skinned_instance(weapon, &pose).unwrap();
+        assert_eq!(r.hud_skinned.geometry_bytes(), 3 * bytes);
+        assert_eq!(r.hud_skinned.scene_draw_calls(), 3);
+        let all = render_scene_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&both, &all) > 100);
+        r.clear_hud_skinned_instance(weapon);
+        assert_eq!(r.hud_skinned.scene_draw_calls(), 0);
+        r.set_hud_skinned_instance(weapon, &pose).unwrap();
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), all);
+        r.clear_hud_weapon_laser();
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), both);
         let red = WorldTexture::rgba8(1, 1, vec![255, 0, 0, 255]);
         let before = r.hud_skinned.resident();
         r.set_optic_albedos(true, &[(3, None), (6, Some(red))]).unwrap();
