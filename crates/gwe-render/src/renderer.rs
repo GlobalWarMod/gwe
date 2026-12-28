@@ -8175,6 +8175,7 @@ impl Renderer {
         if !active {
             return;
         }
+        let wind = crate::bullet_fx::smoke_wind(self.rain.wind_velocity, self.rain.wind_direction);
         let mut staging = std::mem::take(&mut self.bullet_fx_gpu.staging);
         let mut bytes = std::mem::take(&mut self.bullet_fx_gpu.staging_bytes);
         let max_bytes = BULLET_FX_MAX_QUADS * 4 * BULLET_FX_VERTEX_STRIDE as usize;
@@ -8189,6 +8190,7 @@ impl Renderer {
                 active,
                 cam_pos,
                 Some((view.camera.target - view.camera.position).to_array()),
+                wind,
             );
             self.bullet_fx_gpu.view_quads[vi] = quads;
             self.bullet_fx_gpu.dust_quads[vi] = dust;
