@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn dense_write_flags_keep_order_and_ignore_padding() {
+    for n in 0u32..=33 {
+        for invalid in [None, Some(n / 2), Some(n.saturating_sub(1))] {
+            let mut crowd = CrowdStep::default();
+            let first = CharacterId(101);
+            let mut expected = Vec::new();
+            for i in 0..n {
+                let mut flags = if i % 2 == 0 { CrowdStep::REUSED } else { 0 };
+                if i % 3 != 0 || Some(i) == invalid {
+                    flags |= CrowdStep::WRITE;
+                    expected.push(CharacterId(first.0 + i));
+                }
+                if Some(i) == invalid {
+                    flags |= CrowdStep::INVALID;
+                }
+                crowd.decisions.push(flags);
+            }
+            crowd.defer_dense(first);
+            assert_eq!(crowd.targets, expected);
+            assert_eq!(crowd.blocked, invalid.is_some() && n != 0);
+        }
+    }
+}
+
+#[test]
 fn unchanged_checks_both_poses_and_exact_target_bits() {
     let mut bodies = RigidBodySet::new();
     let h = bodies.insert(RigidBodyBuilder::kinematic_position_based());
