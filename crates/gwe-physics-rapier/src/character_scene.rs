@@ -10,6 +10,7 @@ const HALF_EXTENT: f32 = 12.0;
 struct Blocker {
     pose: Pose,
     shape: SharedShape,
+    platform: Option<(BodyId, BodyKind)>,
     character: Option<CharacterId>,
     sensor: bool,
     materials: Option<Arc<TriangleMaterials>>,
@@ -38,6 +39,10 @@ impl RapierPhysicsWorld {
             .map(|(handle, co)| Blocker {
                 pose: *co.position(),
                 shape: co.shared_shape().clone(),
+                platform: self.collider_body.get(&handle).and_then(|&body| {
+                    let kind = self.body_kind(body)?;
+                    (kind != BodyKind::Static && !co.is_sensor()).then_some((body, kind))
+                }),
                 character: self.collider_character.get(&handle).copied(),
                 sensor: co.is_sensor(),
                 materials: self.triangle_surfaces.get(&handle).cloned(),
@@ -75,6 +80,13 @@ impl CharacterScene {
             world
                 .broad_phase
                 .set_aabb(&world.integration_parameters, handle, bounds);
+            if let Some((body, kind)) = b.platform {
+                // A rigid body owns one collider at its origin. Keep its source
+                // identity across snapshots even when the local handles change.
+                world.collider_body.insert(handle, body);
+                world.query_platforms.insert(body, (kind, handle));
+                world.next_body_id = world.next_body_id.max(body.0 + 1);
+            }
             if let Some(materials) = b.materials {
                 world.triangle_surfaces.insert(handle, materials);
             }
