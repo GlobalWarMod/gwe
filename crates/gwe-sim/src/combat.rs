@@ -438,6 +438,8 @@ pub(crate) struct CombatCtx {
     /// ECS position copy of the current tick (scan buffer, reused).
     pub pos: Vec<Vec3>,
     listener_blocks: Vec<ListenerBlock>,
+    // Empty outside the ordered fire pass and for dense listener sets.
+    listener_slots: Vec<u64>,
     /// `1` for alive agents of the current tick (scan buffer, reused).
     pub scan_alive: Vec<u8>,
     search: spatial::Search,
@@ -660,6 +662,7 @@ impl CombatCtx {
             events: Vec::with_capacity(64),
             pos: vec![Vec3::ZERO; n],
             listener_blocks: Vec::new(),
+            listener_slots: Vec::new(),
             scan_alive: vec![0u8; n],
             search: spatial::Search::default(),
             alive_counts: [(n + 1) as u32 / 2, (n / 2) as u32],
@@ -746,6 +749,38 @@ struct ListenerScan {
 }
 
 impl ListenerScan {
+    /// Walk a conservative set of targetless agents in the same slot order.
+    /// A target acquired after capture is rechecked by the caller. A loss is
+    /// added immediately, including when a previous shot caused panic.
+    #[inline]
+    fn next_candidate<const ALERT: bool>(
+        &mut self, combat: &CombatCtx, n: usize, origin: Vec3, r2: f32,
+    ) -> Option<usize> {
+        if combat.listener_slots.is_empty() {
+            return self.next::<ALERT>(&combat.pos[..n], &combat.listener_blocks, origin, r2);
+        }
+        while let Some(&word) = combat.listener_slots.get(self.base / 64) {
+            let pending = word & (u64::MAX << (self.base % 64));
+            let start = self.base & !63;
+            if pending == 0 {
+                self.base = start + 64;
+                continue;
+            }
+            let slot = start + pending.trailing_zeros() as usize;
+            self.base = slot + 1;
+            let p = combat.pos[slot];
+            let dx = p.x - origin.x;
+            let dy = p.y - origin.y;
+            let dz = p.z - origin.z;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            let inside = if ALERT { !(d2 > r2) } else { d2 <= r2 };
+            if inside {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
     #[inline]
     fn next<const ALERT: bool>(
         &mut self, positions: &[Vec3], blocks: &[ListenerBlock], origin: Vec3, r2: f32,
@@ -1255,7 +1290,7 @@ impl WorldSim {
 
     /// Combat hook of the commit phase: clears combat state when a goal completes.
     pub(crate) fn combat_on_goal_reached(&mut self, index: usize) {
-        self.agents[index].combat.target = None;
+        self.clear_combat_target(index);
         self.agents[index].combat.timed_action = NO_ACTION;
         self.agents[index].combat.retreating = false;
         if let Some(brain) = self.brains.brain_mut(index) {
@@ -1337,9 +1372,16 @@ impl WorldSim {
         self.combat.events.retain(|&(entity, _)| entity != slot as u64);
     }
 
+    fn clear_combat_target(&mut self, i: usize) {
+        self.agents[i].combat.target = None;
+        if let Some(word) = self.combat.listener_slots.get_mut(i / 64) {
+            *word |= 1 << (i % 64);
+        }
+    }
+
     /// Drops the current target, clears combat facts and optionally replans.
     fn combat_drop_target(&mut self, i: usize, replan: bool) {
-        self.agents[i].combat.target = None;
+        self.clear_combat_target(i);
         if let Some(brain) = self.brains.brain_mut(i) {
             brain.ws.clear_fact(npc::F_ALERT);
             brain.ws.clear_fact(npc::F_IN_COMBAT);
@@ -1402,7 +1444,7 @@ impl WorldSim {
         let _zone = gwe_profiler::zone!("combat/squad_alert");
         let mut alerted = 0u32;
         let mut listeners = ListenerScan::default();
-        while let Some(j) = listeners.next::<true>(&self.combat.pos[..n], &self.combat.listener_blocks, pos, r2) {
+        while let Some(j) = listeners.next_candidate::<true>(&self.combat, n, pos, r2) {
             if j == victim || j == attacker {
                 continue;
             }
@@ -1463,7 +1505,7 @@ impl WorldSim {
         let _zone = gwe_profiler::zone!("combat/noise");
         let r2 = COMBAT_HEAR_RADIUS * COMBAT_HEAR_RADIUS;
         let mut listeners = ListenerScan::default();
-        while let Some(j) = listeners.next::<false>(&self.combat.pos[..n], &self.combat.listener_blocks, pos, r2) {
+        while let Some(j) = listeners.next_candidate::<false>(&self.combat, n, pos, r2) {
             if j == shooter {
                 continue;
             }
@@ -2461,7 +2503,7 @@ impl WorldSim {
 
     /// Entering the timed `heal` step: drop the target, start retreating if hunted.
     fn combat_enter_heal(&mut self, i: usize, counters: &mut TickCounters) {
-        self.agents[i].combat.target = None;
+        self.clear_combat_target(i);
         self.agents[i].combat.los_candidate = None;
         if let Some(brain) = self.brains.brain_mut(i) {
             brain.ws.clear_fact(npc::F_ALERT);
@@ -2619,6 +2661,9 @@ impl WorldSim {
         // previous action can affect another slot's plan, team or range.
         let now = self.tick;
         if crowd_parallel(n) && self.brains.len() >= n {
+            let mut slots = std::mem::take(&mut self.combat.listener_slots);
+            const { assert!(CROWD_CHUNK % 64 == 0) };
+            slots.resize(n.div_ceil(64), 0);
             let mut chunks = std::mem::take(&mut self.combat.timed_steps);
             chunks.resize_with(n.div_ceil(CROWD_CHUNK), Vec::new);
             let agents = &self.agents;
@@ -2628,13 +2673,18 @@ impl WorldSim {
             chunks
                 .par_iter_mut()
                 .zip(self.brains.brains_mut()[..n].par_chunks_mut(CROWD_CHUNK))
+                .zip(slots.par_chunks_mut(CROWD_CHUNK / 64))
                 .enumerate()
-                .for_each(|(chunk, (out, brains))| {
+                .for_each(|(chunk, ((out, brains), mask))| {
+                    mask.fill(0);
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/prepare_fire");
                     let start = chunk * CROWD_CHUNK;
                     out.clear();
                     for (offset, brain) in brains.iter_mut().enumerate() {
                         let i = start + offset;
+                        if agents[i].combat.target.is_none() && combat.scan_alive[i] != 0 {
+                            mask[offset / 64] |= 1 << (offset % 64);
+                        }
                         let Some(mut step) =
                             Self::prepare_timed_step(agents, brain, combat, now, tick, i)
                         else {
@@ -2650,6 +2700,11 @@ impl WorldSim {
                         out.push(step);
                     }
                 });
+            // Dense listener sets benefit from the existing contiguous scan.
+            if slots.iter().map(|w| w.count_ones() as usize).sum::<usize>() > n / 16 {
+                slots.clear();
+            }
+            self.combat.listener_slots = slots;
             let _apply = gwe_profiler::zone!("combat/apply_prepared");
             self.combat.heal_steps.resize(n, false);
             self.combat.heal_steps.fill(false);
@@ -2707,6 +2762,7 @@ impl WorldSim {
             }
         }
         self.combat.los_budget = self.combat.los_budget.saturating_sub(granted);
+        self.combat.listener_slots.clear();
         self.combat.fire_reqs = fire_reqs;
     }
 
@@ -3377,6 +3433,43 @@ mod tests {
                 assert_eq!(got, expected);
             }
         }
+    }
+
+    #[test]
+    fn sparse_listener_iteration_skips_empty_words_and_preserves_edge_cases() {
+        let mut c = CombatCtx::new(&SimConfig::default(), 195, 60).unwrap();
+        c.listener_slots = vec![1 | (1 << 63), 0, 3, 5];
+        c.pos[63].x = 60.0;
+        c.pos[128].y = f32::NAN;
+        c.pos[192].z = 61.0;
+        let mut scan = ListenerScan::default();
+        let heard: Vec<_> = std::iter::from_fn(|| {
+            scan.next_candidate::<false>(&c, c.pos.len(), Vec3::ZERO, 3600.0)
+        }).collect();
+        assert_eq!(heard, [0, 63, 129, 194]);
+        let mut scan = ListenerScan::default();
+        let alerts: Vec<_> = std::iter::from_fn(|| {
+            scan.next_candidate::<true>(&c, c.pos.len(), Vec3::ZERO, 3600.0)
+        }).collect();
+        assert_eq!(alerts, [0, 63, 128, 129, 194]);
+    }
+
+    #[test]
+    fn listener_losing_a_target_hears_the_next_shot_in_the_same_volley() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(2);
+        begin_combat_tick(&mut sim, 3);
+        sim.combat.pos.fill(Vec3::ZERO);
+        sim.combat.hear_budget = 2;
+        sim.combat.listener_slots = vec![0];
+        sim.agents[1].combat.target = Some(0);
+        sim.combat_noise(0);
+        assert!(sim.agents[1].combat.los_candidate.is_none());
+        sim.combat_drop_target(1, true);
+        sim.combat_noise(0);
+        assert_eq!(sim.agents[1].combat.los_candidate, Some(0));
     }
 
     #[test]

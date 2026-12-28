@@ -327,6 +327,56 @@ fn real_level_player_items_weather_roundtrip() {
     let _ = store.slot_manager().delete(&slot);
 }
 
+/// Measure the actual F9 path with a single live simulation. The startup
+/// high water mark is deliberately outside each slot sample.
+#[test]
+#[ignore = "factory 1000 NPC F9 memory and timing, run alone with --nocapture"]
+fn real_level_factory_quick_read_overlap() {
+    use crate::world_barrier::{close_world, mount_world_at, world_epoch};
+    use std::time::{Duration, Instant};
+
+    const LEVEL: &str = "factory";
+    assert!(real_level_ready(LEVEL), "{LEVEL} is required under {REAL_ROOT}");
+    let mut rt = SimRuntime::new_with_combat(REAL_ROOT, LEVEL, 1000, true).expect("sim");
+    for _ in 0..30 {
+        rt.tick_once();
+    }
+    let saves = TempSaves::new("factory-quick");
+    let mut store = saves.store(REAL_ROOT, Some(LEVEL));
+    let cvars = cvars_app::new_registry();
+    let world = mount_world_at(rt.world_epoch());
+    store.bind_world(world);
+    let at = rt.sim.tick;
+    let inputs = SaveInputs {
+        sim: Some(&rt), player: None, items: None, ui_lua: None, cvars: &cvars,
+    };
+    save_to_slot(&mut store, QUICK_SLOT, &inputs).expect("save");
+    for round in 1..=3 {
+        rt.tick_once();
+        let epoch = rt.world_epoch();
+        let started = Instant::now();
+        let mut read = QuickRead::start(&mut store).unwrap();
+        let mut targets = LoadTargets {
+            sim: Some(&mut rt), player: None, items: None, ui_lua: None, cull: None, cvars: &cvars,
+        };
+        let (summary, owner_ms) = loop {
+            let poll = Instant::now();
+            if let std::task::Poll::Ready(result) = read.poll(&mut store, &mut targets) {
+                break (result.expect("F9"), poll.elapsed().as_secs_f64() * 1000.);
+            }
+            assert!(started.elapsed() < Duration::from_secs(15));
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let total_ms = started.elapsed().as_secs_f64() * 1000.;
+        assert!(summary.sim_restored);
+        assert_eq!(rt.sim.tick, at);
+        assert_eq!(rt.world_epoch(), epoch + 1);
+        assert_eq!(world_epoch(world), Some(epoch + 1));
+        println!("F9 factory round={round} bytes={} wall_ms={total_ms:.3} owner_ms={owner_ms:.3}", summary.bytes);
+    }
+    close_world(world);
+}
+
 /// 1000-agent factory budget measurement (run with `--ignored --nocapture`).
 #[test]
 #[ignore = "1000-agent factory save/load timing (run with --ignored --nocapture)"]

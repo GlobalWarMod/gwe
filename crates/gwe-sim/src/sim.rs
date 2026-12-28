@@ -1738,7 +1738,7 @@ pub struct WorldSim {
     /// `1` when `pos_buf[i]` mirrors the agent's `Position` component (`0` = missing).
     pos_valid: Vec<u8>,
     /// Parsed `level.ai` graph (`None`: `--no-nav` or the file is missing).
-    nav: Option<NavGraph>,
+    nav: sim_snapshot::WorldNav,
     /// A* limits used by agent path requests.
     nav_limits: PathLimits,
     /// Max path queries solved per tick (`0` = unlimited).
@@ -2426,7 +2426,7 @@ impl WorldSim {
             pick_candidates: Vec::new(),
             pos_buf: Vec::new(),
             pos_valid: Vec::new(),
-            nav,
+            nav: sim_snapshot::WorldNav::new(nav),
             nav_limits: PathLimits::default()
                 .max_expansions(NAV_MAX_EXPANSIONS)
                 .max_path_nodes(NAV_MAX_PATH_NODES)
@@ -11118,7 +11118,7 @@ return mod
     /// Replaces the graph of `sim` with `graph` and places agent 0 at the
     /// graph-space point `pos` (mapped to the capsule-centre frame).
     fn install_synthetic_nav(sim: &mut WorldSim, graph: NavGraph, pos: [f32; 3]) {
-        sim.nav = Some(graph);
+        sim.nav = sim_snapshot::WorldNav::new(Some(graph));
         sim.nav_graph_revision = sim.nav_graph_revision.wrapping_add(1);
         sim.nav_limits = PathLimits::default();
         let n = sim.agents.len();

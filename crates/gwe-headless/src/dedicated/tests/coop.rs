@@ -569,10 +569,9 @@ fn dedicated_factory_reconnect_resumes_then_fresh_after_grace() {
     );
     let summary = server.finish();
     eprintln!(
-        "dedicated reconnect scenario: drop->resumed in {reconnect_ms:.1} ms (peer {} -> {}, token {:#x}) | summary joins={} leaves={} resumed={} expired={} tokens={}",
+        "dedicated reconnect scenario: drop->resumed in {reconnect_ms:.1} ms (peer {} -> {}) | summary joins={} leaves={} resumed={} expired={} tokens={}",
         old_peer.raw(),
         new_peer.raw(),
-        token,
         summary.joins,
         summary.leaves,
         summary.reconnect_resumed,

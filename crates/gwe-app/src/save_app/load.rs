@@ -1,7 +1,11 @@
 //! Save slot loading: container/metadata validation followed by applying the
 //! decoded sections to the live app state.
 
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+use crate::startup::Cancel;
+use crate::world_barrier::WorldSwitch;
 
 use gwe_physics::PhysicsWorld;
 use gwe_save::io::{container_digest, SlotOutcomeKind};
@@ -68,7 +72,7 @@ struct SlotRead {
 }
 
 impl SlotRead {
-    fn recheck(&self, store: &SaveStore, slot: &str) -> Result<u64, String> {
+    fn recheck(&self, store: &SaveStore, slot: &str, limit: usize, cancel: &Cancel) -> Result<u64, String> {
         let current = self.key.as_ref().map_or(0, |key| store.slot_revision(key).accepted);
         // The journal only tracks this writer. An importer may also replace
         // an already committed slot without changing its local revision.
@@ -79,14 +83,17 @@ impl SlotRead {
                     return Err(format!("load slot '{slot}': source changed during validation"));
                 }
             }
-            let raw = match self.key {
-                None => manager.load_bytes_source(slot, SlotSource::Legacy),
-                Some(_) => manager.load_bytes(slot),
-            }.map_err(|e| format!("load slot '{slot}': {e}"))?;
+            let source = self.key.is_none().then_some(SlotSource::Legacy);
+            let raw = manager.load_bytes_limited(slot, source, limit, &|| cancel.cancelled())
+                .map_err(|e| format!("load slot '{slot}': {e}"))?;
             let raw = if let Some(recovery) = &self.recovery {
-                let previous = manager.previous_generation(slot)
+                // In recovery the damaged primary is live alongside both
+                // generations. Release it before reading the backup again.
+                let damaged = super::meta::PreviousOffer::new(SlotSource::Own, current, &raw);
+                drop(raw);
+                let previous = manager.previous_generation_limited(slot, limit, &|| cancel.cancelled())
                     .map_err(|e| format!("load slot '{slot}': previous generation changed: {e}"))?;
-                if &super::meta::PreviousOffer::recovery(current, &previous.bytes, &raw) != recovery {
+                if !recovery.matches_recovery(current, &previous.bytes, &damaged) {
                     return Err(format!("load slot '{slot}': recovery source changed during validation"));
                 }
                 previous.bytes
@@ -122,13 +129,17 @@ fn read_slot_version(
     store: &mut SaveStore,
     slot: &str,
     source: Option<SlotSource>,
+    limit: usize,
+    cancel: &Cancel,
 ) -> Result<SlotRead, String> {
     let manager = store.slot_manager();
+    let load = |name: &str, source| {
+        manager.load_bytes_limited(name, Some(source), limit, &|| cancel.cancelled())
+    };
     let deadline = Instant::now() + Duration::from_millis(super::LOAD_WAIT_PENDING_MS);
     if source == Some(SlotSource::Legacy) {
         store.clear_previous_version_offer(slot);
-        return manager
-            .load_bytes_source(slot, SlotSource::Legacy)
+        return load(slot, SlotSource::Legacy)
             .map(|raw| SlotRead { raw, key: None, revision: 0, confirmed_source: None, recovery: None, failed: None })
             .map_err(|e| format!("load slot '{slot}': {e}"));
     }
@@ -143,14 +154,23 @@ fn read_slot_version(
             if selected != SlotSource::Own {
                 store.clear_previous_version_offer(slot);
             }
-            return manager
-                .load_bytes_source(slot, selected)
+            return load(slot, selected)
                 .map(|raw| SlotRead { raw, key: Some(key), revision: 0, confirmed_source: Some(selected), recovery: None, failed: None })
                 .map_err(|e| format!("load slot '{slot}': {e}"));
         }
-        let settle = store.wait_slot_revision(
-            &key, state.accepted, deadline.saturating_duration_since(Instant::now())
-        )?;
+        let io = store.slot_io_opt().expect("only the writer issues revisions");
+        let settle = loop {
+            cancel.check()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match io.wait_slot_revision(&key, state.accepted, remaining.min(Duration::from_millis(32))) {
+                Ok(settle) => break settle,
+                Err(gwe_save::WaitSlotError::Timeout { .. }) if Instant::now() < deadline => continue,
+                Err(gwe_save::WaitSlotError::Timeout { .. }) => return Err(format!(
+                    "save slot '{slot}': pending write timed out after {} ms", super::LOAD_WAIT_PENDING_MS
+                )),
+                Err(e) => return Err(format!("save slot '{slot}': {e}")),
+            }
+        };
         // A refused removal is not a failed save. Keep the prior file's
         // validation (and any unacknowledged failure), but bind installation
         // to the latest *accepted* revision, including the failed delete.
@@ -159,7 +179,7 @@ fn read_slot_version(
                 Some(file_op) => file_op,
                 None => {
                     let source = source.unwrap_or(store.resolve_slot(slot)?.source);
-                    let raw = manager.load_bytes_source(slot, source)
+                    let raw = load(slot, source)
                         .map_err(|e| format!("load slot '{slot}': {e}"))?;
                     return Ok(SlotRead {
                         raw, key: Some(key), revision: state.accepted,
@@ -178,8 +198,7 @@ fn read_slot_version(
                         settle.rev
                     ));
                 };
-                let bytes = manager
-                    .load_bytes_source(slot, SlotSource::Own)
+                let bytes = load(slot, SlotSource::Own)
                     .map_err(|e| format!("load slot '{slot}': {e}"))?;
                 let len = bytes.len() as u64;
                 if (len == id.bytes && container_digest(&bytes) == id.digest)
@@ -209,7 +228,7 @@ fn read_slot_version(
                     .unwrap_or_else(|| "unknown error".to_owned());
                 let resolved = store.resolve_slot(slot)?;
                 let selected = source.unwrap_or(resolved.source);
-                let raw = manager.load_bytes_source(&resolved.name, selected).map_err(|e| {
+                let raw = load(&resolved.name, selected).map_err(|e| {
                     format!("load slot '{slot}': newest save failed ({detail}), no previous version to load: {e}")
                 })?;
                 return Ok(SlotRead {
@@ -467,8 +486,15 @@ fn load_slot_inner(
     targets: &mut LoadTargets<'_>,
     before_install: impl FnOnce(),
 ) -> Result<LoadSummary, String> {
-    // Plan 53 N1: refuse before touching the world/file while a network session is active.
-    let mut transition = match store.world {
+    let transition = begin_load(store)?;
+    let limit = read_limit(store)?;
+    let prepared = prepare_slot(store, slot, source, limit, &Cancel::default())?;
+    apply_slot(store, slot, targets, transition, prepared, before_install)
+}
+
+fn begin_load(store: &SaveStore) -> Result<Option<WorldSwitch>, String> {
+    // Refuse before touching the file while a network session is active.
+    let transition = match store.world {
         Some(id) => {
             let mut switch = crate::world_barrier::WorldSwitch::begin(id).map_err(|e| e.to_string())?;
             crate::world_barrier::check_local_load_for(id)?;
@@ -489,11 +515,48 @@ fn load_slot_inner(
             None
         }
     };
-    let _z = gwe_profiler::zone!("save/load");
+    Ok(transition)
+}
+
+// At verification the original buffer, parsed section payloads, a second
+// read and its kind-check parse can coexist. This is a payload limit, not
+// an estimate of native physics, VM or allocator overhead.
+fn slot_capacity(budget: usize, resident: usize) -> usize {
+    (budget.saturating_sub(resident) / 4).saturating_sub(1).min(gwe_save::MAX_FILE_BYTES)
+}
+
+fn read_limit(store: &SaveStore) -> Result<usize, String> {
+    let budget = crate::startup::mib("GWE_WORLD_RAM_MIB", 3072)?;
+    let queued = store.save_io_stats().map_or(0, |stats| stats.pending_bytes as usize);
+    let unknown = store.unknown_sections().iter().map(|s| s.bytes.capacity()).sum::<usize>();
+    let resident = store.scene_bytes.saturating_add(queued).saturating_add(unknown);
+    let limit = slot_capacity(budget, resident);
+    log::info!("memory: load budget={budget} scene={} queued={queued} unknown={unknown} slot_limit={limit}", store.scene_bytes);
+    Ok(limit)
+}
+
+struct PreparedSlot {
+    file: SaveFile,
+    revision: u64,
+    key: Option<String>,
+    bytes: u64,
+    started: Instant,
+}
+
+fn prepare_slot(
+    store: &mut SaveStore,
+    slot: &str,
+    source: Option<SlotSource>,
+    limit: usize,
+    cancel: &Cancel,
+) -> Result<PreparedSlot, String> {
+    let _z = gwe_profiler::zone!("save/prepare");
+    cancel.check()?;
     validate_slot_name(slot).map_err(|e| format!("bad slot name '{slot}': {e}"))?;
     let started = Instant::now();
-    let mut read = read_slot_version(store, slot, source)
+    let mut read = read_slot_version(store, slot, source, limit, cancel)
         .inspect_err(|_| store.clear_previous_version_offer(slot))?;
+    cancel.check()?;
     let file = match SaveFile::parse(&read.raw) {
         Ok(file) => {
             if let (Some(detail), Some(source)) = (&read.failed, read.confirmed_source) {
@@ -510,7 +573,7 @@ fn load_slot_inner(
         }
         Err(error) if read.confirmed_source == Some(SlotSource::Own)
             && !matches!(error, gwe_save::SaveError::UnsupportedVersion { .. }) => {
-            let previous = store.slot_manager().previous_generation(slot).map_err(|why| {
+            let previous = store.slot_manager().previous_generation_limited(slot, limit, &|| cancel.cancelled()).map_err(|why| {
                 store.clear_previous_version_offer(slot);
                 format!("load slot '{slot}': {error}, no usable previous generation: {why}")
             })?;
@@ -533,6 +596,7 @@ fn load_slot_inner(
     let bytes = read.raw.len() as u64;
 
     // ---- metadata: level + fingerprint ------------------------------------
+    cancel.check()?;
     let identity = store.identity()?;
     let meta = &file.metadata;
     if meta.level != identity.level {
@@ -550,6 +614,150 @@ fn load_slot_inner(
         ));
     }
 
+    cancel.check()?;
+    if read.recheck(store, slot, limit, cancel)? != read.revision {
+        return Err(format!("load slot '{slot}': revision changed during validation"));
+    }
+    cancel.check()?;
+    Ok(PreparedSlot { file, revision: read.revision, key: read.key, bytes, started })
+}
+
+// Only the owner holds the switch. Closing the window drops it immediately,
+// even when a native read has not returned yet.
+struct LoadRequest {
+    transition: Option<WorldSwitch>,
+    revision: u64,
+    #[cfg(feature = "alloc-report")]
+    _sample: Option<crate::alloc_report::LoadSample>,
+}
+
+struct ReadResult {
+    reader: SaveStore,
+    result: Result<PreparedSlot, String>,
+}
+
+impl LoadRequest {
+    fn begin(store: &SaveStore, slot: &str) -> Result<Self, String> {
+        Ok(Self {
+            transition: begin_load(store)?,
+            revision: store.slot_revision(&gwe_save::ResolvedSlot::key_of(slot)).accepted,
+            #[cfg(feature = "alloc-report")]
+            _sample: crate::alloc_report::LoadSample::start(),
+        })
+    }
+
+    fn finish(
+        self,
+        store: &mut SaveStore,
+        slot: &str,
+        targets: &mut LoadTargets<'_>,
+        output: ReadResult,
+    ) -> Result<LoadSummary, String> {
+        if store.world != self.transition.as_ref().map(WorldSwitch::world)
+            || store.level() != output.reader.level()
+            || store.slot_revision(&gwe_save::ResolvedSlot::key_of(slot)).accepted != self.revision
+        {
+            return Err(format!("load slot '{slot}': world or revision changed while reading"));
+        }
+        if self.transition.is_none() {
+            check_local_load_allowed()?;
+        }
+        store.accept_read_context(output.reader);
+        apply_slot(store, slot, targets, self.transition, output.result?, || {})
+    }
+}
+
+fn read_job(mut reader: SaveStore, slot: &str, limit: usize, cancel: &Cancel) -> ReadResult {
+    let result = prepare_slot(&mut reader, slot, None, limit, cancel);
+    ReadResult { reader, result }
+}
+
+/// Keep startup pumping events during disk IO, including a cold fingerprint.
+pub(crate) fn load_startup(
+    startup: &mut crate::startup::Startup,
+    store: &mut SaveStore,
+    slot: &str,
+    targets: &mut LoadTargets<'_>,
+) -> Result<Option<Result<LoadSummary, String>>, String> {
+    let (request, limit) = match LoadRequest::begin(store, slot).and_then(|r| Ok((r, read_limit(store)?))) {
+        Ok(pair) => pair,
+        Err(e) => return Ok(Some(Err(e))),
+    };
+    let reader = store.read_context();
+    let name = slot.to_owned();
+    let output = startup.run("slot", move |cancel| read_job(reader, &name, limit, &cancel))?;
+    Ok(output.map(|output| request.finish(store, slot, targets, output)))
+}
+
+pub(crate) struct QuickRead {
+    request: Option<LoadRequest>,
+    cancel: Cancel,
+    rx: mpsc::Receiver<ReadResult>,
+    ready: Option<ReadResult>,
+}
+
+impl QuickRead {
+    pub fn start(store: &mut SaveStore) -> Result<Self, String> {
+        if store.reader.upgrade().is_some() {
+            return Err("previous slot read is still stopping".into());
+        }
+        let request = LoadRequest::begin(store, super::QUICK_SLOT)?;
+        let limit = read_limit(store)?;
+        let reader = store.read_context();
+        let lease = Arc::new(());
+        store.reader = Arc::downgrade(&lease);
+        let cancel = Cancel::default();
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("gwe-load-quick".into()).spawn(move || {
+            let output = read_job(reader, super::QUICK_SLOT, limit, &worker_cancel);
+            drop(lease);
+            if !worker_cancel.cancelled() {
+                let _ = tx.send(output);
+            }
+        }).map_err(|e| format!("start quick load: {e}"))?;
+        log::info!("quick load (F9): reading slot");
+        Ok(Self { request: Some(request), cancel, rx, ready: None })
+    }
+
+    /// Bound redraw polling while no frame is presented. A result received
+    /// here is consumed on the next dispatch, after pending close/input events.
+    pub fn wait_for_redraw(&mut self) {
+        self.ready = self.rx.recv_timeout(Duration::from_millis(4)).ok();
+    }
+
+    pub fn poll(
+        &mut self,
+        store: &mut SaveStore,
+        targets: &mut LoadTargets<'_>,
+    ) -> std::task::Poll<Result<LoadSummary, String>> {
+        use std::task::Poll;
+        let output = match self.ready.take().map(Ok).unwrap_or_else(|| self.rx.try_recv()) {
+            Ok(output) => output,
+            Err(mpsc::TryRecvError::Empty) => return Poll::Pending,
+            Err(mpsc::TryRecvError::Disconnected) => return Poll::Ready(Err("slot reader stopped".into())),
+        };
+        let request = self.request.take().expect("completed read consumed once");
+        Poll::Ready(request.finish(store, super::QUICK_SLOT, targets, output))
+    }
+}
+
+impl Drop for QuickRead {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+fn apply_slot(
+    store: &mut SaveStore,
+    slot: &str,
+    targets: &mut LoadTargets<'_>,
+    mut transition: Option<WorldSwitch>,
+    prepared: PreparedSlot,
+    before_install: impl FnOnce(),
+) -> Result<LoadSummary, String> {
+    let _z = gwe_profiler::zone!("save/load");
+    let PreparedSlot { file, revision, key, bytes, started } = prepared;
     // ---- section table validation -----------------------------------------
     let mut known: Vec<&Section> = Vec::new();
     let mut unknown: Vec<Section> = Vec::new();
@@ -799,13 +1007,13 @@ fn load_slot_inner(
     // All detached validation is complete. A host may have started or the
     // slot may have changed since we began. Close the race before the first
     // live mutation. Early returns below release the world without a new epoch.
-    let current = read.recheck(store, slot)?;
-    if transition.is_none() && current != read.revision {
+    let current = key.as_ref().map_or(0, |key| store.slot_revision(key).accepted);
+    if transition.is_none() && current != revision {
         return Err(format!("load slot '{slot}': revision changed during validation"));
     }
     let permit = if let Some(switch) = transition.as_mut() {
         let epoch = targets.sim.as_deref().map_or(switch.from_epoch(), |rt| rt.world_epoch());
-        switch.verify(epoch, read.revision, current).map_err(|e| e.to_string())?;
+        switch.verify(epoch, revision, current).map_err(|e| e.to_string())?;
         before_install();
         if gwe_net_session::net_app::network_session_active() {
             return Err(LOAD_REFUSED_NETWORK_SESSION.to_owned());
@@ -913,7 +1121,7 @@ fn load_slot_inner(
     // ---- apply: World/Sim -------------------------------------------------
     let mut world_error: Option<String> = None;
     if let (Some(world), Some(rt)) = (&world_data, targets.sim.as_deref_mut()) {
-        if let Err(e) = rt.sim.load_snapshot(&world.snapshot) {
+        if let Err(e) = rt.sim.load_parsed_snapshot(&world.snapshot) {
             world_error = Some(format!("World/Sim restore: {e}"));
         } else {
             rt.restore_clock_state(world.ticks, world.accumulator);

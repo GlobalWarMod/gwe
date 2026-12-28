@@ -80,17 +80,17 @@ pub(super) fn encode_world(rt: &SimRuntime) -> Result<Vec<u8>, String> {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct WorldData {
+pub(super) struct WorldData<'a> {
     pub(super) level: String,
     pub(super) agents: u32,
     pub(super) hz: u32,
     pub(super) dt: f32,
     pub(super) ticks: u64,
     pub(super) accumulator: f64,
-    pub(super) snapshot: Vec<u8>,
+    pub(super) snapshot: gwe_world::snapshot::ParsedSnapshot<'a>,
 }
 
-pub(super) fn decode_world(payload: &[u8]) -> Result<WorldData, String> {
+pub(super) fn decode_world(payload: &[u8]) -> Result<WorldData<'_>, String> {
     let mut r = Reader::new(payload);
     let level = read_string(&mut r, "World/Sim level", MAX_STRING_BYTES)?;
     if level.is_empty() {
@@ -103,8 +103,7 @@ pub(super) fn decode_world(payload: &[u8]) -> Result<WorldData, String> {
     let accumulator = r.f64().map_err(|e| format!("World/Sim accumulator: {e}"))?;
     let snapshot = r
         .bytes_limited(MAX_WORLD_SNAPSHOT_BYTES, "World/Sim snapshot")
-        .map_err(|e| format!("World/Sim snapshot: {e}"))?
-        .to_vec();
+        .map_err(|e| format!("World/Sim snapshot: {e}"))?;
     if !r.is_empty() {
         return Err(format!(
             "World/Sim: {} trailing byte(s) in the section payload",
@@ -132,7 +131,7 @@ pub(super) fn decode_world(payload: &[u8]) -> Result<WorldData, String> {
             "World/Sim: accumulator {accumulator} is outside 0..{dt}"
         ));
     }
-    let parsed = gwe_world::snapshot::parse_container(&snapshot).map_err(|e| {
+    let parsed = gwe_world::snapshot::parse_container(snapshot).map_err(|e| {
         format!("World/Sim: embedded world snapshot: {e}")
     })?;
     let header = &parsed.header;
@@ -167,6 +166,6 @@ pub(super) fn decode_world(payload: &[u8]) -> Result<WorldData, String> {
         dt,
         ticks,
         accumulator,
-        snapshot,
+        snapshot: parsed,
     })
 }

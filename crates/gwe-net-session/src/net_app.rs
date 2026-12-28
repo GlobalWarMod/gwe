@@ -2047,6 +2047,11 @@ impl NetSession {
         self.transport.stats()
     }
 
+    /// Number of Connect datagrams dropped at the transport's half-open cap.
+    pub fn half_open_drops(&self) -> u64 {
+        self.transport.half_open_drops()
+    }
+
     /// Wave 23B: per-peer UDP transport statistics (bytes/packets/retransmits/drops/RTT).
     pub fn peer_stats(&self, peer: PeerId) -> Option<gwe_net_udp::PeerStats> {
         self.transport.peer_stats(peer)
@@ -3016,6 +3021,18 @@ impl NetSession {
     /// Wave 23B: per-client replication traffic/scheduling counters (`None` unknown peer).
     pub fn host_client_traffic(&self, peer: PeerId) -> Option<replication::ClientTrafficStats> {
         self.host_rep.client_traffic(peer)
+    }
+
+    /// Pending visible spawns and updates since the last publication. Returns the first
+    /// dirty tick (before rate/budget selection), initial class and whether that id occurs
+    /// in the supplied, still outstanding snapshot. A loopback observer can pass the tick
+    /// just applied on the client to measure delivery independently of the return ACK.
+    pub fn host_pending_changes(
+        &self,
+        peer: PeerId,
+        observed: Tick,
+    ) -> impl Iterator<Item = (Tick, replication::InterestTier, bool)> + '_ {
+        self.host_rep.pending_changes(peer, observed)
     }
 
     /// Client: replication counters.

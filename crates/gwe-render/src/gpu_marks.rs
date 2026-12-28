@@ -228,6 +228,19 @@ impl PassAccumulator {
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         nearest_rank(&sorted, 0.95)
     }
+
+    fn stat(&self, view: &str, pass: &'static str) -> GpuPassStat {
+        GpuPassStat {
+            view: view.to_owned(),
+            pass,
+            count: self.count,
+            samples: self.samples.len(),
+            avg_ms: self.avg_ms(),
+            p95_ms: self.p95_ms(),
+            max_ms: self.max_ms,
+            min_ms: self.min_ms(),
+        }
+    }
 }
 
 /// Accounting of the deferred GPU timestamp marks: slot layout, lag queue,
@@ -235,6 +248,8 @@ impl PassAccumulator {
 pub struct GpuMarkAccounting {
     slots: Vec<MarkSlot>,
     acc: Vec<PassAccumulator>,
+    /// Subspans of Shadow, excluded from frame sums and slot coverage.
+    cascades: Vec<Vec<PassAccumulator>>,
     pending: VecDeque<PendingMarkFrame>,
     lag: usize,
     /// Passes measured in the last harvested frame: (slot index, ms).
@@ -258,6 +273,7 @@ impl GpuMarkAccounting {
         Self {
             slots: Vec::new(),
             acc: Vec::new(),
+            cascades: Vec::new(),
             pending: VecDeque::new(),
             lag,
             last_measured: Vec::new(),
@@ -278,6 +294,17 @@ impl GpuMarkAccounting {
         self.report.frames_lost += self.pending.len() as u64;
         self.pending.clear();
         self.acc = slots.iter().map(|_| PassAccumulator::new()).collect();
+        self.cascades = slots
+            .iter()
+            .map(|s| {
+                if s.pass == "Shadow" && self.lag > 0 {
+                    let count = s.end_mark.saturating_sub(s.start_mark).min(crate::MAX_SHADOW_CASCADES);
+                    vec![PassAccumulator::new(); count as usize]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
         self.slots = slots;
         self.last_measured.clear();
         self.last_frame_index = None;
@@ -356,6 +383,14 @@ impl GpuMarkAccounting {
             match ms {
                 Some(ms) => {
                     self.acc[idx].add(ms);
+                    for (c, acc) in self.cascades[idx].iter_mut().enumerate() {
+                        let start = start_mark + c as u32;
+                        if let Some(dt) = span_ms(marks, start, start + 1)
+                            .filter(|dt| dt.is_finite() && *dt > GPU_MIN_PASS_MS)
+                        {
+                            acc.add(dt);
+                        }
+                    }
                     self.last_measured.push((idx, ms));
                     frame_ms += ms;
                 }
@@ -420,15 +455,20 @@ impl GpuMarkAccounting {
             .iter()
             .zip(self.acc.iter())
             .filter(|(_, acc)| acc.count > 0)
-            .map(|(slot, acc)| GpuPassStat {
-                view: slot.view.clone(),
-                pass: slot.pass,
-                count: acc.count,
-                samples: acc.samples.len(),
-                avg_ms: acc.avg_ms(),
-                p95_ms: acc.p95_ms(),
-                max_ms: acc.max_ms,
-                min_ms: acc.min_ms(),
+            .map(|(slot, acc)| acc.stat(&slot.view, slot.pass))
+            .collect()
+    }
+
+    pub(crate) fn cascade_stats(&self) -> Vec<GpuPassStat> {
+        const NAMES: [&str; crate::MAX_SHADOW_CASCADES as usize] =
+            ["Shadow0", "Shadow1", "Shadow2", "Shadow3"];
+        self.slots
+            .iter()
+            .zip(&self.cascades)
+            .flat_map(|(slot, parts)| {
+                parts.iter().zip(NAMES).filter_map(move |(acc, name)| {
+                    (acc.count > 0).then(|| acc.stat(&slot.view, name))
+                })
             })
             .collect()
     }
@@ -544,6 +584,38 @@ mod tests {
         // The last `lag` submitted frames still wait for their read-back at
         // exit: they stay counted as `frames_expected`, not harvested.
         (acc, outcomes)
+    }
+
+    #[test]
+    fn cascade_breakdown_respects_view_mask_and_missing_boundaries_without_double_counting() {
+        let mut acc = GpuMarkAccounting::new(1);
+        acc.set_slots(vec![MarkSlot {
+            view: "RearView".into(),
+            pass: "Shadow",
+            start_mark: 2,
+            end_mark: 5,
+            mask_slot: 1,
+            optional: false,
+        }]);
+        let mut marks = [None, None, Some(1.), Some(2.), Some(4.), Some(7.)];
+        for frame in 0..3 {
+            acc.submit(frame, mask_for(frame), false);
+            if frame == 2 {
+                marks[3] = None;
+            }
+            acc.harvest(frame + 1, &marks);
+        }
+        let parts = acc.cascade_stats();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].view, "RearView");
+        assert_eq!(parts[1].pass, "Shadow1");
+        assert_eq!(parts.iter().map(|s| (s.count, s.avg_ms)).collect::<Vec<_>>(),
+            [(1, 1.), (1, 2.), (2, 3.)]);
+        assert_eq!(acc.report().slots_measured, 2);
+        assert_eq!(acc.report().measured_total_ms, 12.);
+        assert_eq!(acc.stats().len(), 1);
+        acc.set_slots(layout());
+        assert!(acc.cascade_stats().is_empty());
     }
 
     #[test]

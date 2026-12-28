@@ -74,6 +74,105 @@ fn budget_drops_low_priority_spawns_and_retries_them_after_ack() {
 }
 
 #[test]
+fn late_refusal_cannot_restore_a_departed_scheduling_entry() {
+    let mut host = HostReplication::new(ReplicationConfig::default());
+    host.client_joined(peer1());
+    host.replicate(Tick::new(1), &[object(1, 0.0, 100.0)]);
+    assert!(host.ack_client(peer1(), Tick::new(1)));
+    let sent = host.replicate(Tick::new(2), &[object(1, 1.0, 100.0)]);
+    host.replicate(Tick::new(3), &[]);
+    let bytes = sent[0].message.encode_envelope().len();
+    host.note_send_result(peer1(), Tick::new(2), 0, SendOutcome::Refused {
+        envelope_bytes: bytes,
+        limit: bytes - 1,
+        oversized: true,
+    });
+    assert!(host.clients[&peer1()].last_sent.is_empty());
+    assert_eq!(host.pending_changes(peer1(), Tick::ZERO).count(), 0);
+}
+
+#[test]
+fn movement_flags_keep_full_rate_without_starving_positions_or_preempting_health() {
+    let config = ReplicationConfig::default()
+        .with_interest(1000.0, 0.0)
+        .with_rate_divisors(4, 4)
+        .with_send_budget_kbps(25.0 * 20.0 / 1024.0);
+    let mut host = HostReplication::new(config);
+    host.client_joined(peer1());
+    let mut near = object(1, 10.0, 100.0);
+    let mut far = object(2, 800.0, 100.0);
+    host.replicate(Tick::new(1), &[near, far]);
+    assert!(host.ack_client(peer1(), Tick::new(1)));
+    // Tick 2 is off cadence for the far NPC. Its flag still has to be sent.
+    // Keep changing motion. At tick 9 the waiting pose is promoted,
+    // but a simultaneous HP update wins. Motion alone then yields.
+    for step in 2..=10 {
+        far.state.flags ^= FLAG_MOVING;
+        if step == 3 {
+            near.state.position[0] += 1.0;
+        }
+        if step == 9 {
+            far.state.hp -= 1.0;
+        }
+        let tick = Tick::new(step);
+        let out = host.replicate(tick, &[near, far]);
+        let NetMessage::Delta(delta) = &out[0].message else { panic!("expected delta") };
+        assert_eq!(delta.objects.len(), 1);
+        assert_eq!(delta.objects[0].object_id, if step == 10 { 0x1_0000 } else { 0x1_0001 });
+        assert!(host.ack_client(peer1(), tick));
+    }
+    assert_eq!(host.stats().dropped_records, 8);
+}
+
+#[test]
+fn delayed_idle_change_survives_loss_under_continuous_near_traffic() {
+    // One position update fits, even with health, but two positions never fit.
+    let config = ReplicationConfig::default()
+        .with_interest(1000.0, 0.0)
+        .with_recent_snapshots(1)
+        .with_rate_divisors(2, 4)
+        .with_send_budget_kbps(25.0 * 20.0 / 1024.0);
+    let mut host = HostReplication::new(config);
+    let mut client = ClientReplication::new();
+    host.client_joined(peer1());
+    let mut near = object(1, 10.0, 100.0);
+    let mut far = object(2, 800.0, 100.0);
+    far.state = idle(far.state, 800.0);
+    let full = host.replicate(Tick::new(1), &[near, far]);
+    assert!(apply_all(&mut client, &full)[0].applied);
+    assert!(host.ack_client(peer1(), Tick::new(1)));
+    far.state.position[0] += 1.0;
+    for step in 2..=16 {
+        let tick = Tick::new(step);
+        near.state.position[0] += 0.5;
+        if step == 8 {
+            near.state.hp = 80.0; // Critical update must win even against aged records.
+        }
+        let out = host.replicate(tick, &[near, far]);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].message.encode_envelope().len() <= config.snapshot_budget_bytes());
+        let NetMessage::Delta(delta) = &out[0].message else { panic!("expected delta") };
+        assert_eq!(delta.objects.len(), 1);
+        let far_selected = step == 12 || step == 16;
+        assert_eq!(delta.objects[0].object_id, if far_selected { 0x1_0001 } else { 0x1_0000 });
+        assert!(host.pending_changes(peer1(), tick)
+            .any(|sample| sample == (Tick::new(2), InterestTier::FarIdle, far_selected)));
+        if step == 12 {
+            continue; // Lose this packet, then advance the near object's baseline.
+        }
+        assert!(client.apply(delta).applied);
+        assert!(host.ack_client(peer1(), tick));
+        assert!(host.pending_changes(peer1(), tick).count() <= 1);
+    }
+    assert_eq!(client.object(0x1_0001).unwrap().position[0], 801.0);
+    assert_eq!(client.object(0x1_0000).unwrap().hp, 80.0);
+    assert_eq!(host.stats().dropped_records, 4); // One omission each at 4, 8, 12 and 16.
+    assert!(!host.ack_client(peer1(), Tick::new(12)));
+    assert!(host.request_full(peer1()));
+    assert_eq!(host.pending_changes(peer1(), Tick::ZERO).count(), 0);
+}
+
+#[test]
 fn rate_tiers_send_near_full_far_half_and_far_idle_quarter() {
     let config = ReplicationConfig::default()
         .with_send_budget_kbps(0.0)

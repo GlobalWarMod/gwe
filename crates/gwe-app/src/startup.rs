@@ -29,8 +29,16 @@ pub struct Cancel {
 }
 
 impl Cancel {
+    pub fn cancel(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
     pub fn check(&self) -> Result<(), String> {
-        if self.stopped.load(Ordering::Acquire) {
+        if self.cancelled() {
             Err("load cancelled".into())
         } else {
             Ok(())
@@ -221,7 +229,7 @@ impl Startup {
         loop {
             let poll = window.pump(Duration::ZERO);
             if !matches!(poll, Ok(true)) {
-                cancel.stopped.store(true, Ordering::Release);
+                cancel.cancel();
                 return poll.map(|_| None).map_err(|e| e.to_string());
             }
             if let Some(win) = window.window() {

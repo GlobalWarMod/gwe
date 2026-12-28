@@ -70,6 +70,7 @@ pub(crate) struct Counters {
     pub bytes_recv: u64,
     pub retransmits: u64,
     pub dropped: u64,
+    pub half_open_drops: u64,
 }
 
 impl Counters {

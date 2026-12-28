@@ -68,6 +68,24 @@ pub struct LevelAssets {
     pub report: Vec<String>,
 }
 
+impl LevelAssets {
+    /// Level buffers still live when startup imports a save, before GPU upload.
+    pub(crate) fn payload_bytes(&self) -> usize {
+        (self.mesh.vertices.capacity() + self.mesh.indices.capacity()) * 4
+            + self.textures.iter().map(|t| t.data.capacity()).sum::<usize>()
+            + std::mem::size_of_val(self.batches.as_slice())
+            + std::mem::size_of_val(self.bounds.visuals.as_slice())
+            + std::mem::size_of_val(self.visuals.as_slice())
+    }
+
+    /// The window releases the upload arrays. CullWorld retains these tables.
+    pub(crate) fn cull_bytes(&self) -> usize {
+        std::mem::size_of_val(self.bounds.visuals.as_slice())
+            + self.bounds.visuals.len() * std::mem::size_of::<Option<VisualDrawRef>>()
+            + self.batches.len() * (std::mem::size_of::<u32>() + std::mem::size_of::<usize>())
+    }
+}
+
 /// One contiguous index range of the merged world index buffer produced by
 /// one `level` visual: the triangles it draws inside `batches[batch]`.
 ///

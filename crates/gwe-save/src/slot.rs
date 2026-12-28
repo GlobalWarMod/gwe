@@ -323,6 +323,14 @@ impl ReadLimitError {
 ///   file that grew after the metadata check) is a [`ReadLimitError::TooLarge`]
 ///   refusal.
 fn read_file_limited(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadLimitError> {
+    read_file_checked(path, max_bytes, &|| false)
+}
+
+fn read_file_checked(
+    path: &Path,
+    max_bytes: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, ReadLimitError> {
     let file = fs::File::open(path).map_err(ReadLimitError::Io)?;
     let declared = file.metadata().map_err(ReadLimitError::Io)?.len();
     if declared > max_bytes as u64 {
@@ -331,7 +339,7 @@ fn read_file_limited(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadLimit
             max: max_bytes,
         });
     }
-    read_stream_limited(file, declared, max_bytes)
+    read_stream_checked(file, declared, max_bytes, cancelled)
 }
 
 /// Applies the same size and growth limits to explicitly requested imports.
@@ -346,10 +354,20 @@ pub fn read_snapshot_file(path: &Path) -> Result<Vec<u8>, SlotError> {
 /// and never grows infallibly; no more than `max_bytes + 1` bytes are read, so
 /// a file that outgrew its metadata is refused as soon as it crosses the
 /// limit.
+#[cfg(test)]
 fn read_stream_limited<R: Read>(
     reader: R,
     declared: u64,
     max_bytes: usize,
+) -> Result<Vec<u8>, ReadLimitError> {
+    read_stream_checked(reader, declared, max_bytes, &|| false)
+}
+
+fn read_stream_checked<R: Read>(
+    reader: R,
+    declared: u64,
+    max_bytes: usize,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, ReadLimitError> {
     /// Stack chunk used for the bounded read; no heap growth per read.
     const CHUNK: usize = 64 * 1024;
@@ -357,6 +375,14 @@ fn read_stream_limited<R: Read>(
         .unwrap_or(max_bytes)
         .min(max_bytes)
         .saturating_add(1);
+    let check = || {
+        if cancelled() {
+            Err(ReadLimitError::Io(std::io::Error::other("load cancelled")))
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
     let mut bytes: Vec<u8> = Vec::new();
     bytes
         .try_reserve_exact(capacity)
@@ -367,6 +393,7 @@ fn read_stream_limited<R: Read>(
     let mut reader = reader.take((max_bytes as u64).saturating_add(1));
     let mut chunk = [0u8; CHUNK];
     loop {
+        check()?;
         let read = match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => read,
@@ -739,6 +766,16 @@ fn checked_generation(
     slot: &str,
     expected: SlotKind,
 ) -> Result<Option<PreviousGeneration>, SlotError> {
+    checked_generation_limited(path, slot, expected, MAX_FILE_BYTES, &|| false)
+}
+
+fn checked_generation_limited(
+    path: &Path,
+    slot: &str,
+    expected: SlotKind,
+    max_bytes: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<PreviousGeneration>, SlotError> {
     let unknown = |reason| SlotError::UnknownKind {
         slot: slot.to_owned(),
         path: path.display().to_string(),
@@ -750,7 +787,7 @@ fn checked_generation(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_error(path, e)),
     }
-    let bytes = read_file_limited(path, MAX_FILE_BYTES).map_err(|e| match e {
+    let bytes = read_file_checked(path, max_bytes, cancelled).map_err(|e| match e {
         ReadLimitError::Io(e) => unknown(FileUncertainty::Busy {
             kind: e.kind(), message: e.to_string(),
         }),
@@ -1156,6 +1193,16 @@ impl SlotManager {
     /// Recovery is opt-in. A disappeared primary is a deleted slot. Neither
     /// legacy imports nor a different namespace can revive a stale backup.
     pub fn previous_generation(&self, slot: &str) -> Result<PreviousGeneration, SlotError> {
+        self.previous_generation_limited(slot, MAX_FILE_BYTES, &|| false)
+    }
+
+    /// Same recovery checks, with the caller's remaining read budget and cancellation signal.
+    pub fn previous_generation_limited(
+        &self,
+        slot: &str,
+        max_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<PreviousGeneration, SlotError> {
         let resolved = self.resolve(slot)?;
         let Some(expected) = self.kind.filter(|_| resolved.source == SlotSource::Own) else {
             return Err(SlotError::NotFound { slot: slot.to_owned() });
@@ -1165,7 +1212,7 @@ impl SlotManager {
             return Err(SlotError::NotFound { slot: slot.to_owned() });
         }
         let path = previous_path(&path);
-        checked_generation(&path, slot, expected)?
+        checked_generation_limited(&path, slot, expected, max_bytes.min(MAX_FILE_BYTES), cancelled)?
             .ok_or_else(|| SlotError::NotFound { slot: slot.to_owned() })
     }
 
@@ -1308,28 +1355,35 @@ impl SlotManager {
     /// directory (client namespace only); bytes of the other kind are refused
     /// before they reach a parser / fingerprint check.
     pub fn load_bytes(&self, slot: &str) -> Result<Vec<u8>, SlotError> {
-        let resolved = self.resolve(slot)?;
-        self.load_bytes_resolved(slot, &resolved)
+        self.load_bytes_limited(slot, None, MAX_FILE_BYTES, &|| false)
     }
 
     /// Reads the raw bytes of `slot` from the explicitly chosen `source`
     /// (plan 70 S2): the explicit legacy import never falls back to the own
     /// namespace and its revision journal.
     pub fn load_bytes_source(&self, slot: &str, source: SlotSource) -> Result<Vec<u8>, SlotError> {
-        validate_slot_name(slot)?;
-        let resolved = self.resolve_source(slot, source);
-        self.load_bytes_resolved(slot, &resolved)
+        self.load_bytes_limited(slot, Some(source), MAX_FILE_BYTES, &|| false)
     }
 
-    fn load_bytes_resolved(
+    /// Read within a shared payload budget, checking cancellation between chunks.
+    /// The format limit, namespace and foreign-kind checks always apply.
+    pub fn load_bytes_limited(
         &self,
         slot: &str,
-        resolved: &ResolvedSlot,
+        source: Option<SlotSource>,
+        max_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, SlotError> {
-        let path = self.resolved_path(resolved)?;
+        validate_slot_name(slot)?;
+        let resolved = match source {
+            Some(source) => self.resolve_source(slot, source),
+            None => self.resolve(slot)?,
+        };
+        let path = self.resolved_path(&resolved)?;
         // Plan 94B F3: bounded read — the file size is checked before the
         // buffer is reserved and at most `MAX_FILE_BYTES` bytes are read.
-        let bytes = read_file_limited(&path, MAX_FILE_BYTES).map_err(|error| match error {
+        let limit = max_bytes.min(MAX_FILE_BYTES);
+        let bytes = read_file_checked(&path, limit, cancelled).map_err(|error| match error {
             ReadLimitError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 SlotError::NotFound {
                     slot: slot.to_owned(),
@@ -3374,6 +3428,19 @@ mod tests {
             read_file_limited(&missing, 16),
             Err(ReadLimitError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
         ));
+    }
+
+    #[test]
+    fn cancelled_chunked_read_stops_before_the_next_chunk() {
+        let data = vec![3; 256 * 1024];
+        let mut reader = std::io::Cursor::new(&data);
+        let calls = std::cell::Cell::new(0);
+        let result = read_stream_checked(&mut reader, data.len() as u64, data.len(), &|| {
+            calls.set(calls.get() + 1);
+            calls.get() == 3
+        });
+        assert!(matches!(result, Err(ReadLimitError::Io(_))));
+        assert_eq!(reader.position(), 64 * 1024);
     }
 
     #[test]

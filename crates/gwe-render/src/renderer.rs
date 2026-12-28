@@ -6065,24 +6065,31 @@ impl Renderer {
         for (idx, &vi) in active.iter().enumerate() {
             let target = &self.view_targets[vi];
             let cam = &self.views[vi].camera;
+            let aspect = target.width as f32 / target.height.max(1) as f32;
             let shadows = if self.shadow_settings.enabled && self.shadow_gpu.alloc.is_some() {
                 compute_shadow_cascades(
                     cam,
-                    target.width as f32 / target.height.max(1) as f32,
+                    aspect,
                     Vec3::from_array(self.environment.sun_dir),
                     self.shadow_settings,
                 )
             } else {
                 Default::default()
             };
+            let receivers = if self.crowd_options.cull && shadows.count > 0 {
+                crate::crowd::ReceiverClip::new(cam, aspect, &shadows, self.shadow_settings)
+            } else {
+                None
+            };
             let mut ctx = crate::crowd::Context {
                 view: vi,
                 first_view: idx == 0,
                 cam,
-                aspect: target.width as f32 / target.height.max(1) as f32,
+                aspect,
                 height: target.height,
                 resolution: self.shadow_settings.resolution,
                 shadows: &shadows,
+                receivers: receivers.as_ref(),
                 actors: &self.crowd_actors,
                 color_distance: self.crowd_color_distance,
                 poses,
@@ -9516,6 +9523,12 @@ impl Renderer {
     /// (empty unless GPU timestamps are active).
     pub fn gpu_stats(&self) -> Vec<GpuPassStat> {
         self.gpu_marks.stats()
+    }
+
+    /// Individual cascades within each GPU Shadow span. Already included
+    /// in `gpu_stats`; missing intermediate timestamps reduce sample counts.
+    pub fn gpu_cascade_stats(&self) -> Vec<GpuPassStat> {
+        self.gpu_marks.cascade_stats()
     }
 
     /// Cumulative coverage / timing report of the deferred GPU marks
@@ -14052,6 +14065,67 @@ pub(crate) mod tests {
                 (1..=cascades as usize).filter(|&p| !mesh.draws(view, p).is_empty()).count() as u64
             }).sum();
             assert_eq!(r.crowd_stats().draws, expected, "no work for the skipped camera");
+        }
+    }
+
+    #[test]
+    fn receiver_culling_matches_full_shadow_maps_during_motion() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (ground, textures, materials) = flat_world_quad(0., 0, WorldBlendMode::Opaque);
+        r.set_world_batches(&ground, &textures, &materials).unwrap();
+        r.set_environment(Environment {
+            sun_dir: Vec3::Y.to_array(),
+            ..Default::default()
+        });
+        for view in r.views_mut() {
+            view.camera = crate::Camera::look_at(Vec3::new(0., 2., 5.), Vec3::ZERO, 28.);
+            view.frame_interval = 1;
+        }
+        let (mesh, texture, actor) = skinned_test_quad();
+        r.set_skinned_mesh(&mesh, &texture).unwrap();
+        let mut actors = [actor[0]; 2];
+        let pose = |x| Mat4::from_translation(Vec3::new(x, 4., 0.))
+            * Mat4::from_scale(Vec3::splat(0.25));
+        // Inside the last shadow map but well outside the projected ground.
+        actors[1].model = pose(11.);
+        let capture = |r: &mut Renderer| {
+            r.frame(None).unwrap();
+            device.poll(true);
+            [0, 1, 2].map(|i| device.read_texture(r.view_targets[i].texture.texture()).unwrap().data)
+        };
+        for (deferred, cascades) in [(false, 2), (true, 4)] {
+            r.set_deferred(deferred).unwrap();
+            r.set_shadows(ShadowSettings {
+                enabled: true,
+                resolution: 512,
+                cascades,
+                max_distance: 30.,
+                pcf_radius: 2,
+                ..Default::default()
+            });
+            let mut previous = None;
+            for x in [-0.8, 0.8] {
+                actors[0].model = pose(x);
+                r.set_skinned_batch(&actors).unwrap();
+                r.crowd_options.cull = false;
+                let reference = capture(&mut r);
+                r.crowd_options.cull = true;
+                let actual = capture(&mut r);
+                let geometry = &r.skinned.as_ref().unwrap().geometry;
+                let last = cascades as usize;
+                for (i, pixels) in actual.iter().enumerate() {
+                    let draws = geometry.draws(i, last);
+                    assert_eq!(draws[0].instances.len(), 1);
+                    assert!(!pixels.is_empty() && *pixels == reference[i], "view {i}");
+                }
+                if let Some(before) = previous {
+                    assert!(actual != before, "the moving caster must change the shadow");
+                }
+                previous = Some(actual);
+            }
         }
     }
 

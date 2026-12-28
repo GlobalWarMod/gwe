@@ -88,7 +88,7 @@ fn real_factory_steering_ab_ba() {
     let entity = sim.agents[0].entity;
     sim.world.entity_mut(entity).remove::<Position>();
     sim.pos_valid.fill(0);
-    sim.nav = None;
+    sim.nav = sim_snapshot::WorldNav::new(None);
     check(&mut sim, false);
     fn times(mut numbers: Vec<f64>) -> (f64, f64) {
         numbers.sort_by(f64::total_cmp);

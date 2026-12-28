@@ -2901,6 +2901,12 @@ fn print_summary(
             g.view, g.pass, g.count, g.avg_ms, g.p95_ms, g.max_ms
         );
     }
+    for g in renderer.gpu_cascade_stats() {
+        println!(
+            "gpu cascade {:<9} / {:<11} {:>5} samples | avg {:.4} ms | p95 {:.4} ms | max {:.4} ms",
+            g.view, g.pass, g.count, g.avg_ms, g.p95_ms, g.max_ms
+        );
+    }
     if let Some(marks) = renderer.gpu_marks_report() {
         // Plan 53 §2 M2 item 3: per-frame measured pass sum and coverage
         // (the naive sum of pass averages over-counts views with a frame
@@ -5095,6 +5101,7 @@ fn run_windowed(
     let registry_for_handler = Rc::new(registries);
     let mut state: Option<Box<WindowedState>> = None;
     let mut first_control = false;
+    let mut quick_queue = save_ui::QuickQueue::default();
     let mut autosave_timer = save_app::AutosaveTimer::new();
     // Exit-save policy of this run (plan 90 L1): decided once per run.
     let exit_gate: Rc<RefCell<ExitSaveGate>> = Rc::new(RefCell::new(ExitSaveGate::default()));
@@ -5348,6 +5355,32 @@ fn run_windowed(
                 Flow::Exit
             };
 
+            if quick_queue.pending() {
+                match &event {
+                    PlatformEvent::Input(InputEvent::CloseRequested) => {
+                        quick_queue = Default::default();
+                        return finish(&mut state, wref, ExitReason::Cancelled);
+                    }
+                    PlatformEvent::Input(InputEvent::Key { key: gwe_platform::Key::Escape, pressed: true, repeat: false }) => {
+                        quick_queue = Default::default();
+                        if let Some(st) = state.as_deref_mut() {
+                            st.last_frame = Instant::now();
+                            st.cancel_local_input();
+                        }
+                        log::info!("quick load (F9): cancelled");
+                        wref.request_redraw();
+                        return Flow::Continue;
+                    }
+                    PlatformEvent::Suspended => quick_queue = Default::default(),
+                    PlatformEvent::Input(InputEvent::Key { .. } | InputEvent::Text(_)
+                        | InputEvent::ModifiersChanged { .. } | InputEvent::MouseButton { .. } | InputEvent::MouseWheel { .. }
+                        | InputEvent::MouseMoved { .. } | InputEvent::MouseDelta { .. }) => {
+                        return Flow::Continue;
+                    }
+                    _ => {}
+                }
+            }
+
             // A late event from the previous window cannot submit a command,
             // advance the clock or save a suspended session.
             if state.as_ref().is_some_and(|st| st.surface.is_none()) {
@@ -5543,6 +5576,8 @@ fn run_windowed(
                             level_assets.as_deref(), renderer.views(), items.as_ref(), &cfg,
                         );
                         print_cull_mode(&cull, &cfg);
+                        save_store_for_handler.borrow_mut().scene_bytes = level_assets.as_deref()
+                            .filter(|_| cull.is_some()).map_or(0, level::LevelAssets::cull_bytes);
                         drop(level_assets);
                         if let Some(pl) = player.as_ref() {
                             pl.apply_views(renderer.views_mut(), focus.unwrap_or_default());
@@ -6223,6 +6258,14 @@ fn run_windowed(
                     let Some(st) = state.as_deref_mut() else {
                         return Flow::Continue;
                     };
+                    // A suspended input batch resumes before any new world
+                    // work. Poll redraws never advance either simulation clock.
+                    if quick_queue.pending() {
+                        if quick_queue.advance(st, &mut save_store_for_handler.borrow_mut(), &cvars_for_handler, &[]) {
+                            wref.request_redraw();
+                            return Flow::Continue;
+                        }
+                    }
                     // Plan 62 M1: one attempt object per `RedrawRequested`,
                     // completed on every exit path. Phase clocks are only read
                     // while metrics are collected; the default path skips them.
@@ -6387,20 +6430,13 @@ fn run_windowed(
                             modal,
                         ) {
                             let mut store = save_store_for_handler.borrow_mut();
-                            let mut epoch = st.input.quick_epoch();
-                            {
-                                let mut host = crate::save_ui::WindowQuickHost {
-                                    st,
-                                    store: &mut store,
-                                    cvars: &cvars_for_handler,
-                                };
-                                let _stats = crate::save_ui::run_quick_actions(
-                                    &mut host,
-                                    &quick.events,
-                                    &mut epoch,
-                                );
+                            if quick_queue.advance(st, &mut store, &cvars_for_handler, &quick.events) {
+                                let tick = st.visible_tick();
+                                let _ = attempt.finish(&mut st.frame_stats, Some(frame_pace::SkipReason::Aborted),
+                                    Some(true), tick, None, 0.0, 0.0);
+                                wref.request_redraw();
+                                return Flow::Continue;
                             }
-                            st.input.set_quick_epoch(epoch);
                         }
                     }
                     // Plan 101A/S3/A1: a successful load changes the world
@@ -7920,6 +7956,7 @@ fn main() {
     let actual_level: Option<String> = assets.as_ref().map(|a| a.level_name.clone());
     let mut save_store = save_app::SaveStore::new(&cfg.root, actual_level.as_deref());
     save_store.require_components(cfg.sim, cfg.play);
+    save_store.scene_bytes = assets.as_deref().map_or(0, level::LevelAssets::payload_bytes);
     // World simulation (`--sim`) and the first-person player (`--play`): both need
     // a real loaded level (`level.cform`).
     let mut sim: Option<sim_app::SimRuntime> = None;
@@ -7934,7 +7971,10 @@ fn main() {
                     let prepared = collision.take();
                     let sim_level = level.clone();
                     let (sim_built, store, source) = startup_step!(startup.run("simulation", move |_| {
-                        let result = save_app::identity::build_sim(&mut save_store, !load.headless, || {
+                        // Explicit CLI persistence needs the same fingerprint as F5/F9.
+                        // Leave plain headless benchmarks free of unrelated disk reads.
+                        let prefetch = !load.headless || load.load.is_some() || load.save.is_some();
+                        let result = save_app::identity::build_sim(&mut save_store, prefetch, || {
                             sim_app::SimRuntime::new_with_cform(
                                 &load.root,
                                 &sim_level,
@@ -8598,7 +8638,7 @@ fn main() {
             cull: None,
             cvars: &cvars,
         };
-        match save_app::load_slot(&mut save_store, &slot, &mut targets) {
+        match startup_step!(save_app::load_startup(&mut startup, &mut save_store, &slot, &mut targets)) {
             Ok(summary) => {
                 log::info!(
                     "--load {slot}: restored ({} bytes, sim {}, player {}, items {}, {} lua hook(s), {} lua failure(s))",
@@ -11314,8 +11354,8 @@ mod tests {
             Ok(self.next_job)
         }
 
-        fn quick_load(&mut self) -> Result<(), String> {
-            match self.slot {
+        fn quick_load(&mut self) -> std::task::Poll<Result<(), String>> {
+            std::task::Poll::Ready(match self.slot {
                 Some(value) => {
                     self.live = value;
                     self.calls.push(format!("load:{value}"));
@@ -11325,7 +11365,7 @@ mod tests {
                     self.calls.push("load:missing".to_owned());
                     Err("slot 'quick' does not exist".to_owned())
                 }
-            }
+            })
         }
 
         fn quick_load_refused(&mut self, save_error: &str) {

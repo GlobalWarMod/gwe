@@ -379,8 +379,7 @@ fn rejected_late_sections_leave_the_world_unchanged_and_the_control_loads() {
             .bytes
             .clone();
         let data = super::super::sections::decode_world(&payload).expect("decode base World/Sim");
-        let parsed =
-            gwe_world::snapshot::parse_container(&data.snapshot).expect("parse base snapshot");
+        let parsed = &data.snapshot;
         let snapshot = gwe_world::snapshot::encode_container(&parsed.header, &[])
             .expect("re-encode empty snapshot");
         let mut w = Writer::new();
@@ -600,8 +599,7 @@ fn rejected_late_sections_with_a_lua_ui_pass_leave_handles_and_world_unchanged()
             .bytes
             .clone();
         let data = super::super::sections::decode_world(&payload).expect("decode base World/Sim");
-        let parsed =
-            gwe_world::snapshot::parse_container(&data.snapshot).expect("parse base snapshot");
+        let parsed = &data.snapshot;
         let snapshot = gwe_world::snapshot::encode_container(&parsed.header, &[])
             .expect("re-encode empty snapshot");
         let mut w = Writer::new();

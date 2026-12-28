@@ -269,6 +269,11 @@ impl UdpTransport {
         stats
     }
 
+    /// Subset of `stats().dropped` due to the concurrent unconfirmed handshake cap.
+    pub fn half_open_drops(&self) -> u64 {
+        self.counters.half_open_drops
+    }
+
     /// Statistics of one live peer, if it exists. After a peer is removed its counters are
     /// preserved in the aggregate [`TransportStats`].
     pub fn peer_stats(&self, peer: PeerId) -> Option<PeerStats> {
@@ -387,6 +392,7 @@ impl UdpTransport {
         }
         if self.half_open.len() >= self.config.max_half_open_clamped() {
             self.counters.dropped += 1;
+            self.counters.half_open_drops += 1;
             return;
         }
         if !self.allow_new_handshake(now_ms) {

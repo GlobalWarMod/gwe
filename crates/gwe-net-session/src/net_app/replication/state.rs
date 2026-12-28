@@ -301,6 +301,22 @@ pub struct HostReplicationStats {
     pub max_without_base_ms: u64,
 }
 
+/// Distance and movement class when a change first became observable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InterestTier {
+    Near,
+    FarMoving,
+    FarIdle,
+}
+
+/// One marker per dirty visible id, never a copy of the deferred payload.
+#[derive(Clone, Copy)]
+pub(super) struct ChangeStart {
+    pub(super) tick: Tick,
+    pub(super) seq: u64,
+    pub(super) tier: InterestTier,
+}
+
 /// Per-client host state: interest set, viewer, acknowledged baseline tick, the client's known
 /// object states (updated on acknowledgements only for the records actually sent at that tick,
 /// so budget-deferred records stay pending), bounded sent history and wave 23B scheduling state.
@@ -319,6 +335,8 @@ pub(super) struct HostClient {
     /// Publish sequence at which each object was last included in a sent snapshot
     /// (fairness rotation under a tight budget and cadence tracking).
     pub(super) last_sent: BTreeMap<u32, u64>,
+    /// Ordered by id, bounded by the current visible set. Reset on ACK or reversion.
+    pub(super) changes: Vec<(u32, ChangeStart)>,
     /// Wave 23B per-client traffic counters.
     pub(super) traffic: ClientTrafficStats,
     /// Fingerprint and publish sequence of the last sent delta (coalescing).
@@ -355,6 +373,7 @@ impl HostClient {
             has_full: false,
             sent: VecDeque::new(),
             last_sent: BTreeMap::new(),
+            changes: Vec::new(),
             traffic: ClientTrafficStats::default(),
             last_delta_fingerprint: 0,
             last_delta_seq: 0,
@@ -512,6 +531,23 @@ impl HostReplication {
     /// Number of publishes executed so far (`>= 1` after the first `replicate`).
     pub fn publish_seq(&self) -> u64 {
         self.publish_seq
+    }
+
+    pub(crate) fn pending_changes(
+        &self,
+        peer: PeerId,
+        observed: Tick,
+    ) -> impl Iterator<Item = (Tick, InterestTier, bool)> + '_ {
+        self.clients.get(&peer).into_iter().flat_map(move |client| {
+            let snapshot = client.sent.iter().find(|sent| sent.tick == observed && !sent.rejected);
+            client.changes.iter().map(move |(id, start)| {
+                let included = snapshot.is_some_and(|sent| {
+                    sent.tick >= start.tick && (sent.updated.binary_search(id).is_ok()
+                        || sent.spawned.binary_search(id).is_ok())
+                });
+                (start.tick, start.tier, included)
+            })
+        })
     }
 
     /// Registers a newly joined client (default viewer `[0, 0, 0]`, full snapshot on the next
@@ -700,11 +736,13 @@ impl HostReplication {
             if !client.sent[index].rejected {
                 let undo = std::mem::take(&mut client.sent[index].last_sent_undo);
                 for (id, previous) in undo {
+                    // A late refusal cannot put a departed id back into the
+                    // scheduler after the interest set already reported its exit.
                     match previous {
-                        Some(seq) => {
+                        Some(seq) if client.interest.contains(id) => {
                             client.last_sent.insert(id, seq);
                         }
-                        None => {
+                        _ => {
                             client.last_sent.remove(&id);
                         }
                     }
@@ -836,6 +874,7 @@ impl HostReplication {
                     client.has_full = false;
                     client.acked_tick = Tick::ZERO;
                     client.states.clear();
+                    client.changes.clear();
                     client.sent.clear();
                     client.active_full = None;
                     client.without_base_since.get_or_insert_with(Instant::now);
@@ -882,6 +921,12 @@ impl HostReplication {
         }
         if entry.full {
             client.states.clear();
+            client.changes.clear();
+        } else {
+            client.changes.retain(|(id, start)| {
+                start.tick > tick || (entry.updated.binary_search(id).is_err()
+                    && entry.spawned.binary_search(id).is_err())
+            });
         }
         for &id in &entry.spawned {
             if let Some(state) = snapshot.get(&id) {
@@ -932,6 +977,7 @@ impl HostReplication {
                 client.has_full = false;
                 client.acked_tick = Tick::ZERO;
                 client.states.clear();
+                client.changes.clear();
                 client.sent.clear();
                 client.active_full = None;
                 client.closed = false;

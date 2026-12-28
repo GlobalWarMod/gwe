@@ -15,6 +15,66 @@ use gwe_save::io::{container_digest, IoHooks};
 use gwe_save::SaveKind;
 use std::time::Duration;
 
+fn poll_quick(
+    read: &mut QuickRead,
+    store: &mut SaveStore,
+    targets: &mut LoadTargets<'_>,
+) -> Result<LoadSummary, String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let std::task::Poll::Ready(result) = read.poll(store, targets) {
+            return result;
+        }
+        assert!(std::time::Instant::now() < deadline, "slot reader stalled");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn quick_read_cancellation_revision_race_budget_and_retry_preserve_the_owner() {
+    use crate::world_barrier::{close_world, mount_world_at, world_epoch, WorldSwitch};
+    let root = fake_level_root("q3-quick-read");
+    let cvars = cvars_app::new_registry();
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    let world = mount_world_at(7);
+    store.bind_world(world);
+    set_weather(&cvars, "weather_a", "1");
+    store.slot_io().set_hooks(slow(80));
+    let a = submit_save(&mut store, QUICK_SLOT, &inputs(&cvars), SaveKind::Mandatory).unwrap();
+    let pending = QuickRead::start(&mut store).unwrap();
+    assert!(WorldSwitch::begin(world).is_err());
+    drop(pending);
+    assert!(WorldSwitch::begin(world).is_ok(), "cancel releases the owner immediately");
+    a.wait(&store).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while store.reader.upgrade().is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let mut stale = QuickRead::start(&mut store).unwrap();
+    set_weather(&cvars, "weather_b", "7");
+    let b = submit_save(&mut store, QUICK_SLOT, &inputs(&cvars), SaveKind::Mandatory).unwrap();
+    set_weather(&cvars, "live", "8");
+    let mut t = targets(&cvars);
+    let err = poll_quick(&mut stale, &mut store, &mut t).unwrap_err();
+    assert!(err.contains("revision changed"), "{err}");
+    b.wait(&store).unwrap();
+    store.scene_bytes = usize::MAX;
+    let mut denied = QuickRead::start(&mut store).unwrap();
+    assert!(poll_quick(&mut denied, &mut store, &mut t).is_err());
+    assert_eq!(weather(&cvars), ("live".to_owned(), 8));
+    assert_eq!(world_epoch(world), Some(7));
+    store.scene_bytes = 0;
+    let mut fresh = QuickRead::start(&mut store).unwrap();
+    poll_quick(&mut fresh, &mut store, &mut t).expect("retry");
+    assert_eq!(weather(&cvars), ("weather_b".to_owned(), 7));
+    assert_eq!(world_epoch(world), Some(8));
+    close_world(world);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn inputs<'a>(cvars: &'a gwe_core::SharedCVars) -> SaveInputs<'a> {
     SaveInputs {
         sim: None,

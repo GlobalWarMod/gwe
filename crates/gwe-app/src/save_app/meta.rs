@@ -98,7 +98,7 @@ struct ViewCache {
     hits: u64,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct PreviousOffer {
     source: SlotSource,
     rev: u64,
@@ -112,6 +112,12 @@ impl PreviousOffer {
         let mut hash = Fnv1a64::new();
         hash.update(raw);
         Self { source, rev, len: raw.len(), digest: hash.finish(), damaged: None }
+    }
+
+    pub(super) fn matches_recovery(&self, rev: u64, raw: &[u8], damaged: &Self) -> bool {
+        let mut offer = Self::new(SlotSource::Own, rev, raw);
+        offer.damaged = Some((damaged.len, damaged.digest));
+        *self == offer
     }
 
     pub(super) fn recovery(rev: u64, raw: &[u8], damaged: &[u8]) -> Self {
@@ -141,7 +147,10 @@ pub struct SaveStore {
     identity: Option<SaveIdentity>,
     unknown: Vec<Section>,
     /// Background IO writer, created lazily on the first background save.
-    io: Option<SlotIo>,
+    io: Option<Arc<SlotIo>>,
+    // The slot reader reserves payload space alongside the current scene.
+    pub(crate) scene_bytes: usize,
+    pub(super) reader: std::sync::Weak<()>,
     io_capacity: usize,
     /// Mailbox of finished background writes ([`SaveEvent`]) pushed by the
     /// completion sink of the IO thread and drained by the host per frame.
@@ -178,6 +187,8 @@ impl SaveStore {
             identity: None,
             unknown: Vec::new(),
             io: None,
+            scene_bytes: 0,
+            reader: std::sync::Weak::new(),
             io_capacity: super::io::DEFAULT_MAX_PENDING_SAVES,
             events: Arc::new(Mutex::new(Vec::new())),
             views: Mutex::new(ViewCache::default()),
@@ -186,6 +197,24 @@ impl SaveStore {
             prior_world_jobs: 0,
             menu_deletes: BTreeMap::new(),
         }
+    }
+
+    // A worker can wait for an accepted revision without owning the live
+    // store. In particular it cannot consume a recovery offer after cancel.
+    pub(super) fn read_context(&self) -> Self {
+        let mut reader = Self::new(&self.root, self.level.as_deref());
+        reader.saves_root = self.saves_root.clone();
+        reader.identity = self.identity.clone();
+        reader.io = self.io.clone();
+        reader.previous_offer = Mutex::new(
+            self.previous_offer.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        );
+        reader
+    }
+
+    pub(super) fn accept_read_context(&mut self, reader: Self) {
+        self.identity = reader.identity;
+        self.previous_offer = reader.previous_offer;
     }
 
     pub(crate) fn require_components(&mut self, sim: bool, player: bool) {
@@ -307,7 +336,7 @@ impl SaveStore {
                 gwe_save::DEFAULT_MAX_PENDING_BYTES,
             );
             io.set_completion_sink(Some(super::io::completion_sink(Arc::clone(&self.events))));
-            self.io = Some(io);
+            self.io = Some(Arc::new(io));
         }
         self.io.as_ref().expect("writer created above")
     }
@@ -355,7 +384,7 @@ impl SaveStore {
     /// The background writer, when one was created (`&self` accessor).
 #[allow(dead_code)]
     pub fn slot_io_opt(&self) -> Option<&SlotIo> {
-        self.io.as_ref()
+        self.io.as_deref()
     }
 
     /// Number of pending background saves (queued + in progress).

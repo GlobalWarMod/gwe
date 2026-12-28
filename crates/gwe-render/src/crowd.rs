@@ -1,5 +1,5 @@
 //! Indexed crowd LOD and view-local draw lists. All passes share the pose upload.
-use crate::{Camera, ShadowCascades, SkinnedMesh, SkinnedVertex};
+use crate::{Camera, ShadowCascades, ShadowSettings, SkinnedMesh, SkinnedVertex};
 use glam::{Mat4, Vec3, Vec4};
 use std::ops::Range;
 
@@ -117,6 +117,97 @@ impl CascadeClip {
         };
         (outside(&self.0[0], -1.0001) | outside(&self.0[1], -1.0001) | outside(&self.0[2], -0.0001))
             .bitmask()
+    }
+}
+
+/// Each camera sees only part of its stable, square shadow maps.
+/// Project the receiver pyramid onto the plane perpendicular to the light.
+/// A caster anywhere along the light ray has the same projection, even if
+/// its colour draw is behind the camera or beyond the actor distance limit.
+pub(crate) struct ReceiverClip {
+    eye: Vec3,
+    axes: [ReceiverAxis; 6],
+}
+
+struct ReceiverAxis {
+    normal: Vec3,
+    min: Vec4,
+    max: Vec4,
+}
+
+impl ReceiverClip {
+    pub(crate) fn new(
+        camera: &Camera,
+        aspect: f32,
+        shadows: &ShadowCascades,
+        settings: ShadowSettings,
+    ) -> Option<Self> {
+        let forward = (camera.target - camera.position).normalize_or_zero();
+        if shadows.count == 0
+            || !(0.0..=10.0).contains(&(camera.fov_y_deg.to_radians() * 0.5).tan())
+            || !aspect.is_finite()
+            || !camera.position.is_finite()
+            || !camera.near.is_finite()
+            || camera.near <= 0.
+            || forward.cross(camera.up).length_squared() < 1e-8
+        {
+            return None;
+        }
+        // Unit-depth rays from the origin avoid subtracting two large
+        // world positions. Include the eye even for later cascades: forward
+        // shaders clamp vertex depth before clipping triangles at the eye.
+        let local = Camera {
+            position: Vec3::ZERO,
+            target: forward,
+            ..*camera
+        };
+        let [.., a, b, c, d] = crate::frustum_slice_corners(&local, aspect, 0., 1.);
+        let lights = shadows.cascades.map(|s| s.view_proj);
+        let light = lights[0].row(2).truncate().normalize_or_zero();
+        let far = Vec4::from_array(shadows.cascades.map(|s| s.split_far));
+        // Allow both PCF axes plus one texel for snapping to the sample
+        // centre. Deferred world position reconstruction subtracts terms
+        // of order |eye| / near before division by 1 / depth.
+        let precision = 32. * f32::EPSILON * (1. + camera.position.abs().max_element());
+        let pad = Vec4::from_array(lights.map(|m| {
+            let texel = 2. / (settings.resolution as f32 * m.row(0).truncate().length());
+            settings.normal_bias + std::f32::consts::SQRT_2 * (settings.pcf_radius + 1) as f32 * texel
+        })) + precision * (Vec4::ONE + far / camera.near);
+        // The projected hull edges are either corner rays or edges of
+        // the far rectangle. Degenerate directions give a zero normal.
+        let axes = [a, b, c, d, b - a, d - a].map(|edge| {
+            let normal = light.cross(edge).normalize_or_zero();
+            let rays = Vec4::new(normal.dot(a), normal.dot(b), normal.dot(c), normal.dot(d));
+            // Each snapped light view has a slightly different rounded
+            // basis. Cover its full depth extrusion along this axis.
+            let guard = pad + Vec4::from_array(lights.map(|m| {
+                let z = m.row(2).truncate();
+                normal.dot(z).abs() / z.length_squared()
+            }));
+            ReceiverAxis {
+                normal,
+                min: far * rays.min_element().min(0.) - guard,
+                max: far * rays.max_element().max(0.) + guard,
+            }
+        });
+        Some(Self {
+            eye: camera.position,
+            axes,
+        })
+    }
+
+    fn rejected(&self, bounds: Box3) -> u32 {
+        let p = bounds.center() - self.eye;
+        let h = bounds.half();
+        let mut mask = 0;
+        for axis in &self.axes {
+            let center = axis.normal.dot(p);
+            let radius = axis.normal.abs().dot(h);
+            mask |= (Vec4::splat(center - radius).cmpgt(axis.max)
+                | Vec4::splat(center + radius).cmplt(axis.min))
+                .bitmask();
+        }
+        mask
     }
 }
 
@@ -457,6 +548,7 @@ impl Geometry {
         let planes = [w+x, w-x, w+y, w-y, z, w-z];
         let lights = ctx.shadows.cascades.map(|c| c.view_proj);
         let clip = (ctx.options.cull && n > 0).then(|| CascadeClip::new(&lights));
+        let active = (1 << n) - 1;
         let texels = lights.map(|m| m.row(0).truncate().length() * 0.5 * ctx.resolution as f32);
         // Shadow detail depends on scale and texel density, not position.
         // Most actors have the same scale. Only reuse exact matches.
@@ -511,7 +603,13 @@ impl Geometry {
                 self.passes[start].bins[level].push(i as u32);
             }
             let rejected = match (&clip, bounds) {
-                (Some(clip), Some(b)) => clip.rejected(b),
+                (Some(clip), Some(b)) => {
+                    let mask = clip.rejected(b);
+                    match ctx.receivers {
+                        Some(r) if mask & active != active => mask | r.rejected(b),
+                        _ => mask,
+                    }
+                }
                 _ => 0,
             };
             let use_proxy = has_lods && !ctx.alpha_test && bounds.is_some();
@@ -571,6 +669,7 @@ pub(crate) struct Context<'a> {
     pub height: u32,
     pub resolution: u32,
     pub shadows: &'a ShadowCascades,
+    pub receivers: Option<&'a ReceiverClip>,
     pub actors: &'a [Actor],
     pub poses: &'a [[f32; 16]],
     pub bones: usize,
@@ -661,6 +760,66 @@ mod tests {
     }
 
     #[test]
+    fn receiver_clip_keeps_casters_on_biased_pcf_taps_at_all_split_corners() {
+        let eye = Vec3::new(175., 9., -246.);
+        let cam = Camera::look_at(eye, eye + Vec3::new(-1., -0.3, 0.7), 28.);
+        for sun in [Vec3::Y, Vec3::new(0.9, 0.1, 0.7), cam.target - eye] {
+            for cascades in [1, 2, 4] {
+                let settings = ShadowSettings {
+                    enabled: true,
+                    resolution: 256,
+                    cascades,
+                    pcf_radius: 2,
+                    normal_bias: 0.75,
+                    ..Default::default()
+                };
+                let shadows = crate::compute_shadow_cascades(&cam, 1., sun, settings);
+                let clip = ReceiverClip::new(&cam, 1., &shadows, settings).unwrap();
+                for i in 0..cascades as usize {
+                    let c = shadows.cascades[i];
+                    let x = c.view_proj.row(0).truncate();
+                    let y = c.view_proj.row(1).truncate();
+                    let texel = 2. / (settings.resolution as f32 * x.length());
+                    for p in crate::frustum_slice_corners(&cam, 1., c.split_near, c.split_far) {
+                        for dx in [-1., 1.] {
+                            for dy in [-1., 1.] {
+                                let dir = dx * x.normalize() + dy * y.normalize();
+                                let caster = p + sun.normalize() * 20.
+                                    + dir.normalize() * settings.normal_bias
+                                    + dir * (2.5 * texel);
+                                let b = Box3 { lo: caster, hi: caster };
+                                assert_eq!(clip.rejected(b) & (1 << i), 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn receiver_clip_excludes_unused_map_corners_but_keeps_intersecting_boxes() {
+        let cam = Camera::look_at(Vec3::new(0., 2., 5.), Vec3::ZERO, 28.);
+        let settings = ShadowSettings {
+            enabled: true,
+            cascades: 4,
+            max_distance: 30.,
+            ..Default::default()
+        };
+        let shadows = crate::compute_shadow_cascades(&cam, 1., Vec3::Y, settings);
+        let clip = ReceiverClip::new(&cam, 1., &shadows, settings).unwrap();
+        let mut b = Box3 {
+            lo: Vec3::new(10., 4., -1.),
+            hi: Vec3::new(12., 5., 1.),
+        };
+        assert!(b.intersects(shadows.cascades[3].view_proj));
+        assert_eq!(clip.rejected(b) & 15, 15);
+        b.lo.x = 0.;
+        assert_eq!(clip.rejected(b) & 8, 0);
+        assert!(ReceiverClip::new(&cam, 1., &ShadowCascades::default(), settings).is_none());
+    }
+
+    #[test]
     fn per_view_bins_share_pose_ids_and_keep_alpha_shadows() {
         let mesh = grid();
         let (mut geo, _) = Geometry::build(&mesh, 0, true, usize::MAX);
@@ -697,6 +856,7 @@ mod tests {
             height: 1080,
             resolution: 16,
             shadows: &lights,
+            receivers: None,
             actors: &actors,
             poses: &poses,
             bones: 1,
@@ -755,6 +915,7 @@ mod tests {
             height: 200,
             resolution: 32,
             shadows: &Default::default(),
+            receivers: None,
             actors: &actors,
             poses: &[Mat4::IDENTITY.to_cols_array(); 2],
             bones: 1,
