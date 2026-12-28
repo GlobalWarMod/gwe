@@ -47,6 +47,7 @@ pub(super) fn idle_input() -> BodyInput {
         yaw: 0.4,
         speed: 0.0,
         gait_cycles: 0.0,
+        advancing: false,
         grounded: true,
         crouch: false,
         support: [None; 2],

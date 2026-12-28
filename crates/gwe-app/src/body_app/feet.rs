@@ -374,7 +374,7 @@ impl Feet {
         }
     }
 
-    pub(super) fn update(&mut self, input: &BodyInput, gait: &Gait, dt: f32) -> bool {
+    pub(super) fn update(&mut self, input: &BodyInput, dt: f32) -> bool {
         let old = self.contacts;
         if dt > 0.25
             || self
@@ -388,7 +388,6 @@ impl Feet {
         if !input.grounded {
             self.airborne += 1;
         }
-        let left_stance = input.gait_cycles.rem_euclid(1.0) < 0.5;
         for (i, c) in self.contacts.iter_mut().enumerate() {
             let mut hit = if input.grounded {
                 input.support[i]
@@ -398,8 +397,11 @@ impl Feet {
             self.supported[i] += u64::from(hit.is_some());
             let old_lock = c.lock.take();
             if let Some(s) = &mut hit {
-                let planted = gait.amplitude() < 0.02 || left_stance == (i == 0);
-                if let Some(p) = s.platform.take().filter(|_| planted) {
+                if let Some(p) = s.platform.take().filter(|_| {
+                    // Both boots plant on a stopped phase, even during the
+                    // stride's visual fade. Only the advancing foot lifts.
+                    !input.advancing || (input.gait_cycles.fract() < 0.5) == (i == 0)
+                }) {
                     let (lock, correction, acquired) =
                         Lock::track(old_lock, p, input, s.normal, legs[i].ankle.y);
                     self.relocks += u64::from(acquired && self.locked[i] > 0);
@@ -676,6 +678,9 @@ mod tests {
             world.set_body_next_kinematic_transform(id, pose).unwrap();
             world.step(DT);
             input.feet.x = -0.01 * t;
+            // Measured horizontal speed includes the platform, even through
+            // a direction change. The confirmed gait phase stays still.
+            input.speed = (0.16 * (tick as f32 * 0.05).cos()).abs();
             input.yaw = 0.4 + 0.1 * t;
             app.step_gait(input, DT, Some(&world));
             let model = body_model_matrix(input.feet, input.yaw);
@@ -695,6 +700,8 @@ mod tests {
                 assert!(boot.transform_vector3(Vec3::Z).distance(forward) < 0.001);
             }
         }
+        assert_eq!(app.feet.locked, [120, 120]);
+        assert_eq!(app.gait.amplitude(), 0.0);
         assert_eq!(app.feet.relocks, 0);
         assert!(app.feet.max_lock > 0.03);
         assert!(app.feet.slip_samples >= 180 && app.feet.max_slip < 0.003);
@@ -714,11 +721,29 @@ mod tests {
         app.step_gait(input, DT, Some(&world));
         assert_eq!(app.feet.relocks, 4);
         input.speed = 1.5;
+        input.advancing = true;
         for (phase, stance) in [(0.25, 0), (0.75, 1)] {
             input.gait_cycles = phase;
             app.step_gait(input, DT, Some(&world));
             assert!(app.feet.contacts[stance].lock.is_some());
             assert!(app.feet.contacts[1 - stance].lock.is_none());
+        }
+        // Braking: velocity and smoothed amplitude persist after progress
+        // stops. The free boot must plant immediately and remain planted.
+        input.advancing = false;
+        for i in 0..30 {
+            input.speed = 1.5 * (1.0 - i as f32 / 30.0);
+            app.step_gait(input, DT, Some(&world));
+            assert!(app.feet.contacts.iter().all(|c| c.lock.is_some()));
+        }
+        // Even a very slow confirmed stride should lift the correct boot.
+        input.advancing = true;
+        input.gait_cycles = 0.80;
+        input.speed = 0.01;
+        for _ in 0..3 {
+            app.step_gait(input, DT, Some(&world));
+            assert!(app.feet.contacts[0].lock.is_none());
+            assert!(app.feet.contacts[1].lock.is_some());
         }
         assert!(!app.step_gait(input, 0.0, Some(&world)));
         assert!(app.feet.contacts.iter().all(|c| c.lock.is_none()));
@@ -732,6 +757,43 @@ mod tests {
         assert!(app.feet.contacts[1].lock.is_some());
         assert!(!app.step_gait(input, f32::NAN, Some(&world)));
         assert!(app.feet.contacts.iter().all(|c| c.lock.is_none()));
+        app.step_gait(input, DT, Some(&world));
+        assert!(app.feet.contacts[1].lock.is_some());
+        app.set_visible(false);
+        assert!(app.foot_probes().is_none());
+        assert!(app.feet.contacts.iter().all(|c| c.lock.is_none()));
+    }
+
+    #[test]
+    fn static_floor_keeps_the_idle_pose_and_probe_cache() {
+        let Some(root) = real_root() else { return };
+        let mut app = BodyApp::load(root, None, MaskPreset::Lower, false).unwrap();
+        let mut world = RapierPhysicsWorld::with_gravity(-V::Y * 9.81);
+        world
+            .add_body(&BodyDesc {
+                kind: BodyKind::Static,
+                ..deck()
+            })
+            .unwrap();
+        world.step(DT);
+        let input = BodyInput {
+            feet: Vec3::ZERO,
+            ..idle_input()
+        };
+        for _ in 0..30 {
+            app.step_gait(input, DT, Some(&world));
+        }
+        assert!(app.probes.last.is_some());
+        assert_eq!(app.feet.locked, [0, 0]);
+        assert_eq!(app.feet.slip_samples, 0);
+        // A refresh may be due on one frame, never two successive frames.
+        for _ in 0..2 {
+            assert!(!app.step_gait(input, DT, Some(&world)));
+            if app.probes.age > 0.0 {
+                return;
+            }
+        }
+        panic!("static probes were refreshed every frame");
     }
 
     #[test]
@@ -804,6 +866,7 @@ mod tests {
             );
         }
         input.speed = 4.4;
+        input.advancing = true;
         for i in 0..120 {
             input.gait_cycles = i as f64 / 60.0;
             app.step_gait(input, DT, None);
