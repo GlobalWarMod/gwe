@@ -249,9 +249,8 @@ pub struct DetailsGather {
     pub radius: f32,
     /// Extra instance scale multiplier.
     pub scale: f32,
-    /// Level water surface field: instances whose base lies under it are
-    /// culled in [`Self::gather`] (empty field = no water culling).
-    pub water: WaterField,
+    /// Scratch subset of the live footprints that can reach the current cell.
+    cell_trample: TrampleField,
     /// Per-model draw buckets (reused, no per-frame allocation).
     buckets: Vec<Vec<DetailInstanceGpu>>,
     /// Flattened instance stream of the last gather (model order).
@@ -263,9 +262,9 @@ pub struct DetailsGather {
 impl DetailsGather {
     /// Decompresses every slot of `file` into the per-cell buckets
     /// (`DecompressOptions` density / height). `water` is the level water
-    /// field: detail bases rooted under the water surface are skipped in
-    /// [`Self::gather`] (pass `WaterField::default()` to disable). Returns
-    /// the gather state and the total instance count.
+    /// field: detail bases rooted under the water surface are discarded once
+    /// after decompression (pass `WaterField::default()` to disable). Returns
+    /// the gather state and the raw decompressed instance count.
     ///
     /// The grid, model table and decompressed instance count are checked
     /// against [`DetailsLimits::DEFAULT`] **before** any allocation or
@@ -280,7 +279,7 @@ impl DetailsGather {
         opts: DecompressOptions,
         radius: f32,
         scale: f32,
-        water: WaterField,
+        water: &WaterField,
     ) -> Result<(Self, usize), String> {
         Self::from_file_with_limits(file, opts, radius, scale, water, &DetailsLimits::DEFAULT)
     }
@@ -292,7 +291,7 @@ impl DetailsGather {
         opts: DecompressOptions,
         radius: f32,
         scale: f32,
-        water: WaterField,
+        water: &WaterField,
         limits: &DetailsLimits,
     ) -> Result<(Self, usize), String> {
         let header = file.header;
@@ -371,6 +370,15 @@ impl DetailsGather {
                 }
             }
         }
+        // The level water grid and roots are static. Apply the filter only
+        // after checking the raw decompression budget, preserving load stats.
+        if !water.is_empty() {
+            for cell in &mut cells {
+                cell.retain(|i| {
+                    !water.is_below_surface([i.pos_x, i.pos_y, i.pos_z], WATER_DETAIL_MARGIN)
+                });
+            }
+        }
         let model_radius: Vec<f32> = file
             .models
             .iter()
@@ -389,7 +397,7 @@ impl DetailsGather {
         buckets.resize_with(model_radius.len(), Vec::new);
         Ok((
             Self {
-                water,
+                cell_trample: TrampleField::new(),
                 header,
                 cells,
                 model_radius,
@@ -443,9 +451,6 @@ impl DetailsGather {
         let fade = self.radius;
         let fade2 = fade * fade;
         let ssa_discard = detail_ssa_discard(width, height);
-        // Underwater detail culling: no lookups for an empty water field.
-        let water = &self.water;
-        let cull_water = !water.is_empty();
         let cell_size = gwe_assets_xray::details::DETAIL_CELL_SIZE;
         let origin_x = header.origin_x();
         let origin_z = header.origin_z();
@@ -485,17 +490,19 @@ impl DetailsGather {
                 }
                 stats.cells += 1;
                 stats.candidates += cell.len() as u32;
+                // X-Ray jitter can put roots outside the cell by density / 1.7
+                // (< 0.6 m at maximum density). Include a conservative metre.
+                let local = if trample.len() > 2 {
+                    self.cell_trample.select_xz(
+                        trample,
+                        [x0 - 1.0, z0 - 1.0],
+                        [x1 + 1.0, z1 + 1.0],
+                    );
+                    &self.cell_trample
+                } else {
+                    trample
+                };
                 for inst in cell {
-                    // Underwater detail bases (grass blades poking through
-                    // the water surface as dark lines).
-                    if cull_water
-                        && water.is_below_surface(
-                            [inst.pos_x, inst.pos_y, inst.pos_z],
-                            WATER_DETAIL_MARGIN,
-                        )
-                    {
-                        continue;
-                    }
                     let Some(&model_radius) = self.model_radius.get(inst.model as usize) else {
                         continue;
                     };
@@ -522,7 +529,7 @@ impl DetailsGather {
                         hemi: inst.hemi,
                         sun: inst.sun,
                         wave: inst.wave as f32,
-                        bend: trample.bend_at(inst.pos_x, inst.pos_z),
+                        bend: local.bend_at(inst.pos_x, inst.pos_z),
                     });
                 }
             }
@@ -645,7 +652,7 @@ impl DetailsSystem {
         let t_decomp = Instant::now();
         let d_opts = DecompressOptions::new(opts.density, opts.height);
         let (gather, instance_total) =
-            DetailsGather::from_file(&file, d_opts, opts.radius, opts.scale, water.clone())
+            DetailsGather::from_file(&file, d_opts, opts.radius, opts.scale, water)
                 .map_err(|e| format!("details decompress: {e}"))?;
         let decompress_ms = t_decomp.elapsed().as_secs_f64() * 1000.0;
         let model_count = file.models.len();
@@ -982,7 +989,7 @@ mod tests {
         let opts = DecompressOptions::new(0.6, 1.0);
         // Density 0.6 → d_size 4 → (4+1)² = 25 points in the one used slot.
         let (mut gather, total) =
-            DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default())
+            DetailsGather::from_file(&file, opts, 30.0, 1.0, &WaterField::default())
                 .expect("details gather");
         assert_eq!(total, 25);
         assert_eq!(gather.instance_total(), 25);
@@ -1048,7 +1055,7 @@ mod tests {
         slot.palette[1] = 0xFFFF;
         two.slots[0] = slot;
         let (mut g2, total2) =
-            DetailsGather::from_file(&two, opts, 30.0, 2.0, WaterField::default())
+            DetailsGather::from_file(&two, opts, 30.0, 2.0, &WaterField::default())
                 .expect("details gather");
         assert_eq!(total2, 25, "one detail per sample point (selected sub-id)");
         let st3 = g2.gather([1.0, 0.5, 1.0], 1920, 1080, &empty_field());
@@ -1075,7 +1082,7 @@ mod tests {
         let file = synthetic_file();
         let opts = DecompressOptions::new(0.6, 1.0);
         let (mut gather, _) =
-            DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default())
+            DetailsGather::from_file(&file, opts, 30.0, 1.0, &WaterField::default())
                 .expect("details gather");
         let empty = TrampleField::default();
         gather.gather([1.0, 0.5, 1.0], 1920, 1080, &empty);
@@ -1115,6 +1122,40 @@ mod tests {
         far.add([target.pos[0], 0.0, target.pos[2]], [100.0, 0.0, 0.0], 0.3);
         gather.gather([1.0, 0.5, 1.0], 1920, 1080, &far);
         assert!(gather.instances.iter().all(|i| i.bend == [0.0, 0.0]));
+    }
+
+    #[test]
+    fn cell_trample_matches_all_tracks_across_boundaries_and_decay() {
+        let (mut gather, _) = DetailsGather::from_file(
+            &synthetic_file(),
+            DecompressOptions::new(0.6, 1.0),
+            30.0,
+            1.0,
+            &WaterField::default(),
+        )
+        .unwrap();
+        let cam = [1.0, 0.5, 1.0];
+        let mut field = TrampleField::new();
+        // Force a jittered root just outside the cell, with overlapping
+        // tracks from both sides of the boundary and one distant crowd.
+        gather.cells[0][0].pos_x = -0.5;
+        let z = gather.cells[0][0].pos_z;
+        for x in [-0.85, -0.6, 0.05, 0.4, 27.0, 28.0] {
+            field.add([x, 0.0, z], cam, 0.7);
+        }
+        for tick in 0..=30 {
+            field.begin(tick as f32 * 0.1);
+            gather.gather(cam, 1920, 1080, &field);
+            assert_eq!(gather.instances.len(), 25);
+            for i in &gather.instances {
+                assert_eq!(i.bend, field.bend_at(i.pos[0], i.pos[2]));
+            }
+            if tick == 0 {
+                assert_eq!(gather.cell_trample.len(), 4);
+                assert!(gather.instances.iter().any(|i| i.bend != [0.0, 0.0]));
+            }
+        }
+        assert!(field.is_empty());
     }
 
     #[test]
@@ -1220,7 +1261,7 @@ mod tests {
         let no_trample = TrampleField::default();
         // Empty water field: every decompressed instance is kept.
         let (mut gather, _) =
-            DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default())
+            DetailsGather::from_file(&file, opts, 30.0, 1.0, &WaterField::default())
                 .expect("details gather");
         gather.gather([1.0, 0.5, 1.0], 1920, 1080, &no_trample);
         assert_eq!(gather.instances.len(), 25, "no water: all instances kept");
@@ -1236,8 +1277,10 @@ mod tests {
             .count();
         assert!(dropped > 0, "some instances are under the pond");
         assert!(dropped < plain.len(), "some instances stay on land");
-        let (mut wg, _) = DetailsGather::from_file(&file, opts, 30.0, 1.0, water.clone())
+        let (mut wg, raw) = DetailsGather::from_file(&file, opts, 30.0, 1.0, &water)
             .expect("details gather");
+        assert_eq!(raw, plain.len());
+        assert_eq!(wg.cells.iter().map(Vec::len).sum::<usize>(), raw - dropped);
         let st = wg.gather([1.0, 0.5, 1.0], 1920, 1080, &no_trample);
         assert_eq!(wg.instances.len(), plain.len() - dropped);
         assert_eq!(st.instances as usize, wg.instances.len());
@@ -1262,14 +1305,14 @@ mod tests {
         // below it, all 25 instances stay.
         let below = synthetic_water(-1.0, -1.0, 4.0, -1.0, 4.0);
         let (mut bg, _) =
-            DetailsGather::from_file(&file, opts, 30.0, 1.0, below).expect("details gather");
+            DetailsGather::from_file(&file, opts, 30.0, 1.0, &below).expect("details gather");
         bg.gather([1.0, 0.5, 1.0], 1920, 1080, &no_trample);
         assert_eq!(bg.instances.len(), 25, "base above the surface is kept");
 
         // Water elsewhere (no detail instance above its XZ): nothing culled.
         let elsewhere = synthetic_water(1.0, 20.0, 24.0, 20.0, 24.0);
         let (mut eg, _) =
-            DetailsGather::from_file(&file, opts, 30.0, 1.0, elsewhere).expect("details gather");
+            DetailsGather::from_file(&file, opts, 30.0, 1.0, &elsewhere).expect("details gather");
         eg.gather([1.0, 0.5, 1.0], 1920, 1080, &no_trample);
         assert_eq!(eg.instances.len(), 25, "dry area keeps every instance");
     }
@@ -1288,7 +1331,7 @@ mod tests {
             file.header.size_x = sx;
             file.header.size_z = sz;
             let (mut gather, total) =
-                DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default())
+                DetailsGather::from_file(&file, opts, 30.0, 1.0, &WaterField::default())
                     .unwrap_or_else(|e| panic!("{sx}x{sz}: {e}"));
             assert_eq!(total, 0, "{sx}x{sz}");
             assert_eq!(gather.cells.len(), 0, "{sx}x{sz}");
@@ -1303,7 +1346,7 @@ mod tests {
             file.header.size_x = sx;
             file.header.size_z = sz;
             let (gather, total) =
-                DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default())
+                DetailsGather::from_file(&file, opts, 30.0, 1.0, &WaterField::default())
                     .expect("zero-side grid with slots present");
             assert_eq!(total, 0, "{sx}x{sz} slots ignored");
             assert_eq!(gather.cells.len(), 0, "{sx}x{sz}");
@@ -1315,7 +1358,7 @@ mod tests {
         rect.header.size_z = 3;
         rect.slots = vec![DetailSlot::default(); 21];
         let (gather, total) =
-            DetailsGather::from_file(&rect, opts, 30.0, 1.0, WaterField::default())
+            DetailsGather::from_file(&rect, opts, 30.0, 1.0, &WaterField::default())
                 .expect("rectangular grid");
         assert_eq!(total, 0, "all-default (empty) slots");
         assert_eq!(gather.cells.len(), 2);
@@ -1332,7 +1375,7 @@ mod tests {
         huge.header.size_x = 4097;
         huge.header.size_z = 4097;
         huge.slots.clear();
-        let err = DetailsGather::from_file(&huge, opts, 30.0, 1.0, WaterField::default())
+        let err = DetailsGather::from_file(&huge, opts, 30.0, 1.0, &WaterField::default())
             .err()
             .expect("oversized grid refused");
         assert!(err.contains("max_cells"), "{err}");
@@ -1341,7 +1384,7 @@ mod tests {
         // (16 777 216 > 4 194 304).
         huge.header.size_x = 4096;
         huge.header.size_z = 4096;
-        let err = DetailsGather::from_file(&huge, opts, 30.0, 1.0, WaterField::default())
+        let err = DetailsGather::from_file(&huge, opts, 30.0, 1.0, &WaterField::default())
             .err()
             .expect("oversized slot grid refused");
         assert!(err.contains("max_grid_slots"), "{err}");
@@ -1358,7 +1401,7 @@ mod tests {
             opts,
             30.0,
             1.0,
-            WaterField::default(),
+            &WaterField::default(),
             &limits,
         )
         .err()
@@ -1374,7 +1417,7 @@ mod tests {
             opts,
             30.0,
             1.0,
-            WaterField::default(),
+            &WaterField::default(),
             &limits,
         )
         .err()
@@ -1390,7 +1433,7 @@ mod tests {
             opts,
             30.0,
             1.0,
-            WaterField::default(),
+            &WaterField::default(),
             &limits,
         )
         .err()
@@ -1408,7 +1451,7 @@ mod tests {
             opts,
             30.0,
             1.0,
-            WaterField::default(),
+            &WaterField::default(),
             &limits,
         )
         .err()
@@ -1424,7 +1467,7 @@ mod tests {
             opts,
             30.0,
             1.0,
-            WaterField::default(),
+            &WaterField::default(),
             &limits,
         )
         .expect("exact instance budget accepted");

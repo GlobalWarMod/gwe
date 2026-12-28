@@ -148,6 +148,18 @@ impl TrampleField {
         });
     }
 
+    /// Reuse a scratch field per visible cell. Keep footprint order so the
+    /// floating-point sum in bend_at matches the full field exactly.
+    pub fn select_xz(&mut self, source: &Self, min: [f32; 2], max: [f32; 2]) {
+        self.footprints.clear();
+        self.footprints.extend(source.footprints.iter().copied().filter(|f| {
+            f.x + f.radius >= min[0]
+                && f.x - f.radius <= max[0]
+                && f.z + f.radius >= min[1]
+                && f.z - f.radius <= max[1]
+        }));
+    }
+
     /// Trample bend at world `(x, z)`: the XZ sum of `dir * infl` over every
     /// footprint covering the point, where `dir = normalize(point - footprint)`
     /// (fallback `(1, 0)` within 1 mm), `infl = strength * (1 - d/radius)^2`,
