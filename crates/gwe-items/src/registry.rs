@@ -229,10 +229,7 @@ impl ItemRegistry {
             warnings.push(message.clone());
         }
         reg.stats.sections_scanned = configs.len();
-        for name in configs.section_names() {
-            if configs.value(name, "inv_name").is_none_or(str::is_empty) {
-                continue;
-            }
+        for name in configs.sections_with_value("inv_name") {
             let items = configs.resolved_items(name);
             if let Some(def) = build_def(name, &items, &mut warnings) {
                 let idx = reg.defs.len();

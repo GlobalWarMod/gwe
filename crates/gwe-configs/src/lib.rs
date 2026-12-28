@@ -240,6 +240,16 @@ impl ConfigDb {
         self.sections.keys().map(|s| s.as_str()).collect()
     }
 
+    /// One pass for building typed indexes. Unlike interactive queries, the
+    /// filter must not populate a cache entry for every unrelated section.
+    pub fn sections_with_value<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> {
+        self.sections.keys().filter_map(move |name| {
+            let (owner, index) = lookup_slot(&self.sections, name, key)?;
+            let value = &self.sections.get(&owner)?.items.get(index)?.1;
+            (!clean_value(value).is_empty()).then_some(name.as_str())
+        })
+    }
+
     /// Input file (virtual path under the configs root, forward slashes) that
     /// last contributed to `section`, when known — the provenance used by the
     /// definitions manifest owner checks (`gwe_configs::manifest`).
