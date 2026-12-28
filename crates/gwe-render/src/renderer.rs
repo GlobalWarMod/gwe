@@ -10482,6 +10482,21 @@ impl Renderer {
         }
     }
 
+    // Keep the exact default shader for static views, even when enabled.
+    // Instance lists and visible batch ranges are already available here.
+    fn local_bounce_active(&self, view_index: usize) -> bool {
+        if view_index != PRIMARY_VIEW_INDEX || !self.local_bounce {
+            return false;
+        }
+        let batched = self.skinned.as_ref().is_some_and(|s| s.batch_instances_count > 0);
+        self.test_scene_active()
+            || self.hud_skinned.scene_draw_calls() > 0
+            || self.skinned.iter().chain(&self.skin_parts).any(|s| {
+                !s.instance_bind_groups.is_empty()
+                    || (batched && !s.geometry.draws(view_index, 0).is_empty())
+            })
+    }
+
     /// Records the deferred-lite full-screen lighting pass (`accum`): one
     /// triangle over the whole view, reading the G-buffer + depth (group 0)
     /// and the per-view shadow maps (group 1).
@@ -10492,7 +10507,7 @@ impl Renderer {
         let Some(gb) = self.gbuffer.get(view_index) else {
             return;
         };
-        let pipeline = if view_index == PRIMARY_VIEW_INDEX && self.local_bounce {
+        let pipeline = if self.local_bounce_active(view_index) {
             pipes.lighting_bounce.as_ref().unwrap_or(&pipes.lighting)
         } else {
             &pipes.lighting
@@ -11212,6 +11227,8 @@ pub(crate) mod tests {
             let baseline = render_bytes(&mut r, &device, 2);
             r.set_local_bounce(true);
             let lit = render_bytes(&mut r, &device, 2);
+            assert!(r.local_bounce_active(0));
+            assert!(!r.local_bounce_active(1));
             let mut changed = 0;
             for (i, (a, b)) in baseline.chunks_exact(4).zip(lit.chunks_exact(4)).enumerate() {
                 if a != b {
@@ -11252,6 +11269,9 @@ pub(crate) mod tests {
         }
         r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
         check_no_bounce(&mut r, "distant surface emitted light");
+        r.set_skinned_batch(&[]).unwrap();
+        r.set_local_bounce(true);
+        assert!(!r.local_bounce_active(0));
     }
 
     #[test]
