@@ -415,6 +415,7 @@ struct Config {
     /// `--weapon-auto <ticks>`: synthetic firing every N weapon ticks (auto
     /// reload when empty; tests/benches; `0` = off, default).
     weapon_auto: u64,
+    weapon_camera_ray: bool,
 }
 
 impl Default for Config {
@@ -553,6 +554,7 @@ impl Default for Config {
             weapon_scope: None,
             weapon_laser: None,
             weapon_auto: 0,
+            weapon_camera_ray: false,
         }
     }
 }
@@ -612,6 +614,7 @@ fn print_help() {
     println!("  --weapon <section>   local player weapon from the item registry (e.g. wpn_ak74_n): stats + HUD model from its visual when --viewmodel is absent; Action::Fire single shot, Action::Reload, bullet FX + shot sound; off by default (zero cost)");
     println!("  --weapon-laser <section>  mount a laser alongside the sight (--laser enables the beam)");
     println!("  --weapon-scope <section>  mount a compatible sight or laser module (--laser) on the HUD weapon (--play --weapon)");
+    println!("  --weapon-camera-ray  fire synthetic shots from the headless --camera override");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --laser              laser sight (ЛЦУ) on the HUD viewmodel: ray from the camera through the `dot` bone, additive dot glow at the physics hit; requires --viewmodel (off by default, zero cost)");
     println!("  --laser-color rrggbb dot tint in hex, e.g. ff2010 (default from LaserConfig: ff0000)");
@@ -1215,6 +1218,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                         .map_err(|e| format!("bad --weapon-laser: {e}"))?,
                 );
             }
+            "--weapon-camera-ray" => cfg.weapon_camera_ray = true,
             "--weapon-auto" => {
                 let value = next("--weapon-auto")?;
                 cfg.weapon_auto = value
@@ -1964,6 +1968,11 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 return Err("--weapon-scope or --weapon-laser requires matching --hud-item and --weapon".into());
             }
         }
+    }
+    if cfg.weapon_camera_ray
+        && (!cfg.headless || !cfg.play || cfg.camera.is_none() || cfg.weapon_auto == 0 || cfg.demo_views)
+    {
+        return Err("--weapon-camera-ray requires --headless --play --camera --weapon-auto without --demo-views".into());
     }
     if cfg.weapon_auto > 0 && cfg.weapon.is_none() {
         return Err("--weapon-auto requires --weapon".to_string());
@@ -4162,6 +4171,16 @@ fn run_headless(
                     let muzzle = viewmodel
                         .as_ref()
                         .and_then(weapon_app::muzzle_from_viewmodel);
+                    // Explicit camera probes leave normal replay and player aim unchanged.
+                    let (aim, muzzle) = if cfg.weapon_camera_ray {
+                        let cam = &renderer.views()[0].camera;
+                        (weapon_app::WeaponAim {
+                            origin: cam.position.to_array(),
+                            direction: (cam.target - cam.position).normalize().to_array(),
+                        }, None)
+                    } else {
+                        (weapon_app::aim_from_player(pl), muzzle)
+                    };
                     let mut fx = weapon_app::RendererFx::new(&mut renderer);
                     match plan {
                         // With a world: the weapon runs the world clock's ticks
@@ -4171,7 +4190,7 @@ fn run_headless(
                                 &plan,
                                 0.0, // shared FX advanced before the world ticks
                                 weapon_app::WeaponInput::default(),
-                                weapon_app::aim_from_player(pl),
+                                aim,
                                 physics,
                                 Some(pl.character),
                                 muzzle,
@@ -4184,7 +4203,7 @@ fn run_headless(
                             w.update(
                                 fixed_dt,
                                 weapon_app::WeaponInput::default(),
-                                weapon_app::aim_from_player(pl),
+                                aim,
                                 physics,
                                 Some(pl.character),
                                 muzzle,
@@ -9283,6 +9302,11 @@ mod tests {
         let cfg = parse(&[]).expect("defaults");
         assert!(cfg.weapon.is_none(), "weapon is off by default");
         assert_eq!(cfg.weapon_auto, 0);
+        assert!(parse(&["--weapon-camera-ray"]).is_err());
+        assert!(parse(&[
+            "--headless", "--play", "--camera", "1,2,3,0,0", "--weapon", "wpn_ak74_n",
+            "--weapon-auto", "100", "--weapon-camera-ray",
+        ]).unwrap().weapon_camera_ray);
         let cfg = parse(&["--weapon", "wpn_ak74_n", "--weapon-auto", "30"]).expect("weapon flags");
         assert_eq!(cfg.weapon.as_deref(), Some("wpn_ak74_n"));
         assert_eq!(cfg.weapon_auto, 30);
