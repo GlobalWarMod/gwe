@@ -181,6 +181,10 @@ pub enum ImpactKind {
     Sparks,
 }
 
+mod marks;
+pub use marks::MarkMaterial;
+pub(crate) use marks::MARK_MAX;
+
 /// One bullet impact billboard at a hit point.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpactFx {
@@ -198,6 +202,8 @@ pub struct ImpactFx {
     pub age: f32,
     /// Dust puff or sparks.
     pub kind: ImpactKind,
+    /// Only static contacts with a measured normal may leave a mark.
+    pub mark: Option<MarkMaterial>,
     /// Deterministic jitter seed assigned by the pool at spawn.
     pub seed: u32,
 }
@@ -214,6 +220,7 @@ impl ImpactFx {
             color,
             age: 0.0,
             kind: ImpactKind::Dust,
+            mark: None,
             seed: 0,
         }
     }
@@ -447,6 +454,7 @@ pub struct BulletFx {
     tracers: Vec<Tracer>,
     flashes: Vec<MuzzleFlash>,
     impacts: Vec<ImpactFx>,
+    marks: Vec<marks::Mark>,
     tracer_sequence: u64,
     flash_sequence: u64,
     impact_sequence: u64,
@@ -465,6 +473,7 @@ impl BulletFx {
             tracers: Vec::with_capacity(TRACER_MAX),
             flashes: Vec::with_capacity(FLASH_MAX),
             impacts: Vec::with_capacity(IMPACT_MAX),
+            marks: Vec::with_capacity(MARK_MAX),
             tracer_sequence: 0,
             flash_sequence: 0,
             impact_sequence: 0,
@@ -487,6 +496,7 @@ impl BulletFx {
         trim_oldest(&mut self.tracers, mt);
         trim_oldest(&mut self.flashes, mf);
         trim_oldest(&mut self.impacts, mi);
+        trim_oldest(&mut self.marks, mi.min(MARK_MAX));
     }
 
     // Disabling tracers cannot change the flare or sparks of the same shot.
@@ -627,8 +637,14 @@ impl BulletFx {
             color: sanitize_color(impact.color, IMPACT_DEFAULT_COLOR),
             age,
             kind: impact.kind,
+            mark: impact.mark,
             seed,
         };
+        if let Some(material) = item.mark {
+            if finite3(impact.normal) && length(impact.normal) > 1e-4 {
+                self.add_mark(item, material, cap.min(MARK_MAX));
+            }
+        }
         push_capped(&mut self.impacts, cap, item);
         true
     }
@@ -650,6 +666,7 @@ impl BulletFx {
         self.flashes.retain(|f| {
             f.age < f.life || (f.direction != [0.0; 3] && f.age < f.life + SMOKE_LIFE)
         });
+        self.advance_marks(dt);
         for i in &mut self.impacts {
             i.age += dt;
         }
@@ -661,6 +678,7 @@ impl BulletFx {
         self.tracers.clear();
         self.flashes.clear();
         self.impacts.clear();
+        self.marks.clear();
         self.tracer_sequence = 0;
         self.flash_sequence = 0;
         self.impact_sequence = 0;
@@ -674,7 +692,7 @@ impl BulletFx {
 
     /// `true` when no item is alive.
     pub fn is_empty(&self) -> bool {
-        self.tracers.is_empty() && self.flashes.is_empty() && self.impacts.is_empty()
+        self.tracers.is_empty() && self.flashes.is_empty() && self.impacts.is_empty() && self.marks.is_empty()
     }
 
     pub fn tracers(&self) -> &[Tracer] {
