@@ -246,9 +246,9 @@ pub(super) struct PendingRecord {
 pub(super) enum PendingKind {
     Spawn(SpawnRecord),
     Despawn,
-    /// Object delta record: the state is re-read from the current snapshot and encoded only if
-    /// the record survives the budget selection (no payload allocations for deferred records).
-    Object(NetFieldMask),
+    /// Slice of the current client's contiguous encoding buffer. Only
+    /// selected records get an owned payload in the outgoing delta.
+    Object(std::ops::Range<usize>),
 }
 
 #[derive(Clone, Copy, Debug, Default)]

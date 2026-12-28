@@ -348,8 +348,14 @@ impl HostReplication {
             .values()
             .filter_map(|client| client.active_full.as_ref().map(|active| active.bytes))
             .sum();
+        // Charge and send the same bytes. This buffer holds at most MAX_SPAWNS
+        // encoded states and is reused across peers, never retained for retry.
+        let mut payloads = DeltaWriter::new();
         let mut scratch = DeltaWriter::new();
         let mut next_changes = Vec::new();
+        let mut pending = Vec::<PendingRecord>::new();
+        let mut order = Vec::<usize>::new();
+        let mut selected = Vec::<bool>::new();
         let mut outgoing: Vec<Outgoing> = Vec::new();
         // Bound first-snapshot construction before interest traversal. Rotate
         // over all slots, so repeated resyncs cannot monopolize the CPU.
@@ -656,7 +662,8 @@ impl HostReplication {
                 ack_bits: 0,
             };
             let fixed = delta_fixed_overhead(tick, &header);
-            let mut pending: Vec<PendingRecord> = Vec::new();
+            pending.clear();
+            payloads.clear();
             // Despawns: lifecycle records, always eligible and selected first under a budget.
             let mut visible_ids = visible.iter().map(|&id| (id, ())).peekable();
             for &id in client.states.keys() {
@@ -683,11 +690,11 @@ impl HostReplication {
             let mut sent = client.last_sent.iter().map(|(&id, &seq)| (id, seq)).peekable();
             let mut previous = client.changes.iter().copied().peekable();
             next_changes.clear();
-            // An unsent pose gets precedence over fresh motion flags
-            // after 300 ms of publications. A retry already in flight
-            // rejoins the rotation. Never bypass cadence or the byte cap.
+            // The last eligible publication before the promotion deadline
+            // matters for sparse tiers. A missed idle slot costs another four
+            // publications by default. Keep the actual age and cadence intact.
             let promotion = (u64::from(config.snapshot_hz) * 3).div_ceil(10).max(1);
-            let mut note_change = |id, tier, priority, critical, motion, last_sent| {
+            let mut note_change = |id, tier, priority, critical, motion, last_sent, divisor: u64| {
                 let start = take_ordered(&mut previous, id)
                     .unwrap_or(ChangeStart { tick, seq, tier });
                 next_changes.push((id, start));
@@ -697,10 +704,14 @@ impl HostReplication {
                     InterestTier::FarMoving => far_divisor,
                     InterestTier::FarIdle => idle_divisor,
                 };
+                // Order by the cost of deferring this update once more,
+                // bounded to avoid an arbitrarily distant deadline at large divisors.
+                let gap = divisor.saturating_sub(1).min(promotion.saturating_sub(1));
+                let deadline = waiting_since.saturating_add(promotion - gap);
                 if critical {
                     (DeliveryRank::Critical, last_sent)
-                } else if seq.saturating_sub(waiting_since) >= promotion {
-                    (DeliveryRank::Waiting, waiting_since)
+                } else if seq >= deadline {
+                    (DeliveryRank::Waiting, deadline)
                 } else if motion {
                     (DeliveryRank::MotionChange, last_sent)
                 } else if seq.saturating_sub(start.seq) >= cadence {
@@ -747,7 +758,8 @@ impl HostReplication {
                         SendPriority::Low
                     };
                     let last_sent = take_ordered(&mut sent, id).unwrap_or(0);
-                    let (rank, rotation) = note_change(id, tier, priority, player_like, false, last_sent);
+                    let (rank, rotation) =
+                        note_change(id, tier, priority, player_like, false, last_sent, 1);
                     pending.push(PendingRecord {
                         kind: PendingKind::Spawn(record),
                         priority,
@@ -794,20 +806,30 @@ impl HostReplication {
                     }
                 }
                 let last_sent = take_ordered(&mut sent, id).unwrap_or(0);
-                let (rank, rotation) = note_change(id, tier, priority, critical, motion_only_flag, last_sent);
-                if divisor > 1 && seq % divisor != 0 {
-                    stats.rate_skipped += 1;
-                    client.traffic.rate_skipped += 1;
-                    continue;
+                let (rank, rotation) = note_change(
+                    id, tier, priority, critical, motion_only_flag, last_sent, divisor,
+                );
+                // Do not align a whole crowded tier on a single snapshot.
+                // Keep the phase stable across interest churn, and leave at
+                // least a divisor between regular sends when changing phase.
+                if divisor > 1 {
+                    let stagger = client.stagger && kind == KIND_NPC;
+                    let phase = if stagger { u64::from(id) % divisor } else { 0 };
+                    if seq % divisor != phase || (stagger && seq.saturating_sub(last_sent) < divisor) {
+                        stats.rate_skipped += 1;
+                        client.traffic.rate_skipped += 1;
+                        continue;
+                    }
                 }
-                scratch.clear();
-                scratch.write(state, mask);
-                let payload_len = scratch.len();
+                let start = payloads.len();
+                payloads.write(state, mask);
+                let end = payloads.len();
+                let payload_len = end - start;
                 let cost = varint_len_u32(id)
                     + varint_len_u32(payload_len as u32)
                     + payload_len;
                 pending.push(PendingRecord {
-                    kind: PendingKind::Object(mask),
+                    kind: PendingKind::Object(start..end),
                     priority,
                     rank,
                     rotation,
@@ -838,11 +860,19 @@ impl HostReplication {
                 continue;
             }
             // Critical gameplay and lifecycle changes win. Rotate within
-            // each class by oldest unmet change or send, then distance and id.
-            let order: Vec<usize> = if budget_bytes == usize::MAX {
-                (0..pending.len()).collect()
-            } else {
-                let mut order: Vec<usize> = (0..pending.len()).collect();
+            // each class by deadline or last send, then distance and id.
+            let available = budget_bytes.saturating_sub(fixed);
+            let total = pending.iter().map(|record| record.cost).sum::<usize>();
+            let mut used = total;
+            let limited = total > available;
+            if limited {
+                // Do not change sparse sessions. Once a crowded snapshot has
+                // overflowed, keep the same phase for this peer until rejoin.
+                if visible.len() >= 64 {
+                    client.stagger = true;
+                }
+                order.clear();
+                order.extend(0..pending.len());
                 order.sort_unstable_by_key(|&index| {
                     let record = &pending[index];
                     (
@@ -852,44 +882,34 @@ impl HostReplication {
                         record.object_id,
                     )
                 });
-                order
-            };
-            let available = if budget_bytes == usize::MAX {
-                usize::MAX
-            } else {
-                budget_bytes.saturating_sub(fixed)
-            };
-            let mut selected: Vec<bool> = vec![false; pending.len()];
-            let mut used = 0usize;
-            for &index in &order {
-                let record = &pending[index];
-                if used.saturating_add(record.cost) <= available {
-                    used += record.cost;
-                    selected[index] = true;
-                } else {
-                    stats.dropped_records += 1;
-                    client.traffic.dropped_records += 1;
+                selected.clear();
+                selected.resize(pending.len(), false);
+                used = 0;
+                for &index in &order {
+                    let record = &pending[index];
+                    if used.saturating_add(record.cost) <= available {
+                        used += record.cost;
+                        selected[index] = true;
+                    } else {
+                        stats.dropped_records += 1;
+                        client.traffic.dropped_records += 1;
+                    }
                 }
             }
             let mut delta = SnapshotDelta::new(tick, header);
             let mut counts = SendCounts::default();
-            for (index, record) in pending.into_iter().enumerate() {
-                if !selected[index] {
+            for (index, record) in pending.drain(..).enumerate() {
+                if limited && !selected[index] {
                     continue;
                 }
                 counts.add(record.priority);
                 match record.kind {
                     PendingKind::Spawn(spawn) => delta.spawns.push(spawn),
                     PendingKind::Despawn => delta.despawns.push(record.object_id),
-                    PendingKind::Object(mask) => {
-                        let Some(state) = current.get(&record.object_id) else {
-                            continue;
-                        };
-                        scratch.clear();
-                        scratch.write(state, mask);
+                    PendingKind::Object(range) => {
                         delta.objects.push(ObjectDelta::new(
                             record.object_id,
-                            scratch.as_slice().to_vec(),
+                            payloads.as_slice()[range].to_vec(),
                         ));
                     }
                 }

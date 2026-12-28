@@ -29,6 +29,8 @@ use super::policy::{
 /// permanent refusals.
 pub(super) struct SentSnapshot {
     tick: Tick,
+    /// Publication sequence recorded in last_sent, independent of world ticks.
+    seq: u64,
     full: bool,
     spawned: Vec<u32>,
     updated: Vec<u32>,
@@ -171,6 +173,7 @@ pub(super) fn record_send(
     }
     client.sent.push_back(SentSnapshot {
         tick: send.tick,
+        seq,
         full,
         spawned: send.spawned,
         updated: send.updated,
@@ -337,6 +340,8 @@ pub(super) struct HostClient {
     pub(super) last_sent: BTreeMap<u32, u64>,
     /// Ordered by id, bounded by the current visible set. Reset on ACK or reversion.
     pub(super) changes: Vec<(u32, ChangeStart)>,
+    /// Keep a stable phase for far NPCs after the first crowded budget miss.
+    pub(super) stagger: bool,
     /// Wave 23B per-client traffic counters.
     pub(super) traffic: ClientTrafficStats,
     /// Fingerprint and publish sequence of the last sent delta (coalescing).
@@ -374,6 +379,7 @@ impl HostClient {
             sent: VecDeque::new(),
             last_sent: BTreeMap::new(),
             changes: Vec::new(),
+            stagger: false,
             traffic: ClientTrafficStats::default(),
             last_delta_fingerprint: 0,
             last_delta_seq: 0,
@@ -734,10 +740,27 @@ impl HostReplication {
         if kind == Some(RefusalKind::Oversized) {
             // The payload can never be delivered as is: the whole build is unusable.
             if !client.sent[index].rejected {
-                let undo = std::mem::take(&mut client.sent[index].last_sent_undo);
+                let seq = client.sent[index].seq;
+                let mut undo = std::mem::take(&mut client.sent[index].last_sent_undo);
+                if index + 1 < client.sent.len() {
+                    // A later rejection must not restore this failed send either.
+                    // Patch the bounded undo chain only for out-of-order feedback.
+                    undo.sort_unstable_by_key(|&(id, _)| id);
+                    for later in client.sent.iter_mut().skip(index + 1) {
+                        for (id, prior) in &mut later.last_sent_undo {
+                            if *prior == Some(seq) {
+                                if let Ok(at) = undo.binary_search_by_key(&*id, |&(id, _)| id) {
+                                    *prior = undo[at].1;
+                                }
+                            }
+                        }
+                    }
+                }
                 for (id, previous) in undo {
-                    // A late refusal cannot put a departed id back into the
-                    // scheduler after the interest set already reported its exit.
+                    // An exit or a newer send supersedes this scheduling entry.
+                    if client.last_sent.get(&id) != Some(&seq) {
+                        continue;
+                    }
                     match previous {
                         Some(seq) if client.interest.contains(id) => {
                             client.last_sent.insert(id, seq);

@@ -92,6 +92,97 @@ fn late_refusal_cannot_restore_a_departed_scheduling_entry() {
 }
 
 #[test]
+fn late_refusals_restore_only_the_original_scheduling_entry_in_either_order() {
+    for order in [[0, 1], [1, 0]] {
+        let mut host = HostReplication::new(ReplicationConfig::default());
+        host.client_joined(peer1());
+        let tick = Tick::new(90);
+        host.replicate(tick, &[object(1, 0.0, 100.0)]);
+        assert!(host.ack_client(peer1(), tick));
+        let id = host.object_id_of_key(1).unwrap();
+        let updates = [
+            host.replicate(Tick::new(93), &[object(1, 1.0, 100.0)]),
+            host.replicate(Tick::new(96), &[object(1, 2.0, 100.0)]),
+        ];
+        for (i, index) in order.into_iter().enumerate() {
+            let out = &updates[index][0];
+            let bytes = out.message.encode_envelope().len();
+            host.note_send_result(peer1(), out.tick, 0, SendOutcome::Refused {
+                envelope_bytes: bytes,
+                limit: bytes - 1,
+                oversized: true,
+            });
+            assert!(!host.ack_client(peer1(), out.tick));
+            let expected = if i == 1 { 1 } else if index == 0 { 3 } else { 2 };
+            assert_eq!(host.clients[&peer1()].last_sent.get(&id), Some(&expected));
+        }
+    }
+}
+
+#[test]
+fn crowded_far_updates_spread_across_slots_without_delaying_health_or_flags() {
+    // All 72 poses do not fit, but each half does. Once staggered,
+    // continuously moving objects can receive the entire 1/2 rate.
+    let config = ReplicationConfig::default()
+        .with_interest(1000.0, 0.0)
+        .with_rate_divisors(2, 4)
+        .with_send_budget_kbps(440.0 * 20.0 / 1024.0);
+    let mut host = HostReplication::new(config);
+    host.client_joined(peer1());
+    let mut objects: Vec<_> = (1..=72).map(|key| object(key, 800.0, 100.0)).collect();
+    host.replicate(Tick::new(1), &objects);
+    assert!(host.ack_client(peer1(), Tick::new(1)));
+    let even = host.object_id_of_key(1).unwrap();
+    let odd = host.object_id_of_key(2).unwrap();
+    assert_eq!(odd % 2, 1);
+    let mut first_misses = 0;
+    let mut previous = Vec::new();
+    for step in 2..=10 {
+        for object in &mut objects {
+            object.state.position[0] += 0.25;
+        }
+        if step == 6 {
+            objects[1].state.hp = 75.0; // Would be ineligible until step 7.
+        }
+        if step == 7 {
+            objects[0].state.flags ^= FLAG_MOVING; // Would be ineligible until step 8.
+        }
+        let tick = Tick::new(step);
+        let sent = host.replicate(tick, &objects);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].message.encode_envelope().len() <= config.snapshot_budget_bytes());
+        let NetMessage::Delta(delta) = &sent[0].message else { panic!("expected delta") };
+        if step == 2 {
+            first_misses = host.stats().dropped_records;
+            assert!(first_misses > 0);
+        } else {
+            assert_eq!(host.stats().dropped_records, first_misses);
+            // No double ordinary update at phase transition or after
+            // an off-phase urgent send. Both return to their regular slot.
+            for obj in &delta.objects {
+                let urgent = (step == 6 && obj.object_id == odd) || (step == 7 && obj.object_id == even);
+                if !urgent {
+                    assert_eq!(u64::from(obj.object_id) % 2, step % 2);
+                    assert!(!previous.contains(&obj.object_id));
+                }
+            }
+            if step >= 4 {
+                let expected = match step {
+                    6 => 37, // extra HP
+                    7 => 36, // previous HP held, extra flag
+                    8 => 35, // previous flag held
+                    _ => 36,
+                };
+                assert_eq!(delta.objects.len(), expected);
+            }
+        }
+        previous.clear();
+        previous.extend(delta.objects.iter().map(|obj| obj.object_id));
+        assert!(host.ack_client(peer1(), tick));
+    }
+}
+
+#[test]
 fn movement_flags_keep_full_rate_without_starving_positions_or_preempting_health() {
     let config = ReplicationConfig::default()
         .with_interest(1000.0, 0.0)
@@ -122,6 +213,43 @@ fn movement_flags_keep_full_rate_without_starving_positions_or_preempting_health
         assert!(host.ack_client(peer1(), tick));
     }
     assert_eq!(host.stats().dropped_records, 8);
+}
+
+#[test]
+fn sparse_pose_gets_its_last_slot_before_the_promotion_deadline() {
+    // At 20 Hz the deadline is six publications. A change at step 5
+    // can go at step 8, but waiting until step 12 would miss it.
+    let config = ReplicationConfig::default()
+        .with_interest(1000.0, 0.0)
+        .with_rate_divisors(2, 4)
+        .with_send_budget_kbps(25.0 * 20.0 / 1024.0);
+    let mut host = HostReplication::new(config);
+    let mut client = ClientReplication::new();
+    host.client_joined(peer1());
+    let mut near = object(1, 10.0, 100.0);
+    let mut far = object(2, 800.0, 100.0);
+    far.state = idle(far.state, 800.0);
+    let full = host.replicate(Tick::new(1), &[near, far]);
+    assert!(apply_all(&mut client, &full)[0].applied);
+    assert!(host.ack_client(peer1(), Tick::new(1)));
+    for step in 2..=8 {
+        near.state.flags ^= FLAG_MOVING;
+        if step == 5 {
+            far.state.position[0] += 1.0;
+        }
+        let tick = Tick::new(step);
+        let out = host.replicate(tick, &[near, far]);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].message.encode_envelope().len() <= config.snapshot_budget_bytes());
+        let NetMessage::Delta(delta) = &out[0].message else { panic!("expected delta") };
+        assert_eq!(delta.objects.len(), 1);
+        assert_eq!(delta.objects[0].object_id, if step == 8 { 0x1_0001 } else { 0x1_0000 });
+        assert!(client.apply(delta).applied);
+        assert!(host.ack_client(peer1(), tick));
+    }
+    assert_eq!(client.object(0x1_0001).unwrap().position[0], 801.0);
+    assert_eq!(host.stats().rate_skipped, 3);
+    assert_eq!(host.stats().dropped_records, 1);
 }
 
 #[test]
@@ -235,6 +363,65 @@ fn rate_tiers_send_near_full_far_half_and_far_idle_quarter() {
     assert_eq!(traffic.full_rate_entities, 1);
     assert_eq!(traffic.far_rate_entities, 1);
     assert_eq!(traffic.idle_rate_entities, 1);
+}
+
+#[test]
+fn mixed_spawns_deltas_and_budget_omissions_do_not_leak_between_peers() {
+    let config = ReplicationConfig::default()
+        .with_interest(60.0, 0.0)
+        .with_rate_divisors(1, 1)
+        .with_send_budget_kbps(80.0 * 20.0 / 1024.0);
+    let mut host = HostReplication::new(config);
+    let peers = [peer1(), PeerId::new(2)];
+    let mut clients = [ClientReplication::new(), ClientReplication::new()];
+    for peer in peers {
+        host.client_joined(peer);
+    }
+    assert!(host.set_client_viewer(peers[1], [100.0, 0.0, 0.0]));
+    let mut objects = [
+        object(1, 5.0, 100.0),
+        object(2, 120.0, 100.0),
+        object(3, 50.0, 100.0),
+        object(4, 140.0, 100.0),
+        object(5, 141.0, 100.0),
+        object(6, 142.0, 100.0),
+        object(7, 143.0, 100.0),
+    ];
+    for step in 1..=5 {
+        if step == 2 {
+            // The first peer receives an update, spawn, update in id order.
+            // The second peer loses the middle object and cannot fit all poses.
+            objects[0].state.position[0] += 1.0;
+            objects[1].state.position[0] = 20.0;
+            objects[2].state.hp = 70.0;
+            for object in &mut objects[3..] {
+                object.state.position[0] += 1.0;
+                object.state.velocity[0] = object.key as f32;
+            }
+        }
+        let tick = Tick::new(step);
+        for out in host.replicate(tick, &objects) {
+            if step > 1 {
+                assert!(out.message.encode_envelope().len() <= config.snapshot_budget_bytes());
+            }
+            let index = peers.iter().position(|&peer| peer == out.peer).unwrap();
+            let NetMessage::Delta(delta) = &out.message else { panic!("expected delta") };
+            assert!(clients[index].apply(delta).applied);
+            assert!(host.ack_client(out.peer, tick));
+        }
+    }
+    assert_eq!(host.client_traffic(peers[0]).unwrap().dropped_records, 0);
+    assert!(host.client_traffic(peers[1]).unwrap().dropped_records > 0);
+    for (index, client) in clients.iter().enumerate() {
+        for object in &objects {
+            let id = host.object_id_of_key(object.key).unwrap();
+            let expected = if index == 0 { object.key <= 3 } else { object.key >= 3 };
+            assert_eq!(client.object(id).is_some(), expected);
+            if let Some(state) = client.object(id) {
+                assert!(gwe_net::diff_mask(state, &object.state).is_empty());
+            }
+        }
+    }
 }
 
 #[test]
