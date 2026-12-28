@@ -7115,15 +7115,9 @@ fn run_windowed(
                             }
                             if let Some(owner) = &st.owner {
                                 if let Some(current) = owner_input.ray {
-                                    if let Some((_, result)) = owner.frame.laser
-                                        .filter(|&(previous, result)| current.accepts(previous, result))
-                                    {
-                                        if owner.fresh {
-                                            vm.show_laser(&mut st.renderer, result);
-                                        }
-                                    } else {
-                                        st.renderer.clear_laser_dot();
-                                    }
+                                    vm.present_worker_laser(
+                                        &mut st.renderer, current, owner.frame.laser, owner.fresh,
+                                    );
                                 }
                             } else {
                                 vm.update_laser(&mut st.renderer, world);
