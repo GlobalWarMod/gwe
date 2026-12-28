@@ -505,6 +505,62 @@ fn dense_targets_match_full_steps_with_holes_edits_and_repeated_batches() {
         .install(|| compare_crowd_with_full_steps(true));
 }
 
+#[test]
+fn dense_targets_track_changes_in_range_and_request_order() {
+    const DT: f32 = 1.0 / 60.0;
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
+            world.filter_body_writes = true;
+            world
+                .add_body(&BodyDesc::static_body(ColliderShape::cuboid(600., 0.5, 600.)))
+                .unwrap();
+            let requests: Vec<_> = (0..=CROWD_STEP_MIN)
+                .map(|i| {
+                    let pos = Vec3::new(1. + (i % 128) as f32 * 3., 4., 1. + (i / 128) as f32 * 3.);
+                    let mut desc = CharacterControllerDesc::human(pos);
+                    desc.mode = ControllerMode::Fast;
+                    let id = world.create_character(&desc).unwrap();
+                    let velocity = if i % 2 == 0 { Vec3::X } else { Vec3::ZERO };
+                    CharacterMoveRequest::new(id, velocity)
+                })
+                .collect();
+            world.step(DT);
+            for (offset, extra, reorder) in [
+                (0, 0, false),
+                (0, 0, false),
+                (1, 0, false),
+                (0, 1, false),
+                (0, 1, true),
+                (0, 1, false),
+                (0, 1, false),
+            ] {
+                let mut batch = requests[offset..offset + CROWD_STEP_MIN + extra].to_vec();
+                if reorder {
+                    batch.rotate_left(1);
+                }
+                world.move_characters_batch(&batch, DT).unwrap();
+                assert!(world.crowd.pending);
+                assert_eq!(
+                    world.crowd.dense_range,
+                    (!reorder).then_some((batch[0].character, batch.len()))
+                );
+                for (request, row) in batch.iter().zip(&world.batch_computed) {
+                    let ch = world.character(request.character).unwrap();
+                    let row = row.as_ref().unwrap();
+                    assert_eq!(
+                        row.target.is_none(),
+                        unchanged_translation(&world.bodies, ch.body, row.position),
+                    );
+                }
+                world.step(DT);
+            }
+        });
+}
+
 fn compare_crowd_with_full_steps(dense: bool) {
     const DT: f32 = 1.0 / 60.0;
     let make = || {
