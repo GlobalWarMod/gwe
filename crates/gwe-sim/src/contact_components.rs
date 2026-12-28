@@ -149,6 +149,8 @@ pub(super) struct Components {
     // In encounter order. Only these edges need a second visit to look
     // up their final component after all unions have been applied.
     movable: Vec<(u32, u32)>,
+    // One bit per watch edge, in encounter order.
+    moving_masks: Vec<u64>,
     #[cfg(test)]
     used: usize,
 }
@@ -189,17 +191,17 @@ impl Components {
         self.weight.clear();
         self.weight.resize(n, 0);
         self.movable.clear();
-        for &(i, j) in edges {
+        let mut visit = |(i, j)| {
             let (a_moves, b_moves) = (writable(i), writable(j));
             // The residual workers read fixed pairs directly from watch.
             if !(a_moves | b_moves) {
-                continue;
+                return;
             }
             self.movable.push((i, j));
             if !a_moves || !b_moves {
                 let k = if a_moves { i } else { j };
                 self.weight[root(&mut self.parent, k as usize)] += 1;
-                continue;
+                return;
             }
             let mut a = root(&mut self.parent, i as usize);
             let mut b = root(&mut self.parent, j as usize);
@@ -212,6 +214,36 @@ impl Components {
                 self.weight[a] += self.weight[b];
             }
             self.weight[a] += 1;
+        };
+        // Fixed pairs only contribute to the residual. Classify them on
+        // workers before the ordered union, without changing edge order.
+        if split && edges.len() >= 32_768 && width >= 4 {
+            let _z = gwe_profiler::tracy_zone!("contacts/components/classify");
+            edges
+                .par_chunks(64)
+                .with_min_len(32)
+                .map_init(
+                    || gwe_profiler::tracy_zone!(rayon, "worker/contacts/classify"),
+                    |_, pairs| {
+                        let mut mask = 0u64;
+                        for (b, &(i, j)) in pairs.iter().enumerate() {
+                            mask |= u64::from(writable(i) | writable(j)) << b;
+                        }
+                        mask
+                    },
+                )
+                .collect_into_vec(&mut self.moving_masks);
+            drop(_z);
+            for (word, &mask) in self.moving_masks.iter().enumerate() {
+                let mut pending = mask;
+                while pending != 0 {
+                    let k = word * 64 + pending.trailing_zeros() as usize;
+                    pending &= pending - 1;
+                    visit(edges[k]);
+                }
+            }
+        } else {
+            edges.iter().copied().for_each(visit);
         }
         drop(union);
         let assign = gwe_profiler::zone!("contacts/components/assign");
@@ -581,6 +613,32 @@ mod tests {
                 assert_eq!(sources, (lane..96).step_by(count).collect::<Vec<_>>());
             }
         }
+    }
+
+    #[test]
+    fn large_watch_masks_keep_encounter_order_after_reuse() {
+        let mut scratch = Components {
+            mode: Mode::Movers,
+            ..Default::default()
+        };
+        let mut moved = vec![false; 50_000];
+        let edges: Vec<_> = (0..40_003u32).map(|i| (i, i + 1)).collect();
+        for (len, stride) in [(40_003, 64), (32_768, 2), (63, 3), (32_769, 1), (35_005, 67)] {
+            moved.fill(false);
+            for slot in (0..=len).step_by(stride) {
+                moved[slot] = true;
+            }
+            scratch.distribute(&moved, &edges[..len], 4);
+            let expected: Vec<_> = edges[..len]
+                .iter()
+                .copied()
+                .filter(|&(i, j)| moved[i as usize] || moved[j as usize])
+                .collect();
+            assert_eq!(scratch.movable, expected);
+        }
+        moved.fill(false);
+        assert_eq!(scratch.distribute(&moved, &edges, 4), 0);
+        assert!(scratch.movable.is_empty());
     }
 
     #[test]
