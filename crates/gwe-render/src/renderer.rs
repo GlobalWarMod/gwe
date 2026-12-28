@@ -1492,6 +1492,7 @@ pub struct Renderer {
     bullet_fx_pipeline: Pipeline,
     /// Straight alpha for impact dust, sharing the bullet vertex layout.
     bullet_dust_pipeline: Pipeline,
+    dust_depth_layout: BindGroupLayout,
     /// Per-view bullet FX vertex buffers / uniforms / bind groups.
     bullet_fx_gpu: BulletFxGpu,
     /// Active laser dot glow (sanitized); `None` (default) = off: nothing is
@@ -3297,11 +3298,23 @@ impl Renderer {
         // --- bullet visual FX pipeline (tracers, muzzle flashes, impacts) ---
         // Additive lights and translucent dust share a vertex layout (44 B)
         // and group 0, the single-uniform `fx_layout` (per-view
-        // `BulletFxUniform`: view_proj + reserved params). Depth-tested against
+        // `BulletFxUniform`: view_proj + camera planes). Depth-tested against
         // the scene (occluded by geometry, no depth write), no culling.
-        let bullet_pipeline = |label: &str, blend| device.create_pipeline(&PipelineDesc {
+        let dust_depth_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "dust-depth-layout".to_string(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture2DDepth,
+            }],
+        })?;
+        let bullet_pipeline = |label: &str, blend, dust: bool| device.create_pipeline(&PipelineDesc {
             label: label.to_string(),
-            layout: vec![fx_layout.clone()],
+            layout: if dust {
+                vec![fx_layout.clone(), dust_depth_layout.clone()]
+            } else {
+                vec![fx_layout.clone()]
+            },
             vertex: VertexState {
                 shader: bullet_fx_shader.clone(),
                 entry_point: "vs_main".to_string(),
@@ -3334,7 +3347,7 @@ impl Renderer {
             },
             fragment: Some(FragmentState {
                 shader: bullet_fx_shader.clone(),
-                entry_point: "fs_main".to_string(),
+                entry_point: if dust { "fs_dust" } else { "fs_main" }.to_string(),
                 targets: vec![ColorTargetState {
                     format: scene_color_format,
                     blend,
@@ -3345,14 +3358,14 @@ impl Renderer {
                 cull: CullMode::None,
                 front_face: rhi::FrontFace::Ccw,
             },
-            depth: Some(DepthStencilDesc {
+            depth: (!dust).then_some(DepthStencilDesc {
                 format: DEPTH_FORMAT,
                 depth_write: false,
                 depth_compare: CompareFunction::Less,
             }),
         });
-        let bullet_fx_pipeline = bullet_pipeline("bullet-fx-pipeline", BlendMode::Additive)?;
-        let bullet_dust_pipeline = bullet_pipeline("bullet-dust-pipeline", BlendMode::AlphaBlend)?;
+        let bullet_fx_pipeline = bullet_pipeline("bullet-fx-pipeline", BlendMode::Additive, false)?;
+        let bullet_dust_pipeline = bullet_pipeline("bullet-dust-pipeline", BlendMode::AlphaBlend, true)?;
 
         // World textures tile across level surfaces: repeat addressing, linear
         // filtering with linear mip blending and anisotropic filtering (clamped
@@ -4374,6 +4387,7 @@ impl Renderer {
         bullet_fx: BulletFx::new(),
         bullet_fx_pipeline,
         bullet_dust_pipeline,
+        dust_depth_layout,
         bullet_fx_gpu,
         laser_dot: None,
         laser_dot_gpu,
@@ -7860,6 +7874,8 @@ impl Renderer {
             for i in 0..16 {
                 data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
             }
+            data[64..68].copy_from_slice(&view.camera.near.to_le_bytes());
+            data[68..72].copy_from_slice(&view.camera.far.to_le_bytes());
             self.device
                 .write_buffer(&self.bullet_fx_gpu.uniforms[vi], 0, &data);
         }
@@ -10348,20 +10364,27 @@ impl Renderer {
         };
         let mut transients: HashMap<u32, TextureResource> = HashMap::new();
         for (order_idx, &pass_idx) in sched.order.iter().enumerate() {
+            let pass = &fg.passes()[pass_idx];
+            let dust_view = match pass.payload {
+                ViewPass::Scene { view_index } | ViewPass::Transparent { view_index }
+                    if self.bullet_fx_gpu.dust_quads[view_index] > 0 => Some(view_index),
+                _ => None,
+            };
             // Acquire transient resources whose lifetime starts here.
             for rid in 0..fg.resource_count() {
                 if let Some((first, _)) = sched.lifetimes[rid] {
                     if first == order_idx {
                         let kind = fg.resource_kind(crate::framegraph::ResourceId(rid as u32));
                         if matches!(kind, ResourceKind::TransientColor { .. } | ResourceKind::TransientDepth { .. }) {
-                            let tex = self.pool.acquire(&*self.device, kind)?;
+                            let tex = self.pool.acquire_for_pass(
+                                &*self.device, kind, dust_view.is_some(),
+                            )?;
                             transients.insert(rid as u32, tex);
                         }
                     }
                 }
             }
 
-            let pass = &fg.passes()[pass_idx];
             let color_view = match &pass.color {
                 Some(att) => Some(self.resolve_view(fg, &transients, att.resource).ok_or_else(
                     || RhiError::Backend(format!("pass '{}': color resource is not available", pass.name)),
@@ -10434,7 +10457,7 @@ impl Renderer {
                         AttachmentLoad::ClearDepth(d) => LoadOpDepth::Clear(d),
                         AttachmentLoad::ClearColor(_) => LoadOpDepth::Load,
                     },
-                    store: to_store(att.store),
+                    store: if dust_view.is_some() { StoreOp::Store } else { to_store(att.store) },
                 });
             }
 
@@ -10511,6 +10534,38 @@ impl Renderer {
                     let _z = gwe_profiler::tracy_zone!("render/pass/ui");
                     begin(&mut |pe| self.record_ui(pe));
                 }
+            }
+
+            // Finish the same logical scene/transparent node before releasing its
+            // attachments. The RHI cannot sample an attached depth texture.
+            if let Some(vi) = dust_view {
+                let depth = depth_view.as_ref().expect("scene and transparent passes require depth");
+                let bg = self.device.create_bind_group(&BindGroupDesc {
+                    label: "dust-depth".to_string(),
+                    layout: self.dust_depth_layout.clone(),
+                    entries: vec![BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(depth.clone()),
+                    }],
+                })?;
+                let dust_desc = RenderPassDesc {
+                    label: "bullet-dust",
+                    colors: vec![ColorAttachment {
+                        view: color_view.as_ref().expect("scene color"),
+                        load: LoadOpColor::Load,
+                        store: StoreOp::Store,
+                    }],
+                    depth: None,
+                };
+                encoder.begin_render_pass(&dust_desc, &mut |inner| {
+                    if let Some(stats) = submitted.last_mut() {
+                        self.record_dust(&mut submission::MeasuredPass {
+                            renderer: self, inner, stats, category: 5,
+                        }, vi, &bg);
+                    } else {
+                        self.record_dust(inner, vi, &bg);
+                    }
+                });
             }
 
             // Release transients whose lifetime ends here.
@@ -11118,18 +11173,26 @@ impl Renderer {
             return;
         };
         let split = (quads - self.bullet_fx_gpu.dust_quads[view_index]) * 6;
-        pe.set_bind_group(0, bg, &[]);
-        pe.set_vertex_buffer(0, vb, 0);
-        pe.set_index_buffer(&self.bullet_fx_gpu.ib, IndexFormat::Uint32, 0);
         if split > 0 {
             pe.set_pipeline(&self.bullet_fx_pipeline);
+            pe.set_bind_group(0, bg, &[]);
+            pe.set_vertex_buffer(0, vb, 0);
+            pe.set_index_buffer(&self.bullet_fx_gpu.ib, IndexFormat::Uint32, 0);
             pe.draw_indexed(0..split, 0, 0..1);
         }
-        if split < quads * 6 {
-            pe.set_pipeline(&self.bullet_dust_pipeline);
-            pe.draw_indexed(split..quads * 6, 0, 0..1);
-        }
     }
+
+    fn record_dust(&self, pe: &mut dyn RenderPassEncoder, vi: usize, depth: &BindGroup) {
+        let gpu = &self.bullet_fx_gpu;
+        let end = gpu.view_quads[vi] * 6;
+        pe.set_pipeline(&self.bullet_dust_pipeline);
+        pe.set_bind_group(0, &gpu.bind_groups[vi], &[]);
+        pe.set_bind_group(1, depth, &[]);
+        pe.set_vertex_buffer(0, &gpu.vbs[vi], 0);
+        pe.set_index_buffer(&gpu.ib, IndexFormat::Uint32, 0);
+        pe.draw_indexed(end - gpu.dust_quads[vi] * 6..end, 0, 0..1);
+    }
+
     /// Draws the frame's laser dot glow: one additive indexed draw call of the
     /// single camera-facing quad through `bullet_fx_pipeline` / `bullet_fx.wgsl`
     /// (kind `3`). Primary view only (`view_index == 0`): `ScopeLens` and
@@ -15528,6 +15591,37 @@ pub(crate) mod tests {
         r.advance_bullet_fx(0.5);
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
         assert_eq!(r.count_view_draw_calls(0), draws);
+    }
+
+    #[test]
+    fn bullet_fx_dust_softens_against_the_pillar_in_both_paths() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        // Look straight at the pillar face so every sample has the same gap.
+        r.views[0].camera.target.y = 2.2;
+        for deferred in [false, true] {
+            r.set_deferred(deferred).expect("render path");
+            let base = render_scene_bytes(&mut r, &device, 2);
+            let mut delta = |gap: f32| {
+                // Initial dust centre is displaced by 12% of the size.
+                let mut dust = ImpactFx::new(
+                    [0.6 + gap - 0.12, 2.2, 0.0], [1.0, 0.0, 0.0], [4.0, 0.0, 0.0],
+                );
+                dust.size = 1.0;
+                assert!(r.push_bullet_impact(dust));
+                let frame = render_scene_bytes(&mut r, &device, 2);
+                r.clear_bullet_fx();
+                frame.iter().zip(&base).map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>()
+            };
+            let hidden = delta(-0.02);
+            let partial = delta(0.02);
+            let full = delta(0.08);
+            assert_eq!(hidden, 0);
+            assert!(full > 0 && partial * 4 > full && partial * 4 < full * 3,
+                "deferred={deferred}, partial={partial}, full={full}");
+        }
     }
 
     #[test]

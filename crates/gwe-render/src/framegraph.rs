@@ -384,6 +384,15 @@ impl TransientPool {
         device: &dyn Device,
         kind: &ResourceKind,
     ) -> Result<TextureResource, RhiError> {
+        self.acquire_for_pass(device, kind, false)
+    }
+
+    pub(crate) fn acquire_for_pass(
+        &self,
+        device: &dyn Device,
+        kind: &ResourceKind,
+        sample_depth: bool,
+    ) -> Result<TextureResource, RhiError> {
         let (width, height, format, is_depth) = match kind {
             ResourceKind::TransientColor {
                 width,
@@ -402,7 +411,7 @@ impl TransientPool {
             }
         };
         let mut usage = rhi::TextureUsage::RENDER_ATTACHMENT;
-        if !is_depth {
+        if !is_depth || sample_depth {
             usage = usage | rhi::TextureUsage::TEXTURE_BINDING;
         }
         let desc = rhi::TextureDesc::new("transient", width, height, format, usage);
