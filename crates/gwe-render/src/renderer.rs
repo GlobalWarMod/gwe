@@ -577,6 +577,42 @@ struct QuadGpu {
     bind_group: BindGroup,
 }
 
+/// Standalone scope textures have the same square resolution but different
+/// anamorphic apertures. Measure the transparent window once, independently
+/// of the dark cross and opaque marks inside it. Sample at most 256² texels.
+fn optic_scale(mask: &WorldTexture) -> Option<[f32; 4]> {
+    let (w, h) = (mask.width as usize, mask.height as usize);
+    if mask.format != crate::world::WorldTextureFormat::Rgba8 || w < 16 || h < 16 {
+        return None;
+    }
+    let pixels = mask.data.get(..w.checked_mul(h)?.checked_mul(4)?)?;
+    let (sx, sy) = (w.div_ceil(256), h.div_ceil(256));
+    let (mut xmin, mut xmax, mut ymin, mut ymax) = (w, 0usize, h, 0usize);
+    let mut count = 0;
+    for y in (sy / 2..h).step_by(sy) {
+        for x in (sx / 2..w).step_by(sx) {
+            if pixels[(y * w + x) * 4 + 3] < 128 {
+                xmin = xmin.min(x);
+                xmax = xmax.max(x);
+                ymin = ymin.min(y);
+                ymax = ymax.max(y);
+                count += 1;
+            }
+        }
+    }
+    if count < 16 || xmin == 0 || ymin == 0 || xmax + sx >= w || ymax + sy >= h {
+        return None;
+    }
+    let dx = (xmax + sx - xmin) as f32 / w as f32;
+    let dy = (ymax + sy - ymin) as f32 / h as f32;
+    // A standalone lens must surround the sight axis, not occupy an atlas corner.
+    if dx.min(dy) < 0.1 || xmin > w / 2 || xmax < w / 2 || ymin > h / 2 || ymax < h / 2 {
+        return None;
+    }
+    const DIAMETER: f32 = 0.82;
+    Some([dx / DIAMETER, dy / DIAMETER, 0.0, 0.0])
+}
+
 struct ObjectGpu {
     uniform: Buffer,
     bind_group: BindGroup,
@@ -1274,6 +1310,10 @@ pub struct Renderer {
     test_scene_scene_draws: AtomicU32,
     test_scene_shadow_draws: AtomicU32,
     insert_quads: Vec<QuadGpu>,
+    // Optional fixed scope. The weapon and hands stay animated for muzzle
+    // queries but never occlude the reticle in the magnified Primary view.
+    optic: Option<(Pipeline, QuadGpu)>,
+    optic_visible: bool,
     present_quad: Option<QuadGpu>,
     /// HDR pipeline: scene targets are `Rgba16Float` and tone mapping happens
     /// in the Primary Composite pass into `ldr_target`. `false` keeps the
@@ -2436,30 +2476,10 @@ impl Renderer {
         })?;
 
         // --- quad pipelines (per target color format) -----------------------
-        let make_quad_pipeline = |format: Format, label: &str| -> Result<Pipeline, RhiError> {
-            device.create_pipeline(&PipelineDesc {
-                label: label.to_string(),
-                layout: vec![quad_layout.clone()],
-                vertex: VertexState {
-                    shader: quad_shader.clone(),
-                    entry_point: "vs_main".to_string(),
-                    buffers: Vec::new(),
-                },
-                fragment: Some(FragmentState {
-                    shader: quad_shader.clone(),
-                    entry_point: "fs_main".to_string(),
-                    targets: vec![ColorTargetState {
-                        format,
-                        blend: BlendMode::Replace,
-                    }],
-                }),
-                primitive: PrimitiveDesc {
-                    topology: rhi::PrimitiveTopology::TriangleList,
-                    cull: CullMode::None,
-                    front_face: rhi::FrontFace::Ccw,
-                },
-                depth: None,
-            })
+        let make_quad_pipeline = |format: Format, label: &str| {
+            Self::make_quad_pipeline(
+                device.as_ref(), &quad_layout, &quad_shader, format, label, "fs_main", BlendMode::Replace,
+            )
         };
         let mut quad_pipelines: HashMap<Format, Pipeline> = HashMap::new();
         quad_pipelines.insert(
@@ -4268,6 +4288,8 @@ impl Renderer {
             test_scene_scene_draws: AtomicU32::new(0),
             test_scene_shadow_draws: AtomicU32::new(0),
             insert_quads,
+            optic: None,
+            optic_visible: false,
             present_quad,
             hdr,
             ldr_target,
@@ -8794,6 +8816,70 @@ impl Renderer {
         self.ui = UiGpu::new();
     }
 
+    fn make_quad_pipeline(
+        device: &dyn Device,
+        layout: &BindGroupLayout,
+        shader: &Shader,
+        format: Format,
+        label: &str,
+        fragment: &str,
+        blend: BlendMode,
+    ) -> Result<Pipeline, RhiError> {
+        device.create_pipeline(&PipelineDesc {
+            label: label.to_string(),
+            layout: vec![layout.clone()],
+            vertex: VertexState {
+                shader: shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: Vec::new(),
+            },
+            fragment: Some(FragmentState {
+                shader: shader.clone(),
+                entry_point: fragment.to_string(),
+                targets: vec![ColorTargetState {
+                    format,
+                    blend,
+                }],
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: None,
+        })
+    }
+
+    /// Install a fixed scope mask for the current weapon. No render target
+    /// or extra camera is required. Only the Primary composite uses it.
+    pub fn set_optic_mask(&mut self, mask: &WorldTexture) -> Result<(), RhiError> {
+        self.optic_visible = false;
+        self.optic = None;
+        let device = self.device.as_ref();
+        let scale = optic_scale(mask)
+            .ok_or_else(|| RhiError::Backend("invalid standalone scope aperture".into()))?;
+        let texture = upload_world_texture(device, "optic-mask", mask)?;
+        let shader = device.create_shader(&ShaderDesc {
+            label: "quad-optic".into(),
+            source: shader_source(device, "quad.wgsl", false, &[("optic", "1")])?,
+        })?;
+        let pipeline = Self::make_quad_pipeline(
+            device, &self.quad_layout, &shader, OFFSCREEN_COLOR_FORMAT, "optic-mask",
+            "fs_optic", BlendMode::AlphaBlend,
+        )?;
+        let quad = Self::make_quad(
+            device, &self.quad_layout, &self.sampler, &texture, scale,
+        )?.ok_or_else(|| RhiError::Backend("missing optic quad".into()))?;
+        self.optic = Some((pipeline, quad));
+        Ok(())
+    }
+
+    /// Returns whether an uploaded optic can cover the current view.
+    pub fn show_optic(&mut self, visible: bool) -> bool {
+        self.optic_visible = visible && self.optic.is_some();
+        self.optic_visible
+    }
+
     fn make_quad(
         device: &dyn Device,
         layout: &BindGroupLayout,
@@ -9932,7 +10018,7 @@ impl Renderer {
         // HUD-skinned layers (weapon / body): drawn in the Primary view only,
         // so only its scene uniform is refreshed — and only for slots that
         // have an uploaded instance (an empty layer writes nothing).
-        if view_index == 0 && self.hud_skinned.scene_draw_calls() > 0 {
+        if view_index == 0 && !self.optic_visible && self.hud_skinned.scene_draw_calls() > 0 {
             self.hud_skinned
                 .write_primary_scene_uniform(&*self.device, &view_proj, cam_pos);
         }
@@ -10022,7 +10108,11 @@ impl Renderer {
         if view_index == 0 {
             n = n.saturating_add(self.insert_quads.len() as u32);
             // HUD-skinned layers: one draw call per layer with an instance.
-            n = n.saturating_add(self.hud_skinned.scene_draw_calls());
+            n = n.saturating_add(if self.optic_visible {
+                1 // The fixed reticle replaces the HUD geometry.
+            } else {
+                self.hud_skinned.scene_draw_calls()
+            });
             if self.hdr {
                 // One tone mapping quad per insert quad of the HDR Primary
                 // scene (full screen + secondary view insets).
@@ -10646,7 +10736,7 @@ impl Renderer {
         // only, after the regular skinned objects and before the transparent
         // world materials, through the same `skin_pipeline` / `skinned.wgsl`
         // (group 0 = layer albedo + env, group 1 = instance, group 2 = CSM).
-        if view_index == 0 {
+        if view_index == 0 && !self.optic_visible {
             self.hud_skinned
                 .record_scene(pe, &self.skin_pipeline, shadow_bg);
         }
@@ -10745,7 +10835,7 @@ impl Renderer {
         // The G-buffer pipeline has no CSM group (group 2); the deferred
         // lighting pass shades the written G-buffer with the world's
         // environment, weather and shadows like any other opaque object.
-        if view_index == 0 {
+        if view_index == 0 && !self.optic_visible {
             self.hud_skinned.record_scene(pe, &pipes.skin, None);
         }
     }
@@ -11298,6 +11388,17 @@ impl Renderer {
     /// insets) through the shared tone mapping pipeline; legacy mode copies
     /// the secondary view textures as plain quads over the Primary scene.
     fn record_insert_quads(&self, pe: &mut dyn RenderPassEncoder, format: Format) {
+        self.record_scene_quads(pe, format);
+        if self.optic_visible {
+            if let Some((pipeline, quad)) = &self.optic {
+                pe.set_pipeline(pipeline);
+                pe.set_bind_group(0, &quad.bind_group, &[]);
+                pe.draw(0..6, 0..1);
+            }
+        }
+    }
+
+    fn record_scene_quads(&self, pe: &mut dyn RenderPassEncoder, format: Format) {
         if self.hdr {
             let Some(pipeline) = self.tonemap_pipeline.as_ref() else {
                 log::warn!("composite: HDR tone mapping pipeline missing");
@@ -15801,6 +15902,63 @@ pub(crate) mod tests {
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
     }
 
+
+    fn test_optic_mask() -> WorldTexture {
+        let mut data = Vec::new();
+        for y in 0..128 {
+            for x in 0..128 {
+                let px = (x as f32 - 63.5) / 30.;
+                let py = (y as f32 - 63.5) / 48.;
+                let a = if px * px + py * py < 1. { 0 } else { 255 };
+                data.extend_from_slice(&[255, 0, 0, a]);
+            }
+        }
+        WorldTexture::rgba8(128, 128, data)
+    }
+
+    #[test]
+    fn optic_scale_rejects_an_opaque_or_unbounded_mask() {
+        let mut mask = test_optic_mask();
+        let scale = optic_scale(&mask).unwrap();
+        assert!((scale[0] / scale[1] - 30. / 48.).abs() < 0.01);
+        for alpha in [0, 255] {
+            mask.data.fill(alpha);
+            assert!(optic_scale(&mask).is_none());
+        }
+        mask.data.truncate(3);
+        assert!(optic_scale(&mask).is_none());
+    }
+
+    #[test]
+    fn optic_composite_keeps_a_round_window_and_restores_the_original_frame() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        for (hdr, width, height) in [(true, 224, 96), (false, 128, 96)] {
+            let mut r = Renderer::new_primary(
+                device.clone(),
+                RendererConfig { width, height, surface_format: None, hdr },
+            ).unwrap();
+            assert!(!r.show_optic(true));
+            let original = render_bytes(&mut r, &device, 2);
+            r.set_optic_mask(&test_optic_mask()).unwrap();
+            assert!(r.show_optic(true));
+            let masked = render_bytes(&mut r, &device, 2);
+            let unchanged = |x: u32, y: u32| {
+                let i = ((y * width + x) * 4) as usize;
+                original[i..i+3] == masked[i..i+3]
+            };
+            assert!(unchanged(width / 2, height / 2));
+            // Measure along both axes through the same screen centre.
+            let radius = |x_step, y_step| (0..height / 2)
+                .find(|&d| !unchanged(width / 2 + x_step * d, height / 2 + y_step * d))
+                .expect("lens rim");
+            let (rx, ry) = (radius(1, 0), radius(0, 1));
+            assert!(rx.abs_diff(ry) <= 1 && (37..=40).contains(&rx), "{rx} x {ry}");
+            assert_eq!(r.views().len(), 1);
+            assert!(!r.show_optic(false));
+            assert!(original == render_bytes(&mut r, &device, 2));
+        }
+    }
 
     #[test]
     fn primary_only_gameplay_uses_one_view_in_hdr_and_ldr() {

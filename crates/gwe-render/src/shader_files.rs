@@ -12,6 +12,7 @@
 //! The preprocessor understands only:
 //! * `#include "name.wgsl"` — recursive (cycle + depth checked);
 //! * `#if local_bounce` and `#if gtao` select the optional deferred lighting variants;
+//! * `#if optic` selects the optional fixed scope overlay;
 //! * `#if water_ssr` selects the paired HDR copy and water surface variants;
 //! * `#if hdr` / `#if !hdr` / `#else` / `#endif` — HDR vs legacy variant;
 //! * `{{name}}` template variables (bind group / binding numbers) passed by
@@ -350,6 +351,7 @@ impl ShaderResolver {
             "water_high.wgsl" | "water_depth_copy.wgsl" if vars.contains(&("water_ssr", "1")) => {
                 ("var opaque_hdr:", true)
             }
+            "quad.wgsl" if vars.contains(&("optic", "1")) => ("fn fs_optic(", true),
             "bullet_fx.wgsl" => ("fn dust_cloud(", false),
             _ => return Ok(pp.out),
         };
@@ -504,12 +506,13 @@ impl Preprocessor<'_> {
                         let cond = match rest {
                             "hdr" => self.hdr,
                             "!hdr" => !self.hdr,
+                            "optic" => self.vars.contains(&("optic", "1")),
                             "gtao" => self.vars.contains(&("gtao", "1")),
                             "local_bounce" => self.vars.contains(&("local_bounce", "1")),
                             "water_ssr" => self.vars.contains(&("water_ssr", "1")),
                             other => {
                                 return Err(format!(
-                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr`, `gtao`, `local_bounce` or `water_ssr`)"
+                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr`, `optic`, `gtao`, `local_bounce` or `water_ssr`)"
                                 ))
                             }
                         };

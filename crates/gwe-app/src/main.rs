@@ -3849,6 +3849,15 @@ fn run_headless(
             motion.apply(renderer.views_mut(), sample, 0, fixed_dt, cfg.viewmodel_aim);
         }
         apply_camera_override(renderer.views_mut(), cfg.camera);
+        if let Some(vm) = viewmodel.as_ref() {
+            let optic_visible = vm.prepare_optic(
+                &mut renderer, player.is_some(), false,
+                weapon.as_ref().map(weapon_app::WeaponApp::visual_frame),
+            );
+            if let Some(hud) = ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
+                hud.set_optic_visible(optic_visible);
+            }
+        }
         if let Some(far) = cfg.view_far {
             for v in renderer.views_mut() {
                 v.camera.far = far;
@@ -6683,6 +6692,20 @@ fn run_windowed(
                         }
                         apply_camera_override(st.renderer.views_mut(), st.camera_override);
                     }
+                    if let Some(vm) = st.viewmodel.as_ref() {
+                        let player_view = st.player.is_some()
+                            || st.owner.as_ref().is_some_and(|o| o.look.is_some());
+                        let optic_visible = vm.prepare_optic(
+                            &mut st.renderer,
+                            player_view && st.free_cam.is_none() && !paused && !controls_blocked,
+                            st.input.held(ActionId::Aim),
+                            st.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame)
+                                .or_else(|| st.owner.as_ref().and_then(|o| o.frame.weapon_visual)),
+                        );
+                        if let Some(hud) = st.ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
+                            hud.set_optic_visible(optic_visible);
+                        }
+                    }
                     if let Some(far) = st.runtime.view_far.or(cfg.view_far) {
                         for v in st.renderer.views_mut() {
                             v.camera.far = far;
@@ -8196,6 +8219,9 @@ fn main() {
                 && !["WP_KNIFE", "WP_BINOC"].iter().any(|class| item.class.eq_ignore_ascii_case(class))
             {
                 vm.enable_near_wall_pose(right_has_measures);
+                if cfg.play && !use_demo_views(&cfg) {
+                    vm.configure_optic(&cfg.root, shared.registry(), &item.section);
+                }
             }
         }
     }
