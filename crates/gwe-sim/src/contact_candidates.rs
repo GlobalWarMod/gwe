@@ -67,6 +67,9 @@ pub(super) struct Workers {
     unchanged: Vec<bool>,
     mode: Mode,
     blocks: Vec<Block>,
+    // Previous canonical partition. The endpoints are exclusive.
+    ends: [usize; MAX_RANGES],
+    measured_ranges: usize,
     // Once a world needs longer arrays, reuse that layout even if its active
     // population oscillates across SMALL_MAX. No extra retained small blocks.
     large: bool,
@@ -83,6 +86,7 @@ pub(super) struct Workers {
 #[derive(Default)]
 struct Block {
     timing: dispatch::Sample,
+    work: u64,
     stamps: Vec<u16>,
     allowance: Vec<f32>,
     watch: Vec<(u32, u32)>,
@@ -128,6 +132,8 @@ impl Block {
         // Stamp by local ordinal, not slot. Even at MAX_AGENTS the
         // source slice is shorter than 65536 (at least two ranges).
         debug_assert!(order.len() <= u16::MAX as usize);
+        let mut reused = 0u64;
+        let mut rebuilt = 0u64;
         for (local, &i) in order.iter().enumerate() {
             let stamp = (local + 1) as u16;
             let idx = i as usize;
@@ -145,16 +151,16 @@ impl Block {
                     if fixed && grid.unchanged[j as usize] {
                         match cached.results[at] {
                             PairResult::Clear => {
-                                self.report.candidates += 1;
+                                reused += 1;
                                 continue;
                             }
                             PairResult::Watch => {
-                                self.report.candidates += 1;
+                                reused += 1;
                                 self.watch.push((i, j as u32));
                                 continue;
                             }
                             PairResult::Extra => {
-                                self.report.candidates += 1;
+                                reused += 1;
                                 self.extra.push((i, j as u32));
                                 continue;
                             }
@@ -187,6 +193,7 @@ impl Block {
                 let (z0, z1) = cell_range(old.z.min(new.z) - GRID_REACH, old.z.max(new.z) + GRID_REACH);
                 [x0, x1, z0, z1]
             };
+            rebuilt += 1;
             let before = self.report.candidates;
             for x in x0..=x1 {
                 for z in z0..=z1 {
@@ -245,6 +252,11 @@ impl Block {
                 self.stamps[idx] = stamp;
             }
         }
+        // Estimate the cost of the next search from logical work only.
+        // Rechecking a sweep costs more than reading a cached result. Give
+        // empty rows a cost too, and charge bucket lookup on a cache miss.
+        self.work = order.len() as u64 * 6 + rebuilt * 16 + self.report.candidates * 5 + reused;
+        self.report.candidates += reused;
         true
     }
 }
@@ -257,6 +269,42 @@ fn boundary(n: usize, r: usize, ranges: usize) -> usize {
         return n * r / ranges;
     }
     n * r * (3 * ranges + 2 * r) / (5 * ranges * ranges)
+}
+
+// Interpolate equal-work cuts within the previous blocks. Never split a
+// source row, reorder a pair, or leave a worker without at least one row.
+// The first pass, non-canonical inputs and retries use the original cuts.
+fn partition(
+    blocks: &[Block],
+    previous: &[usize],
+    n: usize,
+    ranges: usize,
+) -> [usize; MAX_RANGES] {
+    let mut ends = [0; MAX_RANGES];
+    if previous.len() != ranges || previous[ranges - 1] != n {
+        for (i, end) in ends[..ranges].iter_mut().enumerate() {
+            *end = boundary(n, i + 1, ranges);
+        }
+        return ends;
+    }
+
+    let blocks = &blocks[..ranges];
+    let total: u64 = blocks.iter().map(|b| b.work).sum();
+    let (mut prev, mut block, mut base, mut cost) = (0, 0, 0, 0);
+    for (i, end) in ends[..ranges - 1].iter_mut().enumerate() {
+        let target = total * (i + 1) as u64 / ranges as u64;
+        while cost + blocks[block].work < target {
+            cost += blocks[block].work;
+            base = previous[block];
+            block += 1;
+        }
+        let len = previous[block] - base;
+        let offset = len as u64 * (target - cost) / blocks[block].work;
+        *end = (base + offset as usize).clamp(prev + 1, n - (ranges - i - 1));
+        prev = *end;
+    }
+    ends[ranges - 1] = n;
+    ends
 }
 
 fn range_count(mode: Mode, n: usize, width: usize) -> usize {
@@ -379,6 +427,10 @@ pub(super) fn parallel_grid(
     } else {
         &mut [][..]
     };
+    let cached = !remaining.is_empty();
+    let previous = if cached { workers.measured_ranges } else { 0 };
+    let ends = partition(&workers.blocks, &workers.ends[..previous], n, ranges);
+    let start_of = |r: usize| if r == 0 { 0 } else { ends[r - 1] };
     let grid = Grid {
         cells: &solver.cells,
         unchanged: &workers.unchanged,
@@ -392,19 +444,21 @@ pub(super) fn parallel_grid(
     };
     let mut slices: [&mut [Row]; MAX_RANGES] = std::array::from_fn(|_| &mut [][..]);
     for (r, slice) in slices[..ranges].iter_mut().enumerate() {
-        let count = boundary(n, r + 1, ranges) - boundary(n, r, ranges);
+        let count = ends[r] - start_of(r);
         (*slice, remaining) = remaining.split_at_mut(count.min(remaining.len()));
     }
     let blocks = &mut workers.blocks[..ranges];
     let timer = dispatch::Dispatch::begin();
     let ok = blocks.par_iter_mut().zip(slices).enumerate().all(|(r, (b, rows))| {
         let start = timer.now();
-        let slice = boundary(n, r, ranges)..boundary(n, r + 1, ranges);
+        let slice = start_of(r)..ends[r];
         let result = b.search(&grid, &order[slice], rows, limit);
         b.timing = timer.end(start);
         result
     });
     drop(search);
+    workers.measured_ranges = if ok && cached { ranges } else { 0 };
+    workers.ends = ends;
     if !ok {
         // Some rows still describe the previous poses after cancellation.
         workers.fixed.clear();
@@ -417,7 +471,7 @@ pub(super) fn parallel_grid(
         );
         gwe_profiler::plot("contacts/input", n as f64);
         let longest = (0..ranges)
-            .map(|r| boundary(n, r + 1, ranges) - boundary(n, r, ranges))
+            .map(|r| ends[r] - start_of(r))
             .max()
             .unwrap_or(0);
         gwe_profiler::plot("contacts/max_range", longest as f64);
@@ -448,7 +502,7 @@ pub(super) fn parallel_grid(
         for (r, b) in blocks.iter().enumerate() {
             // Complete grids guarantee slot == rank. Each pair visits its
             // source and a strictly later neighbour, never an earlier slot.
-            if canonical && boundary(n, r, ranges) >= span.end {
+            if canonical && start_of(r) >= span.end {
                 break;
             }
             for (dst, &x) in allowance.iter_mut().zip(&b.allowance[span.clone()]) {
@@ -494,6 +548,7 @@ pub(super) fn parallel_grid(
 
 impl Workers {
     pub(super) fn clear_rows(&mut self) {
+        self.measured_ranges = 0;
         self.rows.clear();
         self.fixed.clear();
     }
@@ -863,6 +918,31 @@ mod tests {
             if step == 6 {
                 assert!(!actual.workers.unchanged.iter().any(|&v| v));
             }
+        }
+    }
+
+    #[test]
+    fn work_cuts_stay_ordered_across_skew_and_layout_changes() {
+        let n = MAX_AGENTS;
+        let ranges = LARGE_RANGES;
+        let mut blocks: Vec<_> = (0..ranges).map(|_| Block::default()).collect();
+        let initial = partition(&blocks, &[], n, ranges);
+        for heavy in [0, ranges / 2, ranges - 1] {
+            for (i, b) in blocks.iter_mut().enumerate() {
+                b.work = if i == heavy { 1_000_000_000 } else { 6 };
+            }
+            let ends = partition(&blocks, &initial[..ranges], n, ranges);
+            assert_eq!(ends[ranges - 1], n);
+            assert!(ends[0] > 0);
+            assert!(ends[..ranges].windows(2).all(|p| p[0] < p[1]));
+            assert!(ends[0] <= u16::MAX as usize);
+            let start = if heavy == 0 { 0 } else { initial[heavy - 1] };
+            assert!(ends[ranges / 2] > start && ends[ranges / 2] < initial[heavy]);
+            assert_eq!(partition(&blocks, &ends[..ranges - 1], n, ranges), initial);
+            assert_eq!(
+                partition(&blocks, &ends[..ranges], n - 1, ranges),
+                partition(&blocks, &[], n - 1, ranges)
+            );
         }
     }
 
