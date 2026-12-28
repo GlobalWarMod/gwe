@@ -631,6 +631,18 @@ mod tests {
     }
 
     #[test]
+    fn optic_materials_compile_for_hdr_and_ldr() {
+        for file in ["models_scope_glass.wgsl", "models_lense_scope.wgsl"] {
+            for hdr in [false, true] {
+                let src = load_shader(file, hdr, VARS_NONE);
+                assert!(src.contains("textureSample(camera_color,"));
+                assert!(src.contains("textureSample(surface_map,"));
+                naga_validate(file, &src);
+            }
+        }
+    }
+
+    #[test]
     fn gbuffer_shaders_write_the_documented_channels() {
         let world = world_gbuffer_wgsl();
         for needle in [
@@ -663,7 +675,16 @@ mod tests {
             ("skinned_batch", skinned_batch_gbuffer_wgsl()),
         ] {
             assert!(src.contains("struct GbOut"), "{name} GBuffer missing GbOut");
-            assert!(src.contains("o.g2 = vec4<f32>(env.ambient.rgb, 0.0);"), "{name} must write ambient as static light with no specular");
+            if name == "scene" {
+                assert!(src.contains("o.g2 = vec4<f32>(env.ambient.rgb, 0.0);"));
+            } else {
+                let tint = if name == "skinned" { "inst.tint" } else { "in.tint" };
+                assert!(src.contains("var indirect = env.ambient.rgb;"));
+                assert!(src.contains(&format!("if ({tint}.a < 0.0)")));
+                assert!(src.contains(&format!("unpack4x8unorm(u32(-{tint}.a)).rgb")));
+                assert!(src.contains("indirect += floor_light * facing * 0.25;"));
+                assert!(src.contains("o.g2 = vec4<f32>(indirect, 0.0);"));
+            }
             assert!(src.contains("o.g1 = vec4<f32>(safe_normalize(in.normal), 1.0);"), "{name} must write the normal + sun factor 1");
             assert!(!src.contains("shadow_visibility"), "{name} GBuffer must not sample shadows");
         }
@@ -920,8 +941,9 @@ mod tests {
             "let across = clamp(1.0 - abs(in.uv.x), 0.0, 1.0);",
             "} else if (in.misc.x < 1.5) {",
             "return muzzle_flash(in.uv, rgb, in.color.a, in.misc.y);",
-            "if (in.misc.y < 0.5) {",
-            "return dust_cloud(in.uv, rgb, in.color.a);",
+            "fn fs_dust(",
+            "textureLoad(scene_depth,",
+            "cloud.a * fade",
             "let streaks = ember(in.uv,",
             "} else if (in.misc.x < 2.5) {",
             "let core = pow(clamp(1.0 - r * 2.6, 0.0, 1.0), 3.0);",

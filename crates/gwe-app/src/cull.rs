@@ -685,6 +685,10 @@ impl CullContext {
         let mut frame_visible = 0u32;
         let mut frame_batches = 0u32;
         for vi in 0..n {
+            if renderer.has_optic_views() && !renderer.view_active(vi) {
+                self.acc[vi].skipped += 1;
+                continue;
+            }
             // Snapshot what we need from the view (ends the immutable borrow
             // of the renderer before the draw list is handed over).
             let (camera, aspect, due) = {

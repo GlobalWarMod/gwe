@@ -440,6 +440,10 @@ pub(crate) struct CombatCtx {
     listener_blocks: Vec<ListenerBlock>,
     // Empty outside the ordered fire pass and for dense listener sets.
     listener_slots: Vec<u64>,
+    // Hearing also requires a free LOS candidate. Keep this subset
+    // through the volley so only the first eligible shot wins.
+    hearing_slots: Vec<u64>,
+    dense_hearing: bool,
     /// `1` for alive agents of the current tick (scan buffer, reused).
     pub scan_alive: Vec<u8>,
     search: spatial::Search,
@@ -663,6 +667,8 @@ impl CombatCtx {
             pos: vec![Vec3::ZERO; n],
             listener_blocks: Vec::new(),
             listener_slots: Vec::new(),
+            hearing_slots: Vec::new(),
+            dense_hearing: false,
             scan_alive: vec![0u8; n],
             search: spatial::Search::default(),
             alive_counts: [(n + 1) as u32 / 2, (n / 2) as u32],
@@ -756,10 +762,15 @@ impl ListenerScan {
     fn next_candidate<const ALERT: bool>(
         &mut self, combat: &CombatCtx, n: usize, origin: Vec3, r2: f32,
     ) -> Option<usize> {
-        if combat.listener_slots.is_empty() {
-            return self.next::<ALERT>(&combat.pos[..n], &combat.listener_blocks, origin, r2);
+        let slots = if !ALERT && !combat.hearing_slots.is_empty() {
+            &combat.hearing_slots
+        } else {
+            &combat.listener_slots
+        };
+        if slots.is_empty() || (!ALERT && combat.dense_hearing) {
+            return self.next::<ALERT>(&combat.pos[..n], &combat.listener_blocks, slots, origin, r2);
         }
-        while let Some(&word) = combat.listener_slots.get(self.base / 64) {
+        while let Some(&word) = slots.get(self.base / 64) {
             let pending = word & (u64::MAX << (self.base % 64));
             let start = self.base & !63;
             if pending == 0 {
@@ -783,7 +794,7 @@ impl ListenerScan {
 
     #[inline]
     fn next<const ALERT: bool>(
-        &mut self, positions: &[Vec3], blocks: &[ListenerBlock], origin: Vec3, r2: f32,
+        &mut self, positions: &[Vec3], blocks: &[ListenerBlock], slots: &[u64], origin: Vec3, r2: f32,
     ) -> Option<usize> {
         loop {
             if self.mask != 0 {
@@ -803,12 +814,18 @@ impl ListenerScan {
             };
             let rest = &positions[self.base..];
             if let Some(block) = blocks.get(self.base / 8) {
-                self.mask = block.mask::<ALERT>(origin, r2);
+                let eligible = if slots.is_empty() {
+                    255
+                } else {
+                    ((slots[self.base / 64] >> (self.base % 64)) & 255) as u32
+                };
+                self.mask = block.mask::<ALERT>(origin, r2) & eligible;
                 self.base += 8;
             } else {
                 for &p in rest {
                     self.base += 1;
-                    if inside(p) {
+                    let slot = self.base - 1;
+                    if (slots.is_empty() || slots[slot / 64] & (1 << (slot % 64)) != 0) && inside(p) {
                         return Some(self.base - 1);
                     }
                 }
@@ -1377,6 +1394,11 @@ impl WorldSim {
         if let Some(word) = self.combat.listener_slots.get_mut(i / 64) {
             *word |= 1 << (i % 64);
         }
+        // Healing may clear the LOS candidate immediately after losing
+        // the target. Reinsert conservatively and recheck on delivery.
+        if let Some(word) = self.combat.hearing_slots.get_mut(i / 64) {
+            *word |= 1 << (i % 64);
+        }
     }
 
     /// Drops the current target, clears combat facts and optionally replans.
@@ -1516,6 +1538,9 @@ impl WorldSim {
                 && self.combat_hostile(j, shooter)
             {
                 self.agents[j].combat.los_candidate = Some(shooter as u32);
+                if let Some(word) = self.combat.hearing_slots.get_mut(j / 64) {
+                    *word &= !(1 << (j % 64));
+                }
                 // The agent heard this shot: the logic layer's `HeardRecent`
                 // (`on_signal`) rules read the tick from its scheme runtime.
                 if let Some(rt) = self.scheme_rt.get_mut(j) {
@@ -2664,6 +2689,8 @@ impl WorldSim {
             let mut slots = std::mem::take(&mut self.combat.listener_slots);
             const { assert!(CROWD_CHUNK % 64 == 0) };
             slots.resize(n.div_ceil(64), 0);
+            let mut hearing = std::mem::take(&mut self.combat.hearing_slots);
+            hearing.resize(slots.len(), 0);
             let mut chunks = std::mem::take(&mut self.combat.timed_steps);
             chunks.resize_with(n.div_ceil(CROWD_CHUNK), Vec::new);
             let agents = &self.agents;
@@ -2674,16 +2701,22 @@ impl WorldSim {
                 .par_iter_mut()
                 .zip(self.brains.brains_mut()[..n].par_chunks_mut(CROWD_CHUNK))
                 .zip(slots.par_chunks_mut(CROWD_CHUNK / 64))
+                .zip(hearing.par_chunks_mut(CROWD_CHUNK / 64))
                 .enumerate()
-                .for_each(|(chunk, ((out, brains), mask))| {
+                .for_each(|(chunk, (((out, brains), mask), hear))| {
                     mask.fill(0);
+                    hear.fill(0);
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/prepare_fire");
                     let start = chunk * CROWD_CHUNK;
                     out.clear();
                     for (offset, brain) in brains.iter_mut().enumerate() {
                         let i = start + offset;
                         if agents[i].combat.target.is_none() && combat.scan_alive[i] != 0 {
-                            mask[offset / 64] |= 1 << (offset % 64);
+                            let bit = 1 << (offset % 64);
+                            mask[offset / 64] |= bit;
+                            if agents[i].combat.los_candidate.is_none() {
+                                hear[offset / 64] |= bit;
+                            }
                         }
                         let Some(mut step) =
                             Self::prepare_timed_step(agents, brain, combat, now, tick, i)
@@ -2704,7 +2737,10 @@ impl WorldSim {
             if slots.iter().map(|w| w.count_ones() as usize).sum::<usize>() > n / 16 {
                 slots.clear();
             }
+            self.combat.dense_hearing = slots.is_empty()
+                && hearing.iter().map(|w| w.count_ones() as usize).sum::<usize>() > n / 16;
             self.combat.listener_slots = slots;
+            self.combat.hearing_slots = hearing;
             let _apply = gwe_profiler::zone!("combat/apply_prepared");
             self.combat.heal_steps.resize(n, false);
             self.combat.heal_steps.fill(false);
@@ -2763,6 +2799,8 @@ impl WorldSim {
         }
         self.combat.los_budget = self.combat.los_budget.saturating_sub(granted);
         self.combat.listener_slots.clear();
+        self.combat.hearing_slots.clear();
+        self.combat.dense_hearing = false;
         self.combat.fire_reqs = fire_reqs;
     }
 
@@ -3426,12 +3464,35 @@ mod tests {
                 let blocks: Vec<_> = points[..n].chunks_exact(8).map(ListenerBlock::pack).collect();
                 let mut scan = ListenerScan::default();
                 let got: Vec<_> = std::iter::from_fn(|| if alert {
-                    scan.next::<true>(&points[..n], &blocks, origin, r2)
+                    scan.next::<true>(&points[..n], &blocks, &[], origin, r2)
                 } else {
-                    scan.next::<false>(&points[..n], &blocks, origin, r2)
+                    scan.next::<false>(&points[..n], &blocks, &[], origin, r2)
                 }).collect();
                 assert_eq!(got, expected);
             }
+        }
+    }
+
+    #[test]
+    fn hearing_subset_matches_dense_scan_without_hiding_squad_alerts() {
+        let mut c = CombatCtx::new(&SimConfig::default(), 131, 60).unwrap();
+        c.pos[7].x = 60.;
+        c.pos[64].z = 61.;
+        c.pos[130].y = f32::NAN;
+        c.listener_blocks = c.pos.chunks_exact(8).map(ListenerBlock::pack).collect();
+        c.hearing_slots = vec![1 << 7 | 1 << 63, 3, 5];
+        for dense in [false, true] {
+            c.dense_hearing = dense;
+            let mut scan = ListenerScan::default();
+            let heard: Vec<_> = std::iter::from_fn(|| {
+                scan.next_candidate::<false>(&c, c.pos.len(), Vec3::ZERO, 3600.)
+            }).collect();
+            assert_eq!(heard, [7, 63, 65, 128]);
+            let mut scan = ListenerScan::default();
+            let alerts: Vec<_> = std::iter::from_fn(|| {
+                scan.next_candidate::<true>(&c, c.pos.len(), Vec3::ZERO, 3600.)
+            }).collect();
+            assert_eq!(alerts, (0..131).filter(|&i| i != 64).collect::<Vec<_>>());
         }
     }
 
@@ -3464,12 +3525,16 @@ mod tests {
         sim.combat.pos.fill(Vec3::ZERO);
         sim.combat.hear_budget = 2;
         sim.combat.listener_slots = vec![0];
+        sim.combat.hearing_slots = vec![0];
         sim.agents[1].combat.target = Some(0);
         sim.combat_noise(0);
         assert!(sim.agents[1].combat.los_candidate.is_none());
         sim.combat_drop_target(1, true);
+        assert_eq!(sim.combat.hearing_slots, [2]);
         sim.combat_noise(0);
         assert_eq!(sim.agents[1].combat.los_candidate, Some(0));
+        assert_eq!(sim.combat.hearing_slots, [0]);
+        assert_eq!(sim.combat.listener_slots, [2]);
     }
 
     #[test]

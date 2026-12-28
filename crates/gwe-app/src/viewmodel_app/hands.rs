@@ -256,8 +256,20 @@ fn posed_bone(skeleton: &Skeleton, pose: &LocalPose, bone: usize) -> Mat4 {
 
 // Pivot the arm about the grip, then restore the authored wrist orientation.
 // The weapon and every finger keep their attachment even through ADS blending.
-fn lower_right_elbow(skeleton: &Skeleton, pose: &mut LocalPose, camera: Mat4, weight: f32) {
-    let Some(wrist) = skeleton.find_bone("r_hand") else {
+fn lower_elbow(
+    skeleton: &Skeleton,
+    pose: &mut LocalPose,
+    camera: Mat4,
+    weight: f32,
+    left: bool,
+    reload: bool,
+) {
+    let (hand_name, forearm_name, upper_name, side) = if left {
+        ("l_hand", "l_forearm", "l_upperarm", -1.0)
+    } else {
+        ("r_hand", "r_forearm", "r_upperarm", 1.0)
+    };
+    let Some(wrist) = skeleton.find_bone(hand_name) else {
         return;
     };
     let Some(lower) = skeleton.parent(wrist) else {
@@ -266,8 +278,8 @@ fn lower_right_elbow(skeleton: &Skeleton, pose: &mut LocalPose, camera: Mat4, we
     let Some(upper) = skeleton.parent(lower) else {
         return;
     };
-    if skeleton.find_bone("r_forearm") != Some(lower)
-        || skeleton.find_bone("r_upperarm") != Some(upper)
+    if skeleton.find_bone(forearm_name) != Some(lower)
+        || skeleton.find_bone(upper_name) != Some(upper)
     {
         return;
     }
@@ -279,7 +291,7 @@ fn lower_right_elbow(skeleton: &Skeleton, pose: &mut LocalPose, camera: Mat4, we
     };
     let Some(to) = camera
         .inverse()
-        .transform_vector3(Vec3::new(0.52, -0.78, 0.35))
+        .transform_vector3(Vec3::new(side * 0.52, -0.78, 0.35))
         .try_normalize()
     else {
         return;
@@ -295,6 +307,21 @@ fn lower_right_elbow(skeleton: &Skeleton, pose: &mut LocalPose, camera: Mat4, we
     }
     pose.bones[upper] = gwe_anim::Transform::from_mat4(&local);
     let forearm = posed_bone(skeleton, pose, lower);
+    if reload {
+        // A bent elbow can still point the cut end of the sleeve back
+        // into view. Swing the upper arm around the new elbow while
+        // preserving the entire forearm transform and both bone lengths.
+        let upper_world = parent * local;
+        let joint = forearm.w_axis.truncate();
+        let shoulder = upper_world.w_axis.truncate();
+        let back = camera.inverse().transform_vector3(Vec3::new(-side * 0.22, -0.34, 0.9));
+        if let (Some(a), Some(b)) = ((shoulder - joint).try_normalize(), back.try_normalize()) {
+            let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(a, b), weight);
+            let swung = Mat4::from_rotation_translation(turn, joint - turn * joint) * upper_world;
+            pose.bones[upper] = gwe_anim::Transform::from_mat4(&(parent.inverse() * swung));
+            pose.bones[lower] = gwe_anim::Transform::from_mat4(&(swung.inverse() * forearm));
+        }
+    }
     pose.bones[wrist].rotation =
         gwe_anim::Transform::from_mat4(&(forearm.inverse() * hand)).rotation;
 }
@@ -303,6 +330,8 @@ fn lower_right_elbow(skeleton: &Skeleton, pose: &mut LocalPose, camera: Mat4, we
 pub(super) struct HandsGrip {
     model: ViewModelModel,
     item_to_hands: Mat4,
+    idle_to_hands: Mat4,
+    stock_grip: Option<Vec3>,
     item_attach: HudOffset,
     anchor: usize,
     hip: LocalPose,
@@ -382,6 +411,8 @@ impl HandsGrip {
         Ok(Self {
             model,
             item_to_hands,
+            idle_to_hands: item_to_hands,
+            stock_grip: None,
             item_attach: profile.item_attach,
             anchor: bone,
             pose: hip.clone(),
@@ -402,6 +433,60 @@ impl HandsGrip {
             left: None,
             arm_framing: None,
         })
+    }
+
+    // Shell-by-shell clips can animate lead_gun independently of the
+    // gripping hand. Locate the stock neck behind the trigger in the weapon
+    // mesh. Vertex positions have already been reflected for the renderer.
+    pub(super) fn locate_stock(&mut self, weapon: &ViewModelModel) {
+        if self.actions[Action::Insert as usize].is_none() {
+            return;
+        }
+        let Some(trigger) = weapon.skeleton.find_bone("trigger") else { return };
+        let mut sum = Vec3::ZERO;
+        let mut count = 0;
+        for v in &weapon.mesh.vertices {
+            if v.bones[0] as usize == trigger {
+                sum += Vec3::from_array(v.position);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            let center = HUD_ASSET_BASIS.transform_point3(sum / count as f32);
+            self.stock_grip = Some(center + Vec3::new(0.0, 0.01, -0.052));
+        }
+    }
+
+    fn palm(&self) -> Option<Vec3> {
+        let skeleton = &self.model.skeleton;
+        let joint = |name| {
+            let bone = skeleton.find_bone(name)?;
+            Some(posed_bone(skeleton, &self.pose, bone).w_axis.truncate())
+        };
+        // Midpoint across the curled middle finger and thumb.
+        Some((joint("bip01_r_finger22")? + joint("r_finger01")?) * 0.5)
+    }
+
+    fn support_stock(&mut self, frame: ActionFrame) {
+        if !matches!(
+            frame.action,
+            Action::Open | Action::OpenEmpty | Action::Insert | Action::InsertEmpty
+                | Action::Close | Action::CloseEmpty
+        ) {
+            return;
+        }
+        let Some(stock) = self.stock_grip else { return };
+        let skeleton = &self.model.skeleton;
+        let Some(upper) = skeleton.find_bone("r_upperarm") else { return };
+        let Some(parent) = skeleton.parent(upper) else { return };
+        let Some(palm) = self.palm() else { return };
+        let Some(item) = item_attachment(self.item_attach) else { return };
+        let weapon = posed_bone(skeleton, &self.pose, self.anchor) * item;
+        let shift = weapon.transform_point3(stock) - palm;
+        let local = posed_bone(skeleton, &self.pose, parent).inverse().transform_vector3(shift);
+        if local.is_finite() {
+            self.pose.bones[upper].translation += local * frame.weight;
+        }
     }
 
     pub(super) fn configure_left(
@@ -450,7 +535,7 @@ impl HandsGrip {
     pub(super) fn update(
         &mut self,
         renderer: &mut Renderer,
-        weapon_world: Mat4,
+        weapon_world: &mut Mat4,
         weight: f32,
         movement: GripMovement,
         dt: f32,
@@ -460,17 +545,23 @@ impl HandsGrip {
         if !self.uploaded {
             return None;
         }
-        let framing = if (hold_left && self.left.is_some()) || weight > 0.0 {
+        let framing = if (hold_left && self.left.is_some())
+            || weight > 0.0
+            || visual.is_some_and(|v| v.reload.is_some())
+        {
             super::primary_camera(renderer.views())
-                .map(|camera| super::camera_world(&camera).inverse() * weapon_world)
+                .map(|camera| super::camera_world(&camera).inverse() * *weapon_world)
         } else {
             None
         };
         let result = self
             .apply_frame_with_left(weight, movement, dt, visual, hold_left, framing)
             .and_then(|()| {
+                if let Some(delta) = self.reload_motion(self.last_action) {
+                    *weapon_world *= delta;
+                }
                 let instance = SkinnedInstance {
-                    model: weapon_world * hud_asset_transform(self.item_to_hands),
+                    model: *weapon_world * hud_asset_transform(self.item_to_hands),
                     tint: VIEWMODEL_TINT,
                     skin: &self.model.palette,
                 };
@@ -485,6 +576,24 @@ impl HandsGrip {
             return None;
         }
         self.last_action
+    }
+
+    // During a reload, let the authored wrist carry the whole weapon.
+    // The usual inverse attachment would cancel this motion. Sample the
+    // unblended action so gait and ADS cannot leak into the weapon root.
+    fn reload_motion(&self, action: Option<ActionFrame>) -> Option<Mat4> {
+        let frame = action?;
+        if matches!(frame.action, Action::Shot | Action::AimShot) || frame.weight <= 0.0 {
+            return None;
+        }
+        let wrist = posed_bone(&self.model.skeleton, &self.action_pose, self.anchor);
+        let delta = self.idle_to_hands * wrist * item_attachment(self.item_attach)?;
+        let (_, rotation, translation) = delta.to_scale_rotation_translation();
+        let motion = Mat4::from_rotation_translation(
+            Quat::IDENTITY.slerp(rotation.normalize(), frame.weight),
+            translation * frame.weight,
+        );
+        motion.is_finite().then(|| hud_asset_transform(motion))
     }
 
     fn apply_frame_with_left(
@@ -531,7 +640,9 @@ impl HandsGrip {
             std::mem::replace(&mut left.active, active) != active
         });
         let framing = weapon_camera
-            .filter(|_| aim_weight > 0.0 || self.left.as_ref().is_some_and(|left| left.active));
+            .filter(|_| aim_weight > 0.0
+                || visual.is_some_and(|v| v.reload.is_some())
+                || self.left.as_ref().is_some_and(|left| left.active));
         let framing_changed = match (self.arm_framing, framing) {
             (Some(before), Some(after)) => !before.abs_diff_eq(after, 1e-4),
             (before, after) => before != after,
@@ -575,18 +686,23 @@ impl HandsGrip {
                     &mut self.action_pose,
                 );
                 blend(&mut self.pose, &self.action_pose, frame.weight);
+                self.support_stock(frame);
             }
         }
-        if let Some(camera) = framing.filter(|_| aim_weight > 0.0) {
+        if let Some(camera) = framing {
+            let motion = self.reload_motion(action);
             let skeleton = &self.model.skeleton;
             let anchor = posed_bone(skeleton, &self.pose, self.anchor);
             if let Some(offset) = inverse_attachment(anchor, self.item_attach) {
-                lower_right_elbow(
-                    skeleton,
-                    &mut self.pose,
-                    camera * HUD_ASSET_BASIS * offset,
-                    aim_weight,
-                );
+                if let (Some(delta), Some(frame)) = (motion, action) {
+                    let rig = camera * delta * HUD_ASSET_BASIS * offset;
+                    for left in [false, true] {
+                        lower_elbow(skeleton, &mut self.pose, rig, frame.weight, left, true);
+                    }
+                } else if aim_weight > 0.0 {
+                    let rig = camera * HUD_ASSET_BASIS * offset;
+                    lower_elbow(skeleton, &mut self.pose, rig, aim_weight, false, false);
+                }
             }
         }
         if let Some(left) = self.left.as_mut().filter(|left| left.active) {
@@ -1014,6 +1130,85 @@ mod tests {
         assert!(hands.select_action(Some(visual), 0.0).is_none());
         visual.reload = None;
         assert!(hands.select_action(Some(visual), 0.0).is_none());
+    }
+
+    #[test]
+    fn reload_carries_weapon_with_wrist_and_returns_to_idle() {
+        let root = std::path::Path::new("D:/Games/GlobalWarRust");
+        if !root.join("gamedata/meshes").is_dir() {
+            return;
+        }
+        for (section, animation) in [
+            ("wpn_ak74_n", ReloadAnimation::Standard),
+            ("wpn_mp153_bas", ReloadAnimation::Open),
+            ("wpn_mp153_bas", ReloadAnimation::Insert),
+            ("wpn_mp153_m1", ReloadAnimation::Insert),
+        ] {
+            let profile = super::super::HudProfiles::from_configs(
+                root,
+                &super::super::HudProfileRequest {
+                    suit: Some("actor"),
+                    right_item: Some(section),
+                    left_item: None,
+                },
+            )
+            .grip
+            .expect("separate hands");
+            let mut hands = HandsGrip::load(root.to_str().unwrap(), &profile).unwrap();
+            let weapon = ViewModelModel::load(root.to_str().unwrap(), &profile.weapon_visual).unwrap();
+            hands.locate_stock(&weapon);
+            let idle = hud_asset_transform(hands.item_to_hands);
+            let mut moved = false;
+            for tick in [20, 40, 60, 80, 100] {
+                let visual = WeaponVisualFrame {
+                    tick,
+                    fraction: 0.0,
+                    tick_seconds: 1.0 / 60.0,
+                    epoch: 0,
+                    shot_tick: None,
+                    reload: Some(crate::weapon_app::VisualReload {
+                        started: 0,
+                        ends: 120,
+                        empty: true,
+                        animation,
+                    }),
+                };
+                hands.apply_frame(0.0, GripMovement::default(), 0.0, Some(visual)).unwrap();
+                let delta = hands.reload_motion(hands.last_action).expect("reload motion");
+                moved |= !delta.abs_diff_eq(Mat4::IDENTITY, 1e-3);
+                let rig = delta * hud_asset_transform(hands.item_to_hands);
+                assert!(rig.abs_diff_eq(idle, 1e-4), "{section} at {tick}");
+                let original: Vec<_> = (0..hands.model.skeleton.bone_count())
+                    .map(|index| hands.model.global_bone(index))
+                    .collect();
+                hands.apply_frame_with_left(
+                    0.0, GripMovement::default(), 0.0, Some(visual), false, Some(Mat4::IDENTITY),
+                ).unwrap();
+                if animation != ReloadAnimation::Standard {
+                    let palm = hands.item_to_hands.transform_point3(hands.palm().unwrap());
+                    // Both MP-153 variants share the same stock geometry.
+                    let neck = Vec3::new(0.047, -0.086, 0.132);
+                    assert!(palm.distance(neck) < 0.01, "{section} at {tick}: {palm:?}");
+                }
+                for side in ["l", "r"] {
+                    let bone = |name: &str| {
+                        hands.model.skeleton.find_bone(&format!("{side}_{name}")).unwrap()
+                    };
+                    let wrist = bone("hand");
+                    let elbow = bone("forearm");
+                    let shoulder = bone("upperarm");
+                    let at = |i| hands.model.global_bone(i).w_axis;
+                    assert!(hands.model.global_bone(wrist).abs_diff_eq(original[wrist], 1e-4));
+                    let to_camera = rig * HUD_ASSET_BASIS;
+                    assert!((to_camera * (at(elbow) - at(wrist))).y < 0.0);
+                    assert!((to_camera * (at(shoulder) - at(elbow))).z > 0.0);
+                }
+            }
+            assert!(moved, "{section}");
+            hands.apply_frame(0.0, GripMovement::default(), 0.0, None).unwrap();
+            assert!(hands.reload_motion(hands.last_action).is_none());
+            assert!(hud_asset_transform(hands.item_to_hands).abs_diff_eq(idle, 1e-5));
+        }
     }
 
     #[test]

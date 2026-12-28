@@ -455,6 +455,7 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
         .expect("r_backend is a validated engine enum");
     cfg.vsync = b("r_vsync");
     cfg.local_bounce = b("r_local_bounce");
+    cfg.optic_views = b("g_3d_scopes");
     cfg.contact_ao = b("r_contact_ao");
     cfg.gtao = b("r_gtao");
     cfg.contact_shadows = b("r_contact_shadows");
@@ -553,7 +554,9 @@ pub fn sync_first_frame(cfg: &mut Config, startup: CVars, registry: &CVars) {
     }
     let mut effective = registry.clone();
     for name in startup.names() {
-        let already_used = name.starts_with("g_")
+        // Optical targets and the split HUD mesh are created only after
+        // this sync, so a startup console command can still select PiP.
+        let already_used = (name.starts_with("g_") && name != "g_3d_scopes")
             || name.starts_with("ui_")
             || name.starts_with("net_")
             || matches!(
@@ -682,6 +685,8 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
             }
             "--hdr" => set("r_hdr", "1".into()),
             "--no-hdr" => set("r_hdr", "0".into()),
+            "--3d-scopes" => set("g_3d_scopes", "1".into()),
+            "--no-3d-scopes" => set("g_3d_scopes", "0".into()),
             "--local-bounce" => set("r_local_bounce", "1".into()),
             "--no-local-bounce" => set("r_local_bounce", "0".into()),
             "--gtao" => set("r_gtao", "1".into()),
@@ -1018,6 +1023,22 @@ mod tests {
     }
 
     #[test]
+    fn startup_console_can_select_3d_scopes_before_the_renderer_is_created() {
+        for enabled in [true, false] {
+            let shared = new_registry();
+            let mut registry = lock(&shared);
+            registry.set("g_3d_scopes", if enabled { "0" } else { "1" }).unwrap();
+            let startup = registry.clone();
+            registry.set("g_3d_scopes", if enabled { "1" } else { "0" }).unwrap();
+            registry.set("g_play", "1").unwrap();
+            let mut cfg = Config::default();
+            sync_first_frame(&mut cfg, startup, &registry);
+            assert_eq!(cfg.optic_views, enabled);
+            assert!(!cfg.play, "the world has already been initialized");
+        }
+    }
+
+    #[test]
     fn legacy_portal_profiles_and_cli_cannot_change_spatial_culling() {
         for legacy in [0, 1] {
             for spatial in [0, 1] {
@@ -1164,6 +1185,8 @@ mod tests {
             ("--shadows", "r_shadows", "1"),
             ("--hdr", "r_hdr", "1"),
             ("--no-hdr", "r_hdr", "0"),
+            ("--3d-scopes", "g_3d_scopes", "1"),
+            ("--no-3d-scopes", "g_3d_scopes", "0"),
             ("--local-bounce", "r_local_bounce", "1"),
             ("--no-local-bounce", "r_local_bounce", "0"),
             ("--gtao", "r_gtao", "1"),

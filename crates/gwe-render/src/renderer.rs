@@ -55,7 +55,7 @@ use crate::skinned::{
 use crate::ui::{UiDrawCmd, UiFrame, UI_VERTEX_STRIDE};
 use crate::view::{default_views, RenderView, ViewId};
 use crate::bullet_fx::{
-    BulletFx, BulletFxSettings, ImpactFx, ImpactKind, MuzzleFlash, Tracer, BULLET_FX_MAX_QUADS,
+    BulletFx, BulletFxSettings, ImpactFx, MuzzleFlash, Tracer, BULLET_FX_MAX_QUADS,
     BULLET_FX_UNIFORM_BYTES, BULLET_FX_VERTEX_STRIDE,
 };
 use crate::laser_dot::{build_laser_dot_vertices, LaserDot, LASER_DOT_VERTEX_BYTES};
@@ -84,6 +84,21 @@ use crate::world_ranges::{
 #[cfg(feature = "visibility-tests")]
 #[path = "visibility_probe.rs"]
 pub mod visibility_probe;
+
+#[path = "floor_probes.rs"]
+mod floor_probes;
+#[path = "scope_material.rs"]
+mod scope_material;
+use floor_probes::FloorProbes;
+
+fn skin_tint(world: Option<&WorldGpu>, env: &Environment, inst: &SkinnedInstance<'_>) -> [f32; 4] {
+    if let Some(probes) = world.and_then(|w| w.floor_probes.as_ref()) {
+        return probes.tint(inst.model.w_axis.truncate(), inst.tint, env);
+    }
+    let mut tint = inst.tint;
+    tint[3] = tint[3].max(0.0);
+    tint
+}
 
 /// Maximum number of rain streak quads per frame (`dxRainRender.cpp`
 /// `max_desired_items`).
@@ -577,6 +592,63 @@ struct QuadGpu {
     bind_group: BindGroup,
 }
 
+/// Some sights (e.g. ACOG) have transparent padding outside their opaque
+/// housing. Find the enclosed window crossing the optical axis. Keep the
+/// regular bounded-mask path for reticles that split the lens in two.
+fn enclosed_aperture(
+    pixels: &[u8],
+    w: usize,
+    h: usize,
+    sx: usize,
+    sy: usize,
+) -> Option<[usize; 4]> {
+    let (cols, rows) = ((w - sx / 2).div_ceil(sx), (h - sy / 2).div_ceil(sy));
+    // One opaque sentinel on each side simplifies the four-neighbour walk.
+    let stride = cols + 2;
+    let mut clear = vec![false; stride * (rows + 2)];
+    for (j, y) in (sy / 2..h).step_by(sy).enumerate() {
+        for (i, x) in (sx / 2..w).step_by(sx).enumerate() {
+            clear[(j + 1) * stride + i + 1] = pixels[4 * (y * w + x) + 3] < 128;
+        }
+    }
+    let mut stack = Vec::new();
+    let mut best = None;
+    let mut largest = 15;
+    for start in stride..clear.len() - stride {
+        if !std::mem::take(&mut clear[start]) {
+            continue;
+        }
+        let (mut x0, mut x1, mut y0, mut y1) = (cols, 0, rows, 0);
+        let mut count = 0;
+        stack.push(start);
+        while let Some(k) = stack.pop() {
+            let (x, y) = (k % stride - 1, k / stride - 1);
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+            count += 1;
+            for n in [k - 1, k + 1, k - stride, k + stride] {
+                if std::mem::take(&mut clear[n]) {
+                    stack.push(n);
+                }
+            }
+        }
+        if count <= largest || x0 == 0 || y0 == 0 || x1 + 1 == cols || y1 + 1 == rows {
+            continue;
+        }
+        if x0 > cols / 2 || x1 < cols / 2 || y0 > rows / 2 || y1 < rows / 2 {
+            continue;
+        }
+        // Reject lettering, ornaments and narrow transparent outlines.
+        if 2 * count >= (x1 + 1 - x0) * (y1 + 1 - y0) {
+            best = Some([x0 * sx + sx / 2, x1 * sx + sx / 2, y0 * sy + sy / 2, y1 * sy + sy / 2]);
+            largest = count;
+        }
+    }
+    best
+}
+
 /// Standalone scope textures have the same square resolution but different
 /// anamorphic apertures. Measure the transparent window once, independently
 /// of the dark cross and opaque marks inside it. Sample at most 256² texels.
@@ -600,8 +672,11 @@ fn optic_scale(mask: &WorldTexture) -> Option<[f32; 4]> {
             }
         }
     }
-    if count < 16 || xmin == 0 || ymin == 0 || xmax + sx >= w || ymax + sy >= h {
+    if count < 16 {
         return None;
+    }
+    if xmin < sx || ymin < sy || xmax + sx >= w || ymax + sy >= h {
+        [xmin, xmax, ymin, ymax] = enclosed_aperture(pixels, w, h, sx, sy)?;
     }
     let dx = (xmax + sx - xmin) as f32 / w as f32;
     let dy = (ymax + sy - ymin) as f32 / h as f32;
@@ -662,6 +737,7 @@ struct WorldBatchGpu {
 /// GPU side of the world mesh (static level geometry) uploaded via
 /// [`Renderer::set_world`] / [`Renderer::set_world_batches`].
 struct WorldGpu {
+    floor_probes: Option<FloorProbes>,
     vb: Buffer,
     ib: Buffer,
     // Keep the RHI buffer alive so its staged initialization reaches the GPU.
@@ -1250,6 +1326,7 @@ pub struct Renderer {
     contact_ao: bool,
     gtao: bool,
     local_bounce: bool,
+    floor_probes: bool,
     device: Arc<dyn Device>,
     views: Vec<RenderView>,
     primary_size: (u32, u32),
@@ -1353,6 +1430,7 @@ pub struct Renderer {
     // Optional fixed scope. The weapon and hands stay animated for muzzle
     // queries but never occlude the reticle in the magnified Primary view.
     optic: Option<OpticGpu>,
+    scope_materials: Option<scope_material::Materials>,
     optic_visible: bool,
     present_quad: Option<QuadGpu>,
     /// HDR pipeline: scene targets are `Rgba16Float` and tone mapping happens
@@ -1526,6 +1604,7 @@ pub struct Renderer {
     bullet_fx_pipeline: Pipeline,
     /// Straight alpha for impact dust, sharing the bullet vertex layout.
     bullet_dust_pipeline: Pipeline,
+    dust_depth_layout: BindGroupLayout,
     /// Per-view bullet FX vertex buffers / uniforms / bind groups.
     bullet_fx_gpu: BulletFxGpu,
     /// Active laser dot glow (sanitized); `None` (default) = off: nothing is
@@ -1548,6 +1627,7 @@ pub struct Renderer {
     gbuffer: Vec<GbTargetGpu>,
 
     pool: TransientPool,
+    optic_views: Option<[bool; 3]>,
     frame_index: u64,
     // Window telemetry. Set only after submit succeeds, even if present fails.
     submit_stamp: Option<(u64, Instant, Option<u64>)>,
@@ -1885,21 +1965,48 @@ impl Renderer {
         self.local_bounce = enabled;
     }
 
+    /// Build floor probes on the next world upload for deferred skin lighting.
+    pub fn set_floor_probes(&mut self, enabled: bool) {
+        self.floor_probes = enabled;
+    }
+
     /// Creates all shared resources, pipelines, per-view targets and per-view
     /// object uniform buffers.
     pub fn new(device: Arc<dyn Device>, config: RendererConfig) -> Result<Self, RhiError> {
-        Self::new_with_views(device, config, true)
+        Self::new_with_views(device, config, true, false)
     }
 
     /// Creates a gameplay renderer with just the main camera.
     pub fn new_primary(device: Arc<dyn Device>, config: RendererConfig) -> Result<Self, RhiError> {
-        Self::new_with_views(device, config, false)
+        Self::new_with_views(device, config, false, false)
+    }
+
+    /// Gameplay renderer with two initially idle, texture-only optical cameras.
+    pub fn new_optics(device: Arc<dyn Device>, config: RendererConfig) -> Result<Self, RhiError> {
+        Self::new_with_views(device, config, false, true)
+    }
+
+    pub fn has_optic_views(&self) -> bool {
+        self.optic_views.is_some()
+    }
+
+    /// Set before culling. Refresh on activation, and every frame during ADS.
+    pub fn set_optic_views(&mut self, forward: bool, rear: bool) {
+        if let Some(mask) = &mut self.optic_views {
+            *mask = [true, forward, rear];
+            if !rear {
+                if let Some(m) = self.scope_materials.as_mut() {
+                    m.reflection = None;
+                }
+            }
+        }
     }
 
     fn new_with_views(
         device: Arc<dyn Device>,
         config: RendererConfig,
         demo_views: bool,
+        optic_views: bool,
     ) -> Result<Self, RhiError> {
         let _z = gwe_profiler::zone!("render/init");
         crate::shader_cache::reset_stats();
@@ -3355,11 +3462,23 @@ impl Renderer {
         // --- bullet visual FX pipeline (tracers, muzzle flashes, impacts) ---
         // Additive lights and translucent dust share a vertex layout (44 B)
         // and group 0, the single-uniform `fx_layout` (per-view
-        // `BulletFxUniform`: view_proj + reserved params). Depth-tested against
+        // `BulletFxUniform`: view_proj + camera planes). Depth-tested against
         // the scene (occluded by geometry, no depth write), no culling.
-        let bullet_pipeline = |label: &str, blend| device.create_pipeline(&PipelineDesc {
+        let dust_depth_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "dust-depth-layout".to_string(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture2DDepth,
+            }],
+        })?;
+        let bullet_pipeline = |label: &str, blend, dust: bool| device.create_pipeline(&PipelineDesc {
             label: label.to_string(),
-            layout: vec![fx_layout.clone()],
+            layout: if dust {
+                vec![fx_layout.clone(), dust_depth_layout.clone()]
+            } else {
+                vec![fx_layout.clone()]
+            },
             vertex: VertexState {
                 shader: bullet_fx_shader.clone(),
                 entry_point: "vs_main".to_string(),
@@ -3392,7 +3511,7 @@ impl Renderer {
             },
             fragment: Some(FragmentState {
                 shader: bullet_fx_shader.clone(),
-                entry_point: "fs_main".to_string(),
+                entry_point: if dust { "fs_dust" } else { "fs_main" }.to_string(),
                 targets: vec![ColorTargetState {
                     format: scene_color_format,
                     blend,
@@ -3403,14 +3522,14 @@ impl Renderer {
                 cull: CullMode::None,
                 front_face: rhi::FrontFace::Ccw,
             },
-            depth: Some(DepthStencilDesc {
+            depth: (!dust).then_some(DepthStencilDesc {
                 format: DEPTH_FORMAT,
                 depth_write: false,
                 depth_compare: CompareFunction::Less,
             }),
         });
-        let bullet_fx_pipeline = bullet_pipeline("bullet-fx-pipeline", BlendMode::Additive)?;
-        let bullet_dust_pipeline = bullet_pipeline("bullet-dust-pipeline", BlendMode::AlphaBlend)?;
+        let bullet_fx_pipeline = bullet_pipeline("bullet-fx-pipeline", BlendMode::Additive, false)?;
+        let bullet_dust_pipeline = bullet_pipeline("bullet-dust-pipeline", BlendMode::AlphaBlend, true)?;
 
         // World textures tile across level surfaces: repeat addressing, linear
         // filtering with linear mip blending and anisotropic filtering (clamped
@@ -3575,7 +3694,9 @@ impl Renderer {
         let index_count = mesh.indices.len() as u32;
 
         // --- views + targets ------------------------------------------------
-        let views = if demo_views {
+        let views = if optic_views {
+            crate::view::optic_views(primary_size)
+        } else if demo_views {
             default_views(primary_size)
         } else {
             vec![crate::view::primary_view()]
@@ -3590,6 +3711,7 @@ impl Renderer {
                 width: primary_size.0,
                 height: primary_size.1,
                 demo_views,
+                optic_views,
                 hdr,
                 deferred: false,
                 shadow: None,
@@ -4153,8 +4275,8 @@ impl Renderer {
         for (view, target) in views.iter().zip(&view_targets) {
             let rect = match view.id {
                 ViewId::PRIMARY if hdr => [-1.0, 1.0, 2.0, 2.0],
-                ViewId::SCOPE_LENS => px_rect_ndc(sw - 308.0, 28.0, 280.0, 280.0, sw, sh),
-                ViewId::REAR_VIEW => px_rect_ndc(28.0, sh - 172.0, 256.0, 144.0, sw, sh),
+                ViewId::SCOPE_LENS if demo_views => px_rect_ndc(sw - 308.0, 28.0, 280.0, 280.0, sw, sh),
+                ViewId::REAR_VIEW if demo_views => px_rect_ndc(28.0, sh - 172.0, 256.0, 144.0, sw, sh),
                 _ => continue,
             };
             if hdr {
@@ -4353,6 +4475,7 @@ impl Renderer {
             test_scene_shadow_draws: AtomicU32::new(0),
             insert_quads,
             optic: None,
+            scope_materials: None,
             optic_visible: false,
             present_quad,
             hdr,
@@ -4381,6 +4504,7 @@ impl Renderer {
             startup_writes: StartupWrites::default(),
             contact_shadows: false,
             local_bounce: false,
+            floor_probes: false,
             deferred: false,
             gbuffer_pipelines: None,
             gbuffer: Vec::new(),
@@ -4433,11 +4557,13 @@ impl Renderer {
         bullet_fx: BulletFx::new(),
         bullet_fx_pipeline,
         bullet_dust_pipeline,
+        dust_depth_layout,
         bullet_fx_gpu,
         laser_dot: None,
         laser_dot_gpu,
         weather_cycle: None,
         anim_time: 0.0,
+            optic_views: optic_views.then_some([true, false, false]),
             frame_index: 0,
             submit_stamp: None,
             acc,
@@ -4995,6 +5121,11 @@ impl Renderer {
             .collect();
         let resolver = RangeResolver::new(generation, index_count, batch_entries, material_flags);
         self.world = Some(WorldGpu {
+            floor_probes: if self.floor_probes {
+                FloorProbes::build(mesh, textures, batches)
+            } else {
+                None
+            },
             vb,
             ib,
             _rain_cover_grid: rain_cover_grid,
@@ -5709,8 +5840,9 @@ impl Renderer {
             for c in 0..16 {
                 uniform[c * 4..c * 4 + 4].copy_from_slice(&model[c].to_le_bytes());
             }
+            let tint = skin_tint(self.world.as_ref(), &self.environment, inst);
             for c in 0..4 {
-                uniform[64 + c * 4..64 + c * 4 + 4].copy_from_slice(&inst.tint[c].to_le_bytes());
+                uniform[64 + c * 4..64 + c * 4 + 4].copy_from_slice(&tint[c].to_le_bytes());
             }
             self.device
                 .write_buffer(&skinned.instance_uniforms[i], 0, &uniform);
@@ -5794,8 +5926,49 @@ impl Renderer {
         if matches!(layer, HudLayer::Weapon) {
             self.optic_visible = false;
             self.optic = None;
+            self.scope_materials = None;
+            self.set_optic_views(false, false);
         }
         Ok(stats)
+    }
+
+    /// Attaches a rigid sight to the current HUD weapon. The next weapon
+    /// instance supplies its pose and tint. Replacing the weapon drops it.
+    pub fn set_hud_weapon_optic(
+        &mut self,
+        mesh: &SkinnedMesh,
+        texture: &WorldTexture,
+        local: glam::Mat4,
+    ) -> Result<(), RhiError> {
+        let ctx = HudUploadContext {
+            writes: &self.startup_writes,
+            device: &*self.device,
+            scene_layout: &self.scene_layout,
+            skin_layout: &self.skin_layout,
+            skin_alpha_layout: &self.skin_alpha_layout,
+            sampler: &self.world_sampler,
+            env_buffer: &self.env_buffer,
+        };
+        self.hud_skinned.set_weapon_optic(mesh, texture, local, &ctx)
+    }
+
+    /// Bind consecutive index ranges of an optic assembly to their OGF albedos.
+    /// Each entry ends at an exclusive index. None keeps the original albedo.
+    pub fn set_optic_albedos(
+        &mut self,
+        mounted: bool,
+        sections: &[(u32, Option<WorldTexture>)],
+    ) -> Result<(), RhiError> {
+        let ctx = HudUploadContext {
+            writes: &self.startup_writes,
+            device: &*self.device,
+            scene_layout: &self.scene_layout,
+            skin_layout: &self.skin_layout,
+            skin_alpha_layout: &self.skin_alpha_layout,
+            sampler: &self.world_sampler,
+            env_buffer: &self.env_buffer,
+        };
+        self.hud_skinned.set_optic_albedos(mounted, sections, &ctx)
     }
 
     /// Uploads the single instance (world transform, albedo tint and bone
@@ -5815,8 +5988,11 @@ impl Renderer {
         instance: &SkinnedInstance<'_>,
     ) -> Result<(), RhiError> {
         let _z = gwe_profiler::zone!("render/hud_skinned_update");
-        self.hud_skinned
-            .set_instance(layer, instance, &*self.device)
+        self.hud_skinned.set_instance(layer, instance, &*self.device)?;
+        if layer == HudLayer::Weapon && self.scope_materials.is_some() {
+            self.set_lens_pose(Some(instance.model));
+        }
+        Ok(())
     }
 
     /// Stops drawing a HUD layer while keeping its mesh and texture uploaded
@@ -5824,6 +6000,9 @@ impl Renderer {
     /// mesh upload). Zero cost: no draw call, no uniform write.
     pub fn clear_hud_skinned_instance(&mut self, layer: HudLayer) {
         self.hud_skinned.clear_instance(layer);
+        if layer == HudLayer::Weapon {
+            self.set_lens_pose(None);
+        }
     }
 
     /// Drops the mesh, texture, buffers and bind groups of a HUD layer: the
@@ -5834,6 +6013,8 @@ impl Renderer {
         if matches!(layer, HudLayer::Weapon) {
             self.optic_visible = false;
             self.optic = None;
+            self.scope_materials = None;
+            self.set_optic_views(false, false);
         }
     }
 
@@ -5984,6 +6165,10 @@ impl Renderer {
     }
 
     fn view_active_at(&self, index: usize, frame_index: u64) -> bool {
+        if let Some(mask) = self.optic_views {
+            return mask.get(index).copied().unwrap_or(false)
+                && (index != 2 || self.reflection_due(frame_index));
+        }
         self.views.get(index).is_some_and(|v| {
             v.is_due(frame_index)
                 || self.world.as_ref().is_some_and(|w| w.refresh_views[index])
@@ -6230,7 +6415,7 @@ impl Renderer {
             for inst in instances {
                 let model: &[f32; 16] = inst.model.as_ref();
                 inst_stage.extend_from_slice(model);
-                inst_stage.extend_from_slice(&inst.tint);
+                inst_stage.extend_from_slice(&skin_tint(self.world.as_ref(), &self.environment, inst));
                 let skin = inst.skin;
                 let have = skin.len().min(bones);
                 if have > 0 {
@@ -7738,6 +7923,9 @@ impl Renderer {
                 // the default settings this is byte-identical to the legacy
                 // single-layer buffer.
                 for vi in 0..view_count {
+                    if self.optic_views.is_some_and(|mask| !mask[vi]) {
+                        continue;
+                    }
                     let cam = self
                         .views
                         .get(vi)
@@ -7820,6 +8008,10 @@ impl Renderer {
             let mut staging = std::mem::take(&mut self.fx_gpu.staging);
             let view_count = self.views.len().min(self.fx_gpu.vbs.len());
             for vi in 0..view_count {
+                if self.optic_views.is_some_and(|mask| !mask[vi]) {
+                    self.fx_gpu.view_quads[vi] = 0;
+                    continue;
+                }
                 let view = &self.views[vi];
                 let (vw, vh) = view.render_size(self.primary_size);
                 let aspect = vw as f32 / vh.max(1) as f32;
@@ -7928,6 +8120,8 @@ impl Renderer {
             for i in 0..16 {
                 data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
             }
+            data[64..68].copy_from_slice(&view.camera.near.to_le_bytes());
+            data[68..72].copy_from_slice(&view.camera.far.to_le_bytes());
             self.device
                 .write_buffer(&self.bullet_fx_gpu.uniforms[vi], 0, &data);
         }
@@ -9399,6 +9593,11 @@ impl Renderer {
         } else {
             0
         };
+        if let Some(m) = self.scope_materials.as_mut() {
+            if active.contains(&2) {
+                m.reflection = Some((frame_index, self.views[2].camera));
+            }
+        }
         // Reuse the per-frame active list scratch next frame.
         self.scratch_active = active;
         let report = FrameReport {
@@ -9503,6 +9702,10 @@ impl Renderer {
             textures += optic.texture_bytes as f64;
         }
         let mut geometry = 0u64;
+        if let Some(materials) = &self.scope_materials {
+            textures += materials.texture_bytes as f64;
+            geometry += materials.geometry_bytes;
+        }
         for g in self.resident_geometry() {
             geometry += g.geometry_bytes;
             textures += g.texture_bytes as f64;
@@ -10201,7 +10404,7 @@ impl Renderer {
             n = n.saturating_add(if self.optic_visible {
                 1 // The fixed reticle replaces the HUD geometry.
             } else {
-                self.hud_skinned.scene_draw_calls()
+                self.hud_skinned.scene_draw_calls() + self.lens_draws()
             });
             if self.hdr {
                 // One tone mapping quad per insert quad of the HDR Primary
@@ -10420,20 +10623,27 @@ impl Renderer {
         };
         let mut transients: HashMap<u32, TextureResource> = HashMap::new();
         for (order_idx, &pass_idx) in sched.order.iter().enumerate() {
+            let pass = &fg.passes()[pass_idx];
+            let dust_view = match pass.payload {
+                ViewPass::Scene { view_index } | ViewPass::Transparent { view_index }
+                    if self.bullet_fx_gpu.dust_quads[view_index] > 0 => Some(view_index),
+                _ => None,
+            };
             // Acquire transient resources whose lifetime starts here.
             for rid in 0..fg.resource_count() {
                 if let Some((first, _)) = sched.lifetimes[rid] {
                     if first == order_idx {
                         let kind = fg.resource_kind(crate::framegraph::ResourceId(rid as u32));
                         if matches!(kind, ResourceKind::TransientColor { .. } | ResourceKind::TransientDepth { .. }) {
-                            let tex = self.pool.acquire(&*self.device, kind)?;
+                            let tex = self.pool.acquire_for_pass(
+                                &*self.device, kind, dust_view.is_some(),
+                            )?;
                             transients.insert(rid as u32, tex);
                         }
                     }
                 }
             }
 
-            let pass = &fg.passes()[pass_idx];
             let color_view = match &pass.color {
                 Some(att) => Some(self.resolve_view(fg, &transients, att.resource).ok_or_else(
                     || RhiError::Backend(format!("pass '{}': color resource is not available", pass.name)),
@@ -10506,7 +10716,7 @@ impl Renderer {
                         AttachmentLoad::ClearDepth(d) => LoadOpDepth::Clear(d),
                         AttachmentLoad::ClearColor(_) => LoadOpDepth::Load,
                     },
-                    store: to_store(att.store),
+                    store: if dust_view.is_some() { StoreOp::Store } else { to_store(att.store) },
                 });
             }
 
@@ -10583,6 +10793,38 @@ impl Renderer {
                     let _z = gwe_profiler::tracy_zone!("render/pass/ui");
                     begin(&mut |pe| self.record_ui(pe));
                 }
+            }
+
+            // Finish the same logical scene/transparent node before releasing its
+            // attachments. The RHI cannot sample an attached depth texture.
+            if let Some(vi) = dust_view {
+                let depth = depth_view.as_ref().expect("scene and transparent passes require depth");
+                let bg = self.device.create_bind_group(&BindGroupDesc {
+                    label: "dust-depth".to_string(),
+                    layout: self.dust_depth_layout.clone(),
+                    entries: vec![BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(depth.clone()),
+                    }],
+                })?;
+                let dust_desc = RenderPassDesc {
+                    label: "bullet-dust",
+                    colors: vec![ColorAttachment {
+                        view: color_view.as_ref().expect("scene color"),
+                        load: LoadOpColor::Load,
+                        store: StoreOp::Store,
+                    }],
+                    depth: None,
+                };
+                encoder.begin_render_pass(&dust_desc, &mut |inner| {
+                    if let Some(stats) = submitted.last_mut() {
+                        self.record_dust(&mut submission::MeasuredPass {
+                            renderer: self, inner, stats, category: 5,
+                        }, vi, &bg);
+                    } else {
+                        self.record_dust(inner, vi, &bg);
+                    }
+                });
             }
 
             // Release transients whose lifetime ends here.
@@ -10854,6 +11096,7 @@ impl Renderer {
         // Laser dot glow (Primary only): one more additive draw call after
         // the bullet FX, same pipeline / depth test.
         self.record_laser_dot(pe, view_index);
+        self.record_scope_material(pe, view_index);
     }
 
     /// Records the deferred-lite GBuffer pass (`deffer`) of `view_index`:
@@ -11049,6 +11292,7 @@ impl Renderer {
         self.record_weather_fx(pe, view_index);
         self.record_bullet_fx(pe, view_index);
         self.record_laser_dot(pe, view_index);
+        self.record_scope_material(pe, view_index);
     }
 
     /// Records the full-screen linear depth copy pass of the `high` water:
@@ -11190,18 +11434,26 @@ impl Renderer {
             return;
         };
         let split = (quads - self.bullet_fx_gpu.dust_quads[view_index]) * 6;
-        pe.set_bind_group(0, bg, &[]);
-        pe.set_vertex_buffer(0, vb, 0);
-        pe.set_index_buffer(&self.bullet_fx_gpu.ib, IndexFormat::Uint32, 0);
         if split > 0 {
             pe.set_pipeline(&self.bullet_fx_pipeline);
+            pe.set_bind_group(0, bg, &[]);
+            pe.set_vertex_buffer(0, vb, 0);
+            pe.set_index_buffer(&self.bullet_fx_gpu.ib, IndexFormat::Uint32, 0);
             pe.draw_indexed(0..split, 0, 0..1);
         }
-        if split < quads * 6 {
-            pe.set_pipeline(&self.bullet_dust_pipeline);
-            pe.draw_indexed(split..quads * 6, 0, 0..1);
-        }
     }
+
+    fn record_dust(&self, pe: &mut dyn RenderPassEncoder, vi: usize, depth: &BindGroup) {
+        let gpu = &self.bullet_fx_gpu;
+        let end = gpu.view_quads[vi] * 6;
+        pe.set_pipeline(&self.bullet_dust_pipeline);
+        pe.set_bind_group(0, &gpu.bind_groups[vi], &[]);
+        pe.set_bind_group(1, depth, &[]);
+        pe.set_vertex_buffer(0, &gpu.vbs[vi], 0);
+        pe.set_index_buffer(&gpu.ib, IndexFormat::Uint32, 0);
+        pe.draw_indexed(end - gpu.dust_quads[vi] * 6..end, 0, 0..1);
+    }
+
     /// Draws the frame's laser dot glow: one additive indexed draw call of the
     /// single camera-facing quad through `bullet_fx_pipeline` / `bullet_fx.wgsl`
     /// (kind `3`). Primary view only (`view_index == 0`): `ScopeLens` and
@@ -11803,6 +12055,58 @@ pub(crate) mod tests {
                 assert!(off.0 == on.0, "occlusion crossed an 80 cm gap");
             }
             assert!(off.1 == on.1 && off.2 == on.2, "secondary views changed");
+        }
+    }
+
+    #[test]
+    fn floor_probes_light_both_skin_paths_from_offscreen() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        r.set_deferred(true).unwrap();
+        r.views_mut()[0].camera.position = Vec3::new(0.0, 1.0, 2.0);
+        r.set_environment(Environment { sun_intensity: 0.0, ..Environment::default() });
+        let (mut mesh, mut textures, mut batches) = flat_world_quad(-0.4, 0, WorldBlendMode::Opaque);
+        for v in mesh.vertices.chunks_exact_mut(10) {
+            v[0] *= 0.01;
+            v[2] *= 0.01;
+        }
+        textures[1] = solid_texture([255, 0, 0, 255]);
+        batches[0].lightmap = 1;
+        let (mut skin, tex, mut instances) = skinned_test_quad();
+        for v in &mut skin.vertices {
+            v.position = [v.position[0] / 4.0, 1.0 + v.position[2] / 4.0, 0.0];
+            v.normal = [0.0, 0.0, 1.0];
+        }
+        instances[0].model = Mat4::IDENTITY;
+        r.set_skinned_mesh(&skin, &tex).unwrap();
+        for batch in [false, true] {
+            let mut draw = |enabled| {
+                r.set_floor_probes(enabled);
+                r.set_world_batches(&mesh, &textures, &batches).unwrap();
+                if batch {
+                    r.set_skinned_instances(&[]).unwrap();
+                    r.set_skinned_batch(&instances).unwrap();
+                } else {
+                    r.set_skinned_instances(&instances).unwrap();
+                }
+                render_bytes(&mut r, &device, 2)
+            };
+            let off = draw(false);
+            let on = draw(true);
+            assert!(off != on);
+            for (a, b) in off.chunks_exact(4).zip(on.chunks_exact(4)) {
+                assert_eq!(&a[1..], &b[1..]);
+                assert!(b[0] >= a[0]);
+            }
+            assert!(off == draw(false));
         }
     }
 
@@ -15682,7 +15986,7 @@ pub(crate) mod tests {
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
         // Impact sparks variant: visible and visibly different from dust.
         let mut s = d;
-        s.kind = ImpactKind::Sparks;
+        s.kind = crate::bullet_fx::ImpactKind::Sparks;
         assert!(r.push_bullet_impact(s));
         let sparks_img = render_scene_bytes(&mut r, &device, 2);
         let (_, _, _, _, sparks_px, sparks_mean) = changed_bbox(&base, &sparks_img, w);
@@ -15728,6 +16032,37 @@ pub(crate) mod tests {
         r.advance_bullet_fx(0.5);
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
         assert_eq!(r.count_view_draw_calls(0), draws);
+    }
+
+    #[test]
+    fn bullet_fx_dust_softens_against_the_pillar_in_both_paths() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        // Look straight at the pillar face so every sample has the same gap.
+        r.views[0].camera.target.y = 2.2;
+        for deferred in [false, true] {
+            r.set_deferred(deferred).expect("render path");
+            let base = render_scene_bytes(&mut r, &device, 2);
+            let mut delta = |gap: f32| {
+                // Initial dust centre is displaced by 12% of the size.
+                let mut dust = ImpactFx::new(
+                    [0.6 + gap - 0.12, 2.2, 0.0], [1.0, 0.0, 0.0], [4.0, 0.0, 0.0],
+                );
+                dust.size = 1.0;
+                assert!(r.push_bullet_impact(dust));
+                let frame = render_scene_bytes(&mut r, &device, 2);
+                r.clear_bullet_fx();
+                frame.iter().zip(&base).map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>()
+            };
+            let hidden = delta(-0.02);
+            let partial = delta(0.02);
+            let full = delta(0.08);
+            assert_eq!(hidden, 0);
+            assert!(full > 0 && partial * 4 > full && partial * 4 < full * 3,
+                "deferred={deferred}, partial={partial}, full={full}");
+        }
     }
 
     #[test]
@@ -16150,6 +16485,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn optic_scale_separates_the_lens_from_clear_padding_but_rejects_a_broken_rim() {
+        let mut mask = test_optic_mask();
+        let scale = optic_scale(&mask).unwrap();
+        for y in 0..128 {
+            for x in 0..128 {
+                if !(4..124).contains(&x) || !(4..124).contains(&y) {
+                    mask.data[(y * 128 + x) * 4 + 3] = 0;
+                }
+            }
+        }
+        assert_eq!(optic_scale(&mask), Some(scale));
+        for x in 0..65 {
+            mask.data[(64 * 128 + x) * 4 + 3] = 0;
+        }
+        assert_eq!(optic_scale(&mask), None);
+    }
+
+    #[test]
     fn optic_scale_rejects_an_opaque_or_unbounded_mask() {
         let mut mask = test_optic_mask();
         let scale = optic_scale(&mask).unwrap();
@@ -16195,6 +16548,95 @@ pub(crate) mod tests {
             r.clear_hud_skinned(HudLayer::Weapon);
             assert!(!r.show_optic(true));
             assert_eq!(r.tracked_memory_mb().0, base_mb);
+        }
+    }
+
+    #[test]
+    fn optic_materials_only_write_inside_the_visible_mesh_and_switch_with_ads() {
+        use crate::Camera;
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let verts = [
+            [-0.25, -0.25, -1.0, 0.0, 1.0],
+            [0.25, -0.25, -1.0, 1.0, 1.0],
+            [0.25, 0.25, -1.0, 1.0, 0.0],
+            [-0.25, 0.25, -1.0, 0.0, 0.0],
+        ];
+        let indices = [0, 1, 2, 0, 2, 3];
+        let surface = (&verts[..], &indices[..]);
+        let mark = WorldTexture::rgba8(1, 1, vec![255, 0, 0, 255]);
+        for hdr in [false, true] {
+            let mut r = Renderer::new_optics(device.clone(), RendererConfig {
+                width: 128, height: 96, surface_format: None, hdr,
+            }).unwrap();
+            let pos = Vec3::Y * 20.0;
+            r.views_mut()[0].camera = Camera::look_at(pos, pos - Vec3::Z, 90.0);
+            let base = render_bytes(&mut r, &device, 2);
+            let glass = WorldTexture::rgba8(1, 1, vec![0, 255, 0, 255]);
+            r.set_scope_materials(surface, surface, Mat4::IDENTITY, &mark, &glass).unwrap();
+            r.set_lens_pose(Some(Mat4::from_translation(pos)));
+            r.set_optic_views(true, false);
+            let ads = render_bytes(&mut r, &device, 1);
+            let center = 4 * (128 * 48 + 64);
+            assert!(ads[center] > 128 && ads[center + 1] < 16 && ads[center + 2] < 16);
+            r.set_optic_views(false, true);
+            let rear = render_bytes(&mut r, &device, 1);
+            assert_ne!(&ads[center..center + 3], &rear[center..center + 3]);
+            assert!(rear[center + 1] > rear[center], "rear glass must use its own material");
+            for i in 0..(128 * 96) {
+                if !(52..76).contains(&(i % 128)) || !(36..60).contains(&(i / 128)) {
+                    for image in [&ads, &rear] {
+                        assert_eq!(&image[i * 4..i * 4 + 4], &base[i * 4..i * 4 + 4]);
+                    }
+                }
+            }
+            for _ in 0..3 {
+                assert!(!r.view_active(2));
+                assert_eq!(render_bytes(&mut r, &device, 1), rear);
+            }
+            assert!(r.view_active(2));
+            render_bytes(&mut r, &device, 1);
+            assert!(!r.view_active(2));
+            r.views_mut()[2].camera.position.x += 0.2;
+            assert!(r.view_active(2));
+            render_bytes(&mut r, &device, 1);
+            assert!(!r.view_active(2));
+            r.set_optic_views(true, false);
+            r.set_optic_views(false, true);
+            assert!(r.view_active(2));
+            r.clear_hud_skinned_instance(HudLayer::Weapon);
+            assert_eq!(render_bytes(&mut r, &device, 1), base);
+        }
+    }
+
+    #[test]
+    fn optic_views_start_idle_refresh_immediately_and_never_draw_demo_quads() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        for hdr in [false, true] {
+            let mut r = Renderer::new_optics(
+                device.clone(),
+                RendererConfig { width: 128, height: 96, surface_format: None, hdr },
+            ).expect("optical renderer");
+            assert!(r.has_optic_views());
+            assert_eq!(r.views().len(), 3);
+            assert_eq!(r.views()[1].render_size(r.primary_size()), (512, 512));
+            assert_eq!(r.views()[2].render_size(r.primary_size()), (256, 256));
+            assert_eq!(r.tonemap_quads.len(), usize::from(hdr));
+            assert!(r.insert_quads.is_empty());
+            assert!(!r.view_active(1) && !r.view_active(2));
+            for (forward, rear) in [(false, false), (false, true), (true, false),
+                (true, true), (false, false), (true, true)] {
+                r.set_optic_views(forward, rear);
+                let frame = r.frame(None).expect("optical frame");
+                for (i, active) in [true, forward, rear].into_iter().enumerate() {
+                    let stat = frame.views.iter().find(|v| v.id == r.views()[i].id).unwrap();
+                    assert_eq!(stat.rendered, active);
+                }
+            }
+            device.poll(true);
         }
     }
 
@@ -16907,6 +17349,57 @@ pub(crate) mod tests {
         r.clear_hud_skinned(HudLayer::Weapon);
         assert_eq!(even_frame_draws(&mut r), base_draws);
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base_scene);
+    }
+
+    #[test]
+    fn hud_weapon_optic_follows_weapon_visibility_and_lifetime() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let mesh = hud_test_quad(0.35, 0.3);
+        let tex = WorldTexture::rgba8(2, 2, vec![230, 230, 230, 255].repeat(4));
+        let local = Mat4::from_translation(Vec3::Z);
+        let weapon = HudLayer::Weapon;
+        let pose = SkinnedInstance {
+            model: Mat4::from_translation(Vec3::new(5.5, 2.0, -0.5)),
+            tint: [1.0; 4],
+            skin: &[Mat4::IDENTITY],
+        };
+        assert!(r.set_hud_weapon_optic(&mesh, &tex, local).is_err());
+        r.set_hud_skinned_mesh(weapon, &mesh, &tex).unwrap();
+        r.set_hud_skinned_instance(weapon, &pose).unwrap();
+        let single = render_scene_bytes(&mut r, &device, 2);
+        let bytes = r.hud_skinned.geometry_bytes();
+        r.set_hud_weapon_optic(&mesh, &tex, local).unwrap();
+        r.set_hud_skinned_instance(weapon, &pose).unwrap();
+        assert_eq!(r.hud_skinned.geometry_bytes(), 2 * bytes);
+        assert_eq!(r.hud_skinned.scene_draw_calls(), 2);
+        let both = render_scene_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&single, &both) > 100);
+        let red = WorldTexture::rgba8(1, 1, vec![255, 0, 0, 255]);
+        let before = r.hud_skinned.resident();
+        r.set_optic_albedos(true, &[(3, None), (6, Some(red))]).unwrap();
+        assert_eq!(r.hud_skinned.scene_draw_calls(), 3);
+        assert_eq!(r.hud_skinned.geometry_bytes(), 2 * bytes);
+        assert_eq!(r.hud_skinned.resident().texture_bytes, before.texture_bytes + 4);
+        let split = render_scene_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&both, &split) > 20);
+        for bad in [2, 3, 9] {
+            assert!(r.set_optic_albedos(true, &[(bad, None)]).is_err());
+        }
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), split);
+        r.set_optic_albedos(true, &[(6, None)]).unwrap();
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), both);
+        r.clear_hud_skinned_instance(weapon);
+        assert_eq!(r.hud_skinned.scene_draw_calls(), 0);
+        r.set_hud_skinned_instance(weapon, &pose).unwrap();
+        assert_eq!(r.hud_skinned.scene_draw_calls(), 2);
+        r.set_hud_skinned_mesh(weapon, &mesh, &tex).unwrap();
+        assert_eq!(r.hud_skinned.geometry_bytes(), bytes);
+        r.set_hud_weapon_optic(&mesh, &tex, local).unwrap();
+        r.clear_hud_skinned(weapon);
+        assert_eq!(r.hud_skinned.geometry_bytes(), 0);
     }
 
     #[test]

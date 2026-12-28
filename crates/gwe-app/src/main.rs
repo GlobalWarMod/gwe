@@ -136,6 +136,7 @@ struct Config {
     play: bool,
     /// Keep diagnostic inset cameras even in first-person play.
     demo_views: bool,
+    optic_views: bool,
     stress_tape: Option<String>,
     stress_trace: Option<String>,
     stress_platform: bool,
@@ -230,6 +231,7 @@ struct Config {
     contact_ao: bool,
     gtao: bool,
     local_bounce: bool,
+    floor_probes: bool,
     /// Detail objects (X-Ray `level.details`: grass / clutter; `--details
     /// on|off` / `--no-details`): on by default when the level ships the file.
     details: bool,
@@ -406,6 +408,7 @@ struct Config {
     /// per press, `Action::Reload`), bullet FX + `shot` sound; `None` =
     /// disabled (zero cost, default).
     weapon: Option<String>,
+    weapon_scope: Option<String>,
     /// `--weapon-auto <ticks>`: synthetic firing every N weapon ticks (auto
     /// reload when empty; tests/benches; `0` = off, default).
     weapon_auto: u64,
@@ -437,6 +440,7 @@ impl Default for Config {
             npc_gear: Vec::new(),
             play: false,
             demo_views: false,
+            optic_views: false,
             stress_tape: None,
             stress_trace: None,
             stress_platform: false,
@@ -476,6 +480,7 @@ impl Default for Config {
             contact_ao: false,
             gtao: false,
             local_bounce: false,
+            floor_probes: false,
             details: true,
             detail_radius: details::DEFAULT_RADIUS,
             detail_density: gwe_assets_xray::details::DEFAULT_DETAIL_DENSITY,
@@ -541,6 +546,7 @@ impl Default for Config {
             body_mask: body_app::MaskPreset::Lower,
             body_shadow: false,
             weapon: None,
+            weapon_scope: None,
             weapon_auto: 0,
         }
     }
@@ -586,6 +592,7 @@ fn print_help() {
     println!("  --npc-gear BONE=PATH  rigid OGF attachment at the specified joint, repeatable");
     println!("  --npcs N             decorative animated skinned NPCs in front of the player (default 6, 0 = none); no physics/collisions — simulated NPCs are --sim --sim-agents N");
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
+    println!("  --3d-scopes / --no-3d-scopes   render optical cameras for supported weapons in play (default off)");
     println!("  --demo-views         show the diagnostic ScopeLens and RearView insets during play");
     println!("  --stress-cameras 1|3 select total views for --play (one primary or all demo views)");
     println!("  --stress-platform     moving foot support in offline --headless --play --body-rig --npcs 0");
@@ -594,6 +601,7 @@ fn print_help() {
     println!("  --viewmodel <ogf>    HUD weapon viewmodel OGF relative to gamedata/meshes (e.g. dynamics/weapons/wpn_9a91/wpn_9a91.ogf); hands profile auto-attached from [actor] player_hud_section (configs/creatures/actor.ltx) unless --hud-suit/--hud-item* is given; off by default (zero cost)");
     println!("  --viewmodel-aim      force aim mode for the viewmodel (scope bone centred in NDC 0,0; deterministic screenshots)");
     println!("  --weapon <section>   local player weapon from the item registry (e.g. wpn_ak74_n): stats + HUD model from its visual when --viewmodel is absent; Action::Fire single shot, Action::Reload, bullet FX + shot sound; off by default (zero cost)");
+    println!("  --weapon-scope <section>  mount a compatible optical sight on the HUD weapon (--play --weapon)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --laser              laser sight (ЛЦУ) on the HUD viewmodel: ray from the camera through the `dot` bone, additive dot glow at the physics hit; requires --viewmodel (off by default, zero cost)");
     println!("  --laser-color rrggbb dot tint in hex, e.g. ff2010 (default from LaserConfig: ff0000)");
@@ -646,6 +654,7 @@ fn print_help() {
     println!("  --contact-shadows / --no-contact-shadows   sun contact shadows (primary deferred view, default off)");
     println!("  --local-bounce / --no-local-bounce   indirect light on nearby characters (primary deferred view, default off)");
     println!("  --no-deferred        forward scene pass (default)");
+    println!("  --floor-probes / --no-floor-probes   baked floor bounce on characters (deferred, default off)");
     println!("  --details on|off     detail objects (level.details grass / clutter): on = draw when the level has the file (default), off = disabled");
     println!("  --no-details         same as `--details off`");
     println!("  --detail-radius M    detail radius / fade distance in meters, 5..60 (default 30)");
@@ -1094,6 +1103,8 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--combat" => cfg.sim_combat = true,
             "--play" => cfg.play = true,
             "--demo-views" => cfg.demo_views = true,
+            "--3d-scopes" => cfg.optic_views = true,
+            "--no-3d-scopes" => cfg.optic_views = false,
             "--stress-cameras" => {
                 stress_cameras = Some(match next("--stress-cameras")?.as_str() {
                     "1" => false,
@@ -1175,6 +1186,13 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.weapon = Some(
                     viewmodel_app::validate_section_name(&value)
                         .map_err(|e| format!("bad --weapon: {e}"))?,
+                );
+            }
+            "--weapon-scope" => {
+                let value = next("--weapon-scope")?;
+                cfg.weapon_scope = Some(
+                    viewmodel_app::validate_section_name(&value)
+                        .map_err(|e| format!("bad --weapon-scope: {e}"))?,
                 );
             }
             "--weapon-auto" => {
@@ -1360,6 +1378,8 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--no-hdr" => cfg.hdr = false,
             "--local-bounce" => cfg.local_bounce = true,
             "--no-local-bounce" => cfg.local_bounce = false,
+            "--floor-probes" => cfg.floor_probes = true,
+            "--no-floor-probes" => cfg.floor_probes = false,
             "--contact-ao" => cfg.contact_ao = true,
             "--no-contact-ao" => cfg.contact_ao = false,
             "--gtao" => cfg.gtao = true,
@@ -1892,6 +1912,16 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.laser && cfg.viewmodel.is_none() && cfg.hud_item.is_none() && cfg.weapon.is_none() {
         return Err("--laser requires --viewmodel".to_string());
+    }
+    if cfg.weapon_scope.is_some() {
+        if cfg.weapon.is_none() || !cfg.play || cfg.demo_views {
+            return Err("--weapon-scope requires --play --weapon without --demo-views".into());
+        }
+        if let (Some(item), Some(weapon)) = (&cfg.hud_item, &cfg.weapon) {
+            if !item.eq_ignore_ascii_case(weapon) {
+                return Err("--weapon-scope requires matching --hud-item and --weapon".into());
+            }
+        }
     }
     if cfg.weapon_auto > 0 && cfg.weapon.is_none() {
         return Err("--weapon-auto requires --weapon".to_string());
@@ -2461,6 +2491,7 @@ fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
     // Deferred-lite (`--deferred`): allocates the per-view G-buffers and the
     // GBuffer / lighting pipelines once; the default stays the forward pass.
     renderer.set_local_bounce(cfg.local_bounce);
+    renderer.set_floor_probes(cfg.deferred && cfg.floor_probes);
     renderer.set_contact_ao(cfg.contact_ao);
     renderer.set_gtao(cfg.gtao);
     renderer.set_contact_shadows(cfg.contact_shadows);
@@ -2916,14 +2947,16 @@ fn use_demo_views(cfg: &Config) -> bool {
 
 /// Target plan of the current configuration at `width x height` (plan 94 D2).
 fn target_plan_options(cfg: &Config, width: u32, height: u32) -> gwe_render::TargetPlanOptions {
-    resolution_app::plan_options(
+    let mut plan = resolution_app::plan_options(
         width,
         height,
         use_demo_views(cfg),
         cfg.hdr,
         cfg.deferred,
         cfg.shadows.then_some((cfg.shadow_res, cfg.shadow_cascades)),
-    )
+    );
+    plan.optic_views = cfg.optic_views && cfg.play && !plan.demo_views;
+    plan
 }
 
 /// Post-device limit check (plan 94 D2): returns the render size to use.
@@ -2947,6 +2980,8 @@ fn new_game_renderer(
 ) -> Result<Renderer, RhiError> {
     let mut r = if use_demo_views(cfg) {
         Renderer::new(device, renderer)
+    } else if cfg.play && cfg.optic_views {
+        Renderer::new_optics(device, renderer)
     } else {
         Renderer::new_primary(device, renderer)
     }?;
@@ -7871,7 +7906,7 @@ fn main() {
     // the Lua `gwe.input.*` API (controls screen rebinds apply immediately).
     let shared_bindings = controls_app::shared(bindings.clone());
 
-    cpu_pools::startup(cfg.headless, cfg.sim, use_demo_views(&cfg));
+    cpu_pools::startup(cfg.headless, cfg.sim, use_demo_views(&cfg) || (cfg.play && cfg.optic_views));
 
     // Real game data: decoded once on CPU here, uploaded to the GPU when the
     // renderer is created. Strict mode rejects a failed request before
@@ -8598,6 +8633,9 @@ fn main() {
     // Fix the renderer baseline once, after all startup scripts, load and
     // console commands, including runs with no --load or --exec.
     cvars_app::sync_first_frame(&mut cfg, startup_cvars, &cvars_app::lock(&cvars));
+    // Apply the model gate after the last startup CVar synchronization.
+    cfg.optic_views = cfg.optic_views && cfg.play && !use_demo_views(&cfg)
+        && viewmodel.as_mut().is_some_and(|v| v.init_pip());
     if cfg.charged_jump && net_session.is_none() {
         if let Some(pl) = player_state.as_mut() {
             pl.controller.enable_charged_jump();
@@ -8882,7 +8920,7 @@ fn load_display(
             {
                 vm.enable_near_wall_pose(right_has_measures);
                 if cfg.play && !use_demo_views(cfg) {
-                    vm.configure_optic(&cfg.root, shared.registry(), &item.section);
+                    vm.configure_optic(&cfg.root, shared.registry(), &item.section, cfg.weapon_scope.as_deref());
                 }
             }
         }
@@ -9183,6 +9221,13 @@ mod tests {
         assert!(parse(&["--weapon"]).is_err());
         assert!(parse(&["--weapon", ""]).is_err());
         assert!(parse(&["--weapon", "bad section"]).is_err());
+        let scope = ["--play", "--weapon", "wpn_ak74_n", "--weapon-scope", "1p29"];
+        assert_eq!(parse(&scope).unwrap().weapon_scope.as_deref(), Some("1p29"));
+        assert!(parse(&scope[1..]).is_err());
+        assert!(parse(&scope[3..]).is_err());
+        for extra in [&["--demo-views"][..], &["--hud-item", "wpn_mp153"], &["--weapon-scope", "../bad"]] {
+            assert!(parse(&[&scope[..], extra].concat()).is_err());
+        }
         assert!(parse(&["--weapon-auto", "30"]).is_err());
         assert!(parse(&["--weapon", "wpn_ak74_n", "--weapon-auto", "abc"]).is_err());
     }
@@ -10158,6 +10203,9 @@ mod tests {
         let cfg = parse(&[]).expect("defaults");
         assert!(!cfg.deferred, "forward must stay the default pipeline");
         assert!(!parse(&[]).unwrap().local_bounce);
+        assert!(!parse(&[]).unwrap().floor_probes);
+        assert!(parse(&["--floor-probes"]).unwrap().floor_probes);
+        assert!(!parse(&["--floor-probes", "--no-floor-probes"]).unwrap().floor_probes);
         assert!(parse(&["--local-bounce"]).unwrap().local_bounce);
         assert!(!parse(&["--local-bounce", "--no-local-bounce"]).unwrap().local_bounce);
         assert!(!parse(&[]).unwrap().gtao);
@@ -11013,6 +11061,17 @@ mod tests {
         assert!(parse(&["--stress-tape", "x"]).is_err());
         assert!(!use_demo_views(&parse(&["--play", "--stress-cameras", "1"]).unwrap()));
         assert!(use_demo_views(&parse(&["--play", "--stress-cameras", "3"]).unwrap()));
+    }
+
+    #[test]
+    fn optic_views_are_opt_in_and_separate_from_demo_views() {
+        assert!(!parse(&["--play"]).unwrap().optic_views);
+        let cfg = parse(&["--play", "--3d-scopes"]).unwrap();
+        assert!(target_plan_options(&cfg, 640, 480).optic_views);
+        assert!(!use_demo_views(&cfg));
+        let demo = parse(&["--play", "--3d-scopes", "--demo-views"]).unwrap();
+        assert!(!target_plan_options(&demo, 640, 480).optic_views);
+        assert!(!parse(&["--3d-scopes", "--no-3d-scopes"]).unwrap().optic_views);
     }
 
     #[test]

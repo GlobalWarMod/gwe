@@ -352,7 +352,7 @@ impl ShaderResolver {
                 ("var opaque_hdr:", true)
             }
             "quad.wgsl" if vars.contains(&("optic", "1")) => ("fn fs_optic(", true),
-            "bullet_fx.wgsl" => ("fn dust_cloud(", false),
+            "bullet_fx.wgsl" => ("fn fs_dust(", false),
             _ => return Ok(pp.out),
         };
         let explicit = self.explicit_dir.as_deref() == path.parent();

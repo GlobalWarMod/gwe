@@ -90,7 +90,9 @@ pub mod model;
 pub mod offhand;
 pub mod profile;
 mod hands;
+mod eye_relief;
 mod parts;
+mod lens;
 mod optic;
 pub(crate) mod near_wall;
 pub(crate) use hands::GripMovement;
@@ -257,7 +259,7 @@ pub struct ViewModelApp {
     hands: Option<hands::HandsGrip>,
     parts: Option<parts::WeaponParts>,
     near_wall: Option<near_wall::Pose>,
-    optic: Option<optic::FixedOptic>,
+    optic: Option<optic::Optic>,
     /// Rig without the per-frame `item_root` (corrective pose / parent bone).
     rig: ViewModelRig,
     mount: ScopeMount,
@@ -398,7 +400,8 @@ impl ViewModelApp {
             return;
         }
         match hands::HandsGrip::load(root, profile) {
-            Ok(grip) => {
+            Ok(mut grip) => {
+                grip.locate_stock(&self.model);
                 let laser_bone = self.laser.as_ref().map(|laser| laser.config.dot_bone.as_str());
                 self.parts = parts::WeaponParts::load(root, &self.model, profile, laser_bone);
                 self.hands = Some(grip);
@@ -455,10 +458,14 @@ impl ViewModelApp {
         }
         renderer.show_optic(false);
         if let Some(optic) = &self.optic {
-            if let Err(e) = optic.attach(renderer) {
+            if let Err(e) = optic.attach(renderer, &self.model) {
                 log::warn!("optic: {e}, using normal ADS");
                 self.optic = None;
+                self.mount = ScopeMount::new();
+            } else if let Some((_, local)) = optic.sight() {
+                self.mount.addon_item_pos = local;
             }
+            self.mount_rev = self.mount_rev.wrapping_add(1);
         }
         Ok(())
     }
@@ -566,8 +573,9 @@ impl ViewModelApp {
     /// bone is a fallback for diagnostic models without a primary sight.
     fn solve_aim(&mut self, cam: &HudCamera, item_root: Mat4, blend: f32) -> (AimOffset, Mat4) {
         self.rig.item_root = item_root;
+        let sight = self.optic.as_ref().and_then(optic::Optic::sight);
         let slot = match self.laser.as_ref() {
-            Some(laser) if !self.model.has_scope_bone
+            Some(laser) if sight.is_none() && !self.model.has_scope_bone
                 && self.model.bones.get(&laser.config.dot_bone).is_some() => AimSlot::Laser,
             _ => AimSlot::Primary,
         };
@@ -576,15 +584,11 @@ impl ViewModelApp {
             ..AimParams::for_mount(&self.mount).with_slot(slot)
         };
         let key = AimKey::new(self.pose_rev, self.mount_rev, 0, cam, &params);
-        let Self {
-            aim_cache,
-            rig,
-            mount,
-            model,
-            ..
-        } = self;
-        let aim = *aim_cache.get_or_solve(key, || {
-            aim_offset_to_center(cam, rig, mount, &EmptyBones, &model.bones, &params)
+        let bones = sight.map_or(&self.model.bones, |(model, _)| &model.bones);
+        let rig = &self.rig;
+        let mount = &self.mount;
+        let aim = *self.aim_cache.get_or_solve(key, || {
+            aim_offset_to_center(cam, rig, mount, &EmptyBones, bones, &params)
         });
         let applied = if aim.is_solved() {
             applied_item_root(cam, rig, mount, params.rotation_mode, aim.offset)
@@ -686,6 +690,13 @@ impl ViewModelApp {
             // one matrix multiply (the weapon simply follows the camera).
             cam_world * local_root
         };
+        let model = if weight > 0.0 {
+            self.pip_eye().map_or(model, |eye| {
+                eye_relief::align(&cam, (width, height), model, eye, weight)
+            })
+        } else {
+            model
+        };
         let (model, ray) = self.near_wall.as_mut().map_or((model, None), |pose| {
             pose.update(&cam, wall_source, dt, weight, cam_world, model)
         });
@@ -728,11 +739,12 @@ impl ViewModelApp {
         visual: Option<crate::weapon_app::WeaponVisualFrame>,
         hold_left: bool,
     ) {
-        let Some(model) = self.last_applied else { return };
+        let Some(mut model) = self.last_applied else { return };
         let action = self.hands.as_mut().and_then(|hands| {
             let _z = gwe_profiler::zone!("viewmodel/hands");
-            hands.update(renderer, model, self.aim_blend.weight(), movement, dt, visual, hold_left)
+            hands.update(renderer, &mut model, self.aim_blend.weight(), movement, dt, visual, hold_left)
         });
+        let needs_upload = self.parts.is_some() || self.last_applied != Some(model);
         if let Some(parts) = &mut self.parts {
             let _z = gwe_profiler::zone!("viewmodel/parts");
             if let Err(error) = parts.update(&mut self.model, action) {
@@ -740,6 +752,8 @@ impl ViewModelApp {
                 self.parts = None;
                 self.reset_pose();
             }
+        }
+        if needs_upload {
             self.upload_weapon(renderer, model);
         }
     }
