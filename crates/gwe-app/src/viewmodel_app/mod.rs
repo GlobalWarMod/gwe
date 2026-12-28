@@ -257,7 +257,7 @@ pub struct ViewModelApp {
     hands: Option<hands::HandsGrip>,
     parts: Option<parts::WeaponParts>,
     near_wall: Option<near_wall::Pose>,
-    optic: Option<optic::FixedOptic>,
+    optic: Option<optic::Optic>,
     /// Rig without the per-frame `item_root` (corrective pose / parent bone).
     rig: ViewModelRig,
     mount: ScopeMount,
@@ -458,7 +458,11 @@ impl ViewModelApp {
             if let Err(e) = optic.attach(renderer) {
                 log::warn!("optic: {e}, using normal ADS");
                 self.optic = None;
+                self.mount = ScopeMount::new();
+            } else if let Some((_, local)) = optic.sight() {
+                self.mount.addon_item_pos = local;
             }
+            self.mount_rev = self.mount_rev.wrapping_add(1);
         }
         Ok(())
     }
@@ -566,8 +570,9 @@ impl ViewModelApp {
     /// bone is a fallback for diagnostic models without a primary sight.
     fn solve_aim(&mut self, cam: &HudCamera, item_root: Mat4, blend: f32) -> (AimOffset, Mat4) {
         self.rig.item_root = item_root;
+        let sight = self.optic.as_ref().and_then(optic::Optic::sight);
         let slot = match self.laser.as_ref() {
-            Some(laser) if !self.model.has_scope_bone
+            Some(laser) if sight.is_none() && !self.model.has_scope_bone
                 && self.model.bones.get(&laser.config.dot_bone).is_some() => AimSlot::Laser,
             _ => AimSlot::Primary,
         };
@@ -576,15 +581,11 @@ impl ViewModelApp {
             ..AimParams::for_mount(&self.mount).with_slot(slot)
         };
         let key = AimKey::new(self.pose_rev, self.mount_rev, 0, cam, &params);
-        let Self {
-            aim_cache,
-            rig,
-            mount,
-            model,
-            ..
-        } = self;
-        let aim = *aim_cache.get_or_solve(key, || {
-            aim_offset_to_center(cam, rig, mount, &EmptyBones, &model.bones, &params)
+        let bones = sight.map_or(&self.model.bones, |(model, _)| &model.bones);
+        let rig = &self.rig;
+        let mount = &self.mount;
+        let aim = *self.aim_cache.get_or_solve(key, || {
+            aim_offset_to_center(cam, rig, mount, &EmptyBones, bones, &params)
         });
         let applied = if aim.is_solved() {
             applied_item_root(cam, rig, mount, params.rotation_mode, aim.offset)

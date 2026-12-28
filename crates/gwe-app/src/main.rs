@@ -407,6 +407,7 @@ struct Config {
     /// per press, `Action::Reload`), bullet FX + `shot` sound; `None` =
     /// disabled (zero cost, default).
     weapon: Option<String>,
+    weapon_scope: Option<String>,
     /// `--weapon-auto <ticks>`: synthetic firing every N weapon ticks (auto
     /// reload when empty; tests/benches; `0` = off, default).
     weapon_auto: u64,
@@ -543,6 +544,7 @@ impl Default for Config {
             body_mask: body_app::MaskPreset::Lower,
             body_shadow: false,
             weapon: None,
+            weapon_scope: None,
             weapon_auto: 0,
         }
     }
@@ -596,6 +598,7 @@ fn print_help() {
     println!("  --viewmodel <ogf>    HUD weapon viewmodel OGF relative to gamedata/meshes (e.g. dynamics/weapons/wpn_9a91/wpn_9a91.ogf); hands profile auto-attached from [actor] player_hud_section (configs/creatures/actor.ltx) unless --hud-suit/--hud-item* is given; off by default (zero cost)");
     println!("  --viewmodel-aim      force aim mode for the viewmodel (scope bone centred in NDC 0,0; deterministic screenshots)");
     println!("  --weapon <section>   local player weapon from the item registry (e.g. wpn_ak74_n): stats + HUD model from its visual when --viewmodel is absent; Action::Fire single shot, Action::Reload, bullet FX + shot sound; off by default (zero cost)");
+    println!("  --weapon-scope <section>  mount a compatible optical sight on the HUD weapon (--play --weapon)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --laser              laser sight (ЛЦУ) on the HUD viewmodel: ray from the camera through the `dot` bone, additive dot glow at the physics hit; requires --viewmodel (off by default, zero cost)");
     println!("  --laser-color rrggbb dot tint in hex, e.g. ff2010 (default from LaserConfig: ff0000)");
@@ -1176,6 +1179,13 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.weapon = Some(
                     viewmodel_app::validate_section_name(&value)
                         .map_err(|e| format!("bad --weapon: {e}"))?,
+                );
+            }
+            "--weapon-scope" => {
+                let value = next("--weapon-scope")?;
+                cfg.weapon_scope = Some(
+                    viewmodel_app::validate_section_name(&value)
+                        .map_err(|e| format!("bad --weapon-scope: {e}"))?,
                 );
             }
             "--weapon-auto" => {
@@ -1895,6 +1905,16 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.laser && cfg.viewmodel.is_none() && cfg.hud_item.is_none() && cfg.weapon.is_none() {
         return Err("--laser requires --viewmodel".to_string());
+    }
+    if cfg.weapon_scope.is_some() {
+        if cfg.weapon.is_none() || !cfg.play || cfg.demo_views {
+            return Err("--weapon-scope requires --play --weapon without --demo-views".into());
+        }
+        if let (Some(item), Some(weapon)) = (&cfg.hud_item, &cfg.weapon) {
+            if !item.eq_ignore_ascii_case(weapon) {
+                return Err("--weapon-scope requires matching --hud-item and --weapon".into());
+            }
+        }
     }
     if cfg.weapon_auto > 0 && cfg.weapon.is_none() {
         return Err("--weapon-auto requires --weapon".to_string());
@@ -8226,7 +8246,7 @@ fn main() {
             {
                 vm.enable_near_wall_pose(right_has_measures);
                 if cfg.play && !use_demo_views(&cfg) {
-                    vm.configure_optic(&cfg.root, shared.registry(), &item.section);
+                    vm.configure_optic(&cfg.root, shared.registry(), &item.section, cfg.weapon_scope.as_deref());
                 }
             }
         }
@@ -9070,6 +9090,13 @@ mod tests {
         assert!(parse(&["--weapon"]).is_err());
         assert!(parse(&["--weapon", ""]).is_err());
         assert!(parse(&["--weapon", "bad section"]).is_err());
+        let scope = ["--play", "--weapon", "wpn_ak74_n", "--weapon-scope", "1p29"];
+        assert_eq!(parse(&scope).unwrap().weapon_scope.as_deref(), Some("1p29"));
+        assert!(parse(&scope[1..]).is_err());
+        assert!(parse(&scope[3..]).is_err());
+        for extra in [&["--demo-views"][..], &["--hud-item", "wpn_mp153"], &["--weapon-scope", "../bad"]] {
+            assert!(parse(&[&scope[..], extra].concat()).is_err());
+        }
         assert!(parse(&["--weapon-auto", "30"]).is_err());
         assert!(parse(&["--weapon", "wpn_ak74_n", "--weapon-auto", "abc"]).is_err());
     }

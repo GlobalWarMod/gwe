@@ -590,6 +590,63 @@ struct QuadGpu {
     bind_group: BindGroup,
 }
 
+/// Some sights (e.g. ACOG) have transparent padding outside their opaque
+/// housing. Find the enclosed window crossing the optical axis. Keep the
+/// regular bounded-mask path for reticles that split the lens in two.
+fn enclosed_aperture(
+    pixels: &[u8],
+    w: usize,
+    h: usize,
+    sx: usize,
+    sy: usize,
+) -> Option<[usize; 4]> {
+    let (cols, rows) = ((w - sx / 2).div_ceil(sx), (h - sy / 2).div_ceil(sy));
+    // One opaque sentinel on each side simplifies the four-neighbour walk.
+    let stride = cols + 2;
+    let mut clear = vec![false; stride * (rows + 2)];
+    for (j, y) in (sy / 2..h).step_by(sy).enumerate() {
+        for (i, x) in (sx / 2..w).step_by(sx).enumerate() {
+            clear[(j + 1) * stride + i + 1] = pixels[4 * (y * w + x) + 3] < 128;
+        }
+    }
+    let mut stack = Vec::new();
+    let mut best = None;
+    let mut largest = 15;
+    for start in stride..clear.len() - stride {
+        if !std::mem::take(&mut clear[start]) {
+            continue;
+        }
+        let (mut x0, mut x1, mut y0, mut y1) = (cols, 0, rows, 0);
+        let mut count = 0;
+        stack.push(start);
+        while let Some(k) = stack.pop() {
+            let (x, y) = (k % stride - 1, k / stride - 1);
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+            count += 1;
+            for n in [k - 1, k + 1, k - stride, k + stride] {
+                if std::mem::take(&mut clear[n]) {
+                    stack.push(n);
+                }
+            }
+        }
+        if count <= largest || x0 == 0 || y0 == 0 || x1 + 1 == cols || y1 + 1 == rows {
+            continue;
+        }
+        if x0 > cols / 2 || x1 < cols / 2 || y0 > rows / 2 || y1 < rows / 2 {
+            continue;
+        }
+        // Reject lettering, ornaments and narrow transparent outlines.
+        if 2 * count >= (x1 + 1 - x0) * (y1 + 1 - y0) {
+            best = Some([x0 * sx + sx / 2, x1 * sx + sx / 2, y0 * sy + sy / 2, y1 * sy + sy / 2]);
+            largest = count;
+        }
+    }
+    best
+}
+
 /// Standalone scope textures have the same square resolution but different
 /// anamorphic apertures. Measure the transparent window once, independently
 /// of the dark cross and opaque marks inside it. Sample at most 256² texels.
@@ -613,8 +670,11 @@ fn optic_scale(mask: &WorldTexture) -> Option<[f32; 4]> {
             }
         }
     }
-    if count < 16 || xmin == 0 || ymin == 0 || xmax + sx >= w || ymax + sy >= h {
+    if count < 16 {
         return None;
+    }
+    if xmin < sx || ymin < sy || xmax + sx >= w || ymax + sy >= h {
+        [xmin, xmax, ymin, ymax] = enclosed_aperture(pixels, w, h, sx, sy)?;
     }
     let dx = (xmax + sx - xmin) as f32 / w as f32;
     let dy = (ymax + sy - ymin) as f32 / h as f32;
@@ -16139,6 +16199,24 @@ pub(crate) mod tests {
             }
         }
         WorldTexture::rgba8(128, 128, data)
+    }
+
+    #[test]
+    fn optic_scale_separates_the_lens_from_clear_padding_but_rejects_a_broken_rim() {
+        let mut mask = test_optic_mask();
+        let scale = optic_scale(&mask).unwrap();
+        for y in 0..128 {
+            for x in 0..128 {
+                if !(4..124).contains(&x) || !(4..124).contains(&y) {
+                    mask.data[(y * 128 + x) * 4 + 3] = 0;
+                }
+            }
+        }
+        assert_eq!(optic_scale(&mask), Some(scale));
+        for x in 0..65 {
+            mask.data[(64 * 128 + x) * 4 + 3] = 0;
+        }
+        assert_eq!(optic_scale(&mask), None);
     }
 
     #[test]
