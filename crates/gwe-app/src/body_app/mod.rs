@@ -92,6 +92,9 @@ pub struct BodyInput {
     pub speed: f32,
     /// Interpolated locomotion progress in cycles from the movement owner.
     pub gait_cycles: f64,
+    // Progress across the last confirmed tick, independent of render alpha.
+    // A moving deck can carry the capsule without generating a single step.
+    pub(crate) advancing: bool,
     /// `true` while the player stands on walkable ground.
     pub grounded: bool,
     /// Crouch key held (`ActionId::Crouch`).
@@ -111,6 +114,7 @@ impl BodyInput {
             yaw: p.yaw,
             speed: p.horizontal_velocity.length(),
             gait_cycles: pl.controller.gait_cycles_at(pl.alpha()),
+            advancing: pl.controller.gait_cycles_at(1.0) > pl.controller.gait_cycles_at(0.0),
             grounded: p.grounded,
             support: [None; 2],
             crouch,
@@ -345,6 +349,10 @@ impl BodyApp {
     #[allow(dead_code)]
     pub fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
+        if !visible {
+            self.feet.reset();
+            self.probes = ProbeCache::default();
+        }
     }
 
     /// `true` while the body rig is drawn.
@@ -356,7 +364,7 @@ impl BodyApp {
     /// Hides the body and clears its instance right away.
     #[allow(dead_code)]
     pub fn hide(&mut self, renderer: &mut Renderer) {
-        self.visible = false;
+        self.set_visible(false);
         renderer.clear_hud_skinned_instance(HudLayer::Body);
         self.uploaded_model = None;
     }
@@ -422,8 +430,17 @@ impl BodyApp {
         dt: f32,
         physics: Option<&dyn gwe_physics::PhysicsWorld>,
     ) -> bool {
+        if !dt.is_finite() || dt <= 0.0 {
+            // Keep the displayed palette frozen, but never carry a platform
+            // reference through a pause or a world replacement.
+            self.probes = ProbeCache::default();
+            self.feet.pause();
+            return false;
+        }
         let gait_input = GaitInput {
-            speed: input.speed,
+            // Let the stride ease out as soon as the motor stops advancing.
+            // Keep the measured velocity intact for other presentation layers.
+            speed: if input.advancing || !input.grounded { input.speed } else { 0.0 },
             grounded: input.grounded,
             crouch: input.crouch,
         };
@@ -433,7 +450,7 @@ impl BodyApp {
             log::info!(
                 "body rig: gait -> {} (speed {:.2} m/s, grounded {}, crouch {})",
                 self.gait.state().name(),
-                input.speed,
+                gait_input.speed,
                 input.grounded,
                 input.crouch
             );
@@ -449,11 +466,13 @@ impl BodyApp {
         self.feet.apply(&self.gait, &mut self.model, &mut self.pose);
         match self.model.apply_pose(&self.pose) {
             Ok(()) => {
+                self.feet.measure_slip(&self.model);
                 self.pose_rev = self.pose_rev.wrapping_add(1);
                 self.pose_updates += 1;
                 true
             }
             Err(e) => {
+                self.feet.reset();
                 if !self.upload_error_logged {
                     self.upload_error_logged = true;
                     log::warn!("body rig: pose update failed: {e}");
@@ -480,7 +499,9 @@ impl BodyApp {
         physics: Option<&dyn gwe_physics::PhysicsWorld>,
     ) {
         let _z = gwe_profiler::zone!("body/update");
-        let Some(input) = input.filter(|_| self.visible) else {
+        let Some(input) = input.filter(|p| {
+            self.visible && p.feet.is_finite() && p.yaw.is_finite() && p.gait_cycles.is_finite()
+        }) else {
             self.feet.reset();
             self.probes = ProbeCache::default();
             if self.uploaded_model.is_some() {

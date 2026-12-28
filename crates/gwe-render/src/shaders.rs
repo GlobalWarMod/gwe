@@ -574,6 +574,21 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_lighting_excludes_the_local_gather() {
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.push(("local_bounce", "1"));
+        for hdr in [false, true] {
+            let normal = lighting_wgsl(hdr);
+            assert!(normal.contains("fn fs_main("));
+            assert!(!normal.contains("bounce"));
+            let bounce = load_shader("lighting.wgsl", hdr, &vars);
+            assert!(bounce.contains("fn fs_bounce("));
+            assert!(bounce.contains("fn local_bounce("));
+            naga_validate("lighting_bounce", &bounce);
+        }
+    }
+
+    #[test]
     fn deferred_shaders_are_valid_wgsl() {
         let cases: [(&str, String); 8] = [
             ("world_gbuffer", world_gbuffer_wgsl()),

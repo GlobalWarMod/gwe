@@ -95,6 +95,7 @@ const TRACKED_CVARS: &[&str] = &[
     // Deferred / water / app state / details / profiler
     "r_contact_ao",
     "r_contact_shadows",
+    "r_local_bounce",
     "r_deferred",
     "r_water",
     "r_water_mode",
@@ -186,7 +187,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         "r_exposure" | "r_tonemap" => ChangeKind::Tonemap,
         "r_shadows" | "r_shadow_res" | "r_shadow_cascades" | "r_shadow_distance"
         | "r_shadow_pcf" => ChangeKind::Shadows,
-        "r_contact_shadows" | "r_contact_ao" | "r_deferred" => ChangeKind::Deferred,
+        "r_contact_shadows" | "r_contact_ao" | "r_local_bounce" | "r_deferred" => ChangeKind::Deferred,
         "r_sky" | "r_rain" | "r_weather" | "r_weather_hour" | "r_clouds" | "r_clouds_mode"
         | "r_cloud_density" | "r_cloud_opacity" | "r_cloud_shadow"
         | "r_cloud_shadow_strength" | "r_cloud_speed" | "r_cloud_scale"
@@ -236,6 +237,7 @@ struct CvarValues {
     deferred: bool,
     contact_shadows: bool,
     contact_ao: bool,
+    local_bounce: bool,
     water: bool,
     water_mode: WaterMode,
     details: details::DetailsOptions,
@@ -277,6 +279,7 @@ impl CvarValues {
             shadow_pcf: reg.get_i32("r_shadow_pcf").unwrap_or(1).clamp(0, 2) as u32,
             contact_ao: b("r_contact_ao", false),
             contact_shadows: b("r_contact_shadows", false),
+            local_bounce: b("r_local_bounce", false),
             deferred: b("r_deferred", false),
             water: b("r_water", true),
             water_mode: cvars_app::water_mode_from_cvar(
@@ -603,6 +606,7 @@ impl RuntimeCvars {
         if deferred {
             renderer.set_contact_shadows(values.contact_shadows);
             renderer.set_contact_ao(values.contact_ao);
+            renderer.set_local_bounce(values.local_bounce);
             let deferred_on = values.deferred;
             let changed_deferred = renderer.deferred() != deferred_on;
             if changed_deferred {
@@ -653,6 +657,7 @@ mod tests {
         assert_eq!(classify_change("r_shadows"), ChangeKind::Shadows);
         assert_eq!(classify_change("r_shadow_pcf"), ChangeKind::Shadows);
         assert_eq!(classify_change("r_deferred"), ChangeKind::Deferred);
+        assert_eq!(classify_change("r_local_bounce"), ChangeKind::Deferred);
         assert_eq!(classify_change("r_cloud_density"), ChangeKind::Weather);
         assert_eq!(classify_change("r_weather"), ChangeKind::Weather);
         assert_eq!(classify_change("r_weather_fx"), ChangeKind::Weather);
@@ -672,6 +677,17 @@ mod tests {
         assert_eq!(classify_change("r_backend"), ChangeKind::Restart);
         assert_eq!(classify_change("net_port"), ChangeKind::Ignored);
         assert_eq!(classify_change("in_sensitivity"), ChangeKind::Restart);
+    }
+
+    #[test]
+    fn local_bounce_is_opt_in_and_independent_of_contact_effects() {
+        let registry = cvars_app::new_registry();
+        let mut reg = cvars_app::lock(&registry);
+        assert!(!CvarValues::read(&reg).local_bounce);
+        reg.set("r_local_bounce", "1").unwrap();
+        let values = CvarValues::read(&reg);
+        assert!(values.local_bounce);
+        assert!(!values.contact_shadows && !values.contact_ao && !values.deferred);
     }
 
     #[test]

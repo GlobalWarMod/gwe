@@ -1008,6 +1008,8 @@ struct GbPipelines {
     skin_batch: Pipeline,
     /// Full-screen lighting pass (G-buffer + depth + CSM -> HDR colour).
     lighting: Pipeline,
+    /// Optional for older loose shaders that only export fs_main.
+    lighting_bounce: Option<Pipeline>,
 }
 
 /// Per-view G-buffer targets + the lighting pass group 0 resources. Allocated
@@ -1136,6 +1138,7 @@ impl Default for RendererConfig {
 pub struct Renderer {
     contact_shadows: bool,
     contact_ao: bool,
+    local_bounce: bool,
     device: Arc<dyn Device>,
     views: Vec<RenderView>,
     primary_size: (u32, u32),
@@ -1706,6 +1709,12 @@ impl Renderer {
     /// Enable short-range occlusion only for primary deferred lighting.
     pub fn set_contact_ao(&mut self, enabled: bool) {
         self.contact_ao = enabled;
+    }
+
+    /// Gather a short-range diffuse bounce from visible world surfaces onto
+    /// skinned models in the primary deferred view. Off by default.
+    pub fn set_local_bounce(&mut self, enabled: bool) {
+        self.local_bounce = enabled;
     }
 
     /// Creates all shared resources, pipelines, per-view targets and per-view
@@ -4215,6 +4224,7 @@ impl Renderer {
             sky: SkySettings::default(),
             contact_ao: false,
             contact_shadows: false,
+            local_bounce: false,
             deferred: false,
             gbuffer_pipelines: None,
             gbuffer: Vec::new(),
@@ -7912,17 +7922,17 @@ impl Renderer {
                 depth_compare: CompareFunction::Less,
             }),
         })?;
-        let lighting = device.create_pipeline(&PipelineDesc {
-            label: "lighting-pipeline".to_string(),
+        let build_light = |shader: &Shader, label: &str, fragment: &str| device.create_pipeline(&PipelineDesc {
+            label: label.to_string(),
             layout: vec![light_layout.clone(), self.shadow_sample_layout.clone()],
             vertex: VertexState {
-                shader: lighting_shader.clone(),
+                shader: shader.clone(),
                 entry_point: "vs_main".to_string(),
                 buffers: Vec::new(),
             },
             fragment: Some(FragmentState {
-                shader: lighting_shader.clone(),
-                entry_point: "fs_main".to_string(),
+                shader: shader.clone(),
+                entry_point: fragment.to_string(),
                 targets: vec![ColorTargetState {
                     format: scene_color_format,
                     blend: BlendMode::Replace,
@@ -7934,7 +7944,28 @@ impl Renderer {
                 front_face: rhi::FrontFace::Ccw,
             },
             depth: None,
-        })?;
+        });
+        let lighting = build_light(&lighting_shader, "lighting-pipeline", "fs_main")?;
+        // Drivers can retain register pressure from a second entry point
+        // in the same module. Compile the gather only in the opt-in variant.
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.push(("local_bounce", "1"));
+        let source = shader_source(device.as_ref(), "lighting.wgsl", self.hdr, &vars)?;
+        let has_bounce = match &source {
+            rhi::ShaderSource::Wgsl(src) => src.contains("fn fs_bounce("),
+            rhi::ShaderSource::SpirV { entry_points, .. } => entry_points.iter().any(|ep| {
+                ep.stage == rhi::ShaderStage::Fragment && ep.name == "fs_bounce"
+            }),
+        };
+        let lighting_bounce = if has_bounce {
+            let shader = device.create_shader(&ShaderDesc {
+                label: "lighting-bounce.wgsl".to_string(),
+                source,
+            })?;
+            Some(build_light(&shader, "lighting-bounce", "fs_bounce")?)
+        } else {
+            None
+        };
         // --- per-view G-buffer targets + lighting group 0 --------------------
         // Plan 94 D2: the G-buffer targets are validated against the real
         // device limits (size, checked products, copy budget) before any of
@@ -8056,6 +8087,7 @@ impl Renderer {
             skin: skin_pipeline,
             skin_batch: skin_batch_pipeline,
             lighting,
+            lighting_bounce,
         });
         self.gbuffer = gbuffer;
         // `high` water: the generation (deferred flag / G-buffer depth source)
@@ -10460,6 +10492,21 @@ impl Renderer {
         }
     }
 
+    // Keep the exact default shader for static views, even when enabled.
+    // Instance lists and visible batch ranges are already available here.
+    fn local_bounce_active(&self, view_index: usize) -> bool {
+        if view_index != PRIMARY_VIEW_INDEX || !self.local_bounce {
+            return false;
+        }
+        let batched = self.skinned.as_ref().is_some_and(|s| s.batch_instances_count > 0);
+        self.test_scene_active()
+            || self.hud_skinned.scene_draw_calls() > 0
+            || self.skinned.iter().chain(&self.skin_parts).any(|s| {
+                !s.instance_bind_groups.is_empty()
+                    || (batched && !s.geometry.draws(view_index, 0).is_empty())
+            })
+    }
+
     /// Records the deferred-lite full-screen lighting pass (`accum`): one
     /// triangle over the whole view, reading the G-buffer + depth (group 0)
     /// and the per-view shadow maps (group 1).
@@ -10470,7 +10517,12 @@ impl Renderer {
         let Some(gb) = self.gbuffer.get(view_index) else {
             return;
         };
-        pe.set_pipeline(&pipes.lighting);
+        let pipeline = if self.local_bounce_active(view_index) {
+            pipes.lighting_bounce.as_ref().unwrap_or(&pipes.lighting)
+        } else {
+            &pipes.lighting
+        };
+        pe.set_pipeline(pipeline);
         pe.set_bind_group(0, &gb.light_bind_group, &[]);
         if let Some(sbg) = self.shadow_gpu.sample_bind_groups.get(view_index) {
             pe.set_bind_group(1, sbg, &[]);
@@ -11122,6 +11174,114 @@ pub(crate) mod tests {
         let unlit = render_bytes(&mut r, &device, 4);
         r.set_contact_shadows(false);
         assert_eq!(render_bytes(&mut r, &device, 4), unlit);
+    }
+
+    #[test]
+    fn local_bounce_is_bounded_reversible_and_blocked_by_geometry() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        r.views_mut()[0].camera.position = Vec3::new(0.0, 1.0, 2.0);
+        r.set_environment(Environment {
+            sun_intensity: 0.0,
+            ..Environment::default()
+        });
+
+        // A white skinned panel on the left faces a red, lightmapped
+        // world panel on the right. Their planes meet at x = z = 0.
+        let (mut mesh, mut textures, mut batches) = test_world();
+        textures.push(solid_texture([255; 4]));
+        batches[0].gloss = 1.0; // Lowest nonzero G0 alpha after quantization.
+        batches[0].lightmap = 2;
+        batches[0].hemi = 2;
+        for (i, v) in mesh.vertices.chunks_exact_mut(10).enumerate() {
+            if i < 4 {
+                v[0] = (v[0] + 3.0) * 0.4;
+                v[2] = v[0];
+                v[5] = -1.0;
+            } else {
+                // Optional narrow foreground barrier across the corner.
+                v[0] = (v[0] - 2.0) * 0.05;
+                v[2] = 0.8;
+            }
+        }
+        let (mut skin, tex, mut instances) = skinned_test_quad();
+        for v in &mut skin.vertices {
+            let x = if v.position[0] < 0.0 { -0.8 } else { 0.0 };
+            let y = if v.position[2] < 0.0 { 0.0 } else { 2.0 };
+            v.position = [x, y, -x];
+            v.normal = [1.0, 0.0, 1.0];
+        }
+        instances[0].model = Mat4::IDENTITY;
+        r.set_skinned_mesh(&skin, &tex).unwrap();
+        r.set_skinned_instances(&instances).unwrap();
+        r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
+        let forward = render_bytes(&mut r, &device, 2);
+        r.set_local_bounce(true);
+        assert!(render_bytes(&mut r, &device, 2) == forward);
+        r.set_local_bounce(false);
+        r.set_deferred(true).unwrap();
+        let bytes = r.gbuffer_bytes();
+        for batch in [false, true] {
+            if batch {
+                r.set_skinned_instances(&[]).unwrap();
+                r.set_skinned_batch(&instances).unwrap();
+            }
+            let baseline = render_bytes(&mut r, &device, 2);
+            r.set_local_bounce(true);
+            let lit = render_bytes(&mut r, &device, 2);
+            assert!(r.local_bounce_active(0));
+            assert!(!r.local_bounce_active(1));
+            let mut changed = 0;
+            for (i, (a, b)) in baseline.chunks_exact(4).zip(lit.chunks_exact(4)).enumerate() {
+                if a != b {
+                    assert!(i % 128 < 64, "lightmapped world changed");
+                    assert_eq!(&a[1..], &b[1..], "only red should bounce");
+                    assert!(b[0] > a[0] && b[0] - a[0] <= 26, "exceeded 33% of ambient");
+                    changed += 1;
+                }
+            }
+            assert!(changed > 0, "missing bounce, batch={batch}");
+            assert_eq!(r.gbuffer_bytes(), bytes);
+            r.set_local_bounce(false);
+            assert!(render_bytes(&mut r, &device, 2) == baseline);
+        }
+
+        let check_no_bounce = |r: &mut Renderer, reason: &str| {
+            let baseline = render_bytes(r, &device, 2);
+            r.set_local_bounce(true);
+            assert!(render_bytes(r, &device, 2) == baseline, "{reason}");
+            r.set_local_bounce(false);
+        };
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        check_no_bounce(&mut r, "leak through foreground barrier");
+        batches[0].blend = WorldBlendMode::AlphaTest;
+        r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
+        check_no_bounce(&mut r, "cutout emitted light");
+        batches[0].blend = WorldBlendMode::Opaque;
+        for v in mesh.vertices.chunks_exact_mut(10).take(4) {
+            v[5] = 1.0;
+            v[7] = -1.0;
+        }
+        r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
+        check_no_bounce(&mut r, "back face emitted light");
+        for v in mesh.vertices.chunks_exact_mut(10).take(4) {
+            v[2] += 1.0;
+            v[5] = -1.0;
+            v[7] = 1.0;
+        }
+        r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
+        check_no_bounce(&mut r, "distant surface emitted light");
+        r.set_skinned_batch(&[]).unwrap();
+        r.set_local_bounce(true);
+        assert!(!r.local_bounce_active(0));
     }
 
     #[test]

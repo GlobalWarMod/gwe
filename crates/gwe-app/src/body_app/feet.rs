@@ -1,9 +1,9 @@
 //! Visual-only support queries and leg IK. Physics ownership stays on the
-//! movement thread in MT6. The renderer only needs the two local planes.
+//! movement thread in MT6. The renderer receives only the two support samples.
 
 use glam::{Quat, Vec3};
 use gwe_anim::{compute_global_matrices, LocalPose};
-use gwe_physics::{PhysicsWorld, Vec3 as V};
+use gwe_physics::{BodyId, BodyKind, PhysicsWorld, Vec3 as V};
 
 use super::{gait::body_model_matrix, mask::dominant_bone, BodyInput, BodyModel, Gait};
 
@@ -15,6 +15,15 @@ const PROBE_HEIGHT: f32 = MAX_STEP + 0.04;
 pub(crate) struct Surface {
     height: f32,
     normal: Vec3,
+    platform: Option<Platform>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Platform {
+    id: BodyId,
+    position: Vec3,
+    rotation: Quat,
+    point: Vec3,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +54,7 @@ impl ProbeCache {
         dt: f32,
     ) {
         input.support = [None; 2];
-        if !input.grounded {
+        if !input.grounded || !dt.is_finite() || dt <= 0.0 {
             self.last = None;
             return;
         }
@@ -87,10 +96,89 @@ impl ProbeCache {
                 local.z,
             )
             .normalize();
-            Some(Surface { height, normal })
+            let platform = match hit.body {
+                Some(id)
+                    if matches!(
+                        world.body_kind(id),
+                        Some(BodyKind::Kinematic | BodyKind::Dynamic)
+                    ) =>
+                {
+                    let pose = world.body_transform(id)?;
+                    let position = Vec3::from_array(pose.position.to_array());
+                    let rotation = Quat::from_array(pose.rotation.to_array());
+                    let point = Vec3::from_array(hit.point.to_array());
+                    if !position.is_finite() || !rotation.is_normalized() || !point.is_finite() {
+                        return None;
+                    }
+                    Some(Platform {
+                        id,
+                        position,
+                        rotation,
+                        point,
+                    })
+                }
+                _ => None,
+            };
+            Some(Surface {
+                height,
+                normal,
+                platform,
+            })
         });
         self.age = 0.0;
-        self.last = Some((points, input.support));
+        // An idle player's probes can stand still while the deck moves.
+        self.last = (!input.support.iter().flatten().any(|s| s.platform.is_some()))
+            .then_some((points, input.support));
+    }
+}
+
+// The point and orientation are captured once, in the support's frame.
+// Resolve them in the interpolated player's frame each render, even when
+// several presents share a single MT6 world snapshot.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Lock {
+    id: BodyId,
+    local_ankle: Vec3,
+    local_rotation: Quat,
+    ankle: Vec3,
+    rotation: Quat,
+}
+
+impl Lock {
+    fn track(
+        previous: Option<Self>,
+        platform: Platform,
+        input: &BodyInput,
+        normal: Vec3,
+        sole_height: f32,
+    ) -> (Self, f32, bool) {
+        let model = Quat::from_rotation_y(input.yaw + std::f32::consts::PI);
+        let to_model = model.inverse() * platform.rotation;
+        let reference = platform.point + Vec3::Y * (sole_height / normal.y);
+        let flat = Quat::from_rotation_arc(Vec3::Y, normal);
+        if let Some(mut lock) = previous.filter(|l| l.id == platform.id) {
+            let world = platform.position + platform.rotation * lock.local_ankle;
+            let correction = world.distance(reference);
+            let rotation = (to_model * lock.local_rotation).normalize();
+            // Replant instead of stretching the leg across a teleport,
+            // twisting the boot >45 degrees or exceeding the sole tilt limit.
+            if correction <= 0.18
+                && rotation.dot(flat).abs() >= 0.924
+                && (rotation * Vec3::Y).y >= 0.906
+            {
+                lock.ankle = model.inverse() * (world - input.feet);
+                lock.rotation = rotation;
+                return (lock, correction, false);
+            }
+        }
+        let lock = Self {
+            id: platform.id,
+            local_ankle: platform.rotation.inverse() * (reference - platform.position),
+            local_rotation: to_model.inverse() * flat,
+            ankle: model.inverse() * (reference - input.feet),
+            rotation: flat,
+        };
+        (lock, 0.0, true)
     }
 }
 
@@ -98,6 +186,7 @@ impl ProbeCache {
 struct Contact {
     surface: Option<Surface>,
     weight: f32,
+    lock: Option<Lock>,
 }
 
 impl Contact {
@@ -185,7 +274,7 @@ impl Leg {
         model: &BodyModel,
         pose: &mut LocalPose,
         to_foot: Vec3,
-        normal: Vec3,
+        rotation: Quat,
         weight: f32,
     ) {
         let upper = self.joints[0];
@@ -209,7 +298,7 @@ impl Leg {
         let [up0, low0, foot0] = self.bind_rotations;
         let up = Quat::from_rotation_arc(self.bind_directions[0], knee.normalize()) * up0;
         let low = Quat::from_rotation_arc(self.bind_directions[1], shin.normalize()) * low0;
-        let end = Quat::from_rotation_arc(Vec3::Y, normal) * foot0;
+        let end = rotation * foot0;
         let parent = sk.parent(upper).map_or(Quat::IDENTITY, |i| {
             Quat::from_mat4(&model.globals[i]).normalize()
         });
@@ -230,10 +319,16 @@ pub(super) struct Feet {
     legs: Option<[Leg; 2]>,
     contacts: [Contact; 2],
     previous: Option<Vec3>,
+    dirty: bool,
     supported: [u64; 2],
     airborne: u64,
     uneven: u64,
     max_drop: f32,
+    locked: [u64; 2],
+    relocks: u64,
+    max_lock: f32,
+    max_slip: f32,
+    slip_samples: u64,
 }
 
 impl Feet {
@@ -268,38 +363,59 @@ impl Feet {
     }
 
     pub(super) fn reset(&mut self) {
+        self.dirty |= self.contacts.iter().any(|c| c.weight > 0.0);
         self.contacts = [Contact::default(); 2];
         self.previous = None;
     }
 
-    pub(super) fn update(&mut self, input: &BodyInput, dt: f32) -> bool {
-        if self.legs.is_none() || !dt.is_finite() || dt <= 0.0 {
-            return false;
+    pub(super) fn pause(&mut self) {
+        for c in &mut self.contacts {
+            self.dirty |= c.lock.take().is_some();
         }
+    }
+
+    pub(super) fn update(&mut self, input: &BodyInput, dt: f32) -> bool {
         let old = self.contacts;
-        if self
-            .previous
-            .is_some_and(|p| p.distance_squared(input.feet) > 1.0)
+        if dt > 0.25
+            || self
+                .previous
+                .is_some_and(|p| p.distance_squared(input.feet) > 1.0)
         {
             self.reset();
         }
+        let Some(legs) = &self.legs else { return false };
         self.previous = Some(input.feet);
         if !input.grounded {
             self.airborne += 1;
         }
         for (i, c) in self.contacts.iter_mut().enumerate() {
-            let hit = if input.grounded {
+            let mut hit = if input.grounded {
                 input.support[i]
             } else {
                 None
             };
             self.supported[i] += u64::from(hit.is_some());
+            let old_lock = c.lock.take();
+            if let Some(s) = &mut hit {
+                if let Some(p) = s.platform.take().filter(|_| {
+                    // Both boots plant on a stopped phase, even during the
+                    // stride's visual fade. Only the advancing foot lifts.
+                    !input.advancing || (input.gait_cycles.fract() < 0.5) == (i == 0)
+                }) {
+                    let (lock, correction, acquired) =
+                        Lock::track(old_lock, p, input, s.normal, legs[i].ankle.y);
+                    self.relocks += u64::from(acquired && self.locked[i] > 0);
+                    self.locked[i] += 1;
+                    self.max_lock = self.max_lock.max(correction);
+                    c.lock = Some(lock);
+                }
+            }
             c.update(hit, dt.min(0.1));
         }
         if let [Some(a), Some(b)] = input.support {
             self.uneven += u64::from((a.height - b.height).abs() > 0.01);
         }
-        self.contacts != old
+        std::mem::take(&mut self.dirty) || self.contacts != old
     }
 
     pub(super) fn apply(&mut self, gait: &Gait, model: &mut BodyModel, pose: &mut LocalPose) {
@@ -324,9 +440,13 @@ impl Feet {
             let normal = s.normal.lerp(Vec3::Y, swing).normalize();
             target.y = s.height + target.y / normal.y + 0.17 * swing;
             let hip = model.globals[legs[i].joints[0]].w_axis.truncate();
-            let offset = target - hip;
+            let (ankle, rotation) = match self.contacts[i].lock {
+                Some(lock) => (lock.ankle, lock.rotation),
+                None => (target, Quat::from_rotation_arc(Vec3::Y, normal)),
+            };
+            let offset = ankle - hip;
             drop = drop.max(legs[i].drop_needed(offset) * self.contacts[i].weight);
-            targets[i] = Some((offset, normal));
+            targets[i] = Some((offset, rotation));
         }
         if let Some(pelvis) = model.rig.pelvis {
             pose.bones[pelvis.index].translation -= pelvis.y * drop;
@@ -335,27 +455,47 @@ impl Feet {
             drop = 0.0;
         }
         for (i, target) in targets.into_iter().enumerate() {
-            if let Some((offset, normal)) = target {
+            if let Some((offset, rotation)) = target {
                 legs[i].solve(
                     model,
                     pose,
                     offset + Vec3::Y * drop,
-                    normal,
+                    rotation,
                     self.contacts[i].weight,
                 );
             }
         }
     }
 
+    pub(super) fn measure_slip(&mut self, model: &BodyModel) {
+        let Some(legs) = &self.legs else { return };
+        for (leg, c) in legs.iter().zip(&self.contacts) {
+            if let Some(lock) = c.lock.filter(|_| c.weight == 1.0) {
+                let foot = leg.joints[2];
+                let ankle = (model.palette[foot] * model.skeleton.bind_global(foot))
+                    .w_axis
+                    .truncate();
+                self.max_slip = self.max_slip.max(ankle.distance(lock.ankle));
+                self.slip_samples += 1;
+            }
+        }
+    }
+
     pub(super) fn report(&self) {
         println!(
-            "body feet: rig={} supported_l={} supported_r={} uneven={} air={} max_drop_mm={:.1}",
+            "body feet: rig={} supported_l={} supported_r={} uneven={} air={} max_drop_mm={:.1} locked_l={} locked_r={} relocks={} max_lock_mm={:.2} max_slip_mm={:.3} slip_samples={}",
             self.legs.is_some(),
             self.supported[0],
             self.supported[1],
             self.uneven,
             self.airborne,
-            self.max_drop * 1000.0
+            self.max_drop * 1000.0,
+            self.locked[0],
+            self.locked[1],
+            self.relocks,
+            self.max_lock * 1000.0,
+            self.max_slip * 1000.0,
+            self.slip_samples
         );
     }
 }
@@ -367,7 +507,7 @@ mod tests {
         tests::{idle_input, real_root},
         BodyApp, MaskPreset,
     };
-    use gwe_physics::{BodyDesc, ColliderShape};
+    use gwe_physics::{BodyDesc, CharacterControllerDesc, ColliderShape, Quat as Q, Transform};
     use gwe_physics_rapier::RapierPhysicsWorld;
 
     const DT: f32 = 1.0 / 60.0;
@@ -441,6 +581,221 @@ mod tests {
         assert!(input.support[0].unwrap().normal.x < -0.40);
     }
 
+    fn deck() -> BodyDesc {
+        BodyDesc::kinematic(ColliderShape::cuboid(1.0, 0.1, 1.0)).at(V::new(0.0, -0.1, 0.0))
+    }
+
+    #[test]
+    fn rapier_platform_lock_survives_mt6_snapshot_replacement_and_follows_the_deck() {
+        for kind in [BodyKind::Kinematic, BodyKind::Dynamic] {
+            let mut world = RapierPhysicsWorld::with_gravity(V::ZERO);
+            let player = world
+                .create_character(&CharacterControllerDesc::human(V::Y))
+                .unwrap();
+            let id = world.add_body(&BodyDesc { kind, ..deck() }).unwrap();
+            world.step(DT);
+            let state = world.character_resume_state(player).unwrap();
+            let mut input = BodyInput {
+                feet: Vec3::ZERO,
+                yaw: 0.0,
+                ..idle_input()
+            };
+            let probes = FootProbes {
+                ankles: [Vec3::new(-0.15, 0.12, 0.0), Vec3::new(0.15, 0.12, 0.0)],
+                reach: 0.0,
+            };
+            let mut cache = ProbeCache::default();
+            let mut previous = None;
+            let model = body_model_matrix(input.feet, input.yaw);
+            for tick in 0..=30 {
+                let t = tick as f32 / 30.0;
+                let pose = Transform::new(
+                    V::new(0.06 * t, -0.1 + 0.02 * t, 0.0),
+                    Q::from_rotation_y(0.2 * t),
+                );
+                if kind == BodyKind::Kinematic {
+                    world.set_body_next_kinematic_transform(id, pose).unwrap();
+                } else {
+                    world.set_body_transform(id, pose).unwrap();
+                }
+                world.step(DT);
+                // Alternate authoritative and snapshot rays on an idle actor.
+                if tick % 2 == 0 {
+                    cache.sample(&world, probes, &mut input, DT);
+                } else {
+                    let (local, _, _) = world
+                        .character_scene(player)
+                        .unwrap()
+                        .into_queries(&state)
+                        .unwrap();
+                    cache.sample(&local, probes, &mut input, DT);
+                }
+                let s = input.support[0].unwrap();
+                let p = s.platform.unwrap();
+                assert_eq!(p.id, id);
+                let (lock, _, acquired) =
+                    Lock::track(previous, p, &input, s.normal, probes.ankles[0].y);
+                assert_eq!(acquired, tick == 0);
+                let rotation = Quat::from_rotation_y(0.2 * t);
+                let expected = Vec3::from_array(pose.position.to_array())
+                    + rotation * Vec3::new(0.15, 0.22, 0.0);
+                assert!(model.transform_point3(lock.ankle).distance(expected) < 1e-5);
+                assert!(lock.rotation.dot(rotation).abs() > 0.99999);
+                previous = Some(lock);
+            }
+            world.remove_body(id).unwrap();
+            world.step(DT);
+            cache.sample(&world, probes, &mut input, DT);
+            assert_eq!(input.support, [None; 2]);
+        }
+    }
+
+    #[test]
+    fn real_ogf_ankles_and_boot_axes_stay_in_the_platform_frame() {
+        let Some(root) = real_root() else { return };
+        let mut app = BodyApp::load(root, None, MaskPreset::Lower, false).unwrap();
+        let mut input = BodyInput {
+            feet: Vec3::ZERO,
+            ..idle_input()
+        };
+        let mut world = RapierPhysicsWorld::with_gravity(-V::Y * 9.81);
+        let id = world.add_body(&deck()).unwrap();
+        world.step(DT);
+        for _ in 0..30 {
+            app.step_gait(input, DT, Some(&world));
+        }
+        let legs = app.feet.legs.as_ref().unwrap();
+        let initial = body_model_matrix(input.feet, input.yaw);
+        let anchors = legs
+            .each_ref()
+            .map(|l| initial.transform_point3(l.ankle) + Vec3::Y * 0.1);
+        for tick in 1..=90 {
+            let t = (tick as f32 * 0.05).sin();
+            let pose = Transform::new(
+                V::new(0.06 * t, -0.1 + 0.02 * t, 0.0),
+                Q::from_rotation_y(0.2 * t),
+            );
+            world.set_body_next_kinematic_transform(id, pose).unwrap();
+            world.step(DT);
+            input.feet.x = -0.01 * t;
+            // Measured horizontal speed includes the platform, even through
+            // a direction change. The confirmed gait phase stays still.
+            input.speed = (0.16 * (tick as f32 * 0.05).cos()).abs();
+            input.yaw = 0.4 + 0.1 * t;
+            app.step_gait(input, DT, Some(&world));
+            let model = body_model_matrix(input.feet, input.yaw);
+            let rotation = Quat::from_rotation_y(0.2 * t);
+            for (leg, anchor) in app.feet.legs.as_ref().unwrap().iter().zip(anchors) {
+                let foot = leg.joints[2];
+                let boot = model * app.model.palette[foot];
+                let ankle = (boot * app.model.skeleton.bind_global(foot))
+                    .w_axis
+                    .truncate();
+                let expected = Vec3::from_array(pose.position.to_array()) + rotation * anchor;
+                assert!(
+                    ankle.distance(expected) < 0.003,
+                    "{ankle:?} != {expected:?}"
+                );
+                let forward = rotation * initial.transform_vector3(Vec3::Z);
+                assert!(boot.transform_vector3(Vec3::Z).distance(forward) < 0.001);
+            }
+        }
+        assert_eq!(app.feet.locked, [120, 120]);
+        assert_eq!(app.gait.amplitude(), 0.0);
+        assert_eq!(app.feet.relocks, 0);
+        assert!(app.feet.max_lock > 0.03);
+        assert!(app.feet.slip_samples >= 180 && app.feet.max_slip < 0.003);
+
+        // A replaced deck, large deck jump, swing, pause and loss of ground
+        // must never transport an old anchor into the next stance.
+        world.remove_body(id).unwrap();
+        let next = world.add_body(&deck()).unwrap();
+        world.step(DT);
+        app.step_gait(input, DT, Some(&world));
+        assert_eq!(app.feet.relocks, 2);
+        assert!(app.feet.contacts.iter().all(|c| c.lock.unwrap().id == next));
+        world
+            .set_body_transform(next, Transform::new(V::new(0.5, -0.1, 0.0), Q::IDENTITY))
+            .unwrap();
+        world.step(DT);
+        app.step_gait(input, DT, Some(&world));
+        assert_eq!(app.feet.relocks, 4);
+        input.speed = 1.5;
+        input.advancing = true;
+        for (phase, stance) in [(0.25, 0), (0.75, 1)] {
+            input.gait_cycles = phase;
+            app.step_gait(input, DT, Some(&world));
+            assert!(app.feet.contacts[stance].lock.is_some());
+            assert!(app.feet.contacts[1 - stance].lock.is_none());
+        }
+        // Braking: velocity and smoothed amplitude persist after progress
+        // stops. The free boot must plant immediately and remain planted.
+        input.advancing = false;
+        for i in 0..30 {
+            input.speed = 1.5 * (1.0 - i as f32 / 30.0);
+            app.step_gait(input, DT, Some(&world));
+            assert!(app.feet.contacts.iter().all(|c| c.lock.is_some()));
+        }
+        // Even a very slow confirmed stride should lift the correct boot.
+        input.advancing = true;
+        input.gait_cycles = 0.80;
+        input.speed = 0.01;
+        for _ in 0..3 {
+            app.step_gait(input, DT, Some(&world));
+            assert!(app.feet.contacts[0].lock.is_none());
+            assert!(app.feet.contacts[1].lock.is_some());
+        }
+        assert!(!app.step_gait(input, 0.0, Some(&world)));
+        assert!(app.feet.contacts.iter().all(|c| c.lock.is_none()));
+        app.step_gait(input, DT, Some(&world));
+        assert!(app.feet.contacts[1].lock.is_some());
+        input.grounded = false;
+        app.step_gait(input, DT, Some(&world));
+        assert!(app.feet.contacts.iter().all(|c| c.lock.is_none()));
+        input.grounded = true;
+        app.step_gait(input, DT, Some(&world));
+        assert!(app.feet.contacts[1].lock.is_some());
+        assert!(!app.step_gait(input, f32::NAN, Some(&world)));
+        assert!(app.feet.contacts.iter().all(|c| c.lock.is_none()));
+        app.step_gait(input, DT, Some(&world));
+        assert!(app.feet.contacts[1].lock.is_some());
+        app.set_visible(false);
+        assert!(app.foot_probes().is_none());
+        assert!(app.feet.contacts.iter().all(|c| c.lock.is_none()));
+    }
+
+    #[test]
+    fn static_floor_keeps_the_idle_pose_and_probe_cache() {
+        let Some(root) = real_root() else { return };
+        let mut app = BodyApp::load(root, None, MaskPreset::Lower, false).unwrap();
+        let mut world = RapierPhysicsWorld::with_gravity(-V::Y * 9.81);
+        world
+            .add_body(&BodyDesc {
+                kind: BodyKind::Static,
+                ..deck()
+            })
+            .unwrap();
+        world.step(DT);
+        let input = BodyInput {
+            feet: Vec3::ZERO,
+            ..idle_input()
+        };
+        for _ in 0..30 {
+            app.step_gait(input, DT, Some(&world));
+        }
+        assert!(app.probes.last.is_some());
+        assert_eq!(app.feet.locked, [0, 0]);
+        assert_eq!(app.feet.slip_samples, 0);
+        // A refresh may be due on one frame, never two successive frames.
+        for _ in 0..2 {
+            assert!(!app.step_gait(input, DT, Some(&world)));
+            if app.probes.age > 0.0 {
+                return;
+            }
+        }
+        panic!("static probes were refreshed every frame");
+    }
+
     #[test]
     fn support_loss_fades_and_settles_at_different_frame_rates() {
         let mut weights = vec![];
@@ -448,6 +803,7 @@ mod tests {
             let mut c = Contact::default();
             let surface = Some(Surface {
                 height: 0.1,
+                platform: None,
                 normal: Vec3::Y,
             });
             let dt = 1.0 / hz as f32;
@@ -478,10 +834,12 @@ mod tests {
             support: [
                 Some(Surface {
                     height: 0.10,
+                    platform: None,
                     normal,
                 }),
                 Some(Surface {
                     height: -0.07,
+                    platform: None,
                     normal: Vec3::Y,
                 }),
             ],
@@ -508,6 +866,7 @@ mod tests {
             );
         }
         input.speed = 4.4;
+        input.advancing = true;
         for i in 0..120 {
             input.gait_cycles = i as f64 / 60.0;
             app.step_gait(input, DT, None);

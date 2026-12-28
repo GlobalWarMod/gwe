@@ -1351,6 +1351,8 @@ pub struct RapierPhysicsWorld {
     ccd_solver: CCDSolver,
 
     bodies_by_id: HashMap<BodyId, BodyEntry>,
+    // Query-only MT6 snapshots have colliders but no simulated rigid bodies.
+    query_platforms: HashMap<BodyId, (BodyKind, ColliderHandle)>,
     body_id_by_handle: HashMap<RigidBodyHandle, BodyId>,
     triangle_surfaces: HashMap<ColliderHandle, Arc<TriangleMaterials>>,
     collider_body: HashMap<ColliderHandle, BodyId>,
@@ -1780,6 +1782,7 @@ impl RapierPhysicsWorld {
             soft_bodies: SoftBodySet::new(),
             ccd_solver: CCDSolver::new(),
             bodies_by_id: HashMap::new(),
+            query_platforms: HashMap::new(),
             body_id_by_handle: HashMap::new(),
             triangle_surfaces: HashMap::new(),
             collider_body: HashMap::new(),
@@ -2338,10 +2341,17 @@ impl PhysicsWorld for RapierPhysicsWorld {
     }
 
     fn body_kind(&self, id: BodyId) -> Option<BodyKind> {
-        self.bodies_by_id.get(&id).map(|e| e.kind)
+        self.bodies_by_id
+            .get(&id)
+            .map(|e| e.kind)
+            .or_else(|| self.query_platforms.get(&id).map(|p| p.0))
     }
 
     fn body_transform(&self, id: BodyId) -> Option<Transform> {
+        if let Some(&(_, handle)) = self.query_platforms.get(&id) {
+            let pose = self.colliders.get(handle)?.position();
+            return Some(Transform::new(from_vec(pose.translation), from_rot(pose.rotation)));
+        }
         let entry = self.bodies_by_id.get(&id)?;
         let rb = self.bodies.get(entry.handle)?;
         Some(Transform::new(

@@ -328,6 +328,25 @@ mod tests {
     }
 
     #[test]
+    fn body_stride_uses_confirmed_motor_progress_instead_of_capsule_drift() {
+        let (mut world, mut p) = standing();
+        p.controller.player.horizontal_velocity = Vec3::X * 0.16;
+        let idle = body_app::BodyInput::from_player(&p, false);
+        assert!(idle.speed > 0.15 && !idle.advancing);
+
+        let walk = player::PlayerInput { forward: 1.0, ..Default::default() };
+        for _ in 0..10 {
+            p.apply(&walk, STEP as f32, Some(&mut world)).unwrap();
+            world.step(STEP as f32);
+        }
+        // Render alpha can hold at either endpoint across multiple frames.
+        for alpha in [0.0, 0.5, 1.0, 1.0] {
+            p.set_alpha(alpha);
+            assert!(body_app::BodyInput::from_player(&p, false).advancing);
+        }
+    }
+
+    #[test]
     fn player_moves_and_jumps_while_the_world_is_stopped() {
         let (world, p) = standing();
         let before = world.character_resume_state(p.character).unwrap();

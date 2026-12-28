@@ -11,6 +11,7 @@
 //!
 //! The preprocessor understands only:
 //! * `#include "name.wgsl"` — recursive (cycle + depth checked);
+//! * `#if local_bounce` selects the optional deferred lighting variant;
 //! * `#if hdr` / `#if !hdr` / `#else` / `#endif` — HDR vs legacy variant;
 //! * `{{name}}` template variables (bind group / binding numbers) passed by
 //!   the Rust builder.
@@ -342,6 +343,7 @@ impl ShaderResolver {
             | "skinned_batch_gbuffer.wgsl" => ("visible_instances", true),
             "world.wgsl" | "world_gbuffer.wgsl" => ("rain_exposure(", false),
             "rain.wgsl" => ("rain_roof_height(in.world_pos)", false),
+            "lighting.wgsl" if vars.contains(&("local_bounce", "1")) => ("fn fs_bounce(", false),
             "lighting.wgsl" => ("fn sun_contact(", false),
             "bullet_fx.wgsl" => ("fn tracer_head(", false),
             _ => return Ok(pp.out),
@@ -497,9 +499,10 @@ impl Preprocessor<'_> {
                         let cond = match rest {
                             "hdr" => self.hdr,
                             "!hdr" => !self.hdr,
+                            "local_bounce" => self.vars.contains(&("local_bounce", "1")),
                             other => {
                                 return Err(format!(
-                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr` or `!hdr`)"
+                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr` or `local_bounce`)"
                                 ))
                             }
                         };
