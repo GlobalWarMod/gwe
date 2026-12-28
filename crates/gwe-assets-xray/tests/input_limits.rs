@@ -34,7 +34,12 @@ fn visual_ids_are_sorted_or_refused_never_compacted() {
         one.clone(),
         [zero.clone(), zero.clone()].concat(),
         [zero.clone(), visual(2, 9, None)].concat(),
-        [zero.clone(), visual(0x8000_0001, 8, None), visual(2, 9, None)].concat(),
+        [
+            zero.clone(),
+            visual(0x8000_0001, 8, None),
+            visual(2, 9, None),
+        ]
+        .concat(),
         [zero.clone(), chunk(1, &[])].concat(),
         [zero, visual(0x7fff_ffff, 9, None)].concat(),
         visual(0, 0, Some(3)),
@@ -81,11 +86,13 @@ fn k00_marsh_tree_containers_fit_the_selected_window() {
             continue;
         }
         let Some(c) = visual.container else { continue };
-        let range = visual.active_index_range_checked(&geom)
+        let range = visual
+            .active_index_range_checked(&geom)
             .unwrap_or_else(|e| panic!("k00_marsh visual {id}: {e}"));
         let start = range.index_base as usize * 2;
         let end = start + range.index_count as usize * 2;
-        assert!(geom.index_buffers[c.index.id as usize].raw[start..end].chunks_exact(2)
+        assert!(geom.index_buffers[c.index.id as usize].raw[start..end]
+            .chunks_exact(2)
             .all(|b| u32::from(u16::from_le_bytes([b[0], b[1]])) < range.vertex_count));
         trees += 1;
     }
