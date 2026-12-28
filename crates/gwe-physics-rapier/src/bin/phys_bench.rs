@@ -23,21 +23,33 @@ fn terrain_height(x: f32, z: f32) -> f32 {
     1.5 * (x * 0.06).sin() * (z * 0.055).cos() + 0.4 * (x * 0.19 + z * 0.13).sin()
 }
 
-/// Builds a synthetic terrain trimesh (65x65 vertices, 8192 triangles).
-fn build_terrain(shape: &mut dyn FnMut(ColliderShape)) {
-    let n = TERRAIN_CELLS + 1;
-    let step = (2.0 * TERRAIN_HALF) / TERRAIN_CELLS as f32;
+// Grow in whole cells on both sides to preserve triangle density and alignment.
+const CELL: f32 = 2. * TERRAIN_HALF / TERRAIN_CELLS as f32;
+
+fn terrain_cells(cols: usize, rows: usize, dolls: usize) -> usize {
+    let patrol = cols.saturating_sub(1) as f32 * 3.5 + 10.;
+    let back = rows.saturating_sub(1) as f32 * 6. - 30. + 2.;
+    let fall = dolls.saturating_sub(1) as f32 * 2.5 + 6.;
+    let half = TERRAIN_HALF.max(patrol).max(back).max(fall);
+    assert!(half <= 1024. * CELL, "scenario exceeds the benchmark terrain budget");
+    2 * (half / CELL).ceil() as usize
+}
+
+fn build_terrain(cells: usize, shape: &mut dyn FnMut(ColliderShape)) {
+    let n = cells + 1;
+    let step = CELL;
+    let half = cells as f32 * step * 0.5;
     let mut verts = Vec::with_capacity(n * n);
     for iz in 0..n {
         for ix in 0..n {
-            let x = -TERRAIN_HALF + ix as f32 * step;
-            let z = -TERRAIN_HALF + iz as f32 * step;
+            let x = -half + ix as f32 * step;
+            let z = -half + iz as f32 * step;
             verts.push(Vec3::new(x, terrain_height(x, z), z));
         }
     }
-    let mut indices = Vec::with_capacity(TERRAIN_CELLS * TERRAIN_CELLS * 2);
-    for iz in 0..TERRAIN_CELLS {
-        for ix in 0..TERRAIN_CELLS {
+    let mut indices = Vec::with_capacity(cells * cells * 2);
+    for iz in 0..cells {
+        for ix in 0..cells {
             let a = (iz * n + ix) as u32;
             let b = a + 1;
             let c = a + n as u32;
@@ -274,23 +286,28 @@ fn main() {
     let caps = world.capabilities();
 
     // --- Static terrain trimesh -------------------------------------------------------
+    let cols = 20usize.max((args.bodies as f32).sqrt().ceil() as usize * 2);
+    let cols = cols.min(args.bodies.max(1));
+    let rows = args.bodies.div_ceil(cols);
+    let cells = terrain_cells(cols, rows, args.ragdolls);
+    let half = cells as f32 * CELL * 0.5;
+    let supported = |p: Vec3| p.is_finite() && p.x.abs() < half && p.z.abs() < half && p.y > -3.;
+    let mut invalid = 0usize;
     let mut terrain_shape = None;
-    build_terrain(&mut |s| terrain_shape = Some(s));
+    build_terrain(cells, &mut |s| terrain_shape = Some(s));
     let terrain = world
         .add_body(&BodyDesc::static_body(terrain_shape.unwrap()).with_material(0.9, 0.0))
         .expect("terrain body");
 
     // --- 200 capsule characters patrolling waypoints on the terrain --------------------
-    let cols = 20usize.max((args.bodies as f32).sqrt().ceil() as usize * 2);
-    let cols = cols.min(args.bodies.max(1));
-    let rows = args.bodies.div_ceil(cols);
     let mut characters = Vec::with_capacity(args.bodies);
     for i in 0..args.bodies {
         let cx = i % cols;
         let cz = i / cols;
         let x0 = -((cols as f32 - 1.0) * 0.5) * 7.0 + cx as f32 * 7.0;
-        let z0 = ((rows as f32 - 1.0) * 0.5) * 0.0 - cz as f32 * 6.0 + 30.0;
+        let z0 = 30.0 - cz as f32 * 6.0;
         let y0 = terrain_height(x0, z0) + 0.55 + 0.35 + 0.05;
+        assert!(supported(Vec3::new(x0, y0, z0)));
         let mut desc = CharacterControllerDesc::human(Vec3::new(x0, y0, z0));
         desc.max_step_height = 0.35;
         desc.snap_to_ground = 0.25;
@@ -314,6 +331,7 @@ fn main() {
             .iter()
             .map(|id| world.body_transform(*id).unwrap().position)
             .collect();
+        assert!(spawn_pos.iter().copied().all(supported));
         // Give each ragdoll a random-ish initial lean, so they don't all fall identically.
         for (b_idx, id) in bodies.iter().enumerate() {
             let lean = 0.15 * (r as f32 * 0.7 + b_idx as f32 * 0.3).sin();
@@ -332,9 +350,14 @@ fn main() {
 
     // --- Warmup (settles ragdolls & characters onto terrain) ---------------------------
     for _ in 0..args.warmup {
-        for ch in &characters {
+        for ch in &mut characters {
             let vx = ch.dir * 3.5;
             world.move_character(ch.id, Vec3::new(vx, 0.0, 0.0), DT).unwrap();
+            let pos = world.character_position(ch.id).expect("live character");
+            invalid += usize::from(!supported(pos));
+            if (pos.x - ch.origin_x) * ch.dir > 8.0 {
+                ch.dir = -ch.dir;
+            }
         }
         world.step(DT);
     }
@@ -346,6 +369,8 @@ fn main() {
     let mut step_ms = Vec::with_capacity(args.steps);
     let mut rays_ms = Vec::with_capacity(args.steps);
     let mut ray_hits: u64 = 0;
+    let mut heap_lists = 0u64;
+    let mut reserved_bytes = 0usize;
     let mut char_collisions: u64 = 0;
     let mut grounded_count: u64 = 0;
     let mut char_samples: u64 = 0;
@@ -361,6 +386,8 @@ fn main() {
             let res = world
                 .move_character(ch.id, Vec3::new(vx, 0.0, 0.0), DT)
                 .expect("move_character");
+            heap_lists += u64::from(res.collisions.capacity() != 0);
+            reserved_bytes += res.collisions.capacity() * std::mem::size_of::<gwe_physics::MoveCollision>();
             char_collisions += res.collisions.len() as u64;
             char_samples += 1;
             char_travel += res.translation.x.abs();
@@ -369,7 +396,8 @@ fn main() {
         // Flip directions for characters that reached their waypoint.
         for ch in &mut characters {
             if let Some(pos) = world.character_position(ch.id) {
-                if (pos.x - ch.origin_x).abs() > 8.0 {
+                invalid += usize::from(!supported(pos));
+                if (pos.x - ch.origin_x) * ch.dir > 8.0 {
                     ch.dir = -ch.dir;
                 }
             }
@@ -456,6 +484,7 @@ fn main() {
                 if !t.is_finite() {
                     ragdoll_finite = false;
                 }
+                invalid += usize::from(!supported(t.position));
                 pts.push(t.position);
                 ragdoll_avg_drop += ragdoll_spawn[ri][bi].y - t.position.y;
                 ragdoll_bodies_total += 1;
@@ -553,4 +582,16 @@ fn main() {
         ragdoll_max_pair,
         world.joint_count()
     );
+    println!("terrain half={half} cells={cells} invalid={invalid} contact_lists={heap_lists}/{char_samples} capacity_bytes_sum={reserved_bytes}");
+    assert!(ragdoll_finite && invalid == 0, "invalid scenario");
+}
+
+#[test]
+fn terrain_covers_patrol_and_fall_margins() {
+    for (columns, rows, dolls) in [(30, 7, 20), (46, 12, 64), (20, 32, 0)] {
+        let half = terrain_cells(columns, rows, dolls) as f32 * CELL / 2.;
+        assert!(half >= (columns - 1) as f32 * 3.5 + 10.);
+        assert!(half >= dolls.saturating_sub(1) as f32 * 2.5 + 6.);
+        assert!(half >= (rows - 1) as f32 * 6. - 28.);
+    }
 }

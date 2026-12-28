@@ -1310,25 +1310,24 @@ fn cast_ray_skipping(
     max_toi: f32,
     mut accept: impl FnMut(ColliderHandle, &RayIntersection) -> bool,
 ) -> Option<(ColliderHandle, RayIntersection)> {
-    let mut origin = origin;
+    let mut ray = Ray::new(origin, dir);
+    let mut advanced = 0.0;
     let mut remaining = max_toi;
     for _ in 0..=FAN_RAY_SKIP_LIMIT {
         if remaining <= 1.0e-4 {
             break;
         }
-        let ray = Ray::new(origin, dir);
-        let Some((handle, inter)) = queries.cast_ray_and_get_normal(&ray, remaining, true) else {
+        let Some((handle, mut inter)) = queries.cast_ray_and_get_normal(&ray, remaining, true) else {
             return None;
         };
+        // Filters and callers use the original ray's parameter space.
+        inter.time_of_impact += advanced;
         if accept(handle, &inter) {
             return Some((handle, inter));
         }
-        let skip = inter.time_of_impact + FAN_RAY_SKIP_STEP;
-        if skip >= remaining {
-            return None;
-        }
-        origin += dir * skip;
-        remaining -= skip;
+        advanced = inter.time_of_impact + FAN_RAY_SKIP_STEP;
+        remaining = max_toi - advanced;
+        ray.origin = origin + dir * advanced;
     }
     None
 }
@@ -2009,6 +2008,8 @@ impl RapierPhysicsWorld {
             .get(&desc.body2)
             .ok_or(PhysicsError::InvalidBody(desc.body2))?
             .handle;
+        let next = self.next_joint_id.checked_add(1)
+            .ok_or(PhysicsError::InvalidArgument("joint id space exhausted"))?;
         let handle = match desc.kind {
             JointKind::Spherical { anchor1, anchor2 } => {
                 let joint = SphericalJointBuilder::new()
@@ -2044,7 +2045,10 @@ impl RapierPhysicsWorld {
             }
         };
         let id = JointId(self.next_joint_id);
-        self.next_joint_id += 1;
+        self.next_joint_id = next;
+        // Keep the reverse key on the constraint itself for O(degree) removal.
+        self.impulse_joints.get_mut(handle, false).expect("just inserted").data.user_data =
+            u128::from(id.0);
         self.joints.insert(id, handle);
         Ok(id)
     }
@@ -2478,7 +2482,12 @@ impl PhysicsWorld for RapierPhysicsWorld {
         self.body_id_by_handle.remove(&entry.handle);
         self.triangle_surfaces.remove(&entry.collider);
         self.collider_body.remove(&entry.collider);
-        // Also drops attached colliders and joints.
+        // Read the edges before Rapier drops them along with the body.
+        if !self.joints.is_empty() {
+            for (_, _, _, joint) in self.impulse_joints.attached_joints(entry.handle) {
+                self.joints.remove(&JointId(joint.data.user_data as u32));
+            }
+        }
         self.bodies.remove(
             entry.handle,
             &mut self.islands,
@@ -3303,3 +3312,64 @@ impl PhysicsWorld for RapierPhysicsWorld {
 
 #[cfg(all(test, feature = "parallel"))]
 mod batch_writes;
+#[cfg(test)]
+mod stage4_contacts {
+    use super::*;
+
+    #[test]
+    fn removing_either_endpoint_expires_only_attached_joint_ids() {
+        let mut world = RapierPhysicsWorld::new();
+        let body = BodyDesc::dynamic(ColliderShape::sphere(0.1));
+        let [a, b, c, d] = std::array::from_fn(|_| world.add_body(&body).unwrap());
+        let fixed = |body1, body2| JointDesc {
+            body1, body2,
+            kind: JointKind::Fixed { anchor1: Vec3::ZERO, anchor2: Vec3::ZERO },
+        };
+        let ab = world.add_joint(&fixed(a, b)).unwrap();
+        let bc = world.add_joint(&fixed(b, c)).unwrap();
+        let cd = world.add_joint(&fixed(c, d)).unwrap();
+        world.remove_body(b).unwrap();
+        assert_eq!(world.joints.len(), 1);
+        let replacement = world.add_body(&body).unwrap();
+        let fresh = world.add_joint(&fixed(a, replacement)).unwrap();
+        for old in [ab, bc] {
+            assert!(matches!(world.remove_joint(old), Err(PhysicsError::InvalidArgument(_))));
+        }
+        assert_eq!(world.joint_count(), 2);
+        world.remove_joint(fresh).unwrap();
+        world.remove_joint(cd).unwrap();
+        for i in 0..100 {
+            let other = world.add_body(&body).unwrap();
+            let dead = world.add_joint(&fixed(other, a)).unwrap();
+            world.remove_body(other).unwrap();
+            let live = world.add_joint(&fixed(a, c)).unwrap();
+            assert!(world.remove_joint(dead).is_err(), "cycle {i}");
+            world.remove_joint(live).unwrap();
+        }
+        world.next_joint_id = u32::MAX;
+        assert!(world.add_joint(&fixed(a, c)).is_err());
+        assert_eq!(world.joint_count(), 0);
+        assert!(world.joints.is_empty());
+    }
+
+    #[test]
+    fn skipped_planes_preserve_distance_and_range() {
+        let mut world = RapierPhysicsWorld::new();
+        for x in [1., 2., 3.] {
+            world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(0.0002, 1., 1.))
+                .at(Vec3::new(x, 0., 0.))).unwrap();
+        }
+        world.step(1. / 60.);
+        let q = world.query_pipeline(QueryFilter::default());
+        let cast = |range| {
+            let mut n = 0;
+            cast_ray_skipping(&q, Vector::ZERO, Vector::X, range, |_, _| {
+                n += 1;
+                n == 3
+            })
+        };
+        assert!(cast(2.99).is_none());
+        let (_, hit) = cast(3.).unwrap();
+        assert!((hit.time_of_impact - 2.9998).abs() < 1e-5, "{hit:?}");
+    }
+}
