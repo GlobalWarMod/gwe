@@ -692,12 +692,21 @@ impl HostReplication {
                     .unwrap_or(ChangeStart { tick, seq, tier });
                 next_changes.push((id, start));
                 let waiting_since = start.seq.max(last_sent);
+                let cadence = match tier {
+                    InterestTier::Near => 1,
+                    InterestTier::FarMoving => far_divisor,
+                    InterestTier::FarIdle => idle_divisor,
+                };
                 if critical {
                     (DeliveryRank::Critical, last_sent)
                 } else if seq.saturating_sub(waiting_since) >= promotion {
                     (DeliveryRank::Waiting, waiting_since)
                 } else if motion {
                     (DeliveryRank::MotionChange, last_sent)
+                } else if seq.saturating_sub(start.seq) >= cadence {
+                    // Join High rotation after one missed period. Keep this
+                    // position when awaiting an ACK. Cadence still applies.
+                    (DeliveryRank::Regular(SendPriority::High), last_sent)
                 } else {
                     (DeliveryRank::Regular(priority), last_sent)
                 }
