@@ -221,7 +221,7 @@ pub(super) struct Frame {
     pub listener: Option<gwe_sound::PlayerState>,
     pub step_materials: [Option<u16>; 2],
     pub eye: Option<Vec3>,
-    pub laser: Option<laser::LaserSolve>,
+    pub laser: Option<(laser::Request, laser::LaserSolve)>,
     pub wall: Option<near_wall::Sample>,
     pub cuts: Option<cutaway_app::CutFrame>,
     pub last_ms: f32,
@@ -331,7 +331,7 @@ struct World {
 impl World {
     fn frame(
         &self,
-        laser: Option<laser::LaserSolve>,
+        laser: Option<(laser::Request, laser::LaserSolve)>,
         wall: Option<near_wall::Sample>,
         cuts: Option<cutaway_app::CutFrame>,
     ) -> Frame {
@@ -471,12 +471,12 @@ impl World {
                 let laser = input
                     .ray
                     .zip(self.laser.as_ref())
-                    .map(|((cam, dot), config)| {
+                    .map(|(request, config)| {
                         let w = laser::LaserWorld {
                             world: &self.rt.sim.physics,
                             exclude_character: pose.map(|p| p.id),
                         };
-                        laser::solve_laser(cam, dot, config, &w)
+                        (request, laser::solve_laser(request.origin, request.dot, config, &w))
                     });
                 let wall = input.wall_ray.map(|ray| ray.sample(&self.rt.sim.physics));
                 let frame = self.frame(laser, wall, cuts);

@@ -42,7 +42,7 @@ pub(crate) struct Input {
     pub weapon: WeaponInput,
     pub camera: Vec3,
     pub muzzle: Option<[f32; 3]>,
-    pub ray: Option<(Vec3, Vec3)>,
+    pub ray: Option<crate::viewmodel_app::laser::Request>,
     /// Model-specific boot offsets, absent when the body rig is disabled.
     pub foot_probes: Option<crate::body_app::FootProbes>,
     /// Near-wall ray of the camera for the cutaway path (added on master).

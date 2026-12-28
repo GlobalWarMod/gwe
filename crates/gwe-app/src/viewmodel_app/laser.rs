@@ -238,6 +238,36 @@ pub enum LaserSolve {
     Degenerate,
 }
 
+/// Timestamp the request on the window thread so a queued input ages
+/// even if the worker has not started processing it yet.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Request {
+    pub origin: Vec3,
+    pub dot: Vec3,
+    at: std::time::Instant,
+}
+
+impl Request {
+    pub(crate) fn new((origin, dot): (Vec3, Vec3)) -> Self {
+        Self { origin, dot, at: std::time::Instant::now() }
+    }
+
+    pub(crate) fn accepts(self, previous: Self, result: LaserSolve) -> bool {
+        if previous.at.elapsed() > std::time::Duration::from_millis(100)
+            || self.origin.distance_squared(previous.origin) > 0.15 * 0.15
+        {
+            return false;
+        }
+        let LaserSolve::Hit { point, .. } = result else { return true };
+        let direction = (self.dot - self.origin).normalize_or_zero();
+        let to_hit = point - self.origin;
+        // Bound angular drift (~2 pixels at 720p), including parallax
+        // when strafing past a nearby door frame.
+        direction.dot(to_hit) > 0.0
+            && direction.cross(to_hit).length_squared() <= 0.004_f32.powi(2) * to_hit.length_squared()
+    }
+}
+
 /// Solves one laser frame: ray from `camera_pos` through `dot_world`, physics
 /// cast in `world`, and the [`LaserDot`] for the hit. Pure function (no
 /// renderer calls) so the projection/bias behaviour is unit-testable.
@@ -601,6 +631,26 @@ mod tests {
         for bad in ["", "0", "-1", "0.01", "20001", "nan", "inf", "abc"] {
             assert!(parse_range(bad).is_err(), "'{bad}' must be rejected");
         }
+    }
+
+    #[test]
+    fn worker_rejects_laser_drift_and_overdue_requests() {
+        let request = Request::new((Vec3::ZERO, Vec3::NEG_Z));
+        let old = Request { at: request.at - std::time::Duration::from_secs(1), ..request };
+        assert!(!request.accepts(old, LaserSolve::Miss));
+        let result = LaserSolve::Hit {
+            point: Vec3::NEG_Z * 0.3,
+            distance: 0.3,
+            dot: laser_dot_from_hit(Vec3::ZERO, &LaserHit {
+                point: Vec3::NEG_Z * 0.3,
+                distance: 0.3,
+            }, &LaserConfig::default()),
+        };
+        assert!(request.accepts(request, result));
+        let moved = Request::new((Vec3::X * 0.01, Vec3::X * 0.01 - Vec3::Z));
+        assert!(!moved.accepts(request, result));
+        let turned = Request::new((Vec3::ZERO, Vec3::X));
+        assert!(!turned.accepts(request, result));
     }
 
     #[test]
