@@ -874,7 +874,7 @@ struct FxGpu {
     view_quads: Vec<u32>,
 }
 
-/// GPU side of the bullet visual FX layer (`bullet_fx.wgsl`): one additive
+/// GPU side of the bullet visual FX layer (`bullet_fx.wgsl`): one shared
 /// vertex buffer of [`BULLET_FX_MAX_QUADS`] quads per view (camera-facing
 /// tracer ribbons + muzzle flash / impact billboards built on the CPU for
 /// that view), one per-view uniform (80 bytes, shared `fx_layout`) and its
@@ -894,6 +894,8 @@ struct BulletFxGpu {
     staging_bytes: Vec<u8>,
     /// Quads built for the current frame, per view (`0` = no draw call).
     view_quads: Vec<u32>,
+    /// Alpha-blended tail of each view's vertex buffer.
+    dust_quads: Vec<u32>,
 }
 /// GPU side of the laser dot glow layer (`laser_dot.rs`): one single-quad
 /// vertex buffer (4 vertices, 176 B), one `BulletFxUniform` (80 B) for the
@@ -1405,8 +1407,10 @@ pub struct Renderer {
     /// Default = empty pools: nothing built, no draw call, frame unchanged.
     bullet_fx: BulletFx,
     /// Additive bullet FX pipeline (`bullet_fx.wgsl`): tracer ribbons,
-    /// muzzle flash stars, impact billboards (depth-tested, no depth write).
+    /// muzzle flash stars, impact sparks (depth-tested, no depth write).
     bullet_fx_pipeline: Pipeline,
+    /// Straight alpha for impact dust, sharing the bullet vertex layout.
+    bullet_dust_pipeline: Pipeline,
     /// Per-view bullet FX vertex buffers / uniforms / bind groups.
     bullet_fx_gpu: BulletFxGpu,
     /// Active laser dot glow (sanitized); `None` (default) = off: nothing is
@@ -3205,12 +3209,12 @@ impl Renderer {
             }),
         })?;
         // --- bullet visual FX pipeline (tracers, muzzle flashes, impacts) ---
-        // Same vertex layout (44 B) and additive blending as the weather FX
-        // pipeline; group 0 is the shared single-uniform `fx_layout` (per-view
+        // Additive lights and translucent dust share a vertex layout (44 B)
+        // and group 0, the single-uniform `fx_layout` (per-view
         // `BulletFxUniform`: view_proj + reserved params). Depth-tested against
         // the scene (occluded by geometry, no depth write), no culling.
-        let bullet_fx_pipeline = device.create_pipeline(&PipelineDesc {
-            label: "bullet-fx-pipeline".to_string(),
+        let bullet_pipeline = |label: &str, blend| device.create_pipeline(&PipelineDesc {
+            label: label.to_string(),
             layout: vec![fx_layout.clone()],
             vertex: VertexState {
                 shader: bullet_fx_shader.clone(),
@@ -3247,7 +3251,7 @@ impl Renderer {
                 entry_point: "fs_main".to_string(),
                 targets: vec![ColorTargetState {
                     format: scene_color_format,
-                    blend: BlendMode::Additive,
+                    blend,
                 }],
             }),
             primitive: PrimitiveDesc {
@@ -3260,7 +3264,9 @@ impl Renderer {
                 depth_write: false,
                 depth_compare: CompareFunction::Less,
             }),
-        })?;
+        });
+        let bullet_fx_pipeline = bullet_pipeline("bullet-fx-pipeline", BlendMode::Additive)?;
+        let bullet_dust_pipeline = bullet_pipeline("bullet-dust-pipeline", BlendMode::AlphaBlend)?;
 
         // World textures tile across level surfaces: repeat addressing, linear
         // filtering with linear mip blending and anisotropic filtering (clamped
@@ -3940,6 +3946,7 @@ impl Renderer {
             staging: Vec::new(),
             staging_bytes: Vec::new(),
             view_quads: vec![0; views.len()],
+            dust_quads: vec![0; views.len()],
         };
         // --- laser dot glow GPU state (Primary view only) --------------------
         // One single-quad vertex buffer + one 80-byte uniform (shared
@@ -4275,6 +4282,7 @@ impl Renderer {
         fx_env_flashed: false,
         bullet_fx: BulletFx::new(),
         bullet_fx_pipeline,
+        bullet_dust_pipeline,
         bullet_fx_gpu,
         laser_dot: None,
         laser_dot_gpu,
@@ -7545,7 +7553,7 @@ impl Renderer {
 
     /// Builds and uploads this frame's bullet visual FX for every view:
     /// camera-facing tracer ribbons, muzzle flash stars and impact billboards
-    /// from the live CPU pools (`bullet_fx`), one additive vertex buffer +
+    /// from the live CPU pools (`bullet_fx`), one shared vertex buffer +
     /// `BulletFxUniform` per view rendered this frame. Empty pools / disabled settings clear the
     /// per-view quad counts and upload nothing (`0` draw calls, frame
     /// bit-identical). Reuses the staging buffers: no per-frame allocation
@@ -7553,9 +7561,8 @@ impl Renderer {
     fn prepare_bullet_fx(&mut self, active_views: &[usize]) {
         let view_count = self.views.len().min(self.bullet_fx_gpu.vbs.len());
         let active = self.bullet_fx.settings().enabled && !self.bullet_fx.is_empty();
-        for q in self.bullet_fx_gpu.view_quads.iter_mut() {
-            *q = 0;
-        }
+        self.bullet_fx_gpu.view_quads.fill(0);
+        self.bullet_fx_gpu.dust_quads.fill(0);
         if !active {
             return;
         }
@@ -7565,8 +7572,17 @@ impl Renderer {
         for &vi in active_views.iter().filter(|&&vi| vi < view_count) {
             let view = &self.views[vi];
             let cam_pos = view.camera.position.to_array();
-            let quads = self.bullet_fx.build_vertices(&mut staging, cam_pos);
+            let (quads, dust) = crate::bullet_fx::build_batches(
+                &mut staging,
+                self.bullet_fx.tracers(),
+                self.bullet_fx.flashes(),
+                self.bullet_fx.impacts(),
+                active,
+                cam_pos,
+                Some((view.camera.target - view.camera.position).to_array()),
+            );
             self.bullet_fx_gpu.view_quads[vi] = quads;
+            self.bullet_fx_gpu.dust_quads[vi] = dust;
             if quads == 0 {
                 continue;
             }
@@ -9762,17 +9778,9 @@ impl Renderer {
             // Weather effects (bolt / flares): one additive indexed draw call.
             n = n.saturating_add(1);
         }
-        if self
-            .bullet_fx_gpu
-            .view_quads
-            .get(view_index)
-            .copied()
-            .unwrap_or(0)
-            > 0
-        {
-            // Bullet visual FX (tracers, muzzle flashes, impacts): one
-            // additive indexed draw call in the Scene / Transparent pass.
-            n = n.saturating_add(1);
+        if let Some(&quads) = self.bullet_fx_gpu.view_quads.get(view_index) {
+            let dust = self.bullet_fx_gpu.dust_quads[view_index];
+            n = n.saturating_add(u32::from(quads > dust) + u32::from(dust > 0));
         }
         if view_index == 0 && self.laser_dot_gpu.quads > 0 {
             // Laser dot glow: one additive indexed draw call in the Primary
@@ -10676,10 +10684,8 @@ impl Renderer {
         pe.set_index_buffer(&self.fx_gpu.ib, IndexFormat::Uint32, 0);
         pe.draw_indexed(0..quads * 6, 0, 0..1);
     }
-    /// Draws the frame's bullet visual FX quads of this view (tracer ribbons,
-    /// muzzle flash stars, impact billboards): one additive indexed draw call
-    /// from the per-view vertex buffer (`bullet_fx.wgsl`). A view that built
-    /// no quads (`0`) records nothing.
+    /// Draw additive lights first, then absorb the background with dust.
+    /// Both batches share depth testing, bindings and a single vertex upload.
     fn record_bullet_fx(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
         let quads = self
             .bullet_fx_gpu
@@ -10696,11 +10702,18 @@ impl Renderer {
         ) else {
             return;
         };
-        pe.set_pipeline(&self.bullet_fx_pipeline);
+        let split = (quads - self.bullet_fx_gpu.dust_quads[view_index]) * 6;
         pe.set_bind_group(0, bg, &[]);
         pe.set_vertex_buffer(0, vb, 0);
         pe.set_index_buffer(&self.bullet_fx_gpu.ib, IndexFormat::Uint32, 0);
-        pe.draw_indexed(0..quads * 6, 0, 0..1);
+        if split > 0 {
+            pe.set_pipeline(&self.bullet_fx_pipeline);
+            pe.draw_indexed(0..split, 0, 0..1);
+        }
+        if split < quads * 6 {
+            pe.set_pipeline(&self.bullet_dust_pipeline);
+            pe.draw_indexed(split..quads * 6, 0, 0..1);
+        }
     }
     /// Draws the frame's laser dot glow: one additive indexed draw call of the
     /// single camera-facing quad through `bullet_fx_pipeline` / `bullet_fx.wgsl`
@@ -14689,6 +14702,39 @@ pub(crate) mod tests {
         r.advance_bullet_fx(0.2);
         assert_eq!(r.bullet_fx_counts(), (0, 0, 0));
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
+    }
+
+    #[test]
+    fn bullet_fx_dust_absorbs_light_and_respects_scene_depth() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base = render_scene_bytes(&mut r, &device, 2);
+        let draws = r.count_view_draw_calls(0);
+        let mut dust = ImpactFx::new([-3.0, 1.2, 0.0], [1.0, 0.0, 0.0], [0.0; 3]);
+        dust.size = 0.85;
+        assert!(r.push_bullet_impact(dust));
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base, "pillar hides dust");
+        assert_eq!(r.count_view_draw_calls(0), draws + 1);
+        r.clear_bullet_fx();
+
+        // A black puff can only darken a bright flash through alpha blending.
+        dust.pos = [3.0, 2.6, 0.0];
+        let mut flash = MuzzleFlash::new(dust.pos, [-1.0, 0.0, 0.0]);
+        flash.size = 0.8;
+        assert!(r.push_muzzle_flash(flash));
+        let bright = render_scene_bytes(&mut r, &device, 2);
+        assert!(r.push_bullet_impact(dust));
+        let dim = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(r.count_view_draw_calls(0), draws + 2);
+        let darker = bright.chunks_exact(4).zip(dim.chunks_exact(4))
+            .filter(|(a, b)| a[0] > b[0])
+            .count();
+        assert!(darker > 5, "dust must attenuate the flash ({darker} pixels)");
+        r.advance_bullet_fx(0.5);
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
+        assert_eq!(r.count_view_draw_calls(0), draws);
     }
 
     #[test]
