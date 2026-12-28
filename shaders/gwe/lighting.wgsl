@@ -179,7 +179,8 @@ fn contact_ao(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>, d
 // tolerance in depth-buffer units using d(1/z)/dz = -1/z^2.
 fn bounce_visible(coord: vec2<i32>, offset: vec2<i32>, d: f32, end_d: f32, bias: f32) -> bool {
     let span = max(abs(offset.x), abs(offset.y));
-    let segments = clamp((span + 1) / 2, 4, 12);
+    // Keep the original quarter points at every sampling rate.
+    let segments = 4 * clamp((span + 7) / 8, 1, 3);
     for (var i = 1; i < segments; i++) {
         let t = f32(i) / f32(segments);
         let p = coord + vec2<i32>(round(vec2<f32>(offset) * t));

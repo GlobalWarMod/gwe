@@ -16267,6 +16267,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bullet_fx_static_mark_rejects_an_intersecting_receiver() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let center = Vec3::new(-2.0, 1.0, 0.0);
+        r.views_mut()[0].camera = crate::Camera::look_at(center + Vec3::Z * 0.5, center, 55.0);
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            let base = render_scene_bytes(&mut r, &device, 2);
+            for normal in [Vec3::Z, (Vec3::Z + Vec3::X).normalize()] {
+                // Both planes cut the receiver at the hit point. Only the
+                // coplanar one should leave a mark after the dust dissipates.
+                let mut hit = ImpactFx::new(center.to_array(), normal.to_array(), [0.0; 3]);
+                hit.mark = Some(crate::bullet_fx::MarkMaterial::Masonry);
+                assert!(r.push_bullet_impact(hit));
+                for _ in 0..60 {
+                    r.advance_bullet_fx(0.05);
+                }
+                let marked = render_scene_bytes(&mut r, &device, 2);
+                assert_eq!(marked != base, normal == Vec3::Z, "{normal:?}, deferred={deferred}");
+                r.clear_bullet_fx();
+            }
+        }
+    }
+
+    #[test]
     fn bullet_fx_glass_survives_without_receiver_depth_but_not_behind_wall() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
