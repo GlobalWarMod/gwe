@@ -376,6 +376,9 @@ fn check_filter_order(n: usize) {
                 padding -= 1;
             }
         }
+        // The overlap path must preserve bounds even when Rapier cannot
+        // look up the parent of a capsule. Check both pair filters too.
+        let empty = RigidBodySet::new();
         let tree = world.query_pipeline(QueryFilter::default()).bvh;
         for &h in &handles {
             let co = &world.colliders[h];
@@ -383,6 +386,16 @@ fn check_filter_order(n: usize) {
                 co.compute_collision_aabb(params.prediction_distance() * 0.5),
                 co.compute_broad_phase_aabb(&params, &world.bodies)
             );
+            assert_eq!(
+                co.compute_broad_phase_aabb(&params, &empty),
+                co.compute_broad_phase_aabb(&params, &world.bodies)
+            );
+        }
+        for parents in [&world.bodies, &empty] {
+            let mut clone = world.broad_phase.clone();
+            let mut events = Vec::new();
+            clone.update(&params, &world.colliders, parents, &handles, &[], &mut events);
+            assert!(events.is_empty());
         }
         for pool in &workers {
             crowd.modified.clone_from(&handles);
@@ -583,6 +596,10 @@ fn compare_crowd_with_full_steps(dense: bool) {
         assert_eq!(actual.stats().steps, reference.stats().steps);
         if actual.crowd.was_query_only {
             assert!(actual.crowd.events.is_empty());
+            for (_, co) in actual.colliders.iter() {
+                assert_eq!(co.active_collision_types(), rapier3d::prelude::ActiveCollisionTypes::default());
+                assert!(!co.is_sensor());
+            }
             let modified = &actual.crowd.modified;
             let unique: std::collections::HashSet<_> = modified.iter().collect();
             assert_eq!(modified.len(), unique.len());

@@ -181,6 +181,34 @@ fn plan_g4_graph() -> NavGraph {
 }
 
 #[test]
+fn depth_budget_skips_a_cycle_before_an_unavoidable_detour() {
+    // Retracing 0->1->0 consumes the entire expansion budget in a layered
+    // search. The only route to 3 initially heads *away* from the goal.
+    let nodes = [
+        def([0.0, 0.0, 0.0], &[1, 2]),
+        def([1.0, 0.0, 0.0], &[0]),
+        def([0.0, 0.0, 10.0], &[3]),
+        def([2.0, 0.0, 0.0], &[]),
+    ];
+    let graph = NavGraph::from_nodes(1.0, 2.0, [0.0; 3], [3.0, 2.0, 11.0], &nodes).unwrap();
+    let limits = PathLimits::default().max_expansions(3).max_path_nodes(512);
+    for weight in [1.0, 1.5] {
+        let limits = limits.heuristic_weight(weight);
+        let path = graph.find_path(0, 3, limits).path().unwrap();
+        assert_eq!(path.nodes, [0, 2, 3]);
+        assert_eq!(path.expansions, 3);
+        assert!(matches!(
+            graph.find_path(0, 3, limits.max_expansions(2)),
+            PathResult::LimitReached { expansions: 2, .. }
+        ));
+        assert!(matches!(
+            graph.find_path_masked(0, 3, limits, &[false, false, true, false]),
+            PathResult::Unreachable
+        ));
+    }
+}
+
+#[test]
 fn length_limit_keeps_the_admissible_shallower_path() {
     let graph = plan_g4_graph();
     // Cheap path S->A->B->M->T uses 5 nodes; S->C->M->T uses 4 nodes.
@@ -298,6 +326,26 @@ fn length_limited_astar_matches_layered_dijkstra_on_small_graphs() {
             for from in 0..n as u32 {
                 for to in 0..n as u32 {
                     let expected = layered_min_cost(&graph, from, to, max_nodes);
+                    // Weighted A* may choose a longer route, but a deeper prefix
+                    // must not suppress the only path within the node limit.
+                    let weighted = graph.find_path(from, to, limits.heuristic_weight(1.5));
+                    assert_eq!(weighted.is_found(), expected.is_some(), "case {case}: {from}->{to}");
+                    if let Some(path) = weighted.path_ref() {
+                        assert!(path.nodes.len() <= max_nodes as usize);
+                        assert_eq!(path.nodes.first(), Some(&from));
+                        assert_eq!(path.nodes.last(), Some(&to));
+                        let mut length = 0.0;
+                        for pair in path.nodes.windows(2) {
+                            assert!(graph.node_links(pair[0]).contains(&pair[1]));
+                            let a = graph.node_position(pair[0]);
+                            let b = graph.node_position(pair[1]);
+                            length += ((a[0] - b[0]).powi(2)
+                                + (a[1] - b[1]).powi(2)
+                                + (a[2] - b[2]).powi(2)).sqrt();
+                        }
+                        assert!((length - path.cost).abs() <= 1e-4);
+                        assert!(path.cost <= 1.5 * expected.unwrap() + 1e-3);
+                    }
                     let result = graph.find_path(from, to, limits);
                     match (result, expected) {
                         (PathResult::Found(path), Some(cost)) => {

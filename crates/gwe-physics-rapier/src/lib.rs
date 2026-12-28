@@ -1743,7 +1743,7 @@ impl RapierPhysicsWorld {
         modified.clear();
         // One centred capsule per position-controlled body. The two sets
         // have independent change lists. Both read final controller
-        // positions and join before any writes to the BVH.
+        // positions. Only the collider worker may write to the BVH.
         let colliders = &mut self.colliders;
         let publish = |colliders: &mut ColliderSet,
                        modified: &mut Vec<ColliderHandle>,
@@ -1781,6 +1781,15 @@ impl RapierPhysicsWorld {
             && rayon::current_num_threads() > 1;
         #[cfg(not(feature = "parallel"))]
         let split = false;
+        // Interpolation typically outlasts collider publication. In this world
+        // the only bodies are one fixed level and position-controlled characters
+        // (index_terrain). With default collision types every possible pair is
+        // rejected, even when Rapier treats a missing parent as fixed. There is
+        // no soft CCD or motion margin on the capsules. Thus Rapier 0.36's BVH
+        // can update with an empty body set, without racing the velocity writes.
+        // Never apply this to mixed worlds, sensors or custom collision types.
+        let overlap = split && single_move;
+        crowd.events.clear();
         let moved = if split {
             let (_, moved) = rayon::join(
                 || {
@@ -1815,6 +1824,12 @@ impl RapierPhysicsWorld {
                             colliders,
                             &params,
                         );
+                        if overlap {
+                            let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_collision");
+                            self.broad_phase.update(
+                                &params, colliders, &empty, modified, &[], &mut crowd.events,
+                            );
+                        }
                     }
                     moved
                 },
@@ -1837,17 +1852,18 @@ impl RapierPhysicsWorld {
         // Same prediction distance and zero sweep as CollisionPipeline. Rapier
         // tracks writes to both sets until the next full step. Only pass THIS
         // tick's changes to the BVH, once each, including teleports.
-        let _z = gwe_profiler::zone!("phys/rapier/query_collision");
-        crowd.events.clear();
         gwe_profiler::plot("phys/rapier/query_colliders", crowd.modified.len() as f64);
-        self.broad_phase.update(
-            &params,
-            &self.colliders,
-            &self.bodies,
-            &crowd.modified,
-            &[],
-            &mut crowd.events,
-        );
+        if !overlap {
+            let _z = gwe_profiler::zone!("phys/rapier/query_collision");
+            self.broad_phase.update(
+                &params,
+                &self.colliders,
+                &self.bodies,
+                &crowd.modified,
+                &[],
+                &mut crowd.events,
+            );
+        }
         // Default collision types exclude kinematic/kinematic and kinematic/fixed.
         debug_assert!(crowd.events.is_empty());
     }

@@ -12,7 +12,6 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::hash_map::Entry;
 use std::collections::{BinaryHeap, HashMap};
 
 use crate::components::{mask_fingerprint, ProfileKey, SteepFilter, MASK_REACH_BUDGET};
@@ -335,7 +334,10 @@ struct DepthLabel {
     g: f32,
     h: f32,
     parent: u32,
-    settled: bool,
+    // Next non-dominated label for this node in increasing depth order.
+    next: u32,
+    // Both expanded and superseded queue entries can be ignored on pop.
+    closed: bool,
 }
 
 const NO_DEPTH_PARENT: u32 = u32::MAX;
@@ -392,15 +394,68 @@ struct DepthScratch {
     labels: Vec<DepthLabel>,
     // Only used for lookup, never iteration. Heap ordering and label
     // allocation follow the link order, independently of the hash seed.
-    best: HashMap<u64, u32, foldhash::fast::RandomState>,
+    heads: HashMap<NodeId, u32, foldhash::fast::RandomState>,
     open: BinaryHeap<DepthOpenEntry>,
 }
 
-// Both fields are u32. Keep every depth distinct even for large graphs
-// and non-default path limits. One integer key per table probe.
-#[inline]
-fn depth_key(node: NodeId, depth: u32) -> u64 {
-    (u64::from(depth) << 32) | u64::from(node)
+impl DepthScratch {
+    /// At a fixed node every possible continuation has the same edge costs.
+    /// A prefix using no more edges at no greater cost can take all the same
+    /// continuations. Keep the remaining labels in increasing depth order
+    /// (strictly decreasing cost), including already expanded prefixes.
+    /// As in the uncapped weighted search, a settled prefix is final for
+    /// the work it already covers. A shorter prefix must still be admitted:
+    /// the extra remaining edges can be essential to reaching the goal.
+    #[inline]
+    fn offer(
+        &mut self,
+        node: NodeId,
+        depth: u32,
+        g: f32,
+        parent: u32,
+        weighted: bool,
+        heuristic: impl FnOnce() -> f32,
+    ) -> Option<(u32, f32)> {
+        let head = self.heads.entry(node).or_insert(NO_DEPTH_PARENT);
+        let mut current = *head;
+        let mut prev = NO_DEPTH_PARENT;
+        while current != NO_DEPTH_PARENT {
+            let other = self.labels[current as usize];
+            if other.depth <= depth && (other.g <= g || (weighted && other.closed)) {
+                return None;
+            }
+            if other.depth >= depth {
+                break;
+            }
+            prev = current;
+            current = other.next;
+        }
+        let h = if *head == NO_DEPTH_PARENT {
+            heuristic()
+        } else {
+            self.labels[*head as usize].h
+        };
+        // Unlink dominated labels but keep their parent chains immutable.
+        // Descendants in the heap may still refer to the old path.
+        while current != NO_DEPTH_PARENT {
+            let other = &mut self.labels[current as usize];
+            if other.g < g {
+                break;
+            }
+            other.closed = true;
+            current = other.next;
+        }
+        let index = self.labels.len() as u32;
+        self.labels.push(DepthLabel {
+            node, depth, g, h, parent, next: current, closed: false,
+        });
+        if prev == NO_DEPTH_PARENT {
+            *head = index;
+        } else {
+            self.labels[prev as usize].next = index;
+        }
+        Some((index, h))
+    }
 }
 
 impl SearchContext {
@@ -423,11 +478,12 @@ impl SearchContext {
         ctx
     }
 
-    /// Bytes held by the context buffers (memory diagnostics).
+    /// Capacity of the context buffers, excluding allocator and hash table overhead.
     pub fn memory_bytes(&self) -> usize {
         self.states.capacity() * std::mem::size_of::<NodeState>()
             + self.open.capacity() * std::mem::size_of::<OpenEntry>()
             + self.depth.labels.capacity() * std::mem::size_of::<DepthLabel>()
+            + self.depth.heads.capacity() * std::mem::size_of::<(NodeId, u32)>()
             + self.depth.open.capacity() * std::mem::size_of::<DepthOpenEntry>()
             + self.mask_stack.capacity() * std::mem::size_of::<NodeId>()
     }
@@ -925,7 +981,7 @@ impl NavGraph {
     /// A* over the `(node, depth)` state graph for a query with
     /// `PathLimits::max_path_nodes != 0` (plan 58, G4).
     ///
-    /// Dominance is per `(node, depth)`: a cheaper path that already used more
+    /// Compare both cost and depth: a cheaper path that already used more
     /// edges cannot prune a shallower one that still fits the path length cap.
     #[allow(clippy::too_many_arguments)]
     fn search_depth_limited<const OPTIONS: bool>(
@@ -959,7 +1015,7 @@ impl NavGraph {
 
         let scratch = &mut ctx.depth;
         scratch.labels.clear();
-        scratch.best.clear();
+        scratch.heads.clear();
         scratch.open.clear();
         scratch.labels.push(DepthLabel {
             node: from,
@@ -967,9 +1023,10 @@ impl NavGraph {
             g: 0.0,
             h: start_h,
             parent: NO_DEPTH_PARENT,
-            settled: false,
+            next: NO_DEPTH_PARENT,
+            closed: false,
         });
-        scratch.best.insert(depth_key(from, 0), 0);
+        scratch.heads.insert(from, 0);
         scratch
             .open
             .push(DepthOpenEntry::new(start_h * weight, from, 0, 0));
@@ -985,10 +1042,7 @@ impl NavGraph {
             };
             let li = entry.index();
             let label = scratch.labels[li];
-            // Relaxation strictly lowers g and cannot raise f for this label.
-            // Its best entry therefore pops first. Rounded ties have identical
-            // keys and both read the latest label. Reopening clears settled.
-            if label.settled {
+            if label.closed {
                 continue;
             }
             if label.node == to {
@@ -1002,7 +1056,7 @@ impl NavGraph {
                     best_dist,
                 };
             }
-            scratch.labels[li].settled = true;
+            scratch.labels[li].closed = true;
             expansions += 1;
             if label.depth + 1 >= max_depth {
                 // No child of this label fits into the path length budget.
@@ -1043,32 +1097,10 @@ impl NavGraph {
                     }
                 };
                 let cost = label.g + edge;
-                let (index, h) = match scratch.best.entry(depth_key(next, next_depth)) {
-                    Entry::Occupied(entry) => {
-                        let index = *entry.get();
-                        let updated = &mut scratch.labels[index as usize];
-                        if cost >= updated.g {
-                            continue;
-                        }
-                        updated.g = cost;
-                        updated.parent = li as u32;
-                        updated.settled = false;
-                        (index, updated.h)
-                    }
-                    Entry::Vacant(entry) => {
-                        let h = dist(next_pos, target);
-                        let index = scratch.labels.len() as u32;
-                        scratch.labels.push(DepthLabel {
-                            node: next,
-                            depth: next_depth,
-                            g: cost,
-                            h,
-                            parent: li as u32,
-                            settled: false,
-                        });
-                        entry.insert(index);
-                        (index, h)
-                    }
+                let Some((index, h)) = scratch.offer(
+                    next, next_depth, cost, li as u32, weight > 1.0, || dist(next_pos, target),
+                ) else {
+                    continue;
                 };
                 if h < best_dist {
                     best_dist = h;
