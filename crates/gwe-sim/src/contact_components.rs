@@ -282,9 +282,13 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
         gwe_profiler::plot("contacts/max_group_edges", largest as f64);
         gwe_profiler::plot("contacts/watch_edges", solver.watch.len() as f64);
     }
-    let cross = gwe_profiler::zone!("contacts/crossing");
+    // Every writable slot belongs to exactly one group. No group reads
+    // another's corrections, and the original anchors stay immutable until
+    // scatter. Keep a group's scratch on one worker across all three passes.
+    let solve = gwe_profiler::zone!("contacts/solve_groups");
     let timer = dispatch::Dispatch::begin();
-    groups.par_iter_mut().for_each(|g| {
+    let original = &*positions;
+    groups.par_iter_mut().enumerate().for_each(|(i, g)| {
         let start = timer.now();
         {
             // The input arrays are immutable until scatter. Capture each
@@ -296,50 +300,33 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
                 g.moved.push(solver.moved[idx]);
                 g.disp.push(solver.disp[idx]);
                 g.budget.push(solver.budget[idx]);
-                g.positions.push(positions[idx]);
+                g.positions.push(original[idx]);
             }
         }
-        let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/crossing");
-        let (mut pass, a, p, r) = g.pass();
-        pass.crossing(physics, a, p, r);
+        {
+            let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/crossing");
+            let (mut pass, a, p, r) = g.pass();
+            pass.crossing(physics, a, p, r);
+        }
+        {
+            let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/project");
+            g.project(physics);
+        }
+        {
+            let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/residual");
+            let (pass, _, p, r) = g.pass();
+            pass.residual(p, r);
+            let range = fixed.len() * i / count..fixed.len() * (i + 1) / count;
+            Pass::residual_pairs(&fixed[range], original, &mut g.report);
+        }
         g.timing = timer.end(start);
     });
-    drop(cross);
+    drop(solve);
     timer.finish(
         groups.iter().map(|g| g.timing),
-        dispatch::batch_names!("mt/crossing"),
-    );
-    let project = gwe_profiler::zone!("contacts/project");
-    let timer = dispatch::Dispatch::begin();
-    groups.par_iter_mut().for_each(|g| {
-        let start = timer.now();
-        let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/project");
-        g.project(physics);
-        g.timing = timer.end(start);
-    });
-    timer.finish(
-        groups.iter().map(|g| g.timing),
-        dispatch::batch_names!("mt/project"),
+        dispatch::batch_names!("mt/solve_groups"),
     );
     report.iterations = groups.iter().map(|g| g.report.iterations).max().unwrap_or(0);
-    drop(project);
-    let residual = gwe_profiler::zone!("contacts/residual");
-    let timer = dispatch::Dispatch::begin();
-    let original = &*positions;
-    groups.par_iter_mut().enumerate().for_each(|(i, g)| {
-        let start = timer.now();
-        let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/residual");
-        let (pass, _, p, r) = g.pass();
-        pass.residual(p, r);
-        let range = fixed.len() * i / count..fixed.len() * (i + 1) / count;
-        Pass::residual_pairs(&fixed[range], original, &mut g.report);
-        g.timing = timer.end(start);
-    });
-    drop(residual);
-    timer.finish(
-        groups.iter().map(|g| g.timing),
-        dispatch::batch_names!("mt/residual"),
-    );
     let _scatter = gwe_profiler::zone!("contacts/scatter");
     let mut reused = 0;
     for g in groups {
