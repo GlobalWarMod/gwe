@@ -4002,7 +4002,10 @@ fn run_headless(
             let input = player
                 .as_ref()
                 .map(|pl| body_app::BodyInput::from_player(pl, false));
-            b.update(&mut renderer, input.as_ref(), fixed_dt);
+            let world = player.as_ref().and_then(|pl| {
+                pl.physics_world(sim.as_ref().map(|rt| &rt.sim.physics))
+            });
+            b.update(&mut renderer, input.as_ref(), fixed_dt, world.map(|w| w as &dyn gwe_physics::PhysicsWorld));
         }
         drop(equip_zone);
         let report = renderer.frame(None).map_err(rerr)?;
@@ -4056,6 +4059,9 @@ fn run_headless(
     device.poll(true);
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
     capture_screenshot(cfg, &*device, &renderer)?;
+    if let Some(b) = body.as_ref() {
+        b.report_feet();
+    }
     print_summary(
         &*device,
         &renderer,
@@ -4939,6 +4945,9 @@ fn run_windowed(
                         record_first_error(&error, e);
                     }
                     let wall_ms = run_wall_ms;
+                    if let Some(b) = st.body.as_ref() {
+                        b.report_feet();
+                    }
                     print_summary(
                         &*st.device,
                         &st.renderer,
@@ -6920,7 +6929,16 @@ fn run_windowed(
                             .map(|pl| body_app::BodyInput::from_player(pl, crouch))
                             .or_else(|| st.owner.as_ref().and_then(|o| o.frame.body)
                                 .map(|body| body_app::BodyInput { crouch, ..body }));
-                        b.update(&mut st.renderer, input.as_ref(), if paused { 0.0 } else { dt });
+                        let world = st.player.as_ref().and_then(|pl| {
+                            pl.physics_world(st.sim.as_ref().map(|rt| &rt.sim.physics))
+                        });
+                        b.update(
+                            &mut st.renderer,
+                            input.as_ref(),
+                            if paused { 0.0 } else { dt },
+                            world.map(|w| w as &dyn gwe_physics::PhysicsWorld),
+                        );
+                        owner_input.foot_probes = b.foot_probes();
                     }
                     // Plan 62 M1: phase clocks (metrics only); the single
                     // attempt object is completed after the pacer wait (or on

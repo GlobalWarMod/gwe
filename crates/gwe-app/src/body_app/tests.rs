@@ -29,7 +29,7 @@ const ROOTS: &[&str] = &[
 /// The actor model without a suit (`[actor] visual` of `actor.ltx`).
 const HERO_MODEL: &str = "actors/stalker_hero/stalker_hero_1.ogf";
 
-fn real_root() -> Option<&'static str> {
+pub(super) fn real_root() -> Option<&'static str> {
     ROOTS.iter().copied().find(|root| {
         let meshes = std::path::Path::new(root).join("gamedata").join("meshes");
         let base = if meshes.is_dir() {
@@ -41,7 +41,7 @@ fn real_root() -> Option<&'static str> {
     })
 }
 
-fn idle_input() -> BodyInput {
+pub(super) fn idle_input() -> BodyInput {
     BodyInput {
         feet: Vec3::new(2.0, -1.0, 5.0),
         yaw: 0.4,
@@ -49,6 +49,7 @@ fn idle_input() -> BodyInput {
         gait_cycles: 0.0,
         grounded: true,
         crouch: false,
+        support: [None; 2],
     }
 }
 

@@ -1,0 +1,532 @@
+//! Visual-only support queries and leg IK. Physics ownership stays on the
+//! movement thread in MT6. The renderer only needs the two local planes.
+
+use glam::{Quat, Vec3};
+use gwe_anim::{compute_global_matrices, LocalPose};
+use gwe_physics::{PhysicsWorld, Vec3 as V};
+
+use super::{gait::body_model_matrix, mask::dominant_bone, BodyInput, BodyModel, Gait};
+
+const MAX_DROP: f32 = 0.145;
+const MAX_STEP: f32 = 0.24;
+const PROBE_HEIGHT: f32 = MAX_STEP + 0.04;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Surface {
+    height: f32,
+    normal: Vec3,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FootProbes {
+    ankles: [Vec3; 2],
+    reach: f32,
+}
+
+impl FootProbes {
+    fn positions(self, phase: f32) -> [Vec3; 2] {
+        let travel = Vec3::Z * (self.reach * phase.cos());
+        [self.ankles[0] + travel, self.ankles[1] - travel]
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProbeCache {
+    last: Option<([Vec3; 2], [Option<Surface>; 2])>,
+    age: f32,
+}
+
+impl ProbeCache {
+    pub(crate) fn sample(
+        &mut self,
+        world: &dyn PhysicsWorld,
+        probes: FootProbes,
+        input: &mut BodyInput,
+        dt: f32,
+    ) {
+        input.support = [None; 2];
+        if !input.grounded {
+            self.last = None;
+            return;
+        }
+        let model = body_model_matrix(input.feet, input.yaw);
+        let phase = input.gait_cycles.fract() as f32 * std::f32::consts::TAU;
+        let points = probes
+            .positions(phase)
+            .map(|p| model.transform_point3(Vec3::new(p.x, PROBE_HEIGHT, p.z)));
+        self.age += dt;
+        if let Some((prev, planes)) = self.last {
+            // Periodic refresh still detects support changes under an idle actor.
+            if self.age < 0.1 && (0..2).all(|i| prev[i].distance_squared(points[i]) < 1e-6) {
+                input.support = planes;
+                return;
+            }
+        }
+        let _zone = gwe_profiler::zone!("body/probe");
+        input.support = points.map(|p| {
+            let hit = world.cast_ray_world(V::new(p.x, p.y, p.z), -V::Y, PROBE_HEIGHT + MAX_STEP);
+            let height = PROBE_HEIGHT - hit.distance;
+            if !hit.hit || hit.character.is_some() || !height.is_finite() || height.abs() > MAX_STEP
+            {
+                return None;
+            }
+            let n = Vec3::from_array(hit.normal.to_array()).try_normalize()?;
+            if n.y < 0.70 {
+                return None;
+            }
+            // Transform by the transpose of the yaw rotation. Limit sole
+            // tilt to ~25 degrees even at the edge of a walkable slope.
+            let local = Vec3::new(
+                model.x_axis.truncate().dot(n),
+                n.y,
+                model.z_axis.truncate().dot(n),
+            );
+            let normal = Vec3::new(
+                local.x,
+                local.y.max(2.15 * local.with_y(0.0).length()),
+                local.z,
+            )
+            .normalize();
+            Some(Surface { height, normal })
+        });
+        self.age = 0.0;
+        self.last = Some((points, input.support));
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Contact {
+    surface: Option<Surface>,
+    weight: f32,
+}
+
+impl Contact {
+    fn update(&mut self, hit: Option<Surface>, dt: f32) {
+        let k = 1.0 - (-32.0 * dt).exp();
+        let target = if hit.is_some() { 1.0 } else { 0.0 };
+        self.weight += (target - self.weight) * k;
+        if (self.weight - target).abs() < 0.001 {
+            self.weight = target;
+        }
+        if let (Some(s), Some(hit)) = (&mut self.surface, hit) {
+            let d = hit.height - s.height;
+            if d.abs() > 0.0005 {
+                s.height += if d.abs() < 0.001 { d } else { d * k };
+            }
+            if s.normal.distance_squared(hit.normal) > 1e-6 {
+                s.normal = s.normal.lerp(hit.normal, k).normalize();
+            }
+        } else if hit.is_some() || self.weight == 0.0 {
+            self.surface = hit;
+        }
+    }
+}
+
+struct Leg {
+    joints: [usize; 3],
+    ankle: Vec3,
+    lengths: [f32; 2],
+    bind_rotations: [Quat; 3],
+    bind_directions: [Vec3; 2],
+}
+
+impl Leg {
+    fn new(model: &BodyModel, joints: [usize; 3], toe: &str) -> Option<Self> {
+        let sk = &model.skeleton;
+        let [hip, knee, foot] = joints;
+        if sk.parent(foot) != Some(knee) || sk.parent(knee) != Some(hip) {
+            return None;
+        }
+        let lengths = [knee, foot].map(|i| sk.bind_local_translation(i).length());
+        if !lengths.iter().all(|l| (0.10..=0.85).contains(l)) {
+            return None;
+        }
+        // Calibrate the sole once for the actual outfit, including its toes.
+        let toe = sk.find_bone(toe);
+        let sole = model
+            .mesh
+            .vertices
+            .iter()
+            .filter(|v| {
+                let bone = dominant_bone(v);
+                bone == foot || Some(bone) == toe
+            })
+            .map(|v| v.position[1])
+            .reduce(f32::min)?;
+        let mut ankle = sk.bind_global(foot).w_axis.truncate();
+        ankle.y -= sole;
+        let bind = joints.map(|i| sk.bind_global(i));
+        let [hip0, knee0, ankle0] = bind.map(|m| m.w_axis.truncate());
+        (ankle.is_finite() && (0.01..=0.30).contains(&ankle.y)).then_some(Self {
+            joints,
+            ankle,
+            lengths,
+            bind_rotations: bind.map(|m| Quat::from_mat4(&m).normalize()),
+            bind_directions: [
+                (knee0 - hip0).try_normalize()?,
+                (ankle0 - knee0).try_normalize()?,
+            ],
+        })
+    }
+
+    fn max_length(&self) -> f32 {
+        // Keep a small bend, including on the trailing leg.
+        (self.lengths[0] + self.lengths[1]) * 0.998
+    }
+
+    fn drop_needed(&self, to_foot: Vec3) -> f32 {
+        let horizontal_sq = to_foot.with_y(0.0).length_squared();
+        let vertical = (self.max_length().powi(2) - horizontal_sq).max(0.0).sqrt();
+        (-to_foot.y - vertical).clamp(0.0, MAX_DROP)
+    }
+
+    fn solve(
+        &self,
+        model: &BodyModel,
+        pose: &mut LocalPose,
+        to_foot: Vec3,
+        normal: Vec3,
+        weight: f32,
+    ) {
+        let upper = self.joints[0];
+        let [a, b] = self.lengths;
+        let Some(dir) = to_foot.try_normalize() else {
+            return;
+        };
+        // Clamp knee flexion at 120 degrees. A positive forward pole keeps
+        // nearly straight knees from flipping when crossing a step edge.
+        let min_length = (a * a + b * b - a * b).sqrt();
+        let length = to_foot.length().clamp(min_length, self.max_length());
+        let Some(pole) = (Vec3::Z - dir * dir.z).try_normalize() else {
+            return;
+        };
+        let along = (a * a + length * length - b * b) / (2.0 * length);
+        let knee = dir * along + pole * (a * a - along * along).max(0.0).sqrt();
+        let shin = dir * length - knee;
+        // Rotate the bind directions in model space, preserving the OGF
+        // bones' axial twist. Only rotations change, never bone lengths.
+        let sk = &model.skeleton;
+        let [up0, low0, foot0] = self.bind_rotations;
+        let up = Quat::from_rotation_arc(self.bind_directions[0], knee.normalize()) * up0;
+        let low = Quat::from_rotation_arc(self.bind_directions[1], shin.normalize()) * low0;
+        let end = Quat::from_rotation_arc(Vec3::Y, normal) * foot0;
+        let parent = sk.parent(upper).map_or(Quat::IDENTITY, |i| {
+            Quat::from_mat4(&model.globals[i]).normalize()
+        });
+        let solved = [
+            parent.inverse() * up,
+            up.inverse() * low,
+            low.inverse() * end,
+        ];
+        for (i, q) in self.joints.into_iter().zip(solved) {
+            let bone = &mut pose.bones[i];
+            bone.rotation = bone.rotation.slerp(q.normalize(), weight).normalize();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Feet {
+    legs: Option<[Leg; 2]>,
+    contacts: [Contact; 2],
+    previous: Option<Vec3>,
+    supported: [u64; 2],
+    airborne: u64,
+    uneven: u64,
+    max_drop: f32,
+}
+
+impl Feet {
+    pub(super) fn new(model: &BodyModel) -> Self {
+        let r = &model.rig;
+        let legs = || {
+            Some([
+                Leg::new(
+                    model,
+                    [r.l_thigh?.index, r.l_calf?.index, r.l_foot?.index],
+                    "bip01_l_toe0",
+                )?,
+                Leg::new(
+                    model,
+                    [r.r_thigh?.index, r.r_calf?.index, r.r_foot?.index],
+                    "bip01_r_toe0",
+                )?,
+            ])
+        };
+        Self {
+            legs: legs(),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn probes(&self, gait: &Gait) -> Option<FootProbes> {
+        let legs = self.legs.as_ref()?;
+        Some(FootProbes {
+            ankles: [legs[0].ankle, legs[1].ankle],
+            reach: gait.amplitude() * (0.27 - 0.09 * gait.crouch_weight()),
+        })
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.contacts = [Contact::default(); 2];
+        self.previous = None;
+    }
+
+    pub(super) fn update(&mut self, input: &BodyInput, dt: f32) -> bool {
+        if self.legs.is_none() || !dt.is_finite() || dt <= 0.0 {
+            return false;
+        }
+        let old = self.contacts;
+        if self
+            .previous
+            .is_some_and(|p| p.distance_squared(input.feet) > 1.0)
+        {
+            self.reset();
+        }
+        self.previous = Some(input.feet);
+        if !input.grounded {
+            self.airborne += 1;
+        }
+        for (i, c) in self.contacts.iter_mut().enumerate() {
+            let hit = if input.grounded {
+                input.support[i]
+            } else {
+                None
+            };
+            self.supported[i] += u64::from(hit.is_some());
+            c.update(hit, dt.min(0.1));
+        }
+        if let [Some(a), Some(b)] = input.support {
+            self.uneven += u64::from((a.height - b.height).abs() > 0.01);
+        }
+        self.contacts != old
+    }
+
+    pub(super) fn apply(&mut self, gait: &Gait, model: &mut BodyModel, pose: &mut LocalPose) {
+        if self.contacts.iter().all(|c| c.weight == 0.0) {
+            return;
+        }
+        let Some(probes) = self.probes(gait) else {
+            return;
+        };
+        let Some(legs) = &self.legs else { return };
+        compute_global_matrices(&model.skeleton, pose, &mut model.globals);
+        let mut targets = [None; 2];
+        let mut drop = 0.0f32;
+        let sin = gait.phase().sin();
+        for (i, mut target) in probes.positions(gait.phase()).into_iter().enumerate() {
+            let Some(s) = self.contacts[i].surface else {
+                continue;
+            };
+            // Left foot lands at cycle 0, right at 0.5. Lift only the
+            // advancing boot, with zero vertical speed at takeoff and contact.
+            let swing = [-sin, sin][i].max(0.0).powi(2) * gait.amplitude();
+            let normal = s.normal.lerp(Vec3::Y, swing).normalize();
+            target.y = s.height + target.y / normal.y + 0.17 * swing;
+            let hip = model.globals[legs[i].joints[0]].w_axis.truncate();
+            let offset = target - hip;
+            drop = drop.max(legs[i].drop_needed(offset) * self.contacts[i].weight);
+            targets[i] = Some((offset, normal));
+        }
+        if let Some(pelvis) = model.rig.pelvis {
+            pose.bones[pelvis.index].translation -= pelvis.y * drop;
+            self.max_drop = self.max_drop.max(drop);
+        } else {
+            drop = 0.0;
+        }
+        for (i, target) in targets.into_iter().enumerate() {
+            if let Some((offset, normal)) = target {
+                legs[i].solve(
+                    model,
+                    pose,
+                    offset + Vec3::Y * drop,
+                    normal,
+                    self.contacts[i].weight,
+                );
+            }
+        }
+    }
+
+    pub(super) fn report(&self) {
+        println!(
+            "body feet: rig={} supported_l={} supported_r={} uneven={} air={} max_drop_mm={:.1}",
+            self.legs.is_some(),
+            self.supported[0],
+            self.supported[1],
+            self.uneven,
+            self.airborne,
+            self.max_drop * 1000.0
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body_app::{
+        tests::{idle_input, real_root},
+        BodyApp, MaskPreset,
+    };
+    use gwe_physics::{BodyDesc, ColliderShape};
+    use gwe_physics_rapier::RapierPhysicsWorld;
+
+    const DT: f32 = 1.0 / 60.0;
+
+    fn sample(world: &RapierPhysicsWorld, input: &mut BodyInput) {
+        let probes = FootProbes {
+            ankles: [Vec3::new(-0.15, 0.12, 0.0), Vec3::new(0.15, 0.12, 0.0)],
+            reach: 0.25,
+        };
+        ProbeCache::default().sample(world, probes, input, DT);
+    }
+
+    #[test]
+    fn rapier_step_under_leading_boot_swaps_at_half_cycle_and_releases_in_air() {
+        let mut world = RapierPhysicsWorld::with_gravity(-V::Y * 9.81);
+        for (z, h) in [(-0.5, 0.16), (0.5, 0.0)] {
+            world
+                .add_body(
+                    &BodyDesc::static_body(ColliderShape::cuboid(1.0, 0.5, 0.5)).at(V::new(
+                        0.,
+                        h - 0.5,
+                        z,
+                    )),
+                )
+                .unwrap();
+        }
+        world.step(DT);
+        let mut input = BodyInput {
+            feet: Vec3::ZERO,
+            yaw: 0.,
+            ..idle_input()
+        };
+        for (phase, front) in [(0.0, 0), (0.5, 1)] {
+            input.gait_cycles = phase;
+            sample(&world, &mut input);
+            assert!((input.support[front].unwrap().height - 0.16).abs() < 1e-4);
+            assert!(input.support[1 - front].unwrap().height.abs() < 1e-4);
+        }
+        input.grounded = false;
+        sample(&world, &mut input);
+        assert_eq!(input.support, [None; 2]);
+        input.grounded = true;
+        input.feet.y = 0.50;
+        sample(&world, &mut input);
+        assert_eq!(input.support, [None; 2]);
+    }
+
+    #[test]
+    fn rapier_cross_slope_is_in_model_space_and_tilt_is_limited() {
+        let mut world = RapierPhysicsWorld::with_gravity(-V::Y * 9.81);
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(2., 0.1, 2.))
+                    .at(V::new(0., -0.1, 0.))
+                    .with_rotation(gwe_physics::Quat::from_rotation_z(0.60)),
+            )
+            .unwrap();
+        world.step(DT);
+        let mut input = BodyInput {
+            feet: Vec3::ZERO,
+            yaw: 0.,
+            ..idle_input()
+        };
+        sample(&world, &mut input);
+        let [l, r] = input.support.map(Option::unwrap);
+        assert!(l.height - r.height > 0.18);
+        assert!((0.40..0.43).contains(&l.normal.x));
+        assert!(l.normal.y > 0.90);
+        input.yaw = std::f32::consts::PI;
+        sample(&world, &mut input);
+        assert!(input.support[0].unwrap().normal.x < -0.40);
+    }
+
+    #[test]
+    fn support_loss_fades_and_settles_at_different_frame_rates() {
+        let mut weights = vec![];
+        for hz in [30, 60, 120] {
+            let mut c = Contact::default();
+            let surface = Some(Surface {
+                height: 0.1,
+                normal: Vec3::Y,
+            });
+            let dt = 1.0 / hz as f32;
+            for _ in 0..hz {
+                c.update(surface, dt);
+            }
+            assert_eq!(c.weight, 1.0);
+            for _ in 0..hz / 30 {
+                c.update(None, dt);
+            }
+            assert!(c.weight > 0.0 && c.weight < 1.0);
+            weights.push(c.weight);
+            for _ in 0..hz {
+                c.update(None, dt);
+            }
+            assert_eq!(c.weight, 0.0);
+            assert_eq!(c.surface, None);
+        }
+        assert!(weights.iter().all(|w| (w - weights[0]).abs() < 1e-5));
+    }
+
+    #[test]
+    fn real_ogf_soles_follow_steps_and_keep_limb_lengths() {
+        let Some(root) = real_root() else { return };
+        let mut app = BodyApp::load(root, None, MaskPreset::Lower, false).unwrap();
+        let normal = Vec3::new(0.15, 1.0, 0.0).normalize();
+        let mut input = BodyInput {
+            support: [
+                Some(Surface {
+                    height: 0.10,
+                    normal,
+                }),
+                Some(Surface {
+                    height: -0.07,
+                    normal: Vec3::Y,
+                }),
+            ],
+            ..idle_input()
+        };
+        for _ in 0..60 {
+            app.step_gait(input, DT, None);
+        }
+        assert!(!app.step_gait(input, DT, None), "idle rig should be cached");
+        let legs = app.feet.legs.as_ref().expect("two valid OGF legs");
+        for (leg, s) in legs.iter().zip(input.support.map(Option::unwrap)) {
+            let foot = leg.joints[2];
+            let matrix = app.model.palette[foot];
+            let ankle = (matrix * app.model.skeleton.bind_global(foot))
+                .w_axis
+                .truncate();
+            let boot_normal = matrix.transform_vector3(Vec3::Y);
+            assert!(boot_normal.distance(s.normal) < 0.001);
+            let error = ankle.y - leg.ankle.y / s.normal.y - s.height;
+            assert!(
+                error.abs() < 0.003,
+                "sole error {error}, ankle {ankle:?}, rest {:?}",
+                leg.ankle
+            );
+        }
+        input.speed = 4.4;
+        for i in 0..120 {
+            input.gait_cycles = i as f64 / 60.0;
+            app.step_gait(input, DT, None);
+            for leg in app.feet.legs.as_ref().unwrap() {
+                let [hip, knee, ankle] = leg.joints.map(|j| {
+                    (app.model.palette[j] * app.model.skeleton.bind_global(j))
+                        .w_axis
+                        .truncate()
+                });
+                assert!((hip.distance(knee) - leg.lengths[0]).abs() < 1e-4);
+                assert!((knee.distance(ankle) - leg.lengths[1]).abs() < 1e-4);
+                assert!((knee - hip).normalize().dot((ankle - knee).normalize()) >= -0.501);
+            }
+        }
+        assert!(app.feet.max_drop <= MAX_DROP);
+        input.grounded = false;
+        for _ in 0..60 {
+            app.step_gait(input, DT, None);
+        }
+        assert!(app.feet.contacts.iter().all(|c| c.weight == 0.0));
+    }
+}
