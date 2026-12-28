@@ -21,6 +21,80 @@ fn unchanged_checks_both_poses_and_exact_target_bits() {
 }
 
 #[test]
+fn dense_batch_matches_single_thread_with_holes_and_reordered_calls() {
+    const DT: f32 = 1.0 / 60.0;
+    let n = BATCH_APPLY_PARALLEL_THRESHOLD;
+    let make = || {
+        let mut world = RapierPhysicsWorld::new();
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(600., 0.5, 600.))
+                    .at(Vec3::new(0., -0.5, 0.)),
+            )
+            .unwrap();
+        for i in 0..=n {
+            let mut desc = CharacterControllerDesc::human(Vec3::new(
+                (i % 128) as f32 * 3.,
+                0.92,
+                (i / 128) as f32 * 3.,
+            ));
+            if i % 127 != 0 {
+                desc.mode = ControllerMode::Fast;
+            }
+            assert_eq!(
+                world.create_character(&desc).unwrap(),
+                CharacterId(i as u32)
+            );
+        }
+        world.remove_character(CharacterId(51)).unwrap();
+        world.step(DT);
+        world
+    };
+    let mut reference = make();
+    let mut actual = make();
+    let single = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let workers = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    // Offset by one so that request index and character ID differ.
+    let mut requests: Vec<_> = (1..=n)
+        .map(|i| CharacterMoveRequest::new(CharacterId(i as u32), Vec3::X))
+        .collect();
+    for frame in 0..4 {
+        if frame == 1 || frame == 2 {
+            requests.swap(0, n - 1);
+        }
+        if frame == 2 {
+            requests[0].desired_velocity = Vec3::ZERO;
+        }
+        let expected = single.install(|| reference.move_characters_batch(&requests, DT).unwrap());
+        let result = workers.install(|| actual.move_characters_batch(&requests, DT).unwrap());
+        assert_eq!(expected, result);
+        assert!(result[50].error.is_some());
+        assert_eq!(actual.batch_epoch, u32::from(frame >= 1));
+        if frame != 1 {
+            reference.step(DT);
+            actual.step(DT);
+        }
+        for i in 0..=n {
+            let id = CharacterId(i as u32);
+            assert_eq!(
+                actual.character_resume_state(id),
+                reference.character_resume_state(id)
+            );
+        }
+    }
+    let before = actual.character_resume_state(CharacterId(1));
+    requests[n - 1] = requests[0];
+    assert!(actual.move_characters_batch(&requests, DT).is_err());
+    assert_eq!(actual.character_resume_state(CharacterId(1)), before);
+}
+
+#[test]
 fn large_reordered_batches_preserve_state_across_removal_teleport_and_step() {
     const DT: f32 = 1.0 / 60.0;
     let n = BATCH_APPLY_PARALLEL_THRESHOLD;
