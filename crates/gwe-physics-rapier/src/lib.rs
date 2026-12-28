@@ -1478,6 +1478,14 @@ fn record_rapier_step(c: &rapier3d::counters::Counters) {
 
 const CROWD_STEP_MIN: usize = 8192;
 
+#[cfg(feature = "parallel")]
+struct ColliderUpdate {
+    handle: ColliderHandle,
+    position: Vector,
+    // Invalid bounds require the original, unfiltered Rapier batch.
+    escaped: Option<bool>,
+}
+
 // Position-controlled characters use controllers and the deterministic
 // crowd solver for movement. With just one fixed level, Rapier has no
 // dynamic pair to solve. Keep the same bodies, colliders and query BVH,
@@ -1491,7 +1499,7 @@ struct CrowdStep {
     edits_before_batch: usize,
     modified: Vec<ColliderHandle>,
     #[cfg(feature = "parallel")]
-    update_masks: Vec<u64>,
+    staged: Vec<Option<ColliderUpdate>>,
     events: Vec<rapier3d::geometry::BroadPhasePairEvent>,
     // IDs with a pending next pose. The last correction wins.
     targets: Vec<CharacterId>,
@@ -1682,89 +1690,87 @@ impl CrowdStep {
         gwe_profiler::plot("phys/batch/walk_reused", walks as f64);
     }
 
-    // Translation-only updates: Rapier leaves contained AABBs untouched.
-    // Avoid sending these through its serial bookkeeping on large batches.
-    fn filter_updates(
-        modified: &mut Vec<ColliderHandle>,
-        masks: &mut Vec<u64>,
+    // Each character owns a centred, unrotated Y capsule. Its controller
+    // stores the exact same shape as the Rapier collider. Test the final
+    // pose against the immutable BVH before any collider is published.
+    fn stage_colliders(
+        staged: &mut Vec<Option<ColliderUpdate>>,
+        edits: &[CharacterId],
+        targets: &[CharacterId],
+        chars: &[Option<CharacterEntry>],
+        steps: u64,
         tree: &rapier3d::parry::partitioning::Bvh,
         colliders: &ColliderSet,
-        params: &IntegrationParameters,
+        prediction: f32,
     ) {
+        use rapier3d::parry::bounding_volume::BoundingVolume;
         use rayon::prelude::*;
-        // Rapier 0.36 switches to sparse reinsertion below 1/16 of the
-        // leaves. Keep the original policy and hence the ray tie order.
-        // On this path the tree contains every collider, with no removals.
-        let minimum = colliders.len().div_ceil(16);
-        // Count only the potential savings above the bulk threshold.
-        // Require room for at least two blocks of 256 colliders.
-        if modified.len() < minimum + 512 || rayon::current_num_threads() == 1 {
-            return;
-        }
 
         let _filter = gwe_profiler::zone!("phys/rapier/query_filter");
-        // Rigid character capsules have no soft CCD or soft motion margin.
-        let prediction = params.prediction_distance() * 0.5;
-        const WORD: usize = u64::BITS as usize;
-        const BLOCK: usize = 256;
-        masks.resize(modified.len().div_ceil(WORD), 0);
-        let valid = modified
-            .par_chunks(BLOCK)
-            .zip(masks.par_chunks_mut(BLOCK / WORD))
-            .all(|(batch, output)| {
-                let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_filter");
-                for (chunk, mask) in batch.chunks(WORD).zip(output) {
-                    let mut bits = 0;
-                    for (i, &handle) in chunk.iter().enumerate() {
-                        let aabb = colliders[handle].compute_collision_aabb(prediction);
-                        if !aabb.mins.is_finite() || !aabb.maxs.is_finite() {
-                            return false;
-                        }
-                        let contained = tree
-                            .leaf_node(handle.into_raw_parts().0)
-                            .is_some_and(|node| node.contains_aabb(&aabb));
-                        bits |= u64::from(!contained) << i;
+        edits
+            .par_iter()
+            .chain(targets.par_iter())
+            .enumerate()
+            .with_min_len(256)
+            .map_init(
+                || gwe_profiler::tracy_zone!(rayon, "worker/phys/stage_colliders"),
+                |_, (i, id)| {
+                    let ch = chars[id.0 as usize].as_ref().unwrap();
+                    if i >= edits.len() && ch.edited_step == steps {
+                        return None;
                     }
-                    *mask = bits;
-                }
-                true
-            });
-        if !valid {
-            // Rapier skips invalid AABBs when computing its insertion regime.
-            return;
-        }
+                    let co = &colliders[ch.collider];
+                    if co.translation() == ch.position {
+                        return None;
+                    }
+                    debug_assert_eq!(co.parent(), Some(ch.body));
+                    debug_assert_eq!(co.position_wrt_parent(), Some(&Pose::IDENTITY));
+                    debug_assert_eq!(co.position().rotation, Rotation::IDENTITY);
+                    let bounds = ch.shape.aabb(&Pose::from_translation(ch.position))
+                        .loosened(co.contact_skin() + prediction);
+                    let escaped = (bounds.mins.is_finite() && bounds.maxs.is_finite()).then(|| {
+                        !tree.leaf_node(ch.collider.into_raw_parts().0)
+                            .is_some_and(|node| node.contains_aabb(&bounds))
+                    });
+                    Some(ColliderUpdate { handle: ch.collider, position: ch.position, escaped })
+                },
+            )
+            .collect_into_vec(staged);
+    }
 
-        // Every escape already counts towards the bulk update threshold.
-        // Fill only the deficit with the earliest unchanged leaves, keeping
-        // all selected handles in encounter order. Reads never trail writes.
-        let escapes: usize = masks.iter().map(|m| m.count_ones() as usize).sum();
-        let mut padding = minimum.saturating_sub(escapes);
-        let mut end = 0;
-        for (i, &mask) in masks.iter().enumerate() {
-            let start = i * WORD;
-            let mut bits = mask;
-            if padding > 0 {
-                let len = WORD.min(modified.len() - start);
-                let free = len - mask.count_ones() as usize;
-                if padding >= free {
-                    padding -= free;
-                    end += len;
+    fn publish_staged(
+        staged: &[Option<ColliderUpdate>],
+        colliders: &mut ColliderSet,
+        modified: &mut Vec<ColliderHandle>,
+    ) -> usize {
+        let mut count = 0;
+        let mut escapes = 0;
+        let mut valid = true;
+        for change in staged.iter().flatten() {
+            count += 1;
+            valid &= change.escaped.is_some();
+            escapes += usize::from(change.escaped == Some(true));
+        }
+        // Keep Rapier 0.36's insertion regime and encounter order. Pad
+        // bulk updates with the earliest contained leaves. As before, pass
+        // through small batches and invalid bounds without filtering.
+        let minimum = colliders.len().div_ceil(16);
+        let mut padding = if valid && count >= minimum + 512 {
+            minimum.saturating_sub(escapes)
+        } else {
+            count
+        };
+        for change in staged.iter().flatten() {
+            colliders[change.handle].set_translation(change.position);
+            if change.escaped != Some(true) {
+                if padding == 0 {
                     continue;
                 }
-                // Set the lowest clear bit for each remaining padding leaf.
-                for _ in 0..padding {
-                    bits |= bits + 1;
-                }
-                padding = 0;
+                padding -= 1;
             }
-            while bits != 0 {
-                modified[end] = modified[start + bits.trailing_zeros() as usize];
-                bits &= bits - 1;
-                end += 1;
-            }
+            modified.push(change.handle);
         }
-        debug_assert_eq!(end, minimum.max(escapes));
-        modified.truncate(end);
+        count
     }
 }
 
@@ -1892,7 +1898,7 @@ impl RapierPhysicsWorld {
         };
         let masks = &mut crowd.velocity_masks;
         let prefix = &crowd.edits[..crowd.edits_before_batch];
-        let publish_bodies = |bodies: &mut RigidBodySet| {
+        let mut publish_bodies = |bodies: &mut RigidBodySet| {
             if single_move {
                 CrowdStep::interpolate(
                     masks,
@@ -1903,7 +1909,7 @@ impl RapierPhysicsWorld {
                 );
             } else {
                 // sync_character_pose already wrote the post-batch edits.
-                for ch in prefix.iter().map(entry).chain(targets) {
+                for ch in prefix.iter().map(entry).chain(targets.clone()) {
                     bodies[ch.body].set_translation(ch.position, false);
                 }
             }
@@ -1923,58 +1929,57 @@ impl RapierPhysicsWorld {
         // Never apply this to mixed worlds, sensors or custom collision types.
         let overlap = split && single_move;
         crowd.events.clear();
-        let moved = if split {
+        #[cfg(feature = "parallel")]
+        let parallel_moved = if split {
             let (_, moved) = rayon::join(
                 || {
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_bodies");
                     publish_bodies(bodies);
                 },
                 || {
-                    {
+                    let empty = RigidBodySet::new();
+                    let view = self.broad_phase.as_query_pipeline(
+                        self.narrow_phase.query_dispatcher(),
+                        &empty,
+                        colliders,
+                        QueryFilter::default(),
+                    );
+                    CrowdStep::stage_colliders(
+                        &mut crowd.staged,
+                        &crowd.edits,
+                        &crowd.targets,
+                        chars,
+                        steps,
+                        view.bvh,
+                        colliders,
+                        params.prediction_distance() * 0.5,
+                    );
+                    let moved = {
                         let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_colliders");
-                        for ch in ordered {
-                            publish(colliders, modified, ch, ch.position);
-                        }
-                    }
-                    let moved = modified.len();
-                    // Filtering needs only the newly published colliders and
-                    // the still immutable tree. Rapier exposes the tree via
-                    // QueryPipeline. Bind an empty body set to that view so
-                    // the other worker retains exclusive access to the bodies.
-                    #[cfg(feature = "parallel")]
-                    {
-                        let empty = RigidBodySet::new();
-                        let view = self.broad_phase.as_query_pipeline(
-                            self.narrow_phase.query_dispatcher(),
-                            &empty,
-                            colliders,
-                            QueryFilter::default(),
+                        CrowdStep::publish_staged(&crowd.staged, colliders, modified)
+                    };
+                    if overlap {
+                        let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_collision");
+                        self.broad_phase.update(
+                            &params, colliders, &empty, modified, &[], &mut crowd.events,
                         );
-                        CrowdStep::filter_updates(
-                            modified,
-                            &mut crowd.update_masks,
-                            view.bvh,
-                            colliders,
-                            &params,
-                        );
-                        if overlap {
-                            let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_collision");
-                            self.broad_phase.update(
-                                &params, colliders, &empty, modified, &[], &mut crowd.events,
-                            );
-                        }
                     }
                     moved
                 },
             );
-            moved
+            Some(moved)
         } else {
+            None
+        };
+        #[cfg(not(feature = "parallel"))]
+        let parallel_moved: Option<usize> = None;
+        let moved = parallel_moved.unwrap_or_else(|| {
             publish_bodies(bodies);
             for ch in ordered {
                 publish(colliders, modified, ch, ch.position);
             }
             modified.len()
-        };
+        });
         gwe_profiler::plot("phys/rapier/query_moved", moved as f64);
         crowd.edits.clear();
         crowd.targets.clear();

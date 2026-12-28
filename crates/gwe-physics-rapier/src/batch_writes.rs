@@ -432,12 +432,14 @@ fn crowd_filter_keeps_escaping_leaves_in_request_order() {
 fn check_filter_order(n: usize) {
     let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
     let mut handles = Vec::new();
+    let mut ids = Vec::new();
     for i in 0..n {
         let pos = Vec3::new(i as f32 * 2., 1., 0.);
         let id = world
             .create_character(&CharacterControllerDesc::human(pos))
             .unwrap();
         handles.push(world.character(id).unwrap().collider);
+        ids.push(id);
     }
     world.step(1. / 60.);
     // Force an in-place refit. Newly inserted leaves need not have slack.
@@ -454,6 +456,7 @@ fn check_filter_order(n: usize) {
         &mut Vec::new(),
     );
     handles.reverse();
+    ids.reverse();
     let prefix = handles.len().div_ceil(16);
     let positions: Vec<_> = handles
         .iter()
@@ -481,6 +484,9 @@ fn check_filter_order(n: usize) {
             let escaped = (i + 1) * escapes / n != i * escapes / n;
             let delta = if escaped { 2. } else { 0.001 };
             co.set_translation(positions[i] + Vector::Z * delta);
+            let ch = world.characters[ids[i].0 as usize].as_mut().unwrap();
+            ch.position = co.translation();
+            ch.edited_step = if i < 3 { world.steps } else { u64::MAX };
             if escaped {
                 expected.push(h);
             } else if padding > 0 {
@@ -510,23 +516,34 @@ fn check_filter_order(n: usize) {
             assert!(events.is_empty());
         }
         for pool in &workers {
-            crowd.modified.clone_from(&handles);
+            // Include the first three slots in both lists. A correction
+            // supersedes its target without changing the order of writes.
+            let mut colliders = world.colliders.clone();
+            for (&h, &p) in handles.iter().zip(&positions) {
+                colliders[h].set_translation(p);
+            }
             pool.install(|| {
-                CrowdStep::filter_updates(
-                    &mut crowd.modified,
-                    &mut crowd.update_masks,
+                CrowdStep::stage_colliders(
+                    &mut crowd.staged,
+                    &ids[..3],
+                    &ids,
+                    &world.characters,
+                    world.steps,
                     tree,
-                    &world.colliders,
-                    &params,
-                )
+                    &colliders,
+                    params.prediction_distance() * 0.5,
+                );
             });
-            let want = if pool.current_num_threads() == 1 || n == 546 {
-                &handles
-            } else {
-                &expected
-            };
-            assert_eq!(crowd.modified.len(), want.len());
+            crowd.modified.clear();
+            let moved = CrowdStep::publish_staged(
+                &crowd.staged, &mut colliders, &mut crowd.modified,
+            );
+            assert_eq!(moved, n);
+            let want = if n == 546 { &handles } else { &expected };
             assert_eq!(&crowd.modified, want);
+            for &h in &handles {
+                assert_eq!(colliders[h].position(), world.colliders[h].position());
+            }
         }
     }
 }
