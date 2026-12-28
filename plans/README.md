@@ -143,6 +143,7 @@
 | [109-graphics-settings-and-adaptive-quality.md](109-graphics-settings-and-adaptive-quality.md) | Ручные параметры графики, подбор профиля и адаптация. Ограничения, память и откат |
 | [110-localization-fonts-input-and-accessibility.md](110-localization-fonts-input-and-accessibility.md) | Локализация, шрифты, фокус, Unicode и доступность. Проверки четырёх языков и стоимости ввода |
 | [systems-review-104-110.md](systems-review-104-110.md) | Ревью 104–110. Общий порядок работ, приёмка, результаты 13 программ и код для повторения |
+| [89b-polygon-budget-and-high-poly-models.md](89b-polygon-budget-and-high-poly-models.md) | Бюджет треугольников и высокополигональные модели. Сколько треугольников выдерживает GWE (factory, бой, ресурсы, стенд GPU), политика бюджета моделей и очередь работ; данные замеров — `89b-data/`. |
 
 **Очередь волн (обновлено 2026-12-27, после 68A, ревью 69/70/71/72 и 73):**
 
