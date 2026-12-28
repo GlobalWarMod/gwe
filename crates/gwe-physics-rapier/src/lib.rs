@@ -38,6 +38,7 @@ use gwe_physics::{
     ControllerMode, MoveCollision, MoveResult, PhysicsError, PhysicsWorld, Quat, RaycastResult,
     Transform, Vec3, Velocity, WorldStats, BATCH_MAX_COLLISIONS,
 };
+use rapier3d::dynamics::{RigidBody, RigidBodyType};
 use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
 use rapier3d::parry::query::{QueryDispatcher, Ray, RayIntersection, ShapeCastOptions};
 use rapier3d::prelude::{
@@ -1489,7 +1490,6 @@ impl CrowdStep {
         pending: impl Iterator<Item = &'a CharacterId>,
         inv_dt: f32,
     ) {
-        use rapier3d::dynamics::RigidBodyType;
         let _z = gwe_profiler::zone!("phys/rapier/query_velocity");
         if masks.is_empty() {
             // The solver last owned these velocities. Seed once, including
@@ -1538,13 +1538,24 @@ impl CrowdStep {
                     continue;
                 }
                 // Rapier 0.36 ignores set_linvel for position-based bodies.
-                // Restore position control before any query or solver step.
-                debug_assert_eq!(body.body_type(), RigidBodyType::KinematicPositionBased);
+                // Keep velocity control across query-only ticks. Switching
+                // twice per update recomputes mass properties twice. Both
+                // modes are kinematic to the character friction queries.
+                // No integrator runs until rejoin restores position control.
+                debug_assert!(body.is_kinematic());
                 body.set_body_type(RigidBodyType::KinematicVelocityBased, false);
                 body.set_linvel(velocity, false);
-                body.set_body_type(RigidBodyType::KinematicPositionBased, false);
             }
         }
+    }
+
+    // A queued pose can still be consumed by the full solver, even
+    // mid-batch (e.g. another move or a topology change before step).
+    #[inline]
+    fn queue_translation(body: &mut RigidBody, target: Vector) {
+        debug_assert!(body.is_kinematic());
+        body.set_body_type(RigidBodyType::KinematicPositionBased, false);
+        body.set_next_kinematic_translation(target);
     }
 
     // The prefix before a batch is published to both bodies and colliders.
@@ -1743,7 +1754,7 @@ impl RapierPhysicsWorld {
         // A full step still needs the old pose for kinematic velocity.
         for id in self.crowd.targets.drain(..) {
             if let Some(ch) = &self.characters[id.0 as usize] {
-                self.bodies[ch.body].set_next_kinematic_translation(ch.position);
+                CrowdStep::queue_translation(&mut self.bodies[ch.body], ch.position);
             }
         }
         self.crowd.pending = false;
@@ -2405,7 +2416,7 @@ impl RapierPhysicsWorld {
                     self.crowd.blocked |= !computed.position.is_finite();
                     self.crowd.targets.push(requests[i].character);
                 } else if let Some(rb) = bodies.get_mut(handle) {
-                    rb.set_next_kinematic_translation(computed.position);
+                    CrowdStep::queue_translation(rb, computed.position);
                 }
                 writes += 1;
             }
@@ -2660,6 +2671,11 @@ impl PhysicsWorld for RapierPhysicsWorld {
             // once before the solver sees a dynamic body or a topology edit.
             let _z = gwe_profiler::zone!("phys/rapier/rejoin");
             for ch in self.characters.iter().flatten() {
+                // Also restore movers outside the latest batch and
+                // characters without another queued target.
+                if self.bodies[ch.body].body_type() == RigidBodyType::KinematicVelocityBased {
+                    self.bodies[ch.body].set_body_type(RigidBodyType::KinematicPositionBased, false);
+                }
                 self.islands.wake_up(&mut self.bodies, ch.body, true);
             }
         }
@@ -2922,7 +2938,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         ch.apply(&BatchMove::new(&computed, Some(ch.body)));
         // Advance the kinematic query body so later queries/rays see the new pose.
         if let Some(rb) = self.bodies.get_mut(ch.body) {
-            rb.set_next_kinematic_translation(ch.position);
+            CrowdStep::queue_translation(rb, ch.position);
         }
         let result = MoveResult {
             translation: from_vec(computed.translation),
@@ -3210,7 +3226,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
                     self.crowd.blocked |= !state.position.is_finite();
                     self.crowd.targets.push(req.character);
                 } else if let Some(rb) = self.bodies.get_mut(handle) {
-                    rb.set_next_kinematic_translation(state.position);
+                    CrowdStep::queue_translation(rb, state.position);
                 }
             }
         }
