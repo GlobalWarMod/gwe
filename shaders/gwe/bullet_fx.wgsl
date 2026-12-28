@@ -89,13 +89,20 @@ fn dust_cloud(uv: vec2<f32>, tint: vec3<f32>, opacity: f32) -> vec4<f32> {
 
 // The powder plume splits as it expands. Keep the centre thin so that
 // successive shots do not obscure a sight aimed down the barrel.
-fn muzzle_smoke(uv: vec2<f32>, phase: f32) -> f32 {
+fn muzzle_smoke(uv: vec2<f32>, phase: f32) -> vec2<f32> {
+    // Shear the lobes in opposite directions as the puff rolls out.
     let spread = 0.45 + 0.55 * phase;
+    let curl = phase * (1.0 - phase);
+    let p = uv + curl * vec2<f32>(uv.y * uv.y - 0.2, -uv.x * uv.y);
     let veil = soft_lobe(uv, 1.15);
-    let wisps = soft_lobe(uv - spread * vec2<f32>(0.38, 0.22), 3.4)
-              + soft_lobe(uv - spread * vec2<f32>(-0.42, 0.30), 4.0)
-              + soft_lobe(uv - spread * vec2<f32>(-0.18, -0.44), 4.2);
-    return 0.26 * veil + 0.54 * wisps;
+    let front = soft_lobe(p - spread * vec2<f32>(0.38, 0.22), 3.4);
+    let back = soft_lobe(p - spread * vec2<f32>(-0.42, 0.30), 4.0);
+    let base = soft_lobe(p - spread * vec2<f32>(-0.18, -0.44), 4.2);
+    // Approximate optical thickness and self-shadowing on one quad.
+    let depth = 0.26 * veil + 0.54 * (front + back + base);
+    let density = depth * (1.12 - 0.24 * depth);
+    let light = 1.24 + 0.24 * front - 0.28 * base - 0.42 * depth;
+    return vec2<f32>(density, light);
 }
 
 // One moving, tapered ember. The axes below are unit vectors in the
@@ -155,6 +162,25 @@ fn fs_main(in: BulletFxOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_dust(in: BulletFxOut) -> @location(0) vec4<f32> {
     let z = textureLoad(scene_depth, vec2<i32>(in.clip.xy), 0);
+    // Static mark (kind 5). Match the receiver on either side of the
+    // contact plane, allowing for depth quantisation and collision mesh error.
+    if (in.misc.x > 4.5) {
+        let n = fx.params.x;
+        let f = fx.params.y;
+        let depth = n * f / (n + (1.0 - z) * (f - n));
+        let error = abs(depth - 1.0 / in.clip.w);
+        if (z >= 1.0 || error > 0.012) {
+            discard;
+        }
+        let p = in.uv;
+        let chip = 0.09 * sin(13.0 * p.x + 4.0 * p.y) * cos(17.0 * p.y);
+        let radius = length(p) + chip;
+        let hole = 1.0 - smoothstep(0.25, 0.42, radius);
+        let rim = 1.0 - smoothstep(0.42, 0.88, radius);
+        let color = mix(in.color.rgb, vec3<f32>(0.006), hole);
+        let alpha = max(hole, rim * in.misc.y) * in.color.a;
+        return vec4<f32>(color, alpha * (1.0 - smoothstep(0.006, 0.012, error)));
+    }
     if (in.clip.z >= z) {
         discard;
     }
@@ -165,8 +191,8 @@ fn fs_dust(in: BulletFxOut) -> @location(0) vec4<f32> {
     let gap = scene - 1.0 / in.clip.w;
     let fade = select(smoothstep(0.0, 0.04, gap), 1.0, z >= 1.0);
     if (in.misc.x > 3.5) {
-        let density = muzzle_smoke(in.uv, in.misc.y);
-        return vec4<f32>(in.color.rgb, density * in.color.a * fade);
+        let plume = muzzle_smoke(in.uv, in.misc.y);
+        return vec4<f32>(in.color.rgb * plume.y, plume.x * in.color.a * fade);
     }
     let cloud = dust_cloud(in.uv, in.color.rgb, in.color.a);
     return vec4<f32>(cloud.rgb, cloud.a * fade);

@@ -181,6 +181,10 @@ pub enum ImpactKind {
     Sparks,
 }
 
+mod marks;
+pub use marks::MarkMaterial;
+pub(crate) use marks::MARK_MAX;
+
 /// One bullet impact billboard at a hit point.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpactFx {
@@ -198,6 +202,8 @@ pub struct ImpactFx {
     pub age: f32,
     /// Dust puff or sparks.
     pub kind: ImpactKind,
+    /// Only static contacts with a measured normal may leave a mark.
+    pub mark: Option<MarkMaterial>,
     /// Deterministic jitter seed assigned by the pool at spawn.
     pub seed: u32,
 }
@@ -214,6 +220,7 @@ impl ImpactFx {
             color,
             age: 0.0,
             kind: ImpactKind::Dust,
+            mark: None,
             seed: 0,
         }
     }
@@ -447,6 +454,7 @@ pub struct BulletFx {
     tracers: Vec<Tracer>,
     flashes: Vec<MuzzleFlash>,
     impacts: Vec<ImpactFx>,
+    marks: Vec<marks::Mark>,
     tracer_sequence: u64,
     flash_sequence: u64,
     impact_sequence: u64,
@@ -465,6 +473,7 @@ impl BulletFx {
             tracers: Vec::with_capacity(TRACER_MAX),
             flashes: Vec::with_capacity(FLASH_MAX),
             impacts: Vec::with_capacity(IMPACT_MAX),
+            marks: Vec::with_capacity(MARK_MAX),
             tracer_sequence: 0,
             flash_sequence: 0,
             impact_sequence: 0,
@@ -487,6 +496,7 @@ impl BulletFx {
         trim_oldest(&mut self.tracers, mt);
         trim_oldest(&mut self.flashes, mf);
         trim_oldest(&mut self.impacts, mi);
+        trim_oldest(&mut self.marks, mi.min(MARK_MAX));
     }
 
     // Disabling tracers cannot change the flare or sparks of the same shot.
@@ -627,8 +637,14 @@ impl BulletFx {
             color: sanitize_color(impact.color, IMPACT_DEFAULT_COLOR),
             age,
             kind: impact.kind,
+            mark: impact.mark,
             seed,
         };
+        if let Some(material) = item.mark {
+            if finite3(impact.normal) && length(impact.normal) > 1e-4 {
+                self.add_mark(item, material, cap.min(MARK_MAX));
+            }
+        }
         push_capped(&mut self.impacts, cap, item);
         true
     }
@@ -650,6 +666,7 @@ impl BulletFx {
         self.flashes.retain(|f| {
             f.age < f.life || (f.direction != [0.0; 3] && f.age < f.life + SMOKE_LIFE)
         });
+        self.advance_marks(dt);
         for i in &mut self.impacts {
             i.age += dt;
         }
@@ -661,6 +678,7 @@ impl BulletFx {
         self.tracers.clear();
         self.flashes.clear();
         self.impacts.clear();
+        self.marks.clear();
         self.tracer_sequence = 0;
         self.flash_sequence = 0;
         self.impact_sequence = 0;
@@ -674,7 +692,7 @@ impl BulletFx {
 
     /// `true` when no item is alive.
     pub fn is_empty(&self) -> bool {
-        self.tracers.is_empty() && self.flashes.is_empty() && self.impacts.is_empty()
+        self.tracers.is_empty() && self.flashes.is_empty() && self.impacts.is_empty() && self.marks.is_empty()
     }
 
     pub fn tracers(&self) -> &[Tracer] {
@@ -818,7 +836,7 @@ pub fn build_bullet_fx_vertices(
     enabled: bool,
     cam_pos: [f32; 3],
 ) -> u32 {
-    build_batches(out, tracers, flashes, impacts, enabled, cam_pos, None).0
+    build_batches(out, tracers, flashes, impacts, enabled, cam_pos, None, [0.0; 3]).0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -829,6 +847,7 @@ enum CloudIndex {
 
 /// Returns (total quads, trailing alpha quads). A position-only caller gets
 /// radial sorting. The renderer supplies the view axis for true eye depth.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_batches(
     out: &mut Vec<f32>,
     tracers: &[Tracer],
@@ -837,6 +856,7 @@ pub(crate) fn build_batches(
     enabled: bool,
     cam_pos: [f32; 3],
     forward: Option<[f32; 3]>,
+    wind: [f32; 3],
 ) -> (u32, u32) {
     out.clear();
     if !enabled || !finite3(cam_pos) {
@@ -898,7 +918,7 @@ pub(crate) fn build_batches(
             if candidates < FLASH_MAX && f.age > f.life && f.age < f.life + SMOKE_LIFE
                 && f.direction != [0.0; 3]
             {
-                let delta = sub(smoke_center(f), cam_pos);
+                let delta = sub(smoke_center(f, wind), cam_pos);
                 let distance = length(delta);
                 if (0.25..32.0).contains(&distance) && view_depth(delta, forward) > 0.0 {
                     smoke[candidates] = (distance, index);
@@ -981,7 +1001,7 @@ pub(crate) fn build_batches(
         });
     }
     for (slot, &(_, index)) in smoke[..keep].iter().enumerate() {
-        let delta = sub(smoke_center(&flashes[index]), cam_pos);
+        let delta = sub(smoke_center(&flashes[index], wind), cam_pos);
         order[dust + slot] = (view_depth(delta, forward), CloudIndex::Smoke(index));
     }
     let order = &mut order[..dust + keep];
@@ -992,7 +1012,7 @@ pub(crate) fn build_batches(
         let index = match source {
             CloudIndex::Dust(index) => index,
             CloudIndex::Smoke(index) => {
-                visible += push_smoke(out, &flashes[index], cam_pos) as usize;
+                visible += push_smoke(out, &flashes[index], cam_pos, wind) as usize;
                 continue;
             }
         };
@@ -1026,18 +1046,29 @@ fn view_depth(delta: [f32; 3], forward: Option<[f32; 3]>) -> f32 {
     delta[0] * axis[0] + delta[1] * axis[1] + delta[2] * axis[2]
 }
 
-fn smoke_center(f: &MuzzleFlash) -> [f32; 3] {
+/// Match rain heading (+X towards +Z). Limit entrainment near the barrel
+/// so even storm winds displace a puff by at most 44 cm over its lifetime.
+pub(crate) fn smoke_wind(speed: f32, degrees: f32) -> [f32; 3] {
+    if !speed.is_finite() || !degrees.is_finite() || speed <= 0.0 {
+        return [0.0; 3];
+    }
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    scale3([cos, 0.0, sin], speed.min(20.0) * 0.2)
+}
+
+fn smoke_center(f: &MuzzleFlash, wind: [f32; 3]) -> [f32; 3] {
     let t = (f.age - f.life) / SMOKE_LIFE;
     let size = f.size.min(0.5);
     let speed = 0.32 + 0.16 * (f.seed >> 16) as f32 / 65535.0;
     let mut center = add(f.pos, scale3(f.direction, size * (0.25 + speed * t * (2.0 - t))));
     center[1] += size * t * (0.18 + 0.24 * t);
-    center
+    // Integrate a linear ramp from still air to the entrained velocity.
+    add(center, scale3(wind, 0.5 * SMOKE_LIFE * t * t))
 }
 
-fn push_smoke(out: &mut Vec<f32>, f: &MuzzleFlash, eye: [f32; 3]) -> bool {
+fn push_smoke(out: &mut Vec<f32>, f: &MuzzleFlash, eye: [f32; 3], wind: [f32; 3]) -> bool {
     let t = (f.age - f.life) / SMOKE_LIFE;
-    let center = smoke_center(f);
+    let center = smoke_center(f, wind);
     let distance = length(sub(center, eye));
     // Limit angular coverage, fade at the eye and let distant shots keep
     // just the flash. A short ramp keeps the transition free of a pop.
@@ -1480,6 +1511,34 @@ mod tests {
     }
 
     #[test]
+    fn smoke_wind_tracks_weather_and_limits_storm_drift() {
+        for (speed, heading) in [(0.0, 0.0), (-1.0, 90.0), (f32::NAN, 0.0), (1.0, f32::INFINITY)] {
+            assert_eq!(smoke_wind(speed, heading), [0.0; 3]);
+        }
+        let mut shot = MuzzleFlash::new([0.0, 0.0, 2.0], [1.0, 0.0, 0.0]);
+        shot.age = shot.life + SMOKE_LIFE * 0.5;
+        let calm = smoke_center(&shot, [0.0; 3]);
+        let drift = |v, h| sub(smoke_center(&shot, smoke_wind(v, h)), calm);
+        assert!(length(sub(drift(10.0, 0.0), [0.055, 0.0, 0.0])) < 1e-5);
+        assert!(length(sub(drift(100.0, 90.0), [0.0, 0.0, 0.11])) < 1e-5);
+        assert_eq!(drift(100.0, 90.0), drift(20.0, 90.0));
+    }
+
+    #[test]
+    fn smoke_culls_at_the_drifted_position() {
+        let mut shot = MuzzleFlash::new([0.0, 0.0, 31.8], [1.0, 0.0, 0.0]);
+        shot.age = shot.life + SMOKE_LIFE * 0.8;
+        let mut out = Vec::new();
+        let mut render = |heading| {
+            build_batches(
+                &mut out, &[], &[shot], &[], true, [0.0; 3], None, smoke_wind(20.0, heading),
+            )
+        };
+        assert_eq!(render(90.0), (0, 0));
+        assert_eq!(render(-90.0), (1, 1));
+    }
+
+    #[test]
     fn smoke_reuses_the_flare_quad_then_rises_expands_and_fades() {
         let mut pool = BulletFx::new();
         let shot = MuzzleFlash::new([0.0, 0.0, 2.0], [1.0, 0.0, 0.0]);
@@ -1527,7 +1586,7 @@ mod tests {
         let mut out = Vec::new();
         let axis = [0.0, 0.0, 1.0];
         let n = 4 * BULLET_FX_VERTEX_FLOATS;
-        let counts = build_batches(&mut out, &[], pool.flashes(), &[dust], true, [0.0; 3], Some(axis));
+        let counts = build_batches(&mut out, &[], pool.flashes(), &[dust], true, [0.0; 3], Some(axis), [0.0; 3]);
         assert_eq!(counts, (3, 3), "omit distant and behind-camera smoke");
         assert_eq!([out[9], out[n + 9], out[2 * n + 9]], [KIND_SMOKE, KIND_IMPACT, KIND_SMOKE]);
 
@@ -1563,7 +1622,7 @@ mod tests {
             ([0.0, 0.0, 1.0], [1.0, 0.2, 0.3, 0.1]),
             ([1.0, 0.0, 0.0], [1.0, 0.1, 0.2, 0.3]),
         ] {
-            let counts = build_batches(&mut out, &[], &[], &impacts, true, [0.0; 3], Some(axis));
+            let counts = build_batches(&mut out, &[], &[], &impacts, true, [0.0; 3], Some(axis), [0.0; 3]);
             assert_eq!(counts, (4, 3));
             for (index, q) in out.chunks_exact(4 * BULLET_FX_VERTEX_FLOATS).enumerate() {
                 assert_eq!(q[5], expected[index]);
@@ -1571,7 +1630,7 @@ mod tests {
             }
         }
         let overflow = [impacts[0]; BULLET_FX_MAX_QUADS + 1];
-        let counts = build_batches(&mut out, &[], &[], &overflow, true, [0.0; 3], None);
+        let counts = build_batches(&mut out, &[], &[], &overflow, true, [0.0; 3], None, [0.0; 3]);
         assert_eq!(counts, (BULLET_FX_MAX_QUADS as u32, BULLET_FX_MAX_QUADS as u32));
     }
 

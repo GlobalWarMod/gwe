@@ -52,11 +52,21 @@ pub(crate) fn contact_fx(
     let normal = normal.filter(|v| {
         let len2 = v.iter().map(|x| x * x).sum::<f32>();
         len2.is_finite() && len2 > 1e-8
-    }).unwrap_or(fallback);
-    let mut fx = ImpactFx::new(point, normal, IMPACT_DEFAULT_COLOR);
+    });
+    let mut fx = ImpactFx::new(point, normal.unwrap_or(fallback), IMPACT_DEFAULT_COLOR);
     if kind == BulletKind::ActorHit {
         fx.kind = ImpactKind::Sparks;
         return fx;
+    }
+    if kind == BulletKind::LevelImpact && normal.is_some() {
+        use gwe_render::bullet_fx::MarkMaterial as Mark;
+        fx.mark = Some(match surface {
+            Some(Metal) => Mark::Metal,
+            Some(Glass) => Mark::Glass,
+            Some(Wood) => Mark::Wood,
+            Some(Soil) => Mark::Soil,
+            Some(Masonry) | None => Mark::Masonry,
+        });
     }
     let Some(surface) = surface else { return fx };
     let (variant, tint, size, life) = match surface {

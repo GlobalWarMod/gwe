@@ -26,6 +26,7 @@ const ROTATION: Vec3 = Vec3::new(0.9219, 0.0972, 0.2525);
 pub(crate) struct Ray {
     origin: Vec3,
     direction: Vec3,
+    barrel: Option<Vec3>,
 }
 
 impl Ray {
@@ -35,17 +36,38 @@ impl Ray {
         (camera.position.is_finite() && direction.y > -0.6).then_some(Self {
             origin: camera.position,
             direction,
+            barrel: None,
         })
     }
 
     fn distance(self, world: &dyn PhysicsWorld) -> Option<f32> {
         let _zone = gwe_profiler::zone!("viewmodel/near_wall/ray");
+        let mut closest = self.cast(world, self.direction, PROBE_DISTANCE);
+        if let Some(barrel) = self.barrel {
+            // Trace the natural hip pose even while raised or aiming. Probing
+            // the retracted pose would repeatedly lose and regain contact.
+            let right = self.direction.cross(Vec3::Y).normalize_or_zero() * 0.045;
+            let down = self.direction.cross(right);
+            for offset in [Vec3::ZERO, right, -right, down, -down] {
+                let end = barrel + offset;
+                let length = end.length();
+                let direction = end / length;
+                if let Some(hit) = self.cast(world, direction, length + 0.05) {
+                    let depth = hit * direction.dot(self.direction);
+                    closest = Some(closest.map_or(depth, |d| d.min(depth)));
+                }
+            }
+        }
+        closest
+    }
+
+    fn cast(self, world: &dyn PhysicsWorld, direction: Vec3, range: f32) -> Option<f32> {
         let hit = world.cast_ray_world(
             PhysicsVec3::new(self.origin.x, self.origin.y, self.origin.z),
-            PhysicsVec3::new(self.direction.x, self.direction.y, self.direction.z),
-            PROBE_DISTANCE,
+            PhysicsVec3::new(direction.x, direction.y, direction.z),
+            range,
         );
-        (hit.hit && hit.distance.is_finite() && (0.0..PROBE_DISTANCE).contains(&hit.distance))
+        (hit.hit && hit.distance.is_finite() && (0.0..range).contains(&hit.distance))
             .then_some(hit.distance)
     }
 
@@ -75,6 +97,11 @@ impl Sample {
         {
             return None;
         }
+        match (self.ray.barrel, ray.barrel) {
+            (Some(old), Some(new)) if old.distance_squared(new) <= 0.1 * 0.1 => {}
+            (None, None) => {}
+            _ => return None,
+        }
         // Account for motion toward a close wall since the worker's probe.
         let advance = (ray.origin - self.ray.origin).dot(self.ray.direction);
         self.distance.map(|distance| (distance - advance).max(0.0))
@@ -93,6 +120,7 @@ pub(super) struct Pose {
     depth_scale: f32,
     distance: Option<f32>,
     blocks_aim: bool,
+    muzzle: Option<Vec3>,
 }
 
 impl Pose {
@@ -104,7 +132,17 @@ impl Pose {
             depth_scale: 1.0,
             distance: None,
             blocks_aim: false,
+            muzzle: None,
         }
+    }
+
+    pub(super) fn set_barrel(&mut self, rig: Mat4, muzzle: Option<Vec3>) {
+        let tip = muzzle.map(|point| rig.transform_point3(point));
+        let depth = self.bounds.map(|b| farthest_depth(b, Mat4::IDENTITY, rig));
+        let mut end = tip.unwrap_or(rig.w_axis.truncate());
+        // Include geometry extending past the muzzle bone (e.g. suppressor).
+        end.z = end.z.min(-depth.unwrap_or(0.0));
+        self.muzzle = (end.is_finite() && end.z < -0.2 && end.length() <= 2.5).then_some(end);
     }
 
     pub(super) fn reset(&mut self) {
@@ -176,7 +214,12 @@ impl Pose {
         if !dt.is_finite() || dt <= 0.0 {
             return None;
         }
-        let ray = Ray::from_camera(camera);
+        let mut ray = Ray::from_camera(camera);
+        if let Some(ray) = &mut ray {
+            ray.barrel = self
+                .muzzle
+                .map(|end| super::camera_world(camera).transform_vector3(end));
+        }
         let (distance, outgoing) = match source {
             Source::Local(world) => (
                 ray.zip(world).and_then(|(ray, world)| ray.distance(world)),
@@ -189,15 +232,18 @@ impl Pose {
             ),
         };
         self.distance = distance;
+        let reach = self
+            .muzzle
+            .map_or(FAR_DISTANCE, |end| FAR_DISTANCE.max(-end.z));
         let threshold = if self.blocks_aim {
-            RELEASE_DISTANCE
+            reach + (RELEASE_DISTANCE - FAR_DISTANCE)
         } else {
-            FAR_DISTANCE
+            reach
         };
         self.blocks_aim = distance.is_some_and(|d| d < threshold);
         let previous = self.weight;
         let target = distance.map_or(0.0, |distance| {
-            ((FAR_DISTANCE - distance) / (FAR_DISTANCE - NEAR_DISTANCE)).clamp(0.0, 1.0)
+            ((reach - distance) / (FAR_DISTANCE - NEAR_DISTANCE)).clamp(0.0, 1.0)
         });
         self.weight += (target - self.weight) * (-(-dt / TIME_CONSTANT).exp_m1());
         if (self.weight - target).abs() < 0.001 {
@@ -328,6 +374,35 @@ mod tests {
             pose.probe(&away, Source::Local(Some(&world)), 1.0 / 60.0);
         }
         assert!(pose.transform(0.0).is_none());
+    }
+
+    #[test]
+    fn long_barrel_catches_a_jamb_and_low_cover_outside_the_sight_line() {
+        let cam = camera();
+        let dt = 1.0 / 60.0;
+        for center in [Vec3::new(0.14, 0.9, -1.1), Vec3::new(0.1, 0.86, -1.1)] {
+            let mut world = RapierPhysicsWorld::new();
+            world
+                .add_body(
+                    &BodyDesc::static_body(ColliderShape::cuboid(0.018, 0.018, 0.02))
+                        .at(PhysicsVec3::from_array(center.to_array())),
+                )
+                .unwrap();
+            world.step(dt);
+            let mut pose = Pose::new(true, None);
+            pose.set_barrel(Mat4::IDENTITY, Some(Vec3::new(0.12, -0.12, -0.5)));
+            pose.probe(&cam, Source::Local(Some(&world)), dt);
+            assert!(pose.distance.is_none());
+            pose.set_barrel(Mat4::IDENTITY, Some(Vec3::new(0.12, -0.12, -1.3)));
+            let request = pose.probe(&cam, Source::Worker(None), dt).unwrap();
+            let sample = request.sample(&world);
+            pose.probe(&cam, Source::Worker(Some(sample)), dt);
+            assert!(pose.blocks_aim() && pose.weight > 0.0);
+            let depth = pose.distance.unwrap();
+            assert!((depth - 1.08).abs() < 0.001);
+            pose.probe(&cam, Source::Local(Some(&world)), dt);
+            assert_eq!(pose.distance, Some(depth));
+        }
     }
 
     #[test]

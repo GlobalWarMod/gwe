@@ -4255,7 +4255,7 @@ impl Renderer {
         // --- bullet visual FX GPU state --------------------------------------
         // One additive vertex buffer per view (quads built around that view's
         // own camera), one 80-byte uniform per view, shared quad index buffer.
-        let bullet_fx_vb_bytes = (BULLET_FX_MAX_QUADS * 4 * BULLET_FX_VERTEX_STRIDE as usize) as u64;
+        let bullet_fx_vb_bytes = ((BULLET_FX_MAX_QUADS + crate::bullet_fx::MARK_MAX) * 4 * BULLET_FX_VERTEX_STRIDE as usize) as u64;
         let mut bullet_fx_vbs = Vec::with_capacity(views.len());
         let mut bullet_fx_uniforms = Vec::with_capacity(views.len());
         let mut bullet_fx_bind_groups = Vec::with_capacity(views.len());
@@ -8175,9 +8175,10 @@ impl Renderer {
         if !active {
             return;
         }
+        let wind = crate::bullet_fx::smoke_wind(self.rain.wind_velocity, self.rain.wind_direction);
         let mut staging = std::mem::take(&mut self.bullet_fx_gpu.staging);
         let mut bytes = std::mem::take(&mut self.bullet_fx_gpu.staging_bytes);
-        let max_bytes = BULLET_FX_MAX_QUADS * 4 * BULLET_FX_VERTEX_STRIDE as usize;
+        let max_bytes = (BULLET_FX_MAX_QUADS + crate::bullet_fx::MARK_MAX) * 4 * BULLET_FX_VERTEX_STRIDE as usize;
         for &vi in active_views.iter().filter(|&&vi| vi < view_count) {
             let view = &self.views[vi];
             let cam_pos = view.camera.position.to_array();
@@ -8189,7 +8190,10 @@ impl Renderer {
                 active,
                 cam_pos,
                 Some((view.camera.target - view.camera.position).to_array()),
+                wind,
             );
+            let marks = self.bullet_fx.insert_marks(&mut staging, cam_pos, dust);
+            let (quads, dust) = (quads + marks, dust + marks);
             self.bullet_fx_gpu.view_quads[vi] = quads;
             self.bullet_fx_gpu.dust_quads[vi] = dust;
             if quads == 0 {

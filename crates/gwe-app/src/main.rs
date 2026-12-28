@@ -6987,7 +6987,7 @@ fn run_windowed(
                             owner_input.cuts =
                                 cutaway_app::options_from_cvars(&cvars_app::lock(&cvars_for_handler))
                                     .with_sim_models(true, st.sim_view.is_some())
-                                    .with_view(&st.renderer);
+                                    .with_view(&st.renderer, &st.cutaway);
                             owner_input.cut_revision = st.cutaway.request_revision(owner_input.cuts);
                             let cuts = st.owner.as_ref().and_then(|owner| owner.frame.cuts.as_ref());
                             st.cutaway.present(cuts, owner_input.cuts, now_ms, &mut st.renderer);
@@ -7081,12 +7081,17 @@ fn run_windowed(
                         let world = laser_world(st.sim.as_ref(), st.player.as_ref());
                         if vm.laser_enabled() {
                             if st.threaded {
-                                owner_input.ray = vm.laser_ray(&mut st.renderer);
+                                owner_input.ray = vm.laser_ray(&mut st.renderer)
+                                    .map(viewmodel_app::laser::Request::new);
                             }
                             if let Some(owner) = &st.owner {
-                                if owner_input.ray.is_some() && owner.fresh {
-                                    if let Some(result) = owner.frame.laser {
-                                        vm.show_laser(&mut st.renderer, result);
+                                if let Some(current) = owner_input.ray {
+                                    if let Some((_, result)) = owner.frame.laser
+                                        .filter(|&(previous, result)| current.accepts(previous, result))
+                                    {
+                                        if owner.fresh {
+                                            vm.show_laser(&mut st.renderer, result);
+                                        }
                                     } else {
                                         st.renderer.clear_laser_dot();
                                     }
