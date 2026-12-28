@@ -613,6 +613,12 @@ fn optic_scale(mask: &WorldTexture) -> Option<[f32; 4]> {
     Some([dx / DIAMETER, dy / DIAMETER, 0.0, 0.0])
 }
 
+struct OpticGpu {
+    pipeline: Pipeline,
+    quad: QuadGpu,
+    texture_bytes: u64,
+}
+
 struct ObjectGpu {
     uniform: Buffer,
     bind_group: BindGroup,
@@ -1312,7 +1318,7 @@ pub struct Renderer {
     insert_quads: Vec<QuadGpu>,
     // Optional fixed scope. The weapon and hands stay animated for muzzle
     // queries but never occlude the reticle in the magnified Primary view.
-    optic: Option<(Pipeline, QuadGpu)>,
+    optic: Option<OpticGpu>,
     optic_visible: bool,
     present_quad: Option<QuadGpu>,
     /// HDR pipeline: scene targets are `Rgba16Float` and tone mapping happens
@@ -5723,7 +5729,12 @@ impl Renderer {
             sampler: &self.world_sampler,
             env_buffer: &self.env_buffer,
         };
-        self.hud_skinned.set_mesh(layer, mesh, texture, &ctx)
+        let stats = self.hud_skinned.set_mesh(layer, mesh, texture, &ctx)?;
+        if matches!(layer, HudLayer::Weapon) {
+            self.optic_visible = false;
+            self.optic = None;
+        }
+        Ok(stats)
     }
 
     /// Uploads the single instance (world transform, albedo tint and bone
@@ -5759,6 +5770,10 @@ impl Renderer {
     /// frame identical to a frame without the feature).
     pub fn clear_hud_skinned(&mut self, layer: HudLayer) {
         self.hud_skinned.clear(layer);
+        if matches!(layer, HudLayer::Weapon) {
+            self.optic_visible = false;
+            self.optic = None;
+        }
     }
 
     /// Summary of a HUD layer (`None` while the slot is empty).
@@ -8870,7 +8885,7 @@ impl Renderer {
         let quad = Self::make_quad(
             device, &self.quad_layout, &self.sampler, &texture, scale,
         )?.ok_or_else(|| RhiError::Backend("missing optic quad".into()))?;
-        self.optic = Some((pipeline, quad));
+        self.optic = Some(OpticGpu { pipeline, quad, texture_bytes: mask.data.len() as u64 });
         Ok(())
     }
 
@@ -9412,6 +9427,9 @@ impl Renderer {
     pub fn tracked_memory_mb(&self) -> (f32, f32) {
         const MB: f64 = 1024.0 * 1024.0;
         let mut textures = self.water_high_bytes() as f64;
+        if let Some(optic) = &self.optic {
+            textures += optic.texture_bytes as f64;
+        }
         let mut geometry = 0u64;
         for g in self.resident_geometry() {
             geometry += g.geometry_bytes;
@@ -11390,9 +11408,9 @@ impl Renderer {
     fn record_insert_quads(&self, pe: &mut dyn RenderPassEncoder, format: Format) {
         self.record_scene_quads(pe, format);
         if self.optic_visible {
-            if let Some((pipeline, quad)) = &self.optic {
-                pe.set_pipeline(pipeline);
-                pe.set_bind_group(0, &quad.bind_group, &[]);
+            if let Some(optic) = &self.optic {
+                pe.set_pipeline(&optic.pipeline);
+                pe.set_bind_group(0, &optic.quad.bind_group, &[]);
                 pe.draw(0..6, 0..1);
             }
         }
@@ -15955,7 +15973,9 @@ pub(crate) mod tests {
             ).unwrap();
             assert!(!r.show_optic(true));
             let original = render_bytes(&mut r, &device, 2);
+            let base_mb = r.tracked_memory_mb().0;
             r.set_optic_mask(&test_optic_mask()).unwrap();
+            assert_eq!(r.tracked_memory_mb().0, base_mb + 0.0625);
             assert!(r.show_optic(true));
             let masked = render_bytes(&mut r, &device, 2);
             let unchanged = |x: u32, y: u32| {
@@ -15972,6 +15992,9 @@ pub(crate) mod tests {
             assert_eq!(r.views().len(), 1);
             assert!(!r.show_optic(false));
             assert!(original == render_bytes(&mut r, &device, 2));
+            r.clear_hud_skinned(HudLayer::Weapon);
+            assert!(!r.show_optic(true));
+            assert_eq!(r.tracked_memory_mb().0, base_mb);
         }
     }
 
