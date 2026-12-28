@@ -216,6 +216,33 @@ fn movement_flags_keep_full_rate_without_starving_positions_or_preempting_health
 }
 
 #[test]
+fn crowded_near_pose_gets_one_publication_of_lead_over_motion_flags() {
+    let config = ReplicationConfig::default()
+        .with_interest(1000.0, 0.0)
+        .with_send_budget_kbps(25.0 * 20.0 / 1024.0);
+    let mut host = HostReplication::new(config);
+    host.client_joined(peer1());
+    let mut objects: Vec<_> = (1..=64).map(|key| object(key, 800.0, 100.0)).collect();
+    objects[0] = object(1, 10.0, 100.0);
+    host.replicate(Tick::new(1), &objects);
+    assert!(host.ack_client(peer1(), Tick::new(1)));
+    let near = host.object_id_of_key(1).unwrap();
+    let far = host.object_id_of_key(2).unwrap();
+    // Only one change fits per publication. At 20 Hz the near pose
+    // starts waiting at 2 and should win at 7, one slot before 8.
+    objects[0].state.position[0] += 1.0;
+    for step in 2..=7 {
+        objects[1].state.flags ^= FLAG_MOVING;
+        let tick = Tick::new(step);
+        let sent = host.replicate(tick, &objects);
+        let NetMessage::Delta(delta) = &sent[0].message else { panic!("expected delta") };
+        assert_eq!(delta.objects.len(), 1);
+        assert_eq!(delta.objects[0].object_id, if step == 7 { near } else { far });
+        assert!(host.ack_client(peer1(), tick));
+    }
+}
+
+#[test]
 fn sparse_pose_gets_its_last_slot_before_the_promotion_deadline() {
     // At 20 Hz the deadline is six publications. A change at step 5
     // can go at step 8, but waiting until step 12 would miss it.

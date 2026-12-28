@@ -706,7 +706,15 @@ impl HostReplication {
                 };
                 // Order by the cost of deferring this update once more,
                 // bounded to avoid an arbitrarily distant deadline at large divisors.
-                let gap = divisor.saturating_sub(1).min(promotion.saturating_sub(1));
+                // After a crowded overflow, reserve the same one-publication
+                // lead for near changes as for a moving NPC at half rate.
+                // Keep sparse sessions and critical records unchanged.
+                let lead = if client.stagger && matches!(tier, InterestTier::Near) {
+                    1
+                } else {
+                    divisor.saturating_sub(1)
+                };
+                let gap = lead.min(promotion - 1);
                 let deadline = waiting_since.saturating_add(promotion - gap);
                 if critical {
                     (DeliveryRank::Critical, last_sent)
