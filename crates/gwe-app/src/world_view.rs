@@ -76,21 +76,73 @@ fn sample(
     Some(view)
 }
 
+// When a reused buffer was sparse, count live slots before gathering.
+// The immutable world guarantees the same presence for both passes.
+// Assign disjoint packed slices in slot order, preserving per-slot history.
+fn gather_sparse(
+    agents: &mut Vec<AgentView>,
+    history: &mut [History],
+    chunk: usize,
+    discontinuity: bool,
+    present: impl Fn(usize) -> bool + Sync,
+    read: impl Fn(usize) -> Option<AgentView> + Sync,
+) {
+    use rayon::prelude::*;
+
+    let _z = gwe_profiler::tracy_zone!("mt6/publish_sparse");
+    let counts: Vec<usize> = (0..history.len().div_ceil(chunk))
+        .into_par_iter()
+        .map(|batch| {
+            let _z = gwe_profiler::tracy_zone!(rayon, "worker/mt6/count_present");
+            let start = batch * chunk;
+            (start..(start + chunk).min(history.len()))
+                .filter(|&i| present(i))
+                .count()
+        })
+        .collect();
+    agents.resize(counts.iter().sum(), AgentView::default());
+    rayon::in_place_scope(|scope| {
+        let read = &read;
+        let mut tail = agents.as_mut_slice();
+        for (batch, (keys, count)) in history.chunks_mut(chunk).zip(counts).enumerate() {
+            let (dst, rest) = tail.split_at_mut(count);
+            tail = rest;
+            scope.spawn(move |_| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/mt6/publish");
+                let mut written = 0;
+                for (offset, key) in keys.iter_mut().enumerate() {
+                    let i = batch * chunk + offset;
+                    if let Some(view) = sample(key, i, read(i), discontinuity) {
+                        dst[written] = view;
+                        written += 1;
+                    }
+                }
+                assert_eq!(written, count);
+            });
+        }
+    });
+}
+
 fn gather(
     agents: &mut Vec<AgentView>,
     history: &mut [History],
     discontinuity: bool,
+    present: impl Fn(usize) -> bool + Sync,
     read: impl Fn(usize) -> Option<AgentView> + Sync,
 ) {
     if history.len() < 8192 || rayon::current_num_threads() < 2 {
         gather_serial(agents, history, discontinuity, read);
         return;
     }
+    let chunk = if history.len() < 32_768 { 512 } else { 1024 };
+    if agents.len() < history.len() && agents.capacity() >= history.len() {
+        gather_sparse(agents, history, chunk, discontinuity, present, read);
+        return;
+    }
     // One writer per output row and history slot. Keep the three reusable
     // buffers dense in the common case. A removed slot only needs a compact
     // pass after all writers return. Index MAX cannot be a simulation slot.
     agents.resize(history.len(), AgentView::default());
-    let chunk = if history.len() < 32_768 { 512 } else { 1024 };
     let mut missing = AtomicBool::new(false);
     let fill = |(batch, (dst, keys)): (usize, (&mut [AgentView], &mut [History]))| {
         let mut holes = false;
@@ -415,7 +467,7 @@ impl WorldViewStore {
         let count = sim.agent_count();
         let combat = sim.combat_enabled();
         self.publish_version(tick, alpha, count, sim.dt, combat, |dst, keys, reset| {
-            gather(dst, keys, reset, |index| {
+            let read = |index| {
                 // A removed slot has no snapshot pair.
                 let pair = sim.agent_snapshot_pair(index)?;
                 Some(AgentView {
@@ -430,7 +482,8 @@ impl WorldViewStore {
                     aiming: combat && sim.agent_combat_target(index).is_some(),
                     history_reset: false,
                 })
-            })
+            };
+            gather(dst, keys, reset, |i| !sim.agent_removed(i), read)
         })
     }
 }
@@ -472,7 +525,7 @@ mod tests {
         let mut parallel = Vec::new();
         let mut a = vec![None; 10_003];
         let mut b = a.clone();
-        for tick in 1..=6 {
+        for tick in 1..=8 {
             // Cross the chunk-size boundary with partial ranges, holes
             // and existing interpolation history on both sides.
             if tick == 3 || tick == 6 {
@@ -481,7 +534,12 @@ mod tests {
                 b.resize(count, None);
             }
             let read = |i: usize| {
-                if tick == 4 || (tick % 2 == 0 && i % 127 == 0) {
+                if tick == 4
+                    || (tick == 7 && (i == 511 || (1024..2048).contains(&i) || i == 10_002))
+                    || (tick % 2 == 0 && i % 127 == 0)
+                    || (tick == 3 && (i == 1023 || (4096..6144).contains(&i) || i == 50_002))
+                    || (tick == 5 && i == 1024)
+                {
                     return None;
                 }
                 let mut v = agent_view(tick - 1, tick, i as f32, u32::from(i > 200 && tick >= 3));
@@ -489,7 +547,9 @@ mod tests {
                 Some(v)
             };
             gather_serial(&mut serial, &mut a, tick == 1, read);
-            pool.install(|| gather(&mut parallel, &mut b, tick == 1, read));
+            pool.install(|| {
+                gather(&mut parallel, &mut b, tick == 1, |i| read(i).is_some(), read)
+            });
             assert_eq!(a, b);
             assert_eq!(serial, parallel);
         }
@@ -576,7 +636,7 @@ mod tests {
     #[test]
     #[ignore = "requires GWE_ROOT and factory"]
     fn factory_publication_matches_live_animation_inputs() {
-        for agents in [1_000, 10_000, 30_000] {
+        for agents in [1_000, 10_000, 30_000, 50_000] {
             let mut sim = WorldSim::new(&gwe_headless::sim::SimConfig {
                 root: std::env::var("GWE_ROOT").unwrap(),
                 level: "factory".into(),
@@ -626,6 +686,24 @@ mod tests {
                 timings[10],
                 timings[20]
             );
+            if agents >= 10_000 {
+                // Reuse both buffers with a hole, then fill it again.
+                assert!(sim.remove_agent(1));
+                for _ in 0..4 {
+                    let view = store.publish_world(&sim, 0.25);
+                    assert_eq!(view.agent_count(), agents - 1);
+                    assert!(view.agent(1).is_none());
+                    for (i, row) in view.agents().iter().enumerate() {
+                        let slot = i + usize::from(i != 0);
+                        assert_eq!(row.index as usize, slot);
+                        assert_eq!(Some(row.pair), sim.agent_snapshot_pair(slot));
+                    }
+                }
+                assert!(sim.respawn_agent(1, None));
+                let view = store.publish_world(&sim, 0.25);
+                assert_eq!(view.agent_count(), agents);
+                assert!(view.agent(1).unwrap().history_reset);
+            }
         }
     }
 
