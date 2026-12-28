@@ -11068,6 +11068,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn contact_uses_geometry_on_flat_surfaces_and_ignores_cutout_casters() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        let (mut mesh, textures, mut batches) = test_world();
+        r.views_mut()[0].camera.position = glam::Vec3::new(0.0, 1.0, 2.0);
+        r.set_deferred(true).unwrap();
+        for (i, v) in mesh.vertices.chunks_exact_mut(10).enumerate() {
+            v[0] += if i < 4 { 1.0 } else { -1.0 };
+            // Deliberately tilt the shading normal well away from the plane.
+            v[5] = 0.8;
+            v[7] = 0.6;
+        }
+        for cutout in [false, true] {
+            if cutout {
+                for v in mesh.vertices.chunks_exact_mut(10).skip(4) {
+                    v[2] = 0.1;
+                }
+                batches[1].blend = WorldBlendMode::AlphaTest;
+            }
+            r.set_world_batches(&mesh, &textures, &batches).unwrap();
+            r.set_contact_ao(false);
+            r.set_contact_shadows(false);
+            let baseline = render_bytes(&mut r, &device, 4);
+            r.set_contact_ao(true);
+            r.set_contact_shadows(true);
+            let contacts = render_bytes(&mut r, &device, 4);
+            assert!(contacts == baseline, "false contact, cutout={cutout}");
+        }
+    }
+
+    #[test]
     fn world_view_ranges_draw_only_visible_ranges() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
