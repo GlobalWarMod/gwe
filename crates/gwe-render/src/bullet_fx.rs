@@ -2,11 +2,9 @@
 //!
 //! CPU-side pools with fixed hard caps (`TRACER_MAX` / `FLASH_MAX` /
 //! `IMPACT_MAX`) preallocated once: push / advance / clear never allocate and
-//! the pools never grow past their caps. The renderer builds one additive
-//! vertex list per view (camera-facing tracer ribbons, muzzle flash star
-//! billboards, impact dust / spark billboards) and draws it in one indexed
-//! additive draw call per view after the scene / transparent pass, depth
-//! tested against the scene depth with no depth write.
+//! the pools never grow past their caps. Each view shares one vertex list
+//! between additive lights (tracers, muzzle flashes, sparks) and a trailing
+//! back-to-front alpha batch of dust. Both test depth without writing it.
 //!
 //! Defaults are empty pools with `enabled = true`: nothing is built, no draw
 //! call is recorded and the frame is bit-identical to one without the system.
@@ -172,7 +170,7 @@ impl Default for MuzzleFlash {
 /// Impact visual variant (dust puff vs metal / stone sparks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImpactKind {
-    /// Soft round dust puff tinted by the surface colour.
+    /// Expanding, translucent dust puff tinted by the surface colour.
     Dust,
     /// Brighter radial sparks with a hot core.
     Sparks,
@@ -183,7 +181,7 @@ pub enum ImpactKind {
 pub struct ImpactFx {
     /// Hit position on the surface (world metres).
     pub pos: [f32; 3],
-    /// Surface normal (zero / non-finite -> `+Y`; centre lifted `size * 0.12`).
+    /// Surface normal (zero / non-finite -> `+Y`), also the initial ejecta direction.
     pub normal: [f32; 3],
     /// Full billboard width in metres (clamped, scaled by `impact_size_scale`).
     pub size: f32,
@@ -785,13 +783,12 @@ pub(crate) fn push_billboard(
     push_quad(out, p, uv, color, misc);
 }
 
-/// Builds the additive vertex list of one view: tracers as camera-facing
-/// ribbons, muzzle flashes as star billboards, impacts as dust / spark
-/// billboards. `out` is cleared first and receives at most
+/// Builds one view's vertex list: additive tracers, flashes and sparks,
+/// then alpha-blended dust from far to near. `out` is cleared first and receives at most
 /// `BULLET_FX_MAX_QUADS * 4 * BULLET_FX_VERTEX_FLOATS` floats (reuses its
 /// capacity: no per-frame allocation after warm-up). Returns the quad count
-/// (`0` = no draw). Items with `age >= life` or zero-length ribbons (tracer at
-/// `age = 0`) are skipped.
+/// (`0` = no draw). Expired items, fully faded dust and zero-length
+/// ribbons (tracer at `age = 0`) are skipped.
 pub fn build_bullet_fx_vertices(
     out: &mut Vec<f32>,
     tracers: &[Tracer],
@@ -800,9 +797,23 @@ pub fn build_bullet_fx_vertices(
     enabled: bool,
     cam_pos: [f32; 3],
 ) -> u32 {
+    build_batches(out, tracers, flashes, impacts, enabled, cam_pos, None).0
+}
+
+/// Returns (total quads, trailing dust quads). A position-only caller gets
+/// radial sorting. The renderer supplies the view axis for true eye depth.
+pub(crate) fn build_batches(
+    out: &mut Vec<f32>,
+    tracers: &[Tracer],
+    flashes: &[MuzzleFlash],
+    impacts: &[ImpactFx],
+    enabled: bool,
+    cam_pos: [f32; 3],
+    forward: Option<[f32; 3]>,
+) -> (u32, u32) {
     out.clear();
     if !enabled || !finite3(cam_pos) {
-        return 0;
+        return (0, 0);
     }
     let mut quads = 0usize;
 
@@ -872,36 +883,85 @@ pub fn build_bullet_fx_vertices(
         quads += 1;
     }
 
-    for i in impacts {
+    if impacts.is_empty() {
+        return (quads as u32, 0);
+    }
+
+    // Sort only dust, never mutate the pool (the next view has a different
+    // eye). The public slice builder can receive more than IMPACT_MAX hits.
+    let mut order = [(0.0_f32, 0_usize); BULLET_FX_MAX_QUADS];
+    let mut dust = 0;
+    for (index, i) in impacts.iter().enumerate() {
         if quads >= BULLET_FX_MAX_QUADS {
             break;
         }
-        if !finite3(i.pos) || i.age >= i.life || i.life <= 0.0 {
-            continue;
-        }
         let alpha = impact_alpha(i.age, i.life);
-        if alpha <= 1e-4 {
+        if !finite3(i.pos) || alpha <= 1e-4 {
             continue;
         }
-        let n = normalize_or(i.normal, [0.0, 1.0, 0.0]);
-        let center = add(i.pos, scale3(n, i.size * 0.12));
-        let axes = billboard_axes(center, cam_pos, seed_roll(i.seed));
-        let variant = match i.kind {
-            ImpactKind::Dust => 0.0,
-            ImpactKind::Sparks => 1.0,
-        };
-        push_billboard(
-            out,
-            center,
-            axes,
-            i.size * 0.5,
-            [i.color[0], i.color[1], i.color[2], alpha],
-            [KIND_IMPACT, variant],
-        );
+        match i.kind {
+            ImpactKind::Sparks => {
+                let n = normalize_or(i.normal, [0.0, 1.0, 0.0]);
+                let center = add(i.pos, scale3(n, i.size * 0.12));
+                push_billboard(
+                    out,
+                    center,
+                    billboard_axes(center, cam_pos, seed_roll(i.seed)),
+                    i.size * 0.5,
+                    [i.color[0], i.color[1], i.color[2], alpha],
+                    [KIND_IMPACT, 1.0],
+                );
+            }
+            ImpactKind::Dust => {
+                let delta = sub(dust_center(i), cam_pos);
+                let axis = forward.unwrap_or(delta);
+                let depth = delta[0] * axis[0] + delta[1] * axis[1] + delta[2] * axis[2];
+                order[dust] = (depth, index);
+                dust += 1;
+            }
+        }
         quads += 1;
     }
 
-    quads as u32
+    // The insertion index resolves equal depths without an allocating sort.
+    let order = &mut order[..dust];
+    order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let additive = quads - dust;
+    let mut visible_dust = 0;
+    for &(_, index) in order.iter() {
+        let i = &impacts[index];
+        let center = dust_center(i);
+        let phase = i.age / i.life;
+        let expansion = phase * (2.0 - phase);
+        let width = i.size * (0.65 + 0.95 * expansion);
+        // Fade when the eye enters the cloud to avoid a full-screen veil.
+        let near = (length(sub(center, cam_pos)) / width.max(IMPACT_SIZE_MIN) - 0.25).clamp(0.0, 1.0);
+        let opacity = (1.0 - phase) * near;
+        if opacity <= 1e-4 {
+            continue;
+        }
+        visible_dust += 1;
+        push_billboard(
+            out,
+            center,
+            billboard_axes(center, cam_pos, seed_roll(i.seed)),
+            width * 0.5,
+            [i.color[0], i.color[1], i.color[2], opacity],
+            [KIND_IMPACT, 0.0],
+        );
+    }
+
+    ((additive + visible_dust) as u32, visible_dust as u32)
+}
+
+fn dust_center(i: &ImpactFx) -> [f32; 3] {
+    let n = normalize_or(i.normal, [0.0, 1.0, 0.0]);
+    let phase = i.age / i.life;
+    // Rapid ejection loses speed, then the lighter fraction rises.
+    let offset = i.size * (0.12 + 0.28 * phase * (2.0 - phase));
+    let mut center = add(i.pos, scale3(n, offset));
+    center[1] += i.size * 0.22 * phase * phase;
+    center
 }
 
 #[cfg(test)]
@@ -1259,6 +1319,56 @@ mod tests {
         assert!(edge.push_tracer(t));
         assert_eq!(edge.build_vertices(&mut out, [f32::NAN, 0.0, 0.0]), 0);
         assert!(out.is_empty(), "non-finite camera builds nothing");
+    }
+
+    #[test]
+    fn dust_follows_additive_hits_and_sorts_by_view_depth_with_stable_ties() {
+        let dust = |x, z, tint| ImpactFx::new([x, 0.0, z], [0.0, 1.0, 0.0], [tint, 0.0, 0.0]);
+        let impacts = [
+            dust(8.0, 2.0, 0.1),
+            ImpactFx { kind: ImpactKind::Sparks, ..dust(3.0, 3.0, 1.0) },
+            dust(4.0, 5.0, 0.2),
+            dust(3.0, 5.0, 0.3),
+        ];
+        let mut out = Vec::new();
+        for (axis, expected) in [
+            ([0.0, 0.0, 1.0], [1.0, 0.2, 0.3, 0.1]),
+            ([1.0, 0.0, 0.0], [1.0, 0.1, 0.2, 0.3]),
+        ] {
+            let counts = build_batches(&mut out, &[], &[], &impacts, true, [0.0; 3], Some(axis));
+            assert_eq!(counts, (4, 3));
+            for (index, q) in out.chunks_exact(4 * BULLET_FX_VERTEX_FLOATS).enumerate() {
+                assert_eq!(q[5], expected[index]);
+                assert_eq!(q[10], if index == 0 { 1.0 } else { 0.0 });
+            }
+        }
+        let overflow = [impacts[0]; BULLET_FX_MAX_QUADS + 1];
+        let counts = build_batches(&mut out, &[], &[], &overflow, true, [0.0; 3], None);
+        assert_eq!(counts, (BULLET_FX_MAX_QUADS as u32, BULLET_FX_MAX_QUADS as u32));
+    }
+
+    #[test]
+    fn dust_expands_away_from_contact_rises_and_fades_near_the_eye() {
+        let mut dust = ImpactFx::new([0.0; 3], [1.0, 0.0, 0.0], IMPACT_DEFAULT_COLOR);
+        let mut out = Vec::new();
+        let mut sample = |dust: ImpactFx, cam| {
+            assert_eq!(build_bullet_fx_vertices(&mut out, &[], &[], &[dust], true, cam), 1);
+            let vertex = |k: usize| {
+                let v = &out[k * BULLET_FX_VERTEX_FLOATS..];
+                [v[0], v[1], v[2]]
+            };
+            let center = scale3(add(vertex(0), vertex(3)), 0.5);
+            let width = length(sub(vertex(0), vertex(1)));
+            (center, width, out[8])
+        };
+        let eye = [0.0, 0.0, 2.0];
+        let (start, width, alpha) = sample(dust, eye);
+        dust.age = dust.life * 0.5;
+        let (mid, wider, faded) = sample(dust, eye);
+        assert!(mid[0] > start[0] && mid[1] > start[1]);
+        assert!(wider > width && faded > 0.0 && faded < alpha);
+        assert_eq!(build_bullet_fx_vertices(&mut out, &[], &[], &[dust], true, mid), 0);
+        assert!(out.is_empty(), "a fully faded near-eye quad must not be rasterized");
     }
 
     #[test]

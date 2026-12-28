@@ -345,7 +345,7 @@ impl ShaderResolver {
             "rain.wgsl" => ("rain_roof_height(in.world_pos)", false),
             "lighting.wgsl" if vars.contains(&("local_bounce", "1")) => ("fn fs_bounce(", false),
             "lighting.wgsl" => ("fn sun_contact(", false),
-            "bullet_fx.wgsl" => ("fn tracer_head(", false),
+            "bullet_fx.wgsl" => ("fn dust_cloud(", false),
             _ => return Ok(pp.out),
         };
         let explicit = self.explicit_dir.as_deref() == path.parent();
