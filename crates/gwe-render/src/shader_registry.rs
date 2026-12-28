@@ -308,7 +308,7 @@ mod tests {
         let names = reg.names();
         assert_eq!(names.len(), 37);
         assert_eq!(names[0], "bullet_fx.wgsl");
-        assert_eq!(names.last().unwrap(), "world_gbuffer.wgsl");
+        assert_eq!(names.last().copied(), Some("world_gbuffer.wgsl"));
         assert!(reg.lookup("rain_cover").is_some());
         assert!(names.windows(2).all(|w| w[0] < w[1]), "sorted by key");
         let world = reg.lookup("world").unwrap();
