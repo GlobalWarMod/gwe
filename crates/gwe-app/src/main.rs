@@ -7840,13 +7840,14 @@ fn main() {
     // a real loaded level (`level.cform`).
     let mut sim: Option<sim_app::SimRuntime> = None;
     let mut player_state: Option<player::PlayerSystem> = None;
+    let mut prepared_items = None;
     if cfg.sim || cfg.play {
         match &assets {
             Some(a) => {
                 let level = a.level_name.clone();
                 let focus = a.focus;
                 if cfg.sim {
-                    let sim_built = save_app::identity::build_sim(&mut save_store, !cfg.headless, || {
+                    let build_sim = || save_app::identity::build_sim(&mut save_store, !cfg.headless, || {
                         if cfg.sim_combat {
                             sim_app::SimRuntime::new_with_combat(
                                 &cfg.root,
@@ -7858,6 +7859,8 @@ fn main() {
                             sim_app::SimRuntime::new(&cfg.root, &level, cfg.sim_agents)
                         }
                     });
+                    let (sim_built, registry) = items_app::prepare_during_sim(&cfg.root, build_sim);
+                    prepared_items = registry;
                     match sim_built {
                         Ok(rt) => {
                             for line in rt.build_lines() {
@@ -7961,12 +7964,10 @@ fn main() {
     // HUD model from the already loaded item registry.
     let items_app: Option<items_app::ItemsApp> = if root_exists {
         let _z = gwe_profiler::zone!("assets/load_items");
-        let level = assets.as_deref().map(|a| a.level_name.clone());
-        let static_visuals: Vec<(u32, u32)> = assets
-            .as_deref()
-            .map(|a| a.static_visuals.clone())
-            .unwrap_or_default();
-        let app = items_app::ItemsApp::load(&cfg.root, level.as_deref(), &static_visuals);
+        let static_visuals = assets.as_deref().map_or(&[][..], |a| a.static_visuals.as_slice());
+        let app = items_app::ItemsApp::install(
+            &cfg.root, actual_level.as_deref(), static_visuals, prepared_items,
+        );
         let line = app.report_line();
         println!("{line}");
         log::info!("{line}");
