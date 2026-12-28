@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 const NEAR_DISTANCE: f32 = 0.5;
 const FAR_DISTANCE: f32 = 1.0;
+// Keep ADS from cycling when the camera bobs across the raise threshold.
+const RELEASE_DISTANCE: f32 = FAR_DISTANCE + 0.05;
 // Include long barrels beyond the range where the hip pose starts to rise.
 const PROBE_DISTANCE: f32 = 1.5;
 const WALL_MARGIN: f32 = 0.01;
@@ -89,6 +91,8 @@ pub(super) struct Pose {
     profiled: bool,
     bounds: Option<[f32; 6]>,
     depth_scale: f32,
+    distance: Option<f32>,
+    blocks_aim: bool,
 }
 
 impl Pose {
@@ -98,25 +102,31 @@ impl Pose {
             profiled,
             bounds,
             depth_scale: 1.0,
+            distance: None,
+            blocks_aim: false,
         }
     }
 
     pub(super) fn reset(&mut self) {
         self.weight = 0.0;
         self.depth_scale = 1.0;
+        self.distance = None;
+        self.blocks_aim = false;
     }
 
-    pub(super) fn update(
+    pub(super) fn blocks_aim(&self) -> bool {
+        self.blocks_aim
+    }
+
+    pub(super) fn apply(
         &mut self,
         camera: &Camera,
-        source: Source<'_>,
         dt: f32,
         aim_weight: f32,
         camera_world: Mat4,
         model: Mat4,
-    ) -> (Mat4, Option<Ray>) {
-        let (distance, outgoing) = self.probe(camera, source, dt);
-        // ADS suppresses the tilt, but the barrel still needs clearance.
+    ) -> Mat4 {
+        // Ease the tilt in as the weapon leaves the sight line.
         // Test the final pose so the hip raise and the depth limit do not
         // both retract an already clear barrel.
         let mut raised = self.transform(aim_weight).map_or(model, |pose| {
@@ -129,7 +139,7 @@ impl Pose {
         });
         let base = 1.0 - self.weight * (1.0 - aim_weight) * (1.0 - RAISED_DEPTH_SCALE);
         if dt.is_finite() && dt > 0.0 {
-            let target = match (distance, self.bounds) {
+            let target = match (self.distance, self.bounds) {
                 (Some(distance), Some(bounds)) => {
                     let depth = farthest_depth(bounds, camera_world, raised);
                     if depth > camera.near {
@@ -157,20 +167,16 @@ impl Pose {
             raised.z_axis *= scale;
             raised.w_axis = eye + (raised.w_axis - eye) * scale;
         }
-        (raised, outgoing)
+        raised
     }
 
-    fn probe(
-        &mut self,
-        camera: &Camera,
-        source: Source<'_>,
-        dt: f32,
-    ) -> (Option<f32>, Option<Ray>) {
-        let ray = if dt.is_finite() && dt > 0.0 {
-            Ray::from_camera(camera)
-        } else {
-            None
-        };
+    // Sample once before the optics choose the camera FOV. Keep the same
+    // distance for the final model depth limit later in this frame.
+    pub(super) fn probe(&mut self, camera: &Camera, source: Source<'_>, dt: f32) -> Option<Ray> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return None;
+        }
+        let ray = Ray::from_camera(camera);
         let (distance, outgoing) = match source {
             Source::Local(world) => (
                 ray.zip(world).and_then(|(ray, world)| ray.distance(world)),
@@ -182,15 +188,20 @@ impl Pose {
                 ray,
             ),
         };
+        self.distance = distance;
+        let threshold = if self.blocks_aim {
+            RELEASE_DISTANCE
+        } else {
+            FAR_DISTANCE
+        };
+        self.blocks_aim = distance.is_some_and(|d| d < threshold);
         let previous = self.weight;
-        if dt.is_finite() && dt > 0.0 {
-            let target = distance.map_or(0.0, |distance| {
-                ((FAR_DISTANCE - distance) / (FAR_DISTANCE - NEAR_DISTANCE)).clamp(0.0, 1.0)
-            });
-            self.weight += (target - self.weight) * (-(-dt / TIME_CONSTANT).exp_m1());
-            if (self.weight - target).abs() < 0.001 {
-                self.weight = target;
-            }
+        let target = distance.map_or(0.0, |distance| {
+            ((FAR_DISTANCE - distance) / (FAR_DISTANCE - NEAR_DISTANCE)).clamp(0.0, 1.0)
+        });
+        self.weight += (target - self.weight) * (-(-dt / TIME_CONSTANT).exp_m1());
+        if (self.weight - target).abs() < 0.001 {
+            self.weight = target;
         }
         if (previous > 0.01) != (self.weight > 0.01) {
             log::debug!(
@@ -199,7 +210,7 @@ impl Pose {
                 distance
             );
         }
-        (distance, outgoing)
+        outgoing
     }
 
     fn transform(&self, aim_weight: f32) -> Option<Mat4> {
@@ -245,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn wall_raises_the_barrel_and_sight_or_open_space_restore_the_normal_pose() {
+    fn wall_raises_the_barrel_and_open_space_restores_the_normal_pose() {
         let mut world = RapierPhysicsWorld::new();
         world
             .create_character(&CharacterControllerDesc::human(PhysicsVec3::new(
@@ -289,14 +300,7 @@ mod tests {
         let eye = camera().position;
         let cam_world = Mat4::from_translation(eye);
         let item = Mat4::from_translation(eye + Vec3::new(0.12, -0.16, -0.42));
-        let (applied, _) = pose.update(
-            &camera(),
-            Source::Local(Some(&world)),
-            0.0,
-            0.0,
-            cam_world,
-            item,
-        );
+        let applied = pose.apply(&camera(), 0.0, 0.0, cam_world, item);
         assert!(applied.w_axis.z > item.w_axis.z, "the grip retracts");
         assert!(applied.transform_vector3(Vec3::NEG_Z).normalize().y > 0.6);
         let fallback = Pose {
@@ -350,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn ads_fits_the_barrel_without_shifting_the_sight_or_grip_and_eases_back() {
+    fn depth_limit_fits_a_level_barrel_during_aim_release_and_eases_back() {
         let camera = camera();
         let cam_world = super::super::camera_world(&camera);
         let mut world = RapierPhysicsWorld::new();
@@ -372,8 +376,10 @@ mod tests {
                 Vec3::NEG_Z * 0.5,
             );
         let dt = 1.0 / 60.0;
-        let update =
-            |pose: &mut Pose, source, dt| pose.update(&camera, source, dt, 1.0, cam_world, item);
+        let update = |pose: &mut Pose, source, dt| {
+            let ray = pose.probe(&camera, source, dt);
+            (pose.apply(&camera, dt, 1.0, cam_world, item), ray)
+        };
         assert_eq!(update(&mut pose, Source::Local(None), dt).0, item);
         let (fitted, _) = update(&mut pose, Source::Local(Some(&world)), dt);
         let depth = -fitted.transform_point3(muzzle).z;
@@ -402,6 +408,35 @@ mod tests {
     }
 
     #[test]
+    fn wall_blocks_aim_on_contact_and_holds_it_through_bob_and_pause() {
+        let camera = camera();
+        let ray = Ray::from_camera(&camera).unwrap();
+        let mut pose = Pose::new(true, None);
+        let sample = |d| {
+            Source::Worker(Some(Sample {
+                ray,
+                distance: Some(d),
+                at: Instant::now(),
+            }))
+        };
+        let dt = 1.0 / 144.0;
+        pose.probe(&camera, sample(1.02), dt);
+        assert!(!pose.blocks_aim());
+        pose.probe(&camera, sample(0.99), dt);
+        assert!(pose.blocks_aim());
+        pose.probe(&camera, sample(1.02), dt);
+        assert!(pose.blocks_aim());
+        pose.probe(&camera, Source::Worker(None), 0.0);
+        assert!(pose.blocks_aim());
+        pose.probe(&camera, sample(1.06), dt);
+        assert!(!pose.blocks_aim());
+        pose.probe(&camera, sample(0.4), dt);
+        assert!(pose.blocks_aim());
+        pose.reset();
+        assert!(!pose.blocks_aim());
+    }
+
+    #[test]
     fn worker_samples_require_a_matching_camera_and_downward_views_do_not_probe() {
         let camera = camera();
         let ray = Ray::from_camera(&camera).unwrap();
@@ -411,8 +446,8 @@ mod tests {
             at: Instant::now(),
         };
         let mut pose = Pose::new(true, None);
-        let (distance, outgoing) = pose.probe(&camera, Source::Worker(Some(sample)), 0.10);
-        assert_eq!(distance, Some(0.5));
+        let outgoing = pose.probe(&camera, Source::Worker(Some(sample)), 0.10);
+        assert_eq!(pose.distance, Some(0.5));
         assert!(outgoing.is_some());
         assert!((pose.weight - (1.0 - (-1.0f32).exp())).abs() < 1e-6);
 
@@ -431,7 +466,7 @@ mod tests {
         assert!(expired.distance_for(ray).is_none());
 
         let down = Camera::look_at(camera.position, Vec3::ZERO - 0.2 * Vec3::Z, 75.0);
-        assert!(pose.probe(&down, Source::Worker(None), 0.1).1.is_none());
+        assert!(pose.probe(&down, Source::Worker(None), 0.1).is_none());
         let closer = Ray {
             origin: ray.origin + 0.1 * ray.direction,
             ..ray

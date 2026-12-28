@@ -3951,8 +3951,13 @@ fn run_headless(
                 rt.apply(&cvars, &mut renderer, details.as_mut(), cfg);
                 rt.scopes_3d
             });
+            let world = laser_world(sim.as_ref(), player.as_ref());
+            vm.prepare_aim(
+                renderer.views(), false, fixed_dt,
+                viewmodel_app::near_wall::Source::Local(world.as_ref().map(|world| world.world)),
+            );
             let optic_visible = vm.prepare_optic(
-                &mut renderer, pip, player.is_some(), false,
+                &mut renderer, pip, player.is_some(),
                 weapon.as_ref().map(weapon_app::WeaponApp::visual_frame),
             );
             if let Some(hud) = ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
@@ -4102,12 +4107,7 @@ fn run_headless(
         let equip_zone = gwe_profiler::zone!("frame/equipment");
         if let Some(vm) = viewmodel.as_mut() {
             let world = laser_world(sim.as_ref(), player.as_ref());
-            vm.update(
-                &mut renderer,
-                false,
-                fixed_dt,
-                viewmodel_app::near_wall::Source::Local(world.as_ref().map(|world| world.world)),
-            );
+            vm.update(&mut renderer, fixed_dt);
             if vm.laser_enabled() {
                 vm.update_laser(&mut renderer, world);
             }
@@ -6802,10 +6802,21 @@ fn run_windowed(
                     if let Some(vm) = st.viewmodel.as_mut() {
                         let player_view = st.player.is_some()
                             || st.owner.as_ref().is_some_and(|o| o.look.is_some());
+                        let aiming = !paused && !controls_blocked && st.input.held(ActionId::Aim);
+                        let world = laser_world(st.sim.as_ref(), st.player.as_ref());
+                        let wall_source = if st.threaded {
+                            viewmodel_app::near_wall::Source::Worker(
+                                st.owner.as_ref().and_then(|owner| owner.frame.wall),
+                            )
+                        } else {
+                            viewmodel_app::near_wall::Source::Local(world.as_ref().map(|world| world.world))
+                        };
+                        owner_input.wall_ray = vm.prepare_aim(
+                            st.renderer.views(), aiming, if paused { 0.0 } else { dt }, wall_source,
+                        );
                         let optic_visible = vm.prepare_optic(
                             &mut st.renderer, st.runtime.scopes_3d,
                             player_view && st.free_cam.is_none() && !paused && !controls_blocked,
-                            st.input.held(ActionId::Aim),
                             st.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame)
                                 .or_else(|| st.owner.as_ref().and_then(|o| o.frame.weapon_visual)),
                         );
@@ -7033,18 +7044,8 @@ fn run_windowed(
                     // camera through the `dot` bone + additive glow at the hit;
                     // without the flag `laser_enabled()` is false (zero work).
                     if let Some(vm) = st.viewmodel.as_mut() {
-                        // Plan 75 M3: no aim behind an open host panel.
-                        let aiming = !paused && !controls_blocked && st.input.held(ActionId::Aim);
+                        vm.update(&mut st.renderer, if paused { 0.0 } else { dt });
                         let world = laser_world(st.sim.as_ref(), st.player.as_ref());
-                        let wall_source = if st.threaded {
-                            viewmodel_app::near_wall::Source::Worker(
-                                st.owner.as_ref().and_then(|owner| owner.frame.wall),
-                            )
-                        } else {
-                            viewmodel_app::near_wall::Source::Local(world.as_ref().map(|world| world.world))
-                        };
-                        owner_input.wall_ray =
-                            vm.update(&mut st.renderer, aiming, if paused { 0.0 } else { dt }, wall_source);
                         if vm.laser_enabled() {
                             if st.threaded {
                                 owner_input.ray = vm.laser_ray(&mut st.renderer);

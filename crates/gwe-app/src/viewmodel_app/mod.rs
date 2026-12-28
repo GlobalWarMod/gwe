@@ -351,13 +351,7 @@ impl ViewModelApp {
     /// Builds the app around an already loaded model (no GPU needed; the mesh
     /// is uploaded later by [`ViewModelApp::attach`]).
     pub fn from_model(model: ViewModelModel, forced_aim: bool) -> Self {
-        // `--viewmodel-aim` snaps to the full aim pose (deterministic
-        // screenshots); the interactive aim blends hip↔aim smoothly.
-        let aim_blend = if forced_aim {
-            AimBlend::new(0.0)
-        } else {
-            AimBlend::new(AimBlend::DEFAULT_AIM_SPEED)
-        };
+        let aim_blend = AimBlend::new(AimBlend::DEFAULT_AIM_SPEED);
         Self {
             model,
             hands: None,
@@ -648,21 +642,36 @@ impl ViewModelApp {
         self.rig_local
     }
 
+    /// Resolve ADS before either optic can change the camera. The solver,
+    /// eye relief and hands consume the same blend later in the frame.
+    pub(crate) fn prepare_aim(
+        &mut self,
+        views: &[RenderView],
+        aiming: bool,
+        dt: f32,
+        wall_source: near_wall::Source<'_>,
+    ) -> Option<near_wall::Ray> {
+        let cam = primary_camera(views).filter(|_| self.visible)?;
+        let ray = self.near_wall.as_mut().and_then(|pose| pose.probe(&cam, wall_source, dt));
+        let blocked = self.near_wall.as_ref().is_some_and(near_wall::Pose::blocks_aim);
+        // Forced screenshots start fully aimed in open space. At a wall
+        // both forced and interactive aim release and return smoothly.
+        let step = if self.forced_aim && self.frames == 0 {
+            1.0 / AimBlend::DEFAULT_AIM_SPEED
+        } else {
+            dt
+        };
+        self.aim_blend.update(step, (self.forced_aim || aiming) && !blocked);
+        ray
+    }
+
     /// Per-frame update: uploads the single `HudLayer::Weapon` instance
     /// (world transform + neutral tint + rest-pose bone palette) before
     /// `Renderer::frame`.
     ///
     /// Call strictly **after** the camera views were updated and before
-    /// `Renderer::frame`. `aiming` is the `Aim` action (or `--viewmodel-aim`);
-    /// `dt` drives the hip↔aim blend (ignored by the forced aim mode, which
-    /// snaps).
-    pub(crate) fn update(
-        &mut self,
-        renderer: &mut Renderer,
-        aiming: bool,
-        dt: f32,
-        wall_source: near_wall::Source<'_>,
-    ) -> Option<near_wall::Ray> {
+    /// `Renderer::frame`. Call `prepare_aim` before `prepare_optic` and this update.
+    pub(crate) fn update(&mut self, renderer: &mut Renderer, dt: f32) {
         let _z = gwe_profiler::zone!("viewmodel/update");
         self.last_applied = None;
         let Some(cam) = primary_camera(renderer.views()).filter(|_| self.visible) else {
@@ -671,11 +680,10 @@ impl ViewModelApp {
             if let Some(pose) = self.near_wall.as_mut() {
                 pose.reset();
             }
-            return None;
+            return;
         };
         let (width, height) = renderer.primary_size();
-        let aiming = self.forced_aim || aiming;
-        let weight = self.aim_blend.update(dt, aiming);
+        let weight = self.aim_blend.weight();
         let cam_world = camera_world(&cam);
         let local_root = self.rig_local;
         let model = if self.aim_blend.is_active() {
@@ -697,8 +705,8 @@ impl ViewModelApp {
         } else {
             model
         };
-        let (model, ray) = self.near_wall.as_mut().map_or((model, None), |pose| {
-            pose.update(&cam, wall_source, dt, weight, cam_world, model)
+        let model = self.near_wall.as_mut().map_or(model, |pose| {
+            pose.apply(&cam, dt, weight, cam_world, model)
         });
         self.frames += 1;
         if self.parts.is_some() {
@@ -708,7 +716,6 @@ impl ViewModelApp {
         } else {
             self.upload_weapon(renderer, model);
         }
-        ray
     }
 
     fn upload_weapon(&mut self, renderer: &mut Renderer, model: Mat4) {
