@@ -4737,6 +4737,8 @@ struct WindowedState {
     cutaway: cutaway_app::CutawayApp,
     /// Save / load menu was open on the previous frame (capture transition).
     save_menu_was_open: bool,
+    /// One cancellable F9 or menu read owns the pending world switch.
+    pending_load: Option<save_ui::PendingLoad>,
     /// Weather integration runtime (plan 38 §2 remaining phase): dynamic
     /// transitions, weather visuals and hourly-cycle texture/cloud reloads.
     weather: weather_app::WeatherRuntime,
@@ -5187,7 +5189,6 @@ fn run_windowed(
     let registry_for_handler = Rc::new(registries);
     let mut state: Option<Box<WindowedState>> = None;
     let mut first_control = false;
-    let mut quick_queue = save_ui::QuickQueue::default();
     let mut autosave_timer = save_app::AutosaveTimer::new();
     // Exit-save policy of this run (plan 90 L1): decided once per run.
     let exit_gate: Rc<RefCell<ExitSaveGate>> = Rc::new(RefCell::new(ExitSaveGate::default()));
@@ -5441,23 +5442,18 @@ fn run_windowed(
                 Flow::Exit
             };
 
-            if quick_queue.pending() {
+            if let Some(st) = state.as_deref_mut().filter(|st| st.pending_load.is_some()) {
                 match &event {
                     PlatformEvent::Input(InputEvent::CloseRequested) => {
-                        quick_queue = Default::default();
+                        save_ui::cancel_load(st);
                         return finish(&mut state, wref, ExitReason::Cancelled);
                     }
                     PlatformEvent::Input(InputEvent::Key { key: gwe_platform::Key::Escape, pressed: true, repeat: false }) => {
-                        quick_queue = Default::default();
-                        if let Some(st) = state.as_deref_mut() {
-                            st.last_frame = Instant::now();
-                            st.cancel_local_input();
-                        }
-                        log::info!("quick load (F9): cancelled");
+                        save_ui::cancel_load(st);
                         wref.request_redraw();
                         return Flow::Continue;
                     }
-                    PlatformEvent::Suspended => quick_queue = Default::default(),
+                    PlatformEvent::Suspended => save_ui::cancel_load(st),
                     PlatformEvent::Input(InputEvent::Key { .. } | InputEvent::Text(_)
                         | InputEvent::ModifiersChanged { .. } | InputEvent::MouseButton { .. } | InputEvent::MouseWheel { .. }
                         | InputEvent::MouseMoved { .. } | InputEvent::MouseDelta { .. }) => {
@@ -5751,6 +5747,7 @@ fn run_windowed(
                             net,
                             cutaway: cutaway_app::CutawayApp::new(cfg.cutaway_entities.clone()),
                             save_menu_was_open: false,
+                            pending_load: None,
                             weather: weather_app::WeatherRuntime::new(&cfg),
                         })
                     });
@@ -6332,13 +6329,13 @@ fn run_windowed(
                     let Some(st) = state.as_deref_mut() else {
                         return Flow::Continue;
                     };
-                    // A suspended input batch resumes before any new world
+                    // A menu read or suspended input batch resumes before new world
                     // work. Poll redraws never advance either simulation clock.
-                    if quick_queue.pending() {
-                        if quick_queue.advance(st, &mut save_store_for_handler.borrow_mut(), &cvars_for_handler, &[]) {
-                            wref.request_redraw();
-                            return Flow::Continue;
-                        }
+                    if st.pending_load.is_some()
+                        && save_ui::advance_loads(st, &mut save_store_for_handler.borrow_mut(), &cvars_for_handler, &[])
+                    {
+                        wref.request_redraw();
+                        return Flow::Continue;
                     }
                     // Plan 62 M1: one attempt object per `RedrawRequested`,
                     // completed on every exit path. Phase clocks are only read
@@ -6504,7 +6501,7 @@ fn run_windowed(
                             modal,
                         ) {
                             let mut store = save_store_for_handler.borrow_mut();
-                            if quick_queue.advance(st, &mut store, &cvars_for_handler, &quick.events) {
+                            if save_ui::advance_loads(st, &mut store, &cvars_for_handler, &quick.events) {
                                 let tick = st.visible_tick();
                                 let _ = attempt.finish(&mut st.frame_stats, Some(frame_pace::SkipReason::Aborted),
                                     Some(true), tick, None, 0.0, 0.0);

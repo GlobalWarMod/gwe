@@ -18,8 +18,8 @@
 //! `Save failed: <error>`; a failed write leaves the previous slot file
 //! intact).
 //!
-//! F9 (`load_slot`) waits up to `LOAD_WAIT_PENDING_MS` for the save that was
-//! accepted when the key was pressed, loads exactly that revision's bytes and
+//! F9 and the menu read slots on a worker. For own slots the reader waits up
+//! to `LOAD_WAIT_PENDING_MS` for the accepted save, loads that revision and
 //! reports a failed write instead of silently loading the previous version; a
 //! second F9 takes the last successful version. A delete goes through the same
 //! writer queue (`SaveStore::delete_slot`), so a pending write of the slot can
@@ -248,41 +248,81 @@ pub(crate) fn run_quick_actions<H: QuickActionHost>(
 
 /// Kept by the window across redraws. A cancelled operation drops both
 /// its private receiver and the rest of the same input batch.
-#[derive(Default)]
-pub(crate) struct QuickQueue {
-    read: Option<save_app::QuickRead>,
-    tail: Vec<QuickActionEvent>,
+pub(crate) enum PendingLoad {
+    Quick {
+        read: save_app::QuickRead,
+        tail: Vec<QuickActionEvent>,
+    },
+    Menu(save_app::QuickRead),
 }
 
-impl QuickQueue {
-    pub fn pending(&self) -> bool {
-        self.read.is_some()
+pub(crate) fn cancel_load(st: &mut WindowedState) {
+    match st.pending_load.take() {
+        Some(PendingLoad::Menu(read)) => {
+            log::info!("save-menu: load '{}' cancelled", read.slot());
+            set_menu_status(st, "Load cancelled".to_owned());
+        }
+        Some(PendingLoad::Quick { .. }) => log::info!("quick load (F9): cancelled"),
+        None => return,
     }
+    st.last_frame = std::time::Instant::now();
+    st.cancel_local_input();
+}
 
-    pub fn advance(
-        &mut self,
-        st: &mut WindowedState,
-        store: &mut SaveStore,
-        cvars: &SharedCVars,
-        events: &[QuickActionEvent],
-    ) -> bool {
-        let mut epoch = st.input.quick_epoch();
-        let resuming = self.pending();
-        let events = if resuming { self.tail.as_slice() } else { events };
-        let mut host = WindowQuickHost { st, store, cvars, pending: &mut self.read };
-        self.tail = run_quick_actions(&mut host, events, &mut epoch).deferred;
-        st.input.set_quick_epoch(epoch);
-        if let Some(read) = &mut self.read {
-            if !resuming {
-                st.cancel_local_input();
-                st.input.shift = false;
+/// Resume a pending read before either simulation clock advances, or start a
+/// new ordered batch. Only a quick load has dependent button presses.
+pub(crate) fn advance_loads(
+    st: &mut WindowedState,
+    store: &mut SaveStore,
+    cvars: &SharedCVars,
+    events: &[QuickActionEvent],
+) -> bool {
+    let resuming = st.pending_load.is_some();
+    let mut epoch = st.input.quick_epoch();
+    match st.pending_load.take() {
+        Some(PendingLoad::Menu(mut read)) => {
+            match poll_load(st, store, cvars, &mut read) {
+                Poll::Pending => st.pending_load = Some(PendingLoad::Menu(read)),
+                Poll::Ready(result) => {
+                    if result.is_ok() {
+                        epoch += 1;
+                    }
+                    report_menu_load(st, read.slot(), result);
+                }
             }
-            read.wait_for_redraw();
         }
-        if resuming || self.pending() {
-            st.last_frame = std::time::Instant::now();
+        Some(PendingLoad::Quick { read, tail }) => {
+            advance_quick(st, store, cvars, &tail, Some(read), &mut epoch);
         }
-        self.pending()
+        None => advance_quick(st, store, cvars, events, None, &mut epoch),
+    }
+    st.input.set_quick_epoch(epoch);
+    if let Some(PendingLoad::Menu(read) | PendingLoad::Quick { read, .. }) = &mut st.pending_load {
+        read.wait_for_redraw();
+    }
+    if resuming || st.pending_load.is_some() {
+        st.last_frame = std::time::Instant::now();
+    }
+    st.pending_load.is_some()
+}
+
+fn advance_quick(
+    st: &mut WindowedState,
+    store: &mut SaveStore,
+    cvars: &SharedCVars,
+    events: &[QuickActionEvent],
+    mut pending: Option<save_app::QuickRead>,
+    epoch: &mut u64,
+) {
+    let resuming = pending.is_some();
+    let mut host = WindowQuickHost { st, store, cvars, pending: &mut pending };
+    let tail = run_quick_actions(&mut host, events, epoch).deferred;
+    if let Some(read) = pending {
+        if !resuming {
+            st.cancel_local_input();
+            st.input.shift = false;
+        }
+        st.pending_load = Some(PendingLoad::Quick { read, tail });
     }
 }
 
@@ -417,9 +457,11 @@ pub(crate) fn apply_menu_action(
                 Err(error) => format!("Save failed: {error}"),
             }
         }
-        SaveMenuAction::Load(slot) => load_and_report(st, store, cvars, &slot, None, &slot),
+        SaveMenuAction::Load(slot) => {
+            return start_menu_load(st, store, &slot, gwe_save::SlotSource::Own);
+        }
         SaveMenuAction::LoadSource { slot, source } => {
-            load_and_report(st, store, cvars, &slot, Some(source), &slot)
+            return start_menu_load(st, store, &slot, source);
         }
         SaveMenuAction::Delete(slot) => {
             // Plan 62 Q1: the delete goes through the writer's queue, so a
@@ -455,36 +497,56 @@ pub(crate) fn apply_menu_action(
     refresh_menu(st, store, Some(status));
 }
 
-/// Loads a slot for a save menu action (optionally from an explicit source),
-/// logs the outcome and returns the menu status line (plan 70 S2).
-fn load_and_report(
+/// Loading does not modify the files. Keep the selected row and avoid a
+/// synchronous directory scan both here and when reporting completion.
+fn start_menu_load(
+    st: &mut WindowedState,
+    store: &mut SaveStore,
+    slot: &str,
+    source: gwe_save::SlotSource,
+) {
+    match save_app::QuickRead::start_menu(store, slot, source) {
+        Ok(read) => {
+            st.pending_load = Some(PendingLoad::Menu(read));
+            st.cancel_local_input();
+            st.input.shift = false;
+            set_menu_status(st, format!("Loading slot '{slot}'... (Esc to cancel)"));
+        }
+        Err(error) => report_menu_load(st, slot, Err(error)),
+    }
+}
+
+/// Only the window owner can apply the validated slot to the live recipients.
+fn poll_load(
     st: &mut WindowedState,
     store: &mut SaveStore,
     cvars: &SharedCVars,
-    slot: &str,
-    source: Option<gwe_save::SlotSource>,
-    label: &str,
-) -> String {
-    let result = {
-        let mut targets = save_app::LoadTargets {
-            sim: st.sim.as_mut(),
-            player: st.player.as_mut(),
-            items: st.items.as_mut(),
-            ui_lua: st.ui_lua.as_mut(),
-            cull: st.cull.as_mut(),
-            cvars,
-        };
-        match source {
-            Some(source) => save_app::load_slot_source(store, slot, source, &mut targets),
-            None => save_app::load_slot(store, slot, &mut targets),
-        }
+    read: &mut save_app::QuickRead,
+) -> Poll<Result<save_app::LoadSummary, String>> {
+    let mut targets = save_app::LoadTargets {
+        sim: st.sim.as_mut(),
+        player: st.player.as_mut(),
+        items: st.items.as_mut(),
+        ui_lua: st.ui_lua.as_mut(),
+        cull: st.cull.as_mut(),
+        cvars,
     };
-    match result {
+    let result = std::task::ready!(read.poll(store, &mut targets));
+    if result.is_ok() {
+        // Standalone weapon and autosave also need a generation without --sim.
+        st.world_generation = st.world_generation.wrapping_add(1);
+        st.renderer.clear_bullet_fx();
+    }
+    Poll::Ready(result)
+}
+
+fn report_menu_load(
+    st: &mut WindowedState,
+    label: &str,
+    result: Result<save_app::LoadSummary, String>,
+) {
+    let status = match result {
         Ok(summary) => {
-            // Plan 101A/S3/A1: a successful load starts a new world generation
-            // (menu loads included), so one-shot commands reset without --sim.
-            st.world_generation = st.world_generation.wrapping_add(1);
-            st.renderer.clear_bullet_fx();
             let line = format!(
                 "save-menu: loaded '{}' ({:.2} ms, {} bytes, sim {}, player {}, items {}, {} lua hook(s), {} lua failure(s))",
                 summary.slot,
@@ -503,7 +565,8 @@ fn load_and_report(
             log::warn!("save-menu: load '{label}' failed: {e}");
             format!("Load failed: {e}")
         }
-    }
+    };
+    set_menu_status(st, status);
 }
 
 /// Handles one key event while the save menu is open; the key is always
@@ -590,7 +653,7 @@ pub(crate) fn quick_save(
 /// F9 quick load: restores the `quick` slot into the live state.
 ///
 /// A pending background write of `quick` (e.g. an F5 issued a moment ago) is
-/// waited for by `load_slot` (bounded by `LOAD_WAIT_PENDING_MS`, 5 s): the
+/// waited for by the reader (bounded by `LOAD_WAIT_PENDING_MS`, 5 s): the
 /// load reads the new file, or fails with a clear "pending write ... did not
 /// finish" error instead of reading the previous one.
 ///
@@ -602,15 +665,7 @@ fn quick_load(
     pending: &mut Option<save_app::QuickRead>,
 ) -> Poll<Result<save_app::LoadSummary, String>> {
     let result = if let Some(read) = pending.as_mut() {
-        let mut targets = save_app::LoadTargets {
-            sim: st.sim.as_mut(),
-            player: st.player.as_mut(),
-            items: st.items.as_mut(),
-            ui_lua: st.ui_lua.as_mut(),
-            cull: st.cull.as_mut(),
-            cvars,
-        };
-        let result = std::task::ready!(read.poll(store, &mut targets));
+        let result = std::task::ready!(poll_load(st, store, cvars, read));
         *pending = None;
         result
     } else {
@@ -624,10 +679,6 @@ fn quick_load(
     };
     Poll::Ready(match result {
         Ok(summary) => {
-            // Plan 101A/S3/A1: a successful load is a new world generation for
-            // the windowed state (standalone weapon / autosave epoch).
-            st.world_generation = st.world_generation.wrapping_add(1);
-            st.renderer.clear_bullet_fx();
             let line = format!(
                 "quick load (F9): slot '{}' restored in {:.2} ms ({} bytes, sim {}, player {}, items {}, {} lua hook(s), {} lua failure(s))",
                 summary.slot,

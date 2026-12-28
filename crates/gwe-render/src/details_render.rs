@@ -24,7 +24,7 @@ use gwe_rhi::{
     BindGroupLayoutEntry, BindingResource, BindingType, BlendMode, Buffer, BufferDesc, BufferUsage,
     ColorTargetState, CompareFunction, CullMode, Device, Format, FragmentState, IndexFormat,
     PipelineDesc, PrimitiveDesc, RenderPassEncoder, RenderPipeline as Pipeline, RhiError, Sampler,
-    ShaderDesc, ShaderStages, TextureDesc, TextureMipData, TextureResource, TextureUsage,
+    ShaderDesc, ShaderStages, TextureResource,
     VertexAttribute, VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
 };
 use crate::shader_files::{shader_source, VARS_SHADOW_2};
@@ -237,40 +237,6 @@ pub(crate) struct DetailsRender {
     pipeline: Pipeline,
     views: Vec<DetailViewGpu>,
     gpu: Option<DetailsGpu>,
-}
-
-/// Uploads one [`WorldTexture`] (mip chain included) in its native format.
-fn upload_texture(
-    device: &dyn Device,
-    label: &str,
-    t: &WorldTexture,
-) -> Result<TextureResource, RhiError> {
-    let mips_count = t.mips.max(1);
-    let desc = TextureDesc {
-        label: label.to_string(),
-        width: t.width,
-        height: t.height,
-        format: t.format.rhi_format(),
-        usage: TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
-        sample_count: 1,
-        mip_levels: mips_count,
-    };
-    let mut mips: Vec<TextureMipData<'_>> = Vec::with_capacity(mips_count as usize);
-    for level in 0..mips_count {
-        let (w, h, range) = t.mip(level).ok_or_else(|| {
-            RhiError::Backend(format!(
-                "details texture '{label}' has no mip {level} ({} stored)",
-                t.mips
-            ))
-        })?;
-        mips.push(TextureMipData {
-            level,
-            width: w,
-            height: h,
-            data: &t.data[range],
-        });
-    }
-    device.create_texture_with_mips(&desc, &mips)
 }
 
 /// Grows a persistent buffer capacity (doubling, never below `needed`,
@@ -501,8 +467,7 @@ impl DetailsRender {
             BufferUsage::INDEX | BufferUsage::COPY_DST,
         ))?;
         writes.buffer(device, &ib, bytemuck::cast_slice(&mesh.indices))?;
-        writes.texture(device, atlas)?;
-        let atlas_tex = upload_texture(device, "details-atlas", atlas)?;
+        let atlas_tex = writes.texture(device, "details-atlas", atlas)?;
         let atlas_bind_group = device.create_bind_group(&BindGroupDesc {
             label: "details-atlas-bg".to_string(),
             layout: self.atlas_layout.clone(),

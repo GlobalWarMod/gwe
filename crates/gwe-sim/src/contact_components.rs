@@ -20,6 +20,7 @@ struct Group {
     disp: Vec<Vec3>,
     budget: Vec<f32>,
     positions: Vec<Vec3>,
+    writes: Vec<u64>,
     pairs: Vec<(u32, u32)>,
     report: ContactReport,
     probes: ShiftProbes,
@@ -93,6 +94,7 @@ impl Group {
                 disp: &self.disp,
                 budget: &mut self.budget,
                 probes: Some(&mut self.probes),
+                writes: &mut self.writes,
             },
             &self.agents,
             &mut self.positions,
@@ -373,6 +375,8 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
                 g.remap();
             }
             g.probes.reset(g.pairs.len());
+            g.writes.clear();
+            g.writes.resize(g.slots.len().div_ceil(64), 0);
             for &idx in &g.slots {
                 g.agents.push(agents[idx]);
                 g.moved.push(solver.moved[idx]);
@@ -422,15 +426,22 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
     for g in groups {
         reused += g.probes.hits;
         busiest = busiest.max(g.report.wall_checks - g.probes.hits);
-        for (k, &idx) in g.slots.iter().enumerate() {
-            if !solver.moved[idx] {
-                continue;
+        // A correction can spend budget even if the final position
+        // rounds or moves back to the proposal. Scatter every written
+        // slot once, but only publish actual position changes.
+        for (word, &bits) in g.writes.iter().enumerate() {
+            let mut pending = bits;
+            while pending != 0 {
+                let k = word * 64 + pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                let idx = g.slots[k];
+                debug_assert!(solver.moved[idx]);
+                if !solver.corrected.is_empty() && positions[idx] != g.positions[k] {
+                    solver.corrected[idx / 64] |= 1 << (idx % 64);
+                }
+                positions[idx] = g.positions[k];
+                solver.budget[idx] = g.budget[k];
             }
-            if !solver.corrected.is_empty() && positions[idx] != g.positions[k] {
-                solver.corrected[idx / 64] |= 1 << (idx % 64);
-            }
-            positions[idx] = g.positions[k];
-            solver.budget[idx] = g.budget[k];
         }
         let r = g.report;
         report.crossing += r.crossing;
@@ -655,6 +666,67 @@ mod tests {
             assert_eq!(fixed[23], (30, 54));
             assert_eq!(scratch.movable[47], (60, 23));
             assert_eq!(scratch.groups[..count].iter().map(|g| g.pairs.len()).sum::<usize>(), 48);
+        }
+    }
+
+    #[test]
+    fn scattered_writes_keep_cancelled_shifts_and_crossings_across_reuse() {
+        use gwe_physics::{BodyDesc, ColliderShape};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+        let mut scene = RapierPhysicsWorld::new();
+        scene
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(4., 0.5, 80.))
+                    .at(Vec3::new(0., -0.5, 0.)),
+            )
+            .unwrap();
+        scene.step(1. / 60.);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let mut reference = AgentContacts::new();
+        let mut actual = AgentContacts::new();
+        actual.test_movers();
+        for pinned in [true, false, true] {
+            let mut input = Vec::new();
+            let mut add = |z, from, to| {
+                let i = input.len();
+                input.push(ContactAgent {
+                    agent: i,
+                    id: i as u32,
+                    generation: 1,
+                    character: CharacterId(i as u32),
+                    old: Vec3::new(from, 0.92, z),
+                    proposed: Vec3::new(to, 0.92, z),
+                });
+            };
+            // Both groups span two words. The left anchor pushes the mover
+            // away, the right one puts it exactly back on its proposal.
+            let left = if pinned { -0.6875 } else { -0.875 };
+            for row in 0..46 {
+                let z = (row - 23) as f32 * 3.;
+                add(z, -0.5, 0.);
+                add(z, left, left);
+                add(z, MIN_SEPARATION, MIN_SEPARATION);
+            }
+            add(69., 0., 0.5);
+            add(69., 0.875, 0.375);
+            let mut expected: Vec<_> = input.iter().map(|a| a.proposed).collect();
+            let mut end = expected.clone();
+            let report = reference.resolve(&scene, &input, &mut expected);
+            let result = pool.install(|| actual.resolve_game(&scene, &input, &mut end));
+            assert_eq!(report.crossing, 1);
+            assert_eq!(result, report);
+            assert_eq!(actual.test_group_count(), 2);
+            assert_eq!(end, expected);
+            assert_eq!(actual.budget, reference.budget);
+            assert_eq!(actual.budget[0] < MAX_CORRECTION_M, pinned);
+            let written: u32 = actual.components.groups[..2]
+                .iter()
+                .flat_map(|g| &g.writes)
+                .map(|w| w.count_ones())
+                .sum();
+            assert_eq!(written, if pinned { 48 } else { 2 });
+            // Only the two crossing positions differ (slots 138 and 139).
+            assert_eq!(actual.corrected_slots(), &[0, 0, 3 << 10]);
         }
     }
 

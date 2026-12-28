@@ -41,7 +41,7 @@ use gwe_net::{
     dequantize_angle_u16, dequantize_axis, quantize_angle_u16, quantize_axis, InputCommand,
     InputPacket, PeerId, PlayerState, PlayerStatesPacket, Tick, MAX_INPUT_COMMANDS,
 };
-use gwe_physics::PhysicsWorld;
+use gwe_physics::{CharacterMoveRequest, PhysicsWorld};
 use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_render::ViewFocus;
 
@@ -306,6 +306,8 @@ pub struct ServerPlayers {
     config: PlayerConfig,
     focus: ViewFocus,
     peers: BTreeMap<PeerId, ServerPeer>,
+    requests: Vec<CharacterMoveRequest>,
+    prepared: Vec<(PeerId, Option<u32>, Result<crate::player::PreparedMove, String>)>,
     host_state: Option<PlayerState>,
     tick: u64,
     stats: ServerPlayerStats,
@@ -345,6 +347,8 @@ impl ServerPlayers {
             config,
             focus,
             peers: BTreeMap::new(),
+            requests: Vec::new(),
+            prepared: Vec::new(),
             host_state: None,
             tick: 0,
             stats: ServerPlayerStats::default(),
@@ -533,17 +537,54 @@ impl ServerPlayers {
     /// command keeps stepping physics with briefly held then neutral input (no freeze in the
     /// air; no extra distance beyond the held-input window).
     pub fn step(&mut self) {
+        self.step_with_batch(self.peers.len() >= 4);
+    }
+
+    fn step_with_batch(&mut self, batch: bool) {
         let started = std::time::Instant::now();
-        let now_tick = self.tick;
-        let Self {
-            world,
-            config,
-            peers,
-            stats,
-            ..
-        } = self;
-        for (&peer, peer_state) in peers.iter_mut() {
-            step_server_peer(peer, peer_state, now_tick, world, config, stats);
+        let Self { world, config, peers, stats, requests, prepared, .. } = self;
+        // The dedicated player world never steps between peers. Query
+        // colliders remain committed for the whole tick, including pre-lifts.
+        // Consume commands in order, then commit each result in the same order.
+        let prepare = gwe_profiler::zone!("net/players/prepare");
+        requests.clear();
+        for (&peer, state) in peers.iter_mut() {
+            let Some((input, seq)) = next_peer_input(state, self.tick, config, stats) else {
+                continue;
+            };
+            if !batch {
+                let result = state.system.apply_single(&input, PLAYER_DT, Some(world), false);
+                record_peer_step(state, peer, seq, result.map(|_| ()), world, stats);
+                continue;
+            }
+            let plan = state.system.prepare_server_move(&input, PLAYER_DT, world).and_then(|plan| {
+                let v = plan.hv;
+                if !v.is_finite() {
+                    return Err("invalid player velocity".to_owned());
+                }
+                requests.push(CharacterMoveRequest::new(
+                    state.system.character, gwe_physics::Vec3::new(v.x, v.y, v.z),
+                ));
+                Ok(plan)
+            });
+            prepared.push((peer, seq, plan));
+        }
+        drop(prepare);
+        if !prepared.is_empty() {
+            let solve = gwe_profiler::zone!("net/players/solve");
+            let mut rows = world.move_characters_batch(requests, PLAYER_DT).map(Vec::into_iter);
+            drop(solve);
+            let _finish = gwe_profiler::zone!("net/players/commit");
+            for (peer, seq, plan) in prepared.drain(..) {
+                let state = peers.get_mut(&peer).expect("player set is fixed during the solve");
+                let result = plan.and_then(|plan| {
+                    let row = rows.as_mut().map_err(|e| e.to_string())?
+                        .next().expect("one outcome per movement request");
+                    debug_assert_eq!(row.character, state.system.character);
+                    state.system.finish_server_move(plan, row, world)
+                });
+                record_peer_step(state, peer, seq, result, world, stats);
+            }
         }
         self.tick = self.tick.wrapping_add(1);
         self.stats.ticks += 1;
@@ -820,15 +861,13 @@ fn collapse_queue(state: &mut ServerPeer, now_tick: u64, stats: &mut ServerPlaye
     state.carry_buttons = 0;
 }
 
-/// Plan 66 I2: advances one server peer by one 60 Hz tick.
-fn step_server_peer(
-    peer: PeerId,
+/// Consume at most one command. A gap move has no sequence to acknowledge.
+fn next_peer_input(
     state: &mut ServerPeer,
     now_tick: u64,
-    world: &mut RapierPhysicsWorld,
     config: &PlayerConfig,
     stats: &mut ServerPlayerStats,
-) {
+) -> Option<(PlayerInput, Option<u32>)> {
     // TTL: a backlog older than INPUT_TTL_TICKS collapses its movement axes into the newest
     // command; one-shot actions are carried and reported.
     if state.queue.len() > 1 {
@@ -851,17 +890,6 @@ fn step_server_peer(
         state.system.controller.player.yaw = command.yaw;
         state.system.controller.player.pitch = clamp_pitch(command.pitch, config.max_pitch);
         let input = input_from_command(&command);
-        match state.system.apply_single(&input, PLAYER_DT, Some(world), false) {
-            Ok(_) => {
-                state.last_applied_seq = command.seq;
-                state.commands_applied += 1;
-                stats.inputs_applied += 1;
-            }
-            Err(error) => {
-                log::warn!("net: server player step failed for peer {}: {error}", peer.raw());
-            }
-        }
-        stats.last_applied_seq = state.last_applied_seq;
         state.held_input = PlayerInput {
             forward: input.forward,
             strafe: input.strafe,
@@ -874,8 +902,7 @@ fn step_server_peer(
         state.held_yaw = command.yaw;
         state.held_pitch = command.pitch;
         state.gap_ticks = 0;
-        state.last_state = state_from_player(peer, state.last_applied_seq, &state.system, world);
-        return;
+        return Some((input, Some(command.seq)));
     }
     // Gap: no queued command. Keep the physics running (gravity, friction, landing) with
     // the last held axes for a short window, then neutral input. One-shot actions carried
@@ -896,7 +923,7 @@ fn step_server_peer(
         || state.carry_jump
         || state.carry_buttons != 0;
     if !needs_step {
-        return;
+        return None;
     }
     let mut input = if state.gap_ticks < INPUT_HOLD_TICKS {
         state.held_input
@@ -908,12 +935,30 @@ fn step_server_peer(
     state.carry_buttons = 0;
     state.system.controller.player.yaw = state.held_yaw;
     state.system.controller.player.pitch = clamp_pitch(state.held_pitch, config.max_pitch);
-    if let Err(error) = state.system.apply_single(&input, PLAYER_DT, Some(world), false) {
-        log::warn!("net: server player gap step failed for peer {}: {error}", peer.raw());
-    }
-    state.last_state = state_from_player(peer, state.last_applied_seq, &state.system, world);
     state.gap_ticks = state.gap_ticks.saturating_add(1);
     stats.gap_steps += 1;
+    Some((input, None))
+}
+
+fn record_peer_step(
+    state: &mut ServerPeer,
+    peer: PeerId,
+    seq: Option<u32>,
+    result: Result<(), String>,
+    world: &RapierPhysicsWorld,
+    stats: &mut ServerPlayerStats,
+) {
+    if let Err(error) = result {
+        log::warn!("net: server player step failed for peer {}: {error}", peer.raw());
+    } else if let Some(seq) = seq {
+        state.last_applied_seq = seq;
+        state.commands_applied += 1;
+        stats.inputs_applied += 1;
+    }
+    if seq.is_some() {
+        stats.last_applied_seq = state.last_applied_seq;
+    }
+    state.last_state = state_from_player(peer, state.last_applied_seq, &state.system, world);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2132,6 +2177,61 @@ mod tests {
             jump,
             run: false,
             sprint: false,
+        }
+    }
+
+    #[test]
+    fn batched_server_moves_match_serial_commands_gaps_and_rejoins() {
+        let make = || {
+            let mut s = server_players();
+            for id in 1..=12 {
+                s.add_peer(PeerId::new(id)).unwrap();
+            }
+            // Include committed character colliders, not just the static floor.
+            s.world.step(PLAYER_DT);
+            s
+        };
+        let (mut reference, mut batch) = (make(), make());
+        for tick in 1..=160 {
+            for s in [&mut reference, &mut batch] {
+                if tick == 49 {
+                    s.remove_peer(PeerId::new(4));
+                }
+                if tick == 58 {
+                    s.add_peer(PeerId::new(4)).unwrap();
+                }
+                for id in 1..=12 {
+                    let peer = PeerId::new(id);
+                    if !s.has_peer(peer) || (tick + u32::from(id)) % 9 == 0 || (15..=28).contains(&tick) {
+                        continue;
+                    }
+                    let fwd = if id % 2 == 0 { -1.0 } else { 1.0 };
+                    let start = tick * 20;
+                    let count = if tick == 33 { 18 } else { 1 };
+                    let commands = (start..start + count).map(|seq| {
+                        wire_cmd(seq, fwd, 0.5, (seq + u32::from(id)) % 29 == 0)
+                    }).collect();
+                    s.handle_input(peer, &InputPacket::new(commands));
+                }
+            }
+            reference.step_with_batch(false);
+            batch.step_with_batch(true);
+            assert_eq!(batch.player_states(), reference.player_states(), "tick {tick}");
+            for (id, p) in &batch.peers {
+                let r = &reference.peers[id];
+                assert_eq!(p.queue, r.queue);
+                assert_eq!(p.last_applied_seq, r.last_applied_seq);
+                assert_eq!(
+                    batch.world.character_resume_state(p.system.character),
+                    reference.world.character_resume_state(r.system.character),
+                );
+            }
+            let stable = |mut stats: ServerPlayerStats| {
+                stats.step_seconds = 0.0;
+                stats.worst_tick_seconds = 0.0;
+                stats
+            };
+            assert_eq!(stable(batch.stats()), stable(reference.stats()));
         }
     }
 

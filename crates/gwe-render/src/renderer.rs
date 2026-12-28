@@ -329,6 +329,16 @@ pub(crate) fn upload_world_texture(
     label: &str,
     t: &WorldTexture,
 ) -> Result<TextureResource, RhiError> {
+    upload_texture_paced(device, label, t, usize::MAX, |_| Ok(()))
+}
+
+fn upload_texture_paced(
+    device: &dyn Device,
+    label: &str,
+    t: &WorldTexture,
+    chunk: usize,
+    mut charge: impl FnMut(usize) -> Result<(), RhiError>,
+) -> Result<TextureResource, RhiError> {
     device
         .capabilities()
         .check_texture_format(label, t.format.rhi_format())?;
@@ -357,7 +367,12 @@ pub(crate) fn upload_world_texture(
             data: &t.data[range],
         });
     }
-    device.create_texture_with_mips(&desc, &mips)
+    if t.data.len() <= chunk {
+        charge(t.data.len())?;
+        device.create_texture_with_mips(&desc, &mips)
+    } else {
+        device.create_texture_with_mips_paced(&desc, &mips, chunk, &mut charge)
+    }
 }
 
 /// Validates a world draw-range list against the uploaded index buffer
@@ -1298,6 +1313,45 @@ pub(crate) struct StartupWrites {
 }
 
 impl StartupWrites {
+    /// Both HUD and crowd meshes have passed SkinnedMesh::validate. Crowd
+    /// geometry may append LOD indices to the original triangle list.
+    pub(crate) fn skinned_buffers(
+        &self,
+        device: &dyn Device,
+        label: &str,
+        mesh: &SkinnedMesh,
+        indices: &[u32],
+    ) -> Result<(Buffer, Buffer), RhiError> {
+        let vb = device.create_buffer(&BufferDesc::new(
+            &format!("{label}-vb"),
+            mesh.vertices.len() as u64 * u64::from(SKIN_VERTEX_STRIDE),
+            BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        ))?;
+        // Keep runtime replacements bounded too, without installing a pacer.
+        let chunk = if self.charge.is_some() {
+            self.chunk
+        } else {
+            16 << 20
+        };
+        mesh.write_packed_vertices(
+            chunk,
+            |bytes| {
+                self.charge
+                    .as_ref()
+                    .map_or(Ok(()), |charge| charge(device, bytes))
+            },
+            |offset, bytes| device.write_buffer(&vb, offset, bytes),
+        )?;
+        let bytes = bytemuck::cast_slice(indices);
+        let ib = device.create_buffer(&BufferDesc::new(
+            &format!("{label}-ib"),
+            bytes.len() as u64,
+            BufferUsage::INDEX | BufferUsage::COPY_DST,
+        ))?;
+        self.buffer(device, &ib, bytes)?;
+        Ok((vb, ib))
+    }
+
     pub(crate) fn buffer(&self, device: &dyn Device, dst: &Buffer, bytes: &[u8]) -> Result<(), RhiError> {
         if let Some(charge) = &self.charge {
             for (i, part) in bytes.chunks(self.chunk).enumerate() {
@@ -1310,13 +1364,16 @@ impl StartupWrites {
         Ok(())
     }
 
-    // Mip chains use a single device call. Charge the whole chain before
-    // creating the texture so an oversized one gets its own loading round.
-    pub(crate) fn texture(&self, device: &dyn Device, texture: &WorldTexture) -> Result<(), RhiError> {
-        if let Some(charge) = &self.charge {
-            charge(device, texture.data.len())?;
+    pub(crate) fn texture(
+        &self,
+        device: &dyn Device,
+        label: &str,
+        texture: &WorldTexture,
+    ) -> Result<TextureResource, RhiError> {
+        match &self.charge {
+            Some(charge) => upload_texture_paced(device, label, texture, self.chunk, |n| charge(device, n)),
+            None => upload_world_texture(device, label, texture),
         }
-        Ok(())
     }
 }
 
@@ -4806,25 +4863,34 @@ impl Renderer {
             mesh.vertices.len() as u64 * 4,
             BufferUsage::VERTEX | BufferUsage::COPY_DST,
         ))?;
-        // Never materialise a second full vertex/index buffer.
+        // The level already owns contiguous f32/u32 arrays. Borrow their
+        // bytes through the synchronous RHI write instead of copying the
+        // entire payload into a second CPU buffer one chunk at a time.
+        #[cfg(target_endian = "big")]
         let mut staging = Vec::with_capacity(chunk.min(mesh.vertices.len().max(index_count)) * 4);
-        for (i, values) in mesh.vertices.chunks(chunk).enumerate() {
-            charge(&*self.device, values.len() * 4)?;
-            staging.clear();
-            staging.extend(values.iter().flat_map(|v| v.to_le_bytes()));
-            self.device.write_buffer(&vb, (i * chunk * 4) as u64, &staging);
-        }
+        let mut upload = |dst: &Buffer, words: &[u32]| -> Result<(), RhiError> {
+            for (i, values) in words.chunks(chunk).enumerate() {
+                charge(&*self.device, values.len() * 4)?;
+                #[cfg(target_endian = "little")]
+                let data = bytemuck::cast_slice(values);
+                #[cfg(target_endian = "big")]
+                let data = {
+                    staging.clear();
+                    staging.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+                    staging.as_slice()
+                };
+                self.device.write_buffer(dst, (i * chunk * 4) as u64, data);
+            }
+            Ok(())
+        };
+        upload(&vb, bytemuck::cast_slice(&mesh.vertices))?;
         let ib = self.device.create_buffer(&BufferDesc::new(
             "world-ib",
             index_count as u64 * 4,
             BufferUsage::INDEX | BufferUsage::COPY_DST,
         ))?;
-        for (i, values) in mesh.indices.chunks(chunk).enumerate() {
-            charge(&*self.device, values.len() * 4)?;
-            staging.clear();
-            staging.extend(values.iter().flat_map(|v| v.to_le_bytes()));
-            self.device.write_buffer(&ib, (i * chunk * 4) as u64, &staging);
-        }
+        upload(&ib, &mesh.indices)?;
+        #[cfg(target_endian = "big")]
         drop(staging);
 
         // --- material textures ---------------------------------------------
@@ -4835,11 +4901,9 @@ impl Renderer {
         let mut primary = (0u32, 0u32);
         let mut primary_area = 0u64;
         for (ti, t) in textures.iter().enumerate() {
-            charge(&*self.device, t.data.len())?;
-            let tex = upload_world_texture(
-                &*self.device,
-                &format!("world-texture-{ti}"),
-                t,
+            let tex = upload_texture_paced(
+                &*self.device, &format!("world-texture-{ti}"), t, chunk_bytes,
+                |n| charge(&*self.device, n),
             )?;
             tex_bytes += t.data.len() as u64;
             tex_mips += t.mips.max(1);
@@ -5560,26 +5624,15 @@ impl Renderer {
         );
 
         // --- vertex / index buffers -----------------------------------------
-        let vb_bytes = mesh.pack_vertices();
-        let vb = self.device.create_buffer(&BufferDesc::new(
-            "skinned-vb",
-            vb_bytes.len() as u64,
-            BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        ))?;
-        self.startup_writes.buffer(&*self.device, &vb, &vb_bytes)?;
-        let ib_bytes: &[u8] = bytemuck::cast_slice(&all_indices);
-        let ib = self.device.create_buffer(&BufferDesc::new(
-            "skinned-ib",
-            ib_bytes.len() as u64,
-            BufferUsage::INDEX | BufferUsage::COPY_DST,
-        ))?;
-        self.startup_writes.buffer(&*self.device, &ib, ib_bytes)?;
+        let (vb, ib) =
+            self.startup_writes
+                .skinned_buffers(&*self.device, "skinned", mesh, &all_indices)?;
+        drop(all_indices);
 
         // --- texture ---------------------------------------------------------
         // Accepts RGBA8 and block-compressed textures (the NPC fallback may be
         // a level material texture uploaded in its native format).
-        self.startup_writes.texture(&*self.device, texture)?;
-        let tex = upload_world_texture(&*self.device, "skinned-texture", texture)?;
+        let tex = self.startup_writes.texture(&*self.device, "skinned-texture", texture)?;
 
         // --- per-view group 0 (view_proj + texture + sampler) ----------------
         let mut view_uniforms = Vec::with_capacity(self.views.len());
@@ -8992,8 +9045,7 @@ impl Renderer {
         let mut gpus: Vec<UiTextureGpu> = Vec::with_capacity(textures.len());
         let mut bind_groups: Vec<BindGroup> = Vec::with_capacity(textures.len());
         for (i, t) in textures.iter().enumerate() {
-            self.startup_writes.texture(&*self.device, t)?;
-            let tex = upload_world_texture(&*self.device, &format!("ui-texture-{i}"), t)?;
+            let tex = self.startup_writes.texture(&*self.device, &format!("ui-texture-{i}"), t)?;
             let bind_group = self.device.create_bind_group(&BindGroupDesc {
                 label: format!("ui-texture-bg-{i}"),
                 layout: self.quad_layout.clone(),
@@ -9176,8 +9228,7 @@ impl Renderer {
         let device = self.device.as_ref();
         let scale = optic_scale(mask)
             .ok_or_else(|| RhiError::Backend("invalid standalone scope aperture".into()))?;
-        self.startup_writes.texture(device, mask)?;
-        let texture = upload_world_texture(device, "optic-mask", mask)?;
+        let texture = self.startup_writes.texture(device, "optic-mask", mask)?;
         let shader = device.create_shader(&ShaderDesc {
             label: "quad-optic".into(),
             source: shader_source(device, "quad.wgsl", false, &[("optic", "1")])?,
@@ -12360,8 +12411,25 @@ pub(crate) mod tests {
             return;
         };
         let (mesh, textures, batches) = test_world();
-        r.set_world_batches(&mesh, &textures, &batches)
-            .expect("upload world");
+        // Exercise the real world draw across an unaligned allowance,
+        // including the last partial vertex chunk and both material maps.
+        let mut charges = Vec::new();
+        r.upload_world_paced(&mesh, &textures, &batches, None, 63, |_, n| {
+            charges.push(n);
+            Ok(())
+        }).expect("upload world");
+        assert_eq!(charges, [60, 60, 60, 60, 60, 20, 48, 16, 16]);
+        // A refusal after the vertices must leave that world active.
+        let mut sent = 0;
+        let failed = r.upload_world_paced(&mesh, &textures, &batches, None, 64, |_, n| {
+            if sent == 320 {
+                return Err(RhiError::Backend("stop at indices".into()));
+            }
+            sent += n;
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert_eq!(sent, 320);
         // Frame 0 and 1: warm up (RearView is due on even frames).
         r.frame(None).expect("frame 0");
         r.frame(None).expect("frame 1");
@@ -12589,7 +12657,7 @@ pub(crate) mod tests {
 
 
     #[test]
-    fn startup_upload_scope_splits_buffers_and_keeps_oversized_textures_atomic() {
+    fn startup_upload_scope_splits_buffers_and_texture_rows() {
         let _gpu = gpu_test_lock();
         let Some((_device, mut r)) = test_renderer() else {
             return;
@@ -12603,7 +12671,7 @@ pub(crate) mod tests {
             Ok(())
         }, |r| {
             r.set_details(&test_detail_mesh(), &atlas()).unwrap();
-            assert_eq!(*charges.lock().unwrap(), [16, 16, 16, 16, 16, 16, 8, 64]);
+            assert_eq!(*charges.lock().unwrap(), [16, 16, 16, 16, 16, 16, 8, 16, 16, 16, 16]);
             r.set_skinned_mesh(&skin, &atlas()).unwrap();
             r.set_hud_skinned_mesh(HudLayer::Weapon, &skin, &atlas()).unwrap();
             r.set_ui_textures(vec![atlas(), atlas()]).unwrap();
@@ -12618,8 +12686,7 @@ pub(crate) mod tests {
             })).unwrap();
         });
         let log = charges.lock().unwrap();
-        assert_eq!(log.iter().filter(|&&n| n == 64).count(), 5);
-        assert!(log.iter().all(|&n| n == 64 || n > 0 && n <= 16 && n % 4 == 0));
+        assert!(log.iter().all(|&n| n > 0 && n <= 16 && n % 4 == 0));
         assert_eq!(log.last(), Some(&12));
         drop(log);
 
@@ -12646,7 +12713,7 @@ pub(crate) mod tests {
 
         // A cancelled atlas must not replace the previously complete table.
         let result = r.with_startup_uploads(16, |_, n| {
-            if n > 16 { Err(RhiError::Backend("cancelled".into())) } else { Ok(()) }
+            if n == 16 { Err(RhiError::Backend("cancelled".into())) } else { Ok(()) }
         }, |r| r.set_ui_textures(vec![solid_texture([255; 4]), atlas(), atlas()]));
         assert!(result.is_err());
         assert_eq!(r.ui.textures.len(), 2);
