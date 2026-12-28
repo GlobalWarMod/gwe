@@ -423,7 +423,9 @@ impl ViewModelApp {
     }
 
     pub(crate) fn enable_near_wall_pose(&mut self, profiled: bool) {
-        self.near_wall = Some(near_wall::Pose::new(profiled, self.model.mesh.aabb()));
+        let mut pose = near_wall::Pose::new(profiled, self.model.mesh.aabb());
+        pose.set_barrel(self.rig_local, self.muzzle_local());
+        self.near_wall = Some(pose);
     }
 
     /// Uploads the skinned mesh + texture into `HudLayer::Weapon` (once per
@@ -629,11 +631,21 @@ impl ViewModelApp {
     pub fn set_rig_local(&mut self, local: Mat4) -> bool {
         if local.to_cols_array().iter().all(|v| v.is_finite()) {
             self.rig_local = local;
+            let muzzle = self.muzzle_local();
+            if let Some(pose) = self.near_wall.as_mut() {
+                pose.set_barrel(local, muzzle);
+            }
             true
         } else {
             log::warn!("viewmodel: ignoring non-finite HUD rig transform");
             false
         }
+    }
+
+    fn muzzle_local(&self) -> Option<Vec3> {
+        crate::weapon_app::muzzle::MUZZLE_BONES.iter()
+            .find_map(|name| self.model.bones.get(name))
+            .map(|bone| bone.transform_point3(Vec3::ZERO))
     }
 
     /// Current camera-local rig transform of the weapon slot.
@@ -851,6 +863,12 @@ impl ViewModelApp {
         };
         let dot_world = applied.transform_point3(bone.transform_point3(Vec3::ZERO));
         laser.stats.dot_world = dot_world.to_array();
+        let forward = cam.target - cam.position;
+        if !dot_world.is_finite() || !(forward.dot(dot_world - cam.position) > 0.0) {
+            laser.set_status(LaserStatus::Degenerate);
+            renderer.clear_laser_dot();
+            return None;
+        }
         Some((cam.position, dot_world))
     }
 

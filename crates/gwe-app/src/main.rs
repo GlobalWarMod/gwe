@@ -7074,12 +7074,17 @@ fn run_windowed(
                         let world = laser_world(st.sim.as_ref(), st.player.as_ref());
                         if vm.laser_enabled() {
                             if st.threaded {
-                                owner_input.ray = vm.laser_ray(&mut st.renderer);
+                                owner_input.ray = vm.laser_ray(&mut st.renderer)
+                                    .map(viewmodel_app::laser::Request::new);
                             }
                             if let Some(owner) = &st.owner {
-                                if owner_input.ray.is_some() && owner.fresh {
-                                    if let Some(result) = owner.frame.laser {
-                                        vm.show_laser(&mut st.renderer, result);
+                                if let Some(current) = owner_input.ray {
+                                    if let Some((_, result)) = owner.frame.laser
+                                        .filter(|&(previous, result)| current.accepts(previous, result))
+                                    {
+                                        if owner.fresh {
+                                            vm.show_laser(&mut st.renderer, result);
+                                        }
                                     } else {
                                         st.renderer.clear_laser_dot();
                                     }
