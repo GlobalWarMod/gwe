@@ -5,7 +5,7 @@
 use super::*;
 use rayon::prelude::*;
 
-const MAX_GROUPS: usize = 24;
+const MAX_GROUPS: usize = 48;
 const MAX_VERTICES: usize = 65_536;
 // Preserve the original aggregate bound on local copies of shared anchors.
 const MAX_LOCAL_SLOTS: usize = 4 * 32_768;
@@ -180,7 +180,13 @@ impl Components {
         }
         drop(union);
         let assign = gwe_profiler::zone!("contacts/components/assign");
-        let limit = width.min(if n <= 32_768 { 16 } else { MAX_GROUPS });
+        // A connected component cannot be split. Offer a second wave of
+        // independent groups for stealing while slower probes finish.
+        let limit = if n <= 32_768 {
+            width.min(16)
+        } else {
+            width.saturating_mul(2).min(MAX_GROUPS)
+        };
         let count = self
             .parent
             .iter()
@@ -446,6 +452,25 @@ mod tests {
         assert_eq!(scratch.partition(&[true; 4], &edges, 4), 0);
         scratch.mode = Mode::Components;
         assert_eq!(scratch.partition(&[true, false, true, false], &edges, 4), 0);
+    }
+
+    #[test]
+    fn large_crowds_expose_more_groups_without_splitting_components() {
+        let mut scratch = Components {
+            mode: Mode::Movers,
+            ..Default::default()
+        };
+        let mut moved = vec![false; 50_000];
+        moved[..96].fill(true);
+        let edges: Vec<_> = (0..96).map(|i| (i, 96)).collect();
+        for (n, width, expected) in [(50_000, 24, 48), (10_000, 24, 16), (50_000, 8, 16)] {
+            let count = scratch.partition(&moved[..n], &edges, width);
+            assert_eq!(count, expected);
+            for (lane, group) in scratch.groups[..count].iter().enumerate() {
+                let sources: Vec<_> = group.pairs.iter().map(|p| group.slots[p.0 as usize]).collect();
+                assert_eq!(sources, (lane..96).step_by(count).collect::<Vec<_>>());
+            }
+        }
     }
 
     #[test]
