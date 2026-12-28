@@ -8,7 +8,7 @@
 //! | field | type | builtins |
 //! |---|---|---|
 //! | `materials` | [`MaterialRegistry`] | 6 forward-pipeline material presets |
-//! | `shaders` | [`ShaderSourceRegistry`] | 36 canonical WGSL files |
+//! | `shaders` | [`ShaderSourceRegistry`] | canonical WGSL files |
 //! | `passes` | [`RenderPassRegistry`] | 11 pass stages of the frame graph |
 //! | `postfx` | [`PostFxRegistry`] | 3 built-in visual effects |
 //! | `weather` | [`WeatherProfileRegistry`] | 4 weather classes |
@@ -335,7 +335,7 @@ mod tests {
         let reg = RenderRegistries::builtin();
         let counts = reg.counts();
         assert_eq!(counts.materials, 6);
-        assert_eq!(counts.shaders, 36);
+        assert_eq!(counts.shaders, ShaderSourceRegistry::builtin().len());
         assert_eq!(counts.passes, 11);
         assert_eq!(counts.postfx, 3);
         assert_eq!(counts.weather_profiles, 4);
@@ -343,7 +343,7 @@ mod tests {
         assert_eq!(counts.water_presets, 2);
         assert_eq!(counts.fx, 6);
         assert_eq!(counts.views, 3);
-        assert_eq!(counts.total(), 78);
+        assert_eq!(counts.total(), 42 + counts.shaders);
         assert!(reg.validate().is_empty(), "{:?}", reg.validate());
         let empty = RenderRegistries::empty();
         assert_eq!(empty.counts(), RenderRegistryCounts::default());
@@ -486,6 +486,6 @@ mod tests {
         assert!(reg.validate().is_empty(), "{:?}", reg.validate());
         // The built-in provider context is the crate builtin owner.
         let _ = RenderRegistries::builtin_ctx();
-        assert!(ShaderSourceRegistry::builtin().len() == 36);
+        assert!(ShaderSourceRegistry::builtin().lookup("rain_cover").is_some());
     }
 }

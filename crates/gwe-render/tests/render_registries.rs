@@ -39,7 +39,7 @@ fn bundle_and_each_registry_fit_the_hub_under_the_gwe_render_namespace() {
     let hub = RegistryHub::new();
     let handle = RenderRegistries::builtin().into_hub(&hub).unwrap();
     assert_eq!(handle.name(), "gwe-render.registries");
-    assert_eq!(handle.read().counts().total(), 78);
+    assert_eq!(handle.read().counts().total(), 42 + ShaderSourceRegistry::builtin().len());
     assert!(hub.contains::<RenderRegistries>());
     // A second bundle of the same type is rejected by the hub.
     assert!(RenderRegistries::builtin().into_hub(&hub).is_err());
@@ -237,7 +237,7 @@ fn builtin_shader_sources_match_the_canonical_files_on_disk() {
     let mut registered: Vec<String> = registry.names().into_iter().map(str::to_string).collect();
     registered.sort();
     assert_eq!(registered, on_disk, "shader registry drifted from shaders/gwe");
-    assert_eq!(registered.len(), 36);
+    assert_eq!(registered.len(), 37);
 }
 
 #[test]

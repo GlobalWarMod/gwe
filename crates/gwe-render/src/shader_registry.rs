@@ -7,7 +7,7 @@
 //! [`Registry`] of *virtual* shader sources so an addon can register a new
 //! source or override an existing one per layer:
 //!
-//! * [`ShaderSourceRegistry::builtin`] registers the **36** canonical WGSL
+//! * [`ShaderSourceRegistry::builtin`] registers the canonical WGSL
 //!   files of `shaders/gwe/*.wgsl` (keys = file stems: `world`, `skinned`,
 //!   `tonemap_quad`, ...) with `layer = shaders/gwe`, no virtual source and the
 //!   `hdr` flag the current renderer loads them with (`#if hdr` branch
@@ -75,6 +75,8 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("water_xray", true),
     ("world", true),
     ("world_gbuffer", false),
+    // Keep existing layer priorities stable when adding shared includes.
+    ("rain_cover", false),
 ];
 
 /// One WGSL source record (plan 45 §4.8): a canonical file or a virtual
@@ -120,7 +122,7 @@ impl ShaderSourceRegistry {
         }
     }
 
-    /// Registry pre-populated with the 36 canonical shader files (registered
+    /// Registry pre-populated with the canonical shader files (registered
     /// through the same `register_ordered` path addons use).
     pub fn builtin() -> Self {
         let mut out = Self::empty();
@@ -301,13 +303,14 @@ mod tests {
     }
 
     #[test]
-    fn builtins_cover_the_36_canonical_shader_files() {
+    fn builtins_cover_the_canonical_shader_files() {
         let reg = ShaderSourceRegistry::builtin();
-        assert_eq!(reg.len(), 36);
+        assert_eq!(reg.len(), BUILTIN_SHADERS.len());
         let names = reg.names();
-        assert_eq!(names.len(), 36);
+        assert_eq!(names.len(), reg.len());
         assert_eq!(names[0], "bullet_fx.wgsl");
-        assert_eq!(names[35], "world_gbuffer.wgsl");
+        assert_eq!(names.last().copied(), Some("world_gbuffer.wgsl"));
+        assert!(!reg.lookup("rain_cover").unwrap().hdr);
         assert!(names.windows(2).all(|w| w[0] < w[1]), "sorted by key");
         let world = reg.lookup("world").unwrap();
         assert_eq!(world.name, "world.wgsl");
@@ -340,7 +343,7 @@ mod tests {
         assert!(def.is_virtual());
         assert_eq!(def.layer, "addons/test_addon");
         assert_eq!(def.source.as_deref(), Some("// mod"));
-        assert_eq!(reg.len(), 36, "override replaces the record");
+        assert_eq!(reg.len(), BUILTIN_SHADERS.len(), "override replaces the record");
         assert_eq!(reg.owner_of("world"), Some(&Owner::addon(addon())));
         assert_eq!(reg.registry().conflicts().len(), 1);
         // A brand-new virtual source.
@@ -349,13 +352,13 @@ mod tests {
                 .unwrap(),
             RegisterOutcome::Inserted
         );
-        assert_eq!(reg.len(), 37);
+        assert_eq!(reg.len(), BUILTIN_SHADERS.len() + 1);
         assert!(reg.validate().is_empty(), "{:?}", reg.validate());
         let scope = Scope::new(Owner::addon(addon()));
         assert_eq!(reg.remove_owner(scope.owner()), 2);
         // The overridden builtin record was transferred to the addon owner and
         // is removed together with the scope (gwe-registry ownership rules).
-        assert_eq!(reg.len(), 35);
+        assert_eq!(reg.len(), BUILTIN_SHADERS.len() - 1);
         assert!(reg.lookup("mod_bloom").is_none());
         assert!(reg.lookup("world").is_none());
         assert!(reg.lookup("skinned").is_some(), "untouched builtins stay");

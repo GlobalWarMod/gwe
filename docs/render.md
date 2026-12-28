@@ -1243,10 +1243,10 @@ NPC), PSNR 53.2 dB.
 Кэш готового SPIR-V для Vulkan содержит `PointSize`, который не поддерживает
 генератор HLSL. Выбор пути зависит от фактического адаптера, включая режим `auto`.
 
-* **Где лежат.** Канонические шейдеры — `gwe/shaders/gwe/*.wgsl` (36 файлов: `world`, `world_gbuffer`,
+* **Где лежат.** Канонические шейдеры находятся в `gwe/shaders/gwe/*.wgsl` (`world`, `world_gbuffer`,
   `scene`, `scene_gbuffer`, `skinned*`, `shadow*` (`shadow`, `shadow_alpha`, `shadow_common`, `shadow_block`,
   `shadow_skinned*`, `shadow_alpha_skinned*`), `lighting`, `sky`, `sky_sampling`, `water_xray`, `water_high`, `water_depth_copy`,
-  `rain`, `lightning`, `bullet_fx`, `ui`, `quad`, `tonemap_quad`, `tonemap_finish`, `finish_identity`, `env`, `clouds_common`,
+  `rain`, `rain_cover`, `cutaway`, `lightning`, `bullet_fx`, `ui`, `quad`, `tonemap_quad`, `tonemap_finish`, `finish_identity`, `env`, `clouds_common`,
   `cloud_sky`, `cloud_shadow`, `details`). Движок читает их из ресурсов игры: `<root>/gamedata/shaders/gwe/*.wgsl`
   (у нас `D:\Games\GlobalWarRust\gamedata\shaders\gwe\`). Порядок поиска: `--shader-dir` →
   `<root>/gamedata/shaders/gwe/` → `<exe_dir>/shaders/gwe/` → `gwe/shaders/gwe` репозитория (тесты/разработка)
