@@ -191,16 +191,21 @@ struct HudLayerSlot {
     cast_shadow: bool,
 }
 
+pub(crate) enum WeaponAttachment {
+    Optic,
+    Laser,
+}
+
 /// All HUD layers of the renderer. Empty slots (`None`) cost nothing: no
 /// draw call, no uniform write, frame unchanged.
 pub(crate) struct HudSkinnedGpu {
     slots: [Option<HudLayerSlot>; HUD_LAYER_COUNT],
-    weapon_optic: Option<Box<(HudLayerSlot, Mat4)>>,
+    attachments: [Option<Box<(HudLayerSlot, Mat4)>>; 2],
 }
 
 impl HudSkinnedGpu {
     fn scene_slots(&self) -> impl Iterator<Item = &HudLayerSlot> {
-        self.slots.iter().flatten().chain(self.weapon_optic.iter().map(|optic| &optic.0))
+        self.slots.iter().flatten().chain(self.attachments.iter().flatten().map(|slot| &slot.0))
     }
 
     pub(crate) fn resident(&self) -> crate::renderer::ResidentGeometry {
@@ -221,7 +226,7 @@ impl HudSkinnedGpu {
     pub(crate) fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| None),
-            weapon_optic: None,
+            attachments: [None, None],
         }
     }
 
@@ -245,15 +250,20 @@ impl HudSkinnedGpu {
         Ok(stats)
     }
 
-    pub(crate) fn set_weapon_optic(
+    pub(crate) fn clear_weapon_laser(&mut self) {
+        self.attachments[WeaponAttachment::Laser as usize] = None;
+    }
+
+    pub(crate) fn set_weapon_attachment(
         &mut self,
+        kind: WeaponAttachment,
         mesh: &SkinnedMesh,
         texture: &WorldTexture,
         local: Mat4,
         ctx: &HudUploadContext<'_>,
     ) -> Result<(), RhiError> {
         if self.slots[HudLayer::Weapon.index()].is_none() || !local.is_finite() {
-            return Err(RhiError::Backend("HUD optic requires a weapon and finite transform".into()));
+            return Err(RhiError::Backend("HUD attachment requires a weapon and finite transform".into()));
         }
         let (mut slot, _) = Self::upload(HudLayer::Weapon, mesh, texture, ctx)?;
         // Rigid attachment. Only its instance uniform changes after upload.
@@ -263,7 +273,7 @@ impl HudSkinnedGpu {
             }
         }
         ctx.device.write_buffer(&slot.palette, 0, &slot.palette_scratch);
-        self.weapon_optic = Some(Box::new((slot, local)));
+        self.attachments[kind as usize] = Some(Box::new((slot, local)));
         Ok(())
     }
 
@@ -314,7 +324,7 @@ impl HudSkinnedGpu {
         ctx: &HudUploadContext<'_>,
     ) -> Result<(), RhiError> {
         let slot = if mounted {
-            self.weapon_optic.as_mut().map(|optic| &mut optic.0)
+            self.attachments[WeaponAttachment::Optic as usize].as_mut().map(|optic| &mut optic.0)
         } else {
             self.slots[HudLayer::Weapon.index()].as_mut()
         }.ok_or_else(|| RhiError::Backend("missing HUD sight mesh".into()))?;
@@ -532,12 +542,13 @@ impl HudSkinnedGpu {
         }
 
         if layer == HudLayer::Weapon {
-            if let Some((optic, local)) = self.weapon_optic.as_deref_mut() {
+            for attachment in self.attachments.iter_mut().flatten() {
+                let (slot, local) = attachment.as_mut();
                 let pose = instance.model * *local;
                 if !pose.is_finite() {
-                    return Err(RhiError::Backend("non-finite HUD optic pose".into()));
+                    return Err(RhiError::Backend("non-finite HUD attachment pose".into()));
                 }
-                Self::write_pose(device, optic, pose.to_cols_array(), instance.tint);
+                Self::write_pose(device, slot, pose.to_cols_array(), instance.tint);
             }
         }
         Self::write_pose(device, slot, model, instance.tint);
@@ -578,8 +589,8 @@ impl HudSkinnedGpu {
             slot.has_instance = false;
         }
         if layer == HudLayer::Weapon {
-            if let Some((optic, _)) = self.weapon_optic.as_deref_mut() {
-                optic.has_instance = false;
+            for attachment in self.attachments.iter_mut().flatten() {
+                attachment.0.has_instance = false;
             }
         }
     }
@@ -588,7 +599,7 @@ impl HudSkinnedGpu {
     pub(crate) fn clear(&mut self, layer: HudLayer) {
         self.slots[layer.index()] = None;
         if layer == HudLayer::Weapon {
-            self.weapon_optic = None;
+            self.attachments = [None, None];
         }
     }
 
