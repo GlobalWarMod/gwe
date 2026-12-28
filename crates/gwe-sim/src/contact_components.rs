@@ -405,12 +405,22 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
     );
     report.iterations = groups.iter().map(|g| g.report.iterations).max().unwrap_or(0);
     let _scatter = gwe_profiler::zone!("contacts/scatter");
+    // A writable slot belongs to a single group. Compare the final
+    // value before overwriting the proposal, even if several shifts
+    // cancelled each other. Invalid proposals require the full scan
+    // because NaN differs from itself even in an untouched slot.
+    if report.invalid_inputs == 0 {
+        solver.corrected.resize(n.div_ceil(64), 0);
+    }
     let mut reused = 0;
     for g in groups {
         reused += g.probes.hits;
         for (k, &idx) in g.slots.iter().enumerate() {
             if !solver.moved[idx] {
                 continue;
+            }
+            if !solver.corrected.is_empty() && positions[idx] != g.positions[k] {
+                solver.corrected[idx / 64] |= 1 << (idx % 64);
             }
             positions[idx] = g.positions[k];
             solver.budget[idx] = g.budget[k];
