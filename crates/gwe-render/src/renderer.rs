@@ -14011,6 +14011,7 @@ pub(crate) mod tests {
         assert!(reflected > 100, "missing red bank reflection ({reflected} pixels)");
         // A wind of 20.5 m/s yields roughness 0.78. Applying the full
         // roughness fade twice used to suppress even a bright bank.
+        let original_rain = r.rain();
         for (wind_velocity, expect_reflection) in [(20.5, true), (30.0, false)] {
             r.set_rain(RainSettings {
                 wind_velocity,
@@ -14032,7 +14033,11 @@ pub(crate) mod tests {
             }
             r.set_water_ssr(false);
         }
-        r.set_rain(RainSettings::default());
+        r.set_rain(original_rain);
+        // The frame boundary applies the toggle and releases the previous
+        // target. The fault must hit a fresh allocation on the next enable.
+        assert!(base == render_scene_bytes(&mut r, &device, 2));
+        assert_eq!(r.water_high_bytes(), bytes);
         fault.arm_texture_failure("water-ssr-opaque");
         r.set_water_ssr(true);
         assert!(base == render_scene_bytes(&mut r, &device, 2));
