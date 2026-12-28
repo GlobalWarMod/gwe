@@ -100,6 +100,7 @@ fn contact_ao(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>, d
     return min(sum * (0.75 / 8.0), 0.25) * (1.0 - smoothstep(10.0, 18.0, depth));
 }
 
+#if local_bounce
 // Projected depth is linear along a screen-space segment. Test three
 // interior points for a foreground blocker. Approximate a one-pixel
 // tolerance in depth-buffer units using d(1/z)/dz = -1/z^2.
@@ -163,6 +164,7 @@ fn local_bounce(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>,
     return min(sum * (1.5 / 8.0), env.ambient.rgb * 0.33) * (1.0 - smoothstep(10.0, 16.0, depth));
 }
 
+#endif
 // Six 5 cm steps toward the sun. For the perspective game camera the
 // inverse VP basis lengths give the horizontal and vertical FOV tangents.
 fn sun_contact(pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, depth: f32, size: vec2<f32>) -> f32 {
@@ -199,18 +201,12 @@ fn sun_contact(pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, depth: f32, size: vec
     return 0.0;
 }
 
-// Keep the ordinary path free of the optional gather and its register cost.
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return shade(in, false);
-}
-
-@fragment
+#if local_bounce
 fn fs_bounce(in: VsOut) -> @location(0) vec4<f32> {
-    return shade(in, true);
-}
-
-fn shade(in: VsOut, enable_bounce: bool) -> vec4<f32> {
+#else
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+#endif
     let coord = vec2<i32>(in.clip.xy);
     let d = textureLoad(depth_tex, coord, 0);
     if (d >= 1.0) {
@@ -246,9 +242,13 @@ fn shade(in: VsOut, enable_bounce: bool) -> vec4<f32> {
     let ao = light.params.z > 0.5 && depth < 18.0 && solid;
     let contact = light.params.w > 0.5 && depth < 12.0 && vis > 0.0 && env.sun_dir.w > 0.0
         && ndl > 0.05 && g1.w > 0.0 && solid;
-    let bounce = enable_bounce && g0.a == 0.0 && depth < 16.0;
     var geometric = vec3<f32>(0.0);
+#if local_bounce
+    let bounce = g0.a == 0.0 && depth < 16.0;
     if (ao || contact || bounce) {
+#else
+    if (ao || contact) {
+#endif
         geometric = contact_normal(coord, size, d, world_pos, n);
     }
     // A missing normal contributes neither AO nor a direct contact shadow.
@@ -262,6 +262,7 @@ fn shade(in: VsOut, enable_bounce: bool) -> vec4<f32> {
         // Leave the baked irradiance, sun and specular contributions intact.
         color -= g0.rgb * min(g2.rgb, env.ambient.rgb) * contact_ao(coord, size, world_pos, geometric, depth);
     }
+#if local_bounce
     if (bounce && dot(geometric, geometric) > 0.5) {
         // Fade the extra fill in direct sunlight, before either fog path.
         let direct = dot(sun * g1.w, vec3<f32>(0.2126, 0.7152, 0.0722)) * cloud_vis;
@@ -270,6 +271,7 @@ fn shade(in: VsOut, enable_bounce: bool) -> vec4<f32> {
                 * (1.0 - smoothstep(0.05, 0.75, direct));
         }
     }
+#endif
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * depth), 0.0, 1.0);
     var fogged = mix(color, env.fog_color.rgb, fog);
