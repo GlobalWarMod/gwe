@@ -283,12 +283,12 @@ pub fn options_from_cvars(reg: &CVars) -> CutawayOptions {
 /// implemented for every [`PhysicsWorld`]; tests use a scripted mock).
 pub trait CutawayWorld {
     /// Casts a ray against the world geometry only and returns the first hit
-    /// point, or `None` on a miss / non-finite input.
-    fn cast_cutaway_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<Vec3>;
+    /// point and whether the surface is wall-like, or `None` on a miss / non-finite input.
+    fn cast_cutaway_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<(Vec3, bool)>;
 }
 
 impl<T: PhysicsWorld + ?Sized> CutawayWorld for T {
-    fn cast_cutaway_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<Vec3> {
+    fn cast_cutaway_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<(Vec3, bool)> {
         if !origin.is_finite()
             || !direction.is_finite()
             || !max_distance.is_finite()
@@ -305,7 +305,7 @@ impl<T: PhysicsWorld + ?Sized> CutawayWorld for T {
             return None;
         }
         let point = Vec3::new(hit.point.x, hit.point.y, hit.point.z);
-        point.is_finite().then_some(point)
+        point.is_finite().then_some((point, hit.normal.y.abs() < 0.6))
     }
 }
 
@@ -354,7 +354,7 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
                 (Vec3::Y, settings.max_height)
             };
             casts += 1;
-            if let Some(hit) = world.cast_cutaway_ray(origin, direction, length) {
+            if let Some((hit, wall)) = world.cast_cutaway_ray(origin, direction, length) {
                 if !hit.is_finite() || hit == origin {
                     continue;
                 }
@@ -367,17 +367,18 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
                 }
                 if !out.iter().any(|point| point.center.distance(hit) <= POINT_DUPLICATE_EPS)
                 {
-                    out.push(CutPoint::new(hit, settings.radius));
+                    out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
                 }
             }
         }
         if toward_camera {
-            for (end, direction, remaining) in blocked.iter().flatten().copied() {
+            let mut gaps = [None; MAX_TARGETS];
+            for (index, (end, direction, remaining)) in blocked.iter().flatten().copied().enumerate() {
                 if out.len() >= cap {
                     return casts;
                 }
                 casts += 1;
-                if let Some(hit) = world.cast_cutaway_ray(end, -direction, remaining) {
+                if let Some((hit, wall)) = world.cast_cutaway_ray(end, -direction, remaining) {
                     // A solid query starting inside returns distance zero,
                     // which does not identify a surface. Merge opposing
                     // faces already covered by the first cut.
@@ -385,7 +386,29 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
                     if depth > 0.0 && depth <= remaining
                         && !out.iter().any(|p| p.center.distance(hit) <= p.radius * 0.5)
                     {
-                        out.push(CutPoint::new(hit, settings.radius));
+                        // Start inside the fully cut core. A hit at zero
+                        // means the probe is still inside a solid, so stop.
+                        let inset = settings.radius * 0.25;
+                        let gap = remaining - depth - 2.0 * inset;
+                        if gap > POINT_DUPLICATE_EPS {
+                            gaps[index] = Some((end - direction * (remaining - inset), direction, gap));
+                        }
+                        out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
+                    }
+                }
+            }
+            // One bounded interior probe per target, after all outer faces.
+            for (start, direction, gap) in gaps.into_iter().flatten() {
+                if out.len() >= cap {
+                    return casts;
+                }
+                casts += 1;
+                if let Some((hit, wall)) = world.cast_cutaway_ray(start, direction, gap) {
+                    let depth = (hit - start).dot(direction);
+                    if depth > 0.0 && depth <= gap
+                        && !out.iter().any(|p| p.center.distance(hit) <= p.radius * 0.25)
+                    {
+                        out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
                     }
                 }
             }
@@ -1395,14 +1418,14 @@ mod tests {
             origin: Vec3,
             direction: Vec3,
             max_distance: f32,
-        ) -> Option<Vec3> {
+        ) -> Option<(Vec3, bool)> {
             self.calls.borrow_mut().push((origin, direction, max_distance));
             let mut n = self.next.borrow_mut();
             let hit = self.hits.get(*n).copied().flatten();
             if *n < self.hits.len() {
                 *n += 1;
             }
-            hit
+            hit.map(|point| (point, false))
         }
     }
 
@@ -1533,13 +1556,13 @@ mod tests {
     }
 
     #[test]
-    fn camera_segment_selects_two_slabs_or_walls_without_changing_physics() {
+    fn camera_segment_selects_three_slabs_or_walls_without_changing_physics() {
         use gwe_physics::{BodyDesc, ColliderShape};
         use gwe_physics_rapier::RapierPhysicsWorld;
         let origin = Vec3::Y;
         for axis in [Vec3::Y, Vec3::X] {
             let mut world = RapierPhysicsWorld::new();
-            for distance in [2.0, 5.0, 9.0] {
+            for distance in [2.0, 3.5, 5.0, 9.0] {
                 let center = origin + axis * distance;
                 let half = Vec3::splat(2.0) - axis * 1.99;
                 world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(half.x, half.y, half.z))
@@ -1550,9 +1573,11 @@ mod tests {
             let mut points = Vec::new();
             let settings = settings_enabled(CutawayCasts::Camera);
             assert_eq!(cast_cuts(&world, &[Vec3::ZERO], origin + axis * 8.0,
-                &settings, &mut points, 32), 2);
-            assert_eq!(points.len(), 2);
-            assert_eq!(points[0].center, before);
+                &settings, &mut points, 32), 3);
+            assert_eq!(points.len(), 3);
+            assert_eq!(points[0].center, before.0);
+            assert!(points.iter().all(|p| p.wall == (axis == Vec3::X)));
+            assert!(points[2].center.distance(origin + axis * 3.49) < 0.001);
             assert!(points[1].center.distance(origin + axis * 5.01) < 0.001);
             assert_eq!(world.cast_cutaway_ray(origin, axis, 8.0), Some(before));
         }
