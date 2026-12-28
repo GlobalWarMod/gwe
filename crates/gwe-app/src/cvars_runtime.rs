@@ -98,6 +98,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_local_bounce",
     "r_deferred",
     "r_water",
+    "r_water_ssr",
     "r_water_mode",
     "r_fixed_time",
     "r_view_far",
@@ -198,7 +199,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "r_weather_gust_period" => ChangeKind::WeatherVisual,
         "r_weather_dynamic" | "r_weather_dynamic_seed" | "r_weather_dynamic_hold"
         | "r_weather_dynamic_blend" | "r_weather_dynamic_state" => ChangeKind::WeatherDynamic,
-        "r_water" => ChangeKind::Water,
+        "r_water" | "r_water_ssr" => ChangeKind::Water,
         "r_water_mode" => ChangeKind::WaterMode,
         "r_fixed_time" => ChangeKind::FixedTime,
         "r_view_far" => ChangeKind::ViewFar,
@@ -239,6 +240,7 @@ struct CvarValues {
     contact_ao: bool,
     local_bounce: bool,
     water: bool,
+    water_ssr: bool,
     water_mode: WaterMode,
     details: details::DetailsOptions,
     profile: Option<gwe_profiler::ProfileMode>,
@@ -282,6 +284,7 @@ impl CvarValues {
             local_bounce: b("r_local_bounce", false),
             deferred: b("r_deferred", false),
             water: b("r_water", true),
+            water_ssr: b("r_water_ssr", false),
             water_mode: cvars_app::water_mode_from_cvar(
                 reg.get_enum("r_water_mode").unwrap_or("xray"),
             ),
@@ -520,6 +523,7 @@ impl RuntimeCvars {
         }
         if water {
             renderer.set_water(values.water);
+            renderer.set_water_ssr(values.water_ssr);
             log::info!(
                 "cvars: water {}",
                 if values.water { "on" } else { "off" }
@@ -664,6 +668,7 @@ mod tests {
         assert_eq!(classify_change("r_lightning"), ChangeKind::Weather);
         assert_eq!(classify_change("r_flares"), ChangeKind::Weather);
         assert_eq!(classify_change("r_water"), ChangeKind::Water);
+        assert_eq!(classify_change("r_water_ssr"), ChangeKind::Water);
         assert_eq!(classify_change("r_water_mode"), ChangeKind::WaterMode);
         assert_eq!(classify_change("r_fixed_time"), ChangeKind::FixedTime);
         assert_eq!(classify_change("r_view_far"), ChangeKind::ViewFar);

@@ -267,6 +267,7 @@ struct Config {
     cloud_overrides: CloudOverrides,
     /// Water shader branch for `effects\water` materials (`--no-water` = A/B).
     water: bool,
+    water_ssr: bool,
     /// Water shader mode (`--water xray|high` / `--water-quality`): default
     /// `xray` keeps the Wave 20B port, `high` is GWE water v2.
     water_mode: WaterMode,
@@ -486,6 +487,7 @@ impl Default for Config {
             clouds: true,
             cloud_overrides: CloudOverrides::default(),
             water: true,
+            water_ssr: false,
             water_mode: WaterMode::Xray,
             camera: None,
             rain: true,
@@ -680,6 +682,7 @@ fn print_help() {
     println!("  --clouds-quality <low|high>  cloud sampling: low = 1 octave / 2 layers, high = 2 octaves / 3 layers (default high)");
     println!("  --no-water           water materials keep the plain alpha-blend pipeline (default: water shader)");
     println!("  --water <xray|high>  water shader: xray = Wave 20B port (default), high = GWE water v2 (waves, Fresnel, sun glint, soft depth)");
+    println!("  --water-ssr / --no-water-ssr   screen-space reflections for high water (HDR deferred, default off)");
     println!("  --water-quality <xray|high>  alias of --water <mode> (low = xray)");
     println!("  --no-rain            no rain streaks (`rain_density`; default on)");
     println!("  --cutaway [0|1|on|off]  enable cutaway occlusion (default off; bare flag = 1; roofs / occluders above selected entities)");
@@ -1587,6 +1590,8 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--water" => cfg.water = true,
             "--no-water" => cfg.water = false,
+            "--water-ssr" => cfg.water_ssr = true,
+            "--no-water-ssr" => cfg.water_ssr = false,
             "--water-mode" => {
                 let value = next("--water")?;
                 let mode = WaterMode::parse(&value)
@@ -2433,6 +2438,7 @@ fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
     renderer.set_tonemap(tonemap_settings(cfg));
     // Wave 20B water shader branch (`--no-water` keeps the plain blend path).
     renderer.set_water(cfg.water);
+    renderer.set_water_ssr(cfg.water_ssr);
     // `--water high`: GWE water v2 pipelines / depth targets (lazily, once).
     if let Err(e) = renderer.set_water_mode(cfg.water_mode) {
         log::warn!(
@@ -9891,6 +9897,10 @@ mod tests {
         assert!(c.water, "water branch on by default");
         assert_eq!(c.camera, None);
         // Bare `--water` (followed by another flag or nothing) keeps working.
+        assert!(!parse(&[]).unwrap().water_ssr);
+        let ssr = parse(&["--no-water", "--water-ssr"]).unwrap();
+        assert!(ssr.water_ssr && !ssr.water);
+        assert!(!parse(&["--water-ssr", "--no-water-ssr"]).unwrap().water_ssr);
         let c = parse(&["--no-water", "--water"]).expect("bare --water");
         assert!(c.water);
         assert_eq!(c.water_mode, WaterMode::Xray);
