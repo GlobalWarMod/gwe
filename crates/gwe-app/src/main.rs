@@ -580,7 +580,7 @@ fn print_help() {
     println!("  --hud-item-left <section> weapon / item config section of the left / offhand slot (resolves its model when --viewmodel-left is absent)");
     println!("  --body-rig           first-person body rig: visible legs / lower body of the worn suit in the Primary view (off by default, zero cost)");
     println!("  --body-visual <ogf>  body model override relative to gamedata/meshes (default: [actor] visual of configs/creatures/actor.ltx); requires --body-rig");
-    println!("  --body-mask lower|all  precomputed body visibility mask preset (default lower = legs/feet only, no pelvis/torso); requires --body-rig");
+    println!("  --body-mask lower|all  precomputed body visibility mask preset (default lower = legs, belt and abdomen); requires --body-rig");
     println!("  --body-shadow        let the body cast CSM shadows through the existing skinned shadow pass (default: receiver only); requires --body-rig");
     println!("  --free-cam           inspection camera: WASD move, Space/Ctrl up/down, mouse look, Shift x4, wheel speed, Esc release (start pose: --camera or the default camera)");
     println!("  --sim                tick the world simulation (WorldSim) and render its agents as skinned NPCs");

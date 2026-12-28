@@ -6,8 +6,8 @@
 //!   from the `--body-visual` override;
 //! * a real body OGF (`actors/stalker_hero/stalker_hero_1.ogf`, read-only from
 //!   the GlobalWar `gamedata/meshes` tree — skipped when not installed) loads
-//!   with a non-empty `LowerBody` mask that drops the head/torso/arms: the
-//!   filtered mesh has fewer triangles/vertices and no vertex above the waist,
+//!   with a non-empty `LowerBody` mask that drops the head/upper chest/arms: the
+//!   filtered mesh has fewer triangles/vertices and no vertex at head height,
 //!   and every kept triangle has a visible dominant bone;
 //! * the rest-pose palette is the identity, the procedural gait really moves
 //!   the hip/knee/ankle bones (the palette differs from the identity and from
@@ -200,12 +200,17 @@ fn real_body_model_lower_body_mask_drops_the_upper_body() {
             .count();
         assert!(votes >= 2, "kept triangle {tri:?} has only {votes} visible vertices");
     }
+    let belt: Vec<_> = app.model.mesh.vertices.iter()
+        .filter(|v| v.position[1] > 1.05)
+        .collect();
+    assert!(!belt.is_empty());
+    assert!(belt.iter().all(|v| v.position[2] < 0.0), "waist crosses the eye axis");
     // The filtered mesh is the lower body: the feet touch the floor, the top
     // is far below the head of the 1.8 m character.
     assert!(min_y < 0.25, "feet near the model origin: min y {min_y}");
     assert!(
-        max_y < 1.35,
-        "the head/chest must be cut away: max y {max_y} (source max {:.2})",
+        (1.15..1.60).contains(&max_y),
+        "the jacket must end below the head: max y {max_y} (source max {:.2})",
         app.report_lines()
             .iter()
             .find(|l| l.contains("source aabb"))
@@ -401,8 +406,7 @@ fn body_input_from_player_uses_the_render_interpolated_feet() {
 /// LOD levels in each of its two index buffers. The body model decodes only
 /// the first slide window (the full-detail level) and the `LowerBody` mask
 /// votes on that window only: 36 124 triangles in the file become 5 302
-/// decoded triangles, of which the mask keeps 1 580 (10 861 with every LOD
-/// level mixed in).
+/// decoded triangles before the waist mask is applied.
 #[test]
 fn real_suit_body_model_uses_one_lod_window_before_the_mask() {
     let Some(root) = real_root() else {
@@ -438,18 +442,15 @@ fn real_suit_body_model_uses_one_lod_window_before_the_mask() {
     };
     let stats = &lower.mask_stats;
     assert_eq!(stats.source_triangles, 5_302, "mask input is the LOD window");
-    // Legs-only preset (pelvis and lower spine excluded, run observation
-    // 2026-12-27): 1 096 of the 5 302 LOD-window triangles; the pelvis/lower
-    // abdomen accounted for the other 484 of the earlier 1 580.
-    assert_eq!(
-        stats.kept_triangles, 1_096,
-        "legs-only votes on the LOD window (no pelvis/lower torso)"
-    );
-    assert_eq!(stats.removed_triangles, 5_302 - 1_096);
+    assert_eq!(stats.kept_triangles, 2_142);
+    assert_eq!(stats.removed_triangles, 5_302 - stats.kept_triangles);
     assert!(
         stats.missing_bones.is_empty(),
         "missing mask bones: {:?}",
         stats.missing_bones
     );
+    assert!(lower.mesh.vertices.iter()
+        .filter(|v| v.position[1] > 1.05)
+        .all(|v| v.position[2] < 0.0), "suit crosses the eye axis");
     lower.mesh.validate().expect("filtered suit mesh is valid");
 }
