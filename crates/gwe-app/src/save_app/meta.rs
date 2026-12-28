@@ -91,6 +91,7 @@ struct CachedView {
 /// apart.
 #[derive(Default)]
 struct ViewCache {
+    epoch: u64,
     entries: BTreeMap<(String, SlotSource), CachedView>,
     /// Slot files actually read (parsed) since the store was created.
     reads: u64,
@@ -157,6 +158,8 @@ pub struct SaveStore {
     events: Arc<Mutex<Vec<SaveEvent>>>,
     /// Parsed slot views, keyed by slot revision / file identity.
     views: Mutex<ViewCache>,
+    menu_cache: Arc<Mutex<ViewCache>>,
+    view_epoch: std::sync::atomic::AtomicU64,
     /// Slots whose newest accepted save failed: the next load command of that
     /// slot explicitly takes the last successful version instead of failing
     /// again (the world is never replaced silently). Keyed by the resolved
@@ -192,6 +195,8 @@ impl SaveStore {
             io_capacity: super::io::DEFAULT_MAX_PENDING_SAVES,
             events: Arc::new(Mutex::new(Vec::new())),
             views: Mutex::new(ViewCache::default()),
+            menu_cache: Default::default(),
+            view_epoch: Default::default(),
             previous_offer: Mutex::new(BTreeMap::new()),
             installations: 0,
             prior_world_jobs: 0,
@@ -629,6 +634,17 @@ impl SaveStore {
     /// case-insensitive key, plan 70 S2).
     pub fn invalidate_view(&self, slot: &str) {
         let key = ResolvedSlot::key_of(slot);
+        // Never wait on the reader. A busy cache misses this removal and
+        // will be cleared on its own thread before the replacement scan.
+        let mut menu = self.menu_cache.try_lock().ok();
+        let epoch = self.view_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(cache) = menu.as_mut() {
+            if cache.epoch == epoch {
+                cache.entries.retain(|(name, _), _| *name != key);
+                cache.epoch = epoch.wrapping_add(1);
+            }
+        }
+        drop(menu);
         let mut cache = match self.views.lock() {
             Ok(cache) => cache,
             Err(poison) => poison.into_inner(),
@@ -942,16 +958,88 @@ fn source_sort_rank(source: SlotSource) -> u8 {
 /// [`SlotView::pending`]: their names are reserved, so the menu never hands
 /// out the same "new save" name to a second save before the first one lands.
 pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
-    let manager = store.slot_manager();
-    let revisions: BTreeMap<String, SlotRevision> = store
-        .slot_io_opt()
-        .map(|io| {
-            io.slot_revisions()
-                .into_iter()
-                .map(|rev| (ResolvedSlot::key_of(&rev.slot), rev))
-                .collect()
-        })
-        .unwrap_or_default();
+    scan_views(store.slot_manager(), view_revisions(store), &store.views, 0, || false)
+}
+
+type Revisions = BTreeMap<String, SlotRevision>;
+
+fn view_revisions(store: &SaveStore) -> Revisions {
+    store.slot_io_opt()
+        .map(|io| io.slot_revisions().into_iter()
+            .map(|rev| (ResolvedSlot::key_of(&rev.slot), rev)).collect())
+        .unwrap_or_default()
+}
+
+type ScanResult = Result<Vec<SlotView>, String>;
+
+/// One reader per panel. Superseding requests collapse into one retry.
+/// Its cache is private so console reads and write invalidations never wait on it.
+#[derive(Default)]
+pub(crate) struct MenuScan {
+    worker: Option<std::thread::JoinHandle<ScanResult>>,
+    epoch: u64,
+    revisions: Revisions,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    requested: bool,
+}
+
+impl MenuScan {
+    pub fn cancel(&mut self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.requested = false;
+    }
+
+    pub fn request(&mut self) {
+        self.cancel();
+        self.requested = true;
+    }
+
+    pub fn poll(&mut self, store: &SaveStore) -> Option<ScanResult> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.requested || self.worker.as_ref().is_some_and(|job| !job.is_finished()) {
+            return None;
+        }
+        let epoch = store.view_epoch.load(Relaxed);
+        let revisions = view_revisions(store);
+        if let Some(job) = self.worker.take() {
+            let result = job.join().unwrap_or_else(|_| Err("slot reader panicked".into()));
+            if !self.cancelled.load(Relaxed) && self.epoch == epoch && self.revisions == revisions {
+                self.requested = false;
+                return Some(result);
+            }
+        }
+        self.epoch = epoch;
+        self.revisions = revisions.clone();
+        let manager = store.slot_manager();
+        self.cancelled = Default::default();
+        let cancelled = self.cancelled.clone();
+        let cache = store.menu_cache.clone();
+        match std::thread::Builder::new().name("slot-list".into()).spawn(move || {
+            scan_views(manager, revisions, &cache, epoch, || cancelled.load(Relaxed))
+        }) {
+            Ok(worker) => self.worker = Some(worker),
+            Err(error) => {
+                self.requested = false;
+                return Some(Err(error.to_string()));
+            }
+        }
+        None
+    }
+}
+
+impl Drop for MenuScan {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn scan_views(
+    manager: SlotManager,
+    revisions: Revisions,
+    views: &Mutex<ViewCache>,
+    epoch: u64,
+    cancelled: impl Fn() -> bool,
+) -> ScanResult {
     let entries = manager
         .slot_entries()
         .map_err(|e| format!("saves: {e}"))?;
@@ -959,13 +1047,18 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
     // directories or cannot be opened for classification. Scan before taking
     // the cache lock so enumeration failure cannot yield an empty menu.
     let occupied = manager.occupied_names().map_err(|e| format!("saves: {e}"))?;
-    let mut cache = match store.views.lock() {
+    let mut cache = match views.lock() {
         Ok(cache) => cache,
         Err(poison) => poison.into_inner(),
     };
+    if cache.epoch != epoch {
+        cache.entries.clear();
+        cache.epoch = epoch;
+    }
     let mut out: Vec<SlotView> = Vec::with_capacity(entries.len() + revisions.len());
-    let mut listed: Vec<(String, SlotSource)> = Vec::with_capacity(entries.len());
+    let mut listed = std::collections::BTreeSet::new();
     for (resolved, path) in entries {
+        if cancelled() { return Err("slot scan cancelled".into()); }
         let pending = resolved.source == SlotSource::Own
             && revisions
                 .get(&resolved.key)
@@ -991,12 +1084,12 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
             view.pending = pending;
             cache.hits += 1;
             out.push(view);
-            listed.push(cache_key);
+            listed.insert(cache_key);
             continue;
         }
         // One read, one parse of the resolved source entry: metadata and
         // preview of the same version.
-        match manager.read_slot_source(&resolved.name, resolved.source) {
+        match manager.read_listed_slot(&resolved) {
             Ok((info, file)) => {
                 cache.reads += 1;
                 let recovery_tick = if !pending && file.is_none() && resolved.source == SlotSource::Own
@@ -1020,12 +1113,12 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
                     },
                 );
                 out.push(view);
-                listed.push(cache_key);
+                listed.insert(cache_key);
             }
             // The name remains occupied on a transient sharing/permission
             // error, even when the file has no readable metadata.
             Err(error) => {
-                listed.push(cache_key);
+                listed.insert(cache_key);
                 out.push(SlotView {
                     info: SlotInfo {
                         slot: resolved.name, path, size: key.len, metadata: None,
@@ -1043,10 +1136,7 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
             continue;
         }
         let key = ResolvedSlot::key_of(slot);
-        if listed
-            .iter()
-            .any(|(listed_key, source)| *source == SlotSource::Own && *listed_key == key)
-        {
+        if listed.contains(&(key.clone(), SlotSource::Own)) {
             continue;
         }
         out.push(SlotView {
@@ -1062,10 +1152,11 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
             pending: true,
             recovery_tick: None,
         });
-        listed.push((key, SlotSource::Own));
+        listed.insert((key, SlotSource::Own));
     }
     for slot in occupied {
-        if listed.iter().any(|(name, _)| name.eq_ignore_ascii_case(&slot)) {
+        let key = ResolvedSlot::key_of(&slot);
+        if listed.contains(&(key.clone(), SlotSource::Own)) || listed.contains(&(key, SlotSource::Legacy)) {
             continue;
         }
         out.push(SlotView {

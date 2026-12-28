@@ -623,7 +623,7 @@ impl Owner {
         }
         if let Some(plan) = clock {
             self.remainder = plan.remainder;
-            timeline.schedule(&plan);
+            timeline.owner_schedule(&plan);
         } else {
             timeline.held_view(self.remainder);
         }
@@ -752,7 +752,7 @@ impl WindowedState {
     }
     /// Discard unconsumed input from a retired UI context. Do not execute it
     /// as part of the normal owner shutdown drain.
-    pub(super) fn revoke_owner_input(&mut self) -> Result<(), String> {
+    pub(super) fn revoke_owner_input(&mut self, reason: &'static str) -> Result<(), String> {
         if let Some(owner) = self.owner.as_ref() {
             let cancelled = owner.commands.lock().unwrap_or_else(|e| e.into_inner()).revoke()
                 + owner.movement.as_ref().map_or(0, movement::Driver::revoke);
@@ -760,10 +760,10 @@ impl WindowedState {
                 log::debug!("input ownership changed, cancelled {cancelled} pending commands");
             }
         }
-        self.stop_owner()
+        self.stop_owner(reason)
     }
 
-    pub(super) fn stop_owner(&mut self) -> Result<(), String> {
+    pub(super) fn stop_owner(&mut self, reason: &'static str) -> Result<(), String> {
         let Some(mut owner) = self.owner.take() else {
             return Ok(());
         };
@@ -779,10 +779,16 @@ impl WindowedState {
         // Retaining the version here would keep a writer slot pinned.
         tail.latest = None;
         let pending = tail.clock;
+        println!(
+            "mt6 drain: reason={reason} epoch={} tick={} pending_dropped_steps={} pending_clipped_ms={:.3}",
+            world.rt.world_epoch(), world.rt.ticks(),
+            pending.map_or(0, |p| p.dropped_steps),
+            pending.map_or(0., |p| p.clipped_time * 1000.),
+        );
         self.owner_tail = Some((world.rt.world_epoch(), tail));
         self.frame_stats
             .timeline
-            .drain_owner(owner.frame.view.header().tick, pending);
+            .drain_owner(owner.frame.view.header().tick, pending, reason);
         if let (Some(c), Some(p)) = (owner.look.as_ref(), world.player.as_mut()) {
             p.controller.player.yaw = c.player.yaw;
             p.controller.player.pitch = c.player.pitch;

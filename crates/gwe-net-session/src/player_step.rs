@@ -217,6 +217,18 @@ pub fn lookahead_ticks(max_step_height: f32, max_rise: f32) -> usize {
     (ratio.max(1.0) as usize + 1).clamp(2, MAX_LOOKAHEAD_TICKS)
 }
 
+// Parallel tests share the process counter. Attribute synchronous requests
+// to the calling test without resetting or masking production telemetry.
+#[cfg(test)]
+thread_local! {
+    static LOCAL_REFUSALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn local_refusals() -> u64 {
+    LOCAL_REFUSALS.with(|n| n.get())
+}
+
 /// Profile requests refused because the sample/ray budget was exceeded
 /// (plan 71 M1 diagnostics counter).
 static BUDGET_REFUSALS: AtomicU64 = AtomicU64::new(0);
@@ -245,6 +257,8 @@ pub fn last_budget_refusal() -> Option<&'static str> {
 /// on the first refusal (plan 71 M1). The caller then keeps the normal
 /// capsule-controller move instead of planning through the unchecked span.
 fn record_budget_refusal(err: ProfileBudgetError) {
+    #[cfg(test)]
+    LOCAL_REFUSALS.with(|n| n.set(n.get() + 1));
     let count = BUDGET_REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
     let code = match err {
         ProfileBudgetError::InvalidRange => 1,
@@ -3524,7 +3538,7 @@ mod tests {
             plan_advance: 1.0e5,
             ..base
         };
-        let before = budget_refusals();
+        let before = local_refusals();
         let mut phys = RayCountingPhysics {
             rays: 0,
             max_rays: MAX_PROFILE_RAYS,
@@ -3534,11 +3548,11 @@ mod tests {
             "over-budget assist must be skipped"
         );
         assert_eq!(phys.rays, 0, "the budget must be checked before any ray");
-        assert!(budget_refusals() > before, "refusal counter must increase");
+        assert!(local_refusals() > before, "refusal counter must increase");
         assert!(last_budget_refusal().is_some(), "refusal reason must be kept");
 
         // The repeated (blocked-move) fallback obeys the same budget.
-        let before = budget_refusals();
+        let before = local_refusals();
         let huge_move = StepQuery {
             advance: 1.0e5,
             plan_advance: 1.0e5,
@@ -3549,7 +3563,7 @@ mod tests {
             "over-budget fallback must be skipped"
         );
         assert_eq!(phys.rays, 0, "the fallback budget must precede any ray");
-        assert!(budget_refusals() > before, "fallback refusal must be counted");
+        assert!(local_refusals() > before, "fallback refusal must be counted");
 
         // Non-finite queries are refused before the budget, without a ray.
         let nan = StepQuery {
@@ -3562,7 +3576,7 @@ mod tests {
         assert_eq!(phys.rays, 0);
 
         // A stock profile is not truncated: within the ray budget.
-        let before = budget_refusals();
+        let before = local_refusals();
         let mut phys = RayCountingPhysics {
             rays: 0,
             max_rays: MAX_PROFILE_RAYS,
@@ -3576,7 +3590,7 @@ mod tests {
             "stock profile rays {}",
             phys.rays
         );
-        assert_eq!(budget_refusals(), before);
+        assert_eq!(local_refusals(), before);
     }
 
     /// An extreme but valid profile (huge speed and acceleration) running in
@@ -3605,7 +3619,7 @@ mod tests {
             strafe: 1.0,
             ..Default::default()
         };
-        let before = budget_refusals();
+        let before = local_refusals();
         let mut peak_rays = 0usize;
         let mut placed = 0usize;
         for _ in 0..20 {
@@ -3639,13 +3653,13 @@ mod tests {
             );
         }
         assert!(
-            budget_refusals() > before,
+            local_refusals() > before,
             "the extreme profile must hit the profile budget"
         );
         assert!(ctrl.player.position.is_finite());
         println!(
             "extreme profile: {} budget refusal(s), peak profile rays/tick {peak_rays}, direct placements {placed}",
-            budget_refusals() - before
+            local_refusals() - before
         );
     }
 
@@ -3666,7 +3680,7 @@ mod tests {
             strafe: 1.0,
             ..Default::default()
         };
-        let before = budget_refusals();
+        let before = local_refusals();
         let rays = {
             let mut counting = CountingPhysics {
                 inner: RapierPlayerPhysics {
@@ -3681,7 +3695,7 @@ mod tests {
             counting.rays
         };
         assert_eq!(
-            budget_refusals(),
+            local_refusals(),
             before,
             "a reachable first-tick forecast must fit the profile budget"
         );

@@ -124,6 +124,20 @@ def read_trace(path, expected=None, min_intervals=1, require_restore=False, requ
             active = False
             pending_ticks = 0
         group = epochs[e]
+        owner_fields = ("owner_stop_reason", "owner_dropped_steps", "owner_clipped_ms")
+        if any(k in row for k in owner_fields):
+            require(all(k in row for k in owner_fields), f"partial owner accounting at {where}")
+            lost = int(row["owner_dropped_steps"])
+            clipped = float(row["owner_clipped_ms"])
+            require(lost >= 0 and math.isfinite(clipped) and clipped >= 0,
+                    f"invalid owner accounting at {where}")
+            # Include paused drains and warmup. The last join can occur outside the CSV.
+            totals = group.setdefault("owner_rows", dict(dropped_steps=0, clipped_ms=0., stops=[]))
+            totals["dropped_steps"] += lost
+            totals["clipped_ms"] += clipped
+            if row["owner_stop_reason"]:
+                totals["stops"].append(dict(attempt=index, tick=int(row["tick_end"]),
+                                            reason=row["owner_stop_reason"]))
         if "finished_ms" in row:
             require(row["profile"] == first["profile"] and row["profile"] in ("metrics", "all"),
                     f"mixed profile at {where}")

@@ -103,6 +103,9 @@ pub struct SaveMenuApp {
     /// Source of each row in `model.rows` (row 0, the synthetic new-save row,
     /// is always `SlotSource::Own`; plan 70 S2).
     row_sources: Vec<SlotSource>,
+    scan: crate::save_app::MenuScan,
+    scanning: bool,
+    first_scan: bool,
     /// Source of the row awaiting delete confirmation (`confirm_delete`
     /// carries only the slot name, so an own and a legacy row with the same
     /// name stay distinguishable; plan 70 S2).
@@ -145,6 +148,9 @@ impl SaveMenuApp {
             },
             new_slot: format!("{NEW_SLOT_PREFIX}1"),
             row_sources: Vec::new(),
+            scan: Default::default(),
+            scanning: false,
+            first_scan: false,
             pending_delete: None,
             tree: UiTree::new(theme),
             engine: LayoutEngine::new(),
@@ -223,6 +229,9 @@ impl SaveMenuApp {
     /// Opens the menu with the given slot list and a fresh slot list model.
     /// The selection starts on the first existing slot (or the new-slot row).
     pub fn open_with(&mut self, views: &[SlotView], status: impl Into<String>) {
+        self.scan.cancel();
+        self.scanning = false;
+        self.first_scan = false;
         self.open = true;
         self.model.confirm_delete = None;
         self.pending_delete = None;
@@ -239,6 +248,7 @@ impl SaveMenuApp {
         if self.open {
             self.stats.closes += 1;
         }
+        self.scan.cancel();
         self.open = false;
         self.model.confirm_delete = None;
         self.pending_delete = None;
@@ -252,6 +262,30 @@ impl SaveMenuApp {
         self.apply_views(views, false);
         self.stats.refreshes += 1;
         self.mark_dirty();
+    }
+
+    pub fn request_scan(&mut self, first: bool) {
+        self.first_scan |= first;
+        self.scanning = true;
+        self.scan.request();
+    }
+
+    pub fn poll_scan(&mut self, store: &crate::save_app::SaveStore) {
+        let Some(result) = self.scan.poll(store) else { return };
+        self.scanning = false;
+        match result {
+            Ok(views) => {
+                if self.first_scan {
+                    self.apply_views(&views, true);
+                    self.mark_dirty();
+                    self.set_status(format!("{} slot(s) in {}", views.len(), store.slot_manager().dir().display()));
+                    self.first_scan = false;
+                } else {
+                    self.refresh(&views);
+                }
+            }
+            Err(error) => self.set_status(format!("saves: {error}")),
+        }
     }
 
     /// Sets the status line under the list.
@@ -382,6 +416,7 @@ impl SaveMenuApp {
 
     /// Save action for the selected row (creates the new slot or overwrites).
     fn request_save(&mut self) -> Option<SaveMenuAction> {
+        if self.scanning || self.first_scan { return None; }
         let row = self.model.selected_row()?.clone();
         if self.model.confirm_delete.is_some() {
             return None;
@@ -400,6 +435,7 @@ impl SaveMenuApp {
     /// Load action for the selected row (only an existing valid slot). A
     /// legacy row carries its explicit source (plan 70 S2).
     fn request_load(&mut self) -> Option<SaveMenuAction> {
+        if self.scanning || self.first_scan { return None; }
         if self.model.confirm_delete.is_some() {
             return None;
         }
@@ -434,6 +470,7 @@ impl SaveMenuApp {
     /// 70 S2 — an inherited legacy save is removed only through the explicit
     /// source of the selected row).
     fn request_delete(&mut self) -> Option<SaveMenuAction> {
+        if self.scanning || self.first_scan { return None; }
         if let Some(slot) = self.model.confirm_delete.clone() {
             self.model.confirm_delete = None;
             let source = self
@@ -804,17 +841,15 @@ impl SaveMenuApp {
 /// Windows file names ignore case, so an existing or pending `Save1` occupies
 /// `save1` too, and offering it would overwrite the same file.
 pub fn next_slot_name(views: &[SlotView]) -> String {
-    let mut n = 1usize;
-    loop {
+    let occupied: std::collections::HashSet<_> = views.iter()
+        .map(|view| view.info.slot.to_ascii_lowercase()).collect();
+    for n in 1..=views.len() + 1 {
         let candidate = format!("{NEW_SLOT_PREFIX}{n}");
-        if !views
-            .iter()
-            .any(|view| view.info.slot.eq_ignore_ascii_case(&candidate))
-        {
+        if !occupied.contains(&candidate) {
             return candidate;
         }
-        n += 1;
     }
+    unreachable!("more candidates than occupied names")
 }
 
 

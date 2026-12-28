@@ -85,6 +85,7 @@ pub(crate) mod identity;
 mod io;
 mod load;
 mod meta;
+pub(crate) use meta::MenuScan;
 mod preview;
 mod sections;
 #[cfg(test)]

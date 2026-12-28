@@ -35,7 +35,7 @@ use gwe_save::SaveKind;
 use gwe_ui::{UiEvent, UiKey};
 
 use crate::save_app::{
-    self, list_save_views, SaveInputs, SaveStore, QUICK_SLOT,
+    self, SaveInputs, SaveStore, QUICK_SLOT,
 };
 
 use crate::save_menu_app::SaveMenuAction;
@@ -90,23 +90,11 @@ fn save_inputs<'a>(st: &'a WindowedState, cvars: &'a SharedCVars) -> SaveInputs<
 }
 
 /// Refreshes the attached save menu slot list and status line.
-fn refresh_menu(st: &mut WindowedState, store: &SaveStore, status: Option<String>) {
-    let views = list_save_views(store);
-    if let Some(ui) = st.ui_lua.as_mut() {
-        match views {
-            Ok(views) => {
-                ui.refresh_save_menu(&views);
-                if let Some(status) = status {
-                    if let Some(menu) = ui.save_menu_mut() {
-                        menu.set_status(status);
-                    }
-                }
-            }
-            Err(e) => {
-                if let Some(menu) = ui.save_menu_mut() {
-                    menu.set_status(format!("saves: {e}"));
-                }
-            }
+fn refresh_menu(st: &mut WindowedState, status: Option<String>) {
+    if let Some(menu) = st.ui_lua.as_mut().and_then(|ui| ui.save_menu_mut()) {
+        menu.request_scan(false);
+        if let Some(status) = status {
+            menu.set_status(status);
         }
     }
 }
@@ -407,6 +395,9 @@ fn submit_mandatory_save(
 /// `Saving slot '...'...` to `Saved slot '...' (N B)` or
 /// `Save failed: <error>`. Called every frame from [`poll_autosave`].
 pub(crate) fn poll_save_events(st: &mut WindowedState, store: &mut SaveStore) {
+    if let Some(menu) = st.ui_lua.as_mut().and_then(|ui| ui.save_menu_mut()) {
+        menu.poll_scan(store);
+    }
     let events = store.take_save_events();
     let deletes = store.take_delete_results();
     if events.is_empty() && deletes.is_empty() {
@@ -437,7 +428,7 @@ pub(crate) fn poll_save_events(st: &mut WindowedState, store: &mut SaveStore) {
     }
     if menu_open {
         // A finished write changes the slot list (new slot / new metadata).
-        refresh_menu(st, store, last_status);
+        refresh_menu(st, last_status);
     }
 }
 
@@ -494,7 +485,7 @@ pub(crate) fn apply_menu_action(
         }
         SaveMenuAction::Refresh => "refreshed".to_owned(),
     };
-    refresh_menu(st, store, Some(status));
+    refresh_menu(st, Some(status));
 }
 
 /// Loading does not modify the files. Keep the selected row and avoid a
@@ -632,14 +623,14 @@ pub(crate) fn quick_save(
         Ok(job) => {
             let status = format!("Saving slot '{}'...", job.slot);
             if menu_is_open(st) {
-                refresh_menu(st, store, Some(status));
+                refresh_menu(st, Some(status));
             }
             Ok(job.id)
         }
         Err(error) => {
             let status = format!("Save failed: {error}");
             if menu_is_open(st) {
-                refresh_menu(st, store, Some(status));
+                refresh_menu(st, Some(status));
             } else {
                 // The error line was already printed by `submit_mandatory_save`;
                 // keep the console status visible even without the save menu.

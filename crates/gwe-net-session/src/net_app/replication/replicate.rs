@@ -823,7 +823,14 @@ impl HostReplication {
                 if divisor > 1 {
                     let stagger = client.stagger && kind == KIND_NPC;
                     let phase = if stagger { u64::from(id) % divisor } else { 0 };
-                    if seq % divisor != phase || (stagger && seq.saturating_sub(last_sent) < divisor) {
+                    // After two extra promotion windows, allow an off-phase retry
+                    // if a critical record took its slot. Still enforce the minimum
+                    // interval between sends, including retries before an ACK.
+                    let overdue = stagger && rank == DeliveryRank::Waiting
+                        && seq.saturating_sub(rotation) >= promotion.saturating_mul(2);
+                    if (!overdue && seq % divisor != phase)
+                        || (stagger && seq.saturating_sub(last_sent) < divisor)
+                    {
                         stats.rate_skipped += 1;
                         client.traffic.rate_skipped += 1;
                         continue;

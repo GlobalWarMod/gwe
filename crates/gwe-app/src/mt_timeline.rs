@@ -35,6 +35,9 @@ struct Links {
     owner: &'static str,
     player_pose: Option<(u64, f64)>,
     drain_start: Option<u64>,
+    stop_reason: &'static str,
+    owner_dropped: u64,
+    owner_clipped_ms: f64,
     clock: Option<ClockSample>,
     publication: Option<(u64, u64, f64)>,
     submit: Option<(u64, f64)>,
@@ -67,6 +70,8 @@ pub(crate) struct Timeline {
     pending: Option<(u64, f64)>,
     latched: Option<(u64, f64)>,
     links: Links,
+    owner_dropped: u64,
+    owner_clipped_ms: f64,
     dropped: usize,
     coalesced: usize,
     rows: VecDeque<Row>,
@@ -180,11 +185,23 @@ impl Timeline {
         }
     }
 
-    pub fn drain_owner(&mut self, tick: u64, pending: Option<gwe_core::fixed_clock::FrameSchedule>) {
+    pub fn owner_schedule(&mut self, plan: &gwe_core::fixed_clock::FrameSchedule) {
+        if self.output.is_some() {
+            self.links.owner_dropped += u64::from(plan.dropped_steps);
+            self.links.owner_clipped_ms += plan.clipped_time * 1000.;
+            self.owner_dropped += u64::from(plan.dropped_steps);
+            self.owner_clipped_ms += plan.clipped_time * 1000.;
+            self.schedule(plan);
+        }
+    }
+
+    pub fn drain_owner(&mut self, tick: u64, pending: Option<gwe_core::fixed_clock::FrameSchedule>,
+        reason: &'static str) {
+        self.links.stop_reason = reason;
         self.links.owner = "drain";
         self.links.drain_start = Some(tick);
         if let Some(plan) = pending {
-            self.schedule(&plan);
+            self.owner_schedule(&plan);
         }
     }
 
@@ -308,6 +325,14 @@ impl Timeline {
         let Some(path) = &self.output else {
             return Ok(());
         };
+        // Exit and world replacement can drain without completing another attempt.
+        let recorded: u64 = self.rows.iter().map(|r| r.links.owner_dropped).sum();
+        let clipped: f64 = self.rows.iter().map(|r| r.links.owner_clipped_ms).sum();
+        println!(
+            "MT0 owner: dropped_steps={} clipped_ms={:.3} outside_rows_steps={} outside_rows_clipped_ms={:.3}",
+            self.owner_dropped, self.owner_clipped_ms, self.owner_dropped.saturating_sub(recorded),
+            (self.owner_clipped_ms - clipped).max(0.),
+        );
         if self.changed_profile || self.dropped != 0 {
             return Err(io::Error::other("MT trace changed profile or lost attempts"));
         }
@@ -333,7 +358,7 @@ impl Timeline {
         let world = world.replace('"', "\"\"");
         writeln!(
             out,
-            "run,world,epoch,attempt,warmup,paused,skip,started_ms,tick_start,tick_end,seq,published_tick,published_ms,submit_frame,submit_ms,gpu_source_frame,present_return_ms,interval_ms,cpu_ms,limiter_ms,jump_id,arrived_ms,player_tick,applied_by_ms,applied_attempt,statistics_ms,accepted_ms,clipped_ms,dropped_steps,dropped_step_ms,remainder_ms,owner,player_step,player_pose_ms,profile,finished_ms,pre_acquire_ms,autosave_ms,acquire_ms,encode_chain_ms,queue_submit_ms,present_call_ms,gpu_ms"
+            "run,world,epoch,attempt,warmup,paused,skip,started_ms,tick_start,tick_end,seq,published_tick,published_ms,submit_frame,submit_ms,gpu_source_frame,present_return_ms,interval_ms,cpu_ms,limiter_ms,jump_id,arrived_ms,player_tick,applied_by_ms,applied_attempt,statistics_ms,accepted_ms,clipped_ms,dropped_steps,dropped_step_ms,remainder_ms,owner,player_step,player_pose_ms,profile,finished_ms,pre_acquire_ms,autosave_ms,acquire_ms,encode_chain_ms,queue_submit_ms,present_call_ms,gpu_ms,owner_stop_reason,owner_dropped_steps,owner_clipped_ms"
         )?;
         for row in &self.rows {
             let r = &row.record;
@@ -379,10 +404,11 @@ impl Timeline {
                 opt(row.links.player_pose.map(|v| v.1))
             )?;
             let f = row.links.phases;
-            writeln!(out, ",{},{},{},{},{},{},{},{},{}",
+            writeln!(out, ",{},{},{},{},{},{},{},{},{},{},{},{}",
                 self.profile.map_or("", |v| v.as_str()), row.links.finished_ms,
                 f.pre_acquire_ms, f.autosave_ms, f.acquire_ms, f.encode_ms, f.submit_ms,
-                f.present_ms, opt(row.links.gpu_ms))?;
+                f.present_ms, opt(row.links.gpu_ms), row.links.stop_reason,
+                row.links.owner_dropped, row.links.owner_clipped_ms)?;
         }
         Ok(())
     }
@@ -442,6 +468,27 @@ mod tests {
         assert!((rows[1][29].parse::<f64>().unwrap() - 11. * 1000. / 60.).abs() < 1e-6);
         assert_eq!(&rows[2][26..30], &["0", "0", "0", "0"]);
         assert_eq!(&rows[3][26..31], &["", "", "", "", ""]);
+    }
+
+    #[test]
+    fn owner_losses_survive_drain_and_exclude_local_steps() {
+        use gwe_core::fixed_clock::{FixedClock, PausePolicy};
+        let mut t = trace();
+        let hitch = FixedClock::new(60, 4).schedule(0.5, PausePolicy::Run);
+        t.drain_owner(0, Some(hitch), "autosave");
+        t.schedule(&hitch);
+        t.complete(&record(1, None));
+        let links = t.rows[0].links;
+        assert_eq!(links.stop_reason, "autosave");
+        assert_eq!(links.clock.unwrap().dropped_steps, 22);
+        assert_eq!(links.owner_dropped, 11);
+        assert_eq!(links.owner_clipped_ms, 250.);
+        t.drain_owner(4, Some(hitch), "exit");
+        t.reset_world(2);
+        assert_eq!(t.owner_dropped, 22);
+        assert_eq!(t.owner_clipped_ms, 500.);
+        assert_eq!(t.rows.len(), 1);
+        assert_eq!(t.links.stop_reason, "");
     }
 
     #[test]

@@ -636,3 +636,72 @@ fn generation_recovery_requires_confirmation_of_both_exact_files() {
     drop(store);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn await_scan(scan: &mut MenuScan, store: &SaveStore) -> Vec<SlotView> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(result) = scan.poll(store) {
+            return result.unwrap();
+        }
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn menu_scan_discards_superseded_and_invalidated_results() {
+    let root = fake_level_root("menu-revision");
+    let store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    let manager = store.slot_manager();
+    std::fs::create_dir_all(manager.dir()).unwrap();
+    let mut scan = MenuScan::default();
+    scan.request();
+    assert!(scan.poll(&store).is_none());
+    scan.cancel();
+    assert!(scan.poll(&store).is_none());
+    scan.request();
+    assert!(scan.poll(&store).is_none());
+    std::fs::write(manager.path_for("added").unwrap(), b"broken").unwrap();
+    store.invalidate_view("added");
+    let views = await_scan(&mut scan, &store);
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].info.slot, "added");
+    assert!(!views[0].info.is_valid());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "manual slot menu latency measurement"]
+fn measure_large_slot_menu() {
+    use crate::save_menu_app::SaveMenuApp;
+    use std::time::Instant;
+    let root = fake_level_root("menu-1024");
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    let cvars = cvars_app::new_registry();
+    set_weather(&cvars, "weather_a", "4");
+    save_to_slot(&mut store, "save1", &inputs(&cvars)).unwrap();
+    let manager = store.slot_manager();
+    let bytes = std::fs::read(manager.path_for("save1").unwrap()).unwrap();
+    for n in 2..=1024 {
+        std::fs::write(manager.path_for(&format!("save{n}")).unwrap(), &bytes).unwrap();
+    }
+    let mut menu = SaveMenuApp::new();
+    let mut scan = MenuScan::default();
+    for pass in 1..=2 {
+        let start = Instant::now();
+        menu.open_with(&[], "reading");
+        scan.request();
+        assert!(scan.poll(&store).is_none());
+        let submit = start.elapsed();
+        let views = await_scan(&mut scan, &store);
+        let ready = start.elapsed();
+        assert_eq!(views.len(), 1024);
+        assert!(views.iter().all(|v| v.info.is_valid()));
+        let apply = Instant::now();
+        menu.refresh(&views);
+        println!("slots=1024 pass={pass} bytes_per_slot={} open_submit={submit:?} ready={ready:?} apply={:?}", bytes.len(), apply.elapsed());
+        assert_eq!(menu.model().rows[0].slot, "save1025");
+        menu.close();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

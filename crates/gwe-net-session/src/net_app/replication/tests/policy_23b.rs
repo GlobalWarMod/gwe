@@ -243,6 +243,40 @@ fn crowded_near_pose_gets_one_publication_of_lead_over_motion_flags() {
 }
 
 #[test]
+fn crowded_idle_pose_retries_after_a_critical_update_takes_its_slot() {
+    let config = ReplicationConfig::default()
+        .with_interest(1000.0, 0.0)
+        .with_rate_divisors(2, 4)
+        .with_send_budget_kbps(25.0 * 20.0 / 1024.0);
+    let mut host = HostReplication::new(config);
+    host.client_joined(peer1());
+    let mut objects: Vec<_> = (1..=64).map(|key| object(key, 800.0, 100.0)).collect();
+    objects[0].state = idle(objects[0].state, 800.0);
+    objects[1] = object(2, 10.0, 100.0);
+    host.replicate(Tick::new(1), &objects);
+    assert!(host.ack_client(peer1(), Tick::new(1)));
+    let far = host.object_id_of_key(1).unwrap();
+    let near = host.object_id_of_key(2).unwrap();
+    assert_eq!(far % 4, 0);
+    objects[0].state.position[0] += 1.0;
+    for step in 2..=21 {
+        objects[1].state.position[0] += 0.5;
+        if (4..=17).contains(&step) {
+            objects[1].state.hp -= 1.0;
+        }
+        let tick = Tick::new(step);
+        let sent = host.replicate(tick, &objects);
+        assert!(sent[0].message.encode_envelope().len() <= config.snapshot_budget_bytes());
+        let NetMessage::Delta(delta) = &sent[0].message else { panic!("expected delta") };
+        assert_eq!(delta.objects.len(), 1);
+        assert_eq!(delta.objects[0].object_id, if step == 18 { far } else { near });
+        if step != 18 {
+            assert!(host.ack_client(peer1(), tick));
+        }
+    }
+}
+
+#[test]
 fn sparse_pose_gets_its_last_slot_before_the_promotion_deadline() {
     // At 20 Hz the deadline is six publications. A change at step 5
     // can go at step 8, but waiting until step 12 would miss it.

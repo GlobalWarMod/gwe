@@ -268,18 +268,8 @@ impl AppConsoleHost<'_> {
                 let Some(store) = save_store.as_deref() else {
                     return Err("savemenu: no save store configured for this session".to_owned());
                 };
-                let (views, note) = match save_app::list_save_views(store) {
-                    Ok(views) => {
-                        let note = format!(
-                            "{} slot(s) in {}",
-                            views.len(),
-                            store.slot_manager().dir().display()
-                        );
-                        (views, note)
-                    }
-                    Err(e) => (Vec::new(), format!("saves: {e}")),
-                };
-                ui.open_save_menu(&views, note.clone());
+                let note = format!("reading slots in {}", store.slot_manager().dir().display());
+                ui.open_save_menu(&[], note.clone()).request_scan(true);
                 Ok(format!("save menu: open ({note})"))
             }
             other => Err(format!(

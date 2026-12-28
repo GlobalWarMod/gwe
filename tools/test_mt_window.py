@@ -20,6 +20,18 @@ class TraceTest(unittest.TestCase):
                                   present_return_ms=i * 10, interval_ms=10 if i > 2 else "",
                                   jump_id="", arrived_ms="", applied_by_ms=""))
 
+    def test_owner_rows_include_warmup_and_record_stops(self):
+        for row in self.rows:
+            row.update(owner_dropped_steps=0, owner_clipped_ms=0, owner_stop_reason="")
+        self.rows[0].update(owner_dropped_steps=3, owner_clipped_ms=1.5)
+        self.rows[2].update(owner_dropped_steps=1, owner_stop_reason="focus")
+        self.assertEqual(self.read()["epochs"][1]["owner_rows"],
+                         dict(dropped_steps=4, clipped_ms=1.5,
+                              stops=[dict(attempt=3, tick=3, reason="focus")]))
+        self.rows[-1]["owner_clipped_ms"] = "nan"
+        with self.assertRaisesRegex(ValueError, "invalid owner"):
+            self.read()
+
     def test_attempt_clock_covers_skips_and_rejects_mixed_profile(self):
         for i, row in enumerate(self.rows, 1):
             row.update(profile="metrics", started_ms=i*10-6, finished_ms=i*10+1, cpu_ms=2,

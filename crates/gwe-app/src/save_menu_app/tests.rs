@@ -592,3 +592,20 @@ fn focus_loss_breaks_a_pending_save_menu_click() {
     assert_eq!(panel.tree.focused(), None);
     assert_eq!(panel.click_point(x,y), Some(SaveMenuAction::Load("quick".into())));
 }
+
+#[test]
+fn pending_slot_scan_blocks_file_actions_but_allows_close() {
+    let mut menu = SaveMenuApp::from_theme(test_theme());
+    menu.open_with(&[], "reading");
+    menu.request_scan(true);
+    assert!(menu.activate_selected().is_none());
+    menu.close();
+    menu.open_with(&[view("save1", true)], "ready");
+    assert_eq!(menu.request_load(), Some(SaveMenuAction::Load("save1".into())));
+    menu.request_scan(false);
+    assert!(menu.request_save().is_none());
+    assert!(menu.request_load().is_none());
+    assert!(menu.request_delete().is_none());
+    menu.request_close();
+    assert!(!menu.is_open());
+}

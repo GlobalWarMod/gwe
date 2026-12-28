@@ -79,7 +79,20 @@ impl WindowedState {
         self.input.captured = desired && win.is_cursor_captured();
         if changed || old != self.input.captured {
             if !self.input.captured {
-                self.revoke_owner_input()?;
+                let reason = if !self.input.focused {
+                    "focus"
+                } else if self.surface.is_none() {
+                    "surface"
+                } else if self.console.visible() {
+                    "console"
+                } else if save_ui::menu_is_open(self) {
+                    "menu"
+                } else if blocked {
+                    "overlay"
+                } else {
+                    "capture"
+                };
+                self.revoke_owner_input(reason)?;
             }
             self.cancel_local_input();
             self.router = ui_router::WindowInputRouter::new();

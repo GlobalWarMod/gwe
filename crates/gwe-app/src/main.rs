@@ -4801,7 +4801,7 @@ impl WindowedState {
         self.input.clear();
         self.input.captured = false;
         self.router = ui_router::WindowInputRouter::new();
-        self.revoke_owner_input()?;
+        self.revoke_owner_input("surface")?;
         self.cancel_local_input();
         self.owner_tail = None;
         self.sim_shots = self.sim_shots.take().map(|_| Default::default());
@@ -5221,7 +5221,7 @@ fn run_windowed(
                 // a close / Escape / normal exit before it is a cancelled start.
                 let mut requested = requested;
                 if let Some(st) = state.as_deref_mut() {
-                    if let Err(e) = st.stop_owner() {
+                    if let Err(e) = st.stop_owner("exit") {
                         log::error!("{e}");
                         record_first_error(&error, e);
                         requested = ExitReason::Fatal;
@@ -6474,10 +6474,17 @@ fn run_windowed(
                         autosave_timer.set_interval(st.runtime.autosave_secs);
                         autosave_timer.due_at(st.visible_tick())
                     } else { false };
-                    let barrier = due || paused || menu_open || st.console.visible() || !quick.is_empty()
-                        || (playing && !controls_blocked && st.input.just_pressed(ActionId::Interact));
-                    let dt_raw = if barrier && st.owner.is_some() {
-                        if let Err(e) = st.stop_owner() {
+                    let reason = if due { Some("autosave") }
+                        else if menu_open { Some("menu") }
+                        else if st.console.visible() { Some("console") }
+                        else if paused { Some("pause") }
+                        else if !quick.is_empty() { Some("quick_action") }
+                        else if playing && !controls_blocked && st.input.just_pressed(ActionId::Interact) {
+                            Some("interact")
+                        } else { None };
+                    let barrier = reason.is_some();
+                    let dt_raw = if let Some(reason) = reason.filter(|_| st.owner.is_some()) {
+                        if let Err(e) = st.stop_owner(reason) {
                             record_first_error(&error, e);
                             return finish(&mut state, wref, ExitReason::Fatal);
                         }
@@ -8461,18 +8468,8 @@ fn main() {
         } else {
             let mut opened = false;
             if let Some(ui) = ui_lua.as_mut() {
-                let (views, note) = match save_app::list_save_views(&save_store) {
-                    Ok(views) => {
-                        let note = format!(
-                            "{} slot(s) in {}",
-                            views.len(),
-                            save_store.slot_manager().dir().display()
-                        );
-                        (views, note)
-                    }
-                    Err(e) => (Vec::new(), format!("saves: {e}")),
-                };
-                ui.open_save_menu(&views, note.clone());
+                let note = format!("reading slots in {}", save_store.slot_manager().dir().display());
+                ui.open_save_menu(&[], note.clone()).request_scan(true);
                 let line = format!("save-menu: open ({note})");
                 println!("{line}");
                 log::info!("{line}");

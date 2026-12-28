@@ -1692,6 +1692,15 @@ impl SlotManager {
         self.read_slot_resolved(slot, &resolved)
     }
 
+    /// Reads an identity returned by slot_entries without resolving its spelling again.
+    pub fn read_listed_slot(
+        &self,
+        resolved: &ResolvedSlot,
+    ) -> Result<(SlotInfo, Option<SaveFile>), SlotError> {
+        validate_slot_name(&resolved.name)?;
+        self.read_slot_resolved(&resolved.name, resolved)
+    }
+
     fn read_slot_resolved(
         &self,
         slot: &str,
