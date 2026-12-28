@@ -1477,7 +1477,9 @@ impl CrowdStep {
         // leaves. Keep the original policy and hence the ray tie order.
         // On this path the tree contains every collider, with no removals.
         let minimum = colliders.len().div_ceil(16);
-        if modified.len() < minimum + 4096 || rayon::current_num_threads() == 1 {
+        // Filter when at least one full Rapier precompute batch can
+        // be saved, including medium-sized crowds with few escapes.
+        if modified.len() < minimum + 1024 || rayon::current_num_threads() == 1 {
             return;
         }
 
@@ -1485,7 +1487,7 @@ impl CrowdStep {
         // Rigid character capsules have no soft CCD or soft motion margin.
         let prediction = params.prediction_distance() * 0.5;
         const WORD: usize = u64::BITS as usize;
-        const BLOCK: usize = 512;
+        const BLOCK: usize = 256;
         masks.resize(modified.len().div_ceil(WORD), 0);
         let valid = modified
             .par_chunks(BLOCK)
