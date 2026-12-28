@@ -268,6 +268,18 @@ impl Request {
     }
 }
 
+pub(super) fn rail_target(socket: Vec3, forward: Vec3) -> Vec3 {
+    socket + forward.normalize_or_zero() * 25.0
+}
+
+#[test]
+fn rail_projection_keeps_socket_offset_without_magnifying_it() {
+    let socket = Vec3::new(0.15, -0.08, -0.7);
+    let point = rail_target(socket, -Vec3::Z * 10.0);
+    assert_eq!(point, Vec3::new(0.15, -0.08, -25.7));
+    assert!(point.normalize().dot(-Vec3::Z) > 0.9999);
+}
+
 /// Solves one laser frame: ray from `camera_pos` through `dot_world`, physics
 /// cast in `world`, and the [`LaserDot`] for the hit. Pure function (no
 /// renderer calls) so the projection/bias behaviour is unit-testable.

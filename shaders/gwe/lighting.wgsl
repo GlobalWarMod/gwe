@@ -219,7 +219,8 @@ fn local_bounce(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>,
         let delta = other - pos;
         let dist = length(delta);
         let facing = dot(n, delta) - 0.01;
-        let source_n = textureLoad(g1_tex, q, 0).xyz;
+        let emitter = textureLoad(g1_tex, q, 0);
+        let source_n = emitter.xyz;
         if (facing <= 0.0 || dist >= 0.8 || dot(source_n, source_n) >= 2.0) {
             continue;
         }
@@ -231,7 +232,19 @@ fn local_bounce(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>,
         let weight = facing * emitting / (dist * dist) * (1.0 - smoothstep(0.3, 0.8, dist));
         // G2 already includes the baked and ambient terms. Never sample
         // the lit frame or add another ambient term to the emitter.
-        let diffuse = source.rgb * textureLoad(g2_tex, q, 0).rgb;
+        var diffuse = source.rgb * textureLoad(g2_tex, q, 0).rgb;
+        // Only trace a sun shadow at accepted emitters with headroom.
+        // G1.w is the level's baked sun mask, including sheltered interiors.
+        if (env.sun_dir.w > 0.0 && emitter.w > 0.0 && any(diffuse < 2.0 * env.ambient.rgb)) {
+            let l = safe_normalize(env.sun_dir.xyz);
+            let incidence = min(dot(normal, l), dot(source_n, l));
+            if (incidence > 0.0) {
+                let visibility = shadow_visibility(other, normal, 1.0 / wp.w)
+                    * cloud_shadow_factor(other, l);
+                diffuse += source.rgb * env.sun_color.rgb
+                    * (incidence * visibility * emitter.w * env.sun_dir.w);
+            }
+        }
         sum += min(diffuse, 2.0 * env.ambient.rgb) * weight;
     }
     return min(sum * (1.5 / 8.0), env.ambient.rgb * 0.33) * (1.0 - smoothstep(10.0, 16.0, depth));

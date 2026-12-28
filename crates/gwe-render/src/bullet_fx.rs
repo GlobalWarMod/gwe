@@ -1066,6 +1066,15 @@ fn smoke_center(f: &MuzzleFlash, wind: [f32; 3]) -> [f32; 3] {
     add(center, scale3(wind, 0.5 * SMOKE_LIFE * t * t))
 }
 
+/// Diffuse illumination of powder smoke, normalized to the default environment.
+pub(crate) fn smoke_light(env: &crate::environment::Environment) -> f32 {
+    let light = env.pack();
+    let luminance = |i: usize| {
+        0.2126 * light[i] + 0.7152 * light[i + 1] + 0.0722 * light[i + 2]
+    };
+    ((luminance(8) + 0.5 * light[3] * luminance(4)) / 0.65).clamp(0.0, 2.0)
+}
+
 fn push_smoke(out: &mut Vec<f32>, f: &MuzzleFlash, eye: [f32; 3], wind: [f32; 3]) -> bool {
     let t = (f.age - f.life) / SMOKE_LIFE;
     let center = smoke_center(f, wind);
@@ -1084,7 +1093,8 @@ fn push_smoke(out: &mut Vec<f32>, f: &MuzzleFlash, eye: [f32; 3], wind: [f32; 3]
         center,
         billboard_axes(center, eye, seed_roll(f.seed) + t * 0.35),
         width * 0.5,
-        [0.16, 0.17, 0.18, opacity],
+        // Smoke uses color.r for the world radius of the depth interval.
+        [width * 0.5, 0.0, 0.0, opacity],
         [KIND_SMOKE, t],
     );
     true
@@ -1511,6 +1521,18 @@ mod tests {
     }
 
     #[test]
+    fn smoke_responds_to_ambient_and_direct_light() {
+        let mut env = crate::environment::Environment::default();
+        assert!((smoke_light(&env) - 1.0).abs() < 1e-5);
+        env.sun_intensity = 0.0;
+        assert!((0.4..0.5).contains(&smoke_light(&env)));
+        env.ambient = [0.0; 3];
+        assert_eq!(smoke_light(&env), 0.0);
+        env.sun_intensity = 100.0;
+        assert_eq!(smoke_light(&env), 2.0);
+    }
+
+    #[test]
     fn smoke_wind_tracks_weather_and_limits_storm_drift() {
         for (speed, heading) in [(0.0, 0.0), (-1.0, 90.0), (f32::NAN, 0.0), (1.0, f32::INFINITY)] {
             assert_eq!(smoke_wind(speed, heading), [0.0; 3]);
@@ -1560,6 +1582,7 @@ mod tests {
         assert!(!pool.is_empty());
         assert_eq!(pool.build_vertices(&mut out, eye), 1);
         let (start, width, alpha) = sample(&out);
+        assert!((out[5] * 2.0 - width).abs() < 1e-5);
         let paused = out.clone();
         assert_eq!(pool.build_vertices(&mut out, start), 0, "eye in smoke");
         assert_eq!(pool.build_vertices(&mut out, eye), 1);
