@@ -8217,6 +8217,8 @@ impl Renderer {
             }
             data[64..68].copy_from_slice(&view.camera.near.to_le_bytes());
             data[68..72].copy_from_slice(&view.camera.far.to_le_bytes());
+            let smoke_light = crate::bullet_fx::smoke_light(&self.environment);
+            data[72..76].copy_from_slice(&smoke_light.to_le_bytes());
             self.device
                 .write_buffer(&self.bullet_fx_gpu.uniforms[vi], 0, &data);
         }
@@ -12336,6 +12338,32 @@ pub(crate) mod tests {
             assert!(render_bytes(&mut r, &device, 2) == baseline);
         }
 
+        // A dark lightmap with a sun aperture should reflect red sunlight
+        // onto the shaded receiver. Closing the aperture must remove that gain.
+        textures.push(solid_texture([0, 0, 0, 0]));
+        textures.push(solid_texture([0, 255, 0, 0]));
+        batches[0].lightmap = 3;
+        batches[0].hemi = 3;
+        r.set_environment(Environment {
+            sun_dir: [-1.0, 0.0, 0.0],
+            ..Environment::default()
+        });
+        r.set_local_bounce(true);
+        r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
+        let sheltered = render_bytes(&mut r, &device, 2);
+        batches[0].hemi = 4;
+        r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
+        let sunny = render_bytes(&mut r, &device, 2);
+        assert!(sheltered.chunks_exact(4).zip(sunny.chunks_exact(4))
+            .enumerate().any(|(i, (a, b))| i % 128 < 64 && b[0] > a[0]));
+        r.set_local_bounce(false);
+        r.set_environment(Environment {
+            sun_intensity: 0.0,
+            ..Environment::default()
+        });
+        batches[0].lightmap = 2;
+        batches[0].hemi = 2;
+
         let check_no_bounce = |r: &mut Renderer, reason: &str| {
             let baseline = render_bytes(r, &device, 2);
             r.set_local_bounce(true);
@@ -16168,6 +16196,34 @@ pub(crate) mod tests {
         r.advance_bullet_fx(0.2);
         assert_eq!(r.bullet_fx_counts(), (0, 0, 0));
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
+    }
+
+    #[test]
+    fn bullet_fx_glass_survives_without_receiver_depth_but_not_behind_wall() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        r.views_mut()[0].camera = crate::Camera::look_at(
+            Vec3::new(4.0, 1.2, 0.0),
+            Vec3::new(0.0, 1.2, 0.0),
+            55.0,
+        );
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            let base = render_scene_bytes(&mut r, &device, 2);
+            for x in [-3.0, 3.0] {
+                let mut hit = ImpactFx::new([x, 1.2, 0.0], [1.0, 0.0, 0.0], [0.0; 3]);
+                hit.mark = Some(crate::bullet_fx::MarkMaterial::Glass);
+                assert!(r.push_bullet_impact(hit));
+                for _ in 0..60 {
+                    r.advance_bullet_fx(0.05);
+                }
+                let marked = render_scene_bytes(&mut r, &device, 2);
+                assert_eq!(marked != base, x > 0.0, "glass x={x}, deferred={deferred}");
+                r.clear_bullet_fx();
+            }
+        }
     }
 
     #[test]

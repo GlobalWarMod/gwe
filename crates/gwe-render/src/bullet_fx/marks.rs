@@ -22,6 +22,7 @@ pub(super) struct Mark {
     pos: [f32; 3],
     normal: [f32; 3],
     axes: ([f32; 3], [f32; 3]),
+    glass: bool,
     radius: f32,
     tint: [f32; 3],
     rim: f32,
@@ -49,6 +50,7 @@ impl BulletFx {
                 pos: hit.pos,
                 normal: hit.normal,
                 axes,
+                glass: material == Glass,
                 radius,
                 tint,
                 rim,
@@ -70,13 +72,15 @@ impl BulletFx {
         let start = out.len();
         for m in &self.marks {
             let delta = Vec3::from_array(eye) - Vec3::from_array(m.pos);
-            if delta.dot(Vec3::from_array(m.normal)) <= 0.0 || delta.length_squared() > 40.0 * 40.0
+            if (!m.glass && delta.dot(Vec3::from_array(m.normal)) <= 0.0)
+                || delta.length_squared() > 40.0 * 40.0
             {
                 continue;
             }
             let [r, g, b] = m.tint;
             let fade = ((LIFE - m.age) / 5.0).clamp(0.0, 1.0);
-            push_billboard(out, m.pos, m.axes, m.radius, [r, g, b, fade], [5.0, m.rim]);
+            let kind = if m.glass { 6.0 } else { 5.0 };
+            push_billboard(out, m.pos, m.axes, m.radius, [r, g, b, fade], [kind, m.rim]);
         }
         let added = out.len() - start;
         if added != 0 && clouds != 0 {
@@ -118,6 +122,24 @@ mod tests {
         }
         fx.advance(LIFE);
         assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn glass_uses_two_sided_contact_plane_and_keeps_distance_limit() {
+        let mut fx = BulletFx::new();
+        assert!(fx.push_impact(ImpactFx {
+            mark: Some(MarkMaterial::Glass),
+            ..hit()
+        }));
+        fx.advance(1.0);
+        let mut verts = Vec::new();
+        for z in [-2.0, 2.0] {
+            assert_eq!(fx.insert_marks(&mut verts, [0.0, 0.0, z], 0), 1);
+        }
+        assert_eq!(fx.insert_marks(&mut verts, [0.0, 0.0, -41.0], 0), 0);
+        for v in verts.chunks_exact(BULLET_FX_VERTEX_FLOATS) {
+            assert_eq!((v[2], v[9]), (0.0, 6.0));
+        }
     }
 
     #[test]
