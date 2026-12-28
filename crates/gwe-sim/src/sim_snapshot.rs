@@ -872,13 +872,39 @@ fn hash_file_binding(path: &std::path::Path, prefix_bytes: u64) -> (u64, u64) {
     (total, hash)
 }
 
+/// Cache only the immutable graph bound to this world. Replacing the graph
+/// replaces its cache, even when node counts and revision numbers coincide.
+/// File bindings must still be read on every save and every restore.
+pub(super) struct WorldNav {
+    graph: Option<NavGraph>,
+    fingerprint: std::sync::OnceLock<u64>,
+}
+
+impl WorldNav {
+    pub(super) fn new(graph: Option<NavGraph>) -> Self {
+        Self { graph, fingerprint: std::sync::OnceLock::new() }
+    }
+
+    pub(super) fn as_ref(&self) -> Option<&NavGraph> {
+        self.graph.as_ref()
+    }
+
+    pub(super) fn is_some(&self) -> bool {
+        self.graph.is_some()
+    }
+
+    pub(super) fn is_none(&self) -> bool {
+        self.graph.is_none()
+    }
+}
+
 /// Computes the level data profile of a world: versions, level file hashes
 /// (`level.ai`, `level.spawn`, `level.game`), the `all.spawn` subgraph prefix
 /// and the in-memory navigation graph fingerprint.
 fn compute_data_profile(
     root: &str,
     level: &str,
-    nav: Option<&NavGraph>,
+    nav: &WorldNav,
     geometry_revision: u64,
 ) -> DataProfile {
     let root_path = std::path::Path::new(root);
@@ -916,28 +942,30 @@ fn compute_data_profile(
         graph_fingerprint: 0,
         geometry_revision,
     };
-    if let Some(graph) = nav {
+    if let Some(graph) = nav.as_ref() {
         let stats = graph.stats();
         profile.graph_nodes = graph.node_count() as u64;
         profile.graph_links = stats.links_valid as u64;
-        let mut h = FNV_OFFSET;
-        fnv1a_u64(&mut h, profile.graph_nodes);
-        fnv1a_u64(&mut h, profile.graph_links);
-        fnv1a_u64(&mut h, stats.links_broken as u64);
-        fnv1a_u64(&mut h, stats.isolated_nodes as u64);
-        for id in 0..graph.node_count() as NodeId {
-            let pos = graph.node_position(id);
-            for v in pos {
-                fnv1a_u64(&mut h, u64::from(v.to_bits()));
+        profile.graph_fingerprint = *nav.fingerprint.get_or_init(|| {
+            let mut h = FNV_OFFSET;
+            fnv1a_u64(&mut h, profile.graph_nodes);
+            fnv1a_u64(&mut h, profile.graph_links);
+            fnv1a_u64(&mut h, stats.links_broken as u64);
+            fnv1a_u64(&mut h, stats.isolated_nodes as u64);
+            for id in 0..graph.node_count() as NodeId {
+                let pos = graph.node_position(id);
+                for v in pos {
+                    fnv1a_u64(&mut h, u64::from(v.to_bits()));
+                }
+                let mut links = 0u64;
+                for link in graph.iter_links(id) {
+                    fnv1a_u64(&mut h, u64::from(link));
+                    links += 1;
+                }
+                fnv1a_u64(&mut h, links);
             }
-            let mut links = 0u64;
-            for link in graph.iter_links(id) {
-                fnv1a_u64(&mut h, u64::from(link));
-                links += 1;
-            }
-            fnv1a_u64(&mut h, links);
-        }
-        profile.graph_fingerprint = h;
+            h
+        });
     }
     profile
 }
@@ -2187,7 +2215,7 @@ impl WorldSim {
         let profile = compute_data_profile(
             &self.config_root,
             &self.config_level,
-            self.nav.as_ref(),
+            &self.nav,
             self.build.geometry_revision,
         );
         let mut w = Writer::with_capacity(128);
@@ -3227,7 +3255,7 @@ impl WorldSim {
         let live_profile = compute_data_profile(
             &self.config_root,
             &self.config_level,
-            self.nav.as_ref(),
+            &self.nav,
             self.build.geometry_revision,
         );
         validate_data_profile(&d.profile, &live_profile)?;
@@ -4018,6 +4046,41 @@ mod tests {
     use super::*;
     use gwe_lua_api::ScriptScalar;
     const ROOT: &str = r"D:\Games\GlobalWarRust";
+
+    #[test]
+    fn immutable_graph_profile_does_not_cache_files_or_other_graphs() {
+        let root = std::env::temp_dir().join(format!("gwe-profile-{}", std::process::id()));
+        let path = root.join("levels").join("test");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        let file = path.join("level.ai");
+        std::fs::write(&file, b"one").unwrap();
+        let nav = |x| {
+            let node = gwe_nav::NodeDef {
+                position: [x, 0.0, 0.0],
+                links: [gwe_nav::INVALID_NODE; gwe_nav::MAX_LINKS],
+            };
+            let graph = NavGraph::from_nodes(
+                4.0, 2.0, [-4.0, -2.0, -4.0], [64.0, 2.0, 4.0], &[node],
+            ).unwrap();
+            WorldNav::new(Some(graph))
+        };
+        let profile = |graph| compute_data_profile(root.to_str().unwrap(), "test", graph, 1);
+        let first = nav(0.0);
+        let saved = profile(&first);
+        assert_eq!(first.fingerprint.get(), Some(&saved.graph_fingerprint));
+        assert_eq!(profile(&first), saved);
+        let other = nav(4.0);
+        let changed = profile(&other);
+        assert_ne!(saved.graph_fingerprint, changed.graph_fingerprint);
+        assert!(validate_data_profile(&saved, &changed).is_err());
+        std::fs::write(&file, b"two").unwrap();
+        let changed = profile(&first);
+        assert_eq!(saved.graph_fingerprint, changed.graph_fingerprint);
+        assert_ne!(saved.nav_file_hash, changed.nav_file_hash);
+        assert!(validate_data_profile(&saved, &changed).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     fn from_snapshot_err(config: &SimConfig, bytes: &[u8]) -> String {
         match WorldSim::from_snapshot(config, bytes) {
