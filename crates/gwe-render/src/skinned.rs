@@ -664,6 +664,42 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "one million skinned vertices, run alone in release with --nocapture"]
+    fn measure_large_vertex_staging() {
+        use std::{hint::black_box, time::Instant};
+        let mut mesh = quad();
+        mesh.vertices.resize(1 << 20, mesh.vertices[1]);
+        for (i, vertex) in mesh.vertices.iter_mut().enumerate() {
+            vertex.position[0] = i as f32;
+        }
+        let total = mesh.vertices.len() * SKIN_VERTEX_STRIDE as usize;
+        for round in 1..=3 {
+            for mib in if round == 2 { [16, 8, 1, 0] } else { [0, 1, 8, 16] } {
+                let started = Instant::now();
+                let mut writes = 0;
+                let mut bytes = 0;
+                let mut largest = 0;
+                let mut sink = |offset: u64, data: &[u8]| {
+                    assert_eq!(offset, bytes as u64);
+                    black_box(data);
+                    writes += 1;
+                    bytes += data.len();
+                    largest = largest.max(data.len());
+                };
+                if mib == 0 {
+                    sink(0, &mesh.pack_vertices());
+                } else {
+                    mesh.write_packed_vertices(mib << 20, |_| Ok::<_, ()>(()), sink).unwrap();
+                }
+                let ms = started.elapsed().as_secs_f64() * 1000.;
+                assert_eq!(bytes, total);
+                assert_eq!(largest, if mib == 0 { total } else { mib << 20 });
+                println!("staging round={round} mib={mib} bytes={bytes} writes={writes} largest={largest} ms={ms:.3}");
+            }
+        }
+    }
+
+    #[test]
     fn material_defaults_to_opaque_and_builders_are_stable() {
         assert_eq!(SkinnedMaterial::default(), SkinnedMaterial::opaque());
         assert_eq!(SkinnedMaterial::new(), SkinnedMaterial::opaque());
