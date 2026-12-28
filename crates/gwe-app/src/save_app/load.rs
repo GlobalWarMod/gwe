@@ -589,20 +589,20 @@ fn prepare_slot(
         }
         Err(error) if read.confirmed_source == Some(SlotSource::Own)
             && !matches!(error, gwe_save::SaveError::UnsupportedVersion { .. }) => {
-            let previous = store.slot_manager().previous_generation_limited(slot, limit, &|| cancel.cancelled()).map_err(|why| {
+            let (_, previous, parsed) = store.slot_manager().previous_generation_parsed(slot, limit, &|| cancel.cancelled()).map_err(|why| {
                 store.clear_previous_version_offer(slot);
                 format!("load slot '{slot}': {error}, no usable previous generation: {why}")
             })?;
-            let offer = super::meta::PreviousOffer::recovery(read.revision, &previous.bytes, &read.raw);
+            let offer = super::meta::PreviousOffer::recovery(read.revision, &previous, &read.raw);
             if !store.confirm_previous(slot, offer) {
                 return Err(format!(
                     "load slot '{slot}': {error}, previous generation tick {} (revision {}) was NOT loaded — repeat the load to confirm recovery",
-                    previous.metadata.tick, read.revision
+                    parsed.metadata.tick, read.revision
                 ));
             }
-            read.recovery = Some(super::meta::PreviousOffer::recovery(read.revision, &previous.bytes, &read.raw));
-            read.raw = previous.bytes;
-            SaveFile::parse(&read.raw).map_err(|e| format!("load slot '{slot}': {e}"))?
+            read.recovery = Some(super::meta::PreviousOffer::recovery(read.revision, &previous, &read.raw));
+            read.raw = previous;
+            parsed
         }
         Err(error) => {
             store.clear_previous_version_offer(slot);
@@ -1090,16 +1090,18 @@ fn apply_slot(
         ..LoadSummary::default()
     };
 
+    let mut pending_lua = None;
     // Fail before installing any gameplay handles or publishing a new epoch.
     if let (Some(parsed), Some(ui)) = (lua_section.as_ref(), targets.ui_lua.as_deref()) {
         let save = ui.api().save();
         let previous = save.slot();
         save.set_slot(Some(slot));
-        let result = save.invoke_load_hooks_strict(parsed);
+        let result = save.prepare_load_hooks_strict(parsed);
         save.set_slot(previous.as_deref());
-        summary.lua_hooks = result
-            .map_err(|e| format!("load '{slot}': Lua hooks: {e}"))?
-            .hooks_called;
+        let (report, journal) = result
+            .map_err(|e| format!("load '{slot}': Lua hooks: {e}"))?;
+        summary.lua_hooks = report.hooks_called;
+        pending_lua = Some(journal);
     }
 
     // ---- apply: Player (plan 93/S2) ---------------------------------------
@@ -1371,6 +1373,9 @@ fn apply_slot(
     if let Some(permit) = permit {
         let epoch = permit.finish();
         debug_assert!(targets.sim.as_deref().is_none_or(|rt| rt.world_epoch() == epoch));
+    }
+    if let Some(journal) = pending_lua {
+        journal.commit();
     }
     store.world_installed();
     summary.load_ms = started.elapsed().as_secs_f64() * 1000.0;
