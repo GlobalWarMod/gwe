@@ -1,6 +1,45 @@
 use super::*;
 
 #[test]
+fn capsule_velocity_matches_rapier_bits_across_rounding_boundaries() {
+    use rapier3d::dynamics::RigidBodyPosition;
+
+    // At a power of two, even a one-ULP move can disappear when
+    // translating back from the centre of mass in Rapier's pose error.
+    let positions = [
+        Vector::ZERO,
+        Vector::new(-0.0, 0.0, -0.0),
+        Vector::new(0.0, -0.0, 0.0),
+        Vector::new(1.0, -1.0, 1024.0),
+        Vector::new(1.0_f32.next_down(), -1.0_f32.next_down(), 1024.0_f32.next_up()),
+        Vector::new(-379.0625, 0.92, 0.012),
+        Vector::new(-379.09375, 0.92, -0.006),
+        Vector::new(1.0e-20, -1.0e-20, 1.0e20),
+    ];
+    let mut differs_from_simple_delta = false;
+    for from in positions {
+        for to in positions {
+            for inv_dt in [1.0, 1.0 / (1.0 / 60.0), 120.0] {
+                let expected = RigidBodyPosition {
+                    position: Pose::from_translation(from),
+                    next_position: Pose::from_translation(to),
+                }
+                .interpolate_velocity(inv_dt, Vector::ZERO)
+                .linvel;
+                let got = CrowdStep::capsule_velocity(from, to, inv_dt);
+                assert_eq!(
+                    got.to_array().map(f32::to_bits),
+                    expected.to_array().map(f32::to_bits),
+                    "{from:?} -> {to:?}, inv_dt={inv_dt}"
+                );
+                differs_from_simple_delta |= expected != (to - from) * inv_dt;
+            }
+        }
+    }
+    assert!(differs_from_simple_delta);
+}
+
+#[test]
 fn dense_write_flags_keep_order_and_ignore_padding() {
     for n in 0u32..=33 {
         for invalid in [None, Some(n / 2), Some(n.saturating_sub(1))] {
@@ -27,22 +66,30 @@ fn dense_write_flags_keep_order_and_ignore_padding() {
 
 #[test]
 fn unchanged_checks_both_poses_and_exact_target_bits() {
-    let mut bodies = RigidBodySet::new();
-    let h = bodies.insert(RigidBodyBuilder::kinematic_position_based());
-    assert!(unchanged_translation(&bodies, h, Vector::ZERO));
-    assert!(!unchanged_translation(
-        &bodies,
-        h,
-        Vector::new(-0.0, 0., 0.)
-    ));
-    bodies
+    let mut world = RapierPhysicsWorld::new();
+    let id = world
+        .create_character(&CharacterControllerDesc::human(Vec3::ZERO))
+        .unwrap();
+    let entry = world.characters[id.0 as usize].as_ref().unwrap();
+    for step in [None, Some(1)] {
+        assert!(unchanged_batch_target(&world.bodies, entry, Vector::ZERO, step));
+        assert!(!unchanged_batch_target(
+            &world.bodies,
+            entry,
+            Vector::new(-0.0, 0., 0.),
+            step,
+        ));
+    }
+    let h = entry.body;
+    world
+        .bodies
         .get_mut(h)
         .unwrap()
         .set_next_kinematic_translation(Vector::X);
     // Returning to the present position must cancel a pending translation.
-    assert!(!unchanged_translation(&bodies, h, Vector::ZERO));
+    assert!(!unchanged_translation(&world.bodies, h, Vector::ZERO));
     // Reissuing a pending translation may wake the body.
-    assert!(!unchanged_translation(&bodies, h, Vector::X));
+    assert!(!unchanged_translation(&world.bodies, h, Vector::X));
 }
 
 #[test]
@@ -459,6 +506,7 @@ fn compare_crowd_with_full_steps(dense: bool) {
     };
     let (mut reference, mut requests, outside) = make();
     let (mut actual, _, _) = make();
+    actual.filter_body_writes = true;
     let first = requests[0].character;
     let last = requests[CROWD_STEP_MIN - 1].character;
     requests[0].desired_velocity = Vec3::X * 3.;
@@ -507,6 +555,13 @@ fn compare_crowd_with_full_steps(dense: bool) {
                 assert_eq!(a, b);
             }
         }
+        if tick == 4 {
+            // This entry has already moved, but its batch request is idle.
+            // The body still has two different poses until the next step.
+            for world in [&mut reference, &mut actual] {
+                world.move_character(requests[150].character, Vec3::X, DT).unwrap();
+            }
+        }
         reference.crowd.blocked = true;
         let a = reference.move_characters_batch(&requests, DT).unwrap();
         let b = actual.move_characters_batch(&requests, DT).unwrap();
@@ -517,8 +572,12 @@ fn compare_crowd_with_full_steps(dense: bool) {
             let expected: Vec<_> = requests
                 .iter()
                 .zip(&actual.batch_computed)
-                .filter(|(_, row)| row.as_ref().is_some_and(|r| r.target.is_some()))
-                .map(|(req, _)| req.character)
+                .filter_map(|(req, row)| {
+                    let ch = actual.character(req.character)?;
+                    let write = !unchanged_translation(&actual.bodies, ch.body, ch.position);
+                    assert_eq!(row.as_ref().unwrap().target.is_some(), write);
+                    write.then_some(req.character)
+                })
                 .collect();
             assert_eq!(actual.crowd.targets, expected);
         }

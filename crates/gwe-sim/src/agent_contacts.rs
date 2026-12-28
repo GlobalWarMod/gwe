@@ -718,6 +718,7 @@ impl AgentContacts {
             disp: &self.disp,
             budget: &mut self.budget,
             probes: None,
+            writes: &mut [],
         };
         let crossing = gwe_profiler::zone!("contacts/crossing");
         pass.crossing(physics, agents, positions, report);
@@ -845,9 +846,20 @@ struct Pass<'a> {
     disp: &'a [Vec3],
     budget: &'a mut [f32],
     probes: Option<&'a mut ShiftProbes>,
+    // Local slots to scatter after the parallel solve. Serial passes
+    // already update the destination arrays directly.
+    writes: &'a mut [u64],
 }
 
 impl Pass<'_> {
+    #[inline]
+    fn record_correction(&mut self, slot: usize, report: &mut ContactReport) {
+        report.corrections += 1;
+        if !self.writes.is_empty() {
+            self.writes[slot / 64] |= 1 << (slot % 64);
+        }
+    }
+
     fn crossing<P: PhysicsWorld + ?Sized>(
         &mut self, physics: &P, agents: &[ContactAgent], positions: &mut [Vec3], report: &mut ContactReport,
     ) {
@@ -913,12 +925,12 @@ impl Pass<'_> {
                 if a_moves {
                     self.budget[ii] -= (target_a - a_new).length();
                     positions[ii] = target_a;
-                    report.corrections += 1;
+                    self.record_correction(ii, report);
                 }
                 if b_moves {
                     self.budget[jj] -= (target_b - b_new).length();
                     positions[jj] = target_b;
-                    report.corrections += 1;
+                    self.record_correction(jj, report);
                 }
                 report.crossing += 1;
             }
@@ -1145,7 +1157,7 @@ impl Pass<'_> {
         }
         positions[idx] = target;
         self.budget[idx] = (self.budget[idx] - mag).max(0.0);
-        report.corrections += 1;
+        self.record_correction(idx, report);
         true
     }
 }

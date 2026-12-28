@@ -426,6 +426,28 @@ fn unchanged_translation(bodies: &RigidBodySet, handle: RigidBodyHandle, pos: Ve
             == pos.to_array().map(f32::to_bits)
 }
 
+#[cfg(feature = "parallel")]
+#[inline]
+fn unchanged_batch_target(
+    bodies: &RigidBodySet,
+    entry: &CharacterEntry,
+    pos: Vector,
+    committed_step: Option<u64>,
+) -> bool {
+    // The last dense query step synchronized both body poses with every
+    // live entry in this range. A single move since then may have queued
+    // another next pose. Also fall back for equal positions containing
+    // zero: set_translation may have preserved a different sign of zero.
+    if committed_step.is_some_and(|step| entry.edited_step != step) {
+        let same = entry.position == pos;
+        if !same || (pos.x != 0.0 && pos.y != 0.0 && pos.z != 0.0) {
+            debug_assert_eq!(same, unchanged_translation(bodies, entry.body, pos));
+            return same;
+        }
+    }
+    unchanged_translation(bodies, entry.body, pos)
+}
+
 /// Limiting result of the horizontal ray fan of [`ControllerMode::Fast`].
 #[derive(Debug, Clone, Copy)]
 struct FanHit {
@@ -1430,6 +1452,9 @@ struct CrowdStep {
     // Dense workers emit only the bits needed by the ordered write pass.
     #[cfg(feature = "parallel")]
     decisions: Vec<u8>,
+    // Valid for reuse only if the previous batch reached step_crowd.
+    #[cfg(feature = "parallel")]
+    dense_range: Option<(CharacterId, usize)>,
     // At most one batch may be deferred between two steps.
     pending: bool,
     // A scheduled player uses Rapier's kinematic friction on the next tick.
@@ -1445,6 +1470,16 @@ struct CrowdStep {
 }
 
 impl CrowdStep {
+    // Rapier 0.36.1 computes shift^-1 * next * current^-1 * shift
+    // in RigidBodyPosition::pose_errors. Character capsules never rotate
+    // and their centre of mass is at the origin. Drop the quaternion
+    // operations, but keep both translations around the centre of mass:
+    // simplifying this to (to - from) * inv_dt can change the last bits.
+    #[inline]
+    fn capsule_velocity(from: Vector, to: Vector, inv_dt: f32) -> Vector {
+        ((to - from) - from + from) * inv_dt
+    }
+
     // The Full controller samples velocity_at_point on nearby capsules.
     // Visit the union of pending moves and previous movers, in slot order.
     // Post-batch corrections set both poses, so only a previous mover can
@@ -1456,7 +1491,7 @@ impl CrowdStep {
         pending: impl Iterator<Item = &'a CharacterId>,
         inv_dt: f32,
     ) {
-        use rapier3d::dynamics::{RigidBodyPosition, RigidBodyType};
+        use rapier3d::dynamics::RigidBodyType;
         let _z = gwe_profiler::zone!("phys/rapier/query_velocity");
         if masks.is_empty() {
             // The solver last owned these velocities. Seed once, including
@@ -1476,23 +1511,20 @@ impl CrowdStep {
                 active &= active - 1;
                 let Some(Some(ch)) = slots.get(index) else { continue };
                 let body = &bodies[ch.body];
-                // Use the same pose arithmetic as the solver, including
-                // rounding around the centre of mass.
-                let velocity = if body.translation() == ch.position {
-                    Vector::ZERO
+                debug_assert_eq!(*body.rotation(), Rotation::IDENTITY);
+                debug_assert_eq!(body.local_center_of_mass(), Vector::ZERO);
+                let from = body.translation();
+                let moved = from != ch.position;
+                let velocity = if moved {
+                    Self::capsule_velocity(from, ch.position, inv_dt)
                 } else {
-                    RigidBodyPosition {
-                        position: *body.position(),
-                        next_position: Pose::from_translation(ch.position),
-                    }
-                    .interpolate_velocity(inv_dt, body.local_center_of_mass())
-                    .linvel
+                    Vector::ZERO
                 };
                 if velocity != Vector::ZERO {
                     *mask |= bit;
                 }
                 let changed = velocity != body.linvel();
-                if !changed && body.translation() == ch.position
+                if !changed && !moved
                     && body.next_position().translation == ch.position
                 {
                     continue;
@@ -2998,6 +3030,13 @@ impl PhysicsWorld for RapierPhysicsWorld {
         }
         #[cfg(feature = "parallel")]
         let filter = (parallel_apply || self.crowd.pending) && self.filter_body_writes;
+        #[cfg(feature = "parallel")]
+        let committed_step = {
+            let range = (dense && self.crowd.pending).then_some((requests[0].character, n));
+            let consecutive = range.is_some() && self.crowd.dense_range == range;
+            self.crowd.dense_range = range;
+            (consecutive && self.crowd.was_query_only).then_some(self.steps)
+        };
         let outcomes = {
             let ctx = MoveCtx {
                 broad_phase: &self.broad_phase,
@@ -3040,11 +3079,10 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 let result = cached.unwrap_or_else(|| {
                     ctx.compute_move(&entry.setup(), entry.state(), desired, dt, false)
                 });
-                // A previous batch may have queued another target before
-                // the step. Never reuse the decision to skip a body write.
+                // Recheck the target even for a cached rest result.
                 #[cfg(feature = "parallel")]
                 let target = if filter
-                    && unchanged_translation(ctx.bodies, entry.body, result.position)
+                    && unchanged_batch_target(ctx.bodies, entry, result.position, committed_step)
                 {
                     None
                 } else {
