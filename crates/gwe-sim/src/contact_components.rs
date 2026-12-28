@@ -39,6 +39,32 @@ impl Group {
         self.report = ContactReport::default();
     }
 
+    // Bounded worker scratch for small groups. At most two new slots
+    // per edge, so even a group of disjoint pairs fills at most half.
+    // Store both the global (high bits) and local index to check collisions.
+    const WORKER_EDGES: usize = 1024;
+
+    fn remap(&mut self) {
+        const SIZE: usize = Group::WORKER_EDGES * 4;
+        const _: () = assert!(SIZE.is_power_of_two() && SIZE < 1 << 16);
+        debug_assert!(self.slots.is_empty() && self.pairs.len() <= Self::WORKER_EDGES);
+        let mut table = [u32::MAX; SIZE];
+        for (i, j) in &mut self.pairs {
+            for slot in [i, j] {
+                let key = *slot;
+                let mut k = (key.wrapping_mul(0x9e37_79b9) >> (32 - SIZE.ilog2())) as usize;
+                while table[k] != u32::MAX && table[k] >> 16 != key {
+                    k = (k + 1) & (SIZE - 1);
+                }
+                if table[k] == u32::MAX {
+                    table[k] = (key << 16) | self.slots.len() as u32;
+                    self.slots.push(key as usize);
+                }
+                *slot = table[k] & 0xffff;
+            }
+        }
+    }
+
     fn project<P: PhysicsWorld>(&mut self, physics: &P) {
         let (mut pass, agents, positions, report) = self.pass();
         for sweep in 1..=MAX_ITERATIONS {
@@ -138,7 +164,18 @@ fn root(parent: &mut [i32], mut i: usize) -> usize {
 }
 
 impl Components {
+    #[cfg(test)]
     fn partition(&mut self, moved: &[bool], edges: &[(u32, u32)], width: usize) -> usize {
+        let count = self.distribute(moved, edges, width);
+        for g in &mut self.groups[..count] {
+            if g.slots.is_empty() {
+                g.remap();
+            }
+        }
+        count
+    }
+
+    fn distribute(&mut self, moved: &[bool], edges: &[(u32, u32)], width: usize) -> usize {
         let n = moved.len();
         let split = self.mode != Mode::Components;
         // Use the same movement bit as crossing, shares and the remaining
@@ -194,8 +231,6 @@ impl Components {
             return 0;
         }
         self.lane.resize(n, 0);
-        self.local.clear();
-        self.local.resize(n, u32::MAX);
         // Schedule the largest connected components first. An unusually
         // dense component discovered late must not inherit a full lane.
         // Bucket by powers of two to avoid sorting or allocating per frame.
@@ -235,11 +270,20 @@ impl Components {
         drop(distribute);
         let _remap = gwe_profiler::zone!("contacts/components/remap");
         let mut remaining = (n * 4).min(MAX_LOCAL_SLOTS);
+        // When the worst case fits, workers can remap independently
+        // during gather. Otherwise count unique copies exactly here
+        // before any worker starts, retaining the original fallback.
+        let defer = self.movable.len() * 2 <= remaining;
+        self.local.clear();
         // The low 16 bits hold a group-local slot. A shared anchor may
         // appear in several groups. Tag it with the current lane instead
         // of sweeping all slots again to clear them after each group.
         const _: () = assert!(MAX_VERTICES <= 1 << 16 && MAX_GROUPS < 1 << 16);
         for (lane, group) in self.groups[..count].iter_mut().enumerate() {
+            if defer && group.pairs.len() <= Group::WORKER_EDGES {
+                continue;
+            }
+            self.local.resize(n, u32::MAX);
             for (i, j) in &mut group.pairs {
                 for slot in [i, j] {
                     let idx = *slot as usize;
@@ -290,7 +334,7 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
         return false;
     }
     let components = gwe_profiler::zone!("contacts/components");
-    let count = scratch.partition(&solver.moved, &solver.watch, width);
+    let count = scratch.distribute(&solver.moved, &solver.watch, width);
     if count == 0 {
         return false;
     }
@@ -319,6 +363,10 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
             // The input arrays are immutable until scatter. Capture each
             // lane on the worker that immediately consumes those rows.
             let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/gather");
+            if g.slots.is_empty() {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/remap");
+                g.remap();
+            }
             g.probes.reset();
             for &idx in &g.slots {
                 g.agents.push(agents[idx]);
@@ -421,6 +469,28 @@ mod tests {
         }
         assert!(!Mode::Components.eligible(MAX_VERTICES + 1, 50, 24));
         assert!(!Mode::Components.eligible(12, MAX_EDGES + 1, 24));
+    }
+
+    #[test]
+    fn worker_remap_handles_collisions_last_slot_and_reuse() {
+        let mut group = Group::default();
+        for _ in 0..2 {
+            group.clear();
+            let edges: Vec<_> = (0..Group::WORKER_EDGES as u32)
+                .map(|i| (i * 3, 65535 - i))
+                .collect();
+            group.pairs.extend_from_slice(&edges);
+            group.remap();
+            assert_eq!(group.slots.len(), edges.len() * 2);
+            for (&(a, b), &(i, j)) in group.pairs.iter().zip(&edges) {
+                assert_eq!((group.slots[a as usize], group.slots[b as usize]), (i as usize, j as usize));
+            }
+        }
+        group.clear();
+        group.pairs.extend([(65535, 0), (0, 65535), (8, 65535)]);
+        group.remap();
+        assert_eq!(group.slots, [65535, 0, 8]);
+        assert_eq!(group.pairs, [(0, 1), (1, 0), (2, 0)]);
     }
 
     #[test]
