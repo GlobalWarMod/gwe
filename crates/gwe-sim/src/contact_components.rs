@@ -114,13 +114,10 @@ impl Mode {
 pub(super) struct Components {
     mode: Mode,
     parent: Vec<i32>,
-    weight: Vec<usize>,
+    weight: Vec<u32>,
     lane: Vec<usize>,
     local: Vec<u32>,
     groups: Vec<Group>,
-    // Neither endpoint will move. Keep one contiguous list in global
-    // coordinates and split it only when checking residuals.
-    fixed: Vec<(u32, u32)>,
     // In encounter order. Only these edges need a second visit to look
     // up their final component after all unions have been applied.
     movable: Vec<(u32, u32)>,
@@ -152,12 +149,11 @@ impl Components {
         self.parent.resize(n, -1);
         self.weight.clear();
         self.weight.resize(n, 0);
-        self.fixed.clear();
         self.movable.clear();
         for &(i, j) in edges {
             let (a_moves, b_moves) = (writable(i), writable(j));
-            if !a_moves && !b_moves {
-                self.fixed.push((i, j));
+            // The residual workers read fixed pairs directly from watch.
+            if !(a_moves | b_moves) {
                 continue;
             }
             self.movable.push((i, j));
@@ -214,7 +210,7 @@ impl Components {
             self.lane[i] = heads[class];
             heads[class] = i;
         }
-        let mut loads = [0usize; MAX_GROUPS];
+        let mut loads = [0u32; MAX_GROUPS];
         for mut i in heads.into_iter().rev() {
             while i != usize::MAX {
                 let bucket = (0..count).min_by_key(|&b| loads[b]).unwrap();
@@ -239,28 +235,38 @@ impl Components {
         drop(distribute);
         let _remap = gwe_profiler::zone!("contacts/components/remap");
         let mut remaining = (n * 4).min(MAX_LOCAL_SLOTS);
-        for group in &mut self.groups[..count] {
+        // The low 16 bits hold a group-local slot. A shared anchor may
+        // appear in several groups. Tag it with the current lane instead
+        // of sweeping all slots again to clear them after each group.
+        const _: () = assert!(MAX_VERTICES <= 1 << 16 && MAX_GROUPS < 1 << 16);
+        for (lane, group) in self.groups[..count].iter_mut().enumerate() {
             for (i, j) in &mut group.pairs {
                 for slot in [i, j] {
                     let idx = *slot as usize;
-                    if self.local[idx] == u32::MAX {
+                    if self.local[idx] >> 16 != lane as u32 {
                         if remaining == 0 {
                             // No positions or budgets have been touched yet.
                             return 0;
                         }
                         remaining -= 1;
-                        self.local[idx] = group.slots.len() as u32;
+                        self.local[idx] = ((lane as u32) << 16) | group.slots.len() as u32;
                         group.slots.push(idx);
                     }
-                    *slot = self.local[idx];
+                    *slot = self.local[idx] & 0xffff;
                 }
-            }
-            for &idx in &group.slots {
-                self.local[idx] = u32::MAX;
             }
         }
         count
     }
+}
+
+// Only stationary endpoints can share their original positions across
+// groups. The components-only mode already includes every edge in a group.
+fn fixed_pairs<'a>(
+    edges: &'a [(u32, u32)],
+    moved: &'a [bool],
+) -> impl Iterator<Item = (u32, u32)> + 'a {
+    edges.iter().copied().filter(|&(i, j)| !(moved[i as usize] | moved[j as usize]))
 }
 
 pub(super) fn solve<P: PhysicsWorld + Sync>(
@@ -293,7 +299,7 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
         scratch.used = count;
     }
     let groups = &mut scratch.groups[..count];
-    let fixed = &scratch.fixed;
+    let split = scratch.mode != Mode::Components;
     drop(components);
     if gwe_profiler::enabled() {
         let largest = groups.iter().map(|g| g.pairs.len()).max().unwrap_or(0);
@@ -335,8 +341,12 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
             let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/residual");
             let (pass, _, p, r) = g.pass();
             pass.residual(p, r);
-            let range = fixed.len() * i / count..fixed.len() * (i + 1) / count;
-            Pass::residual_pairs(&fixed[range], original, &mut g.report);
+            if split {
+                let edges = &solver.watch;
+                let range = edges.len() * i / count..edges.len() * (i + 1) / count;
+                let fixed = fixed_pairs(&edges[range], &solver.moved);
+                Pass::residual_pairs(fixed, original, &mut g.report);
+            }
         }
         g.timing = timer.end(start);
     });
@@ -447,7 +457,8 @@ mod tests {
             assert_ne!(g.slots.contains(&0), g.slots.contains(&2));
             assert_eq!(g.pairs.len(), 2);
         }
-        assert_eq!(scratch.fixed, [(1, 3)]);
+        let fixed: Vec<_> = fixed_pairs(&edges, &[true, false, true, false]).collect();
+        assert_eq!(fixed, [(1, 3)]);
         assert_eq!(scratch.partition(&[false; 4], &edges, 4), 0);
         assert_eq!(scratch.partition(&[true; 4], &edges, 4), 0);
         scratch.mode = Mode::Components;
@@ -474,6 +485,34 @@ mod tests {
     }
 
     #[test]
+    fn dense_shared_anchors_keep_their_lane_local_indices() {
+        let mut scratch = Components {
+            mode: Mode::Movers,
+            ..Default::default()
+        };
+        let mut moved = vec![false; MAX_VERTICES];
+        moved[..2].fill(true);
+        // Two independent movers see every anchor in opposite order.
+        let mut edges = Vec::new();
+        for j in 2..MAX_VERTICES as u32 {
+            edges.push((0, j));
+            edges.push((1, MAX_VERTICES as u32 + 1 - j));
+        }
+        for width in [24, 2] {
+            assert_eq!(scratch.partition(&moved, &edges, width), 2);
+            for g in &scratch.groups[..2] {
+                assert_eq!(g.slots.len(), MAX_VERTICES - 1);
+                let actual = g.pairs.iter().map(|&(i, j)| {
+                    (g.slots[i as usize] as u32, g.slots[j as usize] as u32)
+                });
+                let expected = edges.iter().copied().filter(|&(i, _)| i == g.slots[0] as u32);
+                assert!(actual.eq(expected));
+            }
+            edges.reverse();
+        }
+    }
+
+    #[test]
     fn large_groups_partition_fixed_and_shared_edges_on_reuse() {
         let mut scratch = Components {
             mode: Mode::Movers,
@@ -487,9 +526,10 @@ mod tests {
         for (n, expected) in [(50_000, 24), (10_000, 16), (50_000, 24)] {
             let count = scratch.partition(&moved[..n], &edges, 24);
             assert_eq!(count, expected);
-            assert_eq!(scratch.fixed.len(), 24);
+            let fixed: Vec<_> = fixed_pairs(&edges, &moved[..n]).collect();
+            assert_eq!(fixed.len(), 24);
             assert_eq!(scratch.movable.len(), 48);
-            assert_eq!(scratch.fixed[23], (30, 54));
+            assert_eq!(fixed[23], (30, 54));
             assert_eq!(scratch.movable[47], (60, 23));
             assert_eq!(scratch.groups[..count].iter().map(|g| g.pairs.len()).sum::<usize>(), 48);
         }
