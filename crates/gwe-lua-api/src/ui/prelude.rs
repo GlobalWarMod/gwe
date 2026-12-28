@@ -35,6 +35,7 @@ gwe = gwe or {}
 gwe.ui = gwe.ui or {}
 
 local ui = gwe.ui
+local bind = gwe._bind
 ui._callbacks = ui._callbacks or {}
 ui._callbacks_old = ui._callbacks_old or {}
 ui._themes = ui._themes or {}
@@ -86,7 +87,7 @@ local function split_props(self, props)
                 entry = {}
                 self._cbs[name] = entry
             end
-            entry[key] = value
+            entry[key] = bind(value)
         else
             native[key] = value
         end
@@ -296,7 +297,7 @@ function ui.on(screen, id, kind, fn)
         entry = {}
         scr[id] = entry
     end
-    entry[key] = fn
+    entry[key] = bind(fn)
     return true
 end
 

@@ -607,3 +607,32 @@ return tostring(before.rpc_sent) .. '|' .. tostring(after.rpc_sent) .. '|'
         "0"
     );
 }
+
+#[test]
+fn registration_reserves_rpc_capacity_and_rollback_releases_it() {
+    let vfs = TempVfs::new("cap-registration");
+    let api = vfs.open();
+    let net = api.net();
+    net.set_session(false, true, Some(1), vec![]);
+    for _ in 1..gwe_lua_api::MAX_OUTGOING_RPC {
+        net.queue_rpc(None, "existing", vec![]).unwrap();
+    }
+    let failure = api.host().load_module("failed", r#"
+        return { on_load = function()
+            assert(gwe.net.rpc("rollback"))
+            error("reject candidate")
+        end }
+    "#).unwrap_err();
+    assert!(failure.to_string().contains("reject candidate"), "{failure}");
+    api.host().load_module("accepted", r#"
+        return { on_load = function()
+            assert(gwe.net.rpc("last"))
+            local ok, err = gwe.net.rpc("overflow")
+            assert(not ok and err:find("queue is full"))
+        end }
+    "#).unwrap();
+    let pending = net.take_outgoing();
+    assert_eq!(pending.len(), gwe_lua_api::MAX_OUTGOING_RPC);
+    assert_eq!(pending.last().unwrap().name, "last");
+    assert_eq!(net.stats().rpc_sent, pending.len() as u64);
+}

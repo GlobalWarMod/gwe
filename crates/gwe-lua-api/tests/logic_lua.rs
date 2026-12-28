@@ -423,3 +423,34 @@ return mod
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn registration_reserves_live_command_capacity_and_rollback_releases_it() {
+    let root = temp_root("registration-capacity");
+    let api = LuaApi::open(&root, LuaApiConfig::new()).unwrap();
+    let command = LogicCommand::SwitchSection { entity: 0, section: "walker@a".to_owned() };
+    for _ in 0..4095 {
+        assert!(api.logic().push_command(command.clone()));
+    }
+    let failure = api.host().load_module("failed", r#"
+        return { on_load = function()
+            assert(gwe.logic.set_scheme(1, "walker"))
+            error("reject")
+        end }
+    "#).unwrap_err();
+    assert!(failure.to_string().contains("reject"), "{failure}");
+    api.host().load_module("last", r#"
+        return { on_load = function()
+            assert(gwe.logic.set_scheme(2, "walker"))
+            assert(not gwe.logic.switch_section(3, "walker@b"))
+        end }
+    "#).unwrap();
+    api.host().load_module("full", r#"
+        return { on_load = function() assert(not gwe.logic.set_scheme(4, "walker")) end }
+    "#).unwrap();
+    let commands = api.logic().take_commands();
+    assert_eq!(commands.len(), 4096);
+    assert!(matches!(commands.last(), Some(LogicCommand::SetScheme { entity: 2, .. })));
+    assert!(api.logic().push_command(command));
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -3527,6 +3527,8 @@ impl WorldSim {
                     .script_store
                     .restore(data)
                     .map_err(|e| format!("cannot restore script store: {e}"))?;
+                fresh.eval("if __gwe_script_store_rebind then __gwe_script_store_rebind() end")
+                    .map_err(|e| format!("cannot rebind script store proxies: {e}"))?;
             }
             prepared_lua = Some(fresh);
         }
@@ -4544,6 +4546,10 @@ return mod
         );
         assert_eq!(store.get_field(9, "enemy_id"), Some(ScriptScalar::Int(77)));
         assert_eq!(store.get_field(9, "meet.gtfo"), Some(ScriptScalar::Bool(true)));
+        assert!(store.set_field(9, "enemy_id", Some(ScriptScalar::Int(88))));
+        assert!(store.set_field(9, "active_scheme", None));
+        assert!(store.set_field(9, "meet.gtfo", Some(ScriptScalar::Bool(false))));
+        assert!(store.set_field(99, "enemy_id", Some(ScriptScalar::Int(55))));
         assert!(store.bind_entity(9, gwe_core::EntityId::new(33)));
 
         let bytes = a.save_snapshot().expect("save_snapshot");
@@ -4552,22 +4558,16 @@ return mod
 
         let b = WorldSim::from_snapshot(&config, &bytes).expect("from_snapshot");
         let restored = &b.lua().expect("lua bridge").script_store;
-        assert_eq!(
-            restored.get_field(9, "active_scheme"),
-            Some(ScriptScalar::Str("walker".into()))
-        );
-        assert_eq!(restored.get_field(9, "enemy_id"), Some(ScriptScalar::Int(77)));
-        assert_eq!(restored.get_field(9, "meet.gtfo"), Some(ScriptScalar::Bool(true)));
+        assert_eq!(restored.get_field(9, "active_scheme"), None);
+        assert_eq!(restored.get_field(9, "enemy_id"), Some(ScriptScalar::Int(88)));
+        assert_eq!(restored.get_field(9, "meet.gtfo"), Some(ScriptScalar::Bool(false)));
         assert_eq!(restored.lock().entity_of(9), Some(gwe_core::EntityId::new(33)));
-        // The Lua VM is reopened fresh: the module `on_load` re-creates its Lua
-        // records (enemy_id 77) and the Rust mirror is restored from the
-        // snapshot (77); Lua record tables themselves are not serialised.
-        let value = b
-            .lua()
-            .unwrap()
-            .eval("return tostring(db.storage[9].enemy_id) .. '/' .. tostring(gwe.script.field_get(9, 'enemy_id'))")
-            .expect("eval");
-        assert_eq!(value.as_str(), Some("77/77"));
+        b.lua().unwrap().eval(r#"
+            assert(db.storage[9].enemy_id == 88 and db.storage[9].active_scheme == nil)
+            assert(db.storage[9].meet.gtfo == false)
+            assert(db.storage[99].enemy_id == 55)
+        "#).expect("Lua sees restored fields, including deletions");
+        assert_eq!(store.snapshot(), restored.snapshot());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

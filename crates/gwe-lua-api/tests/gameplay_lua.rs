@@ -338,42 +338,25 @@ fn events_are_module_scoped_and_zero_damage_is_silent() {
     let actor = SharedActor::default();
     let api = open_with(&root, SharedItems::empty(), inventory.clone(), actor);
 
-    // Two modules (A and B) subscribe to the same event via `__gwe_module`
-    // (the host sets it while a module's chunk / hooks run).
-    assert_eq!(
-        eval_int(
-            &api,
-            r#"
-            _G.calls = { a = 0, b = 0 }
-            local function mk(tag) return function() calls[tag] = calls[tag] + 1 end end
-            _G.__gwe_module = "mod_a"
-            gwe.events.on("money_changed", mk("a"))
-            _G.__gwe_module = "mod_b"
-            gwe.events.on("money_changed", mk("b"))
-            _G.__gwe_module = nil
-            return gwe.events.handlers("money_changed")
-            "#
-        ),
-        2
-    );
+    // Actual VM ownership is independent of writes to the compatibility global.
+    api.eval("calls = { a = 0, b = 0 }").unwrap();
+    for tag in ["a", "b"] {
+        api.host().load_module(&format!("mod_{tag}"), &format!(r#"
+            gwe.events.on("money_changed", function() calls.{tag} = calls.{tag} + 1 end)
+            return {{ off = function() return gwe.events.off("money_changed") end }}
+        "#)).unwrap();
+    }
+    assert_eq!(eval_int(&api, "return gwe.events.handlers('money_changed')"), 2);
     // Dropping module A (unload/reload hook) keeps module B's handler.
     assert_eq!(eval_int(&api, r#"return gwe.events._drop_module("mod_a")"#), 1);
     assert_eq!(eval_int(&api, r#"return gwe.events.handlers("money_changed")"#), 1);
-    // `off(name)` without a handler drops only the calling module's own.
-    assert_eq!(
-        eval_int(
-            &api,
-            r#"
-            _G.__gwe_module = "mod_c"
-            gwe.events.on("money_changed", function() calls.c = (calls.c or 0) + 1 end)
-            _G.__gwe_module = "mod_b"
-            local off = gwe.events.off("money_changed")
-            _G.__gwe_module = nil
-            return (off and gwe.events.handlers("money_changed") == 1) and 1 or 0
-            "#
-        ),
-        1
-    );
+    // `off(name)` drops only the calling module's own handlers.
+    api.host().load_module("mod_c", r#"
+        gwe.events.on("money_changed", function() calls.c = (calls.c or 0) + 1 end)
+        return {}
+    "#).unwrap();
+    assert_eq!(api.call("mod_b.off", &[]).unwrap().as_bool(), Some(true));
+    assert_eq!(eval_int(&api, "return gwe.events.handlers('money_changed')"), 1);
     assert_eq!(eval_int(&api, r#"gwe.actor.set_money(50) return 1"#), 1);
     assert_eq!(
         eval_int(&api, r#"return (calls.b == 0 and calls.c == 1) and 1 or 0"#),
@@ -385,9 +368,7 @@ fn events_are_module_scoped_and_zero_damage_is_silent() {
             &api,
             r#"
             _G.pd = 0
-            _G.__gwe_module = "mod_d"
             gwe.events.on("player_damaged", function() pd = pd + 1 end)
-            _G.__gwe_module = nil
             gwe.actor.apply_damage(0)
             gwe.actor.apply_damage(-5)
             local silent = pd

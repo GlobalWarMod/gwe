@@ -5747,7 +5747,7 @@ impl WorldSim {
                 });
             }
             self.scheme_events.clear();
-            lua.flush_and_dispatch()
+            lua.flush_scoped()
         };
         // Scheme/selector layer: apply commands queued by `gwe.logic.*`. The
         // switches they trigger are queued as named events on the next tick;
@@ -5764,17 +5764,20 @@ impl WorldSim {
     }
 
     /// Applies the commands collected from Lua within the per-tick command budget.
-    fn apply_lua_commands(&mut self, commands: Vec<GweCommand>, tick: u64) {
+    fn apply_lua_commands(&mut self, commands: Vec<(GweCommand, Option<std::sync::Weak<()>>)>, tick: u64) {
         let Some(budget) = self.lua.as_ref().map(|l| l.command_budget) else {
             return;
         };
         let mut over_budget = 0u64;
-        for (i, command) in commands.into_iter().enumerate() {
+        for (i, (command, owner)) in commands.into_iter().enumerate() {
+            if owner.as_ref().is_some_and(|o| o.strong_count() == 0) {
+                continue;
+            }
             if i >= budget {
                 over_budget += 1;
                 continue;
             }
-            let Some((kind, applied)) = self.apply_lua_command(command, tick) else {
+            let Some((kind, applied)) = self.apply_lua_command(command, tick, owner) else {
                 continue;
             };
             if let Some(lua) = self.lua.as_mut() {
@@ -5793,6 +5796,7 @@ impl WorldSim {
         &mut self,
         command: GweCommand,
         tick: u64,
+        owner: Option<std::sync::Weak<()>>,
     ) -> Option<(CommandKind, bool)> {
         match command {
             GweCommand::MoveTo { entity, pos, speed } => {
@@ -5898,7 +5902,7 @@ impl WorldSim {
             }
             GweCommand::SetTimer { name, delay, repeat } => {
                 let ok = match self.lua.as_mut() {
-                    Some(lua) => lua.arm_timer(&name, delay, repeat, tick),
+                    Some(lua) => lua.arm_scoped_timer(&name, delay, repeat, tick, owner),
                     None => false,
                 };
                 Some((CommandKind::SetTimer, ok))
@@ -8167,6 +8171,49 @@ return mod
         .sqrt();
         assert!(moved > 0.5, "agent did not walk to the ordered goal (moved {moved} m)");
         assert_eq!(sim.counters.move_errors, 0);
+    }
+
+    #[test]
+    fn reloading_cancels_both_armed_and_already_due_module_timers() {
+        let vfs = TempVfs::new("timer-owner");
+        vfs.write_module("test_mod", r#"
+            gwe.command("set_timer", "repeat", 0, true)
+            gwe.command("set_timer", "once", 0, false)
+            db.storage[9] = {enemy_id = 77}
+            return {}
+        "#);
+        let mut lua = crate::lua_bridge::LuaBridge::open(&vfs.root_string(), "test_mod", 8, 0, 60)
+            .expect("open Lua");
+        for (command, owner) in lua.flush_scoped() {
+            if let gwe_lua_api::GweCommand::SetTimer { name, delay, repeat } = command {
+                assert!(lua.arm_scoped_timer(&name, delay, repeat, 0, owner));
+            }
+        }
+        assert_eq!(lua.pending_timers(), 2);
+        let path = "scripts/test_mod/main.lua";
+        let initial = lua.script_store.snapshot();
+        vfs.write_module("test_mod", r#"
+            db.storage[9] = {enemy_id = 23}
+            gwe.command("set_timer", "bad", 0, true)
+            error("fail")
+        "#);
+        assert!(lua.api.reload_module_vfs("test_mod", path).is_err());
+        assert_eq!(lua.script_store.snapshot(), initial);
+        assert_eq!(lua.eval("return db.storage[9].enemy_id").unwrap().as_i64(), Some(77));
+        assert_eq!(lua.pending_timers(), 2);
+        lua.reset_event_budget();
+        lua.begin_tick(1);
+        lua.queue_timers(1);
+        assert_eq!(lua.pending_timers(), 1);
+        vfs.write_module("test_mod", r#"
+            gwe.on("timer", function() _G.leaked = true end)
+            return {}
+        "#);
+        lua.api.reload_module_vfs("test_mod", path).unwrap();
+        assert_eq!(lua.pending_timers(), 0);
+        assert!(lua.script_store.lock().is_empty());
+        assert!(lua.flush_and_dispatch().is_empty());
+        assert!(lua.eval("return leaked").unwrap().is_nil());
     }
 
     #[test]
@@ -11039,6 +11086,7 @@ return mod
                 goal: "patrol".to_owned(),
             },
             300,
+            None,
         );
         assert_eq!(applied.map(|(_, ok)| ok), Some(true));
         assert_eq!(sim.agents[0].dest_node, dest_before, "dest_node kept");

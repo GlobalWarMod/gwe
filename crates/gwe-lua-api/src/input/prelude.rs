@@ -88,7 +88,7 @@ function input.capture_key(callback)
     if callback ~= nil and type(callback) ~= "function" then
         error("gwe.input.capture_key: callback must be a function or nil", 2)
     end
-    input._capture_cb = callback
+    input._capture_cb = gwe._bind(callback)
     return input._start_capture()
 end
 

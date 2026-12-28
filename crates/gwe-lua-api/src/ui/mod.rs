@@ -267,6 +267,7 @@ pub(crate) struct UiBuild {
 }
 
 /// Snapshot of one screen used for rollback of failed reloads.
+#[derive(Clone)]
 struct UiScreenSnapshot {
     tree: UiTree,
     names: HashMap<String, NodeId>,
@@ -276,7 +277,9 @@ struct UiScreenSnapshot {
 }
 
 /// Snapshot of all screens taken before a reload attempt.
+#[derive(Clone)]
 pub(crate) struct UiSnapshot {
+    theme: Theme,
     screens: HashMap<String, UiScreenSnapshot>,
 }
 
@@ -304,10 +307,9 @@ impl UiRegistry {
     }
 }
 
-/// Shared inner handle: host + assets + registry. Cloned into the native
+/// Shared native state: assets and registry only. Cloned into the native
 /// function closures registered on the VM.
 pub(crate) struct UiInner {
-    pub(crate) host: Arc<dyn ScriptHost>,
     pub(crate) assets: AssetRoot,
     pub(crate) registry: Mutex<UiRegistry>,
 }
@@ -327,14 +329,15 @@ impl UiInner {
 /// a blocking `call` / `load_module`, so the host frame path never races Lua.
 #[derive(Clone)]
 pub struct LuaUi {
+    host: Arc<dyn ScriptHost>,
     inner: Arc<UiInner>,
 }
 
 impl LuaUi {
     pub(crate) fn new(host: Arc<dyn ScriptHost>, assets: AssetRoot) -> Self {
         Self {
+            host,
             inner: Arc::new(UiInner {
-                host,
                 assets,
                 registry: Mutex::new(UiRegistry::new()),
             }),
@@ -625,7 +628,7 @@ impl LuaUi {
                 ScriptValue::Str(prop.to_owned()),
                 value,
             ];
-            match self.inner.host.call("gwe.ui._dispatch", &args) {
+            match self.host.call("gwe.ui._dispatch", &args) {
                 Ok(ScriptValue::Bool(true)) => callbacks += 1,
                 Ok(_) => {}
                 Err(error) => {
@@ -687,7 +690,7 @@ impl LuaUi {
     pub fn unload_screen(&self, name: &str) -> bool {
         let removed = self.inner.lock().screens.remove(name).is_some();
         if removed {
-            let _ = self.inner.host.call(
+            let _ = self.host.call(
                 "gwe.ui._forget_callbacks",
                 &[ScriptValue::Str(name.to_owned())],
             );
@@ -700,7 +703,7 @@ impl LuaUi {
         let source = decode_text(&bytes);
         let snapshot = self.snapshot();
         let chunk = format!("ui:{name}");
-        let outcome = self.inner.host.call(
+        let outcome = self.host.call(
             "gwe.ui._run_source",
             &[ScriptValue::Str(source), ScriptValue::Str(chunk)],
         );
@@ -732,7 +735,22 @@ impl LuaUi {
     // ---- rollback helpers (also used by LuaApi::reload_module_vfs) ------
 
     pub(crate) fn snapshot(&self) -> UiSnapshot {
-        let reg = self.inner.lock();
+        self.inner.snapshot()
+    }
+
+    pub(crate) fn restore(&self, snapshot: UiSnapshot) {
+        let changed = self.inner.restore(snapshot);
+        for name in changed {
+            let _ = self
+                .host
+                .call("gwe.ui._rollback_callbacks", &[ScriptValue::Str(name)]);
+        }
+    }
+}
+
+impl UiInner {
+    pub(crate) fn snapshot(&self) -> UiSnapshot {
+        let reg = self.lock();
         let screens = reg
             .screens
             .iter()
@@ -749,18 +767,19 @@ impl LuaUi {
                 )
             })
             .collect();
-        UiSnapshot { screens }
+        UiSnapshot { screens, theme: reg.theme.clone() }
     }
 
     /// Restores `snapshot`: screens created since it was taken are removed,
     /// screens whose build stamp changed get their previous tree/names/script
-    /// back (layout/draw caches reset) and their Lua callbacks are rolled back.
-    pub(crate) fn restore(&self, snapshot: UiSnapshot) {
+    /// back (layout/draw caches reset). Returns names whose callbacks need rollback.
+    pub(crate) fn restore(&self, snapshot: UiSnapshot) -> Vec<String> {
         let mut changed: Vec<String> = Vec::new();
-        let UiSnapshot { screens } = snapshot;
+        let UiSnapshot { screens, theme } = snapshot;
         {
-            let mut reg = self.inner.lock();
+            let mut reg = self.lock();
             reg.build = None;
+            reg.theme = theme;
             let extra: Vec<String> = reg
                 .screens
                 .keys()
@@ -790,12 +809,7 @@ impl LuaUi {
                 changed.push(name);
             }
         }
-        for name in changed {
-            let _ = self
-                .inner
-                .host
-                .call("gwe.ui._rollback_callbacks", &[ScriptValue::Str(name)]);
-        }
+        changed
     }
 }
 

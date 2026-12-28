@@ -153,6 +153,23 @@ pub trait ScriptStoreHost: Send + Sync + fmt::Debug {
     fn count(&self) -> usize;
     /// Opaque handle of the record (`generation << 32 | id`) or `None`.
     fn handle(&self, id: u32) -> Option<u64>;
+    /// Opaque proxy token. The production store also includes a restore
+    /// epoch. A decimal string crosses LuaJIT without rounding a 64-bit id.
+    fn proxy_token(&self, id: u32) -> Option<u64> {
+        self.handle(id)
+    }
+    /// Hosts with concurrent writers must check and write under one lock.
+    fn proxy_set(&self, id: u32, token: u64, key: &str, value: Option<ScriptScalar>) -> bool {
+        self.proxy_token(id) == Some(token) && self.set_field(id, key, value)
+    }
+    /// Releases the record only if the proxy is still current.
+    fn proxy_release(&self, id: u32, token: u64) -> bool {
+        self.proxy_token(id) == Some(token) && self.release(id)
+    }
+    /// Host rollback action for a module registration transaction.
+    fn checkpoint(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
     /// Sets a white-listed mirror field; `None` clears it. Returns `false` for
     /// a key outside the white list (the record is not created then).
     fn set_field(&self, id: u32, key: &str, value: Option<ScriptScalar>) -> bool;

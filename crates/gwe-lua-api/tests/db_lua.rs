@@ -42,6 +42,7 @@ struct TestInner {
     records: BTreeMap<u32, BTreeMap<String, ScriptScalar>>,
     entities: BTreeMap<u32, u64>,
     next_generation: u32,
+    generations: BTreeMap<u32, u32>,
 }
 
 impl TestStore {
@@ -76,6 +77,10 @@ impl TestInner {
         if !TEST_KEYS.contains(&key) {
             return false;
         }
+        if !self.records.contains_key(&id) {
+            self.next_generation += 1;
+            self.generations.insert(id, self.next_generation);
+        }
         let fields = self.records.entry(id).or_default();
         match value {
             Some(scalar) => {
@@ -96,6 +101,8 @@ impl ScriptStoreHost for TestStore {
             return false;
         }
         inner.next_generation += 1;
+        let generation = inner.next_generation;
+        inner.generations.insert(id, generation);
         inner.records.insert(id, BTreeMap::new());
         true
     }
@@ -123,7 +130,7 @@ impl ScriptStoreHost for TestStore {
         inner
             .records
             .contains_key(&id)
-            .then(|| (u64::from(inner.next_generation) << 32) | u64::from(id))
+            .then(|| (u64::from(inner.generations[&id]) << 32) | u64::from(id))
     }
 
     fn set_field(&self, id: u32, key: &str, value: Option<ScriptScalar>) -> bool {
@@ -818,5 +825,54 @@ fn duplicate_ids_keep_the_first_owner_and_del_obj_unregisters_the_object() {
         "true/true/true/true/true/3/true"
     );
     assert!(!store.has(900));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stale_record_and_nested_proxy_never_reach_a_reused_id() {
+    let root = temp_root("proxy-epoch");
+    let store = Arc::new(TestStore::new());
+    let api = open_with_shim(&root, Some(store.clone()));
+    api.eval(r#"
+        for i = 1, 100 do
+            db.storage[9] = { enemy_id = 77, meet = { gtfo = true } }
+            local stale, sub = db.storage[9], db.storage[9].meet
+            db.storage[9] = { enemy_id = 99, meet = { gtfo = false } }
+            stale.enemy_id = 23
+            stale.meet = nil
+            sub.gtfo = true
+            local fresh = db.storage[9]
+            assert(fresh.enemy_id == 99 and fresh.meet.gtfo == false)
+            local replaced = fresh.meet
+            fresh.meet = nil
+            replaced.gtfo = true
+            assert(gwe.script.field_get(9, "meet.gtfo") == nil)
+            db.storage[9] = nil
+            fresh.enemy_id = 42
+            assert(gwe.script.store_count() == 0)
+        end
+        db.storage[9] = {enemy_id = 77}
+        old = db.storage[9]
+    "#).unwrap();
+    assert!(store.release(9));
+    api.eval("old.enemy_id = 1").unwrap();
+    assert!(!store.has(9));
+    assert!(store.acquire(9));
+    assert!(store.set(9, "enemy_id", Some(ScriptScalar::Int(88))));
+    assert!(store.set(9, "meet.gtfo", Some(ScriptScalar::Bool(false))));
+    api.eval(r#"
+        old.enemy_id = 23
+        assert(db.storage[9].enemy_id == 88 and db.storage[9].meet.gtfo == false)
+        assert(db.storage[9] ~= old)
+        local count = 0
+        for id, row in pairs(db.storage) do
+            assert(id == 9 and row.enemy_id == 88)
+            count = count + 1
+        end
+        assert(count == 1)
+    "#).unwrap();
+    assert_eq!(store.get(9, "enemy_id"), Some(ScriptScalar::Int(88)));
+    assert!(store.set(12, "enemy_id", Some(ScriptScalar::Int(55))));
+    api.eval("db.storage[12] = {}; assert(db.storage[12].enemy_id == 55)").unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }

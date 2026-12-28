@@ -75,6 +75,7 @@ const LOG_TOTAL: u64 = 20;
 /// One host-side timer armed by `gwe.command("set_timer", ...)`.
 #[derive(Clone, Debug)]
 struct HostTimer {
+    owner: Option<std::sync::Weak<()>>,
     name: String,
     fire_tick: u64,
     interval: u64,
@@ -424,7 +425,7 @@ pub struct LuaBridge {
     /// Typed events (`sim_tick`, `goal_reached`) of the current tick.
     pending_events: Vec<GweEvent>,
     /// Timer names due in the current tick.
-    pending_timers: Vec<String>,
+    pending_timers: Vec<(String, Option<std::sync::Weak<()>>)>,
     /// Armed host timers in insertion order.
     timers: Vec<HostTimer>,
     /// `log` lines printed this tick.
@@ -605,6 +606,7 @@ impl LuaBridge {
     /// (within the remaining event budget; due timers that do not fit are
     /// retried on the next tick).
     pub fn queue_timers(&mut self, tick: u64) {
+        self.timers.retain(|t| t.owner.as_ref().is_none_or(|o| o.strong_count() > 0));
         let mut i = 0usize;
         while i < self.timers.len() {
             if self.timers[i].fire_tick > tick {
@@ -617,7 +619,7 @@ impl LuaBridge {
             let name = self.timers[i].name.clone();
             let interval = self.timers[i].interval.max(1);
             let repeat = self.timers[i].repeat;
-            self.pending_timers.push(name);
+            self.pending_timers.push((name, self.timers[i].owner.clone()));
             self.budget_left -= 1;
             self.events_this_tick += 1;
             self.timer_events += 1;
@@ -663,6 +665,17 @@ impl LuaBridge {
     /// Arms a host timer (`gwe.command("set_timer", name, delay, repeat)`).
     /// The delay is in seconds and converted to simulation ticks.
     pub fn arm_timer(&mut self, name: &str, delay_secs: f64, repeat: bool, tick: u64) -> bool {
+        self.arm_scoped_timer(name, delay_secs, repeat, tick, None)
+    }
+
+    pub(crate) fn arm_scoped_timer(
+        &mut self,
+        name: &str,
+        delay_secs: f64,
+        repeat: bool,
+        tick: u64,
+        owner: Option<std::sync::Weak<()>>,
+    ) -> bool {
         if !delay_secs.is_finite() || delay_secs < 0.0 {
             return false;
         }
@@ -672,6 +685,7 @@ impl LuaBridge {
         }
         let delay_ticks = ((delay_secs * self.hz as f64).ceil() as u64).max(1);
         self.timers.push(HostTimer {
+            owner,
             name: name.to_owned(),
             fire_tick: tick.saturating_add(delay_ticks),
             interval: delay_ticks,
@@ -683,7 +697,7 @@ impl LuaBridge {
 
     /// Number of timers currently armed.
     pub fn pending_timers(&self) -> usize {
-        self.timers.len()
+        self.timers.iter().filter(|t| t.owner.as_ref().is_none_or(|o| o.strong_count() > 0)).count()
     }
 
     /// Queues one named gameplay event (wave 18C) when the per-tick event
@@ -750,10 +764,14 @@ impl LuaBridge {
     /// Emits the queued events and drains the VM within the per-tick event
     /// budget; returns the commands Lua issued.
     pub fn flush_and_dispatch(&mut self) -> Vec<GweCommand> {
+        self.flush_scoped().into_iter().map(|(command, _)| command).collect()
+    }
+
+    pub(crate) fn flush_scoped(&mut self) -> Vec<(GweCommand, Option<std::sync::Weak<()>>)> {
         let _z = gwe_profiler::zone!("lua_api/step");
         if self.events_this_tick == 0 && self.pending_named.is_empty() {
             // Nothing was emitted; still collect anything queued earlier.
-            return self.api.take_commands();
+            return self.api.take_scoped_commands();
         }
         if !self.pending_events.is_empty() {
             let events = std::mem::take(&mut self.pending_events);
@@ -763,7 +781,10 @@ impl LuaBridge {
             }
         }
         if !self.pending_timers.is_empty() {
-            let names = std::mem::take(&mut self.pending_timers);
+            let names: Vec<_> = self.pending_timers.drain(..)
+                .filter(|(_, owner)| owner.as_ref().is_none_or(|o| o.strong_count() > 0))
+                .map(|(name, _)| name)
+                .collect();
             self.events_emitted += names.len() as u64;
             if self.emit_timer_batch(&names).is_err() {
                 self.errors += 1;
@@ -799,7 +820,7 @@ impl LuaBridge {
             }
             Err(_) => self.errors += 1,
         }
-        self.api.take_commands()
+        self.api.take_scoped_commands()
     }
 
     fn accumulate_drain(&mut self, stats: &DrainStats) {

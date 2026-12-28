@@ -139,7 +139,9 @@ struct NetSessionView {
 #[derive(Debug)]
 struct NetInner {
     view: NetSessionView,
-    outgoing: VecDeque<NetOutgoingRpc>,
+    outgoing: VecDeque<(NetOutgoingRpc, Option<i64>)>,
+    outgoing_target: Option<SharedNet>,
+    reserved_outgoing: usize,
     incoming: VecDeque<NetIncomingRpc>,
     events: VecDeque<NetNamedEvent>,
     stats: NetStats,
@@ -150,6 +152,8 @@ impl NetInner {
         Self {
             view: NetSessionView::default(),
             outgoing: VecDeque::new(),
+            outgoing_target: None,
+            reserved_outgoing: 0,
             incoming: VecDeque::new(),
             events: VecDeque::new(),
             stats: NetStats::default(),
@@ -286,22 +290,58 @@ impl SharedNet {
         name: &str,
         args: Vec<NetRpcValue>,
     ) -> Result<(), String> {
+        self.queue_scoped(target, name, args, None)
+    }
+
+    pub(crate) fn staged(&self) -> Self {
+        let pending = Self::new();
+        pending.lock().view = self.lock().view.clone();
+        pending.lock().outgoing_target = Some(self.clone());
+        pending
+    }
+
+    pub(crate) fn finish_outgoing(&self, staged: &Self, old: Option<i64>, commit: bool) {
+        let mut pending = staged.lock();
+        let mut active = self.lock();
+        active.reserved_outgoing -= pending.outgoing.len();
+        if commit {
+            if old.is_some() {
+                active.outgoing.retain(|(_, owner)| *owner != old);
+            }
+            active.stats.rpc_sent += pending.outgoing.len() as u64;
+            active.outgoing.append(&mut pending.outgoing);
+        }
+    }
+
+    fn queue_scoped(
+        &self,
+        target: Option<u16>,
+        name: &str,
+        args: Vec<NetRpcValue>,
+        owner: Option<i64>,
+    ) -> Result<(), String> {
         validate_rpc_request(name, &args)?;
         let mut inner = self.lock();
         if !inner.view.active || !inner.view.connected {
             return Err("no active network session".to_owned());
         }
-        if inner.outgoing.len() >= MAX_OUTGOING_RPC {
+        if let Some(target) = &inner.outgoing_target {
+            let mut active = target.lock();
+            if active.outgoing.len() + active.reserved_outgoing >= MAX_OUTGOING_RPC {
+                return Err(format!("rpc queue is full ({MAX_OUTGOING_RPC} pending calls)"));
+            }
+            active.reserved_outgoing += 1;
+        } else if inner.outgoing.len() + inner.reserved_outgoing >= MAX_OUTGOING_RPC {
             return Err(format!(
                 "rpc queue is full ({MAX_OUTGOING_RPC} pending calls)"
             ));
         }
         inner.stats.rpc_sent += 1;
-        inner.outgoing.push_back(NetOutgoingRpc {
+        inner.outgoing.push_back((NetOutgoingRpc {
             target,
             name: name.to_owned(),
             args,
-        });
+        }, owner));
         Ok(())
     }
 
@@ -309,7 +349,7 @@ impl SharedNet {
     pub fn take_outgoing(&self) -> Vec<NetOutgoingRpc> {
         let mut inner = self.lock();
         let mut out = Vec::with_capacity(inner.outgoing.len());
-        while let Some(call) = inner.outgoing.pop_front() {
+        while let Some((call, _)) = inner.outgoing.pop_front() {
             out.push(call);
         }
         out
@@ -431,13 +471,7 @@ net.MAX_ARGS = 8
 net.MAX_STRING_BYTES = 256
 net.MAX_NAME_BYTES = 64
 
-local function owner_module()
-    local owner = rawget(_G, "__gwe_module")
-    if type(owner) == "string" then
-        return owner
-    end
-    return nil
-end
+local owner_module, bind = __gwe_owner, gwe._bind
 
 function net.is_server()
     return net._is_server()
@@ -491,7 +525,7 @@ function net._send_rpc(target, name, ...)
         end
         args[i] = v
     end
-    local res = net._rpc(target, name, args, n)
+    local res = net._rpc(target, name, args, n, select(2, owner_module()))
     if type(res) == "table" and res.ok then
         return true
     end
@@ -521,7 +555,7 @@ function net.on_rpc(name, fn)
         list = {}
         gwe.net._rpcs[name] = list
     end
-    list[#list + 1] = { fn = fn, module = owner_module() }
+    list[#list + 1] = { fn = fn, invoke = bind(fn), module = owner_module() }
     return #list
 end
 
@@ -568,74 +602,8 @@ function net.rpc_handlers(name)
     return #list
 end
 
--- Hot-reload support (called by the host around `reload_module_vfs`): the old module's
--- handlers are detached into a stash while the new chunk runs, the VM's
--- `gwe.events._drop_module` call is suspended for this module, and the stash is either
--- committed (success) or restored (failed reload; the old module stays active).
-net._stash = net._stash or {}
-net._stash_seq = net._stash_seq or 0
-
-function net._detach_module(module)
-    if type(module) ~= "string" or module == "" then
-        return 0
-    end
-    net._stash_seq = net._stash_seq + 1
-    local token = net._stash_seq
-    local stashed = {}
-    for name, list in pairs(gwe.net._rpcs) do
-        local kept = {}
-        local taken = {}
-        for _, entry in ipairs(list) do
-            if entry.module == module then
-                taken[#taken + 1] = entry
-            else
-                kept[#kept + 1] = entry
-            end
-        end
-        if #taken > 0 then
-            stashed[name] = taken
-            if #kept == 0 then
-                gwe.net._rpcs[name] = nil
-            else
-                gwe.net._rpcs[name] = kept
-            end
-        end
-    end
-    net._stash[token] = stashed
-    net._suspend_drop = module
-    return token
-end
-
-function net._finish_reload(token)
-    net._stash[token] = nil
-    net._suspend_drop = nil
-    return 0
-end
-
-function net._restore_module(token)
-    local stashed = net._stash[token]
-    net._stash[token] = nil
-    net._suspend_drop = nil
-    if not stashed then
-        return 0
-    end
-    local restored = 0
-    for name, entries in pairs(stashed) do
-        local list = gwe.net._rpcs[name] or {}
-        for i = #entries, 1, -1 do
-            table.insert(list, 1, entries[i])
-        end
-        gwe.net._rpcs[name] = list
-        restored = restored + #entries
-    end
-    return restored
-end
-
 function net._drop_module(module)
     if type(module) ~= "string" or module == "" then
-        return 0
-    end
-    if net._suspend_drop == module then
         return 0
     end
     local dropped = 0
@@ -664,7 +632,7 @@ function net._dispatch(name, sender, args)
     end
     local snapshot = {}
     for i = 1, #list do
-        snapshot[i] = list[i].fn
+        snapshot[i] = list[i].invoke
     end
     local n = (type(args) == "table" and args.n) or 0
     local called = 0
@@ -718,13 +686,16 @@ fn number_value(value: &ScriptValue) -> Option<f64> {
 pub(crate) fn register_natives(
     host: &Arc<dyn ScriptHost>,
     net: &SharedNet,
+    registrations: &crate::lifecycle::Registrations,
 ) -> Result<(), LuaApiError> {
     host.register_fn("gwe.net._is_server", bind(net.clone(), is_server))?;
     host.register_fn("gwe.net._is_client", bind(net.clone(), is_client))?;
     host.register_fn("gwe.net._local_peer", bind(net.clone(), local_peer))?;
     host.register_fn("gwe.net._peers", bind(net.clone(), peers))?;
     host.register_fn("gwe.net._stats", bind(net.clone(), stats))?;
-    host.register_fn("gwe.net._rpc", bind(net.clone(), rpc))?;
+    let registrations = registrations.clone();
+    let net = net.clone();
+    host.register_fn("gwe.net._rpc", Arc::new(move |args| rpc(&registrations.net(&net), args)))?;
     Ok(())
 }
 
@@ -871,7 +842,7 @@ fn rpc(net: &SharedNet, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
         };
         values.push(converted);
     }
-    match net.queue_rpc(target, name, values) {
+    match net.queue_scoped(target, name, values, args.get(4).and_then(ScriptValue::as_i64)) {
         Ok(()) => Ok(table(vec![("ok", ScriptValue::Bool(true))])),
         Err(error) => Ok(failure(error)),
     }

@@ -156,7 +156,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gwe_classes::ClassRegistry;
-use gwe_script::{ScriptHost, ScriptValue};
+use gwe_script::ScriptHost;
 
 use crate::error::LuaApiError;
 
@@ -255,8 +255,8 @@ pub(crate) struct ClassesInner {
     spawn: Arc<spawn_read::SpawnReader>,
 }
 
-#[derive(Debug, Default)]
-struct ClassesState {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClassesState {
     /// Unique registrations in registration order (keyed by primary key).
     registered: Vec<Registration>,
     /// Class name -> script class.
@@ -307,7 +307,7 @@ impl ClassesState {
 }
 
 impl ClassesInner {
-    fn lock(&self) -> MutexGuard<'_, ClassesState> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, ClassesState> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -325,7 +325,7 @@ pub(crate) fn register_all(
     host: &Arc<dyn ScriptHost>,
     root: &Path,
     configs: crate::LazyConfigs,
-) -> Result<(), LuaApiError> {
+) -> Result<Arc<ClassesInner>, LuaApiError> {
     let inner = Arc::new(ClassesInner {
         root: root.to_path_buf(),
         state: Mutex::new(ClassesState::default()),
@@ -334,48 +334,7 @@ pub(crate) fn register_all(
     });
     natives::register(host, &inner)?;
     host.eval(prelude::CLASSES_PRELUDE)?;
-    Ok(())
-}
-
-/// Starts a module hot-reload cycle of the classes layer: objects created by
-/// the active module generation are staged so a failed reload retires only
-/// the new attempts and a committed reload retires the old generation.
-pub(crate) fn begin_module_reload(host: &Arc<dyn ScriptHost>, module: &str) {
-    if let Err(error) = host.call(
-        "gwe.classes._begin_module_reload",
-        &[ScriptValue::Str(module.to_owned())],
-    ) {
-        log::debug!(
-            target: "gwe_lua",
-            "gwe.classes: begin_module_reload('{module}'): {error}"
-        );
-    }
-}
-
-/// Finishes a module hot-reload cycle: `commit` retires the objects of the
-/// previous generation, rollback retires the objects created by the failed
-/// attempt (both with `on_unregister` in reverse creation order).
-pub(crate) fn finish_module_reload(host: &Arc<dyn ScriptHost>, module: &str, commit: bool) {
-    if let Err(error) = host.call(
-        "gwe.classes._finish_module_reload",
-        &[ScriptValue::Str(module.to_owned()), ScriptValue::Bool(commit)],
-    ) {
-        log::debug!(
-            target: "gwe_lua",
-            "gwe.classes: finish_module_reload('{module}', {commit}): {error}"
-        );
-    }
-}
-
-/// Releases the live objects owned by `module` (failed chunk load or module
-/// unload) with `on_unregister` in reverse creation order.
-pub(crate) fn drop_module(host: &Arc<dyn ScriptHost>, module: &str) {
-    if let Err(error) = host.call(
-        "gwe.classes._drop_module",
-        &[ScriptValue::Str(module.to_owned())],
-    ) {
-        log::debug!(target: "gwe_lua", "gwe.classes: drop_module('{module}'): {error}");
-    }
+    Ok(inner)
 }
 
 /// `gwe.classes.spawn_all` over the bounded streaming spawn reader (review

@@ -60,13 +60,7 @@ gwe.events._subs = gwe.events._subs or {}
 -- chunk / `on_load` / `on_unload` hooks run. `gwe.events.off(name)` and the
 -- host hook `gwe.events._drop_module(name)` only drop that module's handlers,
 -- so unloading or reloading one mod never removes another mod's subscriptions.
-local function owner_module()
-    local owner = rawget(_G, "__gwe_module")
-    if type(owner) == "string" then
-        return owner
-    end
-    return nil
-end
+local owner_module, bind = __gwe_owner, gwe._bind
 
 function gwe.events.on(name, fn)
     if type(name) ~= "string" or name == "" then
@@ -80,7 +74,7 @@ function gwe.events.on(name, fn)
         list = {}
         gwe.events._subs[name] = list
     end
-    list[#list + 1] = { fn = fn, module = owner_module() }
+    list[#list + 1] = { fn = fn, invoke = bind(fn), module = owner_module() }
     return #list
 end
 
@@ -167,7 +161,7 @@ function gwe.events._dispatch(name, payload)
     -- Iterate over a snapshot: handlers may subscribe/unsubscribe.
     local snapshot = {}
     for i = 1, #list do
-        snapshot[i] = list[i].fn
+        snapshot[i] = list[i].invoke
     end
     local called = 0
     local payload = payload or {}

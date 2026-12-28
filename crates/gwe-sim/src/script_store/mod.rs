@@ -61,6 +61,8 @@ pub struct ScriptStore {
     records: BTreeMap<u32, ScriptRecord>,
     by_entity: BTreeMap<EntityId, u32>,
     next_generation: u32,
+    // Local to the running VM. Snapshot bytes and replay hashes stay stable.
+    restore_epoch: u32,
 }
 
 impl ScriptStore {
@@ -264,6 +266,11 @@ impl ScriptStore {
             .map(|record| (u64::from(record.generation) << 32) | u64::from(id))
     }
 
+    fn proxy_token(&self, id: u32) -> Option<u64> {
+        let record = self.records.get(&id)?;
+        Some((u64::from(self.restore_epoch) << 32) | u64::from(record.generation))
+    }
+
     /// Sets (`Some`) or clears (`None`) a white-listed mirror field; creates
     /// the record when needed. Returns `false` for a key outside the white list
     /// or an incompatible scalar type (the record is not created then).
@@ -426,6 +433,7 @@ impl ScriptStore {
         self.records = records;
         self.by_entity = by_entity;
         self.next_generation = next_generation;
+        self.restore_epoch = self.restore_epoch.wrapping_add(1);
         Ok(())
     }
 }
@@ -525,6 +533,29 @@ impl ScriptStoreHost for SharedScriptStore {
 
     fn handle(&self, id: u32) -> Option<u64> {
         self.lock().handle(id)
+    }
+
+    fn proxy_token(&self, id: u32) -> Option<u64> {
+        self.lock().proxy_token(id)
+    }
+
+    fn proxy_set(&self, id: u32, token: u64, key: &str, value: Option<ScriptScalar>) -> bool {
+        let mut store = self.lock();
+        if store.proxy_token(id) != Some(token) {
+            return false;
+        }
+        store.fields_mut(id).is_some_and(|fields| fields.set_by_key(key, value))
+    }
+
+    fn proxy_release(&self, id: u32, token: u64) -> bool {
+        let mut store = self.lock();
+        store.proxy_token(id) == Some(token) && store.release(id)
+    }
+
+    fn checkpoint(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        let target = self.clone();
+        let saved = self.lock().clone();
+        Some(Box::new(move || *target.lock() = saved))
     }
 
     fn set_field(&self, id: u32, key: &str, value: Option<ScriptScalar>) -> bool {

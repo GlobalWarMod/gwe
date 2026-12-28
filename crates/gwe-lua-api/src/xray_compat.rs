@@ -318,6 +318,12 @@ end
 
 -- Callback registry (`axr_main` stub used by `_g.script`) ------------------
 local callbacks = {}
+local bind_callback = gwe._bind
+function gwe._xray_callbacks(next_set)
+  local old = callbacks
+  if next_set then callbacks = next_set end
+  return old
+end
 local declared = {}
 for _, name in ipairs({
   "actor_on_first_update", "actor_on_update", "actor_on_update_fast", "actor_on_update_slow",
@@ -418,7 +424,7 @@ function axr_main.callback_set(name, target, throttle_ms)
       return true
     end
   end
-  list[#list + 1] = { fn = fn, target = target, throttle = throttle_ms, last = nil }
+  list[#list + 1] = { fn = bind_callback(fn), target = target, throttle = throttle_ms, last = nil }
   return true
 end
 function axr_main.callback_unset(name, target)

@@ -65,6 +65,7 @@ use crate::xray_compat::{self, XrayCompat};
 use crate::logic::{self, LogicShared};
 use crate::dialogs::{self, SharedDialogs};
 use crate::command::{parse_command, GweCommand};
+use crate::lifecycle::{CommandQueue, Registrations};
 use crate::cvars;
 use crate::save;
 use crate::error::LuaApiError;
@@ -90,6 +91,30 @@ use crate::world::WorldView;
 const PRELUDE: &str = r#"
 gwe = gwe or {}
 gwe.version = "v0"
+local owner, context, command = __gwe_owner, __gwe_context, gwe.command
+local owners = setmetatable({}, { __mode = "k" })
+local contexts = setmetatable({}, { __mode = "k" })
+function gwe._bind(fn, previous)
+    if not fn then return nil end
+    local name, generation = owner()
+    local invoke
+    if name then
+        invoke = context()
+    elseif previous and owners[previous] then
+        -- A host-side override preserves the original owner.
+        generation, invoke = owners[previous], contexts[previous]
+    else
+        return fn
+    end
+    local function bound(...) return invoke(fn, ...) end
+    owners[bound], contexts[bound] = generation, invoke
+    return bound
+end
+function gwe._generation(fn) return owners[fn] end
+function gwe.command(...)
+    local _, generation = owner()
+    return command(generation, ...)
+end
 function gwe.on(event, fn) return on(event, fn) end
 function gwe.off(event, fn) return off(event, fn) end
 function gwe.vector(x, y, z) return Vector.new(x or 0, y or 0, z or 0) end
@@ -422,7 +447,7 @@ pub struct LuaApi {
     pub(crate) host: Arc<dyn ScriptHost>,
     tick: Arc<AtomicU64>,
     world: Arc<RwLock<Arc<WorldView>>>,
-    commands: Arc<Mutex<Vec<GweCommand>>>,
+    commands: Arc<Mutex<CommandQueue>>,
     dropped_commands: Arc<AtomicU64>,
     sync_world_view_from_events: bool,
     opened_at: Instant,
@@ -467,7 +492,7 @@ impl LuaApi {
         let tick = Arc::new(AtomicU64::new(0));
         let world: Arc<RwLock<Arc<WorldView>>> =
             Arc::new(RwLock::new(Arc::new(WorldView::new())));
-        let commands: Arc<Mutex<Vec<GweCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let commands: Arc<Mutex<CommandQueue>> = Arc::default();
         let dropped_commands = Arc::new(AtomicU64::new(0));
         let strings = Arc::new(StringTable::load(root, &config.lang));
         let loc_missing: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -552,17 +577,18 @@ impl LuaApi {
         host.eval(INVENTORY_PRELUDE)?;
         host.eval(ACTOR_PRELUDE)?;
         host.eval(gameplay::equipment::EQUIPMENT_PRELUDE)?;
-        logic::register_natives(&host, &logic)?;
+        let registrations = Registrations::default();
+        logic::register_natives(&host, &logic, &registrations)?;
         host.eval(logic::LOGIC_PRELUDE)?;
         trade::register_natives(&host, &trade, &config.inventory)?;
         host.eval(trade::TRADE_PRELUDE)?;
-        dialogs::register_natives(&host, &dialogs)?;
+        dialogs::register_natives(&host, &dialogs, &registrations)?;
         host.eval(dialogs::DIALOGS_PRELUDE)?;
         let save = save::register(&host)?;
         let net = SharedNet::new();
-        net::register_natives(&host, &net)?;
+        net::register_natives(&host, &net, &registrations)?;
         host.eval(net::NET_PRELUDE)?;
-        crate::classes::register_all(&host, root, configs)?;
+        let classes = crate::classes::register_all(&host, root, configs)?;
         // X-Ray compatibility layer (plan 49, W0/W1): the shim needs the
         // `gwe.classes` `class` it wraps, so it is installed last. The
         // `getFS()` / `ini_file` facades read the same asset root and write
@@ -574,6 +600,10 @@ impl LuaApi {
             &assets,
             write_root.as_deref(),
             root,
+        )?;
+        registrations.install(
+            &host, logic.clone(), dialogs.clone(), net.clone(), ui.shared().clone(), classes, commands.clone(),
+            config.script_store.clone(),
         )?;
         if let Some(global) = &config.xray.global_script {
             host.eval(&format!(
@@ -670,9 +700,8 @@ impl LuaApi {
         Ok(())
     }
 
-    /// Reconciles the Rust store with the Lua `db.storage` map: records whose
-    /// Lua entry was removed with `db.storage[id] = nil` (which bypasses
-    /// `__newindex` in LuaJIT) are released. Returns the number released.
+    /// Invalidates stale Lua views and reports releases since the previous
+    /// reconciliation. Assigning nil to a storage entry releases it immediately.
     pub fn script_store_sync(&self) -> Result<usize, LuaApiError> {
         let value = self.eval(
             "if __gwe_script_store_sync then return __gwe_script_store_sync() end return 0",
@@ -884,16 +913,7 @@ impl LuaApi {
         self.ui.set_loading_script(Some(virtual_path.to_owned()));
         let result = self.host.load_module(module_name, &source);
         self.ui.set_loading_script(None);
-        if let Err(error) = result {
-            // A chunk that registered `gwe.net.on_rpc` handlers and then failed leaves no
-            // handlers behind (the VM keeps `gwe.events` subscriptions from failed chunks).
-            let token = self.detach_net_module(module_name);
-            self.finish_net_reload(token, true);
-            // Objects created by the failed chunk end their lifecycle too.
-            crate::classes::drop_module(&self.host, module_name);
-            return Err(error.into());
-        }
-        Ok(())
+        Ok(result?)
     }
 
     /// Re-reads `virtual_path` from the VFS and hot-reloads `module_name`.
@@ -910,163 +930,17 @@ impl LuaApi {
     ) -> Result<ReloadReport, LuaApiError> {
         let _zone = gwe_profiler::zone!("lua_api/reload");
         let source = transform_class_syntax(&self.read_vfs_source(virtual_path)?);
-        let snapshot = self.ui.snapshot();
         self.ui.set_loading_script(Some(virtual_path.to_owned()));
-        // Logic selectors / switch rules are module-owned: the new version
-        // re-registers them while the old ones are still present, and the
-        // reload cycle drops what the new version did not keep (or rolls back
-        // the failed attempt).
-        self.logic.begin_module_reload(module_name);
-        self.dialogs.begin_module_reload(module_name);
-        crate::classes::begin_module_reload(&self.host, module_name);
-        if let Err(error) = self.save.begin_module_reload(module_name) {
-            log::warn!(
-                target: "gwe_lua",
-                "gwe.save: starting reload hooks of `{module_name}` failed: {error}"
-            );
-        }
-        let net_token = self.detach_net_module(module_name);
         let result = self.host.reload_module(module_name, &source);
         self.ui.set_loading_script(None);
-        match result {
-            Ok(report) => {
-                let dropped = self.logic.finish_module_reload(module_name, true);
-                self.clear_lua_selector_names(&dropped);
-                let dropped_dialogs = self.dialogs.finish_module_reload(module_name, true);
-                if let Err(error) = self.save.finish_module_reload(module_name, true) {
-                    log::warn!(
-                        target: "gwe_lua",
-                        "gwe.save: committing reload hooks of `{module_name}` failed: {error}"
-                    );
-                }
-                self.clear_lua_dialog_hooks(&dropped_dialogs);
-                self.finish_net_reload(net_token, true);
-                crate::classes::finish_module_reload(&self.host, module_name, true);
-                Ok(report)
-            }
-            Err(error) => {
-                self.ui.restore(snapshot);
-                let dropped = self.logic.finish_module_reload(module_name, false);
-                self.clear_lua_selector_names(&dropped);
-                let dropped_dialogs = self.dialogs.finish_module_reload(module_name, false);
-                if let Err(error) = self.save.finish_module_reload(module_name, false) {
-                    log::warn!(
-                        target: "gwe_lua",
-                        "gwe.save: rolling back reload hooks of `{module_name}` failed: {error}"
-                    );
-                }
-                self.clear_lua_dialog_hooks(&dropped_dialogs);
-                self.finish_net_reload(net_token, false);
-                crate::classes::finish_module_reload(&self.host, module_name, false);
-                Err(error.into())
-            }
-        }
+        Ok(result?)
     }
 
-    /// Unloads a module (runs `on_unload`, drops its subscriptions and global).
-    ///
-    /// The module's `gwe.ai` logic selectors and switch rules are dropped as
-    /// well (see [`LogicShared::drop_module`]); other modules' registrations and
-    /// host-registered ones stay untouched.
+    /// Retires a module and all of its registrations in one VM command.
     pub fn unload_module(&self, module_name: &str) -> Result<(), LuaApiError> {
-        self.host.unload_module(module_name)?;
-        if let Err(error) = self.save.drop_module(module_name) {
-            log::warn!(
-                target: "gwe_lua",
-                "gwe.save: dropping hooks of module `{module_name}` failed: {error}"
-            );
-        }
-        crate::classes::drop_module(&self.host, module_name);
-        let dropped = self.logic.drop_module(module_name);
-        self.clear_lua_selector_names(&dropped);
-        let dropped_dialogs = self.dialogs.drop_module(module_name);
-        self.clear_lua_dialog_hooks(&dropped_dialogs);
-        Ok(())
-    }
-    /// Clears dropped selectors from the Lua-side `gwe.ai._selectors` table.
-    fn clear_lua_selector_names(&self, names: &[String]) {
-        if names.is_empty() {
-            return;
-        }
-        use std::fmt::Write;
-        let mut source = String::new();
-        for name in names {
-            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
-            let _ = writeln!(
-                source,
-                "if gwe and gwe.ai and gwe.ai._selectors then gwe.ai._selectors[\"{escaped}\"] = nil end"
-            );
-        }
-        let _ = self.host.eval(&source);
+        Ok(self.host.unload_module(module_name)?)
     }
 
-    /// Clears dropped `gwe.dialogs` script hooks (`predicate:<name>` /
-    /// `action:<name>`) from the Lua-side tables after a module unload or
-    /// hot-reload.
-    fn clear_lua_dialog_hooks(&self, names: &[String]) {
-        if names.is_empty() {
-            return;
-        }
-        use std::fmt::Write;
-        let mut source = String::new();
-        for tagged in names {
-            let (kind, name) = match tagged.split_once(':') {
-                Some(parts) => parts,
-                None => ("predicate", tagged.as_str()),
-            };
-            let field = if kind == "action" {
-                "_actions"
-            } else {
-                "_predicates"
-            };
-            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
-            let _ = writeln!(
-                source,
-                "if gwe and gwe.dialogs and gwe.dialogs.{field} then gwe.dialogs.{field}[\"{escaped}\"] = nil end"
-            );
-        }
-        let _ = self.host.eval(&source);
-    }
-
-
-    /// Hot reload: detaches the RPC handlers of `module` into the Lua stash (`gwe.net`) and
-    /// suspends the VM's module-scoped drop for it while the new chunk runs. Returns the token
-    /// used by [`Self::finish_net_reload`] (0 when nothing was detached / the eval failed).
-    fn detach_net_module(&self, module: &str) -> i64 {
-        let escaped = module.replace('\\', "\\\\").replace('"', "\\\"");
-        match self
-            .host
-            .eval(&format!("return gwe.net._detach_module(\"{escaped}\")"))
-        {
-            Ok(value) => value.as_i64().unwrap_or(0),
-            Err(error) => {
-                log::warn!(
-                    target: "gwe_lua",
-                    "gwe.net: detaching handlers of `{module}` failed: {error}"
-                );
-                0
-            }
-        }
-    }
-
-    /// Hot reload: commits (`commit == true`) or rolls back the detached RPC handlers of
-    /// `gwe.net`.
-    fn finish_net_reload(&self, token: i64, commit: bool) {
-        if token <= 0 {
-            return;
-        }
-        let source = if commit {
-            format!("return gwe.net._finish_reload({token})")
-        } else {
-            format!("return gwe.net._restore_module({token})")
-        };
-        if let Err(error) = self.host.eval(&source) {
-            log::warn!(
-                target: "gwe_lua",
-                "gwe.net: finishing reload token {token} (commit={commit}) failed: {error}"
-            );
-        }
-    }
     /// Names of all loaded modules.
     pub fn module_names(&self) -> Result<Vec<String>, LuaApiError> {
         Ok(self.host.module_names()?)
@@ -1140,12 +1014,18 @@ impl LuaApi {
 
     /// Takes every command queued by Lua since the last collection.
     pub fn take_commands(&self) -> Vec<GweCommand> {
+        self.take_scoped_commands().into_iter().map(|(command, _)| command).collect()
+    }
+
+    /// As `take_commands`, retaining a weak lease for each module-issued
+    /// command. Hosts must check it before applying delayed work (timers).
+    pub fn take_scoped_commands(&self) -> Vec<(GweCommand, Option<std::sync::Weak<()>>)> {
         let _zone = gwe_profiler::zone!("lua_api/commands");
         let mut queue = self
             .commands
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *queue)
+        queue.take()
     }
 
     /// Convenience loop body for the host: sets the tick counter readable from
@@ -1268,7 +1148,7 @@ fn register_natives(
     opened_at: Instant,
     tick: Arc<AtomicU64>,
     world: Arc<RwLock<Arc<WorldView>>>,
-    commands: Arc<Mutex<Vec<GweCommand>>>,
+    commands: Arc<Mutex<CommandQueue>>,
     dropped_commands: Arc<AtomicU64>,
     max_pending_commands: usize,
     ui: &Arc<UiInner>,
@@ -1326,15 +1206,15 @@ fn register_natives(
     host.register_fn(
         "gwe.command",
         native(move |args| {
-            let command = parse_command(args)?;
+            let generation = args.first().and_then(ScriptValue::as_i64);
+            let command = parse_command(&args[1..])?;
             let mut queue = commands
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if queue.len() >= max_pending_commands {
+            if !queue.push(generation, command, max_pending_commands) {
                 dropped_commands.fetch_add(1, Ordering::Relaxed);
                 return Ok(ScriptValue::Bool(false));
             }
-            queue.push(command);
             Ok(ScriptValue::Bool(true))
         }),
     )?;

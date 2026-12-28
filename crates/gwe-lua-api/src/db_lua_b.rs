@@ -327,7 +327,7 @@ local function wrap_add_obj(db)
       -- `db.storage[id]` record instead of having it overwritten.
       return false
     end
-    if id ~= nil and rawget(db.storage, id) == nil then
+    if id ~= nil and db.storage[id] == nil then
       db.storage[id] = {}
     end
     return original(obj)
@@ -454,7 +454,7 @@ local function make_db_stub()
       -- record (its fields) and the second object is not registered over it.
       return false
     end
-    if rawget(db.storage, id) == nil then db.storage[id] = {} end
+    if db.storage[id] == nil then db.storage[id] = {} end
     db.storage[id].object = obj
     if is_script_stalker(object_clsid(obj)) then db.add_stalker(obj) end
     return true

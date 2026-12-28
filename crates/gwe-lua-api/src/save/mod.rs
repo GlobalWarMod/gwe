@@ -1242,11 +1242,12 @@ local function hook_list(kind)
     return save._save_hooks
 end
 
+local owner, bind = __gwe_owner, gwe._bind
 local function register_hook(list, fn, api)
     if type(fn) ~= "function" then
         error("gwe.save." .. api .. ": expected a function, got " .. type(fn), 2)
     end
-    local module = rawget(_G, "__gwe_module")
+    local module = owner()
     local base = module or "global"
     local cut = nil
     if module ~= nil then
@@ -1269,7 +1270,7 @@ local function register_hook(list, fn, api)
         base = base,
         module = module,
         seq = save._seq,
-        fn = fn,
+        fn = bind(fn),
     }
     return true
 end

@@ -85,6 +85,9 @@ gwe = gwe or {}
 gwe.classes = gwe.classes or {}
 
 local classes = gwe.classes
+local current_owner = __gwe_owner
+local finalize = rawget(_G, "__gwe_finalize") or function(method, obj) return method(obj) end
+rawset(_G, "__gwe_finalize", nil)
 
 local _defined = {}                       -- class name -> class table
 local _is_class = {}                      -- class table -> true
@@ -217,7 +220,7 @@ function classes._unregister(obj)
   if type(method) ~= "function" then
     return true
   end
-  local ok, err = pcall(method, obj)
+  local ok, err = pcall(finalize, method, obj)
   if ok then
     return true
   end
@@ -470,7 +473,7 @@ end
 
 -- Module that owns new objects created by the running chunk / hook.
 local function current_module()
-  local owner = rawget(_G, "__gwe_module")
+  local owner = current_owner()
   if type(owner) == "string" and owner ~= "" then
     return owner
   end
@@ -1200,6 +1203,43 @@ local function bootstrap_registry()
   classes.cse = cse
 end
 
+
+-- Snapshot method tables and class registrations. Redeclaration clears a
+-- class in place, so restoring just the name would still expose new methods.
+function classes._checkpoint()
+  local function copy(t)
+    local result = {}
+    for k, v in pairs(t) do result[k] = v end
+    return result
+  end
+  local defined, fields, methods = copy(_defined), {}, {}
+  local types, names = copy(_is_class), copy(_class_name)
+  local parents, instances = copy(_class_parent), copy(_inst_mt)
+  for _, cls in pairs(defined) do
+    fields[cls] = copy(cls)
+    if _methods[cls] then methods[cls] = copy(_methods[cls]) end
+  end
+  local sections, prefixes, registrations = copy(_section_class), copy(_section_prefix), copy(_registered)
+  return function()
+    for name, cls in pairs(_defined) do
+      if not defined[name] then
+        if rawget(_G, name) == cls then rawset(_G, name, nil) end
+      end
+    end
+    for name, cls in pairs(defined) do
+      for key in pairs(cls) do rawset(cls, key, nil) end
+      for key, value in pairs(fields[cls]) do rawset(cls, key, value) end
+      rawset(_G, name, cls)
+    end
+    -- The old generation may run on_unload and then be restored again on
+    -- failure. Never hand it the checkpoint tables themselves.
+    _defined, _methods = copy(defined), {}
+    for cls, entries in pairs(methods) do _methods[cls] = copy(entries) end
+    _is_class, _class_name = copy(types), copy(names)
+    _class_parent, _inst_mt = copy(parents), copy(instances)
+    _section_class, _section_prefix, _registered = copy(sections), copy(prefixes), copy(registrations)
+  end
+end
 
 -- Drops every live object of `module` in reverse creation order
 -- (`on_unregister`) and removes them from the published generation. Called on

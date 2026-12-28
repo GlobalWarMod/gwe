@@ -1029,3 +1029,68 @@ fn event_drain_handler_error_with_quota_continues_in_order() {
     assert!(!done.budget_exhausted);
     assert_eq!(seen_subjects(&host), "1,2,3,4");
 }
+
+#[test]
+fn failed_first_load_and_empty_replacement_are_atomic() {
+    let host = vm("registration");
+    host.eval("counter = 23").unwrap();
+    let failure = r#"
+        on("bad", function() end)
+        return {on_load = function()
+            assert(type(counter) == 'table')
+            on("bad", function() end)
+            error("fail after registration")
+        end}
+    "#;
+    assert!(host.load_module("counter", failure).is_err());
+    assert_eq!(host.eval("return counter").unwrap().as_i64(), Some(23));
+    assert!(host.module_names().unwrap().is_empty());
+    assert_eq!(host.subscriber_count("bad").unwrap(), 0);
+
+    let body = r#"
+        on("tick", function()
+            on("child", function() end)
+            _G.n = (_G.n or 0) + 1
+        end)
+        return {}
+    "#;
+    host.load_module("counter", body).unwrap();
+    let tick = || {
+        let mut batch = EventBatch::new();
+        batch.push("tick", 0, 0, 0.0, "");
+        host.emit(batch).unwrap();
+    };
+    tick();
+    host.drain_events(DrainBudget::UNLIMITED).unwrap();
+    assert_eq!(host.subscriber_count("child").unwrap(), 1);
+    tick();
+    host.reload_module("counter", "return {}").unwrap();
+    let stats = host.drain_events(DrainBudget::UNLIMITED).unwrap();
+    assert_eq!((stats.deliveries, stats.skipped), (0, 1));
+    assert_eq!(host.subscriber_count("child").unwrap(), 0);
+    assert_eq!(host.eval("return n").unwrap().as_i64(), Some(1));
+}
+
+#[test]
+fn repeated_reload_releases_retired_exports_and_subscriptions() {
+    let host = vm("retention");
+    host.eval("seen = setmetatable({}, {__mode='v'})").unwrap();
+    let body = r#"
+        local m = {}
+        local function f() return m end
+        on("tick", f)
+        seen[#seen+1] = f
+        return m
+    "#;
+    host.load_module("owner", body).unwrap();
+    for _ in 0..1000 {
+        host.reload_module("owner", body).unwrap();
+    }
+    assert_eq!(host.subscriber_count("tick").unwrap(), 1);
+    host.unload_module("owner").unwrap();
+    assert_eq!(host.subscriber_count("tick").unwrap(), 0);
+    assert_eq!(
+        host.eval("collectgarbage(); collectgarbage(); return next(seen) == nil").unwrap(),
+        ScriptValue::Bool(true)
+    );
+}

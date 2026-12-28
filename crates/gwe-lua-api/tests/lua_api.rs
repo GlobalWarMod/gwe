@@ -719,3 +719,118 @@ return mod
         Some(1)
     );
 }
+
+#[test]
+fn ui_natives_do_not_keep_the_vm_alive() {
+    let vfs = TempVfs::new("vm-lifetime");
+    for i in 0..100 {
+        let api = vfs.open();
+        let host = Arc::downgrade(api.host());
+        match i % 4 {
+            0 => assert!(api.load_module_vfs("missing", "scripts/missing.lua").is_err()),
+            1 => assert!(api.host().load_module("bad", "return {on_load=function() error('init') end}").is_err()),
+            2 => api.shutdown().unwrap(),
+            _ => {}
+        }
+        drop(api);
+        assert!(host.upgrade().is_none(), "leaked VM on iteration {i}");
+    }
+}
+
+#[test]
+fn registrations_commit_together_and_restore_order_after_errors() {
+    let vfs = TempVfs::new("module-transaction");
+    let api = vfs.open();
+    api.host().load_module("first", r#"
+        gwe.net.on_rpc("r", function() _G.trace = trace .. "a" end)
+        return {}
+    "#).unwrap();
+    let source = r#"
+        local marker = "b"
+        local function register()
+            _G.__gwe_module = "first"
+            gwe.on("tick", function() end)
+            gwe.events.on("ping", function()
+                gwe.events.on("child", function() end)
+                gwe.on("nested", function() end)
+                _G.trace = trace .. marker
+            end)
+            gwe.net.on_rpc("r", function() _G.trace = trace .. marker end)
+            assert(gwe.ai.register_selector("sel", function() return marker end))
+            assert(gwe.dialogs.register_predicate("pred", function() return marker end))
+            assert(gwe.dialogs.register_action("act", function() return marker end))
+            gwe.save.on_save(function() return marker end)
+            gwe.ui.on("screen", "node", "click", function() _G.trace = trace .. marker end)
+            assert(gwe.command("set_timer", marker, 1, true))
+            gwe.logic.switch_section(0, "walker@test")
+            if _G.fail_load then error("load failed") end
+        end
+        return {on_load = register, on_unload = function()
+            gwe.events.off("ping")
+            gwe.net.off_rpc("r")
+            if _G.fail_unload then error("unload failed") end
+        end}
+    "#;
+    vfs.write_script(SCRIPT_PATH, source);
+    api.eval("fail_load=true").unwrap();
+    assert!(api.load_module_vfs("test_mod", SCRIPT_PATH).is_err());
+    assert!(api.take_commands().is_empty());
+    assert!(api.logic().take_commands().is_empty());
+    assert_eq!(api.logic().selector_count(), 0);
+    assert!(api.dialogs().actions().is_empty());
+    api.eval(r#"
+        assert(test_mod == nil)
+        assert(gwe.net.rpc_handlers("r") == 1 and gwe.events.handlers("ping") == 0)
+        assert(gwe.save._hook_count("save") == 0)
+        fail_load = false
+    "#).unwrap();
+    api.load_module_vfs("test_mod", SCRIPT_PATH).unwrap();
+    assert!(api.load_module_vfs("test_mod", SCRIPT_PATH).is_err());
+    let mut commands = api.take_scoped_commands();
+    assert_eq!(commands.len(), 1);
+    let lease = commands.pop().unwrap().1.unwrap();
+    let version = api.logic().version();
+    let verify = |marker: &str| {
+        assert_eq!(api.host().subscriber_count("tick").unwrap(), 1);
+        assert_eq!(api.eval(r#"
+            trace=""
+            assert(gwe.net._dispatch("r", 1, {}) == 2)
+            assert(gwe.events.emit("ping", {}) == 1)
+            assert(gwe.ui._dispatch("screen", "node", "on_click"))
+            assert(gwe.save._hook_count("save") == 1)
+            return trace .. gwe.ai._selectors.sel() .. gwe.dialogs._predicates.pred()
+                 .. gwe.dialogs._actions.act() .. gwe.save._save_hooks[1].fn()
+        "#).unwrap(), ScriptValue::Str(format!("a{}", marker.repeat(7))));
+    };
+    verify("b");
+    vfs.write_script(SCRIPT_PATH, "return {");
+    assert!(api.reload_module_vfs("test_mod", SCRIPT_PATH).is_err());
+    verify("b");
+    vfs.write_script(SCRIPT_PATH, &source.replace("\"b\"", "\"c\""));
+    for flags in ["fail_load=true", "fail_load=false; fail_unload=true"] {
+        api.eval(flags).unwrap();
+        assert!(api.reload_module_vfs("test_mod", SCRIPT_PATH).is_err());
+        assert_eq!(version, api.logic().version());
+        assert!(api.take_commands().is_empty());
+        assert!(lease.upgrade().is_some());
+        verify("b");
+    }
+    assert!(api.unload_module("test_mod").is_err());
+    verify("b");
+    api.eval("fail_unload=false").unwrap();
+    api.reload_module_vfs("test_mod", SCRIPT_PATH).unwrap();
+    assert!(lease.upgrade().is_none());
+    assert_eq!(api.host().subscriber_count("nested").unwrap(), 0);
+    assert_eq!(api.emit_named("child", &[]).unwrap(), 0);
+    verify("c");
+    api.unload_module("test_mod").unwrap();
+    assert!(api.take_commands().is_empty());
+    assert_eq!(api.host().subscriber_count("nested").unwrap(), 0);
+    assert_eq!(api.emit_named("child", &[]).unwrap(), 0);
+    api.eval(r#"
+        assert(gwe.net.rpc_handlers("r") == 1)
+        assert(gwe.events.handlers("ping") == 0)
+        assert(gwe.save._hook_count("save") == 0)
+        assert(not gwe.ui._dispatch("screen", "node", "on_click"))
+    "#).unwrap();
+}

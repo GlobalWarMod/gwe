@@ -139,7 +139,10 @@ struct ReloadState {
 #[derive(Default)]
 struct LogicInner {
     snapshot: LogicSnapshot,
-    commands: Vec<LogicCommand>,
+    commands: Vec<(LogicCommand, Option<i64>)>,
+    /// A staged queue reserves capacity in the live queue on acceptance.
+    command_target: Option<LogicShared>,
+    reserved_commands: usize,
     selectors: Vec<String>,
     /// Owning module of each selector entry (`None` = host / unowned).
     selector_owners: Vec<Option<String>>,
@@ -181,6 +184,30 @@ impl LogicShared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub(crate) fn staged(&self, module: &str) -> Self {
+        let copy = Self::new();
+        copy.replace_registrations(self);
+        copy.lock().command_target = Some(self.clone());
+        copy.begin_module_reload(module);
+        copy
+    }
+
+    pub(crate) fn retiring() -> Self {
+        let copy = Self::new();
+        copy.lock().reserved_commands = MAX_PENDING_LOGIC_COMMANDS;
+        copy
+    }
+
+    pub(crate) fn replace_registrations(&self, other: &Self) {
+        let staged = other.lock();
+        let mut active = self.lock();
+        active.selectors.clone_from(&staged.selectors);
+        active.selector_owners.clone_from(&staged.selector_owners);
+        active.rules.clone_from(&staged.rules);
+        active.rule_owners.clone_from(&staged.rule_owners);
+        active.version = staged.version;
+    }
+
     /// Publishes the snapshot of the last host logic phase.
     pub fn publish(&self, snapshot: LogicSnapshot) {
         let mut inner = self.lock();
@@ -201,18 +228,40 @@ impl LogicShared {
 
     /// Queues a command for the host (returns `false` when the queue is full).
     pub fn push_command(&self, command: LogicCommand) -> bool {
+        self.push_scoped(command, None)
+    }
+
+    fn push_scoped(&self, command: LogicCommand, owner: Option<i64>) -> bool {
         let mut inner = self.lock();
-        if inner.commands.len() >= MAX_PENDING_LOGIC_COMMANDS {
+        if let Some(target) = &inner.command_target {
+            let mut active = target.lock();
+            if active.commands.len() + active.reserved_commands >= MAX_PENDING_LOGIC_COMMANDS {
+                return false;
+            }
+            active.reserved_commands += 1;
+        } else if inner.commands.len() + inner.reserved_commands >= MAX_PENDING_LOGIC_COMMANDS {
             return false;
         }
-        inner.commands.push(command);
+        inner.commands.push((command, owner));
         true
     }
 
     /// Takes every queued command since the last drain (FIFO order).
     pub fn take_commands(&self) -> Vec<LogicCommand> {
         let mut inner = self.lock();
-        std::mem::take(&mut inner.commands)
+        inner.commands.drain(..).map(|(command, _)| command).collect()
+    }
+
+    pub(crate) fn finish_commands(&self, staged: &Self, old: Option<i64>, commit: bool) {
+        let mut pending = staged.lock();
+        let mut active = self.lock();
+        active.reserved_commands -= pending.commands.len();
+        if commit {
+            if old.is_some() {
+                active.commands.retain(|(_, owner)| *owner != old);
+            }
+            active.commands.append(&mut pending.commands);
+        }
     }
 
     /// Names of the registered Lua selectors (registration order).
@@ -257,7 +306,10 @@ impl LogicShared {
             return false;
         }
         let mut inner = self.lock();
-        if inner.selectors.iter().any(|s| s == name) {
+        if let Some(index) = inner.selectors.iter().position(|s| s == name) {
+            if owner.is_some() && inner.selector_owners[index].as_deref() != owner {
+                return false;
+            }
             if let Some(reload) = inner.reload.as_mut() {
                 if owner == Some(reload.module.as_str())
                     && reload.old_selectors.iter().any(|s| s == name)
@@ -510,6 +562,7 @@ gwe = gwe or {}
 gwe.logic = gwe.logic or {}
 gwe.ai = gwe.ai or {}
 gwe.ai._selectors = gwe.ai._selectors or {}
+local owner, bind = __gwe_owner, gwe._bind
 
 local function logic_id_arg(id, fname)
     if type(id) == "number" and id == math.floor(id) and id >= 0 then
@@ -546,7 +599,7 @@ function gwe.logic.set_scheme(id, scheme, section)
     if section ~= nil and type(section) ~= "string" then
         error("gwe.logic.set_scheme: section must be a string or nil", 2)
     end
-    return gwe.logic._push("set_scheme", entity, scheme, section or "")
+    return gwe.logic._push("set_scheme", entity, scheme, section or "", select(2, owner()))
 end
 
 function gwe.logic.switch_section(id, section)
@@ -554,7 +607,7 @@ function gwe.logic.switch_section(id, section)
     if type(section) ~= "string" or section == "" then
         error("gwe.logic.switch_section: section must be a non-empty string", 2)
     end
-    return gwe.logic._push("switch_section", entity, section, "")
+    return gwe.logic._push("switch_section", entity, section, "", select(2, owner()))
 end
 
 function gwe.ai.register_selector(name, fn)
@@ -564,9 +617,9 @@ function gwe.ai.register_selector(name, fn)
     if type(fn) ~= "function" then
         error("gwe.ai.register_selector: selector must be a function", 2)
     end
-    local ok = gwe.ai._register_selector(name, rawget(_G, "__gwe_module"))
+    local ok = gwe.ai._register_selector(name, (owner()))
     if ok then
-        gwe.ai._selectors[name] = fn
+        gwe.ai._selectors[name] = bind(fn, gwe.ai._selectors[name])
     end
     return ok
 end
@@ -581,7 +634,7 @@ function gwe.ai.bind_selector(from_section, selector, to_section)
     if type(to_section) ~= "string" or to_section == "" then
         error("gwe.ai.bind_selector: to_section must be a non-empty string", 2)
     end
-    return gwe.ai._bind_selector(from_section, selector, to_section, rawget(_G, "__gwe_module"))
+    return gwe.ai._bind_selector(from_section, selector, to_section, (owner()))
 end
 
 -- Host hook (called by `gwe.events._drop_module` on module unload /
@@ -749,7 +802,7 @@ fn push(shared: &LogicShared, args: &[ScriptValue]) -> ScriptResult<ScriptValue>
             )))
         }
     };
-    Ok(ScriptValue::Bool(shared.push_command(command)))
+    Ok(ScriptValue::Bool(shared.push_scoped(command, args.get(4).and_then(ScriptValue::as_i64))))
 }
 
 fn register_selector(shared: &LogicShared, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
@@ -784,7 +837,17 @@ fn release_module(shared: &LogicShared, args: &[ScriptValue]) -> ScriptResult<Sc
 pub(crate) fn register_natives(
     host: &Arc<dyn ScriptHost>,
     shared: &LogicShared,
+    registrations: &crate::lifecycle::Registrations,
 ) -> Result<(), LuaApiError> {
+    macro_rules! staged {
+        ($name:literal, $func:ident) => {{
+            let shared = shared.clone();
+            let registrations = registrations.clone();
+            host.register_fn($name, native(move |args| {
+                $func(&registrations.logic(&shared), args)
+            }))?;
+        }};
+    }
     macro_rules! reg {
         ($name:literal, $func:ident) => {{
             let shared = shared.clone();
@@ -794,10 +857,10 @@ pub(crate) fn register_natives(
     reg!("gwe.logic._get_logic", get_logic);
     reg!("gwe.logic._list", list);
     reg!("gwe.logic._stats", stats);
-    reg!("gwe.logic._push", push);
-    reg!("gwe.ai._register_selector", register_selector);
-    reg!("gwe.ai._bind_selector", bind_selector);
-    reg!("gwe.ai._release_module", release_module);
+    staged!("gwe.logic._push", push);
+    staged!("gwe.ai._register_selector", register_selector);
+    staged!("gwe.ai._bind_selector", bind_selector);
+    staged!("gwe.ai._release_module", release_module);
     Ok(())
 }
 

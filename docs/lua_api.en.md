@@ -266,7 +266,9 @@ A handler that fails with a Lua error is isolated (`pcall`): the error is logged
 
 Limitations:
 
-- Subscriptions are bound to the module: the owner is the module whose code (chunk, `on_load`, `on_unload`) runs at the moment of `gwe.events.on`. When the module is unloaded or reloaded, the engine drops its subscriptions without touching other modules' ones; `gwe.events.off(name)` without a function drops only the calling module's subscriptions.
+- The VM tracks the owner and generation across nested handlers. Writing `__gwe_module` has no effect on ownership. `gwe.events.off(name)` removes only the calling module's subscriptions.
+- A failed chunk, `on_load` or `on_unload` preserves the old registrations and their order. A failed initial load can be retried immediately. A successful replacement retires the old callbacks, queued commands, outgoing RPCs and simulation timers. Queued events use the handlers active at delivery.
+- Keep file writes and direct changes to world state or shared Lua tables outside registration hooks. The registration transaction cannot undo these effects.
 - Events are synchronous: `emit` and events from Lua (`money_changed`, `player_damaged`) are dispatched right in the call, while `item_picked` arrives from an application frame.
 
 ### Engine named events
@@ -484,6 +486,7 @@ The `classes_demo` sample ports 7 classes (`se_actor`, `se_stalker`, `se_item`, 
 - The `class "..."` rewrite is a byte scanner, not a Lua parser: comments (`--`, `--[[ … ]]`, `--[==[ … ]==]`) and strings are left alone; a `class` after `.` or `:` is not rewritten (`foo.class "x"()` stays as is); the parent is a single `[A-Za-z0-9_.:]` identifier, and expressions such as `class "x"(a or b)` are not supported and produce a regular Lua syntax error. The line count is preserved, so error positions match the original source.
 - `super(...)` works only inside a class method (outside one it raises `super() called outside of a class method`); when the parent has no method of that name it raises `parent of class '...' has no method '...'`. A method wrapper costs one `pcall` per call and drops the inner traceback frames; a method set through `rawset` is not wrapped and cannot use `super`.
 - Re-declaring `class "Name"(parent)` (a module hot reload) with the same parent clears the class table and its methods in place (methods not re-declared disappear, live instances see the new ones); a different parent is an error `class '...' is already defined with another parent`.
+- During a reload, the old module's `on_unload` and `on_unregister` use its own methods. On rollback, objects created by the replacement run its `on_unregister`. If the VM enforces per-call limits, each of these finalizers receives a separate budget. Exhausting it leaves cleanup of the remaining objects unaffected.
 - `spawn_all` reads the file on a worker thread (not on the VM thread): the container is streamed through a fixed buffer, only the requested `limit` range is parsed, and the parsed prefix is cached per file content generation (path, format, size, modification time). Limits before allocation: file up to 512 MB, 131,072 records, `section`/`name` strings up to 512 bytes, at most 32,768 objects per reply (with a warning), bounded warnings; cancellation, an exceeded time budget (3 s) or a parse error frees the whole package. It is a one-shot operation, not a per-frame path; the ~96 MB game-level graph is never read. `source_total` for `level.spawn` needs one header pass over the records, for `all.spawn` the declared vertex count is used (a stream mismatch is warned and corrected on a full read).
 - Classes without a registered Lua class are not created and go to `skipped`. Example of `classes_demo` on the real `all.spawn` (22,081 objects): `spawned 8036 / skipped 14045` (`se_zone_anom=5446`, `se_restrictor=1241`, `se_smart_terrain=569`, `se_item=777`, `se_stalker=2`, `se_actor=1`), `errors=0` — the skipped ones are classes without a ported `se_*` in the demo or without a class alias.
 - `create` and `instantiate` differ: `create` resolves the script class through the dispatcher and calls `__init(section)` + `on_register()`, while `instantiate` calls only `__init(section)` (no dispatcher, no `on_register`). A Lua error during initialization is not hidden: the object does not enter `objects`, `errors` and `skipped` grow, and `create`/`instantiate` return `nil, err`.
@@ -864,7 +867,7 @@ return mod
 - Dialog texts are localized through the string table (`gwe.loc`); when the key is missing from `text/rus`, the key itself is shown. In the real GW data about 39 % of the phrases have no translation in `text/rus` (1573 out of 4101).
 - `open(id)` does not check the dialog conditions (just like the engine) — check availability with `available(id[, profile])`.
 - `available`, `open` and `select` recompute the predicates over the whole dialog graph on every call; with different arguments the key is `name(a,b)`, falling back to `name`.
-- The hook registries are their own (not `gwe.ai`), with limits of 128 predicates and 128 actions; a hook belongs to its owner module (`__gwe_module`) and is dropped when the module is unloaded or reloaded (like `gwe.events` subscriptions); a failed reload rolls back the hooks the failed attempt added.
+- The hook registries are their own (not `gwe.ai`), with limits of 128 predicates and 128 actions; a hook belongs to its owner module and is dropped when the module is unloaded or reloaded (like `gwe.events` subscriptions); a failed reload rolls back the hooks the failed attempt added.
 - One active session per engine: `open` replaces the previous one; `select` after the session finished gives `nil, err` `dialog session already finished`, and `select` with an out-of-range index gives `reply index <N> is out of range (0..<M>)`.
 - Argument errors are raised by the prelude (`gwe.dialogs.has: dialog id must be a non-empty string`, `gwe.dialogs.select: index must be a non-negative integer`, `gwe.dialogs.register_predicate: predicate must be a function`, `gwe.dialogs.set_info: on must be a boolean`); domain failures return `nil, err` (`unknown dialog '<id>'`, `dialog '<id>' has no start phrase '0'`, `dialog '<id>' has no phrase '<id>'`, `reply <N> ('<phrase>') is not available: ...`, `dialog session already finished`).
 - The `events` list is a diagnostic line format (`started:`, `phrase:`, `info:`, `action:`, `builtin:`, `condition:`, `jump:`, `finished:`, `diag:`) and is not a public contract.
@@ -917,11 +920,13 @@ A thin facade over the same store as the X-Ray `ini_file` (plan 50 §4, W1; `cra
 
 Core of the `db` compatibility (plan 50 §3.5, hybrid C+D): the Lua record `db.storage[id]` stays a Lua table, while the `id -> record` index, the `id <-> entity` binding and the white-listed scalar mirror live in Rust (`gwe-sim::script_store::{ScriptStore, ScriptFields, MirrorField}`). The host attaches the store with `LuaApiConfig::with_script_store(Arc<dyn ScriptStoreHost>)`; without it the natives are safe (`false`/`nil`) and the records stay plain Lua tables. The `gwe.script` table is created only when the X-Ray shim is on (`XrayCompat { shim: true, .. }`); the `db` facade (`db.storage`, `db.actor`, `_gw_internal.npc_storage`) is described in `docs/scripting.md` (Russian).
 
+`db.storage[id] = nil` releases the record immediately. Replacing a record or a nested table detaches its old proxies. Those proxies cannot write through a reused ID or into a restored world. After loading section 9, Lua reads the saved mirror, including absent fields and nested values such as `meet.gtfo`. Use `pairs(db.storage)` or `next(db.storage)` to iterate the map. Raw access bypasses the proxy.
+
 | Function | Arguments | Returns | Notes |
 |---|---|---|---|
 | `gwe.script.store_acquire(id)` | object id (`u32`) | `true` when a record was created | creates the Rust index record; a repeated call answers `false` |
 | `gwe.script.store_release(id)` | id | `true` when a record existed | releases the Rust record and drops `db.storage[id]` |
-| `gwe.script.store_has(id)` | id | `boolean` | reconciled with `db.storage`: a record removed with `db.storage[id] = nil` is released |
+| `gwe.script.store_has(id)` | id | `boolean` | checks whether the record exists |
 | `gwe.script.store_ids()` | — | ascending array of ids | deterministic order (`BTreeMap`) |
 | `gwe.script.store_count()` | — | number of records | |
 | `gwe.script.store_handle(id)` | id | number or `nil` | `generation << 32 \| id` |
@@ -967,7 +972,7 @@ Lua save/load hooks and binary IO layer (plan 44, stage 44C; `crates/gwe-lua-api
 | `gwe.save.write(name, fn)` | inside `on_save`: writes a named raw block, `fn(w)` receives a writer; returns `true` |
 | `gwe.save.read(name)` | inside `on_load`: binary string of the block with that name (hook or raw) or `nil` |
 
-- Hooks are kept per VM in registration order and belong to the module active at registration time (`__gwe_module`, including hooks registered from `mod.on_load`); hooks outside a module (for example from `eval`) belong to `global`.
+- Hooks are kept per VM in registration order and belong to the module active at registration time (including hooks registered from `mod.on_load`); hooks outside a module (for example from `eval`) belong to `global`.
 - The hook name is the Lua block name in the `Lua` section: `mod_a`, `mod_a#2`, `mod_a#3`, ... for a module, `global`, `global#2`, ... outside one. The k-th `on_load` hook of a module gets a reader over the k-th saved block of the same name.
 - A module must keep the same number of `on_save` and `on_load` hooks. An `on_load` hook with no saved block is not called and is reported in `LoadReport::missing_blocks`; a saved block no `on_load` hook claims is ignored, reported in `LoadReport::orphan_blocks` and logged as `WARN` (target `gwe_lua`).
 - Hooks are isolated: every hook runs under `pcall`; a failure is logged as `WARN` (target `gwe_lua`) and collected in `SaveCollection::failures` / `LoadReport::failures`, the other hooks still run. A failed `on_save` hook stores nothing: its bytes and the raw blocks it wrote through `gwe.save.write` are dropped. A failed `on_load` hook leaves the module state as it was.
@@ -1169,7 +1174,7 @@ A handler receives one table: `name` — the event name as a string, `subject` �
 Limitations:
 
 - A handler error does not abort the dispatch: it is isolated, counted in the drain statistics (`DrainStats::failed`) and kept as the VM's last error; the remaining handlers and the following events continue.
-- A subscription belongs to the module whose code (chunk, `on_load`, `on_unload`) runs at subscription time (the preludes read the `__gwe_module` global); unloading or reloading the module drops its subscriptions and leaves other modules' alone.
+- A subscription belongs to the module whose code (chunk, `on_load`, `on_unload`) runs at subscription time; unloading or reloading the module drops its subscriptions and leaves other modules' alone.
 - The per-tick event budget is shared (in headless `--lua-events`, 200 by default): excess events are dropped and counted as throttled.
 - Positions are not part of the payload (the table has 5 fields only): read the fresh position with `gwe.entity_pos(ev.subject)`. The world snapshot is updated from `entity_moved` and `goal_reached` automatically unless the host disables `sync_world_view_from_events`.
 
@@ -1543,7 +1548,7 @@ if gwe.net.is_client() and tick % 120 == 0 then
 end
 ```
 
-The mod also registers the `mp_demo` screen (`gwe.ui.screen`), so it runs with `--ui-lua mp_demo --ui-hud`: the panel shows the event counters and the HUD badge (`NET {host|client} {connected|connecting} | peers N/M | ping X ms | drops K`) shows the session state. The `on_rpc`/`gwe.events.on` handlers belong to the module and are removed on unload/hot reload (`gwe.net._drop_module`); offline the module does nothing and makes no outgoing calls.
+The mod also registers the `mp_demo` screen (`gwe.ui.screen`), so it runs with `--ui-lua mp_demo --ui-hud`: the panel shows the event counters and the HUD badge (`NET {host|client} {connected|connecting} | peers N/M | ping X ms | drops K`) shows the session state. The `on_rpc`/`gwe.events.on` handlers belong to the module and are removed on unload/hot reload; offline the module does nothing and makes no outgoing calls.
 
 ### `gwe.net` limitations
 

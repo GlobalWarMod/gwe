@@ -1764,3 +1764,95 @@ return n
     let _ = std::fs::remove_file(&outside);
     assert_eq!(checked, 31);
 }
+
+#[test]
+fn each_retired_object_has_its_own_finalizer_budget() {
+    let root = temp_root("retire-budget");
+    let config = LuaApiConfig::new()
+        .with_limits(gwe_script::VmLimits::UNLIMITED.with_max_instructions(150_000));
+    let api = LuaApi::open(&root, config).unwrap();
+    api.eval("trace = ''").unwrap();
+    let source = r#"
+        class("limited_item", cse_alife_item)
+        function limited_item:on_unregister()
+            _G.trace = trace .. self.m_name
+            if self.m_name == "slow" then
+                -- Finite fallback so a regression fails instead of hanging CI.
+                local i = 0
+                while i < 2000000 do i = i + 1 end
+                _G.trace = trace .. "escaped"
+            end
+        end
+        assert(gwe.classes.create("limited_item", {name="fast"}))
+        assert(gwe.classes.create("limited_item", {name="slow"}))
+        return {on_load = function()
+            if _G.fail_registration then error("reject candidate") end
+        end}
+    "#;
+    api.host().load_module("limited", source).unwrap();
+    api.unload_module("limited").unwrap();
+    assert_eq!(eval_str(&api, "return trace"), "slowfast");
+
+    api.eval("trace = ''; fail_registration = true").unwrap();
+    let failure = api.host().load_module("limited", source).unwrap_err();
+    assert!(failure.to_string().contains("reject candidate"), "{failure}");
+    assert_eq!(eval_str(&api, "return trace"), "slowfast");
+    assert!(api.module_names().unwrap().is_empty());
+    api.host().load_module("limited", "return {}").unwrap();
+    api.unload_module("limited").unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn module_cleanup_uses_the_retired_generations_class_methods() {
+    let root = temp_root("retire-methods");
+    let api = open(&root);
+    api.eval("trace = ''").unwrap();
+    let original = r#"
+        class("retired_item", cse_alife_item)
+        function retired_item:label() return "v1" end
+        function retired_item:on_unregister() _G.trace = trace .. "-drop-" .. self:label() end
+        local obj = assert(gwe.classes.create("retired_item", {}))
+        return {
+            on_unload = function()
+                _G.trace = trace .. "-unload-" .. obj:label()
+                if _G.refuse then
+                    function retired_item:label() return "tainted" end
+                    error("refuse unload")
+                end
+            end,
+            label = function() return obj:label() end,
+        }
+    "#;
+    let replacement = r#"
+        class("retired_item", cse_alife_item)
+        function retired_item:label() return "v2" end
+        function retired_item:on_unregister() _G.trace = trace .. "-drop-" .. self:label() end
+        class("candidate_child", retired_item)
+        function candidate_child:label() return super() .. "child" end
+        local obj = assert(gwe.classes.create("candidate_child", {}))
+        return {label = function() return obj:label() end}
+    "#;
+    api.host().load_module("sample", original).unwrap();
+    api.eval("refuse = true").unwrap();
+    assert!(api.host().reload_module("sample", replacement).is_err());
+    assert_eq!(eval_str(&api, "return trace"), "-unload-v1-drop-v2child");
+    assert_eq!(eval_str(&api, "return sample.label()"), "v1");
+    assert!(api.eval("return rawget(_G, 'candidate_child')").unwrap().is_nil());
+
+    api.eval("trace = ''; refuse = false").unwrap();
+    api.host().reload_module("sample", replacement).unwrap();
+    assert_eq!(eval_str(&api, "return trace"), "-unload-v1-drop-v1");
+    assert_eq!(eval_str(&api, "return sample.label()"), "v2child");
+    assert_eq!(eval_str(&api, r#"
+        local obj = assert(gwe.classes.instantiate("candidate_child", {}))
+        assert(isinstance(obj, "retired_item"))
+        return get_class(obj) .. ":" .. obj:label()
+    "#), "candidate_child:v2child");
+    api.host().reload_module("sample", r#"
+        class("retired_item", cse_alife_item)
+        return {}
+    "#).unwrap();
+    assert_eq!(eval_str(&api, "return trace"), "-unload-v1-drop-v1-drop-v2child");
+    let _ = std::fs::remove_dir_all(&root);
+}

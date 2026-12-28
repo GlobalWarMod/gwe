@@ -495,6 +495,20 @@ impl SharedDialogs {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub(crate) fn staged(&self, module: &str) -> Self {
+        let copy = Self::empty();
+        copy.replace_registrations(self);
+        copy.begin_module_reload(module);
+        copy
+    }
+
+    pub(crate) fn replace_registrations(&self, other: &Self) {
+        let staged = other.lock();
+        let mut active = self.lock();
+        active.predicates.clone_from(&staged.predicates);
+        active.actions.clone_from(&staged.actions);
+    }
+
     /// Whether the dialogue database has been loaded already.
     pub fn is_loaded(&self) -> bool {
         self.lock().db.is_some()
@@ -965,8 +979,10 @@ fn register_hook(inner: &mut DialogInner, name: &str, owner: Option<&str>, predi
     } else {
         (&mut inner.actions, MAX_DIALOG_ACTIONS, false)
     };
-    let exists = map.contains_key(name);
-    if exists {
+    if let Some(previous) = map.get(name) {
+        if owner.is_some() && previous != &owner {
+            return false;
+        }
         if let Some(reload) = inner.reload.as_mut() {
             if owner.as_deref() == Some(reload.module.as_str()) {
                 let kept = if kept_field {
@@ -1513,7 +1529,17 @@ fn release_module_native(
 pub(crate) fn register_natives(
     host: &Arc<dyn ScriptHost>,
     shared: &SharedDialogs,
+    registrations: &crate::lifecycle::Registrations,
 ) -> Result<(), LuaApiError> {
+    macro_rules! staged {
+        ($name:literal, $func:ident) => {{
+            let shared = shared.clone();
+            let registrations = registrations.clone();
+            host.register_fn($name, native(move |args| {
+                $func(&registrations.dialogs(&shared), args)
+            }))?;
+        }};
+    }
     macro_rules! reg {
         ($name:literal, $func:ident) => {{
             let shared = shared.clone();
@@ -1532,9 +1558,9 @@ pub(crate) fn register_natives(
     reg!("gwe.dialogs._context", context_native);
     reg!("gwe.dialogs._set_info", set_info_native);
     reg!("gwe.dialogs._has_info", has_info_native);
-    reg!("gwe.dialogs._register_predicate", register_predicate_native);
-    reg!("gwe.dialogs._register_action", register_action_native);
-    reg!("gwe.dialogs._release_module", release_module_native);
+    staged!("gwe.dialogs._register_predicate", register_predicate_native);
+    staged!("gwe.dialogs._register_action", register_action_native);
+    staged!("gwe.dialogs._release_module", release_module_native);
     Ok(())
 }
 
@@ -1551,6 +1577,7 @@ gwe.dialogs._actions = gwe.dialogs._actions or {}
 gwe.dialogs._errors = gwe.dialogs._errors or {}
 
 local dl = gwe.dialogs
+local owner, bind = __gwe_owner, gwe._bind
 
 local function dl_str(value, what, fname, level)
     if type(value) ~= "string" or not value:match("%S") then
@@ -1705,9 +1732,9 @@ function dl.register_predicate(name, fn)
     if type(fn) ~= "function" then
         error("gwe.dialogs.register_predicate: predicate must be a function", 2)
     end
-    local ok = dl._register_predicate(name, rawget(_G, "__gwe_module"))
+    local ok = dl._register_predicate(name, (owner()))
     if ok then
-        dl._predicates[name] = fn
+        dl._predicates[name] = bind(fn, dl._predicates[name])
     end
     return ok
 end
@@ -1717,9 +1744,9 @@ function dl.register_action(name, fn)
     if type(fn) ~= "function" then
         error("gwe.dialogs.register_action: action must be a function", 2)
     end
-    local ok = dl._register_action(name, rawget(_G, "__gwe_module"))
+    local ok = dl._register_action(name, (owner()))
     if ok then
-        dl._actions[name] = fn
+        dl._actions[name] = bind(fn, dl._actions[name])
     end
     return ok
 end

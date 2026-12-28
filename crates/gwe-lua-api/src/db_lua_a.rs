@@ -17,6 +17,8 @@ local store_ids_n = __gwe_script_store_ids
 local store_count_n = __gwe_script_store_count
 local store_clear_n = __gwe_script_store_clear
 local store_handle_n = __gwe_script_store_handle
+local proxy_token = __gwe_script_proxy_token
+local current_owner = __gwe_owner
 local store_entity_n = __gwe_script_store_entity
 local store_release_entity_n = __gwe_script_store_release_entity
 local field_set_n = __gwe_script_field_set
@@ -88,7 +90,11 @@ end
 
 -- Backings of the live records ([id] = backing table); used to push native
 -- writes back into the Lua record (__gwe_script_store_push).
-local backings = {}
+local backings, records, tokens, owners = {}, {}, {}, {}
+local released = 0
+local function forget(id)
+  records[id], backings[id], tokens[id], owners[id] = nil, nil, nil, nil
+end
 
 local function push_backing(id, key, value)
   if type(key) ~= "string" then return false end
@@ -127,7 +133,7 @@ local function current_storage()
 end
 
 local function drop_record(id)
-  backings[id] = nil
+  forget(id)
   local storage = current_storage()
   if storage ~= nil then
     rawset(storage, id, nil)
@@ -143,7 +149,7 @@ rawset(_G, "__gwe_db_drop_record", drop_record)
 local function record_owner(id)
   local storage = current_storage()
   if storage == nil or id == nil then return nil end
-  local record = rawget(storage, id)
+  local record = storage[id]
   if type(record) ~= "table" then return nil end
   local owner = record.object
   if type(owner) == "table" then return owner end
@@ -156,34 +162,23 @@ local function record_owned_by(id, obj)
 end
 
 local function clear_records()
-  local storage = current_storage()
-  if storage ~= nil then
-    local keys = {}
-    for k in pairs(storage) do keys[#keys + 1] = k end
-    for i = 1, #keys do rawset(storage, keys[i], nil) end
-  end
-  for k in pairs(backings) do backings[k] = nil end
+  backings, records, tokens, owners = {}, {}, {}, {}
+  released = 0
   return true
 end
 
--- Drops Rust records whose Lua entry disappeared (db.storage[id] = nil on an
--- existing key bypasses __newindex in Lua 5.1/LuaJIT). Returns released count.
-local function sync_records()
-  local ids = store_ids_n()
-  if type(ids) ~= "table" then return 0 end
-  local storage = current_storage()
-  local released = 0
-  for i = 1, #ids do
-    local id = ids[i]
-    -- Only records created through `db.storage[id] = {...}` have a backing;
-    -- API-only records (e.g. `gwe.script.store_acquire` or actor vitals) stay.
-    if backings[id] ~= nil and (storage == nil or rawget(storage, id) == nil) then
-      store_release_n(id)
-      backings[id] = nil
-      released = released + 1
-    end
+-- Map writes, including nil, now always go through __newindex. Only discard
+-- detached Lua views here. A newer native generation must never be released.
+local function discard_stale()
+  for id, token in pairs(tokens) do
+    if proxy_token(id) ~= token then forget(id) end
   end
-  return released
+end
+local function sync_records()
+  discard_stale()
+  local count = released
+  released = 0
+  return count
 end
 rawset(_G, "__gwe_script_store_sync", sync_records)
 
@@ -201,16 +196,7 @@ function gs.store_release(id)
 end
 
 function gs.store_has(id)
-  if store_has_n(id) then
-    local storage = current_storage()
-    if backings[id] ~= nil and (storage == nil or rawget(storage, id) == nil) then
-      store_release_n(id)
-      backings[id] = nil
-      return false
-    end
-    return true
-  end
-  return false
+  return store_has_n(id)
 end
 
 function gs.store_ids()
@@ -300,113 +286,209 @@ local function proxy_backing(t)
   return mt and mt.npc_storage_id and mt.backing or nil
 end
 
-local function clear_sub(id, sub)
-  for _, full in pairs(keys_for(sub)) do
-    field_set_n(id, full, nil)
-  end
-end
-
-local function send_sub(id, sub, src)
-  for field, full in pairs(keys_for(sub)) do
-    field_set_n(id, full, src[field])
-  end
-end
-
 local make_proxy
 
-make_proxy = function(id, t, prefix)
+-- Id alone is insufficient. A replaced subtable can even have the same
+-- record generation as its successor, so check both table identities.
+make_proxy = function(id, t, prefix, root, token, restore)
   local keys = keys_for(prefix)
   local is_entry = prefix == ""
   local backing = {}
-  for k, v in pairs(t) do
-    backing[k] = v
+  for k, v in pairs(t) do backing[k] = v end
+  for k in pairs(backing) do rawset(t, k, nil) end
+  if is_entry then
+    records[id], backings[id], tokens[id] = t, backing, token
   end
-  for k in pairs(backing) do
-    rawset(t, k, nil)
+  local function attached()
+    return records[id] == root and (is_entry or rawget(backings[id], prefix) == t)
+  end
+  local function write(full, value)
+    if token == nil then return false end
+    return field_set_n(id, full, value, token)
+  end
+  local function replace_sub(name, value, restoring)
+    if not restoring then
+      for _, full in pairs(keys_for(name)) do write(full, nil) end
+    end
+    if type(value) == "table" then
+      local src = proxy_backing(value)
+      if src then
+        value = {}
+        for k, v in pairs(src) do value[k] = v end
+      end
+      if getmetatable(value) == nil then
+        make_proxy(id, value, name, root, token, restoring)
+      end
+    end
+    rawset(backing, name, value)
   end
 
   local mt = { backing = backing, npc_storage_id = id, prefix = prefix }
   mt.__index = function(_, k)
-    local v = rawget(backing, k)
-    if v ~= nil then return v end
     local full = keys[k]
-    if full ~= nil then
-      local rv = field_get_n(id, full)
-      if rv ~= nil then
-        rawset(backing, k, rv)
-        return rv
-      end
+    if full and token then
+      if not attached() or proxy_token(id) ~= token then return nil end
+      -- Rust owns the scalar mirror. A missing field is authoritative too.
+      return field_get_n(id, full)
     end
-    return nil
+    return rawget(backing, k)
   end
   mt.__newindex = function(_, k, v)
+    if not attached() then return end
     local full = keys[k]
-    if full ~= nil then
-      rawset(backing, k, v)
-      field_set_n(id, full, v)
+    if full then
+      if write(full, v) then rawset(backing, k, v) end
     elseif is_entry and is_mirrored_sub(k) then
-      if rawget(backing, k) == v then
-        return
-      end
-      rawset(backing, k, v)
-      local sub_backing = proxy_backing(v)
-      if sub_backing ~= nil then
-        send_sub(id, k, sub_backing)
-      else
-        clear_sub(id, k)
-        if type(v) == "table" and getmetatable(v) == nil then
-          make_proxy(id, v, k)
-        end
-      end
+      if rawget(backing, k) ~= v then replace_sub(k, v, false) end
     else
       rawset(backing, k, v)
     end
   end
   setmetatable(t, mt)
-
-  if is_entry then
-    backings[id] = backing
-    store_acquire_n(id)
-  end
-  for k, v in pairs(backing) do
-    local full = keys[k]
-    if full ~= nil then
-      field_set_n(id, full, v)
-    elseif is_entry and is_mirrored_sub(k) and type(v) == "table" then
-      local sub_backing = proxy_backing(v)
-      if sub_backing ~= nil then
-        send_sub(id, k, sub_backing)
-      elseif getmetatable(v) == nil then
-        make_proxy(id, v, k)
+  if restore then
+    for field, full in pairs(keys) do rawset(backing, field, field_get_n(id, full)) end
+    if is_entry then
+      for name in pairs(key_sets.subs) do
+        for _, full in pairs(keys_for(name)) do
+          if field_get_n(id, full) ~= nil then
+            replace_sub(name, {}, true)
+            break
+          end
+        end
       end
+    end
+  else
+    for k, v in pairs(backing) do
+      if keys[k] then write(keys[k], v)
+      elseif is_entry and is_mirrored_sub(k) then replace_sub(k, v, false) end
     end
   end
   return t
 end
 
-local function install_record(id, t)
-  if getmetatable(t) ~= nil then
-    return t
-  end
-  -- A fresh table for an existing id starts a new record lifetime.
-  store_release_n(id)
-  return make_proxy(id, t, "")
+local function bind_record(id, token)
+  local t = {}
+  return make_proxy(id, t, "", t, token, true)
 end
 
-local storage_mt = {
-  __newindex = function(map, id, value)
-    if value == nil then
-      store_release_n(id)
-      backings[id] = nil
-      rawset(map, id, nil)
-      return
+-- Keep numeric keys out of the public table. Lua 5.1 otherwise bypasses
+-- __newindex for replacement and deletion of an existing id.
+local storage_mt = {}
+storage_mt.__index = function(_, id)
+  if type(id) ~= "number" then return records[id] end
+  local token = proxy_token(id)
+  if tokens[id] ~= token then
+    forget(id)
+    if token then return bind_record(id, token) end
+  end
+  return records[id]
+end
+storage_mt.__newindex = function(_, id, value)
+  if type(id) ~= "number" then records[id] = value return end
+  if records[id] == value and value ~= nil then return end
+  local token = proxy_token(id)
+  local previous = tokens[id]
+  if value == nil then
+    if (previous or token) and store_release_n(id, previous or token) then
+      released = released + 1
     end
-    if type(value) == "table" and type(id) == "number" then
-      value = install_record(id, value)
+    forget(id)
+    return
+  end
+  if previous and token == previous then
+    if not store_release_n(id, previous) then return end
+    token = nil
+  end
+  forget(id)
+  if type(value) ~= "table" then records[id] = value return end
+  if proxy_backing(value) then
+    local copy = {}
+    for k, v in pairs(proxy_backing(value)) do copy[k] = v end
+    value = copy
+  end
+  if getmetatable(value) ~= nil then records[id] = value return end
+  local restore = token ~= nil
+  if not restore then
+    store_acquire_n(id)
+    token = proxy_token(id)
+    local _, owner = current_owner()
+    owners[id] = owner
+  end
+  make_proxy(id, value, "", value, token, restore)
+end
+
+local function refresh_records()
+  discard_stale()
+  for _, id in ipairs(store_ids_n()) do
+    if records[id] == nil then bind_record(id, proxy_token(id)) end
+  end
+end
+rawset(_G, "__gwe_script_store_rebind", function()
+  local old_owners = owners
+  owners = {}
+  refresh_records()
+  for id, owner in pairs(old_owners) do
+    if records[id] then owners[id] = owner end
+  end
+end)
+
+-- LuaJIT 5.1 builds without __pairs support still need pairs(db.storage).
+-- Other tables retain their original iteration semantics.
+local original_pairs, original_next = pairs, next
+local function storage_pairs()
+  refresh_records()
+  return original_next, records, nil
+end
+storage_mt.__pairs = storage_pairs
+if original_pairs(setmetatable({}, { __pairs = function() return false end })) ~= false then
+  function _G.pairs(t)
+    if type(t) == "table" and getmetatable(t) == storage_mt then return storage_pairs() end
+    return original_pairs(t)
+  end
+end
+function _G.next(t, key)
+  if type(t) == "table" and getmetatable(t) == storage_mt then
+    if key == nil then refresh_records() end
+    return original_next(records, key)
+  end
+  return original_next(t, key)
+end
+
+-- Save table identities as well as contents. Detaching a provisional proxy
+-- must not detach the original object held by a live module closure.
+local function copy(t)
+  local result = {}
+  for k, v in pairs(t) do result[k] = v end
+  return result
+end
+rawset(_G, "__gwe_db_checkpoint", function()
+  local views, roots, stamps, modules = copy(records), copy(backings), copy(tokens), copy(owners)
+  local count = released
+  local fields = {}
+  for _, backing in pairs(roots) do
+    fields[backing] = copy(backing)
+    for _, value in pairs(backing) do
+      local sub = proxy_backing(value)
+      if sub then fields[sub] = copy(sub) end
     end
-    rawset(map, id, value)
-  end,
-}
+  end
+  return function()
+    for backing, saved in pairs(fields) do
+      for k in pairs(backing) do rawset(backing, k, nil) end
+      for k, v in pairs(saved) do rawset(backing, k, v) end
+    end
+    records, backings, tokens, owners = views, roots, stamps, modules
+    released = count
+  end
+end)
+rawset(_G, "__gwe_db_retire", function(generation)
+  for id, owner in pairs(owners) do
+    if owner == generation then
+      if tokens[id] then store_release_n(id, tokens[id]) end
+      forget(id)
+    end
+  end
+end)
 
 -- _gw_internal.npc_storage (compatible with GW npc_storage_bridge.script) ---
 local npc_storage_instance = nil

@@ -129,3 +129,20 @@ fn shared_store_implements_the_host_trait() {
     assert_eq!(host.clear(), 1);
     assert!(host.ids().is_empty());
 }
+
+#[test]
+fn restore_invalidates_proxies_even_if_the_snapshot_has_the_same_handle() {
+    let store = SharedScriptStore::new();
+    assert!(store.set_field(9, "enemy_id", Some(ScriptScalar::Int(88))));
+    let bytes = store.snapshot();
+    let token = store.proxy_token(9).unwrap();
+    assert!(store.proxy_set(9, token, "enemy_id", None));
+    store.restore(&bytes).unwrap();
+    assert_ne!(store.proxy_token(9), Some(token));
+    assert!(!store.proxy_set(9, token, "enemy_id", Some(ScriptScalar::Int(23))));
+    assert!(!store.proxy_release(9, token));
+    assert_eq!(store.snapshot(), bytes);
+    assert!(store.release(9));
+    assert!(!store.proxy_set(9, token, "enemy_id", Some(ScriptScalar::Int(23))));
+    assert!(!store.has(9));
+}

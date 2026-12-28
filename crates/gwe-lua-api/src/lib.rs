@@ -109,6 +109,7 @@ mod event;
 mod gameplay;
 mod input;
 mod logic;
+mod lifecycle;
 mod save;
 mod script_store;
 mod scripts;

@@ -78,6 +78,18 @@ pub(crate) fn register_natives(
         }),
     )?;
 
+    let proxy_store = store.cloned();
+    host.register_fn(
+        "__gwe_script_proxy_token",
+        native(move |args| {
+            let id = parse_id(args, "proxy_token")?;
+            Ok(match proxy_store.as_ref().and_then(|s| s.proxy_token(id)) {
+                Some(token) => ScriptValue::Str(token.to_string()),
+                None => ScriptValue::Nil,
+            })
+        }),
+    )?;
+
     let store_release = store.cloned();
     host.register_fn(
         "__gwe_script_store_release",
@@ -85,7 +97,11 @@ pub(crate) fn register_natives(
             let id = parse_id(args, "store_release")?;
             let removed = store_release
                 .as_ref()
-                .map(|s| s.release(id))
+                .map(|s| match args.get(1) {
+                    None => s.release(id),
+                    Some(token) => token.as_str().and_then(|t| t.parse().ok())
+                        .is_some_and(|token| s.proxy_release(id, token)),
+                })
                 .unwrap_or(false);
             Ok(ScriptValue::Bool(removed))
         }),
@@ -191,7 +207,11 @@ pub(crate) fn register_natives(
             };
             let accepted = field_set
                 .as_ref()
-                .map(|s| s.set_field(id, &key, value))
+                .map(|s| match args.get(3) {
+                    None => s.set_field(id, &key, value),
+                    Some(token) => token.as_str().and_then(|t| t.parse().ok())
+                        .is_some_and(|token| s.proxy_set(id, token, &key, value)),
+                })
                 .unwrap_or(false);
             Ok(ScriptValue::Bool(accepted))
         }),
