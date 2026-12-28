@@ -1502,6 +1502,7 @@ dependencies = [
  "gwe-configs",
  "gwe-profiler",
  "gwe-registry",
+ "gwe-save",
  "log",
 ]
 

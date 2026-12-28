@@ -65,6 +65,7 @@ pub fn check_local_load_allowed() -> Result<(), String> {
 /// The writer journal is owned by the save store. Legacy imports bypass it.
 struct SlotRead {
     raw: Vec<u8>,
+    parsed: Option<Result<SaveFile, gwe_save::SaveError>>,
     key: Option<String>,
     revision: u64,
     confirmed_source: Option<SlotSource>,
@@ -87,6 +88,14 @@ impl SlotRead {
             // Re-read the selected namespace even if the default resolution
             // changes between the check above and opening the file.
             let source = self.confirmed_source.or_else(|| self.key.is_none().then_some(SlotSource::Legacy));
+            if self.recovery.is_none() {
+                let unchanged = manager.matches_bytes(slot, source, limit, &|| cancel.cancelled(), &self.raw)
+                    .map_err(|e| format!("load slot '{slot}': {e}"))?;
+                if !unchanged {
+                    return Err(format!("load slot '{slot}': file changed during validation"));
+                }
+                return Ok(current);
+            }
             let raw = manager.load_bytes_limited(slot, source, limit, &|| cancel.cancelled())
                 .map_err(|e| format!("load slot '{slot}': {e}"))?;
             let raw = if let Some(recovery) = &self.recovery {
@@ -137,13 +146,13 @@ fn read_slot_version(
 ) -> Result<SlotRead, String> {
     let manager = store.slot_manager();
     let load = |name: &str, source| {
-        manager.load_bytes_limited(name, Some(source), limit, &|| cancel.cancelled())
+        manager.read_checked(name, Some(source), limit, &|| cancel.cancelled())
     };
     let deadline = Instant::now() + Duration::from_millis(super::LOAD_WAIT_PENDING_MS);
     if source == Some(SlotSource::Legacy) {
         store.clear_previous_version_offer(slot);
         return load(slot, SlotSource::Legacy)
-            .map(|raw| SlotRead { raw, key: None, revision: 0, confirmed_source: None, recovery: None, failed: None })
+            .map(|read| SlotRead { raw: read.raw, parsed: Some(read.parsed), key: None, revision: 0, confirmed_source: None, recovery: None, failed: None })
             .map_err(|e| format!("load slot '{slot}': {e}"));
     }
     let key = gwe_save::ResolvedSlot::key_of(slot);
@@ -158,7 +167,7 @@ fn read_slot_version(
                 store.clear_previous_version_offer(slot);
             }
             return load(slot, selected)
-                .map(|raw| SlotRead { raw, key: Some(key), revision: 0, confirmed_source: Some(selected), recovery: None, failed: None })
+                .map(|read| SlotRead { raw: read.raw, parsed: Some(read.parsed), key: Some(key), revision: 0, confirmed_source: Some(selected), recovery: None, failed: None })
                 .map_err(|e| format!("load slot '{slot}': {e}"));
         }
         let io = store.slot_io_opt().expect("only the writer issues revisions");
@@ -182,10 +191,10 @@ fn read_slot_version(
                 Some(file_op) => file_op,
                 None => {
                     let source = source.unwrap_or(store.resolve_slot(slot)?.source);
-                    let raw = load(slot, source)
+                    let read = load(slot, source)
                         .map_err(|e| format!("load slot '{slot}': {e}"))?;
                     return Ok(SlotRead {
-                        raw, key: Some(key), revision: state.accepted,
+                        raw: read.raw, parsed: Some(read.parsed), key: Some(key), revision: state.accepted,
                         confirmed_source: Some(source), recovery: None, failed: None,
                     });
                 }
@@ -201,14 +210,15 @@ fn read_slot_version(
                         settle.rev
                     ));
                 };
-                let bytes = load(slot, SlotSource::Own)
+                let read = load(slot, SlotSource::Own)
                     .map_err(|e| format!("load slot '{slot}': {e}"))?;
+                let bytes = read.raw;
                 let len = bytes.len() as u64;
                 if (len == id.bytes && container_digest(&bytes) == id.digest)
-                    || SaveFile::parse(&bytes).is_err()
+                    || read.parsed.is_err()
                 {
                     return Ok(SlotRead {
-                        raw: bytes, key: Some(key), revision: state.accepted,
+                        raw: bytes, parsed: Some(read.parsed), key: Some(key), revision: state.accepted,
                         confirmed_source: Some(SlotSource::Own), recovery: None, failed: None,
                     });
                 }
@@ -231,11 +241,11 @@ fn read_slot_version(
                     .unwrap_or_else(|| "unknown error".to_owned());
                 let resolved = store.resolve_slot(slot)?;
                 let selected = source.unwrap_or(resolved.source);
-                let raw = load(&resolved.name, selected).map_err(|e| {
+                let read = load(&resolved.name, selected).map_err(|e| {
                     format!("load slot '{slot}': newest save failed ({detail}), no previous version to load: {e}")
                 })?;
                 return Ok(SlotRead {
-                    raw, key: Some(key), revision: state.accepted,
+                    raw: read.raw, parsed: Some(read.parsed), key: Some(key), revision: state.accepted,
                     confirmed_source: Some(selected), recovery: None,
                     failed: Some(format!("revision {} failed: {detail}", settle.rev)),
                 });
@@ -563,7 +573,7 @@ fn prepare_slot(
     let mut read = read_slot_version(store, slot, source, limit, cancel)
         .inspect_err(|_| store.clear_previous_version_offer(slot))?;
     cancel.check()?;
-    let file = match SaveFile::parse(&read.raw) {
+    let file = match read.parsed.take().expect("initial checked read") {
         Ok(file) => {
             if let (Some(detail), Some(source)) = (&read.failed, read.confirmed_source) {
                 let offer = super::meta::PreviousOffer::new(source, read.revision, &read.raw);
@@ -1080,6 +1090,18 @@ fn apply_slot(
         ..LoadSummary::default()
     };
 
+    // Fail before installing any gameplay handles or publishing a new epoch.
+    if let (Some(parsed), Some(ui)) = (lua_section.as_ref(), targets.ui_lua.as_deref()) {
+        let save = ui.api().save();
+        let previous = save.slot();
+        save.set_slot(Some(slot));
+        let result = save.invoke_load_hooks_strict(parsed);
+        save.set_slot(previous.as_deref());
+        summary.lua_hooks = result
+            .map_err(|e| format!("load '{slot}': Lua hooks: {e}"))?
+            .hooks_called;
+    }
+
     // ---- apply: Player (plan 93/S2) ---------------------------------------
     // The `Player` section is applied before the late handles and the world:
     // `restore_state` is its only fallible live step and it fails before
@@ -1267,6 +1289,8 @@ fn apply_slot(
                 target: "gwe_save",
                 "save '{slot}': section '{SECTION_EQUIPMENT}' is missing; equipment state reset to the initial state"
             );
+        } else if let Some(inv) = inventory.as_ref() {
+            handle.migrate_instances(inv);
         }
     }
     if let (Some(cull), Some(items)) = (targets.cull.as_deref_mut(), targets.items.as_deref()) {
@@ -1310,53 +1334,10 @@ fn apply_slot(
         }
     }
 
-    // ---- apply: Lua hooks + module diagnostics ----------------------------
-    if let (Some(parsed), Some(ui)) = (lua_section.as_ref(), targets.ui_lua.as_deref_mut()) {
+    // ---- publish slot + module diagnostics --------------------------------
+    if let Some(ui) = targets.ui_lua.as_deref() {
         let api = ui.api();
-        let save = api.save();
-        save.set_slot(Some(slot));
-        match save.invoke_load_hooks(parsed) {
-            Ok(report) => {
-                summary.lua_hooks = report.hooks_called;
-                summary.lua_failures = report.failures.len();
-                for failure in &report.failures {
-                    log::warn!(
-                        target: "gwe_save",
-                        "load '{slot}': on_load hook '{}' failed: {}",
-                        failure.hook,
-                        failure.error
-                    );
-                }
-                for orphan in &report.orphan_blocks {
-                    log::warn!(
-                        target: "gwe_save",
-                        "load '{slot}': saved Lua block '{orphan}' has no matching on_load hook"
-                    );
-                }
-                for unconsumed in &report.unconsumed {
-                    log::warn!(
-                        target: "gwe_save",
-                        "load '{slot}': on_load hook '{}' left {} byte(s) unread",
-                        unconsumed.hook,
-                        unconsumed.remaining
-                    );
-                }
-                if !report.missing_blocks.is_empty() {
-                    log::info!(
-                        target: "gwe_save",
-                        "load '{slot}': {} on_load hook(s) had no saved block (module starts fresh): {}",
-                        report.missing_blocks.len(),
-                        report.missing_blocks.join(", ")
-                    );
-                }
-            }
-            Err(e) => {
-                log::warn!(
-                    target: "gwe_save",
-                    "load '{slot}': Lua on_load hooks could not run: {e}"
-                );
-            }
-        }
+        api.save().set_slot(Some(slot));
         if let Some(saved_modules) = &lua_meta {
             let current = api.module_names().unwrap_or_default();
             for module in saved_modules {
@@ -1377,12 +1358,6 @@ fn apply_slot(
                     summary.lua_extra_modules.join(", ")
                 );
             }
-        }
-    } else if let (Some(parsed), Some(ui)) = (lua_section.as_ref(), targets.ui_lua.as_deref()) {
-        // Empty Lua section or no mutable handle: report parsed modules only.
-        let api = ui.api();
-        if parsed.is_empty() {
-            api.save().set_slot(Some(slot));
         }
     }
 

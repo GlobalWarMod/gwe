@@ -49,7 +49,7 @@ pub use equipment::{
     EquipmentDbStats, EquipmentState, EquipmentStats, OutfitInfo, Protection, UpgradeReceipt,
     BACKPACK_SLOT, BASE_MAX_WEIGHT, OUTFIT_SLOT, SLOT_COUNT,
 };
-pub use inventory::{Inventory, InvEntry};
+pub use inventory::{Inventory, InvEntry, ItemInstance};
 pub use registry::{
     ItemDef, ItemKind, ItemRegistry, OutfitStats, RegistryStats, WeaponStats,
 };

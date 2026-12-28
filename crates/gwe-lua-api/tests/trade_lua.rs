@@ -879,12 +879,15 @@ gwe.trade.register_trader({
         r#"
 local w = gwe.items.get("bread").weight
 local limit = gwe.trade.max_weight()
-local n = math.floor((limit - 0.5) / w)
+local worn = gwe.inventory.weight()
+if worn <= 0 or math.abs(worn - gwe.actor.equipment_stats().weight) > 0.001 then return -5 end
+local n = math.floor((limit - worn - 0.5) / w)
 if n < 10 then return -1 end
 local r, e = gwe.trade.buy("bulk", "bread", n)
 if not r then return -2 end
 if r.weight <= 50 then return -3 end
 if r.weight > limit then return -4 end
+if math.abs(r.weight - worn - n * w) > 0.001 then return -6 end
 return n
 "#,
     );

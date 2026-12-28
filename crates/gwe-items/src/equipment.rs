@@ -254,13 +254,9 @@ impl EquipmentDb {
             if resolved.is_empty() {
                 continue;
             }
-            let map: BTreeMap<&str, &str> = resolved
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            let first = |key: &str| -> Option<&str> {
-                map.get(key).map(|v| clean(v)).filter(|v| !v.is_empty())
-            };
+            let map: BTreeMap<&str, &str> = resolved.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let first =
+                |key: &str| -> Option<&str> { map.get(key).map(|v| clean(v)).filter(|v| !v.is_empty()) };
             if let Some(slot) = engine_slot {
                 db.slots.insert(section.clone(), slot);
             }
@@ -281,11 +277,7 @@ impl EquipmentDb {
                 .and_then(|v| parse_float(v))
                 .unwrap_or(0.0)
                 .max(0.0);
-            let cost = map
-                .get("cost")
-                .and_then(|v| parse_int(v))
-                .unwrap_or(0)
-                .max(0);
+            let cost = map.get("cost").and_then(|v| parse_int(v)).unwrap_or(0).max(0);
             let slot = db.slots.get(&section).copied().unwrap_or(OUTFIT_SLOT);
             let max_weight_bonus = map
                 .get("additional_inventory_weight2")
@@ -297,36 +289,20 @@ impl EquipmentDb {
                 .unwrap_or(0.0)
                 .max(0.0);
             let protection = Protection {
-                burn: first("burn_protection")
-                    .and_then(parse_float)
-                    .unwrap_or(0.0),
-                shock: first("shock_protection")
-                    .and_then(parse_float)
-                    .unwrap_or(0.0),
-                radiation: first("radiation_protection")
-                    .and_then(parse_float)
-                    .unwrap_or(0.0),
+                burn: first("burn_protection").and_then(parse_float).unwrap_or(0.0),
+                shock: first("shock_protection").and_then(parse_float).unwrap_or(0.0),
+                radiation: first("radiation_protection").and_then(parse_float).unwrap_or(0.0),
                 chemical_burn: first("chemical_burn_protection")
                     .and_then(parse_float)
                     .unwrap_or(0.0),
-                telepatic: first("telepatic_protection")
-                    .and_then(parse_float)
-                    .unwrap_or(0.0),
-                strike: first("strike_protection")
-                    .and_then(parse_float)
-                    .unwrap_or(0.0),
-                explosion: first("explosion_protection")
-                    .and_then(parse_float)
-                    .unwrap_or(0.0),
-                wound: first("wound_protection")
-                    .and_then(parse_float)
-                    .unwrap_or(0.0),
+                telepatic: first("telepatic_protection").and_then(parse_float).unwrap_or(0.0),
+                strike: first("strike_protection").and_then(parse_float).unwrap_or(0.0),
+                explosion: first("explosion_protection").and_then(parse_float).unwrap_or(0.0),
+                wound: first("wound_protection").and_then(parse_float).unwrap_or(0.0),
                 fire_wound: first("fire_wound_protection")
                     .and_then(parse_float)
                     .unwrap_or(0.0),
-                hit_fraction_actor: first("hit_fraction_actor")
-                    .and_then(parse_float)
-                    .unwrap_or(1.0),
+                hit_fraction_actor: first("hit_fraction_actor").and_then(parse_float).unwrap_or(1.0),
             };
             let immunities_sect = first("immunities_sect").map(|s| s.to_ascii_lowercase());
             let mut immunities = BTreeMap::new();
@@ -340,10 +316,7 @@ impl EquipmentDb {
                     }
                 }
             }
-            let upgrade_groups = map
-                .get("upgrades")
-                .map(|v| parse_list(v))
-                .unwrap_or_default();
+            let upgrade_groups = map.get("upgrades").map(|v| parse_list(v)).unwrap_or_default();
             let installed_upgrades = map
                 .get("installed_upgrades")
                 .map(|v| parse_list(v))
@@ -583,10 +556,9 @@ impl fmt::Display for EquipError {
             Self::UnsupportedUpgrade { item, upgrade } => {
                 write!(f, "item '{item}' does not support upgrade '{upgrade}'")
             }
-            Self::UpgradeNotAvailable { item, upgrade } => write!(
-                f,
-                "upgrade '{upgrade}' is not unlocked on item '{item}'"
-            ),
+            Self::UpgradeNotAvailable { item, upgrade } => {
+                write!(f, "upgrade '{upgrade}' is not unlocked on item '{item}'")
+            }
             Self::AlreadyApplied { item, upgrade } => {
                 write!(f, "upgrade '{upgrade}' is already installed on '{item}'")
             }
@@ -607,6 +579,40 @@ pub struct EquipmentState {
 }
 
 impl EquipmentState {
+    /// Legacy saves stored one upgrade list per section. Prefer a worn copy,
+    /// otherwise assign that list to exactly one bag unit in sorted order.
+    pub fn migrate_instances(&self, inventory: &mut Inventory, db: &EquipmentDb) {
+        if inventory.serial != 0 {
+            return;
+        }
+        for (slot, section) in self.slots.iter().map(|(s, k)| (Some(*s), k)).chain(
+            self.upgrades
+                .keys()
+                .filter(|k| !self.is_equipped(k))
+                .map(|k| (None, k)),
+        ) {
+            if inventory.count(section) > u32::from(slot.is_none()) {
+                log::warn!("legacy upgrades for {section} assigned to a single copy");
+            }
+            if slot.is_some() && inventory.try_add(section, 1).is_none() {
+                continue;
+            }
+            if let Some(id) = inventory.identify(section) {
+                let item = inventory.instances.get_mut(&id).unwrap();
+                item.slot = slot;
+                item.upgrades = self.upgrades_of(section).to_vec();
+                item.upgrade_cost = item
+                    .upgrades
+                    .iter()
+                    .filter_map(|k| db.upgrades().node(k))
+                    .fold(0i64, |sum, n| sum.saturating_add(n.cost.max(0)));
+            }
+            if slot.is_some() {
+                inventory.remove(section, 1);
+            }
+        }
+    }
+
     /// Empty equipment (nothing equipped, no upgrades).
     pub fn new() -> Self {
         Self::default()
@@ -625,10 +631,7 @@ impl EquipmentState {
     /// Slot of an equipped item section (case-insensitive).
     pub fn item_slot(&self, section: &str) -> Option<u8> {
         let key = section.trim().to_ascii_lowercase();
-        self.slots
-            .iter()
-            .find(|(_, s)| **s == key)
-            .map(|(slot, _)| *slot)
+        self.slots.iter().find(|(_, s)| **s == key).map(|(slot, _)| *slot)
     }
 
     /// Whether `section` is equipped.
@@ -678,6 +681,32 @@ impl EquipmentState {
         db: &EquipmentDb,
         section: &str,
     ) -> Result<EquipOutcome, EquipError> {
+        self.equip_selected(inventory, db, section, None)
+    }
+
+    pub fn equip_instance(
+        &mut self,
+        inventory: &mut Inventory,
+        db: &EquipmentDb,
+        id: u64,
+    ) -> Result<EquipOutcome, EquipError> {
+        let section = inventory
+            .instances
+            .get(&id)
+            .filter(|v| v.slot.is_none())
+            .ok_or_else(|| EquipError::NotInInventory(id.to_string()))?
+            .section
+            .clone();
+        self.equip_selected(inventory, db, &section, Some(id))
+    }
+
+    fn equip_selected(
+        &mut self,
+        inventory: &mut Inventory,
+        db: &EquipmentDb,
+        section: &str,
+        requested: Option<u64>,
+    ) -> Result<EquipOutcome, EquipError> {
         let key = section.trim().to_ascii_lowercase();
         if inventory.count(&key) == 0 {
             return Err(EquipError::NotInInventory(section.to_owned()));
@@ -687,13 +716,36 @@ impl EquipmentState {
             .ok_or_else(|| EquipError::NotEquippable(section.to_owned()))?;
         let replaced = self.slots.get(&slot).cloned();
         let mut next = inventory.clone();
+        let existing = requested.or_else(|| next.instances().find(|v| v.in_bag(&key)).map(|v| v.id));
+        let id = existing
+            .or_else(|| next.identify(&key))
+            .ok_or_else(|| EquipError::NotInInventory(key.clone()))?;
+        let mut selected = next.instances.remove(&id).unwrap();
         if !next.remove(&key, 1) {
             return Err(EquipError::NotInInventory(section.to_owned()));
         }
-        if let Some(old) = replaced.as_deref() {
-            next.add(old, 1);
-        }
         let mut next_state = self.clone();
+        if let Some(old) = replaced.as_deref() {
+            next.try_add(old, 1)
+                .ok_or_else(|| EquipError::NotEquippable(key.clone()))?;
+            if let Some(v) = next.instances.values_mut().find(|v| v.slot == Some(slot)) {
+                v.slot = None;
+            }
+            next_state.upgrades.remove(old);
+        }
+        selected.slot = Some(slot);
+        if let Some(outfit) = db.outfit(&key) {
+            for node in &outfit.installed_upgrades {
+                if db.upgrades().node(node).is_some() && !selected.upgrades.contains(node) {
+                    selected.upgrades.push(node.clone());
+                }
+            }
+        }
+        next_state.upgrades.remove(&key);
+        if !selected.upgrades.is_empty() {
+            next_state.upgrades.insert(key.clone(), selected.upgrades.clone());
+        }
+        next.instances.insert(id, selected);
         next_state.slots.insert(slot, key.clone());
         *self = next_state;
         *inventory = next;
@@ -705,17 +757,18 @@ impl EquipmentState {
     }
 
     /// Unequips the item in `slot`, moving it back to the inventory.
-    pub fn unequip_slot(
-        &mut self,
-        inventory: &mut Inventory,
-        slot: u8,
-    ) -> Result<EquippedItem, EquipError> {
+    pub fn unequip_slot(&mut self, inventory: &mut Inventory, slot: u8) -> Result<EquippedItem, EquipError> {
         let Some(section) = self.slots.get(&slot).cloned() else {
             return Err(EquipError::SlotEmpty(slot));
         };
         let mut next = inventory.clone();
-        next.add(&section, 1);
+        next.try_add(&section, 1)
+            .ok_or_else(|| EquipError::NotEquippable(section.clone()))?;
         let mut next_state = self.clone();
+        if let Some(v) = next.instances.values_mut().find(|v| v.slot == Some(slot)) {
+            v.slot = None;
+        }
+        next_state.upgrades.remove(&section);
         next_state.slots.remove(&slot);
         *self = next_state;
         *inventory = next;
@@ -755,11 +808,7 @@ impl EquipmentState {
 
     /// Upgrade nodes currently installable on `item` (in an unlocked group,
     /// not yet installed, with an effect section), sorted by section.
-    pub fn available_upgrades<'a>(
-        &self,
-        db: &'a EquipmentDb,
-        item: &str,
-    ) -> Vec<&'a UpgradeSpec> {
+    pub fn available_upgrades<'a>(&self, db: &'a EquipmentDb, item: &str) -> Vec<&'a UpgradeSpec> {
         let key = item.trim().to_ascii_lowercase();
         let groups = self.unlocked_groups(db, &key);
         if groups.is_empty() {
@@ -810,13 +859,20 @@ impl EquipmentState {
                 upgrade: up_key,
             });
         }
-        if self.is_upgraded(&item_key, &up_key) {
+        let mut prepared = self.clone();
+        if !self.is_equipped(&item_key) {
+            prepared.upgrades.remove(&item_key);
+            if let Some(v) = inventory.instances().find(|v| v.in_bag(&item_key)) {
+                prepared.upgrades.insert(item_key.clone(), v.upgrades.clone());
+            }
+        }
+        if prepared.is_upgraded(&item_key, &up_key) {
             return Err(EquipError::AlreadyApplied {
                 item: item_key,
                 upgrade: up_key,
             });
         }
-        let groups = self.unlocked_groups(db, &item_key);
+        let groups = prepared.unlocked_groups(db, &item_key);
         if groups.is_empty() {
             return Err(EquipError::UnsupportedUpgrade {
                 item: item_key,
@@ -843,12 +899,30 @@ impl EquipmentState {
                 have: inventory.money(),
             });
         }
-        let mut next_state = self.clone();
+        let mut next_state = prepared;
         next_state
             .upgrades
             .entry(item_key.clone())
             .or_default()
             .push(up_key.clone());
+        let slot = self.item_slot(&item_key);
+        let existing = next_inv
+            .instances()
+            .find(|v| v.section == item_key && v.slot == slot)
+            .map(|v| v.id);
+        if let Some(id) = existing.or_else(|| {
+            if slot.is_none() {
+                next_inv.identify(&item_key)
+            } else {
+                None
+            }
+        }) {
+            let v = next_inv.instances.get_mut(&id).unwrap();
+            v.upgrades = next_state.upgrades_of(&item_key).to_vec();
+            v.upgrade_cost = v.upgrade_cost.saturating_add(spec.cost.max(0));
+        } else if slot.is_none() {
+            return Err(EquipError::NotOwned(item_key));
+        }
         let stats = next_state.stats(db, None);
         let money = next_inv.money();
         *self = next_state;
@@ -898,9 +972,7 @@ impl EquipmentState {
                 out.weight_bonus += outfit.max_weight_bonus;
                 out.artefact_count = out.artefact_count.saturating_add(outfit.artefact_count);
                 out.power_loss = out.power_loss.max(outfit.power_loss);
-                out.control_inertion_factor = out
-                    .control_inertion_factor
-                    .max(outfit.control_inertion_factor);
+                out.control_inertion_factor = out.control_inertion_factor.max(outfit.control_inertion_factor);
                 if item_weight <= 0.0 {
                     item_weight = outfit.weight;
                 }
@@ -941,9 +1013,7 @@ impl EquipmentState {
                 "fire_wound_protection" => out.protection.fire_wound += *delta,
                 "hit_fraction_actor" => out.protection.hit_fraction_actor += *delta,
                 "artefact_count" => {
-                    out.artefact_count = out
-                        .artefact_count
-                        .saturating_add(delta.round().max(0.0) as u32);
+                    out.artefact_count = out.artefact_count.saturating_add(delta.round().max(0.0) as u32);
                 }
                 "inv_weight" => weight += *delta,
                 "power_loss" => out.power_loss += *delta,
@@ -979,10 +1049,7 @@ fn first_token(raw: &str) -> &str {
 }
 
 fn parse_float(raw: &str) -> Option<f32> {
-    first_token(raw)
-        .parse::<f32>()
-        .ok()
-        .filter(|v| v.is_finite())
+    first_token(raw).parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
 fn parse_int(raw: &str) -> Option<i64> {

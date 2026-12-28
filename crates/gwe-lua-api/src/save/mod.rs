@@ -612,6 +612,16 @@ impl LuaSave {
     /// interleaved save on another [`LuaSave`] clone, and the context is removed
     /// on every exit (result or error) so a retry starts clean.
     pub fn collect_save_sections(&self) -> Result<SaveCollection, LuaApiError> {
+        self.collect_save_sections_inner(false)
+    }
+
+    /// Required progress hooks may only use the block codec and Lua data.
+    /// The caller must discard the transaction on any error.
+    pub fn collect_save_sections_strict(&self) -> Result<SaveCollection, LuaApiError> {
+        self.collect_save_sections_inner(true)
+    }
+
+    fn collect_save_sections_inner(&self, strict: bool) -> Result<SaveCollection, LuaApiError> {
         let limits = self.limits();
         let tx = self.inner.begin_tx(TxKind::Save, Vec::new());
         let tx_id = tx.id();
@@ -635,7 +645,7 @@ impl LuaSave {
             ));
             let object: ObjectRef = writer.clone();
             let call = self.host.call(
-                "gwe.save._invoke_save",
+                if strict { "gwe.save._strict_save" } else { "gwe.save._invoke_save" },
                 &[
                     ScriptValue::Int(index as i64),
                     ScriptValue::Object(object),
@@ -702,11 +712,19 @@ impl LuaSave {
                     break;
                 }
             }
+            if strict && !failures.is_empty() {
+                break;
+            }
         }
         let raw = self.inner.take_tx_blocks(tx_id);
         drop(tx);
         if let Some(error) = host_error {
             return Err(error);
+        }
+        if strict {
+            if let Some(failure) = failures.first() {
+                return Err(ScriptError::native(format!("on_save '{}': {}", failure.hook, failure.error)).into());
+            }
         }
         Ok(SaveCollection {
             hooks_called,
@@ -727,12 +745,32 @@ impl LuaSave {
     /// id (plan 62 §7 Q3.4): an interleaved load or save on another clone never
     /// sees or replaces them, and the context is removed on every exit.
     pub fn invoke_load_hooks(&self, section: &LuaSection) -> Result<LoadReport, LuaApiError> {
+        self.invoke_load_hooks_inner(section, false)
+    }
+
+    /// Required progress hooks may only use the block codec and Lua data.
+    /// The caller must discard the transaction on any error.
+    pub fn invoke_load_hooks_strict(&self, section: &LuaSection) -> Result<LoadReport, LuaApiError> {
+        self.invoke_load_hooks_inner(section, true)
+    }
+
+    fn invoke_load_hooks_inner(&self, section: &LuaSection, strict: bool) -> Result<LoadReport, LuaApiError> {
         let limits = self.limits();
         let mut blocks: Vec<LuaBlock> = section.hooks.clone();
         blocks.extend(section.raw.iter().cloned());
         let tx = self.inner.begin_tx(TxKind::Load, blocks);
         let tx_id = tx.id();
         let count = self.hook_count("load")?;
+        if strict {
+            let names = (1..=count)
+                .map(|index| self.hook_info("load", index).map(|info| info.name))
+                .collect::<Result<HashSet<_>, _>>()?;
+            if names.len() != count || count != section.hooks.len()
+                || section.hooks.iter().any(|block| !names.contains(&block.name))
+            {
+                return Err(ScriptError::native("on_load hooks do not match saved blocks").into());
+            }
+        }
         let mut hooks_called = 0usize;
         let mut failures: Vec<SaveHookFailure> = Vec::new();
         let mut missing_blocks: Vec<String> = Vec::new();
@@ -759,7 +797,7 @@ impl LuaSave {
             let reader = Arc::new(ReaderHandle::new(block.data.clone(), limits.max_string_bytes));
             let object: ObjectRef = reader.clone();
             let call = self.host.call(
-                "gwe.save._invoke_load",
+                if strict { "gwe.save._strict_load" } else { "gwe.save._invoke_load" },
                 &[
                     ScriptValue::Int(index as i64),
                     ScriptValue::Object(object),
@@ -816,6 +854,9 @@ impl LuaSave {
                     break;
                 }
             }
+            if strict && (!failures.is_empty() || !unconsumed.is_empty()) {
+                break;
+            }
         }
         drop(tx);
         if let Some(error) = host_error {
@@ -830,6 +871,14 @@ impl LuaSave {
                     block.name
                 );
                 orphan_blocks.push(block.name.clone());
+            }
+        }
+        if strict {
+            if let Some(failure) = failures.first() {
+                return Err(ScriptError::native(format!("{} lua failure(s): on_load '{}': {}", failures.len(), failure.hook, failure.error)).into());
+            }
+            if hooks_called != count || !unconsumed.is_empty() || !orphan_blocks.is_empty() {
+                return Err(ScriptError::native("on_load did not consume all saved blocks").into());
             }
         }
         Ok(LoadReport {
@@ -1244,6 +1293,7 @@ end
 
 local owner, bind = __gwe_owner, gwe._bind
 local function register_hook(list, fn, api)
+    if save._active_tx then error("cannot register hooks during save/load", 2) end
     if type(fn) ~= "function" then
         error("gwe.save." .. api .. ": expected a function, got " .. type(fn), 2)
     end
@@ -1419,4 +1469,6 @@ function save._invoke_load(index, raw, tx)
     end
     return { ok = false, err = tostring(err) }
 end
+save._strict_save = save._invoke_save
+save._strict_load = save._invoke_load
 "##;

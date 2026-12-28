@@ -849,7 +849,15 @@ impl VmRuntime {
                 args,
                 reply,
             } => {
+                let strict = matches!(function.as_str(),
+                    "gwe.save._strict_save" | "gwe.save._strict_load");
+                if strict {
+                    self.lua.set_app_data(StrictHook);
+                }
                 let result = self.guarded(|rt| rt.op_call(&function, &args));
+                if strict {
+                    self.lua.remove_app_data::<StrictHook>();
+                }
                 let _ = reply.send(result);
             }
             Command::Subscribe { event, function, reply } => {
@@ -1157,9 +1165,13 @@ impl VmRuntime {
             }
             Ok(())
         };
+        let save_native = name.starts_with("gwe.save.");
         let callback = self
             .lua
             .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<Value> {
+                if !save_native {
+                    check_hook_access(lua)?;
+                }
                 let mut script_args = Vec::with_capacity(args.len());
                 for arg in args.iter() {
                     script_args.push(from_lua(arg)?);
@@ -1502,7 +1514,8 @@ fn register_script_events(
 
     let on_ops = ops.clone();
     let on_module = active_module.clone();
-    let on = lua.create_function(move |_, (event, func): (String, Function)| {
+    let on = lua.create_function(move |lua, (event, func): (String, Function)| {
+        check_hook_access(lua)?;
         if event.is_empty() {
             return Err(mlua::Error::runtime("on(): event name must not be empty"));
         }
@@ -1518,7 +1531,8 @@ fn register_script_events(
 
     let off_ops = ops.clone();
     let off_module = active_module.clone();
-    let off = lua.create_function(move |_, args: Variadic<Value>| {
+    let off = lua.create_function(move |lua, args: Variadic<Value>| {
+        check_hook_access(lua)?;
         let event = match args.first() {
             Some(Value::String(s)) => s.to_str()?.to_owned(),
             _ => return Err(mlua::Error::runtime("off(name[, fn]): name must be a string")),
@@ -1543,5 +1557,14 @@ fn register_script_events(
     })?;
     globals.set("off", off)?;
 
+    Ok(())
+}
+// Enforce the restriction at dispatch, even for native functions cached by Lua.
+struct StrictHook;
+
+pub(crate) fn check_hook_access(lua: &Lua) -> mlua::Result<()> {
+    if lua.app_data_ref::<StrictHook>().is_some() {
+        return Err(mlua::Error::runtime("native operation unavailable in strict save/load hook"));
+    }
     Ok(())
 }

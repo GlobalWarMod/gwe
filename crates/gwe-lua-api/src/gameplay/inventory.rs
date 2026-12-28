@@ -219,6 +219,7 @@ impl SharedInventory {
             w.u32(entry.count);
         }
         w.i64(inv.money());
+        inv.write_instances(w)?;
         Ok(())
     }
 
@@ -256,6 +257,7 @@ impl SharedInventory {
             next.add(&section, n);
         }
         next.set_money(money);
+        next.read_instances(r)?;
         *self.lock() = next;
         self.bump();
         Ok(())

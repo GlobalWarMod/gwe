@@ -1169,13 +1169,12 @@ impl Pass<'_> {
 /// within the Fast snap distance: a positional correction may never push an agent
 /// off a ledge or over a hole (its grounded state would drop next tick).
 fn has_support<P: PhysicsWorld + ?Sized>(physics: &P, target: Vec3) -> bool {
-    physics
-        .cast_ray_world(
-            target,
-            Vec3::new(0.0, -1.0, 0.0),
-            AGENT_HALF_HEIGHT + AGENT_RADIUS + SUPPORT_PROBE_SLACK,
-        )
-        .hit
+    let hit = physics.cast_ray_world(
+        target,
+        Vec3::new(0.0, -1.0, 0.0),
+        AGENT_HALF_HEIGHT + AGENT_RADIUS + SUPPORT_PROBE_SLACK,
+    );
+    hit.hit && hit.normal.y >= 0.7 && hit.distance >= AGENT_HALF_HEIGHT + AGENT_RADIUS - 0.02
 }
 
 /// Single-u64 grid cell key: `(cx, cz)` packed without collisions.

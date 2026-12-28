@@ -387,6 +387,7 @@ impl SharedTrade {
                 w.u32(count);
             }
         }
+        inner.market.write_campaign(w)?;
         Ok(())
     }
 
@@ -469,12 +470,13 @@ impl SharedTrade {
             }
             traders.push((def, stock));
         }
-        let mut inner = self.lock_loaded();
-        inner
-            .market
-            .replace_traders(traders)
+        let mut market=gwe_items::TradeMarket::default();
+        market.replace_traders(traders)
             .map_err(|e| format!("trade: {e}"))?;
-        inner.market.set_max_weight(market_max);
+        market.read_campaign(r)?;
+        market.set_max_weight(market_max);
+        let mut inner=self.lock_loaded();
+        inner.market=market;
         inner.max_weight_override = max_weight_override;
         Ok(())
     }

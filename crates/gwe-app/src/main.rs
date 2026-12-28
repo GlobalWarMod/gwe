@@ -3971,7 +3971,7 @@ fn run_headless(
             audio.frame(false, player.as_ref().map(audio_app::player_state), gait, materials, None);
         }
         if let Some(strength) = cfg.camera_motion.filter(|_| cfg.camera.is_none()) {
-            let sample = player.as_ref().map(|p| (audio_app::player_state(p), p.controller.gait_cycles_at(p.alpha())));
+            let sample = player.as_ref().map(|p| (audio_app::player_state(p), p.controller.gait_cycles_at(p.alpha()), camera_motion::gait_speeds(p)));
             motion.apply(renderer.views_mut(), sample, 0, fixed_dt, cfg.viewmodel_aim, strength);
         }
         apply_camera_override(renderer.views_mut(), cfg.camera);
@@ -6820,10 +6820,10 @@ fn run_windowed(
                         }
                         if let Some(strength) = cfg.camera_motion.filter(|_| st.camera_override.is_none()) {
                             let sample = st.player.as_ref()
-                                .map(|p| (audio_app::player_state(p), p.controller.gait_cycles_at(p.alpha())))
+                                .map(|p| (audio_app::player_state(p), p.controller.gait_cycles_at(p.alpha()), camera_motion::gait_speeds(p)))
                                 .or_else(|| {
                                     let frame = &st.owner.as_ref()?.frame;
-                                    Some((frame.listener?, frame.body?.gait_cycles))
+                                    Some((frame.listener?, frame.body?.gait_cycles, frame.gait_speeds))
                                 });
                             let ads = cfg.viewmodel_aim || st.input.held(ActionId::Aim)
                                 || st.viewmodel.as_ref().is_some_and(|vm| vm.aim_active());
