@@ -475,7 +475,7 @@ fn laser_ray_hits_the_wall_and_projects_onto_the_dot_bone() {
     // The dot bone sits off-centre in front of the camera (hip pose).
     let dot = cam + Vec3::new(0.9, -0.5, -0.6);
     let solve = solve_laser(cam, dot, &cfg, &lw);
-    let LaserSolve::Hit { dot: glow, point, distance } = solve else {
+    let LaserSolve::Hit { dot: glow, point, distance, .. } = solve else {
         panic!("expected a hit on the wall, got {solve:?}");
     };
     // The wall is at z = -10 (front face): distance along the ray to z = -10.
@@ -665,7 +665,7 @@ fn real_laser_model_with_dot_bone_aims_and_traces() {
     let lw = LaserWorld { world: &world, exclude_character: None };
     let cfg = LaserConfig::dot("test");
     let solve = solve_laser(cam.position, dot_world, &cfg, &lw);
-    let LaserSolve::Hit { dot: glow, point, distance } = solve else {
+    let LaserSolve::Hit { dot: glow, point, distance, .. } = solve else {
         panic!("expected a wall hit, got {solve:?}");
     };
     assert!((point.z + 20.0).abs() < 1e-2, "hit {point:?}");

@@ -896,6 +896,25 @@ impl ViewModelApp {
         Some((cam.position, target))
     }
 
+    pub(crate) fn present_worker_laser(
+        &mut self,
+        renderer: &mut Renderer,
+        current: laser::Request,
+        sample: Option<(laser::Request, LaserSolve)>,
+        fresh: bool,
+    ) {
+        let Some(state) = self.laser.as_ref() else { return };
+        let resolved = sample.and_then(|(previous, result)| {
+            current.resolve(previous, result, &state.config)
+        });
+        match resolved {
+            Some(result) if fresh => self.show_laser(renderer, result),
+            // Reproject on every display frame, but count each physics ray once.
+            Some(LaserSolve::Hit { dot, .. }) => renderer.set_laser_dot(Some(dot)),
+            _ => renderer.clear_laser_dot(),
+        }
+    }
+
     pub(crate) fn show_laser(&mut self, renderer: &mut Renderer, result: LaserSolve) {
         let Some(laser) = self.laser.as_mut() else { return };
         laser.stats.rays += 1;
@@ -904,6 +923,7 @@ impl ViewModelApp {
                 dot,
                 point,
                 distance,
+                ..
             } => {
                 laser.stats.hits += 1;
                 laser.stats.hit_point = point.to_array();
