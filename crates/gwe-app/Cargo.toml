@@ -52,6 +52,9 @@ log = "0.4"
 env_logger = "0.11"
 png = "0.18"
 
+[dev-dependencies]
+gwe-render = { path = "../gwe-render", features = ["visibility-tests"] }
+
 [target.'cfg(windows)'.dependencies]
 # OS process statistics of the statistics overlay (`os_stats.rs`): process
 # memory counters, CPU time and the thread count. Already in the workspace

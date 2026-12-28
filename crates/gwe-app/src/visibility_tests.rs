@@ -1,0 +1,583 @@
+//! Plan 61/H0. Shared visibility semantics and real-level comparison routes.
+
+use super::*;
+use crate::{save_app, Config};
+use gwe_assets_xray::{BoundsSource, LevelBounds};
+use gwe_render::renderer::visibility_probe::{Capture, VisibilityProbe};
+use gwe_render::{MaterialBatch, RendererConfig, ShadowSettings, WorldMesh, WorldTexture};
+use gwe_rhi::{DeviceDesc, RhiInstance};
+
+pub(super) fn game_root() -> String {
+    std::env::var("GWE_TEST_ROOT").unwrap_or_else(|_| crate::DEFAULT_ROOT.to_owned())
+}
+
+/// Two walls, a two-part pickup in front of them, a side wall and a distant
+/// wall. The missing pickup leaves a real gap inside one material batch.
+fn room() -> LevelAssets {
+    let mut bounds = LevelBounds::default();
+    let mut mesh = WorldMesh::default();
+    let mut visuals = Vec::new();
+    for (x, z) in [
+        (-0.75, -4.0),
+        (-0.25, -1.0),
+        (0.25, -1.0),
+        (0.75, -4.0),
+        (20.0, -2.0),
+        (0.0, -400.0),
+    ] {
+        let visual = visuals.len() as u32;
+        let h = if z == -1.0 { 0.23 } else { 0.75 };
+        let base = mesh.vertex_count() as u32;
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            mesh.vertices.extend([
+                x + (2.0 * u - 1.0) * h,
+                (2.0 * v - 1.0) * h,
+                z,
+                u,
+                v,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+            ]);
+        }
+        mesh.indices
+            .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        visuals.push(VisualDrawRef {
+            visual,
+            batch: 0,
+            index_start: visual * 6,
+            index_count: 6,
+        });
+        bounds.visuals.push(VisualBounds {
+            visual,
+            vtype: 1,
+            shader_id: 0,
+            min: [x - h, -h, z - 0.01],
+            max: [x + h, h, z + 0.01],
+            center: [x, 0.0, z],
+            radius: h * 1.5,
+            sector: None,
+            batch: Some(0),
+            index_count: 6,
+            source: BoundsSource::OgfHeader,
+        });
+    }
+    let texture = WorldTexture::rgba8(1, 1, vec![220, 180, 90, 255]);
+    LevelAssets {
+        level_name: "testlevel".into(),
+        batches: vec![MaterialBatch {
+            index_count: mesh.indices.len() as u32,
+            ..Default::default()
+        }],
+        mesh,
+        bounds,
+        visuals,
+        textures: vec![texture.clone()],
+        texture,
+        static_visuals: vec![(7, 1), (7, 2)],
+        sectors: Default::default(),
+        water: Default::default(),
+        rain_cover: None,
+        focus: Default::default(),
+        report: Vec::new(),
+    }
+}
+
+fn items(a: &LevelAssets) -> ItemsApp {
+    ItemsApp::from_parts(
+        gwe_items::ItemRegistry::empty(),
+        vec![gwe_items::WorldItem {
+            spawn_id: 7,
+            section: "medkit".into(),
+            count: 1,
+            position: [0.0, 0.0, -1.0],
+            visual_index: None,
+            taken: false,
+        }],
+        &a.static_visuals,
+    )
+}
+
+fn check_mask(ctx: &CullContext, hidden: bool) {
+    let cam = Camera::look_at(glam::Vec3::ZERO, -glam::Vec3::Z, 68.0);
+    let cascades = compute_shadow_cascades(
+        &cam,
+        16.0 / 9.0,
+        glam::Vec3::new(0.45, 0.85, 0.35),
+        ShadowSettings {
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    let has_item = |ranges: &[WorldBatchRange]| {
+        ranges
+            .iter()
+            .any(|r| r.index_start < 18 && r.index_start + r.index_count > 6)
+    };
+    let snapshot = &ctx.world.visibility;
+    assert_eq!(ctx.hidden_visuals(), if hidden { 2 } else { 0 });
+    assert_eq!(has_item(&snapshot.ranges), !hidden);
+    for id in [1, 2] {
+        assert_eq!(snapshot.allowed.contains(&id), !hidden);
+    }
+    let mut cache = ViewCache::new(1);
+    cache.range_budget = ctx.views[0].range_budget;
+    let count = if ctx.spatial {
+        let stats = cull_view(&ctx.world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        assert_eq!(stats.culled_far, 1);
+        assert_eq!(stats.culled_frustum, 1);
+        shadow_cascade_ranges(&ctx.world, &cascades, &mut cache)
+    } else {
+        full_view(snapshot, &mut cache);
+        full_cascades(snapshot, cascades.count, &mut cache)
+    };
+    assert!(count > 0);
+    assert!(cache.visible.contains(&0) && cache.visible.contains(&3));
+    for id in [4, 5] {
+        assert_eq!(cache.visible.contains(&id), !ctx.spatial);
+    }
+    assert_eq!(has_item(&cache.ranges), !hidden);
+    assert_eq!(
+        cache.shadow_ranges[..count as usize]
+            .iter()
+            .any(|r| has_item(r)),
+        !hidden
+    );
+}
+
+#[test]
+fn pickup_deltas_are_idempotent_and_invalidate_camera_and_shadow_keys() {
+    let a = room();
+    let views = gwe_render::default_views((320, 180));
+    for no_cull in [false, true] {
+        for budget in [0, 2] {
+            let cfg = Config {
+                no_portal_cull: true,
+                no_cull,
+                cull_budget: budget,
+                ..Default::default()
+            };
+            let mut ctx = CullContext::from_scene(Some(&a), &views, None, &cfg).unwrap();
+            check_mask(&ctx, false);
+            let pickup = items(&a).selftest_pickup().expect("two-part pickup");
+            CullContext::picked(Some(&mut ctx), &pickup.visual_ids);
+            check_mask(&ctx, true);
+            let revision = ctx.world.visibility.revision;
+            assert_ne!(revision, 0);
+            CullContext::picked(Some(&mut ctx), &[2, 1, 2, u32::MAX]);
+            assert_eq!(revision, ctx.world.visibility.revision);
+            check_mask(&ctx, true);
+            ctx.restore_items(&items(&a));
+            check_mask(&ctx, false);
+        }
+    }
+}
+
+/// Use the actual quick-slot save/load code, including its identity checks,
+/// without accessing a player's saves.
+struct QuickSlot {
+    store: save_app::SaveStore,
+    root: std::path::PathBuf,
+}
+
+impl QuickSlot {
+    fn new(a: &LevelAssets) -> Self {
+        let root = save_app::tests::fake_level_root("visibility");
+        let mut store = save_app::SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+        let mut picked = items(a);
+        picked.selftest_pickup().unwrap();
+        let cvars = crate::cvars_app::new_registry();
+        save_app::save_to_slot(
+            &mut store,
+            save_app::QUICK_SLOT,
+            &save_app::SaveInputs {
+                items: Some(&picked),
+                sim: None,
+                player: None,
+                ui_lua: None,
+                cvars: &cvars,
+            },
+        )
+        .expect("F5");
+        Self { root, store }
+    }
+
+    fn load(&mut self, a: &LevelAssets, cull: Option<&mut CullContext>) -> ItemsApp {
+        let mut restored = items(a);
+        let cvars = crate::cvars_app::new_registry();
+        save_app::load_slot(
+            &mut self.store,
+            save_app::QUICK_SLOT,
+            &mut save_app::LoadTargets {
+                items: Some(&mut restored),
+                sim: None,
+                player: None,
+                ui_lua: None,
+                cull,
+                cvars: &cvars,
+            },
+        )
+        .expect("F9");
+        assert_eq!(restored.taken(), 1);
+        restored
+    }
+}
+
+impl Drop for QuickSlot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn first_frame_of_the_same_slot_matches_warm_load_and_cold_start() {
+    let a = room();
+    let mut slot = QuickSlot::new(&a);
+    let views = gwe_render::default_views((320, 180));
+    for headless in [true, false] {
+        for (no_cull, no_portal_cull) in [(false, true), (true, false), (false, false)] {
+            for cull_budget in [0, 2] {
+                let cfg = Config {
+                    headless,
+                    no_cull,
+                    no_portal_cull,
+                    cull_budget,
+                    ..Default::default()
+                };
+                let restored = slot.load(&a, None);
+                let cold =
+                    CullContext::from_scene(Some(&a), &views, Some(&restored), &cfg).unwrap();
+                check_mask(&cold, true);
+                let mut warm =
+                    CullContext::from_scene(Some(&a), &views, Some(&items(&a)), &cfg).unwrap();
+                CullContext::picked(Some(&mut warm), &[0, 3]);
+                slot.load(&a, Some(&mut warm));
+                check_mask(&warm, true);
+                assert_eq!(cold.world.visibility.ranges, warm.world.visibility.ranges);
+            }
+        }
+    }
+}
+
+struct Pose {
+    name: &'static str,
+    camera: [f32; 5],
+    fov: f32,
+    near: f32,
+    landmarks: &'static [u32],
+}
+
+fn routes(level: &str) -> Vec<Pose> {
+    let mut poses = Vec::new();
+    let mut add = |name, camera, fov, near, landmarks: &'static [u32]| {
+        poses.push(Pose {
+            name,
+            camera,
+            fov,
+            near,
+            landmarks,
+        });
+    };
+    match level {
+        "factory" => {
+            add("F0", [-23., 215., -222., 0., -46.], 68., 0.05, &[]);
+            add("F1", [120., 12., 62., 137.4, -8.4], 68., 0.05, &[]);
+            add("F2", [222.49, 4.91, 95.72, 0., -20.5], 68., 0.05, &[]);
+        }
+        "labx8" => {
+            for yaw in [0., 180.] {
+                for z in if yaw == 0. {
+                    [80.6, 82., 87.2]
+                } else {
+                    [87.2, 82., 80.6]
+                } {
+                    add("C1-corridor", [-88.13, -14.4, z, yaw, 0.], 68., 0.05, &[]);
+                }
+                add("C1", [-94., -14.4, 82., 0., 0.], 68., 0.05, &[459, 482]);
+            }
+            for fov in [24., 58., 68.] {
+                add("C2", [-78., -14.4, 67.5, 0., 0.], fov, 0.05, &[654]);
+            }
+            for near in [0.05, 0.1] {
+                let mut z_mm: Vec<i32> = (-20..=20).map(|i| 69_807 + 5 * i).collect();
+                z_mm.extend([69_740, 69_780, 69_830]);
+                z_mm.sort_unstable();
+                for &z in z_mm.iter().chain(z_mm.iter().rev()) {
+                    add(
+                        "C3",
+                        [-95.16, -18.71, z as f32 / 1000., 0., 0.],
+                        68.,
+                        near,
+                        &[427],
+                    );
+                }
+            }
+        }
+        _ => panic!("missing route for {level}"),
+    }
+    assert!(!poses.is_empty());
+    poses
+}
+
+fn test_renderer(device: Arc<dyn gwe_rhi::Device>, a: &LevelAssets) -> (Renderer, VisibilityProbe) {
+    let mut renderer = Renderer::new(
+        device,
+        RendererConfig {
+            width: 640,
+            height: 360,
+            surface_format: None,
+            hdr: true,
+        },
+    )
+    .unwrap();
+    renderer
+        .set_world_batches(&a.mesh, &a.textures, &a.batches)
+        .unwrap();
+    renderer.set_shadows(ShadowSettings {
+        enabled: true,
+        resolution: 256,
+        cascades: 2,
+        ..Default::default()
+    });
+    assert!(renderer.shadows().enabled);
+    renderer.set_time(1.0);
+    let spans = a
+        .visuals
+        .iter()
+        .map(|d| (d.index_start, d.index_end(), d.visual))
+        .collect();
+    let probe = VisibilityProbe::new(&renderer, spans).expect("ID/depth probe");
+    (renderer, probe)
+}
+
+/// Independent reference: submit one draw per allowed ID directly from
+/// the importer. No CullContext, camera test, merge, or shadow BVH.
+fn reference(a: &LevelAssets, renderer: &mut Renderer, hidden: &[u32]) {
+    let mut ranges: Vec<_> = a
+        .visuals
+        .iter()
+        .filter(|d| !hidden.contains(&d.visual))
+        .map(|d| WorldBatchRange {
+            batch: d.batch as u32,
+            index_start: d.index_start,
+            index_count: d.index_count,
+        })
+        .collect();
+    assert!(!ranges.is_empty(), "{}: empty allowed set", a.level_name);
+    ranges.sort_unstable_by_key(|r| (a.batches[r.batch as usize].texture, r.batch, r.index_start));
+    let cascades = vec![ranges.clone(); renderer.shadows().cascades as usize];
+    for vi in 0..renderer.views().len() {
+        renderer.set_world_view_batches(vi, &ranges).unwrap();
+        renderer.set_world_shadow_cascades(vi, &cascades).unwrap();
+    }
+}
+
+fn capture(renderer: &mut Renderer, probe: &VisibilityProbe) -> Capture {
+    let frame = renderer.frame(None).expect("render visibility frame");
+    assert_eq!(frame.views.len(), 3);
+    assert!(
+        frame.views.iter().all(|v| v.rendered),
+        "stale view at frame {}",
+        frame.frame_index
+    );
+    probe.capture(renderer).expect("read visibility frame")
+}
+
+fn compare(expected: &Capture, actual: &Capture, label: &str) {
+    let same = |vi, name: &str, a: &[u8], b: &[u8]| {
+        assert!(
+            !a.is_empty() && a.len() == b.len(),
+            "{label} view {vi} invalid {name} attachment"
+        );
+        if a != b {
+            let first = a.iter().zip(b).position(|(x, y)| x != y).unwrap();
+            let count = a.iter().zip(b).filter(|(x, y)| x != y).count();
+            panic!(
+                "{label} view {vi} {name}: {count} bytes differ, first at {first}: {} vs {}",
+                a[first], b[first]
+            );
+        }
+    };
+    assert_eq!(actual.views.len(), expected.views.len());
+    for (vi, (a, b)) in expected.views.iter().zip(&actual.views).enumerate() {
+        same(vi, "ID", &a.ids, &b.ids);
+        same(vi, "depth", &a.depth, &b.depth);
+        assert_eq!(a.shadows.len(), 2);
+        assert_eq!(a.shadows.len(), b.shadows.len());
+        for (c, (x, y)) in a.shadows.iter().zip(&b.shadows).enumerate() {
+            same(vi, &format!("CSM {c}"), x, y);
+        }
+        same(vi, "HDR", &a.scene, &b.scene);
+    }
+    same(0, "composite", &expected.composite, &actual.composite);
+}
+
+fn pixels(ids: &[u8], visual: u32) -> usize {
+    let value = ((visual + 1) as f32).to_le_bytes();
+    ids.chunks_exact(4).filter(|p| **p == value).count()
+}
+
+fn check_route(device: Arc<dyn gwe_rhi::Device>, level: &str) {
+    let root = game_root();
+    let a =
+        crate::level::load(&root, Some(level)).unwrap_or_else(|e| panic!("{root}/{level}: {e}"));
+    let (mut r, probe) = test_renderer(device, &a);
+    for view in r.views_mut() {
+        // All views must show the exact same camera tick for both renders.
+        view.frame_interval = 1;
+    }
+    let mut contexts = [0, 2].map(|cull_budget| {
+        let cfg = Config {
+            no_portal_cull: true,
+            cull_budget,
+            ..Default::default()
+        };
+        let ctx =
+            CullContext::from_scene(Some(&a), r.views(), None, &cfg).expect("no level visual map");
+        assert!(ctx.spatial && !ctx.portal_culling());
+        ctx
+    });
+    let poses = routes(level);
+    for (step, pose) in poses.iter().enumerate() {
+        crate::apply_camera_override(r.views_mut(), Some(pose.camera));
+        r.views_mut()[0].camera.fov_y_deg = pose.fov;
+        for view in r.views_mut() {
+            view.camera.near = pose.near;
+            view.camera.far = 300.;
+        }
+        let label = format!(
+            "{level} {} #{step} {:?} fov={} near={}",
+            pose.name, pose.camera, pose.fov, pose.near
+        );
+        reference(&a, &mut r, &[]);
+        let expected = capture(&mut r, &probe);
+        let primary = &expected.views[0];
+        assert!(
+            primary.ids.iter().any(|&b| b != 0),
+            "{label}: empty ID reference"
+        );
+        for &id in pose.landmarks {
+            assert!(
+                pixels(&primary.ids, id) > 0,
+                "{label}: required visual {id} absent from full reference"
+            );
+        }
+        if step == 0 {
+            compare(&expected, &capture(&mut r, &probe), &format!("{label} A/A"));
+        }
+        for ctx in &mut contexts {
+            // The previous run has overwritten the GPU lists. Reinstall
+            // cached ranges too when the camera repeats at a turnaround.
+            for cache in &mut ctx.views {
+                cache.applied = false;
+                cache.shadow_applied = false;
+            }
+            ctx.update(&mut r);
+            assert!(ctx.portal_culler.is_none());
+            assert!(ctx
+                .views
+                .iter()
+                .all(|v| v.applied && v.shadow_applied && !v.shadow_failed));
+            let actual = capture(&mut r, &probe);
+            compare(
+                &expected,
+                &actual,
+                &format!("{label} budget={}", ctx.views[0].range_budget),
+            );
+        }
+        let crc = gwe_save::crc32;
+        println!(
+            "H0 {label} F=0/2 ids={:08x} depth={:08x} hdr={:08x} csm={:08x}/{:08x} final={:08x}",
+            crc(&primary.ids),
+            crc(&primary.depth),
+            crc(&primary.scene),
+            crc(&primary.shadows[0]),
+            crc(&primary.shadows[1]),
+            crc(&expected.composite)
+        );
+    }
+    println!(
+        "H0 {level}: {} poses, budgets 0/2, 3 views, 2 cascades, byte-identical",
+        poses.len()
+    );
+}
+
+fn check_pickup_frame(device: Arc<dyn gwe_rhi::Device>) {
+    let a = room();
+    let mut slot = QuickSlot::new(&a);
+    let (mut r, probe) = test_renderer(device, &a);
+    for view in r.views_mut() {
+        view.camera = Camera::look_at(glam::Vec3::ZERO, -glam::Vec3::Z, 68.);
+    }
+    reference(&a, &mut r, &[]);
+    let before = capture(&mut r, &probe);
+    reference(&a, &mut r, &[1, 2]);
+    let after = capture(&mut r, &probe);
+    for (a, b) in before.views.iter().zip(&after.views) {
+        for id in [1, 2] {
+            assert!(pixels(&a.ids, id) > 0);
+            assert_eq!(pixels(&b.ids, id), 0);
+        }
+        assert!(
+            a.shadows != b.shadows,
+            "fixture must cast a detectable shadow"
+        );
+    }
+    for no_cull in [false, true] {
+        for cull_budget in [0, 2] {
+            let cfg = Config {
+                no_portal_cull: true,
+                no_cull,
+                cull_budget,
+                ..Default::default()
+            };
+            let mut ctx = CullContext::from_scene(Some(&a), r.views(), None, &cfg).unwrap();
+            // Start on an even frame. F9 and pickup must refresh RearView
+            // immediately on the following odd frame, ignoring its cadence.
+            assert_eq!(r.frame_index() % 2, 0);
+            ctx.update(&mut r);
+            compare(&before, &capture(&mut r, &probe), "before load");
+            let restored = slot.load(&a, Some(&mut ctx));
+            ctx.update(&mut r);
+            compare(&after, &capture(&mut r, &probe), "first frame after F9");
+            ctx.restore_items(&items(&a));
+            ctx.update(&mut r);
+            compare(&before, &capture(&mut r, &probe), "before network pickup");
+            CullContext::picked(Some(&mut ctx), &[1, 2]);
+            ctx.update(&mut r);
+            compare(
+                &after,
+                &capture(&mut r, &probe),
+                "first frame after network pickup",
+            );
+            let mut cold =
+                CullContext::from_scene(Some(&a), r.views(), Some(&restored), &cfg).unwrap();
+            cold.update(&mut r);
+            compare(
+                &after,
+                &capture(&mut r, &probe),
+                "first frame after startup load",
+            );
+            cold.update(&mut r);
+            let skipped = r.frame(None).unwrap();
+            assert_eq!(skipped.views.iter().filter(|v| v.rendered).count(), 2);
+        }
+    }
+    println!("H0 pickup: F9, network delta, cold start, 3 views including skipped RearView, 2 cascades OK");
+}
+
+#[test]
+#[ignore = "requires a GPU and GWE_TEST_ROOT containing labx8 and factory"]
+fn visibility_reference_routes() {
+    let instance = gwe_rhi_wgpu::WgpuInstance::new().expect("GPU instance");
+    let device: Arc<dyn gwe_rhi::Device> = Arc::from(
+        instance
+            .open_device(None, &DeviceDesc::default())
+            .expect("GPU device"),
+    );
+    check_pickup_frame(device.clone());
+    check_route(device.clone(), "labx8");
+    check_route(device, "factory");
+}

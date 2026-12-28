@@ -29,6 +29,9 @@ struct ClockSample {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Links {
+    phases: crate::frame_pace::FramePhases,
+    finished_ms: f64,
+    gpu_ms: Option<f64>,
     owner: &'static str,
     player_pose: Option<(u64, f64)>,
     drain_start: Option<u64>,
@@ -52,6 +55,8 @@ struct Row {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Timeline {
     output: Option<PathBuf>,
+    profile: Option<gwe_profiler::ProfileMode>,
+    changed_profile: bool,
     warmup: u64,
     epoch: u64,
     presents: u64,
@@ -79,6 +84,7 @@ impl Timeline {
             return t;
         }
         t.output = Some(path.into());
+        t.profile = Some(gwe_profiler::mode());
         t.warmup = std::env::var("GWE_MT_WARMUP")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -239,6 +245,26 @@ impl Timeline {
         }
     }
 
+    pub fn check_profile(&mut self, mode: gwe_profiler::ProfileMode) {
+        if let Some(first) = self.profile {
+            self.changed_profile |= mode != first;
+        }
+    }
+
+    pub fn gpu_duration(&mut self, value: f64) {
+        if self.output.is_some() && self.links.gpu.is_some() {
+            self.links.gpu_ms = Some(value);
+        }
+    }
+
+    pub fn phases(&mut self, value: &crate::frame_pace::FramePhases, finished_ms: f64) {
+        if self.output.is_some() {
+            self.links.phases = *value;
+            self.links.finished_ms = finished_ms;
+            self.check_profile(gwe_profiler::mode());
+        }
+    }
+
     pub fn statistics(&mut self, value: f64) {
         self.links.statistics_ms = Some(value);
     }
@@ -282,6 +308,9 @@ impl Timeline {
         let Some(path) = &self.output else {
             return Ok(());
         };
+        if self.changed_profile || self.dropped != 0 {
+            return Err(io::Error::other("MT trace changed profile or lost attempts"));
+        }
         let mut file = io::BufWriter::new(std::fs::File::create_new(path)?);
         self.write(&mut file, world)?;
         file.flush()?;
@@ -304,7 +333,7 @@ impl Timeline {
         let world = world.replace('"', "\"\"");
         writeln!(
             out,
-            "run,world,epoch,attempt,warmup,paused,skip,started_ms,tick_start,tick_end,seq,published_tick,published_ms,submit_frame,submit_ms,gpu_source_frame,present_return_ms,interval_ms,cpu_ms,limiter_ms,jump_id,arrived_ms,player_tick,applied_by_ms,applied_attempt,statistics_ms,accepted_ms,clipped_ms,dropped_steps,dropped_step_ms,remainder_ms,owner,player_step,player_pose_ms"
+            "run,world,epoch,attempt,warmup,paused,skip,started_ms,tick_start,tick_end,seq,published_tick,published_ms,submit_frame,submit_ms,gpu_source_frame,present_return_ms,interval_ms,cpu_ms,limiter_ms,jump_id,arrived_ms,player_tick,applied_by_ms,applied_attempt,statistics_ms,accepted_ms,clipped_ms,dropped_steps,dropped_step_ms,remainder_ms,owner,player_step,player_pose_ms,profile,finished_ms,pre_acquire_ms,autosave_ms,acquire_ms,encode_chain_ms,queue_submit_ms,present_call_ms,gpu_ms"
         )?;
         for row in &self.rows {
             let r = &row.record;
@@ -313,7 +342,7 @@ impl Timeline {
             let s = row.links.submit;
             let clock = row.links.clock;
             let j = row.links.jump.filter(|_| s.is_some());
-            writeln!(
+            write!(
                 out,
                 "{run},\"{world}\",{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 row.epoch,
@@ -349,6 +378,11 @@ impl Timeline {
                 opt(row.links.player_pose.map(|v| v.0)),
                 opt(row.links.player_pose.map(|v| v.1))
             )?;
+            let f = row.links.phases;
+            writeln!(out, ",{},{},{},{},{},{},{},{},{}",
+                self.profile.map_or("", |v| v.as_str()), row.links.finished_ms,
+                f.pre_acquire_ms, f.autosave_ms, f.acquire_ms, f.encode_ms, f.submit_ms,
+                f.present_ms, opt(row.links.gpu_ms))?;
         }
         Ok(())
     }
@@ -408,6 +442,15 @@ mod tests {
         assert!((rows[1][29].parse::<f64>().unwrap() - 11. * 1000. / 60.).abs() < 1e-6);
         assert_eq!(&rows[2][26..30], &["0", "0", "0", "0"]);
         assert_eq!(&rows[3][26..31], &["", "", "", "", ""]);
+    }
+
+    #[test]
+    fn a_changed_profile_cannot_export_a_mixed_series() {
+        let mut t = trace();
+        t.profile = Some(gwe_profiler::ProfileMode::Metrics);
+        t.check_profile(gwe_profiler::ProfileMode::Off);
+        t.check_profile(gwe_profiler::ProfileMode::Metrics);
+        assert!(t.finish("factory").is_err());
     }
 
     #[test]

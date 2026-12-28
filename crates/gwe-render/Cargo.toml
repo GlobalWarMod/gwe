@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Readback and the independent ID/depth pass used by gwe-app route tests.
+visibility-tests = []
+
 [dependencies]
 gwe-registry = { path = "../gwe-registry" }
 gwe-rhi = { path = "../gwe-rhi" }

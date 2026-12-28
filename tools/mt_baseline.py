@@ -24,7 +24,7 @@ else:
 
 SCENE = """
 --level factory --width 1920 --height 1080 --no-vsync --fps-cap 0
---play --weapon wpn_ak74_n --viewmodel dynamics/weapons/wpn_ak74/wpn_ak74.ogf
+--play --demo-views --weapon wpn_ak74_n --viewmodel dynamics/weapons/wpn_ak74/wpn_ak74.ogf
 --laser --body-rig --sim --sim-agents 10000 --sim-render 64 --combat
 --shadows --details on --water high --weather weather_default_clear --weather-hour 12
 --weather-visual --weather-fog --weather-dynamic 1 --weather-fx high --clouds auto
@@ -224,6 +224,8 @@ def run(args):
         log, metrics = folder / "stdout.log", folder / "metrics.json"
         cmd = [str(exe), "--root", root.as_posix(), *SCENE, "--backend", args.backend,
                "--frames", str(args.frames), "--profile", args.profile]
+        if args.legacy:
+            cmd.remove("--demo-views")
         if args.profile == "metrics":
             cmd += ["--metrics-out", str(metrics)]
         manifest = {**inputs, "run_id": f"{dest.name}/{folder.name}", "role": "graphical-headless",

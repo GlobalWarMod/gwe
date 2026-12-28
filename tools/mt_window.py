@@ -70,6 +70,37 @@ def account_clock(row, prev, group, steps, paused, warm, where):
     clock["accepted_ms"] += accepted
 
 
+def account_phases(row, prev, group, where):
+    """Keep nested render counters separate from elapsed attempt and event-loop time."""
+    if "finished_ms" not in row:
+        return  # Historical MT0 traces.
+    start = float(row["started_ms"])
+    finish = float(row["finished_ms"])
+    require(0 <= start <= finish < math.inf, f"invalid attempt duration at {where}")
+    if row["present_return_ms"]:
+        require(start <= float(row["present_return_ms"]) <= finish, f"renderer return at {where}")
+    fields = ("pre_acquire_ms", "autosave_ms", "acquire_ms", "encode_chain_ms",
+              "queue_submit_ms", "present_call_ms", "limiter_ms", "cpu_ms")
+    values = {key: float(row[key]) for key in fields}
+    require(all(0 <= value < math.inf for value in values.values()), f"invalid phases at {where}")
+    if row["gpu_ms"]:
+        require(row["gpu_source_frame"] and 0 <= float(row["gpu_ms"]) < math.inf,
+                f"unattributed GPU time at {where}")
+    if row["paused"] == "1" or row["warmup"] == "1":
+        return
+    values["attempt_ms"] = finish - start
+    bucket = "skipped_attempts" if row["skip"] else "presented_attempts"
+    samples = group.setdefault(bucket, {})
+    if prev and prev["paused"] == prev["warmup"] == "0":
+        gap = start - float(prev["finished_ms"])
+        require(gap >= -0.000002, f"overlapping attempts at {where}")
+        values["outside_attempt_ms"] = max(0, gap)
+    if row["gpu_ms"] and row["gpu_source_frame"] in group.get("measured_frames", set()):
+        group.setdefault("gpu_samples", []).append(float(row["gpu_ms"]))
+    for key, value in values.items():
+        samples.setdefault(key, []).append(value)
+
+
 def read_trace(path, expected=None, min_intervals=1, require_restore=False, require_input=False):
     with path.open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream))
@@ -93,6 +124,12 @@ def read_trace(path, expected=None, min_intervals=1, require_restore=False, requ
             active = False
             pending_ticks = 0
         group = epochs[e]
+        if "finished_ms" in row:
+            require(row["profile"] == first["profile"] and row["profile"] in ("metrics", "all"),
+                    f"mixed profile at {where}")
+            if row["submit_frame"] and row["paused"] == row["warmup"] == "0":
+                group.setdefault("measured_frames", set()).add(row["submit_frame"])
+            account_phases(row, prev, group, where)
         owner = row.get("owner", "")
         require(owner in ("", "thread", "drain"), f"unknown owner at {where}")
         start, end = int(row["tick_start"]), int(row["tick_end"])
@@ -185,6 +222,12 @@ def read_trace(path, expected=None, min_intervals=1, require_restore=False, requ
     require(not require_restore or len(epochs) > 1, "no world restore")
     require(not require_input or actions, "no tracked player action")
     for e, group in epochs.items():
+        for bucket in ("skipped_attempts", "presented_attempts"):
+            if bucket in group:
+                group[bucket] = {k: distribution(v) for k, v in group[bucket].items()}
+        if "measured_frames" in group:
+            group["gpu_expected"] = len(group.pop("measured_frames"))
+            group["gpu_pass_sum_ms"] = distribution(group.pop("gpu_samples", []))
         require(len(group["interval"]) >= min_intervals and group["ticks"] > 0,
                 f"epoch {e}: insufficient active simulation")
         group["sim_real_60hz"] = group["ticks"] * 1000 / (60 * sum(group["interval"]))

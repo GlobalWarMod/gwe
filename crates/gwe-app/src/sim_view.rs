@@ -974,6 +974,10 @@ impl SimNpcView {
         self.last_select.visible as u32
     }
 
+    pub(crate) fn selection_last(&self) -> &SelectStats {
+        &self.last_select
+    }
+
     /// Agent indices the character pass selected for rendering this frame
     /// (nearest first, after distance / frustum culling and the model
     /// budget; remote players are appended after the local agents). The

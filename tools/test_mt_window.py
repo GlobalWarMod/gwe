@@ -20,6 +20,26 @@ class TraceTest(unittest.TestCase):
                                   present_return_ms=i * 10, interval_ms=10 if i > 2 else "",
                                   jump_id="", arrived_ms="", applied_by_ms=""))
 
+    def test_attempt_clock_covers_skips_and_rejects_mixed_profile(self):
+        for i, row in enumerate(self.rows, 1):
+            row.update(profile="metrics", started_ms=i*10-6, finished_ms=i*10+1, cpu_ms=2,
+                       pre_acquire_ms=1, acquire_ms=0.5, encode_chain_ms=1, limiter_ms=1,
+                       autosave_ms=0, queue_submit_ms=0.2, present_call_ms=0.3,
+                       gpu_ms=2 if i > 1 else "")
+        self.rows[2].update(skip="acquire", present_return_ms="", interval_ms="", submit_frame="",
+                            submit_ms="", gpu_source_frame="", gpu_ms="")
+        self.rows[3].update(gpu_source_frame=2, interval_ms=20)
+        epoch = self.read()["epochs"][1]
+        self.assertEqual(epoch["skipped_attempts"]["attempt_ms"]["p95"], 7)
+        self.assertEqual(epoch["presented_attempts"]["outside_attempt_ms"]["p50"], 3)
+        self.assertEqual(epoch["gpu_pass_sum_ms"]["count"], 3)
+        self.rows[-1]["profile"] = "all"
+        with self.assertRaisesRegex(ValueError, "mixed profile"):
+            self.read()
+        self.rows[-1].update(profile="metrics", started_ms=45)
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            self.read()
+
     def read(self, **args):
         with self.trace.open("w", newline="") as out:
             writer = csv.DictWriter(out, self.rows[0])

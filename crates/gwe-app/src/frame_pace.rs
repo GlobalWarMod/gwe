@@ -699,6 +699,7 @@ impl FrameStats {
             self.skipped_total += 1;
             self.telemetry.record_skipped();
         }
+        self.timeline.phases(phases, self.rel_ms(now));
         self.timeline.complete(&record);
         if self.history.len() >= FRAME_HISTORY {
             self.history.pop_front();

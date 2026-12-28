@@ -55,6 +55,7 @@ mod save_ui;
 mod stats_app;
 mod frame_pace;
 mod mt_timeline;
+mod stress;
 mod frame_telemetry;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -130,6 +131,8 @@ struct Config {
     play: bool,
     /// Keep diagnostic inset cameras even in first-person play.
     demo_views: bool,
+    stress_tape: Option<String>,
+    stress_trace: Option<String>,
     /// Free inspection camera (`--free-cam`): WASD + mouse look, no player
     /// physics and no orbit animation; mutually exclusive with `--play`.
     free_cam: bool,
@@ -169,7 +172,7 @@ struct Config {
     /// logs whether the profile offers the dialog (`character_desc*.xml`).
     dialog_profile: Option<String>,
     /// Disable per-view world frustum/far culling (`--no-cull`): every view
-    /// draws all material batches (A/B baseline).
+    /// draws all allowed geometry, respecting item state.
     no_cull: bool,
     /// Detailed cull stats (`--cull-stats`): split frustum vs far rejections
     /// (second companion cull pass per view) and log the per-view report.
@@ -427,6 +430,8 @@ impl Default for Config {
             npc_gear: Vec::new(),
             play: false,
             demo_views: false,
+            stress_tape: None,
+            stress_trace: None,
             free_cam: false,
             sim: false,
             sim_agents: 200,
@@ -570,6 +575,9 @@ fn print_help() {
     println!("  --npcs N             decorative animated skinned NPCs in front of the player (default 6, 0 = none); no physics/collisions — simulated NPCs are --sim --sim-agents N");
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
     println!("  --demo-views         show the diagnostic ScopeLens and RearView insets during play");
+    println!("  --stress-cameras 1|3 select total views for --play (one primary or all demo views)");
+    println!("  --stress-tape <csv>  deterministic movement commands, one per local headless tick");
+    println!("  --stress-trace <csv> write headless tick, pose, selection and submit timings (metrics)");
     println!("  --viewmodel <ogf>    HUD weapon viewmodel OGF relative to gamedata/meshes (e.g. dynamics/weapons/wpn_9a91/wpn_9a91.ogf); hands profile auto-attached from [actor] player_hud_section (configs/creatures/actor.ltx) unless --hud-suit/--hud-item* is given; off by default (zero cost)");
     println!("  --viewmodel-aim      force aim mode for the viewmodel (scope bone centred in NDC 0,0; deterministic screenshots)");
     println!("  --weapon <section>   local player weapon from the item registry (e.g. wpn_ak74_n): stats + HUD model from its visual when --viewmodel is absent; Action::Fire single shot, Action::Reload, bullet FX + shot sound; off by default (zero cost)");
@@ -599,7 +607,7 @@ fn print_help() {
     println!("  --hud-inventory     start with the HUD inventory panel open");
     println!("  --dialog <id>        open the X-Ray dialogue <id> in the dialogue panel (gwe-dialogs)");
     println!("  --dialog-profile N   also check that dialog <id> is offered to NPC profile N");
-    println!("  --no-cull            disable world frustum/far culling (draw all material batches)");
+    println!("  --no-cull            disable spatial culling, keep pickup and exclusion masks");
     println!("  --cull-stats         per-view visible visuals/batches/ranges + portal/frustum/far cull split");
     println!("  --view-far M         override the camera far plane of every view in meters (play default 700 m)");
     println!("  --fixed-time S       freeze the animation clock (orbit + play, weather/water/rain) at S seconds");
@@ -941,6 +949,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
 ) -> Result<Config, String> {
     let mut cfg = Config::default();
     let mut profile_given = false;
+    let mut stress_cameras = None;
     let normalized = normalize_args(args.collect());
     let mut args = normalized.into_iter();
     while let Some(arg) = args.next() {
@@ -1067,6 +1076,15 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--combat" => cfg.sim_combat = true,
             "--play" => cfg.play = true,
             "--demo-views" => cfg.demo_views = true,
+            "--stress-cameras" => {
+                stress_cameras = Some(match next("--stress-cameras")?.as_str() {
+                    "1" => false,
+                    "3" => true,
+                    _ => return Err("--stress-cameras expects 1 or 3 total views".into()),
+                });
+            }
+            "--stress-tape" => cfg.stress_tape = Some(next("--stress-tape")?),
+            "--stress-trace" => cfg.stress_trace = Some(next("--stress-trace")?),
             "--viewmodel" => {
                 let value = next("--viewmodel")?;
                 cfg.viewmodel = Some(
@@ -1903,6 +1921,13 @@ fn parse_args_from<I: Iterator<Item = String>>(
         return Err("--host and --connect are mutually exclusive".to_string());
     }
 
+    if let Some(demo) = stress_cameras {
+        if !cfg.play || (!demo && cfg.demo_views) {
+            return Err("--stress-cameras requires --play and a consistent view count".into());
+        }
+        cfg.demo_views = demo;
+    }
+    stress::validate_config(&cfg)?;
     for spec in &cfg.binds {
         gwe_input::parse_bind_spec(spec).map_err(|error| format!("bad --bind '{spec}': {error}"))?;
     }
@@ -2635,6 +2660,10 @@ fn capture_screenshot(cfg: &Config, device: &dyn Device, renderer: &Renderer) ->
 /// counts), `--no-cull`, or disabled for a level without a visual draw map.
 fn print_cull_mode(cull: &Option<cull::CullContext>, cfg: &Config) {
     match cull {
+        Some(c) if cfg.no_cull => println!(
+            "world culling: spatial filters disabled (--no-cull), {} hidden visuals",
+            c.hidden_visuals()
+        ),
         Some(c) => println!(
             "world culling: {} + frustum + far on {} visuals / {} batches ({} local-space tree visuals always visible, range budget x{}, detailed stats {})",
             if c.portal_culling() {
@@ -2654,7 +2683,6 @@ fn print_cull_mode(cull: &Option<cull::CullContext>, cfg: &Config) {
             cfg.cull_budget,
             cfg.cull_stats
         ),
-        None if cfg.no_cull => println!("world culling: disabled (--no-cull) — full batches"),
         None => println!("world culling: disabled (no level visual draw map) — full batches"),
     }
 }
@@ -3235,6 +3263,7 @@ fn run_exit_save(
     decision: &ExitSaveDecision,
 ) -> ExitSaveOutcome {
     let mut outcome = ExitSaveOutcome::default();
+    let deadline = Instant::now() + std::time::Duration::from_millis(save_app::EXIT_FLUSH_TIMEOUT_MS);
     match decision {
         ExitSaveDecision::Write => {
             if let Some(slot) = slot {
@@ -3250,9 +3279,7 @@ fn run_exit_save(
             }
         }
     }
-    let (stats, pending) = store.flush_saves_bounded(std::time::Duration::from_millis(
-        save_app::EXIT_FLUSH_TIMEOUT_MS,
-    ));
+    let (stats, pending) = store.flush_saves_bounded(deadline.saturating_duration_since(Instant::now()));
     outcome.flush_failed = stats.failed;
     outcome.flush_pending = pending;
     outcome
@@ -3555,19 +3582,9 @@ fn run_headless(
             ui = None;
         }
     }
-    // Per-view world culling (frustum + far distance) uses a CPU copy of the
-    // visual bounds / draw map, so it outlives the dropped asset payload.
-    // Per-view world culling (portal/frustum/far) uses a CPU copy of the
-    // visual bounds / draw map / sector graph, so it outlives the dropped
-    // asset payload.
-    let mut cull = if cfg.no_cull {
-        None
-    } else {
-        assets.as_deref().and_then(|a| {
-            cull::CullContext::new(a, renderer.views(), cfg.cull_stats, cfg.cull_budget)
-                .map(|c| c.with_portal_culling(!cfg.no_portal_cull))
-        })
-    };
+    let mut cull = cull::CullContext::from_scene(
+        assets.as_deref(), renderer.views(), items.as_ref(), cfg,
+    );
     print_cull_mode(&cull, cfg);
     // CPU copies are no longer needed once uploaded.
     drop(assets);
@@ -3575,6 +3592,7 @@ fn run_headless(
     let start = Instant::now();
     let mut frames_done = 0u64;
     let mut actor_views = world_view::WorldViewStore::new(1);
+    let mut stress = stress::Replay::open(cfg)?;
     let mut last_frame = Instant::now();
     // Deterministic headless stepping: one sim tick and one player step per frame.
     let fixed_dt = 1.0f32 / 60.0;
@@ -3609,7 +3627,8 @@ fn run_headless(
         }
         if let Some(session) = net.as_mut() {
             let sim_world = sim.as_mut().map(|rt| &mut rt.sim);
-            let _ = session.service_world(sim_world);
+            let picked = session.service_world(sim_world);
+            cull::CullContext::picked(cull.as_mut(), &picked);
         }
         if let Some(lua_ui) = ui_lua.as_mut() {
             if let Some(hud) = lua_ui.hud_mut() {
@@ -3628,7 +3647,11 @@ fn run_headless(
         // 2) player physics step (headless has no keyboard: default input; the
         // `--net-auto-move` automation drives a synthetic walk/jump through the
         // network player path).
-        let pl_input = if cfg.net_auto_move {
+        let pl_input = if let Some(replay) = stress.as_mut() {
+            let rt = sim.as_ref().ok_or("stress run missing simulation")?;
+            let pl = player.as_mut().ok_or("stress run missing player")?;
+            replay.input(rt.ticks(), pl)?
+        } else if cfg.net_auto_move {
             net_auto_input(frames_done + 1, cfg.charged_jump)
         } else {
             player::PlayerInput::default()
@@ -3638,6 +3661,9 @@ fn run_headless(
             let shared = sim.as_mut().map(|rt| &mut rt.sim.physics);
             let result = player_frame::advance(pl, net.as_mut(), &pl_input, fixed_dt, false, shared);
             if let Err(e) = result {
+                if stress.is_some() {
+                    return Err(format!("stress player move failed: {e}"));
+                }
                 log::warn!("player move failed: {e}");
             }
         }
@@ -3649,6 +3675,9 @@ fn run_headless(
             let mut fx = weapon_app::RendererFx::new(&mut renderer);
             let ran = rt.run_schedule_with_shots(&plan, None, Some(&mut fx));
             sim_ticks += ran as u64;
+            if let Some(replay) = stress.as_mut() {
+                replay.after_tick(rt.ticks(), ran as u64)?;
+            }
             // Wave 22A: host replication of the simulation world (20 Hz wall-clock paced).
             if let Some(session) = net.as_mut() {
                 session.replicate_world_sim(&rt.sim);
@@ -3672,16 +3701,9 @@ fn run_headless(
             // throttled cvar publication. Only the ticks the autosave timer
             // can fire on pay for it.
             let sync_state_due = if sim.is_some() {
-                autosave_timer.interval_ticks() > 0
-                    && autosave_timer.phase().map_or(false, |last| {
-                        tick >= last && tick - last >= autosave_timer.interval_ticks()
-                    })
+                autosave_timer.due_at(tick)
             } else {
-                let now_ms = autosave_timer.now_ms();
-                autosave_timer.interval_ms() > 0
-                    && autosave_timer.phase_ms().map_or(false, |last| {
-                        now_ms >= last && now_ms - last >= autosave_timer.interval_ms()
-                    })
+                autosave_timer.due_at_ms(autosave_timer.now_ms())
             };
             if sync_state_due {
                 weather_rt.sync_state(&cvars);
@@ -3996,6 +4018,16 @@ fn run_headless(
         }
         drop(equip_zone);
         let report = renderer.frame(None).map_err(rerr)?;
+        if let Some(replay) = stress.as_mut() {
+            replay.record(
+                sim.as_ref().ok_or("stress run missing simulation")?,
+                sim_view.as_ref(),
+                player.as_ref().ok_or("stress run missing player")?,
+                &renderer,
+                &report,
+                start,
+            )?;
+        }
         frames_done += 1;
         status.borrow_mut().frames_presented = frames_done;
         gwe_profiler::frame_mark!();
@@ -4045,6 +4077,9 @@ fn run_headless(
     }
     device.poll(true);
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+    if let Some(replay) = stress {
+        replay.finish()?;
+    }
     capture_screenshot(cfg, &*device, &renderer)?;
     print_summary(
         &*device,
@@ -4385,7 +4420,7 @@ struct WindowedState {
     ui: Option<ui_app::UiScreen>,
     /// Lua UI overlay (`--ui-lua`).
     ui_lua: Option<ui_lua_app::LuaUiApp>,
-    /// Per-view world culling context (`None` = full batches: `--no-cull`,
+    /// Per-view world visibility context (`None` = full batches:
     /// no level or the VB/IB pairing fallback).
     cull: Option<cull::CullContext>,
     /// Items gameplay state (registry, inventory, spawn items, hidden
@@ -5207,27 +5242,9 @@ fn run_windowed(
                         let weapon = weapon_for_handler.borrow_mut().take();
                         let sim = sim_for_handler.borrow_mut().take();
                         let player = player_for_handler.borrow_mut().take();
-                        let mut cull = if cfg.no_cull {
-                            None
-                        } else {
-                            level_assets.as_deref().and_then(|a| {
-                                cull::CullContext::new(
-                                    a,
-                                    renderer.views(),
-                                    cfg.cull_stats,
-                                    cfg.cull_budget,
-                                )
-                                .map(|c| c.with_portal_culling(!cfg.no_portal_cull))
-                            })
-                        };
-                        // Apply visuals already hidden before the window
-                        // existed (e.g. `--items-selftest` pickups ran at
-                        // startup): they must not be drawn in the first frame.
-                        if let (Some(c), Some(it)) = (cull.as_mut(), items.as_ref()) {
-                            if !it.hidden_visuals().is_empty() {
-                                c.hide_visuals(it.hidden_visuals().iter().copied());
-                            }
-                        }
+                        let cull = cull::CullContext::from_scene(
+                            level_assets.as_deref(), renderer.views(), items.as_ref(), &cfg,
+                        );
                         print_cull_mode(&cull, &cfg);
                         drop(level_assets);
                         if let Some(pl) = player.as_ref() {
@@ -6031,7 +6048,9 @@ fn run_windowed(
                     // Plan 62 M1: one attempt object per `RedrawRequested`,
                     // completed on every exit path. Phase clocks are only read
                     // while metrics are collected; the default path skips them.
-                    let tele_metrics = gwe_profiler::mode().collects_metrics();
+                    let profile = gwe_profiler::mode();
+                    st.frame_stats.timeline.check_profile(profile);
+                    let tele_metrics = profile.collects_metrics();
                     let tick_start = st.visible_tick();
                     st.frame_attempts += 1;
                     let attempt_no = st.frame_attempts;
@@ -6120,16 +6139,7 @@ fn run_windowed(
                     if let Some(session) = st.net.as_mut() {
                         let sim_world = st.sim.as_mut().map(|rt| &mut rt.sim);
                         let picked = session.service_world(sim_world);
-                        if !picked.is_empty() {
-                            if let Some(cull) = st.cull.as_mut() {
-                                let n = cull.hide_visuals(picked.into_iter());
-                                log::info!(
-                                    "net: {} visual(s) hidden in cull for picked item(s) ({} total)",
-                                    n,
-                                    cull.hidden_visuals()
-                                );
-                            }
-                        }
+                        cull::CullContext::picked(st.cull.as_mut(), &picked);
                     }
                     {
                         let indicator = st
@@ -6194,6 +6204,7 @@ fn run_windowed(
                     // itself is not advanced on the published (possibly stale)
                     // tick here. `poll_autosave` below consumes the event once,
                     // after the world returned to the local thread.
+                    autosave_timer.observe_store(&save_store_for_handler.borrow(), st.visible_tick());
                     let due = if st.owner.is_some() {
                         autosave_timer.set_interval(st.runtime.autosave_secs);
                         autosave_timer.due_at(st.visible_tick())
@@ -6343,20 +6354,7 @@ fn run_windowed(
                             _ => None,
                         };
                         if let Some(pickup) = picked {
-                            match st.cull.as_mut() {
-                                Some(cull) => {
-                                    let n = cull.hide_visuals(pickup.visual_ids.iter().copied());
-                                    log::info!(
-                                        "pickup: {} visual(s) hidden in cull ({} total)",
-                                        n,
-                                        cull.hidden_visuals()
-                                    );
-                                }
-                                None => log::warn!(
-                                    "pickup: culling disabled (--no-cull) — visual of '{}' stays visible",
-                                    pickup.section
-                                ),
-                            }
+                            cull::CullContext::picked(st.cull.as_mut(), &pickup.visual_ids);
                             let fields = [
                                 (
                                     "section",
@@ -6925,12 +6923,13 @@ fn run_windowed(
                             st.visible_tick()
                         } else { st.frames_done + 1 };
                         let mut store = save_store_for_handler.borrow_mut();
+                        autosave_timer.observe_store(&store, tick);
                         if st.owner.is_some() {
                             // Plan 101A/A1: arm only, never consume a due tick
                             // on the world-thread path; `poll_autosave` saves on
                             // the next safe boundary.
                             autosave_timer.arm_tick(tick);
-                            crate::save_ui::poll_save_events(st, &store);
+                            crate::save_ui::poll_save_events(st, &mut store);
                         } else {
                             crate::save_ui::poll_autosave(
                                 st, &mut store, &cvars_for_handler, &mut autosave_timer, secs, tick,
@@ -6951,13 +6950,15 @@ fn run_windowed(
                         }
                         let acq_t0 = if tele_metrics { Some(Instant::now()) } else { None };
                         let _zpresent = gwe_profiler::zone!("present");
-                        match st.device.acquire_frame(&st.surface) {
-                            Ok(f) => {
-                                if let Some(t) = acq_t0 {
-                                    acquire_ms = t.elapsed().as_secs_f64() * 1000.0;
-                                }
-                                f
-                            }
+                        let acquired = st.device.acquire_frame(&st.surface);
+                        if let Some(t) = acq_t0 {
+                            acquire_ms = t.elapsed().as_secs_f64() * 1000.0;
+                            attempt.phases.pre_acquire_ms = pre_acquire_ms;
+                            attempt.phases.autosave_ms = autosave_ms;
+                            attempt.phases.acquire_ms = acquire_ms;
+                        }
+                        match acquired {
+                            Ok(f) => f,
                             Err(RhiError::SurfaceUnavailable) => {
                                 // Window occluded/minimized: skip frame and retry
                                 // (the skipped attempt is completed and counted).
@@ -7050,6 +7051,9 @@ fn run_windowed(
                     let present_return = tele_metrics.then(Instant::now);
                     if tele_metrics {
                         st.frame_stats.timeline.submit(st.renderer.submit_stamp(), st.start);
+                        if let Ok(report) = &result {
+                            st.frame_stats.timeline.gpu_duration(report.gpu_frame_ms);
+                        }
                     }
                     match result {
                         Ok(report) => {
@@ -10658,6 +10662,20 @@ mod tests {
         };
         assert!(err.contains("level 'nope'"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stress_modes_reject_ambiguous_measurements() {
+        let valid = ["--play", "--headless", "--sim", "--frames", "60", "--profile", "metrics",
+            "--stress-trace", "trace.csv", "--stress-tape", "input.csv"];
+        assert!(parse(&valid).is_ok());
+        for bad in [vec!["--frames", "0"], vec!["--profile", "off"], vec!["--net-auto-move"],
+                    vec!["--stress-cameras", "2"], vec!["--demo-views", "--stress-cameras", "1"]] {
+            assert!(parse(&[valid.to_vec(), bad].concat()).is_err());
+        }
+        assert!(parse(&["--stress-tape", "x"]).is_err());
+        assert!(!use_demo_views(&parse(&["--play", "--stress-cameras", "1"]).unwrap()));
+        assert!(use_demo_views(&parse(&["--play", "--stress-cameras", "3"]).unwrap()));
     }
 
     #[test]

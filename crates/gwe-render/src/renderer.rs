@@ -77,6 +77,11 @@ use crate::world_ranges::{
     legacy_to_batch_ranges, material_flags as range_material_flags, BatchEntry, RangeResolver,
     ResolvedList, WorldBatchRange,
 };
+
+#[cfg(feature = "visibility-tests")]
+#[path = "visibility_probe.rs"]
+pub mod visibility_probe;
+
 /// Maximum number of rain streak quads per frame (`dxRainRender.cpp`
 /// `max_desired_items`).
 pub const RAIN_MAX_QUADS: usize = 2500;
@@ -647,6 +652,9 @@ struct WorldGpu {
     /// `set_world_view_batches`): `None` = the view draws all `batches`
     /// (unculled), `Some(list)` = only the ranges of `list` (possibly empty).
     view_ranges: Vec<Option<ResolvedList>>,
+    /// An explicit replacement on a normally skipped frame invalidates
+    /// that view's published image (e.g. pickup or save restoration).
+    refresh_views: Vec<bool>,
     /// Per-view, per-cascade shadow-caster ranges (`set_world_shadow_ranges` /
     /// `set_world_shadow_cascades`): `None` = the cascade's shadow pass draws
     /// the conservative caster set (all opaque world batches), `Some(list)` =
@@ -4819,6 +4827,7 @@ impl Renderer {
             resolver,
             legacy_scratch: Vec::new(),
             view_ranges: (0..self.views.len()).map(|_| None).collect(),
+            refresh_views: vec![false; self.views.len()],
             shadow_ranges: (0..self.views.len())
                 .map(|_| (0..MAX_SHADOW_CASCADES as usize).map(|_| None).collect())
                 .collect(),
@@ -4933,6 +4942,7 @@ impl Renderer {
             .map_err(|m| RhiError::Backend(format!("set_world_view_batches: {m}")))?;
         let list = view_ranges[view_index].get_or_insert_with(ResolvedList::default);
         resolver.commit(ranges, list);
+        world.refresh_views[view_index] = !self.views[view_index].is_due(self.frame_index);
         Ok(())
     }
 
@@ -5725,6 +5735,47 @@ impl Renderer {
             stats.storage_bytes += s.batch_instances_cap + s.batch_palettes_cap + s.visibility_cap;
         }
         stats
+    }
+
+    /// Diagnostics for the latest frame. Actor slots submitted in colour
+    /// draws across active views, excluding shadow-only draws. Mesh parts and
+    /// repeated views of one slot count once. This does not measure pixel coverage.
+    /// Returns the union, primary, scope and rear view counts in that order.
+    pub fn submitted_crowd_counts(&self, report: &FrameReport, seen: &mut Vec<u8>) -> [usize; 4] {
+        let mut counts = [0; 4];
+        seen.clear();
+        if self.crowd_stats.color_triangles == 0 || self.frame_index.checked_sub(1) != Some(report.frame_index) {
+            return counts;
+        }
+        seen.resize(self.crowd_actors.len(), 0);
+        for (vi, view) in self.views.iter().enumerate() {
+            if !report.views.iter().any(|v| v.rendered && v.id == view.id) {
+                continue;
+            }
+            let mask = match view.id {
+                ViewId::PRIMARY => 1,
+                ViewId::SCOPE_LENS => 2,
+                ViewId::REAR_VIEW => 4,
+                _ => 8,
+            };
+            for part in self.skinned.iter().chain(&self.skin_parts) {
+                for draw in part.geometry.draws(vi, 0) {
+                    if draw.indices.is_empty() {
+                        continue;
+                    }
+                    for index in draw.instances.clone() {
+                        seen[self.crowd_indices[index as usize] as usize] |= mask;
+                    }
+                }
+            }
+        }
+        for &mask in seen.iter() {
+            counts[0] += usize::from(mask != 0);
+            for i in 0..3 {
+                counts[i + 1] += usize::from(mask & (1 << i) != 0);
+            }
+        }
+        counts
     }
 
     fn prepare_crowd(&mut self, active: &[usize]) {
@@ -8086,6 +8137,9 @@ impl Renderer {
         }
         let views = self.views.len();
         let mut textures: Vec<Vec<TextureResource>> = Vec::with_capacity(views);
+        let usage = TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING;
+        #[cfg(feature = "visibility-tests")]
+        let usage = usage | TextureUsage::COPY_SRC;
         for vi in 0..views {
             let mut list = Vec::with_capacity(n);
             for c in 0..n {
@@ -8094,7 +8148,7 @@ impl Renderer {
                     res,
                     res,
                     DEPTH_FORMAT,
-                    TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING,
+                    usage,
                 ))?;
                 list.push(tex);
             }
@@ -8607,9 +8661,12 @@ impl Renderer {
         let mut active = std::mem::take(&mut self.scratch_active);
         active.clear();
         for (i, v) in self.views.iter().enumerate() {
-            if v.is_due(frame_index) {
+            if v.is_due(frame_index) || self.world.as_ref().is_some_and(|w| w.refresh_views[i]) {
                 active.push(i);
             }
+        }
+        if let Some(world) = &mut self.world {
+            world.refresh_views.fill(false);
         }
 
         self.prepare_crowd(&active);
@@ -13000,6 +13057,7 @@ pub(crate) mod tests {
         assert_eq!(stats.color_triangles, 6 * views);
         assert_eq!(stats.shadow_triangles, [6 * views, 6 * views, 0, 0]);
         assert_eq!(stats.draws, 6 * views);
+        assert_eq!(r.submitted_crowd_counts(&f, &mut Vec::new())[..2], [2, 2]);
         assert_eq!(&r.crowd_indices[..3], &[1, 1, 1]);
         assert_eq!(&r.crowd_indices[3..9], &[0, 1, 0, 1, 0, 1]);
         r.set_deferred(true).unwrap();
