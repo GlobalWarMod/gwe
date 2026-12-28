@@ -150,7 +150,8 @@ impl ReserveGrid {
             for dz in -r..=r {
                 if let Some(cell) = self.points.get(&(kx + dx, kz + dz)) {
                     for q in cell {
-                        if (q[1] - p.y).abs() >= CAPSULE_HEIGHT {
+                        // The high capsule can settle while the lower rises on a slope.
+                        if (q[1] - p.y).abs() >= CAPSULE_HEIGHT + 0.20 {
                             continue;
                         }
                         let ddx = q[0] - p.x;

@@ -9204,12 +9204,13 @@ return mod
         let mut sim = WorldSim::new(&config).expect("world sim must build");
         sim.tick();
         let spawn = sim.character_position(0).expect("character");
-        // Push the capsule 1.5 m below its floor with fall speed: the controller cannot
-        // see a surface above it, and without the fallback the agent drops forever.
+        // Put it below the whole level. A fixed drop from a sampled spawn can
+        // reach a lower storey, where normal falling must remain possible.
+        let below = sim.aabb_min.y - 2.;
         place_agent(
             &mut sim,
             0,
-            Vec3::new(spawn.x, spawn.y - 1.5, spawn.z),
+            Vec3::new(spawn.x, below, spawn.z),
             -5.0,
             false,
         );

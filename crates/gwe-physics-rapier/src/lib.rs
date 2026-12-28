@@ -870,8 +870,12 @@ impl MoveCtx<'_> {
             && (vertical.sliding || !vertical.grounded || {
                 let pose = Pose::from_translation(pos + vertical.shift);
                 let shape = Capsule::new_y(hh.min(0.46), r);
-                let blocked = queries.intersect_shape(pose, &shape).next().is_some();
-                blocked
+                // A step can move the ray origin above an overhanging face.
+                // Recheck the first surface from the settled centre.
+                let supported = queries.cast_ray_and_get_normal(
+                    &Ray::new(pos + vertical.shift, -up), hh + r + o + 0.25, true,
+                ).is_some_and(|(_, hit)| hit.normal.dot(up) >= cos_climb);
+                !supported || queries.intersect_shape(pose, &shape).next().is_some()
             });
         // At a grazing obstruction keep the admissible part of a diagonal
         // request. Each retry has exactly one horizontal axis, so it cannot
@@ -2185,13 +2189,13 @@ impl RapierPhysicsWorld {
         self.characters[idx] = Some(entry);
     }
 
-    /// Read-only context for resolving character moves (usable from rayon workers).
     /// Keep walking NPCs on supported, unobstructed terrain. Player and free-fall
     /// movement retain the regular Fast controller policy.
     pub fn guard_npc_walks(&mut self, enabled: bool) {
         self.guard_walk = enabled;
     }
 
+    /// Read-only context for resolving character moves (usable from rayon workers).
     fn move_ctx(&self) -> MoveCtx<'_> {
         MoveCtx {
             broad_phase: &self.broad_phase,
@@ -3115,7 +3119,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
             let ctx = MoveCtx {
                 broad_phase: &self.broad_phase,
                 guard_walk: self.guard_walk,
-            terrain: self.terrain.as_deref(),
+                terrain: self.terrain.as_deref(),
                 dispatcher: self.narrow_phase.query_dispatcher(),
                 bodies: &self.bodies,
                 colliders: &self.colliders,
