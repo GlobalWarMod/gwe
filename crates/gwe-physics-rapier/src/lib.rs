@@ -357,14 +357,17 @@ struct BatchMove {
     grounded: bool,
     sliding_down_slope: bool,
     target: Option<RigidBodyHandle>,
-    rest: Option<RestMove>,
+    cached: Option<CachedMove>,
     reused: bool,
+    walk_reused: bool,
 }
 
-// Only a fixed point of the Fast controller against the sole static
-// terrain can be replayed. Keep the actual translation: rounding can
-// leave position unchanged even when the reported delta is nonzero.
-struct RestMove {
+// Fast queries ignore characters on an immutable single-collider level.
+// A contact correction can bring the capsule back to the exact start of
+// the previous move. Reuse that query only for identical input bits.
+struct CachedMove {
+    start: Vector,
+    desired: Vector,
     id: CharacterId,
     dt: f32,
     translation: Vector,
@@ -386,25 +389,29 @@ impl BatchMove {
             grounded: result.grounded,
             sliding_down_slope: result.sliding_down_slope,
             target,
-            rest: None,
+            cached: None,
             reused: false,
+            walk_reused: false,
         }
     }
 
-    fn rest_result(
+    fn cached_result(
         &self,
         id: CharacterId,
         dt: f32,
         entry: &CharacterEntry,
+        desired: Vector,
     ) -> Option<MoveComputation> {
-        let rest = self.rest.as_ref()?;
-        if rest.id != id || rest.dt != dt || !same_pose(entry, self.position, self.support_y) {
+        let previous = self.cached.as_ref()?;
+        if previous.id != id || previous.dt != dt || !same_pose(entry, previous.start, self.support_y)
+            || previous.desired.to_array().map(f32::to_bits) != desired.to_array().map(f32::to_bits)
+        {
             return None;
         }
         Some(MoveComputation {
             position: self.position,
             velocity: self.velocity,
-            translation: rest.translation,
+            translation: previous.translation,
             vertical_velocity: self.vertical_velocity,
             grounded: self.grounded,
             sliding_down_slope: self.sliding_down_slope,
@@ -1615,16 +1622,19 @@ impl CrowdStep {
     const WRITE: u8 = 1;
     const INVALID: u8 = 2;
     const REUSED: u8 = 4;
+    const WALK_REUSED: u8 = 8;
 
     fn defer_dense(&mut self, first: CharacterId) {
         let _bodies = gwe_profiler::zone!("phys/batch/apply_bodies");
         let mut reused = 0usize;
+        let mut walks = 0usize;
         let (words, tail) = self.decisions.as_chunks::<8>();
         let mut last = [0; 8];
         last[..tail.len()].copy_from_slice(tail);
         for (i, &bytes) in words.iter().chain([&last]).enumerate() {
             let flags = u64::from_le_bytes(bytes);
             reused += (flags & u64::from_le_bytes([Self::REUSED; 8])).count_ones() as usize;
+            walks += (flags & u64::from_le_bytes([Self::WALK_REUSED; 8])).count_ones() as usize;
             self.blocked |= flags & u64::from_le_bytes([Self::INVALID; 8]) != 0;
             let mut writes = flags & u64::from_le_bytes([Self::WRITE; 8]);
             while writes != 0 {
@@ -1634,7 +1644,8 @@ impl CrowdStep {
             }
         }
         gwe_profiler::plot("phys/batch/body_writes", self.targets.len() as f64);
-        gwe_profiler::plot("phys/batch/rest_reused", reused as f64);
+        gwe_profiler::plot("phys/batch/rest_reused", (reused - walks) as f64);
+        gwe_profiler::plot("phys/batch/walk_reused", walks as f64);
     }
 
     // Translation-only updates: Rapier leaves contained AABBs untouched.
@@ -2193,7 +2204,10 @@ impl RapierPhysicsWorld {
     /// Keep walking NPCs on supported, unobstructed terrain. Player and free-fall
     /// movement retain the regular Fast controller policy.
     pub fn guard_npc_walks(&mut self, enabled: bool) {
-        self.guard_walk = enabled;
+        if self.guard_walk != enabled {
+            self.batch_computed.clear();
+            self.guard_walk = enabled;
+        }
     }
 
     /// Read-only context for resolving character moves (usable from rayon workers).
@@ -2460,9 +2474,11 @@ impl RapierPhysicsWorld {
         // requires a full step and the deferred targets must be flushed.
         let mut writes = 0usize;
         let mut reused = 0usize;
+        let mut walks = 0usize;
         for (i, computed) in moves.iter().enumerate() {
             let Some(computed) = computed else { continue };
             reused += usize::from(computed.reused);
+            walks += usize::from(computed.walk_reused);
             if let Some(handle) = computed.target {
                 if self.crowd.pending {
                     self.crowd.blocked |= !computed.position.is_finite();
@@ -2474,7 +2490,8 @@ impl RapierPhysicsWorld {
             }
         }
         gwe_profiler::plot("phys/batch/body_writes", writes as f64);
-        gwe_profiler::plot("phys/batch/rest_reused", reused as f64);
+        gwe_profiler::plot("phys/batch/rest_reused", (reused - walks) as f64);
+        gwe_profiler::plot("phys/batch/walk_reused", walks as f64);
     }
 }
 
@@ -3144,14 +3161,13 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 // Fast ignores other characters. Setup is immutable for a
                 // character ID. Gravity and terrain changes clear all rows.
                 let desired = to_vec(req.desired_velocity);
-                let resting = ctx.terrain.is_some()
+                let cacheable = ctx.terrain.is_some()
                     && matches!(entry.desc.mode, ControllerMode::Fast)
                     && entry.grounded
-                    && entry.vertical_velocity.to_bits() == 0
-                    && desired.to_array().map(f32::to_bits) == [0; 3];
-                let cached = if resting {
+                    && entry.vertical_velocity.to_bits() == 0;
+                let cached = if cacheable {
                     slot.as_ref()
-                        .and_then(|row| row.rest_result(req.character, dt, entry))
+                        .and_then(|row| row.cached_result(req.character, dt, entry, desired))
                 } else {
                     None
                 };
@@ -3159,7 +3175,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 let result = cached.unwrap_or_else(|| {
                     ctx.compute_move(&entry.setup(), entry.state(), desired, dt, false)
                 });
-                // Recheck the target even for a cached rest result.
+                // Recheck the target even on a cache hit.
                 #[cfg(feature = "parallel")]
                 let target = if filter
                     && unchanged_batch_target(ctx.bodies, entry, result.position, committed_step)
@@ -3171,18 +3187,21 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 #[cfg(not(feature = "parallel"))]
                 let target = Some(entry.body);
                 let mut row = BatchMove::new(&result, target);
-                if resting
+                if cacheable
                     && result.grounded
                     && result.vertical_velocity.to_bits() == 0
                     && result.log.count == 0
-                    && same_pose(entry, result.position, result.support_y)
+                    && entry.support_y.map(f32::to_bits) == result.support_y.map(f32::to_bits)
                 {
-                    row.rest = Some(RestMove {
+                    row.cached = Some(CachedMove {
+                        start: entry.position,
+                        desired,
                         id: req.character,
                         dt,
                         translation: result.translation,
                     });
                     row.reused = reused;
+                    row.walk_reused = reused && desired.to_array().map(f32::to_bits) != [0; 3];
                 }
                 *slot = Some(row);
                 applied_outcome(req, &result, dt)
@@ -3211,6 +3230,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
                                     (u8::from(write) * CrowdStep::WRITE)
                                         | (u8::from(invalid) * CrowdStep::INVALID)
                                         | (u8::from(row.reused) * CrowdStep::REUSED)
+                                        | (u8::from(row.walk_reused) * CrowdStep::WALK_REUSED)
                                 } else {
                                     0
                                 };

@@ -337,6 +337,46 @@ fn resting_batch_rechecks_state_and_static_scene() {
 }
 
 #[test]
+fn repeated_walk_after_correction_requires_identical_input_and_policy() {
+    let dt = 1. / 60.;
+    let mut world = RapierPhysicsWorld::new();
+    world.add_body(
+        &BodyDesc::static_body(ColliderShape::cuboid(20., 0.5, 20.))
+            .at(Vec3::new(0., 7.5, 0.)),
+    ).unwrap();
+    let start = Vec3::new(0., 8.92, 0.);
+    let mut desc = CharacterControllerDesc::human(start);
+    desc.mode = ControllerMode::Fast;
+    let id = world.create_character(&desc).unwrap();
+    world.step(dt);
+    for _ in 0..4 {
+        world.move_characters_batch(&[CharacterMoveRequest::new(id, Vec3::ZERO)], dt).unwrap();
+        world.step(dt);
+    }
+    let check = |w: &mut RapierPhysicsWorld, desired, expected| {
+        let entry = w.character(id).unwrap();
+        let fresh = w.move_ctx().compute_move(
+            &entry.setup(), entry.state(), to_vec(desired), dt, false,
+        );
+        let req = CharacterMoveRequest::new(id, desired);
+        let batch = w.move_characters_batch(&[req], dt).unwrap();
+        assert_eq!(batch[0], applied_outcome(&req, &fresh, dt));
+        assert_eq!(w.batch_computed[0].as_ref().unwrap().reused, expected);
+        w.translate_character(id, start).unwrap();
+        w.step(dt);
+    };
+    check(&mut world, Vec3::X, false);
+    check(&mut world, Vec3::X, true);
+    check(&mut world, -Vec3::X, false);
+    check(&mut world, -Vec3::X, true);
+    world.guard_npc_walks(true);
+    check(&mut world, -Vec3::X, false);
+    check(&mut world, -Vec3::X, true);
+    world.translate_character(id, start + Vec3::Z).unwrap();
+    check(&mut world, -Vec3::X, false);
+}
+
+#[test]
 fn resting_batch_matches_fresh_queries_on_stop_jump_and_restart() {
     let mut world = RapierPhysicsWorld::new();
     world
