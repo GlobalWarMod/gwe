@@ -4,6 +4,16 @@ struct DepthCopyUniform {
 };
 @group(0) @binding(0) var<uniform> dc: DepthCopyUniform;
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
+#if water_ssr
+@group(0) @binding(2) var opaque_hdr: texture_2d<f32>;
+#endif
+
+struct CopyOut {
+    @location(0) depth: vec4<f32>,
+#if water_ssr
+    @location(1) color: vec4<f32>,
+#endif
+};
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -22,7 +32,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
 }
 
 @fragment
-fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_main(@builtin(position) pos: vec4<f32>) -> CopyOut {
     let coord = vec2<i32>(pos.xy);
     let dims = vec2<f32>(textureDimensions(scene_depth));
     let d = textureLoad(scene_depth, coord, 0);
@@ -37,5 +47,11 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         // Clip-space w of the perspective projection is the view depth.
         linear = (dc.view_proj * vec4<f32>(world, 1.0)).w;
     }
-    return vec4<f32>(max(linear, 0.0), 0.0, 0.0, 1.0);
+    var out: CopyOut;
+    out.depth = vec4<f32>(max(linear, 0.0), 0.0, 0.0, 1.0);
+#if water_ssr
+    // Keep the opaque target immutable while Transparent blends into the view.
+    out.color = textureLoad(opaque_hdr, coord, 0);
+#endif
+    return out;
 }

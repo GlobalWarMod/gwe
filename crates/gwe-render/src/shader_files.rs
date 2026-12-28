@@ -12,6 +12,7 @@
 //! The preprocessor understands only:
 //! * `#include "name.wgsl"` — recursive (cycle + depth checked);
 //! * `#if local_bounce` selects the optional deferred lighting variant;
+//! * `#if water_ssr` selects the paired HDR copy and water surface variants;
 //! * `#if hdr` / `#if !hdr` / `#else` / `#endif` — HDR vs legacy variant;
 //! * `{{name}}` template variables (bind group / binding numbers) passed by
 //!   the Rust builder.
@@ -345,6 +346,9 @@ impl ShaderResolver {
             "rain.wgsl" => ("rain_roof_height(in.world_pos)", false),
             "lighting.wgsl" if vars.contains(&("local_bounce", "1")) => ("fn fs_bounce(", false),
             "lighting.wgsl" => ("fn sun_contact(", false),
+            "water_high.wgsl" | "water_depth_copy.wgsl" if vars.contains(&("water_ssr", "1")) => {
+                ("var opaque_hdr:", true)
+            }
             "bullet_fx.wgsl" => ("fn tracer_head(", false),
             _ => return Ok(pp.out),
         };
@@ -500,9 +504,10 @@ impl Preprocessor<'_> {
                             "hdr" => self.hdr,
                             "!hdr" => !self.hdr,
                             "local_bounce" => self.vars.contains(&("local_bounce", "1")),
+                            "water_ssr" => self.vars.contains(&("water_ssr", "1")),
                             other => {
                                 return Err(format!(
-                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr` or `local_bounce`)"
+                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr`, `local_bounce` or `water_ssr`)"
                                 ))
                             }
                         };

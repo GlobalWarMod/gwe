@@ -35,6 +35,10 @@ struct WaterUniform {
 // Linear scene depth copy (`R32Float`, `textureLoad` only): the view depth
 // of whatever opaque geometry is behind this water pixel.
 @group(3) @binding(5) var depth_tex: texture_2d<f32>;
+#if water_ssr
+@group(3) @binding(6) var opaque_hdr: texture_2d<f32>;
+@group(3) @binding(7) var scene_normal: texture_2d<f32>;
+#endif
 #include "env.wgsl"
 #include "tonemap_finish.wgsl"
 #include "sky_sampling.wgsl"
@@ -129,6 +133,81 @@ fn capillary_gradient(p: vec2<f32>, t: f32, wd: vec2<f32>, amp: f32, footprint: 
     g = g + d2 * (0.055 * aa2 * cos(dot(d2, p) * 29.90 + t * 17.13 + 4.1));
     return g * amp;
 }
+
+#if water_ssr
+// Project a world-space ray once. Interpolate (uv * clip.w, clip.w) in
+// metres, then divide at each sample. The linear depth copy uses the same w.
+fn trace_water_ray(pos: vec2<f32>, depth: f32, dir: vec3<f32>) -> vec4<f32> {
+    let miss = vec4<f32>(0.0);
+    let size = vec2<f32>(textureDimensions(depth_tex));
+    let delta = obj.view_proj * vec4<f32>(dir, 0.0);
+    if (delta.w <= 0.05 || dir.y <= 0.0) {
+        return miss;
+    }
+    let origin = vec3<f32>(pos / size, 1.0) * depth;
+    let step = vec3<f32>(delta.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5 * delta.w), delta.w);
+    var lo = 0.0;
+    // First crossing only. Going through a discontinuity to find a second
+    // hit would project occluded scenery onto the front of the bank.
+    for (var i = 1; i <= 24; i++) {
+        var hi = 0.07 * f32(i * i);
+        let p = origin + step * hi;
+        let uv = p.xy / p.z;
+        if (any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) {
+            return miss;
+        }
+        if (p.z < textureLoad(depth_tex, vec2<i32>(uv * size), 0).r) {
+            lo = hi;
+            continue;
+        }
+        for (var j = 0; j < 6; j++) {
+            let mid = (lo + hi) * 0.5;
+            let q = origin + step * mid;
+            if (q.z < textureLoad(depth_tex, vec2<i32>(q.xy / q.z * size), 0).r) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let hit = origin + step * hi;
+        let coord = hit.xy / hit.z * size;
+        let border = min(coord, size - coord);
+        let edge = min(border.x, border.y);
+        if (edge < 1.0 || hi < 0.10 || distance(coord, pos) < 1.0) {
+            return miss;
+        }
+        let pixel = vec2<i32>(coord);
+        let z = textureLoad(depth_tex, pixel, 0).r;
+        let normal = textureLoad(scene_normal, pixel, 0).xyz;
+        // G1 length two identifies alpha-tested foliage. Avoid subpixel
+        // holes, back faces, sky and depth jumps across silhouettes.
+        let facing = -dot(normal, dir);
+        let thickness = 0.045 + 0.004 * hit.z;
+        if (dot(normal, normal) > 2.0 || facing <= 0.0 || abs(hit.z - z) >= thickness) {
+            return miss;
+        }
+        // The entire bilinear footprint must belong to a continuous surface.
+        let base = vec2<i32>(coord - vec2<f32>(0.5));
+        let taps = vec4<f32>(
+            textureLoad(depth_tex, base, 0).r,
+            textureLoad(depth_tex, base + vec2<i32>(1, 0), 0).r,
+            textureLoad(depth_tex, base + vec2<i32>(0, 1), 0).r,
+            textureLoad(depth_tex, base + vec2<i32>(1, 1), 0).r,
+        );
+        let diff = abs(taps - vec4<f32>(z));
+        let spread = max(max(diff.x, diff.y), max(diff.z, diff.w));
+        let tolerance = 0.04 + 4.0 * z / size.y;
+        let confidence = smoothstep(1.0, 0.06 * size.y + 1.0, edge)
+            * smoothstep(0.10, 0.40, hi) * (1.0 - smoothstep(25.0, 40.0, hi))
+            * smoothstep(0.0, 0.3, facing)
+            * (1.0 - smoothstep(0.5 * thickness, thickness, abs(hit.z - z)))
+            * (1.0 - smoothstep(0.5 * tolerance, tolerance, spread));
+        let hdr = textureSampleLevel(opaque_hdr, sky_sampler, coord / size, 0.0).rgb;
+        return vec4<f32>(hdr, confidence);
+    }
+    return miss;
+}
+#endif
 
 @fragment
 fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
@@ -268,6 +347,24 @@ fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
     // submerged grass that otherwise shows through as dark line artifacts.
     let body_opacity = clamp((0.80 + 0.20 * depth_t) * (0.84 + 0.16 * clamp(base.a, 0.0, 1.0)), 0.0, 1.0);
     var color = mix(body_col, refl, refl_weight) + sun_spec;
+#if water_ssr
+    // Trace large forms with a low-slope normal. Full-frequency ripples
+    // still contribute to the glint and the existing sky response.
+    if (view_dir.y > 0.0 && abs(in.normal.y) > 0.8 && thickness > 0.02 && roughness < 0.80) {
+        let up = vec3<f32>(0.0, 1.0, 0.0);
+        let wave_n = select(-n, n, n.y >= 0.0);
+        let macro_n = safe_normalize(mix(up, wave_n, 0.18));
+        let reflected = reflect(-view_dir, macro_n);
+        let hit = trace_water_ray(in.pos.xy, in.depth, reflected);
+        let confidence = hit.a * (1.0 - smoothstep(0.18, 0.80, roughness))
+            * smoothstep(0.0, 0.06, reflected.y);
+        // Replace the reflected lobe on a hit. Misses retain the original
+        // faint sky sheen. Do not add a second reflection over the sky.
+        let f = 0.02 + 0.98 * pow(1.0 - clamp(dot(view_dir, macro_n), 0.0, 1.0), 5.0);
+        let scene_weight = f * (1.0 - 0.85 * roughness) * 0.75;
+        color = mix(color, mix(body_col, hit.rgb, scene_weight) + sun_spec, confidence);
+    }
+#endif
     color = mix(color, foam_col, foam_mask);
     var alpha = clamp(max(max(body_opacity, refl_weight), foam_mask), 0.0, 1.0) * shore;
     let density = max(env.fog_color.w, 0.0);
