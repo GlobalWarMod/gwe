@@ -101,15 +101,29 @@ enum CandidateCheck {
     Queue(u64),
 }
 
-// Per-slot checks read only inputs that cannot change during preparation.
-// HP, GOAP mutations and actions that look at another agent's current
-// target stay ordered on the owner. Healing in an earlier slot can change HP.
+// An ongoing fire action can sync its own GOAP facts on the worker.
+// The owner rechecks attempts against targets that healed in earlier slots.
+// No damage, event, RNG draw or LOS query runs during preparation.
 #[derive(Clone, Copy)]
 struct TimedStep {
     slot: usize,
     action: ActionId,
     target: Option<(usize, f32)>,
     ready_tick: u64,
+    fire_ready: bool,
+}
+
+impl TimedStep {
+    fn ongoing_shot(&self, agents: &[AgentSim], combat: &CombatCtx, tick: u64) -> Option<usize> {
+        let (target, distance) = self.target?;
+        let state = &agents[self.slot].combat;
+        (self.action == npc::ACT_FIRE
+            && state.timed_action == npc::ACT_FIRE
+            && state.ammo != 0
+            && tick >= self.ready_tick
+            && distance <= combat.weapons[self.slot].range)
+            .then_some(target)
+    }
 }
 
 const LOS_CHUNK: usize = 1024;
@@ -395,6 +409,8 @@ pub(crate) struct CombatCtx {
     /// Reused fire-confirmation queue `(weapon ready tick, agent index)`.
     fire_reqs: Vec<(u64, u32)>,
     timed_steps: Vec<Vec<TimedStep>>,
+    // Scratch for the ordered commit of a parallel preparation pass.
+    heal_steps: Vec<bool>,
     /// Reused stale-contact queue `(last validation tick, agent index)`.
     stale_reqs: Vec<(u64, u32)>,
     /// LOS rays requested / granted / rejected by the target-search queue.
@@ -625,6 +641,7 @@ impl CombatCtx {
             acquire_reqs: Vec::new(),
             fire_reqs: Vec::new(),
             timed_steps: Vec::new(),
+            heal_steps: Vec::new(),
             stale_reqs: Vec::new(),
             los_requests_acquire: 0,
             los_granted_acquire: 0,
@@ -1963,7 +1980,7 @@ impl WorldSim {
 
     fn prepare_timed_step(
         agents: &[AgentSim],
-        brains: &BrainSet,
+        brain: &AgentBrain,
         combat: &CombatCtx,
         now: u64,
         tick: u64,
@@ -1972,7 +1989,6 @@ impl WorldSim {
         if combat.scan_alive[i] == 0 {
             return None;
         }
-        let brain = brains.brain(i)?;
         let c = &agents[i].combat;
         let action = brain
             .current_action()
@@ -1985,6 +2001,7 @@ impl WorldSim {
             action,
             target: None,
             ready_tick: 0,
+            fire_ready: false,
         };
         match action {
             NO_ACTION if !entering => return None,
@@ -2025,6 +2042,17 @@ impl WorldSim {
             _ => {}
         }
         Some(step)
+    }
+
+    fn sync_fire_facts(
+        brain: &mut AgentBrain,
+        domain: &gwe_goap::Domain,
+        ammo: u32,
+        target_hp: f32,
+    ) -> bool {
+        brain.ws.set_num(npc::N_AMMO, ammo as f32);
+        brain.ws.set_num(npc::N_ENEMY_HP, target_hp);
+        brain.current_step_applicable(domain)
     }
 
     /// Per-agent `ACT_FIRE` pass before the fire queue (plan 58, C1/C2):
@@ -2077,15 +2105,10 @@ impl WorldSim {
         // before the action; a genuinely inapplicable ready step replans
         // right away instead of entering the fire queue.
         let t_hp = self.combat_hp(t);
-        let ammo = self.agents[i].combat.ammo as f32;
-        if let Some(brain) = self.brains.brain_mut(i) {
-            brain.ws.set_num(npc::N_AMMO, ammo);
-            brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
-        }
-        let applicable = self
-            .brains
-            .brain(i)
-            .map_or(false, |b| b.current_step_applicable(&self.domain));
+        let ammo = self.agents[i].combat.ammo;
+        let applicable = self.brains.brain_mut(i).is_some_and(|brain| {
+            Self::sync_fire_facts(brain, &self.domain, ammo, t_hp)
+        });
         if !applicable {
             self.combat.replan_precondition += 1;
             self.step_brain(i, counters);
@@ -2155,15 +2178,10 @@ impl WorldSim {
         // Plan 58 C1: check applicability on the state *before* the shot
         // (ammo / enemy hp synced from reality, facts as planned).
         let t_hp = self.combat_hp(t);
-        let ammo = self.agents[i].combat.ammo as f32;
-        if let Some(brain) = self.brains.brain_mut(i) {
-            brain.ws.set_num(npc::N_AMMO, ammo);
-            brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
-        }
-        let applicable = self
-            .brains
-            .brain(i)
-            .map_or(false, |b| b.current_step_applicable(&self.domain));
+        let ammo = self.agents[i].combat.ammo;
+        let applicable = self.brains.brain_mut(i).is_some_and(|brain| {
+            Self::sync_fire_facts(brain, &self.domain, ammo, t_hp)
+        });
         if !applicable {
             // Genuine precondition failure (e.g. the target died by another
             // shooter): the action is not performed and the brain replans.
@@ -2600,29 +2618,61 @@ impl WorldSim {
         // Each chunk owns a reusable ordered list. Nothing written by a
         // previous action can affect another slot's plan, team or range.
         let now = self.tick;
-        if crowd_parallel(n) {
+        if crowd_parallel(n) && self.brains.len() >= n {
             let mut chunks = std::mem::take(&mut self.combat.timed_steps);
             chunks.resize_with(n.div_ceil(CROWD_CHUNK), Vec::new);
             let agents = &self.agents;
-            let brains = &self.brains;
             let combat = &self.combat;
-            chunks.par_iter_mut().enumerate().for_each(|(chunk, out)| {
-                let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/prepare_fire");
-                let start = chunk * CROWD_CHUNK;
-                out.clear();
-                out.extend((start..(start + CROWD_CHUNK).min(n)).filter_map(|i| {
-                    Self::prepare_timed_step(agents, brains, combat, now, tick, i)
-                }));
-            });
+            let world = &self.world;
+            let domain = &self.domain;
+            chunks
+                .par_iter_mut()
+                .zip(self.brains.brains_mut()[..n].par_chunks_mut(CROWD_CHUNK))
+                .enumerate()
+                .for_each(|(chunk, (out, brains))| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/prepare_fire");
+                    let start = chunk * CROWD_CHUNK;
+                    out.clear();
+                    for (offset, brain) in brains.iter_mut().enumerate() {
+                        let i = start + offset;
+                        let Some(mut step) =
+                            Self::prepare_timed_step(agents, brain, combat, now, tick, i)
+                        else {
+                            continue;
+                        };
+                        // Only the shooter owns these two facts. Leave action
+                        // entry, failed checks and replanning to the owner.
+                        if let Some(t) = step.ongoing_shot(agents, combat, tick) {
+                            let hp = world.get::<Agent>(agents[t].entity).map_or(0., |a| a.hp);
+                            let ammo = agents[i].combat.ammo;
+                            step.fire_ready = Self::sync_fire_facts(brain, domain, ammo, hp);
+                        }
+                        out.push(step);
+                    }
+                });
             let _apply = gwe_profiler::zone!("combat/apply_prepared");
+            self.combat.heal_steps.resize(n, false);
+            self.combat.heal_steps.fill(false);
             for &step in chunks.iter().flatten() {
+                // Healing is the only timed action that writes HP before
+                // confirmation. Preserve the exact slot order even when a
+                // heal finishes and clears timed_action in the same tick.
+                if let (true, Some((t, _))) = (step.fire_ready, step.target) {
+                    if !self.combat.heal_steps[t] {
+                        fire_reqs.push((step.ready_tick, step.slot as u32));
+                        continue;
+                    }
+                } else if step.action == npc::ACT_HEAL {
+                    self.combat.heal_steps[step.slot] = true;
+                }
                 self.apply_timed_step(step, tick, counters, &mut fire_reqs);
             }
             self.combat.timed_steps = chunks;
         } else {
-            for i in 0..n {
+            for i in 0..n.min(self.brains.len()) {
+                let brain = &self.brains.brains()[i];
                 if let Some(step) =
-                    Self::prepare_timed_step(&self.agents, &self.brains, &self.combat, now, tick, i)
+                    Self::prepare_timed_step(&self.agents, brain, &self.combat, now, tick, i)
                 {
                     self.apply_timed_step(step, tick, counters, &mut fire_reqs);
                 }
@@ -3616,6 +3666,46 @@ mod tests {
         brain.ws.set_num(npc::N_AMMO, ammo as f32);
         brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
         brain.apply_plan(npc::GOAL_COMBAT, TEST_FIRE_PLAN.to_vec());
+    }
+
+    #[test]
+    fn ready_shooters_read_target_hp_in_slot_order_across_healing() {
+        if !combat_assets_available() {
+            return;
+        }
+        let run = |threads| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| {
+                let mut sim = combat_test_world(CROWD_MIN + 1);
+                let target = 1;
+                sim.combat_set_hp(target, 20.);
+                let brain = sim.brains.brain_mut(target).unwrap();
+                brain.ws.set_fact(npc::F_LOW_HP);
+                brain.ws.set_num(npc::N_HP, 20.);
+                brain.apply_plan(npc::GOAL_HEAL, vec![npc::ACT_HEAL]);
+                let shooters = [0, CROWD_MIN];
+                for i in shooters {
+                    place_pair(&mut sim, i, target, 0.);
+                    arm_fire_step(&mut sim, i, target, 30, test_weapon(45., 1., 1., 1));
+                    sim.agents[i].combat.timed_action = npc::ACT_FIRE;
+                }
+                // No confirmation rays. Inspect the pre-action facts
+                // without the confirmation pass refreshing either shooter.
+                for tick in 120..=121 {
+                    let before = sim.combat_hp(target);
+                    begin_combat_tick(&mut sim, tick);
+                    sim.combat.los_budget = 0;
+                    sim.combat_fire(tick, &mut TickCounters::default());
+                    let after = sim.combat_hp(target);
+                    assert!(after > before);
+                    let hp = shooters.map(|i| sim.brains.brain(i).unwrap().ws.num(npc::N_ENEMY_HP));
+                    assert_eq!(hp, [before, after]);
+                    assert_eq!(sim.combat.fire_reqs.len(), 2);
+                }
+            });
+        };
+        run(1);
+        run(4);
     }
 
     #[test]
