@@ -1,7 +1,9 @@
 use glam::{Mat4, Quat, Vec3};
 use gwe_render::Camera;
 
-pub(super) const DIAMETER: f32 = 0.45;
+pub(super) fn height_fraction((width, height): (u32, u32)) -> f32 {
+    0.45 * width.max(1).min(height.max(1)) as f32 / height.max(1) as f32
+}
 
 /// Rotate about the ocular centre by the shortest arc, preserving the
 /// weapon's roll. Keep the whole rig on one transform, including the hands.
@@ -30,8 +32,7 @@ pub(super) fn align(
     // At depth d the shorter viewport dimension spans 2*d*tan(fov/2)
     // times min(aspect, 1). Scale about the eye if a small ocular would
     // otherwise put the rim on the near plane.
-    let short = width.min(height) as f32 / height as f32;
-    let depth = radius * model.x_axis.truncate().length() / (DIAMETER * tangent * short);
+    let depth = radius * model.x_axis.truncate().length() / (height_fraction(viewport) * tangent);
     let relief = depth.max(camera.near * 1.5);
     let t = weight.clamp(0.0, 1.0);
     let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(axis, back), t);
