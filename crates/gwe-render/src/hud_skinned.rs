@@ -29,7 +29,6 @@ use gwe_rhi::{
     Sampler,
 };
 
-use crate::renderer::upload_world_texture;
 use crate::skinned::{
     check_skin_palette, SkinnedInstance, SkinnedMesh, SKIN_MATRIX_BYTES, SKIN_VERTEX_STRIDE,
 };
@@ -327,8 +326,7 @@ impl HudSkinnedGpu {
                 return Err(RhiError::Backend("invalid HUD material section".into()));
             }
             let group = if let Some(texture) = albedo {
-                ctx.writes.texture(ctx.device, texture)?;
-                let tex = upload_world_texture(ctx.device, "scope-housing", texture)?;
+                let tex = ctx.writes.texture(ctx.device, "scope-housing", texture)?;
                 bytes += texture.data.len() as u64;
                 Self::albedo_group(ctx, &slot.scene_uniform, &tex, "scope-housing")?
             } else {
@@ -369,27 +367,12 @@ impl HudSkinnedGpu {
         let name = layer.name();
 
         // --- vertex / index buffers -----------------------------------------
-        let vb_bytes = mesh.pack_vertices();
-        let vb = ctx.device.create_buffer(&BufferDesc::new(
-            &format!("hud-{name}-vb"),
-            vb_bytes.len() as u64,
-            BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        ))?;
-        ctx.writes.buffer(ctx.device, &vb, &vb_bytes)?;
-        let mut ib_bytes: Vec<u8> = Vec::with_capacity(mesh.indices.len() * 4);
-        for idx in &mesh.indices {
-            ib_bytes.extend_from_slice(&idx.to_le_bytes());
-        }
-        let ib = ctx.device.create_buffer(&BufferDesc::new(
-            &format!("hud-{name}-ib"),
-            ib_bytes.len() as u64,
-            BufferUsage::INDEX | BufferUsage::COPY_DST,
-        ))?;
-        ctx.writes.buffer(ctx.device, &ib, &ib_bytes)?;
+        let (vb, ib) =
+            ctx.writes
+                .skinned_buffers(ctx.device, &format!("hud-{name}"), mesh, &mesh.indices)?;
 
         // --- albedo texture (same upload path as the skinned mesh) ----------
-        ctx.writes.texture(ctx.device, texture)?;
-        let tex = upload_world_texture(ctx.device, &format!("hud-{name}-texture"), texture)?;
+        let tex = ctx.writes.texture(ctx.device, &format!("hud-{name}-texture"), texture)?;
 
         // --- group 0: Primary-view scene uniform + albedo + env ------------
         // The layer is drawn in the Primary view only, so a single group 0 is

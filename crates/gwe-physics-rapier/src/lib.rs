@@ -1511,7 +1511,8 @@ impl CrowdStep {
                 let Some(Some(ch)) = slots.get(index) else { continue };
                 let body = &bodies[ch.body];
                 debug_assert_eq!(*body.rotation(), Rotation::IDENTITY);
-                let velocity = if body.translation() == ch.position {
+                let moved = body.translation() != ch.position;
+                let velocity = if !moved {
                     Vector::ZERO
                 } else {
                     Self::translation_velocity(
@@ -1525,7 +1526,7 @@ impl CrowdStep {
                     *mask |= bit;
                 }
                 let changed = velocity != body.linvel();
-                if !changed && body.translation() == ch.position
+                if !changed && !moved
                     && body.next_position().translation == ch.position
                 {
                     continue;

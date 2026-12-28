@@ -108,7 +108,10 @@ pub use io::{
     DEFAULT_MAX_PENDING_SAVES, DEFAULT_MAX_PENDING_SAVE_BYTES, LOAD_WAIT_PENDING_MS,
     MANDATORY_QUEUE_WAIT_MS, MAX_SAVE_EVENTS,
 };
-pub use load::{load_slot, load_slot_source};
+pub use load::load_slot;
+// Keep the synchronous explicit-source API for non-window callers.
+#[cfg_attr(not(test), allow(unused_imports))]
+pub use load::load_slot_source;
 pub(crate) use load::{load_startup, QuickRead};
 #[allow(unused_imports)]
 pub use meta::{

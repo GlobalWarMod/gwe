@@ -1,6 +1,45 @@
 use super::*;
 
 #[test]
+fn capsule_velocity_matches_rapier_bits_across_rounding_boundaries() {
+    use rapier3d::dynamics::RigidBodyPosition;
+
+    // At a power of two, even a one-ULP move can disappear when
+    // translating back from the centre of mass in Rapier's pose error.
+    let positions = [
+        Vector::ZERO,
+        Vector::new(-0.0, 0.0, -0.0),
+        Vector::new(0.0, -0.0, 0.0),
+        Vector::new(1.0, -1.0, 1024.0),
+        Vector::new(1.0_f32.next_down(), -1.0_f32.next_down(), 1024.0_f32.next_up()),
+        Vector::new(-379.0625, 0.92, 0.012),
+        Vector::new(-379.09375, 0.92, -0.006),
+        Vector::new(1.0e-20, -1.0e-20, 1.0e20),
+    ];
+    let mut differs_from_simple_delta = false;
+    for from in positions {
+        for to in positions {
+            for inv_dt in [1.0, 1.0 / (1.0 / 60.0), 120.0] {
+                let expected = RigidBodyPosition {
+                    position: Pose::from_translation(from),
+                    next_position: Pose::from_translation(to),
+                }
+                .interpolate_velocity(inv_dt, Vector::ZERO)
+                .linvel;
+                let got = CrowdStep::translation_velocity(from, to, Vector::ZERO, inv_dt);
+                assert_eq!(
+                    got.to_array().map(f32::to_bits),
+                    expected.to_array().map(f32::to_bits),
+                    "{from:?} -> {to:?}, inv_dt={inv_dt}"
+                );
+                differs_from_simple_delta |= expected != (to - from) * inv_dt;
+            }
+        }
+    }
+    assert!(differs_from_simple_delta);
+}
+
+#[test]
 fn translation_velocity_preserves_rapier_rounding() {
     use rapier3d::dynamics::RigidBodyPosition;
 

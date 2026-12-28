@@ -327,7 +327,7 @@ fn real_level_player_items_weather_roundtrip() {
     let _ = store.slot_manager().delete(&slot);
 }
 
-/// Measure the actual F9 path with a single live simulation. The startup
+/// Exercise F9 and menu reads against the same live simulation. The startup
 /// high water mark is deliberately outside each slot sample.
 #[test]
 #[ignore = "factory 1000 NPC F9 memory and timing, run alone with --nocapture"]
@@ -351,18 +351,26 @@ fn real_level_factory_quick_read_overlap() {
         sim: Some(&rt), player: None, items: None, ui_lua: None, cvars: &cvars,
     };
     save_to_slot(&mut store, QUICK_SLOT, &inputs).expect("save");
-    for round in 1..=3 {
+    for trial in 0..6 {
+        let round = trial / 2 + 1;
+        let menu = trial % 2 == 1;
+        let source = if menu { "menu" } else { "F9" };
         rt.tick_once();
         let epoch = rt.world_epoch();
         let started = Instant::now();
-        let mut read = QuickRead::start(&mut store).unwrap();
+        let mut read = if menu {
+            QuickRead::start_menu(&mut store, QUICK_SLOT, gwe_save::SlotSource::Own)
+        } else {
+            QuickRead::start(&mut store)
+        }.unwrap();
+        let launch_ms = started.elapsed().as_secs_f64() * 1000.;
         let mut targets = LoadTargets {
             sim: Some(&mut rt), player: None, items: None, ui_lua: None, cull: None, cvars: &cvars,
         };
         let (summary, owner_ms) = loop {
             let poll = Instant::now();
             if let std::task::Poll::Ready(result) = read.poll(&mut store, &mut targets) {
-                break (result.expect("F9"), poll.elapsed().as_secs_f64() * 1000.);
+                break (result.expect(source), poll.elapsed().as_secs_f64() * 1000.);
             }
             assert!(started.elapsed() < Duration::from_secs(15));
             std::thread::sleep(Duration::from_millis(1));
@@ -372,7 +380,7 @@ fn real_level_factory_quick_read_overlap() {
         assert_eq!(rt.sim.tick, at);
         assert_eq!(rt.world_epoch(), epoch + 1);
         assert_eq!(world_epoch(world), Some(epoch + 1));
-        println!("F9 factory round={round} bytes={} wall_ms={total_ms:.3} owner_ms={owner_ms:.3}", summary.bytes);
+        println!("{source} factory round={round} bytes={} wall_ms={total_ms:.3} owner_ms={owner_ms:.3} launch_ms={launch_ms:.3}", summary.bytes);
     }
     close_world(world);
 }

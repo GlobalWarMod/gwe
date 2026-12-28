@@ -1573,6 +1573,24 @@ struct PhysicsTick {
     ecs_writes: u64,
 }
 
+impl PhysicsTick {
+    /// Count all successful moves, including those still in the air.
+    /// Only grounded poses are final before resnap.
+    #[inline]
+    fn record_grounded(&mut self, out: &CharacterMoveOutcome) -> bool {
+        if out.error.is_some() {
+            return false;
+        }
+        let tr = out.translation;
+        let dist = (tr.x * tr.x + tr.y * tr.y + tr.z * tr.z).sqrt();
+        self.moved += u64::from(dist > MOVE_EPSILON_M);
+        self.grounded += u64::from(out.grounded);
+        self.collisions += out.collision_count as u64;
+        self.colliding += u64::from(out.collision_count > 0);
+        out.grounded
+    }
+}
+
 #[derive(Clone, Copy)]
 enum MotionWrite {
     Deferred,
@@ -1580,6 +1598,41 @@ enum MotionWrite {
     // The animation worker needs the previous ECS pose.
     Written(Vec3),
     Finished(Vec3),
+}
+
+// Most worlds keep the original spawn order. Stream the component columns
+// while entity IDs (including generation) match. A removal, archetype move
+// or restore can reorder them. After the first mismatch use keyed lookups
+// for the entire suffix, never writing the mismatched row or the prefix twice.
+fn store_grounded(
+    world: &mut World,
+    agents: &[AgentSim],
+    outcomes: &[CharacterMoveOutcome],
+    writes: &mut [MotionWrite],
+    pt: &mut PhysicsTick,
+) {
+    let mut matched = 0;
+    let mut dense = world.query::<(Entity, &mut Position, &mut Velocity)>();
+    for ((entity, pos, vel), agent) in dense.iter_mut(world).zip(agents).take(outcomes.len()) {
+        if entity != agent.entity {
+            break;
+        }
+        let out = &outcomes[matched];
+        if pt.record_grounded(out) {
+            writes[matched] = store_motion(Some(pos), Some(vel), out);
+        }
+        matched += 1;
+    }
+    if matched < outcomes.len() {
+        let mut state = world.query::<(Option<&mut Position>, Option<&mut Velocity>)>();
+        let mut query = state.query_mut(world);
+        for (i, out) in outcomes.iter().enumerate().skip(matched) {
+            if pt.record_grounded(out) {
+                let (pos, vel) = query.get_mut(agents[i].entity).unwrap_or_default();
+                writes[i] = store_motion(pos, vel, out);
+            }
+        }
+    }
 }
 
 fn npc_controller(pos: Vec3) -> CharacterControllerDesc {
@@ -4171,30 +4224,14 @@ impl WorldSim {
                 ..PhysicsTick::default()
             };
             let ecs = gwe_profiler::zone!("sim/movement_ecs");
-            let mut state = self.world.query::<(Option<&mut Position>, Option<&mut Velocity>)>();
-            let mut query = state.query_mut(&mut self.world);
             if overlap {
                 self.motion_writes.resize(outcomes.len(), MotionWrite::Deferred);
-            }
-            for (i, out) in outcomes.iter().enumerate() {
-                if out.error.is_some() {
-                    continue;
-                }
-                let tr = out.translation;
-                let dist = (tr.x * tr.x + tr.y * tr.y + tr.z * tr.z).sqrt();
-                if dist > MOVE_EPSILON_M {
-                    pt.moved += 1;
-                }
-                if out.grounded {
-                    pt.grounded += 1;
-                    if overlap {
-                        let (pos, vel) = query.get_mut(self.agents[i].entity).unwrap_or_default();
-                        self.motion_writes[i] = store_motion(pos, vel, out);
-                    }
-                }
-                pt.collisions += out.collision_count as u64;
-                if out.collision_count > 0 {
-                    pt.colliding += 1;
+                store_grounded(
+                    &mut self.world, &self.agents, outcomes, &mut self.motion_writes, &mut pt,
+                );
+            } else {
+                for out in outcomes {
+                    pt.record_grounded(out);
                 }
             }
             self.phys_tick = pt;
@@ -9218,6 +9255,55 @@ return mod
             sim.physics.character_grounded(sim.agents[0].character),
             Some(true)
         );
+    }
+
+    #[test]
+    fn grounded_stream_resumes_by_entity_after_a_reorder() {
+        if !level_available() {
+            return;
+        }
+        let mut sim = WorldSim::new(&small_config(6, 6)).unwrap();
+        sim.agents.swap(1, 3);
+        sim.world.entity_mut(sim.agents[4].entity).remove::<Position>();
+        let mut writes = [MotionWrite::Deferred; 6];
+        let old: Vec<_> = sim.agents.iter()
+            .map(|a| sim.world.get::<Position>(a.entity).map(|p| p.0))
+            .collect();
+        let outcomes: Vec<_> = sim.agents.iter().enumerate().map(|(i, a)| {
+            let mut out = CharacterMoveOutcome::failed(
+                a.character, Vec3::new(i as f32, 0., 0.),
+                gwe_physics::PhysicsError::InvalidArgument("test"),
+            );
+            if i != 5 {
+                out.error = None;
+            }
+            out.grounded = i != 2;
+            out.collision_count = 2;
+            out.velocity = Vec3::new(1., 0., 0.);
+            out
+        }).collect();
+        let mut pt = PhysicsTick::default();
+        store_grounded(&mut sim.world, &sim.agents, &outcomes, &mut writes, &mut pt);
+        assert_eq!((pt.grounded, pt.collisions, pt.colliding), (4, 10, 5));
+        for (i, a) in sim.agents.iter().enumerate() {
+            let pos = sim.world.get::<Position>(a.entity).map(|p| p.0);
+            match writes[i] {
+                MotionWrite::Written(prev) => {
+                    assert!(matches!(i, 0 | 1 | 3));
+                    assert_eq!(Some(cv(prev)), old[i]);
+                    assert_eq!(pos, Some(cv(outcomes[i].position)));
+                }
+                MotionWrite::MissingPosition => {
+                    assert_eq!(i, 4);
+                    assert_eq!(sim.world.get::<Velocity>(a.entity).unwrap().0, cv(outcomes[i].velocity));
+                }
+                MotionWrite::Deferred => {
+                    assert!(matches!(i, 2 | 5));
+                    assert_eq!(pos, old[i]);
+                }
+                MotionWrite::Finished(_) => panic!("history ran too soon"),
+            }
+        }
     }
 
     #[test]

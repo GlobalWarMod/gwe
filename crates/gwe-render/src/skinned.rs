@@ -395,7 +395,43 @@ impl SkinnedMesh {
     /// becomes full weight on bone 0).
     pub fn pack_vertices(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.vertices.len() * SKIN_VERTEX_STRIDE as usize);
-        for v in &self.vertices {
+        Self::append_vertices(&self.vertices, &mut out);
+        out
+    }
+
+    /// Ask for the next allowance before packing, so cancellation also stops
+    /// the CPU work. Reuse one chunk of scratch (minimum one vertex).
+    pub(crate) fn write_packed_vertices<E>(
+        &self,
+        chunk_bytes: usize,
+        mut charge: impl FnMut(usize) -> Result<(), E>,
+        mut write: impl FnMut(u64, &[u8]),
+    ) -> Result<(), E> {
+        let stride = SKIN_VERTEX_STRIDE as usize;
+        let per_chunk = (chunk_bytes / stride).max(1);
+        let mut staging = Vec::new();
+        let mut offset = 0;
+        for vertices in self.vertices.chunks(per_chunk) {
+            let len = vertices.len() * stride;
+            charge(len.min(chunk_bytes))?;
+            staging.clear();
+            staging.reserve_exact(len);
+            Self::append_vertices(vertices, &mut staging);
+            // A sub-vertex allowance needs one vertex of scratch and
+            // separate admissions for the remaining parts of that vertex.
+            for (i, part) in staging.chunks(chunk_bytes).enumerate() {
+                if i != 0 {
+                    charge(part.len())?;
+                }
+                write(offset, part);
+                offset += part.len() as u64;
+            }
+        }
+        Ok(())
+    }
+
+    fn append_vertices(vertices: &[SkinnedVertex], out: &mut Vec<u8>) {
+        for v in vertices {
             for c in v.position {
                 out.extend_from_slice(&c.to_le_bytes());
             }
@@ -421,7 +457,6 @@ impl SkinnedMesh {
                 out.extend_from_slice(&c.to_le_bytes());
             }
         }
-        out
     }
 
     /// Bounds of the bind-pose vertices as `[min_x, min_y, min_z, max_x, max_y, max_z]`.
@@ -551,6 +586,117 @@ mod tests {
             ],
             [1.0, 0.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn packed_vertices_match_the_full_layout_across_chunk_boundaries() {
+        let mut mesh = quad();
+        mesh.vertices[1].weights = [0.; 4];
+        mesh.vertices[2].position = [-1., 0.25, 7.];
+        mesh.vertices[3].weights = [1., 2., 3., 4.];
+        let expected = mesh.pack_vertices();
+        for chunk in [4, 16, 44, 64, 76, 128, 192, 256, 512] {
+            let mut charges = Vec::new();
+            let mut writes = Vec::new();
+            let mut output = Vec::new();
+            mesh.write_packed_vertices(
+                chunk,
+                |bytes| {
+                    charges.push(bytes);
+                    Ok::<_, ()>(())
+                },
+                |offset, bytes| {
+                    assert_eq!(offset, output.len() as u64);
+                    assert!(bytes.len() <= chunk && bytes.len() % 4 == 0);
+                    writes.push(bytes.len());
+                    output.extend_from_slice(bytes);
+                },
+            )
+            .unwrap();
+            assert_eq!(charges, writes);
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[test]
+    fn packed_vertices_reuse_one_mib_and_stop_on_cancellation() {
+        let quota = 1 << 20;
+        let stride = SKIN_VERTEX_STRIDE as usize;
+        let mut mesh = quad();
+        mesh.vertices
+            .resize(2 * (quota / stride) + 3, SkinnedVertex::default());
+        let mut charges = Vec::new();
+        let mut writes = Vec::new();
+        let result = mesh.write_packed_vertices(
+            quota,
+            |bytes| {
+                charges.push(bytes);
+                if charges.len() == 2 {
+                    return Err("cancelled");
+                }
+                Ok(())
+            },
+            |offset, bytes| writes.push((offset, bytes.len())),
+        );
+        assert_eq!(result, Err("cancelled"));
+        assert_eq!(charges, [quota, quota]);
+        assert_eq!(writes, [(0, quota)]);
+
+        writes.clear();
+        let mut scratch = None;
+        mesh.write_packed_vertices(
+            quota,
+            |_| Ok::<_, ()>(()),
+            |offset, bytes| {
+                assert_eq!(*scratch.get_or_insert(bytes.as_ptr()), bytes.as_ptr());
+                writes.push((offset, bytes.len()));
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            writes,
+            [
+                (0, quota),
+                (quota as u64, quota),
+                (2 * quota as u64, 3 * stride)
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "one million skinned vertices, run alone in release with --nocapture"]
+    fn measure_large_vertex_staging() {
+        use std::{hint::black_box, time::Instant};
+        let mut mesh = quad();
+        mesh.vertices.resize(1 << 20, mesh.vertices[1]);
+        for (i, vertex) in mesh.vertices.iter_mut().enumerate() {
+            vertex.position[0] = i as f32;
+        }
+        let total = mesh.vertices.len() * SKIN_VERTEX_STRIDE as usize;
+        for round in 1..=3 {
+            for mib in if round == 2 { [16, 8, 1, 0] } else { [0, 1, 8, 16] } {
+                let started = Instant::now();
+                let mut writes = 0;
+                let mut bytes = 0;
+                let mut largest = 0;
+                let mut sink = |offset: u64, data: &[u8]| {
+                    assert_eq!(offset, bytes as u64);
+                    black_box(data);
+                    writes += 1;
+                    bytes += data.len();
+                    largest = largest.max(data.len());
+                };
+                if mib == 0 {
+                    sink(0, &mesh.pack_vertices());
+                } else {
+                    mesh.write_packed_vertices(mib << 20, |_| Ok::<_, ()>(()), sink).unwrap();
+                }
+                let ms = started.elapsed().as_secs_f64() * 1000.;
+                assert_eq!(bytes, total);
+                assert_eq!(largest, if mib == 0 { total } else { mib << 20 });
+                println!("staging round={round} mib={mib} bytes={bytes} writes={writes} largest={largest} ms={ms:.3}");
+            }
+        }
     }
 
     #[test]

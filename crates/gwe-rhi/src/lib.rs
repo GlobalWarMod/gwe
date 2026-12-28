@@ -1376,6 +1376,20 @@ pub trait Device: Send + Sync {
             None => self.create_texture(desc),
         }
     }
+    /// Startup-only upload hook. Adapters without support for partial
+    /// writes retain the original atomic upload and account for it once.
+    #[doc(hidden)]
+    fn create_texture_with_mips_paced(
+        &self,
+        desc: &TextureDesc,
+        mips: &[TextureMipData<'_>],
+        _max_bytes: usize,
+        charge: &mut dyn FnMut(usize) -> Result<(), RhiError>,
+    ) -> Result<TextureResource, RhiError> {
+        charge(mips.iter().map(|m| m.data.len()).sum())?;
+        self.create_texture_with_mips(desc, mips)
+    }
+
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler, RhiError>;
     fn create_shader(&self, desc: &ShaderDesc) -> Result<Shader, RhiError>;
     fn create_bind_group_layout(

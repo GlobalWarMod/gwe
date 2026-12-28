@@ -938,6 +938,25 @@ fn takeoff_speed(max: f32, ticks: u8) -> f32 {
     max * (0.64 + 0.36 * q).sqrt()
 }
 
+/// Between ordered step assistance and post-move correction. Only the
+/// capsule solve itself is shared across peers, against one committed scene.
+pub(crate) struct PreparedMove {
+    pub(crate) hv: Vec3,
+    before_center: Vec3,
+    start_center: Vec3,
+    dir: Vec3,
+    adv: f32,
+    dt: f32,
+    rise_budget: f32,
+    pre_lift: f32,
+    max_drop: f32,
+    supported: bool,
+    step_ahead: bool,
+    assist_on: bool,
+    was_grounded: bool,
+    jumped: bool,
+}
+
 impl PlayerController {
     /// Select once at local session start. Network commands lack hold edges.
     pub fn enable_charged_jump(&mut self) {
@@ -1123,6 +1142,18 @@ impl PlayerController {
         speed_scale: f32,
     ) -> Result<MoveOutcome, String> {
         let _z = gwe_profiler::zone!("player/move");
+        let plan = self.prepare_move(input, dt, physics, speed_scale)?;
+        let outcome = physics.move_character(plan.hv, dt)?;
+        Ok(self.finish_move(plan, outcome, physics))
+    }
+
+    fn prepare_move(
+        &mut self,
+        input: &PlayerInput,
+        dt: f32,
+        physics: &mut dyn PlayerPhysics,
+        speed_scale: f32,
+    ) -> Result<PreparedMove, String> {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(format!("invalid player dt {dt}"));
         }
@@ -1293,7 +1324,26 @@ impl PlayerController {
                 }
             }
         }
-        let mut outcome = physics.move_character(hv, dt)?;
+        Ok(PreparedMove {
+            hv, before_center, start_center, dir, adv, dt, rise_budget, pre_lift,
+            max_drop, supported, step_ahead, assist_on, was_grounded, jumped,
+        })
+    }
+
+    fn finish_move(
+        &mut self,
+        plan: PreparedMove,
+        mut outcome: MoveOutcome,
+        physics: &mut dyn PlayerPhysics,
+    ) -> MoveOutcome {
+        let PreparedMove {
+            hv, before_center, start_center, dir, adv, dt, rise_budget, pre_lift,
+            max_drop, supported, step_ahead, assist_on, was_grounded, jumped,
+        } = plan;
+        let charged = self.charged.is_some();
+        let offset = self.cfg.capsule_center_offset();
+        let half_height = self.cfg.capsule_half_height;
+        let radius = self.cfg.capsule_radius;
         // The pre-lift raised the capsule ahead of a step edge, but the
         // controller's ground snap pulls it straight back down onto the floor
         // below when it is still floating above the tread: keep at least the
@@ -1559,7 +1609,7 @@ impl PlayerController {
             let stride = (walk + 0.30 * (speed - walk).max(0.0)).max(speed / 1.75);
             self.gait_cycles[1] = after + f64::from(travel / stride);
         }
-        Ok(outcome)
+        outcome
     }
 
     /// Resets the movement state to `feet` with zero velocity and cleared jump buffer
@@ -2418,9 +2468,7 @@ impl PlayerSystem {
         sample_steps: bool,
     ) -> Result<MoveOutcome, String> {
         let out = self.apply_once(input, dt, shared, sample_steps)?;
-        self.clock.reset();
-        self.alpha = 1.0;
-        self.pending_jump = false;
+        self.reset_single_clock();
         Ok(out)
     }
 
@@ -2736,15 +2784,43 @@ impl PlayerSystem {
         };
     }
 
-    /// One physics step of `dt` seconds (see [`PlayerController::apply`]).
-    fn apply_once(
+    fn reset_single_clock(&mut self) {
+        self.clock.reset();
+        self.alpha = 1.0;
+        self.pending_jump = false;
+    }
+
+    pub(crate) fn prepare_server_move(
         &mut self,
         input: &PlayerInput,
         dt: f32,
-        shared: Option<&mut RapierPhysicsWorld>,
-        sample_steps: bool,
-    ) -> Result<MoveOutcome, String> {
-        let character = self.character;
+        world: &mut RapierPhysicsWorld,
+    ) -> Result<PreparedMove, String> {
+        let scale = self.environment_scale();
+        let mut physics = RapierPlayerPhysics { world, character: self.character };
+        self.controller.prepare_move(input, dt, &mut physics, scale)
+    }
+
+    pub(crate) fn finish_server_move(
+        &mut self,
+        plan: PreparedMove,
+        outcome: gwe_physics::CharacterMoveOutcome,
+        world: &mut RapierPhysicsWorld,
+    ) -> Result<(), String> {
+        if let Some(error) = outcome.error {
+            return Err(format!("move_character: {error}"));
+        }
+        let mut physics = RapierPlayerPhysics { world, character: self.character };
+        self.controller.finish_move(plan, MoveOutcome {
+            position: from_p(outcome.position),
+            velocity: from_p(outcome.velocity),
+            grounded: outcome.grounded,
+        }, &mut physics);
+        self.reset_single_clock();
+        Ok(())
+    }
+
+    fn environment_scale(&self) -> f32 {
         // Bushes / foliage cards are non-solid but slow the capsule to
         // `FOLIAGE_SPEED_SCALE`; water slows it by `wade_speed_scale` (0.72
         // when deep, 1.0 dry / ankle-deep). Both are O(1) lookups per physics
@@ -2764,6 +2840,20 @@ impl PlayerSystem {
         if !self.water.is_empty() {
             scale *= self.water.wade_speed_scale([feet.x, feet.y, feet.z]);
         }
+        scale
+    }
+
+    /// One physics step of `dt` seconds (see [`PlayerController::apply`]).
+    fn apply_once(
+        &mut self,
+        input: &PlayerInput,
+        dt: f32,
+        shared: Option<&mut RapierPhysicsWorld>,
+        sample_steps: bool,
+    ) -> Result<MoveOutcome, String> {
+        let character = self.character;
+        let feet = self.controller.player.position;
+        let scale = self.environment_scale();
         let world = shared.or(self.own_world.as_mut())
             .ok_or_else(|| "player has no physics world".to_string())?;
         let mut back = RapierPlayerPhysics { world, character };
