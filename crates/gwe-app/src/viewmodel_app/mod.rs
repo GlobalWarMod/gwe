@@ -398,7 +398,8 @@ impl ViewModelApp {
             return;
         }
         match hands::HandsGrip::load(root, profile) {
-            Ok(grip) => {
+            Ok(mut grip) => {
+                grip.locate_stock(&self.model);
                 let laser_bone = self.laser.as_ref().map(|laser| laser.config.dot_bone.as_str());
                 self.parts = parts::WeaponParts::load(root, &self.model, profile, laser_bone);
                 self.hands = Some(grip);
