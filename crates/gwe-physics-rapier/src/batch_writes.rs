@@ -312,47 +312,66 @@ fn crowd_filter_keeps_escaping_leaves_in_request_order() {
     );
     handles.reverse();
     let prefix = handles.len().div_ceil(16);
-    let mut expected = Vec::new();
-    for (i, &h) in handles.iter().enumerate() {
-        let co = &mut world.colliders[h];
-        let escapes = i % 7 == 0 || i + 1 == handles.len();
-        let delta = if escapes { 2. } else { 0.001 };
-        co.set_translation(co.translation() + Vector::Z * delta);
-        if i < prefix || escapes {
-            expected.push(h);
-        }
-    }
+    let positions: Vec<_> = handles
+        .iter()
+        .map(|&h| world.colliders[h].translation())
+        .collect();
     let params = IntegrationParameters {
         dt: 0.,
         ..Default::default()
     };
-    let tree = world.query_pipeline(QueryFilter::default()).bvh;
-    for &h in &handles {
-        let co = &world.colliders[h];
-        assert_eq!(
-            co.compute_collision_aabb(params.prediction_distance() * 0.5),
-            co.compute_broad_phase_aabb(&params, &world.bodies)
-        );
-    }
     let mut crowd = CrowdStep::default();
-    for threads in [1, 4, 2] {
-        let workers = rayon::ThreadPoolBuilder::new()
+    let pool = |threads| {
+        rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
-            .unwrap();
-        crowd.modified.clone_from(&handles);
-        workers.install(|| {
-            CrowdStep::filter_updates(
-                &mut crowd.modified,
-                &mut crowd.update_counts,
-                tree,
-                &world.colliders,
-                &params,
-            )
-        });
-        let want = if threads == 1 { &handles } else { &expected };
-        assert_eq!(crowd.modified.len(), want.len());
-        assert_eq!(&crowd.modified, want);
+            .unwrap()
+    };
+    let workers = [pool(1), pool(4), pool(2)];
+    // Include a partial word, an escape at the very end, and both sides of
+    // the bulk threshold. Mix the new masks with stale bits from prior runs.
+    for escapes in [n, 0, prefix - 1, prefix, prefix + 1, 200, 1] {
+        let mut expected = Vec::new();
+        let mut padding = prefix.saturating_sub(escapes);
+        for (i, &h) in handles.iter().enumerate() {
+            let co = &mut world.colliders[h];
+            let escaped = (i + 1) * escapes / n != i * escapes / n;
+            let delta = if escaped { 2. } else { 0.001 };
+            co.set_translation(positions[i] + Vector::Z * delta);
+            if escaped {
+                expected.push(h);
+            } else if padding > 0 {
+                expected.push(h);
+                padding -= 1;
+            }
+        }
+        let tree = world.query_pipeline(QueryFilter::default()).bvh;
+        for &h in &handles {
+            let co = &world.colliders[h];
+            assert_eq!(
+                co.compute_collision_aabb(params.prediction_distance() * 0.5),
+                co.compute_broad_phase_aabb(&params, &world.bodies)
+            );
+        }
+        for pool in &workers {
+            crowd.modified.clone_from(&handles);
+            pool.install(|| {
+                CrowdStep::filter_updates(
+                    &mut crowd.modified,
+                    &mut crowd.update_masks,
+                    tree,
+                    &world.colliders,
+                    &params,
+                )
+            });
+            let want = if pool.current_num_threads() == 1 {
+                &handles
+            } else {
+                &expected
+            };
+            assert_eq!(crowd.modified.len(), want.len());
+            assert_eq!(&crowd.modified, want);
+        }
     }
 }
 

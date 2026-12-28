@@ -1423,7 +1423,7 @@ struct CrowdStep {
     edits_before_batch: usize,
     modified: Vec<ColliderHandle>,
     #[cfg(feature = "parallel")]
-    update_counts: Vec<usize>,
+    update_masks: Vec<u64>,
     events: Vec<rapier3d::geometry::BroadPhasePairEvent>,
     // IDs with a pending next pose. The last correction wins.
     targets: Vec<CharacterId>,
@@ -1467,7 +1467,7 @@ impl CrowdStep {
     // Avoid sending these through its serial bookkeeping on large batches.
     fn filter_updates(
         modified: &mut Vec<ColliderHandle>,
-        counts: &mut Vec<usize>,
+        masks: &mut Vec<u64>,
         tree: &rapier3d::parry::partitioning::Bvh,
         colliders: &ColliderSet,
         params: &IntegrationParameters,
@@ -1476,42 +1476,73 @@ impl CrowdStep {
         // Rapier 0.36 switches to sparse reinsertion below 1/16 of the
         // leaves. Keep the original policy and hence the ray tie order.
         // On this path the tree contains every collider, with no removals.
-        let prefix = colliders.len().div_ceil(16);
-        if modified.len() < prefix + 4096 || rayon::current_num_threads() == 1 {
+        let minimum = colliders.len().div_ceil(16);
+        if modified.len() < minimum + 4096 || rayon::current_num_threads() == 1 {
             return;
         }
 
         let _filter = gwe_profiler::zone!("phys/rapier/query_filter");
         // Rigid character capsules have no soft CCD or soft motion margin.
         let prediction = params.prediction_distance() * 0.5;
+        const WORD: usize = u64::BITS as usize;
         const BLOCK: usize = 512;
-        counts.resize((modified.len() - prefix).div_ceil(BLOCK), 0);
-        modified[prefix..]
-            .par_chunks_mut(BLOCK)
-            .zip(counts.par_iter_mut())
-            .for_each(|(batch, count)| {
+        masks.resize(modified.len().div_ceil(WORD), 0);
+        let valid = modified
+            .par_chunks(BLOCK)
+            .zip(masks.par_chunks_mut(BLOCK / WORD))
+            .all(|(batch, output)| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_filter");
-                let mut len = 0;
-                for i in 0..batch.len() {
-                    let handle = batch[i];
-                    let aabb = colliders[handle].compute_collision_aabb(prediction);
-                    if !tree
-                        .leaf_node(handle.into_raw_parts().0)
-                        .is_some_and(|node| node.contains_aabb(&aabb))
-                    {
-                        batch[len] = handle;
-                        len += 1;
+                for (chunk, mask) in batch.chunks(WORD).zip(output) {
+                    let mut bits = 0;
+                    for (i, &handle) in chunk.iter().enumerate() {
+                        let aabb = colliders[handle].compute_collision_aabb(prediction);
+                        if !aabb.mins.is_finite() || !aabb.maxs.is_finite() {
+                            return false;
+                        }
+                        let contained = tree
+                            .leaf_node(handle.into_raw_parts().0)
+                            .is_some_and(|node| node.contains_aabb(&aabb));
+                        bits |= u64::from(!contained) << i;
                     }
+                    *mask = bits;
                 }
-                *count = len;
+                true
             });
-        // Stable in-place merge. Destinations never overtake the next block.
-        let mut end = prefix;
-        for (i, &len) in counts.iter().enumerate() {
-            let start = prefix + i * BLOCK;
-            modified.copy_within(start..start + len, end);
-            end += len;
+        if !valid {
+            // Rapier skips invalid AABBs when computing its insertion regime.
+            return;
         }
+
+        // Every escape already counts towards the bulk update threshold.
+        // Fill only the deficit with the earliest unchanged leaves, keeping
+        // all selected handles in encounter order. Reads never trail writes.
+        let escapes: usize = masks.iter().map(|m| m.count_ones() as usize).sum();
+        let mut padding = minimum.saturating_sub(escapes);
+        let mut end = 0;
+        for (i, &mask) in masks.iter().enumerate() {
+            let start = i * WORD;
+            let mut bits = mask;
+            if padding > 0 {
+                let len = WORD.min(modified.len() - start);
+                let free = len - mask.count_ones() as usize;
+                if padding >= free {
+                    padding -= free;
+                    end += len;
+                    continue;
+                }
+                // Set the lowest clear bit for each remaining padding leaf.
+                for _ in 0..padding {
+                    bits |= bits + 1;
+                }
+                padding = 0;
+            }
+            while bits != 0 {
+                modified[end] = modified[start + bits.trailing_zeros() as usize];
+                bits &= bits - 1;
+                end += 1;
+            }
+        }
+        debug_assert_eq!(end, minimum.max(escapes));
         modified.truncate(end);
     }
 }
@@ -1677,7 +1708,7 @@ impl RapierPhysicsWorld {
                         );
                         CrowdStep::filter_updates(
                             modified,
-                            &mut crowd.update_counts,
+                            &mut crowd.update_masks,
                             view.bvh,
                             colliders,
                             &params,
