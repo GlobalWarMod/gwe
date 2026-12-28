@@ -253,8 +253,8 @@ impl Optic {
     }
 }
 
-fn engaged(ready: bool, forced: bool, aim: bool, weight: f32, reloading: bool) -> bool {
-    ready && !reloading && (forced || (aim && weight >= 0.98))
+fn engaged(ready: bool, aim: &gwe_viewmodel::AimBlend, reloading: bool) -> bool {
+    ready && !reloading && aim.is_aiming() && aim.weight() >= 1.0
 }
 
 fn optical_camera(primary: gwe_render::Camera, fov: f32, rear: bool) -> gwe_render::Camera {
@@ -359,7 +359,6 @@ impl ViewModelApp {
         renderer: &mut Renderer,
         pip_enabled: bool,
         ready: bool,
-        aim: bool,
         visual: Option<WeaponVisualFrame>,
     ) -> bool {
         let Some(optic) = self.optic.as_mut() else {
@@ -367,9 +366,7 @@ impl ViewModelApp {
         };
         let active = engaged(
             ready && self.visible,
-            self.forced_aim,
-            aim,
-            self.aim_blend.weight(),
+            &self.aim_blend,
             visual.is_some_and(|v| v.reload.is_some()),
         );
         optic.pip_enabled = pip_enabled && optic.pip.is_some() && renderer.has_optic_views();
@@ -496,12 +493,68 @@ mod tests {
     }
 
     #[test]
+    fn wall_interrupts_forced_and_held_aim_before_zoom_and_allows_a_smooth_return() {
+        use crate::viewmodel_app::near_wall::Source;
+        use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as PhysicsVec3};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+
+        let root =
+            std::env::var("GWE_GAME_ROOT").unwrap_or_else(|_| "D:/Games/GlobalWarRust".into());
+        if !std::path::Path::new(&root).join("gamedata/meshes").is_dir() {
+            return;
+        }
+        let mut world = RapierPhysicsWorld::new();
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(1.0, 1.0, 0.1))
+                    .at(PhysicsVec3::new(0.0, 1.0, -0.45)),
+            )
+            .unwrap();
+        world.step(1.0 / 60.0);
+        let mut views = gwe_render::default_views((1280, 720));
+        views[0].camera = gwe_render::Camera::look_at(Vec3::Y, Vec3::Y - Vec3::Z, 68.0);
+        for forced in [true, false] {
+            let path = "dynamics/weapons/wpn_bas/wpn_ru556/wpn_ru556_hud.ogf";
+            let mut app = ViewModelApp::load(&root, path, forced).unwrap();
+            app.enable_near_wall_pose(true);
+            app.optic = Some(Optic::removable(&root, "wpn_m4_ru556", "acog", &app.model).unwrap());
+            let dt = 1.0 / 144.0;
+            let tick = |app: &mut ViewModelApp, source| {
+                app.prepare_aim(&views, !forced, dt, source);
+                app.frames += 1;
+                engaged(true, &app.aim_blend, false)
+            };
+            assert_eq!(tick(&mut app, Source::Local(None)), forced);
+            for _ in 0..20 {
+                tick(&mut app, Source::Local(None));
+            }
+            assert!(tick(&mut app, Source::Local(None)));
+            assert!(!tick(&mut app, Source::Local(Some(&world))));
+            assert!(app.aim_blend.weight() > 0.9);
+            for _ in 0..60 {
+                assert!(!tick(&mut app, Source::Local(Some(&world))));
+            }
+            assert!(!app.aim_active());
+            assert!(!tick(&mut app, Source::Local(None)));
+            assert!(app.aim_blend.weight() > 0.0 && app.aim_blend.weight() < 1.0);
+            for _ in 0..20 {
+                tick(&mut app, Source::Local(None));
+            }
+            assert!(tick(&mut app, Source::Local(None)));
+        }
+    }
+
+    #[test]
     fn fixed_optic_waits_for_ads_and_drops_on_release_menu_or_reload() {
-        assert!(!engaged(true, false, true, 0.8, false));
-        assert!(engaged(true, false, true, 1.0, false));
-        assert!(!engaged(true, false, false, 1.0, false));
-        assert!(engaged(true, true, false, 0.0, false));
-        assert!(!engaged(false, true, true, 1.0, false));
-        assert!(!engaged(true, true, true, 1.0, true));
+        let mut aim = gwe_viewmodel::AimBlend::new(8.0);
+        aim.update(0.05, true);
+        assert!(!engaged(true, &aim, false));
+        aim.update(0.1, true);
+        assert!(engaged(true, &aim, false));
+        assert!(!engaged(false, &aim, false));
+        assert!(!engaged(true, &aim, true));
+        aim.update(1.0 / 144.0, false);
+        assert!(aim.weight() >= 0.98);
+        assert!(!engaged(true, &aim, false));
     }
 }
