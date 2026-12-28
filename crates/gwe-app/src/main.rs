@@ -621,6 +621,8 @@ fn print_help() {
     println!("  --laser-range M      effective laser range in metres, 0.1..=20000 (default 20000 from LaserConfig)");
     println!("  --viewmodel-left <ogf>  left hand / offhand HUD model OGF relative to gamedata/meshes, drawn in HudLayer::Offhand (no aim, no laser; may be used without --viewmodel; off by default, zero cost)");
     println!("  --hud-suit <section>    actor / outfit config section (alias --hud-profile) whose hands profile (player_hud_section / player_hud_section_left) is resolved from gwe-items::hud; needs a model or --hud-item flag; optional with --viewmodel (auto-attach from [actor] player_hud_section)");
+    println!("  --hud-fov <deg>      vertical equipment FOV (30..110, default 60)");
+    println!("  --hud-offset-z <m>   equipment depth (-0.15..0.30, default -0.04, positive forward)");
     println!("  --hud-item <section>    weapon / item config section of the right slot: hud = <section>, hud_item_measures (hands_attach/item_attach/_16x9), hud_fov, anchors; also resolves the right model when --viewmodel is absent");
     println!("  --hud-item-left <section> weapon / item config section of the left / offhand slot (resolves its model when --viewmodel-left is absent)");
     println!("  --body-rig           first-person body rig: visible legs / lower body of the worn suit in the Primary view (off by default, zero cost)");
@@ -1167,6 +1169,14 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     viewmodel_app::validate_section_name(&value)
                         .map_err(|e| format!("bad --hud-suit: {e}"))?,
                 );
+            }
+            "--hud-fov" => {
+                let v = parse_flag_float("--hud-fov", &next("--hud-fov")?, 30.0, 110.0)?;
+                cfg.cvars.push(format!("hud_fov={v}"));
+            }
+            "--hud-offset-z" => {
+                let v = parse_flag_float("--hud-offset-z", &next("--hud-offset-z")?, -0.15, 0.30)?;
+                cfg.cvars.push(format!("hud_offset_z={v}"));
             }
             "--hud-item" => {
                 let value = next("--hud-item")?;
@@ -4153,9 +4163,10 @@ fn run_headless(
         // flag `laser_enabled()` is false — no ray, no `set_laser_dot`.
         drop(hud_zone);
         let equip_zone = gwe_profiler::zone!("frame/equipment");
+        let framing = viewmodel_app::Framing::apply(&mut renderer, &cvars);
         if let Some(vm) = viewmodel.as_mut() {
             let world = laser_world(sim.as_ref(), player.as_ref());
-            vm.update(&mut renderer, fixed_dt);
+            vm.update(&mut renderer, fixed_dt, framing);
             if vm.laser_enabled() {
                 vm.update_laser(&mut renderer, world);
             }
@@ -4236,7 +4247,7 @@ fn run_headless(
                 viewmodel_app::OffhandPlacement::Independent,
                 viewmodel_app::ViewModelApp::offhand_placement,
             );
-            oh.update(&mut renderer, placement);
+            oh.update(&mut renderer, placement, framing);
         }
         // First-person body rig (plan 48, wave 2C): the legs of the worn suit
         // at the player's feet, after the camera/player are final and before
@@ -7105,8 +7116,9 @@ fn run_windowed(
                     // Laser sight (plan 48 §4.1, `--laser`): one ray from the
                     // camera through the `dot` bone + additive glow at the hit;
                     // without the flag `laser_enabled()` is false (zero work).
+                    let framing = viewmodel_app::Framing::apply(&mut st.renderer, &cvars_for_handler);
                     if let Some(vm) = st.viewmodel.as_mut() {
-                        vm.update(&mut st.renderer, if paused { 0.0 } else { dt });
+                        vm.update(&mut st.renderer, if paused { 0.0 } else { dt }, framing);
                         let world = laser_world(st.sim.as_ref(), st.player.as_ref());
                         if vm.laser_enabled() {
                             if st.threaded {
@@ -7228,7 +7240,7 @@ fn run_windowed(
                             viewmodel_app::OffhandPlacement::Independent,
                             viewmodel_app::ViewModelApp::offhand_placement,
                         );
-                        oh.update(&mut st.renderer, placement);
+                        oh.update(&mut st.renderer, placement, framing);
                     }
                     // First-person body rig (plan 48, wave 2C): the legs of the
                     // worn suit at the player's feet, after the camera/player
@@ -9217,6 +9229,20 @@ fn report_metrics(metrics_out: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_framing_flags_and_console_ranges() {
+        let cfg = parse(&["--hud-fov", "57", "--hud-offset-z", "-0.07"]).unwrap();
+        assert!(cfg.cvars.contains(&"hud_fov=57".to_string()));
+        assert!(cfg.cvars.contains(&"hud_offset_z=-0.07".to_string()));
+        assert!(parse(&["--hud-fov", "NaN"]).is_err());
+        assert!(parse(&["--hud-offset-z", "-1"]).is_err());
+        let registry = cvars_app::new_registry();
+        let mut reg = cvars_app::lock(&registry);
+        assert_eq!(reg.get_f32("hud_fov"), Some(60.0));
+        assert!(reg.set("hud_offset_z", "0.12").is_ok());
+        assert!(reg.set("hud_fov", "111").is_err());
+    }
 
     fn parse(args: &[&str]) -> Result<Config, String> {
         parse_args_from(args.iter().map(|s| s.to_string()), None)

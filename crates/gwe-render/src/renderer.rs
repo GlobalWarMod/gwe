@@ -1469,6 +1469,7 @@ pub struct Renderer {
     /// two independent slots drawn only in the Primary view. Empty slots cost
     /// nothing (no draw call, no uniform write, frame unchanged).
     hud_skinned: HudSkinnedGpu,
+    hud_fov: Option<f32>,
     /// Instanced detail objects (X-Ray `level.details`: grass / clutter):
     /// pipeline, atlas bind group and per-view instance buffers.
     details: crate::details_render::DetailsRender,
@@ -4552,6 +4553,7 @@ impl Renderer {
             crowd_color_distance: f32::INFINITY,
             crowd_indices: Vec::new(),
             hud_skinned: HudSkinnedGpu::new(),
+            hud_fov: None,
             details: details_init,
             view_targets,
             view_objects,
@@ -5970,6 +5972,18 @@ impl Renderer {
             texture_width: s.texture_width,
             texture_height: s.texture_height,
         })
+    }
+
+    /// Vertical equipment FOV, independent of world and optical cameras.
+    pub fn set_hud_fov(&mut self, degrees: f32) {
+        self.hud_fov = degrees.is_finite().then(|| degrees.clamp(30.0, 110.0));
+    }
+
+    fn equipment_camera(&self, mut camera: crate::Camera) -> crate::Camera {
+        if let Some(fov) = self.hud_fov {
+            camera.fov_y_deg = fov;
+        }
+        camera
     }
 
     // --- HUD-skinned layers (plan 48, waves 2A / 2C-2; `hud_skinned.rs`) ------
@@ -10490,8 +10504,9 @@ impl Renderer {
         // so only its scene uniform is refreshed — and only for slots that
         // have an uploaded instance (an empty layer writes nothing).
         if view_index == 0 && !self.optic_visible && self.hud_skinned.scene_draw_calls() > 0 {
+            let equipment = self.equipment_camera(view.camera).view_proj(aspect);
             self.hud_skinned
-                .write_primary_scene_uniform(&*self.device, &view_proj, cam_pos);
+                .write_primary_scene_uniform(&*self.device, &view_proj, &equipment, cam_pos);
         }
 
         // --- Record commands for this view ----------------------------------

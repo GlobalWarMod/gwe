@@ -690,14 +690,20 @@ impl HudSkinnedGpu {
         &self,
         device: &dyn Device,
         view_proj: &Mat4,
+        equipment: &Mat4,
         cam_pos: [f32; 3],
     ) {
-        let vp = view_proj.to_cols_array();
+        let body = self.slots[HudLayer::Body.index()].as_ref();
         let id = Mat4::IDENTITY.to_cols_array();
         for slot in self.scene_slots() {
             if !slot.has_instance {
                 continue;
             }
+            let vp = if body.is_some_and(|b| std::ptr::eq(b, slot)) {
+                view_proj
+            } else {
+                equipment
+            }.to_cols_array();
             let mut data = [0u8; HUD_SCENE_UNIFORM_BYTES as usize];
             for i in 0..16 {
                 data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
