@@ -398,6 +398,23 @@ gwe-headless --level factory --agents 1000 --ticks 300 --profile metrics --metri
    на «дефолт до/после»); для чистой геометрии — `--npcs 0`, без `--sim`.
 5. Для полного набора — `tools/w20_baseline.py` (§3): он сам добавляет нужные базовые флаги.
 
+### Загрузка и многопоточные прогоны
+
+Во время обычного оконного запуска `gwe` выводит время от входа в процесс до создания окна, готовности компонентов, возврата первого кадра из present и разрешения локального управления. Последняя отметка требует фокуса и захвата мыши. Команды `--exec` и диагностическая сцена используют отложенное окно. При закрытии в процессе загрузки результат не устанавливается.
+
+| Переменная среды | По умолчанию | Назначение |
+|---|---:|---|
+| `GWE_WORLD_RAM_MIB` | 3072 | Лимит учтённых данных уровня на CPU в МиБ |
+| `GWE_WORLD_VRAM_MIB` | 3072 | Лимит полезных данных геометрии и материалов на GPU в МиБ |
+| `GWE_UPLOAD_MIB` | 64 | Квота порции передачи мира в МиБ. Одна неделимая текстура может превысить квоту |
+| `GWE_TEXTURE_MIP_BIAS` | 0 | Пропуск верхних уровней детализации DDS, максимум 12 и в пределах доступной цепочки |
+
+Для лимитов нужны целые положительные значения. Отдельная диагностическая сборка `cargo build --release --locked -p gwe-app --bin gwe --features alloc-report` добавляет счётчики выделений Rust в `memory: rust`. Учитываются запрошенные размеры. Резерв нативных библиотек, VRAM и физический рабочий набор процесса измеряются отдельно.
+
+При тестировании камер `tools/stress_runner.py` и `tools/mt_baseline.py` проверяют запрошенную ширину, доступные процессоры, резерв на запись команд и размер фактического пула. Например, на 24 процессорах при запросе 24 и трёх камерах получается 21 поток Rayon и 3 потока записи. Для ограниченной по числу кадров локальной симуляции с `--net-auto-move` синтетическое движение допускается в фоновом окне. Обычный ввод по-прежнему требует фокуса. Консоль и модальные окна блокируют управление. Перед сравнением проверьте `paused`, количество тиков и пропуски в `tools/mt_window.py`.
+
+[Команды, результаты и оговорки измерений](../plans/111-remaining-work-roadmap.md#acceptance3)
+
 ## 8. Бенчмарки и демо-бинари крейтов
 
 Собираются как обычные бинари (`cargo run --release -p <crate> --bin <bin> -- <args>`);
@@ -581,7 +598,7 @@ python tools/perf_bench.py --from-json "$PI_SCRATCH_DIR/perf-bench/factory/perf_
 `tick time (ms): avg | p50 | p95 | p99 | max | min` (группа `p99` опциональна — бинарь до M1 её не
 печатает, тогда `p99_ms` = `null`), `total: … ms for … ticks (… ticks/s)`, `budget: … % … headroom …x`,
 `phases (avg ms/tick): …`, `combat-phases (avg ms/tick): …`, `load : read=… body=… spawn=…`,
-`spawn : agents=…`, `counters : …`, шапка `… N ECS worker threads` с бюджетами
+`spawn : agents=…`, `counters : …`, шапка `… N Rayon worker threads` для мира (в ECS сохраняется `… N ECS worker threads`) с бюджетами
 `plan budget N plans / U us per tick` и `nav budget N paths / U us per tick`, строка мира
 `workload : tick=… | agents=… alive=… online=… bodies=… | planned_ever=… with_plan=… plan_processed=…
 plan_backlog=… plan_age_max=… | nav_waiting=… nav_age_max=… nav_processed=… | in_combat=… moved=… |
