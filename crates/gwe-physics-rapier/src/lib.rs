@@ -30,6 +30,7 @@ mod character_scene;
 pub use character_scene::CharacterScene;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use gwe_physics::{
     BodyDesc, BodyId, BodyKind, Capabilities, CharacterControllerDesc, CharacterId,
@@ -1322,6 +1323,13 @@ pub struct CapsuleContact {
     pub character: Option<CharacterId>,
 }
 
+// Preserve the original material for step sounds. Impact effects only need
+// a coarse class. The independent character scene shares both by reference.
+struct TriangleMaterials {
+    ids: Vec<u16>,
+    classes: Vec<Option<gwe_physics::ImpactSurface>>,
+}
+
 /// Rigid-body physics world backed by Rapier 3D.
 pub struct RapierPhysicsWorld {
     gravity: Vector,
@@ -1344,7 +1352,7 @@ pub struct RapierPhysicsWorld {
 
     bodies_by_id: HashMap<BodyId, BodyEntry>,
     body_id_by_handle: HashMap<RigidBodyHandle, BodyId>,
-    triangle_surfaces: HashMap<ColliderHandle, Vec<Option<gwe_physics::ImpactSurface>>>,
+    triangle_surfaces: HashMap<ColliderHandle, Arc<TriangleMaterials>>,
     collider_body: HashMap<ColliderHandle, BodyId>,
     joints: HashMap<JointId, rapier3d::prelude::ImpulseJointHandle>,
 
@@ -1492,8 +1500,10 @@ impl RapierPhysicsWorld {
         let handle = entry.collider;
         let Some(mesh) = self.colliders[handle].shape().as_trimesh() else { return };
         self.triangle_surfaces.remove(&handle);
-        let mut classes = HashMap::new();
+        let mut classes = Vec::new();
         for (id, name) in names {
+            let Ok(id) = u16::try_from(id) else { continue };
+            let index = usize::from(id);
             let lower = name.to_ascii_lowercase();
             let leaf = lower.rsplit(['/', '\\']).next().unwrap_or("");
             let class = match leaf {
@@ -1504,13 +1514,31 @@ impl RapierPhysicsWorld {
                 "glass" => Glass,
                 _ => continue,
             };
-            classes.insert(id, class);
+            if classes.len() <= index {
+                classes.resize(index + 1, None);
+            }
+            classes[index] = Some(class);
         }
-        if classes.is_empty() { return }
-        let surfaces: Vec<_> = ids.map(|id| classes.get(&u32::from(id)).copied()).collect();
-        if surfaces.len() == mesh.indices().len() {
-            self.triangle_surfaces.insert(handle, surfaces);
+        let ids: Vec<_> = ids.collect();
+        if ids.len() == mesh.indices().len() {
+            self.triangle_surfaces.insert(handle, Arc::new(TriangleMaterials { ids, classes }));
         }
+    }
+
+    /// Probe the support under a confirmed player contact. A closer unlabelled
+    /// solid (e.g. a moving platform) must mask the level underneath it.
+    pub fn footstep_material(&self, feet: Vec3) -> Option<u16> {
+        if self.triangle_surfaces.is_empty() || !feet.is_finite() {
+            return None;
+        }
+        let _zone = gwe_profiler::zone!("phys/footstep");
+        let solid = |handle: ColliderHandle, co: &Collider| {
+            !co.is_sensor() && !self.collider_character.contains_key(&handle)
+        };
+        let queries = self.query_pipeline(QueryFilter::default().predicate(&solid));
+        let ray = Ray::new(to_vec(feet + Vec3::Y * 0.15), -Vector::Y);
+        let (handle, hit) = queries.cast_ray_and_get_normal(&ray, 0.45, true)?;
+        self.triangle_surfaces.get(&handle)?.ids.get(hit.subshape as usize).copied()
     }
 
     // A restore, teleport or contact correction sets both poses immediately.
@@ -1915,8 +1943,10 @@ impl RapierPhysicsWorld {
                     // The subshape identifies the triangle. FeatureId::Face
                     // only distinguishes sides within that triangle.
                     surface: self.triangle_surfaces.get(&handle)
-                        .and_then(|faces| faces.get(hit.subshape as usize))
-                        .copied().flatten(),
+                        .and_then(|faces| {
+                            let id = faces.ids.get(hit.subshape as usize)?;
+                            faces.classes.get(usize::from(*id)).copied().flatten()
+                        }),
                     hit: true,
                     body: self.collider_body.get(&handle).copied(),
                     character: self.collider_character.get(&handle).copied(),

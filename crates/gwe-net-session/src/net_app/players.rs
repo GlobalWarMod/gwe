@@ -851,7 +851,7 @@ fn step_server_peer(
         state.system.controller.player.yaw = command.yaw;
         state.system.controller.player.pitch = clamp_pitch(command.pitch, config.max_pitch);
         let input = input_from_command(&command);
-        match state.system.apply(&input, PLAYER_DT, Some(world)) {
+        match state.system.apply_single(&input, PLAYER_DT, Some(world), false) {
             Ok(_) => {
                 state.last_applied_seq = command.seq;
                 state.commands_applied += 1;
@@ -908,7 +908,7 @@ fn step_server_peer(
     state.carry_buttons = 0;
     state.system.controller.player.yaw = state.held_yaw;
     state.system.controller.player.pitch = clamp_pitch(state.held_pitch, config.max_pitch);
-    if let Err(error) = state.system.apply(&input, PLAYER_DT, Some(world)) {
+    if let Err(error) = state.system.apply_single(&input, PLAYER_DT, Some(world), false) {
         log::warn!("net: server player gap step failed for peer {}: {error}", peer.raw());
     }
     state.last_state = state_from_player(peer, state.last_applied_seq, &state.system, world);
@@ -1662,7 +1662,7 @@ fn apply_command_to_player(
     player.controller.player.pitch =
         crate::player::clamp_pitch(command.pitch, player.controller.cfg.max_pitch);
     let input = input_from_command(command);
-    player.apply(&input, PLAYER_DT, shared).map(|_| ())
+    player.apply_single(&input, PLAYER_DT, shared, false).map(|_| ())
 }
 
 // ---------------------------------------------------------------------------------------------

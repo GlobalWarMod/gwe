@@ -3577,6 +3577,7 @@ fn run_headless(
     // CPU copies are no longer needed once uploaded.
     drop(assets);
 
+    let mut trace_audio = audio_app::AudioApp::headless_trace(&cfg.root);
     let start = Instant::now();
     let mut frames_done = 0u64;
     let mut motion = camera_motion::Motion::default();
@@ -3768,6 +3769,11 @@ fn run_headless(
                 Some(focus) => animate_views(renderer.views_mut(), focus, t),
                 None => animate_default_views(renderer.views_mut(), t),
             }
+        }
+        if let Some(audio) = trace_audio.as_mut() {
+            let gait = player.as_ref().map(|p| (actor_views.epoch(), p.controller.gait_cycles_at(p.alpha())));
+            let materials = player.as_ref().map_or([None; 2], player::PlayerSystem::step_materials);
+            audio.frame(false, player.as_ref().map(audio_app::player_state), gait, materials, None);
         }
         if cfg.camera_motion && cfg.camera.is_none() {
             let sample = player.as_ref().map(|p| (audio_app::player_state(p), p.controller.gait_cycles_at(p.alpha())));
@@ -4055,6 +4061,12 @@ fn run_headless(
     }
     device.poll(true);
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+    if let Some(audio) = trace_audio {
+        for line in audio.report_lines() {
+            println!("{line}");
+        }
+        audio.shutdown();
+    }
     capture_screenshot(cfg, &*device, &renderer)?;
     print_summary(
         &*device,
@@ -6732,13 +6744,16 @@ fn run_windowed(
                         let gait_cycles = st.player.as_ref()
                             .map(|p| p.controller.gait_cycles_at(p.alpha()))
                             .or_else(|| st.owner.as_ref().and_then(|o| o.frame.body).map(|body| body.gait_cycles));
+                        let materials = st.player.as_ref().map(player::PlayerSystem::step_materials)
+                            .or_else(|| st.owner.as_ref().map(|o| o.frame.step_materials))
+                            .unwrap_or_default();
                         let sim_shots = if let Some(o) = st.owner.as_mut() {
                             o.sounds()
                         } else {
                             st.sim_shots.as_mut().and_then(|shots| shots.take(st.world_views.epoch()))
                         };
                         let gait = gait_cycles.map(|cycles| (st.world_views.epoch(), cycles));
-                        aud.frame(paused, pl_state, gait, sim_shots);
+                        aud.frame(paused, pl_state, gait, materials, sim_shots);
                     }
                     if let Some(screen) = st.ui.as_mut() {
                         if let Err(e) = screen.ensure_size(&mut st.renderer) {

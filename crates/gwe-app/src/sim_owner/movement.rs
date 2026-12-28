@@ -16,6 +16,7 @@ pub(super) struct Pose {
     pub aim: weapon_app::WeaponAim,
     pub body: body_app::BodyInput,
     listener: gwe_sound::PlayerState,
+    step_materials: [Option<u16>; 2],
     prev: Vec3,
     previous_gait_cycles: f64,
     eye: Vec3,
@@ -37,6 +38,7 @@ impl Pose {
                 ..body_app::BodyInput::from_player(p, false)
             },
             listener: audio_app::player_state(p),
+            step_materials: p.step_materials(),
             prev: p.controller.prev_position,
             previous_gait_cycles: p.controller.gait_cycles_at(0.0),
             eye: p.controller.eye() + p.view_offset(),
@@ -65,6 +67,7 @@ impl Pose {
         frame.body = Some(body_app::BodyInput { feet, gait_cycles, ..self.body });
         frame.eye = Some(self.eye + (feet - self.body.feet));
         frame.listener = Some(self.listener);
+        frame.step_materials = self.step_materials;
         gwe_profiler::plot("mt6/player_age_ms", age * 1000.);
     }
 }
