@@ -749,8 +749,13 @@ fn compare_crowd_with_full_steps(dense: bool) {
                 let Some(ch) = ch else { continue };
                 let body = &actual.bodies[ch.body];
                 let expected = &reference.bodies[ch.body];
-                assert_eq!(body.body_type(), expected.body_type());
+                // Only query steps may retain velocity control. Full
+                // character queries use the same poses and point velocities.
+                assert!(body.is_kinematic());
+                assert_eq!(body.position(), expected.position());
+                assert_eq!(body.next_position(), expected.next_position());
                 assert_eq!(body.linvel(), expected.linvel(), "velocity at tick {tick}");
+                assert_eq!(body.angvel(), expected.angvel());
                 let tracked = actual.crowd.velocity_masks[i / 64] & (1 << (i % 64)) != 0;
                 assert_eq!(tracked, expected.linvel() != Vector::ZERO);
             }
@@ -772,6 +777,23 @@ fn compare_crowd_with_full_steps(dense: bool) {
                         reference.colliders[expected.collider].position()
                     );
                 }
+            }
+        }
+        if actual.crowd.was_query_only {
+            if tick == 0 {
+                let body = actual.character(first).unwrap().body;
+                assert_eq!(actual.bodies[body].body_type(), RigidBodyType::KinematicVelocityBased);
+            }
+        } else {
+            // A second batch, topology change, individual move or new
+            // dynamic body must return every slot to position control.
+            for ch in actual.characters.iter().flatten() {
+                let body = &actual.bodies[ch.body];
+                let expected = &reference.bodies[ch.body];
+                assert_eq!(body.body_type(), RigidBodyType::KinematicPositionBased);
+                assert_eq!(body.body_type(), expected.body_type());
+                assert_eq!(body.position(), expected.position());
+                assert_eq!(body.linvel(), expected.linvel());
             }
         }
         if tick == 2 {
