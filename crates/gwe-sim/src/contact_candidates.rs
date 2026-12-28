@@ -4,7 +4,8 @@ use super::*;
 use rayon::prelude::*;
 
 const MAX_RANGES: usize = 32;
-const LARGE_RANGES: usize = 24;
+const COMPACT_RANGES: usize = 24;
+const BLOCK_BUDGET: usize = 17 * 1024 * 1024;
 const SMALL_MAX: usize = 32_768;
 const MAX_AGENTS: usize = SMALL_MAX * 2;
 const MAX_PAIRS_PER_RANGE: usize = 16_384;
@@ -70,19 +71,23 @@ pub(super) struct Workers {
     // Previous canonical partition. The endpoints are exclusive.
     ends: [usize; MAX_RANGES],
     measured_ranges: usize,
-    // Once a world needs longer arrays, reuse that layout even if its active
-    // population oscillates across SMALL_MAX. No extra retained small blocks.
-    large: bool,
+    // Per-block arrays retain their capacity across changes in population.
+    peak_slots: usize,
+    compact: bool,
     #[cfg(test)]
     pub(super) forced_limit: Option<usize>,
     #[cfg(test)]
     pub(super) last_ranges: usize,
 }
 
-// All allocations below are retained between ticks. At the hard limits the
-// two per-agent arrays take 9 MiB across *all* ranges, the two ordered lists
-// at most 8 MiB together. The final watch lists are owned by the serial solver.
-// No per-candidate atomic counters and no N² matrix.
+// Both lists and the dense arrays share one budget across all ranges.
+// The final watch lists are owned by the serial solver.
+fn block_limit(slots: usize) -> usize {
+    let arrays = slots * (size_of::<u16>() + size_of::<f32>());
+    let pairs = 2 * MAX_PAIRS_PER_RANGE * size_of::<(u32, u32)>();
+    (BLOCK_BUDGET / (arrays + pairs)).min(MAX_RANGES)
+}
+
 #[derive(Default)]
 struct Block {
     timing: dispatch::Sample,
@@ -316,7 +321,7 @@ fn range_count(mode: Mode, n: usize, width: usize) -> usize {
     {
         return 0;
     }
-    let ceiling = if n > SMALL_MAX { LARGE_RANGES } else { MAX_RANGES };
+    let ceiling = block_limit(n);
     let ranges = (width.min(ceiling) * 2).min(ceiling);
     ranges.min(if mode == Mode::Auto { n / MIN_RANGE } else { n })
 }
@@ -339,28 +344,31 @@ pub(super) fn parallel_grid(
     {
         return None;
     }
-    let ranges = range_count(workers.mode, n, rayon::current_num_threads());
+    let width = rayon::current_num_threads();
+    let ranges = range_count(workers.mode, n, width);
     if ranges < 2 {
         return None;
     }
 
-    // Rebalance the same 8 MiB pair budget across fewer ranges. Truncate
-    // before growing any arrays, including on an allocation failure.
-    if n > SMALL_MAX && !workers.large {
-        workers.blocks.truncate(LARGE_RANGES);
-        workers.large = true;
+    // Retire excess blocks before growing any dense arrays, even on a
+    // cancelled pass. Smaller subsequent ticks can reuse this layout.
+    workers.peak_slots = workers.peak_slots.max(n);
+    // Smaller pools need the old, deeper lists: reducing their capacity
+    // without enough extra ranges would force dense ticks back to serial.
+    let compact = workers.peak_slots > SMALL_MAX && width < MAX_RANGES / 2;
+    if compact != workers.compact {
+        workers.blocks.clear();
+        workers.measured_ranges = 0;
+        workers.compact = compact;
     }
-    let ranges = if workers.large {
-        ranges.min(LARGE_RANGES)
+    let (ceiling, limit) = if compact {
+        (COMPACT_RANGES, MAX_PAIRS_PER_RANGE * MAX_RANGES / COMPACT_RANGES)
     } else {
-        ranges
+        (block_limit(workers.peak_slots), MAX_PAIRS_PER_RANGE)
     };
+    workers.blocks.truncate(ceiling);
+    let ranges = ranges.min(ceiling);
     let order = &solver.order;
-    let limit = if workers.large {
-        MAX_PAIRS_PER_RANGE * MAX_RANGES / LARGE_RANGES
-    } else {
-        MAX_PAIRS_PER_RANGE
-    };
     #[cfg(test)]
     let limit = workers.forced_limit.unwrap_or(limit);
     if workers.blocks.len() < ranges {
@@ -432,13 +440,19 @@ pub(super) fn parallel_grid(
     }
     let blocks = &mut workers.blocks[..ranges];
     let timer = dispatch::Dispatch::begin();
-    let ok = blocks.par_iter_mut().zip(slices).enumerate().all(|(r, (b, rows))| {
-        let start = timer.now();
-        let slice = start_of(r)..ends[r];
-        let result = b.search(&grid, &order[slice], rows, limit);
-        b.timing = timer.end(start);
-        result
-    });
+    // Keep individual heavy ranges stealable until a worker starts them.
+    let ok = blocks
+        .par_iter_mut()
+        .zip(slices)
+        .enumerate()
+        .with_max_len(if n > SMALL_MAX { 1 } else { usize::MAX })
+        .all(|(r, (b, rows))| {
+            let start = timer.now();
+            let slice = start_of(r)..ends[r];
+            let result = b.search(&grid, &order[slice], rows, limit);
+            b.timing = timer.end(start);
+            result
+        });
     drop(search);
     workers.measured_ranges = if ok && cached { ranges } else { 0 };
     workers.ends = ends;
@@ -759,18 +773,24 @@ mod tests {
     fn large_grid_reuses_bounded_scratch_across_population_changes() {
         let world = world();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build().unwrap();
+        let small = rayon::ThreadPoolBuilder::new().num_threads(12).build().unwrap();
         let mut reference = AgentContacts::new();
         reference.workers.mode = Mode::Serial;
         let mut actual = AgentContacts::new();
         actual.workers.mode = Mode::Auto;
         for (n, expected) in [
             (SMALL_MAX, 32),
-            (SMALL_MAX + 1, LARGE_RANGES),
-            (MAX_AGENTS, LARGE_RANGES),
+            (SMALL_MAX + 1, 32),
+            (50_000, 31),
+            (50_000, 24),
+            (50_000, 31),
+            (MAX_AGENTS, 24),
+            (MAX_AGENTS, 27),
             (MAX_AGENTS + 1, 0),
-            (SMALL_MAX - 1, LARGE_RANGES),
-            (50_000, LARGE_RANGES),
+            (SMALL_MAX - 1, 27),
+            (50_000, 27),
         ] {
+            let pool = if expected == 24 { &small } else { &pool };
             let input = scene(n, 2.0);
             let serial = solve(&mut reference, &input, &world);
             let parallel = pool.install(|| solve(&mut actual, &input, &world));
@@ -919,7 +939,7 @@ mod tests {
     #[test]
     fn work_cuts_stay_ordered_across_skew_and_layout_changes() {
         let n = MAX_AGENTS;
-        let ranges = LARGE_RANGES;
+        let ranges = block_limit(n);
         let mut blocks: Vec<_> = (0..ranges).map(|_| Block::default()).collect();
         let initial = partition(&blocks, &[], n, ranges);
         for heavy in [0, ranges / 2, ranges - 1] {
@@ -966,9 +986,9 @@ mod tests {
             range_count(Mode::Parallel, SMALL_MAX, usize::MAX),
             MAX_RANGES
         );
-        assert_eq!(range_count(Mode::Auto, SMALL_MAX + 1, 24), LARGE_RANGES);
-        assert_eq!(range_count(Mode::Auto, 50_000, 24), LARGE_RANGES);
-        assert_eq!(range_count(Mode::Parallel, MAX_AGENTS, usize::MAX), LARGE_RANGES);
+        assert_eq!(range_count(Mode::Auto, SMALL_MAX + 1, 24), 32);
+        assert_eq!(range_count(Mode::Auto, 50_000, 24), 31);
+        assert_eq!(range_count(Mode::Parallel, MAX_AGENTS, usize::MAX), 27);
         assert_eq!(range_count(Mode::Auto, MAX_AGENTS + 1, 24), 0);
         assert_eq!(range_count(Mode::Serial, 10000, 24), 0);
     }
