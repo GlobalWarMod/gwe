@@ -1008,6 +1008,8 @@ struct GbPipelines {
     skin_batch: Pipeline,
     /// Full-screen lighting pass (G-buffer + depth + CSM -> HDR colour).
     lighting: Pipeline,
+    /// Optional for older loose shaders that only export fs_main.
+    lighting_bounce: Option<Pipeline>,
 }
 
 /// Per-view G-buffer targets + the lighting pass group 0 resources. Allocated
@@ -7681,9 +7683,16 @@ impl Renderer {
             label: "skinned_batch_gbuffer.wgsl".to_string(),
             source: shader_source(device.as_ref(), "skinned_batch_gbuffer.wgsl", false, VARS_NONE)?,
         })?;
+        let source = shader_source(device.as_ref(), "lighting.wgsl", self.hdr, VARS_SHADOW_1)?;
+        let has_bounce = match &source {
+            rhi::ShaderSource::Wgsl(src) => src.contains("fn fs_bounce("),
+            rhi::ShaderSource::SpirV { entry_points, .. } => entry_points.iter().any(|ep| {
+                ep.stage == rhi::ShaderStage::Fragment && ep.name == "fs_bounce"
+            }),
+        };
         let lighting_shader = device.create_shader(&ShaderDesc {
             label: "lighting.wgsl".to_string(),
-            source: shader_source(device.as_ref(), "lighting.wgsl", self.hdr, VARS_SHADOW_1)?,
+            source,
         })?;
         // --- lighting group 0 layout ----------------------------------------
         let light_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
@@ -7920,8 +7929,8 @@ impl Renderer {
                 depth_compare: CompareFunction::Less,
             }),
         })?;
-        let lighting = device.create_pipeline(&PipelineDesc {
-            label: "lighting-pipeline".to_string(),
+        let build_light = |label: &str, fragment: &str| device.create_pipeline(&PipelineDesc {
+            label: label.to_string(),
             layout: vec![light_layout.clone(), self.shadow_sample_layout.clone()],
             vertex: VertexState {
                 shader: lighting_shader.clone(),
@@ -7930,7 +7939,7 @@ impl Renderer {
             },
             fragment: Some(FragmentState {
                 shader: lighting_shader.clone(),
-                entry_point: "fs_main".to_string(),
+                entry_point: fragment.to_string(),
                 targets: vec![ColorTargetState {
                     format: scene_color_format,
                     blend: BlendMode::Replace,
@@ -7942,7 +7951,11 @@ impl Renderer {
                 front_face: rhi::FrontFace::Ccw,
             },
             depth: None,
-        })?;
+        });
+        let lighting = build_light("lighting-pipeline", "fs_main")?;
+        let lighting_bounce = has_bounce
+            .then(|| build_light("lighting-bounce", "fs_bounce"))
+            .transpose()?;
         // --- per-view G-buffer targets + lighting group 0 --------------------
         // Plan 94 D2: the G-buffer targets are validated against the real
         // device limits (size, checked products, copy budget) before any of
@@ -8064,6 +8077,7 @@ impl Renderer {
             skin: skin_pipeline,
             skin_batch: skin_batch_pipeline,
             lighting,
+            lighting_bounce,
         });
         self.gbuffer = gbuffer;
         // `high` water: the generation (deferred flag / G-buffer depth source)
@@ -9209,10 +9223,6 @@ impl Renderer {
                 }
                 for k in 0..3 {
                     data[128 + k * 4..128 + k * 4 + 4].copy_from_slice(&cam[k].to_le_bytes());
-                }
-                if view_index == PRIMARY_VIEW_INDEX && self.local_bounce {
-                    // LightUniform.cam_pos.w, unused by position reconstruction.
-                    data[140..144].copy_from_slice(&1.0_f32.to_le_bytes());
                 }
                 for k in 0..4 {
                     data[144 + k * 4..144 + k * 4 + 4]
@@ -10482,7 +10492,12 @@ impl Renderer {
         let Some(gb) = self.gbuffer.get(view_index) else {
             return;
         };
-        pe.set_pipeline(&pipes.lighting);
+        let pipeline = if view_index == PRIMARY_VIEW_INDEX && self.local_bounce {
+            pipes.lighting_bounce.as_ref().unwrap_or(&pipes.lighting)
+        } else {
+            &pipes.lighting
+        };
+        pe.set_pipeline(pipeline);
         pe.set_bind_group(0, &gb.light_bind_group, &[]);
         if let Some(sbg) = self.shadow_gpu.sample_bind_groups.get(view_index) {
             pe.set_bind_group(1, sbg, &[]);

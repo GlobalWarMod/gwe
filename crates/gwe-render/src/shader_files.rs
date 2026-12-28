@@ -342,7 +342,7 @@ impl ShaderResolver {
             | "skinned_batch_gbuffer.wgsl" => ("visible_instances", true),
             "world.wgsl" | "world_gbuffer.wgsl" => ("rain_exposure(", false),
             "rain.wgsl" => ("rain_roof_height(in.world_pos)", false),
-            "lighting.wgsl" => ("fn sun_contact(", false),
+            "lighting.wgsl" => ("fn fs_bounce(", false),
             "bullet_fx.wgsl" => ("fn tracer_head(", false),
             _ => return Ok(pp.out),
         };

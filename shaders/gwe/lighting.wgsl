@@ -1,7 +1,7 @@
 struct LightUniform {
     inv_view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
-    cam_pos: vec4<f32>, // xyz: camera, w: local diffuse bounce
+    cam_pos: vec4<f32>, // xyz: camera
     clear: vec4<f32>,
     params: vec4<f32>,
 };
@@ -199,8 +199,18 @@ fn sun_contact(pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, depth: f32, size: vec
     return 0.0;
 }
 
+// Keep the ordinary path free of the optional gather and its register cost.
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return shade(in, false);
+}
+
+@fragment
+fn fs_bounce(in: VsOut) -> @location(0) vec4<f32> {
+    return shade(in, true);
+}
+
+fn shade(in: VsOut, enable_bounce: bool) -> vec4<f32> {
     let coord = vec2<i32>(in.clip.xy);
     let d = textureLoad(depth_tex, coord, 0);
     if (d >= 1.0) {
@@ -236,7 +246,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ao = light.params.z > 0.5 && depth < 18.0 && solid;
     let contact = light.params.w > 0.5 && depth < 12.0 && vis > 0.0 && env.sun_dir.w > 0.0
         && ndl > 0.05 && g1.w > 0.0 && solid;
-    let bounce = light.cam_pos.w > 0.5 && g0.a == 0.0 && depth < 16.0;
+    let bounce = enable_bounce && g0.a == 0.0 && depth < 16.0;
     var geometric = vec3<f32>(0.0);
     if (ao || contact || bounce) {
         geometric = contact_normal(coord, size, d, world_pos, n);
