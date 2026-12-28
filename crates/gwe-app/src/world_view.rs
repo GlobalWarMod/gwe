@@ -28,7 +28,7 @@
 #![allow(dead_code)] // the reader side is wired incrementally (plan 62 §4 T2)
 
 use gwe_headless::sim::{AgentSnapshotPair, WorldSim};
-use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -90,26 +90,42 @@ fn gather(
     // buffers dense in the common case. A removed slot only needs a compact
     // pass after all writers return. Index MAX cannot be a simulation slot.
     agents.resize(history.len(), AgentView::default());
-    let missing: usize = agents
-        .par_chunks_mut(512)
-        .zip(history.par_chunks_mut(512))
-        .enumerate()
-        .map(|(chunk, (dst, keys))| {
-            let _z = gwe_profiler::tracy_zone!(rayon, "worker/mt6/publish");
-            let mut holes = 0;
-            for (offset, (row, key)) in dst.iter_mut().zip(keys).enumerate() {
-                let i = chunk * 512 + offset;
-                if let Some(view) = sample(key, i, read(i), discontinuity) {
-                    *row = view;
-                } else {
-                    row.index = u32::MAX;
-                    holes += 1;
-                }
+    let chunk = if history.len() < 32_768 { 512 } else { 1024 };
+    let mut missing = AtomicBool::new(false);
+    let fill = |(batch, (dst, keys)): (usize, (&mut [AgentView], &mut [History]))| {
+        let mut holes = false;
+        for (offset, (row, key)) in dst.iter_mut().zip(keys).enumerate() {
+            let i = batch * chunk + offset;
+            if let Some(view) = sample(key, i, read(i), discontinuity) {
+                *row = view;
+            } else {
+                row.index = u32::MAX;
+                holes = true;
             }
-            holes
-        })
-        .sum();
-    if missing != 0 {
+        }
+        if holes {
+            missing.store(true, Ordering::Relaxed);
+        }
+    };
+    // Hand independent contiguous ranges to the pool directly. Let the
+    // publisher fill one range as well before joining the other writers.
+    rayon::in_place_scope(|scope| {
+        let mut ranges = agents
+            .chunks_mut(chunk)
+            .zip(history.chunks_mut(chunk))
+            .enumerate();
+        let own = ranges.next().unwrap();
+        let fill = &fill;
+        for range in ranges {
+            scope.spawn(move |_| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/mt6/publish");
+                fill(range);
+            });
+        }
+        let _z = gwe_profiler::tracy_zone!("mt6/publish_local");
+        fill(own);
+    });
+    if *missing.get_mut() {
         agents.retain(|a| a.index != u32::MAX);
     }
 }
@@ -400,9 +416,7 @@ impl WorldViewStore {
         let combat = sim.combat_enabled();
         self.publish_version(tick, alpha, count, sim.dt, combat, |dst, keys, reset| {
             gather(dst, keys, reset, |index| {
-                if sim.agent_removed(index) {
-                    return None;
-                }
+                // A removed slot has no snapshot pair.
                 let pair = sim.agent_snapshot_pair(index)?;
                 Some(AgentView {
                     index: index as u32,
@@ -459,6 +473,13 @@ mod tests {
         let mut a = vec![None; 10_003];
         let mut b = a.clone();
         for tick in 1..=6 {
+            // Cross the chunk-size boundary with partial ranges, holes
+            // and existing interpolation history on both sides.
+            if tick == 3 || tick == 6 {
+                let count = if tick == 3 { 50_003 } else { 10_003 };
+                a.resize(count, None);
+                b.resize(count, None);
+            }
             let read = |i: usize| {
                 if tick == 4 || (tick % 2 == 0 && i % 127 == 0) {
                     return None;
