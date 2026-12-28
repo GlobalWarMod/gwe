@@ -138,7 +138,7 @@ def validate_log(log, args, views):
     seed = one(r"sim inputs: (.+)$")
     require(seed.startswith("spawn_seed=0x123456789abcdef1 "), "unexpected seed")
     workload = perf_bench.parse_kv_line(one(r"sim workload: (.+)$"))
-    require(workload.keys() == mt.WORK_FIELDS and workload["rayon"] == args.threads
+    require(workload.keys() == mt.WORK_FIELDS and workload["rayon"] == mt.simulation_width(log, args.threads, views)
             and min(workload.values()) >= 0 and workload["invalid"] == workload["rejected"] == 0,
             "incomplete or invalid workload")
     actual = re.findall(r"^view +(\w+) +target +(\d+x\d+) +interval (\d+) ", log, re.M)
@@ -175,6 +175,9 @@ def table(path, runs):
         writer = csv.writer(out)
         keys = ["views", "repeat", "fps", "whole_run_fps", "cpu_seconds", "peak_rss_bytes",
                 "process_seconds", "window", "gpu_missing"]
+        for row in runs:
+            row["rayon_actual"] = row["workload"]["rayon"]
+        keys.append("rayon_actual")
         metrics = list(runs[0]["stats"])
         percentiles = ["p50", "p95", "p99", "p100"]
         writer.writerow(keys + [f"{name}_{p}" for name in metrics for p in percentiles])

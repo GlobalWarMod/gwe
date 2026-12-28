@@ -34,6 +34,16 @@ class StressTests(unittest.TestCase):
             writer.writerows(self.rows)
         return s.trace(self.path, 5, warm, 1, 3, 2)
 
+    def test_pool_report_must_match_requested_width_and_view_reserve(self):
+        row = ("cpu pools: role=headless available=24 rayon_requested=24 "
+               "rayon_actual=21 uniform=true sim_owner=main budget=21 encode_reserved=3")
+        self.assertEqual(s.mt.simulation_width(row, 24, 3), 21)
+        self.assertEqual(s.mt.simulation_width("", 24, 3), 24)
+        for log, n, views in [(row, 24, 1), (row, 22, 3), (row.replace("actual=21", "actual=24"), 24, 3),
+                              (row.replace("true", "false"), 24, 3), (row + chr(10) + row, 24, 3)]:
+            with self.assertRaises(ValueError):
+                s.mt.simulation_width(log, n, views)
+
     def test_tail_and_warmup_are_not_gpu_zeroes(self):
         result = self.measure()
         self.assertEqual(result["fps"], 200)

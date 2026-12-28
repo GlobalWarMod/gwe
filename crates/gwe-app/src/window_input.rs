@@ -47,10 +47,14 @@ impl WindowedState {
     }
 
     fn layer_blocks_input(&self) -> bool {
+        !self.input.focused || self.surface.is_none() || self.input_layer_open()
+    }
+
+    pub(super) fn input_layer_open(&self) -> bool {
         let panels = host_panels(self);
         let lua = self.ui_lua.as_ref();
         !should_restore_capture(
-            self.input.focused && self.surface.is_some(),
+            true,
             panels.console,
             save_ui::menu_is_open(self)
                 || panels.blocks_gameplay()

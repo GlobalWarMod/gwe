@@ -59,6 +59,27 @@ def require(ok, what):
         raise ValueError(what)
 
 
+def simulation_width(log, requested, views):
+    """Check the application's CPU split, keeping legacy logs strict."""
+    rows = re.findall(r"^cpu pools: role=.*$", log, re.M)
+    if not rows:
+        return requested
+    require(len(rows) == 1, "ambiguous CPU pool report")
+    match = re.fullmatch(
+        r"cpu pools: role=headless available=(\d+) rayon_requested=(\d+) "
+        r"rayon_actual=(\d+) uniform=true sim_owner=main budget=(\d+) encode_reserved=(\d+)",
+        rows[0])
+    require(match is not None, "invalid CPU pool report")
+    available, asked, actual, budget, reserved = map(int, match.groups())
+    encode = min(views, max(0, available - 1))
+    if encode < 2:
+        encode = 0
+    require(asked == requested and reserved == encode
+            and actual == budget == min(requested, max(1, available - encode)),
+            "wrong CPU split")
+    return actual
+
+
 def parse_log(log, backend, frames, profile, threads, legacy=False):
     """Reject silent fallback, incomplete windows and unverified workloads."""
     def one(pattern):
@@ -116,7 +137,7 @@ def parse_log(log, backend, frames, profile, threads, legacy=False):
         counters = {k: int(v) for k, v in (pair.split("=") for pair in fields)}
         require(len(fields) == len(WORK_FIELDS) and counters.keys() == WORK_FIELDS, "bad workload fields")
         require(min(counters.values()) >= 0, "negative workload counter")
-        require(counters["rayon"] == threads, "wrong pool width")
+        require(counters["rayon"] == simulation_width(log, threads, len(views)), "wrong pool width")
         require(counters["invalid"] == counters["rejected"] == 0, "invalid/refused contacts")
         for key in ("alive", "online", "nav_queries", "los", "candidates"):
             require(counters[key] > 0, f"no {key}")
