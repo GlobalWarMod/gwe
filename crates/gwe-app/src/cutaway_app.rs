@@ -24,7 +24,8 @@
 //! produced by the character pass after rights / life / distance / frustum /
 //! model budget checks). Without rendered models there are no automatic cuts.
 //! Near eye level, automatic targets must also be on the camera's floor.
-//! Explicit selections and elevated downward views can span multiple floors.
+//! Explicit targets on other floors can cut walls. Only a detached downward
+//! view can also open intervening slabs.
 
 use std::time::Instant;
 
@@ -65,8 +66,10 @@ pub const RENDERED_CAPACITY: usize = 128;
 /// Compare feet to the estimated camera floor, never to the previous NPC:
 /// a chain of NPCs on stairs must not extend the band to the next storey.
 const AUTO_FLOOR_TOLERANCE: f32 = 2.0 * CAPSULE_CENTER;
+/// Keep both faces of the camera's support outside the shader's depth tolerance.
+const FLOOR_CLEARANCE: f32 = CUTAWAY_MAX_PLANE_DISTANCE + POINT_DUPLICATE_EPS;
 
-fn on_auto_floor(floor: Option<f32>, feet: Vec3) -> bool {
+fn on_camera_floor(floor: Option<f32>, feet: Vec3) -> bool {
     floor.is_none_or(|y| (feet.y - y).abs() <= AUTO_FLOOR_TOLERANCE)
 }
 
@@ -233,19 +236,20 @@ pub struct CutawayOptions {
 }
 
 impl CutawayOptions {
-    pub(crate) fn with_view(mut self, renderer: &Renderer) -> Self {
-        self.looking_down = self.all_npcs && renderer.views().first().is_some_and(|view| {
-            let camera = &view.camera;
-            // At least 30 degrees below the horizon.
-            (camera.target - camera.position).normalize_or_zero().y <= -0.5
+    pub(crate) fn with_view(self, renderer: &Renderer) -> Self {
+        let direction = renderer.views().first().map_or(Vec3::ZERO, |v| {
+            v.camera.target - v.camera.position
         });
+        self.with_direction(direction)
+    }
+
+    fn with_direction(mut self, direction: Vec3) -> Self {
+        // At least 30 degrees below the horizon, including explicit-only requests.
+        self.looking_down = self.active() && direction.normalize_or_zero().y <= -0.5;
         self
     }
 
-    fn auto_floor(self, camera: Vec3, player_feet: Option<Vec3>) -> Option<f32> {
-        if !self.all_npcs {
-            return None;
-        }
+    fn protected_floor(self, camera: Vec3, player_feet: Option<Vec3>) -> Option<f32> {
         let floor = camera - Vec3::Y * EYE_HEIGHT;
         // Looking down at the player's boots is not an overhead view.
         let attached = player_feet.is_some_and(|p| p.distance_squared(floor) <= 1.0);
@@ -360,12 +364,18 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
     camera_pos: Vec3,
     settings: &CutawaySettings,
     out: &mut Vec<CutPoint>,
-    max_points: usize,
+    walls_only: Option<u8>,
 ) -> u32 {
     if !settings.enabled {
         return 0;
     }
-    let cap = max_points.min(settings.max_points as usize);
+    let cap = CUTAWAY_MAX_POINTS.min(settings.max_points as usize);
+    // Reject before consuming a point or merging contacts. A protected slab
+    // must not spend the last slot of a different target's wall.
+    let min_slab_y = camera_pos.y - EYE_HEIGHT + FLOOR_CLEARANCE;
+    let allowed = |index: usize, hit: Vec3, wall: bool| {
+        wall || walls_only.is_none_or(|mask| mask & (1 << index) == 0 && hit.y >= min_slab_y)
+    };
     let mut casts = 0;
     // Only blocked segments need a reverse query. Keep both ends bounded
     // by the original sight line, even for paper-thin or solid colliders.
@@ -406,7 +416,7 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
                 // support floor. Bound the entire segment, including the
                 // reverse and interior probes, above its depth tolerance.
                 if direction.y < 0.0 {
-                    let drop = TARGET_ORIGIN_HEIGHT - CUTAWAY_MAX_PLANE_DISTANCE - POINT_DUPLICATE_EPS;
+                    let drop = TARGET_ORIGIN_HEIGHT - FLOOR_CLEARANCE;
                     length = length.min(drop / -direction.y);
                 }
                 (direction, length)
@@ -425,14 +435,16 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
                         blocked[index] = Some((end, direction, remaining));
                     }
                 }
-                if !covered(out, hit, wall, merge) {
+                if allowed(index, hit, wall) && !covered(out, hit, wall, merge) {
                     out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
                 }
             }
         }
         if toward_camera {
             let mut gaps = [None; MAX_TARGETS];
-            for (index, (end, direction, remaining)) in blocked.iter().flatten().copied().enumerate() {
+            // Preserve target indices across empty slots for the floor check.
+            for (index, segment) in blocked.iter().copied().enumerate() {
+                let Some((end, direction, remaining)) = segment else { continue };
                 if out.len() >= cap {
                     return casts;
                 }
@@ -451,14 +463,15 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
                         if gap > merge {
                             gaps[index] = Some((end - direction * (remaining - inset), direction, gap));
                         }
-                        if !covered(out, hit, wall, inset) {
+                        if allowed(index, hit, wall) && !covered(out, hit, wall, inset) {
                             out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
                         }
                     }
                 }
             }
             // One bounded interior probe per target, after all outer faces.
-            for (start, direction, gap) in gaps.into_iter().flatten() {
+            for (index, probe) in gaps.into_iter().enumerate() {
+                let Some((start, direction, gap)) = probe else { continue };
                 if out.len() >= cap {
                     return casts;
                 }
@@ -466,6 +479,7 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
                 if let Some((hit, wall)) = world.cast_cutaway_ray(start, direction, gap) {
                     let depth = (hit - start).dot(direction);
                     if depth > 0.0 && depth <= gap
+                        && allowed(index, hit, wall)
                         && !covered(out, hit, wall, inset)
                     {
                         out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
@@ -560,7 +574,9 @@ pub fn move_eps(radius: f32) -> f32 {
 pub struct RecastKey {
     enabled: bool,
     all_npcs: bool,
-    local_floor: bool,
+    /// None for overhead views. Otherwise one bit per explicit target whose
+    /// height only permits wall cuts. Automatic targets are always local.
+    walls_only: Option<u8>,
     radius: u32,
     casts: u8,
     max_height: u32,
@@ -568,7 +584,7 @@ pub struct RecastKey {
     max_points: u32,
     epoch: u64,
     targets: u64,
-    camera: Option<Vec3>,
+    camera: Vec3,
 }
 
 impl RecastKey {
@@ -584,7 +600,7 @@ impl RecastKey {
         Self {
             enabled: settings.enabled,
             all_npcs,
-            local_floor: all_npcs,
+            walls_only: Some(0),
             radius: settings.radius.to_bits(),
             casts: u8::from(settings.casts.uses_up()) | (u8::from(settings.casts.uses_camera()) << 1),
             max_height: settings.max_height.to_bits(),
@@ -592,8 +608,12 @@ impl RecastKey {
             max_points: settings.max_points,
             epoch,
             targets,
-            // Even Up chooses the nearest automatic targets relative to the camera.
-            camera: (settings.casts.uses_camera() || all_npcs).then_some(camera_pos),
+            // Up with explicit targets still needs the camera floor height.
+            camera: if settings.casts.uses_camera() || all_npcs {
+                camera_pos
+            } else {
+                Vec3::Y * camera_pos.y
+            },
         }
     }
 
@@ -602,7 +622,7 @@ impl RecastKey {
     pub fn changed_from(&self, next: &Self, eps: f32) -> bool {
         self.enabled != next.enabled
             || self.all_npcs != next.all_npcs
-            || self.local_floor != next.local_floor
+            || self.walls_only != next.walls_only
             || self.radius != next.radius
             || self.casts != next.casts
             || self.max_height != next.max_height
@@ -610,14 +630,9 @@ impl RecastKey {
             || self.max_points != next.max_points
             || self.epoch != next.epoch
             || self.targets != next.targets
-            || match (self.camera, next.camera) {
-                (None, None) => false,
-                (Some(a), Some(b)) => {
-                    let moved = a.distance_squared(b);
-                    !moved.is_finite() || moved > eps * eps
-                }
-                _ => true,
-            }
+            || !self.camera.is_finite()
+            || !next.camera.is_finite()
+            || self.camera.distance_squared(next.camera) > eps * eps
     }
 }
 
@@ -779,7 +794,7 @@ pub(crate) struct CutFrame {
     points: CutPointSet,
     options: CutawayOptions,
     stats: CutawayStats,
-    /// Camera floor interval in which all selected automatic roots still qualify.
+    /// Camera floor interval in which the owner result remains safe to show.
     floor_range: Option<(f32, f32)>,
     /// Presentation time of the recompute, milliseconds.
     computed_at_ms: f32,
@@ -959,11 +974,23 @@ impl CutawayApp {
     }
 
     pub(crate) fn result(&self) -> CutFrame {
-        let floor_range = self.last_key.filter(|key| key.local_floor).and_then(|_| {
-            self.feet[self.explicit_len..]
-                .iter()
-                .map(|p| (p.y - AUTO_FLOOR_TOLERANCE, p.y + AUTO_FLOOR_TOLERANCE))
-                .reduce(|(a, b), (c, d)| (a.max(c), b.min(d)))
+        let floor_range = self.last_key.map(|key| {
+            // An old overhead view must also expire after a floor change.
+            let y = key.camera.y - EYE_HEIGHT;
+            let eps = move_eps(self.options.settings.radius);
+            let mut range = (y - eps, y + eps);
+            if let Some(walls_only) = key.walls_only {
+                for (i, feet) in self.feet.iter().enumerate() {
+                    if walls_only & (1 << i) == 0 {
+                        range.0 = range.0.max(feet.y - AUTO_FLOOR_TOLERANCE);
+                        range.1 = range.1.min(feet.y + AUTO_FLOOR_TOLERANCE);
+                    }
+                }
+                for p in self.points.iter().filter(|p| !p.wall) {
+                    range.1 = range.1.min(p.center.y - FLOOR_CLEARANCE);
+                }
+            }
+            range
         });
         CutFrame {
             revision: self.revision,
@@ -1073,7 +1100,7 @@ impl CutawayApp {
         if self.stats.enabled {
             let epoch = sim.map_or(0, |view| view.header().epoch);
             self.gather_explicit(&options, sim, npcs, player_feet, rendered);
-            let floor = options.auto_floor(camera_pos, player_feet);
+            let floor = options.protected_floor(camera_pos, player_feet);
             self.refresh_auto(sim, npcs, rendered, settings.max_targets as usize, floor);
             let mut key = RecastKey::new(
                 &settings,
@@ -1082,12 +1109,26 @@ impl CutawayApp {
                 target_digest(&self.slots),
                 camera_pos,
             );
-            key.local_floor = floor.is_some();
+            // A step can change slab eligibility by less than the movement
+            // epsilon, even with no change to the selected IDs.
+            const _: () = assert!(MAX_TARGETS <= u8::BITS as usize);
+            key.walls_only = floor.map(|_| {
+                let mut mask = 0u8;
+                for (i, &feet) in self.feet[..self.explicit_len].iter().enumerate() {
+                    if !on_camera_floor(floor, feet) {
+                        mask |= 1 << i;
+                    }
+                }
+                mask
+            });
             let eps = move_eps(settings.radius);
             let key_changed = self
                 .last_key
                 .as_ref()
-                .is_none_or(|last| last.changed_from(&key, eps));
+                .is_none_or(|last| last.changed_from(&key, eps))
+                || floor.is_some_and(|y| {
+                    self.points.iter().any(|p| !p.wall && p.center.y < y + FLOOR_CLEARANCE)
+                });
             let moved = targets_moved(&self.last_feet, &self.feet, eps);
             if recast_due(
                 self.last_recast_ms,
@@ -1222,7 +1263,7 @@ impl CutawayApp {
             };
             if let Some((feet, slot)) = resolved {
                 if feet.is_finite()
-                    && on_auto_floor(floor, feet)
+                    && on_camera_floor(floor, feet)
                     && !self
                         .feet
                         .iter()
@@ -1261,7 +1302,7 @@ impl CutawayApp {
         let mut count = 0usize;
         let mut consider = |feet: Vec3, slot: TargetSlot| {
             self.stats.candidates += 1;
-            if !on_auto_floor(floor, feet) {
+            if !on_camera_floor(floor, feet) {
                 if !self.slots.contains(&slot) {
                     self.stats.other_floor += 1;
                 }
@@ -1325,7 +1366,7 @@ impl CutawayApp {
         self.points.clear();
         let cast_started = Instant::now();
         let casts = world.map_or(0, |world| {
-            cast_cuts(world, &self.feet, camera_pos, &settings, &mut self.points, CUTAWAY_MAX_POINTS)
+            cast_cuts(world, &self.feet, camera_pos, &settings, &mut self.points, key.walls_only)
         }) as u64;
         let physics_us = cast_started.elapsed().as_secs_f64() as f32 * 1e6;
         self.stats.recasts += 1;
@@ -1669,7 +1710,7 @@ mod tests {
             let mut points = Vec::new();
             let settings = settings_enabled(CutawayCasts::Camera);
             assert_eq!(cast_cuts(&world, &[Vec3::ZERO], origin + axis * 8.0,
-                &settings, &mut points, 32), 3);
+                &settings, &mut points, None), 3);
             assert_eq!(points.len(), 3);
             assert_eq!(points[0].center, before.0);
             assert!(points.iter().all(|p| p.wall == (axis == Vec3::X)));
@@ -1703,7 +1744,7 @@ mod tests {
                     let feet = Vec3::new(2.0 * sign, 0.0, slope * 2.0);
                     let camera = Vec3::Y - feet;
                     let mut points = Vec::new();
-                    let casts = cast_cuts(&world, &[feet], camera, &settings, &mut points, 32);
+                    let casts = cast_cuts(&world, &[feet], camera, &settings, &mut points, None);
                     assert!(casts <= 3);
                     assert_eq!(points.len(), 2, "thick={thick}, feet={feet:?}, {points:?}");
                     assert!(points.iter().all(|p| p.wall));
@@ -1727,12 +1768,12 @@ mod tests {
         let mut points = Vec::new();
         for camera in [-Vec3::Y * 3.0, Vec3::new(3.0, 1.0, 0.0)] {
             assert_eq!(cast_cuts(&world, &[Vec3::ZERO], camera,
-                &settings_enabled(CutawayCasts::Both), &mut points, 32), 1);
+                &settings_enabled(CutawayCasts::Both), &mut points, None), 1);
             assert!(points.is_empty());
         }
         // The explicit overhead inspection mode is independent of the camera.
         assert_eq!(cast_cuts(&world, &[Vec3::ZERO], -Vec3::Y,
-            &settings_enabled(CutawayCasts::Up), &mut points, 32), 1);
+            &settings_enabled(CutawayCasts::Up), &mut points, None), 1);
         assert_eq!(points.len(), 1);
         assert!((points[0].center.y - 2.4).abs() < 0.001);
     }
@@ -1750,7 +1791,7 @@ mod tests {
         let world = MockWorld::new(&scripted);
         let mut points = Vec::new();
         assert_eq!(cast_cuts(&world, &feet, camera,
-            &settings_enabled(CutawayCasts::Both), &mut points, 32), 4 * MAX_TARGETS as u32);
+            &settings_enabled(CutawayCasts::Both), &mut points, None), 4 * MAX_TARGETS as u32);
         assert_eq!(world.calls().len(), 4 * MAX_TARGETS);
         for &target in feet.iter().take(MAX_TARGETS) {
             let middle = (target + Vec3::Y).lerp(camera, 0.5);
@@ -1767,7 +1808,7 @@ mod tests {
         let world = MockWorld::new(&[Some(cam_hit), None, Some(up_hit)]);
         let s = settings_enabled(CutawayCasts::Both);
         let mut out = Vec::new();
-        let casts = cast_cuts(&world, &[feet], camera, &s, &mut out, 32);
+        let casts = cast_cuts(&world, &[feet], camera, &s, &mut out, None);
         assert_eq!(casts, 3);
         let calls = world.calls();
         let origin = Vec3::new(0.0, TARGET_ORIGIN_HEIGHT, 2.0);
@@ -1785,22 +1826,22 @@ mod tests {
         // Per-direction switches.
         let world = MockWorld::new(&[Some(up_hit)]);
         let mut out = Vec::new();
-        assert_eq!(cast_cuts(&world, &[feet], camera, &settings_enabled(CutawayCasts::Up), &mut out, 32), 1);
+        assert_eq!(cast_cuts(&world, &[feet], camera, &settings_enabled(CutawayCasts::Up), &mut out, None), 1);
         assert_eq!(out, vec![CutPoint::new(up_hit, 1.5)]);
         let world = MockWorld::new(&[Some(cam_hit)]);
         let mut out = Vec::new();
-        assert_eq!(cast_cuts(&world, &[feet], camera, &settings_enabled(CutawayCasts::Camera), &mut out, 32), 2);
+        assert_eq!(cast_cuts(&world, &[feet], camera, &settings_enabled(CutawayCasts::Camera), &mut out, None), 2);
         assert_eq!(out, vec![CutPoint::new(cam_hit, 1.5)]);
         // Camera at the ray origin: the camera ray is skipped (no zero-length cast).
         let world = MockWorld::new(&[]);
         let mut out = Vec::new();
         let origin = Vec3::new(0.0, TARGET_ORIGIN_HEIGHT, 2.0);
-        assert_eq!(cast_cuts(&world, &[feet], origin, &settings_enabled(CutawayCasts::Camera), &mut out, 32), 0);
+        assert_eq!(cast_cuts(&world, &[feet], origin, &settings_enabled(CutawayCasts::Camera), &mut out, None), 0);
         assert!(world.calls().is_empty());
         // Disabled settings cast nothing.
         let mut off = settings_enabled(CutawayCasts::Both);
         off.enabled = false;
-        assert_eq!(cast_cuts(&world, &[feet], camera, &off, &mut out, 32), 0);
+        assert_eq!(cast_cuts(&world, &[feet], camera, &off, &mut out, None), 0);
         assert!(world.calls().is_empty());
     }
 
@@ -1812,20 +1853,21 @@ mod tests {
         // Duplicate hits within 5 cm collapse into one point.
         let world = MockWorld::new(&[Some(Vec3::new(0.0, 3.0, 0.0)), Some(Vec3::new(0.0, 3.02, 0.0))]);
         let mut out = Vec::new();
-        cast_cuts(&world, &[feet], camera, &s, &mut out, 32);
-        cast_cuts(&world, &[feet], camera, &s, &mut out, 32);
+        cast_cuts(&world, &[feet], camera, &s, &mut out, None);
+        cast_cuts(&world, &[feet], camera, &s, &mut out, None);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0], CutPoint::new(Vec3::new(0.0, 3.0, 0.0), 1.5));
         // Reaching the point cap prevents any further queries.
+        let s = CutawaySettings { max_points: 2, ..s };
         let world = MockWorld::new(&[
             Some(Vec3::new(0.0, 3.0, 0.0)),
             Some(Vec3::new(2.0, 3.0, 0.0)),
             Some(Vec3::new(4.0, 3.0, 0.0)),
         ]);
         let mut out = Vec::new();
-        cast_cuts(&world, &[feet], camera, &s, &mut out, 2);
-        cast_cuts(&world, &[feet], camera, &s, &mut out, 2);
-        assert_eq!(cast_cuts(&world, &[feet], camera, &s, &mut out, 2), 0);
+        cast_cuts(&world, &[feet], camera, &s, &mut out, None);
+        cast_cuts(&world, &[feet], camera, &s, &mut out, None);
+        assert_eq!(cast_cuts(&world, &[feet], camera, &s, &mut out, None), 0);
         assert_eq!(world.calls().len(), 2);
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].center, Vec3::new(2.0, 3.0, 0.0));
@@ -1840,7 +1882,7 @@ mod tests {
         let settings = CutawaySettings { max_points: 1, ..settings_enabled(CutawayCasts::Both) };
         let mut points = Vec::new();
 
-        assert_eq!(cast_cuts(&world, &targets, camera, &settings, &mut points, 32), 2);
+        assert_eq!(cast_cuts(&world, &targets, camera, &settings, &mut points, None), 2);
         assert_eq!(points, vec![CutPoint::new(wall, settings.radius)]);
         for (call, feet) in world.calls().iter().zip(targets) {
             assert_eq!(call.0, feet + Vec3::Y * TARGET_ORIGIN_HEIGHT);
@@ -1954,9 +1996,10 @@ mod tests {
         small = s;
         small.max_points = 4;
         assert!(k.changed_from(&RecastKey::new(&small, false, 1, 0xabc, camera), 0.25));
-        // Without the camera ray the camera position is not part of the key.
+        // Up with explicit targets only depends on the vertical component.
         let up_key = RecastKey::new(&up, false, 1, 0xabc, camera);
         assert!(!up_key.changed_from(&RecastKey::new(&up, false, 1, 0xabc, camera + Vec3::new(9.0, 0.0, 0.0)), 0.25));
+        assert!(up_key.changed_from(&RecastKey::new(&up, false, 1, 0xabc, camera + Vec3::Y), 0.25));
         // A non-finite camera always invalidates.
         assert!(k.changed_from(&RecastKey::new(&s, false, 1, 0xabc, Vec3::NAN), 0.25));
     }
@@ -2211,7 +2254,7 @@ mod tests {
     }
 
     #[test]
-    fn other_storeys_do_not_steal_a_wall_cut_but_explicit_targets_can_open_the_slab() {
+    fn explicit_targets_keep_priority_without_cutting_the_observers_floor() {
         use gwe_physics::{BodyDesc, ColliderShape};
         use gwe_physics_rapier::RapierPhysicsWorld;
         let mut world = RapierPhysicsWorld::new();
@@ -2249,13 +2292,110 @@ mod tests {
             assert!(!app.points.is_empty() && app.points.iter().all(|p| p.wall));
         }
         let mut app = CutawayApp::new(vec![CutawayEntity::Agent(0)]);
-        app.compute(input(2));
+        let mut mixed = input(2);
+        mixed.options.settings.max_points = 1;
+        app.compute(mixed);
         assert_eq!(app.stats.other_floor, 1);
         assert_eq!(app.stats.targets, 2);
         assert_eq!(app.slots[0].index, 0);
-        assert!(app.points.iter().any(|p| !p.wall));
-        assert!(app.points.iter().any(|p| p.wall));
+        assert!(!app.points.is_empty() && app.points.iter().all(|p| p.wall));
         assert!(app.result().matches_height(EYE_HEIGHT));
+
+        // The same remote target can still reveal a wall on the camera
+        // side of the slab. The reverse query hits the wall at x = 4.05.
+        let mut explicit = input(1);
+        explicit.options.all_npcs = false;
+        explicit.camera_pos.x = 5.0;
+        app.compute(explicit);
+        assert_eq!(app.stats.targets, 1);
+        assert!(!app.points.is_empty() && app.points.iter().all(|p| p.wall));
+        assert!((app.points[0].center.x - 4.05).abs() < 0.001);
+    }
+
+    #[test]
+    fn only_detached_overhead_views_can_open_slabs_for_an_explicit_lower_target() {
+        use gwe_physics::{BodyDesc, ColliderShape, Quat};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+        let mut world = RapierPhysicsWorld::new();
+        for y in [-2.0, 0.5, 1.2] {
+            let slab = BodyDesc::static_body(ColliderShape::cuboid(1.0, 0.01, 1.0))
+                .with_rotation(Quat::from_rotation_x(0.25))
+                .at(PVec3::new(0.0, y, 0.0));
+            world.add_body(&slab).unwrap();
+        }
+        world.step(1.0 / 60.0);
+        // The first target has a clear line. Reverse and interior probes
+        // for the second must keep its original index across that gap.
+        let view = publish(&mut WorldViewStore::new(1), 1, 1.0, &[
+            (7, 0, 0, true, Vec3::X * 8.0),
+            (8, 0, 0, true, -Vec3::Y * 4.5),
+        ]);
+        let input = |casts, pitch: f32, player_feet| {
+            let angle = pitch.to_radians();
+            let direction = Vec3::new(0.0, angle.sin(), angle.cos()) * 10.0;
+            CutawayInput {
+                options: options(casts, false).with_direction(direction),
+                sim: Some(&view),
+                world: Some(&world),
+                npcs: None,
+                rendered: Some(RenderedAgents::new(&[0, 1])),
+                player_feet,
+                camera_pos: Vec3::Y * EYE_HEIGHT,
+                time_ms: 0.0,
+            }
+        };
+        for casts in [CutawayCasts::Camera, CutawayCasts::Both, CutawayCasts::Up] {
+            let mut owner = CutawayApp::new(vec![CutawayEntity::Agent(0), CutawayEntity::Agent(1)]);
+            owner.compute(input(casts, -29.0, None));
+            assert_eq!(owner.stats.targets, 2);
+            assert!(owner.points.is_empty(), "ordinary camera: {:?}", owner.points);
+            owner.compute(input(casts, -60.0, None));
+            let frame = owner.result();
+            assert_eq!(owner.points.len(), if casts.uses_camera() { 3 } else { 1 });
+            assert!(owner.points.iter().all(|p| !p.wall));
+            assert!(frame.matches_height(EYE_HEIGHT));
+            assert!(!frame.matches_height(EYE_HEIGHT - 3.0));
+            owner.compute(input(casts, -60.0, Some(Vec3::ZERO)));
+            assert!(owner.points.is_empty(), "looking down in first person");
+            assert_eq!(owner.stats.recasts, 3);
+            assert!(owner.stats.casts <= 3 * 2 * 4);
+        }
+    }
+
+    #[test]
+    fn explicit_stair_target_and_camera_support_invalidate_cached_up_cuts() {
+        // The first case crosses the storey band. In the second the target
+        // stays local but the contact moves into the camera's support band.
+        for (feet_y, surface_y) in [(-1.75, 2.0), (-1.25, 0.4)] {
+            let world = MockWorld::fixed_hit(Vec3::Y * surface_y);
+            let view = publish(&mut WorldViewStore::new(1), 1, 1.0, &[
+                (7, 0, 0, true, Vec3::Y * feet_y),
+            ]);
+            let mut opts = options(CutawayCasts::Up, false);
+            opts.settings.recast_ms = 10_000;
+            let input = |dy| CutawayInput {
+                options: opts,
+                sim: Some(&view),
+                world: Some(&world),
+                npcs: None,
+                rendered: Some(RenderedAgents::new(&[0])),
+                player_feet: None,
+                camera_pos: Vec3::Y * (EYE_HEIGHT + dy),
+                time_ms: 0.0,
+            };
+            let mut owner = CutawayApp::new(vec![CutawayEntity::Agent(0)]);
+            owner.compute(input(0.0));
+            let frame = owner.result();
+            assert_eq!(owner.points.len(), 1);
+            assert!(frame.matches_height(EYE_HEIGHT + 0.02));
+            assert!(!frame.matches_height(EYE_HEIGHT + 0.1));
+            owner.compute(input(0.02));
+            assert_eq!(owner.stats.recasts, 1);
+            owner.compute(input(0.1));
+            assert_eq!(owner.stats.recasts, 2);
+            assert_eq!(owner.stats.targets, 1);
+            assert!(owner.points.is_empty());
+        }
     }
 
     #[test]
