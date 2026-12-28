@@ -1296,6 +1296,45 @@ pub(crate) struct StartupWrites {
 }
 
 impl StartupWrites {
+    /// Both HUD and crowd meshes have passed SkinnedMesh::validate. Crowd
+    /// geometry may append LOD indices to the original triangle list.
+    pub(crate) fn skinned_buffers(
+        &self,
+        device: &dyn Device,
+        label: &str,
+        mesh: &SkinnedMesh,
+        indices: &[u32],
+    ) -> Result<(Buffer, Buffer), RhiError> {
+        let vb = device.create_buffer(&BufferDesc::new(
+            &format!("{label}-vb"),
+            mesh.vertices.len() as u64 * u64::from(SKIN_VERTEX_STRIDE),
+            BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        ))?;
+        // Keep runtime replacements bounded too, without installing a pacer.
+        let chunk = if self.charge.is_some() {
+            self.chunk
+        } else {
+            16 << 20
+        };
+        mesh.write_packed_vertices(
+            chunk,
+            |bytes| {
+                self.charge
+                    .as_ref()
+                    .map_or(Ok(()), |charge| charge(device, bytes))
+            },
+            |offset, bytes| device.write_buffer(&vb, offset, bytes),
+        )?;
+        let bytes = bytemuck::cast_slice(indices);
+        let ib = device.create_buffer(&BufferDesc::new(
+            &format!("{label}-ib"),
+            bytes.len() as u64,
+            BufferUsage::INDEX | BufferUsage::COPY_DST,
+        ))?;
+        self.buffer(device, &ib, bytes)?;
+        Ok((vb, ib))
+    }
+
     pub(crate) fn buffer(&self, device: &dyn Device, dst: &Buffer, bytes: &[u8]) -> Result<(), RhiError> {
         if let Some(charge) = &self.charge {
             for (i, part) in bytes.chunks(self.chunk).enumerate() {
@@ -5532,20 +5571,10 @@ impl Renderer {
         );
 
         // --- vertex / index buffers -----------------------------------------
-        let vb_bytes = mesh.pack_vertices();
-        let vb = self.device.create_buffer(&BufferDesc::new(
-            "skinned-vb",
-            vb_bytes.len() as u64,
-            BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        ))?;
-        self.startup_writes.buffer(&*self.device, &vb, &vb_bytes)?;
-        let ib_bytes: &[u8] = bytemuck::cast_slice(&all_indices);
-        let ib = self.device.create_buffer(&BufferDesc::new(
-            "skinned-ib",
-            ib_bytes.len() as u64,
-            BufferUsage::INDEX | BufferUsage::COPY_DST,
-        ))?;
-        self.startup_writes.buffer(&*self.device, &ib, ib_bytes)?;
+        let (vb, ib) =
+            self.startup_writes
+                .skinned_buffers(&*self.device, "skinned", mesh, &all_indices)?;
+        drop(all_indices);
 
         // --- texture ---------------------------------------------------------
         // Accepts RGBA8 and block-compressed textures (the NPC fallback may be

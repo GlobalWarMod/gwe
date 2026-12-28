@@ -1,6 +1,7 @@
 //! Indexed crowd LOD and view-local draw lists. All passes share the pose upload.
 use crate::{Camera, ShadowCascades, ShadowSettings, SkinnedMesh, SkinnedVertex};
 use glam::{Mat4, Vec3, Vec4};
+use std::borrow::Cow;
 use std::ops::Range;
 
 const LEVELS: usize = 5;
@@ -360,13 +361,15 @@ impl Geometry {
         texture_bytes: u64,
         make_lods: bool,
         max_indices: usize,
-    ) -> (Self, Vec<u32>) {
+    ) -> (Self, Cow<'_, [u32]>) {
         let mut g = Self {
             texture_bytes,
             mask: 1,
             ..Self::default()
         };
-        let mut indices = mesh.indices.clone();
+        // An oversized mesh skips simplification. Borrow the original
+        // indices unless we actually have an extra LOD to append.
+        let mut indices = Cow::Borrowed(mesh.indices.as_slice());
         g.ranges[0] = 0..indices.len() as u32;
         let mut boxes = vec![Box3::empty(); mesh.bone_count as usize];
         let mut bounds = Box3::empty();
@@ -444,7 +447,7 @@ impl Geometry {
                     continue;
                 }
                 let start = indices.len() as u32;
-                indices.extend_from_slice(&scratch);
+                indices.to_mut().extend_from_slice(&scratch);
                 g.ranges[level] = start..indices.len() as u32;
                 prev = scratch.len();
                 error = error.max(e);
@@ -714,6 +717,7 @@ mod tests {
             assert!(far.contains(&(x * 65)));
         }
         let (_, only_base) = Geometry::build(&mesh, 0, true, mesh.indices.len());
+        assert!(matches!(only_base, Cow::Borrowed(_)));
         assert_eq!(only_base, mesh.indices);
     }
     #[test]

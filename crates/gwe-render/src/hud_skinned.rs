@@ -369,23 +369,9 @@ impl HudSkinnedGpu {
         let name = layer.name();
 
         // --- vertex / index buffers -----------------------------------------
-        let vb_bytes = mesh.pack_vertices();
-        let vb = ctx.device.create_buffer(&BufferDesc::new(
-            &format!("hud-{name}-vb"),
-            vb_bytes.len() as u64,
-            BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        ))?;
-        ctx.writes.buffer(ctx.device, &vb, &vb_bytes)?;
-        let mut ib_bytes: Vec<u8> = Vec::with_capacity(mesh.indices.len() * 4);
-        for idx in &mesh.indices {
-            ib_bytes.extend_from_slice(&idx.to_le_bytes());
-        }
-        let ib = ctx.device.create_buffer(&BufferDesc::new(
-            &format!("hud-{name}-ib"),
-            ib_bytes.len() as u64,
-            BufferUsage::INDEX | BufferUsage::COPY_DST,
-        ))?;
-        ctx.writes.buffer(ctx.device, &ib, &ib_bytes)?;
+        let (vb, ib) =
+            ctx.writes
+                .skinned_buffers(ctx.device, &format!("hud-{name}"), mesh, &mesh.indices)?;
 
         // --- albedo texture (same upload path as the skinned mesh) ----------
         ctx.writes.texture(ctx.device, texture)?;
