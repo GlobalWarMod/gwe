@@ -1050,10 +1050,9 @@ impl NpcSystem {
     }
 
     /// Places the actors on an arc in front of the Primary camera when it is
-    /// the first-person player camera (`--play`, see
-    /// stored level ground under its exact `(x, z)` by a vertical downward
-    /// raycast against the world-mesh triangles (coarse vertex fallback when
-    /// the ray misses). Returns `true` when the actors were placed, `false`
+    /// the first-person player camera (`--play`). If the exact ray misses,
+    /// try nearby supported positions before estimating a height from vertices.
+    /// Returns `true` when the actors were placed, `false`
     /// when the camera is not usable yet (the caller retries on the next
     /// frame instead of latching `front_placed`).
     fn place_in_front(&mut self, renderer: &Renderer) -> bool {
@@ -1090,6 +1089,10 @@ impl NpcSystem {
         let half_arc = 0.52f32;
         let eye_floor = cam.position.y - PLAYER_EYE_HEIGHT;
         let n = self.actors.len();
+        let origin = Vec3::new(cam.position.x, eye_floor, cam.position.z);
+        // Keep each actor within its own angular slot when searching.
+        let half_slot = if n > 1 { 0.9 * half_arc / (n - 1) as f32 } else { half_arc };
+        let mut relocated = 0usize;
         let mut ray_hits = 0usize;
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
@@ -1105,17 +1108,15 @@ impl NpcSystem {
                 0.0,
                 fwd_xz.x * sa + fwd_xz.z * ca,
             );
-            let mut pos = Vec3::new(cam.position.x, eye_floor, cam.position.z) + dir * dist;
-            // Stand the actor on the exact floor surface hit by the vertical
-            // ray at its (x, z); the coarse vertex sampler only covers rays
-            // that miss (out-of-level / inside a building), then the eye plane.
-            let ray = ground_raycast_y(&self.ground, pos.x, pos.z, eye_floor);
-            if ray.is_some() {
+            let mut pos = origin + dir * dist;
+            if let Some(y) = ground_raycast_y(&self.ground, pos.x, pos.z, eye_floor) {
+                pos.y = y;
                 ray_hits += 1;
-            }
-            if let Some(y) = ray.or_else(|| {
-                ground_height_near(&self.ground.points, pos.x, pos.z, 1.2, eye_floor)
-            }) {
+            } else if let Some(p) = nearby_front_ground(&self.ground, origin, dir, dist, half_slot) {
+                pos = p;
+                relocated += 1;
+                ray_hits += 1;
+            } else if let Some(y) = ground_height_near(&self.ground.points, pos.x, pos.z, 1.2, eye_floor) {
                 pos.y = y;
             }
             min_y = min_y.min(pos.y);
@@ -1125,7 +1126,7 @@ impl NpcSystem {
             actor.yaw = (cam.position.x - pos.x).atan2(cam.position.z - pos.z);
         }
         log::info!(
-            "npc front placement: {n} actors at dist {dist:.2} m in front of the player, feet y {:.2}..{:.2} (spread {:.2} m), ground ray hits {ray_hits}/{n}, fallback misses {}",
+            "npc front placement: {n} actors at up to {dist:.2} m in front of the player, feet y {:.2}..{:.2} (spread {:.2} m), ground ray hits {ray_hits}/{n}, relocated {relocated}, fallback misses {}",
             min_y,
             max_y,
             max_y - min_y,
@@ -1656,6 +1657,54 @@ fn ground_raycast_y(mesh: &GroundMesh, x: f32, z: f32, y_ref: f32) -> Option<f32
     for &ti in &mesh.large {
         if let Some(&tri) = mesh.tris.get(ti as usize) {
             consider_ground_tri(&mesh.points, tri, x, z, lo, hi, &mut best);
+        }
+    }
+    best
+}
+
+/// A facade can hide empty space even when its vertices are near floor
+/// height. Search only at initial placement, and only on indexed meshes:
+/// additional full-mesh scans would be too expensive on large levels.
+fn nearby_front_ground(
+    mesh: &GroundMesh,
+    origin: Vec3,
+    dir: Vec3,
+    distance: f32,
+    half_slot: f32,
+) -> Option<Vec3> {
+    if mesh.cells.is_empty() {
+        return None;
+    }
+    let target = origin + dir * distance;
+    let mut best = None;
+    let mut best_d2 = f32::INFINITY;
+    // Sample inward from the original arc, leaving the camera unobstructed.
+    // The centre of the first row was already tested by the caller.
+    for row in 0..=10 {
+        let r = distance - (distance - 1.6) * (row as f32 * 0.1);
+        if (distance - r).powi(2) >= best_d2 {
+            break;
+        }
+        for column in [0, 1, -1, 2, -2, 3, -3, 4, -4] {
+            if row == 0 && column == 0 {
+                continue;
+            }
+            let (s, c) = (half_slot * (column as f32 * 0.25)).sin_cos();
+            let offset = dir * (r * c) + Vec3::new(-dir.z, 0.0, dir.x) * (r * s);
+            let p = origin + offset;
+            let d2 = p.distance_squared(target);
+            if d2 >= best_d2 {
+                continue;
+            }
+            let Some(y) = ground_raycast_y(mesh, p.x, p.z, origin.y) else { continue };
+            // Avoid a narrow sill or the very edge of a missing floor.
+            if [(0.2, 0.0), (-0.2, 0.0), (0.0, 0.2), (0.0, -0.2)].iter().all(|&(dx, dz)| {
+                ground_raycast_y(mesh, p.x + dx, p.z + dz, origin.y)
+                    .is_some_and(|h| (h - y).abs() <= 0.18)
+            }) {
+                best = Some(Vec3::new(p.x, y, p.z));
+                best_d2 = d2;
+            }
         }
     }
     best
@@ -2318,6 +2367,36 @@ mod tests {
             [[x0, y, z0], [x0, y, z1], [x1, y, z0]],
             [[x1, y, z0], [x0, y, z1], [x1, y, z1]],
         ]
+    }
+
+    #[test]
+    fn front_placement_moves_inward_to_supported_floor_instead_of_a_sill() {
+        let mut tris = flat_quad(-0.02, 0.02, 7.0, 7.4, 0.0).to_vec();
+        tris.extend(flat_quad(-2.0, 2.0, 1.0, 5.9, -0.5));
+        let gm = ground_mesh(&world_from_tris(&tris));
+        let p = nearby_front_ground(&gm, Vec3::ZERO, Vec3::Z, 8.0, 0.52).unwrap();
+        assert_eq!(p.x, 0.0);
+        assert!(p.z > 5.0 && p.z < 5.7);
+        assert!((p.y + 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn front_placement_respects_neighbours_and_never_uses_a_roof() {
+        let mut tris = flat_quad(-5.0, 5.0, 1.0, 10.0, 4.0).to_vec();
+        tris.extend(flat_quad(2.0, 4.0, 6.0, 9.0, 0.0));
+        let gm = ground_mesh(&world_from_tris(&tris));
+        let find = |angle| nearby_front_ground(&gm, Vec3::ZERO, Vec3::Z, 8.0, angle);
+        assert!(find(0.1).is_none());
+        let p = find(0.52).unwrap();
+        assert!(p.x >= 2.2 && p.x <= 3.8 && p.y.abs() < 1e-5);
+        assert_eq!(find(0.52), Some(p));
+    }
+
+    #[test]
+    fn front_placement_avoids_extra_linear_scans_without_a_grid() {
+        let mut gm = ground_mesh(&world_from_tris(&flat_quad(-2.0, 2.0, 1.0, 5.9, 0.0)));
+        gm.cells.clear();
+        assert!(nearby_front_ground(&gm, Vec3::ZERO, Vec3::Z, 8.0, 0.52).is_none());
     }
 
     #[test]

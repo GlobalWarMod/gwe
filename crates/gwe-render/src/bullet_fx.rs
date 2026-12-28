@@ -16,8 +16,8 @@
 //! Vertex layout (11 floats / 44 B, matches `bullet_fx.wgsl`): `pos.xyz`
 //! (world), `uv.xy` (ribbon: `x` across `-1..1`, `y` `0` tail .. `1` head;
 //! billboards both `-1..1`), `color.rgba` (`rgb` tint, `a` faded intensity),
-//! `misc.xy` (`x` kind `0` tracer / `1` flash / `2` impact, `y` variant
-//! `0` dust / `1` sparks).
+//! `misc.xy` (`x` kind `0` tracer / `1` flash / `2` impact, `y` ribbon/head
+//! flag, signed flash shape or dust/sparks flag respectively).
 
 /// Floats per bullet FX vertex (`pos.xyz`, `uv`, `color.rgba`, `misc.xy`).
 pub const BULLET_FX_VERTEX_FLOATS: usize = 11;
@@ -125,7 +125,7 @@ impl Default for Tracer {
     }
 }
 
-/// One muzzle flash billboard (brief additive star at the barrel).
+/// One muzzle flash billboard (brief additive flare at the barrel).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MuzzleFlash {
     /// World position of the muzzle.
@@ -141,7 +141,7 @@ pub struct MuzzleFlash {
     pub color: [f32; 3],
     /// Seconds since spawn.
     pub age: f32,
-    /// Deterministic jitter seed assigned by the pool at spawn.
+    /// Shot seed, or zero to use the pool's deterministic flash sequence.
     pub seed: u32,
 }
 
@@ -435,14 +435,16 @@ pub fn tracer_end(start: [f32; 3], end: [f32; 3], max_range: f32) -> [f32; 3] {
 // Pools + deterministic update
 // ---------------------------------------------------------------------------
 
-/// CPU pools, settings and deterministic seed counter of the bullet FX layer.
+/// CPU pools, settings and independent deterministic seed streams.
 #[derive(Clone, Debug)]
 pub struct BulletFx {
     settings: BulletFxSettings,
     tracers: Vec<Tracer>,
     flashes: Vec<MuzzleFlash>,
     impacts: Vec<ImpactFx>,
-    next_seed: u64,
+    tracer_sequence: u64,
+    flash_sequence: u64,
+    impact_sequence: u64,
 }
 
 impl Default for BulletFx {
@@ -458,7 +460,9 @@ impl BulletFx {
             tracers: Vec::with_capacity(TRACER_MAX),
             flashes: Vec::with_capacity(FLASH_MAX),
             impacts: Vec::with_capacity(IMPACT_MAX),
-            next_seed: 0,
+            tracer_sequence: 0,
+            flash_sequence: 0,
+            impact_sequence: 0,
         }
     }
 
@@ -480,9 +484,10 @@ impl BulletFx {
         trim_oldest(&mut self.impacts, mi);
     }
 
-    fn next_seed(&mut self) -> u32 {
-        self.next_seed = self.next_seed.wrapping_add(1);
-        ((splitmix64(self.next_seed ^ 0xA5A5_5A5A) >> 16) as u32) | 1
+    // Disabling tracers cannot change the flare or sparks of the same shot.
+    fn next_seed(sequence: &mut u64, salt: u64) -> u32 {
+        *sequence = sequence.wrapping_add(1);
+        ((splitmix64(*sequence ^ salt) >> 16) as u32) | 1
     }
 
     /// Spawns one tracer. Rejects (`false`): non-finite `start` / `end`, life
@@ -522,7 +527,7 @@ impl BulletFx {
             s.tracer_width_scale,
         );
         let clamp_len = |v: f32| if v.is_finite() && v > 0.0 { v.min(len) } else { 0.0 };
-        let seed = self.next_seed();
+        let seed = Self::next_seed(&mut self.tracer_sequence, 0xA5A5_5A5A);
         let item = Tracer {
             start: tracer.start,
             end: tracer.end,
@@ -567,7 +572,11 @@ impl BulletFx {
         } else {
             [0.0, 0.0, 0.0]
         };
-        let seed = self.next_seed();
+        let seed = if flash.seed != 0 {
+            flash.seed
+        } else {
+            Self::next_seed(&mut self.flash_sequence, 0xBB67_AE85)
+        };
         let item = MuzzleFlash {
             pos: flash.pos,
             direction,
@@ -604,7 +613,7 @@ impl BulletFx {
             IMPACT_SIZE_MAX,
             s.impact_size_scale,
         );
-        let seed = self.next_seed();
+        let seed = Self::next_seed(&mut self.impact_sequence, 0x3C6E_F372);
         let item = ImpactFx {
             pos: impact.pos,
             normal: normalize_or(impact.normal, [0.0, 1.0, 0.0]),
@@ -639,12 +648,14 @@ impl BulletFx {
         self.impacts.retain(|i| i.age < i.life);
     }
 
-    /// Drops every live item and resets the deterministic seed counter.
+    /// Drops every live item and resets the deterministic seed streams.
     pub fn clear(&mut self) {
         self.tracers.clear();
         self.flashes.clear();
         self.impacts.clear();
-        self.next_seed = 0;
+        self.tracer_sequence = 0;
+        self.flash_sequence = 0;
+        self.impact_sequence = 0;
     }
 
     /// `(tracers, flashes, impacts)` live item counts.
@@ -871,14 +882,23 @@ pub(crate) fn build_batches(
         }
         let dir = normalize_or(f.direction, [0.0, 0.0, 0.0]);
         let center = add(f.pos, scale3(dir, f.size * 0.25));
-        let axes = billboard_axes(center, cam_pos, seed_roll(f.seed));
+        // Low bits roll the flare, high bits vary its outline and energy.
+        // Squeeze across the projected barrel. The unnormalized cross
+        // product goes smoothly to zero when looking down the bore.
+        let (right, up) = billboard_axes(center, cam_pos, seed_roll(f.seed));
+        let across = cross(dir, cross(right, up));
+        let squeeze = |v: [f32; 3]| {
+            let dot = v[0] * across[0] + v[1] * across[1] + v[2] * across[2];
+            sub(v, scale3(across, 0.38 * dot))
+        };
+        let shape = (f.seed >> 16) as f32 * (2.0 / 65535.0) - 1.0;
         push_billboard(
             out,
             center,
-            axes,
+            (squeeze(right), squeeze(up)),
             f.size * 0.5,
             [f.color[0], f.color[1], f.color[2], alpha],
-            [KIND_FLASH, 0.0],
+            [KIND_FLASH, shape],
         );
         quads += 1;
     }
@@ -1319,6 +1339,59 @@ mod tests {
         assert!(edge.push_tracer(t));
         assert_eq!(edge.build_vertices(&mut out, [f32::NAN, 0.0, 0.0]), 0);
         assert!(out.is_empty(), "non-finite camera builds nothing");
+    }
+
+    #[test]
+    fn flash_seeds_and_sparks_are_independent_of_tracer_delivery() {
+        let mut all = BulletFx::new();
+        let mut limited = BulletFx::new();
+        limited.set_settings(BulletFxSettings { max_tracers: 0, ..BulletFxSettings::default() });
+        for seed in [0, 0x7d12_83ab, 0] {
+            assert!(all.push_tracer(sample_tracer()));
+            assert!(!limited.push_tracer(sample_tracer()));
+            for pool in [&mut all, &mut limited] {
+                assert!(pool.push_muzzle_flash(MuzzleFlash { seed, ..MuzzleFlash::default() }));
+                assert!(pool.push_impact(ImpactFx { kind: ImpactKind::Sparks, ..ImpactFx::default() }));
+            }
+        }
+        assert_eq!(all.flashes(), limited.flashes());
+        assert_eq!(all.impacts(), limited.impacts());
+        let flashes = all.flashes();
+        assert_eq!(flashes[1].seed, 0x7d12_83ab, "preserve the simulation shot seed");
+        assert_ne!(flashes[0].seed, flashes[2].seed, "unseeded shots must vary");
+        limited.clear();
+        assert!(limited.push_muzzle_flash(MuzzleFlash::default()));
+        assert_eq!(limited.flashes()[0], flashes[0], "clear restarts the flash sequence");
+    }
+
+    #[test]
+    fn flash_shape_stays_attached_across_views_and_age() {
+        let mut pool = BulletFx::new();
+        // Zero roll, barrel along Z. Only the across-barrel dimension
+        // shrinks in a side view. End-on, the billboard stays square.
+        let flash = MuzzleFlash { seed: 0xc000_0000, ..MuzzleFlash::default() };
+        assert!(pool.push_muzzle_flash(flash));
+        let mut out = Vec::new();
+        let eye = [0.0, 0.0, 2.0];
+        assert_eq!(pool.build_vertices(&mut out, eye), 1);
+        let initial = out.clone();
+        let width = |v: &[f32]| {
+            let p = &v[BULLET_FX_VERTEX_FLOATS..];
+            length(sub([p[0], p[1], p[2]], [v[0], v[1], v[2]]))
+        };
+        assert!((width(&out) - flash.size).abs() < 1e-5);
+        assert_eq!(pool.build_vertices(&mut out, [2.0, 0.0, flash.size * 0.25]), 1);
+        assert!(width(&out) < 0.8 * flash.size);
+        assert_eq!(out[10], initial[10]);
+        pool.advance(flash.life * 0.5);
+        assert_eq!(pool.build_vertices(&mut out, eye), 1);
+        for (index, (&a, &b)) in initial.iter().zip(&out).enumerate() {
+            if index % BULLET_FX_VERTEX_FLOATS == 8 {
+                assert!(a > b && b > 0.0);
+            } else {
+                assert_eq!(a, b, "only the pulse envelope can change over time");
+            }
+        }
     }
 
     #[test]

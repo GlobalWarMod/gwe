@@ -577,6 +577,48 @@ struct QuadGpu {
     bind_group: BindGroup,
 }
 
+/// Standalone scope textures have the same square resolution but different
+/// anamorphic apertures. Measure the transparent window once, independently
+/// of the dark cross and opaque marks inside it. Sample at most 256² texels.
+fn optic_scale(mask: &WorldTexture) -> Option<[f32; 4]> {
+    let (w, h) = (mask.width as usize, mask.height as usize);
+    if mask.format != crate::world::WorldTextureFormat::Rgba8 || w < 16 || h < 16 {
+        return None;
+    }
+    let pixels = mask.data.get(..w.checked_mul(h)?.checked_mul(4)?)?;
+    let (sx, sy) = (w.div_ceil(256), h.div_ceil(256));
+    let (mut xmin, mut xmax, mut ymin, mut ymax) = (w, 0usize, h, 0usize);
+    let mut count = 0;
+    for y in (sy / 2..h).step_by(sy) {
+        for x in (sx / 2..w).step_by(sx) {
+            if pixels[(y * w + x) * 4 + 3] < 128 {
+                xmin = xmin.min(x);
+                xmax = xmax.max(x);
+                ymin = ymin.min(y);
+                ymax = ymax.max(y);
+                count += 1;
+            }
+        }
+    }
+    if count < 16 || xmin == 0 || ymin == 0 || xmax + sx >= w || ymax + sy >= h {
+        return None;
+    }
+    let dx = (xmax + sx - xmin) as f32 / w as f32;
+    let dy = (ymax + sy - ymin) as f32 / h as f32;
+    // A standalone lens must surround the sight axis, not occupy an atlas corner.
+    if dx.min(dy) < 0.1 || xmin > w / 2 || xmax < w / 2 || ymin > h / 2 || ymax < h / 2 {
+        return None;
+    }
+    const DIAMETER: f32 = 0.82;
+    Some([dx / DIAMETER, dy / DIAMETER, 0.0, 0.0])
+}
+
+struct OpticGpu {
+    pipeline: Pipeline,
+    quad: QuadGpu,
+    texture_bytes: u64,
+}
+
 struct ObjectGpu {
     uniform: Buffer,
     bind_group: BindGroup,
@@ -1014,6 +1056,12 @@ struct GbPipelines {
     skin: Pipeline,
     /// Batched skinned instances (one draw call) -> G0/G1/G2.
     skin_batch: Pipeline,
+    light_layout: BindGroupLayout,
+    ordinary: LightingPipelines,
+    gtao: Option<LightingPipelines>,
+}
+
+struct LightingPipelines {
     /// Full-screen lighting pass (G-buffer + depth + CSM -> HDR colour).
     lighting: Pipeline,
     /// Optional for older loose shaders that only export fs_main.
@@ -1166,6 +1214,7 @@ impl Default for RendererConfig {
 pub struct Renderer {
     contact_shadows: bool,
     contact_ao: bool,
+    gtao: bool,
     local_bounce: bool,
     device: Arc<dyn Device>,
     views: Vec<RenderView>,
@@ -1267,6 +1316,10 @@ pub struct Renderer {
     test_scene_scene_draws: AtomicU32,
     test_scene_shadow_draws: AtomicU32,
     insert_quads: Vec<QuadGpu>,
+    // Optional fixed scope. The weapon and hands stay animated for muzzle
+    // queries but never occlude the reticle in the magnified Primary view.
+    optic: Option<OpticGpu>,
+    optic_visible: bool,
     present_quad: Option<QuadGpu>,
     /// HDR pipeline: scene targets are `Rgba16Float` and tone mapping happens
     /// in the Primary Composite pass into `ldr_target`. `false` keeps the
@@ -1435,7 +1488,7 @@ pub struct Renderer {
     /// Default = empty pools: nothing built, no draw call, frame unchanged.
     bullet_fx: BulletFx,
     /// Additive bullet FX pipeline (`bullet_fx.wgsl`): tracer ribbons,
-    /// muzzle flash stars, impact sparks (depth-tested, no depth write).
+    /// muzzle flares, impact sparks (depth-tested, no depth write).
     bullet_fx_pipeline: Pipeline,
     /// Straight alpha for impact dust, sharing the bullet vertex layout.
     bullet_dust_pipeline: Pipeline,
@@ -1749,6 +1802,23 @@ impl Renderer {
     /// Enable short-range occlusion only for primary deferred lighting.
     pub fn set_contact_ao(&mut self, enabled: bool) {
         self.contact_ao = enabled;
+    }
+
+    /// Prefer horizon AO over contact AO. Keep both settings independent so
+    /// switching this off restores the previous quality without a rebuild.
+    pub fn set_gtao(&mut self, enabled: bool) {
+        self.gtao = enabled;
+        if let Some(pipes) = &self.gbuffer_pipelines {
+            if enabled && pipes.gtao.is_none() {
+                match self.build_lighting(&pipes.light_layout, true) {
+                    Ok(variants) => self.gbuffer_pipelines.as_mut().unwrap().gtao = Some(variants),
+                    Err(e) => {
+                        self.gtao = false;
+                        log::warn!("GTAO setup failed, keeping ordinary lighting: {e}");
+                    }
+                }
+            }
+        }
     }
 
     /// Gather a short-range diffuse bounce from visible world surfaces onto
@@ -2412,30 +2482,10 @@ impl Renderer {
         })?;
 
         // --- quad pipelines (per target color format) -----------------------
-        let make_quad_pipeline = |format: Format, label: &str| -> Result<Pipeline, RhiError> {
-            device.create_pipeline(&PipelineDesc {
-                label: label.to_string(),
-                layout: vec![quad_layout.clone()],
-                vertex: VertexState {
-                    shader: quad_shader.clone(),
-                    entry_point: "vs_main".to_string(),
-                    buffers: Vec::new(),
-                },
-                fragment: Some(FragmentState {
-                    shader: quad_shader.clone(),
-                    entry_point: "fs_main".to_string(),
-                    targets: vec![ColorTargetState {
-                        format,
-                        blend: BlendMode::Replace,
-                    }],
-                }),
-                primitive: PrimitiveDesc {
-                    topology: rhi::PrimitiveTopology::TriangleList,
-                    cull: CullMode::None,
-                    front_face: rhi::FrontFace::Ccw,
-                },
-                depth: None,
-            })
+        let make_quad_pipeline = |format: Format, label: &str| {
+            Self::make_quad_pipeline(
+                device.as_ref(), &quad_layout, &quad_shader, format, label, "fs_main", BlendMode::Replace,
+            )
         };
         let mut quad_pipelines: HashMap<Format, Pipeline> = HashMap::new();
         quad_pipelines.insert(
@@ -4244,6 +4294,8 @@ impl Renderer {
             test_scene_scene_draws: AtomicU32::new(0),
             test_scene_shadow_draws: AtomicU32::new(0),
             insert_quads,
+            optic: None,
+            optic_visible: false,
             present_quad,
             hdr,
             ldr_target,
@@ -4267,6 +4319,7 @@ impl Renderer {
             sky_gpu,
             sky: SkySettings::default(),
             contact_ao: false,
+            gtao: false,
             contact_shadows: false,
             local_bounce: false,
             deferred: false,
@@ -5676,7 +5729,12 @@ impl Renderer {
             sampler: &self.world_sampler,
             env_buffer: &self.env_buffer,
         };
-        self.hud_skinned.set_mesh(layer, mesh, texture, &ctx)
+        let stats = self.hud_skinned.set_mesh(layer, mesh, texture, &ctx)?;
+        if matches!(layer, HudLayer::Weapon) {
+            self.optic_visible = false;
+            self.optic = None;
+        }
+        Ok(stats)
     }
 
     /// Uploads the single instance (world transform, albedo tint and bone
@@ -5712,6 +5770,10 @@ impl Renderer {
     /// frame identical to a frame without the feature).
     pub fn clear_hud_skinned(&mut self, layer: HudLayer) {
         self.hud_skinned.clear(layer);
+        if matches!(layer, HudLayer::Weapon) {
+            self.optic_visible = false;
+            self.optic = None;
+        }
     }
 
     /// Summary of a HUD layer (`None` while the slot is empty).
@@ -7755,7 +7817,7 @@ impl Renderer {
     }
 
     /// Builds and uploads this frame's bullet visual FX for every view:
-    /// camera-facing tracer ribbons, muzzle flash stars and impact billboards
+    /// camera-facing tracer ribbons, muzzle flares and impact billboards
     /// from the live CPU pools (`bullet_fx`), one shared vertex buffer +
     /// `BulletFxUniform` per view rendered this frame. Empty pools / disabled settings clear the
     /// per-view quad counts and upload nothing (`0` draw calls, frame
@@ -7857,6 +7919,74 @@ impl Renderer {
         self.laser_dot_gpu.staging_bytes = bytes;
         self.laser_dot_gpu.quads = quads;
     }
+
+    // Keep horizon searches out of the default shader module. Compile the
+    // extra pair only on first use, including the combined bounce variant.
+    fn build_lighting(
+        &self,
+        light_layout: &BindGroupLayout,
+        gtao: bool,
+    ) -> Result<LightingPipelines, RhiError> {
+        let device = &self.device;
+        let mut vars = VARS_SHADOW_1.to_vec();
+        if gtao {
+            vars.push(("gtao", "1"));
+        }
+        let lighting_shader = device.create_shader(&ShaderDesc {
+            label: "lighting.wgsl".to_string(),
+            source: shader_source(device.as_ref(), "lighting.wgsl", self.hdr, &vars)?,
+        })?;
+        let scene_color_format = if self.hdr {
+            Format::Rgba16Float
+        } else {
+            OFFSCREEN_COLOR_FORMAT
+        };
+        let build_light = |shader: &Shader, label: &str, fragment: &str| device.create_pipeline(&PipelineDesc {
+            label: label.to_string(),
+            layout: vec![light_layout.clone(), self.shadow_sample_layout.clone()],
+            vertex: VertexState {
+                shader: shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: Vec::new(),
+            },
+            fragment: Some(FragmentState {
+                shader: shader.clone(),
+                entry_point: fragment.to_string(),
+                targets: vec![ColorTargetState {
+                    format: scene_color_format,
+                    blend: BlendMode::Replace,
+                }],
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: None,
+        });
+        let lighting = build_light(&lighting_shader, "lighting-pipeline", "fs_main")?;
+        // Drivers can retain register pressure from a second entry point
+        // in the same module. Compile the gather only in the opt-in variant.
+        vars.push(("local_bounce", "1"));
+        let source = shader_source(device.as_ref(), "lighting.wgsl", self.hdr, &vars)?;
+        let has_bounce = match &source {
+            rhi::ShaderSource::Wgsl(src) => src.contains("fn fs_bounce("),
+            rhi::ShaderSource::SpirV { entry_points, .. } => entry_points.iter().any(|ep| {
+                ep.stage == rhi::ShaderStage::Fragment && ep.name == "fs_bounce"
+            }),
+        };
+        let lighting_bounce = if has_bounce {
+            let shader = device.create_shader(&ShaderDesc {
+                label: "lighting-bounce.wgsl".to_string(),
+                source,
+            })?;
+            Some(build_light(&shader, "lighting-bounce", "fs_bounce")?)
+        } else {
+            None
+        };
+        Ok(LightingPipelines { lighting, lighting_bounce })
+    }
+
     /// Enables or disables the deferred-lite pipeline (`--deferred`).
     ///
     /// `false` (the default) keeps the forward Scene pass untouched. `true`
@@ -7902,10 +8032,6 @@ impl Renderer {
             label: "skinned_batch_gbuffer.wgsl".to_string(),
             source: shader_source(device.as_ref(), "skinned_batch_gbuffer.wgsl", false, VARS_NONE)?,
         })?;
-        let lighting_shader = device.create_shader(&ShaderDesc {
-            label: "lighting.wgsl".to_string(),
-            source: shader_source(device.as_ref(), "lighting.wgsl", self.hdr, VARS_SHADOW_1)?,
-        })?;
         // --- lighting group 0 layout ----------------------------------------
         let light_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "gbuffer-lighting-layout".to_string(),
@@ -7943,11 +8069,6 @@ impl Renderer {
             ],
         })?;
         // --- GBuffer MRT targets + lighting pass pipeline --------------------
-        let scene_color_format = if self.hdr {
-            Format::Rgba16Float
-        } else {
-            OFFSCREEN_COLOR_FORMAT
-        };
         let gb_targets = || {
             vec![
                 ColorTargetState {
@@ -8141,50 +8262,7 @@ impl Renderer {
                 depth_compare: CompareFunction::Less,
             }),
         })?;
-        let build_light = |shader: &Shader, label: &str, fragment: &str| device.create_pipeline(&PipelineDesc {
-            label: label.to_string(),
-            layout: vec![light_layout.clone(), self.shadow_sample_layout.clone()],
-            vertex: VertexState {
-                shader: shader.clone(),
-                entry_point: "vs_main".to_string(),
-                buffers: Vec::new(),
-            },
-            fragment: Some(FragmentState {
-                shader: shader.clone(),
-                entry_point: fragment.to_string(),
-                targets: vec![ColorTargetState {
-                    format: scene_color_format,
-                    blend: BlendMode::Replace,
-                }],
-            }),
-            primitive: PrimitiveDesc {
-                topology: rhi::PrimitiveTopology::TriangleList,
-                cull: CullMode::None,
-                front_face: rhi::FrontFace::Ccw,
-            },
-            depth: None,
-        });
-        let lighting = build_light(&lighting_shader, "lighting-pipeline", "fs_main")?;
-        // Drivers can retain register pressure from a second entry point
-        // in the same module. Compile the gather only in the opt-in variant.
-        let mut vars = VARS_SHADOW_1.to_vec();
-        vars.push(("local_bounce", "1"));
-        let source = shader_source(device.as_ref(), "lighting.wgsl", self.hdr, &vars)?;
-        let has_bounce = match &source {
-            rhi::ShaderSource::Wgsl(src) => src.contains("fn fs_bounce("),
-            rhi::ShaderSource::SpirV { entry_points, .. } => entry_points.iter().any(|ep| {
-                ep.stage == rhi::ShaderStage::Fragment && ep.name == "fs_bounce"
-            }),
-        };
-        let lighting_bounce = if has_bounce {
-            let shader = device.create_shader(&ShaderDesc {
-                label: "lighting-bounce.wgsl".to_string(),
-                source,
-            })?;
-            Some(build_light(&shader, "lighting-bounce", "fs_bounce")?)
-        } else {
-            None
-        };
+        let ordinary = self.build_lighting(&light_layout, false)?;
         // --- per-view G-buffer targets + lighting group 0 --------------------
         // Plan 94 D2: the G-buffer targets are validated against the real
         // device limits (size, checked products, copy budget) before any of
@@ -8305,9 +8383,11 @@ impl Renderer {
             scene: scene_pipeline,
             skin: skin_pipeline,
             skin_batch: skin_batch_pipeline,
-            lighting,
-            lighting_bounce,
+            ordinary,
+            light_layout,
+            gtao: None,
         });
+        self.set_gtao(self.gtao);
         self.gbuffer = gbuffer;
         // `high` water: the generation (deferred flag / G-buffer depth source)
         // changed; the frame-boundary step rebuilds the complete set.
@@ -8756,6 +8836,70 @@ impl Renderer {
     /// Drops the UI frame and all uploaded UI textures.
     pub fn clear_ui(&mut self) {
         self.ui = UiGpu::new();
+    }
+
+    fn make_quad_pipeline(
+        device: &dyn Device,
+        layout: &BindGroupLayout,
+        shader: &Shader,
+        format: Format,
+        label: &str,
+        fragment: &str,
+        blend: BlendMode,
+    ) -> Result<Pipeline, RhiError> {
+        device.create_pipeline(&PipelineDesc {
+            label: label.to_string(),
+            layout: vec![layout.clone()],
+            vertex: VertexState {
+                shader: shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: Vec::new(),
+            },
+            fragment: Some(FragmentState {
+                shader: shader.clone(),
+                entry_point: fragment.to_string(),
+                targets: vec![ColorTargetState {
+                    format,
+                    blend,
+                }],
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: None,
+        })
+    }
+
+    /// Install a fixed scope mask for the current weapon. No render target
+    /// or extra camera is required. Only the Primary composite uses it.
+    pub fn set_optic_mask(&mut self, mask: &WorldTexture) -> Result<(), RhiError> {
+        self.optic_visible = false;
+        self.optic = None;
+        let device = self.device.as_ref();
+        let scale = optic_scale(mask)
+            .ok_or_else(|| RhiError::Backend("invalid standalone scope aperture".into()))?;
+        let texture = upload_world_texture(device, "optic-mask", mask)?;
+        let shader = device.create_shader(&ShaderDesc {
+            label: "quad-optic".into(),
+            source: shader_source(device, "quad.wgsl", false, &[("optic", "1")])?,
+        })?;
+        let pipeline = Self::make_quad_pipeline(
+            device, &self.quad_layout, &shader, OFFSCREEN_COLOR_FORMAT, "optic-mask",
+            "fs_optic", BlendMode::AlphaBlend,
+        )?;
+        let quad = Self::make_quad(
+            device, &self.quad_layout, &self.sampler, &texture, scale,
+        )?.ok_or_else(|| RhiError::Backend("missing optic quad".into()))?;
+        self.optic = Some(OpticGpu { pipeline, quad, texture_bytes: mask.data.len() as u64 });
+        Ok(())
+    }
+
+    /// Returns whether an uploaded optic can cover the current view.
+    pub fn show_optic(&mut self, visible: bool) -> bool {
+        self.optic_visible = visible && self.optic.is_some();
+        self.optic_visible
     }
 
     fn make_quad(
@@ -9296,6 +9440,9 @@ impl Renderer {
     pub fn tracked_memory_mb(&self) -> (f32, f32) {
         const MB: f64 = 1024.0 * 1024.0;
         let mut textures = self.water_high_bytes() as f64;
+        if let Some(optic) = &self.optic {
+            textures += optic.texture_bytes as f64;
+        }
         let mut geometry = 0u64;
         for g in self.resident_geometry() {
             geometry += g.geometry_bytes;
@@ -9465,7 +9612,7 @@ impl Renderer {
                 }
                 data[160..164].copy_from_slice(&(w as f32).to_le_bytes());
                 data[164..168].copy_from_slice(&(h as f32).to_le_bytes());
-                if view_index == PRIMARY_VIEW_INDEX && self.contact_ao {
+                if view_index == PRIMARY_VIEW_INDEX && (self.contact_ao || self.gtao) {
                     data[168..172].copy_from_slice(&1.0_f32.to_le_bytes());
                 }
                 if view_index == PRIMARY_VIEW_INDEX && self.contact_shadows {
@@ -9902,7 +10049,7 @@ impl Renderer {
         // HUD-skinned layers (weapon / body): drawn in the Primary view only,
         // so only its scene uniform is refreshed — and only for slots that
         // have an uploaded instance (an empty layer writes nothing).
-        if view_index == 0 && self.hud_skinned.scene_draw_calls() > 0 {
+        if view_index == 0 && !self.optic_visible && self.hud_skinned.scene_draw_calls() > 0 {
             self.hud_skinned
                 .write_primary_scene_uniform(&*self.device, &view_proj, cam_pos);
         }
@@ -9992,7 +10139,11 @@ impl Renderer {
         if view_index == 0 {
             n = n.saturating_add(self.insert_quads.len() as u32);
             // HUD-skinned layers: one draw call per layer with an instance.
-            n = n.saturating_add(self.hud_skinned.scene_draw_calls());
+            n = n.saturating_add(if self.optic_visible {
+                1 // The fixed reticle replaces the HUD geometry.
+            } else {
+                self.hud_skinned.scene_draw_calls()
+            });
             if self.hdr {
                 // One tone mapping quad per insert quad of the HDR Primary
                 // scene (full screen + secondary view insets).
@@ -10616,7 +10767,7 @@ impl Renderer {
         // only, after the regular skinned objects and before the transparent
         // world materials, through the same `skin_pipeline` / `skinned.wgsl`
         // (group 0 = layer albedo + env, group 1 = instance, group 2 = CSM).
-        if view_index == 0 {
+        if view_index == 0 && !self.optic_visible {
             self.hud_skinned
                 .record_scene(pe, &self.skin_pipeline, shadow_bg);
         }
@@ -10715,7 +10866,7 @@ impl Renderer {
         // The G-buffer pipeline has no CSM group (group 2); the deferred
         // lighting pass shades the written G-buffer with the world's
         // environment, weather and shadows like any other opaque object.
-        if view_index == 0 {
+        if view_index == 0 && !self.optic_visible {
             self.hud_skinned.record_scene(pe, &pipes.skin, None);
         }
     }
@@ -10792,6 +10943,11 @@ impl Renderer {
         };
         let Some(gb) = self.gbuffer.get(view_index) else {
             return;
+        };
+        let pipes = if view_index == PRIMARY_VIEW_INDEX && self.gtao {
+            pipes.gtao.as_ref().unwrap_or(&pipes.ordinary)
+        } else {
+            &pipes.ordinary
         };
         let pipeline = if self.local_bounce_active(view_index) {
             pipes.lighting_bounce.as_ref().unwrap_or(&pipes.lighting)
@@ -11263,6 +11419,17 @@ impl Renderer {
     /// insets) through the shared tone mapping pipeline; legacy mode copies
     /// the secondary view textures as plain quads over the Primary scene.
     fn record_insert_quads(&self, pe: &mut dyn RenderPassEncoder, format: Format) {
+        self.record_scene_quads(pe, format);
+        if self.optic_visible {
+            if let Some(optic) = &self.optic {
+                pe.set_pipeline(&optic.pipeline);
+                pe.set_bind_group(0, &optic.quad.bind_group, &[]);
+                pe.draw(0..6, 0..1);
+            }
+        }
+    }
+
+    fn record_scene_quads(&self, pe: &mut dyn RenderPassEncoder, format: Format) {
         if self.hdr {
             let Some(pipeline) = self.tonemap_pipeline.as_ref() else {
                 log::warn!("composite: HDR tone mapping pipeline missing");
@@ -11462,6 +11629,125 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn gtao_shades_only_the_inside_corner_and_restores_the_selected_ao() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        r.views_mut()[0].camera.position = Vec3::new(0.0, 1.0, 2.0);
+        r.set_environment(Environment { sun_intensity: 0.0, ..Environment::default() });
+
+        // A 90 degree recess, with open sky above and below the panels.
+        let (mut mesh, mut textures, mut batches) = test_world();
+        for (i, v) in mesh.vertices.chunks_exact_mut(10).enumerate() {
+            let side = if i < 4 { -1.0 } else { 1.0 };
+            v[0] = (v[0] - side) * 0.6;
+            v[1] = 0.5 + v[1] * 0.5;
+            v[2] = v[0].abs();
+            v[5] = -side;
+        }
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let forward = render_bytes(&mut r, &device, 2);
+        r.set_gtao(true);
+        assert!(render_bytes(&mut r, &device, 2) == forward);
+        r.set_gtao(false);
+        r.set_deferred(true).unwrap();
+        let bytes = r.gbuffer_bytes();
+        let baseline = render_bytes(&mut r, &device, 2);
+        assert!(r.gbuffer_pipelines.as_ref().unwrap().gtao.is_none());
+        r.set_gtao(true);
+        let shaded = render_bytes(&mut r, &device, 2);
+        assert_eq!(r.gbuffer_bytes(), bytes);
+        let mut changed = [0; 2];
+        for (i, (a, b)) in baseline.chunks_exact(4).zip(shaded.chunks_exact(4)).enumerate() {
+            if a != b {
+                let (x, y) = (i % 128, i / 128);
+                assert!((48..80).contains(&x) && (12..60).contains(&y), "halo at {x},{y}");
+                assert!(b.iter().zip(a).all(|(after, before)| after <= before));
+                changed[(x >= 64) as usize] += 1;
+            }
+        }
+        assert!(changed.iter().all(|&count| count > 0), "unshaded corner: {changed:?}");
+        r.set_contact_ao(true);
+        assert!(render_bytes(&mut r, &device, 2) == shaded);
+        r.set_gtao(false);
+        let spiral = render_bytes(&mut r, &device, 2);
+        assert!(spiral != shaded && spiral != baseline);
+        r.set_contact_ao(false);
+        assert!(render_bytes(&mut r, &device, 2) == baseline);
+
+        // G2 still contains a lightmap and the sun is on. With no ambient
+        // energy, neither contribution may be attenuated by horizon AO.
+        textures.push(solid_texture([96, 96, 96, 255]));
+        for batch in &mut batches {
+            batch.lightmap = 2;
+            batch.hemi = 2;
+        }
+        r.set_environment(Environment { ambient: [0.0; 3], ..Environment::default() });
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let baked = render_bytes(&mut r, &device, 2);
+        r.set_gtao(true);
+        assert!(render_bytes(&mut r, &device, 2) == baked);
+    }
+
+    #[test]
+    fn gtao_skips_depth_discontinuities_and_secondary_views() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let mut camera = r.views()[0].camera;
+        camera.position = Vec3::new(0.0, 1.0, 2.0);
+        for view in r.views_mut() {
+            view.camera = camera;
+        }
+        let (mut mesh, textures, batches) = test_world();
+        for (i, v) in mesh.vertices.chunks_exact_mut(10).enumerate() {
+            v[0] += if i < 4 { 1.0 } else { -1.0 };
+        }
+        r.set_gtao(true);
+        r.set_deferred(true).unwrap();
+        assert!(r.gbuffer_pipelines.as_ref().unwrap().gtao.is_some());
+        let capture = |r: &mut Renderer, enabled| {
+            r.set_gtao(enabled);
+            // At 128x72 the scope and rear insets together cover the entire
+            // central seam. Inspect the primary scene before composition.
+            let primary = render_scene_bytes(r, &device, 2);
+            let read = |vi: usize| device.read_texture(r.view_targets[vi].texture.texture()).unwrap().data;
+            (primary, read(1), read(2))
+        };
+        for step in [0.1, 0.8] {
+            for v in mesh.vertices.chunks_exact_mut(10).skip(4) {
+                v[2] = step;
+            }
+            r.set_world_batches(&mesh, &textures, &batches).unwrap();
+            let off = capture(&mut r, false);
+            let on = capture(&mut r, true);
+            if step < 0.42 {
+                let mut darkened = 0;
+                for (i, (a, b)) in off.0.chunks_exact(4).zip(on.0.chunks_exact(4)).enumerate() {
+                    if a != b {
+                        // Only the recessed red panel can see the raised blue one.
+                        assert!((48..64).contains(&(i % 128)), "unexpected contact at pixel {i}");
+                        assert!(b[0] < a[0] && b[1..] == a[1..], "unexpected colour at pixel {i}");
+                        darkened += 1;
+                    }
+                }
+                assert!(darkened > 0, "missing 10 cm contact");
+            } else {
+                assert!(off.0 == on.0, "occlusion crossed an 80 cm gap");
+            }
+            assert!(off.1 == on.1 && off.2 == on.2, "secondary views changed");
+        }
+    }
+
+    #[test]
     fn local_bounce_is_bounded_reversible_and_blocked_by_geometry() {
         let _gpu = gpu_test_lock();
         let Some(device) = test_device() else {
@@ -11605,6 +11891,9 @@ pub(crate) mod tests {
             r.set_contact_shadows(true);
             let contacts = render_bytes(&mut r, &device, 4);
             assert!(contacts == baseline, "false contact, cutout={cutout}");
+            r.set_gtao(true);
+            assert!(render_bytes(&mut r, &device, 4) == baseline, "false GTAO, cutout={cutout}");
+            r.set_gtao(false);
         }
     }
 
@@ -15102,6 +15391,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bullet_fx_axial_tracer_lights_the_projected_head() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (w, h) = r.primary_size();
+        let base = render_scene_bytes(&mut r, &device, 2);
+        let (x, y) = (w / 2, h / 2);
+        let at = |distance| world_at_pixel(&r, 0, w, h, x as f32 + 0.5, y as f32 + 0.5, distance);
+        let mut tracer = Tracer::new(at(0.5), at(4.0));
+        tracer.speed = 50.0;
+        assert!(r.push_tracer(tracer));
+        r.advance_bullet_fx(0.02);
+        let on = render_scene_bytes(&mut r, &device, 2);
+        let pixel = ((y * w + x) * 4) as usize;
+        assert!(
+            (pixel..pixel + 3).any(|i| on[i] > base[i]),
+            "head must illuminate the target pixel"
+        );
+        assert_eq!(r.bullet_fx_quads(), 1);
+        let (_, _, _, _, count, _) = changed_bbox(&base, &on, w);
+        assert!(count <= 16, "head must stay compact ({count} pixels)");
+    }
+
+    #[test]
     fn bullet_fx_tracer_is_occluded_by_scene_depth() {
         let _gpu = gpu_test_lock();
         // Hidden tracer behind the central pillar: from the Primary camera at
@@ -15161,6 +15475,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bullet_fx_flash_has_a_short_hot_core_and_a_stable_seeded_outline() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base = render_scene_bytes(&mut r, &device, 2);
+        let draws = r.count_view_draw_calls(0);
+        let (w, h) = r.primary_size();
+        let center = world_at_pixel(&r, 0, w, h, w as f32 * 0.5, h as f32 * 0.5, 1.0);
+        let mut flash = MuzzleFlash::new(center, [0.0; 3]);
+        // Isolate the broadband core in blue and the tinted halo in red.
+        flash.color = [1.0, 0.0, 0.0];
+        flash.seed = 0x0001_4000;
+        assert!(r.push_muzzle_flash(flash));
+        let hot = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(r.bullet_fx_quads(), 1);
+        assert_eq!(r.count_view_draw_calls(0), draws + 1);
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), hot, "paused flare must not flicker");
+        let brighter = |img: &[u8], channel: usize| {
+            img.chunks_exact(4).zip(base.chunks_exact(4))
+                .filter(|(p, b)| p[channel] > b[channel])
+                .count()
+        };
+        assert!(brighter(&hot, 2) > 5);
+        r.advance_bullet_fx(flash.life * 0.5);
+        let warm = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(brighter(&warm, 2), 0, "core must already be gone");
+        assert!(brighter(&warm, 0) > 5, "halo must outlive the core");
+
+        r.clear_bullet_fx();
+        flash.seed = 0xffff_4000; // same roll, different jet lengths
+        assert!(r.push_muzzle_flash(flash));
+        let other = render_scene_bytes(&mut r, &device, 2);
+        // Compare the footprint, so merely changing brightness cannot pass.
+        let outline = hot.chunks_exact(4).zip(other.chunks_exact(4)).zip(base.chunks_exact(4))
+            .filter(|((a, b), bg)| (a[2] > bg[2]) != (b[2] > bg[2]))
+            .count();
+        assert!(outline > 3, "shot seed must change the hot silhouette");
+    }
+
+    #[test]
     fn bullet_fx_flash_and_impact_show_then_expire() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
@@ -15168,7 +15523,7 @@ pub(crate) mod tests {
         };
         let w = r.primary_size().0;
         let base = render_scene_bytes(&mut r, &device, 2);
-        // Muzzle flash: bright star billboard, fades fast.
+        // Muzzle flash: one additive billboard, fades fast.
         let mut f = MuzzleFlash::new([3.0, 2.6, 0.0], [-1.0, 0.0, 0.0]);
         f.size = 0.8;
         f.life = 0.06;
@@ -15654,6 +16009,68 @@ pub(crate) mod tests {
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
     }
 
+
+    fn test_optic_mask() -> WorldTexture {
+        let mut data = Vec::new();
+        for y in 0..128 {
+            for x in 0..128 {
+                let px = (x as f32 - 63.5) / 30.;
+                let py = (y as f32 - 63.5) / 48.;
+                let a = if px * px + py * py < 1. { 0 } else { 255 };
+                data.extend_from_slice(&[255, 0, 0, a]);
+            }
+        }
+        WorldTexture::rgba8(128, 128, data)
+    }
+
+    #[test]
+    fn optic_scale_rejects_an_opaque_or_unbounded_mask() {
+        let mut mask = test_optic_mask();
+        let scale = optic_scale(&mask).unwrap();
+        assert!((scale[0] / scale[1] - 30. / 48.).abs() < 0.01);
+        for alpha in [0, 255] {
+            mask.data.fill(alpha);
+            assert!(optic_scale(&mask).is_none());
+        }
+        mask.data.truncate(3);
+        assert!(optic_scale(&mask).is_none());
+    }
+
+    #[test]
+    fn optic_composite_keeps_a_round_window_and_restores_the_original_frame() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        for (hdr, width, height) in [(true, 224, 96), (false, 128, 96)] {
+            let mut r = Renderer::new_primary(
+                device.clone(),
+                RendererConfig { width, height, surface_format: None, hdr },
+            ).unwrap();
+            assert!(!r.show_optic(true));
+            let original = render_bytes(&mut r, &device, 2);
+            let base_mb = r.tracked_memory_mb().0;
+            r.set_optic_mask(&test_optic_mask()).unwrap();
+            assert_eq!(r.tracked_memory_mb().0, base_mb + 0.0625);
+            assert!(r.show_optic(true));
+            let masked = render_bytes(&mut r, &device, 2);
+            let unchanged = |x: u32, y: u32| {
+                let i = ((y * width + x) * 4) as usize;
+                original[i..i+3] == masked[i..i+3]
+            };
+            assert!(unchanged(width / 2, height / 2));
+            // Measure along both axes through the same screen centre.
+            let radius = |x_step, y_step| (0..height / 2)
+                .find(|&d| !unchanged(width / 2 + x_step * d, height / 2 + y_step * d))
+                .expect("lens rim");
+            let (rx, ry) = (radius(1, 0), radius(0, 1));
+            assert!(rx.abs_diff(ry) <= 1 && (37..=40).contains(&rx), "{rx} x {ry}");
+            assert_eq!(r.views().len(), 1);
+            assert!(!r.show_optic(false));
+            assert!(original == render_bytes(&mut r, &device, 2));
+            r.clear_hud_skinned(HudLayer::Weapon);
+            assert!(!r.show_optic(true));
+            assert_eq!(r.tracked_memory_mb().0, base_mb);
+        }
+    }
 
     #[test]
     fn primary_only_gameplay_uses_one_view_in_hdr_and_ldr() {

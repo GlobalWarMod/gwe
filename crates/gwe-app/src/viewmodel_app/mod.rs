@@ -91,6 +91,7 @@ pub mod offhand;
 pub mod profile;
 mod hands;
 mod parts;
+mod optic;
 pub(crate) mod near_wall;
 pub(crate) use hands::GripMovement;
 #[cfg(test)]
@@ -256,6 +257,7 @@ pub struct ViewModelApp {
     hands: Option<hands::HandsGrip>,
     parts: Option<parts::WeaponParts>,
     near_wall: Option<near_wall::Pose>,
+    optic: Option<optic::FixedOptic>,
     /// Rig without the per-frame `item_root` (corrective pose / parent bone).
     rig: ViewModelRig,
     mount: ScopeMount,
@@ -359,6 +361,7 @@ impl ViewModelApp {
             hands: None,
             parts: None,
             near_wall: None,
+            optic: None,
             rig: ViewModelRig::new(Mat4::IDENTITY),
             // Monolithic HUD model: the `wpn_scope` bone lives on the weapon
             // model itself (no separate addon model, no parent bone).
@@ -449,6 +452,13 @@ impl ViewModelApp {
         );
         if let Some(hands) = &mut self.hands {
             hands.attach(renderer);
+        }
+        renderer.show_optic(false);
+        if let Some(optic) = &self.optic {
+            if let Err(e) = optic.attach(renderer) {
+                log::warn!("optic: {e}, using normal ADS");
+                self.optic = None;
+            }
         }
         Ok(())
     }

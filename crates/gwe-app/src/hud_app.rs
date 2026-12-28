@@ -275,6 +275,7 @@ pub struct HudApp {
     last_visual_rev: u64,
     // ---- UI state --------------------------------------------------------
     inventory_open: bool,
+    optic_visible: bool,
     selected: usize,
     scroll: f32,
     status: String,
@@ -327,6 +328,7 @@ impl HudApp {
             revision: 0,
             last_visual_rev: 0,
             inventory_open: false,
+            optic_visible: false,
             selected: 0,
             scroll: 0.0,
             status: String::new(),
@@ -594,6 +596,13 @@ impl HudApp {
 
     // ---- models ---------------------------------------------------------
 
+    pub(crate) fn set_optic_visible(&mut self, visible: bool) {
+        if self.optic_visible != visible {
+            self.optic_visible = visible;
+            self.mark_dirty();
+        }
+    }
+
     fn hud_model(&self) -> HudModel {
         let snap = self.actor.snapshot();
         let hints = if self.inventory_open {
@@ -615,7 +624,7 @@ impl HudApp {
             damage_flash: flash_to_model(self.flash),
             popups: self.popups.iter().map(|(t, _)| t.clone()).collect(),
             hints,
-            crosshair: !self.inventory_open,
+            crosshair: !self.inventory_open && !self.optic_visible,
         }
     }
 
@@ -1013,6 +1022,23 @@ mod tests {
             inventory,
             actor,
         ))
+    }
+
+    #[test]
+    fn optic_hides_only_the_regular_crosshair_and_invalidates_the_cached_hud_once() {
+        let mut hud = synthetic_hud();
+        let mut shaper = test_shaper();
+        let vp = [800., 600.];
+        assert!(hud.sync(vp, 0., &mut shaper));
+        assert!(hud.hud_model().crosshair);
+        hud.set_optic_visible(true);
+        assert!(hud.sync(vp, 0., &mut shaper));
+        assert!(!hud.hud_model().crosshair);
+        hud.set_optic_visible(true);
+        assert!(!hud.sync(vp, 0., &mut shaper));
+        hud.set_optic_visible(false);
+        assert!(hud.sync(vp, 0., &mut shaper));
+        assert!(hud.hud_model().crosshair);
     }
 
     #[test]

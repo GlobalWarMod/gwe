@@ -1,5 +1,5 @@
 // Bullet visual FX (render core, `bullet_fx.rs`): additive camera-facing
-// tracer ribbons, muzzle flash stars and bullet impact dust / spark
+// tracer ribbons, muzzle flares and bullet impact dust / spark
 // billboards built on the CPU per view (`build_bullet_fx_vertices`), plus the
 // laser dot glow (`laser_dot.rs`, kind `3`: one camera-facing additive
 // billboard at the laser world hit). Lights use additive blending, sorted
@@ -10,7 +10,8 @@
 // `-1..1`, `y` `0` tail .. `1` head; billboards: both `-1..1`), `color.rgba`
 // (`rgb` tint, `a` = faded intensity; laser dot: `a` = emissive intensity),
 // `misc.xy` (`x` = kind `0` tracer / `1` muzzle flash / `2` impact / `3`
-// laser dot, `y` = tracer variant `0` ribbon / `1` head or impact variant `0` dust puff / `1` sparks).
+// laser dot, `y` = tracer variant `0` ribbon / `1` head, signed flash shape
+// or impact variant `0` dust puff / `1` sparks).
 struct BulletFxUniform {
     view_proj: mat4x4<f32>,
     params: vec4<f32>,
@@ -45,19 +46,41 @@ fn tracer_head(uv: vec2<f32>, rgb: vec3<f32>, opacity: f32) -> vec4<f32> {
     return vec4<f32>(rgb * core, core);
 }
 
-// A few overlapping soft lobes break the outline. Their separation
-// increases as the cloud disperses. CPU roll varies with the impact seed.
-fn dust_lobe(p: vec2<f32>, falloff: f32) -> f32 {
+fn soft_lobe(p: vec2<f32>, falloff: f32) -> f32 {
     let v = max(1.0 - dot(p, p) * falloff, 0.0);
     return v * v;
 }
 
+// A tapered tongue of flame. The curved tip stays fixed to the shot
+// through pauses, different view rates and repeated renders.
+fn flame(uv: vec2<f32>, axis: vec2<f32>, reach: f32, bend: f32) -> f32 {
+    let along = dot(uv, axis);
+    let across = dot(uv, vec2<f32>(-axis.y, axis.x)) - bend * along * along;
+    return soft_lobe(vec2<f32>(1.5 * along / reach - 0.5, across * (4.5 + 3.0 * along)), 1.0);
+}
+
+fn muzzle_flash(uv: vec2<f32>, tint: vec3<f32>, fade: f32, shape: f32) -> vec4<f32> {
+    let jets = flame(uv, vec2<f32>(1.0, 0.0), 0.80 + 0.13 * shape, 0.32 * shape)
+             + flame(uv, vec2<f32>(-0.60, 0.80), 0.63 - 0.19 * shape, -0.22)
+             + flame(uv, vec2<f32>(-0.28, -0.96), 0.57 + 0.15 * shape, 0.38);
+    // The CPU supplies (1 - age/life)^3. The white core ends at 40% of
+    // the lifetime (0.6^3). The warm halo fades over the whole pulse.
+    let core = min(1.0, soft_lobe(uv, 8.0) + 0.78 * jets) * smoothstep(0.216, 1.0, fade);
+    let halo = (0.32 * soft_lobe(uv, 1.05) + 0.16 * jets) * sqrt(fade);
+    let hot = mix(tint, vec3<f32>(1.0, 0.97, 0.90), 0.72);
+    let warm = tint * vec3<f32>(1.0, 0.60, 0.28);
+    let energy = 0.90 + 0.10 * shape;
+    return vec4<f32>((hot * core + warm * halo) * energy, min(1.0, (core + halo) * energy));
+}
+
+// A few overlapping soft lobes break the outline. Their separation
+// increases as the cloud disperses. CPU roll varies with the impact seed.
 fn dust_cloud(uv: vec2<f32>, tint: vec3<f32>, opacity: f32) -> vec4<f32> {
     let spread = 1.0 - 0.42 * opacity;
-    let body = dust_lobe(uv, 1.18);
-    let wisps = dust_lobe(uv - spread * vec2<f32>(0.39, 0.18), 3.5)
-              + dust_lobe(uv - spread * vec2<f32>(-0.18, 0.47), 4.3)
-              + dust_lobe(uv - spread * vec2<f32>(-0.36, -0.25), 3.3);
+    let body = soft_lobe(uv, 1.18);
+    let wisps = soft_lobe(uv - spread * vec2<f32>(0.39, 0.18), 3.5)
+              + soft_lobe(uv - spread * vec2<f32>(-0.18, 0.47), 4.3)
+              + soft_lobe(uv - spread * vec2<f32>(-0.36, -0.25), 3.3);
     let density = min(0.65, 0.38 * body + 0.23 * wisps);
     // Straight alpha: the blend unit applies opacity exactly once. Dust
     // scatters a fraction of the material tint and attenuates the scene.
@@ -90,13 +113,7 @@ fn fs_main(in: BulletFxOut) -> @location(0) vec4<f32> {
         a = (core + glow) * along * in.color.a;
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 1.0, 1.0), core * 0.55);
     } else if (in.misc.x < 1.5) {
-        // Muzzle flash: bright radial glow plus a soft 4-point star.
-        let r = length(in.uv);
-        let glow = pow(clamp(1.0 - r, 0.0, 1.0), 2.0);
-        let ray_x = clamp(1.0 - abs(in.uv.y) * 6.0, 0.0, 1.0) * clamp(1.0 - abs(in.uv.x), 0.0, 1.0);
-        let ray_y = clamp(1.0 - abs(in.uv.x) * 6.0, 0.0, 1.0) * clamp(1.0 - abs(in.uv.y), 0.0, 1.0);
-        a = clamp(glow + (ray_x + ray_y) * 0.65, 0.0, 1.0) * in.color.a;
-        rgb = mix(in.color.rgb, vec3<f32>(1.0, 1.0, 1.0), glow * 0.6);
+        return muzzle_flash(in.uv, rgb, in.color.a, in.misc.y);
     } else if (in.misc.x < 2.5) {
         if (in.misc.y < 0.5) {
             return dust_cloud(in.uv, rgb, in.color.a);
@@ -109,7 +126,7 @@ fn fs_main(in: BulletFxOut) -> @location(0) vec4<f32> {
                     + ember(in.uv, vec2<f32>(0.6, 0.8), travel * 0.63)
                     + ember(in.uv, vec2<f32>(-0.8, 0.6), travel * 0.85)
                     + ember(in.uv, vec2<f32>(-0.28, -0.96), travel * 0.72);
-        let core = dust_lobe(in.uv, 5.0) * in.color.a;
+        let core = soft_lobe(in.uv, 5.0) * in.color.a;
         a = min(1.0, core + streaks) * in.color.a;
         rgb = mix(rgb, vec3<f32>(1.0, 0.95, 0.8), core * 0.5);
     } else {

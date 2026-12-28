@@ -94,6 +94,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_shadow_pcf",
     // Deferred / water / app state / details / profiler
     "r_contact_ao",
+    "r_gtao",
     "r_contact_shadows",
     "r_local_bounce",
     "r_deferred",
@@ -188,7 +189,9 @@ pub fn classify_change(name: &str) -> ChangeKind {
         "r_exposure" | "r_tonemap" => ChangeKind::Tonemap,
         "r_shadows" | "r_shadow_res" | "r_shadow_cascades" | "r_shadow_distance"
         | "r_shadow_pcf" => ChangeKind::Shadows,
-        "r_contact_shadows" | "r_contact_ao" | "r_local_bounce" | "r_deferred" => ChangeKind::Deferred,
+        "r_contact_shadows" | "r_contact_ao" | "r_gtao" | "r_local_bounce" | "r_deferred" => {
+            ChangeKind::Deferred
+        }
         "r_sky" | "r_rain" | "r_weather" | "r_weather_hour" | "r_clouds" | "r_clouds_mode"
         | "r_cloud_density" | "r_cloud_opacity" | "r_cloud_shadow"
         | "r_cloud_shadow_strength" | "r_cloud_speed" | "r_cloud_scale"
@@ -238,6 +241,7 @@ struct CvarValues {
     deferred: bool,
     contact_shadows: bool,
     contact_ao: bool,
+    gtao: bool,
     local_bounce: bool,
     water: bool,
     water_ssr: bool,
@@ -280,6 +284,7 @@ impl CvarValues {
             shadow_distance: f("r_shadow_distance", 120.0),
             shadow_pcf: reg.get_i32("r_shadow_pcf").unwrap_or(1).clamp(0, 2) as u32,
             contact_ao: b("r_contact_ao", false),
+            gtao: b("r_gtao", false),
             contact_shadows: b("r_contact_shadows", false),
             local_bounce: b("r_local_bounce", false),
             deferred: b("r_deferred", false),
@@ -610,6 +615,7 @@ impl RuntimeCvars {
         if deferred {
             renderer.set_contact_shadows(values.contact_shadows);
             renderer.set_contact_ao(values.contact_ao);
+            renderer.set_gtao(values.gtao);
             renderer.set_local_bounce(values.local_bounce);
             let deferred_on = values.deferred;
             let changed_deferred = renderer.deferred() != deferred_on;
@@ -682,6 +688,21 @@ mod tests {
         assert_eq!(classify_change("r_backend"), ChangeKind::Restart);
         assert_eq!(classify_change("net_port"), ChangeKind::Ignored);
         assert_eq!(classify_change("in_sensitivity"), ChangeKind::Restart);
+    }
+
+    #[test]
+    fn gtao_preserves_the_independent_contact_ao_setting() {
+        let registry = cvars_app::new_registry();
+        let mut reg = cvars_app::lock(&registry);
+        assert_eq!(classify_change("r_gtao"), ChangeKind::Deferred);
+        assert!(!CvarValues::read(&reg).gtao);
+        reg.set("r_contact_ao", "1").unwrap();
+        reg.set("r_gtao", "1").unwrap();
+        let values = CvarValues::read(&reg);
+        assert!(values.gtao && values.contact_ao && !values.deferred);
+        reg.set("r_gtao", "0").unwrap();
+        let values = CvarValues::read(&reg);
+        assert!(!values.gtao && values.contact_ao);
     }
 
     #[test]

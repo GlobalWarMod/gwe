@@ -263,7 +263,7 @@ pub fn lightning_wgsl() -> String {
 
 /// Bullet visual FX shader (`bullet_fx.wgsl`): CPU-built camera-facing
 /// tracer ribbons (`misc.x < 0.5`: hot core across the width, brighter head),
-/// muzzle flash star billboards (`misc.x < 1.5`: radial glow + 4-point star)
+/// muzzle flash billboards (`misc.x < 1.5`: hot core and warm afterglow)
 /// and impact billboards (`misc.x >= 1.5`: `misc.y < 0.5` alpha dust, else
 /// radial sparks). Group 0: `BulletFxUniform` (`view_proj` + reserved params,
 /// 80 bytes).
@@ -589,6 +589,27 @@ mod tests {
     }
 
     #[test]
+    fn gtao_replaces_the_spiral_only_in_opt_in_variants() {
+        for hdr in [false, true] {
+            for bounce in [false, true] {
+                let mut vars = VARS_SHADOW_1.to_vec();
+                if bounce {
+                    vars.push(("local_bounce", "1"));
+                }
+                let normal = load_shader("lighting.wgsl", hdr, &vars);
+                assert!(normal.contains("fn contact_ao("));
+                assert!(!normal.contains("fn gtao("));
+                vars.push(("gtao", "1"));
+                let horizon = load_shader("lighting.wgsl", hdr, &vars);
+                assert!(horizon.contains("fn gtao("));
+                assert!(!horizon.contains("fn contact_ao("));
+                assert_eq!(horizon.contains("fn local_bounce("), bounce);
+                naga_validate("lighting_gtao", &horizon);
+            }
+        }
+    }
+
+    #[test]
     fn deferred_shaders_are_valid_wgsl() {
         let cases: [(&str, String); 8] = [
             ("world_gbuffer", world_gbuffer_wgsl()),
@@ -898,8 +919,7 @@ mod tests {
             "if (in.misc.x < 0.5) {",
             "let across = clamp(1.0 - abs(in.uv.x), 0.0, 1.0);",
             "} else if (in.misc.x < 1.5) {",
-            "let ray_x = clamp(1.0 - abs(in.uv.y) * 6.0, 0.0, 1.0)",
-            "let ray_y = clamp(1.0 - abs(in.uv.x) * 6.0, 0.0, 1.0)",
+            "return muzzle_flash(in.uv, rgb, in.color.a, in.misc.y);",
             "if (in.misc.y < 0.5) {",
             "return dust_cloud(in.uv, rgb, in.color.a);",
             "let streaks = ember(in.uv,",

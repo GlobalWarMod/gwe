@@ -228,6 +228,7 @@ struct Config {
     deferred: bool,
     contact_shadows: bool,
     contact_ao: bool,
+    gtao: bool,
     local_bounce: bool,
     /// Detail objects (X-Ray `level.details`: grass / clutter; `--details
     /// on|off` / `--no-details`): on by default when the level ships the file.
@@ -473,6 +474,7 @@ impl Default for Config {
             deferred: false,
             contact_shadows: false,
             contact_ao: false,
+            gtao: false,
             local_bounce: false,
             details: true,
             detail_radius: details::DEFAULT_RADIUS,
@@ -640,6 +642,7 @@ fn print_help() {
     println!("  --no-hdr             legacy pipeline: exposure/tonemap inside the scene shaders");
     println!("  --deferred           deferred-lite: GBuffer (G0/G1/G2 + depth) -> full-screen lighting -> sky -> transparent forward");
     println!("  --contact-ao / --no-contact-ao   short-range AO (primary deferred view, default off)");
+    println!("  --gtao / --no-gtao   horizon AO replaces --contact-ao (primary deferred view, default off)");
     println!("  --contact-shadows / --no-contact-shadows   sun contact shadows (primary deferred view, default off)");
     println!("  --local-bounce / --no-local-bounce   indirect light on nearby characters (primary deferred view, default off)");
     println!("  --no-deferred        forward scene pass (default)");
@@ -1357,6 +1360,8 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--no-local-bounce" => cfg.local_bounce = false,
             "--contact-ao" => cfg.contact_ao = true,
             "--no-contact-ao" => cfg.contact_ao = false,
+            "--gtao" => cfg.gtao = true,
+            "--no-gtao" => cfg.gtao = false,
             "--contact-shadows" => cfg.contact_shadows = true,
             "--no-contact-shadows" => cfg.contact_shadows = false,
             "--deferred" => cfg.deferred = true,
@@ -2455,6 +2460,7 @@ fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
     // GBuffer / lighting pipelines once; the default stays the forward pass.
     renderer.set_local_bounce(cfg.local_bounce);
     renderer.set_contact_ao(cfg.contact_ao);
+    renderer.set_gtao(cfg.gtao);
     renderer.set_contact_shadows(cfg.contact_shadows);
     if cfg.deferred {
         if let Err(e) = renderer.set_deferred(true) {
@@ -3849,6 +3855,15 @@ fn run_headless(
             motion.apply(renderer.views_mut(), sample, 0, fixed_dt, cfg.viewmodel_aim);
         }
         apply_camera_override(renderer.views_mut(), cfg.camera);
+        if let Some(vm) = viewmodel.as_ref() {
+            let optic_visible = vm.prepare_optic(
+                &mut renderer, player.is_some(), false,
+                weapon.as_ref().map(weapon_app::WeaponApp::visual_frame),
+            );
+            if let Some(hud) = ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
+                hud.set_optic_visible(optic_visible);
+            }
+        }
         if let Some(far) = cfg.view_far {
             for v in renderer.views_mut() {
                 v.camera.far = far;
@@ -6713,6 +6728,20 @@ fn run_windowed(
                         }
                         apply_camera_override(st.renderer.views_mut(), st.camera_override);
                     }
+                    if let Some(vm) = st.viewmodel.as_ref() {
+                        let player_view = st.player.is_some()
+                            || st.owner.as_ref().is_some_and(|o| o.look.is_some());
+                        let optic_visible = vm.prepare_optic(
+                            &mut st.renderer,
+                            player_view && st.free_cam.is_none() && !paused && !controls_blocked,
+                            st.input.held(ActionId::Aim),
+                            st.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame)
+                                .or_else(|| st.owner.as_ref().and_then(|o| o.frame.weapon_visual)),
+                        );
+                        if let Some(hud) = st.ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
+                            hud.set_optic_visible(optic_visible);
+                        }
+                    }
                     if let Some(far) = st.runtime.view_far.or(cfg.view_far) {
                         for v in st.renderer.views_mut() {
                             v.camera.far = far;
@@ -8230,6 +8259,9 @@ fn main() {
                 && !["WP_KNIFE", "WP_BINOC"].iter().any(|class| item.class.eq_ignore_ascii_case(class))
             {
                 vm.enable_near_wall_pose(right_has_measures);
+                if cfg.play && !use_demo_views(&cfg) {
+                    vm.configure_optic(&cfg.root, shared.registry(), &item.section);
+                }
             }
         }
     }
@@ -10049,6 +10081,10 @@ mod tests {
         assert!(!parse(&[]).unwrap().local_bounce);
         assert!(parse(&["--local-bounce"]).unwrap().local_bounce);
         assert!(!parse(&["--local-bounce", "--no-local-bounce"]).unwrap().local_bounce);
+        assert!(!parse(&[]).unwrap().gtao);
+        assert!(parse(&["--gtao"]).unwrap().gtao);
+        let ao = parse(&["--gtao", "--contact-ao", "--no-gtao"]).unwrap();
+        assert!(!ao.gtao && ao.contact_ao && !ao.deferred);
         assert!(!parse(&[]).unwrap().contact_ao);
         assert!(parse(&["--contact-ao"]).unwrap().contact_ao);
         assert!(!parse(&["--contact-ao", "--no-contact-ao"]).unwrap().contact_ao);
