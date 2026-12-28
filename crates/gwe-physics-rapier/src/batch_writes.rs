@@ -285,6 +285,70 @@ fn resting_batch_matches_fresh_queries_on_stop_jump_and_restart() {
 }
 
 #[test]
+fn crowd_filter_keeps_escaping_leaves_in_request_order() {
+    let n = 8_203;
+    let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
+    let mut handles = Vec::new();
+    for i in 0..n {
+        let pos = Vec3::new(i as f32 * 2., 1., 0.);
+        let id = world
+            .create_character(&CharacterControllerDesc::human(pos))
+            .unwrap();
+        handles.push(world.character(id).unwrap().collider);
+    }
+    world.step(1. / 60.);
+    // Force an in-place refit. Newly inserted leaves need not have slack.
+    for &h in &handles {
+        let co = &mut world.colliders[h];
+        co.set_translation(co.translation() + Vector::Z);
+    }
+    world.broad_phase.update(
+        &world.integration_parameters,
+        &world.colliders,
+        &world.bodies,
+        &handles,
+        &[],
+        &mut Vec::new(),
+    );
+    handles.reverse();
+    let prefix = handles.len().div_ceil(16);
+    let mut expected = Vec::new();
+    for (i, &h) in handles.iter().enumerate() {
+        let co = &mut world.colliders[h];
+        let escapes = i % 7 == 0 || i + 1 == handles.len();
+        let delta = if escapes { 2. } else { 0.001 };
+        co.set_translation(co.translation() + Vector::Z * delta);
+        if i < prefix || escapes {
+            expected.push(h);
+        }
+    }
+    let params = IntegrationParameters {
+        dt: 0.,
+        ..Default::default()
+    };
+    let tree = world.query_pipeline(QueryFilter::default()).bvh;
+    for &h in &handles {
+        let co = &world.colliders[h];
+        assert_eq!(
+            co.compute_collision_aabb(params.prediction_distance() * 0.5),
+            co.compute_broad_phase_aabb(&params, &world.bodies)
+        );
+    }
+    let mut crowd = CrowdStep::default();
+    for threads in [1, 4, 2] {
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        crowd.modified.clone_from(&handles);
+        workers.install(|| crowd.filter_updates(tree, &world.colliders, &params));
+        let want = if threads == 1 { &handles } else { &expected };
+        assert_eq!(crowd.modified.len(), want.len());
+        assert_eq!(&crowd.modified, want);
+    }
+}
+
+#[test]
 fn crowd_queries_match_full_steps_and_resume_dynamics() {
     const DT: f32 = 1.0 / 60.0;
     let make = || {
@@ -416,10 +480,14 @@ fn crowd_queries_match_full_steps_and_resume_dynamics() {
             let handle = actual.character(outside).unwrap().collider;
             assert_eq!(unique.contains(&handle), tick == 2);
             if tick == 1 || tick == 2 {
-                assert!(modified.len() >= CROWD_STEP_MIN - 2);
+                // Tiny translations may leave the BVH leaf unchanged.
+                // All poses still need to reach the collider set.
+                let tree = actual.query_pipeline(QueryFilter::default()).bvh;
                 for req in &requests {
                     let ch = actual.character(req.character).unwrap();
                     let expected = reference.character(req.character).unwrap();
+                    let leaf = tree.leaf_node(ch.collider.into_raw_parts().0).unwrap();
+                    assert!(leaf.contains_aabb(&actual.colliders[ch.collider].compute_aabb()));
                     assert_eq!(
                         actual.bodies[ch.body].position(),
                         reference.bodies[expected.body].position()
