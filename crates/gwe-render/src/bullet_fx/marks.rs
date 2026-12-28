@@ -99,6 +99,21 @@ impl BulletFx {
 mod tests {
     use super::*;
 
+    #[test]
+    fn receiver_slope_rejects_corner_and_step_inside_depth_band() {
+        let shader = include_str!("../../../../shaders/gwe/bullet_fx.wgsl");
+        assert!(shader.contains("let residual = z - in.clip.z;"));
+        assert!(shader.contains("any(slope > tolerance)"));
+        // At 2 m with a 10 cm near plane, each pixel spans 2 mm.
+        let rate = 0.1_f32 / 4.0;
+        let accepts = |scene_delta: f32, plane_delta: f32| {
+            (scene_delta - plane_delta).abs() * rate <= 0.35 * 0.002 * rate + 2.4e-7
+        };
+        assert!(accepts(0.0015, 0.0015));
+        assert!(!accepts(-0.0015, 0.0015));
+        assert!(!accepts(0.005, 0.0));
+    }
+
     fn hit() -> ImpactFx {
         ImpactFx {
             mark: Some(MarkMaterial::Wood),

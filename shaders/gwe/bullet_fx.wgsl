@@ -29,6 +29,7 @@ struct BulletFxOut {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) misc: vec2<f32>,
+    @location(3) world: vec3<f32>,
 };
 
 @vertex
@@ -38,6 +39,7 @@ fn vs_main(in: BulletFxIn) -> BulletFxOut {
     out.uv = in.uv;
     out.color = in.color;
     out.misc = in.misc;
+    out.world = in.pos;
     return out;
 }
 
@@ -168,6 +170,12 @@ fn fs_main(in: BulletFxOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_dust(in: BulletFxOut) -> @location(0) vec4<f32> {
     let z = textureLoad(scene_depth, vec2<i32>(in.clip.xy), 0);
+    // Take derivatives before divergent discards. Subtract the projected
+    // plane first so a grazing wall has zero residual slope. A corner or
+    // silhouette can pass the absolute depth test but fail this local test.
+    let residual = z - in.clip.z;
+    let slope = abs(vec2<f32>(dpdxFine(residual), dpdyFine(residual)));
+    let footprint = vec2<f32>(length(dpdxFine(in.world)), length(dpdyFine(in.world)));
     // Transparent glass (kind 6) has no receiver depth. The collision
     // plane supplies the fragment depth. Only nearer opaque geometry hides it.
     if (in.misc.x > 5.5) {
@@ -197,7 +205,11 @@ fn fs_dust(in: BulletFxOut) -> @location(0) vec4<f32> {
         let f = fx.params.y;
         let depth = n * f / (n + (1.0 - z) * (f - n));
         let error = abs(depth - 1.0 / in.clip.w);
-        if (z >= 1.0 || error > 0.012) {
+        // Convert metres to device depth using dz/d(view distance).
+        // Allow four D24 steps for rasterisation and depth rounding.
+        let rate = n * f / (f - n) * in.clip.w * in.clip.w;
+        let tolerance = 0.35 * footprint * rate + vec2<f32>(2.4e-7);
+        if (z >= 1.0 || error > 0.012 || any(slope > tolerance)) {
             discard;
         }
         let p = in.uv;

@@ -171,7 +171,10 @@ impl Optic {
         // Legacy rail modules can inherit a generic scope type. Require a
         // physical laser bone before accepting a reticle-less module.
         if def.kind == gwe_items::attachment::AddonKind::Lsa
-            || def.scope.as_ref().is_some_and(|scope| scope.scope_texture.is_none())
+            || def
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.scope_texture.is_none())
         {
             // Keep the mount visible even when the beam is switched off.
             let bone = laser.unwrap_or("dot");
@@ -303,7 +306,12 @@ fn engaged(ready: bool, aim: &gwe_viewmodel::AimBlend, reloading: bool) -> bool 
     ready && !reloading && aim.is_aiming() && aim.weight() >= 1.0
 }
 
-fn optical_camera(primary: gwe_render::Camera, fov: f32, rear: bool) -> gwe_render::Camera {
+fn optical_camera(
+    primary: gwe_render::Camera,
+    fov: f32,
+    rear: bool,
+    viewport: (u32, u32),
+) -> gwe_render::Camera {
     let mut camera = primary;
     if rear {
         camera.target = camera.position - (camera.target - camera.position);
@@ -312,7 +320,7 @@ fn optical_camera(primary: gwe_render::Camera, fov: f32, rear: bool) -> gwe_rend
         // Preserve the projected magnification of the original full-height
         // mask across the shorter diameter of the physical eyepiece.
         camera.fov_y_deg = 2.0
-            * (super::eye_relief::DIAMETER * (fov.to_radians() * 0.5).tan())
+            * (super::eye_relief::height_fraction(viewport) * (fov.to_radians() * 0.5).tan())
                 .atan()
                 .to_degrees();
     }
@@ -442,10 +450,15 @@ impl ViewModelApp {
         if optic.pip_enabled {
             renderer.show_optic(false);
             let primary = renderer.views()[0].camera;
+            let viewport = renderer.primary_size();
             for view in renderer.views_mut() {
                 match view.id {
-                    ViewId::SCOPE_LENS => view.camera = optical_camera(primary, optic.fov, false),
-                    ViewId::REAR_VIEW => view.camera = optical_camera(primary, optic.fov, true),
+                    ViewId::SCOPE_LENS => {
+                        view.camera = optical_camera(primary, optic.fov, false, viewport)
+                    }
+                    ViewId::REAR_VIEW => {
+                        view.camera = optical_camera(primary, optic.fov, true, viewport)
+                    }
                     _ => {}
                 }
             }
@@ -475,8 +488,8 @@ mod tests {
     fn optical_views_preserve_projection_and_reverse_only_rear_direction() {
         let main =
             gwe_render::Camera::look_at(Vec3::new(1.0, 0.5, 0.7), Vec3::new(2.0, -0.5, -0.1), 65.0);
-        let scope = optical_camera(main, 20.0, false);
-        let rear = optical_camera(main, 20.0, true);
+        let scope = optical_camera(main, 20.0, false, (1280, 720));
+        let rear = optical_camera(main, 20.0, true, (1280, 720));
         assert_eq!(scope.position, main.position);
         assert_eq!(scope.target, main.target);
         assert_eq!(rear.position, main.position);
@@ -484,6 +497,12 @@ mod tests {
         assert!(((main.target - main.position) + (rear.target - main.position)).length() < 1e-6);
         let ratio = (0.5 * scope.fov_y_deg.to_radians()).tan() / 10f32.to_radians().tan();
         assert!((ratio - 0.45).abs() < 1e-5);
+
+        // A portrait resize shrinks the ocular in pixels relative to screen
+        // height. The projected offset of a target must still match mask ADS.
+        let portrait = optical_camera(main, 20.0, false, (720, 1280));
+        let offset = 0.45 * 720.0 / (0.5 * portrait.fov_y_deg.to_radians()).tan();
+        assert!((offset - 1280.0 / 10f32.to_radians().tan()).abs() < 0.01);
     }
 
     use super::*;
@@ -530,7 +549,10 @@ mod tests {
             panic!("laser changed ADS")
         };
         let sight = state.find("acog").unwrap();
-        assert_eq!(main_scope_node(&regs, &state.weapon, &state.tree), Some(sight.id));
+        assert_eq!(
+            main_scope_node(&regs, &state.weapon, &state.tree),
+            Some(sight.id)
+        );
         assert_ne!(sight.socket, state.find("lsa_1").unwrap().socket);
         assert!(optic.sight().is_some());
         let Attachment::Laser(off) =
