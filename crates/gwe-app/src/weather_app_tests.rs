@@ -473,6 +473,10 @@ mod d1_load_state {
     /// which is passed as `t = 0.0`; the weather machine advances by this dt).
     const DT: f32 = 1.0 / 60.0;
 
+    // Each weather scenario owns a full GPU device. Concurrent creation
+    // and teardown can stall the driver. Hold the guard through Renderer::drop.
+    static GPU_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn test_renderer() -> Option<Renderer> {
         use gwe_rhi::{DeviceDesc, RhiInstance};
         let instance = gwe_rhi_wgpu::WgpuInstance::new().ok()?;
@@ -617,6 +621,7 @@ mod d1_load_state {
             eprintln!("no game root with weather configs; skipping D1 load scenario");
             return;
         };
+        let _gpu = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut renderer) = test_renderer() else {
             eprintln!("no GPU renderer; skipping D1 load scenario");
             return;
@@ -702,6 +707,7 @@ mod d1_load_state {
             eprintln!("no game root with weather configs; skipping D1 boundary scenario");
             return;
         };
+        let _gpu = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut renderer) = test_renderer() else {
             eprintln!("no GPU renderer; skipping D1 boundary scenario");
             return;
@@ -788,6 +794,7 @@ mod d1_load_state {
             eprintln!("no game root with weather configs; skipping D1 load-event scenario");
             return;
         };
+        let _gpu = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut renderer) = test_renderer() else {
             eprintln!("no GPU renderer; skipping D1 load-event scenario");
             return;
@@ -912,6 +919,7 @@ mod d1_load_state {
             eprintln!("no game root with weather configs; skipping thunderbolt FX test");
             return;
         };
+        let _gpu = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut renderer) = test_renderer() else {
             eprintln!("no GPU renderer; skipping thunderbolt FX test");
             return;

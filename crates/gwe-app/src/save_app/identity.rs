@@ -4,8 +4,8 @@
 
 use super::SaveStore;
 
-pub(crate) fn build_sim<T>(store: &mut SaveStore, windowed: bool, build: impl FnOnce() -> T) -> T {
-    let enabled = windowed && std::env::var("GWE_MT_SAVE_IDENTITY").as_deref() != Ok("lazy");
+pub(crate) fn build_sim<T>(store: &mut SaveStore, prefetch: bool, build: impl FnOnce() -> T) -> T {
+    let enabled = prefetch && std::env::var("GWE_MT_SAVE_IDENTITY").as_deref() != Ok("lazy");
     prepare(store, enabled, build)
 }
 

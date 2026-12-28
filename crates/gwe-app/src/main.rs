@@ -7916,7 +7916,10 @@ fn main() {
                     let prepared = collision.take();
                     let sim_level = level.clone();
                     let (sim_built, store, source) = startup_step!(startup.run("simulation", move |_| {
-                        let result = save_app::identity::build_sim(&mut save_store, !load.headless, || {
+                        // Explicit CLI persistence needs the same fingerprint as F5/F9.
+                        // Leave plain headless benchmarks free of unrelated disk reads.
+                        let prefetch = !load.headless || load.load.is_some() || load.save.is_some();
+                        let result = save_app::identity::build_sim(&mut save_store, prefetch, || {
                             sim_app::SimRuntime::new_with_cform(
                                 &load.root,
                                 &sim_level,
