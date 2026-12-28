@@ -7683,16 +7683,9 @@ impl Renderer {
             label: "skinned_batch_gbuffer.wgsl".to_string(),
             source: shader_source(device.as_ref(), "skinned_batch_gbuffer.wgsl", false, VARS_NONE)?,
         })?;
-        let source = shader_source(device.as_ref(), "lighting.wgsl", self.hdr, VARS_SHADOW_1)?;
-        let has_bounce = match &source {
-            rhi::ShaderSource::Wgsl(src) => src.contains("fn fs_bounce("),
-            rhi::ShaderSource::SpirV { entry_points, .. } => entry_points.iter().any(|ep| {
-                ep.stage == rhi::ShaderStage::Fragment && ep.name == "fs_bounce"
-            }),
-        };
         let lighting_shader = device.create_shader(&ShaderDesc {
             label: "lighting.wgsl".to_string(),
-            source,
+            source: shader_source(device.as_ref(), "lighting.wgsl", self.hdr, VARS_SHADOW_1)?,
         })?;
         // --- lighting group 0 layout ----------------------------------------
         let light_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
@@ -7929,16 +7922,16 @@ impl Renderer {
                 depth_compare: CompareFunction::Less,
             }),
         })?;
-        let build_light = |label: &str, fragment: &str| device.create_pipeline(&PipelineDesc {
+        let build_light = |shader: &Shader, label: &str, fragment: &str| device.create_pipeline(&PipelineDesc {
             label: label.to_string(),
             layout: vec![light_layout.clone(), self.shadow_sample_layout.clone()],
             vertex: VertexState {
-                shader: lighting_shader.clone(),
+                shader: shader.clone(),
                 entry_point: "vs_main".to_string(),
                 buffers: Vec::new(),
             },
             fragment: Some(FragmentState {
-                shader: lighting_shader.clone(),
+                shader: shader.clone(),
                 entry_point: fragment.to_string(),
                 targets: vec![ColorTargetState {
                     format: scene_color_format,
@@ -7952,10 +7945,27 @@ impl Renderer {
             },
             depth: None,
         });
-        let lighting = build_light("lighting-pipeline", "fs_main")?;
-        let lighting_bounce = has_bounce
-            .then(|| build_light("lighting-bounce", "fs_bounce"))
-            .transpose()?;
+        let lighting = build_light(&lighting_shader, "lighting-pipeline", "fs_main")?;
+        // Drivers can retain register pressure from a second entry point
+        // in the same module. Compile the gather only in the opt-in variant.
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.push(("local_bounce", "1"));
+        let source = shader_source(device.as_ref(), "lighting.wgsl", self.hdr, &vars)?;
+        let has_bounce = match &source {
+            rhi::ShaderSource::Wgsl(src) => src.contains("fn fs_bounce("),
+            rhi::ShaderSource::SpirV { entry_points, .. } => entry_points.iter().any(|ep| {
+                ep.stage == rhi::ShaderStage::Fragment && ep.name == "fs_bounce"
+            }),
+        };
+        let lighting_bounce = if has_bounce {
+            let shader = device.create_shader(&ShaderDesc {
+                label: "lighting-bounce.wgsl".to_string(),
+                source,
+            })?;
+            Some(build_light(&shader, "lighting-bounce", "fs_bounce")?)
+        } else {
+            None
+        };
         // --- per-view G-buffer targets + lighting group 0 --------------------
         // Plan 94 D2: the G-buffer targets are validated against the real
         // device limits (size, checked products, copy budget) before any of
