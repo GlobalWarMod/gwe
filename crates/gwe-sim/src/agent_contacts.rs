@@ -1258,6 +1258,9 @@ enum PairResult {
 /// allowance, swept collision report and watch list) — the shared pair rule of
 /// the grid path and the long-move fallback (plan 63/W2).
 #[allow(clippy::too_many_arguments)]
+// Inline the shared rule into both grid loops. This keeps the source
+// capsule and output slices live across the neighbours of a dense row.
+#[inline(always)]
 fn evaluate_pair(
     i: u32,
     j: u32,
