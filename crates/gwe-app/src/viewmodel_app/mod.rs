@@ -90,6 +90,7 @@ pub mod model;
 pub mod offhand;
 pub mod profile;
 mod hands;
+mod eye_relief;
 mod parts;
 mod optic;
 pub(crate) mod near_wall;
@@ -687,6 +688,13 @@ impl ViewModelApp {
             // Zero-cost hip path: no camera inverse, no solver, no cache key —
             // one matrix multiply (the weapon simply follows the camera).
             cam_world * local_root
+        };
+        let model = if weight > 0.0 {
+            self.pip_eye().map_or(model, |eye| {
+                eye_relief::align(&cam, (width, height), model, eye, weight)
+            })
+        } else {
+            model
         };
         let (model, ray) = self.near_wall.as_mut().map_or((model, None), |pose| {
             pose.update(&cam, wall_source, dt, weight, cam_world, model)
