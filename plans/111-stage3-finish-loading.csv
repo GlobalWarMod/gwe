@@ -1,0 +1,12 @@
+build,flow,variant,trial,bytes,slot_ms,process_ms,peak_ws_bytes,private_bytes,quick_wall_ms,owner_ms,rust_extra_bytes
+I,startup,lazy,old1,668227,816.10,5508,1430036480,2399711232,,,
+I,startup,prefetch,new1,668227,18.93,4709,1423167488,2405691392,,,
+I,startup,prefetch,new2,668227,21.29,4785,1423773696,2406498304,,,
+I,startup,lazy,old2,668227,938.36,5840,1430573056,2383601664,,,
+J,startup,prefetch,repeat,668227,20.31,6205,1424007168,2368544768,,,
+I,F9,rescan,1,667386,22.19,,,,22.838,16.965,2672858
+I,F9,rescan,2,667386,22.32,,,,22.717,18.248,2672842
+I,F9,rescan,3,667386,22.15,,,,22.478,16.114,2672842
+J,F9,cache,1,667386,13.71,,,,14.091,9.556,2672865
+J,F9,cache,2,667386,14.39,,,,14.721,9.292,2672849
+J,F9,cache,3,667386,13.69,,,,14.073,9.251,2672849
