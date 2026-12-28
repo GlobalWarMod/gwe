@@ -617,7 +617,7 @@ mod tests {
         assert_eq!(summary.registries, 48, "sub-registries");
         assert_eq!(summary.registries, catalog.views().len());
         assert_eq!(summary.issues, 0);
-        // Built-in records are present: 85 engine cvars, 34 ai records, 78
+        // Built-in records are present: engine cvars, 34 ai records, 78
         // render records, 5 alife jobs, 45 goap actions, ...
         assert!(summary.records > 350, "records: {}", summary.records);
         assert!(catalog.summary_line().starts_with("registries: 11 set(s), "));
@@ -675,10 +675,12 @@ mod tests {
         let lines = catalog.list_lines(None);
         assert!(lines[0].starts_with("registries: 11 set(s), "), "{}", lines[0]);
         assert!(lines.len() > 10, "one line per sub-registry: {lines:?}");
+        let count = CVarRegistry::with_engine_cvars().len();
+        let expected = format!("gwe-core.cvars/cvars: {count} record(s) [builtin:gwe-core x{count}]");
         assert!(
             lines
                 .iter()
-                .any(|l| l.trim() == "gwe-core.cvars/cvars: 86 record(s) [builtin:gwe-core x86]"),
+                .any(|l| l.trim() == expected),
             "{lines:?}"
         );
         assert!(

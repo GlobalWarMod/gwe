@@ -7,7 +7,7 @@
 //! [`Registry`] of *virtual* shader sources so an addon can register a new
 //! source or override an existing one per layer:
 //!
-//! * [`ShaderSourceRegistry::builtin`] registers the **36** canonical WGSL
+//! * [`ShaderSourceRegistry::builtin`] registers the **37** canonical WGSL
 //!   files of `shaders/gwe/*.wgsl` (keys = file stems: `world`, `skinned`,
 //!   `tonemap_quad`, ...) with `layer = shaders/gwe`, no virtual source and the
 //!   `hdr` flag the current renderer loads them with (`#if hdr` branch
@@ -51,6 +51,7 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("lightning", false),
     ("quad", false),
     ("rain", false),
+    ("rain_cover", false),
     ("scene", true),
     ("scene_gbuffer", false),
     ("shadow", false),
@@ -120,7 +121,7 @@ impl ShaderSourceRegistry {
         }
     }
 
-    /// Registry pre-populated with the 36 canonical shader files (registered
+    /// Registry pre-populated with the 37 canonical shader files (registered
     /// through the same `register_ordered` path addons use).
     pub fn builtin() -> Self {
         let mut out = Self::empty();
@@ -301,11 +302,11 @@ mod tests {
     }
 
     #[test]
-    fn builtins_cover_the_36_canonical_shader_files() {
+    fn builtins_cover_the_37_canonical_shader_files() {
         let reg = ShaderSourceRegistry::builtin();
-        assert_eq!(reg.len(), 36);
+        assert_eq!(reg.len(), 37);
         let names = reg.names();
-        assert_eq!(names.len(), 36);
+        assert_eq!(names.len(), 37);
         assert_eq!(names[0], "bullet_fx.wgsl");
         assert_eq!(names[35], "world_gbuffer.wgsl");
         assert!(names.windows(2).all(|w| w[0] < w[1]), "sorted by key");
@@ -340,7 +341,7 @@ mod tests {
         assert!(def.is_virtual());
         assert_eq!(def.layer, "addons/test_addon");
         assert_eq!(def.source.as_deref(), Some("// mod"));
-        assert_eq!(reg.len(), 36, "override replaces the record");
+        assert_eq!(reg.len(), 37, "override replaces the record");
         assert_eq!(reg.owner_of("world"), Some(&Owner::addon(addon())));
         assert_eq!(reg.registry().conflicts().len(), 1);
         // A brand-new virtual source.
