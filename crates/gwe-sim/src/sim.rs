@@ -253,9 +253,39 @@ fn crowd_parallel(n: usize) -> bool {
     n >= CROWD_MIN && rayon::current_num_threads() > 1
 }
 
+// Contact scopes use compact slot indices, even when the outcome array
+// has holes. Enumerate changed slots in the original order in both paths.
+fn visit_corrections(
+    agents: &[agent_contacts::ContactAgent],
+    positions: &[Vec3],
+    changed: Option<&[u32]>,
+    range: std::ops::Range<usize>,
+    mut visit: impl FnMut(&agent_contacts::ContactAgent, Vec3),
+) {
+    if let Some(words) = changed {
+        for word in range.start / 32..range.end.div_ceil(32) {
+            let mut mask = words[word];
+            while mask != 0 {
+                let i = word * 32 + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if range.contains(&i) {
+                    visit(&agents[i], positions[i]);
+                }
+            }
+        }
+    } else {
+        for (ca, &pos) in agents[range.clone()].iter().zip(&positions[range]) {
+            if pos != ca.proposed {
+                visit(ca, pos);
+            }
+        }
+    }
+}
+
 fn apply_contact_results(
     agents: &[agent_contacts::ContactAgent],
     positions: &[Vec3],
+    changed: Option<&[u32]>,
     outcomes: &mut [CharacterMoveOutcome],
     dt: f32,
     parallel: bool,
@@ -279,35 +309,28 @@ fn apply_contact_results(
                     .for_each(|(chunk, rows)| {
                         let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/apply");
                         let base = chunk * CROWD_CHUNK;
-                        let first = if agents.len() == n {
-                            base
+                        let end = base + rows.len();
+                        let slots = if agents.len() == n {
+                            base..end
                         } else {
-                            agents.partition_point(|a| a.agent < base)
+                            let first = agents.partition_point(|a| a.agent < base);
+                            first..first + agents[first..].partition_point(|a| a.agent < end)
                         };
-                        for (ca, &pos) in agents[first..].iter().zip(&positions[first..]) {
-                            if ca.agent >= base + rows.len() {
-                                break;
-                            }
-                            if pos != ca.proposed {
-                                rewrite(&mut rows[ca.agent - base], ca, pos);
-                            }
-                        }
+                        visit_corrections(agents, positions, changed, slots, |ca, pos| {
+                            rewrite(&mut rows[ca.agent - base], ca, pos);
+                        });
                     });
             });
             let _z = gwe_profiler::tracy_zone!("sim/contacts/translate");
-            for (ca, &pos) in agents.iter().zip(positions) {
-                if pos != ca.proposed {
-                    translate(ca.character, pos);
-                }
-            }
+            visit_corrections(agents, positions, changed, 0..agents.len(), |ca, pos| {
+                translate(ca.character, pos);
+            });
         });
     } else {
-        for (ca, &pos) in agents.iter().zip(positions) {
-            if pos != ca.proposed {
-                rewrite(&mut outcomes[ca.agent], ca, pos);
-                translate(ca.character, pos);
-            }
-        }
+        visit_corrections(agents, positions, changed, 0..agents.len(), |ca, pos| {
+            rewrite(&mut outcomes[ca.agent], ca, pos);
+            translate(ca.character, pos);
+        });
     }
 }
 
@@ -4098,7 +4121,7 @@ impl WorldSim {
         let collect_ns = frame_t0.elapsed().as_nanos() as u64;
         let t = Instant::now();
         let resolve = gwe_profiler::zone!("sim/contacts/resolve");
-        let report = self.contacts.resolve_game(
+        let (report, changed) = self.contacts.resolve_game_updates(
             &self.physics,
             &self.contact_agents,
             &mut self.contact_positions,
@@ -4114,6 +4137,7 @@ impl WorldSim {
         apply_contact_results(
             &self.contact_agents,
             &self.contact_positions,
+            changed,
             &mut outcomes[..n],
             dt,
             self.contact_agents.len() >= 32_768 && rayon::current_num_threads() > 1,
@@ -7815,6 +7839,8 @@ pub use shots::{
 };
 #[path = "sim_snapshot.rs"]
 mod sim_snapshot;
+#[doc(hidden)]
+pub use sim_snapshot::RouteFileCheck;
 /// Per-tick workload counters of the world simulation (plan 53, M3).
 #[path = "workload.rs"]
 mod workload;
@@ -10403,7 +10429,9 @@ return mod
                     id: i as u32,
                     generation: 1,
                     character: id,
-                    old: Vec3::X,
+                    // Include an initially stationary slot with an externally
+                    // corrected position to exercise the application contract.
+                    old: if i == 1 { out.position } else { Vec3::X },
                     proposed: out.position,
                 });
                 positions.push(if i % 3 == 0 { Vec3::ZERO } else { Vec3::Y });
@@ -10411,16 +10439,30 @@ return mod
             serial.push(out);
         }
         let mut parallel = serial.clone();
+        let mut masked = serial.clone();
+        let mut changes = vec![0u32; agents.len().div_ceil(32)];
+        for (i, a) in agents.iter().enumerate() {
+            if a.proposed != positions[i] {
+                changes[i / 32] |= 1 << (i % 32);
+            }
+        }
         let mut expected = Vec::new();
         let mut actual = Vec::new();
-        apply_contact_results(&agents, &positions, &mut serial, 0.5, false, |id, p| {
+        apply_contact_results(&agents, &positions, None, &mut serial, 0.5, false, |id, p| {
             expected.push((id, p));
         });
-        apply_contact_results(&agents, &positions, &mut parallel, 0.5, true, |id, p| {
+        apply_contact_results(&agents, &positions, None, &mut parallel, 0.5, true, |id, p| {
             actual.push((id, p));
         });
         assert_eq!(serial, parallel);
         assert_eq!(expected, actual);
+        actual.clear();
+        apply_contact_results(&agents, &positions, Some(&changes), &mut masked, 0.5, true, |id, p| {
+            actual.push((id, p));
+        });
+        assert_eq!(serial, masked);
+        assert_eq!(expected, actual);
+        assert_eq!(masked[1].position, Vec3::Y);
         assert_eq!(parallel[CROWD_CHUNK].position, Vec3::ZERO);
         assert_eq!(parallel[n - 1].velocity, (Vec3::Y - Vec3::X) * 2.0);
     }

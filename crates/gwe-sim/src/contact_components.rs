@@ -138,6 +138,12 @@ fn root(parent: &mut [i32], mut i: usize) -> usize {
 }
 
 impl Components {
+    /// After a successful scatter the component weights are dead and their
+    /// prefix stores a bit for each proposal changed by the solve.
+    pub(super) fn changed_words(&self) -> &[u32] {
+        &self.weight[..self.weight.len().div_ceil(32)]
+    }
+
     fn partition(&mut self, moved: &[bool], edges: &[(u32, u32)], width: usize) -> usize {
         let n = moved.len();
         let split = self.mode != Mode::Components;
@@ -210,11 +216,16 @@ impl Components {
             self.lane[i] = heads[class];
             heads[class] = i;
         }
-        let mut loads = [0u32; MAX_GROUPS];
+        // Pack the lane as the tie-breaker so the hot loop only needs
+        // a contiguous unsigned minimum, without a second index scan.
+        const SHIFT: u32 = MAX_GROUPS.next_power_of_two().ilog2();
+        const _: () = assert!(MAX_EDGES <= (u32::MAX >> SHIFT) as usize);
+        let mut loads: [u32; MAX_GROUPS] = std::array::from_fn(|lane| lane as u32);
         for mut i in heads.into_iter().rev() {
             while i != usize::MAX {
-                let bucket = (0..count).min_by_key(|&b| loads[b]).unwrap();
-                loads[bucket] += self.weight[i];
+                let least = loads[..count].iter().copied().min().unwrap();
+                let bucket = (least & ((1 << SHIFT) - 1)) as usize;
+                loads[bucket] += self.weight[i] << SHIFT;
                 i = std::mem::replace(&mut self.lane[i], bucket);
             }
         }
@@ -357,13 +368,21 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
     );
     report.iterations = groups.iter().map(|g| g.report.iterations).max().unwrap_or(0);
     let _scatter = gwe_profiler::zone!("contacts/scatter");
+    // Mirror the comparison in apply_contact_results while both positions
+    // are in hand. Bit order restores the original request order regardless
+    // of which group produced the correction. No per-frame allocations.
+    let changed = &mut scratch.weight[..n.div_ceil(32)];
+    changed.fill(0);
     let mut reused = 0;
+    let mut busiest = 0;
     for g in groups {
         reused += g.probes.hits;
+        busiest = busiest.max(g.report.wall_checks - g.probes.hits);
         for (k, &idx) in g.slots.iter().enumerate() {
             if !solver.moved[idx] {
                 continue;
             }
+            changed[idx / 32] |= u32::from(g.positions[k] != positions[idx]) << (idx % 32);
             positions[idx] = g.positions[k];
             solver.budget[idx] = g.budget[k];
         }
@@ -381,6 +400,7 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
         report.max_pen_after = report.max_pen_after.max(r.max_pen_after);
     }
     gwe_profiler::plot("contacts/reused_probes", reused as f64);
+    gwe_profiler::plot("contacts/max_group_probes", busiest as f64);
     true
 }
 
@@ -485,6 +505,41 @@ mod tests {
     }
 
     #[test]
+    fn weighted_lanes_match_scalar_assignment_and_keep_pair_order() {
+        let mut scratch = Components {
+            mode: Mode::Movers,
+            ..Default::default()
+        };
+        let mut moved = vec![false; 50_000];
+        let weights: Vec<usize> = (0..256).map(|i| 1 + (i * 43) % 97).collect();
+        moved[..weights.len()].fill(true);
+        // Every writer has its own component, but many share anchors.
+        let edges: Vec<_> = weights.iter().enumerate().flat_map(|(i, &weight)| {
+            (0..weight).map(move |j| (i as u32, 500 + j as u32))
+        }).collect();
+        for width in [24, 3, 16] {
+            let count = scratch.partition(&moved, &edges, width);
+            assert_eq!(count, width * 2);
+            let mut ids: Vec<_> = (0..weights.len()).collect();
+            ids.sort_by_key(|&i| std::cmp::Reverse(weights[i].ilog2()));
+            let mut loads = vec![0; count];
+            let mut lane = vec![0; weights.len()];
+            for id in ids {
+                let chosen = (0..count).min_by_key(|&g| loads[g]).unwrap();
+                lane[id] = chosen;
+                loads[chosen] += weights[id];
+            }
+            for (g, group) in scratch.groups[..count].iter().enumerate() {
+                let actual = group.pairs.iter().map(|&(i, j)| {
+                    (group.slots[i as usize] as u32, group.slots[j as usize] as u32)
+                });
+                let expected = edges.iter().copied().filter(|&(i, _)| lane[i as usize] == g);
+                assert!(actual.eq(expected));
+            }
+        }
+    }
+
+    #[test]
     fn dense_shared_anchors_keep_their_lane_local_indices() {
         let mut scratch = Components {
             mode: Mode::Movers,
@@ -580,7 +635,14 @@ mod tests {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
         for _ in 0..2 {
             let mut end = initial.clone();
-            let result = pool.install(|| actual.resolve_game(&scene, &input, &mut end));
+            let (result, mask) = pool.install(|| {
+                let (report, words) = actual.resolve_game_updates(&scene, &input, &mut end);
+                (report, words.unwrap().to_vec())
+            });
+            assert_eq!(mask.len(), 1);
+            for (slot, &p) in initial.iter().enumerate() {
+                assert_eq!(mask[0] & (1 << slot) != 0, expected[slot] != p);
+            }
             assert_eq!(actual.test_group_count(), 3);
             assert_eq!(result, report);
             assert_eq!(end, expected);

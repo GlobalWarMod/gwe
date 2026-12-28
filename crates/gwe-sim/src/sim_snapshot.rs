@@ -845,7 +845,11 @@ fn fnv1a_u64(hash: &mut u64, value: u64) {
 
 /// Hashes `path` (`prefix_bytes` from the start for huge files) and returns
 /// `(total file size, hash)`; `(0, 0)` when the file is missing or unreadable.
-fn hash_file_binding(path: &std::path::Path, prefix_bytes: u64) -> (u64, u64) {
+fn hash_file_binding(
+    path: &std::path::Path,
+    prefix_bytes: u64,
+    cancelled: &impl Fn() -> bool,
+) -> (u64, u64) {
     use std::io::Read;
     let Ok(meta) = std::fs::metadata(path) else {
         return (0, 0);
@@ -863,6 +867,9 @@ fn hash_file_binding(path: &std::path::Path, prefix_bytes: u64) -> (u64, u64) {
     let mut reader = std::io::BufReader::new(file).take(prefix_bytes);
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if cancelled() {
+            return (0, 0);
+        }
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => fnv1a_update(&mut hash, &buf[..n]),
@@ -898,35 +905,101 @@ impl WorldNav {
     }
 }
 
-/// Computes the level data profile of a world: versions, level file hashes
-/// (`level.ai`, `level.spawn`, `level.game`), the `all.spawn` subgraph prefix
-/// and the in-memory navigation graph fingerprint.
+type RoutePaths = [std::path::PathBuf; 4];
+type FileBindings = [(u64, u64); 4];
+
+fn route_paths(root: &str, level: &str) -> RoutePaths {
+    let root = std::path::Path::new(root);
+    let gamedata = root.join("gamedata");
+    let data = if gamedata.is_dir() { gamedata.as_path() } else { root };
+    let dir = data.join("levels").join(level);
+    [
+        dir.join("level.ai"),
+        dir.join("level.spawn"),
+        dir.join("level.game"),
+        data.join("spawns").join("all.spawn"),
+    ]
+}
+
+fn read_bindings(paths: &RoutePaths, cancelled: &impl Fn() -> bool) -> FileBindings {
+    std::array::from_fn(|i| {
+        let prefix = if i == 3 { ALL_SPAWN_PREFIX_BYTES } else { u64::MAX };
+        hash_file_binding(&paths[i], prefix, cancelled)
+    })
+}
+
+type RouteStamp = Option<(u64, std::time::SystemTime, Option<std::time::SystemTime>)>;
+
+fn route_stamps(paths: &RoutePaths) -> Result<[RouteStamp; 4], String> {
+    let mut stamps = [None; 4];
+    for (path, stamp) in paths.iter().zip(&mut stamps) {
+        let metadata = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+        };
+        let modified = metadata.modified()
+            .map_err(|e| format!("cannot date {}: {e}", path.display()))?;
+        *stamp = Some((metadata.len(), modified, metadata.created().ok()));
+    }
+    Ok(stamps)
+}
+
+/// One slot-read job owns these bindings. They are never cached across
+/// loads. Only the mounted root and level select files, never snapshot data.
+#[doc(hidden)]
+pub struct RouteFileCheck {
+    paths: RoutePaths,
+    stamps: [RouteStamp; 4],
+    bindings: FileBindings,
+}
+
+impl RouteFileCheck {
+    /// Called by the slot reader, before the final slot revision check.
+    pub fn read(root: &str, level: &str, cancelled: impl Fn() -> bool) -> Result<Self, String> {
+        let _zone = gwe_profiler::zone!("save/route_files");
+        let paths = route_paths(root, level);
+        let stamps = route_stamps(&paths)?;
+        let bindings = read_bindings(&paths, &cancelled);
+        if cancelled() {
+            return Err("route profile read cancelled".into());
+        }
+        Ok(Self { paths, stamps, bindings })
+    }
+
+    fn finish(self, root: &str, level: &str) -> Result<FileBindings, String> {
+        if self.paths != route_paths(root, level) || self.stamps != route_stamps(&self.paths)? {
+            return Err("route profile changed while reading the slot".into());
+        }
+        Ok(self.bindings)
+    }
+
+    /// The owner consumes the result exactly once, in the same validation
+    /// and rollback path as synchronous snapshot restore.
+    pub fn restore(self, world: &mut WorldSim, parsed: &ParsedSnapshot<'_>) -> Result<(), String> {
+        let _zone = gwe_profiler::zone!("save/restore_world");
+        world.restore_parsed(parsed, Some(self))
+    }
+}
+
+/// Computes file bindings anew for each synchronous operation.
 fn compute_data_profile(
     root: &str,
     level: &str,
     nav: &WorldNav,
     geometry_revision: u64,
 ) -> DataProfile {
-    let root_path = std::path::Path::new(root);
-    let gamedata = {
-        let g = root_path.join("gamedata");
-        if g.is_dir() {
-            g
-        } else {
-            root_path.to_path_buf()
-        }
-    };
-    let level_dir = gamedata.join("levels").join(level);
-    let (nav_file_bytes, nav_file_hash) =
-        hash_file_binding(&level_dir.join("level.ai"), u64::MAX);
-    let (spawn_file_bytes, spawn_file_hash) =
-        hash_file_binding(&level_dir.join("level.spawn"), u64::MAX);
-    let (game_file_bytes, game_file_hash) =
-        hash_file_binding(&level_dir.join("level.game"), u64::MAX);
-    let (all_spawn_bytes, all_spawn_hash) = hash_file_binding(
-        &gamedata.join("spawns").join("all.spawn"),
-        ALL_SPAWN_PREFIX_BYTES,
-    );
+    let bindings = read_bindings(&route_paths(root, level), &|| false);
+    bind_graph(bindings, nav, geometry_revision)
+}
+
+fn bind_graph(bindings: FileBindings, nav: &WorldNav, geometry_revision: u64) -> DataProfile {
+    let [
+        (nav_file_bytes, nav_file_hash),
+        (spawn_file_bytes, spawn_file_hash),
+        (game_file_bytes, game_file_hash),
+        (all_spawn_bytes, all_spawn_hash),
+    ] = bindings;
     let mut profile = DataProfile {
         profile_version: DATA_PROFILE_VERSION,
         nav_file_bytes,
@@ -1799,7 +1872,7 @@ impl WorldSim {
     pub fn load_snapshot(&mut self, bytes: &[u8]) -> Result<(), String> {
         let parsed = container::parse_container(bytes)
             .map_err(|e| format!("cannot load snapshot: {e}"))?;
-        self.restore_parsed(&parsed)
+        self.restore_parsed(&parsed, None)
     }
 
     /// Restores a snapshot from a container the caller already parsed once
@@ -1816,7 +1889,7 @@ impl WorldSim {
         parsed: &ParsedSnapshot<'_>,
     ) -> Result<(), String> {
         let _z = gwe_profiler::zone!("save/restore_world");
-        self.restore_parsed(parsed)
+        self.restore_parsed(parsed, None)
     }
 
     /// Builds a fresh world from `config` and loads `bytes` into it.
@@ -1836,7 +1909,7 @@ impl WorldSim {
             config.lua_module.is_some(),
         )?;
         let mut sim = Self::new(config)?;
-        sim.restore_parsed(&parsed)?;
+        sim.restore_parsed(&parsed, None)?;
         Ok(sim)
     }
 
@@ -2964,7 +3037,11 @@ impl WorldSim {
         })
     }
 
-    fn restore_parsed(&mut self, parsed: &ParsedSnapshot<'_>) -> Result<(), String> {
+    fn restore_parsed(
+        &mut self,
+        parsed: &ParsedSnapshot<'_>,
+        files: Option<RouteFileCheck>,
+    ) -> Result<(), String> {
         let header = &parsed.header;
         validate_header_compat(
             header,
@@ -3063,7 +3140,7 @@ impl WorldSim {
         };
 
         // ---- phase 2: validate the whole decoded state (no mutation) --------
-        self.validate_decoded(&decoded)?;
+        self.validate_decoded(&decoded, files)?;
 
         // ---- phase 3: prepare every fallible application (no mutation) ------
         let prepared = self.prepare_decoded(&decoded, parsed)?;
@@ -3102,7 +3179,7 @@ impl WorldSim {
     /// Full semantic validation of a decoded snapshot against the live world
     /// (plan 58, R3). Runs before any mutation; every failure names the exact
     /// invariant and leaves the world untouched.
-    fn validate_decoded(&self, d: &DecodedSnapshot) -> Result<(), String> {
+    fn validate_decoded(&self, d: &DecodedSnapshot, files: Option<RouteFileCheck>) -> Result<(), String> {
         // Plan 79/E5: the saved profiler window is not restored (it is reset
         // after the commit), but its length must still be consistent.
         if d.measured_ticks > d.sim.tick {
@@ -3252,12 +3329,19 @@ impl WorldSim {
                 }
             }
         }
-        let live_profile = compute_data_profile(
-            &self.config_root,
-            &self.config_level,
-            &self.nav,
-            self.build.geometry_revision,
-        );
+        let live_profile = match files {
+            Some(files) => bind_graph(
+                files.finish(&self.config_root, &self.config_level)?,
+                &self.nav,
+                self.build.geometry_revision,
+            ),
+            None => compute_data_profile(
+                &self.config_root,
+                &self.config_level,
+                &self.nav,
+                self.build.geometry_revision,
+            ),
+        };
         validate_data_profile(&d.profile, &live_profile)?;
         let schedule = gwe_ai::BrainSchedule {
             cursor: d.schedule.cursor,
@@ -4068,6 +4152,15 @@ mod tests {
         let profile = |graph| compute_data_profile(root.to_str().unwrap(), "test", graph, 1);
         let first = nav(0.0);
         let saved = profile(&first);
+        let prepare = || RouteFileCheck::read(root.to_str().unwrap(), "test", || false).unwrap();
+        let checked = prepare().finish(root.to_str().unwrap(), "test").unwrap();
+        assert_eq!(bind_graph(checked, &first, 1), saved);
+        assert!(prepare().finish(root.to_str().unwrap(), "other").is_err());
+        assert!(RouteFileCheck::read(root.to_str().unwrap(), "test", || true).is_err());
+        let stale = prepare();
+        std::fs::write(path.join("level.spawn"), b"new").unwrap();
+        assert!(stale.finish(root.to_str().unwrap(), "test").is_err());
+        std::fs::remove_file(path.join("level.spawn")).unwrap();
         assert_eq!(first.fingerprint.get(), Some(&saved.graph_fingerprint));
         assert_eq!(profile(&first), saved);
         let other = nav(4.0);

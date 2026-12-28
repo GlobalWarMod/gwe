@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::startup::Cancel;
 use crate::world_barrier::WorldSwitch;
 
+use gwe_headless::sim::RouteFileCheck;
 use gwe_physics::PhysicsWorld;
 use gwe_save::io::{container_digest, SlotOutcomeKind};
 use gwe_save::{
@@ -488,7 +489,7 @@ fn load_slot_inner(
 ) -> Result<LoadSummary, String> {
     let transition = begin_load(store)?;
     let limit = read_limit(store)?;
-    let prepared = prepare_slot(store, slot, source, limit, &Cancel::default())?;
+    let prepared = prepare_slot(store, slot, source, limit, &Cancel::default(), false)?;
     apply_slot(store, slot, targets, transition, prepared, before_install)
 }
 
@@ -537,6 +538,7 @@ fn read_limit(store: &SaveStore) -> Result<usize, String> {
 
 struct PreparedSlot {
     file: SaveFile,
+    routes: Option<RouteFileCheck>,
     revision: u64,
     key: Option<String>,
     bytes: u64,
@@ -549,6 +551,7 @@ fn prepare_slot(
     source: Option<SlotSource>,
     limit: usize,
     cancel: &Cancel,
+    read_routes: bool,
 ) -> Result<PreparedSlot, String> {
     let _z = gwe_profiler::zone!("save/prepare");
     cancel.check()?;
@@ -615,11 +618,17 @@ fn prepare_slot(
     }
 
     cancel.check()?;
+    let routes = if read_routes && file.sections().iter().any(|s| s.name == SECTION_WORLD) {
+        let level = store.level().ok_or("no mounted level for route validation")?;
+        Some(RouteFileCheck::read(store.root(), level, || cancel.cancelled())?)
+    } else {
+        None
+    };
     if read.recheck(store, slot, limit, cancel)? != read.revision {
         return Err(format!("load slot '{slot}': revision changed during validation"));
     }
     cancel.check()?;
-    Ok(PreparedSlot { file, revision: read.revision, key: read.key, bytes, started })
+    Ok(PreparedSlot { file, routes, revision: read.revision, key: read.key, bytes, started })
 }
 
 // Only the owner holds the switch. Closing the window drops it immediately,
@@ -668,7 +677,7 @@ impl LoadRequest {
 }
 
 fn read_job(mut reader: SaveStore, slot: &str, limit: usize, cancel: &Cancel) -> ReadResult {
-    let result = prepare_slot(&mut reader, slot, None, limit, cancel);
+    let result = prepare_slot(&mut reader, slot, None, limit, cancel, true);
     ReadResult { reader, result }
 }
 
@@ -757,7 +766,7 @@ fn apply_slot(
     before_install: impl FnOnce(),
 ) -> Result<LoadSummary, String> {
     let _z = gwe_profiler::zone!("save/load");
-    let PreparedSlot { file, revision, key, bytes, started } = prepared;
+    let PreparedSlot { file, routes, revision, key, bytes, started } = prepared;
     // ---- section table validation -----------------------------------------
     let mut known: Vec<&Section> = Vec::new();
     let mut unknown: Vec<Section> = Vec::new();
@@ -1121,7 +1130,11 @@ fn apply_slot(
     // ---- apply: World/Sim -------------------------------------------------
     let mut world_error: Option<String> = None;
     if let (Some(world), Some(rt)) = (&world_data, targets.sim.as_deref_mut()) {
-        if let Err(e) = rt.sim.load_parsed_snapshot(&world.snapshot) {
+        let result = match routes {
+            Some(files) => files.restore(&mut rt.sim, &world.snapshot),
+            None => rt.sim.load_parsed_snapshot(&world.snapshot),
+        };
+        if let Err(e) = result {
             world_error = Some(format!("World/Sim restore: {e}"));
         } else {
             rt.restore_clock_state(world.ticks, world.accumulator);

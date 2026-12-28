@@ -371,21 +371,34 @@ impl AgentContacts {
         report
     }
 
-    /// The game uses a shared, immutable physics scene during this phase.
-    /// Other PhysicsWorld implementations retain their original bounds.
+    #[cfg(test)]
     pub(crate) fn resolve_game<P: PhysicsWorld + Sync>(
         &mut self,
         physics: &P,
         agents: &[ContactAgent],
         positions: &mut [Vec3],
     ) -> ContactReport {
+        self.resolve_game_updates(physics, agents, positions).0
+    }
+
+    /// The game supplies proposed positions and shares an immutable scene.
+    /// Group scatter can report exactly which compact slots changed. Fall
+    /// back to the full comparison for serial solves and non-finite inputs.
+    pub(crate) fn resolve_game_updates<P: PhysicsWorld + Sync>(
+        &mut self,
+        physics: &P,
+        agents: &[ContactAgent],
+        positions: &mut [Vec3],
+    ) -> (ContactReport, Option<&[u32]>) {
         let mut report = self.collect_pairs(agents, positions);
-        if !self.watch.is_empty()
-            && !components::solve(self, physics, agents, positions, &mut report)
-        {
+        if !self.watch.is_empty() {
+            if components::solve(self, physics, agents, positions, &mut report) {
+                let mask = (report.invalid_inputs == 0).then(|| self.components.changed_words());
+                return (report, mask);
+            }
             self.serial_passes(physics, agents, positions, &mut report);
         }
-        report
+        (report, None)
     }
 
     fn rebuild_grid(
@@ -793,7 +806,9 @@ enum ShiftCheck {
 // and filters are constant. The index is a hint, all bits must match.
 #[derive(Default)]
 struct ShiftProbes {
-    entries: Vec<Option<([u32; 3], ShiftCheck)>>,
+    // Two exact targets per set. Keep the same total storage as the
+    // direct-mapped cache when two wall or support probes hash alike.
+    entries: Vec<[Option<([u32; 3], ShiftCheck)>; 2]>,
     hits: u64,
 }
 
@@ -802,23 +817,27 @@ impl ShiftProbes {
 
     fn reset(&mut self) {
         self.entries.clear();
-        self.entries.resize(Self::SLOTS, None);
+        self.entries.resize(Self::SLOTS / 2, [None; 2]);
         self.hits = 0;
     }
 
     fn get(&mut self, p: Vec3, query: impl FnOnce() -> ShiftCheck) -> ShiftCheck {
         let key = p.to_array().map(f32::to_bits);
         let hash = key[0] ^ key[1].rotate_left(11) ^ key[2].rotate_left(21);
-        let slot = (hash.wrapping_mul(0x9e37_79b9) >> (32 - Self::SLOTS.ilog2())) as usize;
-        let entry = &mut self.entries[slot];
-        if let Some((old, result)) = *entry {
-            if old == key {
-                self.hits += 1;
-                return result;
+        let slot = (hash.wrapping_mul(0x9e37_79b9) >> (32 - (Self::SLOTS / 2).ilog2())) as usize;
+        let set = &mut self.entries[slot];
+        for way in 0..2 {
+            if let Some((old, result)) = set[way] {
+                if old == key {
+                    self.hits += 1;
+                    set.swap(0, way);
+                    return result;
+                }
             }
         }
         let result = query();
-        *entry = Some((key, result));
+        set[1] = set[0];
+        set[0] = Some((key, result));
         result
     }
 }
@@ -843,17 +862,19 @@ impl Pass<'_> {
             let (i, j) = self.watch[w];
             let (ii, jj) = (i as usize, j as usize);
             let (a_old, b_old) = (agents[ii].old, agents[jj].old);
-            let (a_new, b_new) = (positions[ii], positions[jj]);
-            let start_dist = capsule_distance(a_old, b_old);
-            if start_dist < MIN_SEPARATION - PENETRATION_EPS {
-                continue; // already overlapping at the start: resolved by the projections
-            }
             let da = self.disp[ii];
             let db = self.disp[jj];
             let (min_dist, t_min) = swept_min_distance(a_old, da, b_old, db);
-            if min_dist >= MIN_SEPARATION - PENETRATION_EPS {
+            // The sweep already includes the start. Only an actual hit
+            // later in the step needs to distinguish an initial overlap
+            // (handled by projection) from a crossing.
+            if min_dist >= MIN_SEPARATION - PENETRATION_EPS
+                || t_min == 0.0
+                || capsule_distance(a_old, b_old) < MIN_SEPARATION - PENETRATION_EPS
+            {
                 continue;
             }
+            let (a_new, b_new) = (positions[ii], positions[jj]);
             let end_dist = capsule_distance(a_new, b_new);
             let swapped = horizontal_dot(a_old, b_old, a_new, b_new) < 0.0;
             if end_dist < MIN_SEPARATION - PENETRATION_EPS && !swapped {
@@ -918,15 +939,21 @@ impl Pass<'_> {
             let (ii, jj) = (i as usize, j as usize);
             let pa = positions[ii];
             let pb = positions[jj];
+            let dx = pa.x - pb.x;
+            let dz = pa.z - pb.z;
+            let dh2 = dx * dx + dz * dz;
+            // Most watched pairs never close. This bound is valid on every
+            // sweep: req_h² cannot exceed MIN_SEPARATION² even on a slope.
+            if dh2 >= MIN_SEPARATION * MIN_SEPARATION {
+                continue;
+            }
             let dy = ((pa.y - pb.y).abs() - 2.0 * AGENT_HALF_HEIGHT).max(0.0);
             if dy >= MIN_SEPARATION {
                 continue;
             }
             // Horizontal separation required to reach the capsule distance target.
             let req_h = (MIN_SEPARATION * MIN_SEPARATION - dy * dy).sqrt();
-            let dx = pa.x - pb.x;
-            let dz = pa.z - pb.z;
-            let dist_h = (dx * dx + dz * dz).sqrt();
+            let dist_h = dh2.sqrt();
             if dist_h >= req_h - PENETRATION_EPS {
                 continue;
             }
@@ -1447,8 +1474,17 @@ mod tests {
         assert_eq!(probes.get(p, || panic!("exact repeat")), ShiftCheck::Clear);
         assert_eq!(probes.get(q, || ShiftCheck::Blocked), ShiftCheck::Blocked);
         assert_eq!(probes.get(q, || panic!("wall repeat")), ShiftCheck::Blocked);
-        assert_eq!(probes.get(p, || ShiftCheck::Clear), ShiftCheck::Clear);
-        assert_eq!(probes.hits, 2);
+        assert_eq!(probes.get(p, || panic!("conflicting repeat")), ShiftCheck::Clear);
+        let r = Vec3::new(
+            f32::from_bits(p.x.to_bits() ^ 2 << 11),
+            f32::from_bits(p.y.to_bits() ^ 2),
+            p.z,
+        );
+        // p was touched last, so this third colliding key must evict q.
+        assert_eq!(probes.get(r, || ShiftCheck::Unsupported), ShiftCheck::Unsupported);
+        assert_eq!(probes.get(p, || panic!("recent repeat")), ShiftCheck::Clear);
+        assert_eq!(probes.get(q, || ShiftCheck::Blocked), ShiftCheck::Blocked);
+        assert_eq!(probes.hits, 4);
         // Same position after a world edit may have lost its floor.
         probes.reset();
         assert_eq!(probes.hits, 0);
