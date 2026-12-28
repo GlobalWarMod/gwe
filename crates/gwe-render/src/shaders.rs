@@ -263,7 +263,7 @@ pub fn lightning_wgsl() -> String {
 
 /// Bullet visual FX shader (`bullet_fx.wgsl`): CPU-built camera-facing
 /// tracer ribbons (`misc.x < 0.5`: hot core across the width, brighter head),
-/// muzzle flash star billboards (`misc.x < 1.5`: radial glow + 4-point star)
+/// muzzle flash billboards (`misc.x < 1.5`: hot core and warm afterglow)
 /// and impact billboards (`misc.x >= 1.5`: `misc.y < 0.5` alpha dust, else
 /// radial sparks). Group 0: `BulletFxUniform` (`view_proj` + reserved params,
 /// 80 bytes).
@@ -898,8 +898,7 @@ mod tests {
             "if (in.misc.x < 0.5) {",
             "let across = clamp(1.0 - abs(in.uv.x), 0.0, 1.0);",
             "} else if (in.misc.x < 1.5) {",
-            "let ray_x = clamp(1.0 - abs(in.uv.y) * 6.0, 0.0, 1.0)",
-            "let ray_y = clamp(1.0 - abs(in.uv.x) * 6.0, 0.0, 1.0)",
+            "return muzzle_flash(in.uv, rgb, in.color.a, in.misc.y);",
             "if (in.misc.y < 0.5) {",
             "return dust_cloud(in.uv, rgb, in.color.a);",
             "let streaks = ember(in.uv,",
