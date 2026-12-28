@@ -806,21 +806,24 @@ struct ShiftProbes {
     // direct-mapped cache when two wall or support probes hash alike.
     entries: Vec<[Option<([u32; 3], ShiftCheck)>; 2]>,
     hits: u64,
+    shift: u32,
 }
 
 impl ShiftProbes {
-    const SLOTS: usize = 512;
-
-    fn reset(&mut self) {
+    fn reset(&mut self, edges: usize) {
+        // A large connected component cannot be split. Keep more of its
+        // repeated queries across sweeps without clearing 32 KiB per small group.
+        let sets: usize = if edges >= 512 { 1024 } else { 256 };
+        self.shift = 32 - sets.ilog2();
         self.entries.clear();
-        self.entries.resize(Self::SLOTS / 2, [None; 2]);
+        self.entries.resize(sets, [None; 2]);
         self.hits = 0;
     }
 
     fn get(&mut self, p: Vec3, query: impl FnOnce() -> ShiftCheck) -> ShiftCheck {
         let key = p.to_array().map(f32::to_bits);
         let hash = key[0] ^ key[1].rotate_left(11) ^ key[2].rotate_left(21);
-        let slot = (hash.wrapping_mul(0x9e37_79b9) >> (32 - (Self::SLOTS / 2).ilog2())) as usize;
+        let slot = (hash.wrapping_mul(0x9e37_79b9) >> self.shift) as usize;
         let set = &mut self.entries[slot];
         for way in 0..2 {
             if let Some((old, result)) = set[way] {
@@ -1270,6 +1273,9 @@ enum PairResult {
 /// allowance, swept collision report and watch list) — the shared pair rule of
 /// the grid path and the long-move fallback (plan 63/W2).
 #[allow(clippy::too_many_arguments)]
+// Inline the shared rule into both grid loops. This keeps the source
+// capsule and output slices live across the neighbours of a dense row.
+#[inline(always)]
 fn evaluate_pair(
     i: u32,
     j: u32,
@@ -1468,7 +1474,7 @@ mod tests {
     #[test]
     fn shift_probes_verify_all_coordinates_and_expire_between_solves() {
         let mut probes = ShiftProbes::default();
-        probes.reset();
+        probes.reset(511);
         let p = Vec3::new(1.0, 0.92, 3.0);
         // Same mixed hash as p, but different bits in two coordinates.
         let q = Vec3::new(
@@ -1493,10 +1499,14 @@ mod tests {
         assert_eq!(probes.get(q, || ShiftCheck::Blocked), ShiftCheck::Blocked);
         assert_eq!(probes.hits, 4);
         // Same position after a world edit may have lost its floor.
-        probes.reset();
+        probes.reset(512);
+        assert_eq!(probes.entries.len(), 1024);
         assert_eq!(probes.hits, 0);
         assert_eq!(probes.get(p, || ShiftCheck::Unsupported), ShiftCheck::Unsupported);
         assert_eq!(probes.get(p, || panic!("floor repeat")), ShiftCheck::Unsupported);
+        probes.reset(1);
+        assert_eq!(probes.entries.len(), 256);
+        assert_eq!(probes.get(p, || ShiftCheck::Clear), ShiftCheck::Clear);
     }
 
     #[test]
