@@ -49,9 +49,8 @@ pub struct BodyModel {
     pub skeleton: Skeleton,
     /// Skinning palette of the current pose (`global * inverse(bind)`).
     pub palette: Vec<Mat4>,
-    /// Scratch buffer of the current-pose global bone matrices (reused by
-    /// [`BodyModel::apply_pose`], no per-update allocation).
-    globals: Vec<Mat4>,
+    /// Pre-IK global transforms. Skinning computes the final globals in-place.
+    pub(super) globals: Vec<Mat4>,
     /// Albedo texture (model DDS or procedural checker fallback).
     pub texture: WorldTexture,
     /// Human-readable note about the texture source.
@@ -274,8 +273,6 @@ impl BodyModel {
                 pose.bones.len()
             ));
         }
-        self.globals.resize(n, Mat4::IDENTITY);
-        compute_global_matrices(&self.skeleton, pose, &mut self.globals);
         self.palette.resize(n, Mat4::IDENTITY);
         compute_skin_matrices(&self.skeleton, pose, &mut self.palette);
         Ok(())

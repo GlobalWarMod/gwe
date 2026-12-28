@@ -208,6 +208,7 @@ fn run(
     let mut steps = 0u64;
     let mut stalls = 0u64;
     let mut queries = None;
+    let mut foot_cache = body_app::ProbeCache::default();
     let mut pending = None;
     let mut travelled = 0.;
     let dropped = p.player_clock().dropped_steps();
@@ -271,7 +272,10 @@ fn run(
             .take()
             .map(|(id, at)| (id, at, initial.tick + steps + 1, Instant::now()));
         steps += count as u64;
-        let pose = Pose::new(&p, state, initial.tick + steps, time);
+        let mut pose = Pose::new(&p, state, initial.tick + steps, time);
+        if let Some(probes) = input.foot_probes {
+            foot_cache.sample(physics, probes, &mut pose.body, raw);
+        }
         let mut exchange = port.0.lock().unwrap();
         exchange.pose = pose;
         if exchange.jump.is_none() {
