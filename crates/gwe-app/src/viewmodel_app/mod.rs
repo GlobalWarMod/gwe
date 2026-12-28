@@ -884,7 +884,15 @@ impl ViewModelApp {
             renderer.clear_laser_dot();
             return None;
         }
-        Some((cam.position, dot_world))
+        // The rail socket is off-axis. Projecting through its near HUD
+        // position puts the spot directly underneath the module. Sight
+        // the parallel beam at 25 m, retaining the camera-side wall check.
+        let target = if self.laser_mount.is_some() {
+            laser::rail_target(dot_world, forward)
+        } else {
+            dot_world
+        };
+        Some((cam.position, target))
     }
 
     pub(crate) fn show_laser(&mut self, renderer: &mut Renderer, result: LaserSolve) {
