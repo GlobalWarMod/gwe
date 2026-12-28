@@ -624,8 +624,8 @@ fn print_help() {
     println!("  --laser-range M      effective laser range in metres, 0.1..=20000 (default 20000 from LaserConfig)");
     println!("  --viewmodel-left <ogf>  left hand / offhand HUD model OGF relative to gamedata/meshes, drawn in HudLayer::Offhand (no aim, no laser; may be used without --viewmodel; off by default, zero cost)");
     println!("  --hud-suit <section>    actor / outfit config section (alias --hud-profile) whose hands profile (player_hud_section / player_hud_section_left) is resolved from gwe-items::hud; needs a model or --hud-item flag; optional with --viewmodel (auto-attach from [actor] player_hud_section)");
-    println!("  --hud-fov <deg>      vertical equipment FOV (30..110, default 60)");
-    println!("  --hud-offset-z <m>   equipment depth (-0.15..0.30, default -0.04, positive forward)");
+    println!("  --hud-fov <deg>      vertical equipment FOV (30..110, default 52)");
+    println!("  --hud-offset-z <m>   equipment depth (-0.15..0.30, default -0.09, positive forward)");
     println!("  --hud-item <section>    weapon / item config section of the right slot: hud = <section>, hud_item_measures (hands_attach/item_attach/_16x9), hud_fov, anchors; also resolves the right model when --viewmodel is absent");
     println!("  --hud-item-left <section> weapon / item config section of the left / offhand slot (resolves its model when --viewmodel-left is absent)");
     println!("  --body-rig           first-person body rig: visible legs / lower body of the worn suit in the Primary view (off by default, zero cost)");
@@ -3123,37 +3123,6 @@ struct DisplayAssets {
     details: Option<details::DetailsSystem>,
 }
 
-// The map catalogue owns the indoor/outdoor classification. Read only
-// section and key names so legacy CP1251 comments do not affect parsing.
-fn underground_map(catalogue: &[u8], level: &str) -> bool {
-    let mut matched = false;
-    for raw in String::from_utf8_lossy(catalogue).lines() {
-        let line = raw.split(';').next().unwrap_or_default().trim();
-        if let Some(header) = line.strip_prefix('[') {
-            matched = header.split_once(']').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case(level));
-        } else if matched {
-            if let Some((key, value)) = line.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("pda_map_layer") {
-                    return value.trim().eq_ignore_ascii_case("underground");
-                }
-            }
-        }
-    }
-    false
-}
-
-#[test]
-fn underground_maps_are_selected_by_section_and_layer() {
-    let data = b"[labx8]
-
-pda_map_layer = underground ; comment
-[factory]
-";
-    assert!(underground_map(data, "LABX8"));
-    assert!(!underground_map(data, "factory"));
-    assert!(!underground_map(data, "lab"));
-}
-
 #[inline(never)]
 fn upload_scene(
     renderer: &mut Renderer,
@@ -3168,7 +3137,7 @@ fn upload_scene(
     if let Some(level) = assets {
         let catalogue = std::path::Path::new(&cfg.root).join("gamedata/configs/game_maps_single.ltx");
         let underground = std::fs::read(catalogue)
-            .is_ok_and(|data| underground_map(&data, &level.level_name));
+            .is_ok_and(|data| gwe_net_session::player::underground_map(&String::from_utf8_lossy(&data), &level.level_name));
         renderer.set_underground(underground);
         if underground {
             renderer.set_indoor_lamps(&level.indoor_lamps);
@@ -9296,7 +9265,7 @@ mod tests {
         assert!(parse(&["--hud-offset-z", "-1"]).is_err());
         let registry = cvars_app::new_registry();
         let mut reg = cvars_app::lock(&registry);
-        assert_eq!(reg.get_f32("hud_fov"), Some(60.0));
+        assert_eq!(reg.get_f32("hud_fov"), Some(52.0));
         assert!(reg.set("hud_offset_z", "0.12").is_ok());
         assert!(reg.set("hud_fov", "111").is_err());
     }

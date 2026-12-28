@@ -974,9 +974,9 @@ pub(crate) struct Framing {
 impl Framing {
     pub(crate) fn apply(renderer: &mut Renderer, vars: &gwe_core::SharedCVars) -> Self {
         let reg = crate::cvars_app::lock(vars);
-        let fov = reg.get_f32("hud_fov").unwrap_or(60.0);
+        let fov = reg.get_f32("hud_fov").unwrap_or(52.0);
         renderer.set_hud_fov(fov);
-        Self { fov, offset: reg.get_f32("hud_offset_z").unwrap_or(-0.04) }
+        Self { fov, offset: reg.get_f32("hud_offset_z").unwrap_or(-0.09) }
     }
 
     fn place(self, rig: Mat4) -> Mat4 {

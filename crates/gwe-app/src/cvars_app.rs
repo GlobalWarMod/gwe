@@ -49,8 +49,8 @@ pub fn new_registry() -> SharedCVars {
     register_engine_cvars(&mut registry);
     register_save_cvars(&mut registry);
     for (name, default, min, max, help) in [
-        ("hud_fov", "60", 30.0, 110.0, "Vertical weapon and hands FOV in degrees"),
-        ("hud_offset_z", "-0.04", -0.15, 0.30, "Equipment offset in metres, positive forward"),
+        ("hud_fov", "52", 30.0, 110.0, "Vertical weapon and hands FOV in degrees"),
+        ("hud_offset_z", "-0.09", -0.15, 0.30, "Equipment offset in metres, positive forward"),
     ] {
         registry.register(
             gwe_core::CVarDef::new(name, default, CVarKind::Float { min, max }, help)

@@ -334,7 +334,7 @@ mod tests {
                 "cos(dot(d0, p) * 4.833 + t * 6.88)",
                 "let fresnel = 0.02 + 0.98 * pow(1.0 - cos_v, 5.0);",
                 "let refl_weight = clamp(fresnel * (1.0 - 0.85 * roughness) * 0.16, 0.0, 0.20);",
-                "let refl = water_sky(rs) * 0.72;",
+                "let refl = water_sky(rs) * (0.72 * (1.0 - env.torch_dir.w));",
                 "let shininess = mix(1400.0, 70.0, roughness);",
                 "let sun_spec = env.sun_color.rgb",
                 "let depth_t = clamp(1.0 - exp(-thickness * 1.15 * absorb_scale), 0.0, 1.0);",

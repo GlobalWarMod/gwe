@@ -15689,6 +15689,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn underground_blocks_weather_and_flashlight_is_reversible() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let center = Vec3::new(-2., 1., 0.);
+        r.views_mut()[0].camera = crate::Camera::look_at(center + Vec3::Z, center, 60.);
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            r.set_underground(true);
+            let dark = render_bytes(&mut r, &device, 2);
+            r.set_environment(Environment {
+                ambient: [0.9; 3],
+                sun_intensity: 3.,
+                fog_density: 0.9,
+                ..Environment::default()
+            });
+            assert!(dark == render_bytes(&mut r, &device, 2), "weather leaked indoors");
+            r.set_flashlight(true);
+            let lit = render_bytes(&mut r, &device, 2);
+            assert!(changed_pixels(&dark, &lit) > 500, "torch did not light receiver");
+            r.set_flashlight(false);
+            assert!(dark == render_bytes(&mut r, &device, 2));
+            r.set_underground(false);
+            assert!(changed_pixels(&dark, &render_bytes(&mut r, &device, 2)) > 500);
+        }
+    }
+
+    #[test]
     fn rain_cover_keeps_sheltered_materials_dry_in_both_paths() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {

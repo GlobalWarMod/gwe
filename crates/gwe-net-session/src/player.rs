@@ -2306,7 +2306,8 @@ pub fn synthetic_input(tick: u64, charged: bool) -> PlayerInput {
     }
 }
 
-fn underground_map(maps: &str, level: &str) -> bool {
+/// Shared map layer used for player placement and daylight exclusion.
+pub fn underground_map(maps: &str, level: &str) -> bool {
     let mut selected = false;
     for line in maps.lines() {
         let line = line.split(';').next().unwrap_or_default().trim();
