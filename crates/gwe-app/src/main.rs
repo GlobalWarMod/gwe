@@ -4080,12 +4080,13 @@ fn run_headless(
         let ws = weather_rt.stats();
         if ws.samples_applied > 0 || ws.visual_updates > 0 {
             let line = format!(
-                "weather runtime: {} sample(s) applied, {} visual update(s), {} texture reload(s), {} cloud profile update(s), dynamic {}",
+                "weather runtime: {} sample(s) applied, {} visual update(s), {} texture reload(s), {} cloud profile update(s), dynamic {}, surface wetness {:.3}",
                 ws.samples_applied,
                 ws.visual_updates,
                 ws.texture_reloads,
                 ws.cloud_profile_updates,
-                if weather_rt.dynamic_active() { "on" } else { "off" }
+                if weather_rt.dynamic_active() { "on" } else { "off" },
+                renderer.weather_visual().wetness
             );
             println!("{line}");
             log::info!("{line}");

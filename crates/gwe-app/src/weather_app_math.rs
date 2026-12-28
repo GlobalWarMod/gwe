@@ -290,6 +290,16 @@ pub fn visual_settings_from(
     v.sanitized()
 }
 
+/// Rain builds a surface film faster than it evaporates. Work in seconds so
+/// a hitch or a different refresh rate does not change the rate of drying.
+pub(crate) fn advance_surface_wetness(wetness: f32, target: f32, dt: f32) -> f32 {
+    if wetness == target || !dt.is_finite() || dt <= 0.0 {
+        return wetness;
+    }
+    let time_constant = if target > wetness { 12.0 } else { 75.0 };
+    wetness + (target - wetness) * (-(-dt / time_constant).exp_m1())
+}
+
 // ---------------------------------------------------------------------------
 // Dynamic machine state serialization (cvar `r_weather_dynamic_state`)
 // ---------------------------------------------------------------------------

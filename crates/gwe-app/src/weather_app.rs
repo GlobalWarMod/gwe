@@ -19,7 +19,8 @@
 //! * **Weather visuals** (`r_weather_visual` + `r_weather_*`, default off):
 //!   derives [`WeatherVisualSettings`] from the cvars and the current weather
 //!   sample (height fog density/colour/far plane, wetness from
-//!   `rain_density` when `r_weather_wet < 0`, rain layers, wind gusts) and
+//!   `rain_density` with accumulation and drying when `r_weather_wet < 0`,
+//!   rain layers, wind gusts) and
 //!   calls `Renderer::set_weather_visual` only when the settings change. The
 //!   default (master off) applies `WeatherVisualSettings::default()`, which
 //!   is bit-identical to a renderer without the system.
@@ -252,6 +253,7 @@ pub struct WeatherRuntime {
     cur_buf: Weather,
     tgt_buf: Weather,
     sample_valid: bool,
+    surface_wetness: Option<f32>,
     want_sky: String,
     want_clouds: String,
     // Renderer sync keys.
@@ -319,6 +321,7 @@ impl WeatherRuntime {
             cur_buf: empty_weather(),
             tgt_buf: empty_weather(),
             sample_valid: false,
+            surface_wetness: None,
             want_sky: String::new(),
             want_clouds: String::new(),
             last_opts_rev: u64::MAX,
@@ -395,13 +398,18 @@ impl WeatherRuntime {
         self.apply_fx(renderer, weather);
     }
 
-    fn set_visuals(&mut self, renderer: &mut Renderer, opts: &WeatherVisualOpts) {
-        let visual = if opts.enabled {
-            let sample = self.sample_valid.then_some(&self.sample);
-            visual_settings_from(opts, sample)
+    fn set_visuals(&mut self, renderer: &mut Renderer, opts: &WeatherVisualOpts, dt: f32) {
+        let sample = self.sample_valid.then_some(&self.sample);
+        let mut visual = visual_settings_from(opts, sample);
+        if opts.enabled && opts.wet < 0.0 {
+            let previous = self.surface_wetness.unwrap_or(visual.wetness);
+            let wetness = math::advance_surface_wetness(previous, visual.wetness, dt);
+            self.surface_wetness = Some(wetness);
+            // Avoid rewriting the renderer settings for sub-visible changes.
+            visual.wetness = (wetness * 255.0).round() / 255.0;
         } else {
-            WeatherVisualSettings::default()
-        };
+            self.surface_wetness = None;
+        }
         if renderer.weather_visual() != visual {
             renderer.set_weather_visual(visual);
             self.visual_updates += 1;
@@ -451,6 +459,7 @@ impl WeatherRuntime {
         if let Some((entry_gen, state)) = map.remove(&registry_key(cvars)) {
             if entry_gen > self.created_load_gen && entry_gen > self.last_applied_load_gen {
                 self.pending_load = Some((entry_gen, state));
+                self.surface_wetness = None;
             }
         }
     }
@@ -557,15 +566,17 @@ impl WeatherRuntime {
                 generation_changed,
             );
         } else if self.cycle_secs > 0.0 {
-            self.frame_cycle(renderer, opts, hour, hour_changed, force);
+            self.frame_cycle(renderer, hour, hour_changed, force);
         } else {
-            self.frame_static(renderer, opts, force);
+            self.frame_static(opts, force);
         }
+        self.set_visuals(renderer, &opts.visual, dt);
         true
     }
 
     fn set_touched_idle(&mut self) {
         self.touched = false;
+        self.surface_wetness = None;
         self.dynamic_active = false;
         self.prev_transitioning = false;
         self.profile_class.clear();

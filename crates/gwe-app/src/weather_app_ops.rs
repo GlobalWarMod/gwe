@@ -5,7 +5,7 @@ use gwe_core::SharedCVars;
 use gwe_render::weather_dynamic::{DynamicWeather, WeatherDynamicConfig};
 use gwe_render::{
     effective_profile, parse_flare_section, CloudProfiles, FlareSettings, RainSettings, Renderer,
-    SkySettings, SkyTextures, Weather, WeatherDay, WeatherVisualSettings, WorldTexture,
+    SkySettings, SkyTextures, Weather, WeatherDay, WorldTexture,
 };
 
 use super::math::*;
@@ -566,12 +566,6 @@ impl WeatherRuntime {
                 m.update(dt);
             }
         }
-        if opts.visual.enabled || self.force_apply || hour_changed {
-            self.set_visuals(renderer, &opts.visual);
-        } else if renderer.weather_visual() != WeatherVisualSettings::default() {
-            renderer.set_weather_visual(WeatherVisualSettings::default());
-            self.visual_updates += 1;
-        }
         self.logs_transition(hour);
         let (transition_active, class_changed, resample) = {
             let Some(machine) = self.dynamic.as_ref() else {
@@ -694,7 +688,6 @@ impl WeatherRuntime {
     pub(super) fn frame_cycle(
         &mut self,
         renderer: &mut Renderer,
-        opts: &WeatherRuntimeCvars,
         hour: f32,
         hour_changed: bool,
         force: bool,
@@ -712,14 +705,13 @@ impl WeatherRuntime {
                 self.force_apply = true;
             }
         }
-        self.set_visuals(renderer, &opts.visual);
         if hour_changed || force || !self.sample_valid || self.profile_class.is_empty() {
             let built = match self.base_day.as_ref() {
                 Some(day) => day_at_into(&mut self.sample, day, hour),
                 None => false,
             };
+            self.sample_valid = built;
             if built {
-                self.sample_valid = true;
                 copy_weather_into(&mut self.cur_buf, &self.sample);
                 assign_str(&mut self.want_sky, &self.sample.sky_texture);
                 self.want_clouds.clear();
@@ -736,23 +728,17 @@ impl WeatherRuntime {
     /// Static baseline (no dynamic, no hourly cycle): only derives the
     /// weather visuals from the baseline weather when enabled; the renderer
     /// baseline itself is maintained by `apply_sky_options`.
-    pub(super) fn frame_static(
-        &mut self,
-        renderer: &mut Renderer,
-        opts: &WeatherRuntimeCvars,
-        force: bool,
-    ) {
+    pub(super) fn frame_static(&mut self, opts: &WeatherRuntimeCvars, force: bool) {
         if force || !self.sample_valid {
             let built = match self.base_day.as_ref() {
                 Some(day) => day_at_into(&mut self.sample, day, opts.weather_hour as f32),
                 None => false,
             };
+            self.sample_valid = built;
             if built {
-                self.sample_valid = true;
                 copy_weather_into(&mut self.cur_buf, &self.sample);
             }
         }
-        self.set_visuals(renderer, &opts.visual);
         self.force_apply = false;
     }
 
