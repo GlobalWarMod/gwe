@@ -6,10 +6,10 @@
 //! Targets are indexed as `player`, `npc:<i>` (decorative ring actor index),
 //! `agent:<i>` (simulation agent index) or a bare `<i>`: a simulation agent
 //! when `--sim` is active, otherwise a decorative NPC. Each target casts up to
-//! two rays from chest height (`TARGET_ORIGIN_HEIGHT` above the feet) against
+//! three rays along two directions from chest height (`TARGET_ORIGIN_HEIGHT` above the feet) against
 //! the level geometry only: straight up (`cutaway_max_height`, roofs /
 //! ceilings) and towards the Primary camera (`CAMERA_RAY_MARGIN` before the
-//! camera). Hits become cut spheres of `cutaway_radius` metres, capped by
+//! camera). An obstructed camera segment is also tested in reverse. Hits become cut spheres of `cutaway_radius` metres, capped by
 //! `cutaway_max_targets` / `cutaway_max_points`. Recasts happen on the
 //! `cutaway_recast_ms` timer, on a target / camera displacement of more than
 //! [`move_eps`] metres, on a world epoch, target identity or teleport change,
@@ -323,6 +323,9 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
     }
     let cap = max_points.min(settings.max_points as usize);
     let mut casts = 0;
+    // Only blocked segments need a reverse query. Keep both ends bounded
+    // by the original sight line, even for paper-thin or solid colliders.
+    let mut blocked = [None; MAX_TARGETS];
     for toward_camera in [true, false] {
         let enabled = if toward_camera {
             settings.casts.uses_camera()
@@ -332,7 +335,7 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
         if !enabled {
             continue;
         }
-        for &feet in targets {
+        for (index, &feet) in targets.iter().take(MAX_TARGETS).enumerate() {
             if out.len() >= cap {
                 return casts;
             }
@@ -352,10 +355,38 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
             };
             casts += 1;
             if let Some(hit) = world.cast_cutaway_ray(origin, direction, length) {
-                if hit.is_finite()
-                    && !out.iter().any(|point| point.center.distance(hit) <= POINT_DUPLICATE_EPS)
+                if !hit.is_finite() || hit == origin {
+                    continue;
+                }
+                if toward_camera {
+                    let end = origin + direction * length;
+                    let remaining = (end - hit).dot(direction);
+                    if remaining > POINT_DUPLICATE_EPS {
+                        blocked[index] = Some((end, direction, remaining));
+                    }
+                }
+                if !out.iter().any(|point| point.center.distance(hit) <= POINT_DUPLICATE_EPS)
                 {
                     out.push(CutPoint::new(hit, settings.radius));
+                }
+            }
+        }
+        if toward_camera {
+            for (end, direction, remaining) in blocked.iter().flatten().copied() {
+                if out.len() >= cap {
+                    return casts;
+                }
+                casts += 1;
+                if let Some(hit) = world.cast_cutaway_ray(end, -direction, remaining) {
+                    // A solid query starting inside returns distance zero,
+                    // which does not identify a surface. Merge opposing
+                    // faces already covered by the first cut.
+                    let depth = (end - hit).dot(direction);
+                    if depth > 0.0 && depth <= remaining
+                        && !out.iter().any(|p| p.center.distance(hit) <= p.radius * 0.5)
+                    {
+                        out.push(CutPoint::new(hit, settings.radius));
+                    }
                 }
             }
         }
@@ -1502,16 +1533,42 @@ mod tests {
     }
 
     #[test]
+    fn camera_segment_selects_two_slabs_or_walls_without_changing_physics() {
+        use gwe_physics::{BodyDesc, ColliderShape};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+        let origin = Vec3::Y;
+        for axis in [Vec3::Y, Vec3::X] {
+            let mut world = RapierPhysicsWorld::new();
+            for distance in [2.0, 5.0, 9.0] {
+                let center = origin + axis * distance;
+                let half = Vec3::splat(2.0) - axis * 1.99;
+                world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(half.x, half.y, half.z))
+                    .at(PVec3::new(center.x, center.y, center.z))).unwrap();
+            }
+            world.step(1.0 / 60.0);
+            let before = world.cast_cutaway_ray(origin, axis, 8.0).unwrap();
+            let mut points = Vec::new();
+            let settings = settings_enabled(CutawayCasts::Camera);
+            assert_eq!(cast_cuts(&world, &[Vec3::ZERO], origin + axis * 8.0,
+                &settings, &mut points, 32), 2);
+            assert_eq!(points.len(), 2);
+            assert_eq!(points[0].center, before);
+            assert!(points[1].center.distance(origin + axis * 5.01) < 0.001);
+            assert_eq!(world.cast_cutaway_ray(origin, axis, 8.0), Some(before));
+        }
+    }
+
+    #[test]
     fn casts_camera_and_up_rays_from_the_same_origin() {
         let feet = Vec3::new(0.0, 0.0, 2.0);
         let camera = Vec3::new(10.0, 2.0, 2.0);
         let up_hit = Vec3::new(0.0, 4.0, 2.0);
         let cam_hit = Vec3::new(5.0, 1.5, 2.0);
-        let world = MockWorld::new(&[Some(cam_hit), Some(up_hit)]);
+        let world = MockWorld::new(&[Some(cam_hit), None, Some(up_hit)]);
         let s = settings_enabled(CutawayCasts::Both);
         let mut out = Vec::new();
         let casts = cast_cuts(&world, &[feet], camera, &s, &mut out, 32);
-        assert_eq!(casts, 2);
+        assert_eq!(casts, 3);
         let calls = world.calls();
         let origin = Vec3::new(0.0, TARGET_ORIGIN_HEIGHT, 2.0);
         let expected_dir = (camera - origin).normalize();
@@ -1519,7 +1576,7 @@ mod tests {
         assert_eq!(calls[0].0, origin);
         assert!((calls[0].1 - expected_dir).length() < 1e-5);
         assert!((calls[0].2 - expected_dist).abs() < 1e-4);
-        assert_eq!(calls[1], (origin, Vec3::Y, s.max_height));
+        assert_eq!(calls[2], (origin, Vec3::Y, s.max_height));
         assert_eq!(
             out,
             vec![CutPoint::new(cam_hit, 1.5), CutPoint::new(up_hit, 1.5)]
@@ -1532,7 +1589,7 @@ mod tests {
         assert_eq!(out, vec![CutPoint::new(up_hit, 1.5)]);
         let world = MockWorld::new(&[Some(cam_hit)]);
         let mut out = Vec::new();
-        assert_eq!(cast_cuts(&world, &[feet], camera, &settings_enabled(CutawayCasts::Camera), &mut out, 32), 1);
+        assert_eq!(cast_cuts(&world, &[feet], camera, &settings_enabled(CutawayCasts::Camera), &mut out, 32), 2);
         assert_eq!(out, vec![CutPoint::new(cam_hit, 1.5)]);
         // Camera at the ray origin: the camera ray is skipped (no zero-length cast).
         let world = MockWorld::new(&[]);
@@ -2067,7 +2124,9 @@ mod tests {
 
     #[test]
     fn cut_frame_copies_points_without_allocation_and_reports_metrics() {
-        let world = MockWorld::fixed_hit(Vec3::new(0.0, 3.0, 0.0));
+        let chest = Vec3::new(0.0, TARGET_ORIGIN_HEIGHT - CAPSULE_CENTER, 4.0);
+        let hit = chest.lerp(Vec3::new(0.0, 2.0, 0.0), 0.5);
+        let world = MockWorld::new(&[Some(hit), Some(hit), None]);
         let mut store = WorldViewStore::new(1);
         let view = publish(&mut store, 10, 1.0, &[(7, 0, 0, true, Vec3::new(0.0, 0.0, 4.0))]);
         let mut app = CutawayApp::new(vec![]);
@@ -2085,7 +2144,7 @@ mod tests {
         let copy = frame; // `CutFrame` is `Copy`: no `Vec` clone across threads
         assert_eq!(copy.points.as_slice().len(), 1);
         assert_eq!(frame.computed_at_ms, 40.0);
-        assert_eq!(frame.stats.casts, 2);
+        assert_eq!(frame.stats.casts, 3);
         assert_eq!(frame.stats.recasts, 1);
         assert_eq!(frame.stats.targets, 1);
         assert_eq!(frame.stats.auto_targets, 1);
