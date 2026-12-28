@@ -5857,11 +5857,13 @@ return mod
         }
         // The original reproduction changed the online composition between
         // ticks 60 and 61 (98 -> 97 online squads, 597 -> 590 members).
-        let (sq60, ag60) = (saved[0].2, saved[0].3);
-        let (sq61, ag61) = (saved[1].2, saved[1].3);
+        // The online bubble follows the crowd centroid. Placement changes can
+        // move the transition to a later ALife boundary. Require a real loss
+        // of both squads and members and replay all four pairs, including 60/61.
         assert!(
-            sq61 < sq60 && ag61 < ag60,
-            "online composition must change between ticks 60 and 61: 60 = {sq60}/{ag60}, 61 = {sq61}/{ag61}"
+            saved.chunks_exact(2).any(|pair| pair[1].2 < pair[0].2 && pair[1].3 < pair[0].3),
+            "missing online composition decrease: {:?}",
+            saved.iter().map(|(cp, _, sq, ag)| (cp, sq, ag)).collect::<Vec<_>>()
         );
         for (cp, bytes, _, _) in saved {
             // Decoded snapshot -> brand new world.

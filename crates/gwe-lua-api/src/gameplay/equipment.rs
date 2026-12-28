@@ -187,6 +187,11 @@ impl SharedEquipment {
         inner.db.outfit_count() == 0 && inner.db.upgrades().is_empty()
     }
 
+    pub fn migrate_instances(&self, inventory:&SharedInventory) {
+        let inner=self.lock_loaded();
+        inventory.with_lock(|inv| inner.state.migrate_instances(inv,&inner.db));
+    }
+
     /// Equips `section` from the shared inventory (transactional).
     pub fn equip(
         &self,
@@ -385,6 +390,7 @@ impl SharedEquipment {
         for (item, nodes) in &upgrades {
             scratch.add(item, 1);
             for node in nodes {
+                if db.outfit(item).is_some_and(|o|o.installed_upgrades.contains(node)) && state.is_upgraded(item,node){continue;}
                 state
                     .apply_upgrade(&mut scratch, db, item, node)
                     .map_err(|e| {

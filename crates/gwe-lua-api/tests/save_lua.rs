@@ -1032,3 +1032,46 @@ end)
     assert_eq!(collected.section.hooks[0].data.len(), 32);
     let _ = hex_lua_string("x");
 }
+
+#[test]
+fn strict_progress_hooks_block_cached_gameplay_calls_and_release_guard() {
+    let root = TempRoot::new("strict_guard");
+    let api = root.open();
+    api.eval(r#"
+        local add = gwe.inventory.add
+        gwe.save.on_save(function(w)
+            w:u32(777)
+            add("bread", 1)
+        end)
+        gwe.save.on_load(function(r)
+            assert(r:u32() == 777)
+            add("bread", 1)
+        end)
+    "#).unwrap();
+    let err = api.save().collect_save_sections_strict().unwrap_err();
+    assert!(err.to_string().contains("native operation"), "{err}");
+    let producer = root.open();
+    producer.eval("gwe.save.on_save(function(w) w:u32(777) end)").unwrap();
+    let section = producer.save().collect_save_sections_strict().unwrap().section;
+    let err = api.save().invoke_load_hooks_strict(&section).unwrap_err();
+    assert!(err.to_string().contains("native operation"), "{err}");
+    assert!(!api.save().is_loading());
+    assert_eq!(eval_i64(&api, "return gwe.inventory.count('bread')"), 0);
+    api.eval("gwe.inventory.add('bread', 1)").unwrap();
+    assert_eq!(eval_i64(&api, "return gwe.inventory.count('bread')"), 1);
+}
+
+#[test]
+fn strict_load_requires_exact_registration_and_full_consumption() {
+    let root = TempRoot::new("strict_blocks");
+    let api = root.open();
+    api.eval("gwe.save.on_save(function(w) w:u32(31) end)").unwrap();
+    let section = api.save().collect_save_sections_strict().unwrap().section;
+    assert!(api.save().invoke_load_hooks_strict(&section).is_err());
+    api.eval("gwe.save.on_load(function(r) if consume then restored = r:u32() end end)").unwrap();
+    assert!(api.save().invoke_load_hooks_strict(&LuaSection::new()).is_err());
+    assert!(api.save().invoke_load_hooks_strict(&section).is_err());
+    api.eval("consume = true").unwrap();
+    assert_eq!(api.save().invoke_load_hooks_strict(&section).unwrap().hooks_called, 1);
+    assert_eq!(eval_i64(&api, "return restored"), 31);
+}

@@ -219,6 +219,7 @@ pub(super) struct Frame {
     pub body: Option<body_app::BodyInput>,
     pub weapon_visual: Option<weapon_app::WeaponVisualFrame>,
     pub listener: Option<gwe_sound::PlayerState>,
+    pub gait_speeds: [f32; 2],
     pub step_materials: [Option<u16>; 2],
     pub eye: Option<Vec3>,
     pub laser: Option<(laser::Request, laser::LaserSolve)>,
@@ -343,6 +344,7 @@ impl World {
                 .pin(self.rt.world_epoch())
                 .expect("MT6 initial publication"),
             listener: pl.map(audio_app::player_state),
+            gait_speeds: pl.map(crate::camera_motion::gait_speeds).unwrap_or_default(),
             step_materials: pl.map_or([None; 2], player::PlayerSystem::step_materials),
             weapon_visual: self.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame),
             body: pl.map(|p| body_app::BodyInput {

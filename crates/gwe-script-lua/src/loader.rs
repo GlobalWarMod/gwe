@@ -606,7 +606,8 @@ impl ScriptLoader {
         let writer = self.clone();
         globals.set(
             "__gwe_script_fs_write",
-            lua.create_function(move |_, (path, data, append): (String, mlua::LuaString, Option<bool>)| {
+            lua.create_function(move |lua, (path, data, append): (String, mlua::LuaString, Option<bool>)| {
+                crate::vm::check_hook_access(lua)?;
                 let bytes = data.as_bytes();
                 let result = if append.unwrap_or(false) {
                     writer.inner.fs.append(&path, &bytes)

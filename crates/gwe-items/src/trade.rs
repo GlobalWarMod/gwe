@@ -77,9 +77,7 @@ pub const MAX_TRADER_LIST_ENTRIES: usize = 65_536;
 pub fn validate_trade_key(field: &str, value: &str) -> Result<(), String> {
     let len = value.len();
     if len > MAX_TRADE_KEY_BYTES {
-        return Err(format!(
-            "{field} is {len} bytes (limit {MAX_TRADE_KEY_BYTES})"
-        ));
+        return Err(format!("{field} is {len} bytes (limit {MAX_TRADE_KEY_BYTES})"));
     }
     if value.trim().is_empty() {
         return Err(format!("{field} must not be empty"));
@@ -147,9 +145,7 @@ pub fn validate_trader_def(def: &TraderDef) -> Result<(), String> {
 fn validate_bounded_str(field: &str, value: &str) -> Result<(), String> {
     let len = value.len();
     if len > MAX_TRADE_KEY_BYTES {
-        return Err(format!(
-            "{field} is {len} bytes (limit {MAX_TRADE_KEY_BYTES})"
-        ));
+        return Err(format!("{field} is {len} bytes (limit {MAX_TRADE_KEY_BYTES})"));
     }
     Ok(())
 }
@@ -466,19 +462,25 @@ impl TradeDb {
 
     /// Unit price the actor pays when buying `section` from `trader_id`
     /// (condition `1.0`), or `Err` when the trader does not sell the item.
-    pub fn buy_price(&self, trader_id: &str, registry: &ItemRegistry, section: &str) -> Result<i64, TradeError> {
+    pub fn buy_price(
+        &self,
+        trader_id: &str,
+        registry: &ItemRegistry,
+        section: &str,
+    ) -> Result<i64, TradeError> {
         let trader = self
             .trader(trader_id)
             .ok_or_else(|| TradeError::UnknownTrader(trader_id.to_owned()))?;
         let def = registry
             .get(section)
             .ok_or_else(|| TradeError::UnknownItem(section.to_owned()))?;
-        let factor = *trader.sell_whitelist.get(&def.section).ok_or_else(|| {
-            TradeError::NotSoldByTrader {
+        let factor = *trader
+            .sell_whitelist
+            .get(&def.section)
+            .ok_or_else(|| TradeError::NotSoldByTrader {
                 trader: trader.id.clone(),
                 item: def.section.clone(),
-            }
-        })?;
+            })?;
         Ok(unit_price(def.cost, factor, trader.discount_buy, 1.0))
     }
 
@@ -497,12 +499,14 @@ impl TradeDb {
         let def = registry
             .get(section)
             .ok_or_else(|| TradeError::UnknownItem(section.to_owned()))?;
-        let factor = *trader.buy_whitelist.get(&def.section).ok_or_else(|| {
-            TradeError::NotBoughtByTrader {
-                trader: trader.id.clone(),
-                item: def.section.clone(),
-            }
-        })?;
+        let factor =
+            *trader
+                .buy_whitelist
+                .get(&def.section)
+                .ok_or_else(|| TradeError::NotBoughtByTrader {
+                    trader: trader.id.clone(),
+                    item: def.section.clone(),
+                })?;
         Ok(unit_price(def.cost, factor, trader.discount_sell, condition))
     }
 }
@@ -629,11 +633,9 @@ impl fmt::Display for TradeError {
                 f,
                 "trader '{trader}' has {available} of '{item}', wanted {wanted}"
             ),
-            Self::NotEnoughItems {
-                item,
-                wanted,
-                held,
-            } => write!(f, "not enough '{item}': have {held}, wanted {wanted}"),
+            Self::NotEnoughItems { item, wanted, held } => {
+                write!(f, "not enough '{item}': have {held}, wanted {wanted}")
+            }
             Self::NotEnoughMoney { need, have } => {
                 write!(f, "not enough money: need {need}, have {have}")
             }
@@ -669,6 +671,8 @@ pub struct TradeMarket {
     db: TradeDb,
     stock: BTreeMap<String, BTreeMap<String, u32>>,
     max_weight: f32,
+    deliveries: BTreeMap<String, u64>,
+    buyback: BTreeMap<u64, (String, u64, crate::ItemInstance)>,
 }
 
 impl Default for TradeMarket {
@@ -685,7 +689,9 @@ impl TradeMarket {
         for (id, trader) in &db.traders {
             let mut goods = BTreeMap::new();
             for good in &trader.goods {
-                goods.insert(good.section.clone(), good.count);
+                if delivered(id, good, 0) {
+                    goods.insert(good.section.clone(), good.count);
+                }
             }
             stock.insert(id.clone(), goods);
         }
@@ -693,6 +699,8 @@ impl TradeMarket {
             db,
             stock,
             max_weight: DEFAULT_MAX_WEIGHT,
+            deliveries: BTreeMap::new(),
+            buyback: BTreeMap::new(),
         }
     }
 
@@ -733,7 +741,7 @@ impl TradeMarket {
     /// returns `false`.
     pub fn register_trader(&mut self, def: TraderDef) -> bool {
         let id = def.id.trim().to_ascii_lowercase();
-        if id.is_empty() {
+        if id.is_empty() || self.buyback.values().any(|(owner, _, _)| owner == &id) {
             return false;
         }
         if let Err(err) = validate_trader_def(&def) {
@@ -749,6 +757,9 @@ impl TradeMarket {
         }
         let mut goods = BTreeMap::new();
         for good in &def.goods {
+            if !delivered(&id, good, 0) {
+                continue;
+            }
             let slot = goods.entry(good.section.clone()).or_insert(0u32);
             let Some(sum) = slot.checked_add(good.count) else {
                 return false;
@@ -801,9 +812,7 @@ impl TradeMarket {
             validate_trader_def(&def).map_err(TradeError::InvalidState)?;
             let id = def.id.trim().to_ascii_lowercase();
             if !seen_ids.insert(id.clone()) {
-                return Err(TradeError::InvalidState(format!(
-                    "duplicate trader id '{id}'"
-                )));
+                return Err(TradeError::InvalidState(format!("duplicate trader id '{id}'")));
             }
             if entries.len() > MAX_STOCK_ENTRIES {
                 return Err(TradeError::InvalidState(format!(
@@ -830,6 +839,8 @@ impl TradeMarket {
         db.stats.traders = db.traders.len();
         self.db = db;
         self.stock = stock;
+        self.deliveries.clear();
+        self.buyback.clear();
         Ok(())
     }
 
@@ -863,12 +874,36 @@ impl TradeMarket {
             .traders
             .get(&id)
             .ok_or_else(|| TradeError::UnknownTrader(trader_id.to_owned()))?;
-        let goods = self.stock.entry(id).or_default();
+        let batch = self.deliveries.entry(id.clone()).or_default();
+        *batch = batch.checked_add(1).ok_or(TradeError::AmountOverflow)?;
+        let goods = self.stock.entry(id.clone()).or_default();
+        self.buyback.retain(|_, (owner, expiry, v)| {
+            if *owner == id && *expiry <= *batch {
+                if let Some(n) = goods.get_mut(&v.section) {
+                    *n = n.saturating_sub(1);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        let mut reserved = BTreeMap::new();
+        for (owner, _, v) in self.buyback.values() {
+            if *owner == id {
+                *reserved.entry(v.section.as_str()).or_insert(0u32) += 1;
+            }
+        }
         let mut refilled = 0usize;
         for good in &trader.goods {
+            if !delivered(&id, good, *batch) {
+                continue;
+            }
+            let target = good
+                .count
+                .saturating_add(reserved.get(good.section.as_str()).copied().unwrap_or(0));
             let slot = goods.entry(good.section.clone()).or_insert(0);
-            if *slot < good.count {
-                *slot = good.count;
+            if *slot < target {
+                *slot = target;
                 refilled += 1;
             }
         }
@@ -889,6 +924,15 @@ impl TradeMarket {
             return Err(TradeError::UnknownItem(section.to_owned()));
         }
         let key = section.trim().to_ascii_lowercase();
+        if self
+            .buyback
+            .values()
+            .filter(|(owner, _, v)| owner == &id && v.section == key)
+            .count()
+            > count as usize
+        {
+            return Err(TradeError::InvalidState("reserved buyback stock".into()));
+        }
         let goods = self.stock.entry(id).or_default();
         if count == 0 {
             goods.remove(&key);
@@ -979,12 +1023,14 @@ impl TradeMarket {
             .get(section)
             .ok_or_else(|| TradeError::UnknownItem(section.to_owned()))?;
         let item_section = item.section.clone();
-        let factor = *trader.sell_whitelist.get(&item_section).ok_or_else(|| {
-            TradeError::NotSoldByTrader {
-                trader: trader_id.clone(),
-                item: item_section.clone(),
-            }
-        })?;
+        let factor =
+            *trader
+                .sell_whitelist
+                .get(&item_section)
+                .ok_or_else(|| TradeError::NotSoldByTrader {
+                    trader: trader_id.clone(),
+                    item: item_section.clone(),
+                })?;
         let available = self.stock(&trader_id, &item_section);
         if available < count {
             return Err(TradeError::OutOfStock {
@@ -994,7 +1040,26 @@ impl TradeMarket {
                 available,
             });
         }
-        let unit_price = unit_price(item.cost, factor, trader.discount_buy, 1.0);
+        let reserved = self
+            .buyback
+            .values()
+            .find(|(owner, _, v)| owner == &trader_id && v.section == item_section)
+            .map(|(_, _, v)| v.clone());
+        let (cost, condition, extra) = if let Some(v) = &reserved {
+            if count != 1 || inventory.instances.contains_key(&v.id) || inventory.instances.len() >= 65536 {
+                return Err(TradeError::InvalidState(
+                    "buy back individual items separately".into(),
+                ));
+            }
+            (
+                v.cost(registry)?,
+                f32::from(v.condition) / 10000.0,
+                v.extra_weight(registry),
+            )
+        } else {
+            (item.cost, 1.0, 0.0)
+        };
+        let unit_price = unit_price(cost, factor, trader.discount_buy, condition);
         let total = unit_price
             .checked_mul(i64::from(count))
             .ok_or(TradeError::AmountOverflow)?;
@@ -1004,7 +1069,7 @@ impl TradeMarket {
                 have: inventory.money(),
             });
         }
-        let weight_after = inventory.total_weight(registry) + item.weight.max(0.0) * count as f32;
+        let weight_after = inventory.total_weight(registry) + item.weight.max(0.0) * count as f32 + extra;
         if weight_after > max_weight + 1e-4 {
             return Err(TradeError::TooHeavy {
                 weight: weight_after,
@@ -1027,6 +1092,11 @@ impl TradeMarket {
             return Err(TradeError::AmountOverflow);
         }
         let new_stock = available - count;
+        if let Some(v) = reserved {
+            self.buyback.remove(&v.id);
+            next.serial = next.serial.max(v.id);
+            next.instances.insert(v.id, v);
+        }
         if let Some(goods) = self.stock.get_mut(&trader_id) {
             if new_stock == 0 {
                 goods.remove(&item_section);
@@ -1078,6 +1148,37 @@ impl TradeMarket {
         count: u32,
         condition: f32,
     ) -> Result<TradeReceipt, TradeError> {
+        self.sell_selected(inventory, registry, trader_id, section, count, condition, None)
+    }
+
+    pub fn sell_instance(
+        &mut self,
+        inventory: &mut Inventory,
+        registry: &ItemRegistry,
+        trader_id: &str,
+        id: u64,
+    ) -> Result<TradeReceipt, TradeError> {
+        let section = inventory
+            .instances
+            .get(&id)
+            .filter(|v| v.slot.is_none())
+            .ok_or_else(|| TradeError::InvalidState("item not in bag".into()))?
+            .section
+            .clone();
+        self.sell_selected(inventory, registry, trader_id, &section, 1, 1.0, Some(id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sell_selected(
+        &mut self,
+        inventory: &mut Inventory,
+        registry: &ItemRegistry,
+        trader_id: &str,
+        section: &str,
+        count: u32,
+        condition: f32,
+        requested: Option<u64>,
+    ) -> Result<TradeReceipt, TradeError> {
         if count == 0 {
             return Err(TradeError::InvalidCount);
         }
@@ -1105,19 +1206,35 @@ impl TradeMarket {
                 held,
             });
         }
-        let factor = *trader.buy_whitelist.get(&item_section).ok_or_else(|| {
-            TradeError::NotBoughtByTrader {
-                trader: trader_id.clone(),
-                item: item_section.clone(),
+        let factor =
+            *trader
+                .buy_whitelist
+                .get(&item_section)
+                .ok_or_else(|| TradeError::NotBoughtByTrader {
+                    trader: trader_id.clone(),
+                    item: item_section.clone(),
+                })?;
+        let selected = inventory
+            .instances()
+            .find(|v| v.in_bag(&item_section) && requested.is_none_or(|id| id == v.id))
+            .cloned();
+        let (cost, condition) = if let Some(v) = &selected {
+            if count != 1 || self.buyback.contains_key(&v.id) || self.buyback.len() >= 65536 {
+                return Err(TradeError::InvalidState(
+                    "sell individual items separately".into(),
+                ));
             }
-        })?;
+            (v.cost(registry)?, f32::from(v.condition) / 10000.0)
+        } else {
+            (item.cost, condition)
+        };
         if condition < trader.condition_factor {
             return Err(TradeError::RefusedCondition {
                 condition,
                 min_condition: trader.condition_factor,
             });
         }
-        let unit_price = unit_price(item.cost, factor, trader.discount_sell, condition);
+        let unit_price = unit_price(cost, factor, trader.discount_sell, condition);
         let total = unit_price
             .checked_mul(i64::from(count))
             .ok_or(TradeError::AmountOverflow)?;
@@ -1133,6 +1250,9 @@ impl TradeMarket {
             .ok_or(TradeError::AmountOverflow)?;
         // Transaction: apply on a clone, commit only when every step holds.
         let mut next = inventory.clone();
+        if let Some(v) = &selected {
+            next.instances.remove(&v.id);
+        }
         if !next.remove(&item_section, count) {
             return Err(TradeError::NotEnoughItems {
                 item: item_section,
@@ -1140,10 +1260,18 @@ impl TradeMarket {
                 held,
             });
         }
-        let money = next
-            .try_add_money(total)
-            .ok_or(TradeError::AmountOverflow)?;
+        let money = next.try_add_money(total).ok_or(TradeError::AmountOverflow)?;
         debug_assert_eq!(money, money_after);
+        if let Some(v) = selected {
+            let expiry = self
+                .deliveries
+                .get(&trader_id)
+                .copied()
+                .unwrap_or(0)
+                .checked_add(3)
+                .ok_or(TradeError::AmountOverflow)?;
+            self.buyback.insert(v.id, (trader_id.clone(), expiry, v));
+        }
         let goods = self.stock.entry(trader_id.clone()).or_default();
         goods.insert(item_section.clone(), new_stock);
         let weight = next.total_weight(registry);
@@ -1222,10 +1350,7 @@ fn pick_discount(configs: &ConfigDb, raw: Option<&str>) -> (Option<String>, f32,
             // evaluated from Rust.
             continue;
         }
-        let name = token
-            .trim()
-            .trim_matches('"')
-            .to_ascii_lowercase();
+        let name = token.trim().trim_matches('"').to_ascii_lowercase();
         if !name.is_empty() {
             picked = Some(name);
         }
@@ -1249,5 +1374,124 @@ fn pick_discount(configs: &ConfigDb, raw: Option<&str>) -> (Option<String>, f32,
 fn push_warning(warnings: &mut Vec<String>, message: String) {
     if warnings.len() < 64 {
         warnings.push(message);
+    }
+}
+
+// Fixed campaign seed, stable across platforms, independent of iteration order.
+fn delivered(trader: &str, good: &TradeGood, batch: u64) -> bool {
+    if good.probability >= 1.0 {
+        return true;
+    }
+    if good.probability <= 0.0 {
+        return false;
+    }
+    let mut x = 0xcbf29ce484222325u64;
+    for b in trader
+        .bytes()
+        .chain([0])
+        .chain(good.section.bytes())
+        .chain(batch.to_le_bytes())
+    {
+        x = (x ^ u64::from(b)).wrapping_mul(0x100000001b3);
+    }
+    // Diffuse adjacent batch numbers before sampling 24 bits (SplitMix64 finalizer).
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^= x >> 31;
+    ((x >> 40) as f32) < good.probability * 16777216.0
+}
+
+impl TradeMarket {
+    /// At most one delivery per monotonically increasing campaign event.
+    pub fn restock_at(&mut self, trader: &str, event: u64) -> Result<usize, TradeError> {
+        let id = trader.trim().to_ascii_lowercase();
+        if self.trader(&id).is_none() {
+            return Err(TradeError::UnknownTrader(id));
+        }
+        if self.deliveries.get(&id).copied().unwrap_or(0) >= event {
+            return Ok(0);
+        }
+        self.deliveries.insert(id.clone(), event - 1);
+        self.restock(&id)
+    }
+
+    pub fn write_campaign(&self, w: &mut gwe_save::Writer) -> Result<(), String> {
+        if self.deliveries.is_empty() && self.buyback.is_empty() {
+            return Ok(());
+        }
+        w.u32(0x54524401);
+        w.u32(self.deliveries.len() as u32);
+        for (k, v) in &self.deliveries {
+            w.str(k);
+            w.u64(*v);
+        }
+        w.u32(self.buyback.len() as u32);
+        for (owner, expiry, item) in self.buyback.values() {
+            w.str(owner);
+            w.u64(*expiry);
+            item.write(w)?;
+        }
+        Ok(())
+    }
+
+    pub fn read_campaign(&mut self, r: &mut gwe_save::Reader<'_>) -> Result<(), String> {
+        if r.remaining() == 0 {
+            return Ok(());
+        }
+        // A legacy payload may omit the extension entirely, but any
+        // extension must have room for its complete four-byte tag.
+        if r.remaining() < 4 {
+            return Err(format!(
+                "section 'Trade' has {} trailing byte(s): incomplete extension tag",
+                r.remaining()
+            ));
+        }
+        if r.u32().map_err(|e| e.to_string())? != 0x54524401 {
+            return Err("invalid market extension".into());
+        }
+        let mut batches = BTreeMap::new();
+        let n = r.u32().map_err(|e| e.to_string())? as usize;
+        if n > MAX_TRADERS {
+            return Err("too many delivery records".into());
+        }
+        for _ in 0..n {
+            let id = r
+                .str_limited(256, "trader")
+                .map_err(|e| e.to_string())?
+                .to_owned();
+            let batch = r.u64().map_err(|e| e.to_string())?;
+            if !self.stock.contains_key(&id) || batches.insert(id, batch).is_some() {
+                return Err("invalid delivery".into());
+            }
+        }
+        let mut reserved = BTreeMap::new();
+        let mut bought = BTreeMap::new();
+        let n = r.u32().map_err(|e| e.to_string())?;
+        if n > 65536 {
+            return Err("too many buybacks".into());
+        }
+        for _ in 0..n {
+            let id = r
+                .str_limited(256, "trader")
+                .map_err(|e| e.to_string())?
+                .to_owned();
+            let expiry = r.u64().map_err(|e| e.to_string())?;
+            let v = crate::ItemInstance::read(r)?;
+            let count = reserved.entry((id.clone(), v.section.clone())).or_insert(0u32);
+            *count += 1;
+            if v.slot.is_some()
+                || expiry <= batches.get(&id).copied().unwrap_or(0)
+                || *count > self.stock(&id, &v.section)
+                || bought.insert(v.id, (id, expiry, v)).is_some()
+            {
+                return Err("invalid buyback".into());
+            }
+        }
+        if r.remaining() != 0 {
+            return Err("trailing market data".into());
+        }
+        self.deliveries = batches;
+        self.buyback = bought;
+        Ok(())
     }
 }

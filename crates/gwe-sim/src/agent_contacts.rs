@@ -1047,6 +1047,26 @@ impl Pass<'_> {
                     }
                 }
             }
+            // A wall can prevent separation along the pair normal. Retreat
+            // along the incoming path only if that reduces penetration. Keep
+            // the solved height, movement budget and static collision checks.
+            for (k, other) in [(ii, jj), (jj, ii)] {
+                let current = positions[k];
+                let distance = capsule_distance(current, positions[other]);
+                if distance >= MIN_SEPARATION - RESIDUAL_EPS {
+                    break;
+                }
+                if !self.moved[k] || self.budget[k] <= 0.0 {
+                    continue;
+                }
+                let mut target = agents[k].old;
+                target.y = current.y;
+                if capsule_distance(target, positions[other]) > distance + PENETRATION_EPS {
+                    changed |= self.try_shift(
+                        physics, positions, k, target.x - current.x, target.z - current.z, report,
+                    );
+                }
+            }
         }
         changed
     }
@@ -1169,13 +1189,12 @@ impl Pass<'_> {
 /// within the Fast snap distance: a positional correction may never push an agent
 /// off a ledge or over a hole (its grounded state would drop next tick).
 fn has_support<P: PhysicsWorld + ?Sized>(physics: &P, target: Vec3) -> bool {
-    physics
-        .cast_ray_world(
-            target,
-            Vec3::new(0.0, -1.0, 0.0),
-            AGENT_HALF_HEIGHT + AGENT_RADIUS + SUPPORT_PROBE_SLACK,
-        )
-        .hit
+    let hit = physics.cast_ray_world(
+        target,
+        Vec3::new(0.0, -1.0, 0.0),
+        AGENT_HALF_HEIGHT + AGENT_RADIUS + SUPPORT_PROBE_SLACK,
+    );
+    hit.hit && hit.normal.y >= 0.7 && hit.distance >= AGENT_HALF_HEIGHT + AGENT_RADIUS - 0.02
 }
 
 /// Single-u64 grid cell key: `(cx, cz)` packed without collisions.
