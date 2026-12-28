@@ -333,6 +333,7 @@ struct Config {
     /// `--net-auto-move`: drive the local player with a deterministic synthetic walk/jump
     /// input and pace the headless loop at 60 Hz (automated host+client runs/tests, wave 22B).
     net_auto_move: bool,
+    charged_jump: bool,
     /// `--net-script <spec>`: client-side scripted intents sent once connected (wave 22C),
     /// e.g. `wait:500,fire:nearest,wait:500,reload,pickup:nearest`.
     net_script: Option<String>,
@@ -504,6 +505,7 @@ impl Default for Config {
             net_max_clients: net_app::DEFAULT_MAX_CLIENTS,
             net_name: net_app::DEFAULT_NAME.to_string(),
             net_auto_move: false,
+            charged_jump: false,
             net_script: None,
             net_demo_item: false,
             save: None,
@@ -549,6 +551,7 @@ fn print_help() {
     println!("  --connect <ip:port>  join a host session, e.g. 127.0.0.1:27015 (mutually exclusive with --host)");
     println!("  --port N             UDP port of --host (alias of net_port, 1..65535, default 27015)");
     println!("  --max-clients N      client slots of --host (alias of net_max_clients, 1..64, default 8)");
+    println!("  --charged-jump       offline: release to jump, hold 10 ticks for full height");
     println!("  --net-auto-move      automate host+client runs: synthetic walk/jump input, 60 Hz headless pacing");
     println!("  --net-script <spec>  client scripted intents once connected: wait:<ms>, fire[:id|nearest], reload, interact[:id|nearest][:none|dialog|trade|use], use[:id|nearest], pickup[:id|nearest]");
     println!("  --net-demo-item      host adds a demo 'medkit' item near the host spawn (scripted pickup runs)");
@@ -1715,6 +1718,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
             // The UDP port/slots map to the archived `net_port` / `net_max_clients`
             // cvars (`cvars_app::cli_cvars_from_args`); `--name` is CLI-only.
             "--host" => cfg.net_host = true,
+            "--charged-jump" => cfg.charged_jump = true,
             "--net-auto-move" => cfg.net_auto_move = true,
             "--net-script" => {
                 let value = next("--net-script")?;
@@ -1883,6 +1887,11 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.free_cam && cfg.play {
         return Err("--play and --free-cam are mutually exclusive".to_string());
+    }
+    if cfg.charged_jump && (cfg.net_host || cfg.net_connect.is_some()
+        || cfg.save.is_some() || cfg.load.is_some() || cfg.save_menu)
+    {
+        return Err("--charged-jump requires offline play without save/load flags".into());
     }
     if cfg.net_host && cfg.net_connect.is_some() {
     if cfg.net_script.is_some() && cfg.net_connect.is_none() {
@@ -3068,7 +3077,9 @@ fn camera_point(player: &Option<player::PlayerSystem>, focus: Option<ViewFocus>)
 
 /// Deterministic synthetic player input for automated network runs (`--net-auto-move`):
 /// walks forward with run held, strafes periodically and jumps once per 3 s window.
-fn net_auto_input(frame: u64) -> player::PlayerInput {
+fn net_auto_input(frame: u64, charged: bool) -> player::PlayerInput {
+    // Offline profile alternates a same-frame tap with an automatic takeoff.
+    let phase = frame % 360;
     let t = frame as f32 / 60.0;
     player::PlayerInput {
         forward: 1.0,
@@ -3076,8 +3087,8 @@ fn net_auto_input(frame: u64) -> player::PlayerInput {
         run: true,
         sprint: false,
         jump: frame % 180 == 30,
-        jump_held: frame % 180 == 30,
-        jump_release: false,
+        jump_held: if charged { (210..=220).contains(&phase) } else { frame % 180 == 30 },
+        jump_release: charged && matches!(phase, 30 | 221),
     }
 }
 
@@ -3618,7 +3629,7 @@ fn run_headless(
         // `--net-auto-move` automation drives a synthetic walk/jump through the
         // network player path).
         let pl_input = if cfg.net_auto_move {
-            net_auto_input(frames_done + 1)
+            net_auto_input(frames_done + 1, cfg.charged_jump)
         } else {
             player::PlayerInput::default()
         };
@@ -6280,7 +6291,7 @@ fn run_windowed(
                         // (HUD inventory / dialogue / console) neutralises the
                         // player controls of the frame.
                         let input = if cfg.net_auto_move {
-                            net_auto_input(st.frames_done + 1)
+                            net_auto_input(st.frames_done + 1, cfg.charged_jump)
                         } else if controls_blocked {
                             player::PlayerInput::default()
                         } else {
@@ -8654,6 +8665,12 @@ fn main() {
         );
         std::process::exit(EXEC_FAILED_EXIT_CODE);
     }
+    if cfg.charged_jump && net_session.is_none() {
+        if let Some(pl) = player_state.as_mut() {
+            pl.controller.enable_charged_jump();
+            log::info!("player: charged jump enabled");
+        }
+    }
     let result = if exec_quit {
         if let Some(slot) = cfg.save.as_deref() {
             let inputs = save_app::SaveInputs {
@@ -10438,6 +10455,19 @@ mod tests {
         // `--exec` lines are stored verbatim, in order.
         let cfg = parse(&["--exec", "set r_exposure 1.5", "--exec", "stats"]).unwrap();
         assert_eq!(cfg.exec, vec!["set r_exposure 1.5", "stats"]);
+    }
+
+    #[test]
+    fn charged_jump_is_offline_and_automates_both_heights() {
+        assert!(!parse(&[]).unwrap().charged_jump);
+        assert!(parse(&["--charged-jump", "--host"]).is_err());
+        assert!(parse(&["--charged-jump", "--load", "slot"]).is_err());
+        assert!(parse(&["--charged-jump", "--play", "--headless"]).unwrap().charged_jump);
+        let tap = net_auto_input(30, true);
+        assert!(tap.jump && tap.jump_release && !tap.jump_held);
+        assert!(net_auto_input(210, true).jump);
+        assert!((210..=220).all(|i| net_auto_input(i, true).jump_held));
+        assert!(net_auto_input(221, true).jump_release);
     }
 
     #[test]
