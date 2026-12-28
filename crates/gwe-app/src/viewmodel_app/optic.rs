@@ -522,6 +522,8 @@ mod tests {
         else {
             panic!("missing ACOG")
         };
+        // Keep the ACOG mounted in both cases so the first rail stays occupied.
+        let mut unlit = state.clone();
         let Attachment::Laser(module) =
             Optic::mount(&root, &regs, &mut state, "lsa_1", &weapon, Some("dot")).unwrap()
         else {
@@ -532,7 +534,7 @@ mod tests {
         assert_ne!(sight.socket, state.find("lsa_1").unwrap().socket);
         assert!(optic.sight().is_some());
         let Attachment::Laser(off) =
-            Optic::attachment(&root, "wpn_m4_ru556", "lsa_1", &weapon, None).unwrap()
+            Optic::mount(&root, &regs, &mut unlit, "lsa_1", &weapon, None).unwrap()
         else {
             panic!("unlit laser changed ADS")
         };
