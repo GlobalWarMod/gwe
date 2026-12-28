@@ -23,11 +23,17 @@ pub(crate) struct Outfits {
 }
 
 impl Outfits {
-    pub(crate) fn attach(&mut self, r: &mut Renderer, report: &mut Vec<String>) {
+    pub(crate) fn attach(
+        &mut self,
+        r: &mut Renderer,
+        report: &mut Vec<String>,
+        cancel: &crate::startup::Cancel,
+    ) -> Result<(), String> {
         self.bodies.clear();
         self.bodies.push(1);
         self.equipment = 0;
         for (i, p) in self.parts.iter().enumerate() {
+            cancel.check()?;
             let bit = 2u64 << i;
             match r.add_skinned_part(bit, &p.mesh, &p.texture, SkinnedMaterial::opaque()) {
                 Ok(()) => {
@@ -46,6 +52,7 @@ impl Outfits {
                 Err(e) => report.push(format!("crowd part {} skipped: {e}", p.path)),
             }
         }
+        cancel.check()
     }
 
     pub(crate) fn select(&mut self, ids: impl Iterator<Item = u64>) {
@@ -64,15 +71,19 @@ impl Outfits {
 }
 
 impl NpcModel {
-    pub(crate) fn load_outfits(&mut self, cfg: &crate::Config) {
+    pub(crate) fn load_outfits(
+        &mut self,
+        cfg: &crate::Config,
+        cancel: &crate::startup::Cancel,
+    ) -> Result<(), String> {
         if cfg.npc_models.is_empty() && cfg.npc_gear.is_empty() {
-            return;
+            return Ok(());
         }
         let root = match AssetRoot::open(&cfg.root) {
             Ok(r) => r,
             Err(e) => {
                 self.report.push(format!("crowd outfits: {e}"));
-                return;
+                return Ok(());
             }
         };
         let requests = cfg
@@ -81,6 +92,7 @@ impl NpcModel {
             .map(|s| (false, s))
             .chain(cfg.npc_gear.iter().map(|s| (true, s)));
         for (gear, spec) in requests {
+            cancel.check()?;
             if self.outfits.parts.len() == 63 {
                 self.report
                     .push("crowd: at most 63 additional parts".into());
@@ -93,6 +105,7 @@ impl NpcModel {
                     .push(format!("crowd part '{spec}' skipped: {e}")),
             }
         }
+        cancel.check()
     }
 }
 

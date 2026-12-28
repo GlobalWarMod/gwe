@@ -147,6 +147,7 @@ pub struct HudSkinnedStats {
 /// `skin_alpha_layout` (group 2 of the cutout shadow pipelines), the world
 /// albedo sampler and the shared environment uniform buffer.
 pub(crate) struct HudUploadContext<'a> {
+    pub writes: &'a crate::renderer::StartupWrites,
     pub device: &'a dyn Device,
     pub scene_layout: &'a BindGroupLayout,
     pub skin_layout: &'a BindGroupLayout,
@@ -255,7 +256,7 @@ impl HudSkinnedGpu {
             vb_bytes.len() as u64,
             BufferUsage::VERTEX | BufferUsage::COPY_DST,
         ))?;
-        ctx.device.write_buffer(&vb, 0, &vb_bytes);
+        ctx.writes.buffer(ctx.device, &vb, &vb_bytes)?;
         let mut ib_bytes: Vec<u8> = Vec::with_capacity(mesh.indices.len() * 4);
         for idx in &mesh.indices {
             ib_bytes.extend_from_slice(&idx.to_le_bytes());
@@ -265,9 +266,10 @@ impl HudSkinnedGpu {
             ib_bytes.len() as u64,
             BufferUsage::INDEX | BufferUsage::COPY_DST,
         ))?;
-        ctx.device.write_buffer(&ib, 0, &ib_bytes);
+        ctx.writes.buffer(ctx.device, &ib, &ib_bytes)?;
 
         // --- albedo texture (same upload path as the skinned mesh) ----------
+        ctx.writes.texture(ctx.device, texture)?;
         let tex = upload_world_texture(ctx.device, &format!("hud-{name}-texture"), texture)?;
 
         // --- group 0: Primary-view scene uniform + albedo + env ------------

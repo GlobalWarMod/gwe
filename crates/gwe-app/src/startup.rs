@@ -87,8 +87,12 @@ pub fn mib(name: &str, fallback_mib: usize) -> Result<usize, String> {
 
 /// Flush before crossing the quota. One indivisible mip chain can
 /// occupy a dedicated round and is counted explicitly.
-pub struct Upload<'a> {
-    cancel: &'a Cancel,
+pub struct Upload {
+    cancel: Cancel,
+    // Optional assets can fail without aborting startup. An error flushing
+    // the shared queue, however, must abort the entire load.
+    failure: Option<String>,
+    pub bytes: usize,
     pub quota: usize,
     frame: u64,
     pub rounds: usize,
@@ -97,10 +101,12 @@ pub struct Upload<'a> {
     pub oversized: usize,
 }
 
-impl<'a> Upload<'a> {
-    pub fn new(cancel: &'a Cancel, quota: usize) -> Self {
+impl Upload {
+    pub fn new(cancel: &Cancel, quota: usize) -> Self {
         Self {
-            cancel,
+            cancel: cancel.clone(),
+            failure: None,
+            bytes: 0,
             quota,
             frame: 0,
             rounds: 0,
@@ -110,21 +116,36 @@ impl<'a> Upload<'a> {
         }
     }
 
+    pub fn check(&self) -> Result<(), String> {
+        self.cancel.check()?;
+        match &self.failure {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
+    }
+
     pub fn charge(
         &mut self,
         n: usize,
         flush: impl FnOnce() -> Result<(), gwe_rhi::RhiError>,
     ) -> Result<(), gwe_rhi::RhiError> {
         use gwe_rhi::RhiError::Backend;
-        self.cancel.check().map_err(Backend)?;
+        self.check().map_err(Backend)?;
+        if n == 0 {
+            return Ok(());
+        }
         if self.used > 0 && n > self.quota.saturating_sub(self.used) {
-            flush()?;
+            if let Err(e) = flush() {
+                self.failure = Some(e.to_string());
+                return Err(e);
+            }
             if let Some(frame) = &self.cancel.frame {
                 while frame.load(Ordering::Acquire) <= self.frame {
                     self.cancel.check().map_err(Backend)?;
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
+            self.cancel.check().map_err(Backend)?;
             self.used = 0;
         }
         if self.used == 0 {
@@ -137,6 +158,7 @@ impl<'a> Upload<'a> {
                 .map_or(0, |f| f.load(Ordering::Acquire));
         }
         self.used += n;
+        self.bytes = self.bytes.saturating_add(n);
         self.largest = self.largest.max(self.used);
         Ok(())
     }
@@ -303,6 +325,51 @@ mod tests {
             .charge(5, || Err(gwe_rhi::RhiError::Backend("failed".into())))
             .is_err());
         assert_eq!(u.rounds, 3);
+        assert!(u.check().is_err());
+        assert!(u.charge(1, || panic!("failed queue should not be retried")).is_err());
+        assert_eq!(u.bytes, 30);
+    }
+
+    #[test]
+    fn cancelled_upload_stops_before_another_resource_is_admitted() {
+        let c = Cancel::default();
+        let mut u = Upload::new(&c, 16);
+        u.charge(16, || unreachable!()).unwrap();
+        assert!(u.charge(4, || {
+            c.cancel();
+            Ok(())
+        }).is_err());
+        assert_eq!((u.bytes, u.rounds), (16, 1));
+        assert!(u.check().is_err());
+    }
+
+    #[test]
+    fn cancelled_upload_does_not_need_a_redraw_after_close() {
+        let c = Cancel {
+            frame: Some(Arc::new(AtomicU64::new(7))),
+            ..Cancel::default()
+        };
+        let mut u = Upload::new(&c, 16);
+        // The last world round has room for a small attachment. A whole
+        // texture over the limit must wait for a new round, even if it is
+        // the first texture of a new asset class.
+        u.charge(12, || unreachable!()).unwrap();
+        u.charge(4, || unreachable!()).unwrap();
+        let (flushed, waiting) = mpsc::sync_channel(0);
+        let (done, result) = mpsc::sync_channel(1);
+        let job = std::thread::spawn(move || {
+            let admission = u.charge(64, || {
+                flushed.send(()).unwrap();
+                Ok(())
+            });
+            done.send((admission, u.bytes, u.rounds)).unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        c.cancel();
+        let (admission, bytes, rounds) = result.recv_timeout(Duration::from_secs(5)).unwrap();
+        job.join().unwrap();
+        assert!(admission.is_err());
+        assert_eq!((bytes, rounds), (16, 1));
     }
 
     #[test]

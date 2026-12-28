@@ -1209,9 +1209,43 @@ impl Default for RendererConfig {
     }
 }
 
+// Only active during initial attachment. Keep the unpaced path (notably
+// the per-frame UI upload) as one direct write with no locks or allocations.
+type ChargeUpload = dyn Fn(&dyn Device, usize) -> Result<(), RhiError> + Send + Sync;
+
+#[derive(Default)]
+pub(crate) struct StartupWrites {
+    chunk: usize,
+    charge: Option<Box<ChargeUpload>>,
+}
+
+impl StartupWrites {
+    pub(crate) fn buffer(&self, device: &dyn Device, dst: &Buffer, bytes: &[u8]) -> Result<(), RhiError> {
+        if let Some(charge) = &self.charge {
+            for (i, part) in bytes.chunks(self.chunk).enumerate() {
+                charge(device, part.len())?;
+                device.write_buffer(dst, (i * self.chunk) as u64, part);
+            }
+        } else {
+            device.write_buffer(dst, 0, bytes);
+        }
+        Ok(())
+    }
+
+    // Mip chains use a single device call. Charge the whole chain before
+    // creating the texture so an oversized one gets its own loading round.
+    pub(crate) fn texture(&self, device: &dyn Device, texture: &WorldTexture) -> Result<(), RhiError> {
+        if let Some(charge) = &self.charge {
+            charge(device, texture.data.len())?;
+        }
+        Ok(())
+    }
+}
+
 /// Multi-view renderer. Owns all GPU resources and the view list.
 #[allow(dead_code)]
 pub struct Renderer {
+    startup_writes: StartupWrites,
     contact_shadows: bool,
     contact_ao: bool,
     gtao: bool,
@@ -1794,6 +1828,30 @@ pub fn view_worker_budget(available: usize, views: usize) -> usize {
 }
 
 impl Renderer {
+    /// Internal startup bridge for the application. Scope the pacing policy
+    /// to this renderer and drop it before any gameplay frame or on unwind.
+    #[doc(hidden)]
+    pub fn with_startup_uploads<T>(
+        &mut self,
+        quota: usize,
+        charge: impl Fn(&dyn Device, usize) -> Result<(), RhiError> + Send + Sync + 'static,
+        attach: impl FnOnce(&mut Renderer) -> T,
+    ) -> T {
+        struct Reset<'a>(&'a mut Renderer, StartupWrites);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.startup_writes = std::mem::take(&mut self.1);
+            }
+        }
+        let writes = StartupWrites {
+            chunk: quota.clamp(4, 16 << 20) / 4 * 4,
+            charge: Some(Box::new(charge)),
+        };
+        let prior = std::mem::replace(&mut self.startup_writes, writes);
+        let reset = Reset(self, prior);
+        attach(reset.0)
+    }
+
     /// Enable short-range sun shadows only for primary deferred lighting.
     pub fn set_contact_shadows(&mut self, enabled: bool) {
         self.contact_shadows = enabled;
@@ -4320,6 +4378,7 @@ impl Renderer {
             sky: SkySettings::default(),
             contact_ao: false,
             gtao: false,
+            startup_writes: StartupWrites::default(),
             contact_shadows: false,
             local_bounce: false,
             deferred: false,
@@ -4420,7 +4479,7 @@ impl Renderer {
         atlas: &WorldTexture,
     ) -> Result<DetailsStats, RhiError> {
         let _z = gwe_profiler::zone!("render/details_upload");
-        self.details.set(&*self.device, &self.world_sampler, mesh, atlas)
+        self.details.set(&*self.device, &self.world_sampler, mesh, atlas, &self.startup_writes)
     }
 
     /// Uploads one view's detail draw list and instance stream (32 B per
@@ -5348,18 +5407,19 @@ impl Renderer {
             vb_bytes.len() as u64,
             BufferUsage::VERTEX | BufferUsage::COPY_DST,
         ))?;
-        self.device.write_buffer(&vb, 0, &vb_bytes);
+        self.startup_writes.buffer(&*self.device, &vb, &vb_bytes)?;
         let ib_bytes: &[u8] = bytemuck::cast_slice(&all_indices);
         let ib = self.device.create_buffer(&BufferDesc::new(
             "skinned-ib",
             ib_bytes.len() as u64,
             BufferUsage::INDEX | BufferUsage::COPY_DST,
         ))?;
-        self.device.write_buffer(&ib, 0, ib_bytes);
+        self.startup_writes.buffer(&*self.device, &ib, ib_bytes)?;
 
         // --- texture ---------------------------------------------------------
         // Accepts RGBA8 and block-compressed textures (the NPC fallback may be
         // a level material texture uploaded in its native format).
+        self.startup_writes.texture(&*self.device, texture)?;
         let tex = upload_world_texture(&*self.device, "skinned-texture", texture)?;
 
         // --- per-view group 0 (view_proj + texture + sampler) ----------------
@@ -5722,6 +5782,7 @@ impl Renderer {
     ) -> Result<HudSkinnedStats, RhiError> {
         let _z = gwe_profiler::zone!("render/hud_skinned_upload");
         let ctx = HudUploadContext {
+            writes: &self.startup_writes,
             device: &*self.device,
             scene_layout: &self.scene_layout,
             skin_layout: &self.skin_layout,
@@ -8693,6 +8754,7 @@ impl Renderer {
         let mut gpus: Vec<UiTextureGpu> = Vec::with_capacity(textures.len());
         let mut bind_groups: Vec<BindGroup> = Vec::with_capacity(textures.len());
         for (i, t) in textures.iter().enumerate() {
+            self.startup_writes.texture(&*self.device, t)?;
             let tex = upload_world_texture(&*self.device, &format!("ui-texture-{i}"), t)?;
             let bind_group = self.device.create_bind_group(&BindGroupDesc {
                 label: format!("ui-texture-bg-{i}"),
@@ -8809,16 +8871,12 @@ impl Renderer {
             ))?);
             self.ui.ib_cap = cap;
         }
-        self.device.write_buffer(
-            self.ui.vb.as_ref().unwrap(),
-            0,
-            &self.ui.vb_staging,
-        );
-        self.device.write_buffer(
-            self.ui.ib.as_ref().unwrap(),
-            0,
-            &self.ui.ib_staging,
-        );
+        self.startup_writes.buffer(
+            &*self.device, self.ui.vb.as_ref().unwrap(), &self.ui.vb_staging,
+        )?;
+        self.startup_writes.buffer(
+            &*self.device, self.ui.ib.as_ref().unwrap(), &self.ui.ib_staging,
+        )?;
         let sdf_vertices = frame.vertices.iter().filter(|v| v.is_sdf()).count() as u32;
         log::debug!(
             "ui frame uploaded: {vertex_count} vertices ({sdf_vertices} SDF), {index_count} indices, {} draw cmds",
@@ -8880,6 +8938,7 @@ impl Renderer {
         let device = self.device.as_ref();
         let scale = optic_scale(mask)
             .ok_or_else(|| RhiError::Backend("invalid standalone scope aperture".into()))?;
+        self.startup_writes.texture(device, mask)?;
         let texture = upload_world_texture(device, "optic-mask", mask)?;
         let shader = device.create_shader(&ShaderDesc {
             label: "quad-optic".into(),
@@ -12131,6 +12190,73 @@ pub(crate) mod tests {
         }
     }
 
+
+    #[test]
+    fn startup_upload_scope_splits_buffers_and_keeps_oversized_textures_atomic() {
+        let _gpu = gpu_test_lock();
+        let Some((_device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (skin, _, _) = skinned_test_quad();
+        let atlas = || WorldTexture::rgba8(4, 4, vec![255; 64]);
+        let charges = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = charges.clone();
+        r.with_startup_uploads(16, move |_, bytes| {
+            log.lock().unwrap().push(bytes);
+            Ok(())
+        }, |r| {
+            r.set_details(&test_detail_mesh(), &atlas()).unwrap();
+            assert_eq!(*charges.lock().unwrap(), [16, 16, 16, 16, 16, 16, 8, 64]);
+            r.set_skinned_mesh(&skin, &atlas()).unwrap();
+            r.set_hud_skinned_mesh(HudLayer::Weapon, &skin, &atlas()).unwrap();
+            r.set_ui_textures(vec![atlas(), atlas()]).unwrap();
+            let vertices = [[0., 0.], [1., 0.], [0., 1.]].map(|pos| UiVertex {
+                pos, uv: pos, color: [1.; 4], mode: 0, radius: 0.,
+            });
+            r.set_ui_frame(Some(UiFrame {
+                vertices: vertices.to_vec(),
+                indices: vec![0, 1, 2],
+                batches: vec![crate::ui::UiBatch { index_range: 0..3, texture: 0 }],
+                clips: Vec::new(),
+            })).unwrap();
+        });
+        let log = charges.lock().unwrap();
+        assert_eq!(log.iter().filter(|&&n| n == 64).count(), 5);
+        assert!(log.iter().all(|&n| n == 64 || n > 0 && n <= 16 && n % 4 == 0));
+        assert_eq!(log.last(), Some(&12));
+        drop(log);
+
+        // Refuse the second chunk of an outfit. The candidate must not
+        // change the active crowd or prevent a later retry of the same bit.
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writes = attempts.clone();
+        let add = |r: &mut Renderer| {
+            r.add_skinned_part(2, &skin, &atlas(), SkinnedMaterial::opaque())
+        };
+        let result = r.with_startup_uploads(16, move |_, n| {
+            assert_eq!(n, 16);
+            if writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                Ok(())
+            } else {
+                Err(RhiError::Backend("cancelled".into()))
+            }
+        }, &add);
+        assert!(result.is_err());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(r.crowd_stats().meshes, 1);
+        add(&mut r).unwrap();
+        assert_eq!(r.crowd_stats().meshes, 2);
+
+        // A cancelled atlas must not replace the previously complete table.
+        let result = r.with_startup_uploads(16, |_, n| {
+            if n > 16 { Err(RhiError::Backend("cancelled".into())) } else { Ok(()) }
+        }, |r| r.set_ui_textures(vec![solid_texture([255; 4]), atlas(), atlas()]));
+        assert!(result.is_err());
+        assert_eq!(r.ui.textures.len(), 2);
+        // No callback survives into ordinary runtime uploads.
+        r.set_ui_textures(vec![atlas()]).unwrap();
+        assert_eq!(r.ui.textures.len(), 1);
+    }
 
     #[test]
     fn details_draw_instances_change_the_frame_and_clearing_restores_it() {

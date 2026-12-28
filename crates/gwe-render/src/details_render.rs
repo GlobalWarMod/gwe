@@ -476,6 +476,7 @@ impl DetailsRender {
         world_sampler: &Sampler,
         mesh: &DetailMesh,
         atlas: &WorldTexture,
+        writes: &crate::renderer::StartupWrites,
     ) -> Result<DetailsStats, RhiError> {
         mesh.validate().map_err(RhiError::Backend)?;
         if !atlas.is_valid() {
@@ -493,13 +494,14 @@ impl DetailsRender {
             (mesh.vertices.len() * 4) as u64,
             BufferUsage::VERTEX | BufferUsage::COPY_DST,
         ))?;
-        device.write_buffer(&vb, 0, bytemuck::cast_slice(&mesh.vertices));
+        writes.buffer(device, &vb, bytemuck::cast_slice(&mesh.vertices))?;
         let ib = device.create_buffer(&BufferDesc::new(
             "details-ib",
             (mesh.indices.len() * 4) as u64,
             BufferUsage::INDEX | BufferUsage::COPY_DST,
         ))?;
-        device.write_buffer(&ib, 0, bytemuck::cast_slice(&mesh.indices));
+        writes.buffer(device, &ib, bytemuck::cast_slice(&mesh.indices))?;
+        writes.texture(device, atlas)?;
         let atlas_tex = upload_texture(device, "details-atlas", atlas)?;
         let atlas_bind_group = device.create_bind_group(&BindGroupDesc {
             label: "details-atlas-bg".to_string(),

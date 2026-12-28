@@ -833,6 +833,7 @@ fn attach_details(
     renderer: &mut Renderer,
     cfg: &Config,
     assets: Option<&level::LevelAssets>,
+    cancel: &startup::Cancel,
 ) -> Option<details::DetailsSystem> {
     if !cfg.details {
         println!("details: disabled (--details off)");
@@ -848,6 +849,7 @@ fn attach_details(
         renderer,
         details_options(cfg),
         &assets.water,
+        cancel,
     ) {
         Ok(sys) => sys,
         Err(e) => {
@@ -2961,21 +2963,13 @@ fn new_game_renderer(
 /// Uploads the decoded level mesh, its material batches and textures into the
 /// renderer and reports the upload time. Returns the camera focus of the
 /// uploaded level.
-fn upload_level(
-    renderer: &mut Renderer,
-    assets: &level::LevelAssets,
-) -> Result<gwe_render::ViewFocus, String> {
-    upload_paced(renderer, assets, &startup::Cancel::default())
-}
-
 fn upload_paced(
     renderer: &mut Renderer,
     assets: &level::LevelAssets,
-    cancel: &startup::Cancel,
+    budget: &mut startup::Upload,
 ) -> Result<gwe_render::ViewFocus, String> {
     let _z = gwe_profiler::zone!("assets/upload");
     let t = Instant::now();
-    let mut budget = startup::Upload::new(cancel, startup::mib("GWE_UPLOAD_MIB", 64)?);
     let stats = renderer
         .upload_world_paced(
             &assets.mesh, &assets.textures, &assets.batches, assets.rain_cover.as_ref(),
@@ -3016,6 +3010,77 @@ fn upload_paced(
     Ok(assets.focus)
 }
 
+// Only owned, transferable display assets. Live Lua, gameplay, input,
+// window handles and world publication remain on their respective owners.
+struct DisplayAssets {
+    npcs: Option<npc::NpcSystem>,
+    sim_view: Option<sim_view::SimNpcView>,
+    viewmodel: Option<viewmodel_app::ViewModelApp>,
+    offhand: Option<viewmodel_app::OffhandApp>,
+    body: Option<body_app::BodyApp>,
+    ui: Option<ui_app::UiScreen>,
+    details: Option<details::DetailsSystem>,
+}
+
+#[inline(never)]
+fn upload_scene(
+    renderer: &mut Renderer,
+    cfg: &Config,
+    assets: Option<&level::LevelAssets>,
+    display: &mut DisplayAssets,
+    cancel: &startup::Cancel,
+) -> Result<Option<gwe_render::ViewFocus>, String> {
+    cancel.check()?;
+    let quota = startup::mib("GWE_UPLOAD_MIB", 64)?;
+    let mut budget = startup::Upload::new(cancel, quota);
+    let focus = assets.map(|a| upload_paced(renderer, a, &mut budget)).transpose()?;
+    // Continue the last partial world round. No extra allowance for a
+    // different material class or for each individual model.
+    let world_bytes = budget.bytes;
+    let budget = Arc::new(std::sync::Mutex::new(budget));
+    let writes = budget.clone();
+    let start = Instant::now();
+    renderer.with_startup_uploads(
+        quota,
+        move |device, n| {
+            writes.lock().unwrap().charge(n, || device.submit(Vec::new()))
+        },
+        |renderer| -> Result<(), String> {
+            // A disabled optional asset is recoverable. A failed submission
+            // or user cancellation must stop the load before publication.
+            let check = || budget.lock().unwrap().check();
+            check()?;
+            display.details = attach_details(renderer, cfg, assets, cancel);
+            check()?;
+            attach_npcs(renderer, &mut display.npcs, focus, assets, cancel);
+            check()?;
+            attach_sim_view(renderer, &mut display.sim_view, assets, cancel);
+            check()?;
+            attach_viewmodel(renderer, &mut display.viewmodel);
+            check()?;
+            attach_offhand(renderer, &mut display.offhand);
+            check()?;
+            attach_body(renderer, &mut display.body);
+            check()?;
+            if let Some(screen) = display.ui.as_mut() {
+                if let Err(e) = screen.attach(renderer) {
+                    log::warn!("ui attach failed: {e}");
+                    println!("ui: disabled ({e})");
+                    display.ui = None;
+                }
+            }
+            check()
+        },
+    )?;
+    let b = budget.lock().unwrap();
+    println!(
+        "memory: scene upload quota={} rounds={} largest={} oversized={} world_bytes={} attachment_bytes={} attach_ms={:.3}",
+        b.quota, b.rounds, b.largest, b.oversized, world_bytes, b.bytes - world_bytes,
+        start.elapsed().as_secs_f64() * 1000.0,
+    );
+    Ok(focus)
+}
+
 /// Uploads the NPC model/texture to the renderer and places the actors around
 /// the camera focus; prints the load/placement report. Disables the NPCs (and
 /// keeps the rest of the render intact) when the setup fails.
@@ -3024,6 +3089,7 @@ fn attach_npcs(
     npcs: &mut Option<npc::NpcSystem>,
     focus: Option<gwe_render::ViewFocus>,
     assets: Option<&level::LevelAssets>,
+    cancel: &startup::Cancel,
 ) {
     let Some(sys) = npcs.as_mut() else {
         return;
@@ -3037,8 +3103,9 @@ fn attach_npcs(
             view_focus,
             Some(&a.mesh),
             &mut report,
+            cancel,
         ),
-        None => sys.attach(renderer, None, view_focus, None, &mut report),
+        None => sys.attach(renderer, None, view_focus, None, &mut report, cancel),
     };
     for line in &report {
         println!("  {line}");
@@ -3058,12 +3125,15 @@ fn attach_sim_view(
     renderer: &mut Renderer,
     sim_view: &mut Option<sim_view::SimNpcView>,
     assets: Option<&level::LevelAssets>,
+    cancel: &startup::Cancel,
 ) {
     let Some(view) = sim_view.as_mut() else {
         return;
     };
     let mut report = Vec::new();
-    let res = view.attach(renderer, assets.and_then(|a| a.textures.get(a.primary_texture)), &mut report);
+    let res = view.attach(
+        renderer, assets.and_then(|a| a.textures.get(a.primary_texture)), &mut report, cancel,
+    );
     for line in &report {
         println!("  {line}");
         log::info!("{line}");
@@ -3554,15 +3624,10 @@ fn emit_run_outcome(
 fn run_headless(
     cfg: &Config,
     assets: Option<Arc<level::LevelAssets>>,
-    mut npcs: Option<npc::NpcSystem>,
-    mut viewmodel: Option<viewmodel_app::ViewModelApp>,
+    mut display: Box<DisplayAssets>,
     mut weapon: Option<weapon_app::WeaponApp>,
-    mut offhand: Option<viewmodel_app::OffhandApp>,
-    mut body: Option<body_app::BodyApp>,
     mut sim: Option<sim_app::SimRuntime>,
-    mut sim_view: Option<sim_view::SimNpcView>,
     mut player: Option<player::PlayerSystem>,
-    mut ui: Option<ui_app::UiScreen>,
     mut ui_lua: Option<ui_lua_app::LuaUiApp>,
     mut net: Option<net_app::NetSession>,
     cvars: gwe_core::SharedCVars,
@@ -3605,25 +3670,12 @@ fn run_headless(
     let weather_generation = 0u64;
     print_render_options(cfg);
 
-    let focus = match &assets {
-        Some(a) => Some(upload_level(&mut renderer, a)?),
-        None => None,
-    };
-    // Detail objects (X-Ray `level.details`): loaded + uploaded while the
-    // level assets are still around (`--details off` keeps them disabled).
-    let mut details = attach_details(&mut renderer, &cfg, assets.as_deref());
-    attach_npcs(&mut renderer, &mut npcs, focus, assets.as_deref());
-    attach_sim_view(&mut renderer, &mut sim_view, assets.as_deref());
-    attach_viewmodel(&mut renderer, &mut viewmodel);
-    attach_offhand(&mut renderer, &mut offhand);
-    attach_body(&mut renderer, &mut body);
-    if let Some(screen) = ui.as_mut() {
-        if let Err(e) = screen.attach(&mut renderer) {
-            log::warn!("ui attach failed: {e}");
-            println!("ui: disabled ({e})");
-            ui = None;
-        }
-    }
+    let focus = upload_scene(
+        &mut renderer, cfg, assets.as_deref(), &mut display, &startup::Cancel::default(),
+    )?;
+    let DisplayAssets {
+        mut npcs, mut sim_view, mut viewmodel, mut offhand, mut body, mut ui, mut details,
+    } = *display;
     let mut cull = cull::CullContext::from_scene(
         assets.as_deref(), renderer.views(), items.as_ref(), cfg,
     );
@@ -4898,6 +4950,7 @@ fn prepare_gpu(
     instance: WgpuInstance,
     surface: rhi::Surface,
     assets: Option<&level::LevelAssets>,
+    display: &mut DisplayAssets,
     cancel: &startup::Cancel,
 ) -> Result<Box<GpuStartup>, String> {
     let device: Arc<dyn Device> = Arc::from(
@@ -4938,7 +4991,7 @@ fn prepare_gpu(
     apply_render_options(&mut renderer, cfg);
     print_render_options(cfg);
     cancel.check()?;
-    let focus = assets.map(|a| upload_paced(&mut renderer, a, cancel)).transpose()?;
+    let focus = upload_scene(&mut renderer, cfg, assets, display, cancel)?;
     Ok(Box::new(GpuStartup { instance, surface, device, renderer, format, render_w, render_h, focus }))
 }
 
@@ -4957,15 +5010,10 @@ fn run_windowed(
     mut startup: startup::Startup,
     cfg: &Config,
     assets: Option<Arc<level::LevelAssets>>,
-    npcs: Option<npc::NpcSystem>,
-    viewmodel: Option<viewmodel_app::ViewModelApp>,
+    mut display: Box<DisplayAssets>,
     weapon: Option<weapon_app::WeaponApp>,
-    offhand: Option<viewmodel_app::OffhandApp>,
-    body: Option<body_app::BodyApp>,
     sim: Option<sim_app::SimRuntime>,
-    sim_view: Option<sim_view::SimNpcView>,
     player: Option<player::PlayerSystem>,
-    ui: Option<ui_app::UiScreen>,
     ui_lua: Option<ui_lua_app::LuaUiApp>,
     bindings: controls_app::SharedBindings,
     items: Option<items_app::ItemsApp>,
@@ -4993,10 +5041,16 @@ fn run_windowed(
         let surface = instance.create_surface(&SharedWindow::new(window)).map_err(rerr)?;
         let load = cfg.clone();
         let data = assets.clone();
-        match startup.run("gpu", move |cancel| prepare_gpu(
-            &load, instance, surface, data.as_deref(), &cancel
-        ))? {
-            Some(result) => prepared_gpu = Some(result?),
+        match startup.run("gpu", move |cancel| {
+            let result = prepare_gpu(
+                &load, instance, surface, data.as_deref(), &mut display, &cancel,
+            );
+            (result, display)
+        })? {
+            Some((result, loaded)) => {
+                prepared_gpu = Some(result?);
+                display = loaded;
+            }
             None => {
                 status.borrow_mut().exit_reason = Some(ExitReason::Cancelled);
                 startup::mark("cancelled");
@@ -5017,27 +5071,13 @@ fn run_windowed(
     // released.
     let level_slot: Rc<RefCell<Option<Arc<level::LevelAssets>>>> = Rc::new(RefCell::new(assets));
     let level_for_handler = level_slot.clone();
-    let npc_slot: Rc<RefCell<Option<npc::NpcSystem>>> = Rc::new(RefCell::new(npcs));
-    let npc_for_handler = npc_slot.clone();
-    let viewmodel_slot: Rc<RefCell<Option<viewmodel_app::ViewModelApp>>> =
-        Rc::new(RefCell::new(viewmodel));
-    let viewmodel_for_handler = viewmodel_slot.clone();
+    let mut display = Some(display);
     let weapon_slot: Rc<RefCell<Option<weapon_app::WeaponApp>>> = Rc::new(RefCell::new(weapon));
     let weapon_for_handler = weapon_slot.clone();
-    let offhand_slot: Rc<RefCell<Option<viewmodel_app::OffhandApp>>> =
-        Rc::new(RefCell::new(offhand));
-    let offhand_for_handler = offhand_slot.clone();
-    let body_slot: Rc<RefCell<Option<body_app::BodyApp>>> = Rc::new(RefCell::new(body));
-    let body_for_handler = body_slot.clone();
     let sim_slot: Rc<RefCell<Option<sim_app::SimRuntime>>> = Rc::new(RefCell::new(sim));
     let sim_for_handler = sim_slot.clone();
-    let sim_view_slot: Rc<RefCell<Option<sim_view::SimNpcView>>> =
-        Rc::new(RefCell::new(sim_view));
-    let sim_view_for_handler = sim_view_slot.clone();
     let player_slot: Rc<RefCell<Option<player::PlayerSystem>>> = Rc::new(RefCell::new(player));
     let player_for_handler = player_slot.clone();
-    let ui_slot: Rc<RefCell<Option<ui_app::UiScreen>>> = Rc::new(RefCell::new(ui));
-    let ui_for_handler = ui_slot.clone();
     let ui_lua_slot: Rc<RefCell<Option<ui_lua_app::LuaUiApp>>> =
         Rc::new(RefCell::new(ui_lua));
     let ui_lua_for_handler = ui_lua_slot.clone();
@@ -5510,34 +5550,22 @@ fn run_windowed(
                     }
                     let result = initialize_window_state(|| {
                         let level_assets = level_for_handler.borrow_mut().take();
+                        let mut display = display.take().ok_or("display already consumed")?;
                         let GpuStartup { instance, surface, device, mut renderer, format,
                             render_w, render_h, focus } = *match prepared_gpu.take() {
                             Some(gpu) => gpu,
                             None => {
                                 let instance = WgpuInstance::with_backend(cfg.backend).map_err(rerr)?;
                                 let surface = instance.create_surface(&SharedWindow::new(window.clone())).map_err(rerr)?;
-                                prepare_gpu(&cfg, instance, surface, level_assets.as_deref(), &startup::Cancel::default())?
+                                prepare_gpu(
+                                    &cfg, instance, surface, level_assets.as_deref(),
+                                    &mut display, &startup::Cancel::default(),
+                                )?
                             }
                         };
-                        let mut npcs = npc_for_handler.borrow_mut().take();
-                        attach_npcs(&mut renderer, &mut npcs, focus, level_assets.as_deref());
-                        let mut sim_view = sim_view_for_handler.borrow_mut().take();
-                        attach_sim_view(&mut renderer, &mut sim_view, level_assets.as_deref());
-                        let mut viewmodel = viewmodel_for_handler.borrow_mut().take();
-                        attach_viewmodel(&mut renderer, &mut viewmodel);
-                        let mut offhand = offhand_for_handler.borrow_mut().take();
-                        attach_offhand(&mut renderer, &mut offhand);
-                        let mut body = body_for_handler.borrow_mut().take();
-                        attach_body(&mut renderer, &mut body);
-                        let details = attach_details(&mut renderer, &cfg, level_assets.as_deref());
-                        let mut ui = ui_for_handler.borrow_mut().take();
-                        if let Some(screen) = ui.as_mut() {
-                            if let Err(e) = screen.attach(&mut renderer) {
-                                log::warn!("ui attach failed: {e}");
-                                println!("ui: disabled ({e})");
-                                ui = None;
-                            }
-                        }
+                        let DisplayAssets {
+                            npcs, sim_view, viewmodel, offhand, body, ui, details,
+                        } = *display;
                         let mut ui_lua = ui_lua_for_handler.borrow_mut().take();
                         if let Some(lua_ui) = ui_lua.as_mut() {
                             lua_ui.reattach();
@@ -8109,353 +8137,18 @@ fn main() {
             log::warn!("weapon: --play is not active (no player) — firing input disabled");
         }
     }
-    // HUD profiles / hand slots (`--hud-suit` / `--hud-profile`, `--hud-item`,
-    // `--hud-item-left`, plan 48 wave 2C-2; plan 48 §7 п.1): the `gwe-items::hud`
-    // registries are parsed once from the game configs here (tolerant: a
-    // missing root or a parse panic is logged and degrades to the built-in rig
-    // constants) and turned into the right / left slot profiles (hands profile
-    // of the actor / outfit section, `hud = <section>` link,
-    // `hud_item_measures` + `_16x9`, `hud_fov`, `ancor_N`). Explicit
-    // `--hud-suit` / `--hud-item*` flags keep the previous behaviour; with
-    // `--viewmodel` and no HUD flag the hands profile of the player is
-    // auto-attached from `[actor] player_hud_section` (`actor_hud` in the
-    // stock configs), resolved through the same `HudSlotRegistry` path as
-    // `--hud-suit <section>` and reported with an explicit `viewmodel:` line.
-    // An active weapon supplies the right item when no right model or HUD
-    // item was requested. The actor config supplies the default suit.
-    // An empty slot does not load a separate hands mesh.
-    let hud_root = std::path::Path::new(&cfg.root);
-    let automatic_weapon = weapon.is_some() && cfg.viewmodel.is_none() && cfg.hud_item.is_none();
-    let right_hud_item = if automatic_weapon {
-        cfg.weapon.as_deref()
-    } else {
-        cfg.hud_item.as_deref()
-    };
-    let actor_suit = if automatic_weapon && cfg.hud_suit.is_none() {
-        viewmodel_app::actor_hud_section(hud_root)
-    } else {
-        None
-    };
-    let hud_selection = viewmodel_app::resolve_hud_selection(
-        hud_root,
-        cfg.viewmodel.as_deref(),
-        cfg.hud_suit.as_deref().or(actor_suit.as_deref()),
-        right_hud_item,
-        cfg.hud_item_left.as_deref(),
-    );
-    if let Some(line) = hud_selection.auto_log.as_deref() {
-        println!("{line}");
-        log::info!("{line}");
-    }
-    let hud_profiles: Option<viewmodel_app::HudProfiles> = if hud_selection.enabled {
-        let request = viewmodel_app::HudProfileRequest {
-            suit: hud_selection.suit.as_deref(),
-            right_item: right_hud_item,
-            left_item: cfg.hud_item_left.as_deref(),
-        };
-        let profiles = viewmodel_app::HudProfiles::from_configs_with_screen_mode(
-            hud_root,
-            &request,
-            viewmodel_app::widescreen_hud(cfg.width, cfg.height),
-        );
-        for line in &profiles.report {
-            println!("  {line}");
-            log::info!("{line}");
-        }
-        Some(profiles)
-    } else {
-        None
-    };
-    // `--viewmodel` wins; else the `--hud-item` HUD profile visual; else the
-    // `--weapon` item visual (sibling `_hud.ogf` preferred when installed).
-    let right_model = cfg
-        .viewmodel
-        .clone()
-        .or_else(|| {
-            right_hud_item?;
-            hud_profiles.as_ref()?.right_visual().map(str::to_owned)
-        })
-        .or_else(|| weapon.as_ref().and_then(|w| w.viewmodel_model().map(str::to_owned)));
-    let left_model = cfg
-        .viewmodel_left
-        .clone()
-        .or_else(|| {
-            cfg.hud_item_left.as_ref()?;
-            hud_profiles.as_ref()?.left_visual().map(str::to_owned)
-        });
-    let right_rig_local = hud_profiles
-        .as_ref()
-        .map(|p| p.rig_local(gwe_items::hud::HudSlot::Right));
-    let right_has_measures = hud_profiles
-        .as_ref()
-        .and_then(|profiles| profiles.right.as_ref())
-        .is_some_and(|profile| profile.has_measures());
-    let left_profile = hud_profiles.as_ref().and_then(|p| p.left.clone());
-    let (grip, left_grip) = hud_profiles.map_or((None, None), |profiles| {
-        let left = profiles.left_grip.filter(|left| {
-            left_model.as_deref().is_some_and(|model| model.eq_ignore_ascii_case(&left.weapon_visual))
-                && profiles.grip.as_ref().is_some_and(|right| {
-                    right.anchor != left.anchor
-                        && right.hands_visual.eq_ignore_ascii_case(&left.hands_visual)
-                })
-        });
-        let right = profiles.grip.filter(|_| left_model.is_none() || left.is_some());
-        (right, left)
-    });
-    // HUD weapon viewmodel (`--viewmodel` or the `--hud-item` visual, plan 48
-    // wave 2B / 2C-2): the model is decoded once on the CPU here and uploaded
-    // to `HudLayer::Weapon` when the renderer exists (`attach_viewmodel` in
-    // both render loops). Without a model `from_cli` returns `None` before any
-    // asset access (zero cost, no HUD API calls); a load failure is logged and
-    // keeps the app running. `--laser` (plan 48 §4.1): `LaserConfig` defaults
-    // (`gwe-items`) + the `--laser-color` / `--laser-range` overrides; the
-    // `dot` bone mesh is stripped at load and `ViewModelApp::update_laser`
-    // casts the ray.
-    let laser_config: Option<gwe_items::hud::LaserConfig> = if cfg.laser {
-        let mut laser = gwe_items::hud::LaserConfig::dot("gwe_app_laser");
-        if let Some(color) = cfg.laser_color {
-            laser.color = color;
-        }
-        if let Some(range) = cfg.laser_range {
-            laser.range = range;
-        }
-        Some(laser)
-    } else {
-        None
-    };
-    let load_right = |model| viewmodel_app::ViewModelApp::from_cli_with_laser(
-        &cfg.root, model, cfg.viewmodel_aim, laser_config.clone(),
-    );
-    let right = load_right(right_model.as_deref()).or_else(|error| {
-        let fallback = weapon.as_ref().and_then(|w| w.viewmodel_model());
-        if automatic_weapon && fallback.is_some() && fallback != right_model.as_deref() {
-            log::warn!("viewmodel: {error}; trying the weapon's fallback visual");
-            load_right(fallback)
-        } else {
-            Err(error)
-        }
-    });
-    let mut viewmodel: Option<viewmodel_app::ViewModelApp> = match right {
-        Ok(v) => v,
-        Err(e) => {
-            log::warn!("viewmodel disabled: {e}");
-            println!("viewmodel: disabled ({e})");
-            None
-        }
-    };
-    if let (Some(vm), Some(local)) = (viewmodel.as_mut(), right_rig_local) {
-        if !vm.set_rig_local(local) {
-            log::warn!("viewmodel: non-finite right HUD rig transform ignored");
-        }
-    }
-    if let (Some(vm), Some(grip)) = (viewmodel.as_mut(), grip) {
-        vm.configure_grip(&cfg.root, &grip);
-    }
-    if let (Some(vm), Some(items)) = (viewmodel.as_mut(), items_app.as_ref()) {
-        let section = right_hud_item.or_else(|| weapon.as_ref().map(|weapon| weapon.setup().section.as_str()));
-        let shared = items.shared_items();
-        if let Some(item) = section.and_then(|section| shared.registry().get(section)) {
-            if item.kind == gwe_items::ItemKind::Weapon
-                && !["WP_KNIFE", "WP_BINOC"].iter().any(|class| item.class.eq_ignore_ascii_case(class))
-            {
-                vm.enable_near_wall_pose(right_has_measures);
-                if cfg.play && !use_demo_views(&cfg) {
-                    vm.configure_optic(&cfg.root, shared.registry(), &item.section);
-                }
-            }
-        }
-    }
-    if let Some(vm) = viewmodel.as_ref() {
-        for line in vm.report_lines() {
-            println!("  {line}");
-            log::info!("{line}");
-        }
-        println!(
-            "viewmodel: '{}' configured ({} bones, forced aim {}, laser {}, HUD profile {})",
-            vm.model_path(),
-            vm.stats().bones,
-            if cfg.viewmodel_aim { "on" } else { "off" },
-            if cfg.laser { "on" } else { "off" },
-            if right_rig_local.is_some() { "on" } else { "off" }
-        );
-    }
-    // Left hand / offhand (`--viewmodel-left` or the `--hud-item-left` visual,
-    // plan 48 wave 2C-2): a second independent model in `HudLayer::Offhand`
-    // (shared `ViewModelModel` loader, no aim solver, no laser). Without a
-    // left model `from_cli` returns `None` before any asset access (zero cost).
-    let offhand: Option<viewmodel_app::OffhandApp> = match viewmodel_app::OffhandApp::from_cli(
-        &cfg.root,
-        left_model.as_deref(),
-        left_profile,
-    ) {
-        Ok(o) => o,
-        Err(e) => {
-            log::warn!("offhand disabled: {e}");
-            println!("offhand: disabled ({e})");
-            None
-        }
-    };
-    if let (Some(vm), Some(left), Some(_)) = (viewmodel.as_mut(), left_grip.as_ref(), offhand.as_ref()) {
-        vm.configure_left_grip(&cfg.root, left);
-    }
-    if let Some(oh) = offhand.as_ref() {
-        for line in oh.report_lines() {
-            println!("  {line}");
-            log::info!("{line}");
-        }
-        let stats = oh.stats();
-        println!(
-            "offhand: '{}' configured ({} bones, {}, anchor '{}' {}, HUD profile {})",
-            oh.model_path(),
-            stats.bones,
-            stats.kind.as_str(),
-            stats.anchor_bone,
-            if stats.anchor_found { "found" } else { "fallback" },
-            if stats.profile_applied { "on" } else { "off" }
-        );
-    }
-    // First-person body rig (`--body-rig`, plan 48 wave 2C): the model is
-    // resolved from the game configs (`--body-visual` override, else `[actor]
-    // visual`) and decoded once on the CPU here, then uploaded to
-    // `HudLayer::Body` when the renderer exists (`attach_body` in both render
-    // loops). Without the flag `from_cli` returns `None` before any asset
-    // access (zero cost, no HUD API calls); a load failure is logged and keeps
-    // the app running without the body.
-    let body: Option<body_app::BodyApp> = match body_app::BodyApp::from_cli(
-        &cfg.root,
-        cfg.body_rig,
-        cfg.body_visual.as_deref(),
-        cfg.body_mask,
-        cfg.body_shadow,
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            log::warn!("body rig disabled: {e}");
-            println!("body rig: disabled ({e})");
-            None
-        }
-    };
-    if let Some(b) = body.as_ref() {
-        for line in b.report_lines() {
-            println!("  {line}");
-            log::info!("{line}");
-        }
-        let stats = b.stats();
-        let mask = b.mask_stats();
-        println!(
-            "body rig: '{}' configured from {} (mask '{}' [{}], {} / {} triangles, {} / {} vertices, {} bones, shadow caster {})",
-            b.model_path(),
-            b.model_source(),
-            b.mask_preset().name(),
-            mask.visible_bones.join(", "),
-            stats.triangles,
-            stats.source_triangles,
-            stats.vertices,
-            stats.source_vertices,
-            stats.bones,
-            if stats.cast_shadow { "on" } else { "off" }
-        );
-    }
-    // Animated skinned NPCs: the model/skeleton/clips are decoded once on the
-    // CPU here and uploaded to the renderer on attach. With an active world
-    // simulation the rendered NPCs are the simulation agents (`--sim-render`),
-    // so the decorative `--npcs` ring is skipped.
-    let mut npcs: Option<npc::NpcSystem> = None;
-    let mut sim_view: Option<sim_view::SimNpcView> = None;
-    if sim.is_some() || cfg.net_connect.is_some() {
-        if cfg.npcs > 0 {
-            println!(
-                "npcs: decorative ring disabled (--sim renders simulation agents; --npcs {})",
-                cfg.npcs
-            );
-        }
-        if cfg.sim_render > 0 && root_exists {
-            let _z = gwe_profiler::zone!("assets/load_npcs");
-            let t = Instant::now();
-            match sim_view::SimNpcView::load(&cfg.root, cfg.sim_render) {
-                Ok(mut v) => {
-                    v.model.load_outfits(&cfg);
-                    for line in v.report() {
-                        println!("  {line}");
-                        log::info!("{line}");
-                    }
-                    println!(
-                        "sim npcs: up to {} agents rendered | model load {:.1} ms (CPU)",
-                        cfg.sim_render,
-                        t.elapsed().as_secs_f64() * 1000.0
-                    );
-                    sim_view = Some(v);
-                }
-                Err(e) => {
-                    log::warn!("sim npcs requested ({}), model not loaded: {e}", cfg.sim_render);
-                    println!("sim npcs: disabled ({e})");
-                }
-            }
-        }
-    } else if cfg.npcs == 0 {
-        println!("npcs: disabled (--npcs 0)");
-    } else if !root_exists {
-        println!("npcs: disabled (root '{}' does not exist)", cfg.root);
-    } else {
-        let _z = gwe_profiler::zone!("assets/load_npcs");
-        let t = Instant::now();
-        match npc::NpcSystem::load(&cfg.root, cfg.npcs as usize) {
-            Ok(mut sys) => {
-                sys.model.load_outfits(&cfg);
-                for line in sys.report() {
-                    println!("  {line}");
-                    log::info!("{line}");
-                }
-                println!(
-                    "npcs: {} actors configured | model load {:.1} ms (CPU)",
-                    cfg.npcs,
-                    t.elapsed().as_secs_f64() * 1000.0
-                );
-                // `--play` without `--sim`: the decorative ring follows the
-                // first-person player camera; a free / orbit camera keeps the
-                // attach ring.
-                sys.set_player_camera(player_state.is_some());
-                npcs = Some(sys);
-            }
-            Err(e) => {
-                log::warn!("npcs requested ({}), model not loaded: {e}", cfg.npcs);
-                println!("npcs: disabled ({e})");
-            }
-        }
-    }
-    // GlobalWar UI screen (`--ui`): resources, layout, draw list and DDS
-    // textures are built once on the CPU here; the renderer uploads them on
-    // attach (and rebuilds on a primary size change).
-    let mut ui: Option<ui_app::UiScreen> = None;
-    if let Some(screen) = cfg.ui.as_deref() {
-        let _z = gwe_profiler::zone!("assets/load_ui");
-        let t = Instant::now();
-        if !root_exists {
-            println!("ui: disabled (root '{}' does not exist)", cfg.root);
-        } else {
-            match ui_app::UiScreen::load(&cfg.root, screen, &cfg.ui_lang, cfg.width, cfg.height) {
-                Ok(u) => {
-                    println!(
-                        "ui: screen '{}' (lang {}) built at {}x{} in {:.1} ms (CPU)",
-                        u.screen_name(),
-                        cfg.ui_lang,
-                        cfg.width,
-                        cfg.height,
-                        t.elapsed().as_secs_f64() * 1000.0
-                    );
-                    for line in u.report_lines() {
-                        println!("  {line}");
-                        log::info!("{line}");
-                    }
-                    ui = Some(u);
-                }
-                Err(e) => {
-                    log::warn!("ui requested ({screen}), screen not loaded: {e}");
-                    println!("ui: disabled ({e})");
-                }
-            }
-        }
-    }
+    let load = cfg.clone();
+    let shared = items_app.as_ref().map(|app| app.shared_items());
+    let section = weapon.as_ref().map(|w| w.setup().section.clone());
+    let model = weapon.as_ref().and_then(|w| w.viewmodel_model()).map(str::to_owned);
+    let has_sim = sim.is_some();
+    let has_player = player_state.is_some();
+    let display = startup_step!(startup.run("models", move |cancel| {
+        load_display(
+            &load, section.as_deref(), model.as_deref(), shared.as_ref(),
+            has_sim, has_player, root_exists, &cancel,
+        )
+    }).and_then(Option::transpose));
     let mut items_app = items_app;
     let mut shared_bindings = shared_bindings;
     let mut cvars = cvars;
@@ -8952,15 +8645,10 @@ fn main() {
         run_headless(
             &cfg,
             assets,
-            npcs,
-            viewmodel,
+            display,
             weapon,
-            offhand,
-            body,
             sim,
-            sim_view,
             player_state,
-            ui,
             ui_lua,
             net_session,
             cvars.clone(),
@@ -8973,15 +8661,10 @@ fn main() {
             startup,
             &cfg,
             assets,
-            npcs,
-            viewmodel,
+            display,
             weapon,
-            offhand,
-            body,
             sim,
-            sim_view,
             player_state,
-            ui,
             ui_lua,
             shared_bindings,
             items_app,
@@ -9031,6 +8714,384 @@ fn main() {
     }
 }
 
+// Decode owned assets while the existing loading window still processes
+// events. Only copy the weapon's visual identifiers and the read-only
+// registry handle. No mutable game state crosses this handoff.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn load_display(
+    cfg: &Config,
+    weapon_section: Option<&str>,
+    weapon_model: Option<&str>,
+    items: Option<&gwe_lua_api::SharedItems>,
+    has_sim: bool,
+    has_player: bool,
+    root_exists: bool,
+    cancel: &startup::Cancel,
+) -> Result<Box<DisplayAssets>, String> {
+    cancel.check()?;
+    // HUD profiles / hand slots (`--hud-suit` / `--hud-profile`, `--hud-item`,
+    // `--hud-item-left`, plan 48 wave 2C-2; plan 48 §7 п.1): the `gwe-items::hud`
+    // registries are parsed once from the game configs here (tolerant: a
+    // missing root or a parse panic is logged and degrades to the built-in rig
+    // constants) and turned into the right / left slot profiles (hands profile
+    // of the actor / outfit section, `hud = <section>` link,
+    // `hud_item_measures` + `_16x9`, `hud_fov`, `ancor_N`). Explicit
+    // `--hud-suit` / `--hud-item*` flags keep the previous behaviour; with
+    // `--viewmodel` and no HUD flag the hands profile of the player is
+    // auto-attached from `[actor] player_hud_section` (`actor_hud` in the
+    // stock configs), resolved through the same `HudSlotRegistry` path as
+    // `--hud-suit <section>` and reported with an explicit `viewmodel:` line.
+    // An active weapon supplies the right item when no right model or HUD
+    // item was requested. The actor config supplies the default suit.
+    // An empty slot does not load a separate hands mesh.
+    let hud_root = std::path::Path::new(&cfg.root);
+    let automatic_weapon = weapon_section.is_some() && cfg.viewmodel.is_none() && cfg.hud_item.is_none();
+    let right_hud_item = if automatic_weapon {
+        cfg.weapon.as_deref()
+    } else {
+        cfg.hud_item.as_deref()
+    };
+    let actor_suit = if automatic_weapon && cfg.hud_suit.is_none() {
+        viewmodel_app::actor_hud_section(hud_root)
+    } else {
+        None
+    };
+    let hud_selection = viewmodel_app::resolve_hud_selection(
+        hud_root,
+        cfg.viewmodel.as_deref(),
+        cfg.hud_suit.as_deref().or(actor_suit.as_deref()),
+        right_hud_item,
+        cfg.hud_item_left.as_deref(),
+    );
+    if let Some(line) = hud_selection.auto_log.as_deref() {
+        println!("{line}");
+        log::info!("{line}");
+    }
+    let hud_profiles: Option<viewmodel_app::HudProfiles> = if hud_selection.enabled {
+        let request = viewmodel_app::HudProfileRequest {
+            suit: hud_selection.suit.as_deref(),
+            right_item: right_hud_item,
+            left_item: cfg.hud_item_left.as_deref(),
+        };
+        let profiles = viewmodel_app::HudProfiles::from_configs_with_screen_mode(
+            hud_root,
+            &request,
+            viewmodel_app::widescreen_hud(cfg.width, cfg.height),
+        );
+        for line in &profiles.report {
+            println!("  {line}");
+            log::info!("{line}");
+        }
+        Some(profiles)
+    } else {
+        None
+    };
+    // `--viewmodel` wins; else the `--hud-item` HUD profile visual; else the
+    // `--weapon` item visual (sibling `_hud.ogf` preferred when installed).
+    let right_model = cfg
+        .viewmodel
+        .clone()
+        .or_else(|| {
+            right_hud_item?;
+            hud_profiles.as_ref()?.right_visual().map(str::to_owned)
+        })
+        .or_else(|| weapon_model.map(str::to_owned));
+    let left_model = cfg
+        .viewmodel_left
+        .clone()
+        .or_else(|| {
+            cfg.hud_item_left.as_ref()?;
+            hud_profiles.as_ref()?.left_visual().map(str::to_owned)
+        });
+    let right_rig_local = hud_profiles
+        .as_ref()
+        .map(|p| p.rig_local(gwe_items::hud::HudSlot::Right));
+    let right_has_measures = hud_profiles
+        .as_ref()
+        .and_then(|profiles| profiles.right.as_ref())
+        .is_some_and(|profile| profile.has_measures());
+    let left_profile = hud_profiles.as_ref().and_then(|p| p.left.clone());
+    let (grip, left_grip) = hud_profiles.map_or((None, None), |profiles| {
+        let left = profiles.left_grip.filter(|left| {
+            left_model.as_deref().is_some_and(|model| model.eq_ignore_ascii_case(&left.weapon_visual))
+                && profiles.grip.as_ref().is_some_and(|right| {
+                    right.anchor != left.anchor
+                        && right.hands_visual.eq_ignore_ascii_case(&left.hands_visual)
+                })
+        });
+        let right = profiles.grip.filter(|_| left_model.is_none() || left.is_some());
+        (right, left)
+    });
+    // HUD weapon viewmodel (`--viewmodel` or the `--hud-item` visual, plan 48
+    // wave 2B / 2C-2): the model is decoded once on the CPU here and uploaded
+    // to `HudLayer::Weapon` when the renderer exists (`attach_viewmodel` in
+    // both render loops). Without a model `from_cli` returns `None` before any
+    // asset access (zero cost, no HUD API calls); a load failure is logged and
+    // keeps the app running. `--laser` (plan 48 §4.1): `LaserConfig` defaults
+    // (`gwe-items`) + the `--laser-color` / `--laser-range` overrides; the
+    // `dot` bone mesh is stripped at load and `ViewModelApp::update_laser`
+    // casts the ray.
+    let laser_config: Option<gwe_items::hud::LaserConfig> = if cfg.laser {
+        let mut laser = gwe_items::hud::LaserConfig::dot("gwe_app_laser");
+        if let Some(color) = cfg.laser_color {
+            laser.color = color;
+        }
+        if let Some(range) = cfg.laser_range {
+            laser.range = range;
+        }
+        Some(laser)
+    } else {
+        None
+    };
+    cancel.check()?;
+    let load_right = |model| viewmodel_app::ViewModelApp::from_cli_with_laser(
+        &cfg.root, model, cfg.viewmodel_aim, laser_config.clone(),
+    );
+    let right = load_right(right_model.as_deref()).or_else(|error| {
+        let fallback = weapon_model;
+        if automatic_weapon && fallback.is_some() && fallback != right_model.as_deref() {
+            log::warn!("viewmodel: {error}; trying the weapon's fallback visual");
+            load_right(fallback)
+        } else {
+            Err(error)
+        }
+    });
+    let mut viewmodel: Option<viewmodel_app::ViewModelApp> = match right {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("viewmodel disabled: {e}");
+            println!("viewmodel: disabled ({e})");
+            None
+        }
+    };
+    if let (Some(vm), Some(local)) = (viewmodel.as_mut(), right_rig_local) {
+        if !vm.set_rig_local(local) {
+            log::warn!("viewmodel: non-finite right HUD rig transform ignored");
+        }
+    }
+    cancel.check()?;
+    if let (Some(vm), Some(grip)) = (viewmodel.as_mut(), grip) {
+        vm.configure_grip(&cfg.root, &grip);
+    }
+    if let (Some(vm), Some(shared)) = (viewmodel.as_mut(), items) {
+        let section = right_hud_item.or(weapon_section);
+        if let Some(item) = section.and_then(|section| shared.registry().get(section)) {
+            if item.kind == gwe_items::ItemKind::Weapon
+                && !["WP_KNIFE", "WP_BINOC"].iter().any(|class| item.class.eq_ignore_ascii_case(class))
+            {
+                vm.enable_near_wall_pose(right_has_measures);
+                if cfg.play && !use_demo_views(cfg) {
+                    vm.configure_optic(&cfg.root, shared.registry(), &item.section);
+                }
+            }
+        }
+    }
+    if let Some(vm) = viewmodel.as_ref() {
+        for line in vm.report_lines() {
+            println!("  {line}");
+            log::info!("{line}");
+        }
+        println!(
+            "viewmodel: '{}' configured ({} bones, forced aim {}, laser {}, HUD profile {})",
+            vm.model_path(),
+            vm.stats().bones,
+            if cfg.viewmodel_aim { "on" } else { "off" },
+            if cfg.laser { "on" } else { "off" },
+            if right_rig_local.is_some() { "on" } else { "off" }
+        );
+    }
+    // Left hand / offhand (`--viewmodel-left` or the `--hud-item-left` visual,
+    // plan 48 wave 2C-2): a second independent model in `HudLayer::Offhand`
+    // (shared `ViewModelModel` loader, no aim solver, no laser). Without a
+    // left model `from_cli` returns `None` before any asset access (zero cost).
+    cancel.check()?;
+    let offhand: Option<viewmodel_app::OffhandApp> = match viewmodel_app::OffhandApp::from_cli(
+        &cfg.root,
+        left_model.as_deref(),
+        left_profile,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            log::warn!("offhand disabled: {e}");
+            println!("offhand: disabled ({e})");
+            None
+        }
+    };
+    if let (Some(vm), Some(left), Some(_)) = (viewmodel.as_mut(), left_grip.as_ref(), offhand.as_ref()) {
+        vm.configure_left_grip(&cfg.root, left);
+    }
+    if let Some(oh) = offhand.as_ref() {
+        for line in oh.report_lines() {
+            println!("  {line}");
+            log::info!("{line}");
+        }
+        let stats = oh.stats();
+        println!(
+            "offhand: '{}' configured ({} bones, {}, anchor '{}' {}, HUD profile {})",
+            oh.model_path(),
+            stats.bones,
+            stats.kind.as_str(),
+            stats.anchor_bone,
+            if stats.anchor_found { "found" } else { "fallback" },
+            if stats.profile_applied { "on" } else { "off" }
+        );
+    }
+    // First-person body rig (`--body-rig`, plan 48 wave 2C): the model is
+    // resolved from the game configs (`--body-visual` override, else `[actor]
+    // visual`) and decoded once on the CPU here, then uploaded to
+    // `HudLayer::Body` when the renderer exists (`attach_body` in both render
+    // loops). Without the flag `from_cli` returns `None` before any asset
+    // access (zero cost, no HUD API calls); a load failure is logged and keeps
+    // the app running without the body.
+    cancel.check()?;
+    let body: Option<body_app::BodyApp> = match body_app::BodyApp::from_cli(
+        &cfg.root,
+        cfg.body_rig,
+        cfg.body_visual.as_deref(),
+        cfg.body_mask,
+        cfg.body_shadow,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!("body rig disabled: {e}");
+            println!("body rig: disabled ({e})");
+            None
+        }
+    };
+    if let Some(b) = body.as_ref() {
+        for line in b.report_lines() {
+            println!("  {line}");
+            log::info!("{line}");
+        }
+        let stats = b.stats();
+        let mask = b.mask_stats();
+        println!(
+            "body rig: '{}' configured from {} (mask '{}' [{}], {} / {} triangles, {} / {} vertices, {} bones, shadow caster {})",
+            b.model_path(),
+            b.model_source(),
+            b.mask_preset().name(),
+            mask.visible_bones.join(", "),
+            stats.triangles,
+            stats.source_triangles,
+            stats.vertices,
+            stats.source_vertices,
+            stats.bones,
+            if stats.cast_shadow { "on" } else { "off" }
+        );
+    }
+    // Animated skinned NPCs: the model/skeleton/clips are decoded once on the
+    // CPU here and uploaded to the renderer on attach. With an active world
+    // simulation the rendered NPCs are the simulation agents (`--sim-render`),
+    // so the decorative `--npcs` ring is skipped.
+    cancel.check()?;
+    let mut npcs: Option<npc::NpcSystem> = None;
+    let mut sim_view: Option<sim_view::SimNpcView> = None;
+    if has_sim || cfg.net_connect.is_some() {
+        if cfg.npcs > 0 {
+            println!(
+                "npcs: decorative ring disabled (--sim renders simulation agents; --npcs {})",
+                cfg.npcs
+            );
+        }
+        if cfg.sim_render > 0 && root_exists {
+            let _z = gwe_profiler::zone!("assets/load_npcs");
+            let t = Instant::now();
+            match sim_view::SimNpcView::load(&cfg.root, cfg.sim_render) {
+                Ok(mut v) => {
+                    cancel.check()?;
+                    v.model.load_outfits(cfg, cancel)?;
+                    for line in v.report() {
+                        println!("  {line}");
+                        log::info!("{line}");
+                    }
+                    println!(
+                        "sim npcs: up to {} agents rendered | model load {:.1} ms (CPU)",
+                        cfg.sim_render,
+                        t.elapsed().as_secs_f64() * 1000.0
+                    );
+                    sim_view = Some(v);
+                }
+                Err(e) => {
+                    log::warn!("sim npcs requested ({}), model not loaded: {e}", cfg.sim_render);
+                    println!("sim npcs: disabled ({e})");
+                }
+            }
+        }
+    } else if cfg.npcs == 0 {
+        println!("npcs: disabled (--npcs 0)");
+    } else if !root_exists {
+        println!("npcs: disabled (root '{}' does not exist)", cfg.root);
+    } else {
+        let _z = gwe_profiler::zone!("assets/load_npcs");
+        let t = Instant::now();
+        match npc::NpcSystem::load(&cfg.root, cfg.npcs as usize) {
+            Ok(mut sys) => {
+                cancel.check()?;
+                sys.model.load_outfits(cfg, cancel)?;
+                for line in sys.report() {
+                    println!("  {line}");
+                    log::info!("{line}");
+                }
+                println!(
+                    "npcs: {} actors configured | model load {:.1} ms (CPU)",
+                    cfg.npcs,
+                    t.elapsed().as_secs_f64() * 1000.0
+                );
+                // `--play` without `--sim`: the decorative ring follows the
+                // first-person player camera; a free / orbit camera keeps the
+                // attach ring.
+                sys.set_player_camera(has_player);
+                npcs = Some(sys);
+            }
+            Err(e) => {
+                log::warn!("npcs requested ({}), model not loaded: {e}", cfg.npcs);
+                println!("npcs: disabled ({e})");
+            }
+        }
+    }
+    // GlobalWar UI screen (`--ui`): resources, layout, draw list and DDS
+    // textures are built once on the CPU here; the renderer uploads them on
+    // attach (and rebuilds on a primary size change).
+    cancel.check()?;
+    let mut ui: Option<ui_app::UiScreen> = None;
+    if let Some(screen) = cfg.ui.as_deref() {
+        let _z = gwe_profiler::zone!("assets/load_ui");
+        let t = Instant::now();
+        if !root_exists {
+            println!("ui: disabled (root '{}' does not exist)", cfg.root);
+        } else {
+            match ui_app::UiScreen::load(
+                &cfg.root, screen, &cfg.ui_lang, cfg.width, cfg.height, cancel,
+            ) {
+                Ok(u) => {
+                    println!(
+                        "ui: screen '{}' (lang {}) built at {}x{} in {:.1} ms (CPU)",
+                        u.screen_name(),
+                        cfg.ui_lang,
+                        cfg.width,
+                        cfg.height,
+                        t.elapsed().as_secs_f64() * 1000.0
+                    );
+                    for line in u.report_lines() {
+                        println!("  {line}");
+                        log::info!("{line}");
+                    }
+                    ui = Some(u);
+                }
+                Err(e) => {
+                    log::warn!("ui requested ({screen}), screen not loaded: {e}");
+                    println!("ui: disabled ({e})");
+                }
+            }
+        }
+    }
+    cancel.check()?;
+    Ok(Box::new(DisplayAssets {
+        npcs, sim_view, viewmodel, offhand, body, ui, details: None,
+    }))
+}
+
 /// Writes the JSON metrics dump (when requested) and prints the CPU/GPU table.
 fn report_metrics(metrics_out: Option<&str>) {
     if let Some(path) = metrics_out {
@@ -9058,6 +9119,24 @@ mod tests {
 
     fn parse_env(args: &[&str], env: Option<&str>) -> Result<Config, String> {
         parse_args_from(args.iter().map(|s| s.to_string()), env.map(str::to_string))
+    }
+
+    #[test]
+    fn cancelled_display_rejects_fallback_and_an_independent_retry_can_start() {
+        let cfg = parse(&["--headless", "--npcs", "0", "--ui", "missing"]).unwrap();
+        let mut loader = startup::Startup::open(&cfg).unwrap();
+        let mut run = |stop| {
+            let cfg = cfg.clone();
+            loader.run("models", move |cancel| {
+                if stop {
+                    cancel.cancel();
+                }
+                load_display(&cfg, None, None, None, false, false, false, &cancel)
+            }).and_then(Option::transpose)
+        };
+        assert_eq!(run(true).err().as_deref(), Some("load cancelled"));
+        let display = run(false).unwrap().unwrap();
+        assert!(display.ui.is_none() && display.npcs.is_none() && display.details.is_none());
     }
 
     #[test]

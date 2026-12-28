@@ -26,6 +26,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::startup::Cancel;
 use gwe_assets_xray::DdsFile;
 use gwe_render::{Renderer, UiBatch, UiFrame, UiVertex, WorldTexture};
 use gwe_ui_xray::{
@@ -101,7 +102,9 @@ impl UiScreen {
         lang: &str,
         width: u32,
         height: u32,
+        cancel: &Cancel,
     ) -> Result<Self, String> {
+        cancel.check()?;
         let _z = gwe_profiler::zone!("ui/load");
         let t_total = Instant::now();
         let root_path = Path::new(root);
@@ -111,7 +114,8 @@ impl UiScreen {
         let t0 = Instant::now();
         let mut resources = UiResources::load_with_lang(root_path, lang);
         let resources_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let probed = fill_real_texture_sizes(&mut resources);
+        let probed = fill_real_texture_sizes(&mut resources, cancel)?;
+        cancel.check()?;
 
         // ---- document -----------------------------------------------------
         let path = resolve_screen_path(&gamedata, screen)?;
@@ -143,7 +147,8 @@ impl UiScreen {
             rebuilds: 0,
             report,
         };
-        let mut pending = me.build()?;
+        let mut pending = me.build(Some(cancel))?;
+        cancel.check()?;
         // Patch the timing / resource counters collected around the shared
         // build helper.
         pending.stats.resources_ms = resources_ms;
@@ -244,7 +249,7 @@ impl UiScreen {
         self.width = w.max(1);
         self.height = h.max(1);
         let t = Instant::now();
-        let mut pending = self.build()?;
+        let mut pending = self.build(None)?;
         pending.stats.total_ms = t.elapsed().as_secs_f64() * 1000.0;
         self.stats = pending.stats.clone();
         self.upload(renderer, pending)?;
@@ -275,7 +280,10 @@ impl UiScreen {
 
     /// Lays out the document for the current size, shapes the text and builds
     /// the renderer frame + decoded textures.
-    fn build(&mut self) -> Result<PendingFrame, String> {
+    fn build(&mut self, cancel: Option<&Cancel>) -> Result<PendingFrame, String> {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
         let t_layout = Instant::now();
         let layout = self.doc.layout(&self.resources, self.width, self.height);
         let layout_ms = t_layout.elapsed().as_secs_f64() * 1000.0;
@@ -331,6 +339,9 @@ impl UiScreen {
             let idx = match tex_map.get(&b.texture) {
                 Some(&idx) => idx,
                 None => {
+                    if let Some(cancel) = cancel {
+                        cancel.check()?;
+                    }
                     let idx = tex_for(
                         &b.texture,
                         &mut textures,
@@ -354,6 +365,9 @@ impl UiScreen {
         let atlas_base = textures.len() as u32;
         let pages = self.shaper.pages();
         for page in pages {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
             textures.push(WorldTexture::rgba8(
                 page.width,
                 page.height,
@@ -474,11 +488,13 @@ fn resolve_screen_path(gamedata: &Path, screen: &str) -> Result<PathBuf, String>
 /// Fills `TextureCatalog::dds_sizes` with the real DDS header dimensions for
 /// every descriptor-referenced texture file that exists on disk, so the layout
 /// derives UVs from the real image size. Returns the number of sizes probed.
-fn fill_real_texture_sizes(resources: &mut UiResources) -> usize {
+fn fill_real_texture_sizes(resources: &mut UiResources, cancel: &Cancel) -> Result<usize, String> {
+    cancel.check()?;
     let gamedata = resources.gamedata.clone();
     let files: Vec<String> = resources.textures.extents.keys().cloned().collect();
     let mut probed = 0usize;
     for file in files {
+        cancel.check()?;
         if resources.textures.dds_sizes.contains_key(&file) {
             continue;
         }
@@ -487,7 +503,7 @@ fn fill_real_texture_sizes(resources: &mut UiResources) -> usize {
             probed += 1;
         }
     }
-    probed
+    Ok(probed)
 }
 
 /// Reads the width/height of a UI DDS file from its 20-byte header.
@@ -687,12 +703,20 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_ui_does_not_open_a_screen_or_build_fallbacks() {
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let err = UiScreen::load("", "missing", "rus", 1, 1, &cancel).err();
+        assert_eq!(err.as_deref(), Some("load cancelled"));
+    }
+
+    #[test]
     fn real_screen_builds_and_validates() {
         if !Path::new(ROOT).exists() {
             eprintln!("skip: {ROOT} is not present");
             return;
         }
-        let screen = UiScreen::load(ROOT, "gw_main_tiles", "rus", 1280, 720)
+        let screen = UiScreen::load(ROOT, "gw_main_tiles", "rus", 1280, 720, &Cancel::default())
             .expect("load gw_main_tiles");
         let s = screen.stats();
         assert_eq!((s.width, s.height), (1280, 720));
@@ -713,7 +737,7 @@ mod tests {
             eprintln!("skip: {ROOT} is not present");
             return;
         }
-        let err = UiScreen::load(ROOT, "__no_such_screen__", "rus", 640, 480).err();
+        let err = UiScreen::load(ROOT, "__no_such_screen__", "rus", 640, 480, &Cancel::default()).err();
         assert!(err.is_some());
         assert!(err.unwrap().contains("not found"));
     }

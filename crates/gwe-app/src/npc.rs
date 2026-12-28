@@ -959,8 +959,10 @@ impl NpcSystem {
         focus: ViewFocus,
         world: Option<&WorldMesh>,
         report: &mut Vec<String>,
+        cancel: &crate::startup::Cancel,
     ) -> Result<(), String> {
         let _z = gwe_profiler::zone!("anim/npc_attach");
+        cancel.check()?;
         // --- texture: model DDS if installed, else the level DDS, else checker.
         let (tex_note, texture) = self.model.resolve_texture(level_texture);
         report.push(format!("npc texture: {tex_note}"));
@@ -977,7 +979,10 @@ impl NpcSystem {
         // is kept for the exact downward raycast of the ring and front
         // placement under the player camera.
         let t_ground = Instant::now();
-        let ground = world.map(ground_mesh).unwrap_or_default();
+        let ground = match world {
+            Some(mesh) => ground_mesh(mesh, cancel)?,
+            None => GroundMesh::default(),
+        };
         let ground_ms = t_ground.elapsed().as_secs_f64() * 1000.0;
         if world.is_some() {
             report.push(format!(
@@ -996,6 +1001,7 @@ impl NpcSystem {
         let mut max_y = f32::NEG_INFINITY;
         let mut ray_hits = 0usize;
         for (i, actor) in self.actors.iter_mut().enumerate() {
+            cancel.check()?;
             let angle = i as f32 * TAU / n.max(1) as f32 + 0.35;
             let x = focus.center.x + angle.cos() * ring;
             let z = focus.center.z + angle.sin() * ring;
@@ -1033,7 +1039,7 @@ impl NpcSystem {
             stats.texture_width,
             stats.texture_height
         ));
-        self.model.outfits.attach(renderer, report);
+        self.model.outfits.attach(renderer, report, cancel)?;
         self.placed = true;
         self.focus = focus;
         self.ground = ground;
@@ -1360,20 +1366,6 @@ fn build_actors(
     actors
 }
 
-/// Collects the finite vertex positions of a world mesh (`[x, y, z]` triples)
-/// for the ground samplers below. Kept by [`NpcSystem`] so the front placement
-/// can put the actors on the real floor without the mesh.
-fn ground_points(world: &WorldMesh) -> Vec<[f32; 3]> {
-    let mut out = Vec::with_capacity(world.vertex_count());
-    for v in world.vertices.chunks_exact(gwe_render::WORLD_VERTEX_FLOATS) {
-        let (px, py, pz) = (v[0], v[1], v[2]);
-        if px.is_finite() && py.is_finite() && pz.is_finite() {
-            out.push([px, py, pz]);
-        }
-    }
-    out
-}
-
 /// Dominant world-mesh surface height near `(cx, cz)`: the most populated
 /// 0.5 m height bin inside the horizontal `radius` (mean of its vertices).
 /// Equally populated bins are broken deterministically towards the lower bin
@@ -1478,22 +1470,21 @@ struct GroundMesh {
 /// Builds the ground index of a world mesh: finite vertex positions, the
 /// upward-facing triangles (`normalized n.y > GROUND_MIN_NORMAL_Y`) and their
 /// XZ grid. Degenerate/non-finite triangles are dropped.
-fn ground_mesh(world: &WorldMesh) -> GroundMesh {
-    let points = ground_points(world);
-    // Original vertex index -> compact finite point index (`u32::MAX` for
-    // non-finite vertices, whose triangles are dropped).
-    let mut remap = vec![u32::MAX; world.vertex_count()];
-    {
-        let mut next = 0u32;
-        for (i, v) in world
-            .vertices
-            .chunks_exact(gwe_render::WORLD_VERTEX_FLOATS)
-            .enumerate()
-        {
-            if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
-                remap[i] = next;
-                next += 1;
-            }
+fn ground_mesh(world: &WorldMesh, cancel: &crate::startup::Cancel) -> Result<GroundMesh, String> {
+    cancel.check()?;
+    // Compact finite points and build their original-index mapping together.
+    // Avoid reading the entire world vertex buffer twice on large levels.
+    let mut points = Vec::with_capacity(world.vertex_count());
+    let mut remap = Vec::with_capacity(world.vertex_count());
+    for (i, v) in world.vertices.chunks_exact(gwe_render::WORLD_VERTEX_FLOATS).enumerate() {
+        if i % 4096 == 0 {
+            cancel.check()?;
+        }
+        if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+            remap.push(points.len() as u32);
+            points.push([v[0], v[1], v[2]]);
+        } else {
+            remap.push(u32::MAX);
         }
     }
     let world_tris = world.triangle_count();
@@ -1505,7 +1496,10 @@ fn ground_mesh(world: &WorldMesh) -> GroundMesh {
     let mut tris: Vec<[u32; 3]> = Vec::new();
     let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
     let (mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY);
-    for tri in world.indices.chunks_exact(3) {
+    for (i, tri) in world.indices.chunks_exact(3).enumerate() {
+        if i % 4096 == 0 {
+            cancel.check()?;
+        }
         let a = remap.get(tri[0] as usize).copied().unwrap_or(u32::MAX);
         let b = remap.get(tri[1] as usize).copied().unwrap_or(u32::MAX);
         let c = remap.get(tri[2] as usize).copied().unwrap_or(u32::MAX);
@@ -1535,9 +1529,10 @@ fn ground_mesh(world: &WorldMesh) -> GroundMesh {
             max_z = max_z.max(p[2]);
         }
     }
+    drop(remap);
     mesh.tris = tris;
     if mesh.tris.is_empty() {
-        return mesh;
+        return Ok(mesh);
     }
     // XZ grid over the kept triangle bounds.
     let cols_f = ((max_x - min_x) / GROUND_GRID_CELL_M).ceil().max(1.0);
@@ -1546,7 +1541,7 @@ fn ground_mesh(world: &WorldMesh) -> GroundMesh {
         || cols_f * rows_f > GROUND_GRID_MAX_CELLS as f32
     {
         // Pathological bounds: skip the grid, rays scan `tris` linearly.
-        return mesh;
+        return Ok(mesh);
     }
     let cols = (cols_f as usize).max(1);
     let rows = (rows_f as usize).max(1);
@@ -1556,6 +1551,9 @@ fn ground_mesh(world: &WorldMesh) -> GroundMesh {
         (((v - origin) / GROUND_GRID_CELL_M).floor().max(0.0) as usize).min(n - 1)
     };
     for (ti, &[a, b, c]) in mesh.tris.iter().enumerate() {
+        if ti % 1024 == 0 {
+            cancel.check()?;
+        }
         let (pa, pb, pc) = (
             mesh.points[a as usize],
             mesh.points[b as usize],
@@ -1583,7 +1581,7 @@ fn ground_mesh(world: &WorldMesh) -> GroundMesh {
     mesh.rows = rows;
     mesh.cells = cells;
     mesh.large = large;
-    mesh
+    Ok(mesh)
 }
 
 /// Tests one ground triangle against the vertical ray at `(x, z)`: the ray
@@ -2341,12 +2339,29 @@ mod tests {
             indices: vec![0, 1, 2],
         };
         assert_eq!(
-            ground_points(&mesh),
+            ground_mesh(&mesh).points,
             vec![[0.0, 0.0, 0.0], [0.5, 0.05, 0.5], [10.0, 9.0, 10.0]]
         );
     }
 
     // --- ground raycast tests ---------------------------------------------
+
+    fn ground_mesh(world: &WorldMesh) -> GroundMesh {
+        super::ground_mesh(world, &crate::startup::Cancel::default()).unwrap()
+    }
+
+    #[test]
+    fn cancelled_ground_index_does_not_publish_and_retry_remaps_finite_vertices() {
+        let mut world = world_from_tris(&flat_quad(-1., 1., -1., 1., 2.));
+        world.vertices[0] = f32::NAN;
+        let cancel = crate::startup::Cancel::default();
+        cancel.cancel();
+        assert_eq!(super::ground_mesh(&world, &cancel).err().unwrap(), "load cancelled");
+        let index = ground_mesh(&world);
+        assert_eq!(index.points.len(), 5);
+        assert_eq!(index.tris, [[2, 3, 4]]);
+        assert_eq!(ground_raycast_y(&index, 0.5, 0.5, 2.), Some(2.));
+    }
 
     fn world_from_tris(tris: &[[[f32; 3]; 3]]) -> WorldMesh {
         use gwe_render::WORLD_VERTEX_FLOATS;

@@ -1173,14 +1173,16 @@ impl SimNpcView {
         renderer: &mut Renderer,
         level_texture: Option<&WorldTexture>,
         report: &mut Vec<String>,
+        cancel: &crate::startup::Cancel,
     ) -> Result<(), String> {
         let _z = gwe_profiler::zone!("sim/npc_attach");
+        cancel.check()?;
         let (note, texture) = self.model.resolve_texture(level_texture);
         report.push(format!("sim npc texture: {note}"));
         let stats = renderer
             .set_skinned_mesh(&self.model.mesh, &texture)
             .map_err(|e| format!("set_skinned_mesh: {e}"))?;
-        self.model.outfits.attach(renderer, report);
+        self.model.outfits.attach(renderer, report, cancel)?;
         report.push(format!(
             "sim npc mesh uploaded: {} vertices ({} bones), {} indices ({} triangles), texture {}x{}",
             stats.vertices,

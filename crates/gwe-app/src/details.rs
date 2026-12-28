@@ -274,6 +274,7 @@ impl DetailsGather {
     /// zero instances, no allocation. Before T1 each axis was raised to ≥ 1
     /// separately (`cell_count_*.max(1)`), so `(0, u32::MAX)` requested
     /// `1 × 1 073 741 824` cell headers (~24 GiB on x64).
+    #[cfg(test)]
     pub fn from_file(
         file: &DetailsFile,
         opts: DecompressOptions,
@@ -286,6 +287,7 @@ impl DetailsGather {
 
     /// [`Self::from_file`] with an explicit limit set (small artificial
     /// budgets in tests / callers with a known art budget).
+    #[cfg(test)]
     pub fn from_file_with_limits(
         file: &DetailsFile,
         opts: DecompressOptions,
@@ -294,6 +296,19 @@ impl DetailsGather {
         water: &WaterField,
         limits: &DetailsLimits,
     ) -> Result<(Self, usize), String> {
+        Self::decompress(file, opts, radius, scale, water, limits, &crate::startup::Cancel::default())
+    }
+
+    fn decompress(
+        file: &DetailsFile,
+        opts: DecompressOptions,
+        radius: f32,
+        scale: f32,
+        water: &WaterField,
+        limits: &DetailsLimits,
+        cancel: &crate::startup::Cancel,
+    ) -> Result<(Self, usize), String> {
+        cancel.check()?;
         let header = file.header;
         // T1: a zero side is an empty grid — no cells, no loop over the
         // declared extent (the other side may be u32::MAX on a damaged file).
@@ -345,6 +360,9 @@ impl DetailsGather {
             // iterating it (instead of the declared `size_x × size_z` extent)
             // also keeps a short slot array from looping over the grid.
             for (idx, slot) in file.slots.iter().enumerate() {
+                if idx % 256 == 0 {
+                    cancel.check()?;
+                }
                 if slot.is_empty() {
                     continue;
                 }
@@ -374,6 +392,7 @@ impl DetailsGather {
         // after checking the raw decompression budget, preserving load stats.
         if !water.is_empty() {
             for cell in &mut cells {
+                cancel.check()?;
                 cell.retain(|i| {
                     !water.is_below_surface([i.pos_x, i.pos_y, i.pos_z], WATER_DETAIL_MARGIN)
                 });
@@ -595,7 +614,9 @@ impl DetailsSystem {
         renderer: &mut Renderer,
         opts: DetailsOptions,
         water: &WaterField,
+        cancel: &crate::startup::Cancel,
     ) -> Result<Option<Self>, String> {
+        cancel.check()?;
         let opts = opts.sanitized();
         let t_all = Instant::now();
         let level_dir = format!("levels/{level}");
@@ -603,14 +624,20 @@ impl DetailsSystem {
         // `level.details`: the asset root, then `<root>/levels/<level>/` and
         // `<root>/gamedata/levels/<level>/` as plain filesystem fallbacks.
         let details_virtual = format!("{level_dir}/level.details");
-        let bytes = match asset_root.read(&details_virtual) {
+        let bytes = match cancel.read(&asset_root, &details_virtual) {
             Ok(b) => b,
             Err(e) => {
+                cancel.check()?;
                 let candidates = [
                     Path::new(root).join(&details_virtual),
                     Path::new(root).join("gamedata").join(&details_virtual),
                 ];
-                let found = candidates.iter().find_map(|p| std::fs::read(p).ok());
+                let found = candidates.iter().find_map(|p| {
+                    let file = std::fs::File::open(p).ok()?;
+                    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+                    cancel.read_exact(file, len).ok()
+                });
+                cancel.check()?;
                 match found {
                     Some(b) => b,
                     None => {
@@ -652,8 +679,9 @@ impl DetailsSystem {
         let t_decomp = Instant::now();
         let d_opts = DecompressOptions::new(opts.density, opts.height);
         let (gather, instance_total) =
-            DetailsGather::from_file(&file, d_opts, opts.radius, opts.scale, water)
-                .map_err(|e| format!("details decompress: {e}"))?;
+            DetailsGather::decompress(
+                &file, d_opts, opts.radius, opts.scale, water, &DetailsLimits::DEFAULT, cancel,
+            ).map_err(|e| format!("details decompress: {e}"))?;
         let decompress_ms = t_decomp.elapsed().as_secs_f64() * 1000.0;
         let model_count = file.models.len();
         let slot_count = file.slots.len();
@@ -662,7 +690,8 @@ impl DetailsSystem {
         // --- atlas (`levels/<level>/build_details.dds`) ----------------------
         let t_atlas = Instant::now();
         let atlas_path = format!("{level_dir}/build_details.dds");
-        let atlas = match crate::level::load_world_texture(&asset_root, &atlas_path) {
+        cancel.check()?;
+        let atlas = match crate::level::load_static_texture(&asset_root, &atlas_path, cancel, 0) {
             Ok(t) => t,
             Err(e) => {
                 let line = format!(
@@ -676,6 +705,7 @@ impl DetailsSystem {
         let atlas_ms = t_atlas.elapsed().as_secs_f64() * 1000.0;
 
         // --- GPU upload -------------------------------------------------------
+        cancel.check()?;
         let t_upload = Instant::now();
         let stats = renderer
             .set_details(&mesh, &atlas)
@@ -991,6 +1021,19 @@ mod tests {
             slots: vec![slot, DetailSlot::default(), DetailSlot::default(), DetailSlot::default()],
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn cancelled_details_do_not_publish_and_retry_is_independent() {
+        let file = synthetic_file();
+        let gather = |stop| DetailsGather::decompress(
+            &file, DecompressOptions::new(0.6, 1.0), 30.0, 1.0,
+            &WaterField::default(), &DetailsLimits::DEFAULT, stop,
+        );
+        let cancel = crate::startup::Cancel::default();
+        cancel.cancel();
+        assert_eq!(gather(&cancel).err().unwrap(), "load cancelled");
+        assert_eq!(gather(&crate::startup::Cancel::default()).unwrap().1, 25);
     }
 
     #[test]
