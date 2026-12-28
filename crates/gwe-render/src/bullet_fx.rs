@@ -1075,6 +1075,12 @@ pub(crate) fn smoke_light(env: &crate::environment::Environment) -> f32 {
     ((luminance(8) + 0.5 * light[3] * luminance(4)) / 0.65).clamp(0.0, 2.0)
 }
 
+// Smooth both ends of the attack so overlapping shots build up gradually.
+fn smoke_extinction(t: f32) -> f32 {
+    let attack = (t * 10.0).clamp(0.0, 1.0);
+    0.15 * attack * attack * (3.0 - 2.0 * attack) * (1.0 - t).powi(2)
+}
+
 fn push_smoke(out: &mut Vec<f32>, f: &MuzzleFlash, eye: [f32; 3], wind: [f32; 3]) -> bool {
     let t = (f.age - f.life) / SMOKE_LIFE;
     let center = smoke_center(f, wind);
@@ -1084,8 +1090,8 @@ fn push_smoke(out: &mut Vec<f32>, f: &MuzzleFlash, eye: [f32; 3], wind: [f32; 3]
     let width = (f.size.min(0.5) * (0.35 + 0.8 * t * (2.0 - t))).min(distance * 0.48);
     let near = ((distance - 0.25) / 0.35).clamp(0.0, 1.0);
     let far = ((32.0 - distance) / 12.0).clamp(0.0, 1.0);
-    let opacity = 0.16 * (t * 12.0).min(1.0) * (1.0 - t).powi(2) * near * far;
-    if opacity <= 1e-4 {
+    let extinction = smoke_extinction(t) * near * far;
+    if extinction <= 1e-4 {
         return false;
     }
     push_billboard(
@@ -1094,7 +1100,7 @@ fn push_smoke(out: &mut Vec<f32>, f: &MuzzleFlash, eye: [f32; 3], wind: [f32; 3]
         billboard_axes(center, eye, seed_roll(f.seed) + t * 0.35),
         width * 0.5,
         // Smoke uses color.r for the world radius of the depth interval.
-        [width * 0.5, 0.0, 0.0, opacity],
+        [width * 0.5, 0.0, 0.0, extinction],
         [KIND_SMOKE, t],
     );
     true
@@ -1558,6 +1564,21 @@ mod tests {
         };
         assert_eq!(render(90.0), (0, 0));
         assert_eq!(render(-90.0), (1, 1));
+    }
+
+    #[test]
+    fn smoke_extinction_has_a_soft_attack_and_overlaps_the_previous_shot() {
+        assert_eq!(smoke_extinction(0.0), 0.0);
+        assert_eq!(smoke_extinction(1.0), 0.0);
+        assert!(smoke_extinction(0.001) < 0.0001);
+        let peak = smoke_extinction(0.1);
+        assert!(peak > smoke_extinction(0.05));
+        let previous = smoke_extinction(0.1 + 0.1 / SMOKE_LIFE);
+        assert!(previous > 0.0 && previous < peak);
+        let transmission = |depth: f32| (-depth).exp();
+        let burst = transmission(peak) * transmission(previous);
+        assert!(burst < transmission(peak));
+        assert!((burst - transmission(peak + previous)).abs() < 1e-6);
     }
 
     #[test]
