@@ -11,9 +11,14 @@ pub(super) struct Sample {
 #[derive(Clone, Copy)]
 pub(super) struct Dispatch(Option<Instant>);
 
+const METRICS: usize = 8;
+
 impl Dispatch {
     pub(super) fn begin() -> Self {
-        Self(gwe_profiler::enabled().then(Instant::now))
+        let enabled = gwe_profiler::enabled();
+        #[cfg(test)]
+        let enabled = enabled || factory::active();
+        Self(enabled.then(Instant::now))
     }
 
     #[inline]
@@ -29,7 +34,11 @@ impl Dispatch {
         }
     }
 
-    pub(super) fn finish(self, samples: impl Iterator<Item = Sample>, names: [&'static str; 5]) {
+    pub(super) fn finish(
+        self,
+        samples: impl Iterator<Item = Sample>,
+        names: [&'static str; METRICS],
+    ) {
         if self.0.is_none() {
             return;
         }
@@ -37,6 +46,8 @@ impl Dispatch {
         let Some(values) = summarize(samples, joined) else {
             return;
         };
+        #[cfg(test)]
+        factory::record(names[0], values);
         for (name, value) in names.into_iter().zip(values) {
             gwe_profiler::record_ns(name, value);
             gwe_profiler::plot(name, value as f64 * 1e-6);
@@ -44,15 +55,39 @@ impl Dispatch {
     }
 }
 
-fn summarize(samples: impl Iterator<Item = Sample>, joined: u64) -> Option<[u64; 5]> {
+fn summarize(samples: impl Iterator<Item = Sample>, joined: u64) -> Option<[u64; METRICS]> {
     let (mut first, mut last, mut done, mut longest) = (u64::MAX, 0, 0, 0);
+    let (mut runner_up, mut finisher_start) = (0, 0);
     for s in samples {
         first = first.min(s.start);
         last = last.max(s.start);
-        done = done.max(s.end);
         longest = longest.max(s.end.saturating_sub(s.start));
+        if s.end > done {
+            runner_up = done;
+            done = s.end;
+            finisher_start = s.start;
+        } else {
+            runner_up = runner_up.max(s.end);
+            if s.end == done {
+                // Pick the earliest start on a clock tie, independent of lane order.
+                finisher_start = finisher_start.min(s.start);
+            }
+        }
     }
-    (first != u64::MAX).then(|| [first, last, done, longest, joined.saturating_sub(done)])
+    (first != u64::MAX).then(|| {
+        [
+            first,
+            last,
+            done,
+            longest,
+            joined.saturating_sub(done),
+            finisher_start,
+            done.saturating_sub(finisher_start),
+            // Only count the last task while it is actually in its span.
+            // A late start after a scheduling gap is not time spent working.
+            done.saturating_sub(runner_up.max(finisher_start)),
+        ]
+    })
 }
 
 macro_rules! batch_names {
@@ -63,6 +98,9 @@ macro_rules! batch_names {
             concat!($phase, "/last_end_ms"),
             concat!($phase, "/longest_ms"),
             concat!($phase, "/join_tail_ms"),
+            concat!($phase, "/finisher_start_ms"),
+            concat!($phase, "/finisher_duration_ms"),
+            concat!($phase, "/solo_tail_ms"),
         ]
     };
 }
@@ -72,19 +110,141 @@ pub(super) use batch_names;
 mod tests {
     use super::*;
     #[test]
+    fn last_finisher_is_not_always_the_longest_task() {
+        let early = Sample { start: 1, end: 24 };
+        let late = Sample { start: 29, end: 32 };
+        let tied = Sample { start: 20, end: 32 };
+        for blocks in [[early, late], [late, early]] {
+            assert_eq!(
+                summarize(blocks.into_iter(), 40),
+                Some([1, 29, 32, 23, 8, 29, 3, 3])
+            );
+        }
+        for blocks in [[early, late, tied], [tied, late, early]] {
+            assert_eq!(
+                summarize(blocks.into_iter(), 40),
+                Some([1, 29, 32, 23, 8, 20, 12, 0])
+            );
+        }
+        assert_eq!(
+            summarize([late].into_iter(), 32),
+            Some([29, 29, 32, 3, 0, 29, 3, 3])
+        );
+    }
+
+    #[test]
     fn slowest_block_can_start_first_and_end_last() {
         let blocks = [
             Sample { start: 17, end: 22 },
             Sample { start: 2, end: 33 },
             Sample { start: 26, end: 31 },
         ];
-        assert_eq!(summarize(blocks.into_iter(), 40), Some([2, 26, 33, 31, 7]));
+        assert_eq!(
+            summarize(blocks.into_iter(), 40),
+            Some([2, 26, 33, 31, 7, 2, 31, 2])
+        );
         assert_eq!(summarize(std::iter::empty(), 40), None);
         let off = Dispatch(None);
         assert_eq!(off.now(), 0);
         off.finish(
             std::iter::once_with(|| panic!("disabled batch read a sample")),
-            ["unused"; 5],
+            ["unused"; METRICS],
         );
+    }
+}
+
+// Run as a single ignored release test. Only this test's owner thread
+// enables capture. No global profiler reset or per-tick I/O in the hot loop.
+#[cfg(test)]
+mod factory {
+    use super::*;
+    use crate::sim::{SimConfig, WorldSim};
+    use std::cell::Cell;
+
+    type Batches = [[u64; METRICS]; 2];
+    thread_local! {
+        static CAPTURE: Cell<Option<Batches>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn active() -> bool {
+        CAPTURE.get().is_some()
+    }
+
+    pub(super) fn record(name: &str, values: [u64; METRICS]) {
+        if let Some(mut batches) = CAPTURE.get() {
+            let lane = match name {
+                "mt/grid/first_start_ms" => 0,
+                "mt/solve_groups/first_start_ms" => 1,
+                _ => return,
+            };
+            batches[lane] = values;
+            CAPTURE.set(Some(batches));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GWE_ROOT and factory, per-tick contact dispatch timings"]
+    fn real_factory_worker_tails() {
+        let root = std::env::var("GWE_ROOT").expect("GWE_ROOT is required");
+        assert!(rayon::current_num_threads() > 1);
+        for (agents, ticks) in [(10_000, 480), (50_000, 1200)] {
+            let mut world = WorldSim::new(&SimConfig {
+                root: root.clone(),
+                level: "factory".into(),
+                agents,
+                combat: true,
+                hz: 60,
+                nav_budget_us: 0,
+                plan_budget_us: 0,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut rows = Vec::with_capacity(ticks);
+            let mut previous = [0.; 7];
+            for _ in 0..ticks {
+                CAPTURE.set(Some(Batches::default()));
+                let before = world.times;
+                world.tick();
+                let batches = CAPTURE.take().unwrap();
+                let t = world.times;
+                let d = world.avg_phase_detail();
+                let c = world.last_contact_report();
+                let totals = [
+                    d.tick_ms,
+                    d.contacts_ms,
+                    d.contacts_collect_ms,
+                    d.contacts_apply_ms,
+                    d.combat_sensors_ms + d.combat_fire_ms,
+                    d.workload_ms,
+                    d.shots_ms,
+                ]
+                .map(|ms| ms * world.measured_ticks as f64);
+                let phases: [f64; 7] = std::array::from_fn(|i| totals[i] - previous[i]);
+                rows.push((
+                    world.tick,
+                    phases,
+                    t.nav_paths_ms - before.nav_paths_ms,
+                    t.move_batch_ms - before.move_batch_ms,
+                    t.world_step_ms - before.world_step_ms,
+                    c.candidates,
+                    c.wall_checks,
+                    batches,
+                ));
+                previous = totals;
+            }
+            assert!(rows
+                .iter()
+                .any(|(.., [grid, solve])| grid[2] > 0 && solve[2] > 0));
+            for (tick, phases, nav, moves, step, pairs, probes, [grid, solve]) in rows {
+                let [total, contact_ms, collect, apply, combat, workload, shots] = phases;
+                println!(
+                    "MT24 n={agents} tick={tick} ms={total:.6} contacts={contact_ms:.6} \
+                     collect={collect:.6} apply={apply:.6} combat={combat:.6} \
+                     workload={workload:.6} shots={shots:.6} nav={nav:.6} \
+                     moves={moves:.6} step={step:.6} pairs={pairs} probes={probes} \
+                     grid_ns={grid:?} solve_ns={solve:?}"
+                );
+            }
+        }
     }
 }
