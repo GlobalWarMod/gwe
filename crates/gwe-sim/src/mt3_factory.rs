@@ -118,11 +118,6 @@ fn compare(agents: usize, mode: Comparison) {
     if rayon::current_num_threads() > 1 {
         assert!(sampled > 0, "parallel route never ran, watch={max_watch}");
     }
-    fn times(mut numbers: Vec<f64>) -> (f64, f64) {
-        numbers.sort_by(f64::total_cmp);
-        let n = numbers.len();
-        (numbers[(n - 1) / 2], numbers[(95 * n).div_ceil(100) - 1])
-    }
     let (a, b) = if storage {
         ("sparse", "direct")
     } else if mode == Comparison::CellUpdates {
@@ -186,4 +181,69 @@ fn real_factory_large_projection_ab_ba() {
     for n in [10_000, 50_000] {
         compare(n, Comparison::Projection);
     }
+}
+
+fn times(mut numbers: Vec<f64>) -> (f64, f64) {
+    numbers.sort_by(f64::total_cmp);
+    let n = numbers.len();
+    (numbers[(n - 1) / 2], numbers[(95 * n).div_ceil(100) - 1])
+}
+
+// Isolate the ECS write from physics, contacts and the history pass. Replay
+// a fixed real result vector in both orders, warming both queries first.
+#[test]
+#[ignore = "requires GWE_ROOT and factory, keyed vs streamed movement writes"]
+fn real_factory_grounded_ab_ba() {
+    let n = 50_000;
+    let mut sim = WorldSim::new(&SimConfig {
+        root: std::env::var("GWE_ROOT").expect("GWE_ROOT is required"),
+        level: "factory".into(),
+        agents: n,
+        combat: true,
+        nav_budget_us: 0,
+        plan_budget_us: 0,
+        ..Default::default()
+    }).unwrap();
+    for _ in 0..30 {
+        sim.tick();
+    }
+    let outcomes = sim.physics.move_characters_batch(&sim.requests, sim.dt).unwrap();
+    assert_eq!(outcomes.len(), n);
+    let mut writes = vec![MotionWrite::Deferred; n];
+    let mut keyed = Vec::new();
+    let mut streamed = Vec::new();
+    for trial in 0..108 {
+        for dense in [trial % 2 == 0, trial % 2 != 0] {
+            writes.fill(MotionWrite::Deferred);
+            let mut pt = PhysicsTick::default();
+            let start = Instant::now();
+            if dense {
+                store_grounded(&mut sim.world, &sim.agents, &outcomes, &mut writes, &mut pt);
+            } else {
+                let mut state = sim.world.query::<(Option<&mut Position>, Option<&mut Velocity>)>();
+                let mut query = state.query_mut(&mut sim.world);
+                for (i, out) in outcomes.iter().enumerate() {
+                    if pt.record_grounded(out) {
+                        let (pos, vel) = query.get_mut(sim.agents[i].entity).unwrap_or_default();
+                        writes[i] = store_motion(pos, vel, out);
+                    }
+                }
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            if trial >= 8 {
+                assert!(pt.grounded > 0);
+                for (write, out) in writes.iter().zip(&outcomes) {
+                    if out.grounded && out.error.is_none() {
+                        assert!(matches!(write, MotionWrite::Written(prev) if *prev == out.position));
+                    } else {
+                        assert!(matches!(write, MotionWrite::Deferred));
+                    }
+                }
+                std::hint::black_box(pt);
+                if dense { streamed.push(ms); } else { keyed.push(ms); }
+            }
+        }
+    }
+    println!("MT3 factory n={n} write_ms (p50,p95) keyed={:?} streamed={:?}",
+        times(keyed), times(streamed));
 }
