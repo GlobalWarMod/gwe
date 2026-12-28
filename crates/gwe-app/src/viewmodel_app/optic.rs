@@ -196,12 +196,20 @@ impl Optic {
                     .set_optic_albedos(self.mounted.is_some(), &sections)
                     .map_err(|e| e.to_string())?;
             }
+            let coating = crate::npc::load_ogf_texture(
+                &root,
+                std::slice::from_ref(&lens.glass.texture),
+                &mut Vec::new(),
+            )
+            .map(|(_, tex)| tex)
+            .unwrap_or_else(|| gwe_render::WorldTexture::rgba8(1, 1, vec![20, 20, 22, 255]));
             renderer
                 .set_scope_materials(
                     (&interleave(&lens.scope), &lens.scope.indices),
                     (&interleave(&lens.glass), &lens.glass.indices),
                     mount,
                     &pip.reticle,
+                    &coating,
                 )
                 .map_err(|e| e.to_string())?;
             println!(

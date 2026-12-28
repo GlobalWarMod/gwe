@@ -16444,7 +16444,8 @@ pub(crate) mod tests {
             let pos = Vec3::Y * 20.0;
             r.views_mut()[0].camera = Camera::look_at(pos, pos - Vec3::Z, 90.0);
             let base = render_bytes(&mut r, &device, 2);
-            r.set_scope_materials(surface, surface, Mat4::IDENTITY, &mark).unwrap();
+            let glass = WorldTexture::rgba8(1, 1, vec![0, 255, 0, 255]);
+            r.set_scope_materials(surface, surface, Mat4::IDENTITY, &mark, &glass).unwrap();
             r.set_lens_pose(Some(Mat4::from_translation(pos)));
             r.set_optic_views(true, false);
             let ads = render_bytes(&mut r, &device, 1);
@@ -16453,6 +16454,7 @@ pub(crate) mod tests {
             r.set_optic_views(false, true);
             let rear = render_bytes(&mut r, &device, 1);
             assert_ne!(&ads[center..center + 3], &rear[center..center + 3]);
+            assert!(rear[center + 1] > rear[center], "rear glass must use its own material");
             for i in 0..(128 * 96) {
                 if !(52..76).contains(&(i % 128)) || !(36..60).contains(&(i / 128)) {
                     for image in [&ads, &rear] {

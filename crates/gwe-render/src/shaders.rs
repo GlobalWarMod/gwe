@@ -636,7 +636,7 @@ mod tests {
             for hdr in [false, true] {
                 let src = load_shader(file, hdr, VARS_NONE);
                 assert!(src.contains("textureSample(camera_color,"));
-                assert_eq!(src.contains("textureSample(reticle,"), file == "models_lense_scope.wgsl");
+                assert!(src.contains("textureSample(surface_map,"));
                 naga_validate(file, &src);
             }
         }

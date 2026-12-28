@@ -30,6 +30,7 @@ impl Renderer {
         glass: (&[[f32; 5]], &[u32]),
         local: Mat4,
         reticle: &WorldTexture,
+        coating: &WorldTexture,
     ) -> Result<(), RhiError> {
         if !self.has_optic_views() || !local.is_finite() {
             return Err(RhiError::Backend(
@@ -37,7 +38,6 @@ impl Renderer {
             ));
         }
         let device = self.device.as_ref();
-        let texture = upload_world_texture(device, "lens-reticle", reticle)?;
         let uniform = device.create_buffer(&BufferDesc::new(
             "optic-transform",
             64,
@@ -70,6 +70,7 @@ impl Renderer {
         })?;
         let build = |file: &str,
                      id: ViewId,
+                     albedo: &WorldTexture,
                      (vertices, indices): (&[[f32; 5]], &[u32])|
          -> Result<Surface, RhiError> {
             if vertices.is_empty()
@@ -85,6 +86,7 @@ impl Renderer {
                 .iter()
                 .position(|v| v.id == id)
                 .ok_or_else(|| RhiError::Backend(format!("missing {file} view")))?;
+            let texture = upload_world_texture(device, file, albedo)?;
             let target = &self.view_targets[view].texture;
             let shader = device.create_shader(&ShaderDesc {
                 label: file.into(),
@@ -179,8 +181,13 @@ impl Renderer {
                 count: indices.len() as u32,
             })
         };
-        let forward = build("models_lense_scope.wgsl", ViewId::SCOPE_LENS, scope)?;
-        let rear = build("models_scope_glass.wgsl", ViewId::REAR_VIEW, glass)?;
+        let forward = build(
+            "models_lense_scope.wgsl",
+            ViewId::SCOPE_LENS,
+            reticle,
+            scope,
+        )?;
+        let rear = build("models_scope_glass.wgsl", ViewId::REAR_VIEW, coating, glass)?;
         self.scope_materials = Some(Materials {
             forward,
             rear,
@@ -188,7 +195,7 @@ impl Renderer {
             local,
             visible: false,
             reflection: None,
-            texture_bytes: reticle.data.len() as u64,
+            texture_bytes: (reticle.data.len() + coating.data.len()) as u64,
             geometry_bytes: ((scope.0.len() + glass.0.len()) * 20
                 + (scope.1.len() + glass.1.len()) * 4) as u64,
         });

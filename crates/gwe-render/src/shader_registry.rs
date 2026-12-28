@@ -49,11 +49,14 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("finish_identity", false),
     ("lighting", true),
     ("lightning", false),
+    ("models_lense_scope", true),
+    ("models_scope_glass", true),
     ("quad", false),
     ("rain", false),
     ("rain_cover", false),
     ("scene", true),
     ("scene_gbuffer", false),
+    ("scope_material", false),
     ("shadow", false),
     ("shadow_alpha", false),
     ("shadow_alpha_skinned", false),
@@ -76,10 +79,6 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("water_xray", true),
     ("world", true),
     ("world_gbuffer", false),
-    // Append so existing shader override priorities stay stable.
-    ("scope_material", false),
-    ("models_scope_glass", true),
-    ("models_lense_scope", true),
 ];
 
 /// One WGSL source record (plan 45 §4.8): a canonical file or a virtual
@@ -132,9 +131,9 @@ impl ShaderSourceRegistry {
         let mut ctx = Ctx::builtin(BUILTIN_PROVIDER);
         let mut priority = -1;
         for (stem, hdr) in BUILTIN_SHADERS {
-            // The new include shares the rain priority. Registration sequence
-            // orders the pair while all existing overrides keep their ranks.
-            if *stem != "rain_cover" {
+            // Keep the original override ranks. New sources share the
+            // preceding rank, with registration sequence as the tie-break.
+            if !matches!(*stem, "rain_cover" | "models_lense_scope" | "models_scope_glass" | "scope_material") {
                 priority += 1;
             }
             let def = ShaderSourceDef {
