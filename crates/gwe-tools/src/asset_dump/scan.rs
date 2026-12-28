@@ -115,25 +115,40 @@ fn is_read_error(e: &AssetError) -> bool {
 }
 
 /// Full strict scan of the asset root for the requested level.
-pub fn scan(root: &AssetRoot, levels: &[String], delivery: bool) -> Store {
+pub fn scan(root: &AssetRoot, levels: &[String], delivery: bool) -> (Store, BTreeMap<&'static str, f64>) {
+    let mut phases = BTreeMap::new();
+    let mut start = std::time::Instant::now();
+    let mut mark = |phase: &'static str| {
+        let now = std::time::Instant::now();
+        phases.insert(phase, now.duration_since(start).as_secs_f64() * 1000.0);
+        start = now;
+    };
     let mut st = Store::new();
     st.inventory = delivery.then(super::inventory::Inventory::default);
     let configs = scan_configs(root, &mut st);
+    mark("configs");
     scan_all_spawn(root, configs.as_ref(), &mut st);
     drop(configs);
+    mark("spawn");
     for level in levels {
         scan_level(root, level, &mut st);
     }
+    mark("levels");
     scan_ogf(root, &mut st);
+    mark("ogf");
     scan_omf(root, &mut st);
+    mark("omf");
     scan_dds(root, levels, &mut st);
+    mark("dds");
     scan_thm(root, &mut st);
+    mark("thm");
     if let Some(mut inv) = st.inventory.take() {
         inv.finish(root, &mut st);
         st.inventory = Some(inv);
     }
     st.fill_unchecked();
-    st
+    mark("inventory");
+    (st, phases)
 }
 
 // ---------------------------------------------------------------------------

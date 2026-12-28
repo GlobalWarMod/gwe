@@ -21,6 +21,7 @@ pub const STRICT_USAGE: &str = "usage: gwe-asset-dump --strict --root <path> [--
   --root <path>    game directory containing gamedata/ (or the gamedata dir itself)
   --level <name>   level directory under gamedata/levels (repeatable, default: factory)
   --manifest <new-file>  also write a deterministic delivery inventory with full file checksums
+  --timings        report scan timings to stderr, separately from canonical JSON
   --samples N|all  how many example diagnostics to print: 0 = none, 'all' = every unique
                    diagnostic (display only: the unique count never depends on it)
   --json           print the machine-readable report instead of the text one
@@ -46,6 +47,7 @@ struct StrictArgs {
     level: String,
     levels: Vec<String>,
     manifest: Option<String>,
+    timings: bool,
     samples: usize,
     json: bool,
     profile: String,
@@ -57,6 +59,7 @@ fn parse_args(raw: &[String]) -> Result<Option<StrictArgs>, String> {
     let mut root = None;
     let mut levels = Vec::new();
     let mut manifest = None;
+    let mut timings = false;
     let mut samples = 5usize;
     let mut json = false;
     let mut profile = "gw-default".to_owned();
@@ -90,6 +93,7 @@ fn parse_args(raw: &[String]) -> Result<Option<StrictArgs>, String> {
                 levels.push(name);
             }
             "--manifest" => manifest = Some(value("--manifest")?),
+            "--timings" => timings = true,
             "--samples" => {
                 let v = value("--samples")?;
                 samples = if v.eq_ignore_ascii_case("all") {
@@ -124,6 +128,7 @@ fn parse_args(raw: &[String]) -> Result<Option<StrictArgs>, String> {
         level: levels.join(","),
         levels,
         manifest,
+        timings,
         samples,
         json,
         profile,
@@ -332,7 +337,17 @@ pub fn run(raw: &[String]) -> ExitCode {
         },
     };
 
-    let mut store = scan::scan(&root, &args.levels, args.manifest.is_some());
+    if let Some(baseline) = &baseline {
+        if args.manifest.is_some() && baseline.entries.iter().any(|entry| {
+            entry.profile == args.profile && (entry.target.is_none()
+                || matches!(entry.code.as_str(), "level.not_found" | "delivery.case_collision" |
+                    "delivery.checksum" | "ogf.invalid_window" | "ogf.size_limit"))
+        }) {
+            eprintln!("error: delivery exceptions require a note, nested id and engine version. Missing levels, ambiguous paths, invalid ranges and limits cannot be excused.");
+            return ExitCode::from(2);
+        }
+    }
+    let (mut store, phases) = scan::scan(&root, &args.levels, args.manifest.is_some());
     let required = required_stages(&args.require);
     finalize_required(&mut store, &required);
     if let Some(b) = &baseline {
@@ -379,6 +394,11 @@ pub fn run(raw: &[String]) -> ExitCode {
         println!("{}", render_json(&report));
     } else {
         print!("{}", render_text(&report, t0.elapsed().as_secs_f64()));
+    }
+    if args.timings {
+        let phases = phases.iter().map(|(name, ms)| format!("{}:{ms:.3}", jstr(name))).collect::<Vec<_>>();
+        eprintln!(r#"{{"run_id":{},"elapsed_ms":{:.3},"scan_ms":{{{}}}}}"#,
+            jstr(&report.run_id), t0.elapsed().as_secs_f64()*1000.0, phases.join(","));
     }
     ExitCode::from(verdict.exit_code())
 }
