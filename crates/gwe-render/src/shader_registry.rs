@@ -51,6 +51,7 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("lightning", false),
     ("quad", false),
     ("rain", false),
+    ("rain_cover", false),
     ("scene", true),
     ("scene_gbuffer", false),
     ("shadow", false),
@@ -75,8 +76,6 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("water_xray", true),
     ("world", true),
     ("world_gbuffer", false),
-    // Keep existing layer priorities stable when adding shared includes.
-    ("rain_cover", false),
 ];
 
 /// One WGSL source record (plan 45 §4.8): a canonical file or a virtual
@@ -127,7 +126,13 @@ impl ShaderSourceRegistry {
     pub fn builtin() -> Self {
         let mut out = Self::empty();
         let mut ctx = Ctx::builtin(BUILTIN_PROVIDER);
-        for (index, (stem, hdr)) in BUILTIN_SHADERS.iter().enumerate() {
+        let mut priority = -1;
+        for (stem, hdr) in BUILTIN_SHADERS {
+            // The new include shares the rain priority. Registration sequence
+            // orders the pair while all existing overrides keep their ranks.
+            if *stem != "rain_cover" {
+                priority += 1;
+            }
             let def = ShaderSourceDef {
                 name: format!("{stem}.wgsl"),
                 key: (*stem).to_string(),
@@ -137,7 +142,7 @@ impl ShaderSourceRegistry {
             };
             let _ = out
                 .sources
-                .register_ordered(def.name.clone(), def, index as i32, &mut ctx);
+                .register_ordered(def.name.clone(), def, priority, &mut ctx);
         }
         out
     }
@@ -311,6 +316,10 @@ mod tests {
         assert_eq!(names[0], "bullet_fx.wgsl");
         assert_eq!(names.last().copied(), Some("world_gbuffer.wgsl"));
         assert!(!reg.lookup("rain_cover").unwrap().hdr);
+        let priority = |name| reg.registry().get_entry(&canonical_shader_name(name)).unwrap().order.order;
+        assert_eq!(priority("rain_cover"), priority("rain"));
+        assert_eq!(priority("scene"), 12);
+        assert_eq!(priority("world_gbuffer"), 35);
         assert!(names.windows(2).all(|w| w[0] < w[1]), "sorted by key");
         let world = reg.lookup("world").unwrap();
         assert_eq!(world.name, "world.wgsl");
