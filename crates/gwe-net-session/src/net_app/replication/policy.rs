@@ -223,14 +223,21 @@ pub struct ClientTrafficStats {
     pub time_without_base_ms: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum DeliveryRank {
+    Critical,
+    Waiting,
+    MotionChange,
+    Regular(SendPriority),
+}
+
 /// One pending record of a client delta before budget selection.
 pub(super) struct PendingRecord {
     pub(super) kind: PendingKind,
     pub(super) priority: SendPriority,
-    pub(super) overdue: bool,
-    /// Critical records (despawns, player spawns) sort before ordinary ones in their class.
-    pub(super) critical: bool,
-    pub(super) last_sent: u64,
+    /// Computed once per eligible record. The original class is kept for accounting.
+    pub(super) rank: DeliveryRank,
+    pub(super) rotation: u64,
     pub(super) distance_sq: f32,
     pub(super) object_id: u32,
     pub(super) cost: usize,

@@ -104,22 +104,24 @@ fn movement_flags_keep_full_rate_without_starving_positions_or_preempting_health
     host.replicate(Tick::new(1), &[near, far]);
     assert!(host.ack_client(peer1(), Tick::new(1)));
     // Tick 2 is off cadence for the far NPC. Its flag still has to be sent.
-    // Tick 3 changes both HP and motion, so it wins against an older near pose.
-    // Tick 4 is motion alone again and must yield to the waiting pose.
-    for step in 2..=4 {
+    // Keep changing motion. At tick 9 the waiting pose is promoted,
+    // but a simultaneous HP update wins. Motion alone then yields.
+    for step in 2..=10 {
         far.state.flags ^= FLAG_MOVING;
         if step == 3 {
             near.state.position[0] += 1.0;
+        }
+        if step == 9 {
             far.state.hp -= 1.0;
         }
         let tick = Tick::new(step);
         let out = host.replicate(tick, &[near, far]);
         let NetMessage::Delta(delta) = &out[0].message else { panic!("expected delta") };
         assert_eq!(delta.objects.len(), 1);
-        assert_eq!(delta.objects[0].object_id, if step == 4 { 0x1_0000 } else { 0x1_0001 });
+        assert_eq!(delta.objects[0].object_id, if step == 10 { 0x1_0000 } else { 0x1_0001 });
         assert!(host.ack_client(peer1(), tick));
     }
-    assert_eq!(host.stats().dropped_records, 2);
+    assert_eq!(host.stats().dropped_records, 8);
 }
 
 #[test]

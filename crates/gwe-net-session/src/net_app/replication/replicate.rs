@@ -16,7 +16,7 @@ use super::config::{
 use super::policy::{
     delta_fingerprint, delta_fixed_overhead, distance_sq, is_moving, is_player_kind,
     is_position_only, spawn_record_cost_with, varint_len_u32, Outgoing, PendingKind,
-    PendingRecord, SendCounts, SendPriority,
+    DeliveryRank, PendingRecord, SendCounts, SendPriority,
 };
 use super::state::{
     emit_active_round, record_send, ActiveFullBuild, ChangeStart, HostReplication, InterestTier,
@@ -664,9 +664,8 @@ impl HostReplication {
                     pending.push(PendingRecord {
                         kind: PendingKind::Despawn,
                         priority: SendPriority::High,
-                        overdue: false,
-                        critical: true,
-                        last_sent: client.last_sent.get(&id).copied().unwrap_or(0),
+                        rank: DeliveryRank::Critical,
+                        rotation: client.last_sent.get(&id).copied().unwrap_or(0),
                         distance_sq: 0.0,
                         object_id: id,
                         cost: varint_len_u32(id),
@@ -684,11 +683,24 @@ impl HostReplication {
             let mut sent = client.last_sent.iter().map(|(&id, &seq)| (id, seq)).peekable();
             let mut previous = client.changes.iter().copied().peekable();
             next_changes.clear();
-            let mut note_change = |id, tier, divisor| {
+            // An unsent pose gets precedence over fresh motion flags
+            // after 300 ms of publications. A retry already in flight
+            // rejoins the rotation. Never bypass cadence or the byte cap.
+            let promotion = (u64::from(config.snapshot_hz) * 3).div_ceil(10).max(1);
+            let mut note_change = |id, tier, priority, critical, motion, last_sent| {
                 let start = take_ordered(&mut previous, id)
                     .unwrap_or(ChangeStart { tick, seq, tier });
                 next_changes.push((id, start));
-                seq.saturating_sub(start.seq) >= divisor
+                let waiting_since = start.seq.max(last_sent);
+                if critical {
+                    (DeliveryRank::Critical, last_sent)
+                } else if seq.saturating_sub(waiting_since) >= promotion {
+                    (DeliveryRank::Waiting, waiting_since)
+                } else if motion {
+                    (DeliveryRank::MotionChange, last_sent)
+                } else {
+                    (DeliveryRank::Regular(priority), last_sent)
+                }
             };
             for &id in &visible {
                 let Some((state, kind, moving, recent)) = take_ordered(&mut objects, id) else {
@@ -725,12 +737,13 @@ impl HostReplication {
                     } else {
                         SendPriority::Low
                     };
+                    let last_sent = take_ordered(&mut sent, id).unwrap_or(0);
+                    let (rank, rotation) = note_change(id, tier, priority, player_like, false, last_sent);
                     pending.push(PendingRecord {
                         kind: PendingKind::Spawn(record),
                         priority,
-                        overdue: note_change(id, tier, tier_divisor),
-                        critical: player_like,
-                        last_sent: take_ordered(&mut sent, id).unwrap_or(0),
+                        rank,
+                        rotation,
                         distance_sq: dist_sq,
                         object_id: id,
                         cost,
@@ -771,7 +784,8 @@ impl HostReplication {
                         continue;
                     }
                 }
-                let overdue = note_change(id, tier, tier_divisor);
+                let last_sent = take_ordered(&mut sent, id).unwrap_or(0);
+                let (rank, rotation) = note_change(id, tier, priority, critical, motion_only_flag, last_sent);
                 if divisor > 1 && seq % divisor != 0 {
                     stats.rate_skipped += 1;
                     client.traffic.rate_skipped += 1;
@@ -786,9 +800,8 @@ impl HostReplication {
                 pending.push(PendingRecord {
                     kind: PendingKind::Object(mask),
                     priority,
-                    overdue,
-                    critical,
-                    last_sent: take_ordered(&mut sent, id).unwrap_or(0),
+                    rank,
+                    rotation,
                     distance_sq: dist_sq,
                     object_id: id,
                     cost,
@@ -815,9 +828,8 @@ impl HostReplication {
                 stats.empty_skipped += 1;
                 continue;
             }
-            // After one whole cadence period an eligible change competes with high
-            // priority updates. Critical records still win, then oldest send, distance
-            // and id. Keep the original class for accounting; never relax the byte cap.
+            // Critical gameplay and lifecycle changes win. Rotate within
+            // each class by oldest unmet change or send, then distance and id.
             let order: Vec<usize> = if budget_bytes == usize::MAX {
                 (0..pending.len()).collect()
             } else {
@@ -825,9 +837,8 @@ impl HostReplication {
                 order.sort_unstable_by_key(|&index| {
                     let record = &pending[index];
                     (
-                        if record.overdue { 0 } else { record.priority as u8 },
-                        u8::from(!record.critical),
-                        record.last_sent,
+                        record.rank,
+                        record.rotation,
                         record.distance_sq.to_bits(),
                         record.object_id,
                     )
