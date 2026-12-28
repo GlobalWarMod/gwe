@@ -1,5 +1,5 @@
-//! Fixed and removable optics use the existing Primary projection and a native
-//! 4:3 HUD reticle. Never infer the presence of a scope from the mount bone.
+//! Fixed and removable optics use either the original HUD reticle or
+//! two authored OGF surfaces bound to the corresponding camera targets.
 use super::{model::hud_asset_transform, Renderer, ViewId, ViewModelApp, ViewModelModel};
 use crate::weapon_app::WeaponVisualFrame;
 use glam::{Mat4, Vec3};
@@ -26,7 +26,22 @@ struct MountedSight {
     local: Mat4,
 }
 
+struct Pip {
+    lens: super::lens::Lens,
+    reticle: gwe_render::WorldTexture,
+}
+
+fn interleave(surface: &super::lens::Surface) -> Vec<[f32; 5]> {
+    surface
+        .vertices
+        .iter()
+        .zip(&surface.uvs)
+        .map(|(&[x, y, z], &[u, v])| [x, y, z, u, v])
+        .collect()
+}
+
 pub(super) struct Optic {
+    pip: Option<Box<Pip>>,
     root: String,
     texture: String,
     fov: f32,
@@ -64,6 +79,7 @@ impl Optic {
             texture,
             fov,
             mounted: None,
+            pip: None,
         })
     }
 
@@ -146,7 +162,58 @@ impl Optic {
         self.mounted.as_deref().map(|m| (&m.model, m.local))
     }
 
-    pub(super) fn attach(&self, renderer: &mut Renderer) -> Result<(), String> {
+    pub(super) fn attach(
+        &self,
+        renderer: &mut Renderer,
+        weapon: &ViewModelModel,
+    ) -> Result<(), String> {
+        if let Some(pip) = &self.pip {
+            let mount = if let Some((model, local)) = self.sight() {
+                renderer
+                    .set_hud_weapon_optic(&model.mesh, &model.texture, local)
+                    .map_err(|e| e.to_string())?;
+                local
+            } else {
+                Mat4::IDENTITY
+            };
+            let lens = &pip.lens;
+            let root = AssetRoot::open(&self.root).map_err(|e| e.to_string())?;
+            let model = self.sight().map_or(weapon, |(model, _)| model);
+            let mut sections = Vec::new();
+            for (end, name) in &lens.housing {
+                let canonical = name.replace('\\', "/").to_ascii_lowercase();
+                let path = format!("textures/{}.dds", canonical.trim_end_matches(".dds"));
+                let tex = if name.is_empty() || model.texture_path.as_ref() == Some(&path) {
+                    None
+                } else {
+                    crate::npc::load_ogf_texture(&root, std::slice::from_ref(name), &mut Vec::new())
+                        .map(|(_, tex)| tex)
+                };
+                sections.push((*end, tex));
+            }
+            if sections.iter().any(|(_, tex)| tex.is_some()) {
+                renderer
+                    .set_optic_albedos(self.mounted.is_some(), &sections)
+                    .map_err(|e| e.to_string())?;
+            }
+            renderer
+                .set_scope_materials(
+                    (&interleave(&lens.scope), &lens.scope.indices),
+                    (&interleave(&lens.glass), &lens.glass.indices),
+                    mount,
+                    &pip.reticle,
+                )
+                .map_err(|e| e.to_string())?;
+            println!(
+                "optic pip: {} ({}x{}, FOV {:.1} deg), glass {}",
+                lens.scope.texture,
+                pip.reticle.width,
+                pip.reticle.height,
+                self.fov,
+                lens.glass.texture
+            );
+            return Ok(());
+        }
         let root = AssetRoot::open(&self.root).map_err(|e| e.to_string())?;
         let path = format!("wpn/{}", self.texture);
         let mut notes = Vec::new();
@@ -171,7 +238,74 @@ fn engaged(ready: bool, forced: bool, aim: bool, weight: f32, reloading: bool) -
     ready && !reloading && (forced || (aim && weight >= 0.98))
 }
 
+fn optical_camera(primary: gwe_render::Camera, fov: f32, rear: bool) -> gwe_render::Camera {
+    let mut camera = primary;
+    if rear {
+        camera.target = camera.position - (camera.target - camera.position);
+        camera.fov_y_deg = 85.0;
+    } else {
+        // Preserve the projected magnification of the original full-height
+        // mask across the shorter diameter of the physical eyepiece.
+        camera.fov_y_deg = 2.0
+            * (super::eye_relief::DIAMETER * (fov.to_radians() * 0.5).tan())
+                .atan()
+                .to_degrees();
+    }
+    camera
+}
+
 impl ViewModelApp {
+    pub(crate) fn init_pip(&mut self) -> bool {
+        let Some(optic) = self.optic.as_mut() else {
+            return false;
+        };
+        if optic.pip.is_some() {
+            return true;
+        }
+        let Ok(root) = AssetRoot::open(&optic.root) else {
+            return false;
+        };
+        let model = match optic.mounted.as_deref_mut() {
+            Some(m) => &mut m.model,
+            None => &mut self.model,
+        };
+        // Keep the original mesh intact on fallback, including both discs.
+        let prior = model.mesh.indices.clone();
+        let Some(lens) = super::lens::detect(&optic.root, model) else {
+            log::warn!(
+                "optic: no usable optical surfaces on {}, using 2D",
+                model.path
+            );
+            return false;
+        };
+        let mut notes = Vec::new();
+        let Some((_, reticle)) = crate::npc::load_ogf_texture(
+            &root,
+            std::slice::from_ref(&lens.scope.texture),
+            &mut notes,
+        ) else {
+            model.mesh.indices = prior;
+            log::warn!(
+                "optic: no 3D reticle on {}, using 2D ({notes:?})",
+                model.path
+            );
+            return false;
+        };
+        optic.pip = Some(Box::new(Pip { lens, reticle }));
+        true
+    }
+
+    pub(super) fn pip_eye(&self) -> Option<(Vec3, Vec3, f32)> {
+        let optic = self.optic.as_ref()?;
+        let lens = &optic.pip.as_ref()?.lens;
+        let local = optic.sight().map_or(Mat4::IDENTITY, |(_, local)| local);
+        Some((
+            local.transform_point3(lens.center),
+            local.transform_vector3(lens.normal).try_normalize()?,
+            lens.radius * local.x_axis.truncate().length(),
+        ))
+    }
+
     pub(crate) fn configure_optic(
         &mut self,
         root: &str,
@@ -215,6 +349,19 @@ impl ViewModelApp {
             self.aim_blend.weight(),
             visual.is_some_and(|v| v.reload.is_some()),
         );
+        if optic.pip.is_some() && renderer.has_optic_views() {
+            renderer.show_optic(false);
+            let primary = renderer.views()[0].camera;
+            for view in renderer.views_mut() {
+                match view.id {
+                    ViewId::SCOPE_LENS => view.camera = optical_camera(primary, optic.fov, false),
+                    ViewId::REAR_VIEW => view.camera = optical_camera(primary, optic.fov, true),
+                    _ => {}
+                }
+            }
+            renderer.set_optic_views(active, ready && self.visible && !active);
+            return active;
+        }
         if !renderer.show_optic(active) {
             return false;
         }
@@ -233,6 +380,21 @@ impl ViewModelApp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn optical_views_preserve_projection_and_reverse_only_rear_direction() {
+        let main =
+            gwe_render::Camera::look_at(Vec3::new(1.0, 0.5, 0.7), Vec3::new(2.0, -0.5, -0.1), 65.0);
+        let scope = optical_camera(main, 20.0, false);
+        let rear = optical_camera(main, 20.0, true);
+        assert_eq!(scope.position, main.position);
+        assert_eq!(scope.target, main.target);
+        assert_eq!(rear.position, main.position);
+        assert_eq!(rear.up, main.up);
+        assert!(((main.target - main.position) + (rear.target - main.position)).length() < 1e-6);
+        let ratio = (0.5 * scope.fov_y_deg.to_radians()).tan() / 10f32.to_radians().tan();
+        assert!((ratio - 0.45).abs() < 1e-5);
+    }
+
     use super::*;
 
     #[test]

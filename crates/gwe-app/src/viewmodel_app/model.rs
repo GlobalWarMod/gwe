@@ -77,6 +77,7 @@ pub struct ViewModelModel {
     pub texture: WorldTexture,
     /// Human-readable note about the texture source.
     pub texture_note: String,
+    pub texture_path: Option<String>,
     /// `true` when the model has the [`SCOPE_BONE`] bone.
     pub has_scope_bone: bool,
     /// Laser dot mesh filter result (`--laser`): `None` when the laser is off
@@ -243,9 +244,9 @@ impl ViewModelModel {
         }
 
         // --- texture (own DDS else procedural checker) ----------------------
-        let (texture, texture_note) = match npc::load_ogf_texture(&root, &texture_names, &mut report)
+        let (texture, texture_note, texture_path) = match npc::load_ogf_texture(&root, &texture_names, &mut report)
         {
-            Some((path, tex)) => (tex, format!("model texture {path}")),
+            Some((path, tex)) => (tex, format!("model texture {path}"), Some(path)),
             None => {
                 let note = format!(
                     "fallback: procedural checker {FALLBACK_TEXTURE_SIZE}x{FALLBACK_TEXTURE_SIZE} (model textures not installed: {})",
@@ -256,7 +257,7 @@ impl ViewModelModel {
                     FALLBACK_TEXTURE_SIZE,
                     checker_texture_rgba8(FALLBACK_TEXTURE_SIZE),
                 );
-                (tex, note)
+                (tex, note, None)
             }
         };
         report.push(format!("  texture: {texture_note}"));
@@ -275,6 +276,7 @@ impl ViewModelModel {
             globals,
             texture,
             texture_note,
+            texture_path,
             has_scope_bone,
             dot_mesh,
             report,

@@ -169,6 +169,8 @@ struct HudLayerSlot {
     scene_uniform: Buffer,
     /// Group 0 bind group (scene uniform + albedo + sampler + environment).
     scene_bind_group: BindGroup,
+    albedo_sections: Vec<(u32, BindGroup)>,
+    section_bytes: u64,
     /// Per-instance uniform (`model` + `tint`, 80 bytes).
     instance_uniform: Buffer,
     /// Skinning palette storage buffer (`bones * 64` bytes).
@@ -206,7 +208,7 @@ impl HudSkinnedGpu {
         for slot in self.scene_slots() {
             item.vertices += slot.vertex_count as u64;
             item.indices += slot.index_count as u64;
-            item.texture_bytes += slot.texture_bytes;
+            item.texture_bytes += slot.texture_bytes + slot.section_bytes;
         }
         item.geometry_bytes = self.geometry_bytes();
         item
@@ -265,6 +267,82 @@ impl HudSkinnedGpu {
         Ok(())
     }
 
+    fn albedo_group(
+        ctx: &HudUploadContext<'_>,
+        scene_uniform: &Buffer,
+        tex: &gwe_rhi::TextureResource,
+        name: &str,
+    ) -> Result<BindGroup, RhiError> {
+        ctx.device.create_bind_group(&BindGroupDesc {
+            label: format!("hud-{name}-bg0"),
+            layout: ctx.scene_layout.clone(),
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::UniformBuffer {
+                        buffer: scene_uniform.clone(),
+                        offset: 0,
+                        size: HUD_SCENE_UNIFORM_BYTES,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(tex.clone()),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(ctx.sampler.clone()),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::UniformBuffer {
+                        buffer: ctx.env_buffer.clone(),
+                        offset: 0,
+                        size: ENV_UNIFORM_BYTES,
+                    },
+                },
+            ],
+        })
+    }
+
+    /// The OGF children share vertices, pose and lighting. Only the albedo
+    /// binding changes at a material boundary. Keep the old groups on error.
+    pub(crate) fn set_optic_albedos(
+        &mut self,
+        mounted: bool,
+        sections: &[(u32, Option<WorldTexture>)],
+        ctx: &HudUploadContext<'_>,
+    ) -> Result<(), RhiError> {
+        let slot = if mounted {
+            self.weapon_optic.as_mut().map(|optic| &mut optic.0)
+        } else {
+            self.slots[HudLayer::Weapon.index()].as_mut()
+        }.ok_or_else(|| RhiError::Backend("missing HUD sight mesh".into()))?;
+        let mut start = 0;
+        let mut bytes = 0;
+        let mut groups = Vec::new();
+        for (end, albedo) in sections {
+            if *end <= start || *end > slot.index_count || *end % 3 != 0 {
+                return Err(RhiError::Backend("invalid HUD material section".into()));
+            }
+            let group = if let Some(texture) = albedo {
+                let tex = upload_world_texture(ctx.device, "scope-housing", texture)?;
+                bytes += texture.data.len() as u64;
+                Self::albedo_group(ctx, &slot.scene_uniform, &tex, "scope-housing")?
+            } else {
+                slot.scene_bind_group.clone()
+            };
+            groups.push((*end, group));
+            start = *end;
+        }
+        if start != slot.index_count {
+            return Err(RhiError::Backend("incomplete HUD material sections".into()));
+        }
+        slot.albedo_sections = groups;
+        slot.section_bytes = bytes;
+        Ok(())
+    }
+
     fn upload(
         layer: HudLayer,
         mesh: &SkinnedMesh,
@@ -318,36 +396,7 @@ impl HudSkinnedGpu {
             HUD_SCENE_UNIFORM_BYTES,
             BufferUsage::UNIFORM | BufferUsage::COPY_DST,
         ))?;
-        let scene_bind_group = ctx.device.create_bind_group(&BindGroupDesc {
-            label: format!("hud-{name}-bg0"),
-            layout: ctx.scene_layout.clone(),
-            entries: vec![
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::UniformBuffer {
-                        buffer: scene_uniform.clone(),
-                        offset: 0,
-                        size: HUD_SCENE_UNIFORM_BYTES,
-                    },
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Texture(tex.clone()),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::Sampler(ctx.sampler.clone()),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::UniformBuffer {
-                        buffer: ctx.env_buffer.clone(),
-                        offset: 0,
-                        size: ENV_UNIFORM_BYTES,
-                    },
-                },
-            ],
-        })?;
+        let scene_bind_group = Self::albedo_group(ctx, &scene_uniform, &tex, name)?;
 
         // --- group 1: the single instance (transform + palette) ------------
         let palette_bytes = (bones as usize * SKIN_MATRIX_BYTES) as u64;
@@ -432,6 +481,8 @@ impl HudSkinnedGpu {
             texture_bytes: texture.data.len() as u64,
             scene_uniform,
             scene_bind_group,
+            albedo_sections: Vec::new(),
+            section_bytes: 0,
             instance_uniform,
             palette,
             instance_bind_group,
@@ -593,12 +644,12 @@ impl HudSkinnedGpu {
             .is_some_and(|s| s.cast_shadow)
     }
 
-    /// Draw calls the HUD layers add to the Primary scene pass: one per slot
-    /// with an uploaded instance.
+    /// Draw calls for the visible HUD layers, including material boundaries.
     pub(crate) fn scene_draw_calls(&self) -> u32 {
         self.scene_slots()
             .filter(|s| s.has_instance)
-            .count() as u32
+            .map(|s| s.albedo_sections.len().max(1) as u32)
+            .sum()
     }
 
     /// Shadow draw calls of the HUD layers for one cascade of the Primary
@@ -686,12 +737,21 @@ impl HudSkinnedGpu {
             }
             pe.set_vertex_buffer(0, &slot.vb, 0);
             pe.set_index_buffer(&slot.ib, IndexFormat::Uint32, 0);
-            pe.set_bind_group(0, &slot.scene_bind_group, &[]);
             pe.set_bind_group(1, &slot.instance_bind_group, &[]);
             if let Some(sbg) = shadow_bg {
                 pe.set_bind_group(2, sbg, &[]);
             }
-            pe.draw_indexed(0..slot.index_count, 0, 0..1);
+            if slot.albedo_sections.is_empty() {
+                pe.set_bind_group(0, &slot.scene_bind_group, &[]);
+                pe.draw_indexed(0..slot.index_count, 0, 0..1);
+            } else {
+                let mut start = 0;
+                for (end, group) in &slot.albedo_sections {
+                    pe.set_bind_group(0, group, &[]);
+                    pe.draw_indexed(start..*end, 0, 0..1);
+                    start = *end;
+                }
+            }
         }
     }
 

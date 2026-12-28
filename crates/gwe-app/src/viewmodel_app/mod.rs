@@ -92,6 +92,7 @@ pub mod profile;
 mod hands;
 mod eye_relief;
 mod parts;
+mod lens;
 mod optic;
 pub(crate) mod near_wall;
 pub(crate) use hands::GripMovement;
@@ -457,7 +458,7 @@ impl ViewModelApp {
         }
         renderer.show_optic(false);
         if let Some(optic) = &self.optic {
-            if let Err(e) = optic.attach(renderer) {
+            if let Err(e) = optic.attach(renderer, &self.model) {
                 log::warn!("optic: {e}, using normal ADS");
                 self.optic = None;
                 self.mount = ScopeMount::new();

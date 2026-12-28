@@ -55,7 +55,7 @@ use crate::skinned::{
 use crate::ui::{UiDrawCmd, UiFrame, UI_VERTEX_STRIDE};
 use crate::view::{default_views, RenderView, ViewId};
 use crate::bullet_fx::{
-    BulletFx, BulletFxSettings, ImpactFx, ImpactKind, MuzzleFlash, Tracer, BULLET_FX_MAX_QUADS,
+    BulletFx, BulletFxSettings, ImpactFx, MuzzleFlash, Tracer, BULLET_FX_MAX_QUADS,
     BULLET_FX_UNIFORM_BYTES, BULLET_FX_VERTEX_STRIDE,
 };
 use crate::laser_dot::{build_laser_dot_vertices, LaserDot, LASER_DOT_VERTEX_BYTES};
@@ -87,6 +87,8 @@ pub mod visibility_probe;
 
 #[path = "floor_probes.rs"]
 mod floor_probes;
+#[path = "scope_material.rs"]
+mod scope_material;
 use floor_probes::FloorProbes;
 
 fn skin_tint(world: Option<&WorldGpu>, env: &Environment, inst: &SkinnedInstance<'_>) -> [f32; 4] {
@@ -1394,6 +1396,7 @@ pub struct Renderer {
     // Optional fixed scope. The weapon and hands stay animated for muzzle
     // queries but never occlude the reticle in the magnified Primary view.
     optic: Option<OpticGpu>,
+    scope_materials: Option<scope_material::Materials>,
     optic_visible: bool,
     present_quad: Option<QuadGpu>,
     /// HDR pipeline: scene targets are `Rgba16Float` and tone mapping happens
@@ -1929,11 +1932,15 @@ impl Renderer {
         self.optic_views.is_some()
     }
 
-    /// Set before culling. Both enabled cameras render at the current pose
-    /// on every active frame, including the first after a visibility change.
+    /// Set before culling. Refresh on activation, and every frame during ADS.
     pub fn set_optic_views(&mut self, forward: bool, rear: bool) {
         if let Some(mask) = &mut self.optic_views {
             *mask = [true, forward, rear];
+            if !rear {
+                if let Some(m) = self.scope_materials.as_mut() {
+                    m.reflection = None;
+                }
+            }
         }
     }
 
@@ -4410,6 +4417,7 @@ impl Renderer {
             test_scene_shadow_draws: AtomicU32::new(0),
             insert_quads,
             optic: None,
+            scope_materials: None,
             optic_visible: false,
             present_quad,
             hdr,
@@ -5857,6 +5865,8 @@ impl Renderer {
         if matches!(layer, HudLayer::Weapon) {
             self.optic_visible = false;
             self.optic = None;
+            self.scope_materials = None;
+            self.set_optic_views(false, false);
         }
         Ok(stats)
     }
@@ -5880,6 +5890,24 @@ impl Renderer {
         self.hud_skinned.set_weapon_optic(mesh, texture, local, &ctx)
     }
 
+    /// Bind consecutive index ranges of an optic assembly to their OGF albedos.
+    /// Each entry ends at an exclusive index. None keeps the original albedo.
+    pub fn set_optic_albedos(
+        &mut self,
+        mounted: bool,
+        sections: &[(u32, Option<WorldTexture>)],
+    ) -> Result<(), RhiError> {
+        let ctx = HudUploadContext {
+            device: &*self.device,
+            scene_layout: &self.scene_layout,
+            skin_layout: &self.skin_layout,
+            skin_alpha_layout: &self.skin_alpha_layout,
+            sampler: &self.world_sampler,
+            env_buffer: &self.env_buffer,
+        };
+        self.hud_skinned.set_optic_albedos(mounted, sections, &ctx)
+    }
+
     /// Uploads the single instance (world transform, albedo tint and bone
     /// palette) of a HUD layer uploaded by
     /// [`Renderer::set_hud_skinned_mesh`]. Call once per frame before
@@ -5897,8 +5925,11 @@ impl Renderer {
         instance: &SkinnedInstance<'_>,
     ) -> Result<(), RhiError> {
         let _z = gwe_profiler::zone!("render/hud_skinned_update");
-        self.hud_skinned
-            .set_instance(layer, instance, &*self.device)
+        self.hud_skinned.set_instance(layer, instance, &*self.device)?;
+        if layer == HudLayer::Weapon && self.scope_materials.is_some() {
+            self.set_lens_pose(Some(instance.model));
+        }
+        Ok(())
     }
 
     /// Stops drawing a HUD layer while keeping its mesh and texture uploaded
@@ -5906,6 +5937,9 @@ impl Renderer {
     /// mesh upload). Zero cost: no draw call, no uniform write.
     pub fn clear_hud_skinned_instance(&mut self, layer: HudLayer) {
         self.hud_skinned.clear_instance(layer);
+        if layer == HudLayer::Weapon {
+            self.set_lens_pose(None);
+        }
     }
 
     /// Drops the mesh, texture, buffers and bind groups of a HUD layer: the
@@ -5916,6 +5950,8 @@ impl Renderer {
         if matches!(layer, HudLayer::Weapon) {
             self.optic_visible = false;
             self.optic = None;
+            self.scope_materials = None;
+            self.set_optic_views(false, false);
         }
     }
 
@@ -6067,7 +6103,8 @@ impl Renderer {
 
     fn view_active_at(&self, index: usize, frame_index: u64) -> bool {
         if let Some(mask) = self.optic_views {
-            return mask.get(index).copied().unwrap_or(false);
+            return mask.get(index).copied().unwrap_or(false)
+                && (index != 2 || self.reflection_due(frame_index));
         }
         self.views.get(index).is_some_and(|v| {
             v.is_due(frame_index)
@@ -9495,6 +9532,11 @@ impl Renderer {
         } else {
             0
         };
+        if let Some(m) = self.scope_materials.as_mut() {
+            if active.contains(&2) {
+                m.reflection = Some((frame_index, self.views[2].camera));
+            }
+        }
         // Reuse the per-frame active list scratch next frame.
         self.scratch_active = active;
         let report = FrameReport {
@@ -9599,6 +9641,10 @@ impl Renderer {
             textures += optic.texture_bytes as f64;
         }
         let mut geometry = 0u64;
+        if let Some(materials) = &self.scope_materials {
+            textures += materials.texture_bytes as f64;
+            geometry += materials.geometry_bytes;
+        }
         for g in self.resident_geometry() {
             geometry += g.geometry_bytes;
             textures += g.texture_bytes as f64;
@@ -10297,7 +10343,7 @@ impl Renderer {
             n = n.saturating_add(if self.optic_visible {
                 1 // The fixed reticle replaces the HUD geometry.
             } else {
-                self.hud_skinned.scene_draw_calls()
+                self.hud_skinned.scene_draw_calls() + self.lens_draws()
             });
             if self.hdr {
                 // One tone mapping quad per insert quad of the HDR Primary
@@ -10989,6 +11035,7 @@ impl Renderer {
         // Laser dot glow (Primary only): one more additive draw call after
         // the bullet FX, same pipeline / depth test.
         self.record_laser_dot(pe, view_index);
+        self.record_scope_material(pe, view_index);
     }
 
     /// Records the deferred-lite GBuffer pass (`deffer`) of `view_index`:
@@ -11184,6 +11231,7 @@ impl Renderer {
         self.record_weather_fx(pe, view_index);
         self.record_bullet_fx(pe, view_index);
         self.record_laser_dot(pe, view_index);
+        self.record_scope_material(pe, view_index);
     }
 
     /// Records the full-screen linear depth copy pass of the `high` water:
@@ -15810,7 +15858,7 @@ pub(crate) mod tests {
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
         // Impact sparks variant: visible and visibly different from dust.
         let mut s = d;
-        s.kind = ImpactKind::Sparks;
+        s.kind = crate::bullet_fx::ImpactKind::Sparks;
         assert!(r.push_bullet_impact(s));
         let sparks_img = render_scene_bytes(&mut r, &device, 2);
         let (_, _, _, _, sparks_px, sparks_mean) = changed_bbox(&base, &sparks_img, w);
@@ -16372,6 +16420,62 @@ pub(crate) mod tests {
             r.clear_hud_skinned(HudLayer::Weapon);
             assert!(!r.show_optic(true));
             assert_eq!(r.tracked_memory_mb().0, base_mb);
+        }
+    }
+
+    #[test]
+    fn optic_materials_only_write_inside_the_visible_mesh_and_switch_with_ads() {
+        use crate::Camera;
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let verts = [
+            [-0.25, -0.25, -1.0, 0.0, 1.0],
+            [0.25, -0.25, -1.0, 1.0, 1.0],
+            [0.25, 0.25, -1.0, 1.0, 0.0],
+            [-0.25, 0.25, -1.0, 0.0, 0.0],
+        ];
+        let indices = [0, 1, 2, 0, 2, 3];
+        let surface = (&verts[..], &indices[..]);
+        let mark = WorldTexture::rgba8(1, 1, vec![255, 0, 0, 255]);
+        for hdr in [false, true] {
+            let mut r = Renderer::new_optics(device.clone(), RendererConfig {
+                width: 128, height: 96, surface_format: None, hdr,
+            }).unwrap();
+            let pos = Vec3::Y * 20.0;
+            r.views_mut()[0].camera = Camera::look_at(pos, pos - Vec3::Z, 90.0);
+            let base = render_bytes(&mut r, &device, 2);
+            r.set_scope_materials(surface, surface, Mat4::IDENTITY, &mark).unwrap();
+            r.set_lens_pose(Some(Mat4::from_translation(pos)));
+            r.set_optic_views(true, false);
+            let ads = render_bytes(&mut r, &device, 1);
+            let center = 4 * (128 * 48 + 64);
+            assert!(ads[center] > 128 && ads[center + 1] < 16 && ads[center + 2] < 16);
+            r.set_optic_views(false, true);
+            let rear = render_bytes(&mut r, &device, 1);
+            assert_ne!(&ads[center..center + 3], &rear[center..center + 3]);
+            for i in 0..(128 * 96) {
+                if !(52..76).contains(&(i % 128)) || !(36..60).contains(&(i / 128)) {
+                    for image in [&ads, &rear] {
+                        assert_eq!(&image[i * 4..i * 4 + 4], &base[i * 4..i * 4 + 4]);
+                    }
+                }
+            }
+            for _ in 0..3 {
+                assert!(!r.view_active(2));
+                assert_eq!(render_bytes(&mut r, &device, 1), rear);
+            }
+            assert!(r.view_active(2));
+            render_bytes(&mut r, &device, 1);
+            assert!(!r.view_active(2));
+            r.views_mut()[2].camera.position.x += 0.2;
+            assert!(r.view_active(2));
+            render_bytes(&mut r, &device, 1);
+            assert!(!r.view_active(2));
+            r.set_optic_views(true, false);
+            r.set_optic_views(false, true);
+            assert!(r.view_active(2));
+            r.clear_hud_skinned_instance(HudLayer::Weapon);
+            assert_eq!(render_bytes(&mut r, &device, 1), base);
         }
     }
 
@@ -17143,6 +17247,20 @@ pub(crate) mod tests {
         assert_eq!(r.hud_skinned.scene_draw_calls(), 2);
         let both = render_scene_bytes(&mut r, &device, 2);
         assert!(changed_pixels(&single, &both) > 100);
+        let red = WorldTexture::rgba8(1, 1, vec![255, 0, 0, 255]);
+        let before = r.hud_skinned.resident();
+        r.set_optic_albedos(true, &[(3, None), (6, Some(red))]).unwrap();
+        assert_eq!(r.hud_skinned.scene_draw_calls(), 3);
+        assert_eq!(r.hud_skinned.geometry_bytes(), 2 * bytes);
+        assert_eq!(r.hud_skinned.resident().texture_bytes, before.texture_bytes + 4);
+        let split = render_scene_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&both, &split) > 20);
+        for bad in [2, 3, 9] {
+            assert!(r.set_optic_albedos(true, &[(bad, None)]).is_err());
+        }
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), split);
+        r.set_optic_albedos(true, &[(6, None)]).unwrap();
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), both);
         r.clear_hud_skinned_instance(weapon);
         assert_eq!(r.hud_skinned.scene_draw_calls(), 0);
         r.set_hud_skinned_instance(weapon, &pose).unwrap();

@@ -20,6 +20,7 @@ pub(super) struct Lens {
     pub normal: Vec3,
     pub glass: Surface,
     pub scope: Surface,
+    pub housing: Vec<(u32, String)>,
 }
 
 impl Surface {
@@ -173,7 +174,22 @@ pub(super) fn detect(root: &str, model: &mut ViewModelModel) -> Option<Lens> {
     for range in ranges.into_iter().rev() {
         model.mesh.indices.drain(range);
     }
+    // collect_visual appends each child as a contiguous index range.
+    // Resolve ranges after removing the discs so both child orders work.
+    let mut housing = Vec::new();
+    let mut end_vertex = 0u32;
+    let mut end_index = 0usize;
+    for part in &ogf.children {
+        end_vertex += part.vertices.as_ref().unwrap().count;
+        let n = model.mesh.indices[end_index..].partition_point(|&i| i < end_vertex);
+        if n != 0 {
+            end_index += n;
+            let name = part.texture.as_ref().and_then(|t| t.textures.first());
+            housing.push((end_index as u32, name.cloned().unwrap_or_default()));
+        }
+    }
     Some(Lens {
+        housing,
         center,
         radius,
         normal,
@@ -223,6 +239,18 @@ mod tests {
                 ViewModelModel::load(&root, &format!("dynamics/weapons/{path}.ogf")).unwrap();
             let before = model.mesh.indices.len();
             let lens = detect(&root, &mut model).expect(path);
+            assert_eq!(
+                lens.housing.last().unwrap().0 as usize,
+                model.mesh.indices.len()
+            );
+            assert!(lens
+                .housing
+                .iter()
+                .all(|(end, name)| end % 3 == 0 && !name.is_empty()));
+            if path.contains("1p29") {
+                assert_eq!(lens.housing.len(), 2);
+                assert!(lens.housing[1].1.ends_with("eyecap"));
+            }
             assert!((lens.center * 1000.0 - Vec3::from_array(xyz)).length() < 0.03);
             assert!((lens.radius * 1000.0 - radius).abs() < 0.03);
             assert!(lens.normal.z < -0.999);

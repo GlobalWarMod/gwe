@@ -8941,8 +8941,8 @@ fn main() {
     // console commands, including runs with no --load or --exec.
     cvars_app::sync_first_frame(&mut cfg, startup_cvars, &cvars_app::lock(&cvars));
     // Apply the model gate after the last startup CVar synchronization.
-    cfg.optic_views &= cfg.play && !use_demo_views(&cfg)
-        && viewmodel.as_ref().is_some_and(|v| v.supports_pip());
+    cfg.optic_views = cfg.optic_views && cfg.play && !use_demo_views(&cfg)
+        && viewmodel.as_mut().is_some_and(|v| v.init_pip());
     if cfg.charged_jump && net_session.is_none() {
         if let Some(pl) = player_state.as_mut() {
             pl.controller.enable_charged_jump();
