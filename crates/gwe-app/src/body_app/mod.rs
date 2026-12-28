@@ -92,6 +92,9 @@ pub struct BodyInput {
     pub speed: f32,
     /// Interpolated locomotion progress in cycles from the movement owner.
     pub gait_cycles: f64,
+    // Progress across the last confirmed tick, independent of render alpha.
+    // A moving deck can carry the capsule without generating a single step.
+    pub(crate) advancing: bool,
     /// `true` while the player stands on walkable ground.
     pub grounded: bool,
     /// Crouch key held (`ActionId::Crouch`).
@@ -111,6 +114,7 @@ impl BodyInput {
             yaw: p.yaw,
             speed: p.horizontal_velocity.length(),
             gait_cycles: pl.controller.gait_cycles_at(pl.alpha()),
+            advancing: pl.controller.gait_cycles_at(1.0) > pl.controller.gait_cycles_at(0.0),
             grounded: p.grounded,
             support: [None; 2],
             crouch,
@@ -345,6 +349,10 @@ impl BodyApp {
     #[allow(dead_code)]
     pub fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
+        if !visible {
+            self.feet.reset();
+            self.probes = ProbeCache::default();
+        }
     }
 
     /// `true` while the body rig is drawn.
@@ -356,7 +364,7 @@ impl BodyApp {
     /// Hides the body and clears its instance right away.
     #[allow(dead_code)]
     pub fn hide(&mut self, renderer: &mut Renderer) {
-        self.visible = false;
+        self.set_visible(false);
         renderer.clear_hud_skinned_instance(HudLayer::Body);
         self.uploaded_model = None;
     }
@@ -430,7 +438,9 @@ impl BodyApp {
             return false;
         }
         let gait_input = GaitInput {
-            speed: input.speed,
+            // Let the stride ease out as soon as the motor stops advancing.
+            // Keep the measured velocity intact for other presentation layers.
+            speed: if input.advancing || !input.grounded { input.speed } else { 0.0 },
             grounded: input.grounded,
             crouch: input.crouch,
         };
@@ -440,7 +450,7 @@ impl BodyApp {
             log::info!(
                 "body rig: gait -> {} (speed {:.2} m/s, grounded {}, crouch {})",
                 self.gait.state().name(),
-                input.speed,
+                gait_input.speed,
                 input.grounded,
                 input.crouch
             );
@@ -448,7 +458,7 @@ impl BodyApp {
         if let (Some(world), Some(probes)) = (physics, self.foot_probes()) {
             self.probes.sample(world, probes, &mut input, dt);
         }
-        let support_changed = self.feet.update(&input, &self.gait, dt);
+        let support_changed = self.feet.update(&input, dt);
         if !changed && !support_changed {
             return false;
         }
