@@ -1568,6 +1568,7 @@ dependencies = [
  "gwe-core",
  "gwe-items",
  "gwe-lua-api",
+ "gwe-nav",
  "gwe-net",
  "gwe-net-udp",
  "gwe-physics",
