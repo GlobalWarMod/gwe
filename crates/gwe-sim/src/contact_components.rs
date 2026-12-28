@@ -1,7 +1,7 @@
 //! MT3.2-3. A worker owns disjoint mutable components of the final watch
 //! list. Read-only neighbours can have local copies in several groups.
-//! Crossings, every projection sweep, and residuals
-//! are separate barriers. No mutable physics state leaves the owner.
+//! Disjoint writers can advance through all projection sweeps independently.
+//! No mutable physics state leaves the owner.
 use super::*;
 use rayon::prelude::*;
 
@@ -23,6 +23,8 @@ struct Group {
     pairs: Vec<(u32, u32)>,
     report: ContactReport,
     probes: ShiftProbes,
+    // Failed logical probes in the first sweep that changed nothing.
+    settled: (u64, u64),
 }
 
 impl Group {
@@ -35,6 +37,26 @@ impl Group {
         self.positions.clear();
         self.pairs.clear();
         self.report = ContactReport::default();
+    }
+
+    fn project<P: PhysicsWorld>(&mut self, physics: &P) {
+        let (mut pass, agents, positions, report) = self.pass();
+        for sweep in 1..=MAX_ITERATIONS {
+            let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/sweep");
+            report.iterations = sweep;
+            let blocked = report.wall_rejected;
+            let unsupported = report.ground_rejected;
+            if !pass.project(physics, agents, positions, report) {
+                // A failed sweep writes neither positions nor budgets. Other
+                // groups can only share immutable anchors with this one.
+                self.settled = (
+                    report.wall_rejected - blocked,
+                    report.ground_rejected - unsupported,
+                );
+                return;
+            }
+        }
+        self.settled = (0, 0);
     }
 
     fn pass(&mut self) -> (Pass<'_>, &[ContactAgent], &mut [Vec3], &mut ContactReport) {
@@ -288,29 +310,18 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
         dispatch::batch_names!("mt/crossing"),
     );
     let project = gwe_profiler::zone!("contacts/project");
-    for iter in 0..MAX_ITERATIONS {
-        // Do not short circuit: all components must finish this sweep.
-        let timer = dispatch::Dispatch::begin();
-        let changed = groups
-            .par_iter_mut()
-            .map(|g| {
-                let start = timer.now();
-                let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/project");
-                let (mut pass, a, p, r) = g.pass();
-                let updated = pass.project(physics, a, p, r);
-                g.timing = timer.end(start);
-                updated
-            })
-            .reduce(|| false, |a, b| a | b);
-        timer.finish(
-            groups.iter().map(|g| g.timing),
-            dispatch::batch_names!("mt/project"),
-        );
-        report.iterations = iter + 1;
-        if !changed {
-            break;
-        }
-    }
+    let timer = dispatch::Dispatch::begin();
+    groups.par_iter_mut().for_each(|g| {
+        let start = timer.now();
+        let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/project");
+        g.project(physics);
+        g.timing = timer.end(start);
+    });
+    timer.finish(
+        groups.iter().map(|g| g.timing),
+        dispatch::batch_names!("mt/project"),
+    );
+    report.iterations = groups.iter().map(|g| g.report.iterations).max().unwrap_or(0);
     drop(project);
     let residual = gwe_profiler::zone!("contacts/residual");
     let timer = dispatch::Dispatch::begin();
@@ -343,9 +354,13 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
         let r = g.report;
         report.crossing += r.crossing;
         report.corrections += r.corrections;
-        report.wall_checks += r.wall_checks;
-        report.wall_rejected += r.wall_rejected;
-        report.ground_rejected += r.ground_rejected;
+        // Preserve the serial report: every remaining global sweep would
+        // repeat exactly these failed checks on the same immutable scene.
+        let skipped = u64::from(report.iterations - r.iterations);
+        let (blocked, unsupported) = g.settled;
+        report.wall_checks += r.wall_checks + skipped * (blocked + unsupported);
+        report.wall_rejected += r.wall_rejected + skipped * blocked;
+        report.ground_rejected += r.ground_rejected + skipped * unsupported;
         report.residual_pairs += r.residual_pairs;
         report.max_pen_after = report.max_pen_after.max(r.max_pen_after);
     }
@@ -432,6 +447,66 @@ mod tests {
             assert_eq!(scratch.fixed[23], (30, 54));
             assert_eq!(scratch.movable[47], (60, 23));
             assert_eq!(scratch.groups[..count].iter().map(|g| g.pairs.len()).sum::<usize>(), 48);
+        }
+    }
+
+    #[test]
+    fn settled_groups_preserve_failed_probes_while_other_groups_advance() {
+        use gwe_physics::{BodyDesc, ColliderShape};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+        let mut scene = RapierPhysicsWorld::new();
+        // Three independent movers. One has a floor, one has no support,
+        // and the third is blocked by a wall.
+        for (center, half) in [
+            (Vec3::new(0., -0.5, 0.), Vec3::new(2., 0.5, 2.)),
+            (Vec3::new(19.7, 1., 0.), Vec3::new(0.1, 1., 1.)),
+        ] {
+            scene
+                .add_body(
+                    &BodyDesc::static_body(ColliderShape::cuboid(half.x, half.y, half.z))
+                        .at(center),
+                )
+                .unwrap();
+        }
+        scene.step(1. / 60.);
+        let input: Vec<_> = (0..6)
+            .map(|k| {
+                let x = (k / 2) as f32 * 10.;
+                let fixed = k % 2 == 1;
+                let old = Vec3::new(if fixed { x + 0.8 } else { x }, 0.92, 0.);
+                ContactAgent {
+                    agent: k,
+                    id: k as u32,
+                    generation: 1,
+                    character: CharacterId(k as u32),
+                    old,
+                    proposed: if fixed { old } else { old + Vec3::new(0.2, 0., 0.) },
+                }
+            })
+            .collect();
+        let initial: Vec<_> = input.iter().map(|a| a.proposed).collect();
+        let mut expected = initial.clone();
+        let mut reference = AgentContacts::new();
+        let report = reference.resolve(&scene, &input, &mut expected);
+        assert_eq!(report.iterations, 2);
+        assert_eq!((report.wall_rejected, report.ground_rejected), (2, 2));
+        let mut actual = AgentContacts::new();
+        actual.test_movers();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        for _ in 0..2 {
+            let mut end = initial.clone();
+            let result = pool.install(|| actual.resolve_game(&scene, &input, &mut end));
+            assert_eq!(actual.test_group_count(), 3);
+            assert_eq!(result, report);
+            assert_eq!(end, expected);
+            assert_eq!(actual.budget, reference.budget);
+            assert_eq!(
+                actual.components.groups[..3]
+                    .iter()
+                    .filter(|g| g.report.iterations == 1)
+                    .count(),
+                2
+            );
         }
     }
 
