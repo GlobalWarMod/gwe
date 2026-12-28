@@ -36,7 +36,12 @@ impl BulletFx {
             Masonry => (0.047, [0.35, 0.32, 0.27], 0.64),
             Metal => (0.028, [0.56, 0.56, 0.53], 0.85),
             Wood => (0.041, [0.37, 0.19, 0.07], 0.75),
-            Glass => (0.055, [0.66, 0.79, 0.85], 0.73),
+            // Low bits already control roll. Glass uses the rim channel for shape.
+            Glass => {
+                let size = ((hit.seed >> 16) & 255) as f32 / 255.0;
+                let shape = (hit.seed >> 24) as f32 / 255.0;
+                (0.045 + 0.020 * size, [0.66, 0.79, 0.85], shape)
+            }
             Soil => (0.063, [0.065, 0.038, 0.018], 0.51),
         };
         let mut axes = billboard_axes([0.0; 3], hit.normal, seed_roll(hit.seed));
@@ -122,6 +127,25 @@ mod tests {
         }
         fx.advance(LIFE);
         assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn glass_size_and_shape_vary_independently_of_roll() {
+        let sample = |seed| {
+            let mut fx = BulletFx::new();
+            fx.add_mark(ImpactFx { seed, ..hit() }, MarkMaterial::Glass, MARK_MAX);
+            let mut verts = Vec::new();
+            assert_eq!(fx.insert_marks(&mut verts, [0.0, 0.0, 1.0], 0), 1);
+            (fx.marks[0].radius, verts[10])
+        };
+        let base = sample(0);
+        assert_eq!(base, sample(0));
+        assert_eq!(base, sample(0xffff));
+        let large = sample(0x00ff_0000);
+        assert!(large.0 > base.0);
+        assert_eq!(large.1, base.1);
+        assert_eq!(sample(0xff00_0000), (base.0, 1.0));
+        assert_eq!(base.1, 0.0);
     }
 
     #[test]
