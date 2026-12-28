@@ -111,7 +111,12 @@ struct Grid<'a> {
     positions: &'a [Vec3],
 }
 
-fn prepare<T: Copy>(values: &mut Vec<T>, n: usize, empty: T) -> bool {
+fn prepare<T: Copy>(values: &mut Vec<T>, n: usize, first: usize, empty: T) -> bool {
+    if values.len() >= n {
+        values.truncate(n);
+        values[first..].fill(empty);
+        return true;
+    }
     values.clear();
     if values.try_reserve_exact(n).is_err() {
         return false;
@@ -127,8 +132,12 @@ impl Block {
         self.report = ContactReport::default();
         self.watch.clear();
         self.extra.clear();
-        if !prepare(&mut self.stamps, n, 0)
-            || !prepare(&mut self.allowance, n, 0.)
+        // In a canonical grid all neighbours follow their source.
+        // Leave the unreachable prefix untouched, including on reuse
+        // after a change of partition. The merge skips the same prefix.
+        let first = if grid.rectangles.len() == n { order[0] as usize } else { 0 };
+        if !prepare(&mut self.stamps, n, first, 0)
+            || !prepare(&mut self.allowance, n, first, 0.)
             || self.watch.try_reserve_exact(limit).is_err()
             || self.extra.try_reserve_exact(limit).is_err()
         {
@@ -499,15 +508,17 @@ pub(super) fn parallel_grid(
         for (r, b) in blocks.iter().enumerate() {
             // Complete grids guarantee slot == rank. Each pair visits its
             // source and a strictly later neighbour, never an earlier slot.
-            if canonical && start_of(r) >= span.end {
+            let first = if canonical { start_of(r).max(base) } else { base };
+            if first >= span.end {
                 break;
             }
-            for (dst, &x) in allowance.iter_mut().zip(&b.allowance[span.clone()]) {
+            let offset = first - base;
+            for (dst, &x) in allowance[offset..].iter_mut().zip(&b.allowance[first..span.end]) {
                 if x > *dst {
                     *dst = x;
                 }
             }
-            for (dst, &x) in active.iter_mut().zip(&b.stamps[span.clone()]) {
+            for (dst, &x) in active[offset..].iter_mut().zip(&b.stamps[first..span.end]) {
                 *dst |= x != 0;
             }
         }
@@ -865,7 +876,13 @@ mod tests {
         // On the second pass the first two slots belong to the last block.
         input[1].old = input[0].old;
         input[8192].old = input[2047].old;
-        for reverse in [false, true, false] {
+        for reverse in [false, true, false, false] {
+            // Poison even the unreachable prefix. Cuts can move across
+            // reduction chunks, and a non-canonical pass must reset all of it.
+            for b in &mut actual.workers.blocks {
+                b.stamps.fill(u16::MAX);
+                b.allowance.fill(f32::MAX);
+            }
             for (i, a) in input.iter_mut().enumerate() {
                 a.id = if reverse { 8192 - i } else { i } as u32;
             }
