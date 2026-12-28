@@ -164,12 +164,6 @@ fn root(parent: &mut [i32], mut i: usize) -> usize {
 }
 
 impl Components {
-    /// After a successful scatter the component weights are dead and their
-    /// prefix stores a bit for each proposal changed by the solve.
-    pub(super) fn changed_words(&self) -> &[u32] {
-        &self.weight[..self.weight.len().div_ceil(32)]
-    }
-
     #[cfg(test)]
     fn partition(&mut self, moved: &[bool], edges: &[(u32, u32)], width: usize) -> usize {
         let count = self.distribute(moved, edges, width);
@@ -416,11 +410,13 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
     );
     report.iterations = groups.iter().map(|g| g.report.iterations).max().unwrap_or(0);
     let _scatter = gwe_profiler::zone!("contacts/scatter");
-    // Mirror the comparison in apply_contact_results while both positions
-    // are in hand. Bit order restores the original request order regardless
-    // of which group produced the correction. No per-frame allocations.
-    let changed = &mut scratch.weight[..n.div_ceil(32)];
-    changed.fill(0);
+    // A writable slot belongs to a single group. Compare the final
+    // value before overwriting the proposal, even if several shifts
+    // cancelled each other. Invalid proposals require the full scan
+    // because NaN differs from itself even in an untouched slot.
+    if report.invalid_inputs == 0 {
+        solver.corrected.resize(n.div_ceil(64), 0);
+    }
     let mut reused = 0;
     let mut busiest = 0;
     for g in groups {
@@ -430,7 +426,9 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
             if !solver.moved[idx] {
                 continue;
             }
-            changed[idx / 32] |= u32::from(g.positions[k] != positions[idx]) << (idx % 32);
+            if !solver.corrected.is_empty() && positions[idx] != g.positions[k] {
+                solver.corrected[idx / 64] |= 1 << (idx % 64);
+            }
             positions[idx] = g.positions[k];
             solver.budget[idx] = g.budget[k];
         }
@@ -705,10 +703,8 @@ mod tests {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
         for _ in 0..2 {
             let mut end = initial.clone();
-            let (result, mask) = pool.install(|| {
-                let (report, words) = actual.resolve_game_updates(&scene, &input, &mut end);
-                (report, words.unwrap().to_vec())
-            });
+            let result = pool.install(|| actual.resolve_game(&scene, &input, &mut end));
+            let mask = actual.corrected_slots();
             assert_eq!(mask.len(), 1);
             for (slot, &p) in initial.iter().enumerate() {
                 assert_eq!(mask[0] & (1 << slot) != 0, expected[slot] != p);

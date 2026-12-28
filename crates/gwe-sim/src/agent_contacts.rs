@@ -296,6 +296,9 @@ pub struct ContactScratchStats {
 /// once warm).
 #[derive(Default)]
 pub struct AgentContacts {
+    /// Final position changes by contact slot, valid only after group
+    /// scatter with finite inputs. Empty selects the full comparison.
+    corrected: Vec<u64>,
     workers: candidates::Workers,
     components: components::Components,
     /// Agent indices sorted by the logical identity `(id, generation, agent)`.
@@ -371,34 +374,25 @@ impl AgentContacts {
         report
     }
 
-    #[cfg(test)]
+    /// The game uses a shared, immutable physics scene during this phase.
+    /// Other PhysicsWorld implementations retain their original bounds.
     pub(crate) fn resolve_game<P: PhysicsWorld + Sync>(
         &mut self,
         physics: &P,
         agents: &[ContactAgent],
         positions: &mut [Vec3],
     ) -> ContactReport {
-        self.resolve_game_updates(physics, agents, positions).0
-    }
-
-    /// The game supplies proposed positions and shares an immutable scene.
-    /// Group scatter can report exactly which compact slots changed. Fall
-    /// back to the full comparison for serial solves and non-finite inputs.
-    pub(crate) fn resolve_game_updates<P: PhysicsWorld + Sync>(
-        &mut self,
-        physics: &P,
-        agents: &[ContactAgent],
-        positions: &mut [Vec3],
-    ) -> (ContactReport, Option<&[u32]>) {
         let mut report = self.collect_pairs(agents, positions);
-        if !self.watch.is_empty() {
-            if components::solve(self, physics, agents, positions, &mut report) {
-                let mask = (report.invalid_inputs == 0).then(|| self.components.changed_words());
-                return (report, mask);
-            }
+        if !self.watch.is_empty()
+            && !components::solve(self, physics, agents, positions, &mut report)
+        {
             self.serial_passes(physics, agents, positions, &mut report);
         }
-        (report, None)
+        report
+    }
+
+    pub(crate) fn corrected_slots(&self) -> &[u64] {
+        &self.corrected
     }
 
     fn rebuild_grid(
@@ -503,6 +497,7 @@ impl AgentContacts {
 
     fn collect_pairs(&mut self, agents: &[ContactAgent], positions: &[Vec3]) -> ContactReport {
         let n = agents.len().min(positions.len());
+        self.corrected.clear();
         let mut report = ContactReport::default();
         #[cfg(test)]
         {
