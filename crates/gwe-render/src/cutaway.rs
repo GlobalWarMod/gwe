@@ -820,7 +820,7 @@ mod tests {
             let mut hits = [CutPoint::new(Vec3::splat(500.0), 1.5); 32];
             hits[0] = cut;
             hits[31].wall = true;
-            let center = |r: &mut Renderer| pixel(&render_bytes(r, &device, 2), CX, CY);
+            let center = |r: &mut crate::Renderer| pixel(&render_bytes(r, &device, 2), CX, CY);
             r.set_cutaway_contacts(&hits);
             assert!(is_red(center(&mut r)));
             hits[31] = cut.with_wall(true);
