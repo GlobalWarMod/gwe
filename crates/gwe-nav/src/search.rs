@@ -395,10 +395,31 @@ struct DepthScratch {
     // Only used for lookup, never iteration. Heap ordering and label
     // allocation follow the link order, independently of the hash seed.
     heads: HashMap<NodeId, u32, foldhash::fast::RandomState>,
+    // At most one MiB per worker for common levels. Large graphs retain
+    // the sparse lookup, independent of the total level size.
+    direct: Vec<u32>,
     open: BinaryHeap<DepthOpenEntry>,
 }
 
 impl DepthScratch {
+    const DIRECT_LIMIT: usize = 1 << 18;
+
+    fn start_heads(&mut self, n: usize, from: NodeId) {
+        if n <= Self::DIRECT_LIMIT {
+            // Old entries need no clearing: offer validates the index
+            // against the labels allocated by this search.
+            if self.direct.len() < n {
+                self.direct.reserve_exact(n - self.direct.len());
+                self.direct.resize(n, NO_DEPTH_PARENT);
+            }
+            self.direct[from as usize] = 0;
+        } else {
+            self.direct.clear();
+            self.heads.clear();
+            self.heads.insert(from, 0);
+        }
+    }
+
     /// At a fixed node every possible continuation has the same edge costs.
     /// A prefix using no more edges at no greater cost can take all the same
     /// continuations. Keep the remaining labels in increasing depth order
@@ -416,7 +437,18 @@ impl DepthScratch {
         weighted: bool,
         heuristic: impl FnOnce() -> f32,
     ) -> Option<(u32, f32)> {
-        let head = self.heads.entry(node).or_insert(NO_DEPTH_PARENT);
+        let head = if self.direct.is_empty() {
+            self.heads.entry(node).or_insert(NO_DEPTH_PARENT)
+        } else {
+            let slot = &mut self.direct[node as usize];
+            // Labels are append-only until the next search. An index that
+            // already names this node must have been installed on its first
+            // visit, even if a stale index happened to have the same value.
+            if !self.labels.get(*slot as usize).is_some_and(|label| label.node == node) {
+                *slot = NO_DEPTH_PARENT;
+            }
+            slot
+        };
         let mut current = *head;
         let mut prev = NO_DEPTH_PARENT;
         while current != NO_DEPTH_PARENT {
@@ -458,6 +490,35 @@ impl DepthScratch {
     }
 }
 
+#[test]
+fn depth_heads_ignore_stale_labels_across_graphs_and_search_sizes() {
+    let mut dense = DepthScratch::default();
+    let mut sparse = DepthScratch::default();
+    let large = DepthScratch::DIRECT_LIMIT + 1;
+    for (n, start) in [(12, 0), (12, 1), (6, 2), (25, 4), (large, 0), (12, 3)] {
+        for (s, size) in [(&mut dense, n), (&mut sparse, DepthScratch::DIRECT_LIMIT + 1)] {
+            s.labels.clear();
+            s.labels.push(DepthLabel {
+                node: start, depth: 0, g: 0., h: 1., parent: NO_DEPTH_PARENT,
+                next: NO_DEPTH_PARENT, closed: false,
+            });
+            s.start_heads(size, start);
+        }
+        assert_eq!(dense.direct.is_empty(), n > DepthScratch::DIRECT_LIMIT);
+        for (step, cost) in [4., 7., 2., 6., 1., 9., 3., 1., 0.5].into_iter().enumerate() {
+            let node = (start + step as u32 + 1) % 6;
+            for (depth, g) in [(4, cost), (2, cost + 1.), (4, cost), (5, cost * 0.5)] {
+                let add = |s: &mut DepthScratch| s.offer(node, depth, g, 0, true, || node as f32);
+                assert_eq!(add(&mut dense), add(&mut sparse));
+            }
+        }
+        assert_eq!(dense.labels.len(), sparse.labels.len());
+        for (a, b) in dense.labels.iter().zip(&sparse.labels) {
+            assert_eq!((a.node, a.next, a.closed, a.h), (b.node, b.next, b.closed, b.h));
+        }
+    }
+}
+
 impl SearchContext {
     /// Creates an empty context; it grows to the graph size on the first query.
     pub fn new() -> Self {
@@ -482,6 +543,7 @@ impl SearchContext {
     pub fn memory_bytes(&self) -> usize {
         self.states.capacity() * std::mem::size_of::<NodeState>()
             + self.open.capacity() * std::mem::size_of::<OpenEntry>()
+            + self.depth.direct.capacity() * std::mem::size_of::<u32>()
             + self.depth.labels.capacity() * std::mem::size_of::<DepthLabel>()
             + self.depth.heads.capacity() * std::mem::size_of::<(NodeId, u32)>()
             + self.depth.open.capacity() * std::mem::size_of::<DepthOpenEntry>()
@@ -1015,7 +1077,6 @@ impl NavGraph {
 
         let scratch = &mut ctx.depth;
         scratch.labels.clear();
-        scratch.heads.clear();
         scratch.open.clear();
         scratch.labels.push(DepthLabel {
             node: from,
@@ -1026,7 +1087,7 @@ impl NavGraph {
             next: NO_DEPTH_PARENT,
             closed: false,
         });
-        scratch.heads.insert(from, 0);
+        scratch.start_heads(self.node_count(), from);
         scratch
             .open
             .push(DepthOpenEntry::new(start_h * weight, from, 0, 0));
