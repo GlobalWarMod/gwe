@@ -8157,6 +8157,9 @@ fn main() {
                     let res = match sim.as_mut() {
                         // Share the sim physics world (one level trimesh).
                         Some(rt) => {
+                            // Use the same walkable indoor floor with and without NPC simulation.
+                            let focus = player::underground_focus(&cfg.root, &a.level_name)
+                                .unwrap_or(focus);
                             let foliage = rt.sim.foliage.clone();
                             player::PlayerSystem::new_shared(
                                 &mut rt.sim.physics,

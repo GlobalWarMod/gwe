@@ -2357,7 +2357,7 @@ pub fn underground_map(maps: &str, level: &str) -> bool {
 
 // A downward ray from the visual bounds can land on the outside of a lab.
 // Prefer an open, central AI cell and let the usual capsule probes validate it.
-fn underground_focus(root_path: &str, level: &str) -> Option<ViewFocus> {
+pub fn underground_focus(root_path: &str, level: &str) -> Option<ViewFocus> {
     let root = AssetRoot::open(root_path).ok()?;
     let maps = root.read("configs/game_maps_single.ltx").ok()?;
     if !underground_map(&String::from_utf8_lossy(&maps), level) {
