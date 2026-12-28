@@ -1542,7 +1542,7 @@ mod tests {
     }
 
     /// One published world version with the given `(id, generation, motion
-    /// epoch, alive, capsule center)` agents; the array position is the agent index.
+    /// epoch, alive, feet position)` agents; the array position is the agent index.
     fn publish(
         store: &mut WorldViewStore,
         tick: u64,
@@ -1571,7 +1571,7 @@ mod tests {
                         ..Default::default()
                     },
                     capsule: Some(pvec(position)),
-                    ecs_center: Some(position),
+                    ecs_center: Some(position + Vec3::Y * CAPSULE_CENTER),
                     alive,
                     ..Default::default()
                 })
@@ -2220,11 +2220,10 @@ mod tests {
         world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(0.05, 1.5, 2.0))
             .at(PVec3::new(4.0, 1.5, 0.0))).unwrap();
         world.step(1.0 / 60.0);
-        let center = Vec3::Y * CAPSULE_CENTER;
         let view = publish(&mut WorldViewStore::new(1), 1, 1.0, &[
-            (7, 0, 0, true, center - Vec3::Y * 3.5),
-            (8, 0, 0, true, center + Vec3::Y * 3.5),
-            (9, 0, 0, true, center + Vec3::X * 8.0),
+            (7, 0, 0, true, -Vec3::Y * 3.5),
+            (8, 0, 0, true, Vec3::Y * 3.5),
+            (9, 0, 0, true, Vec3::X * 8.0),
         ]);
         let input = |limit| {
             let mut opts = options(CutawayCasts::Both, true);
@@ -2262,11 +2261,10 @@ mod tests {
     #[test]
     fn stairs_stay_in_range_and_up_rechecks_eligibility_before_the_timer() {
         let world = MockWorld::fixed_hit(Vec3::Y * 4.0);
-        let center = Vec3::Y * CAPSULE_CENTER;
         let view = publish(&mut WorldViewStore::new(1), 1, 1.0, &[
-            (7, 0, 0, true, center - Vec3::Y * (AUTO_FLOOR_TOLERANCE - 0.05)),
-            (8, 0, 0, true, center + Vec3::Y * 1.5),
-            (9, 0, 0, true, center + Vec3::Y * 3.0),
+            (7, 0, 0, true, -Vec3::Y * (AUTO_FLOOR_TOLERANCE - 0.05)),
+            (8, 0, 0, true, Vec3::Y * 1.5),
+            (9, 0, 0, true, Vec3::Y * 3.0),
         ]);
         let mut opts = options(CutawayCasts::Up, true);
         opts.settings.recast_ms = 10_000;
@@ -2302,7 +2300,7 @@ mod tests {
     fn overhead_selection_invalidates_cached_and_delayed_results() {
         let world = MockWorld::fixed_hit(Vec3::Y * 3.0);
         let view = publish(&mut WorldViewStore::new(1), 1, 1.0, &[
-            (7, 0, 0, true, Vec3::Y * CAPSULE_CENTER),
+            (7, 0, 0, true, Vec3::ZERO),
         ]);
         let camera_pos = Vec3::Y * 9.0;
         let level = options(CutawayCasts::Camera, true);
