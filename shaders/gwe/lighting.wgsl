@@ -174,12 +174,14 @@ fn contact_ao(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>, d
 
 #endif
 #if local_bounce
-// Projected depth is linear along a screen-space segment. Test three
-// interior points for a foreground blocker. Approximate a one-pixel
+// Projected depth is linear along a screen-space segment. Use finer
+// steps on long rays to catch thin posts. Approximate a one-pixel
 // tolerance in depth-buffer units using d(1/z)/dz = -1/z^2.
 fn bounce_visible(coord: vec2<i32>, offset: vec2<i32>, d: f32, end_d: f32, bias: f32) -> bool {
-    for (var i = 1; i <= 3; i++) {
-        let t = f32(i) * 0.25;
+    let span = max(abs(offset.x), abs(offset.y));
+    let segments = clamp((span + 1) / 2, 4, 12);
+    for (var i = 1; i < segments; i++) {
+        let t = f32(i) / f32(segments);
         let p = coord + vec2<i32>(round(vec2<f32>(offset) * t));
         if (textureLoad(depth_tex, p, 0) + bias < mix(d, end_d, t)) {
             return false;

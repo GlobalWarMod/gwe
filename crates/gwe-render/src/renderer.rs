@@ -12419,6 +12419,12 @@ pub(crate) mod tests {
         };
         r.set_world_batches(&mesh, &textures, &batches).unwrap();
         check_no_bounce(&mut r, "leak through foreground barrier");
+        // A narrow post can fall between quarter points of a long sample.
+        for v in mesh.vertices.chunks_exact_mut(10).skip(4) {
+            v[0] *= 0.4;
+        }
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        check_no_bounce(&mut r, "leak through thin foreground post");
         batches[0].blend = WorldBlendMode::AlphaTest;
         r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
         check_no_bounce(&mut r, "cutout emitted light");
