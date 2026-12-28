@@ -236,16 +236,19 @@ pub struct CutawayOptions {
 }
 
 impl CutawayOptions {
-    pub(crate) fn with_view(self, renderer: &Renderer) -> Self {
+    pub(crate) fn with_view(self, renderer: &Renderer, previous: &CutawayApp) -> Self {
         let direction = renderer.views().first().map_or(Vec3::ZERO, |v| {
             v.camera.target - v.camera.position
         });
-        self.with_direction(direction)
+        self.with_direction(direction, previous.options.looking_down)
     }
 
-    fn with_direction(mut self, direction: Vec3) -> Self {
-        // At least 30 degrees below the horizon, including explicit-only requests.
-        self.looking_down = self.active() && direction.normalize_or_zero().y <= -0.5;
+    fn with_direction(mut self, direction: Vec3, was_down: bool) -> Self {
+        // Open at 30 degrees, close below 28. Decide before issuing an
+        // owner revision so tiny pitch corrections do not clear live cuts.
+        // Attached cameras still protect the floor regardless of pitch.
+        let threshold = if was_down { -0.46947156 } else { -0.5 }; // -sin(28°), -sin(30°)
+        self.looking_down = self.active() && direction.normalize_or_zero().y <= threshold;
         self
     }
 
@@ -948,7 +951,7 @@ impl CutawayApp {
         let _z = gwe_profiler::zone!("cutaway/frame");
         let options = options_from_cvars(&cvars_app::lock(cvars))
             .with_sim_models(sim.is_some(), rendered.is_some_and(|set| !set.is_empty()))
-            .with_view(renderer);
+            .with_view(renderer, self);
         let world = sim_physics
             .or_else(|| player?.physics_world(None).map(|w| w as &dyn PhysicsWorld));
         let player_feet = player.map(|p| p.controller.player.position);
@@ -2313,6 +2316,27 @@ mod tests {
     }
 
     #[test]
+    fn pitch_jitter_does_not_cycle_floor_cuts_or_worker_revisions() {
+        let mut app = CutawayApp::new(vec![CutawayEntity::Player]);
+        let opts = options(CutawayCasts::Both, false);
+        for (pitch, down, changed) in [
+            (29.0_f32, false, true), (30.4, true, true), (29.1, true, false),
+            (30.1, true, false), (27.8, false, true), (29.9, false, false),
+        ] {
+            let (s, c) = pitch.to_radians().sin_cos();
+            let next = opts.with_direction(Vec3::new(0.0, -s, c), app.options.looking_down);
+            assert_eq!(next.looking_down, down);
+            assert_eq!(app.request_revision(next) != app.revision, changed);
+            let eye = Vec3::Y * EYE_HEIGHT;
+            assert_eq!(next.protected_floor(eye, None).is_none(), down);
+            assert_eq!(next.protected_floor(eye, Some(Vec3::ZERO)), Some(0.0));
+            app.update_presentation(None, next, 0.0);
+        }
+        assert!(!CutawayOptions::default().with_direction(-Vec3::Y, true).looking_down);
+        assert!(!opts.with_direction(Vec3::ZERO, true).looking_down);
+    }
+
+    #[test]
     fn only_detached_overhead_views_can_open_slabs_for_an_explicit_lower_target() {
         use gwe_physics::{BodyDesc, ColliderShape, Quat};
         use gwe_physics_rapier::RapierPhysicsWorld;
@@ -2334,7 +2358,7 @@ mod tests {
             let angle = pitch.to_radians();
             let direction = Vec3::new(0.0, angle.sin(), angle.cos()) * 10.0;
             CutawayInput {
-                options: options(casts, false).with_direction(direction),
+                options: options(casts, false).with_direction(direction, false),
                 sim: Some(&view),
                 world: Some(&world),
                 npcs: None,

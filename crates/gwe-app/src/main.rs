@@ -6980,7 +6980,7 @@ fn run_windowed(
                             owner_input.cuts =
                                 cutaway_app::options_from_cvars(&cvars_app::lock(&cvars_for_handler))
                                     .with_sim_models(true, st.sim_view.is_some())
-                                    .with_view(&st.renderer);
+                                    .with_view(&st.renderer, &st.cutaway);
                             owner_input.cut_revision = st.cutaway.request_revision(owner_input.cuts);
                             let cuts = st.owner.as_ref().and_then(|owner| owner.frame.cuts.as_ref());
                             st.cutaway.present(cuts, owner_input.cuts, now_ms, &mut st.renderer);
