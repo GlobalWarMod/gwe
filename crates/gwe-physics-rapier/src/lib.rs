@@ -1983,20 +1983,16 @@ fn applied_outcome(
 
 #[cfg(feature = "parallel")]
 impl RapierPhysicsWorld {
-    /// Parallel apply tail (step 2) of [`PhysicsWorld::move_characters_batch`], used for
-    /// batches of at least [`BATCH_APPLY_PARALLEL_THRESHOLD`] characters on a multi-threaded
-    /// rayon pool. Requires the epoch stamps of step 0, hence two or more requests.
-    fn apply_moves_parallel(&mut self, requests: &[CharacterMoveRequest]) {
+    // Scattered batches use epoch stamps to map disjoint slots to their
+    // requests. Dense batches already applied their private controller state.
+    fn apply_scattered_entries(&mut self, n: usize) {
         use rayon::prelude::*;
-        let n = requests.len();
-        debug_assert!(n > 1, "the parallel apply needs the epoch stamps of step 0");
         let Self {
             characters,
             batch_computed,
             batch_seen,
             batch_pos,
             batch_epoch,
-            bodies,
             ..
         } = self;
         let (epoch, moves) = (*batch_epoch, &batch_computed[..n]);
@@ -2005,7 +2001,7 @@ impl RapierPhysicsWorld {
         // batch iff its epoch stamp matches, and `pos` maps it to its request. A stamped
         // slot without a live entry (a removed character) has no computed move and is
         // reported as failed in 2b.
-        let entries = gwe_profiler::zone!("phys/batch/apply_entries");
+        let _entries = gwe_profiler::zone!("phys/batch/apply_entries");
         characters
             .par_iter_mut()
             .enumerate()
@@ -2023,7 +2019,11 @@ impl RapierPhysicsWorld {
                     entry.apply(move_computed);
                 },
             );
-        drop(entries);
+    }
+
+    fn apply_batch_targets(&mut self, requests: &[CharacterMoveRequest]) {
+        let moves = &self.batch_computed[..requests.len()];
+        let bodies = &mut self.bodies;
         let _bodies = gwe_profiler::zone!("phys/batch/apply_bodies");
         // Keep target order stable, including when a later world edit
         // requires a full step and the deferred targets must be flushed.
@@ -2575,7 +2575,23 @@ impl PhysicsWorld for RapierPhysicsWorld {
         // of the world and applied afterwards. `CharacterId`s are dense, so the duplicate
         // check is an O(1) epoch stamp per slot instead of a hash set.
         let validate = gwe_profiler::zone!("phys/batch/validate");
-        if n > 1 {
+        #[cfg(feature = "parallel")]
+        let parallel_apply = n >= BATCH_APPLY_PARALLEL_THRESHOLD && rayon::current_num_threads() > 1;
+        // A consecutive range proves uniqueness without an epoch table. Its
+        // slots may include removed characters, which still fail individually.
+        #[cfg(feature = "parallel")]
+        let dense = {
+            let start = requests[0].character.0 as usize;
+            parallel_apply
+                && n <= self.characters.len().saturating_sub(start)
+                && requests
+                    .iter()
+                    .enumerate()
+                    .all(|(i, r)| r.character.0 as usize == start + i)
+        };
+        #[cfg(not(feature = "parallel"))]
+        let dense = false;
+        if n > 1 && !dense {
             self.batch_epoch = self.batch_epoch.wrapping_add(1);
             if self.batch_epoch == 0 {
                 self.batch_seen.fill(0);
@@ -2625,12 +2641,10 @@ impl PhysicsWorld for RapierPhysicsWorld {
         drop(validate);
         let compute_batch = gwe_profiler::zone!("phys/batch/compute");
         // 1) Workers fill the output in request order and retain only compact
-        // controller state in scratch. No body or character changes until join.
+        // controller state in scratch. Rapier bodies and colliders stay frozen until join.
         if self.batch_computed.len() < n {
             self.batch_computed.resize_with(n, || None);
         }
-        #[cfg(feature = "parallel")]
-        let parallel_apply = n >= BATCH_APPLY_PARALLEL_THRESHOLD && rayon::current_num_threads() > 1;
         #[cfg(feature = "parallel")]
         let filter = (parallel_apply || self.crowd.pending) && self.filter_body_writes;
         let outcomes = {
@@ -2645,13 +2659,11 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 gravity: self.gravity,
                 bodies_by_id: &self.bodies_by_id,
             };
-            let characters = &self.characters;
             let computed = &mut self.batch_computed[..n];
-            let compute = |slot: &mut Option<BatchMove>, req: &CharacterMoveRequest| {
-                let Some(entry) = characters
-                    .get(req.character.0 as usize)
-                    .and_then(Option::as_ref)
-                else {
+            let compute = |slot: &mut Option<BatchMove>,
+                           req: &CharacterMoveRequest,
+                           entry: Option<&CharacterEntry>| {
+                let Some(entry) = entry else {
                     *slot = None;
                     return CharacterMoveOutcome::failed(
                         req.character,
@@ -2709,21 +2721,49 @@ impl PhysicsWorld for RapierPhysicsWorld {
             #[cfg(feature = "parallel")]
             {
                 use rayon::prelude::*;
-                computed
-                    .par_iter_mut()
-                    .zip(requests.par_iter())
-                    .map_init(
-                        || gwe_profiler::tracy_zone!(rayon, "worker/phys/compute"),
-                        |_, (slot, req)| compute(slot, req),
-                    )
-                    .collect()
+                if dense {
+                    // CharacterEntry is private to this request. All collision
+                    // queries read the separate, immutable MoveCtx, including
+                    // when the Full controller can see other capsules.
+                    let start = requests[0].character.0 as usize;
+                    computed
+                        .par_iter_mut()
+                        .zip(requests.par_iter())
+                        .zip(self.characters[start..start + n].par_iter_mut())
+                        .map_init(
+                            || gwe_profiler::tracy_zone!(rayon, "worker/phys/compute_dense"),
+                            |_, ((slot, req), entry)| {
+                                let outcome = compute(slot, req, entry.as_ref());
+                                if let (Some(entry), Some(row)) = (entry, slot) {
+                                    entry.apply(row);
+                                }
+                                outcome
+                            },
+                        )
+                        .collect()
+                } else {
+                    computed
+                        .par_iter_mut()
+                        .zip(requests.par_iter())
+                        .map_init(
+                            || gwe_profiler::tracy_zone!(rayon, "worker/phys/compute"),
+                            |_, (slot, req)| {
+                                let entry = self.characters.get(req.character.0 as usize);
+                                compute(slot, req, entry.and_then(Option::as_ref))
+                            },
+                        )
+                        .collect()
+                }
             }
             #[cfg(not(feature = "parallel"))]
             {
                 computed
                     .iter_mut()
                     .zip(requests.iter())
-                    .map(|(slot, req)| compute(slot, req))
+                    .map(|(slot, req)| {
+                        let entry = self.characters.get(req.character.0 as usize);
+                        compute(slot, req, entry.and_then(Option::as_ref))
+                    })
                     .collect()
             }
         };
@@ -2732,7 +2772,10 @@ impl PhysicsWorld for RapierPhysicsWorld {
         // 2) Step 0 guaranteed one writer per valid character.
         #[cfg(feature = "parallel")]
         if parallel_apply {
-            self.apply_moves_parallel(requests);
+            if !dense {
+                self.apply_scattered_entries(n);
+            }
+            self.apply_batch_targets(requests);
             return Ok(outcomes);
         }
         let _apply = gwe_profiler::zone!("phys/batch/apply_serial");
