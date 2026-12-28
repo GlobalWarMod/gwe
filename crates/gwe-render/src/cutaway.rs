@@ -7,7 +7,8 @@
 //!   [`crate::Renderer::set_cutaway_points`].
 //! * [`CutawayUniform`] — fixed 544-byte uniform (`shaders/gwe/cutaway.wgsl`,
 //!   group 1 binding 8): `params = { count, default_radius, mode, alpha }`,
-//!   `height = { max_height, 0, 0, 0 }`, `points[32] = { center.xyz, radius }`.
+//!   `height = { max_height, wall_mask_low16, wall_mask_high16, 0 }`,
+//!   `points[32] = { center.xyz, radius }`.
 //! * [`cutout_fade`] / [`cutout_should_discard`] — CPU reference of the WGSL
 //!   cutout: `1 - smoothstep(0.65 r, r, d)` per sphere; `Hide` discards where
 //!   `fade > 0`, `Dither` when the 4x4 Bayer threshold is `< fade * alpha`.
@@ -763,6 +764,29 @@ mod tests {
         assert!(cutout_fade(Vec3::Y, &points[..1], &settings) > 0.9);
         assert!(!crate::shaders::SHADOW_WGSL.contains("cutaway"));
         assert!(!crate::shaders::shadow_alpha_wgsl().contains("cutaway"));
+    }
+
+    #[test]
+    fn gpu_cutaway_handles_partial_groups_and_high_wall_bits() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return; };
+        let mut r = test_renderer(&device, true);
+        let (_, _, _, cut) = cutaway_test_world();
+        r.set_cutaway_settings(CutawaySettings { max_points: 32, ..settings_hide(1.5) });
+        let far = CutPoint::new(Vec3::splat(500.0), 1.5);
+        // A 1 m horizontal offset lies inside the sphere but outside the
+        // 0.75 m half-width of the wall cut. Only the last slot is nearby.
+        let near = CutPoint::new(cut.center + Vec3::Z, 1.5);
+        for last in [3, 4, 15, 16, 29, 30, 31] {
+            let mut points = [far; 32];
+            for wall in [false, true] {
+                points[last] = near.with_wall(wall);
+                r.set_cutaway_points(&points[..=last]);
+                let center = pixel(&render_bytes(&mut r, &device, 2), CX, CY);
+                assert!(if wall { is_red(center) } else { is_green(center) },
+                    "last={last} wall={wall} center={center:?}");
+            }
+        }
     }
 
     #[test]

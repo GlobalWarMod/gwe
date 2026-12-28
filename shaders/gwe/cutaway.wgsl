@@ -38,6 +38,11 @@ fn cutaway_bayer4x4(x: u32, y: u32) -> f32 {
     return (m[(y & 3u) * 4u + (x & 3u)] + 0.5) / 16.0;
 }
 
+fn cutaway_in_sphere(pos: vec3<f32>, point: vec4<f32>) -> bool {
+    let delta = pos - point.xyz;
+    return dot(delta, delta) < point.w * point.w;
+}
+
 // Cut strength at `world_pos`: maximum over the active cut spheres of
 // `1 - smoothstep(0.65 r, r, d)` (0 outside every sphere, 1 inside 0.65 r).
 fn cutaway_fade(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
@@ -46,24 +51,31 @@ fn cutaway_fade(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
         return 0.0;
     }
     let n = min(count, CUTAWAY_MAX_POINTS);
+    let walls = u32(cutaway.height.y) | (u32(cutaway.height.z) << 16u);
+    let floor_or_ceiling = normal.y * normal.y >= 0.36 * dot(normal, normal);
     var fade: f32 = 0.0;
-    for (var i: i32 = 0; i < n; i = i + 1) {
-        let p = cutaway.points[i];
-        let r = max(p.w, 1e-4);
-        var delta = world_pos - p.xyz;
-        let mask = u32(cutaway.height[1 + i / 16]);
-        if ((mask & (1u << (u32(i) % 16u))) != 0u) {
-            // Reject floor and ceiling fragments inside a wall cut.
-            if (normal.y * normal.y >= 0.36 * dot(normal, normal)) {
-                continue;
+    // Every wall ellipsoid fits in its sphere. Test four bounds at once
+    // before applying shape and falloff. The 32 slots have zero-radius padding.
+    for (var base: i32 = 0; base < n; base += 4) {
+        let hits = vec4<bool>(
+            cutaway_in_sphere(world_pos, cutaway.points[base]),
+            cutaway_in_sphere(world_pos, cutaway.points[base + 1]),
+            cutaway_in_sphere(world_pos, cutaway.points[base + 2]),
+            cutaway_in_sphere(world_pos, cutaway.points[base + 3]));
+        if (!any(hits)) { continue; }
+        for (var i = base; i < min(base + 4, n); i += 1) {
+            if (!hits[i - base]) { continue; }
+            let p = cutaway.points[i];
+            let r = max(p.w, 1e-4);
+            var delta = world_pos - p.xyz;
+            if ((walls & (1u << u32(i))) != 0u) {
+                if (floor_or_ceiling) { continue; }
+                delta = delta * vec3<f32>(2.0, 1.0, 2.0);
             }
-            delta = delta * vec3<f32>(2.0, 1.0, 2.0);
-        }
-        let d2 = dot(delta, delta);
-        if (d2 >= r * r) { continue; }
-        let d = sqrt(d2);
-        if (d < r) {
-            fade = max(fade, 1.0 - smoothstep(r * CUTAWAY_FALLOFF_INNER, r, d));
+            let d = length(delta);
+            if (d < r) {
+                fade = max(fade, 1.0 - smoothstep(r * CUTAWAY_FALLOFF_INNER, r, d));
+            }
         }
     }
     return clamp(fade, 0.0, 1.0);
