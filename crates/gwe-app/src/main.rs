@@ -226,6 +226,7 @@ struct Config {
     deferred: bool,
     contact_shadows: bool,
     contact_ao: bool,
+    local_bounce: bool,
     /// Detail objects (X-Ray `level.details`: grass / clutter; `--details
     /// on|off` / `--no-details`): on by default when the level ships the file.
     details: bool,
@@ -469,6 +470,7 @@ impl Default for Config {
             deferred: false,
             contact_shadows: false,
             contact_ao: false,
+            local_bounce: false,
             details: true,
             detail_radius: details::DEFAULT_RADIUS,
             detail_density: gwe_assets_xray::details::DEFAULT_DETAIL_DENSITY,
@@ -634,6 +636,7 @@ fn print_help() {
     println!("  --deferred           deferred-lite: GBuffer (G0/G1/G2 + depth) -> full-screen lighting -> sky -> transparent forward");
     println!("  --contact-ao / --no-contact-ao   short-range AO (primary deferred view, default off)");
     println!("  --contact-shadows / --no-contact-shadows   sun contact shadows (primary deferred view, default off)");
+    println!("  --local-bounce / --no-local-bounce   indirect light on nearby characters (primary deferred view, default off)");
     println!("  --no-deferred        forward scene pass (default)");
     println!("  --details on|off     detail objects (level.details grass / clutter): on = draw when the level has the file (default), off = disabled");
     println!("  --no-details         same as `--details off`");
@@ -1343,6 +1346,8 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--hdr" => cfg.hdr = true,
             "--no-hdr" => cfg.hdr = false,
+            "--local-bounce" => cfg.local_bounce = true,
+            "--no-local-bounce" => cfg.local_bounce = false,
             "--contact-ao" => cfg.contact_ao = true,
             "--no-contact-ao" => cfg.contact_ao = false,
             "--contact-shadows" => cfg.contact_shadows = true,
@@ -2435,6 +2440,7 @@ fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
     apply_sky_options(renderer, cfg);
     // Deferred-lite (`--deferred`): allocates the per-view G-buffers and the
     // GBuffer / lighting pipelines once; the default stays the forward pass.
+    renderer.set_local_bounce(cfg.local_bounce);
     renderer.set_contact_ao(cfg.contact_ao);
     renderer.set_contact_shadows(cfg.contact_shadows);
     if cfg.deferred {
@@ -6710,7 +6716,8 @@ fn run_windowed(
                             owner_input.rendered = rendered.unwrap_or_default();
                             owner_input.cuts =
                                 cutaway_app::options_from_cvars(&cvars_app::lock(&cvars_for_handler))
-                                    .with_sim_models(true, st.sim_view.is_some());
+                                    .with_sim_models(true, st.sim_view.is_some())
+                                    .with_view(&st.renderer);
                             owner_input.cut_revision = st.cutaway.request_revision(owner_input.cuts);
                             let cuts = st.owner.as_ref().and_then(|owner| owner.frame.cuts.as_ref());
                             st.cutaway.present(cuts, owner_input.cuts, now_ms, &mut st.renderer);
@@ -9902,6 +9909,9 @@ mod tests {
     fn deferred_flags_parse_and_default_is_forward() {
         let cfg = parse(&[]).expect("defaults");
         assert!(!cfg.deferred, "forward must stay the default pipeline");
+        assert!(!parse(&[]).unwrap().local_bounce);
+        assert!(parse(&["--local-bounce"]).unwrap().local_bounce);
+        assert!(!parse(&["--local-bounce", "--no-local-bounce"]).unwrap().local_bounce);
         assert!(!parse(&[]).unwrap().contact_ao);
         assert!(parse(&["--contact-ao"]).unwrap().contact_ao);
         assert!(!parse(&["--contact-ao", "--no-contact-ao"]).unwrap().contact_ao);
