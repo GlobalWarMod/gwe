@@ -615,7 +615,7 @@ mod tests {
         ] {
             for needle in [
                 "@group(1) @binding(8) var<uniform> cutaway: CutawayUniform;",
-                "if (cutaway_discard(in.world_pos, in.clip.xy)) {",
+                "if (obj.cam_pos.w > 0.5 && cutaway_discard(in.world_pos, in.clip.xy)) {",
                 "discard;",
             ] {
                 assert!(src.contains(needle), "{name}: missing {needle}");
@@ -742,6 +742,12 @@ mod tests {
         for deferred in [false, true] {
             let mut r = test_renderer(&device, deferred);
             let (_, _, _, cut) = cutaway_test_world();
+            // All three cameras see the same obstruction. Only Primary
+            // should see through it, including on the rear view's next tick.
+            let camera = r.views()[0].camera.clone();
+            for view in &mut r.views_mut()[1..] {
+                view.camera = camera.clone();
+            }
             let baseline = render_bytes(&mut r, &device, 2);
             let centre = pixel(&baseline, CX, CY);
             assert!(is_red(centre), "deferred={deferred}: baseline centre must be the red roof, got {centre:?}");
@@ -751,6 +757,11 @@ mod tests {
             r.set_cutaway_settings(CutawaySettings { enabled: true, mode: CutawayMode::Hide, radius: 1.5, ..Default::default() });
             r.set_cutaway_points(&[cut]);
             let hidden = render_bytes(&mut r, &device, 2);
+            for (x, y) in [(W - 168, 168), (156, H - 100)] {
+                assert!(is_red(pixel(&baseline, x, y)), "missing roof at inset {x},{y}");
+                assert_eq!(pixel(&hidden, x, y), pixel(&baseline, x, y),
+                    "deferred={deferred}: Primary cut leaked into inset {x},{y}");
+            }
             let centre = pixel(&hidden, CX, CY);
             assert!(is_green(centre), "deferred={deferred}: hide must reveal the marker, got {centre:?}");
             assert_eq!(

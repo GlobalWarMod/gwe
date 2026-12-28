@@ -9470,6 +9470,10 @@ impl Renderer {
                 for k in 0..3 {
                     data[128 + k * 4..128 + k * 4 + 4].copy_from_slice(&cam[k].to_le_bytes());
                 }
+                // World-only cam_pos.w gates the shared Primary cut points.
+                if self.views[view_index].id == ViewId::PRIMARY {
+                    data[140..144].copy_from_slice(&1.0f32.to_le_bytes());
+                }
                 self.device.write_buffer(uniform, 0, &data);
             }
         }
