@@ -4861,25 +4861,34 @@ impl Renderer {
             mesh.vertices.len() as u64 * 4,
             BufferUsage::VERTEX | BufferUsage::COPY_DST,
         ))?;
-        // Never materialise a second full vertex/index buffer.
+        // The level already owns contiguous f32/u32 arrays. Borrow their
+        // bytes through the synchronous RHI write instead of copying the
+        // entire payload into a second CPU buffer one chunk at a time.
+        #[cfg(target_endian = "big")]
         let mut staging = Vec::with_capacity(chunk.min(mesh.vertices.len().max(index_count)) * 4);
-        for (i, values) in mesh.vertices.chunks(chunk).enumerate() {
-            charge(&*self.device, values.len() * 4)?;
-            staging.clear();
-            staging.extend(values.iter().flat_map(|v| v.to_le_bytes()));
-            self.device.write_buffer(&vb, (i * chunk * 4) as u64, &staging);
-        }
+        let mut upload = |dst: &Buffer, words: &[u32]| -> Result<(), RhiError> {
+            for (i, values) in words.chunks(chunk).enumerate() {
+                charge(&*self.device, values.len() * 4)?;
+                #[cfg(target_endian = "little")]
+                let data = bytemuck::cast_slice(values);
+                #[cfg(target_endian = "big")]
+                let data = {
+                    staging.clear();
+                    staging.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+                    staging.as_slice()
+                };
+                self.device.write_buffer(dst, (i * chunk * 4) as u64, data);
+            }
+            Ok(())
+        };
+        upload(&vb, bytemuck::cast_slice(&mesh.vertices))?;
         let ib = self.device.create_buffer(&BufferDesc::new(
             "world-ib",
             index_count as u64 * 4,
             BufferUsage::INDEX | BufferUsage::COPY_DST,
         ))?;
-        for (i, values) in mesh.indices.chunks(chunk).enumerate() {
-            charge(&*self.device, values.len() * 4)?;
-            staging.clear();
-            staging.extend(values.iter().flat_map(|v| v.to_le_bytes()));
-            self.device.write_buffer(&ib, (i * chunk * 4) as u64, &staging);
-        }
+        upload(&ib, &mesh.indices)?;
+        #[cfg(target_endian = "big")]
         drop(staging);
 
         // --- material textures ---------------------------------------------
@@ -12391,8 +12400,25 @@ pub(crate) mod tests {
             return;
         };
         let (mesh, textures, batches) = test_world();
-        r.set_world_batches(&mesh, &textures, &batches)
-            .expect("upload world");
+        // Exercise the real world draw across an unaligned allowance,
+        // including the last partial vertex chunk and both material maps.
+        let mut charges = Vec::new();
+        r.upload_world_paced(&mesh, &textures, &batches, None, 63, |_, n| {
+            charges.push(n);
+            Ok(())
+        }).expect("upload world");
+        assert_eq!(charges, [60, 60, 60, 60, 60, 20, 48, 16, 16]);
+        // A refusal after the vertices must leave that world active.
+        let mut sent = 0;
+        let failed = r.upload_world_paced(&mesh, &textures, &batches, None, 64, |_, n| {
+            if sent == 320 {
+                return Err(RhiError::Backend("stop at indices".into()));
+            }
+            sent += n;
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert_eq!(sent, 320);
         // Frame 0 and 1: warm up (RearView is due on even frames).
         r.frame(None).expect("frame 0");
         r.frame(None).expect("frame 1");
