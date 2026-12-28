@@ -193,12 +193,17 @@ struct HudLayerSlot {
 /// draw call, no uniform write, frame unchanged.
 pub(crate) struct HudSkinnedGpu {
     slots: [Option<HudLayerSlot>; HUD_LAYER_COUNT],
+    weapon_optic: Option<Box<(HudLayerSlot, Mat4)>>,
 }
 
 impl HudSkinnedGpu {
+    fn scene_slots(&self) -> impl Iterator<Item = &HudLayerSlot> {
+        self.slots.iter().flatten().chain(self.weapon_optic.iter().map(|optic| &optic.0))
+    }
+
     pub(crate) fn resident(&self) -> crate::renderer::ResidentGeometry {
         let mut item = crate::renderer::ResidentGeometry::default();
-        for slot in self.slots.iter().flatten() {
+        for slot in self.scene_slots() {
             item.vertices += slot.vertex_count as u64;
             item.indices += slot.index_count as u64;
             item.texture_bytes += slot.texture_bytes;
@@ -208,12 +213,13 @@ impl HudSkinnedGpu {
     }
 
     pub(crate) fn owns_indices(&self, buffer: &Buffer) -> bool {
-        self.slots.iter().flatten().any(|slot| std::ptr::eq(&slot.ib, buffer))
+        self.scene_slots().any(|slot| std::ptr::eq(&slot.ib, buffer))
     }
 
     pub(crate) fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| None),
+            weapon_optic: None,
         }
     }
 
@@ -231,6 +237,40 @@ impl HudSkinnedGpu {
         texture: &WorldTexture,
         ctx: &HudUploadContext<'_>,
     ) -> Result<HudSkinnedStats, RhiError> {
+        let (slot, stats) = Self::upload(layer, mesh, texture, ctx)?;
+        self.clear(layer);
+        self.slots[layer.index()] = Some(slot);
+        Ok(stats)
+    }
+
+    pub(crate) fn set_weapon_optic(
+        &mut self,
+        mesh: &SkinnedMesh,
+        texture: &WorldTexture,
+        local: Mat4,
+        ctx: &HudUploadContext<'_>,
+    ) -> Result<(), RhiError> {
+        if self.slots[HudLayer::Weapon.index()].is_none() || !local.is_finite() {
+            return Err(RhiError::Backend("HUD optic requires a weapon and finite transform".into()));
+        }
+        let (mut slot, _) = Self::upload(HudLayer::Weapon, mesh, texture, ctx)?;
+        // Rigid attachment. Only its instance uniform changes after upload.
+        for _ in 0..slot.bones {
+            for c in Mat4::IDENTITY.to_cols_array() {
+                slot.palette_scratch.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        ctx.device.write_buffer(&slot.palette, 0, &slot.palette_scratch);
+        self.weapon_optic = Some(Box::new((slot, local)));
+        Ok(())
+    }
+
+    fn upload(
+        layer: HudLayer,
+        mesh: &SkinnedMesh,
+        texture: &WorldTexture,
+        ctx: &HudUploadContext<'_>,
+    ) -> Result<(HudLayerSlot, HudSkinnedStats), RhiError> {
         mesh.validate().map_err(RhiError::Backend)?;
         if !texture.is_valid() {
             return Err(RhiError::Backend(format!(
@@ -381,7 +421,7 @@ impl HudSkinnedGpu {
             stats.texture_width,
             stats.texture_height
         );
-        self.slots[layer.index()] = Some(HudLayerSlot {
+        let slot = HudLayerSlot {
             vb,
             ib,
             vertex_count,
@@ -400,8 +440,8 @@ impl HudSkinnedGpu {
             hands_palette: Vec::new(),
             has_instance: false,
             cast_shadow: false,
-        });
-        Ok(stats)
+        };
+        Ok((slot, stats))
     }
 
     /// Uploads the single instance of `layer` (transform, tint and bone
@@ -454,14 +494,16 @@ impl HudSkinnedGpu {
             }
         }
 
-        let mut uniform = [0u8; HUD_INSTANCE_UNIFORM_BYTES as usize];
-        for c in 0..16 {
-            uniform[c * 4..c * 4 + 4].copy_from_slice(&model[c].to_le_bytes());
+        if layer == HudLayer::Weapon {
+            if let Some((optic, local)) = self.weapon_optic.as_deref_mut() {
+                let pose = instance.model * *local;
+                if !pose.is_finite() {
+                    return Err(RhiError::Backend("non-finite HUD optic pose".into()));
+                }
+                Self::write_pose(device, optic, pose.to_cols_array(), instance.tint);
+            }
         }
-        for c in 0..4 {
-            uniform[64 + c * 4..64 + c * 4 + 4].copy_from_slice(&instance.tint[c].to_le_bytes());
-        }
-        device.write_buffer(&slot.instance_uniform, 0, &uniform);
+        Self::write_pose(device, slot, model, instance.tint);
 
         if !same_palette {
             slot.palette_scratch.clear();
@@ -477,8 +519,19 @@ impl HudSkinnedGpu {
                 slot.hands_palette.extend_from_slice(instance.skin);
             }
         }
-        slot.has_instance = true;
         Ok(())
+    }
+
+    fn write_pose(device: &dyn Device, slot: &mut HudLayerSlot, model: [f32; 16], tint: [f32; 4]) {
+        let mut uniform = [0u8; HUD_INSTANCE_UNIFORM_BYTES as usize];
+        for c in 0..16 {
+            uniform[c * 4..c * 4 + 4].copy_from_slice(&model[c].to_le_bytes());
+        }
+        for c in 0..4 {
+            uniform[64 + c * 4..64 + c * 4 + 4].copy_from_slice(&tint[c].to_le_bytes());
+        }
+        device.write_buffer(&slot.instance_uniform, 0, &uniform);
+        slot.has_instance = true;
     }
 
     /// Stops drawing `layer` while keeping its mesh uploaded (the next
@@ -487,11 +540,19 @@ impl HudSkinnedGpu {
         if let Some(slot) = self.slots[layer.index()].as_mut() {
             slot.has_instance = false;
         }
+        if layer == HudLayer::Weapon {
+            if let Some((optic, _)) = self.weapon_optic.as_deref_mut() {
+                optic.has_instance = false;
+            }
+        }
     }
 
     /// Drops the mesh, texture, buffers and bind groups of `layer`.
     pub(crate) fn clear(&mut self, layer: HudLayer) {
         self.slots[layer.index()] = None;
+        if layer == HudLayer::Weapon {
+            self.weapon_optic = None;
+        }
     }
 
     /// Summary of `layer` (`None` when the slot is empty).
@@ -535,9 +596,7 @@ impl HudSkinnedGpu {
     /// Draw calls the HUD layers add to the Primary scene pass: one per slot
     /// with an uploaded instance.
     pub(crate) fn scene_draw_calls(&self) -> u32 {
-        self.slots
-            .iter()
-            .flatten()
+        self.scene_slots()
             .filter(|s| s.has_instance)
             .count() as u32
     }
@@ -566,9 +625,7 @@ impl HudSkinnedGpu {
     /// Tracked GPU bytes of the uploaded HUD geometry (vertex + index +
     /// palette buffers), for `Renderer::tracked_memory_mb`.
     pub(crate) fn geometry_bytes(&self) -> u64 {
-        self.slots
-            .iter()
-            .flatten()
+        self.scene_slots()
             .map(|s| {
                 s.vertex_count as u64 * SKIN_VERTEX_STRIDE as u64
                     + s.index_count as u64 * std::mem::size_of::<u32>() as u64
@@ -589,7 +646,7 @@ impl HudSkinnedGpu {
     ) {
         let vp = view_proj.to_cols_array();
         let id = Mat4::IDENTITY.to_cols_array();
-        for slot in self.slots.iter().flatten() {
+        for slot in self.scene_slots() {
             if !slot.has_instance {
                 continue;
             }
@@ -623,7 +680,7 @@ impl HudSkinnedGpu {
             return;
         }
         pe.set_pipeline(pipeline);
-        for slot in self.slots.iter().flatten() {
+        for slot in self.scene_slots() {
             if !slot.has_instance {
                 continue;
             }

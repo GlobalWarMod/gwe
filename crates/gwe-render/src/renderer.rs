@@ -5778,6 +5778,25 @@ impl Renderer {
         Ok(stats)
     }
 
+    /// Attaches a rigid sight to the current HUD weapon. The next weapon
+    /// instance supplies its pose and tint. Replacing the weapon drops it.
+    pub fn set_hud_weapon_optic(
+        &mut self,
+        mesh: &SkinnedMesh,
+        texture: &WorldTexture,
+        local: glam::Mat4,
+    ) -> Result<(), RhiError> {
+        let ctx = HudUploadContext {
+            device: &*self.device,
+            scene_layout: &self.scene_layout,
+            skin_layout: &self.skin_layout,
+            skin_alpha_layout: &self.skin_alpha_layout,
+            sampler: &self.world_sampler,
+            env_buffer: &self.env_buffer,
+        };
+        self.hud_skinned.set_weapon_optic(mesh, texture, local, &ctx)
+    }
+
     /// Uploads the single instance (world transform, albedo tint and bone
     /// palette) of a HUD layer uploaded by
     /// [`Renderer::set_hud_skinned_mesh`]. Call once per frame before
@@ -16880,6 +16899,43 @@ pub(crate) mod tests {
         r.clear_hud_skinned(HudLayer::Weapon);
         assert_eq!(even_frame_draws(&mut r), base_draws);
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base_scene);
+    }
+
+    #[test]
+    fn hud_weapon_optic_follows_weapon_visibility_and_lifetime() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let mesh = hud_test_quad(0.35, 0.3);
+        let tex = WorldTexture::rgba8(2, 2, vec![230, 230, 230, 255].repeat(4));
+        let local = Mat4::from_translation(Vec3::Z);
+        let weapon = HudLayer::Weapon;
+        let pose = SkinnedInstance {
+            model: Mat4::from_translation(Vec3::new(5.5, 2.0, -0.5)),
+            tint: [1.0; 4],
+            skin: &[Mat4::IDENTITY],
+        };
+        assert!(r.set_hud_weapon_optic(&mesh, &tex, local).is_err());
+        r.set_hud_skinned_mesh(weapon, &mesh, &tex).unwrap();
+        r.set_hud_skinned_instance(weapon, &pose).unwrap();
+        let single = render_scene_bytes(&mut r, &device, 2);
+        let bytes = r.hud_skinned.geometry_bytes();
+        r.set_hud_weapon_optic(&mesh, &tex, local).unwrap();
+        r.set_hud_skinned_instance(weapon, &pose).unwrap();
+        assert_eq!(r.hud_skinned.geometry_bytes(), 2 * bytes);
+        assert_eq!(r.hud_skinned.scene_draw_calls(), 2);
+        let both = render_scene_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&single, &both) > 100);
+        r.clear_hud_skinned_instance(weapon);
+        assert_eq!(r.hud_skinned.scene_draw_calls(), 0);
+        r.set_hud_skinned_instance(weapon, &pose).unwrap();
+        assert_eq!(r.hud_skinned.scene_draw_calls(), 2);
+        r.set_hud_skinned_mesh(weapon, &mesh, &tex).unwrap();
+        assert_eq!(r.hud_skinned.geometry_bytes(), bytes);
+        r.set_hud_weapon_optic(&mesh, &tex, local).unwrap();
+        r.clear_hud_skinned(weapon);
+        assert_eq!(r.hud_skinned.geometry_bytes(), 0);
     }
 
     #[test]
