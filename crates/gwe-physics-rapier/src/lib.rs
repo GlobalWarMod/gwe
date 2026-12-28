@@ -1744,7 +1744,12 @@ impl RapierPhysicsWorld {
         if self.terrain.is_some() {
             self.crowd.record_edit(id, ch, self.steps);
         }
-        self.bodies[ch.body].set_position(Pose::from_translation(ch.position), true);
+        // Character bodies never rotate. Rapier updates both the current
+        // and queued translation, including an override of a pending move.
+        let body = &mut self.bodies[ch.body];
+        debug_assert_eq!(*body.rotation(), Rotation::IDENTITY);
+        debug_assert_eq!(body.next_position().rotation, Rotation::IDENTITY);
+        body.set_translation(ch.position, true);
     }
 
     fn flush_crowd_targets(&mut self) {

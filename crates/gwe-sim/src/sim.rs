@@ -269,19 +269,53 @@ fn apply_contact_results(
         out.velocity = out.translation / dt;
     };
     if !corrected.is_empty() {
-        // Slot order is request order even when failed requests left
-        // holes in outcomes. Translate each changed character just once.
-        let _z = gwe_profiler::tracy_zone!("sim/contacts/translate");
+        // Only a dense batch has a 1:1 mapping between mask bits and outcomes.
+        // Holes and small correction lists stay on the ordered single pass.
         debug_assert_eq!(corrected.len(), agents.len().div_ceil(64));
-        for (word, &bits) in corrected.iter().enumerate() {
-            let mut pending = bits;
-            while pending != 0 {
-                let slot = word * 64 + pending.trailing_zeros() as usize;
-                pending &= pending - 1;
-                let ca = &agents[slot];
-                let pos = positions[slot];
-                rewrite(&mut outcomes[ca.agent], ca, pos);
-                translate(ca.character, pos);
+        let slots = |word: usize, mut bits: u64| {
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let index = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(index)
+            })
+        };
+        let changed = || corrected.iter().enumerate().flat_map(|(i, &mask)| slots(i, mask));
+        if parallel
+            && agents.len() == n
+            && corrected.iter().map(|m| m.count_ones()).sum::<u32>() >= 1024
+        {
+            const WORDS: usize = CROWD_CHUNK / 64;
+            const _: () = assert!(CROWD_CHUNK % 64 == 0);
+            rayon::in_place_scope(|scope| {
+                scope.spawn(|_| {
+                    outcomes
+                        .par_chunks_mut(CROWD_CHUNK)
+                        .zip(corrected.par_chunks(WORDS))
+                        .enumerate()
+                        .for_each(|(chunk, (rows, masks))| {
+                            let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/apply");
+                            for (i, &mask) in masks.iter().enumerate() {
+                                for offset in slots(i, mask) {
+                                    let k = chunk * CROWD_CHUNK + offset;
+                                    rewrite(&mut rows[offset], &agents[k], positions[k]);
+                                }
+                            }
+                        });
+                });
+                let _z = gwe_profiler::tracy_zone!("sim/contacts/translate");
+                for k in changed() {
+                    translate(agents[k].character, positions[k]);
+                }
+            });
+        } else {
+            let _z = gwe_profiler::tracy_zone!("sim/contacts/translate");
+            for k in changed() {
+                let ca = &agents[k];
+                rewrite(&mut outcomes[ca.agent], ca, positions[k]);
+                translate(ca.character, positions[k]);
             }
         }
     } else if parallel {
@@ -10487,6 +10521,49 @@ return mod
         assert_eq!(w.plan_eligible, 6);
         assert!(w.planned_ever >= w.plan_eligible);
         assert_eq!(sim.counters.move_errors, 0);
+    }
+
+    #[test]
+    fn dense_mask_matches_ordered_rewrite_across_chunk_edges() {
+        let n = 5 * CROWD_CHUNK + 9;
+        let mut outcomes = Vec::new();
+        let mut agents = Vec::new();
+        let mut positions = Vec::new();
+        let mut mask = vec![0u64; n.div_ceil(64)];
+        for i in 0..n {
+            let id = CharacterId((n - i) as u32);
+            let mut out = CharacterMoveOutcome::failed(
+                id,
+                Vec3::ZERO,
+                gwe_physics::PhysicsError::InvalidCharacter(id),
+            );
+            out.error = None;
+            outcomes.push(out);
+            agents.push(agent_contacts::ContactAgent {
+                agent: i,
+                id: i as u32,
+                generation: 1,
+                character: id,
+                old: -Vec3::Y,
+                proposed: Vec3::ZERO,
+            });
+            let corrected = i / CROWD_CHUNK != 2 && i % 4 != 2;
+            if corrected {
+                mask[i / 64] |= 1 << (i % 64);
+            }
+            positions.push(if corrected { Vec3::X * (i + 1) as f32 } else { Vec3::ZERO });
+        }
+        let mut expected = outcomes.clone();
+        let mut writes = Vec::new();
+        apply_contact_results(&agents, &positions, &mut expected, 0.25, false, &[], |id, p| {
+            writes.push((id, p));
+        });
+        let mut actual = Vec::new();
+        apply_contact_results(&agents, &positions, &mut outcomes, 0.25, true, &mask, |id, p| {
+            actual.push((id, p));
+        });
+        assert_eq!(outcomes, expected);
+        assert_eq!(actual, writes);
     }
 
     #[test]
