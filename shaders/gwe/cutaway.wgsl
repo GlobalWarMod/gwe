@@ -15,6 +15,7 @@
 //   params.w = dither alpha (0..1, share of discarded pixels inside a cut)
 //   height.x = maximum ray height in metres (app scheduler; reserved here)
 //   height.yz = wall flags for points 0..15 and 16..31 (integer values)
+//   height.w = squared maximum hit-to-plane separation in metres
 //   points[i].xyz = world-space cut sphere centre
 //   points[i].w   = cut sphere radius in metres
 const CUTAWAY_MAX_POINTS: i32 = 32;
@@ -52,7 +53,9 @@ fn cutaway_fade(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
     }
     let n = min(count, CUTAWAY_MAX_POINTS);
     let walls = u32(cutaway.height.y) | (u32(cutaway.height.z) << 16u);
-    let floor_or_ceiling = normal.y * normal.y >= 0.36 * dot(normal, normal);
+    let normal_sq = dot(normal, normal);
+    let floor_or_ceiling = normal.y * normal.y >= 0.36 * normal_sq;
+    let plane_limit_sq = cutaway.height.w * normal_sq;
     var fade: f32 = 0.0;
     // Every wall ellipsoid fits in its sphere. Test four bounds at once
     // before applying shape and falloff. The 32 slots have zero-radius padding.
@@ -68,6 +71,11 @@ fn cutaway_fade(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
             let p = cutaway.points[i];
             let r = max(p.w, 1e-4);
             var delta = world_pos - p.xyz;
+            // Keep the cut local to the hit layer, even at grazing angles.
+            // Use the interpolated mesh normal before bump mapping. Squaring
+            // avoids normalizing and works for either side of a slab.
+            let offset = dot(delta, normal);
+            if (offset * offset > plane_limit_sq) { continue; }
             if ((walls & (1u << u32(i))) != 0u) {
                 if (floor_or_ceiling) { continue; }
                 delta = delta * vec3<f32>(2.0, 1.0, 2.0);
@@ -85,8 +93,12 @@ fn cutaway_fade(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
 // Bayer screen-door (`threshold < fade * alpha`) in `dither` mode. With zero
 // cut points (`params.x < 0.5`) the uniform branch returns immediately, so a
 // frame without cuts is bit-identical to the pre-cutaway shader.
-fn cutaway_discard(world_pos: vec3<f32>, frag_xy: vec2<f32>, normal: vec3<f32>) -> bool {
+fn cutaway_discard(world_pos: vec3<f32>, frag_xy: vec2<f32>, normal: vec3<f32>, blend_code: f32) -> bool {
     if (cutaway.params.x < 0.5) {
+        return false;
+    }
+    // Alpha-tested foliage, glass and additive batches are not structural.
+    if (blend_code > 0.5) {
         return false;
     }
     let fade = cutaway_fade(world_pos, normal);

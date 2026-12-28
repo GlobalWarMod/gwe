@@ -56,7 +56,7 @@ fn vs_main(in: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> GbOut {
-    if (obj.cam_pos.w > 0.5 && cutaway_discard(in.world_pos, in.clip.xy, in.normal)) {
+    if (obj.cam_pos.w > 0.5 && cutaway_discard(in.world_pos, in.clip.xy, in.normal, material.params.z)) {
         discard;
     }
     let lmap_mode = material.params.x;
