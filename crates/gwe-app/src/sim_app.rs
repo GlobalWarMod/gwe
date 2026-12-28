@@ -148,17 +148,29 @@ pub struct SimRuntime {
 impl SimRuntime {
     /// Builds the world sim for `level` (`level.cform` trimesh, `level.ai` nav
     /// graph, `agents` NPCs) with the default 60 Hz fixed step.
+    #[cfg(test)]
     pub fn new(root: &str, level: &str, agents: usize) -> Result<Self, String> {
         Self::new_with_combat(root, level, agents, false)
     }
 
     /// Like [`Self::new`], with real combat (`--combat`) optionally enabled so
     /// the simulation fires and counts shots (`WorldSim::counters.shots`).
+    #[cfg(test)]
     pub fn new_with_combat(
         root: &str,
         level: &str,
         agents: usize,
         combat: bool,
+    ) -> Result<Self, String> {
+        Self::new_with_cform(root, level, agents, combat, None)
+    }
+
+    pub fn new_with_cform(
+        root: &str,
+        level: &str,
+        agents: usize,
+        combat: bool,
+        prepared: Option<(&gwe_assets_xray::CformMesh, usize)>,
     ) -> Result<Self, String> {
         let _z = gwe_profiler::zone!("sim/build");
         let cfg = SimConfig {
@@ -175,7 +187,7 @@ impl SimRuntime {
             nav_budget_us: 0,
             ..SimConfig::default()
         };
-        let sim = WorldSim::new(&cfg).map_err(|e| format!("world sim: {e}"))?;
+        let sim = WorldSim::new_with_cform(&cfg, prepared).map_err(|e| format!("world sim: {e}"))?;
         Ok(Self {
             sim,
             level: level.to_owned(),

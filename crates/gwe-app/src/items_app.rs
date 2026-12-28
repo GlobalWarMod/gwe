@@ -85,27 +85,6 @@ pub struct ItemsApp {
     spawn_warning: Option<String>,
 }
 
-/// Load only immutable definitions off the owner thread. The world, spawn
-/// bindings and gameplay handles stay on the owner. A failed spawn of the
-/// worker falls back to the same synchronous loader during publication.
-pub(crate) fn prepare_during_sim<T>(
-    root: &str,
-    build_sim: impl FnOnce() -> T,
-) -> (T, Option<ItemRegistry>) {
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("gwe-item-registry".into())
-            .spawn_scoped(scope, || ItemRegistry::load(Path::new(root)));
-        let sim = build_sim();
-        let _zone = gwe_profiler::zone!("startup/item_registry_join");
-        let registry = worker.ok().map(|worker| match worker.join() {
-            Ok(registry) => registry,
-            Err(error) => std::panic::resume_unwind(error),
-        });
-        (sim, registry)
-    })
-}
-
 impl ItemsApp {
     fn base(registry: ItemRegistry, registry_ms: f64) -> Self {
         let items = SharedItems::new(registry);
@@ -144,7 +123,7 @@ impl ItemsApp {
     /// (`(spawn_id, visual_id)` pairs from `LevelAssets::static_visuals`).
     #[cfg(test)]
     pub fn load(root: &str, level: Option<&str>, static_visuals: &[(u32, u32)]) -> Self {
-        Self::install(root, level, static_visuals, None)
+        Self::install(root, level, static_visuals, None, None)
     }
 
     pub(crate) fn install(
@@ -152,6 +131,7 @@ impl ItemsApp {
         level: Option<&str>,
         static_visuals: &[(u32, u32)],
         prepared: Option<ItemRegistry>,
+        prepared_spawn: Option<SpawnFile>,
     ) -> Self {
         let _z = gwe_profiler::zone!("items/load");
         let registry = prepared.unwrap_or_else(|| ItemRegistry::load(Path::new(root)));
@@ -164,7 +144,12 @@ impl ItemsApp {
                 .push(*visual);
         }
         if let Some(level) = level {
-            app.load_spawn(root, level);
+            if let Some(spawn) = prepared_spawn {
+                app.level = Some(level.to_owned());
+                app.install_spawn(level, spawn);
+            } else {
+                app.load_spawn(root, level);
+            }
         }
         app
     }
@@ -201,6 +186,10 @@ impl ItemsApp {
                 return;
             }
         };
+        self.install_spawn(level, spawn);
+    }
+
+    fn install_spawn(&mut self, level: &str, spawn: SpawnFile) {
         let checked = gwe_items::items_from_spawn_checked(&spawn.objects, self.items.registry());
         if !checked.issues.is_empty() || !checked.owned.is_empty() {
             log::warn!(
@@ -936,11 +925,12 @@ mod tests {
         assert!(app.spawn_warning().is_none());
         // Synthetic static mapping: first spawn gets visual 7.
         let first = app.world()[0].spawn_id;
-        let owner = std::thread::current().id();
-        let (actual, prepared) = super::prepare_during_sim(ROOT, || std::thread::current().id());
-        assert_eq!(owner, actual);
-        assert_eq!(prepared.as_ref().unwrap().defs(), app.items().registry().defs());
-        let app = ItemsApp::install(ROOT, Some("labx8"), &[(first, 7)], prepared);
+        let prepared = gwe_items::ItemRegistry::load(Path::new(ROOT));
+        assert_eq!(prepared.defs(), app.items().registry().defs());
+        let bytes = std::fs::read(Path::new(ROOT).join("gamedata/levels/labx8/level.spawn")).unwrap();
+        let spawn = gwe_alife::spawn::SpawnFile::parse_level_spawn(&bytes).unwrap();
+        // Replacement root cannot be read. Prepared input must be sufficient.
+        let app = ItemsApp::install("unused", Some("labx8"), &[(first, 7)], Some(prepared), Some(spawn));
         assert_eq!(app.world()[0].visual_index, Some(7));
         assert_eq!(app.visuals_for_spawn(first), &[7]);
     }

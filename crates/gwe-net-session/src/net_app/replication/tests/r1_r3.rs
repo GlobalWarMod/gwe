@@ -454,7 +454,8 @@ fn r1_client_deltas_apply_during_assembly_and_late_build_never_rolls_back() {
     assert_eq!(client.tick(), Tick::new(1));
     assert_eq!(client.len(), 2);
 
-    // The acknowledged baseline leaves the ring (history 1): a 4096-object split full build
+    assert!(host.request_full(peer1()));
+    // Explicit recovery requests a 4096-object split full build that
     // is emitted at tick 5. Only its first part reaches the client.
     let big = r1_objects(4096);
     let build = host.replicate(Tick::new(5), &big);

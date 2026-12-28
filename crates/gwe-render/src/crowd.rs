@@ -449,6 +449,12 @@ impl Geometry {
         prior.resize(ctx.actors.len(), (u64::MAX, 0));
         let forward = (ctx.cam.target - ctx.cam.position).normalize_or_zero();
         let focal = ctx.height as f32 * 0.5 / (ctx.cam.fov_y_deg.to_radians() * 0.5).tan();
+        // DirectX clip space: -w <= x,y <= w, 0 <= z <= w. Use the
+        // positive support vertex for each plane, including boxes crossing
+        // the eye. Shadow tests stay independent of this camera.
+        let vp = ctx.cam.view_proj(ctx.aspect);
+        let [x, y, z, w] = std::array::from_fn(|i| vp.row(i));
+        let planes = [w+x, w-x, w+y, w-y, z, w-z];
         let lights = ctx.shadows.cascades.map(|c| c.view_proj);
         let clip = (ctx.options.cull && n > 0).then(|| CascadeClip::new(&lights));
         let texels = lights.map(|m| m.row(0).truncate().length() * 0.5 * ctx.resolution as f32);
@@ -473,11 +479,7 @@ impl Geometry {
                 .max(model.y_axis.truncate().length())
                 .max(model.z_axis.truncate().length());
             if ctx.first_view {
-                self.frame_bounds[i] = if has_lods || (ctx.options.cull && n > 0) {
-                    self.posed(model, pose)
-                } else {
-                    None
-                };
+                self.frame_bounds[i] = self.posed(model, pose);
             }
             let bounds = self.frame_bounds[i];
             let mut level = 0;
@@ -497,7 +499,17 @@ impl Geometry {
                 }
             }
             self.history[ctx.view][i] = (actor.id, level);
-            self.passes[start].bins[level].push(i as u32);
+            let outside = bounds.is_some_and(|b| {
+                let center = b.center().extend(1.);
+                let half = b.half().extend(0.);
+                let eye = ctx.cam.position;
+                let nearest = eye.max(b.lo).min(b.hi);
+                nearest.distance_squared(eye) > ctx.color_distance * ctx.color_distance
+                    || planes.iter().any(|p| p.dot(center) + p.abs().dot(half) < -0.0001)
+            });
+            if !outside {
+                self.passes[start].bins[level].push(i as u32);
+            }
             let rejected = match (&clip, bounds) {
                 (Some(clip), Some(b)) => clip.rejected(b),
                 _ => 0,
@@ -554,6 +566,8 @@ pub(crate) struct Context<'a> {
     pub view: usize,
     pub first_view: bool,
     pub cam: &'a Camera,
+    pub color_distance: f32,
+    pub aspect: f32,
     pub height: u32,
     pub resolution: u32,
     pub shadows: &'a ShadowCascades,
@@ -678,6 +692,8 @@ mod tests {
             view: 0,
             first_view: true,
             cam: &cam,
+            aspect: 1.,
+            color_distance: f32::INFINITY,
             height: 1080,
             resolution: 16,
             shadows: &lights,
@@ -703,11 +719,18 @@ mod tests {
         geo.prepare(&ctx, &mut ids, &mut stats);
         assert_eq!(geo.draws(1, 0)[0].indices, 0..24576);
         assert_eq!(geo.draws(1, 1)[0].indices, 0..24576);
-        assert_eq!(geo.draws(1, 2)[0].instances, 7..8);
+        // Only actor 0 intersects this narrow camera. Actor 1 still
+        // casts into its own light volume despite its missing colour draw.
+        assert_eq!(&ids[4..], &[0, 0, 1]);
+        assert_eq!(geo.draws(1, 2)[0].instances, 6..7);
         ctx.options.cull = false;
         ids.clear();
         geo.prepare(&ctx, &mut ids, &mut CrowdStats::default());
-        assert_eq!(ids, [0, 1, 0, 1, 0, 1]);
+        assert_eq!(ids, [0, 0, 1, 0, 1]);
+        ctx.color_distance = 0.1;
+        ids.clear();
+        geo.prepare(&ctx, &mut ids, &mut CrowdStats::default());
+        assert_eq!(ids, [0, 1, 0, 1], "colour cutoff never drops a caster");
     }
 
     #[test]
@@ -727,6 +750,8 @@ mod tests {
             view: 0,
             first_view: true,
             cam: &cam,
+            aspect: 1.,
+            color_distance: f32::INFINITY,
             height: 200,
             resolution: 32,
             shadows: &Default::default(),

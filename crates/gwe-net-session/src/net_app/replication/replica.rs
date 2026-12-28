@@ -279,6 +279,10 @@ struct RequestState {
 #[derive(Clone, Debug, Default)]
 pub struct ClientReplication {
     replica: DeltaReplica,
+    // Last sparse write set. To accept a newer sibling, it must overwrite
+    // every affected field and lifecycle record, including deletions.
+    previous_base: Tick,
+    previous_writes: BTreeMap<u32, u16>,
     kinds: BTreeMap<u32, u16>,
     stats: ClientReplicationStats,
     request: RequestState,
@@ -859,6 +863,8 @@ impl ClientReplication {
             }
             match self.replica.apply(delta) {
                 Ok(applied) => {
+                    self.previous_base = delta.tick;
+                    self.previous_writes.clear();
                     self.kinds.clear();
                     for spawn in &delta.spawns {
                         self.kinds.insert(spawn.object_id, spawn.kind);
@@ -893,14 +899,43 @@ impl ClientReplication {
             self.request_resync(&mut outcome, now);
             return outcome;
         }
-        if delta.header.base_tick == self.replica.tick() {
-            if delta.tick <= self.replica.tick() {
-                self.stats.stale_ignored += 1;
-                outcome.ack = Some(self.replica.tick());
-                return outcome;
+        if delta.tick <= self.replica.tick() {
+            self.stats.stale_ignored += 1;
+            outcome.ack = Some(self.replica.tick());
+            return outcome;
+        }
+        let mut writes = BTreeMap::new();
+        for object in &delta.objects {
+            if let Ok(reader) = gwe_net::DeltaReader::new(&object.payload) {
+                writes.insert(object.object_id, reader.mask().bits());
             }
-            match self.replica.apply(delta) {
+        }
+        for id in delta.spawns.iter().map(|spawn| spawn.object_id).chain(delta.despawns.iter().copied()) {
+            writes.insert(id, u16::MAX);
+        }
+        // Sparse deltas contain absolute values. A sibling that covers all
+        // writes since its base gives exactly the same result on this replica
+        // and on the server when either ACK arrives first. Budget omissions
+        // or a field reverting to its base fall back to repeating the ACK.
+        let direct = delta.header.base_tick == self.replica.tick();
+        let covers = !direct && delta.header.base_tick < self.replica.tick()
+            && delta.header.base_tick >= self.previous_base
+            && self.previous_writes.iter().all(|(id, mask)| {
+                writes.get(id).is_some_and(|new| new & mask == *mask)
+            });
+        if direct || covers {
+            let mut rebased;
+            let source = if covers {
+                rebased = delta.clone();
+                rebased.header.base_tick = self.replica.tick();
+                &rebased
+            } else {
+                delta
+            };
+            match self.replica.apply(source) {
                 Ok(applied) => {
+                    self.previous_base = delta.header.base_tick;
+                    self.previous_writes = writes;
                     for spawn in &delta.spawns {
                         self.kinds.insert(spawn.object_id, spawn.kind);
                     }

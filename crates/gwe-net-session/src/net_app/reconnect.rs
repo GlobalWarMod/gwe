@@ -54,6 +54,8 @@ use gwe_net::{Channel, NetMessage, PeerId, ResumeHello, RejectCode, ServerReject
 
 use super::NetSession;
 
+mod cache;
+
 /// Default host reconnect grace window (`[server] reconnect_grace_s`).
 pub const DEFAULT_RECONNECT_GRACE_S: u32 = 45;
 /// Maximum accepted reconnect grace window in seconds.
@@ -143,10 +145,12 @@ pub struct ReconnectState {
     pub(super) grace_entries: Vec<GraceEntry>,
     /// Host: generation assigned to the next [`GraceEntry`] (`0` is never used).
     next_generation: u64,
-    /// Host: token generator (SplitMix64 seeded from time/pid).
-    rng: gwe_net::SplitMix64,
+    /// Only application clients opt into automatic reconnection.
+    cache_key: Option<String>,
+    pub(super) retry_at: Option<Instant>,
+    retries: u8,
     /// Host: reconnect counters.
-    stats: ReconnectStats,
+    pub(super) stats: ReconnectStats,
     // ---- client half ---------------------------------------------------------------
     /// Client: resume capability requested (`enable_session_resume`/`resume_with_token`).
     enabled: bool,
@@ -160,18 +164,15 @@ pub struct ReconnectState {
 
 impl Default for ReconnectState {
     fn default() -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x23c0_1234_5678_9abc);
-        let seed = nanos ^ (u64::from(std::process::id()) << 32) ^ 0x9e37_79b9_7f4a_7c15;
         Self {
             grace: Duration::from_secs(u64::from(DEFAULT_RECONNECT_GRACE_S)),
             pending_resume: HashMap::new(),
             client_tokens: HashMap::new(),
             grace_entries: Vec::new(),
             next_generation: 1,
-            rng: gwe_net::SplitMix64::new(seed),
+            cache_key: None,
+            retry_at: None,
+            retries: 0,
             stats: ReconnectStats::default(),
             enabled: false,
             resume_token: None,
@@ -185,8 +186,12 @@ impl ReconnectState {
     /// Host: generates the next non-zero session token.
     fn next_token(&mut self) -> u64 {
         loop {
-            let token = self.rng.next_u64();
-            if token != 0 {
+            let token = getrandom::u64().unwrap_or(0);
+            if token == 0 {
+                // Refuse to issue a predictable credential on RNG failure.
+                return 0;
+            }
+            if self.find_grace(token).is_none() && !self.client_tokens.values().any(|t| *t == token) {
                 return token;
             }
         }
@@ -366,6 +371,71 @@ impl NetSession {
             held.push(entry.peer);
         }
         Ok(held)
+    }
+
+    pub(super) fn enable_auto_return(&mut self) {
+        let identity = self.map.as_ref().map(super::SessionMap::network_identity);
+        let key = cache::key(&self.connect_addr, &self.name, identity.as_ref().unwrap_or(&self.identity));
+        self.reconnect.resume_token = cache::read(&key);
+        self.reconnect.cache_key = Some(key);
+    }
+
+    pub(super) fn persist_return(&self) {
+        if let (Some(key), Some(token)) = (&self.reconnect.cache_key, self.session_token()) {
+            if !cache::write(key, token) {
+                log::warn!("net: resume token available in memory only");
+            }
+        }
+    }
+
+    pub(super) fn schedule_return(&mut self, now: Instant) -> bool {
+        if self.reconnect.cache_key.is_none() || self.reconnect.retries >= 5 || self.closed {
+            return false;
+        }
+        let Some(token) = self.session_token().or(self.reconnect.resume_token) else {
+            return false;
+        };
+        let delay = Duration::from_millis(250 << self.reconnect.retries);
+        self.reconnect.retry_at = Some(now + delay);
+        self.reconnect.retries += 1;
+        self.reconnect.resume_token = Some(token);
+        self.reconnect.resumed_from = None;
+        self.phase = Some(super::ClientPhase::TransportConnecting);
+        self.transport.close();
+        self.assigned_peer = None;
+        self.host_name = None;
+        self.reset_client_players();
+        self.client_rep = super::replication::ClientReplication::new();
+        self.rtt_ms.clear();
+        self.pings.clear();
+        self.wave22c.rtt_last_ms.clear();
+        if let Some(shared) = &self.wave22c.net_shared {
+            shared.set_offline(true);
+        }
+        log::info!("net: retrying connection in {} ms", delay.as_millis());
+        true
+    }
+
+    pub(super) fn drive_return(&mut self, now: Instant) -> bool {
+        let Some(deadline) = self.reconnect.retry_at else { return true };
+        if now < deadline {
+            return false;
+        }
+        self.reconnect.retry_at = None;
+        match super::UdpTransport::prepare_client(&self.connect_addr, *self.transport.config()) {
+            Ok(transport) => {
+                self.transport = transport;
+                self.last_stats = self.transport.stats();
+                self.last_stats_at = now;
+                true
+            }
+            Err(error) => {
+                if !self.schedule_return(now) {
+                    self.fail(format!("reconnect failed: {error}"));
+                }
+                false
+            }
+        }
     }
 
     /// Client: asks the server for a session token on the next join (enables resume).
@@ -729,6 +799,7 @@ impl NetSession {
         let intent_boundary = self.wave22c.authority.peer_intent_boundary(peer);
         self.reconnect.pending_resume.remove(&peer);
         self.clients.push(super::JoinedClient {
+            incarnation: self.join_count.wrapping_add(self.reconnect.stats.resumed + 1) as u32,
             peer,
             name: entry.name.clone(),
         });
@@ -774,6 +845,10 @@ impl NetSession {
             return;
         };
         let token = self.reconnect.next_token();
+        if token == 0 {
+            log::error!("net: OS randomness unavailable, resume disabled for this connection");
+            return;
+        }
         self.reconnect.client_tokens.insert(peer, token);
         self.reconnect.stats.tokens_issued += 1;
         if requested != 0 {
@@ -1019,7 +1094,12 @@ impl NetSession {
         if self.role != super::NetRole::Client {
             return;
         }
+        if token.token == 0 {
+            return;
+        }
+        self.reconnect.retries = 0;
         self.reconnect.session_token = Some(token.token);
+        self.persist_return();
         if token.resumed {
             self.reconnect.resumed_from = Some(token.previous_peer);
             if !self.reconnect.enabled {

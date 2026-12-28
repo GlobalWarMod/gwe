@@ -146,7 +146,7 @@ RE_BUDGET = re.compile(
 RE_PHASES = re.compile(r"^phases \(avg ms/tick\):\s*(.+)$")
 RE_COMBAT_PHASES = re.compile(r"^combat-phases \(avg ms/tick\):\s*(.+)$")
 RE_WORLD_HEADER = re.compile(
-    r"gwe-headless: world sim \| level=(\S+) agents=(\d+) ticks=(\d+) @ (\d+) Hz.*?\| (\d+) ECS worker threads"
+    r"gwe-headless: world sim \| level=(\S+) agents=(\d+) ticks=(\d+) @ (\d+) Hz.*?\| (\d+) (?:ECS|Rayon) worker threads"
 )
 RE_DEMO_HEADER = re.compile(
     r"gwe-headless: (\d+) agents, (\d+) ticks @ (\d+) Hz, (\d+) ECS worker threads"

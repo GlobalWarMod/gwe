@@ -17,13 +17,22 @@ pub struct Jobs {
 impl Jobs {
     /// Default worker count: physical cores minus one, at least one.
     pub fn default_threads() -> usize {
-        num_cpus::get_physical().saturating_sub(1).max(1)
+        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        num_cpus::get_physical()
+            .min(available)
+            .saturating_sub(1)
+            .max(1)
     }
 
     /// Creates a pool with `num_threads` worker threads.
     ///
     /// Passing `0` selects [`Jobs::default_threads`] (physical cores - 1, minimum 1).
     pub fn new(num_threads: usize) -> Self {
+        Self::try_new(num_threads).expect("failed to build gwe job pool")
+    }
+
+    /// Fallible startup so callers can fall back to TaskGraph::run_serial.
+    pub fn try_new(num_threads: usize) -> Result<Self, rayon::ThreadPoolBuildError> {
         let threads = if num_threads == 0 {
             Self::default_threads()
         } else {
@@ -32,9 +41,8 @@ impl Jobs {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|index| format!("gwe-job-{index}"))
-            .build()
-            .expect("failed to build gwe job pool");
-        Self { pool }
+            .build()?;
+        Ok(Self { pool })
     }
 
     /// Number of worker threads in this pool.

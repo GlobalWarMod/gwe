@@ -94,6 +94,8 @@ fn bench_dedicated_1000_agents(clients_count: usize, frames: u64) {
     let identity = real_identity(level);
     let client_cfg = PlayerConfig::default();
     let client_focus = ViewFocus::default();
+    let admission = Instant::now();
+    let mut milestones = vec![[None; 3]; clients_count];
     let mut clients: Vec<NetSession> = (0..clients_count)
         .map(|index| {
             let mut client =
@@ -115,6 +117,14 @@ fn bench_dedicated_1000_agents(clients_count: usize, frames: u64) {
         &mut server,
         &mut clients.iter_mut().collect::<Vec<_>>(),
         |session, clients| {
+            for (marks, client) in milestones.iter_mut().zip(clients.iter()) {
+                if client.is_connected() {
+                    marks[0].get_or_insert_with(|| admission.elapsed().as_micros());
+                }
+                if client.replicated_tick().raw() != 0 {
+                    marks[1].get_or_insert_with(|| admission.elapsed().as_micros());
+                }
+            }
             session.joined_count() == clients_count
                 && clients.iter().all(|client| client.is_connected())
         },
@@ -149,6 +159,12 @@ fn bench_dedicated_1000_agents(clients_count: usize, frames: u64) {
         server.tick_once();
         for index in 0..clients_count {
             clients[index].poll();
+            if clients[index].replicated_tick().raw() != 0 {
+                milestones[index][1].get_or_insert_with(|| admission.elapsed().as_micros());
+            }
+            if server.session().server_players().unwrap().acked_seq(peers[index]) != 0 {
+                milestones[index][2].get_or_insert_with(|| admission.elapsed().as_micros());
+            }
             let (world, player) = &mut players[index];
             let _ = clients[index].step_local_player(
                 &auto_input(frame + index as u64 * 13),
@@ -160,6 +176,8 @@ fn bench_dedicated_1000_agents(clients_count: usize, frames: u64) {
         }
         std::thread::sleep(Duration::from_millis(15));
     }
+    eprintln!("dedicated 3C per-client [welcome, first applied snapshot, first input applied by server] us from start: {milestones:?}");
+    assert!(milestones.iter().flatten().all(Option::is_some));
     let elapsed = start.elapsed().as_secs_f64();
     let rss_after = process_rss_kb();
     let mut per_client_kb_s = Vec::with_capacity(clients_count);

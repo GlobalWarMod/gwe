@@ -90,6 +90,7 @@ impl Default for StaticOptions {
 /// Statistics and timings of the static geometry pass.
 #[derive(Clone, Debug, Default)]
 pub struct StaticStats {
+    pub spawn: Option<SpawnFile>,
     pub spawn_objects: usize,
     pub with_visual: usize,
     /// Distinct OGF models successfully decoded.
@@ -690,6 +691,8 @@ fn transform_aabb(mat: &Mat4, lo: [f32; 3], hi: [f32; 3]) -> [f32; 6] {
 /// Loaded static textures: raw OGF texture name -> index in `textures`
 /// (`None` = missing/failed, resolved to the shared grey stub).
 struct TextureCache {
+    cancel: crate::startup::Cancel,
+    bias: u32,
     map: HashMap<String, Option<u32>>,
     /// PBR-lite material parameters of each static texture (from its THM;
     /// default = no bump / no specular).
@@ -725,6 +728,8 @@ impl Default for StaticPbr {
 impl TextureCache {
     fn new() -> Self {
         Self {
+            cancel: Default::default(),
+            bias: 0,
             map: HashMap::new(),
             pbr: HashMap::new(),
             stub: None,
@@ -754,7 +759,7 @@ impl TextureCache {
             };
         }
         let path = texture_virtual_path(raw_name);
-        let res = match crate::level::load_world_texture(root, &path) {
+        let res = match crate::level::load_static_texture(root, &path, &self.cancel, self.bias) {
             Ok(tex) => {
                 let i = textures.len() as u32;
                 textures.push(tex);
@@ -924,6 +929,9 @@ fn push_visual(
 #[allow(clippy::too_many_arguments)]
 fn append_spawn_statics(
     root: &AssetRoot,
+    registry: &gwe_items::ItemRegistry,
+    cancel: &crate::startup::Cancel,
+    bias: u32,
     level_name: &str,
     mesh: &mut WorldMesh,
     textures: &mut Vec<WorldTexture>,
@@ -936,7 +944,7 @@ fn append_spawn_statics(
     report: &mut Vec<String>,
 ) -> Result<(), String> {
     let spawn_path = format!("levels/{level_name}/level.spawn");
-    let spawn_bytes = match root.read(&spawn_path) {
+    let spawn_bytes = match cancel.read(root, &spawn_path) {
         Ok(b) => b,
         Err(e) => {
             report.push(format!(
@@ -947,6 +955,8 @@ fn append_spawn_statics(
     };
     let spawn = SpawnFile::parse_level_spawn(&spawn_bytes)
         .map_err(|e| format!("{spawn_path}: {e}"))?;
+    drop(spawn_bytes);
+    let spawn = stats.spawn.insert(spawn);
     stats.spawn_objects = spawn.objects.len();
     let t_all = Instant::now();
 
@@ -956,18 +966,36 @@ fn append_spawn_statics(
         .iter()
         .map(|o| o.section.to_ascii_lowercase())
         .collect();
-    let index = resolve_section_visuals(root, &wanted);
+    let index = if let Some(db) = registry.configs().filter(|db| !db.is_empty()) {
+        let time = Instant::now();
+        let mut visuals = HashMap::new();
+        for section in &wanted {
+            if let Some(name) = db.value(section, "visual").filter(|v| !v.is_empty()) {
+                visuals.insert(section.clone(), name.to_owned());
+            }
+        }
+        SectionIndex {
+            visuals, files_scanned: db.stats().files_scanned, files_parsed: db.stats().files_parsed,
+            ms: time.elapsed().as_secs_f64() * 1000.,
+        }
+    } else {
+        // Standalone diagnostics may supply loose files without system.ltx.
+        resolve_section_visuals(root, &wanted)
+    };
 
     // --- geometry / textures ---------------------------------------------
     let mut models: HashMap<String, Result<StaticModel, String>> = HashMap::new();
     let mut failed_logged = 0usize;
     let mut tc = TextureCache::new();
+    tc.cancel = cancel.clone();
+    tc.bias = bias;
     let mut buckets: HashMap<(WorldBlendMode, String), Vec<u32>> = HashMap::new();
     let mut pending: Vec<PendingVisual> = Vec::new();
     let mut placed_vertices = 0usize;
     let mut placed_indices = 0usize;
 
     for obj in &spawn.objects {
+        cancel.check()?;
         if stats.objects_placed >= MAX_STATIC_OBJECTS {
             break;
         }
@@ -1377,6 +1405,9 @@ fn append_colliders(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_to_level(
     root: &AssetRoot,
+    registry: &gwe_items::ItemRegistry,
+    cancel: &crate::startup::Cancel,
+    bias: u32,
     level_name: &str,
     opts: StaticOptions,
     cform: Option<&CformMesh>,
@@ -1395,7 +1426,7 @@ pub(crate) fn append_to_level(
     let cull_map = !draws.is_empty() && !bounds.visuals.is_empty();
     if opts.statics {
         if let Err(e) = append_spawn_statics(
-            root, level_name, mesh, textures, batches, bounds, draws, cull_map, opts.pbr, &mut stats,
+            root, registry, cancel, bias, level_name, mesh, textures, batches, bounds, draws, cull_map, opts.pbr, &mut stats,
             report,
         ) {
             log::warn!("statics: {e}");

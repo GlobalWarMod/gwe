@@ -87,7 +87,7 @@ pub const MAX_EXTRAPOLATION_MS: f32 = 250.0;
 /// Maximum extrapolated speed used for remote players (m/s).
 pub const EXTRAP_MAX_SPEED: f32 = 12.0;
 /// Number of remote state samples kept per player peer.
-pub const REMOTE_SAMPLES: usize = 3;
+pub const REMOTE_SAMPLES: usize = 8;
 /// `PlayerState::flags` bit: the player is alive.
 pub const PLAYER_FLAG_ALIVE: u32 = 1 << 0;
 /// `PlayerState::flags` bit: the capsule is grounded.
@@ -747,8 +747,8 @@ impl ServerPlayers {
             // the reserve: the saved queue of the connection that was broken at save time and
             // any carried action are dropped, the accepted boundary equals the applied one and
             // the restored peer stays neutral (no held axes, no hold window) until the
-            // returning client sends fresh input. Plan 69 C4 (69B) owns the decision whether
-            // a saved queue is continued with ages relative to the saved tick.
+            // returning client sends fresh input. Discard legacy commands
+            // without assigning a synthetic age from the previous clock.
             let _ = clear_control(&mut entry);
             self.peers.insert(saved_peer.peer, entry);
         }
@@ -977,6 +977,8 @@ impl PredictorStats {
 struct PredictedSample {
     seq: u32,
     position: Vec3,
+    grounded: bool,
+    vertical: f32,
     jump_buffer: f32,
     edge_grace: f32,
 }
@@ -1162,6 +1164,8 @@ impl ClientPredictor {
         self.history.push_back(PredictedSample {
             seq: auth.acked_seq,
             position: player.controller.player.position,
+            grounded: auth.grounded,
+            vertical: auth.velocity[1],
             jump_buffer: 0.0,
             edge_grace,
         });
@@ -1269,6 +1273,8 @@ impl ClientPredictor {
             self.history.push_back(PredictedSample {
                 seq,
                 position: player.controller.player.position,
+                grounded: player.controller.player.grounded,
+                vertical: state_from_player_opt(PeerId::SERVER, seq, player, shared.as_deref()).velocity[1],
                 jump_buffer: player.controller.jump_buffer(),
                 edge_grace: player.controller.edge_grace(),
             });
@@ -1338,12 +1344,19 @@ impl ClientPredictor {
         self.last_applied_tick = self.auth_tick;
         self.last_auth = Some(auth);
         let Some(sample) = self.history.iter().rev().find(|s| s.seq == ack).copied() else {
-            // No sample for that sequence (very old ack / after a resync): just drop acked
-            // commands; the saved prediction is not overwritten with a server pose.
+            // The predictor no longer knows the timers at this ACK. Rebuild
+            // once from the server with neutral timers and bounded pending input.
             self.prune_acked_pending(Some(ack));
-            self.prune_history(ack);
+            self.restore_and_replay(
+                &auth, Vec3::from_array(auth.position), 0.0,
+                if auth.grounded { EDGE_GRACE_SECS } else { 0.0 },
+                player, shared,
+            )?;
+            self.correction = Vec3::ZERO;
+            player.set_view_offset(Vec3::ZERO);
+            self.stats.resyncs += 1;
             self.stats.reconcile_seconds += started.elapsed().as_secs_f64();
-            return Ok(false);
+            return Ok(true);
         };
         let auth_pos = Vec3::new(auth.position[0], auth.position[1], auth.position[2]);
         let error = auth_pos - sample.position;
@@ -1356,7 +1369,9 @@ impl ClientPredictor {
         if vertical > self.stats.max_vertical_error_m {
             self.stats.max_vertical_error_m = vertical;
         }
-        if horizontal <= PREDICT_IGNORE_M && vertical <= PREDICT_IGNORE_M {
+        let mode_changed = sample.grounded != auth.grounded
+            || (!auth.grounded && (sample.vertical - auth.velocity[1]).abs() > 0.5);
+        if !mode_changed && horizontal <= PREDICT_IGNORE_M && vertical <= PREDICT_IGNORE_M {
             self.stats.ignored += 1;
             self.prune_acked_pending(Some(ack));
             self.prune_history(ack);
@@ -1364,7 +1379,7 @@ impl ClientPredictor {
             return Ok(false);
         }
         let large = horizontal > PREDICT_SNAP_M || vertical > PREDICT_SNAP_HALF_M;
-        if !large {
+        if !large && !mode_changed {
             // Medium error: translate the capsule immediately when the swept route is clear
             // (verified placement), shift the saved predictions of pending commands by the
             // same delta and smooth only the rendered camera.
@@ -1385,9 +1400,9 @@ impl ClientPredictor {
                 return Ok(false);
             }
         }
-        // Large error, or a blocked capsule route: restore the authoritative state and replay
-        // the pending commands with the ordered history cursor. The camera snaps with it.
-        self.stats.snapped += 1;
+        // Physics always replays a movement-mode change. For nearby results
+        // retain the previous rendered pose and decay its residual separately.
+        let previous_position = player.controller.player.position;
         self.prune_acked_pending(Some(ack));
         self.restore_and_replay(
             &auth,
@@ -1397,8 +1412,15 @@ impl ClientPredictor {
             player,
             shared,
         )?;
-        self.correction = Vec3::ZERO;
-        player.set_view_offset(Vec3::ZERO);
+        let residual = previous_position - player.controller.player.position;
+        if mode_changed && !large && residual.length() <= DISPLAY_OFFSET_MAX_M {
+            self.add_display_residual(residual);
+            self.stats.smoothed += 1;
+        } else {
+            self.stats.snapped += 1;
+            self.correction = Vec3::ZERO;
+            player.set_view_offset(Vec3::ZERO);
+        }
         self.stats.reconcile_seconds += started.elapsed().as_secs_f64();
         Ok(true)
     }
@@ -1423,7 +1445,7 @@ impl ClientPredictor {
         player.controller.set_jump_buffer(jump_buffer);
         player.controller.set_edge_grace(edge_grace);
         self.prune_history(ack);
-        self.set_or_insert_sample(ack, auth_pos, jump_buffer, edge_grace);
+        self.set_or_insert_sample(auth, auth_pos, jump_buffer, edge_grace);
         let mut cursor = 0usize;
         while cursor < self.history.len() && !seq_after(self.history[cursor].seq, ack) {
             cursor += 1;
@@ -1434,6 +1456,10 @@ impl ClientPredictor {
             player.controller.gait_cycles = gait_cycles;
             applied?;
             let position = player.controller.player.position;
+            let grounded = player.controller.player.grounded;
+            let vertical = state_from_player_opt(
+                PeerId::SERVER, command.seq, player, shared.as_deref(),
+            ).velocity[1];
             let jump_buffer = player.controller.jump_buffer();
             let edge_grace = player.controller.edge_grace();
             loop {
@@ -1451,6 +1477,8 @@ impl ClientPredictor {
                 self.stats.history_visits += 1;
                 let sample = &mut self.history[cursor];
                 sample.position = position;
+                sample.grounded = grounded;
+                sample.vertical = vertical;
                 sample.jump_buffer = jump_buffer;
                 sample.edge_grace = edge_grace;
                 cursor += 1;
@@ -1460,6 +1488,8 @@ impl ClientPredictor {
                     PredictedSample {
                         seq: command.seq,
                         position,
+                        grounded,
+                        vertical,
                         jump_buffer,
                         edge_grace,
                     },
@@ -1505,13 +1535,16 @@ impl ClientPredictor {
 
     fn set_or_insert_sample(
         &mut self,
-        seq: u32,
+        auth: &PlayerState,
         position: Vec3,
         jump_buffer: f32,
         edge_grace: f32,
     ) {
+        let seq = auth.acked_seq;
         if let Some(sample) = self.history.iter_mut().find(|s| s.seq == seq) {
             sample.position = position;
+            sample.grounded = auth.grounded;
+            sample.vertical = auth.velocity[1];
             sample.jump_buffer = jump_buffer;
             sample.edge_grace = edge_grace;
             return;
@@ -1526,6 +1559,8 @@ impl ClientPredictor {
             PredictedSample {
                 seq,
                 position,
+                grounded: auth.grounded,
+                vertical: auth.velocity[1],
                 jump_buffer,
                 edge_grace,
             },
@@ -1857,6 +1892,19 @@ impl RemotePlayers {
                 self.spawned_total += 1;
                 VecDeque::new()
             });
+            if let Some(previous) = samples.back() {
+                if previous.state.flags >> 2 != state.flags >> 2 {
+                    samples.clear();
+                    update.despawned.push(state.peer);
+                    update.spawned.push(state.peer);
+                    self.despawned_total += 1;
+                    self.spawned_total += 1;
+                } else if Vec3::from_array(previous.state.position)
+                    .distance_squared(Vec3::from_array(state.position)) > 16.0 * 16.0
+                {
+                    samples.clear();
+                }
+            }
             samples.push_back(RemoteSample {
                 at_ms: now_ms,
                 state: state.sanitized(),
@@ -2383,6 +2431,28 @@ mod tests {
     }
 
     #[test]
+    fn equal_position_does_not_hide_reversed_velocity_or_changed_support() {
+        let (mut world, mut player, mut predictor, peer) = synced_client();
+        for (tick, grounded, vertical) in [(1, false, 3.0), (2, false, -3.0), (3, true, 0.0)] {
+            let mut auth = state_from_player(peer, 0, &player, &world);
+            auth.grounded = grounded;
+            auth.velocity[1] = vertical;
+            predictor.on_states(&PlayerStatesPacket::new(Tick::new(tick), vec![auth]), peer);
+            assert!(predictor.reconcile(&mut player, Some(&mut world)).unwrap());
+            let actual = state_from_player(peer, 0, &player, &world);
+            assert_eq!(actual.velocity[1], vertical);
+            assert_eq!(actual.grounded, grounded);
+        }
+        predictor.history.clear();
+        let mut auth = state_from_player(peer, 0, &player, &world);
+        auth.position[0] += 1.0;
+        predictor.on_states(&PlayerStatesPacket::new(Tick::new(4), vec![auth]), peer);
+        assert!(predictor.reconcile(&mut player, Some(&mut world)).unwrap());
+        assert_eq!(player.controller.player.position.x, auth.position[0]);
+        assert_eq!(predictor.stats().resyncs, 1);
+    }
+
+    #[test]
     fn reconciliation_ignores_small_errors_smooths_medium_and_snaps_large() {
         let peer = PeerId::new(1);
         let forward = input(1.0, 0.0, false, false);
@@ -2603,7 +2673,7 @@ mod tests {
             200,
         );
         assert_eq!(players.len(), 1);
-        assert_eq!(players.buffered_samples(), REMOTE_SAMPLES);
+        assert_eq!(players.buffered_samples(), 3);
         assert!(players.contains(remote));
         assert!(!players.contains(local), "local peer is never a remote actor");
 
@@ -2645,6 +2715,22 @@ mod tests {
         );
         // `views` lists every tracked peer.
         assert_eq!(players.views(250).len(), 1);
+    }
+
+    #[test]
+    fn reused_slot_does_not_interpolate_across_missing_leave_packet() {
+        let mut players = RemotePlayers::new();
+        let peer = PeerId::FIRST_CLIENT;
+        let mut state = remote_state(peer, 1.0, 0.0, 0.0);
+        state.flags |= 4;
+        players.on_states(&player_packet(1, vec![state]), PeerId::SERVER, 0);
+        state.flags ^= 4 | 8;
+        state.position[0] = 1.5;
+        let update = players.on_states(&player_packet(3, vec![state]), PeerId::SERVER, 60);
+        assert_eq!(update.despawned, vec![peer]);
+        assert_eq!(update.spawned, vec![peer]);
+        assert_eq!(players.buffered_samples(), 1);
+        assert_eq!(players.sample(peer, 65).unwrap().position[0], 1.5);
     }
 
     #[test]

@@ -341,6 +341,10 @@ pub(super) struct HostClient {
 }
 
 impl HostClient {
+    pub(super) fn oldest_outstanding(&self) -> Option<Tick> {
+        self.sent.iter().find(|s| !s.rejected).map(|s| s.tick)
+    }
+
     fn new(config: &ReplicationConfig, viewer: [f32; 3]) -> Self {
         Self {
             interest: InterestSet::new(config.interest),
@@ -374,6 +378,8 @@ pub struct HostReplication {
     pub(super) snapshots: VecDeque<(Tick, Arc<BTreeMap<u32, ObjectState>>)>,
     pub(super) clients: BTreeMap<PeerId, HostClient>,
     pub(super) last_publish: Option<Instant>,
+    last_world_slot: Option<u128>,
+    pub(super) next_builder: usize,
     pub(super) stats: HostReplicationStats,
     /// Monotonic publish counter (rate tiers and recently-changed tracking).
     pub(super) publish_seq: u64,
@@ -394,6 +400,8 @@ impl HostReplication {
             snapshots: VecDeque::new(),
             clients: BTreeMap::new(),
             last_publish: None,
+            last_world_slot: None,
+            next_builder: 0,
             stats: HostReplicationStats::default(),
             publish_seq: 0,
             snapshot_build_seq: 0,
@@ -755,6 +763,11 @@ impl HostReplication {
             }
             return feedback;
         }
+        if !client.sent[index].full {
+            // Deltas are never retried in place. A refused datagram cannot
+            // become an ACK baseline even if a stale client names its tick.
+            client.sent[index].rejected = true;
+        }
         // Temporary lack of queue room: keep the refused part pending, keep the accepted
         // parts, do not roll back `last_sent` and never count towards the permanent suspension.
         if let Some(active) = client.active_full.as_mut() {
@@ -806,6 +819,14 @@ impl HostReplication {
     /// pending. A snapshot whose send was refused is never confirmed and never moves the base.
     /// Returns `true` when the acknowledged baseline moved.
     pub fn ack_client(&mut self, peer: PeerId, tick: Tick) -> bool {
+        // An ACK from an old epoch, an expired packet or an invented future tick
+        // cannot invalidate a newer base. Only an outstanding publication can.
+        let Some(client) = self.clients.get(&peer) else { return false };
+        if tick <= client.acked_tick
+            || !client.sent.iter().any(|entry| entry.tick == tick && !entry.rejected)
+        {
+            return false;
+        }
         let snapshot = match self.snapshots.iter().find(|(snapshot_tick, _)| *snapshot_tick == tick)
         {
             Some((_, snapshot)) => snapshot.clone(),
@@ -921,6 +942,28 @@ impl HostReplication {
             }
             None => false,
         }
+    }
+
+    /// The world clock is authoritative. Never publish two poses for a
+    /// frozen tick, or send a burst to catch up after a long pause.
+    pub(crate) fn publish_world_tick(&mut self, tick: Tick, hz: u32) -> bool {
+        if tick == Tick::ZERO { return false; }
+        let slot = u128::from(tick.raw() - 1) * u128::from(self.config.snapshot_hz.max(1))
+            / u128::from(hz.max(1));
+        if self.last_world_slot.is_some_and(|last| slot <= last) {
+            return false;
+        }
+        self.last_world_slot = Some(slot);
+        true
+    }
+
+    /// Keep publication aligned with the original phase, skipping missed slots.
+    pub(super) fn note_publish(&mut self, now: Instant) {
+        let period = self.config.snapshot_interval().as_nanos().max(1);
+        let remainder = self.last_publish.map_or(0, |last| {
+            now.saturating_duration_since(last).as_nanos() % period
+        });
+        self.last_publish = Some(now - std::time::Duration::from_nanos(remainder as u64));
     }
 
     /// `true` when enough wall-clock time has passed since the last publish.

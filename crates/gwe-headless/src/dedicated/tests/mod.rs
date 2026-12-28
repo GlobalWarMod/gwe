@@ -135,7 +135,8 @@ fn real_assets() -> bool {
 }
 
 fn real_identity(level: &str) -> net_app::LevelIdentity {
-    net_app::level_identity(REAL_ROOT, level).expect("level identity")
+    net_app::session_map(REAL_ROOT, &net_app::WorldMap::ready(level))
+        .expect("world profile").network_identity()
 }
 
 fn pump_client(client: &mut NetSession) {

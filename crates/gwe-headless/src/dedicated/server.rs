@@ -193,9 +193,11 @@ impl DedicatedServer {
             sim.tick();
         }
         // ---- level identity for the handshake and the save fingerprint (same files as `gwe --host`) ----
-        let identity = net_app::level_identity(&root, &level)
+        let map = net_app::session_map(&root, &net_app::WorldMap::ready(&level))
             .map_err(|e| format!("level identity: {e}"))?;
-        let level_hash = identity.combined_hash();
+        let identity = map.identity().clone();
+        let network_identity = map.network_identity();
+        let level_hash = network_identity.combined_hash();
         // ---- wave 44E: optional server save load (GWESAVE slot or legacy GWESNAP path) ----
         let mut unknown_sections: Vec<Section> = Vec::new();
         let mut pending_sections: Option<DecodedServerSections> = None;
@@ -259,10 +261,11 @@ impl DedicatedServer {
                 port: settings.port,
                 max_clients: settings.max_clients,
                 name: settings.name.clone(),
-                identity: identity.clone(),
+                identity: network_identity,
             },
             rep_config,
             |session| {
+                session.sync_world_clock(sim.tick, sim.hz);
                 // ---- wave 23C: reconnect grace window ----
                 session.set_reconnect_grace(Duration::from_secs(u64::from(settings.reconnect_grace_s)));
                 emit(&format!(
@@ -603,12 +606,15 @@ impl DedicatedServer {
         if tick_ms > self.tick_max_ms {
             self.tick_max_ms = tick_ms;
         }
+        self.poll_sum_us += poll_s;
+        // A rolling sample window keeps late stalls visible after 60k ticks.
         if self.tick_ms.len() < SAMPLE_CAP {
             self.tick_ms.push(tick_ms);
-        }
-        self.poll_sum_us += poll_s;
-        if self.poll_us.len() < SAMPLE_CAP {
             self.poll_us.push(poll_s);
+        } else {
+            let slot = ((self.ticks - 1) % SAMPLE_CAP as u64) as usize;
+            self.tick_ms[slot] = tick_ms;
+            self.poll_us[slot] = poll_s;
         }
     }
 
@@ -788,6 +794,7 @@ impl DedicatedServer {
         }
         let clients_at_shutdown = self.session.joined_count();
         // Save after the session is shut down (no tick runs in between).
+        let last_rtt = self.session.transport_stats().rtt_ms_estimate;
         self.session.shutdown();
         let mut save_written: Option<SaveWriteInfo> = None;
         let mut save_failure: Option<SaveFailure> = None;
@@ -823,7 +830,8 @@ impl DedicatedServer {
                 }
             }
         }
-        let summary = self.build_summary(clients_at_shutdown, save_written, save_failure);
+        let mut summary = self.build_summary(clients_at_shutdown, save_written, save_failure);
+        summary.rtt_ms = last_rtt;
         emit(&format_summary(&summary, &self.settings));
         self.state = ServerState::Finished;
         self.finished = Some(summary.clone());
@@ -837,10 +845,10 @@ impl DedicatedServer {
         // Plan 66B C4: the LAN beacon advertises joined and held (reserved) slots
         // separately so a fresh client is not told there is room when a grace
         // session holds it.
-        let slots = self.session.slot_availability();
         let Some(lan) = self.lan.as_mut() else {
             return;
         };
+        let slots = self.session.slot_availability();
         lan.beacon.set_slots(slots.joined, slots.reserved);
         let before_sent = lan.sender.sent();
         let before_errors = lan.sender.errors();

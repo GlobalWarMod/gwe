@@ -1780,13 +1780,26 @@ pub fn load_level_physics_with_foliage(
     level: &str,
     cfg: &PlayerConfig,
 ) -> Result<(RapierPhysicsWorld, FoliageField), String> {
+    level_physics(root_path, level, cfg, None)
+}
+
+fn level_physics(
+    root_path: &str,
+    level: &str,
+    cfg: &PlayerConfig,
+    prepared: Option<&CformMesh>,
+) -> Result<(RapierPhysicsWorld, FoliageField), String> {
     let _z = gwe_profiler::zone!("player/load_level");
     let root = AssetRoot::open(root_path).map_err(|e| format!("asset root: {e}"))?;
     let vpath = format!("levels/{level}/level.cform");
-    let data = root
-        .read(&vpath)
-        .map_err(|e| format!("read {vpath}: {e}"))?;
-    let mesh = CformMesh::parse(&data).map_err(|e| format!("parse {vpath}: {e}"))?;
+    let owned;
+    let mesh = if let Some(mesh) = prepared {
+        mesh
+    } else {
+        let data = root.read(&vpath).map_err(|e| format!("read {vpath}: {e}"))?;
+        owned = CformMesh::parse(&data).map_err(|e| format!("parse {vpath}: {e}"))?;
+        &owned
+    };
     if mesh.vertices.is_empty() || mesh.faces.is_empty() {
         return Err(format!("cform '{vpath}' has no geometry"));
     }
@@ -1794,8 +1807,8 @@ pub fn load_level_physics_with_foliage(
         .read("gamemtl.xr")
         .ok()
         .and_then(|b| parse_gamemtl_lenient(&b));
-    let veg = classify_cform(&mesh, materials.as_ref());
-    let trimesh = build_cform_trimesh(&mesh, &veg.solid_faces);
+    let veg = classify_cform(mesh, materials.as_ref());
+    let trimesh = build_cform_trimesh(mesh, &veg.solid_faces);
     let (solid_verts, indices) = (trimesh.vertices, trimesh.indices);
     if indices.is_empty() {
         return Err(format!("cform '{vpath}': no valid triangles"));
@@ -1820,7 +1833,7 @@ pub fn load_level_physics_with_foliage(
     }
     drop(trimesh.surfaces);
     world.step(1.0 / 60.0);
-    let foliage = FoliageField::from_cform(&mesh, &veg.foliage_faces, FOLIAGE_MARGIN);
+    let foliage = FoliageField::from_cform(mesh, &veg.foliage_faces, FOLIAGE_MARGIN);
     Ok((world, foliage))
 }
 
@@ -2263,10 +2276,21 @@ impl PlayerSystem {
         focus: ViewFocus,
         water: WaterField,
     ) -> Result<Self, String> {
-        // Plan 71 M1: the session applies only a profile the one shared check
-        // accepts (the error names the source and the violated field).
+        Self::new_standalone_with_cform(root_path, level, cfg, focus, water, None)
+    }
+
+    /// Builds the standalone world from the same collision source used by
+    /// the viewer for camera bounds, rain cover and collider diagnostics.
+    pub fn new_standalone_with_cform(
+        root_path: &str,
+        level: &str,
+        cfg: PlayerConfig,
+        focus: ViewFocus,
+        water: WaterField,
+        prepared: Option<&CformMesh>,
+    ) -> Result<Self, String> {
         let cfg = cfg.validated(ProfileSource::Session)?;
-        let (mut world, foliage) = load_level_physics_with_foliage(root_path, level, &cfg)?;
+        let (mut world, foliage) = level_physics(root_path, level, &cfg, prepared)?;
         let mut sys = spawn_player(&mut world, &cfg, focus)?;
         sys.own_world = Some(world);
         sys.foliage = foliage;

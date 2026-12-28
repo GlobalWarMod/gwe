@@ -29,6 +29,7 @@ use crate::water_field::WaterField;
 /// World-space baking of instanced tree visuals (`level_tree.rs`).
 #[path = "level_tree.rs"]
 mod level_tree;
+mod texture_read;
 
 /// Everything the renderer needs for one real level, already decoded on CPU.
 pub struct LevelAssets {
@@ -37,7 +38,12 @@ pub struct LevelAssets {
     /// Primary (largest decoded) material texture; the single-texture fallback
     /// used by consumers that only need one texture (e.g. the NPC skin
     /// fallback).
-    pub texture: WorldTexture,
+    pub primary_texture: usize,
+    /// Moved out before the renderer receives the level. Never persisted
+    /// beyond startup physics construction.
+    pub collision: Option<(CformMesh, usize)>,
+    pub registry: Option<gwe_items::ItemRegistry>,
+    pub spawn: Option<gwe_alife::spawn::SpawnFile>,
     /// Material textures, indexed by [`MaterialBatch::texture`].
     pub textures: Vec<WorldTexture>,
     /// Material draw ranges of [`LevelAssets::mesh`], one per base texture.
@@ -1443,8 +1449,8 @@ struct ParsedTexture {
 /// the lower levels instead of aliasing the base one. Unpacked files are
 /// decoded to RGBA8 as before. Refuses images larger than 4096 per side.
 fn load_texture(root: &AssetRoot, path: &str) -> Result<ParsedTexture, String> {
-    let bytes = root.read(path).map_err(|e| format!("read: {e}"))?;
-    parse_dds_texture(&bytes)
+    let cancel = crate::startup::Cancel::default();
+    texture_read::Request::open(root, path, &cancel, 0)?.load(&cancel, 0)
 }
 
 /// Loads one DDS file of the asset root into a [`WorldTexture`] with the
@@ -1454,8 +1460,20 @@ pub(crate) fn load_world_texture(root: &AssetRoot, path: &str) -> Result<WorldTe
     load_texture(root, path).map(|p| p.texture)
 }
 
+pub(crate) fn load_static_texture(root: &AssetRoot, path: &str, cancel: &crate::startup::Cancel, bias: u32) -> Result<WorldTexture, String> {
+    texture_read::Request::open(root, path, cancel, bias)?
+        .load(cancel, bias).map(|p| p.texture)
+}
+
 /// Parses one DDS buffer into a [`WorldTexture`] (see [`load_texture`]).
+#[cfg(test)]
 fn parse_dds_texture(bytes: &[u8]) -> Result<ParsedTexture, String> {
+    parse_dds_biased(bytes, 0)
+}
+
+/// Select only a valid BC subchain. wgpu requires the top mip to be
+/// block-aligned, even if the remaining chain ends at 1x1.
+fn parse_dds_biased(bytes: &[u8], bias: u32) -> Result<ParsedTexture, String> {
     const MAX_DIM: u32 = 4096;
     let dds = DdsFile::parse_header(bytes).map_err(|e| format!("parse: {e}"))?;
     let (w, h) = (dds.width(), dds.height());
@@ -1496,8 +1514,12 @@ fn parse_dds_texture(bytes: &[u8]) -> Result<ParsedTexture, String> {
         if chain.mips.is_empty() {
             return Err(format!("no mip level fits in the file ({format_desc})"));
         }
-        let mut data = Vec::with_capacity(chain.total_bytes);
-        for m in &chain.mips {
+        let first = chain.mips.iter().rposition(|m| m.level <= bias &&
+            m.width % 4 == 0 && m.height % 4 == 0).unwrap_or(0);
+        let selected = &chain.mips[first..];
+        let (w,h) = (selected[0].width, selected[0].height);
+        let mut data = Vec::with_capacity(selected.iter().map(|m| m.size).sum());
+        for m in selected {
             let end = m
                 .offset
                 .checked_add(m.size)
@@ -1515,7 +1537,7 @@ fn parse_dds_texture(bytes: &[u8]) -> Result<ParsedTexture, String> {
             }
             data.extend_from_slice(slice);
         }
-        let mut mips = chain.mips.len() as u32;
+        let mut mips = selected.len() as u32;
         // No-mip BC file: generate the missing levels (box filter + BC
         // encode, `bc_mips.rs`). Only when the file declared a single level.
         let full = WorldTexture::full_mip_count(w, h);
@@ -1566,6 +1588,20 @@ fn parse_dds_texture(bytes: &[u8]) -> Result<ParsedTexture, String> {
                     chain.mips.len() as u32 + generated_mips
                 );
             }
+        }
+        // A base-only file needed generation first. Discard skipped levels
+        // and their reserved capacity after generation.
+        let (mut w, mut h) = (w, h);
+        if no_mip_bc && generated_mips > 0 && bias > 0 {
+            let mut skipped = 0;
+            for _ in 0..bias.min(mips - 1) {
+                if w % 8 != 0 || h % 8 != 0 { break; }
+                skipped += fmt.level_size(w,h);
+                w /= 2;
+                h /= 2;
+                mips -= 1;
+            }
+            if skipped > 0 { data = data.split_off(skipped); }
         }
         let tex = WorldTexture::compressed(w, h, fmt, mips, data);
         if !tex.is_valid() {
@@ -1682,6 +1718,60 @@ pub fn load_with_options(
     level_arg: Option<&str>,
     opts: LoadOptions,
 ) -> Result<LevelAssets, String> {
+    load_cancelable(root_path, level_arg, opts, &crate::startup::Cancel::default())
+}
+
+/// Budgets apply to CPU and GPU payloads owned by the world loader.
+/// Driver reservations and other subsystems are reported separately.
+struct WorldBudget {
+    ram: usize,
+    vram: usize,
+    bias: u32,
+}
+
+impl WorldBudget {
+    fn from_env() -> Result<Self, String> {
+        Ok(Self {
+            ram: crate::startup::mib("GWE_WORLD_RAM_MIB", 3072)?,
+            vram: crate::startup::mib("GWE_WORLD_VRAM_MIB", 3072)?,
+            bias: std::env::var("GWE_TEXTURE_MIP_BIAS").unwrap_or_else(|_| "0".into())
+                .parse::<u32>().map_err(|_| "GWE_TEXTURE_MIP_BIAS: expected unsigned integer")?.min(12),
+        })
+    }
+
+    fn check(&self, ram: usize, vram: usize) -> Result<(), String> {
+        if ram > self.ram || vram > self.vram {
+            return Err(format!("world payload budget exceeded: RAM {ram}/{} VRAM {vram}/{} bytes", self.ram, self.vram));
+        }
+        Ok(())
+    }
+}
+
+pub fn load_cancelable(
+    root_path: &str,
+    level_arg: Option<&str>,
+    opts: LoadOptions,
+    cancel: &crate::startup::Cancel,
+) -> Result<LevelAssets, String> {
+    std::thread::scope(|scope| {
+        let read = || gwe_items::ItemRegistry::load(std::path::Path::new(root_path));
+        let registry = std::thread::Builder::new().name("gwe-item-registry".into())
+            .spawn_scoped(scope, read);
+        load_inner(root_path, level_arg, opts, cancel, || match registry {
+            Ok(worker) => worker.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            Err(_) => read(),
+        })
+    })
+}
+
+fn load_inner(
+    root_path: &str,
+    level_arg: Option<&str>,
+    opts: LoadOptions,
+    cancel: &crate::startup::Cancel,
+    registry: impl FnOnce() -> gwe_items::ItemRegistry,
+) -> Result<LevelAssets, String> {
+    let budget = WorldBudget::from_env()?;
     let t_all = Instant::now();
     let root = AssetRoot::open(root_path).map_err(|e| e.to_string())?;
     let mut report = Vec::new();
@@ -1693,8 +1783,7 @@ pub fn load_with_options(
     // --- level.geom --------------------------------------------------------
     let geom_path = format!("levels/{level_name}/level.geom");
     let t0 = Instant::now();
-    let geom_bytes = root
-        .read(&geom_path)
+    let geom_bytes = cancel.read(&root, &geom_path)
         .map_err(|e| format!("read {geom_path}: {e}"))?;
     let read_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let t1 = Instant::now();
@@ -1725,7 +1814,7 @@ pub fn load_with_options(
     // --- `level` visual table ---------------------------------------------
     let t2 = Instant::now();
     let level_path = format!("levels/{level_name}/level");
-    let level_file = match root.read(&level_path) {
+    let level_file = match cancel.read(&root, &level_path) {
         Ok(bytes) => match {
             let _z = gwe_profiler::zone!("assets/load_level/parse/level");
             LevelFile::parse(&bytes)
@@ -1791,6 +1880,8 @@ pub fn load_with_options(
     if visual_emitted == 0 {
         return Err(format!("{level_path}: no valid visual index ranges"));
     }
+    drop(geom);
+    cancel.check()?;
     let index_ms = t4.elapsed().as_secs_f64() * 1000.0;
 
     // --- material batches ---------------------------------------------------
@@ -1854,7 +1945,9 @@ pub fn load_with_options(
         // Material identity -> material description; also the batch grouping
         // keys. `""` is the shared stub batch.
         let mut identity_material: HashMap<String, BatchMaterial> = HashMap::new();
-        let mut identity_indices: HashMap<String, Vec<u32>> = HashMap::new();
+        // Each identity stores a total and references to its ordered key
+        // buckets. Copy directly into the final IB, never a second full IB.
+        let mut identity_indices: HashMap<String, (usize, Vec<&[u32]>)> = HashMap::new();
         let mut decoded_files = 0u32;
         let mut decoded_bytes: u64 = 0;
         let mut compressed_files = 0u32;
@@ -2191,14 +2284,55 @@ pub fn load_with_options(
         let t_parallel = Instant::now();
         let mut loaded: Vec<Result<ParsedTexture, String>> = {
             let _zd = gwe_profiler::zone!("assets/load_level/decode");
-            unique_paths
-                .par_iter()
-                .map(|(_, path)| {
-                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/assets/decode");
-                    load_texture(&root, path)
-                })
-                .collect()
+            // Base maps first, then light/detail/bump dependencies. Restore
+            // source order for all publication, diagnostics and material ids.
+            let bases: HashSet<_> = identity_material.values().map(|m| m.base.as_str()).collect();
+            let (primary, secondary): (Vec<_>, Vec<_>) = unique_paths.iter().enumerate()
+                .partition(|(_, (key, _))| bases.contains(key.as_str()));
+            let geometry = vertices.len() * 4 + visual_emitted as usize * 4;
+            let mut payload = geometry;
+            budget.check(payload, payload)?;
+            let mut out: Vec<_> = (0..unique_paths.len()).map(|_| Err(String::new())).collect();
+            let mut queue_peak = 0;
+            for tier in [&primary, &secondary] {
+                for jobs in tier.chunks(64) {
+                    cancel.check()?;
+                    let requests: Vec<_> = jobs.par_iter().map(|(pos, (_, path))| {
+                        (*pos, texture_read::Request::open(&root, path, cancel, budget.bias))
+                    }).collect();
+                    let mut pending = requests.into_iter().peekable();
+                    while pending.peek().is_some() {
+                        cancel.check()?;
+                        let mut group = Vec::new();
+                        let mut queued = 0usize;
+                        while let Some((_, request)) = pending.peek() {
+                            let cost = request.as_ref().map_or(0, |r| r.cost());
+                            let max = (budget.ram - payload).min(192 << 20);
+                            if queued + cost > max && !group.is_empty() { break; }
+                            budget.check(payload + queued + cost, payload)?;
+                            queued += cost;
+                            group.push(pending.next().unwrap());
+                        }
+                        queue_peak = queue_peak.max(queued);
+                        let results: Vec<_> = group.into_par_iter().map(|(pos, request)| {
+                            let _z = gwe_profiler::tracy_zone!(rayon, "worker/assets/decode");
+                            (pos, request.and_then(|r| r.load(cancel, budget.bias)))
+                        }).collect();
+                        for (pos, result) in results {
+                            if let Ok(ref parsed) = result {
+                                payload += parsed.texture.data.len();
+                                budget.check(payload, payload)?;
+                            }
+                            out[pos] = result;
+                        }
+                    }
+                }
+            }
+            report.push(format!("memory: DDS base={} secondary={} batch_max=64 queue_peak={queue_peak} mip_bias={}",
+                primary.len(), secondary.len(), budget.bias));
+            out
         };
+        cancel.check()?;
         let parallel_ms = t_parallel.elapsed().as_secs_f64() * 1000.0;
 
         // Decode / upload every unique DDS once (base textures, static
@@ -2242,10 +2376,10 @@ pub fn load_with_options(
         for (ki, key) in keys.iter().enumerate() {
             let identity = key_identity[ki].clone();
             let group = identity_indices.entry(identity).or_default();
-            key_offsets.push(group.len() as u32);
+            key_offsets.push(group.0 as u32);
             let bucket = &material_indices[key.as_str()];
-            phases.key_group_copy_bytes += (bucket.len() * std::mem::size_of::<u32>()) as u64;
-            group.extend_from_slice(bucket);
+            group.0 += bucket.len();
+            group.1.push(bucket);
         }
         // Resolve a DDS path key to its uploaded texture index (shared stub
         // when the path is empty or failed to decode).
@@ -2262,7 +2396,7 @@ pub fn load_with_options(
         // Largest batches first (early Z), then by material identity.
         let mut identities: Vec<(String, u32)> = identity_indices
             .iter()
-            .map(|(id, v)| (id.clone(), v.len() as u32))
+            .map(|(id, v)| (id.clone(), v.0 as u32))
             .collect();
         identities.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         phases.group_ms = t_group.elapsed().as_secs_f64() * 1000.0;
@@ -2273,6 +2407,8 @@ pub fn load_with_options(
         let mut bump_batches = 0u32;
         let mut bump_enc_counts = [0u32; 3];
         let mut spec_batches = 0u32;
+        indices.try_reserve_exact(identities.iter().map(|(_, n)| *n as usize).sum())
+            .map_err(|e| format!("merged world indices: {e}"))?;
         for (identity, count) in &identities {
             let start = indices.len() as u32;
             if batches.len() > u16::MAX as usize {
@@ -2370,7 +2506,9 @@ pub fn load_with_options(
             let batch_index = batches.len() as u16;
             phases.batch_copy_bytes +=
                 (*count as usize * std::mem::size_of::<u32>()) as u64;
-            indices.extend_from_slice(&identity_indices[identity]);
+            for bucket in &identity_indices[identity].1 {
+                indices.extend_from_slice(bucket);
+            }
             batches.push(MaterialBatch {
                 index_start: start,
                 index_count: *count,
@@ -2598,12 +2736,8 @@ pub fn load_with_options(
             primary = i;
         }
     }
-    let texture = textures.get(primary).cloned().unwrap_or_else(stub_texture);
-    // Plan 64 M1: inventory of the copies this loader keeps, one line per
-    // load: the cloned primary texture, the index buckets copied into the
-    // identity groups and into the merged buffer, and the mesh payload the
-    // renderer uploads afterwards.
-    let primary_clone_bytes = textures.get(primary).map(|t| t.data.len() as u64).unwrap_or(0);
+    // Keep an index into the existing payload for the NPC fallback.
+    let primary_clone_bytes = 0u64;
     let textures_payload_bytes: u64 = textures.iter().map(|t| t.data.len() as u64).sum();
     report.push(format!(
         "material copies: primary texture clone {:.2} MB, texture payload {:.2} MB, key->group index copies {:.2} MB, group->mesh index copies {:.2} MB, mesh vertices {:.2} MB, mesh indices {:.2} MB",
@@ -2640,7 +2774,6 @@ pub fn load_with_options(
             a[0], a[1], a[2], a[3], a[4], a[5]
         ));
     }
-    drop(geom);
     drop(material_indices);
     // --- world bounds of the visual table (R-1 frustum culling) ----------
     let mut bounds = match &level_file {
@@ -2675,11 +2808,11 @@ pub fn load_with_options(
     // --- level.cform (AABB for the camera) ---------------------------------
     let cform_path = format!("levels/{level_name}/level.cform");
     let mut cform_aabb: Option<[f32; 6]> = None;
-    let mut cform_mesh: Option<CformMesh> = None;
+    let mut collision = None;
     let mut rain_cover = None;
     if root.exists(&cform_path) {
         let t = Instant::now();
-        match root.read(&cform_path) {
+        match cancel.read(&root, &cform_path) {
             Ok(bytes) => {
                 let t_read = t.elapsed().as_secs_f64() * 1000.0;
                 let tp = Instant::now();
@@ -2717,9 +2850,7 @@ pub fn load_with_options(
                         } else {
                             report.push("  cform aabb is degenerate — using mesh bounds".to_string());
                         }
-                        if opts.draw_colliders {
-                            cform_mesh = Some(cf);
-                        }
+                        collision = Some((cf, bytes.len()));
                     }
                     Err(e) => report.push(format!("{cform_path}: parse failed: {e}")),
                 }
@@ -2740,15 +2871,20 @@ pub fn load_with_options(
     ));
 
     // --- spawn static objects + debug collider overlay --------------------
+    cancel.check()?;
+    let registry = registry();
     let statics_stats = crate::statics::append_to_level(
         &root,
+        &registry,
+        cancel,
+        budget.bias,
         &level_name,
         crate::statics::StaticOptions {
             statics: opts.statics,
             draw_colliders: opts.draw_colliders,
             pbr: opts.pbr,
         },
-        cform_mesh.as_ref(),
+        collision.as_ref().map(|(mesh, _)| mesh),
         [focus.center.x, focus.center.y, focus.center.z],
         &mut mesh,
         &mut textures,
@@ -2768,10 +2904,26 @@ pub fn load_with_options(
         "level load done: {:.1} ms total (CPU)",
         t_all.elapsed().as_secs_f64() * 1000.0
     ));
+    cancel.check()?;
+    let geometry = (mesh.vertices.len() + mesh.indices.len()) * 4;
+    let texture_bytes: usize = textures.iter().map(|t| t.data.len()).sum();
+    let vram = geometry + texture_bytes;
+    let collision_bytes = collision.as_ref().map_or(0, |(mesh, _)|
+        std::mem::size_of_val(mesh.vertices.as_slice()) + std::mem::size_of_val(mesh.faces.as_slice()));
+    let ram = (mesh.vertices.capacity() + mesh.indices.capacity()) * 4
+        + textures.iter().map(|t| t.data.capacity()).sum::<usize>()
+        + std::mem::size_of_val(batches.as_slice()) + std::mem::size_of_val(bounds.visuals.as_slice())
+        + std::mem::size_of_val(visual_draws.as_slice()) + collision_bytes;
+    budget.check(ram, vram)?;
+    report.push(format!("memory: world geometry={geometry} textures={texture_bytes} cform={collision_bytes} ram={ram}/{} vram={vram}/{} cpu_gpu_payload_overlap={}",
+        budget.ram, budget.vram, ram - collision_bytes + vram));
     Ok(LevelAssets {
         level_name,
         mesh,
-        texture,
+        primary_texture: primary,
+        collision,
+        registry: Some(registry),
+        spawn: statics_stats.spawn,
         textures,
         batches,
         visuals: visual_draws,
@@ -2947,7 +3099,7 @@ mod tests {
 
     /// Builds a legacy DXT1 (BC1) DDS file: 4-byte magic + 124-byte header +
     /// `payload`.
-    fn synthetic_dxt1_dds(width: u32, height: u32, mip_count: u32, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn synthetic_dxt1_dds(width: u32, height: u32, mip_count: u32, payload: &[u8]) -> Vec<u8> {
         let mut b = Vec::with_capacity(128 + payload.len());
         b.extend_from_slice(b"DDS ");
         b.extend_from_slice(&124u32.to_le_bytes()); // dwSize
@@ -2974,6 +3126,29 @@ mod tests {
         b.extend_from_slice(&0u32.to_le_bytes()); // reserved2
         b.extend_from_slice(payload);
         b
+    }
+
+    #[test]
+    fn payload_budget_accepts_boundary_rejects_each_excess() {
+        let b = WorldBudget { ram: 80, vram: 60, bias: 0 };
+        assert!(b.check(80, 60).is_ok());
+        assert!(b.check(81, 60).is_err());
+        assert!(b.check(80, 61).is_err());
+    }
+
+    #[test]
+    fn mip_bias_keeps_aligned_tail_and_exact_bytes() {
+        let payload = (0u8..56).collect::<Vec<_>>();
+        let bytes = synthetic_dxt1_dds(8, 8, 4, &payload);
+        let parsed = parse_dds_biased(&bytes, 20).unwrap();
+        let tex = parsed.texture;
+        assert!(tex.is_valid());
+        assert_eq!((tex.width, tex.height, tex.mips), (4, 4, 3));
+        assert_eq!(tex.data, payload[32..]);
+        let base = synthetic_dxt1_dds(8, 8, 1, &payload[..32]);
+        let tex = parse_dds_biased(&base, 1).unwrap().texture;
+        assert_eq!((tex.width, tex.height, tex.mips), (4, 4, 3));
+        assert!(tex.is_valid());
     }
 
     #[test]

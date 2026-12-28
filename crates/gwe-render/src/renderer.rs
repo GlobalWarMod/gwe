@@ -1,6 +1,9 @@
 //! Multi-view renderer: builds a `FrameGraph` per view, encodes views in
 //! parallel (rayon) into separate `CommandEncoder`s and submits them together.
 
+mod submission;
+pub use submission::{PassGeometry, ResidentGeometry, SubmittedGeometry};
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -373,7 +376,7 @@ fn validate_world_ranges(
 /// `MAX_SHADOW_CASCADES` (4) shadow pass marks, then either the forward
 /// Scene / Composite / Ui marks or the deferred GBuffer / Lighting / Sky /
 /// Transparent / Composite / Ui marks — at most 12 marks.
-const GPU_SLOTS_PER_VIEW: u32 = 12;
+const GPU_SLOTS_PER_VIEW: u32 = 1 + MAX_SHADOW_CASCADES + 5 + 2;
 /// GBuffer albedo + packed gloss target (`Rgba8UnormSrgb`: colour channels
 /// are sRGB encoded so the albedo keeps 8 significant bits; alpha is linear
 /// gloss / 256).
@@ -969,6 +972,7 @@ struct ShadowGpu {
 }
 
 struct ViewEncoded {
+    submitted: Vec<PassGeometry>,
     /// Index of the view in `Renderer::views` (the frame report reads the
     /// view name from there; no per-frame `String` clone here).
     view_index: usize,
@@ -1215,6 +1219,7 @@ pub struct Renderer {
     crowd_options: crate::CrowdOptions,
     crowd_stats: crate::CrowdStats,
     crowd_actors: Vec<crate::crowd::Actor>,
+    crowd_color_distance: f32,
     crowd_indices: Vec<u32>,
     /// HUD-skinned layers (weapon viewmodel / player body, `hud_skinned.rs`):
     /// two independent slots drawn only in the Primary view. Empty slots cost
@@ -1454,6 +1459,7 @@ pub struct Renderer {
     present_mark_base: u32,
     /// Draw calls recorded in the previous frame; used by the adaptive
     /// parallel-encoding heuristic (parallel pays off only for heavy scenes).
+    submitted: Vec<PassGeometry>,
     last_draw_hint: u32,
     /// World publication generation: bumped on every `set_world_batches`,
     /// stamped into the direct batch -> material resolver and the stored range
@@ -1698,6 +1704,13 @@ fn make_water_bind_group(
             },
         ],
     })
+}
+
+/// Reserve at least one worker for the world. One view or a single encode
+/// worker cannot benefit from dispatch to an auxiliary Rayon pool.
+pub fn view_worker_budget(available: usize, views: usize) -> usize {
+    let count = views.min(available.saturating_sub(1));
+    if count < 2 { 0 } else { count }
 }
 
 impl Renderer {
@@ -4115,8 +4128,8 @@ impl Renderer {
 
         // Parallel view encoding: one worker per view, never one per core.
         let parallel_encode = device.capabilities().parallel_encoding;
-        let requested = if parallel_encode && views.len() > 1 {
-            views.len()
+        let requested = if parallel_encode {
+            view_worker_budget(std::thread::available_parallelism().map_or(1, usize::from), views.len())
         } else {
             0
         };
@@ -4187,6 +4200,7 @@ impl Renderer {
             },
             crowd_stats: Default::default(),
             crowd_actors: Vec::new(),
+            crowd_color_distance: f32::INFINITY,
             crowd_indices: Vec::new(),
             hud_skinned: HudSkinnedGpu::new(),
             details: details_init,
@@ -4285,6 +4299,7 @@ impl Renderer {
             acc,
             parallel_encode,
             encode_pool,
+            submitted: Vec::new(),
             last_draw_hint: 0,
             world_generation: 0,
             last_gpu_passes: Vec::new(),
@@ -4394,6 +4409,20 @@ impl Renderer {
         batches: &[MaterialBatch],
         rain_cover: Option<&crate::rain_cover::RainCover>,
     ) -> Result<WorldStats, RhiError> {
+        self.upload_world_paced(mesh, textures, batches, rain_cover, 16 << 20, |_, _| Ok(()))
+    }
+
+    /// The caller can flush queued writes and wait for its next upload
+    /// allowance before each chunk. An error drops the private candidate.
+    pub fn upload_world_paced(
+        &mut self,
+        mesh: &WorldMesh,
+        textures: &[WorldTexture],
+        batches: &[MaterialBatch],
+        rain_cover: Option<&crate::rain_cover::RainCover>,
+        chunk_bytes: usize,
+        mut charge: impl FnMut(&dyn Device, usize) -> Result<(), RhiError>,
+    ) -> Result<WorldStats, RhiError> {
         let _z = gwe_profiler::zone!("render/world_upload");
         if mesh.is_empty() || batches.is_empty() {
             self.world = None;
@@ -4473,30 +4502,32 @@ impl Renderer {
         // --- vertex / index buffers -----------------------------------------
         // Large uploads are split into chunks so no backend needs a single
         // multi-megabyte staging buffer.
-        const UPLOAD_CHUNK: usize = 16 * 1024 * 1024;
-        let vb_bytes = f32_bytes(&mesh.vertices);
+        let chunk = chunk_bytes.clamp(4, 16 << 20) / 4;
         let vb = self.device.create_buffer(&BufferDesc::new(
             "world-vb",
-            vb_bytes.len() as u64,
+            mesh.vertices.len() as u64 * 4,
             BufferUsage::VERTEX | BufferUsage::COPY_DST,
         ))?;
-        for (i, chunk) in vb_bytes.chunks(UPLOAD_CHUNK).enumerate() {
-            self.device
-                .write_buffer(&vb, (i * UPLOAD_CHUNK) as u64, chunk);
-        }
-        let mut ib_bytes: Vec<u8> = Vec::with_capacity(index_count * 4);
-        for idx in &mesh.indices {
-            ib_bytes.extend_from_slice(&idx.to_le_bytes());
+        // Never materialise a second full vertex/index buffer.
+        let mut staging = Vec::with_capacity(chunk.min(mesh.vertices.len().max(index_count)) * 4);
+        for (i, values) in mesh.vertices.chunks(chunk).enumerate() {
+            charge(&*self.device, values.len() * 4)?;
+            staging.clear();
+            staging.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+            self.device.write_buffer(&vb, (i * chunk * 4) as u64, &staging);
         }
         let ib = self.device.create_buffer(&BufferDesc::new(
             "world-ib",
-            ib_bytes.len() as u64,
+            index_count as u64 * 4,
             BufferUsage::INDEX | BufferUsage::COPY_DST,
         ))?;
-        for (i, chunk) in ib_bytes.chunks(UPLOAD_CHUNK).enumerate() {
-            self.device
-                .write_buffer(&ib, (i * UPLOAD_CHUNK) as u64, chunk);
+        for (i, values) in mesh.indices.chunks(chunk).enumerate() {
+            charge(&*self.device, values.len() * 4)?;
+            staging.clear();
+            staging.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+            self.device.write_buffer(&ib, (i * chunk * 4) as u64, &staging);
         }
+        drop(staging);
 
         // --- material textures ---------------------------------------------
         let mut tex_gpus: Vec<WorldTextureGpu> = Vec::with_capacity(textures.len());
@@ -4506,6 +4537,7 @@ impl Renderer {
         let mut primary = (0u32, 0u32);
         let mut primary_area = 0u64;
         for (ti, t) in textures.iter().enumerate() {
+            charge(&*self.device, t.data.len())?;
             let tex = upload_world_texture(
                 &*self.device,
                 &format!("world-texture-{ti}"),
@@ -4785,10 +4817,10 @@ impl Renderer {
         log::info!(
             "renderer: world mesh uploaded: {} vertices ({} bytes vb), {} indices ({} triangles, {} bytes ib), {} material textures ({:.1} MB, {} compressed, {} mips, largest {}x{}), {} batches ({} materials, {} lightmapped, {} transparent){}",
             stats.vertices,
-            vb_bytes.len(),
+            mesh.vertices.len() * 4,
             stats.indices,
             stats.triangles,
-            ib_bytes.len(),
+            mesh.indices.len() * 4,
             stats.textures,
             stats.texture_bytes as f64 / (1024.0 * 1024.0),
             stats.compressed_textures,
@@ -5788,6 +5820,18 @@ impl Renderer {
         counts
     }
 
+    /// Includes forced redraws after a visibility change, just like frame().
+    pub fn view_active(&self, index: usize) -> bool {
+        self.view_active_at(index, self.frame_index)
+    }
+
+    fn view_active_at(&self, index: usize, frame_index: u64) -> bool {
+        self.views.get(index).is_some_and(|v| {
+            v.is_due(frame_index)
+                || self.world.as_ref().is_some_and(|w| w.refresh_views[index])
+        })
+    }
+
     fn prepare_crowd(&mut self, active: &[usize]) {
         self.crowd_stats = Default::default();
         let Some(main) = self.skinned.as_mut() else {
@@ -5818,10 +5862,12 @@ impl Renderer {
                 view: vi,
                 first_view: idx == 0,
                 cam,
+                aspect: target.width as f32 / target.height.max(1) as f32,
                 height: target.height,
                 resolution: self.shadow_settings.resolution,
                 shadows: &shadows,
                 actors: &self.crowd_actors,
+                color_distance: self.crowd_color_distance,
                 poses,
                 bones,
                 options: self.crowd_options,
@@ -5848,6 +5894,17 @@ impl Renderer {
         &mut self,
         instances: &[SkinnedInstance<'_>],
         parts: &[(u64, u64)],
+    ) -> Result<(), RhiError> {
+        self.set_skinned_population_limited(instances, parts, f32::INFINITY)
+    }
+
+    /// The caster union may include actors beyond the colour cutoff. Apply
+    /// that cutoff independently to the posed geometry for each camera.
+    pub fn set_skinned_population_limited(
+        &mut self,
+        instances: &[SkinnedInstance<'_>],
+        parts: &[(u64, u64)],
+        color_distance: f32,
     ) -> Result<(), RhiError> {
         if !parts.is_empty() {
             let allowed = self.skin_parts.iter().fold(1, |a, p| a | p.geometry.mask);
@@ -6034,6 +6091,7 @@ impl Renderer {
                 bytemuck::cast_slice(&skinned.batch_palettes_staging),
             );
         }
+        self.crowd_color_distance = color_distance.max(0.);
         skinned.batch_instances_count = n as u32;
         Ok(())
     }
@@ -8353,7 +8411,7 @@ impl Renderer {
                 push(&mut slots, "Composite", 1);
                 push(&mut slots, "Ui", 1);
             }
-            debug_assert!(mark <= base + GPU_SLOTS_PER_VIEW);
+            debug_assert!(mark < base + GPU_SLOTS_PER_VIEW);
         }
         slots.push(MarkSlot {
             view: "Present".to_string(),
@@ -8649,6 +8707,11 @@ impl Renderer {
         &self.views
     }
 
+    /// Draw ranges captured in metrics mode on the last submitted frame.
+    pub fn submitted_geometry(&self) -> &[PassGeometry] {
+        &self.submitted
+    }
+
     pub fn primary_size(&self) -> (u32, u32) {
         self.primary_size
     }
@@ -8692,11 +8755,7 @@ impl Renderer {
         // buffer is put back (with its capacity) before this function returns.
         let mut active = std::mem::take(&mut self.scratch_active);
         active.clear();
-        for (i, v) in self.views.iter().enumerate() {
-            if v.is_due(frame_index) || self.world.as_ref().is_some_and(|w| w.refresh_views[i]) {
-                active.push(i);
-            }
-        }
+        active.extend((0..self.views.len()).filter(|&i| self.view_active_at(i, frame_index)));
         if let Some(world) = &mut self.world {
             world.refresh_views.fill(false);
         }
@@ -8754,8 +8813,10 @@ impl Renderer {
         let mut draw_calls: u32 = 0;
         let mut shadow_draw_calls: u32 = 0;
         let mut shadow_triangles: u64 = 0;
+        let mut submitted = Vec::new();
         for result in results.drain(..) {
             let encoded = result?;
+            submitted.extend(encoded.submitted);
             encode_cpu_ms = encode_cpu_ms.max(encoded.encode_ms + encoded.build_ms);
             draw_calls = draw_calls.saturating_add(encoded.draw_calls);
             shadow_draw_calls = shadow_draw_calls.saturating_add(encoded.shadow_draw_calls);
@@ -8867,7 +8928,6 @@ impl Renderer {
                 fg.set_imported_view(self.present_dst, frame.view.clone());
             }
             let p_start = Instant::now();
-            let mut encoder = self.device.begin_encoder("present")?;
             let present_base = if self.gpu_timers.is_some() {
                 Some(self.present_mark_base)
             } else {
@@ -8876,10 +8936,12 @@ impl Renderer {
             // Take the cached graph out while `execute_graph(&self)` runs so
             // the immutable renderer borrow and the graph field do not alias;
             // put it back right after (rebuilt on the next frame on error).
-            let fg = self.present_fg.take().expect("present graph built above");
+            let mut fg = self.present_fg.take().expect("present graph built above");
+            let mut encoder = self.device.begin_encoder("present")?;
             let result = self.execute_graph(&fg, &mut *encoder, present_base);
+            fg.detach_import(self.present_dst);
             self.present_fg = Some(fg);
-            result?;
+            submitted.extend(result?);
             let cmd = encoder.finish()?;
             commands.push(cmd);
             log::debug!("present encode {:.3} ms", p_start.elapsed().as_secs_f64() * 1000.0);
@@ -8890,6 +8952,7 @@ impl Renderer {
         {
             let _zsubmit = gwe_profiler::zone!("render/submit");
             self.device.submit(commands)?;
+            self.submitted = submitted;
         }
         let submit_ms = submit_start.elapsed().as_secs_f64() * 1000.0;
         if gwe_profiler::mode().collects_metrics() {
@@ -9067,15 +9130,10 @@ impl Renderer {
         const MB: f64 = 1024.0 * 1024.0;
         let mut textures = self.water_high_bytes() as f64;
         let mut geometry = 0u64;
-        if let Some(w) = self.world_stats() {
-            textures += w.texture_bytes as f64;
-            geometry += w.vertices as u64 * WORLD_VERTEX_STRIDE as u64
-                + w.indices as u64 * std::mem::size_of::<u32>() as u64;
+        for g in self.resident_geometry() {
+            geometry += g.geometry_bytes;
+            textures += g.texture_bytes as f64;
         }
-        let crowd = self.crowd_stats();
-        textures += crowd.texture_bytes as f64;
-        geometry += crowd.mesh_bytes + crowd.storage_bytes;
-        geometry += self.hud_skinned.geometry_bytes();
         // Laser dot glow: single-quad vertex buffer + its 80-byte uniform.
         geometry += (LASER_DOT_VERTEX_BYTES as u64) + BULLET_FX_UNIFORM_BYTES;
         ((textures / MB) as f32, (geometry as f64 / MB) as f32)
@@ -9389,6 +9447,12 @@ impl Renderer {
                 payload: ViewPass::Lighting { view_index },
             });
             // 3. Sky: drawn over the lit HDR target (far-plane depth test).
+            // The same physical depth is loaded from GBuffer (D0). A
+            // distinct graph id (D1) models the version after grass writes;
+            // otherwise the scheduler could place Lighting after this pass.
+            let after_details = fg.import_texture(self.gbuffer[view_index].depth.view().clone());
+            let mut sky_reads = shadow_ids.clone();
+            sky_reads.push(depth);
             fg.add_pass(PassNode {
                 name: format!("{}-sky", view.name),
                 color: Some(PassAttachment {
@@ -9398,23 +9462,16 @@ impl Renderer {
                 }),
                 extra_colors: Vec::new(),
                 depth: Some(PassAttachment {
-                    resource: depth,
+                    resource: after_details,
                     load: AttachmentLoad::Load,
                     store: PassStore::Store,
                 }),
-                depth_write: false,
-                reads: Vec::new(),
+                depth_write: true,
+                reads: sky_reads,
                 writes: vec![color],
                 payload: ViewPass::Sky { view_index },
             });
-            // 3b. `high` water: linear scene-depth copy (`R32Float`), the
-            //     water shader reads it for the depth-based absorption /
-            //     shoreline fade / foam (depth itself cannot be sampled
-            //     while attached to the Transparent pass). No `reads` entry:
-            //     the full-screen copy is declared right after the passes that
-            //     produce its source depth, so the deterministic schedule
-            //     (smallest declaration index first) keeps it right before
-            //     Transparent, which consumes the copy texture.
+            // Sample the depth after all opaque geometry.
             if let (true, Some(copy_id)) = (water_high, water_depth_copy) {
                 fg.add_pass(PassNode {
                     name: format!("{}-water-depth", view.name),
@@ -9426,7 +9483,7 @@ impl Renderer {
                     extra_colors: Vec::new(),
                     depth: None,
                     depth_write: false,
-                    reads: Vec::new(),
+                    reads: vec![after_details],
                     writes: vec![copy_id],
                     payload: ViewPass::WaterDepth { view_index },
                 });
@@ -9443,12 +9500,12 @@ impl Renderer {
                 }),
                 extra_colors: Vec::new(),
                 depth: Some(PassAttachment {
-                    resource: depth,
+                    resource: after_details,
                     load: AttachmentLoad::Load,
                     store: PassStore::Discard,
                 }),
                 depth_write: false,
-                reads: Vec::new(),
+                reads: shadow_ids.into_iter().chain(water_depth_copy).collect(),
                 writes: vec![color],
                 payload: ViewPass::Transparent { view_index },
             });
@@ -9489,7 +9546,7 @@ impl Renderer {
                     extra_colors: Vec::new(),
                     depth: None,
                     depth_write: false,
-                    reads: Vec::new(),
+                    reads: vec![depth],
                     writes: vec![copy_id],
                     payload: ViewPass::WaterDepth { view_index },
                 });
@@ -9509,7 +9566,7 @@ impl Renderer {
                         store: PassStore::Discard,
                     }),
                     depth_write: false,
-                    reads: Vec::new(),
+                    reads: vec![copy_id],
                     writes: vec![color],
                     payload: ViewPass::Water { view_index },
                 });
@@ -9674,14 +9731,21 @@ impl Renderer {
         } else {
             None
         };
-        self.execute_graph_with_schedule(&fg, &sched, &mut *encoder, gpu_base)?;
+        let submitted = self.execute_graph_with_schedule(&fg, &sched, &mut *encoder, gpu_base)?;
         let commands = encoder.finish()?;
-        // Statistics of the recorded commands, computed once from the prepared
-        // lists: `encode_ms` includes this walk (plan 92 R3).
-        let counts = self.count_view_draws(view_index);
+        let counts = if submitted.is_empty() {
+            self.count_view_draws(view_index)
+        } else {
+            let mut counts = ViewDrawCounts::default();
+            for pass in &submitted {
+                pass.accumulate(&mut counts);
+            }
+            counts
+        };
         let encode_ms = enc_start.elapsed().as_secs_f64() * 1000.0;
 
         Ok(ViewEncoded {
+            submitted,
             view_index,
             id: view.id,
             commands,
@@ -9930,7 +9994,7 @@ impl Renderer {
         fg: &FrameGraph<ViewPass>,
         encoder: &mut dyn CommandEncoder,
         gpu_base: Option<u32>,
-    ) -> Result<(), RhiError> {
+    ) -> Result<Vec<PassGeometry>, RhiError> {
         let sched = fg.schedule();
         self.execute_graph_with_schedule(fg, &sched, encoder, gpu_base)
     }
@@ -9945,11 +10009,25 @@ impl Renderer {
         sched: &crate::framegraph::Schedule,
         encoder: &mut dyn CommandEncoder,
         gpu_base: Option<u32>,
-    ) -> Result<(), RhiError> {
-        let gpu_base = gpu_base.filter(|_| self.gpu_timers.is_some());
+    ) -> Result<Vec<PassGeometry>, RhiError> {
+        let gpu_base = gpu_base.filter(|&base| {
+            let capacity = if base == self.present_mark_base {
+                GPU_PRESENT_SLOTS
+            } else {
+                GPU_SLOTS_PER_VIEW
+            };
+            // Never overwrite another view's start mark, even in release.
+            self.gpu_timers.is_some() && sched.order.len() < capacity as usize
+        });
         if let (Some(base), Some(timers)) = (gpu_base, self.gpu_timers.as_ref()) {
             encoder.write_timestamp(timers, base);
         }
+        let measure = gwe_profiler::mode().collects_metrics();
+        let mut submitted = if measure {
+            Vec::with_capacity(sched.order.len())
+        } else {
+            Vec::new()
+        };
         let mut transients: HashMap<u32, TextureResource> = HashMap::new();
         for (order_idx, &pass_idx) in sched.order.iter().enumerate() {
             // Acquire transient resources whose lifetime starts here.
@@ -10042,6 +10120,19 @@ impl Renderer {
                 });
             }
 
+            let mut begin = |record: &mut dyn FnMut(&mut dyn RenderPassEncoder)| {
+                if measure {
+                    let mut stats = PassGeometry::new(&pass.payload);
+                    encoder.begin_render_pass(&desc, &mut |inner| {
+                        record(&mut submission::MeasuredPass {
+                            renderer: self, inner, stats: &mut stats, category: 5,
+                        });
+                    });
+                    submitted.push(stats);
+                } else {
+                    encoder.begin_render_pass(&desc, record);
+                }
+            };
             match &pass.payload {
                 ViewPass::Shadow {
                     view_index: vi,
@@ -10049,58 +10140,58 @@ impl Renderer {
                 } => {
                     let _z = gwe_profiler::tracy_zone!("render/pass/shadow");
                     let (vi, cascade) = (*vi, *cascade as usize);
-                    encoder.begin_render_pass(&desc, &mut |pe| {
+                    begin(&mut |pe| {
                         self.record_shadow(pe, vi, cascade)
                     });
                 }
                 ViewPass::Scene { view_index: vi } => {
                     let _z = gwe_profiler::tracy_zone!("render/pass/scene");
                     let vi = *vi;
-                    encoder.begin_render_pass(&desc, &mut |pe| self.record_scene(pe, vi));
+                    begin(&mut |pe| self.record_scene(pe, vi));
                 }
                 ViewPass::GBuffer { view_index: vi } => {
                     let _z = gwe_profiler::tracy_zone!("render/pass/gbuffer");
                     let vi = *vi;
-                    encoder.begin_render_pass(&desc, &mut |pe| self.record_gbuffer(pe, vi));
+                    begin(&mut |pe| self.record_gbuffer(pe, vi));
                 }
                 ViewPass::Lighting { view_index: vi } => {
                     let _z = gwe_profiler::tracy_zone!("render/pass/lighting");
                     let vi = *vi;
-                    encoder.begin_render_pass(&desc, &mut |pe| self.record_lighting(pe, vi));
+                    begin(&mut |pe| self.record_lighting(pe, vi));
                 }
                 ViewPass::Sky { view_index: vi } => {
                     let _z = gwe_profiler::tracy_zone!("render/pass/sky");
                     let vi = *vi;
-                    encoder.begin_render_pass(&desc, &mut |pe| self.record_sky(pe, vi));
+                    begin(&mut |pe| self.record_sky(pe, vi));
                 }
                 ViewPass::Transparent { view_index: vi } => {
                     let _z = gwe_profiler::tracy_zone!("render/pass/transparent");
                     let vi = *vi;
-                    encoder.begin_render_pass(&desc, &mut |pe| self.record_transparent(pe, vi));
+                    begin(&mut |pe| self.record_transparent(pe, vi));
                 }
                 ViewPass::WaterDepth { view_index: vi } => {
                     let _z = gwe_profiler::tracy_zone!("render/pass/water_depth");
                     let vi = *vi;
-                    encoder.begin_render_pass(&desc, &mut |pe| self.record_water_depth(pe, vi));
+                    begin(&mut |pe| self.record_water_depth(pe, vi));
                 }
                 ViewPass::Water { view_index: vi } => {
                     let _z = gwe_profiler::tracy_zone!("render/pass/water");
                     let vi = *vi;
-                    encoder.begin_render_pass(&desc, &mut |pe| self.record_water(pe, vi));
+                    begin(&mut |pe| self.record_water(pe, vi));
                 }
                 ViewPass::Composite { format } => {
                     let _z = gwe_profiler::tracy_zone!("render/pass/composite");
                     let format = *format;
-                    encoder.begin_render_pass(&desc, &mut |pe| self.record_insert_quads(pe, format));
+                    begin(&mut |pe| self.record_insert_quads(pe, format));
                 }
                 ViewPass::Present { format } => {
                     let _z = gwe_profiler::tracy_zone!("render/pass/present");
                     let format = *format;
-                    encoder.begin_render_pass(&desc, &mut |pe| self.record_present(pe, format));
+                    begin(&mut |pe| self.record_present(pe, format));
                 }
                 ViewPass::Ui { format: _ } => {
                     let _z = gwe_profiler::tracy_zone!("render/pass/ui");
-                    encoder.begin_render_pass(&desc, &mut |pe| self.record_ui(pe));
+                    begin(&mut |pe| self.record_ui(pe));
                 }
             }
 
@@ -10120,7 +10211,7 @@ impl Renderer {
                 encoder.write_timestamp(timers, base + 1 + order_idx as u32);
             }
         }
-        Ok(())
+        Ok(submitted)
     }
 
     /// Draws one world material range of the scene pass: switches the
@@ -10534,6 +10625,9 @@ impl Renderer {
     /// far plane over the loaded HDR target (only pixels keeping the cleared
     /// depth pass the `LessEqual` test).
     fn record_sky(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
+        // Forward-shaded cutouts write depth before WaterDepth. Drawing
+        // them before sky also works with the procedural sky disabled.
+        self.details.record(pe, view_index, self.shadow_gpu.sample_bind_groups.get(view_index));
         if !self.sky.enabled {
             return;
         }
@@ -10548,10 +10642,6 @@ impl Renderer {
     /// additive world materials over the lit HDR target (depth test against
     /// the G-buffer depth, no depth write).
     fn record_transparent(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
-        // Detail objects stay forward-shaded in deferred mode: drawn over the
-        // lit target before the transparent world materials.
-        self.details
-            .record(pe, view_index, self.shadow_gpu.sample_bind_groups.get(view_index));
         self.record_world_pass(pe, view_index, true);
         // Rain streaks + weather effects over the lit HDR target (after sky,
         // before Composite); bullet FX blend additively on top of both.
@@ -11593,6 +11683,10 @@ pub(crate) mod tests {
         let atlas = solid_texture([255, 40, 40, 255]);
         let stats = r.set_details(&test_detail_mesh(), &atlas).expect("set details");
         assert_eq!((stats.models, stats.vertices, stats.indices), (1, 4, 6));
+        let resident = r.resident_geometry()[4];
+        assert_eq!((resident.vertices, resident.indices), (4, 6));
+        assert_eq!(resident.geometry_bytes, 4 * 20 + 6 * 4);
+        assert_eq!(resident.texture_bytes, 16);
         assert_eq!(even_frame_draws(&mut r), base_draws);
         assert_eq!(
             render_bytes(&mut r, &device, 2),
@@ -11698,7 +11792,7 @@ pub(crate) mod tests {
         let on = render_bytes(&mut r, &device, 2);
         assert!(
             changed_pixels(&base, &on) > 0,
-            "details must draw in the deferred Transparent pass"
+            "details must draw in the deferred sky pass"
         );
         assert_eq!(even_frame_draws(&mut r), base_draws + 1);
         r.set_details_view(0, &[], &[]).expect("clear view");
@@ -13208,6 +13302,68 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn offscreen_pose_casts_on_visible_ground_for_each_due_camera() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (ground, textures, materials) = flat_world_quad(0., 0, WorldBlendMode::Opaque);
+        r.set_world_batches(&ground, &textures, &materials).unwrap();
+        for (i, view) in r.views_mut().iter_mut().enumerate() {
+            view.camera = crate::Camera::look_at(
+                Vec3::new(i as f32 - 1., 2., 5.), Vec3::ZERO, 28.,
+            );
+        }
+        let (mesh, texture, mut actors) = skinned_test_quad();
+        r.set_skinned_mesh(&mesh, &texture).unwrap();
+        let sun = Vec3::from_array(r.environment().sun_dir);
+        actors[0].model = Mat4::from_translation(sun * (4. / sun.y))
+            * Mat4::from_scale(Vec3::splat(0.35));
+        for cascades in [2, 4] {
+            r.set_shadows(ShadowSettings {
+                enabled: true, resolution: 512, cascades, max_distance: 30.,
+                ..Default::default()
+            });
+            r.set_skinned_batch(&[]).unwrap();
+            // At 128x72 the inset rectangles cover the centre of Primary.
+            // Compare each HDR target directly before composition.
+            let baseline = [
+                read_view_bytes(&mut r, &device, 0, 2),
+                read_view_bytes(&mut r, &device, 1, 0),
+                read_view_bytes(&mut r, &device, 2, 0),
+            ];
+            r.set_skinned_batch(&actors).unwrap();
+            let all = r.frame(None).unwrap();
+            let skin = &r.skinned.as_ref().unwrap().geometry;
+            for (i, view) in r.views().iter().enumerate() {
+                assert!(all.views.iter().any(|v| v.id == view.id && v.rendered));
+                assert!(skin.draws(i, 0).is_empty());
+                assert!((1..=cascades as usize).any(|p| !skin.draws(i, p).is_empty()));
+            }
+            assert!(!r.view_active(2), "rear camera reuses its previous image");
+            let rear = read_view_bytes(&mut r, &device, 2, 0);
+            r.frame(None).unwrap();
+            assert_eq!(r.crowd_stats().color_triangles, 0);
+            for (i, clear) in baseline.iter().enumerate() {
+                let shadow = read_view_bytes(&mut r, &device, i, 0);
+                if i == 2 {
+                    assert_eq!(shadow, rear, "skipped view kept its previous image");
+                }
+                let darker = clear.chunks_exact(4).zip(shadow.chunks_exact(4))
+                    .filter(|(p, q)| p[0].saturating_sub(q[0]) > 4)
+                    .count();
+                eprintln!("offscreen caster: view {i}, {cascades} cascades, {darker} darker pixels");
+                assert!(darker > 30, "missing projected shadow in view {i}");
+            }
+            let expected: u64 = (0..2).map(|view| {
+                let mesh = &r.skinned.as_ref().unwrap().geometry;
+                (1..=cascades as usize).filter(|&p| !mesh.draws(view, p).is_empty()).count() as u64
+            }).sum();
+            assert_eq!(r.crowd_stats().draws, expected, "no work for the skipped camera");
+        }
+    }
+
+    #[test]
     fn crowd_batches_partition_poses_and_survive_budget_errors() {
         let _gpu = gpu_test_lock();
         let Some((_device, mut r)) = test_renderer() else {
@@ -13237,6 +13393,9 @@ pub(crate) mod tests {
             .add_skinned_part(2, &mesh, &tex, SkinnedMaterial::opaque())
             .is_err());
         assert_eq!(r.crowd_stats().bytes(), 2 * payload);
+        for item in &r.resident_geometry()[1..3] {
+            assert_eq!(item.geometry_bytes + item.texture_bytes, payload);
+        }
         let pair = [inst[0], inst[0]];
         assert!(r.set_skinned_population(&pair, &[(7, 4), (8, 1)]).is_err());
         r.set_skinned_population(&pair, &[(7, 2), (8, 3)]).unwrap();
@@ -16913,6 +17072,7 @@ pub(crate) mod tests {
             allocated_bytes: base,
             allocation_count: 1,
             block_count: 1,
+            reserved_bytes: None,
             budget_bytes: Some(base + need - 1),
         }));
         assert!(!r.water_budget_allows(need), "budget is tight for two sets");

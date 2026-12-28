@@ -449,8 +449,15 @@ impl NetSession {
             .server_players
             .as_ref()
             .ok_or_else(|| "server player layer is not configured".to_owned())?;
+        let mut players = server.save_state();
+        // A server save resumes characters, never the dead connection's
+        // controls. Keep the legacy queue field readable for older saves.
+        for peer in &mut players.peers {
+            peer.queue.clear();
+            peer.last_accepted_seq = (peer.last_applied_seq != 0).then_some(peer.last_applied_seq);
+        }
         let session = SavedSession {
-            players: server.save_state(),
+            players,
             grace: self.save_grace_snapshot(Instant::now()),
         };
         encode_players_section(&session)
@@ -471,7 +478,7 @@ impl NetSession {
             return Err("only a host session has server state to save".to_owned());
         }
         let authority = SavedAuthority {
-            now_ms: self.session_ms(),
+            now_ms: self.action_ms(),
             peers: self.wave22c.authority.save_peer_actions(),
         };
         encode_intents_section(&authority)
@@ -534,7 +541,7 @@ impl NetSession {
             server.restore_state(&decoded.session.players)?;
         }
         // 3) intent authority: peer actions rebased onto the new session clock + items.
-        let now_ms = self.session_ms();
+        let now_ms = self.action_ms();
         self.wave22c
             .authority
             .restore_state(decoded.authority, decoded.items, now_ms)?;

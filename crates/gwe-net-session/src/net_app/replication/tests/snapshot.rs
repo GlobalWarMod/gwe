@@ -98,7 +98,7 @@ fn lost_delta_is_covered_by_the_next_cumulative_delta() {
 }
 
 #[test]
-fn lost_ack_is_recovered_by_repeated_client_ack() {
+fn cumulative_sibling_updates_advance_before_ack() {
     let mut host = HostReplication::new(ReplicationConfig::default());
     let mut client = ClientReplication::new();
     host.client_joined(peer1());
@@ -115,8 +115,7 @@ fn lost_ack_is_recovered_by_repeated_client_ack() {
     assert_eq!(client.tick(), Tick::new(3));
     // Host still believes the client is at tick 0.
 
-    // Snapshot 6 has base 0; the client rejects it (replica tick 3), repeats ack 3 and does
-    // not ask for a resync (the host is only behind).
+    // Snapshot 6 covers the writes of 3, even though its base is still 1.
     moved[0].state.position[0] = 8.0;
     let out = host.replicate(Tick::new(6), &moved);
     let deltas: Vec<&SnapshotDelta> = out
@@ -129,12 +128,12 @@ fn lost_ack_is_recovered_by_repeated_client_ack() {
     assert_eq!(deltas.len(), 1);
     assert_eq!(deltas[0].header.base_tick, Tick::new(1));
     let outcome = client.apply(deltas[0]);
-    assert!(!outcome.applied);
-    assert_eq!(outcome.ack, Some(Tick::new(3)));
+    assert!(outcome.applied);
+    assert_eq!(outcome.ack, Some(Tick::new(6)));
     assert!(!outcome.request_snapshot);
-    assert_eq!(client.stats().missing_base, 1);
+    assert_eq!(client.stats().missing_base, 0);
 
-    // The repeated ack reaches the host -> baseline moves to 3 -> next delta has base 3.
+    // A delayed ACK for 3 arrives first. Tick 9 still supersedes both siblings.
     assert!(host.ack_client(peer1(), Tick::new(3)));
     moved[0].state.position[0] = 12.0;
     let out = host.replicate(Tick::new(9), &moved);
@@ -187,8 +186,8 @@ fn resync_request_and_baseline_eviction_send_full_snapshots() {
     assert_eq!(fresh.len(), 1);
     assert!(host.ack_client(peer1(), Tick::new(6)));
 
-    // Baseline snapshot eviction: the ring keeps 2 snapshots, so a client that does not
-    // ack for a while loses its acknowledged baseline and gets a full snapshot again.
+    // The idle confirmed state survives eviction. Only unconfirmed
+    // publications that age out require a fresh full snapshot.
     let out = host.replicate(Tick::new(9), &moved);
     assert!(out.is_empty(), "unchanged world after ack sends nothing");
     moved[0].state.position[0] = 7.0;
@@ -197,11 +196,10 @@ fn resync_request_and_baseline_eviction_send_full_snapshots() {
     let NetMessage::Delta(delta) = &out[0].message else {
         panic!("expected delta");
     };
-    assert!(
-        delta.is_full(),
-        "evicted acknowledged baseline must produce a full snapshot"
-    );
-    assert_eq!(delta.spawns.len(), 1);
+    assert_eq!(delta.header.base_tick, Tick::new(6));
+    let _ = host.replicate(Tick::new(13), &moved);
+    let expired = host.replicate(Tick::new(14), &moved);
+    assert!(matches!(&expired[0].message, NetMessage::Delta(delta) if delta.is_full()));
 }
 
 #[test]
@@ -428,4 +426,98 @@ fn sim_objects_are_deterministic_and_cover_200_agents() {
     assert!(ids.windows(2).all(|w| w[0] < w[1]));
     assert_eq!(ids[0], 0x1_0000);
     assert_eq!(*ids.last().unwrap(), 0x1_0000 + 199);
+}
+
+#[test]
+fn lost_ack_or_packet_and_reversion_converge_without_idle_full_snapshots() {
+    for lost_packet in [false, true] {
+        for removed in [false, true] {
+            let config = ReplicationConfig::default().with_history(8).with_coalesce_resend(2);
+            let mut host = HostReplication::new(config);
+            let mut client = ClientReplication::new();
+            host.client_joined(peer1());
+            let world = vec![object(1, 0.0, 100.0)];
+            let base = host.replicate(Tick::new(1), &world);
+            apply_all(&mut client, &base);
+            assert!(host.ack_client(peer1(), Tick::new(1)));
+            let mut changed = world.clone();
+            changed[0].state.position[0] = 4.0;
+            if removed {
+                host.set_client_viewer(peer1(), [9999.0, 0.0, 0.0]);
+            }
+            let published = host.replicate(Tick::new(2), &changed);
+            if !lost_packet {
+                assert!(apply_all(&mut client, &published)[0].applied);
+            }
+            host.set_client_viewer(peer1(), [0.0; 3]);
+            for tick in 3..=23 {
+                let updates = host.replicate(Tick::new(tick), &world);
+                for outcome in apply_all(&mut client, &updates) {
+                    if let Some(ack) = outcome.ack {
+                        host.ack_client(peer1(), ack);
+                    }
+                }
+                if tick > 10 {
+                    assert!(updates.is_empty());
+                    assert!(!host.ack_client(peer1(), Tick::new(1)));
+                    assert!(!host.ack_client(peer1(), Tick::new(999)));
+                }
+            }
+            assert_eq!(host.stats().full_snapshots_sent, 1);
+            assert_eq!(client.len(), 1);
+            assert!(client.object(0x1_0000).unwrap().position[0].abs() < 0.01);
+        }
+    }
+}
+
+#[test]
+fn world_publication_preserves_phase_and_skips_host_pause() {
+    let mut host = HostReplication::new(ReplicationConfig::default().with_snapshot_hz(20));
+    let count = (1..=60).filter(|tick| host.publish_world_tick(Tick::new(*tick), 60)).count();
+    assert_eq!(count, 20); // initial baseline, then each third tick
+    assert!(!host.publish_world_tick(Tick::new(60), 60));
+    assert!(host.publish_world_tick(Tick::new(601), 60));
+    assert!(!host.publish_world_tick(Tick::new(602), 60));
+}
+
+#[test]
+fn initial_full_builds_rotate_under_join_pressure() {
+    let mut host = HostReplication::new(ReplicationConfig::default());
+    for id in 1..=20 { host.client_joined(PeerId::new(id)); }
+    let mut seen = std::collections::BTreeSet::new();
+    for tick in 1..=3 {
+        let out = host.replicate(Tick::new(tick), &[object(1, 1.0, 100.0)]);
+        assert!(out.len() <= 8);
+        for packet in out {
+            seen.insert(packet.peer);
+            assert!(host.ack_client(packet.peer, packet.tick));
+        }
+    }
+    assert_eq!(seen.len(), 20);
+}
+
+#[test]
+fn sibling_without_prior_hp_write_cannot_revert_damage() {
+    let mut host = HostReplication::new(ReplicationConfig::default());
+    host.client_joined(peer1());
+    let mut client = ClientReplication::new();
+    let mut objects = [object(1, 0.0, 100.0)];
+    apply_all(&mut client, &host.replicate(Tick::new(1), &objects));
+    assert!(host.ack_client(peer1(), Tick::new(1)));
+    objects[0].state.hp = 5.0;
+    let damage = host.replicate(Tick::new(2), &objects);
+    assert!(apply_all(&mut client, &damage)[0].applied);
+    // The host's position-only sibling lacks the previous HP record.
+    objects[0].state.hp = 100.0;
+    objects[0].state.position[0] = 4.0;
+    let sibling = host.replicate(Tick::new(3), &objects);
+    let refused = &apply_all(&mut client, &sibling)[0];
+    assert!(!refused.applied);
+    assert_eq!(refused.ack, Some(Tick::new(2)));
+    assert_eq!(client.object(0x1_0000).unwrap().hp, 5.0);
+    assert!(host.ack_client(peer1(), Tick::new(2)));
+    let rebased = host.replicate(Tick::new(4), &objects);
+    assert!(apply_all(&mut client, &rebased)[0].applied);
+    assert!(!apply_all(&mut client, &damage)[0].applied);
+    assert_eq!(client.object(0x1_0000).unwrap().hp, 100.0);
 }

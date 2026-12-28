@@ -1559,6 +1559,7 @@ dependencies = [
 name = "gwe-net-session"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "glam 0.34.4",
  "gwe-assets",
  "gwe-assets-xray",
@@ -1577,6 +1578,7 @@ dependencies = [
  "gwe-sim",
  "gwe-world",
  "log",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1728,6 +1730,7 @@ dependencies = [
  "gwe-script",
  "gwe-world",
  "rayon",
+ "wide",
 ]
 
 [[package]]

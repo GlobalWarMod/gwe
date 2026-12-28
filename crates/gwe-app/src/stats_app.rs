@@ -98,8 +98,7 @@ pub struct GpuReportSnapshot {
     /// Number of reserved memory blocks (`MemoryReport::block_count`),
     /// distinct from [`GpuReportSnapshot::allocation_count`].
     pub block_count: u32,
-    /// Sum of the reserved block sizes. `None`: `MemoryReport` does not carry
-    /// `total_reserved_bytes` yet (needed from `gwe-rhi`/`gwe-rhi-wgpu`).
+    /// Sum of reserved backing blocks, if supported by the backend.
     pub reserved_bytes: Option<u64>,
     /// Driver / OS memory budget (`None` = unavailable, never reported as 0).
     pub budget_bytes: Option<u64>,
@@ -334,8 +333,7 @@ impl StatsSampler {
                     self.gpu.allocation_count = mem.allocation_count;
                     self.gpu.block_count = mem.block_count;
                     self.gpu.budget_bytes = mem.budget_bytes;
-                    // `MemoryReport` carries no total_reserved_bytes yet:
-                    // keep `reserved_bytes` as `None` (never a fake zero).
+                    self.gpu.reserved_bytes = mem.reserved_bytes;
                 }
                 None => {
                     self.gpu.available = false;
@@ -344,6 +342,7 @@ impl StatsSampler {
                     self.gpu.allocation_count = 0;
                     self.gpu.block_count = 0;
                     self.gpu.budget_bytes = None;
+                    self.gpu.reserved_bytes = None;
                 }
             }
             self.gpu.age_secs = Some(0.0);
@@ -540,10 +539,10 @@ pub fn memory_report_lines(summary: &StatsSummary) -> Vec<String> {
         ));
     }
     // ---- Rust / process layer -------------------------------------------
-    out.push(
-        "  memory/rust: unavailable (no alloc/zeroed/realloc/free counters or live-byte peak in the base build; a diagnostic allocator is required)"
-            .to_owned(),
-    );
+    #[cfg(feature = "alloc-report")]
+    out.push(format!("  memory/rust: system requested bytes {}", crate::alloc_report::snapshot()));
+    #[cfg(not(feature = "alloc-report"))]
+    out.push("  memory/rust: unavailable (enable gwe-app/alloc-report)".to_owned());
     // ---- GPU layers ------------------------------------------------------
     let s = &summary.sample;
     out.push(format!(
@@ -561,7 +560,7 @@ pub fn memory_report_lines(summary: &StatsSummary) -> Vec<String> {
     };
     let reserved = match g.reserved_bytes {
         Some(b) => format!("{:.2} MB ({} B)", b as f64 / (1024.0 * 1024.0), b),
-        None => "unavailable (MemoryReport has no total_reserved_bytes yet)".to_owned(),
+        None => "unavailable".to_owned(),
     };
     let age = match g.age_secs {
         Some(a) => format!("{a:.2} s"),
@@ -713,6 +712,7 @@ mod tests {
             allocated_bytes: alloc,
             allocation_count: allocations,
             block_count: blocks,
+            reserved_bytes: Some(42_000),
             budget_bytes: budget,
         }
     }
@@ -798,7 +798,7 @@ mod tests {
         assert_eq!(g.block_count, 3);
         assert_eq!(g.allocation_count, 200);
         assert_eq!(g.budget_bytes, None);
-        assert_eq!(g.reserved_bytes, None);
+        assert_eq!(g.reserved_bytes, Some(42_000));
         let age = g.age_secs.expect("age after cached frames");
         assert!((age - (599.0 / 60.0 - 9.0)).abs() < 1e-3, "age {age}");
     }
@@ -948,7 +948,10 @@ mod tests {
         assert!(text.contains("age 0.50 s"), "{text}");
         assert!(text.contains("memory/os ["), "{text}");
         assert!(text.contains(crate::os_stats::OS_SOURCE), "{text}");
+        #[cfg(not(feature = "alloc-report"))]
         assert!(text.contains("memory/rust: unavailable"), "{text}");
+        #[cfg(feature = "alloc-report")]
+        assert!(text.contains("memory/rust: system requested bytes live="), "{text}");
         assert!(text.contains("memory/gpu/payload"), "{text}");
         assert!(text.contains("memory/gpu/allocator"), "{text}");
         assert!(text.contains("memory/app/ui"), "{text}");

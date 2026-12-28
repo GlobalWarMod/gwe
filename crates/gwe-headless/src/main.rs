@@ -229,7 +229,7 @@ fn usage() -> String {
          \x20 --agents <N>        Number of simulated agents (default {DEFAULT_AGENTS})\n\
          \x20 --ticks <M>         Number of measured ticks (default {DEFAULT_TICKS})\n\
          \x20 --hz <H>            Simulation tick rate in Hz (default {DEFAULT_HZ})\n\
-         \x20 --threads <T>       Worker threads per pool (ECS + rayon), 0 = logical cores (default 0)\n\
+         \x20 --threads <T>       CPU workers, capped at available processors (default 0 = auto)\n\
          \x20 --warmup <W>        Unmeasured warm-up ticks (default {DEFAULT_WARMUP})\n\
          \x20 --profile <mode>    Profiling mode: off|metrics|tracy|all (default off)\n\
          \x20 --metrics-out <path> Write CPU zone metrics as JSON at the end\n\
@@ -665,41 +665,11 @@ impl TickStats {
     }
 }
 
-/// Splits the `--threads T` worker budget between the two pools the bench
-/// drives (plan 51, rec 1). Returns `(ecs_threads, rayon_threads)`, where
-/// `ecs_threads == 0` keeps Bevy's default (all logical cores).
-///
-/// The single place that decides how many workers each pool gets:
-///
-/// * the Bevy `ComputeTaskPool` (`init_task_pool`, drives the `par_iter`
-///   systems of `gwe-world`) gets `T` workers — this is the "ECS worker
-///   threads" number the run header prints and the scaling bench keys on;
-/// * rayon's global pool (the `sensors` / movement-request / `move_batch`
-///   chunks of `gwe-sim`, GOAP `plan_batch`, nav path batches, the physics
-///   parallel tail) gets `T` as well;
-/// * `T = 0` means "all logical cores" for both pools, but rayon is pinned
-///   explicitly instead of falling back to its own default, and `T = 1` gives
-///   each pool exactly one thread — rayon never silently runs with the core
-///   count when one worker was asked for (`RAYON_NUM_THREADS=0` would).
-///
-/// Measured alternative (plan 51 rec 1, 24 logical cores, 10000 agents,
-/// factory/labx8, 300 ticks, paired repeats): giving rayon `max(1, T - 1)`
-/// instead of `T` — the "two pools on one budget" idea — does **not** lift the
-/// 16-24 thread plateau and costs `move_batch` (47 % of the tick, rayon-bound):
-/// tick avg +1-2 % at T = 12-24 and +4-6 % at T = 8 (`move_batch` +4 % at
-/// T = 16-24, +10-14 % at T = 8); the per-thread zone numbers are identical.
-/// The reason: the two pools alternate (the ECS pool is idle during the world
-/// sim tick, which only uses rayon), so the "2 * T threads on T cores" is not
-/// what limits the scaling — the serial `world_step` + `commit` + planning
-/// tail is. Flip the last line to `total.saturating_sub(1).max(1)` to get that
-/// variant back.
-fn thread_budget(requested: usize, logical_cores: usize) -> (usize, usize) {
-    let total = if requested > 0 {
-        requested
-    } else {
-        logical_cores.max(1)
-    };
-    (requested, total)
+/// WorldSim runs indexed Rayon batches over the ECS storage. Only the ECS
+/// demo schedules Bevy systems. Don't launch a second, idle pool at startup.
+fn thread_budget(requested: usize, available: usize) -> usize {
+    let max = available.max(1);
+    if requested == 0 { max } else { requested.min(max) }
 }
 
 /// Logical core count of the machine (the `--threads 0` budget).
@@ -714,14 +684,25 @@ fn run(config: &Config) -> ExitCode {
         mode: config.profile,
         ..gwe_profiler::ProfileConfig::default()
     });
-    // ---- Worker-thread budget (plan 51, rec 1) ----------------------------------------
-    // One place decides the size of both pools; see `thread_budget`. It runs
-    // before anything can create rayon's global pool (the registry hub,
-    // `--exec` and the physics/GOAP/nav batches all run below this point).
-    let (ecs_threads, rayon_threads) = thread_budget(config.threads, logical_cores());
-    // Read once, when rayon's global pool is lazily built.
-    std::env::set_var("RAYON_NUM_THREADS", rayon_threads.to_string());
-    let pool_threads = init_task_pool(ecs_threads);
+    let available = logical_cores();
+    let budget = thread_budget(config.threads, available);
+    let pool_threads = if config.level.is_some() || config.dedicated {
+        if let Err(error) = rayon::ThreadPoolBuilder::new().num_threads(budget).build_global() {
+            eprintln!("cpu pools: cannot configure global Rayon ({error}), checking existing pool");
+        }
+        let width = rayon::current_num_threads();
+        println!("cpu pools: role={} available={available} requested={} budget={budget} rayon_actual={width} bevy_actual={}",
+            if config.dedicated { "dedicated" } else { "simulation" },
+            config.threads, gwe_world::task_pool_threads().unwrap_or(0));
+        if width != budget {
+            eprintln!("cpu pools: existing width {width} differs from requested budget {budget}");
+        }
+        width
+    } else if config.lan_discover {
+        0
+    } else {
+        init_task_pool(budget)
+    };
     // ---- CVars (plan 40 §1): `--cvar name=value` + `--exec` -------------
     // Same registry as the app (`gwe_core::CVars`, built-in engine cvars);
     // the headless bench has no archive file, `--cvar` values are applied
@@ -1177,7 +1158,7 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     };
     let build = sim.build.clone();
     println!(
-        "gwe-headless: world sim | level={} agents={} ticks={} @ {} Hz | plan budget {} plans / {} us per tick | nav budget {} paths / {} us per tick{} | {} ECS worker threads",
+        "gwe-headless: world sim | level={} agents={} ticks={} @ {} Hz | plan budget {} plans / {} us per tick | nav budget {} paths / {} us per tick{} | {} Rayon worker threads",
         level,
         config.agents,
         config.ticks,
@@ -2435,21 +2416,13 @@ mod tests {
     }
 
     #[test]
-    fn thread_budget_pins_both_pools_to_the_requested_count() {
-        // Explicit budget: both pools get T (the measured-best split, see
-        // `thread_budget`); the ECS pool keeps the "ECS worker threads" number.
-        assert_eq!(thread_budget(24, 24), (24, 24));
-        assert_eq!(thread_budget(8, 24), (8, 8));
-        assert_eq!(thread_budget(2, 24), (2, 2));
-        // T = 1: each pool gets exactly one thread — rayon must never fall back
-        // to the logical core count (`RAYON_NUM_THREADS=0` would).
-        assert_eq!(thread_budget(1, 24), (1, 1));
-        // T = 0 ("all logical cores"): the ECS pool keeps Bevy's default (0) and
-        // rayon is pinned to the same core count explicitly.
-        assert_eq!(thread_budget(0, 24), (0, 24));
-        assert_eq!(thread_budget(0, 2), (0, 2));
-        assert_eq!(thread_budget(0, 1), (0, 1));
-        assert_eq!(thread_budget(0, 0), (0, 1));
+    fn thread_budget_respects_affinity_and_never_uses_zero_for_rayon() {
+        assert_eq!(thread_budget(24, 24), 24);
+        assert_eq!(thread_budget(8, 24), 8);
+        assert_eq!(thread_budget(1, 24), 1);
+        assert_eq!(thread_budget(0, 24), 24);
+        assert_eq!(thread_budget(64, 4), 4);
+        assert_eq!(thread_budget(0, 0), 1);
     }
 
     #[test]

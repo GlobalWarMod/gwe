@@ -421,6 +421,7 @@ pub(crate) struct CombatCtx {
     pub events: Vec<(u64, f64)>,
     /// ECS position copy of the current tick (scan buffer, reused).
     pub pos: Vec<Vec3>,
+    listener_blocks: Vec<ListenerBlock>,
     /// `1` for alive agents of the current tick (scan buffer, reused).
     pub scan_alive: Vec<u8>,
     search: spatial::Search,
@@ -641,6 +642,7 @@ impl CombatCtx {
             replan_other: 0,
             events: Vec::with_capacity(64),
             pos: vec![Vec3::ZERO; n],
+            listener_blocks: Vec::new(),
             scan_alive: vec![0u8; n],
             search: spatial::Search::default(),
             alive_counts: [(n + 1) as u32 / 2, (n / 2) as u32],
@@ -688,6 +690,79 @@ impl CombatCtx {
         self.sensors_ns_sum += sensors_ns;
         self.fire_ns_sum += fire_ns;
         self.measured_ticks += 1;
+    }
+}
+
+/// Immutable sensor snapshot in blocks of eight, prepared alongside the
+/// existing position scan. No mutable AI or faction data in the distance loop.
+#[derive(Clone, Copy, Default)]
+struct ListenerBlock {
+    x: wide::f32x8,
+    y: wide::f32x8,
+    z: wide::f32x8,
+}
+
+impl ListenerBlock {
+    fn pack(p: &[Vec3]) -> Self {
+        let p = p.first_chunk::<8>().unwrap();
+        Self { x: p.map(|a| a.x).into(), y: p.map(|a| a.y).into(), z: p.map(|a| a.z).into() }
+    }
+
+    #[inline]
+    fn mask<const ALERT: bool>(&self, origin: Vec3, r2: f32) -> u32 {
+        use wide::{CmpGt, CmpLe};
+        let dx = self.x - origin.x;
+        let dy = self.y - origin.y;
+        let dz = self.z - origin.z;
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if ALERT { !d2.simd_gt(r2).to_bitmask() & 255 } else { d2.simd_le(r2).to_bitmask() }
+    }
+}
+
+/// Keep the large AgentSim records cold for out-of-range listeners. Form a
+/// mask over adjacent positions first, then visit only matching slots. The
+/// query borrows the scan buffer for a single call so a hit may synchronously
+/// change another actor's AI without borrowing the world through the scan.
+#[derive(Default)]
+struct ListenerScan {
+    base: usize,
+    mask: u32,
+}
+
+impl ListenerScan {
+    #[inline]
+    fn next<const ALERT: bool>(
+        &mut self, positions: &[Vec3], blocks: &[ListenerBlock], origin: Vec3, r2: f32,
+    ) -> Option<usize> {
+        loop {
+            if self.mask != 0 {
+                let lane = self.mask.trailing_zeros() as usize;
+                self.mask &= self.mask - 1;
+                return Some(self.base - 8 + lane);
+            }
+            if self.base >= positions.len() {
+                return None;
+            }
+            let inside = |p: Vec3| {
+                let dx = p.x - origin.x;
+                let dy = p.y - origin.y;
+                let dz = p.z - origin.z;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if ALERT { !(d2 > r2) } else { d2 <= r2 }
+            };
+            let rest = &positions[self.base..];
+            if let Some(block) = blocks.get(self.base / 8) {
+                self.mask = block.mask::<ALERT>(origin, r2);
+                self.base += 8;
+            } else {
+                for &p in rest {
+                    self.base += 1;
+                    if inside(p) {
+                        return Some(self.base - 1);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1192,13 +1267,30 @@ impl WorldSim {
         };
         let positions = &mut self.combat.pos[..n];
         let alive = &mut self.combat.scan_alive[..n];
-        if crowd_parallel(n) {
+        // Packing amortizes over several volleys at 30k/50k. A 10k scan
+        // does not recover the extra memory traffic on every tick.
+        if n >= 24_000 && crowd_parallel(n) {
+            let blocks = &mut self.combat.listener_blocks;
+            blocks.resize(n.div_ceil(CROWD_CHUNK) * (CROWD_CHUNK / 8), ListenerBlock::default());
+            positions.par_chunks_mut(CROWD_CHUNK).zip(alive.par_chunks_mut(CROWD_CHUNK))
+                .zip(blocks.par_chunks_mut(CROWD_CHUNK / 8))
+                .enumerate().for_each(|(chunk, ((p, live), out))| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/scan");
+                    gather(chunk * CROWD_CHUNK, p, live);
+                    for (dst, row) in out.iter_mut().zip(p.chunks_exact(8)) {
+                        *dst = ListenerBlock::pack(row);
+                    }
+                });
+            blocks.truncate(n / 8);
+        } else if crowd_parallel(n) {
+            self.combat.listener_blocks.clear();
             positions.par_chunks_mut(CROWD_CHUNK).zip(alive.par_chunks_mut(CROWD_CHUNK))
                 .enumerate().for_each(|(chunk, (p, live))| {
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/scan");
                     gather(chunk * CROWD_CHUNK, p, live);
                 });
         } else {
+            self.combat.listener_blocks.clear();
             gather(0, positions, alive);
         }
     }
@@ -1291,16 +1383,11 @@ impl WorldSim {
         let r2 = COMBAT_SQUAD_ALERT_RADIUS * COMBAT_SQUAD_ALERT_RADIUS;
         let squad = self.agents[victim].squad;
         let team = self.agents[victim].combat.team;
+        let _zone = gwe_profiler::zone!("combat/squad_alert");
         let mut alerted = 0u32;
-        for j in 0..n {
+        let mut listeners = ListenerScan::default();
+        while let Some(j) = listeners.next::<true>(&self.combat.pos[..n], &self.combat.listener_blocks, pos, r2) {
             if j == victim || j == attacker {
-                continue;
-            }
-            let p = self.combat.pos[j];
-            let dx = p.x - pos.x;
-            let dy = p.y - pos.y;
-            let dz = p.z - pos.z;
-            if dx * dx + dy * dy + dz * dz > r2 {
                 continue;
             }
             {
@@ -1357,20 +1444,15 @@ impl WorldSim {
         self.combat.hear += 1;
         let tick = self.tick;
         let pos = self.combat.pos[shooter];
+        let _zone = gwe_profiler::zone!("combat/noise");
         let r2 = COMBAT_HEAR_RADIUS * COMBAT_HEAR_RADIUS;
-        for j in 0..n {
+        let mut listeners = ListenerScan::default();
+        while let Some(j) = listeners.next::<false>(&self.combat.pos[..n], &self.combat.listener_blocks, pos, r2) {
             if j == shooter {
                 continue;
             }
-            // Reject distant listeners on the dense position array
-            // before fetching a full AI record and faction relationship.
-            let p = self.combat.pos[j];
-            let dx = p.x - pos.x;
-            let dy = p.y - pos.y;
-            let dz = p.z - pos.z;
             let cj = &self.agents[j].combat;
-            if dx * dx + dy * dy + dz * dz <= r2
-                && cj.alive
+            if cj.alive
                 && cj.target.is_none()
                 && cj.los_candidate.is_none()
                 && self.combat_hostile(j, shooter)
@@ -3218,6 +3300,35 @@ fn los_ray_blocked<P: PhysicsWorld + ?Sized>(physics: &P, eye: Vec3, goal: Vec3)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_masks_match_scalar_distance_and_order_in_partial_blocks() {
+        let origin = Vec3::new(0.5, 0., -1.);
+        let points: Vec<_> = (0..131).map(|i| match i % 11 {
+            0 => Vec3::new(60.5, 0., -1.),
+            1 => Vec3::new(0.5, -40., -1.),
+            2 => Vec3::new(f32::NAN, 1., 1.),
+            _ => Vec3::new((i * 13 % 87) as f32, 2., (i * 7 % 61) as f32),
+        }).collect();
+        for n in 0..=points.len() {
+            for alert in [true, false] {
+                let r2 = if alert { 40. * 40. } else { 60. * 60. };
+                let expected: Vec<_> = points[..n].iter().enumerate().filter_map(|(i, p)| {
+                    let dist = (p.x - origin.x).powi(2) + (p.y - origin.y).powi(2)
+                        + (p.z - origin.z).powi(2);
+                    (dist <= r2 || (alert && dist.is_nan())).then_some(i)
+                }).collect();
+                let blocks: Vec<_> = points[..n].chunks_exact(8).map(ListenerBlock::pack).collect();
+                let mut scan = ListenerScan::default();
+                let got: Vec<_> = std::iter::from_fn(|| if alert {
+                    scan.next::<true>(&points[..n], &blocks, origin, r2)
+                } else {
+                    scan.next::<false>(&points[..n], &blocks, origin, r2)
+                }).collect();
+                assert_eq!(got, expected);
+            }
+        }
+    }
 
     #[test]
     fn staggered_sensing_preserves_rotated_order_for_short_and_partial_strides() {

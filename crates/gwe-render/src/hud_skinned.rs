@@ -164,6 +164,7 @@ struct HudLayerSlot {
     bones: u32,
     texture_width: u32,
     texture_height: u32,
+    texture_bytes: u64,
     /// Primary-view scene uniform (`view_proj` + identity `model` + `cam_pos`).
     scene_uniform: Buffer,
     /// Group 0 bind group (scene uniform + albedo + sampler + environment).
@@ -195,6 +196,21 @@ pub(crate) struct HudSkinnedGpu {
 }
 
 impl HudSkinnedGpu {
+    pub(crate) fn resident(&self) -> crate::renderer::ResidentGeometry {
+        let mut item = crate::renderer::ResidentGeometry::default();
+        for slot in self.slots.iter().flatten() {
+            item.vertices += slot.vertex_count as u64;
+            item.indices += slot.index_count as u64;
+            item.texture_bytes += slot.texture_bytes;
+        }
+        item.geometry_bytes = self.geometry_bytes();
+        item
+    }
+
+    pub(crate) fn owns_indices(&self, buffer: &Buffer) -> bool {
+        self.slots.iter().flatten().any(|slot| std::ptr::eq(&slot.ib, buffer))
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| None),
@@ -373,6 +389,7 @@ impl HudSkinnedGpu {
             bones,
             texture_width: texture.width,
             texture_height: texture.height,
+            texture_bytes: texture.data.len() as u64,
             scene_uniform,
             scene_bind_group,
             instance_uniform,

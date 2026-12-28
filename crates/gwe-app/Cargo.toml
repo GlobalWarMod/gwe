@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [features]
 default = []
+alloc-report = []
 # Compiles the Tracy client into the profiler (see gwe/plans/09-profiling.md).
 tracy = ["gwe-physics-rapier/tracy", "gwe-profiler/tracy", "gwe-rhi-wgpu/tracy"]
 

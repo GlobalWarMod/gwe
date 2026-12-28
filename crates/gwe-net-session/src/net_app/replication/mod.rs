@@ -11,7 +11,7 @@
 //!   bounded ring and emits one [`SnapshotDelta`] per joined client:
 //!   * **full snapshot** (`header.base_tick == 0`): every object in the client's interest set as
 //!     a [`SpawnRecord`] with full state — sent on join, after a resync request, or when the
-//!     client's acknowledged baseline left the snapshot ring;
+//!     client's outstanding unacknowledged updates leave the history;
 //!   * **delta** (`header.base_tick == client.acked_tick`): `despawns` (left interest / removed),
 //!     `spawns` (entered interest / new objects) and `objects` field-mask records whose mask is
 //!     computed by [`diff_mask`] at the wire precision of the codec (so unchanged objects and
@@ -19,17 +19,19 @@
 //!   Each delta is computed against the client's **acknowledged** baseline snapshot, not against
 //!   the previous sent packet: a lost packet is simply covered by the next delta (cumulative),
 //!   a reordered or duplicated packet is ignored by the client's tick check, and a lost ack is
-//!   recovered by the client repeating `SnapshotAck` (see below). A snapshot with nothing to say
-//!   is not sent.
+//!   recovered by the client repeating `SnapshotAck` (see below). Idle peers receive nothing.
+//!   Outstanding updates that reverted to baseline trigger a small empty delta as an ACK probe.
 //! * **Client** ([`ClientReplication`]): owns a [`DeltaReplica`] and the object kinds. Full
-//!   snapshots replace the replica, deltas merge on top when `header.base_tick == replica.tick`.
+//!   snapshots replace the replica. A delta merges onto its parent or a newer sibling
+//!   if its absolute records cover the entire write set since the named parent.
 //!   Replies with `SnapshotAck { tick }` after every applied snapshot; when a delta does not fit
 //!   its replica tick it acknowledges the replica tick again (server rebases), or sends
 //!   `SnapshotRequest` (reliable) when it has no usable baseline.
 //! * **Interest set** ([`gwe_net::InterestSet`]): per client, radius + hysteresis around the
 //!   client viewer position ([`HostReplication::set_client_viewer`]) with an optional sector
 //!   filter ([`HostReplication::set_client_visible_sectors`] + [`ReplicatedObject::sector`],
-//!   filled from `SectorGraph::sector_at` / the portal culler). Objects outside the set are
+//!   for custom world partitions only). Application and dedicated servers use the authoritative
+//!   map and distance, independently of camera views and portal culling. Objects outside the set are
 //!   despawned on the client and re-spawned when they re-enter.
 //!
 //! # Wire budget of one object delta

@@ -753,6 +753,20 @@ pub struct SessionMap {
 }
 
 impl SessionMap {
+    /// Include world data in the existing handshake field, keeping save
+    /// fingerprints independent from the negotiated network profile.
+    pub fn network_identity(&self) -> LevelIdentity {
+        let mut identity = self.identity.clone();
+        if !self.test_scene {
+            let mut hash = Fnv1a64::new();
+            hash.update(b"gwe-network-world-v1");
+            hash.update(&identity.configs_hash.to_le_bytes());
+            hash.update(&self.profile.combined_hash().to_le_bytes());
+            identity.configs_hash = hash.finish();
+        }
+        identity
+    }
+
     /// Handshake identity (level name + the effective game definitions
     /// manifest + `level.ltx` + `level.geom` / `level.cform`).
     pub fn identity(&self) -> &LevelIdentity {
@@ -980,6 +994,8 @@ enum ClientPhase {
 /// A joined client of a host.
 #[derive(Clone, Debug)]
 struct JoinedClient {
+    // A transport slot can be reused between two complete roster updates.
+    incarnation: u32,
     peer: PeerId,
     name: String,
 }
@@ -1097,6 +1113,8 @@ pub struct NetSession {
     last_player_poll: Instant,
     /// Host: player ticks since the last `PlayerStates` broadcast.
     player_ticks_since_broadcast: u32,
+    // Gameplay deadlines follow the world, unlike transport and grace timers.
+    world_ms: Option<u64>,
     /// Host: `PlayerStates` broadcasts sent.
     player_broadcasts: u64,
     /// Host: player ticks simulated.
@@ -1231,6 +1249,7 @@ impl NetSession {
                     player_accum: 0.0,
                     last_player_poll: now,
                     player_ticks_since_broadcast: 0,
+                    world_ms: None,
                     player_broadcasts: 0,
                     player_ticks: 0,
                     player_state_packets: 0,
@@ -1298,6 +1317,7 @@ impl NetSession {
                     player_accum: 0.0,
                     last_player_poll: now,
                     player_ticks_since_broadcast: 0,
+                    world_ms: None,
                     player_broadcasts: 0,
                     player_ticks: 0,
                     player_state_packets: 0,
@@ -1408,6 +1428,14 @@ impl NetSession {
             true,
         )?;
         session.enable_session_resume();
+        Ok(session)
+    }
+
+    /// Stage the client with the identity resolved for the loaded world.
+    pub fn prepare_resumable_map(addr: &str, name: &str, map: SessionMap) -> Result<Self, String> {
+        let mut session = Self::prepare_resumable_client(addr, name, map.identity.clone())?;
+        session.attach_map(map);
+        session.enable_auto_return();
         Ok(session)
     }
 
@@ -1864,6 +1892,13 @@ impl NetSession {
         let joined: Vec<PeerId> = self.clients.iter().map(|client| client.peer).collect();
         let mut states = packet.states;
         states.retain(|state| state.peer == PeerId::SERVER || joined.contains(&state.peer));
+        for state in &mut states {
+            if let Some(client) = self.clients.iter().find(|client| client.peer == state.peer) {
+                // Player flags reserve bits 0..1 for alive and grounded. Bits
+                // 2..31 identify the connection, never the secret resume token.
+                state.flags = (state.flags & 3) | (client.incarnation << 2);
+            }
+        }
         let packet = PlayerStatesPacket::new(packet.tick, states);
         let message = NetMessage::PlayerStates(packet);
         let bytes = message.encode_envelope();
@@ -1894,11 +1929,8 @@ impl NetSession {
         self.player_accum += elapsed;
         let due = (self.player_accum / dt).floor().max(0.0) as u32;
         let ticks = due.min(MAX_PLAYER_TICKS_PER_POLL);
-        if due >= MAX_PLAYER_TICKS_PER_POLL {
-            self.player_accum = 0.0;
-        } else {
-            self.player_accum -= f64::from(ticks) * dt;
-        }
+        // Drop excess whole ticks on a stall, but preserve fractional phase.
+        self.player_accum -= f64::from(due) * dt;
         let broadcast_every = (PLAYER_TICK_HZ / PLAYER_STATE_HZ.max(1)).max(1);
         for _ in 0..ticks {
             if let Some(server) = self.server_players.as_mut() {
@@ -1906,9 +1938,9 @@ impl NetSession {
             }
             self.player_ticks += 1;
             self.player_ticks_since_broadcast += 1;
-            if self.player_ticks_since_broadcast >= broadcast_every {
-                self.host_broadcast_players();
-            }
+        }
+        if self.player_ticks_since_broadcast >= broadcast_every {
+            self.host_broadcast_players();
         }
     }
 
@@ -2077,6 +2109,9 @@ impl NetSession {
             return;
         }
         let now = Instant::now();
+        if !self.drive_return(now) {
+            return;
+        }
         let mut events: Vec<NetEvent> = Vec::new();
         self.transport.poll(&mut events);
         if self.role == NetRole::Host {
@@ -2089,6 +2124,9 @@ impl NetSession {
             self.host_expire_grace(now);
         }
         for event in events {
+            if self.reconnect.retry_at.is_some() {
+                break;
+            }
             match self.role {
                 NetRole::Host => self.handle_host_event(event, now),
                 NetRole::Client => self.handle_client_event(event, now),
@@ -2201,7 +2239,7 @@ impl NetSession {
                         peer.raw(),
                         reason
                     ));
-                    self.host_broadcast_players();
+                    self.player_ticks_since_broadcast = PLAYER_TICK_HZ;
                 } else if self.pending.remove(&peer).is_some() {
                     self.host_forget_pending_resume(peer);
                     log::warn!(
@@ -2251,7 +2289,10 @@ impl NetSession {
                     self.pending.insert(peer, PendingClient { since: now });
                 }
                 let client_name = display_name(&hello.name);
-                let expected = self.identity.fingerprint();
+                let expected = self.map.as_ref().map_or_else(
+                    || self.identity.fingerprint(),
+                    |map| map.network_identity().fingerprint(),
+                );
                 match hello.check_against(PROTOCOL_VERSION, &expected) {
                     Ok(()) => {
                         let decision = self.host_join_decide(peer, now);
@@ -2282,7 +2323,7 @@ impl NetSession {
                                     self.send_welcome(peer);
                                     self.host_send_resume_confirmation(peer, token, old_peer);
                                     self.send_ping(peer, now);
-                                    self.host_broadcast_players();
+                                    self.player_ticks_since_broadcast = PLAYER_TICK_HZ;
                                 }
                                 Err(error) => {
                                     let reject = ServerReject::new(
@@ -2323,7 +2364,7 @@ impl NetSession {
                         }
                         self.join_count += 1;
                         self.clients
-                            .push(JoinedClient { peer, name: client_name.clone() });
+                            .push(JoinedClient { peer, incarnation: self.join_count.wrapping_add(self.reconnect.stats.resumed) as u32, name: client_name.clone() });
                         self.host_rep.client_joined(peer);
                         self.wave22c.authority.peer_joined(peer);
                         self.rtt_ms.entry(peer).or_insert(0.0);
@@ -2343,7 +2384,7 @@ impl NetSession {
                             peer.raw()
                         );
                         self.send_ping(peer, now);
-                        self.host_broadcast_players();
+                        self.player_ticks_since_broadcast = PLAYER_TICK_HZ;
                     }
                     Err(reject) => self.reject_client(peer, &client_name, reject, now),
                 }
@@ -2375,7 +2416,7 @@ impl NetSession {
                         disconnect.reason
                     ));
                     self.transport.disconnect(peer);
-                    self.host_broadcast_players();
+                    self.player_ticks_since_broadcast = PLAYER_TICK_HZ;
                 } else if self.pending.remove(&peer).is_some() || self.rejected.remove(&peer).is_some()
                 {
                     self.transport.disconnect(peer);
@@ -2389,6 +2430,11 @@ impl NetSession {
             }
             NetMessage::Pong(pong) => self.note_pong(peer, pong.tick, now),
             NetMessage::Input(packet) => {
+                // Transport may assign an id still held in grace. Do not feed
+                // input into a parked character before admission completes.
+                if !self.clients.iter().any(|client| client.peer == peer) {
+                    return;
+                }
                 if let Some(server) = self.server_players.as_mut() {
                     let accepted = server.handle_input(peer, &packet);
                     log::trace!(
@@ -2526,6 +2572,11 @@ impl NetSession {
                 if peer != PeerId::SERVER {
                     return;
                 }
+                if !matches!(self.phase, Some(ClientPhase::Rejected | ClientPhase::Failed) | None)
+                    && self.schedule_return(now)
+                {
+                    return;
+                }
                 match self.phase {
                     Some(ClientPhase::TransportConnecting) => {
                         self.phase = Some(ClientPhase::Failed);
@@ -2625,6 +2676,11 @@ impl NetSession {
                 ) {
                     return;
                 }
+                if (reject.code == RejectCode::ServerFull || reject.reason == "session resume token is already active")
+                    && self.schedule_return(now)
+                {
+                    return;
+                }
                 self.phase = Some(ClientPhase::Rejected);
                 self.fail(format!("handshake rejected: {}", reject.reason));
                 self.transport.disconnect(PeerId::SERVER);
@@ -2641,6 +2697,9 @@ impl NetSession {
             NetMessage::PlayerStates(states) => self.handle_client_player_states(states, now),
             NetMessage::Disconnect(disconnect) => {
                 if matches!(self.phase, Some(ClientPhase::Connected)) {
+                    if disconnect.reason == "host shutting down" && self.schedule_return(now) {
+                        return;
+                    }
                     self.phase = Some(ClientPhase::Failed);
                     self.reset_client_players();
                     self.fail(format!("disconnected by host: {}", disconnect.reason));
@@ -2710,7 +2769,9 @@ impl NetSession {
         let hello = NetMessage::ClientHello(ClientHello {
             protocol: PROTOCOL_VERSION,
             level: self.identity.name.clone(),
-            configs_hash: self.identity.configs_hash,
+            configs_hash: self.map.as_ref().map_or(self.identity.configs_hash, |map| {
+                map.network_identity().configs_hash
+            }),
             geom_hash: self.identity.geom_hash,
             cform_hash: self.identity.cform_hash,
             name: self.name.clone(),
@@ -2738,6 +2799,9 @@ impl NetSession {
                 local_peer,
             }) => {
                 if now.duration_since(since) >= HANDSHAKE_TIMEOUT {
+                    if self.schedule_return(now) {
+                        return;
+                    }
                     self.phase = Some(ClientPhase::Failed);
                     self.fail(format!(
                         "connect failed: handshake timeout ({} s) - is a matching host running at {}?",
@@ -2758,6 +2822,13 @@ impl NetSession {
                 if now.duration_since(self.last_ping) >= PING_INTERVAL {
                     self.last_ping = now;
                     self.send_ping(PeerId::SERVER, now);
+                    // Recover even when every ACK of the last full build was
+                    // lost and its bounded retransmissions are exhausted.
+                    let tick = self.client_rep.tick();
+                    if tick != Tick::ZERO {
+                        let ack = NetMessage::SnapshotAck(SnapshotAck { tick });
+                        let _ = self.send(PeerId::SERVER, Channel::Unreliable, &ack);
+                    }
                 }
             }
             _ => {}
@@ -2795,6 +2866,7 @@ impl NetSession {
             NetRole::Client => {
                 let connected = matches!(self.phase, Some(ClientPhase::Connected));
                 if connected {
+                    self.persist_return();
                     let disconnect = NetMessage::Disconnect(Disconnect {
                         reason: "client quit".to_owned(),
                     });
@@ -2849,6 +2921,9 @@ impl NetSession {
             } else {
                 match self.transport.send(message.peer, message.channel, &bytes) {
                     Ok(()) => replication::SendOutcome::Delivered { envelope_bytes },
+                    Err(TransportError::Closed | TransportError::NotConnected(_)) => {
+                        replication::SendOutcome::Closed { envelope_bytes }
+                    }
                     Err(error) => {
                         let oversized = matches!(error, TransportError::PayloadTooLarge { .. });
                         if !oversized {
@@ -2885,7 +2960,7 @@ impl NetSession {
         if self.closed || self.role != NetRole::Host || self.host_rep.client_count() == 0 {
             return;
         }
-        if !self.host_rep.publish_due(Instant::now()) {
+        if !self.host_rep.publish_world_tick(Tick::new(sim.tick), sim.hz) {
             return;
         }
         self.sync_client_viewers_from_players();
@@ -3177,6 +3252,17 @@ impl NetSession {
         ((tick % hz) * rate % hz + rate) / hz
     }
 
+    /// Establish the same clock before restoring timed actions and on each
+    /// authoritative tick. Integer conversion avoids drift at 30/60/144 Hz.
+    pub fn sync_world_clock(&mut self, tick: u64, hz: u32) {
+        let ms = u128::from(tick) * 1000 / u128::from(hz.max(1));
+        self.world_ms = Some(ms.min(u128::from(u64::MAX)) as u64);
+    }
+
+    fn action_ms(&self) -> u64 {
+        self.world_ms.unwrap_or_else(|| self.session_ms())
+    }
+
     /// After local movement and before the NPC world step. Keep the 60 Hz
     /// authoritative player rate for dedicated worlds running at other rates.
     pub fn begin_world_tick(
@@ -3187,6 +3273,7 @@ impl NetSession {
         if self.closed || self.role != NetRole::Host {
             return Vec::new();
         }
+        self.sync_world_clock(sim.tick, sim.hz);
         if let Some(server) = self.server_players.as_mut() {
             if let Some(local) = local {
                 let state = players::state_from_player_opt(
@@ -3208,6 +3295,7 @@ impl NetSession {
         if self.closed || self.role != NetRole::Host {
             return;
         }
+        self.sync_world_clock(sim.tick, sim.hz);
         self.host_flush_game_events();
         if self.player_ticks_since_broadcast >= (PLAYER_TICK_HZ / PLAYER_STATE_HZ.max(1)).max(1) {
             self.host_broadcast_players();
@@ -3224,7 +3312,7 @@ impl NetSession {
         if pending.is_empty() {
             return Vec::new();
         }
-        let now_ms = self.session_ms();
+        let now_ms = self.action_ms();
         let mut picked_visuals = Vec::new();
         for (peer, intent) in pending {
             if !self.clients.iter().any(|client| client.peer == peer) {
@@ -3280,14 +3368,18 @@ impl NetSession {
             );
             return;
         }
-        if self.wave22c.pending_intents.len() >= intents::MAX_PENDING_INTENTS {
+        let queue = &self.wave22c.pending_intents;
+        let peer_limit = intents::MAX_PENDING_INTENTS.div_ceil(self.clients.len().max(1));
+        if queue.len() >= intents::MAX_PENDING_INTENTS
+            || queue.iter().filter(|(source, _)| *source == peer).count() >= peer_limit
+        {
             self.reject_intent(
                 peer,
                 &intent,
                 gwe_net::IntentRejectCode::RateLimited,
                 format!(
-                    "intent queue full ({} pending per poll)",
-                    intents::MAX_PENDING_INTENTS
+                    "intent queue full ({} per peer, {} total)",
+                    peer_limit, intents::MAX_PENDING_INTENTS
                 ),
             );
             return;
@@ -4181,6 +4273,7 @@ mod tests {
         std::fs::write(root.join("gamedata/levels/map1/level.ai"), b"ai-graph-v2").unwrap();
         let changed = session_map(&root_str, &WorldMap::ready("map1")).expect("map again");
         assert_eq!(changed.identity(), map.identity());
+        assert_ne!(changed.network_identity(), map.network_identity());
         assert_ne!(changed.profile(), &profile);
         assert_ne!(changed.profile().ai_hash, profile.ai_hash);
         assert_eq!(changed.profile().spawn_hash, profile.spawn_hash);
@@ -4344,6 +4437,11 @@ mod tests {
         });
         assert!(joined, "the handshake with the validated map must complete");
         assert_eq!(host.joined_names(), vec!["Client".to_owned()]);
+        let mut changed_profile = map.clone();
+        changed_profile.profile.spawn_hash ^= 1;
+        let mut incompatible = NetSession::client_map(&addr, "WrongWorld", changed_profile).unwrap();
+        assert!(pump(&mut host, &mut incompatible, |_, c| c.fatal().is_some()));
+        assert_eq!(host.joined_count(), 1);
         host.shutdown();
         client.shutdown();
 

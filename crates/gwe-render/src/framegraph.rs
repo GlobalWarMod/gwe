@@ -142,6 +142,11 @@ impl<P> FrameGraph<P> {
         true
     }
 
+    /// Cached presentation graphs keep the slot, never the acquired image.
+    pub(crate) fn detach_import(&mut self, id: ResourceId) {
+        self.resources[id.0 as usize].imported_view = None;
+    }
+
     pub fn resource_count(&self) -> usize {
         self.resources.len()
     }
@@ -285,9 +290,7 @@ struct PooledTexture {
 }
 
 fn texture_bytes(texture: &TextureResource) -> u64 {
-    texture.width() as u64
-        * texture.height() as u64
-        * texture.format().bytes_per_pixel() as u64
+    texture.allocation_bytes()
 }
 
 struct PoolState {
@@ -398,15 +401,12 @@ impl TransientPool {
                 ))
             }
         };
-        if let Some(texture) = self.take_matching(width, height, format) {
-            return Ok(texture);
-        }
         let mut usage = rhi::TextureUsage::RENDER_ATTACHMENT;
         if !is_depth {
             usage = usage | rhi::TextureUsage::TEXTURE_BINDING;
         }
         let desc = rhi::TextureDesc::new("transient", width, height, format, usage);
-        device.create_texture(&desc)
+        self.take_desc(&desc).map_or_else(|| device.create_texture(&desc), Ok)
     }
 
     /// Takes the most recently released pooled texture of that descriptor.
@@ -416,16 +416,20 @@ impl TransientPool {
         height: u32,
         format: Format,
     ) -> Option<TextureResource> {
+        let mut usage = rhi::TextureUsage::RENDER_ATTACHMENT;
+        if format != Format::Depth32Float {
+            usage |= rhi::TextureUsage::TEXTURE_BINDING;
+        }
+        self.take_desc(&rhi::TextureDesc::new("transient", width, height, format, usage))
+    }
+
+    fn take_desc(&self, desc: &rhi::TextureDesc) -> Option<TextureResource> {
         let mut st = self.inner.lock().unwrap();
         let idx = st
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, p)| {
-                p.texture.width() == width
-                    && p.texture.height() == height
-                    && p.texture.format() == format
-            })
+            .filter(|(_, p)| p.texture.matches_desc(desc))
             .max_by_key(|(_, p)| p.stamp)
             .map(|(i, _)| i)?;
         let entry = st.entries.swap_remove(idx);
@@ -603,6 +607,7 @@ mod tests {
     fn deferred_view_graph(lighting_first: bool) -> FrameGraph<&'static str> {
         let mut fg: FrameGraph<&'static str> = FrameGraph::new("deferred-view");
         let ids = deferred_ids(&mut fg);
+        let after_details = fg.import_texture(TextureView::new(6u32));
         if lighting_first {
             push_lighting(&mut fg, &ids);
             push_gbuffer(&mut fg, &ids);
@@ -610,15 +615,14 @@ mod tests {
             push_gbuffer(&mut fg, &ids);
             push_lighting(&mut fg, &ids);
         }
-        // Sky: colour load + depth test only (`depth_write: false`, depth not
-        // in `writes`), so it reads depth without a WAR edge back to Lighting.
+        // A new depth version after the forward-shaded details.
         fg.add_pass(PassNode {
             name: "sky".to_string(),
             color: Some(attachment(ids.color, AttachmentLoad::Load)),
             extra_colors: vec![],
-            depth: Some(attachment(ids.depth, AttachmentLoad::Load)),
-            depth_write: false,
-            reads: vec![],
+            depth: Some(attachment(after_details, AttachmentLoad::Load)),
+            depth_write: true,
+            reads: vec![ids.depth],
             writes: vec![ids.color],
             payload: "sky",
         });
@@ -628,7 +632,7 @@ mod tests {
             extra_colors: vec![],
             depth: None,
             depth_write: false,
-            reads: vec![],
+            reads: vec![after_details],
             writes: vec![ids.copy],
             payload: "water-depth",
         });
@@ -637,12 +641,12 @@ mod tests {
             color: Some(attachment(ids.color, AttachmentLoad::Load)),
             extra_colors: vec![],
             depth: Some(PassAttachment {
-                resource: ids.depth,
+                resource: after_details,
                 load: AttachmentLoad::Load,
                 store: PassStore::Discard,
             }),
             depth_write: false,
-            reads: vec![],
+            reads: vec![ids.copy],
             writes: vec![ids.color],
             payload: "transparent",
         });
@@ -679,7 +683,8 @@ mod tests {
         assert_eq!(pass_names(&fg, &sched.order), ORDER);
         // Swapped declaration: Lighting and GBuffer are declared the other way
         // round, the RAW G-buffer / depth edges must flip them back.
-        let fg = deferred_view_graph(true);
+        let mut fg = deferred_view_graph(true);
+        fg.passes.swap(3, 4); // copy declared after its consumer
         let sched = fg.schedule();
         assert_eq!(sched.order.len(), ORDER.len(), "deferred-lite cycle");
         assert_eq!(pass_names(&fg, &sched.order), ORDER);
@@ -709,7 +714,7 @@ mod tests {
             extra_colors: vec![],
             depth: None,
             depth_write: false,
-            reads: vec![],
+            reads: vec![depth],
             writes: vec![copy],
             payload: "water-depth",
         });
@@ -724,7 +729,7 @@ mod tests {
                 store: PassStore::Discard,
             }),
             depth_write: false,
-            reads: vec![],
+            reads: vec![copy],
             writes: vec![color],
             payload: "water",
         });
@@ -738,12 +743,44 @@ mod tests {
             writes: vec![ldr],
             payload: "composite",
         });
+        fg.passes.swap(1, 2);
         let sched = fg.schedule();
         assert_eq!(sched.order.len(), 4, "forward water cycle");
         assert_eq!(
             pass_names(&fg, &sched.order),
             ["scene", "water-depth", "water", "composite"]
         );
+    }
+
+    #[test]
+    fn cached_graph_drops_its_last_reference_to_the_acquired_view() {
+        let marker = std::sync::Arc::new(());
+        let mut fg = FrameGraph::<()>::new("present");
+        let id = fg.import_texture(TextureView::new(marker.clone()));
+        assert_eq!(std::sync::Arc::strong_count(&marker), 2);
+        fg.detach_import(id);
+        assert!(fg.imported_view(id).is_none());
+        assert_eq!(std::sync::Arc::strong_count(&marker), 1);
+        assert!(fg.set_imported_view(id, TextureView::new(9u32)));
+    }
+
+    #[test]
+    fn pool_key_distinguishes_usage_mips_and_samples() {
+        let pool = TransientPool::new();
+        let mut desc = rhi::TextureDesc::new("mips", 8, 8, Format::R32Float,
+            rhi::TextureUsage::TEXTURE_BINDING | rhi::TextureUsage::STORAGE_BINDING);
+        desc.mip_levels = 2;
+        pool.release(TextureResource::from_desc(rhi::Texture::new(1u32), TextureView::new(1u32), &desc));
+        assert_eq!(pool.pooled_bytes(), (64 + 16) * 4);
+        for other in [
+            rhi::TextureDesc { sample_count: 4, ..desc.clone() },
+            rhi::TextureDesc { mip_levels: 1, ..desc.clone() },
+            rhi::TextureDesc { usage: rhi::TextureUsage::TEXTURE_BINDING, ..desc.clone() },
+        ] {
+            assert!(pool.take_desc(&other).is_none());
+        }
+        assert!(pool.take_desc(&desc).is_some());
+        assert_eq!(pool.pooled_bytes(), 0);
     }
 
     fn dummy_texture(w: u32, h: u32, format: Format) -> TextureResource {

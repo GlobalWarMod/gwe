@@ -1921,6 +1921,15 @@ struct SensorChunk {
 impl WorldSim {
     /// Loads the level, builds the physics world and spawns `agents` NPCs.
     pub fn new(config: &SimConfig) -> Result<Self, String> {
+        Self::new_with_cform(config, None)
+    }
+
+    /// Reuse the collision source from this level's loader. The separate
+    /// file length preserves diagnostics without retaining the input bytes.
+    pub fn new_with_cform(
+        config: &SimConfig,
+        prepared: Option<(&CformMesh, usize)>,
+    ) -> Result<Self, String> {
         if config.agents == 0 {
             return Err("--agents must be greater than zero".to_owned());
         }
@@ -1953,21 +1962,22 @@ impl WorldSim {
         let root = AssetRoot::open(&config.root)
             .map_err(|e| format!("cannot open asset root '{}': {e}", config.root))?;
         let vpath = format!("levels/{}/level.cform", config.level);
-        let data = root
-            .read(&vpath)
-            .map_err(|e| format!("cannot read '{vpath}': {e}"))?;
-        build.file_bytes = data.len();
-        build.read_ms = ms(t);
-
-        let mesh = {
+        let owned;
+        let mesh = if let Some((mesh, bytes)) = prepared {
+            build.file_bytes = bytes;
+            mesh
+        } else {
+            let data = root
+                .read(&vpath)
+                .map_err(|e| format!("cannot read '{vpath}': {e}"))?;
+            build.file_bytes = data.len();
+            build.read_ms = ms(t);
             let _z = gwe_profiler::zone!("sim/load_parse");
             let t = Instant::now();
-            let mesh =
-                CformMesh::parse(&data).map_err(|e| format!("cannot parse '{vpath}': {e}"))?;
+            owned = CformMesh::parse(&data).map_err(|e| format!("cannot parse '{vpath}': {e}"))?;
             build.parse_ms = ms(t);
-            mesh
+            &owned
         };
-        drop(data);
 
         // --- 1b) navigation graph (level.ai) ------------------------------------------------
         let mut nav: Option<NavGraph> = None;
@@ -2039,7 +2049,7 @@ impl WorldSim {
                 (None, Ok(_)) => MaterialTable::Unreadable,
                 (None, Err(_)) => MaterialTable::Absent,
             };
-            let veg = classify_cform_detailed(&mesh, table);
+            let veg = classify_cform_detailed(mesh, table);
             if veg.used_fallback && !veg.source.table_error() {
                 eprintln!(
                     "foliage: no gamemtl.xr; geometric fallback classified {} of {} faces as foliage (ids {:?})",
@@ -2061,7 +2071,7 @@ impl WorldSim {
             } else {
                 "fallback-no-table"
             };
-            let trimesh = build_cform_trimesh(&mesh, &veg.solid_faces);
+            let trimesh = build_cform_trimesh(mesh, &veg.solid_faces);
             if !trimesh.rejected.is_empty() {
                 eprintln!(
                     "warning: cform trimesh skipped {} face(s): {} degenerate, {} repeated-vertex, {} non-finite, {} bad-vertex, {} bad-face (samples: {:?})",
@@ -2080,7 +2090,7 @@ impl WorldSim {
                 .iter()
                 .map(|v| Vec3::new(v[0], v[1], v[2]))
                 .collect();
-            let field = FoliageField::from_cform(&mesh, &veg.foliage_faces, FOLIAGE_MARGIN);
+            let field = FoliageField::from_cform(mesh, &veg.foliage_faces, FOLIAGE_MARGIN);
             build.geometry_mode = "game";
             build.geometry_revision = geometry_revision(&verts, &tris);
             build.trimesh_prep_ms = ms(t);

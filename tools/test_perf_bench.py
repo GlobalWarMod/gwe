@@ -128,6 +128,12 @@ def make_run(mode="world", level="factory", agents=1000, threads=24, repeat=0, w
 
 
 class ParseTests(unittest.TestCase):
+    def test_world_pool_owner_does_not_change_series_parsing(self):
+        previous = pb.parse_stdout(NEW_STDOUT)
+        output = NEW_STDOUT.replace("ECS worker threads", "Rayon worker threads")
+        self.assertNotEqual(output, NEW_STDOUT)
+        self.assertEqual(pb.parse_stdout(output)["header"], previous["header"])
+
     def test_old_output_has_nulls(self):
         info = pb.parse_stdout(OLD_STDOUT)
         self.assertEqual(info["tick"]["avg_ms"], 1.218)

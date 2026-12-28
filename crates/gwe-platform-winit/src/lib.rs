@@ -88,6 +88,78 @@ impl std::fmt::Display for WindowFailure {
 /// Winit-backed platform. Construct and run on the main thread.
 pub struct WinitPlatform;
 
+/// Desktop startup keeps one native window and one event loop. While work
+/// runs elsewhere, only the close action crosses the loading boundary.
+/// Hand-off replays the *current* focus and size, never accumulated keys.
+pub struct LoadingWindow {
+    events: EventLoop<()>,
+    app: WinitApp,
+}
+
+impl LoadingWindow {
+    pub fn open(desc: WindowDesc) -> Result<Self, PlatformError> {
+        let events = EventLoop::new()
+            .map_err(|e| PlatformError(format!("{}: {e}", WindowStage::EventLoop)))?;
+        let handler: EventHandler = Box::new(|_, event| match event {
+            PlatformEvent::Input(InputEvent::CloseRequested) => Flow::Exit,
+            _ => Flow::Continue,
+        });
+        let mut app = WinitApp::new(desc, handler);
+        app.loading = true;
+        Ok(Self { events, app })
+    }
+
+    /// Returns false on an explicit exit, independently of visibility.
+    pub fn pump(&mut self, timeout: std::time::Duration) -> Result<bool, PlatformError> {
+        use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
+        let status = self.events.pump_app_events(Some(timeout), &mut self.app);
+        if let Some(err) = &self.app.failure {
+            return Err(PlatformError(err.to_string()));
+        }
+        Ok(matches!(status, PumpStatus::Continue))
+    }
+
+    pub fn redraws(&self) -> u64 {
+        self.app.loading_redraws
+    }
+
+    pub fn window(&self) -> Option<WindowRef> {
+        self.app.window.as_ref().map(|(_, win)| win.clone())
+    }
+}
+
+impl Platform for LoadingWindow {
+    fn run(mut self: Box<Self>, desc: WindowDesc, mut handler: EventHandler) -> Result<(), PlatformError> {
+        let Some(win) = self.window() else {
+            return Err(PlatformError("no-window: lost startup window".to_owned()));
+        };
+        self.app.desc = desc;
+        self.app.loading = false;
+        win.set_title(&self.app.desc.title);
+        let (width, height) = win.inner_size();
+        for event in [
+            PlatformEvent::Resumed(win.clone()),
+            PlatformEvent::Input(InputEvent::Focused(self.app.focused)),
+            PlatformEvent::Input(InputEvent::Resized { width, height }),
+        ] {
+            if handler(&win, event) == Flow::Exit {
+                return Ok(());
+            }
+        }
+        self.app.handler = handler;
+        win.request_redraw();
+        // Keep pumping the same loop. Calling run_app after pump_app_events
+        // would restart native lifecycle handling on some platforms.
+        loop {
+            use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
+            if let PumpStatus::Exit(code) = self.events.pump_app_events(None, &mut self.app) {
+                let result = if code == 0 { Ok(()) } else { Err(format!("exit code {code}")) };
+                return self.app.finish(result).map_err(PlatformError);
+            }
+        }
+    }
+}
+
 impl Platform for WinitPlatform {
     fn run(self: Box<Self>, desc: WindowDesc, handler: EventHandler) -> Result<(), PlatformError> {
         let event_loop = EventLoop::new()
@@ -628,6 +700,8 @@ impl HasDisplayHandle for WinitWindow {
 }
 
 struct WinitApp {
+    loading: bool,
+    loading_redraws: u64,
     #[cfg(feature = "lifecycle-probe")]
     probe_frame: Option<u32>,
     desc: WindowDesc,
@@ -652,6 +726,8 @@ struct WinitApp {
 impl WinitApp {
     fn new(desc: WindowDesc, handler: EventHandler) -> Self {
         Self {
+            loading: false,
+            loading_redraws: 0,
             #[cfg(feature = "lifecycle-probe")]
             probe_frame: std::env::var("GWE_RECREATE_AT").ok().and_then(|v| v.parse().ok()),
             desc,
@@ -958,9 +1034,10 @@ impl ApplicationHandler for WinitApp {
                     .as_ref()
                     .map_or(false, |state| !state.accepts_redraw());
                 if !hidden {
+                    if self.loading { self.loading_redraws += 1; }
                     self.dispatch(event_loop, PlatformEvent::RedrawRequested);
                     #[cfg(feature = "lifecycle-probe")]
-                    if let Some(left) = self.probe_frame.as_mut() {
+                    if let Some(left) = self.probe_frame.as_mut().filter(|_| !self.loading) {
                         *left = left.saturating_sub(1);
                     }
                 }
@@ -989,7 +1066,7 @@ impl ApplicationHandler for WinitApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(feature = "lifecycle-probe")]
-        if self.probe_frame == Some(0) && self.window.is_some() && !event_loop.exiting() {
+        if !self.loading && self.probe_frame == Some(0) && self.window.is_some() && !event_loop.exiting() {
             self.probe_frame = None;
             let old = self.window.as_ref().unwrap().1.clone();
             self.suspended(event_loop);

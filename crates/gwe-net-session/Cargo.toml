@@ -9,6 +9,7 @@ name = "gwe_net_session"
 path = "src/lib.rs"
 
 [dependencies]
+getrandom = "0.4"
 gwe-core = { path = "../gwe-core" }
 gwe-world = { path = "../gwe-world" }
 gwe-net = { path = "../gwe-net" }
@@ -30,3 +31,6 @@ gwe-sim = { path = "../gwe-sim" }
 gwe-save = { path = "../gwe-save" }
 glam = "0.34"
 log = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials"] }

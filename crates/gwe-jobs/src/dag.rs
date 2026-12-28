@@ -5,10 +5,11 @@
 //! tasks within a level whose dependencies succeeded run in parallel, and a failed or panicking
 //! task causes its dependents to be skipped while independent branches still complete.
 
+use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::Jobs;
@@ -108,13 +109,12 @@ struct Node {
     name: String,
     deps: Vec<String>,
     func: TaskFn,
-    /// Leaked profiling zone name (`jobs/task/<name>`).
-    zone: &'static str,
 }
 
 /// Validated execution plan: dependency levels with task indices, in deterministic order.
 struct Plan {
-    by_name: HashMap<String, usize>,
+    offsets: Vec<usize>,
+    edges: Vec<usize>,
     levels: Vec<Vec<usize>>,
 }
 
@@ -134,6 +134,7 @@ struct Plan {
 #[derive(Default)]
 pub struct TaskGraph {
     nodes: Vec<Node>,
+    cached: OnceLock<Result<Plan, DagError>>,
 }
 
 /// Short alias for [`TaskGraph`].
@@ -142,7 +143,7 @@ pub type Dag = TaskGraph;
 impl TaskGraph {
     /// Creates an empty graph.
     pub fn new() -> Self {
-        Self { nodes: Vec::new() }
+        Self::default()
     }
 
     /// Number of registered tasks.
@@ -164,28 +165,33 @@ impl TaskGraph {
         F: Fn() -> Result<(), TaskError> + Send + Sync + 'static,
     {
         let name: String = name.into();
-        // Zone names are `'static`; leak one per registered task (registration
-        // happens once at graph construction, not on the hot path).
-        let zone: &'static str =
-            Box::leak(format!("jobs/task/{}", name).into_boxed_str());
+        self.cached.take();
         self.nodes.push(Node {
             name,
             deps: deps.iter().map(|dep| (*dep).to_owned()).collect(),
             func: Box::new(func),
-            zone,
         });
         self
     }
 
     /// Validates the graph and builds the level plan for parallel execution.
-    fn plan(&self) -> Result<Plan, DagError> {
-        let mut by_name: HashMap<String, usize> = HashMap::with_capacity(self.nodes.len());
+    fn plan(&self) -> Result<&Plan, DagError> {
+        self.cached
+            .get_or_init(|| self.compile())
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn compile(&self) -> Result<Plan, DagError> {
+        let mut by_name = HashMap::with_capacity(self.nodes.len());
         for (index, node) in self.nodes.iter().enumerate() {
-            if by_name.insert(node.name.clone(), index).is_some() {
+            if by_name.insert(node.name.as_str(), index).is_some() {
                 return Err(DagError::DuplicateTask(node.name.clone()));
             }
         }
 
+        let mut edges = Vec::new();
+        let mut offsets = vec![0];
         let mut indegree = vec![0usize; self.nodes.len()];
         let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
         for (index, node) in self.nodes.iter().enumerate() {
@@ -196,9 +202,11 @@ impl TaskGraph {
                         dependency: dep.clone(),
                     });
                 };
+                edges.push(dep_index);
                 indegree[index] += 1;
                 dependents[dep_index].push(index);
             }
+            offsets.push(edges.len());
         }
 
         // Kahn's algorithm; ready queue preserves declaration order for determinism.
@@ -224,8 +232,7 @@ impl TaskGraph {
         let mut max_level = 0usize;
         for &index in &order {
             let mut lvl = 0usize;
-            for dep in &self.nodes[index].deps {
-                let dep_index = by_name[dep.as_str()];
+            for &dep_index in &edges[offsets[index]..offsets[index + 1]] {
                 lvl = lvl.max(level[dep_index] + 1);
             }
             level[index] = lvl;
@@ -239,7 +246,11 @@ impl TaskGraph {
             bucket.sort_unstable();
         }
 
-        Ok(Plan { by_name, levels })
+        Ok(Plan {
+            offsets,
+            edges,
+            levels,
+        })
     }
 
     /// Returns task names in a deterministic topological order.
@@ -261,81 +272,36 @@ impl TaskGraph {
     /// complete. The graph is immutable and may be run repeatedly.
     pub fn run(&self, jobs: &Jobs) -> Result<RunReport, DagError> {
         let _z = gwe_profiler::zone!("jobs/dag/run");
-        self.run_with(|runnable| {
-            if runnable.len() <= 1 {
-                return runnable
-                    .iter()
-                    .map(|&index| (index, execute_task(&self.nodes[index].func, self.nodes[index].zone)))
-                    .collect();
-            }
-            let results: Mutex<Vec<(usize, Result<(), TaskError>)>> =
-                Mutex::new(Vec::with_capacity(runnable.len()));
-            jobs.scope(|scope| {
-                for &index in runnable {
-                    let func = &self.nodes[index].func;
-                    let zone = self.nodes[index].zone;
-                    let results = &results;
-                    scope.spawn(move |_| {
-                        let _task = gwe_profiler::tracy_zone!(rayon, "worker/jobs/dag");
-                        let result = execute_task(func, zone);
-                        results
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .push((index, result));
-                    });
-                }
-            });
-            results
-                .into_inner()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-        })
+        // Enter the selected pool once, even for chains and singleton roots.
+        // Nested parallel iterators must never escape to the global pool.
+        let start = Instant::now();
+        jobs.install(|| self.run_with(start, jobs.current_threads() > 1))
     }
 
     /// Runs the graph sequentially on the calling thread (baseline and tests).
     pub fn run_serial(&self) -> Result<RunReport, DagError> {
         let _z = gwe_profiler::zone!("jobs/dag/run_serial");
-        self.run_with(|runnable| {
-            runnable
-                .iter()
-                .map(|&index| {
-                    (
-                        index,
-                        execute_task(&self.nodes[index].func, self.nodes[index].zone),
-                    )
-                })
-                .collect()
-        })
+        self.run_with(Instant::now(), false)
     }
 
-    fn run_with(
-        &self,
-        execute: impl Fn(&[usize]) -> Vec<(usize, Result<(), TaskError>)>,
-    ) -> Result<RunReport, DagError> {
-        let start = Instant::now();
+    fn run_with(&self, start: Instant, parallel: bool) -> Result<RunReport, DagError> {
         let plan = self.plan()?;
         let n = self.nodes.len();
 
-        enum State {
-            Ok,
-            Failed,
-            Skipped,
-        }
-        let mut states: Vec<Option<State>> = (0..n).map(|_| None).collect();
-        let mut executed = Vec::new();
+        let mut succeeded = vec![false; n];
+        let mut executed = Vec::with_capacity(n);
+        let mut runnable = Vec::new();
+        let mut results = Vec::new();
         let mut skipped = Vec::new();
         let mut first_error: Option<DagError> = None;
 
         for bucket in &plan.levels {
-            let mut runnable = Vec::new();
+            runnable.clear();
             for &index in bucket {
-                let deps_ok = self.nodes[index]
-                    .deps
-                    .iter()
-                    .all(|dep| matches!(states[plan.by_name[dep.as_str()]], Some(State::Ok)));
-                if deps_ok {
+                let deps = &plan.edges[plan.offsets[index]..plan.offsets[index + 1]];
+                if deps.iter().all(|&d| succeeded[d]) {
                     runnable.push(index);
                 } else {
-                    states[index] = Some(State::Skipped);
                     skipped.push(self.nodes[index].name.clone());
                 }
             }
@@ -343,16 +309,20 @@ impl TaskGraph {
                 continue;
             }
 
-            let mut results = execute(&runnable);
-            results.sort_by_key(|(index, _)| *index);
-            for (index, result) in results {
+            let work = |&index: &usize| execute_task(&self.nodes[index].func);
+            if parallel && runnable.len() > 1 {
+                // Indexed collect preserves declaration order without a results mutex.
+                runnable.par_iter().map(work).collect_into_vec(&mut results);
+            } else {
+                results.extend(runnable.iter().map(work));
+            }
+            for (&index, result) in runnable.iter().zip(results.drain(..)) {
                 match result {
                     Ok(()) => {
-                        states[index] = Some(State::Ok);
+                        succeeded[index] = true;
                         executed.push(self.nodes[index].name.clone());
                     }
                     Err(error) => {
-                        states[index] = Some(State::Failed);
                         if first_error.is_none() {
                             first_error = Some(DagError::TaskFailed {
                                 task: self.nodes[index].name.clone(),
@@ -375,8 +345,9 @@ impl TaskGraph {
     }
 }
 
-fn execute_task(func: &TaskFn, zone: &'static str) -> Result<(), TaskError> {
-    let _z = gwe_profiler::zone!(zone);
+fn execute_task(func: &TaskFn) -> Result<(), TaskError> {
+    let _z = gwe_profiler::zone!("jobs/task");
+    let _task = gwe_profiler::tracy_zone!(rayon, "worker/jobs/dag");
     match catch_unwind(AssertUnwindSafe(|| func())) {
         Ok(result) => result,
         Err(payload) => Err(TaskError::new(format!(
@@ -400,7 +371,35 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn cached_plan_is_invalidated_and_singletons_use_the_selected_pool() {
+        let jobs = Jobs::new(2);
+        let mut graph = TaskGraph::new();
+        let check = || {
+            assert_eq!(rayon::current_num_threads(), 2);
+            assert!(std::thread::current()
+                .name()
+                .unwrap()
+                .starts_with("gwe-job-"));
+            Ok(())
+        };
+        graph.add_task("child", &["root"], check);
+        assert!(matches!(
+            graph.run(&jobs),
+            Err(DagError::UnknownDependency { .. })
+        ));
+        graph.add_task("root", &[], check);
+        for _ in 0..2 {
+            assert_eq!(graph.run(&jobs).unwrap().executed, ["root", "child"]);
+        }
+        graph.add_task("sibling", &["root"], check);
+        assert_eq!(
+            graph.run(&jobs).unwrap().executed,
+            ["root", "child", "sibling"]
+        );
+    }
 
     #[test]
     fn empty_graph_runs_ok() {
@@ -502,7 +501,11 @@ mod tests {
         let report = graph.run(&jobs).unwrap();
         let elapsed = start.elapsed();
         assert_eq!(report.executed.len(), 4);
-        assert_eq!(peak.load(Ordering::SeqCst), 4, "all four tasks should overlap");
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            4,
+            "all four tasks should overlap"
+        );
         assert!(
             elapsed < Duration::from_millis(350),
             "4x120ms in parallel should finish well under serial 480ms, took {elapsed:?}"

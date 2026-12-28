@@ -6,9 +6,8 @@
 //! the agent's movement speed and (when `--combat` is on) its combat signals
 //! (alive, hp drop, magazine drop, target).
 //!
-//! Every frame the simulation agents are culled (max distance from the camera +
-//! sphere-vs-frustum-cone test around the Primary camera, radius ~0.7 m), the
-//! nearest `--sim-render` surviving agents are selected, their state machines
+//! Active cameras and cascades build independent nearest-first queues.
+//! Their union is limited to `--sim-render` unique poses. Their state machines
 //! advance and their skinning palettes are sampled with the cross-faded state
 //! clips. All selected instances share one pose upload. The renderer groups
 //! meshes by visible LOD separately for each camera and shadow cascade.
@@ -70,7 +69,9 @@ const MAX_PULSE_DECAY: f32 = 1.0;
 /// Default culling distance from the camera (`--sim-distance`).
 pub const DEFAULT_CULL_DISTANCE: f32 = 100.0;
 /// Bounding sphere radius of one agent for the frustum-cone test (m).
-pub const CULL_RADIUS: f32 = 0.7;
+// Pre-pose envelope includes feet, prone poses and carried gear. The
+// renderer refines each mesh independently using its current bone palette.
+pub const CULL_RADIUS: f32 = 2.25;
 /// Height of the culling sphere centre above the feet (m, ~torso).
 const CHEST_HEIGHT: f32 = 1.1;
 /// Agent positions above this count are culled with `rayon`.
@@ -106,6 +107,10 @@ pub struct SimCull {
     pub max_distance: f32,
     /// Agent bounding sphere radius (m).
     pub radius: f32,
+    near: f32,
+    far: f32,
+    slack_x: f32,
+    slack_y: f32,
 }
 
 impl SimCull {
@@ -132,6 +137,10 @@ impl SimCull {
             tan_half_v,
             max_distance: max_distance.max(0.0),
             radius: radius.max(0.0),
+            near: camera.near,
+            far: camera.far,
+            slack_x: radius.max(0.) * tan_half_h.hypot(1.),
+            slack_y: radius.max(0.) * tan_half_v.hypot(1.),
         }
     }
 
@@ -155,11 +164,11 @@ impl SimCull {
         let along = d.dot(self.forward);
         // Far plane of the culling sphere shell: reject centres whose sphere
         // cannot reach inside `max_distance`.
-        if along - self.radius > self.max_distance {
+        if d.length_squared() > (self.max_distance + self.radius).powi(2) {
             return CullClass::Distance;
         }
         // Behind the eye (with the sphere radius as slack).
-        if along < -self.radius {
+        if along < self.near - self.radius || along > self.far + self.radius {
             return CullClass::Frustum;
         }
         // Cone test in the camera basis, inflated by the sphere radius (a
@@ -167,8 +176,8 @@ impl SimCull {
         let lateral_x = d.dot(self.right).abs();
         let lateral_y = d.dot(self.up).abs();
         let along = along.max(0.0);
-        if lateral_x > self.tan_half_h * along + self.radius
-            || lateral_y > self.tan_half_v * along + self.radius
+        if lateral_x > self.tan_half_h * along + self.slack_x
+            || lateral_y > self.tan_half_v * along + self.slack_y
         {
             return CullClass::Frustum;
         }
@@ -206,7 +215,20 @@ fn select_agents(
     let classify = |&(agent, feet): &(usize, Vec3)| -> (f32, usize, u8) {
         let center = feet + Vec3::Y * CHEST_HEIGHT;
         let d2 = center.distance_squared(cull.eye);
-        let class = cull.classify(center) as u8;
+        let mut class = cull.classify(center) as u8;
+        if class == 0 {
+            // When K is tight, an inflated envelope touching a plane must
+            // not displace a centre that is actually in the camera.
+            let d = center - cull.eye;
+            let z = d.dot(cull.forward);
+            if z < cull.near || z > cull.far
+                || d.dot(cull.right).abs() > cull.tan_half_h * z
+                || d.dot(cull.up).abs() > cull.tan_half_v * z
+                || d2 > cull.max_distance * cull.max_distance
+            {
+                class = 3;
+            }
+        }
         (d2, agent, class)
     };
     if positions.len() > PARALLEL_THRESHOLD {
@@ -233,20 +255,103 @@ fn select_agents(
                 stats.in_cone += 1;
                 candidates.push((d2, agent));
             }
+            3 => stats.in_cone += 1,
             1 => stats.culled_distance += 1,
             _ => stats.culled_frustum += 1,
         }
     }
-    candidates.sort_by(|a, b| {
-        a.0.partial_cmp(&b.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.1.cmp(&b.1))
-    });
-    if candidates.len() > limit {
+    nearest(candidates, limit);
+    if candidates.len() < limit && stats.in_cone > candidates.len() {
+        let start = candidates.len();
+        candidates.extend(classified.iter().filter_map(|&(d2, id, class)| {
+            (class == 3).then_some((d2, id))
+        }));
+        candidates[start..].sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         candidates.truncate(limit);
     }
     stats.visible = candidates.len();
     stats
+}
+
+fn nearest(candidates: &mut Vec<(f32, usize)>, limit: usize) {
+    let order = |a: &(f32, usize), b: &(f32, usize)| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    };
+    if candidates.len() > limit {
+        candidates.select_nth_unstable_by(limit, order);
+        candidates.truncate(limit);
+    }
+    candidates.sort_unstable_by(order);
+}
+
+/// One nearest-first queue per active camera and light volume. Merge equal
+/// ranks before moving farther away so the first camera cannot fill the
+/// whole pose budget by itself. Shared actors consume only one pose.
+#[derive(Default)]
+struct PoseQueues {
+    lists: Vec<Vec<(f32, usize)>>,
+    used: usize,
+    seen: Vec<bool>,
+}
+
+impl PoseQueues {
+    fn next(&mut self) -> &mut Vec<(f32, usize)> {
+        if self.used == self.lists.len() {
+            self.lists.push(Vec::new());
+        }
+        let list = &mut self.lists[self.used];
+        self.used += 1;
+        list.clear();
+        list
+    }
+
+    fn casters(&mut self, positions: &[(usize, Vec3)], light: Mat4, eye: Vec3, limit: usize) {
+        let list = self.next();
+        // Orthographic light projection, z in [0,1]. Do not apply the
+        // receiver's distance or frustum here.
+        let margin = Vec3::new(
+            light.row(0).truncate().length(),
+            light.row(1).truncate().length(),
+            light.row(2).truncate().length(),
+        ) * CULL_RADIUS + Vec3::splat(1e-4);
+        for &(id, feet) in positions {
+            let p = feet + Vec3::Y * CHEST_HEIGHT;
+            let clip = light.transform_point3(p);
+            if clip.x.abs() > 1. + margin.x || clip.y.abs() > 1. + margin.y
+                || clip.z < -margin.z || clip.z > 1. + margin.z
+            {
+                continue;
+            }
+            list.push((p.distance_squared(eye), id));
+        }
+        nearest(list, limit);
+    }
+
+    fn merge(&mut self, slots: usize, limit: usize, cameras: usize, selected: &mut Vec<usize>) {
+        self.seen.clear();
+        self.seen.resize(slots, false);
+        selected.clear();
+        let (colors, lights) = self.lists[..self.used].split_at(cameras);
+        // K is the hard, shared pose budget. Interleave active cameras
+        // (Primary wins ties), spending only unused slots on extra casters.
+        for lists in [colors, lights] {
+            for rank in 0..lists.iter().map(Vec::len).max().unwrap_or(0) {
+                for list in lists {
+                    if selected.len() >= limit {
+                        return;
+                    }
+                    if let Some(&(_, id)) = list.get(rank) {
+                        if !self.seen[id] {
+                            self.seen[id] = true;
+                            selected.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Remote network player rendered as a skinned actor (wave 22B, produced from
@@ -315,16 +420,6 @@ struct SimActor {
     /// Capsule-centre position at the last processed tick (splits the
     /// displacement of batched ticks evenly for the direction per tick).
     last_position: Vec3,
-    /// Remaining time of the `Fire` pulse (magazine drop), seconds.
-    fire_timer: f32,
-    /// Remaining time of the `Hit` pulse (hp drop), seconds.
-    hit_timer: f32,
-    /// Combat signals of the previous frame.
-    prev_hp: f32,
-    prev_ammo: u32,
-    prev_alive: bool,
-    /// Combat signals primed from the sim.
-    signals_primed: bool,
     /// Plan 57 T1: last completed simulation tick processed into `sm`.
     anim_tick: u64,
     /// Motion discontinuity epoch observed at `anim_tick`.
@@ -386,12 +481,6 @@ impl SimActor {
             direction: DirectionSelector::default(),
             yaw: 0.0,
             last_position: Vec3::ZERO,
-            fire_timer: 0.0,
-            hit_timer: 0.0,
-            prev_hp: 0.0,
-            prev_ammo: 0,
-            prev_alive: true,
-            signals_primed: false,
             anim_tick: 0,
             motion_epoch: 0,
             last_path: 0.0,
@@ -729,14 +818,44 @@ fn layer_mask_for(
     cache.get_or_build(&model.skeleton, model.sm_params.as_ref(), profile)
 }
 
+/// A dense combat mirror is enough for unselected actors. Keep skeletons and
+/// animation state out of the all-slot pass, including the first publication.
+#[derive(Clone, Copy, Default)]
+struct Pulse {
+    key: Option<(u32, u32)>,
+    hp: f32,
+    ammo: u32,
+    alive: bool,
+    fire: f32,
+    hit: f32,
+}
+
+impl Pulse {
+    fn observe(&mut self, agent: &crate::world_view::AgentView, dt: f32) {
+        if self.key != Some(agent.identity) {
+            *self = Self { key: Some(agent.identity), ..Self::default() };
+        } else if self.alive && agent.alive {
+            if agent.ammo < self.ammo { self.fire = FIRE_PULSE; }
+            if agent.hp + 0.5 < self.hp { self.hit = HIT_PULSE; }
+        }
+        self.hp = agent.hp;
+        self.ammo = agent.ammo;
+        self.alive = agent.alive;
+        self.fire = (self.fire - dt).max(0.0);
+        self.hit = (self.hit - dt).max(0.0);
+    }
+}
+
 /// Inputs shared by frames that consume the same immutable publication.
 /// Keep no Arc or Weak here: the owner must be able to recycle its buffers.
 #[derive(Default)]
 struct NpcInputs {
     // A tick can be republished. Compare the epoch, publication sequence
     // and capture instant instead of the tick or the address of a recycled slot.
-    version: Option<(u64, u64, Instant)>,
+    version: Option<(u64, u64, Instant, u32)>,
     local_len: usize,
+    last_tick: u64,
+    pulses: Vec<Pulse>,
     positions: Vec<(usize, Vec3)>,
 }
 
@@ -746,7 +865,7 @@ impl NpcInputs {
     fn refresh(&mut self, world: Option<&WorldView>) -> bool {
         let version = world.and_then(|view| {
             let h = view.header();
-            Some((h.epoch, h.seq, view.captured_at()?))
+            Some((h.epoch, h.seq, view.captured_at()?, h.alpha.to_bits()))
         });
         if version.is_some() && self.version == version {
             self.positions.truncate(self.local_len);
@@ -754,10 +873,34 @@ impl NpcInputs {
         }
         let _zone = gwe_profiler::zone!("npc/positions/local");
         self.positions.clear();
+        if self.version.map(|v| v.0) != version.map(|v| v.0) {
+            self.pulses.clear();
+        }
+        let dt = world.map_or(0.0, |w| {
+            let h = w.header();
+            self.pulses.resize(h.slots, Pulse::default());
+            let ticks = h.tick.saturating_sub(self.last_tick);
+            self.last_tick = h.tick;
+            (ticks as f32 * h.dt).min(MAX_PULSE_DECAY)
+        });
+        let alpha = world.map_or(1., |w| w.header().alpha);
         for agent in world.into_iter().flat_map(WorldView::agents) {
+            self.pulses[agent.index as usize].observe(agent, dt);
             if let Some(pos) = agent.capsule {
                 if pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite() {
-                    let feet = Vec3::new(pos.x, pos.y - CAPSULE_CENTER, pos.z);
+                    // Match the root interpolation of rendered_frame in the
+                    // same pass as the combat mirrors. Keep the actual capsule
+                    // for first publication, teleports and missing history.
+                    let mut feet = Vec3::new(pos.x, pos.y - CAPSULE_CENTER, pos.z);
+                    let pair = &agent.pair;
+                    if alpha < 1. && !agent.history_reset && pair.prev.tick < pair.curr.tick {
+                        let shift = Vec3::Y * CAPSULE_CENTER;
+                        let prev = capsule_center(&pair.prev) - shift;
+                        let curr = capsule_center(&pair.curr) - shift;
+                        if prev.is_finite() && curr.is_finite() {
+                            feet = prev.lerp(curr, alpha);
+                        }
+                    }
                     self.positions.push((agent.index as usize, feet));
                 }
             }
@@ -775,12 +918,12 @@ pub struct SimNpcView {
     own_texture: bool,
     max_instances: usize,
     /// Per-agent animation state (grows with the simulation agent count).
-    states: Vec<SimActor>,
+    states: Vec<Option<Box<SimActor>>>,
     inputs: NpcInputs,
     /// Reused scratch: `(distance_sq, agent, class)` of the last cull pass.
     classified: Vec<(f32, usize, u8)>,
     /// Reused scratch: nearest visible `(distance_sq, agent)` pairs.
-    candidates: Vec<(f32, usize)>,
+    candidates: PoseQueues,
     /// Agents selected for rendering this frame (nearest first).
     selected: Vec<usize>,
     /// Skinning palettes, one reusable `Vec<Mat4>` per render slot.
@@ -810,10 +953,6 @@ pub struct SimNpcView {
     /// Minimum actual speed (m/s) at which the walk clip leaves the stride
     /// clamp floor (`v_ref * MIN_STRIDE_RATE`); below it the actor stands.
     walk_min_speed: f32,
-    /// Last completed sim tick observed (combat pulse timer decay).
-    last_sim_tick: u64,
-    /// `last_sim_tick` is initialized.
-    sim_tick_primed: bool,
     /// Layer profile of the simulation actors (plan 57 L3):
     /// [`LayerProfile::UPPER_BODY`] by default for `--sim`, switchable to
     /// [`LayerProfile::LEGACY`] with [`Self::set_layer_profile`].
@@ -859,7 +998,7 @@ impl SimNpcView {
             states: Vec::new(),
             inputs: NpcInputs::default(),
             classified: Vec::new(),
-            candidates: Vec::new(),
+            candidates: PoseQueues::default(),
             selected: Vec::new(),
             palettes: Vec::new(),
             models: Vec::new(),
@@ -878,8 +1017,6 @@ impl SimNpcView {
             frame_states: [0; AnimState::COUNT],
             render_poses: Vec::new(),
             walk_min_speed,
-            last_sim_tick: 0,
-            sim_tick_primed: false,
             layer_profile,
             layer_mask,
             mask_cache,
@@ -906,12 +1043,9 @@ impl SimNpcView {
         // Plan 63/W8: drop the superseded mask versions once no actor holds
         // them (the actors are rebuilt below with the shared new mask).
         self.mask_cache.retain_profile(profile);
-        let lib = &self.model.library;
-        let mask = Arc::clone(&self.layer_mask);
-        let own_texture = self.own_texture;
-        for (i, actor) in self.states.iter_mut().enumerate() {
-            *actor = SimActor::with_mask(i, own_texture, lib, profile, Arc::clone(&mask));
-        }
+        self.states.clear();
+        self.selected.clear();
+        self.inputs.pulses.clear();
     }
 
     /// Number of bones owned by the upper-body layer (`0` in legacy mode).
@@ -1089,33 +1223,10 @@ impl SimNpcView {
         let positions_zone = gwe_profiler::zone!("npc/positions");
         let n = sim.map_or(0, |sim| sim.header().slots);
         let total = n + remote.len();
-        if self.states.len() < total {
-            let own_texture = self.own_texture;
-            let lib = &self.model.library;
-            let profile = self.layer_profile;
-            let mask = Arc::clone(&self.layer_mask);
-            for i in self.states.len()..total {
-                self.states.push(SimActor::with_mask(
-                    i,
-                    own_texture,
-                    lib,
-                    profile,
-                    Arc::clone(&mask),
-                ));
-            }
-        }
-        let refresh_locals = self.inputs.refresh(sim);
+        self.states.resize_with(total, || None);
+        self.inputs.refresh(sim);
         for (k, actor) in remote.iter().enumerate() {
             let index = n + k;
-            if self.states[index].source.is_some() {
-                self.states[index] = SimActor::with_mask(
-                    index,
-                    self.own_texture,
-                    &self.model.library,
-                    self.layer_profile,
-                    Arc::clone(&self.layer_mask),
-                );
-            }
             if actor.feet.is_finite() {
                 self.inputs.positions.push((index, actor.feet));
             }
@@ -1124,16 +1235,52 @@ impl SimNpcView {
         // --- distance + frustum cull, nearest-first limit ------------------
         drop(positions_zone);
         let select_zone = gwe_profiler::zone!("npc/select");
-        let mut select = select_agents(
-            &self.inputs.positions,
-            &cull,
-            self.max_instances,
-            &mut self.classified,
-            &mut self.candidates,
-        );
-        self.selected.clear();
-        self.selected
-            .extend(self.candidates.iter().map(|&(_, agent)| agent));
+        let mut select = SelectStats::default();
+        self.candidates.used = 0;
+        let settings = renderer.shadows();
+        let primary_size = renderer.primary_size();
+        // Cameras first for very small K. Primary statistics still refer
+        // solely to the Primary cone, while selected counts distinct poses.
+        for (i, view) in renderer.views().iter().enumerate() {
+            if !renderer.view_active(i) {
+                continue;
+            }
+            let (w, h) = view.render_size(primary_size);
+            let volume = SimCull::from_view(
+                &view.camera, w as f32 / h as f32, cull.max_distance, cull.radius,
+            );
+            let stats = select_agents(
+                &self.inputs.positions, &volume, self.max_instances,
+                &mut self.classified, self.candidates.next(),
+            );
+            if view.id == ViewId::PRIMARY {
+                select = stats;
+            }
+        }
+        let cameras = self.candidates.used;
+        // A full camera list already guarantees K unique poses. The
+        // renderer tests those poses against every active cascade anyway.
+        let full = self.candidates.lists[..cameras]
+            .iter().any(|list| list.len() >= self.max_instances);
+        if settings.enabled && !full {
+            let sun = Vec3::from_array(renderer.environment().sun_dir);
+            for (i, view) in renderer.views().iter().enumerate() {
+                if !renderer.view_active(i) {
+                    continue;
+                }
+                let (w, h) = view.render_size(primary_size);
+                let lights = gwe_render::compute_shadow_cascades(
+                    &view.camera, w as f32 / h as f32, sun, settings,
+                );
+                for light in lights.cascades.iter().take(lights.count as usize) {
+                    self.candidates.casters(
+                        &self.inputs.positions, light.view_proj, view.camera.position, self.max_instances,
+                    );
+                }
+            }
+        }
+        self.candidates.merge(total, self.max_instances, cameras, &mut self.selected);
+        select.visible = self.selected.len();
         drop(select_zone);
         // Plan 63/G4: validate the storage-buffer need of the actually
         // selected count before any pose is sampled or a palette grows. On
@@ -1171,66 +1318,7 @@ impl SimNpcView {
         // --- state from the simulation positions + combat signals ----------
         let t_sample = Instant::now();
         self.frame_states = [0; AnimState::COUNT];
-        // Simulation time elapsed since the previous frame: combat pulse
-        // timers decay per accepted tick, never on a frame without a tick
-        // (plan 57 T1: zero ticks is not a stop).
         let state_zone = gwe_profiler::zone!("npc/state");
-        let sim_decay_dt = {
-            let mut decay = 0.0f32;
-            if let Some(sim) = sim {
-                if self.sim_tick_primed {
-                    let ticks = sim.header().tick.saturating_sub(self.last_sim_tick);
-                    decay = (ticks as f32 * sim.header().dt).min(MAX_PULSE_DECAY);
-                }
-                self.last_sim_tick = sim.header().tick;
-                self.sim_tick_primed = true;
-            }
-            decay
-        };
-        if let Some(sim) = sim.filter(|_| refresh_locals) {
-            let _zone = gwe_profiler::zone!("npc/state/signals");
-            // Update the combat-signal mirrors of *every* agent, including the
-            // ones outside the selection this frame: an agent that fired or
-            // was hit while culled must not replay that hp/ammo drop as a fake
-            // `Fire`/`Hit` pulse when it returns to view.
-            for view in sim.agents() {
-                let i = view.index as usize;
-                let actor = &mut self.states[i];
-                let key = (sim.header().epoch, view.identity);
-                if actor.source != Some(key) {
-                    if actor.source.is_some() || actor.primed || actor.signals_primed {
-                        *actor = SimActor::with_mask(
-                            i,
-                            self.own_texture,
-                            &self.model.library,
-                            self.layer_profile,
-                            Arc::clone(&self.layer_mask),
-                        );
-                    }
-                    actor.source = Some(key);
-                }
-                let (alive, hp, ammo) = (view.alive, view.hp, view.ammo);
-                if !actor.signals_primed {
-                    actor.prev_hp = hp;
-                    actor.prev_ammo = ammo;
-                    actor.prev_alive = alive;
-                    actor.signals_primed = true;
-                } else if alive && actor.prev_alive {
-                    // A magazine drop is a shot, a hp drop is a hit.
-                    if ammo < actor.prev_ammo {
-                        actor.fire_timer = FIRE_PULSE;
-                    }
-                    if hp + 0.5 < actor.prev_hp {
-                        actor.hit_timer = HIT_PULSE;
-                    }
-                }
-                actor.prev_hp = hp;
-                actor.prev_ammo = ammo;
-                actor.prev_alive = alive;
-                actor.fire_timer = (actor.fire_timer - sim_decay_dt).max(0.0);
-                actor.hit_timer = (actor.hit_timer - sim_decay_dt).max(0.0);
-            }
-        }
         {
             let lib = &self.model.library;
             let states = &mut self.states;
@@ -1241,11 +1329,23 @@ impl SimNpcView {
             let combat = sim.is_some_and(|sim| sim.header().combat);
             for &agent in selected.iter() {
                 // Selection only visits entries with finite feet positions.
-                let actor = &mut states[agent];
-                if let Some(sim) = sim.filter(|_| agent < n) {
-                    let Some(view) = sim.agent(agent) else {
-                        continue;
-                    };
+                let local = sim.filter(|_| agent < n);
+                let key = local.map(|s| (s.header().epoch, self.inputs.pulses[agent].key.unwrap()));
+                let slot = &mut states[agent];
+                let build = || {
+                    let mut a = SimActor::with_mask(
+                        agent, self.own_texture, lib, self.layer_profile, Arc::clone(&self.layer_mask),
+                    );
+                    a.source = key;
+                    a
+                };
+                if slot.as_ref().is_some_and(|s| s.source != key) {
+                    *slot.as_deref_mut().unwrap() = build();
+                }
+                let actor = slot.get_or_insert_with(|| Box::new(build()));
+                if let Some(sim) = local {
+                    let view = sim.agent(agent).expect("selected from this publication");
+                    let pulse = self.inputs.pulses[agent];
                     let pair = &view.pair;
                     // --- combat signals of the sim (`--combat`) --------------
                     // The hp/ammo deltas and the pulse timers were refreshed
@@ -1254,10 +1354,10 @@ impl SimNpcView {
                     let alive = view.alive;
                     // The fire direction is held until the pulse ends: losing
                     // the target mid-burst keeps the aim overlay (plan 57 L5).
-                    let aiming = combat && (view.aiming || actor.fire_timer > 0.0);
+                    let aiming = combat && (view.aiming || pulse.fire > 0.0);
                     let ammo = view.ammo;
                     let reloading =
-                        combat && alive && aiming && ammo == 0 && actor.fire_timer <= 0.0;
+                        combat && alive && aiming && ammo == 0 && pulse.fire <= 0.0;
                     // Walk <-> Run hysteresis around the thresholds; start and
                     // stop use the short-filtered ACTUAL speed of the motion
                     // tracker (a blocked agent reaches ~0 and stands, plan 57
@@ -1270,9 +1370,9 @@ impl SimNpcView {
                         speed: finite_nonneg(pair.actual_speed),
                         grounded: true,
                         aiming,
-                        firing: actor.fire_timer > 0.0,
+                        firing: pulse.fire > 0.0,
                         reloading,
-                        hit_recent: actor.hit_timer > 0.0,
+                        hit_recent: pulse.hit > 0.0,
                         dead: !alive,
                         move_speed: walk_min_speed,
                         walk_speed: if run_now {
@@ -1396,7 +1496,7 @@ impl SimNpcView {
             let models = &mut self.models;
             let render_poses = &mut self.render_poses;
             for &agent in selected.iter() {
-                let a = &states[agent];
+                let a = states[agent].as_deref().expect("selected pose");
                 let frame = if agent < n {
                     // Simulation agent: interpolate the two completed
                     // snapshots with the shared alpha (root, yaw short arc,
@@ -1446,7 +1546,7 @@ impl SimNpcView {
             let models = &self.models;
             let palettes = &self.palettes;
             self.model.outfits.select(selected.iter().map(|&i| {
-                states[i].source.map_or(i as u64, |(_, (id, generation))| {
+                states[i].as_deref().expect("selected pose").source.map_or(i as u64, |(_, (id, generation))| {
                     u64::from(id) | (u64::from(generation) << 32)
                 })
             }));
@@ -1458,7 +1558,7 @@ impl SimNpcView {
             if count <= STACK_INSTANCES {
                 let mut instances = [template; STACK_INSTANCES];
                 for i in 0..count {
-                    let a = &states[selected[i]];
+                    let a = states[selected[i]].as_deref().expect("selected pose");
                     instances[i] = SkinnedInstance {
                         model: models[i],
                         tint: a.tint,
@@ -1466,12 +1566,12 @@ impl SimNpcView {
                     };
                 }
                 renderer
-                    .set_skinned_population(&instances[..count], &self.model.outfits.selection)
+                    .set_skinned_population_limited(&instances[..count], &self.model.outfits.selection, cull.max_distance)
                     .map_err(|e| format!("set_skinned_batch: {e}"))?;
             } else {
                 let mut instances: Vec<SkinnedInstance<'_>> = Vec::with_capacity(count);
                 for i in 0..count {
-                    let a = &states[selected[i]];
+                    let a = states[selected[i]].as_deref().expect("selected pose");
                     instances.push(SkinnedInstance {
                         model: models[i],
                         tint: a.tint,
@@ -1479,7 +1579,7 @@ impl SimNpcView {
                     });
                 }
                 renderer
-                    .set_skinned_population(&instances, &self.model.outfits.selection)
+                    .set_skinned_population_limited(&instances, &self.model.outfits.selection, cull.max_distance)
                     .map_err(|e| format!("set_skinned_batch: {e}"))?;
             }
         }
@@ -1535,7 +1635,7 @@ impl SimNpcView {
             .selected
             .iter()
             .filter(|&&agent| {
-                let a = &self.states[agent];
+                let a = self.states[agent].as_deref().expect("selected pose");
                 // Chest height above the feet.
                 let p = a.curr_frame.feet + Vec3::Y * CHEST_HEIGHT;
                 let d = p - eye;
@@ -1552,7 +1652,7 @@ impl SimNpcView {
         let s = self.last_select;
         let transitions_total: u64 = self.transitions.iter().sum();
         vec![format!(
-            "sim npcs: rendered {:.1} avg (last frame {} of up to {}) of {} agents | cull: {} in distance+frustum cone, {:.1} avg culled by distance (>{:.0} m), {:.1} avg outside frustum cone (radius {:.2} m) | shared skinned batch (draws by visible mesh and LOD) | anim: {} (mask {} upper bones, {} directional cycles; last frame states [{}], {} transitions since attach [{}]) clips idle='{}' run='{}' | avg CPU prep {:.3} ms/frame (sample {:.3} ms, palette+batch upload {:.3} ms over {} frames)",
+            "sim npcs: rendered {:.1} avg (last frame {} of up to {}) of {} agents | Primary cull: {} in distance+frustum cone, {:.1} avg culled by distance (>{:.0} m), {:.1} avg outside frustum cone (radius {:.2} m) | shared skinned batch (draws by visible mesh and LOD) | anim: {} (mask {} upper bones, {} directional cycles; last frame states [{}], {} transitions since attach [{}]) clips idle='{}' run='{}' | avg CPU prep {:.3} ms/frame (sample {:.3} ms, palette+batch upload {:.3} ms over {} frames)",
             self.rendered_sum as f64 / frames,
             s.visible,
             self.max_instances,
@@ -1589,7 +1689,61 @@ mod tests {
     fn test_cull() -> SimCull {
         // Camera at origin looking down -Z, 60 deg vertical FOV, 16:9 aspect.
         let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), 60.0);
-        SimCull::from_view(&cam, 16.0 / 9.0, 100.0, CULL_RADIUS)
+        SimCull::from_view(&cam, 16.0 / 9.0, 100.0, 0.7)
+    }
+
+    #[test]
+    fn pulses_survive_culling_but_not_reuse_or_a_world_change() {
+        use crate::world_view::{AgentView, WorldViewStore};
+        let mut world = WorldViewStore::new(1);
+        let mut inputs = NpcInputs::default();
+        let row = |hp, ammo, generation| AgentView {
+            alive: true, hp, ammo, identity: (7, generation),
+            ..Default::default()
+        };
+        let view = world.publish(1, 0., 1, |_| Some(row(10., 4, 1)));
+        assert!(inputs.refresh(Some(view)));
+        let view = world.publish(2, 0., 1, |_| Some(row(5., 3, 1)));
+        assert!(inputs.refresh(Some(view)));
+        let pulse = inputs.pulses[0];
+        assert!(pulse.hit > 0. && pulse.fire > 0.);
+        assert!(!inputs.refresh(Some(view)));
+        assert_eq!(pulse.fire, inputs.pulses[0].fire);
+        let view = world.publish(3, 0., 1, |_| Some(row(3., 1, 2)));
+        inputs.refresh(Some(view));
+        assert_eq!((inputs.pulses[0].fire, inputs.pulses[0].hit), (0., 0.));
+        world.begin_epoch(2);
+        let view = world.publish(4, 0., 1, |_| Some(row(1., 0, 2)));
+        inputs.refresh(Some(view));
+        assert_eq!((inputs.pulses[0].fire, inputs.pulses[0].hit), (0., 0.));
+    }
+
+    #[test]
+    fn selection_interpolates_the_published_pair_without_replaying_combat() {
+        use crate::world_view::{AgentView, WorldViewStore};
+        let mut world = WorldViewStore::new(1);
+        let mut inputs = NpcInputs::default();
+        let row = |ammo| AgentView {
+            alive: true,
+            ammo,
+            capsule: Some(gwe_physics::Vec3::new(6., CAPSULE_CENTER, 0.)),
+            pair: AgentSnapshotPair {
+                prev: t1_snapshot(3, 2., 0., 0.),
+                curr: t1_snapshot(4, 6., 0., 0.),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let first = world.publish(4, 0., 1, |_| Some(row(4)));
+        inputs.refresh(Some(first));
+        assert_eq!(inputs.positions[0].1.x, 6., "no interpolation on first publication");
+        for (alpha, x) in [(0., 2.), (0.5, 4.), (1., 6.)] {
+            let view = world.publish(4, alpha, 1, |_| Some(row(3)));
+            assert!(inputs.refresh(Some(view)));
+            assert_eq!(inputs.positions[0].1.x, x);
+            assert!(!inputs.refresh(Some(view)));
+            assert_eq!(inputs.pulses[0].fire, FIRE_PULSE);
+        }
     }
 
     #[test]
@@ -1668,6 +1822,50 @@ mod tests {
         // ahead the half width is tan(30 deg)*16/9*10 = ~10.3 m.
         assert_eq!(cull.classify(Vec3::new(10.5, 0.0, -10.0)), CullClass::Visible);
         assert_eq!(cull.classify(Vec3::new(12.0, 0.0, -10.0)), CullClass::Frustum);
+    }
+
+    #[test]
+    fn independent_camera_and_light_candidates_share_the_pose_budget() {
+        let positions = [
+            (0, -Vec3::Z * 10.), (1, -Vec3::Z * 15.), (2, Vec3::Z * 10.),
+            (3, Vec3::X * 150.),
+        ];
+        let front = test_cull();
+        let rear = SimCull { forward: Vec3::Z, ..front };
+        let mut queues = PoseQueues::default();
+        for cam in [&front, &rear] {
+            select_agents(&positions, cam, 2, &mut Vec::new(), queues.next());
+        }
+        let mut ids = Vec::new();
+        queues.merge(4, 1, 2, &mut ids);
+        assert_eq!(ids, [0]);
+        queues.merge(4, 2, 2, &mut ids);
+        assert_eq!(ids, [0, 2]);
+        queues.casters(&positions, Mat4::from_translation(-Vec3::X * 150.), front.eye, 3);
+        queues.merge(4, 3, 2, &mut ids);
+        assert_eq!(ids, [0, 2, 1], "visible poses take precedence over shadows");
+        queues.merge(4, 4, 2, &mut ids);
+        assert_eq!(ids, [0, 2, 1, 3], "free slots go to extra casters");
+        queues.used = 0;
+        queues.casters(&positions, Mat4::from_translation(-Vec3::X * 150.), front.eye, 3);
+        queues.merge(4, 3, 0, &mut ids);
+        assert_eq!(ids, [3], "only a shadow, no colour or stale rear actors");
+        assert_eq!(front.classify(Vec3::new(11.2, 0., -10.)), CullClass::Visible);
+        assert_eq!(front.classify(Vec3::new(80., 0., -80.)), CullClass::Distance);
+    }
+
+    #[test]
+    fn inflated_boundary_cannot_displace_a_visible_centre_when_k_is_one() {
+        let positions = [
+            (0, Vec3::new(1.5, -CHEST_HEIGHT, -1.)),
+            (1, -Vec3::Z * 10.),
+        ];
+        let mut ids = Vec::new();
+        for k in [1, 2] {
+            select_agents(&positions, &test_cull(), k, &mut Vec::new(), &mut ids);
+            assert_eq!(ids.len(), k);
+            assert_eq!(ids[0].1, 1);
+        }
     }
 
     #[test]
@@ -2675,7 +2873,7 @@ mod tests {
         assert_eq!(view.layer_profile(), LayerProfile::UPPER_BODY);
         assert_eq!(view.layer_mask_bones(), 34);
         assert_eq!(view.directional_gait_count(), 8);
-        view.inputs.version = Some((1, 1, Instant::now()));
+        view.inputs.version = Some((1, 1, Instant::now(), 0));
         view.set_layer_profile(LayerProfile::LEGACY);
         assert!(view.inputs.version.is_none());
         assert_eq!(view.layer_profile(), LayerProfile::LEGACY);

@@ -754,10 +754,9 @@ impl DetailsSystem {
         // Only views due on the coming frame need fresh instances (the
         // renderer skips the others, e.g. RearView every 2nd frame). Copy
         // their cameras first: the renderer is borrowed mutably below.
-        let next_frame = renderer.frame_index();
         self.view_infos.clear();
         for (i, v) in renderer.views().iter().enumerate() {
-            if !v.is_due(next_frame) {
+            if !renderer.view_active(i) {
                 continue;
             }
             let (w, h) = v.render_size(primary);
@@ -783,6 +782,17 @@ impl DetailsSystem {
             peak_d = peak_d.max(st.draws);
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if self.frames == 0 {
+            use std::mem::size_of;
+            let grid = self.gather.cells.capacity() * size_of::<Vec<DetailInstance>>()
+                + self.gather.cells.iter().map(|v| v.capacity()).sum::<usize>() * size_of::<DetailInstance>();
+            let buckets = self.gather.buckets.capacity() * size_of::<Vec<DetailInstanceGpu>>()
+                + self.gather.buckets.iter().map(|v| v.capacity()).sum::<usize>() * size_of::<DetailInstanceGpu>();
+            let staging = self.gather.instances.capacity() * size_of::<DetailInstanceGpu>()
+                + self.gather.draws.capacity() * size_of::<DetailDraw>();
+            println!("memory: grass grid={grid} buckets={buckets} staging={staging} cells={} instances={}",
+                self.gather.cells.len(), self.instance_total);
+        }
         self.frames += 1;
         self.update_ms_sum += ms;
         self.peak_instances = self.peak_instances.max(peak_i);

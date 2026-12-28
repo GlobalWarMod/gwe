@@ -2595,3 +2595,48 @@ fn restored_reserves_obey_max_clients_and_refuse_an_oversized_save() {
     saved.shutdown();
     full.shutdown();
 }
+
+#[test]
+fn automatic_return_resets_old_replica_and_restores_only_the_matching_character() {
+    let (mut host, identity) = connect_host(Duration::from_secs(5));
+    let addr = loopback_addr(&host);
+    let mut client = NetSession::prepare_resumable_client(&addr, "Alice", identity.clone()).unwrap();
+    client.enable_auto_return();
+    assert!(pump_host_client(&mut host, &mut client, |_, c| c.is_connected() && c.session_token().is_some()));
+    let token = client.session_token();
+    let peer = client.assigned_peer().unwrap();
+    assert_eq!(cache::read(&cache::key(&addr, "Bob", &identity)), None);
+    assert_eq!(cache::read(&cache::key(&addr, "Alice", &identity)), token);
+    host.replicate_tick(Tick::new(4200), &[npc_object(1, 0.0)]);
+    assert!(wait_client(&mut host, &mut client, |c| c.replicated_tick().raw() == 4200));
+    // Simulate a broken connection. The app keeps polling the same object.
+    client.transport.close();
+    client.poll();
+    assert_eq!(client.replicated_tick(), Tick::ZERO);
+    assert!(!client.is_connected());
+    assert!(pump_host_client(&mut host, &mut client, |_, c| c.resumed_from_peer() == Some(peer)));
+    assert_eq!(client.session_token(), token);
+    host.replicate_tick(Tick::new(600), &[npc_object(2, 1.0)]);
+    assert!(wait_client(&mut host, &mut client, |c| c.replicated_tick().raw() == 600));
+    assert!(drop_into_grace(&mut host, &mut client, 1));
+    let mut restarted = NetSession::prepare_resumable_client(&addr, "Alice", identity).unwrap();
+    restarted.enable_auto_return();
+    assert!(wait_client(&mut host, &mut restarted, |c| c.resumed_from_peer().is_some()));
+    assert_eq!(restarted.session_token(), token);
+    assert_eq!(host.reconnect_stats().resumed, 2);
+}
+
+#[test]
+fn one_peer_cannot_occupy_the_entire_intent_queue() {
+    let (mut host, identity) = connect_host(Duration::from_secs(5));
+    let addr = loopback_addr(&host);
+    let first = join_resumable(&mut host, &addr, &identity, "Alice");
+    let second = join_resumable_n(&mut host, &addr, &identity, "Bob", 2);
+    let now = Instant::now();
+    for seq in 1..=64 {
+        host.handle_host_intent(first.assigned_peer().unwrap(), Intent::reload(seq, Tick::new(1)), now);
+    }
+    host.handle_host_intent(second.assigned_peer().unwrap(), Intent::reload(1, Tick::new(1)), now);
+    assert_eq!(host.wave22c.pending_intents.len(), 33);
+    assert_eq!(host.wave22c.pending_intents.last().unwrap().0, second.assigned_peer().unwrap());
+}

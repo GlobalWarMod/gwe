@@ -229,7 +229,7 @@ impl HostReplication {
         // `Tick::ZERO` is the full-snapshot sentinel of `DeltaHeader::base_tick`; snapshot ticks
         // are always >= 1.
         let tick = if tick.raw() == 0 { Tick::new(1) } else { tick };
-        self.last_publish = Some(Instant::now());
+        self.note_publish(Instant::now());
         self.publish_seq += 1;
         let seq = self.publish_seq;
         let config = self.config;
@@ -286,6 +286,7 @@ impl HostReplication {
                 }
             }
         }
+        self.kinds.retain(|id, _| current.contains_key(id));
         let current = Arc::new(current);
         self.current = current.clone();
         self.snapshots.push_back((tick, current.clone()));
@@ -308,7 +309,7 @@ impl HostReplication {
         let recent_window = u64::from(config.recent_snapshots.max(1));
         let resend_window = u64::from(config.coalesce_resend_snapshots.max(1));
         let far_epsilon = config.far_position_epsilon_m.max(0.0);
-        let budget_bytes = config.snapshot_budget_bytes();
+        let budget_bytes = config.snapshot_budget_bytes().min(max_payload);
 
         let kinds = &self.kinds;
         let snapshots = &self.snapshots;
@@ -323,7 +324,27 @@ impl HostReplication {
             .sum();
         let mut scratch = DeltaWriter::new();
         let mut outgoing: Vec<Outgoing> = Vec::new();
-        for (&peer, client) in clients.iter_mut() {
+        // Bound first-snapshot construction before interest traversal. Rotate
+        // over all slots, so repeated resyncs cannot monopolize the CPU.
+        const NEW_BUILDS_PER_PUBLISH: usize = 8;
+        let peers: Vec<_> = clients.keys().copied().collect();
+        let start = self.next_builder % peers.len().max(1);
+        let mut builds = 0;
+        for offset in 0..peers.len() {
+            let index = (start + offset) % peers.len();
+            let peer = peers[index];
+            let client = clients.get_mut(&peer).expect("peer from current roster");
+            let retry_only = client.active_full.as_ref().is_some_and(|active| {
+                active.reported && !active.all_accepted() && !active.blocked
+            });
+            if !client.has_full && !retry_only && !client.closed {
+                if builds == NEW_BUILDS_PER_PUBLISH {
+                    stats.active_build_deferred += 1;
+                    continue;
+                }
+                builds += 1;
+                self.next_builder = index + 1;
+            }
             if client.closed {
                 continue;
             }
@@ -335,10 +356,19 @@ impl HostReplication {
                 visible = visible.into_iter().take(MAX_SPAWNS).collect();
             }
             client.last_sent.retain(|id, _| visible.contains(id));
-            let baseline_available = client.has_full
-                && snapshots
-                    .iter()
-                    .any(|(snapshot_tick, _)| *snapshot_tick == client.acked_tick);
+            // The confirmed state lives in client.states independently of the
+            // ring. Idle scenes never need a periodic full rebuild. Expire only
+            // unresolved sends which can no longer be reconstructed on ACK.
+            if client.has_full && (client.sent.len() >= super::config::SENT_HISTORY
+                || client.oldest_outstanding().is_some_and(|sent| {
+                    snapshots.front().is_some_and(|(first, _)| sent < *first)
+                }))
+            {
+                client.has_full = false;
+                client.without_base_since.get_or_insert_with(Instant::now);
+                client.sent.clear();
+            }
+            let baseline_available = client.has_full;
             // Plan 69 R1: a full build with unaccepted parts is held (one active build per
             // client) and only its refused/missing parts are re-emitted on the bounded timer;
             // accepted parts are never queued again and later parts wait for the refused one.
@@ -725,7 +755,13 @@ impl HostReplication {
                 traffic.far_rate_entities = far_rate_entities;
                 traffic.idle_rate_entities = idle_rate_entities;
             }
-            if pending.is_empty() {
+            // If all changes reverted while an ACK was missing, probe the base
+            // with an empty delta. A client that saw the update re-ACKs it and
+            // one that missed it confirms the original state. Never probe idle peers.
+            let probe = pending.is_empty() && !client.sent.is_empty()
+                && seq.saturating_sub(client.last_delta_seq) >= resend_window
+                && fixed <= budget_bytes;
+            if pending.is_empty() && !probe {
                 stats.empty_skipped += 1;
                 continue;
             }
@@ -797,7 +833,7 @@ impl HostReplication {
             if delta.despawns.len() > MAX_DESPOWNS {
                 delta.despawns.truncate(MAX_DESPOWNS);
             }
-            if delta.spawns.is_empty() && delta.despawns.is_empty() && delta.objects.is_empty() {
+            if !probe && delta.spawns.is_empty() && delta.despawns.is_empty() && delta.objects.is_empty() {
                 continue;
             }
             let bytes = fixed + used;

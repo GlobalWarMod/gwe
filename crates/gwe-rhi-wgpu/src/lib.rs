@@ -22,6 +22,8 @@ use rhi::{
 
 mod backend;
 mod deferred_writes;
+#[cfg(test)]
+mod indirect_test;
 mod surface_recovery;
 pub use backend::RenderBackend;
 
@@ -118,6 +120,9 @@ fn to_wgpu_buffer_usage(u: BufferUsage) -> wgpu::BufferUsages {
     if u.contains(BufferUsage::COPY_DST) {
         out |= wgpu::BufferUsages::COPY_DST;
     }
+    if u.contains(BufferUsage::INDIRECT) {
+        out |= wgpu::BufferUsages::INDIRECT;
+    }
     if u.contains(BufferUsage::STORAGE) {
         out |= wgpu::BufferUsages::STORAGE;
     }
@@ -126,6 +131,9 @@ fn to_wgpu_buffer_usage(u: BufferUsage) -> wgpu::BufferUsages {
 
 fn to_wgpu_texture_usage(u: TextureUsage) -> wgpu::TextureUsages {
     let mut out = wgpu::TextureUsages::empty();
+    if u.contains(TextureUsage::STORAGE_BINDING) {
+        out |= wgpu::TextureUsages::STORAGE_BINDING;
+    }
     if u.contains(TextureUsage::RENDER_ATTACHMENT) {
         out |= wgpu::TextureUsages::RENDER_ATTACHMENT;
     }
@@ -178,6 +186,9 @@ fn to_wgpu_compare(c: rhi::CompareFunction) -> wgpu::CompareFunction {
 
 fn to_wgpu_stages(s: ShaderStages) -> wgpu::ShaderStages {
     let mut out = wgpu::ShaderStages::empty();
+    if (s.0 & ShaderStages::COMPUTE.0) != 0 {
+        out |= wgpu::ShaderStages::COMPUTE;
+    }
     if (s.0 & ShaderStages::VERTEX.0) != 0 {
         out |= wgpu::ShaderStages::VERTEX;
     }
@@ -543,6 +554,10 @@ impl RhiInstance for WgpuInstance {
             info.backend,
             wgpu::Backend::Dx12 | wgpu::Backend::Vulkan | wgpu::Backend::Metal
         );
+        let downlevel = adapter.get_downlevel_capabilities().flags;
+        let supports = |format, usages| {
+            adapter.get_texture_format_features(format).allowed_usages.contains(usages)
+        };
         let caps = Capabilities {
             parallel_encoding: parallel,
             multi_view: true,
@@ -550,7 +565,16 @@ impl RhiInstance for WgpuInstance {
             mesh_shaders: features.contains(wgpu::Features::EXPERIMENTAL_MESH_SHADER),
             bindless: features.contains(wgpu::Features::BUFFER_BINDING_ARRAY)
                 && features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY),
-            compute_shaders: true,
+            compute_shaders: downlevel.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS),
+            indirect: downlevel.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION),
+            sampled_depth: supports(wgpu::TextureFormat::Depth32Float,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT),
+            storage_r32float: supports(wgpu::TextureFormat::R32Float,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING),
+            max_dispatch: device_limits.max_compute_workgroups_per_dimension,
+            max_workgroup_invocations: device_limits.max_compute_invocations_per_workgroup,
+            max_storage_binding: device_limits.max_storage_buffer_binding_size as u64,
+            max_bind_groups: device_limits.max_bind_groups,
             timestamp_queries: features.contains(wgpu::Features::TIMESTAMP_QUERY),
             gpu_timestamps,
             max_color_attachments: device_limits.max_color_attachments,
@@ -720,7 +744,7 @@ impl WgpuDevice {
             height: desc.height,
         });
         let view_handle = TextureView::new(WgpuView(view));
-        Ok(TextureResource::new(handle, view_handle, desc.width, desc.height, desc.format))
+        Ok(TextureResource::from_desc(handle, view_handle, desc))
     }
 }
 
@@ -1091,6 +1115,16 @@ impl Device for WgpuDevice {
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
+                    rhi::BindingType::StorageBufferReadWrite => wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    rhi::BindingType::StorageR32FloatWrite => wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::R32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
                     rhi::BindingType::Texture2D => wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -1166,6 +1200,11 @@ impl Device for WgpuDevice {
                         size: NonZeroU64::new(*size),
                     })
                 }
+                rhi::BindingResource::TextureView(view) => {
+                    let v = view.backend::<WgpuView>()
+                        .ok_or_else(|| RhiError::Backend("view from another adapter".into()))?;
+                    wgpu::BindingResource::TextureView(&v.0)
+                }
                 rhi::BindingResource::Texture(tex) => {
                     let t = tex
                         .texture()
@@ -1191,6 +1230,49 @@ impl Device for WgpuDevice {
             entries: &entries,
         });
         Ok(rhi::BindGroup::new(WgpuBindGroup(bg)))
+    }
+
+    fn mip_view(&self, texture: &TextureResource, level: u32) -> Result<TextureView, RhiError> {
+        let t = texture.texture().backend::<WgpuTexture>()
+            .ok_or_else(|| RhiError::Backend("texture from another adapter".into()))?;
+        if level >= t.texture.mip_level_count() {
+            return Err(RhiError::Unsupported(format!("invalid mip level {level}")));
+        }
+        let view = t.texture.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: level,
+            mip_level_count: Some(1),
+            aspect: if t.format == rhi::Format::Depth32Float {
+                wgpu::TextureAspect::DepthOnly
+            } else {
+                wgpu::TextureAspect::All
+            },
+            ..Default::default()
+        });
+        Ok(TextureView::new(WgpuView(view)))
+    }
+
+    fn create_compute_pipeline(&self, shader: &Shader, entry: &str,
+                               layouts: &[BindGroupLayout]) -> Result<rhi::ComputePipeline, RhiError> {
+        let caps = self.capabilities();
+        if !caps.compute_shaders || layouts.len() > caps.max_bind_groups as usize {
+            return Err(RhiError::Unsupported("compute limits".into()));
+        }
+        let module = shader.backend::<WgpuShader>()
+            .ok_or_else(|| RhiError::Backend("shader from another adapter".into()))?;
+        let layouts = layouts.iter().map(|l| l.backend::<WgpuBindGroupLayout>()
+            .map(|l| Some(&l.0))
+            .ok_or_else(|| RhiError::Backend("layout from another adapter".into())))
+            .collect::<Result<Vec<_>, _>>()?;
+        let pipeline = guarded_validation(&self.device, || {
+            let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(entry), bind_group_layouts: &layouts, immediate_size: 0,
+            });
+            self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry), layout: Some(&layout), module: &module.module,
+                entry_point: Some(entry), compilation_options: Default::default(), cache: None,
+            })
+        }).map_err(RhiError::Backend)?;
+        Ok(rhi::ComputePipeline::new((pipeline, caps.max_dispatch)))
     }
 
     fn create_pipeline(&self, desc: &PipelineDesc) -> Result<RenderPipeline, RhiError> {
@@ -1483,6 +1565,7 @@ impl Device for WgpuDevice {
         let report = self.device.generate_allocator_report()?;
         Some(rhi::MemoryReport {
             allocated_bytes: report.total_allocated_bytes,
+            reserved_bytes: Some(report.total_reserved_bytes),
             allocation_count: report.allocations.len() as u32,
             block_count: report.blocks.len() as u32,
             // wgpu 31 has no device memory budget query (adapter limits only
@@ -2024,6 +2107,35 @@ fn to_wgpu_store(s: StoreOp) -> wgpu::StoreOp {
 }
 
 impl CommandEncoder for WgpuEncoder {
+    fn dispatch(&mut self, pipeline: &rhi::ComputePipeline, groups: &[rhi::BindGroup],
+                workgroups: [u32; 3]) -> Result<(), RhiError> {
+        let (pipeline, limit) = pipeline.backend::<(wgpu::ComputePipeline, u32)>()
+            .ok_or_else(|| RhiError::Backend("compute pipeline from another adapter".into()))?;
+        if workgroups.iter().any(|n| n > limit) {
+            return Err(RhiError::Unsupported("dispatch exceeds device limit".into()));
+        }
+        let mut pass = self.encoder.as_mut().unwrap().begin_compute_pass(&Default::default());
+        pass.set_pipeline(pipeline);
+        for (index, group) in groups.iter().enumerate() {
+            let bg = group.backend::<WgpuBindGroup>()
+                .ok_or_else(|| RhiError::Backend("group from another adapter".into()))?;
+            pass.set_bind_group(index as u32, &bg.0, &[]);
+        }
+        let [x, y, z] = workgroups;
+        pass.dispatch_workgroups(x, y, z);
+        Ok(())
+    }
+
+    fn clear_buffer(&mut self, buffer: &Buffer) -> Result<(), RhiError> {
+        let b = buffer.backend::<WgpuBuffer>()
+            .ok_or_else(|| RhiError::Backend("buffer from another adapter".into()))?;
+        if !b.buffer.usage().contains(wgpu::BufferUsages::COPY_DST) || b.buffer.size() % 4 != 0 {
+            return Err(RhiError::Unsupported("clear needs aligned COPY_DST".into()));
+        }
+        self.encoder.as_mut().unwrap().clear_buffer(&b.buffer, 0, None);
+        Ok(())
+    }
+
     fn begin_render_pass(
         &mut self,
         desc: &RenderPassDesc<'_>,
@@ -2167,6 +2279,18 @@ impl RenderPassEncoder for WgpuRenderPass<'_> {
 
     fn draw(&mut self, vertices: std::ops::Range<u32>, instances: std::ops::Range<u32>) {
         self.pass.draw(vertices, instances);
+    }
+
+    fn draw_indexed_indirect(&mut self, args: &Buffer, offset: u64) -> Result<(), RhiError> {
+        let b = args.backend::<WgpuBuffer>()
+            .ok_or_else(|| RhiError::Backend("buffer from another adapter".into()))?;
+        if !b.buffer.usage().contains(wgpu::BufferUsages::INDIRECT)
+            || offset % 4 != 0 || offset.checked_add(20).is_none_or(|end| end > b.buffer.size())
+        {
+            return Err(RhiError::Unsupported("invalid indexed indirect arguments".into()));
+        }
+        self.pass.draw_indexed_indirect(&b.buffer, offset);
+        Ok(())
     }
 
     fn draw_indexed(

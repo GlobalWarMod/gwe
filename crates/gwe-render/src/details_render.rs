@@ -220,6 +220,7 @@ struct DetailViewGpu {
 }
 
 struct DetailsGpu {
+    stats: DetailsStats,
     vb: Buffer,
     ib: Buffer,
     #[allow(dead_code)]
@@ -280,6 +281,23 @@ fn grow_capacity(needed: u64, current: u64) -> u64 {
 }
 
 impl DetailsRender {
+    pub(crate) fn resident(&self) -> crate::renderer::ResidentGeometry {
+        let mut item = crate::renderer::ResidentGeometry::default();
+        if let Some(gpu) = &self.gpu {
+            item.vertices = gpu.stats.vertices as u64;
+            item.indices = gpu.stats.indices as u64;
+            item.geometry_bytes = item.vertices * DETAIL_VERTEX_STRIDE as u64 + item.indices * 4;
+            item.texture_bytes = gpu.stats.atlas_bytes;
+        }
+        // Per-view streams stay allocated even when the mesh is cleared.
+        item.geometry_bytes += self.views.iter().map(|v| v.instances_cap).sum::<u64>();
+        item
+    }
+
+    pub(crate) fn owns_indices(&self, buffer: &Buffer) -> bool {
+        self.gpu.as_ref().is_some_and(|gpu| std::ptr::eq(&gpu.ib, buffer))
+    }
+
     /// Creates the detail pipeline (HDR / legacy variant of `details.wgsl`)
     /// and the per-view group 0 uniforms / bind groups.
     pub(crate) fn new(
@@ -519,6 +537,7 @@ impl DetailsRender {
             v.draws.clear();
         }
         self.gpu = Some(DetailsGpu {
+            stats: stats.clone(),
             vb,
             ib,
             atlas_tex,

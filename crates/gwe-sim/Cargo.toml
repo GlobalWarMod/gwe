@@ -29,4 +29,5 @@ gwe-script = { path = "../gwe-script" }
 # steering, commit helpers): results land in index order, so a 1-thread run is
 # bit-identical to the multi-threaded run.
 rayon = "1"
+wide = "1.8"
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std", "multi_threaded"] }

@@ -11,6 +11,9 @@
 use gwe_net_session::{net_app, player, water_field};
 
 mod audio_app;
+mod startup;
+#[cfg(feature = "alloc-report")]
+mod alloc_report;
 mod body_app;
 mod controls_app;
 mod cpu_pools;
@@ -68,8 +71,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gwe_input::{ActionId, Context};
-use gwe_platform::{Flow, InputEvent, MouseButton, Platform, PlatformEvent, SharedWindow, WindowDesc, WindowRef};
-use gwe_platform_winit::WinitPlatform;
+use gwe_platform::{Flow, InputEvent, MouseButton, Platform, PlatformEvent, SharedWindow, WindowRef};
 use gwe_profiler::ProfileMode;
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::{dds_cube_atlas, DdsCubeAtlas};
@@ -1955,17 +1957,19 @@ fn start_net_session(
     cfg: &Config,
     loaded_level: Option<&str>,
 ) -> Result<net_app::NetSession, String> {
-    let identity = if cfg.test_scene && loaded_level.is_none() {
-        net_app::LevelIdentity::test_scene()
-    } else {
-        let level = loaded_level.or(cfg.level.as_deref()).unwrap_or("factory");
-        net_app::level_identity(&cfg.root, level)?
+    let world = match loaded_level {
+        Some(level) => net_app::WorldMap::ready(level),
+        None if cfg.test_scene => net_app::WorldMap::test_scene(),
+        None => net_app::WorldMap::not_loaded(&format!(
+            "level '{}' did not load", cfg.level.as_deref().unwrap_or("default")
+        )),
     };
+    let map = net_app::session_map(&cfg.root, &world)?;
     if cfg.net_host {
-        net_app::NetSession::host(cfg.net_port, cfg.net_max_clients, &cfg.net_name, identity)
+        net_app::NetSession::host_map(cfg.net_port, cfg.net_max_clients, &cfg.net_name, map)
     } else {
         let addr = cfg.net_connect.as_deref().unwrap_or("");
-        net_app::NetSession::prepare_resumable_client(addr, &cfg.net_name, identity)
+        net_app::NetSession::prepare_resumable_map(addr, &cfg.net_name, map)
     }
 }
 
@@ -2556,13 +2560,15 @@ fn rerr(e: RhiError) -> String {
 
 fn format_caps(caps: &Capabilities) -> String {
     format!(
-        "parallel_encoding={} multi_view={} rt={} mesh_shaders={} bindless={} compute={} timestamps={} gpu_timestamps={} max_color_attachments={} bc_textures={}",
+        "parallel_encoding={} multi_view={} rt={} mesh_shaders={} bindless={} compute={} indirect={} depth_cull_caps={} timestamps={} gpu_timestamps={} max_color_attachments={} bc_textures={}",
         caps.parallel_encoding,
         caps.multi_view,
         caps.rt,
         caps.mesh_shaders,
         caps.bindless,
         caps.compute_shaders,
+        caps.indirect,
+        caps.supports_depth_cull(),
         caps.timestamp_queries,
         caps.gpu_timestamps,
         caps.max_color_attachments,
@@ -2752,6 +2758,20 @@ fn print_summary(
             s.instances, s.bones, s.vertices, s.indices, s.triangles, s.texture_width, s.texture_height
         );
     }
+    if !renderer.submitted_geometry().is_empty() {
+        for (group, g) in gwe_render::renderer::PassGeometry::GROUPS.iter().zip(renderer.resident_geometry()) {
+            println!("resident {group} | vertices {} indices {} geometry_bytes {} texture_bytes {}",
+                g.vertices, g.indices, g.geometry_bytes, g.texture_bytes);
+        }
+    }
+    for pass in renderer.submitted_geometry() {
+        for (group, g) in gwe_render::renderer::PassGeometry::GROUPS.iter().zip(pass.groups) {
+            if g.calls > 0 {
+                println!("submitted {:?} / {group} | ranges {} instances {} indices {} vertices {} triangles {}",
+                    pass.pass, g.calls, g.instances, g.indices, g.vertices, g.triangles);
+            }
+        }
+    }
     let crowd = renderer.crowd_stats();
     if crowd.meshes != 0 {
         println!("skin geometry: meshes {} | exported vertices {} | bytes mesh {} textures {} storage {} total {} | last frame batch draws {} | color {} lod {:?} | shadows {:?} rejected {:?}",
@@ -2927,13 +2947,25 @@ fn upload_level(
     renderer: &mut Renderer,
     assets: &level::LevelAssets,
 ) -> Result<gwe_render::ViewFocus, String> {
+    upload_paced(renderer, assets, &startup::Cancel::default())
+}
+
+fn upload_paced(
+    renderer: &mut Renderer,
+    assets: &level::LevelAssets,
+    cancel: &startup::Cancel,
+) -> Result<gwe_render::ViewFocus, String> {
     let _z = gwe_profiler::zone!("assets/upload");
     let t = Instant::now();
+    let mut budget = startup::Upload::new(cancel, startup::mib("GWE_UPLOAD_MIB", 64)?);
     let stats = renderer
-        .set_world_batches_with_rain_cover(
+        .upload_world_paced(
             &assets.mesh, &assets.textures, &assets.batches, assets.rain_cover.as_ref(),
+            budget.quota, |device, bytes| budget.charge(bytes, || device.submit(Vec::new())),
         )
         .map_err(rerr)?;
+    println!("memory: upload quota={} rounds={} largest={} oversized={}",
+        budget.quota, budget.rounds, budget.largest, budget.oversized);
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     println!(
         "world upload: {} vertices, {} indices ({} triangles), {} batches, {} material textures (largest {}x{}, {:.1} MB, {} compressed, {} mips) | GPU upload {:.1} ms",
@@ -2983,7 +3015,7 @@ fn attach_npcs(
     let res = match assets {
         Some(a) => sys.attach(
             renderer,
-            Some(&a.texture),
+            a.textures.get(a.primary_texture),
             view_focus,
             Some(&a.mesh),
             &mut report,
@@ -3013,7 +3045,7 @@ fn attach_sim_view(
         return;
     };
     let mut report = Vec::new();
-    let res = view.attach(renderer, assets.map(|a| &a.texture), &mut report);
+    let res = view.attach(renderer, assets.and_then(|a| a.textures.get(a.primary_texture)), &mut report);
     for line in &report {
         println!("  {line}");
         log::info!("{line}");
@@ -3864,7 +3896,7 @@ fn run_headless(
                 Ok(st) => {
                     if verbose {
                         log::debug!(
-                            "sim npcs: {} rendered of {} agents ({} in cone, {} distance-culled, {} frustum-culled) | {} draw call | sample {:.4} ms | upload {:.4} ms | prep {:.4} ms",
+                            "sim npcs: {} poses of {} agents (Primary: {} in cone, {} distance-culled, {} frustum-culled) | {} batch upload | sample {:.4} ms | upload {:.4} ms | prep {:.4} ms",
                             st.count,
                             st.total_agents,
                             st.in_cone,
@@ -4052,6 +4084,7 @@ fn run_headless(
         }
         frames_done += 1;
         status.borrow_mut().frames_presented = frames_done;
+        if frames_done == 1 { startup::mark("first-headless"); }
         gwe_profiler::frame_mark!();
         gwe_profiler::plot("frame/cpu_ms", report.cpu_ms);
         if verbose {
@@ -4821,7 +4854,69 @@ fn run_outcome(
     Ok(())
 }
 
+struct GpuStartup {
+    instance: WgpuInstance,
+    surface: rhi::Surface,
+    device: Arc<dyn Device>,
+    renderer: Renderer,
+    format: rhi::Format,
+    render_w: u32,
+    render_h: u32,
+    focus: Option<gwe_render::ViewFocus>,
+}
+
+fn prepare_gpu(
+    cfg: &Config,
+    instance: WgpuInstance,
+    surface: rhi::Surface,
+    assets: Option<&level::LevelAssets>,
+    cancel: &startup::Cancel,
+) -> Result<GpuStartup, String> {
+    let device: Arc<dyn Device> = Arc::from(
+        instance
+            .open_device(Some(&surface), &DeviceDesc::default())
+            .map_err(rerr)?,
+    );
+    log_device(&*device);
+    // Plan 94 D2: the real device limits are checked
+    // against every frame target before the surface and
+    // the renderer are configured.
+    let (render_w, render_h) = fit_render_size(
+        cfg,
+        &*device,
+        RunRequirements::from_config(cfg).strict,
+    )?;
+    let format = device
+        .configure_surface(&surface, render_w, render_h, cfg.vsync)
+        .map_err(rerr)?;
+    log::info!(
+        "surface configured: format {:?}, {}x{}, vsync {}",
+        format,
+        render_w,
+        render_h,
+        cfg.vsync
+    );
+    let mut renderer = new_game_renderer(
+        cfg,
+        device.clone(),
+        RendererConfig {
+            width: render_w,
+            height: render_h,
+            surface_format: Some(format),
+            hdr: cfg.hdr,
+        },
+    )
+    .map_err(rerr)?;
+    apply_render_options(&mut renderer, cfg);
+    print_render_options(cfg);
+    cancel.check()?;
+    let focus = assets.map(|a| upload_paced(&mut renderer, a, cancel)).transpose()?;
+    Ok(GpuStartup { instance, surface, device, renderer, format, render_w, render_h, focus })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_windowed(
+    mut startup: startup::Startup,
     cfg: &Config,
     assets: Option<Arc<level::LevelAssets>>,
     npcs: Option<npc::NpcSystem>,
@@ -4851,15 +4946,26 @@ fn run_windowed(
             scenario.as_str()
         ));
     }
-    let desc = WindowDesc {
-        title: "GWE".to_string(),
-        width: cfg.width,
-        height: cfg.height,
-        visible: true,
-        resizable: true,
-        vsync: cfg.vsync,
-        window_mode: cfg.window_mode,
-    };
+    let desc = startup::descriptor(cfg);
+    // Acquire the native handles on the UI thread. Device setup, pipeline
+    // creation and queued uploads run while this window still pumps events.
+    let mut prepared_gpu = None;
+    if let Some(window) = startup.window.as_ref().and_then(|w| w.window()) {
+        let instance = WgpuInstance::with_backend(cfg.backend).map_err(rerr)?;
+        let surface = instance.create_surface(&SharedWindow::new(window)).map_err(rerr)?;
+        let load = cfg.clone();
+        let data = assets.clone();
+        match startup.run("gpu", move |cancel| prepare_gpu(
+            &load, instance, surface, data.as_deref(), &cancel
+        ))? {
+            Some(result) => prepared_gpu = Some(result?),
+            None => {
+                status.borrow_mut().exit_reason = Some(ExitReason::Cancelled);
+                startup::mark("cancelled");
+                return Ok(());
+            }
+        }
+    }
     let cfg = cfg.clone();
     // Binding-flag fallback used only until the window state exists.
     let mut early_input = input_app::AppInput::from_shared(bindings.clone());
@@ -4930,6 +5036,7 @@ fn run_windowed(
     // commands `registry_list` / `registry_owner`, never by the frame path.
     let registry_for_handler = Rc::new(registries);
     let mut state: Option<WindowedState> = None;
+    let mut first_control = false;
     let mut autosave_timer = save_app::AutosaveTimer::new();
     // Exit-save policy of this run (plan 90 L1): decided once per run.
     let exit_gate: Rc<RefCell<ExitSaveGate>> = Rc::new(RefCell::new(ExitSaveGate::default()));
@@ -5337,50 +5444,15 @@ fn run_windowed(
                         return Flow::Continue;
                     }
                     let result: Result<WindowedState, String> = (|| {
-                        let shared = SharedWindow::new(window.clone());
-                        let instance = WgpuInstance::with_backend(cfg.backend).map_err(rerr)?;
-                        let surface = instance.create_surface(&shared).map_err(rerr)?;
-                        let device: Arc<dyn Device> = Arc::from(
-                            instance
-                                .open_device(Some(&surface), &DeviceDesc::default())
-                                .map_err(rerr)?,
-                        );
-                        log_device(&*device);
-                        // Plan 94 D2: the real device limits are checked
-                        // against every frame target before the surface and
-                        // the renderer are configured.
-                        let (render_w, render_h) = fit_render_size(
-                            &cfg,
-                            &*device,
-                            RunRequirements::from_config(&cfg).strict,
-                        )?;
-                        let format = device
-                            .configure_surface(&surface, render_w, render_h, cfg.vsync)
-                            .map_err(rerr)?;
-                        log::info!(
-                            "surface configured: format {:?}, {}x{}, vsync {}",
-                            format,
-                            render_w,
-                            render_h,
-                            cfg.vsync
-                        );
-                        let mut renderer = new_game_renderer(
-                            &cfg,
-                            device.clone(),
-                            RendererConfig {
-                                width: render_w,
-                                height: render_h,
-                                surface_format: Some(format),
-                                hdr: cfg.hdr,
-                            },
-                        )
-                        .map_err(rerr)?;
-                        apply_render_options(&mut renderer, &cfg);
-                        print_render_options(&cfg);
                         let level_assets = level_for_handler.borrow_mut().take();
-                        let focus = match &level_assets {
-                            Some(assets) => Some(upload_level(&mut renderer, assets)?),
-                            None => None,
+                        let GpuStartup { instance, surface, device, mut renderer, format,
+                            render_w, render_h, focus } = match prepared_gpu.take() {
+                            Some(gpu) => gpu,
+                            None => {
+                                let instance = WgpuInstance::with_backend(cfg.backend).map_err(rerr)?;
+                                let surface = instance.create_surface(&SharedWindow::new(window.clone())).map_err(rerr)?;
+                                prepare_gpu(&cfg, instance, surface, level_assets.as_deref(), &startup::Cancel::default())?
+                            }
                         };
                         let mut npcs = npc_for_handler.borrow_mut().take();
                         attach_npcs(&mut renderer, &mut npcs, focus, level_assets.as_deref());
@@ -6645,12 +6717,12 @@ fn run_windowed(
                                 &mut st.renderer,
                             ) {
                                 Ok(s) => log::debug!(
-                                    "sim npcs: {} rendered of {} agents ({} in cone, {} distance-culled, {} frustum-culled) | {} draw call | sample {:.4} ms | upload {:.4} ms | prep {:.4} ms",
+                                    "sim npcs: {} poses of {} agents (Primary: {} in cone, {} distance-culled, {} frustum-culled) | {} batch upload | sample {:.4} ms | upload {:.4} ms | prep {:.4} ms",
                                     s.count,
                                     s.total_agents,
                                     s.in_cone,
                                     s.culled_distance,
-                                    s.in_cone,
+                                    s.culled_frustum,
                                     s.draw_calls,
                                     s.sample_ms,
                                     s.upload_ms,
@@ -7120,6 +7192,15 @@ fn run_windowed(
                             let stats_zone = gwe_profiler::zone!("frame/statistics");
                             st.frames_done += 1;
                             st.presented_since_attach = true;
+                            if st.frames_done == 1 {
+                                startup::mark("first-present");
+                            }
+                            if !first_control && playing && st.input.focused && st.input.captured
+                                && !paused && !controls_blocked && !cfg.net_auto_move && st.net.is_none()
+                            {
+                                first_control = true;
+                                startup::mark("first-local-control");
+                            }
                             status.borrow_mut().frames_presented = st.frames_done;
                             // Plan 62 M1: the presented attempt metadata is
                             // taken from `FrameReport::frame_index` (the
@@ -7449,7 +7530,7 @@ fn run_windowed(
         },
     );
 
-    let platform: Box<dyn Platform> = Box::new(WinitPlatform);
+    let platform: Box<dyn Platform> = startup.platform();
     let platform_result = platform.run(desc, handler).map_err(|e| e.to_string());
     let recorded = error_out.borrow().clone();
     let error = match platform_result {
@@ -7504,6 +7585,7 @@ fn init_render_shader_files(cfg: &Config) -> Result<(), String> {
 }
 
 fn main() {
+    startup::mark("start");
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(e) => {
@@ -7672,29 +7754,59 @@ fn main() {
     // the Lua `gwe.input.*` API (controls screen rebinds apply immediately).
     let shared_bindings = controls_app::shared(bindings.clone());
 
-    cpu_pools::startup(cfg.headless, cfg.sim);
+    cpu_pools::startup(cfg.headless, cfg.sim, use_demo_views(&cfg));
 
     // Real game data: decoded once on CPU here, uploaded to the GPU when the
-    // renderer is created. `--test-scene` keeps the procedural cube test
-    // scene deliberately; in strict mode (plan 90 L2) a requested level /
-    // game mode that cannot be loaded fails with code 2 before the window.
+    // renderer is created. Strict mode rejects a failed request before
+    // mounting a world or attaching a renderer to the loading window.
+    // Every loading stage has a private completion channel. Check close
+    // before consuming even a completed result. No exit save before mount.
+    macro_rules! startup_step {
+        ($result:expr) => {
+            match $result {
+                Ok(Some(value)) => value,
+                Ok(None) => {
+                    startup::mark("cancelled");
+                    emit_run_outcome(&requirements, None, None, &status.borrow(), RunOutcomeKind::Cancelled);
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("startup error: {e}");
+                    emit_run_outcome(&requirements, None, None, &status.borrow(), RunOutcomeKind::Fatal);
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
+    let mut startup = startup_step!(startup::Startup::open(&cfg).map(Some));
     let mut assets: Option<Arc<level::LevelAssets>> = None;
+    let mut collision = None;
+    let mut prepared_items = None;
+    let mut prepared_spawn = None;
     let mut fallback_reason: Option<String> = None;
     if requirements.diagnostic_scene {
         println!("level: --test-scene — rendering the procedural test scene");
     } else {
         let _z = gwe_profiler::zone!("assets/load_level");
-        match level::load_with_options(
-            &cfg.root,
-            cfg.level.as_deref(),
-            level::LoadOptions {
-                statics: !cfg.no_statics,
-                draw_colliders: cfg.draw_colliders,
-                pbr: cfg.pbr,
-                strict_geometry: cfg.strict_geom,
-            },
-        ) {
-            Ok(loaded) => {
+        let load = cfg.clone();
+        let result = startup_step!(startup.run("level", move |cancel| {
+            level::load_cancelable(
+                &load.root,
+                load.level.as_deref(),
+                level::LoadOptions {
+                    statics: !load.no_statics,
+                    draw_colliders: load.draw_colliders,
+                    pbr: load.pbr,
+                    strict_geometry: load.strict_geom,
+                },
+                &cancel,
+            )
+        }));
+        match result {
+            Ok(mut loaded) => {
+                collision = loaded.collision.take();
+                prepared_items = loaded.registry.take();
+                prepared_spawn = loaded.spawn.take();
                 for line in &loaded.report {
                     println!("  {line}");
                     log::info!("{line}");
@@ -7708,8 +7820,7 @@ fn main() {
                     fallback_reason = Some(e);
                 }
                 MissingLevelAction::StrictFailure => {
-                    // Strict (plan 90 L2): fail with code 2 before the window
-                    // / renderer is created, never on the diagnostic scene.
+                    // Strict (plan 90 L2): fail with code 2 before renderer creation.
                     let line = format!(
                         "strict level: requested world could not be loaded ({e}); use --test-scene for the procedural diagnostic scene or --allow-fallback to accept the fallback"
                     );
@@ -7734,27 +7845,29 @@ fn main() {
     // a real loaded level (`level.cform`).
     let mut sim: Option<sim_app::SimRuntime> = None;
     let mut player_state: Option<player::PlayerSystem> = None;
-    let mut prepared_items = None;
     if cfg.sim || cfg.play {
         match &assets {
             Some(a) => {
                 let level = a.level_name.clone();
                 let focus = a.focus;
                 if cfg.sim {
-                    let build_sim = || save_app::identity::build_sim(&mut save_store, !cfg.headless, || {
-                        if cfg.sim_combat {
-                            sim_app::SimRuntime::new_with_combat(
-                                &cfg.root,
-                                &level,
-                                cfg.sim_agents,
-                                true,
+                    let load = cfg.clone();
+                    let prepared = collision.take();
+                    let sim_level = level.clone();
+                    let (sim_built, store, source) = startup_step!(startup.run("simulation", move |_| {
+                        let result = save_app::identity::build_sim(&mut save_store, !load.headless, || {
+                            sim_app::SimRuntime::new_with_cform(
+                                &load.root,
+                                &sim_level,
+                                load.sim_agents,
+                                load.sim_combat,
+                                prepared.as_ref().map(|(mesh, bytes)| (mesh, *bytes)),
                             )
-                        } else {
-                            sim_app::SimRuntime::new(&cfg.root, &level, cfg.sim_agents)
-                        }
-                    });
-                    let (sim_built, registry) = items_app::prepare_during_sim(&cfg.root, build_sim);
-                    prepared_items = registry;
+                        });
+                        (result, save_store, prepared)
+                    }));
+                    save_store = store;
+                    collision = source;
                     match sim_built {
                         Ok(rt) => {
                             for line in rt.build_lines() {
@@ -7784,13 +7897,16 @@ fn main() {
                             )
                         }
                         None => {
-                            player::PlayerSystem::new_standalone_with_water(
-                                &cfg.root,
-                                &level,
-                                pcfg,
-                                focus,
-                                a.water.clone(),
-                            )
+                            let root = cfg.root.clone();
+                            let source = collision.take();
+                            let level = level.clone();
+                            let water = a.water.clone();
+                            startup_step!(startup.run("physics", move |_| {
+                                player::PlayerSystem::new_standalone_with_cform(
+                                    &root, &level, pcfg, focus, water,
+                                    source.as_ref().map(|(mesh, _)| mesh),
+                                )
+                            }))
                         }
                     };
                     match res {
@@ -7851,6 +7967,7 @@ fn main() {
             }
         }
     }
+    drop(collision);
     // Items (`gwe-items`): item registry, live inventory / actor state
     // shared with the Lua API (`gwe.items.*`, `gwe.inventory.*`,
     // `gwe.actor.*`) and the level's `level.spawn` item list. Loaded before
@@ -7860,7 +7977,7 @@ fn main() {
         let _z = gwe_profiler::zone!("assets/load_items");
         let static_visuals = assets.as_deref().map_or(&[][..], |a| a.static_visuals.as_slice());
         let app = items_app::ItemsApp::install(
-            &cfg.root, actual_level.as_deref(), static_visuals, prepared_items,
+            &cfg.root, actual_level.as_deref(), static_visuals, prepared_items, prepared_spawn,
         );
         let line = app.report_line();
         println!("{line}");
@@ -8757,6 +8874,7 @@ fn main() {
         )
     } else {
         run_windowed(
+            startup,
             &cfg,
             assets,
             npcs,
@@ -10657,7 +10775,8 @@ mod tests {
         let addr = format!("127.0.0.1:{host_port}");
         let cfg = parse(&["--root", &root_str, "--connect", &addr, "--name", "Client"])
             .expect("client flags");
-        let mut client = start_net_session(&cfg, None).expect("client session");
+        assert!(start_net_session(&cfg, None).is_err(), "never publish a fallback world");
+        let mut client = start_net_session(&cfg, Some("factory")).expect("client session");
         assert_eq!(client.identity(), &identity);
         assert_eq!(client.role(), net_app::NetRole::Client);
         assert!(
