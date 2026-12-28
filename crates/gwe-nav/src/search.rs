@@ -340,42 +340,49 @@ struct DepthLabel {
 
 const NO_DEPTH_PARENT: u32 = u32::MAX;
 
-/// Open-list entry of a length-limited A* (min-heap by `(f, node, depth)`).
-#[derive(Debug, Clone, Copy)]
-struct DepthOpenEntry {
-    f: f32,
-    g: f32,
-    node: NodeId,
-    depth: u32,
-    label: u32,
-}
+/// Min-heap by (f, node, depth, label). Costs are nonnegative sums of
+/// lengths and positive weighted distances. Their bit order matches
+/// total_cmp, including overflow to positive infinity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DepthOpenEntry(std::cmp::Reverse<u128>);
 
-impl PartialEq for DepthOpenEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.f == other.f
-            && self.g == other.g
-            && self.node == other.node
-            && self.depth == other.depth
-            && self.label == other.label
+impl DepthOpenEntry {
+    #[inline]
+    fn new(f: f32, node: NodeId, depth: u32, label: u32) -> Self {
+        debug_assert!(f >= 0. && f.is_sign_positive());
+        let priority = (u128::from(f.to_bits()) << 96)
+            | (u128::from(node) << 64)
+            | (u128::from(depth) << 32)
+            | u128::from(label);
+        Self(std::cmp::Reverse(priority))
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        let Self(std::cmp::Reverse(priority)) = self;
+        priority as u32 as usize
     }
 }
 
-impl Eq for DepthOpenEntry {}
-
-impl PartialOrd for DepthOpenEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for DepthOpenEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .f
-            .total_cmp(&self.f)
-            .then_with(|| other.node.cmp(&self.node))
-            .then_with(|| other.depth.cmp(&self.depth))
-            .then_with(|| other.label.cmp(&self.label))
+#[test]
+fn depth_queue_preserves_cost_and_all_tie_breaks() {
+    let mut keys = [
+        (f32::INFINITY, 0, 0, 1),
+        (f32::MAX, u32::MAX, 0, 2),
+        (1., 0, u32::MAX, 3),
+        (1., 0, 0, u32::MAX),
+        (1., 0, 0, 4),
+        (1., 1, 0, 5),
+        (f32::from_bits(1), 0, 0, 6),
+        (0., u32::MAX, u32::MAX, 7),
+    ];
+    let mut open = BinaryHeap::from(keys.map(|(f, n, d, i)| DepthOpenEntry::new(f, n, d, i)));
+    keys.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| (a.1, a.2, a.3).cmp(&(b.1, b.2, b.3)))
+    });
+    for (_, _, _, i) in keys {
+        assert_eq!(open.pop().unwrap().index(), i as usize);
     }
 }
 
@@ -963,13 +970,9 @@ impl NavGraph {
             settled: false,
         });
         scratch.best.insert(depth_key(from, 0), 0);
-        scratch.open.push(DepthOpenEntry {
-            f: start_h * weight,
-            g: 0.0,
-            node: from,
-            depth: 0,
-            label: 0,
-        });
+        scratch
+            .open
+            .push(DepthOpenEntry::new(start_h * weight, from, 0, 0));
 
         let mut expansions = 0u32;
         let mut best_node = from;
@@ -980,9 +983,12 @@ impl NavGraph {
             let Some(entry) = scratch.open.pop() else {
                 break;
             };
-            let li = entry.label as usize;
+            let li = entry.index();
             let label = scratch.labels[li];
-            if label.settled || entry.g != label.g {
+            // Relaxation strictly lowers g and cannot raise f for this label.
+            // Its best entry therefore pops first. Rounded ties have identical
+            // keys and both read the latest label. Reopening clears settled.
+            if label.settled {
                 continue;
             }
             if label.node == to {
@@ -1068,13 +1074,12 @@ impl NavGraph {
                     best_dist = h;
                     best_node = next;
                 }
-                scratch.open.push(DepthOpenEntry {
-                    f: cost + h * weight,
-                    g: cost,
-                    node: next,
-                    depth: next_depth,
-                    label: index,
-                });
+                scratch.open.push(DepthOpenEntry::new(
+                    cost + h * weight,
+                    next,
+                    next_depth,
+                    index,
+                ));
             }
         }
         if depth_pruned {
