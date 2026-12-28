@@ -422,6 +422,13 @@ impl BodyApp {
         dt: f32,
         physics: Option<&dyn gwe_physics::PhysicsWorld>,
     ) -> bool {
+        if !dt.is_finite() || dt <= 0.0 {
+            // Keep the displayed palette frozen, but never carry a platform
+            // reference through a pause or a world replacement.
+            self.probes = ProbeCache::default();
+            self.feet.pause();
+            return false;
+        }
         let gait_input = GaitInput {
             speed: input.speed,
             grounded: input.grounded,
@@ -441,7 +448,7 @@ impl BodyApp {
         if let (Some(world), Some(probes)) = (physics, self.foot_probes()) {
             self.probes.sample(world, probes, &mut input, dt);
         }
-        let support_changed = self.feet.update(&input, dt);
+        let support_changed = self.feet.update(&input, &self.gait, dt);
         if !changed && !support_changed {
             return false;
         }
@@ -449,11 +456,13 @@ impl BodyApp {
         self.feet.apply(&self.gait, &mut self.model, &mut self.pose);
         match self.model.apply_pose(&self.pose) {
             Ok(()) => {
+                self.feet.measure_slip(&self.model);
                 self.pose_rev = self.pose_rev.wrapping_add(1);
                 self.pose_updates += 1;
                 true
             }
             Err(e) => {
+                self.feet.reset();
                 if !self.upload_error_logged {
                     self.upload_error_logged = true;
                     log::warn!("body rig: pose update failed: {e}");
@@ -480,7 +489,9 @@ impl BodyApp {
         physics: Option<&dyn gwe_physics::PhysicsWorld>,
     ) {
         let _z = gwe_profiler::zone!("body/update");
-        let Some(input) = input.filter(|_| self.visible) else {
+        let Some(input) = input.filter(|p| {
+            self.visible && p.feet.is_finite() && p.yaw.is_finite() && p.gait_cycles.is_finite()
+        }) else {
             self.feet.reset();
             self.probes = ProbeCache::default();
             if self.uploaded_model.is_some() {
