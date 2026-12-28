@@ -303,7 +303,7 @@ impl OffhandApp {
     /// Per-frame update: uploads the single `HudLayer::Offhand` instance
     /// (world transform at the camera + neutral tint + rest-pose palette)
     /// before `Renderer::frame`. No aim solver, no laser, no allocations.
-    pub(crate) fn update(&mut self, renderer: &mut Renderer, placement: OffhandPlacement) {
+    pub(crate) fn update(&mut self, renderer: &mut Renderer, placement: OffhandPlacement, hud: super::Framing) {
         let _z = gwe_profiler::zone!("offhand/update");
         if !self.visible {
             renderer.clear_hud_skinned_instance(HudLayer::Offhand);
@@ -320,7 +320,7 @@ impl OffhandApp {
                     renderer.clear_hud_skinned_instance(HudLayer::Offhand);
                     return;
                 };
-                camera_world(&cam) * self.rig_local
+                camera_world(&cam) * hud.place(self.rig_local)
             }
         };
         self.frames += 1;

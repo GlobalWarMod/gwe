@@ -694,7 +694,7 @@ impl ViewModelApp {
     ///
     /// Call strictly **after** the camera views were updated and before
     /// `Renderer::frame`. Call `prepare_aim` before `prepare_optic` and this update.
-    pub(crate) fn update(&mut self, renderer: &mut Renderer, dt: f32) {
+    pub(crate) fn update(&mut self, renderer: &mut Renderer, dt: f32, hud: Framing) {
         let _z = gwe_profiler::zone!("viewmodel/update");
         self.last_applied = None;
         let Some(cam) = primary_camera(renderer.views()).filter(|_| self.visible) else {
@@ -707,8 +707,9 @@ impl ViewModelApp {
         };
         let (width, height) = renderer.primary_size();
         let weight = self.aim_blend.weight();
+        let cam = Camera { fov_y_deg: hud.fov, ..cam };
         let cam_world = camera_world(&cam);
-        let local_root = self.rig_local;
+        let local_root = hud.place(self.rig_local);
         let model = if self.aim_blend.is_active() {
             self.aim_frames += 1;
             let aspect = width as f32 / height.max(1) as f32;
@@ -961,5 +962,24 @@ impl AimStatusName for AimStatus {
             AimStatus::InvalidCamera => "invalid camera",
             AimStatus::NonFinite => "non-finite",
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Framing {
+    fov: f32,
+    offset: f32,
+}
+
+impl Framing {
+    pub(crate) fn apply(renderer: &mut Renderer, vars: &gwe_core::SharedCVars) -> Self {
+        let reg = crate::cvars_app::lock(vars);
+        let fov = reg.get_f32("hud_fov").unwrap_or(60.0);
+        renderer.set_hud_fov(fov);
+        Self { fov, offset: reg.get_f32("hud_offset_z").unwrap_or(-0.04) }
+    }
+
+    fn place(self, rig: Mat4) -> Mat4 {
+        Mat4::from_translation(-Vec3::Z * self.offset) * rig
     }
 }

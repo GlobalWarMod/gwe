@@ -1015,3 +1015,15 @@ fn hud_profiles_fall_back_safely_on_missing_sections_and_roots() {
     assert!(right.anchors.iter().any(|a| a.bone == "lead_gun"));
     assert!(right.anchors.iter().any(|a| a.bone == "l_hand"));
 }
+
+#[test]
+fn depth_adjustment_tracks_the_camera_axis_for_both_slots() {
+    let hud = Framing { fov: 60.0, offset: -0.04 };
+    for rig in [hud_rig_local(), hud_rig_local_left()] {
+        let shifted = hud.place(rig);
+        let delta = shifted.transform_point3(Vec3::ZERO) - rig.transform_point3(Vec3::ZERO);
+        assert!((delta - Vec3::Z * 0.04).length() < 1e-6);
+        assert_eq!(shifted.transform_vector3(Vec3::Z), rig.transform_vector3(Vec3::Z));
+        assert_eq!(Framing { fov: 80.0, ..hud }.place(rig), shifted);
+    }
+}
