@@ -423,7 +423,7 @@ impl ViewModelApp {
     }
 
     pub(crate) fn enable_near_wall_pose(&mut self, profiled: bool) {
-        self.near_wall = Some(near_wall::Pose::new(profiled));
+        self.near_wall = Some(near_wall::Pose::new(profiled, self.model.mesh.aabb()));
     }
 
     /// Uploads the skinned mesh + texture into `HudLayer::Weapon` (once per
@@ -664,9 +664,6 @@ impl ViewModelApp {
         let weight = self.aim_blend.update(dt, aiming);
         let cam_world = camera_world(&cam);
         let local_root = self.rig_local;
-        let (raise, ray) = self.near_wall.as_mut().map_or((None, None), |pose| {
-            pose.update(&cam, wall_source, dt, weight)
-        });
         let model = if self.aim_blend.is_active() {
             self.aim_frames += 1;
             let aspect = width as f32 / height.max(1) as f32;
@@ -679,7 +676,9 @@ impl ViewModelApp {
             // one matrix multiply (the weapon simply follows the camera).
             cam_world * local_root
         };
-        let model = raise.map_or(model, |pose| near_wall::apply(pose, cam_world, model));
+        let (model, ray) = self.near_wall.as_mut().map_or((model, None), |pose| {
+            pose.update(&cam, wall_source, dt, weight, cam_world, model)
+        });
         self.frames += 1;
         if self.parts.is_some() {
             // Reserve the current transform for the muzzle and laser.

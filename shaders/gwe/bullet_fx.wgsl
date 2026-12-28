@@ -2,9 +2,8 @@
 // tracer ribbons, muzzle flash stars and bullet impact dust / spark
 // billboards built on the CPU per view (`build_bullet_fx_vertices`), plus the
 // laser dot glow (`laser_dot.rs`, kind `3`: one camera-facing additive
-// billboard at the laser world hit). Drawn in one indexed additive draw call
-// per view after the scene / transparent pass (`bullet-fx-pipeline`),
-// depth-tested against the scene depth with no depth write.
+// billboard at the laser world hit). Lights use additive blending, sorted
+// dust uses straight alpha. Both batches test depth without writing it.
 //
 // Group 0: per-view `BulletFxUniform` (`view_proj` + reserved params, 80 B).
 // Vertex layout (44 B): `pos.xyz` (world), `uv.xy` (tracer ribbon: `x` across
@@ -46,6 +45,34 @@ fn tracer_head(uv: vec2<f32>, rgb: vec3<f32>, opacity: f32) -> vec4<f32> {
     return vec4<f32>(rgb * core, core);
 }
 
+// A few overlapping soft lobes break the outline. Their separation
+// increases as the cloud disperses. CPU roll varies with the impact seed.
+fn dust_lobe(p: vec2<f32>, falloff: f32) -> f32 {
+    let v = max(1.0 - dot(p, p) * falloff, 0.0);
+    return v * v;
+}
+
+fn dust_cloud(uv: vec2<f32>, tint: vec3<f32>, opacity: f32) -> vec4<f32> {
+    let spread = 1.0 - 0.42 * opacity;
+    let body = dust_lobe(uv, 1.18);
+    let wisps = dust_lobe(uv - spread * vec2<f32>(0.39, 0.18), 3.5)
+              + dust_lobe(uv - spread * vec2<f32>(-0.18, 0.47), 4.3)
+              + dust_lobe(uv - spread * vec2<f32>(-0.36, -0.25), 3.3);
+    let density = min(0.65, 0.38 * body + 0.23 * wisps);
+    // Straight alpha: the blend unit applies opacity exactly once. Dust
+    // scatters a fraction of the material tint and attenuates the scene.
+    return vec4<f32>(tint * (0.32 + 0.12 * wisps), density * opacity);
+}
+
+// One moving, tapered ember. The axes below are unit vectors in the
+// randomly rolled billboard, so the streaks stay attached across frames.
+fn ember(uv: vec2<f32>, axis: vec2<f32>, travel: f32) -> f32 {
+    let across = dot(uv, vec2<f32>(-axis.y, axis.x));
+    let along = dot(uv, axis) - travel;
+    let streak = vec2<f32>(across * 14.0, along * 4.8);
+    return max(0.0, 1.0 - dot(streak, streak));
+}
+
 @fragment
 fn fs_main(in: BulletFxOut) -> @location(0) vec4<f32> {
     var a: f32;
@@ -71,19 +98,20 @@ fn fs_main(in: BulletFxOut) -> @location(0) vec4<f32> {
         a = clamp(glow + (ray_x + ray_y) * 0.65, 0.0, 1.0) * in.color.a;
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 1.0, 1.0), glow * 0.6);
     } else if (in.misc.x < 2.5) {
-        // Bullet impact: dust puff (`misc.y < 0.5`) or radial sparks.
-        let r = length(in.uv);
         if (in.misc.y < 0.5) {
-            let puff = pow(clamp(1.0 - r, 0.0, 1.0), 1.6);
-            a = puff * 0.75 * in.color.a;
-        } else {
-            let ang = atan2(in.uv.y, in.uv.x);
-            let spokes = abs(cos(ang * 4.0));
-            let streak = clamp(1.0 - r, 0.0, 1.0) * pow(spokes, 6.0);
-            let core = pow(clamp(1.0 - r * 2.2, 0.0, 1.0), 2.0);
-            a = clamp(core + streak * 0.9, 0.0, 1.0) * in.color.a;
-            rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.95, 0.8), core * 0.5);
+            return dust_cloud(in.uv, rgb, in.color.a);
         }
+        // Impact alpha = (1 - age/life)^2. The hot contact dies before
+        // the ejected fragments, which retain the metal or glass tint.
+        let phase = 1.0 - sqrt(in.color.a);
+        let travel = 0.15 + 0.62 * phase * (2.0 - phase);
+        let streaks = ember(in.uv, vec2<f32>(1.0, 0.0), travel)
+                    + ember(in.uv, vec2<f32>(0.6, 0.8), travel * 0.63)
+                    + ember(in.uv, vec2<f32>(-0.8, 0.6), travel * 0.85)
+                    + ember(in.uv, vec2<f32>(-0.28, -0.96), travel * 0.72);
+        let core = dust_lobe(in.uv, 5.0) * in.color.a;
+        a = min(1.0, core + streaks) * in.color.a;
+        rgb = mix(rgb, vec3<f32>(1.0, 0.95, 0.8), core * 0.5);
     } else {
         // Laser dot glow: compact hot core plus a soft halo, radial profile
         // over `uv` (`r = 1` is the quad edge). The HDR tone map turns the

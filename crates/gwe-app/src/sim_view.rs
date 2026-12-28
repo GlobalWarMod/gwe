@@ -74,8 +74,10 @@ pub const DEFAULT_CULL_DISTANCE: f32 = 100.0;
 pub const CULL_RADIUS: f32 = 2.25;
 /// Height of the culling sphere centre above the feet (m, ~torso).
 const CHEST_HEIGHT: f32 = 1.1;
-/// Agent positions above this count are culled with `rayon`.
-const PARALLEL_THRESHOLD: usize = 32;
+/// A few dot products per NPC are cheaper than dispatching a Rayon job for
+/// ordinary rooms. Keep coarse batches for large populations.
+const PARALLEL_THRESHOLD: usize = 2048;
+const CLASSIFY_MIN_BATCH: usize = 512;
 /// Up to this many instances the anim/instance views live on the stack.
 const STACK_INSTANCES: usize = 256;
 
@@ -231,33 +233,40 @@ fn select_agents(
         }
         (d2, agent, class)
     };
-    if positions.len() > PARALLEL_THRESHOLD {
-        let _z = gwe_profiler::zone!("npc/classify_parallel");
-        positions
-            .par_iter()
-            .map_init(
-                || gwe_profiler::tracy_zone!(rayon, "worker/npc/classify"),
-                |_, pos| classify(pos),
-            )
-            .collect_into_vec(&mut *classified);
-    } else {
-        classified.extend(positions.iter().map(classify));
-    }
-
     let mut stats = SelectStats {
         total: positions.len(),
         ..Default::default()
     };
     candidates.clear();
-    for &(d2, agent, class) in classified.iter() {
-        match class {
-            0 => {
-                stats.in_cone += 1;
-                candidates.push((d2, agent));
+    let mut collect = |(d2, agent, class)| match class {
+        0 => {
+            stats.in_cone += 1;
+            candidates.push((d2, agent));
+        }
+        3 => stats.in_cone += 1,
+        1 => stats.culled_distance += 1,
+        _ => stats.culled_frustum += 1,
+    };
+    let parallel = positions.len() > PARALLEL_THRESHOLD && rayon::current_num_threads() > 1;
+    if parallel {
+        let _z = gwe_profiler::zone!("npc/classify_parallel");
+        positions
+            .par_iter()
+            .with_min_len(CLASSIFY_MIN_BATCH)
+            .map_init(
+                || gwe_profiler::tracy_zone!(rayon, "worker/npc/classify"),
+                |_, pos| classify(pos),
+            )
+            .collect_into_vec(&mut *classified);
+        classified.iter().copied().for_each(collect);
+    } else {
+        // Keep only the fringe for the second priority class.
+        for pos in positions {
+            let item = classify(pos);
+            collect(item);
+            if item.2 == 3 {
+                classified.push(item);
             }
-            3 => stats.in_cone += 1,
-            1 => stats.culled_distance += 1,
-            _ => stats.culled_frustum += 1,
         }
     }
     nearest(candidates, limit);
@@ -266,24 +275,33 @@ fn select_agents(
         candidates.extend(classified.iter().filter_map(|&(d2, id, class)| {
             (class == 3).then_some((d2, id))
         }));
-        candidates[start..].sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        nearest_prefix(&mut candidates[start..], limit - start);
         candidates.truncate(limit);
+    }
+    if !parallel {
+        classified.clear();
     }
     stats.visible = candidates.len();
     stats
 }
 
 fn nearest(candidates: &mut Vec<(f32, usize)>, limit: usize) {
-    let order = |a: &(f32, usize), b: &(f32, usize)| {
-        a.0.partial_cmp(&b.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.1.cmp(&b.1))
-    };
-    if candidates.len() > limit {
-        candidates.select_nth_unstable_by(limit, order);
-        candidates.truncate(limit);
+    nearest_prefix(candidates, limit);
+    candidates.truncate(limit);
+}
+
+fn nearest_prefix(candidates: &mut [(f32, usize)], limit: usize) {
+    if limit == 0 {
+        return;
     }
-    candidates.sort_unstable_by(order);
+    let order = |a: &(f32, usize), b: &(f32, usize)| {
+        a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+    };
+    let n = candidates.len().min(limit);
+    if candidates.len() > n {
+        candidates.select_nth_unstable_by(n, order);
+    }
+    candidates[..n].sort_unstable_by(order);
 }
 
 /// One nearest-first queue per active camera and light volume. Merge equal
@@ -1892,10 +1910,10 @@ mod tests {
     }
 
     #[test]
-    fn select_agents_parallel_matches_sequential_and_counts_rejections() {
+    fn select_agents_counts_rejections_and_keeps_nearest() {
         let cull = test_cull();
         // 48 agents: 20 ahead within 50 m (visible), 20 beyond 100 m (distance),
-        // 8 behind the camera (frustum). Above PARALLEL_THRESHOLD -> rayon path.
+        // 8 behind the camera (frustum).
         let mut positions: Vec<(usize, Vec3)> = Vec::new();
         for i in 0..20 {
             positions.push((i, Vec3::new(0.5 * (i as f32 % 3.0) - 0.5, CHEST_HEIGHT, -(10.0 + i as f32))));
@@ -1914,7 +1932,7 @@ mod tests {
         assert_eq!(par.culled_distance, 20);
         assert_eq!(par.culled_frustum, 8);
         assert_eq!(par.visible, 10);
-        // Deterministic nearest-first order despite the parallel pass.
+        // Deterministic nearest-first order after truncation.
         let par_ids: Vec<usize> = candidates.iter().map(|&(_, id)| id).collect();
         assert_eq!(par_ids, (0..10).collect::<Vec<_>>());
 
@@ -1934,6 +1952,46 @@ mod tests {
             candidates2.iter().map(|&(_, id)| id).collect::<Vec<_>>(),
             par_ids
         );
+    }
+
+    #[test]
+    fn selection_matches_full_sort_across_dispatch_and_tied_cutoffs() {
+        let cull = test_cull();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let mut scratch = Vec::new();
+        let mut selected = Vec::new();
+        // Alternate large and small frames to catch stale scratch entries.
+        for n in [PARALLEL_THRESHOLD + 1, 0, 256, 10_000, PARALLEL_THRESHOLD, 1] {
+            let positions: Vec<_> = (0..n).rev().map(|id| {
+                let z = match id % 7 {
+                    0 => 20.0,
+                    1 => -500.0,
+                    _ => -10.0 - (id % 5) as f32,
+                };
+                (id, Vec3::Z * z)
+            }).collect();
+            let mut reference = Vec::new();
+            let mut expected = SelectStats { total: n, ..Default::default() };
+            for &(id, feet) in &positions {
+                let center = feet + Vec3::Y * CHEST_HEIGHT;
+                match cull.classify(center) {
+                    CullClass::Distance => expected.culled_distance += 1,
+                    CullClass::Frustum => expected.culled_frustum += 1,
+                    CullClass::Visible => reference.push((center.distance_squared(cull.eye), id)),
+                }
+            }
+            reference.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            expected.in_cone = reference.len();
+            for limit in [0, 1, 64, n, usize::MAX] {
+                expected.visible = limit.min(reference.len());
+                let actual = pool.install(|| {
+                    select_agents(&positions, &cull, limit, &mut scratch, &mut selected)
+                });
+                assert_eq!(actual, expected);
+                assert_eq!(selected, &reference[..expected.visible]);
+                assert_eq!(scratch.len(), if n > PARALLEL_THRESHOLD { n } else { 0 });
+            }
+        }
     }
 
     // ---- plan 57 T1: snapshot-pair presentation -------------------------

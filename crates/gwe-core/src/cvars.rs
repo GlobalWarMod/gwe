@@ -673,6 +673,7 @@ pub fn register_engine_cvars(cvars: &mut CVars) {
         ("r_window_mode", "windowed", Enum(&["windowed", "borderless", "fullscreen"]), "Window mode: windowed | borderless fullscreen | exclusive fullscreen", arch),
         ("r_resolution", "1280x720", Str { max_len: 16 }, "Window resolution WIDTHxHEIGHT (e.g. 1920x1080); startup sets render size, runtime resizes the window", arch),
         ("r_water", "1", Bool, "Water shader branch", arch),
+        ("r_water_ssr", "0", Bool, "Screen-space reflections on high water (primary HDR deferred view)", arch),
         ("r_clouds", "1", Bool, "Cloud layer", arch),
         ("r_cloud_shadow", "1", Bool, "Cloud shadow on the ground", arch),
         ("r_cloud_density", "1.0", Float { min: 0.0, max: 4.0 }, "Cloud density multiplier", arch),

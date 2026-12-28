@@ -1632,10 +1632,11 @@ pub fn apply_player_views(
         v.camera.far = far;
     }
     if let Some(v) = views.iter_mut().find(|v| v.id == ViewId::SCOPE_LENS) {
-        // The lens sits on the sight line even when looking up or down.
-        // A horizontal offset introduces parallax for nearby targets.
-        v.camera.position = eye + dir * 0.25;
-        v.camera.target = eye + dir * 100.0;
+        // Magnify the same rays as Primary. A forward offset (even on the
+        // sight axis) moves the near plane through cover and shifts edges
+        // against distant targets when peeking around a corner.
+        v.camera.position = eye;
+        v.camera.target = eye + dir;
         v.camera.up = Vec3::Y;
         v.camera.fov_y_deg = 24.0;
         v.camera.near = near;
@@ -3725,6 +3726,28 @@ mod tests {
     }
 
     #[test]
+    fn scope_keeps_near_cover_and_distant_targets_on_the_same_ray() {
+        let mut views = gwe_render::default_views((1280, 720));
+        let eye = Vec3::new(-18.98, 2.44, -6.91);
+        for pitch in [-75.0_f32, 0.0, 75.0] {
+            apply_player_views(&mut views, eye, 0.63, pitch.to_radians(), 68.0, 0.05, 500.0);
+            let primary = views.iter().find(|v| v.id == ViewId::PRIMARY).unwrap().camera;
+            let scope = views.iter().find(|v| v.id == ViewId::SCOPE_LENS).unwrap().camera;
+            let axis = (primary.target - primary.position).normalize();
+            let right = axis.cross(primary.up).normalize();
+            let ray = axis + right * 0.1;
+            let lens = scope.view_proj(1.0);
+            let target = lens.project_point3(eye + ray * 25.0);
+            for distance in [0.10, 0.25, 0.29, 0.5, 1.0] {
+                let edge = lens.project_point3(eye + ray * distance);
+                assert!((0.0..1.0).contains(&edge.z), "cover clipped: {edge:?}");
+                let pixels = (edge - target).truncate().length() * 384.0;
+                assert!(pixels < 1.0, "{pitch} deg, {distance} m: {pixels} px");
+            }
+        }
+    }
+
+    #[test]
     fn views_follow_the_player_camera() {
         use gwe_render::default_views;
         let mut views = default_views((1280, 720));
@@ -3740,10 +3763,12 @@ mod tests {
         assert_eq!(primary.camera.fov_y_deg, 68.0);
         assert_eq!(primary.camera.near, 0.05);
         assert_eq!(primary.camera.far, 500.0);
-        // Scope lens sits in front of the eye and magnifies; rear view looks back.
+        // Scope lens shares the eye and clipping planes; rear view looks back.
         let scope = views.iter().find(|v| v.id == ViewId::SCOPE_LENS).unwrap();
-        let to_scope = scope.camera.position - eye;
-        assert!(to_scope.dot(forward_xz(yaw)) > 0.0);
+        assert_eq!(scope.camera.position, primary.camera.position);
+        assert_eq!(scope.camera.target, primary.camera.target);
+        assert_eq!(scope.camera.near, primary.camera.near);
+        assert_eq!(scope.camera.far, primary.camera.far);
         assert_eq!(scope.camera.fov_y_deg, 24.0);
         let rear = views.iter().find(|v| v.id == ViewId::REAR_VIEW).unwrap();
         let rear_dir = (rear.camera.target - rear.camera.position).normalize();

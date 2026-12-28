@@ -261,10 +261,10 @@ pub fn lightning_wgsl() -> String {
     load_shader("lightning.wgsl", false, VARS_NONE)
 }
 
-/// Bullet visual FX shader (`bullet_fx.wgsl`): CPU-built additive camera-facing
+/// Bullet visual FX shader (`bullet_fx.wgsl`): CPU-built camera-facing
 /// tracer ribbons (`misc.x < 0.5`: hot core across the width, brighter head),
 /// muzzle flash star billboards (`misc.x < 1.5`: radial glow + 4-point star)
-/// and impact billboards (`misc.x >= 1.5`: `misc.y < 0.5` dust puff, else
+/// and impact billboards (`misc.x >= 1.5`: `misc.y < 0.5` alpha dust, else
 /// radial sparks). Group 0: `BulletFxUniform` (`view_proj` + reserved params,
 /// 80 bytes).
 pub fn bullet_fx_wgsl() -> String {
@@ -901,7 +901,8 @@ mod tests {
             "let ray_x = clamp(1.0 - abs(in.uv.y) * 6.0, 0.0, 1.0)",
             "let ray_y = clamp(1.0 - abs(in.uv.x) * 6.0, 0.0, 1.0)",
             "if (in.misc.y < 0.5) {",
-            "let spokes = abs(cos(ang * 4.0));",
+            "return dust_cloud(in.uv, rgb, in.color.a);",
+            "let streaks = ember(in.uv,",
             "} else if (in.misc.x < 2.5) {",
             "let core = pow(clamp(1.0 - r * 2.6, 0.0, 1.0), 3.0);",
             "let halo = pow(clamp(1.0 - r, 0.0, 1.0), 2.4) * 0.35;",

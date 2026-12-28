@@ -482,6 +482,7 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
     cfg.sky = b("r_sky");
     cfg.rain = b("r_rain");
     cfg.water = b("r_water");
+    cfg.water_ssr = b("r_water_ssr");
     cfg.water_mode = water_mode_from_cvar(registry.get_enum("r_water_mode").unwrap_or("xray"));
     cfg.clouds = b("r_clouds");
     cfg.cloud_overrides = cloud_overrides_from_cvars(registry);
@@ -754,6 +755,8 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
             }
             "--water" => set("r_water", "1".into()),
             "--no-water" => set("r_water", "0".into()),
+            "--water-ssr" => set("r_water_ssr", "1".into()),
+            "--no-water-ssr" => set("r_water_ssr", "0".into()),
             "--water-mode" => {
                 let v = take(&mut i, arg)?;
                 let lower = v.trim().to_ascii_lowercase();
@@ -1173,6 +1176,8 @@ mod tests {
             ("--no-clouds", "r_clouds", "0"),
             ("--water", "r_water", "1"),
             ("--no-water", "r_water", "0"),
+            ("--water-ssr", "r_water_ssr", "1"),
+            ("--no-water-ssr", "r_water_ssr", "0"),
             ("--rain", "r_rain", "1"),
             ("--no-rain", "r_rain", "0"),
             ("--no-details", "r_details", "0"),
