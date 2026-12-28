@@ -29,7 +29,7 @@ struct VsOut {
     @location(0) uv: vec2<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) depth: f32,
-    @location(3) tint: vec4<f32>,
+    @location(3) @interpolate(flat) tint: vec4<f32>,
     @location(4) world_pos: vec3<f32>,
 };
 struct GbOut {
@@ -77,6 +77,13 @@ fn fs_main(in: VsOut) -> GbOut {
     var o: GbOut;
     o.g0 = vec4<f32>(albedo.rgb * in.tint.rgb, 0.0);
     o.g1 = vec4<f32>(safe_normalize(in.normal), 1.0);
-    o.g2 = vec4<f32>(env.ambient.rgb, 0.0);
+    // Negative alpha encodes the first opaque floor hit as RGB8.
+    var indirect = env.ambient.rgb;
+    if (in.tint.a < 0.0) {
+        let floor_light = unpack4x8unorm(u32(-in.tint.a)).rgb;
+        let facing = 0.5 - 0.5 * o.g1.y;
+        indirect += floor_light * facing * 0.25;
+    }
+    o.g2 = vec4<f32>(indirect, 0.0);
     return o;
 }
