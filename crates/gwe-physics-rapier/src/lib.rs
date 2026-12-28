@@ -1445,6 +1445,15 @@ struct CrowdStep {
 }
 
 impl CrowdStep {
+    // Characters only translate. Expand Rapier 0.36's pose_errors for
+    // identity rotations, keeping both shifts about the centre of mass.
+    // Reassociating these operations changes the velocity seen by Full.
+    #[inline]
+    fn translation_velocity(from: Vector, to: Vector, local_com: Vector, inv_dt: f32) -> Vector {
+        let com = from + local_com;
+        (((to - com) - from) + com) * inv_dt
+    }
+
     // The Full controller samples velocity_at_point on nearby capsules.
     // Visit the union of pending moves and previous movers, in slot order.
     // Post-batch corrections set both poses, so only a previous mover can
@@ -1456,7 +1465,7 @@ impl CrowdStep {
         pending: impl Iterator<Item = &'a CharacterId>,
         inv_dt: f32,
     ) {
-        use rapier3d::dynamics::{RigidBodyPosition, RigidBodyType};
+        use rapier3d::dynamics::RigidBodyType;
         let _z = gwe_profiler::zone!("phys/rapier/query_velocity");
         if masks.is_empty() {
             // The solver last owned these velocities. Seed once, including
@@ -1476,17 +1485,16 @@ impl CrowdStep {
                 active &= active - 1;
                 let Some(Some(ch)) = slots.get(index) else { continue };
                 let body = &bodies[ch.body];
-                // Use the same pose arithmetic as the solver, including
-                // rounding around the centre of mass.
+                debug_assert_eq!(*body.rotation(), Rotation::IDENTITY);
                 let velocity = if body.translation() == ch.position {
                     Vector::ZERO
                 } else {
-                    RigidBodyPosition {
-                        position: *body.position(),
-                        next_position: Pose::from_translation(ch.position),
-                    }
-                    .interpolate_velocity(inv_dt, body.local_center_of_mass())
-                    .linvel
+                    Self::translation_velocity(
+                        body.translation(),
+                        ch.position,
+                        body.local_center_of_mass(),
+                        inv_dt,
+                    )
                 };
                 if velocity != Vector::ZERO {
                     *mask |= bit;

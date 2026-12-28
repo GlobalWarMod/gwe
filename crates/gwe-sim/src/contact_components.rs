@@ -5,7 +5,7 @@
 use super::*;
 use rayon::prelude::*;
 
-const MAX_GROUPS: usize = 48;
+const MAX_GROUPS: usize = 64;
 const MAX_VERTICES: usize = 65_536;
 // Preserve the original aggregate bound on local copies of shared anchors.
 const MAX_LOCAL_SLOTS: usize = 4 * 32_768;
@@ -213,12 +213,12 @@ impl Components {
         }
         drop(union);
         let assign = gwe_profiler::zone!("contacts/components/assign");
-        // A connected component cannot be split. Offer a second wave of
-        // independent groups for stealing while slower probes finish.
+        // Keep more independent groups available for stealing during
+        // long wall probes. Each connected component stays on one lane.
         let limit = if n <= 32_768 {
-            width.min(16)
+            width.min(24)
         } else {
-            width.saturating_mul(2).min(MAX_GROUPS)
+            width.saturating_mul(3).min(MAX_GROUPS)
         };
         let count = self
             .parent
@@ -372,7 +372,7 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/remap");
                 g.remap();
             }
-            g.probes.reset();
+            g.probes.reset(g.pairs.len());
             for &idx in &g.slots {
                 g.agents.push(agents[idx]);
                 g.moved.push(solver.moved[idx]);
@@ -562,7 +562,7 @@ mod tests {
         let mut moved = vec![false; 50_000];
         moved[..96].fill(true);
         let edges: Vec<_> = (0..96).map(|i| (i, 96)).collect();
-        for (n, width, expected) in [(50_000, 24, 48), (10_000, 24, 16), (50_000, 8, 16)] {
+        for (n, width, expected) in [(50_000, 24, 64), (10_000, 24, 24), (50_000, 8, 24)] {
             let count = scratch.partition(&moved[..n], &edges, width);
             assert_eq!(count, expected);
             for (lane, group) in scratch.groups[..count].iter().enumerate() {
@@ -587,7 +587,7 @@ mod tests {
         }).collect();
         for width in [24, 3, 16] {
             let count = scratch.partition(&moved, &edges, width);
-            assert_eq!(count, width * 2);
+            assert_eq!(count, (width * 3).min(64));
             let mut ids: Vec<_> = (0..weights.len()).collect();
             ids.sort_by_key(|&i| std::cmp::Reverse(weights[i].ilog2()));
             let mut loads = vec![0; count];
@@ -646,8 +646,8 @@ mod tests {
         let edges: Vec<_> = (0..24)
             .flat_map(|i| [(i, 30), (30, i + 31), (60, i)])
             .collect();
-        for (n, expected) in [(50_000, 24), (10_000, 16), (50_000, 24)] {
-            let count = scratch.partition(&moved[..n], &edges, 24);
+        for (n, width, expected) in [(50_000, 24, 24), (10_000, 16, 16), (50_000, 8, 24)] {
+            let count = scratch.partition(&moved[..n], &edges, width);
             assert_eq!(count, expected);
             let fixed: Vec<_> = fixed_pairs(&edges, &moved[..n]).collect();
             assert_eq!(fixed.len(), 24);
