@@ -5,10 +5,10 @@
 // billboard at the laser world hit). Lights use additive blending, sorted
 // dust and muzzle smoke use straight alpha. Both batches test depth without writing it.
 //
-// Group 0: per-view `BulletFxUniform` (`view_proj` + near/far planes, 80 B).
+// Group 0: per-view `BulletFxUniform` (`view_proj` + near/far planes and smoke light, 80 B).
 // Vertex layout (44 B): `pos.xyz` (world), `uv.xy` (tracer ribbon: `x` across
 // `-1..1`, `y` `0` tail .. `1` head; billboards: both `-1..1`), `color.rgba`
-// (`rgb` tint, `a` = faded intensity; laser dot: `a` = emissive intensity),
+// (`rgb` tint, smoke: `r` radius in metres, `a` = faded intensity; laser dot: `a` = emissive intensity),
 // `misc.xy` (`x` = kind `0` tracer / `1` muzzle flash / `2` impact / `3`
 // laser dot / `4` muzzle smoke, `y` = tracer variant `0` ribbon / `1` head,
 // signed flash shape, impact variant `0` dust puff / `1` sparks or smoke phase).
@@ -87,21 +87,26 @@ fn dust_cloud(uv: vec2<f32>, tint: vec3<f32>, opacity: f32) -> vec4<f32> {
     return vec4<f32>(tint * (0.32 + 0.12 * wisps), density * opacity);
 }
 
-// The powder plume splits as it expands. Keep the centre thin so that
-// successive shots do not obscure a sight aimed down the barrel.
-fn muzzle_smoke(uv: vec2<f32>, phase: f32) -> vec2<f32> {
-    // Shear the lobes in opposite directions as the puff rolls out.
+// Integrate a parabolic density along a view ray through a sphere.
+// The opaque surface truncates the chord, even if it hides the centre.
+fn smoke_chord(p: vec2<f32>, radius: f32, limit: f32) -> f32 {
+    let h2 = max(radius * radius - dot(p, p), 0.0);
+    let h = sqrt(h2);
+    let span = clamp(limit + h, 0.0, 2.0 * h);
+    return span * span * (h - span / 3.0) / (radius * radius);
+}
+
+fn muzzle_smoke(uv: vec2<f32>, phase: f32, limit: f32) -> vec2<f32> {
     let spread = 0.45 + 0.55 * phase;
     let curl = phase * (1.0 - phase);
     let p = uv + curl * vec2<f32>(uv.y * uv.y - 0.2, -uv.x * uv.y);
-    let veil = soft_lobe(uv, 1.15);
-    let front = soft_lobe(p - spread * vec2<f32>(0.38, 0.22), 3.4);
-    let back = soft_lobe(p - spread * vec2<f32>(-0.42, 0.30), 4.0);
-    let base = soft_lobe(p - spread * vec2<f32>(-0.18, -0.44), 4.2);
-    // Approximate optical thickness and self-shadowing on one quad.
-    let depth = 0.26 * veil + 0.54 * (front + back + base);
-    let density = depth * (1.12 - 0.24 * depth);
-    let light = 1.24 + 0.24 * front - 0.28 * base - 0.42 * depth;
+    let veil = smoke_chord(uv, 0.94, limit);
+    let front = smoke_chord(p - spread * vec2<f32>(0.38, 0.22), 0.53, limit + 0.22);
+    let back = smoke_chord(p - spread * vec2<f32>(-0.42, 0.30), 0.48, limit - 0.24);
+    let base = smoke_chord(p - spread * vec2<f32>(-0.18, -0.44), 0.46, limit);
+    let thickness = 0.22 * veil + 0.88 * (front + back + base);
+    let density = 1.0 - exp(-1.35 * thickness);
+    let light = fx.params.z * (1.18 + 0.25 * front - 0.18 * base - 0.38 * density);
     return vec2<f32>(density, light);
 }
 
@@ -198,7 +203,7 @@ fn fs_dust(in: BulletFxOut) -> @location(0) vec4<f32> {
         let alpha = max(hole, rim * in.misc.y) * in.color.a;
         return vec4<f32>(color, alpha * (1.0 - smoothstep(0.006, 0.012, error)));
     }
-    if (in.clip.z >= z) {
+    if (in.misc.x < 3.5 && in.clip.z >= z) {
         discard;
     }
     // Perspective depth in metres. Clear depth represents open sky.
@@ -208,8 +213,9 @@ fn fs_dust(in: BulletFxOut) -> @location(0) vec4<f32> {
     let gap = scene - 1.0 / in.clip.w;
     let fade = select(smoothstep(0.0, 0.04, gap), 1.0, z >= 1.0);
     if (in.misc.x > 3.5) {
-        let plume = muzzle_smoke(in.uv, in.misc.y);
-        return vec4<f32>(in.color.rgb * plume.y, plume.x * in.color.a * fade);
+        let limit = select(gap / max(in.color.r, 0.0001), 1.0, z >= 1.0);
+        let plume = muzzle_smoke(in.uv, in.misc.y, limit);
+        return vec4<f32>(vec3<f32>(0.16, 0.17, 0.18) * plume.y, plume.x * in.color.a);
     }
     let cloud = dust_cloud(in.uv, in.color.rgb, in.color.a);
     return vec4<f32>(cloud.rgb, cloud.a * fade);

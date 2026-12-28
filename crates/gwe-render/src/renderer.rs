@@ -8217,6 +8217,8 @@ impl Renderer {
             }
             data[64..68].copy_from_slice(&view.camera.near.to_le_bytes());
             data[68..72].copy_from_slice(&view.camera.far.to_le_bytes());
+            let smoke_light = crate::bullet_fx::smoke_light(&self.environment);
+            data[72..76].copy_from_slice(&smoke_light.to_le_bytes());
             self.device
                 .write_buffer(&self.bullet_fx_gpu.uniforms[vi], 0, &data);
         }
