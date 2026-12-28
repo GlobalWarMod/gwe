@@ -2,24 +2,70 @@ use crate::world::{
     MaterialBatch, WorldBlendMode, WorldMesh, WorldTexture, WorldTextureFormat, WORLD_VERTEX_FLOATS,
 };
 use glam::{Vec2, Vec3, Vec3Swizzles};
-use std::collections::HashMap;
+use std::mem::size_of;
+
+const BUDGET: usize = 256 * 1024 * 1024;
+// A periodic directory bounds storage even for widely separated geometry.
+// Aliases only add candidates: the exact triangle test rejects distant hits.
+const SIDE: usize = 512;
+const LARGE: usize = SIDE * SIDE;
 
 // A column query at the character's feet. Only the first opaque hit can
 // contribute, even if its lightmap is absent. Never average across columns.
 #[derive(Default)]
 pub(super) struct FloorProbes {
-    cells: HashMap<(i32, i32), Vec<u32>>,
-    large: Vec<u32>,
+    offsets: Vec<u32>,
+    ids: Vec<u32>,
+    positions: Vec<Vec3>,
     faces: Vec<Face>,
 }
 
 struct Face {
-    p: [Vec3; 3],
+    vertices: [u32; 3],
     energy: [[u8; 3]; 3],
 }
 
 fn cell(p: Vec3) -> (i32, i32) {
     ((p.x * 0.5).floor() as i32, (p.z * 0.5).floor() as i32)
+}
+
+fn bucket((x, z): (i32, i32)) -> usize {
+    (x as usize & (SIDE - 1)) + SIDE * (z as usize & (SIDE - 1))
+}
+
+fn visit_cells(p: [Vec3; 3], mut visit: impl FnMut(usize)) {
+    let (x, z) = cell(p[0].min(p[1]).min(p[2]));
+    let (u, v) = cell(p[0].max(p[1]).max(p[2]));
+    if x.abs_diff(u) > 32 || z.abs_diff(v) > 32 {
+        visit(LARGE);
+        return;
+    }
+    for i in x..=u {
+        for j in z..=v {
+            visit(bucket((i, j)));
+        }
+    }
+}
+
+// Reserve exact vector payloads before filling them. A failure at any stage
+// drops all previous allocations; a partial set of blockers is never published.
+fn reserve<T>(
+    v: &mut Vec<T>,
+    count: usize,
+    used: &mut usize,
+    limit: usize,
+) -> Result<(), &'static str> {
+    let bytes = count.checked_mul(size_of::<T>()).ok_or("size overflow")?;
+    if bytes > limit.saturating_sub(*used) {
+        return Err("budget exceeded");
+    }
+    v.try_reserve_exact(count)
+        .map_err(|_| "allocation failed")?;
+    *used += v.capacity() * size_of::<T>();
+    if *used > limit {
+        return Err("budget exceeded");
+    }
+    Ok(())
 }
 
 // Sample RGB only, without expanding an entire BC atlas in CPU memory.
@@ -71,8 +117,77 @@ impl FloorProbes {
         mesh: &WorldMesh,
         textures: &[WorldTexture],
         batches: &[MaterialBatch],
-    ) -> Self {
+    ) -> Option<Self> {
+        let mut bytes = 0;
+        match Self::try_build(mesh, textures, batches, BUDGET, &mut bytes) {
+            Ok(out) => {
+                log::info!(
+                    "floor probes: vertices={} faces={} links={} large={} bytes={} limit={}",
+                    out.positions.len(),
+                    out.faces.len(),
+                    out.ids.len(),
+                    out.ids.len() - out.offsets[LARGE] as usize,
+                    bytes,
+                    BUDGET
+                );
+                Some(out)
+            }
+            Err(reason) => {
+                log::warn!("floor probes disabled: {reason}, triangles={} allocated_bytes={} limit={} retained_bytes=0",
+                    mesh.triangle_count(),bytes,BUDGET);
+                None
+            }
+        }
+    }
+
+    fn try_build(
+        mesh: &WorldMesh,
+        textures: &[WorldTexture],
+        batches: &[MaterialBatch],
+        limit: usize,
+        bytes: &mut usize,
+    ) -> Result<Self, &'static str> {
         let mut out = Self::default();
+        reserve(&mut out.positions, mesh.vertex_count(), bytes, limit)?;
+        out.positions.extend(
+            mesh.vertices
+                .chunks_exact(WORLD_VERTEX_FLOATS)
+                .map(Vec3::from_slice),
+        );
+        reserve(&mut out.offsets, LARGE + 2, bytes, limit)?;
+        out.offsets.resize(LARGE + 2, 0);
+        let mut count = 0usize;
+        for b in batches.iter().filter(|b| b.blend == WorldBlendMode::Opaque) {
+            let start = b.index_start as usize;
+            for tri in mesh.indices[start..start + b.index_count as usize].chunks_exact(3) {
+                if tri.iter().any(|&v| v as usize >= out.positions.len()) {
+                    return Err("invalid vertex index");
+                }
+                let p = [0, 1, 2].map(|i| out.positions[tri[i] as usize]);
+                let normal = (p[1] - p[0]).cross(p[2] - p[0]);
+                if !normal.is_finite() {
+                    return Err("invalid triangle");
+                }
+                if normal.y.abs() < 1e-8 {
+                    continue;
+                }
+                count += 1;
+                // Under the budget even the densest single bucket fits u32.
+                if count > limit / size_of::<Face>() {
+                    return Err("budget exceeded");
+                }
+                visit_cells(p, |i| out.offsets[i] += 1);
+            }
+        }
+        reserve(&mut out.faces, count, bytes, limit)?;
+        // Inclusive ends become starts by filling backwards in the second pass.
+        let mut links = 0u32;
+        for end in &mut out.offsets {
+            links = links.checked_add(*end).ok_or("too many links")?;
+            *end = links;
+        }
+        reserve(&mut out.ids, links as usize, bytes, limit)?;
+        out.ids.resize(links as usize, 0);
         for b in batches.iter().filter(|b| b.blend == WorldBlendMode::Opaque) {
             let start = b.index_start as usize;
             let base = &textures[b.texture as usize];
@@ -82,9 +197,6 @@ impl FloorProbes {
                 diffuse += rgb(base, (Vec2::new((i % 4) as f32, (i / 4) as f32) + 0.5) / 4.) / 16.;
             }
             for tri in mesh.indices[start..start + b.index_count as usize].chunks_exact(3) {
-                if tri.iter().any(|&v| v as usize >= mesh.vertex_count()) {
-                    continue;
-                }
                 let verts =
                     [0, 1, 2].map(|i| &mesh.vertices[tri[i] as usize * WORLD_VERTEX_FLOATS..]);
                 let p = verts.map(Vec3::from_slice);
@@ -108,34 +220,31 @@ impl FloorProbes {
                     });
                 }
                 let id = out.faces.len() as u32;
-                out.faces.push(Face { p, energy });
-                let (x, z) = cell(p[0].min(p[1]).min(p[2]));
-                let (u, v) = cell(p[0].max(p[1]).max(p[2]));
-                if x.abs_diff(u) > 32 || z.abs_diff(v) > 32 {
-                    out.large.push(id);
-                    continue;
-                }
-                for i in x..=u {
-                    for j in z..=v {
-                        out.cells.entry((i, j)).or_default().push(id);
-                    }
-                }
+                out.faces.push(Face {
+                    vertices: [tri[0], tri[1], tri[2]],
+                    energy,
+                });
+                visit_cells(p, |i| {
+                    out.offsets[i] -= 1;
+                    out.ids[out.offsets[i] as usize] = id;
+                });
             }
         }
-        out
+        Ok(out)
     }
 
     fn sample(&self, pos: Vec3) -> Vec3 {
         let mut nearest = 1.5;
         let mut light = Vec3::ZERO;
-        for &id in self
-            .cells
-            .get(&cell(pos))
-            .into_iter()
-            .flatten()
-            .chain(&self.large)
+        let bucket_ids =
+            |i: usize| &self.ids[self.offsets[i] as usize..self.offsets[i + 1] as usize];
+        for &id in bucket_ids(bucket(cell(pos)))
+            .iter()
+            .rev()
+            .chain(bucket_ids(LARGE).iter().rev())
         {
-            let Face { p, energy } = &self.faces[id as usize];
+            let Face { vertices, energy } = &self.faces[id as usize];
+            let p = vertices.map(|i| self.positions[i as usize]);
             let a = (p[1] - p[0]).xz();
             let b = (p[2] - p[0]).xz();
             let d = (pos - p[0]).xz();
@@ -217,12 +326,24 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let probes = FloorProbes::build(&mesh, &textures, &batches);
+        let mut bytes = 0;
+        let complete =
+            FloorProbes::try_build(&mesh, &textures, &batches, BUDGET, &mut bytes).unwrap();
+        assert_eq!(complete.faces.len(), 2);
+        assert!(bytes <= BUDGET);
+        let mut failed_bytes = 0;
+        let partial =
+            FloorProbes::try_build(&mesh, &textures, &batches, bytes - 1, &mut failed_bytes);
+        assert!(matches!(partial, Err("budget exceeded")));
+        assert!(failed_bytes < bytes);
+        let probes = FloorProbes::build(&mesh, &textures, &batches).unwrap();
         assert_eq!(probes.sample(Vec3::ZERO), Vec3::ZERO);
         assert_eq!(probes.sample(Vec3::NEG_Y * 0.5), Vec3::X);
         assert_eq!(probes.sample(Vec3::X * 1.9), Vec3::ZERO);
+        // Same directory bucket, a kilometre away from the floor.
+        assert_eq!(probes.sample(Vec3::new(1024., -0.5, 0.)), Vec3::ZERO);
         batches[1].blend = WorldBlendMode::AlphaTest;
-        let probes = FloorProbes::build(&mesh, &textures, &batches);
+        let probes = FloorProbes::build(&mesh, &textures, &batches).unwrap();
         assert!((probes.sample(Vec3::ZERO).x - 2. / 3.).abs() < 1e-5);
         assert_eq!(probes.sample(Vec3::Y), Vec3::ZERO);
         assert_eq!(probes.tint(Vec3::NEG_Y * 0.5, [1.; 4]), [1., 1., 1., -255.]);
