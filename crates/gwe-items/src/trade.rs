@@ -1004,6 +1004,44 @@ impl TradeMarket {
         count: u32,
         max_weight: f32,
     ) -> Result<TradeReceipt, TradeError> {
+        self.buy_selected(inventory, registry, trader_id, section, count, max_weight, None)
+    }
+
+    /// The trader owns these specific items until they are bought back or expire.
+    pub fn buyback_items(&self, trader_id: &str) -> impl Iterator<Item = &crate::ItemInstance> {
+        let trader = trader_id.trim().to_ascii_lowercase();
+        self.buyback.values().filter_map(move |(owner, _, item)| {
+            (owner == &trader).then_some(item)
+        })
+    }
+
+    /// Buy the exact copy chosen by the actor. Never substitute ordinary stock.
+    pub fn buy_instance(
+        &mut self,
+        inventory: &mut Inventory,
+        registry: &ItemRegistry,
+        trader_id: &str,
+        id: u64,
+        max_weight: f32,
+    ) -> Result<TradeReceipt, TradeError> {
+        let section = self.buyback.get(&id)
+            .filter(|(owner, _, _)| owner.eq_ignore_ascii_case(trader_id.trim()))
+            .ok_or_else(|| TradeError::InvalidState("unknown buyback item".into()))?
+            .2.section.clone();
+        self.buy_selected(inventory, registry, trader_id, &section, 1, max_weight, Some(id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn buy_selected(
+        &mut self,
+        inventory: &mut Inventory,
+        registry: &ItemRegistry,
+        trader_id: &str,
+        section: &str,
+        count: u32,
+        max_weight: f32,
+        selected: Option<u64>,
+    ) -> Result<TradeReceipt, TradeError> {
         let max_weight = if max_weight.is_finite() {
             max_weight.max(0.0)
         } else {
@@ -1040,11 +1078,11 @@ impl TradeMarket {
                 available,
             });
         }
-        let reserved = self
-            .buyback
-            .values()
-            .find(|(owner, _, v)| owner == &trader_id && v.section == item_section)
-            .map(|(_, _, v)| v.clone());
+        let reserved = match selected {
+            Some(id) => Some(self.buyback.get(&id)
+                .ok_or_else(|| TradeError::InvalidState("unknown buyback item".into()))?.2.clone()),
+            None => self.buyback_items(&trader_id).find(|v| v.section == item_section).cloned(),
+        };
         let (cost, condition, extra) = if let Some(v) = &reserved {
             if count != 1 || inventory.instances.contains_key(&v.id) || inventory.instances.len() >= 65536 {
                 return Err(TradeError::InvalidState(

@@ -1075,3 +1075,59 @@ fn strict_load_requires_exact_registration_and_full_consumption() {
     assert_eq!(api.save().invoke_load_hooks_strict(&section).unwrap().hooks_called, 1);
     assert_eq!(eval_i64(&api, "return restored"), 31);
 }
+
+#[test]
+fn strict_journal_reverts_aliases_cycles_and_late_install_failures() {
+    let root = TempRoot::new("strict_journal");
+    let api = root.open();
+    api.eval(r#"
+        progress = { inner = { value = 5 } }
+        progress.self = progress
+        local alias = progress.inner
+        function check_progress()
+            assert(progress.self == progress and progress.inner == alias)
+            assert(alias.value == 5 and not alias.new and not unexpected)
+            return 1
+        end
+        gwe.save.on_save(function(w) w:u32(17) end)
+        gwe.save.on_save(function(w) w:u32(31) end)
+        gwe.save.on_load(function(r)
+            alias.value = r:u32()
+            alias.new = true
+            progress.inner = nil
+            progress.self = nil
+            unexpected = true
+        end)
+        gwe.save.on_load(function(r)
+            if not accept then error("reject after mutation") end
+            restored = r:u32()
+        end)
+    "#).unwrap();
+    let section = api.save().collect_save_sections_strict().unwrap().section;
+    assert!(api.save().invoke_load_hooks_strict(&section).is_err());
+    assert_eq!(eval_i64(&api, "return check_progress()"), 1);
+    api.eval("accept = true").unwrap();
+    let (_, journal) = api.save().prepare_load_hooks_strict(&section).unwrap();
+    drop(journal);
+    assert_eq!(eval_i64(&api, "return check_progress()"), 1);
+    assert_eq!(eval_i64(&api, "return restored or 0"), 0);
+    api.save().invoke_load_hooks_strict(&section).unwrap();
+    assert_eq!(eval_i64(&api, "return restored"), 31);
+}
+
+#[test]
+fn strict_save_failure_restores_globals_even_when_dispatch_table_is_replaced() {
+    let root = TempRoot::new("strict_save_rollback");
+    let api = root.open();
+    api.eval(r#"
+        initial = 10
+        gwe.save.on_save(function(w)
+            initial = 25
+            gwe = nil
+            error("reject")
+        end)
+    "#).unwrap();
+    assert!(api.save().collect_save_sections_strict().is_err());
+    assert_eq!(eval_i64(&api, "return initial"), 10);
+    assert_eq!(api.save().hook_counts().unwrap(), (1, 0));
+}

@@ -5838,7 +5838,7 @@ return mod
         if !factory_available() {
             return;
         }
-        let config = plan65_factory_config(256, 200, 60);
+        let config = plan65_factory_config(256, 512, 60);
         let checkpoints = [60usize, 61, 120, 121, 180, 181, 240, 241];
         let mut a = WorldSim::new(&config).expect("factory world sim must build");
         let mut tick = 0usize;

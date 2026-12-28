@@ -1059,6 +1059,20 @@ impl Pass<'_> {
                 if !self.moved[k] || self.budget[k] <= 0.0 {
                     continue;
                 }
+                // A previous pair may have consumed part of the movement budget.
+                // Keep the numerical slack out of the physical displacement.
+                let remaining = self.budget[k] - BUDGET_EPS;
+                if remaining > RESIDUAL_EPS && remaining < MIN_SEPARATION - distance {
+                    let delta = current - positions[other];
+                    let planar = (delta.x * delta.x + delta.z * delta.z).sqrt();
+                    if planar > PENETRATION_EPS {
+                        let scale = remaining / planar;
+                        if self.try_shift(physics, positions, k, delta.x * scale, delta.z * scale, report) {
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
                 let mut target = agents[k].old;
                 target.y = current.y;
                 if capsule_distance(target, positions[other]) > distance + PENETRATION_EPS {

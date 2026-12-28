@@ -519,6 +519,39 @@ pub(crate) fn register(host: &Arc<dyn ScriptHost>) -> Result<LuaSave, LuaApiErro
     })
 }
 
+/// Undo mutations to globally reachable Lua tables if the host rejects a
+/// later portion of the load. Private closure upvalues are outside this journal.
+#[must_use]
+pub struct PendingLuaState(Option<Arc<dyn ScriptHost>>);
+
+impl PendingLuaState {
+    fn begin(save: &LuaSave, kind: &str) -> Result<Self, LuaApiError> {
+        if save.hook_count(kind)? == 0 {
+            return Ok(Self(None));
+        }
+        save.host.call("gwe.save._begin_journal", &[])?;
+        Ok(Self(Some(save.host.clone())))
+    }
+
+    pub fn commit(mut self) {
+        if let Some(host) = self.0.take() {
+            if let Err(error) = host.call("gwe.save._commit_journal", &[]) {
+                log::error!("Lua journal commit failed: {error}");
+            }
+        }
+    }
+}
+
+impl Drop for PendingLuaState {
+    fn drop(&mut self) {
+        if let Some(host) = self.0.take() {
+            if let Err(error) = host.call("gwe.save._rollback_journal", &[]) {
+                log::error!("Lua journal rollback failed: {error}");
+            }
+        }
+    }
+}
+
 impl LuaSave {
     /// Current slot name set by the host ([`Self::set_slot`]); `gwe.save.slot()`.
     pub fn slot(&self) -> Option<String> {
@@ -618,7 +651,10 @@ impl LuaSave {
     /// Required progress hooks may only use the block codec and Lua data.
     /// The caller must discard the transaction on any error.
     pub fn collect_save_sections_strict(&self) -> Result<SaveCollection, LuaApiError> {
-        self.collect_save_sections_inner(true)
+        let journal = PendingLuaState::begin(self, "save")?;
+        let sections = self.collect_save_sections_inner(true)?;
+        journal.commit();
+        Ok(sections)
     }
 
     fn collect_save_sections_inner(&self, strict: bool) -> Result<SaveCollection, LuaApiError> {
@@ -751,7 +787,18 @@ impl LuaSave {
     /// Required progress hooks may only use the block codec and Lua data.
     /// The caller must discard the transaction on any error.
     pub fn invoke_load_hooks_strict(&self, section: &LuaSection) -> Result<LoadReport, LuaApiError> {
-        self.invoke_load_hooks_inner(section, true)
+        let (report, journal) = self.prepare_load_hooks_strict(section)?;
+        journal.commit();
+        Ok(report)
+    }
+
+    /// Keep the rollback guard alive until the encompassing world install succeeds.
+    pub fn prepare_load_hooks_strict(
+        &self, section: &LuaSection,
+    ) -> Result<(LoadReport, PendingLuaState), LuaApiError> {
+        let journal = PendingLuaState::begin(self, "load")?;
+        let report = self.invoke_load_hooks_inner(section, true)?;
+        Ok((report, journal))
     }
 
     fn invoke_load_hooks_inner(&self, section: &LuaSection, strict: bool) -> Result<LoadReport, LuaApiError> {

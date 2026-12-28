@@ -207,7 +207,7 @@ pub fn support_ok(physics: &RapierPhysicsWorld, center: Vec3) -> bool {
 
 // The initial clearance disappears on the first gravity step. Check both
 // positions, including grazing triangles missed by the sparse radial probes.
-fn valid_spawn(physics: &RapierPhysicsWorld, center: Vec3) -> bool {
+pub(super) fn valid_spawn(physics: &RapierPhysicsWorld, center: Vec3) -> bool {
     let hit = physics.cast_ray_world(center, Vec3::new(0., -1., 0.), CAPSULE_HALF_EXTENT + SUPPORT_PROBE);
     if !hit.hit || hit.normal.y < 0.7 || !capsule_fits(physics, center) || inside_static(physics, center) {
         return false;
@@ -445,6 +445,26 @@ fn legacy_place(candidates: &[Vec3], order: &[usize], requested: usize) -> Vec<V
     spawns
 }
 
+// AI nodes are spatially sorted. Taking a prefix packs all extra agents
+// into the first street. Bit reversal visits both halves, then quarters,
+// without allocating a shuffle or consuming the gameplay RNG.
+fn spread_nodes(count: usize) -> impl Iterator<Item = usize> {
+    let bits = usize::BITS - count.saturating_sub(1).leading_zeros();
+    (0..count.next_power_of_two())
+        .map(move |i| i.reverse_bits().wrapping_shr(usize::BITS - bits))
+        .filter(move |&i| i < count)
+}
+
+#[test]
+fn spread_nodes_covers_ragged_graphs_once_and_spreads_prefix() {
+    for n in [0, 1, 2, 3, 10, 256, 257, 223370] {
+        let mut ids: Vec<_> = spread_nodes(n).collect();
+        ids.sort_unstable();
+        assert!(ids.into_iter().eq(0..n));
+    }
+    assert!(spread_nodes(256).take(4).eq([0, 128, 64, 192]));
+}
+
 /// Deterministic supplementation of the candidate set when the sampled
 /// candidates cannot host the requested crowd.
 ///
@@ -467,7 +487,7 @@ fn supplement(
 ) -> usize {
     let start = candidates.len();
     if let Some(graph) = nav {
-        for id in 0..graph.node_count() {
+        for id in spread_nodes(graph.node_count() as usize) {
             if spawns.len() >= requested {
                 break;
             }
@@ -587,6 +607,7 @@ pub fn diagnose(physics: &RapierPhysicsWorld, centres: &[Vec3]) -> SpawnDiagnost
     }
     diag.unique_centres = seen.len();
 
+    let trace = std::env::var_os("GWE_SPAWN_PROBES").is_some();
     // Overlapping pairs via a 0.75 m XZ grid (a pair needs < 0.70 m).
     let cell = 0.75f32;
     let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(centres.len());
@@ -598,15 +619,12 @@ pub fn diagnose(physics: &RapierPhysicsWorld, centres: &[Vec3]) -> SpawnDiagnost
                 if let Some(bucket) = grid.get(&(kx + dx, kz + dz)) {
                     for &j in bucket {
                         let q = centres[j];
-                        let dy = (q.y - p.y).abs();
-                        if dy >= CAPSULE_HEIGHT {
-                            continue;
-                        }
-                        let ddx = q.x - p.x;
-                        let ddz = q.z - p.z;
-                        let d = (ddx * ddx + ddz * ddz).sqrt();
+                        let d = crate::agent_contacts::capsule_distance(*p, q);
                         if d < 2.0 * CAPSULE_RADIUS {
-                            let pen = (2.0 * CAPSULE_RADIUS - d).min(CAPSULE_HEIGHT - dy);
+                            let pen = 2.0 * CAPSULE_RADIUS - d;
+                            if trace {
+                                eprintln!("spawn-pair a={i} b={j} depth={pen:.4} pa={p:?} pb={q:?}");
+                            }
                             diag.overlapping_pairs += 1;
                             if pen > diag.max_penetration {
                                 diag.max_penetration = pen;
@@ -619,7 +637,6 @@ pub fn diagnose(physics: &RapierPhysicsWorld, centres: &[Vec3]) -> SpawnDiagnost
         grid.entry((kx, kz)).or_default().push(i);
     }
 
-    let trace = std::env::var_os("GWE_SPAWN_PROBES").is_some();
     for (index, p) in centres.iter().enumerate() {
         let unsupported = !support_ok(physics, *p);
         let inside = inside_static(physics, *p);
@@ -818,6 +835,18 @@ mod tests {
         assert!(diag.overlapping_pairs >= 3, "pairs: {}", diag.overlapping_pairs);
         assert!((diag.max_penetration - 0.70).abs() < 1e-3, "{}", diag.max_penetration);
         assert_eq!(diag.no_support, 0);
+    }
+
+    #[test]
+    fn separated_caps_do_not_count_as_overlapping_cylinders() {
+        let physics = RapierPhysicsWorld::new();
+        let lower = Vec3::new(0.0, 0.96, 0.0);
+        let upper = Vec3::new(0.6, 2.56, 0.0);
+        assert_eq!(diagnose(&physics, &[lower, upper]).overlapping_pairs, 0);
+        let closer = Vec3::new(0.3, 2.46, 0.0);
+        let hit = diagnose(&physics, &[lower, closer]);
+        assert_eq!(hit.overlapping_pairs, 1);
+        assert!((hit.max_penetration - 0.2).abs() < 1e-5);
     }
 
     #[test]
