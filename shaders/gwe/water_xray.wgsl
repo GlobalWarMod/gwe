@@ -35,6 +35,7 @@ struct VsOut {
     @location(1) normal: vec3<f32>,
     @location(2) depth: f32,
     @location(3) world_pos: vec3<f32>,
+    @location(4) baked: vec4<f32>,
 };
 
 @vertex
@@ -43,6 +44,7 @@ fn vs_main(in: VsIn) -> VsOut {
     let world = obj.model * vec4<f32>(in.pos, 1.0);
     out.clip = obj.view_proj * world;
     out.uv = in.uv;
+    out.baked = vertex_light(in.lm_uv);
     out.normal = (obj.model * vec4<f32>(in.normal, 0.0)).xyz;
     out.depth = max(out.clip.w, 0.0);
     out.world_pos = world.xyz;
@@ -142,7 +144,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let c_reflection = refl_env * amount;
     let l = safe_normalize(env.sun_dir.xyz);
     let ndl = max(dot(n, l), 0.0);
-    let surf_light = env.ambient.rgb + env.sun_color.rgb * (env.sun_dir.w * ndl);
+    let surf_light = select(env.ambient.rgb, in.baked.rgb, env.torch_dir.w > 0.0 && in.baked.a > 0.5) + env.sun_color.rgb * (env.sun_dir.w * ndl);
     let body = base.rgb * surf_light;
     var color = mix(c_reflection, body, base.a);
     let density = max(env.fog_color.w, 0.0);

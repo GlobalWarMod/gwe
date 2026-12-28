@@ -23,6 +23,14 @@ struct EnvironmentUniform {
     lamps: array<vec4<f32>, 64>,
 };
 
+// See decode_one_vertex_buffer. Alpha distinguishes a black bake from no bake.
+fn vertex_light(uv: vec2<f32>) -> vec4<f32> {
+    if (uv.y == -65536.0 && uv.x >= 0.0 && uv.x <= 16777215.0) {
+        return vec4<f32>(2.0 * unpack4x8unorm(u32(uv.x)).rgb, 1.0);
+    }
+    return vec4<f32>(0.0);
+}
+
 fn local_lamp_light(pos: vec3<f32>, normal: vec3<f32>, e: EnvironmentUniform) -> vec3<f32> {
     if (e.lamp_count.x == 0.0) { return vec3<f32>(0.0); }
     var lamps = e.lamps;
