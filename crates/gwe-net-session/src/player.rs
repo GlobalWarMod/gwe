@@ -1552,8 +1552,10 @@ pub fn apply_player_views(
         v.camera.far = far;
     }
     if let Some(v) = views.iter_mut().find(|v| v.id == ViewId::SCOPE_LENS) {
-        v.camera.position = eye + fwd * 0.25 + Vec3::Y * 0.02;
-        v.camera.target = eye + fwd * 0.25 + dir * 100.0;
+        // The lens sits on the sight line even when looking up or down.
+        // A horizontal offset introduces parallax for nearby targets.
+        v.camera.position = eye + dir * 0.25;
+        v.camera.target = eye + dir * 100.0;
         v.camera.up = Vec3::Y;
         v.camera.fov_y_deg = 24.0;
         v.camera.near = near;
@@ -3491,6 +3493,26 @@ mod tests {
         }
         assert!(ctrl.player.grounded);
         assert!(approx(ctrl.player.position.y, 0.0, 1e-4), "feet y {}", ctrl.player.position.y);
+    }
+
+    #[test]
+    fn scope_centres_targets_on_the_primary_axis_at_any_pitch() {
+        let mut views = gwe_render::default_views((1280, 720));
+        let eye = Vec3::new(-18.98, 2.44, -6.91);
+        let yaw = 0.63;
+        for degrees in [-85.0_f32, -45.0, 0.0, 45.0, 85.0] {
+            let pitch = degrees.to_radians();
+            apply_player_views(&mut views, eye, yaw, pitch, 68.0, 0.05, 500.0);
+            let primary = views.iter().find(|v| v.id == ViewId::PRIMARY).unwrap();
+            let scope = views.iter().find(|v| v.id == ViewId::SCOPE_LENS).unwrap();
+            let axis = (primary.camera.target - primary.camera.position).normalize();
+            for distance in [2.0, 10.0, 100.0] {
+                let target = eye + axis * distance;
+                let ndc = scope.camera.view_proj(1.0).project_point3(target);
+                let pixels = ndc.truncate().length() * 384.0; // 768 x 768 lens
+                assert!(pixels < 1.0, "{degrees} deg, {distance} m: {pixels} px");
+            }
+        }
     }
 
     #[test]
