@@ -960,8 +960,15 @@ impl RouteFileCheck {
         let _zone = gwe_profiler::zone!("save/route_files");
         let paths = route_paths(root, level);
         let stamps = route_stamps(&paths)?;
-        let bindings = read_bindings(&paths, &cancelled);
-        if cancelled() {
+        // A cancelled read returns the same sentinel as a missing file.
+        // Never allow a later poll to reclassify that result as valid.
+        let interrupted = std::cell::Cell::new(false);
+        let stopped = || {
+            interrupted.set(interrupted.get() || cancelled());
+            interrupted.get()
+        };
+        let bindings = read_bindings(&paths, &stopped);
+        if stopped() {
             return Err("route profile read cancelled".into());
         }
         Ok(Self { paths, stamps, bindings })
@@ -4157,6 +4164,8 @@ mod tests {
         assert_eq!(bind_graph(checked, &first, 1), saved);
         assert!(prepare().finish(root.to_str().unwrap(), "other").is_err());
         assert!(RouteFileCheck::read(root.to_str().unwrap(), "test", || true).is_err());
+        let first_poll = std::cell::Cell::new(true);
+        assert!(RouteFileCheck::read(root.to_str().unwrap(), "test", || first_poll.replace(false)).is_err());
         let stale = prepare();
         std::fs::write(path.join("level.spawn"), b"new").unwrap();
         assert!(stale.finish(root.to_str().unwrap(), "test").is_err());
