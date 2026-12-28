@@ -278,8 +278,8 @@ Besides the application events from the table above (`item_picked`, `player_dama
 | Event | When | Fields |
 |---|---|---|
 | `hit` | a shot hit (successful hit roll, `--combat`) | `attacker`, `victim` — agent indices; `damage` — damage dealt |
-| `actor_damaged` | a hit on the actor stand-in agent — agent `0` only (`--combat`); the same hit also emits `hit` | `entity`, `attacker`, `damage`, `hp` — health after the hit |
-| `death` | an agent died (`hp <= 0`, `--combat`) | `entity` — the dead agent, `killer` — the shooter |
+| `actor_damaged` | Legacy event. Damage to NPC 0 no longer fires it. Use `player_damaged` for `gwe.actor.apply_damage`. | — |
+| `death` | An NPC died | `entity`, `killer` |
 | `hear` | a shot as a noise event (`--combat`, up to 8 processed per tick) | `source` — the shooter, `radius` — hearing radius (60 m), `x`, `y`, `z` — the shooter position |
 | `squad_alert` | a squad member was wounded or killed (`--combat`); emitted only when at least one ally was alerted (alive, without a target, within 40 m) | `squad` — the ALife squad id or `0`; `members` — how many allies were alerted; `x`, `y`, `z` — the victim position |
 | `trade_started` | reserved for wave 19: the variant and the event name exist, but the simulation does not emit it yet | `trader`, `actor` |
@@ -287,9 +287,9 @@ Besides the application events from the table above (`item_picked`, `player_dama
 
 Limitations:
 
-- `hit`, `actor_damaged`, `death`, `hear` and `squad_alert` are emitted by the combat part of the simulation (`--combat`); `scheme_switched` comes from the logic layer and also works without `--combat`.
-- The per-tick event budget is shared — `--lua-events` (200 by default): excess named events are dropped and counted as throttled. Additionally `scheme_switched` is capped at 16 events per tick, and `hear` / `squad_alert` at 8 processed per tick each.
-- In `actor_damaged` the `entity` field is always `0`; other agents are visible in `hit` and `death`.
+- `death` and `scheme_switched` travel through a separate queue even at `--lua-events 0`. Both include `epoch`, delivery `tick`, `sequence`, `entity_id`, `generation`, `event_id` and `source` (`npc`, `unknown` or `logic`). NPC sources have `source_id` and `source_generation`. Event identifiers are local to the running world.
+- After slot reuse the old section change is discarded. Death retains `entity_id` with `entity = nil`. An unknown or stale source yields `killer = nil`.
+- `--lua-events` (default 200) limits notifications and timers. Timers with equal deadlines run in creation order. Missed repeats do not produce a burst. `hear` and `squad_alert` still process up to 8 each per tick.
 
 `gwe.events.on` covers the engine's named events only (an arbitrary payload table). Adapter events (`sim_tick`, `goal_reached`, `entity_moved`, `damage`, `timer` with the fields `{name, subject, int, number, text}`) arrive through `gwe.on` and the global `on` — see "Core: the `gwe` table, globals and userdata".
 
@@ -582,7 +582,7 @@ return mod
 - Lua runs on the VM thread while the simulation runs on the host thread. `set_scheme` and `switch_section` only queue a command (FIFO, at most 4096); the host applies it on the next tick and skips unknown schemes/sections/ids. `get_logic`, `list` and `stats` read the last published snapshot (updated every 8 ticks), so they may lag behind the current state.
 - Selectors and rules are read by the host through a registration version counter; the limits are 64 selectors and 256 rules. `bind_selector` requires the selector to be registered already and both section names to contain `@`; it does not check whether the sections exist in the logic table — a rule for a missing section simply never fires.
 - Lua rules are checked only when the built-in section rules did not switch the agent. The predicate is called inside the budgeted selector phase: at most 64 calls per tick; the result is cached for 32 ticks within one section activation, agent generation and selector/rule set version (a section switch via `switch_to`/`LogicCommand`, `respawn` and re-registering a selector under the same name reset the cache immediately; `false` at tick 0 is a valid result); with no registered selectors the phase never enters Lua.
-- `scheme_switched` is emitted for every section switch (by a rule or by a Lua command), at most 16 events per tick; `entity` is the agent index, `scheme` is the scheme name, `section` is the section name as a string. Further switches of the tick beyond the event budget are not reported.
+- `scheme_switched` includes `entity`, `scheme` and `section` for each committed section change. The old 16-event limit has been removed.
 
 ## `gwe.alife` — squads, terrains and offline jobs
 
@@ -752,9 +752,9 @@ return mod
 | `gwe.dialogs.list()` | — | array of ids | every dialog in the database, sorted |
 | `gwe.dialogs.has(id)` | id | `bool` | whether the dialog is in the database |
 | `gwe.dialogs.available(id[, profile])` | id, NPC profile name or `nil` | `true` or `false, reasons` | dialog-level conditions (`precondition`, `has_info`, `dont_has_info`); with `profile` the dialog must also be listed by the profile (`start_dialog` / `actor_dialog`). `reasons` is an array of labels (see below) |
-| `gwe.dialogs.open(id)` | id | state table or `nil, err` | starts a session; it does not check the dialog conditions — call `available` first |
+| `gwe.dialogs.open(id[, speaker])` | id, optional numeric WorldView entity ID | state table or `nil, err` | Call `available` first. A bound session expires when its speaker disappears or the world is replaced. |
 | `gwe.dialogs.current()` | — | state table or `nil` | the open session or `nil` |
-| `gwe.dialogs.select(index)` | the `index` of `replies[i].index` | step table or `nil, err` | `index` is the 0-based engine reply index |
+| `gwe.dialogs.select(index[, revision])` | zero-based reply index and displayed revision | step table or `nil, err` | Pass the displayed revision for delayed commands. Omitting it selects in the current session. |
 | `gwe.dialogs.close()` | — | `bool` | drops the session; `true` when one was open |
 | `gwe.dialogs.info()` | — | table | session state, database counters, event log |
 | `gwe.dialogs.set_info(id[, on])` | id, `bool` (`true` by default) | `bool` | sets or clears an actor info flag (game state that lives between sessions) |
@@ -762,10 +762,13 @@ return mod
 | `gwe.dialogs.register_predicate(name, fn)` | name (`module.func`), function | `bool` | the callback for `<precondition>module.func` / `{=module.func}`; `false` — an empty name or the limit is reached (128) |
 | `gwe.dialogs.register_action(name, fn)` | name, function | `bool` | the callback for `<action>module.func`; the limit is 128 |
 
+Predicates cannot open, close or advance a dialog. Built-in debits, grants and flags commit together. Lua actions run after success. Saves preserve earned progress, while sessions bound to a live NPC close on load.
+
 The state table (`open`, `current`):
 
 | Field | Meaning |
 |---|---|
+| `revision` | Unique identity of this presentation. Refresh after every step or load. |
 | `ok` | `true` — in `open` only |
 | `id` | dialog id |
 | `phrase` | current phrase id (`"0"` for the start phrase) |
@@ -1177,7 +1180,7 @@ Limitations:
 
 - A handler error does not abort the dispatch: it is isolated, counted in the drain statistics (`DrainStats::failed`) and kept as the VM's last error; the remaining handlers and the following events continue.
 - A subscription belongs to the module whose code (chunk, `on_load`, `on_unload`) runs at subscription time; unloading or reloading the module drops its subscriptions and leaves other modules' alone.
-- The per-tick event budget is shared (in headless `--lua-events`, 200 by default): excess events are dropped and counted as throttled.
+- `--lua-events` excludes `death` and `scheme_switched`. See simulation events above.
 - Positions are not part of the payload (the table has 5 fields only): read the fresh position with `gwe.entity_pos(ev.subject)`. The world snapshot is updated from `entity_moved` and `goal_reached` automatically unless the host disables `sync_world_view_from_events`.
 
 ### Example: adapter events, commands and entities

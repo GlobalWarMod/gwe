@@ -8,15 +8,15 @@
 
 ## Сверка на 28.12.2026
 
-План 61 перешёл из «Не реализовано» в «Частично реализовано» после проверки [111/0B](111-remaining-work-roadmap.md#p0b). Планы 102 и 106 также перешли в «Частично реализовано» после [111/1A](111-remaining-work-roadmap.md#acceptance1). Числа ниже учитывают эти изменения.
+План 61 перешёл из «Не реализовано» в «Частично реализовано» после проверки [111/0B](111-remaining-work-roadmap.md#p0b). Планы 102 и 106 также перешли в «Частично реализовано» после [111/1A](111-remaining-work-roadmap.md#acceptance1). После [111/2B и 2D](111-remaining-work-roadmap.md#acceptance2) в ту же группу перешли 104 и 110. Числа ниже учитывают эти изменения.
 
 Проверены **122 документа** по локальной ветке `master` на `becdfb2`. [О проекте](../README.md) · [Решения](07-decisions.md) · [Все планы](#plans) · [Окружение](#workspace)
 
 | Статус | Документов | Как читать |
 |---|---:|---|
 | Реализовано | **38** | Выполнен заявленный объём волны, исследования или отчёта. У исследований отдельно указано, что ещё предстоит внедрить. |
-| Частично реализовано | **76** | В коде есть часть целевых изменений. В начале документа перечислены оставшиеся работы или проверки приёмки. |
-| Не реализовано | **8** | Целевой механизм отсутствует в рабочем пути. Могут существовать проект, стенд или отдельные вспомогательные функции. |
+| Частично реализовано | **78** | В коде есть часть целевых изменений. В начале документа перечислены оставшиеся работы или проверки приёмки. |
+| Не реализовано | **6** | Целевой механизм отсутствует в рабочем пути. Могут существовать проект, стенд или отдельные вспомогательные функции. |
 
 Оценка опирается на исходники, тесты в репозитории, историю изменений и сохранённые результаты прогонов. Новых сборок и замеров для сверки не было. Работы из несведённых веток не учтены.
 
@@ -25,8 +25,8 @@
 ### Не реализовано
 
 - [31. SDK и редакторы](31-sdk-editors.md), [56. Постановка стоп NPC](56-npc-foot-placement.md).
-- [102. Интерактивная физика и ragdoll](102-interactive-physics-and-ragdoll.md), [103. Мутанты](103-mutants-packs-and-creature-animation.md), [104. Состояние игрока](104-actor-condition-trauma-and-treatment.md), [105. КПК и карта](105-pda-map-contacts-and-progression.md).
-- [106. Повседневное поведение NPC](106-civilian-npc-routines-and-patrols.md), [107. Тактика NPC](107-npc-tactics-cover-and-squad-coordination.md), [108. Календарь и сон](108-world-clock-sleep-and-fast-forward.md), [110. Локализация и доступность](110-localization-fonts-input-and-accessibility.md).
+- [102. Интерактивная физика и ragdoll](102-interactive-physics-and-ragdoll.md), [103. Мутанты](103-mutants-packs-and-creature-animation.md), [105. КПК и карта](105-pda-map-contacts-and-progression.md).
+- [106. Повседневное поведение NPC](106-civilian-npc-routines-and-patrols.md), [107. Тактика NPC](107-npc-tactics-cover-and-squad-coordination.md), [108. Календарь и сон](108-world-clock-sleep-and-fast-forward.md).
 
 <a id="plans"></a>
 
@@ -170,13 +170,13 @@
 | [102-interactive-physics-and-ragdoll.md](102-interactive-physics-and-ragdoll.md) | Частично реализовано | Интерактивная физика и Ragdoll. Двери, ящики, гранаты, перенос, реакции на попадания и стоимость падения тел |
 | [103-mutants-packs-and-creature-animation.md](103-mutants-packs-and-creature-animation.md) | Не реализовано | Мутанты и нечеловеческие NPC. Стаи, атаки и прыжки, навигация, анатомия, совместимость клипов |
 | [gameplay-review-100-103.md](gameplay-review-100-103.md) | Частично реализовано | Общий порядок работ 100–103, протокол проверок, программы стендов и таблицы результатов |
-| [104-actor-condition-trauma-and-treatment.md](104-actor-condition-trauma-and-treatment.md) | Не реализовано | Состояние персонажа, травмы, лечение и выносливость. Согласование Lua, сохранения и экипировки |
+| [104-actor-condition-trauma-and-treatment.md](104-actor-condition-trauma-and-treatment.md) | Частично реализовано | Состояние персонажа, травмы, лечение и выносливость. Согласование Lua, сохранения и экипировки |
 | [105-pda-map-contacts-and-progression.md](105-pda-map-contacts-and-progression.md) | Не реализовано | КПК, карта, контакты и прогресс. Переиспользование поиска, проверка графа и координат |
 | [106-civilian-npc-routines-and-patrols.md](106-civilian-npc-routines-and-patrols.md) | Частично реализовано | Мирное поведение NPC. Совместимость снимков Logic, лагеря, встречи и патрули |
 | [107-npc-tactics-cover-and-squad-coordination.md](107-npc-tactics-cover-and-squad-coordination.md) | Не реализовано | Тактический AI. Укрытия, роли отряда, паника, подавление, фланг и перезарядка |
 | [108-world-clock-sleep-and-fast-forward.md](108-world-clock-sleep-and-fast-forward.md) | Не реализовано | Время мира, сон и ускорение. Согласование календаря с погодой, заданиями, ALife и сетью |
 | [109-graphics-settings-and-adaptive-quality.md](109-graphics-settings-and-adaptive-quality.md) | Частично реализовано | Ручные параметры графики, подбор профиля и адаптация. Ограничения, память и откат |
-| [110-localization-fonts-input-and-accessibility.md](110-localization-fonts-input-and-accessibility.md) | Не реализовано | Локализация, шрифты, фокус, Unicode и доступность. Проверки четырёх языков и стоимости ввода |
+| [110-localization-fonts-input-and-accessibility.md](110-localization-fonts-input-and-accessibility.md) | Частично реализовано | Локализация, шрифты, фокус, Unicode и доступность. Проверки четырёх языков и стоимости ввода |
 | [systems-review-104-110.md](systems-review-104-110.md) | Частично реализовано | Ревью 104–110. Общий порядок работ, приёмка, результаты 13 программ и код для повторения |
 
 <a id="workspace"></a>
