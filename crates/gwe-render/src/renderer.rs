@@ -47,7 +47,7 @@ use crate::shaders::{LIGHT_UNIFORM_BYTES, WATER_UNIFORM_BYTES};
 use crate::sky::{
     pack_sky_uniform_ex, SkySettings, WeatherDay, SKY_UNIFORM_BYTES, SKY_UNIFORM_FLOATS,
 };
-use crate::hud_skinned::{HudLayer, HudSkinnedGpu, HudSkinnedStats, HudUploadContext};
+use crate::hud_skinned::{HudLayer, HudSkinnedGpu, HudSkinnedStats, HudUploadContext, WeaponAttachment};
 use crate::skinned::{
     check_skin_palette, grow_skinned_capacity, skin_batch_bytes, SkinnedInstance, SkinnedMaterial,
     SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_VERTEX_STRIDE,
@@ -6021,6 +6021,30 @@ impl Renderer {
         texture: &WorldTexture,
         local: glam::Mat4,
     ) -> Result<(), RhiError> {
+        self.set_hud_weapon_attachment(WeaponAttachment::Optic, mesh, texture, local)
+    }
+
+    /// Mount a rigid laser independently of the weapon optic.
+    pub fn set_hud_weapon_laser(
+        &mut self,
+        mesh: &SkinnedMesh,
+        texture: &WorldTexture,
+        local: glam::Mat4,
+    ) -> Result<(), RhiError> {
+        self.set_hud_weapon_attachment(WeaponAttachment::Laser, mesh, texture, local)
+    }
+
+    pub fn clear_hud_weapon_laser(&mut self) {
+        self.hud_skinned.clear_weapon_laser();
+    }
+
+    fn set_hud_weapon_attachment(
+        &mut self,
+        kind: WeaponAttachment,
+        mesh: &SkinnedMesh,
+        texture: &WorldTexture,
+        local: glam::Mat4,
+    ) -> Result<(), RhiError> {
         let ctx = HudUploadContext {
             writes: &self.startup_writes,
             device: &*self.device,
@@ -6030,7 +6054,7 @@ impl Renderer {
             sampler: &self.world_sampler,
             env_buffer: &self.env_buffer,
         };
-        self.hud_skinned.set_weapon_optic(mesh, texture, local, &ctx)
+        self.hud_skinned.set_weapon_attachment(kind, mesh, texture, local, &ctx)
     }
 
     /// Bind consecutive index ranges of an optic assembly to their OGF albedos.
@@ -17653,6 +17677,19 @@ pub(crate) mod tests {
         assert_eq!(r.hud_skinned.scene_draw_calls(), 2);
         let both = render_scene_bytes(&mut r, &device, 2);
         assert!(changed_pixels(&single, &both) > 100);
+        let laser = Mat4::from_translation(Vec3::Y);
+        r.set_hud_weapon_laser(&mesh, &tex, laser).unwrap();
+        r.set_hud_skinned_instance(weapon, &pose).unwrap();
+        assert_eq!(r.hud_skinned.geometry_bytes(), 3 * bytes);
+        assert_eq!(r.hud_skinned.scene_draw_calls(), 3);
+        let all = render_scene_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&both, &all) > 100);
+        r.clear_hud_skinned_instance(weapon);
+        assert_eq!(r.hud_skinned.scene_draw_calls(), 0);
+        r.set_hud_skinned_instance(weapon, &pose).unwrap();
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), all);
+        r.clear_hud_weapon_laser();
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), both);
         let red = WorldTexture::rgba8(1, 1, vec![255, 0, 0, 255]);
         let before = r.hud_skinned.resident();
         r.set_optic_albedos(true, &[(3, None), (6, Some(red))]).unwrap();
