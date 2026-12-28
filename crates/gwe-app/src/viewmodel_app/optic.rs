@@ -156,7 +156,8 @@ impl Optic {
         let local =
             mount_local(parent, socket.hud, offset, scale).ok_or("invalid scope transform")?;
         if def.kind == gwe_items::attachment::AddonKind::Lsa {
-            let bone = laser.ok_or("laser attachment requires --laser")?;
+            // Keep the mount visible even when the beam is switched off.
+            let bone = laser.unwrap_or("dot");
             let model = ViewModelModel::load_with_laser_bone(root, visual, Some(bone))?;
             if model.bones.get(bone).is_none() {
                 return Err(format!("{} has no {bone} bone", model.path));
@@ -481,6 +482,12 @@ mod tests {
         else {
             panic!("laser changed ADS")
         };
+        let Attachment::Laser(off) =
+            Optic::attachment(&root, "wpn_m4_ru556", "lsa_1", &weapon, None).unwrap()
+        else {
+            panic!("unlit laser changed ADS")
+        };
+        assert_eq!(module.local, off.local);
         let dot = module.local * module.model.bones.get("dot").unwrap();
         assert!(dot.is_finite());
         module.model.mesh.validate().unwrap();
