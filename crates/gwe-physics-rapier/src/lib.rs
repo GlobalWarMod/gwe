@@ -870,12 +870,8 @@ impl MoveCtx<'_> {
             && (vertical.sliding || !vertical.grounded || {
                 let pose = Pose::from_translation(pos + vertical.shift);
                 let shape = Capsule::new_y(hh.min(0.46), r);
-                // A step can move the ray origin above an overhanging face.
-                // Recheck the first surface from the settled centre.
-                let supported = queries.cast_ray_and_get_normal(
-                    &Ray::new(pos + vertical.shift, -up), hh + r + o + 0.25, true,
-                ).is_some_and(|(_, hit)| hit.normal.dot(up) >= cos_climb);
-                !supported || queries.intersect_shape(pose, &shape).next().is_some()
+                let blocked = queries.intersect_shape(pose, &shape).next().is_some();
+                blocked
             });
         // At a grazing obstruction keep the admissible part of a diagonal
         // request. Each retry has exactly one horizontal axis, so it cannot

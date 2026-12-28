@@ -1047,6 +1047,26 @@ impl Pass<'_> {
                     }
                 }
             }
+            // A wall can prevent separation along the pair normal. Retreat
+            // along the incoming path only if that reduces penetration. Keep
+            // the solved height, movement budget and static collision checks.
+            for (k, other) in [(ii, jj), (jj, ii)] {
+                let current = positions[k];
+                let distance = capsule_distance(current, positions[other]);
+                if distance >= MIN_SEPARATION - RESIDUAL_EPS {
+                    break;
+                }
+                if !self.moved[k] || self.budget[k] <= 0.0 {
+                    continue;
+                }
+                let mut target = agents[k].old;
+                target.y = current.y;
+                if capsule_distance(target, positions[other]) > distance + PENETRATION_EPS {
+                    changed |= self.try_shift(
+                        physics, positions, k, target.x - current.x, target.z - current.z, report,
+                    );
+                }
+            }
         }
         changed
     }
