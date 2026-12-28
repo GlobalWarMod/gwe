@@ -472,20 +472,31 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
                     }
                 }
             }
-            // One bounded interior probe per target, after all outer faces.
-            for (index, probe) in gaps.into_iter().enumerate() {
-                let Some((start, direction, gap)) = probe else { continue };
-                if out.len() >= cap {
-                    return casts;
+            // Give every target its first interior probe before spending spare rays.
+            for reverse in [false, true] {
+                if reverse && settings.casts.uses_up() {
+                    break;
                 }
-                casts += 1;
-                if let Some((hit, wall)) = world.cast_cutaway_ray(start, direction, gap) {
-                    let depth = (hit - start).dot(direction);
-                    if depth > 0.0 && depth <= gap
-                        && allowed(index, hit, wall)
-                        && !covered(out, hit, wall, inset)
-                    {
-                        out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
+                for (index, probe) in gaps.iter_mut().enumerate() {
+                    let Some((start, direction, gap)) = probe.take() else { continue };
+                    if out.len() >= cap {
+                        return casts;
+                    }
+                    casts += 1;
+                    if let Some((hit, wall)) = world.cast_cutaway_ray(start, direction, gap) {
+                        let depth = (hit - start).dot(direction);
+                        // Camera has no upward query. Spend that fourth ray from
+                        // the opposite end, stopping short of the third contact.
+                        let remaining = gap - depth - inset;
+                        if !reverse && !settings.casts.uses_up() && depth > 0.0 && remaining > merge {
+                            *probe = Some((start + direction * gap, -direction, remaining));
+                        }
+                        if depth > 0.0 && depth <= gap
+                            && allowed(index, hit, wall)
+                            && !covered(out, hit, wall, inset)
+                        {
+                            out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
+                        }
                     }
                 }
             }
@@ -1697,12 +1708,21 @@ mod tests {
 
     #[test]
     fn camera_segment_selects_three_slabs_or_walls_without_changing_physics() {
+        check_camera_layers(false);
+    }
+
+    #[test]
+    fn camera_uses_spare_ray_for_fourth_layer() {
+        check_camera_layers(true);
+    }
+
+    fn check_camera_layers(fourth: bool) {
         use gwe_physics::{BodyDesc, ColliderShape};
         use gwe_physics_rapier::RapierPhysicsWorld;
         let origin = Vec3::Y;
         for axis in [Vec3::Y, Vec3::X] {
             let mut world = RapierPhysicsWorld::new();
-            for distance in [2.0, 3.5, 5.0, 9.0] {
+            for distance in [2.0, 3.5, if fourth { 4.25 } else { 10.0 }, 5.0, 9.0] {
                 let center = origin + axis * distance;
                 let half = Vec3::splat(2.0) - axis * 1.99;
                 world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(half.x, half.y, half.z))
@@ -1713,8 +1733,11 @@ mod tests {
             let mut points = Vec::new();
             let settings = settings_enabled(CutawayCasts::Camera);
             assert_eq!(cast_cuts(&world, &[Vec3::ZERO], origin + axis * 8.0,
-                &settings, &mut points, None), 3);
-            assert_eq!(points.len(), 3);
+                &settings, &mut points, None), 4);
+            assert_eq!(points.len(), if fourth { 4 } else { 3 });
+            if fourth {
+                assert!(points[3].center.distance(origin + axis * 4.26) < 0.001);
+            }
             assert_eq!(points[0].center, before.0);
             assert!(points.iter().all(|p| p.wall == (axis == Vec3::X)));
             assert!(points[2].center.distance(origin + axis * 3.49) < 0.001);
