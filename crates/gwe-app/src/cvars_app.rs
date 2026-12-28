@@ -456,6 +456,7 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
     cfg.vsync = b("r_vsync");
     cfg.local_bounce = b("r_local_bounce");
     cfg.contact_ao = b("r_contact_ao");
+    cfg.gtao = b("r_gtao");
     cfg.contact_shadows = b("r_contact_shadows");
     cfg.deferred = b("r_deferred");
     cfg.shadows = b("r_shadows");
@@ -683,6 +684,8 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
             "--no-hdr" => set("r_hdr", "0".into()),
             "--local-bounce" => set("r_local_bounce", "1".into()),
             "--no-local-bounce" => set("r_local_bounce", "0".into()),
+            "--gtao" => set("r_gtao", "1".into()),
+            "--no-gtao" => set("r_gtao", "0".into()),
             "--contact-ao" => set("r_contact_ao", "1".into()),
             "--no-contact-ao" => set("r_contact_ao", "0".into()),
             "--contact-shadows" => set("r_contact_shadows", "1".into()),
@@ -1163,6 +1166,8 @@ mod tests {
             ("--no-hdr", "r_hdr", "0"),
             ("--local-bounce", "r_local_bounce", "1"),
             ("--no-local-bounce", "r_local_bounce", "0"),
+            ("--gtao", "r_gtao", "1"),
+            ("--no-gtao", "r_gtao", "0"),
             ("--contact-ao", "r_contact_ao", "1"),
             ("--no-contact-ao", "r_contact_ao", "0"),
             ("--contact-shadows", "r_contact_shadows", "1"),

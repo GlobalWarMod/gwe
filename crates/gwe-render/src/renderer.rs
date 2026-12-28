@@ -1010,6 +1010,12 @@ struct GbPipelines {
     skin: Pipeline,
     /// Batched skinned instances (one draw call) -> G0/G1/G2.
     skin_batch: Pipeline,
+    light_layout: BindGroupLayout,
+    ordinary: LightingPipelines,
+    gtao: Option<LightingPipelines>,
+}
+
+struct LightingPipelines {
     /// Full-screen lighting pass (G-buffer + depth + CSM -> HDR colour).
     lighting: Pipeline,
     /// Optional for older loose shaders that only export fs_main.
@@ -1162,6 +1168,7 @@ impl Default for RendererConfig {
 pub struct Renderer {
     contact_shadows: bool,
     contact_ao: bool,
+    gtao: bool,
     local_bounce: bool,
     device: Arc<dyn Device>,
     views: Vec<RenderView>,
@@ -1736,6 +1743,23 @@ impl Renderer {
     /// Enable short-range occlusion only for primary deferred lighting.
     pub fn set_contact_ao(&mut self, enabled: bool) {
         self.contact_ao = enabled;
+    }
+
+    /// Prefer horizon AO over contact AO. Keep both settings independent so
+    /// switching this off restores the previous quality without a rebuild.
+    pub fn set_gtao(&mut self, enabled: bool) {
+        self.gtao = enabled;
+        if let Some(pipes) = &self.gbuffer_pipelines {
+            if enabled && pipes.gtao.is_none() {
+                match self.build_lighting(&pipes.light_layout, true) {
+                    Ok(variants) => self.gbuffer_pipelines.as_mut().unwrap().gtao = Some(variants),
+                    Err(e) => {
+                        self.gtao = false;
+                        log::warn!("GTAO setup failed, keeping ordinary lighting: {e}");
+                    }
+                }
+            }
+        }
     }
 
     /// Gather a short-range diffuse bounce from visible world surfaces onto
@@ -4253,6 +4277,7 @@ impl Renderer {
             sky_gpu,
             sky: SkySettings::default(),
             contact_ao: false,
+            gtao: false,
             contact_shadows: false,
             local_bounce: false,
             deferred: false,
@@ -7792,6 +7817,74 @@ impl Renderer {
         self.laser_dot_gpu.staging_bytes = bytes;
         self.laser_dot_gpu.quads = quads;
     }
+
+    // Keep horizon searches out of the default shader module. Compile the
+    // extra pair only on first use, including the combined bounce variant.
+    fn build_lighting(
+        &self,
+        light_layout: &BindGroupLayout,
+        gtao: bool,
+    ) -> Result<LightingPipelines, RhiError> {
+        let device = &self.device;
+        let mut vars = VARS_SHADOW_1.to_vec();
+        if gtao {
+            vars.push(("gtao", "1"));
+        }
+        let lighting_shader = device.create_shader(&ShaderDesc {
+            label: "lighting.wgsl".to_string(),
+            source: shader_source(device.as_ref(), "lighting.wgsl", self.hdr, &vars)?,
+        })?;
+        let scene_color_format = if self.hdr {
+            Format::Rgba16Float
+        } else {
+            OFFSCREEN_COLOR_FORMAT
+        };
+        let build_light = |shader: &Shader, label: &str, fragment: &str| device.create_pipeline(&PipelineDesc {
+            label: label.to_string(),
+            layout: vec![light_layout.clone(), self.shadow_sample_layout.clone()],
+            vertex: VertexState {
+                shader: shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: Vec::new(),
+            },
+            fragment: Some(FragmentState {
+                shader: shader.clone(),
+                entry_point: fragment.to_string(),
+                targets: vec![ColorTargetState {
+                    format: scene_color_format,
+                    blend: BlendMode::Replace,
+                }],
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: None,
+        });
+        let lighting = build_light(&lighting_shader, "lighting-pipeline", "fs_main")?;
+        // Drivers can retain register pressure from a second entry point
+        // in the same module. Compile the gather only in the opt-in variant.
+        vars.push(("local_bounce", "1"));
+        let source = shader_source(device.as_ref(), "lighting.wgsl", self.hdr, &vars)?;
+        let has_bounce = match &source {
+            rhi::ShaderSource::Wgsl(src) => src.contains("fn fs_bounce("),
+            rhi::ShaderSource::SpirV { entry_points, .. } => entry_points.iter().any(|ep| {
+                ep.stage == rhi::ShaderStage::Fragment && ep.name == "fs_bounce"
+            }),
+        };
+        let lighting_bounce = if has_bounce {
+            let shader = device.create_shader(&ShaderDesc {
+                label: "lighting-bounce.wgsl".to_string(),
+                source,
+            })?;
+            Some(build_light(&shader, "lighting-bounce", "fs_bounce")?)
+        } else {
+            None
+        };
+        Ok(LightingPipelines { lighting, lighting_bounce })
+    }
+
     /// Enables or disables the deferred-lite pipeline (`--deferred`).
     ///
     /// `false` (the default) keeps the forward Scene pass untouched. `true`
@@ -7837,10 +7930,6 @@ impl Renderer {
             label: "skinned_batch_gbuffer.wgsl".to_string(),
             source: shader_source(device.as_ref(), "skinned_batch_gbuffer.wgsl", false, VARS_NONE)?,
         })?;
-        let lighting_shader = device.create_shader(&ShaderDesc {
-            label: "lighting.wgsl".to_string(),
-            source: shader_source(device.as_ref(), "lighting.wgsl", self.hdr, VARS_SHADOW_1)?,
-        })?;
         // --- lighting group 0 layout ----------------------------------------
         let light_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "gbuffer-lighting-layout".to_string(),
@@ -7878,11 +7967,6 @@ impl Renderer {
             ],
         })?;
         // --- GBuffer MRT targets + lighting pass pipeline --------------------
-        let scene_color_format = if self.hdr {
-            Format::Rgba16Float
-        } else {
-            OFFSCREEN_COLOR_FORMAT
-        };
         let gb_targets = || {
             vec![
                 ColorTargetState {
@@ -8076,50 +8160,7 @@ impl Renderer {
                 depth_compare: CompareFunction::Less,
             }),
         })?;
-        let build_light = |shader: &Shader, label: &str, fragment: &str| device.create_pipeline(&PipelineDesc {
-            label: label.to_string(),
-            layout: vec![light_layout.clone(), self.shadow_sample_layout.clone()],
-            vertex: VertexState {
-                shader: shader.clone(),
-                entry_point: "vs_main".to_string(),
-                buffers: Vec::new(),
-            },
-            fragment: Some(FragmentState {
-                shader: shader.clone(),
-                entry_point: fragment.to_string(),
-                targets: vec![ColorTargetState {
-                    format: scene_color_format,
-                    blend: BlendMode::Replace,
-                }],
-            }),
-            primitive: PrimitiveDesc {
-                topology: rhi::PrimitiveTopology::TriangleList,
-                cull: CullMode::None,
-                front_face: rhi::FrontFace::Ccw,
-            },
-            depth: None,
-        });
-        let lighting = build_light(&lighting_shader, "lighting-pipeline", "fs_main")?;
-        // Drivers can retain register pressure from a second entry point
-        // in the same module. Compile the gather only in the opt-in variant.
-        let mut vars = VARS_SHADOW_1.to_vec();
-        vars.push(("local_bounce", "1"));
-        let source = shader_source(device.as_ref(), "lighting.wgsl", self.hdr, &vars)?;
-        let has_bounce = match &source {
-            rhi::ShaderSource::Wgsl(src) => src.contains("fn fs_bounce("),
-            rhi::ShaderSource::SpirV { entry_points, .. } => entry_points.iter().any(|ep| {
-                ep.stage == rhi::ShaderStage::Fragment && ep.name == "fs_bounce"
-            }),
-        };
-        let lighting_bounce = if has_bounce {
-            let shader = device.create_shader(&ShaderDesc {
-                label: "lighting-bounce.wgsl".to_string(),
-                source,
-            })?;
-            Some(build_light(&shader, "lighting-bounce", "fs_bounce")?)
-        } else {
-            None
-        };
+        let ordinary = self.build_lighting(&light_layout, false)?;
         // --- per-view G-buffer targets + lighting group 0 --------------------
         // Plan 94 D2: the G-buffer targets are validated against the real
         // device limits (size, checked products, copy budget) before any of
@@ -8240,9 +8281,11 @@ impl Renderer {
             scene: scene_pipeline,
             skin: skin_pipeline,
             skin_batch: skin_batch_pipeline,
-            lighting,
-            lighting_bounce,
+            ordinary,
+            light_layout,
+            gtao: None,
         });
+        self.set_gtao(self.gtao);
         self.gbuffer = gbuffer;
         // `high` water: the generation (deferred flag / G-buffer depth source)
         // changed; the frame-boundary step rebuilds the complete set.
@@ -9394,7 +9437,7 @@ impl Renderer {
                 }
                 data[160..164].copy_from_slice(&(w as f32).to_le_bytes());
                 data[164..168].copy_from_slice(&(h as f32).to_le_bytes());
-                if view_index == PRIMARY_VIEW_INDEX && self.contact_ao {
+                if view_index == PRIMARY_VIEW_INDEX && (self.contact_ao || self.gtao) {
                     data[168..172].copy_from_slice(&1.0_f32.to_le_bytes());
                 }
                 if view_index == PRIMARY_VIEW_INDEX && self.contact_shadows {
@@ -10681,6 +10724,11 @@ impl Renderer {
         let Some(gb) = self.gbuffer.get(view_index) else {
             return;
         };
+        let pipes = if view_index == PRIMARY_VIEW_INDEX && self.gtao {
+            pipes.gtao.as_ref().unwrap_or(&pipes.ordinary)
+        } else {
+            &pipes.ordinary
+        };
         let pipeline = if self.local_bounce_active(view_index) {
             pipes.lighting_bounce.as_ref().unwrap_or(&pipes.lighting)
         } else {
@@ -11351,6 +11399,110 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn gtao_shades_only_the_inside_corner_and_restores_the_selected_ao() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        r.views_mut()[0].camera.position = Vec3::new(0.0, 1.0, 2.0);
+        r.set_environment(Environment { sun_intensity: 0.0, ..Environment::default() });
+
+        // A 90 degree recess, with open sky above and below the panels.
+        let (mut mesh, mut textures, mut batches) = test_world();
+        for (i, v) in mesh.vertices.chunks_exact_mut(10).enumerate() {
+            let side = if i < 4 { -1.0 } else { 1.0 };
+            v[0] = (v[0] - side) * 0.6;
+            v[1] = 0.5 + v[1] * 0.5;
+            v[2] = v[0].abs();
+            v[5] = -side;
+        }
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let forward = render_bytes(&mut r, &device, 2);
+        r.set_gtao(true);
+        assert!(render_bytes(&mut r, &device, 2) == forward);
+        r.set_gtao(false);
+        r.set_deferred(true).unwrap();
+        let bytes = r.gbuffer_bytes();
+        let baseline = render_bytes(&mut r, &device, 2);
+        assert!(r.gbuffer_pipelines.as_ref().unwrap().gtao.is_none());
+        r.set_gtao(true);
+        let shaded = render_bytes(&mut r, &device, 2);
+        assert_eq!(r.gbuffer_bytes(), bytes);
+        let mut changed = [0; 2];
+        for (i, (a, b)) in baseline.chunks_exact(4).zip(shaded.chunks_exact(4)).enumerate() {
+            if a != b {
+                let (x, y) = (i % 128, i / 128);
+                assert!((48..80).contains(&x) && (12..60).contains(&y), "halo at {x},{y}");
+                assert!(b.iter().zip(a).all(|(after, before)| after <= before));
+                changed[(x >= 64) as usize] += 1;
+            }
+        }
+        assert!(changed.iter().all(|&count| count > 0), "unshaded corner: {changed:?}");
+        r.set_contact_ao(true);
+        assert!(render_bytes(&mut r, &device, 2) == shaded);
+        r.set_gtao(false);
+        let spiral = render_bytes(&mut r, &device, 2);
+        assert!(spiral != shaded && spiral != baseline);
+        r.set_contact_ao(false);
+        assert!(render_bytes(&mut r, &device, 2) == baseline);
+
+        // G2 still contains a lightmap and the sun is on. With no ambient
+        // energy, neither contribution may be attenuated by horizon AO.
+        textures.push(solid_texture([96, 96, 96, 255]));
+        for batch in &mut batches {
+            batch.lightmap = 2;
+            batch.hemi = 2;
+        }
+        r.set_environment(Environment { ambient: [0.0; 3], ..Environment::default() });
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let baked = render_bytes(&mut r, &device, 2);
+        r.set_gtao(true);
+        assert!(render_bytes(&mut r, &device, 2) == baked);
+    }
+
+    #[test]
+    fn gtao_skips_depth_discontinuities_and_secondary_views() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let mut camera = r.views()[0].camera;
+        camera.position = Vec3::new(0.0, 1.0, 2.0);
+        for view in r.views_mut() {
+            view.camera = camera;
+        }
+        let (mut mesh, textures, batches) = test_world();
+        for (i, v) in mesh.vertices.chunks_exact_mut(10).enumerate() {
+            v[0] += if i < 4 { 1.0 } else { -1.0 };
+        }
+        r.set_gtao(true);
+        r.set_deferred(true).unwrap();
+        assert!(r.gbuffer_pipelines.as_ref().unwrap().gtao.is_some());
+        let capture = |r: &mut Renderer, enabled| {
+            r.set_gtao(enabled);
+            let primary = render_bytes(r, &device, 2);
+            let read = |vi: usize| device.read_texture(r.view_targets[vi].texture.texture()).unwrap().data;
+            (primary, read(1), read(2))
+        };
+        for step in [0.1, 0.8] {
+            for v in mesh.vertices.chunks_exact_mut(10).skip(4) {
+                v[2] = step;
+            }
+            r.set_world_batches(&mesh, &textures, &batches).unwrap();
+            let off = capture(&mut r, false);
+            let on = capture(&mut r, true);
+            assert_eq!(off.0 != on.0, step < 0.42, "step {step}");
+            assert!(off.1 == on.1 && off.2 == on.2, "secondary views changed");
+        }
+    }
+
+    #[test]
     fn local_bounce_is_bounded_reversible_and_blocked_by_geometry() {
         let _gpu = gpu_test_lock();
         let Some(device) = test_device() else {
@@ -11494,6 +11646,9 @@ pub(crate) mod tests {
             r.set_contact_shadows(true);
             let contacts = render_bytes(&mut r, &device, 4);
             assert!(contacts == baseline, "false contact, cutout={cutout}");
+            r.set_gtao(true);
+            assert!(render_bytes(&mut r, &device, 4) == baseline, "false GTAO, cutout={cutout}");
+            r.set_gtao(false);
         }
     }
 

@@ -589,6 +589,27 @@ mod tests {
     }
 
     #[test]
+    fn gtao_replaces_the_spiral_only_in_opt_in_variants() {
+        for hdr in [false, true] {
+            for bounce in [false, true] {
+                let mut vars = VARS_SHADOW_1.to_vec();
+                if bounce {
+                    vars.push(("local_bounce", "1"));
+                }
+                let normal = load_shader("lighting.wgsl", hdr, &vars);
+                assert!(normal.contains("fn contact_ao("));
+                assert!(!normal.contains("fn gtao("));
+                vars.push(("gtao", "1"));
+                let horizon = load_shader("lighting.wgsl", hdr, &vars);
+                assert!(horizon.contains("fn gtao("));
+                assert!(!horizon.contains("fn contact_ao("));
+                assert_eq!(horizon.contains("fn local_bounce("), bounce);
+                naga_validate("lighting_gtao", &horizon);
+            }
+        }
+    }
+
+    #[test]
     fn deferred_shaders_are_valid_wgsl() {
         let cases: [(&str, String); 8] = [
             ("world_gbuffer", world_gbuffer_wgsl()),

@@ -67,6 +67,78 @@ fn opaque_contact(q: vec2<i32>) -> bool {
     return dot(normal, normal) < 2.0;
 }
 
+#if gtao
+// Search one side of a slice through the camera ray. Theta is measured
+// from the view direction towards the slice tangent. Missing samples keep
+// the open horizon at the receiver's tangent plane.
+fn gtao_arc(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>,
+            view: vec3<f32>, tangent: vec3<f32>, reach: vec2<f32>) -> f32 {
+    let nv = dot(n, view);
+    let nt = dot(n, tangent);
+    let open_cos = clamp(-nt * inverseSqrt(nv * nv + nt * nt), -1.0, 1.0);
+    var horizon = open_cos;
+    for (var i = 1; i <= 4; i++) {
+        // Concentrate samples near the receiver (1, 3, 6, 10 / 12).
+        let q = coord + vec2<i32>(round(reach * (f32(i * (i + 1)) / 24.0)));
+        if (any(q < vec2<i32>(0)) || any(q >= vec2<i32>(size))) {
+            break;
+        }
+        let d = textureLoad(depth_tex, q, 0);
+        if (d >= 1.0) {
+            continue;
+        }
+        let ndc = ((vec2<f32>(q) + 0.5) / size - 0.5) * vec2<f32>(2.0, -2.0);
+        let wp = light.inv_view_proj * vec4<f32>(ndc, d, 1.0);
+        if (wp.w <= 1e-6) {
+            continue;
+        }
+        let delta = wp.xyz / wp.w - pos;
+        let dist = length(delta);
+        if (dist >= 0.42 || dot(n, delta) <= 0.008 || !opaque_contact(q)) {
+            continue;
+        }
+        // Offset the receiver to suppress self-occlusion. Fade each candidate
+        // towards the open horizon before taking the maximum, so a distant
+        // silhouette cannot erase a closer contact.
+        let ray = delta - n * 0.008;
+        let c = clamp(dot(view, ray) * inverseSqrt(max(dot(ray, ray), 1e-10)), -1.0, 1.0);
+        horizon = max(horizon, mix(c, open_cos, smoothstep(0.10, 0.42, dist)));
+    }
+    if (horizon <= open_cos) {
+        return 0.0;
+    }
+    // Integral of (nv*cos(theta) + nt*sin(theta))*sin(theta) over
+    // the blocked arc [acos(horizon), acos(open_cos)].
+    let arc = acos(open_cos) - acos(horizon);
+    let area = nv * horizon * horizon + nt * (arc + horizon * sqrt(max(1.0 - horizon * horizon, 0.0)));
+    return max(0.5 * area, 0.0);
+}
+
+fn gtao(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>, depth: f32) -> f32 {
+    let view = safe_normalize(light.cam_pos.xyz - pos);
+    if (dot(n, view) <= 0.01) {
+        return 0.0;
+    }
+    // Space three slices evenly about the actual view ray, including at the
+    // screen edges. Project the 42 cm search radius into the current view.
+    let y = safe_normalize(cross(view, light.inv_view_proj[0].xyz));
+    let x = cross(y, view);
+    let v = (light.view * vec4<f32>(view, 0.0)).xyz;
+    let pixel = 2.0 * depth * length(light.inv_view_proj[0].xyz) / size.x;
+    var axis = vec2<f32>(1.0, 0.0);
+    var sum = 0.0;
+    for (var i = 0; i < 3; i++) {
+        let tangent = x * axis.x + y * axis.y;
+        let t = (light.view * vec4<f32>(tangent, 0.0)).xyz;
+        let offset = (t.xy - v.xy * (t.z / max(v.z, 1e-4))) * vec2<f32>(1.0, -1.0);
+        let reach = offset * min(64.0 / max(length(offset), 1e-4), 0.42 / max(pixel, 1e-4));
+        sum += gtao_arc(coord, size, pos, n, view, tangent, reach);
+        sum += gtao_arc(coord, size, pos, n, view, -tangent, -reach);
+        axis = axis * 0.5 + vec2<f32>(-axis.y, axis.x) * 0.8660254;
+    }
+    return min(sum * (0.75 / 3.0), 0.25) * (1.0 - smoothstep(10.0, 18.0, depth));
+}
+#else
 // Full-resolution, fixed spiral. Missing taps count as open space so
 // occlusion fades at silhouettes and borders without a history buffer.
 fn contact_ao(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>, depth: f32) -> f32 {
@@ -100,6 +172,7 @@ fn contact_ao(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>, d
     return min(sum * (0.75 / 8.0), 0.25) * (1.0 - smoothstep(10.0, 18.0, depth));
 }
 
+#endif
 #if local_bounce
 // Projected depth is linear along a screen-space segment. Test three
 // interior points for a foreground blocker. Approximate a one-pixel
@@ -260,7 +333,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     color = g0.rgb * g2.rgb + (color - g0.rgb * g2.rgb) * cloud_vis;
     if (ao && dot(geometric, geometric) > 0.5) {
         // Leave the baked irradiance, sun and specular contributions intact.
+#if gtao
+        color -= g0.rgb * min(g2.rgb, env.ambient.rgb) * gtao(coord, size, world_pos, geometric, depth);
+#else
         color -= g0.rgb * min(g2.rgb, env.ambient.rgb) * contact_ao(coord, size, world_pos, geometric, depth);
+#endif
     }
 #if local_bounce
     if (bounce && dot(geometric, geometric) > 0.5) {

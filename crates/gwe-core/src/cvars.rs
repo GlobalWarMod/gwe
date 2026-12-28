@@ -660,6 +660,7 @@ pub fn register_engine_cvars(cvars: &mut CVars) {
     let defs: &[(&str, &str, CVarKind, &str, F)] = &[
         // ---- render ---------------------------------------------------
         ("r_deferred", "0", Bool, "Deferred-lite pipeline (GBuffer lighting)", arch),
+        ("r_gtao", "0", Bool, "Horizon AO instead of r_contact_ao (primary deferred view)", arch),
         ("r_contact_ao", "0", Bool, "Short-range ambient occlusion (primary deferred view)", arch),
         ("r_contact_shadows", "0", Bool, "Short-range sun shadows (primary deferred view)", arch),
         ("r_local_bounce", "0", Bool, "Local diffuse bounce on skinned models (primary deferred view)", arch),
