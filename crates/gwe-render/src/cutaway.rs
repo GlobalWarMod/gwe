@@ -824,6 +824,13 @@ mod tests {
         let Some(device) = test_device() else { return; };
         for deferred in [false, true] {
             let mut r = test_renderer(&device, deferred);
+            // Visibility, independent of the sun facing away from the flipped
+            // middle panel. All three red walls have the same radiance.
+            r.set_environment(crate::Environment {
+                ambient: [0.8; 3],
+                sun_intensity: 0.0,
+                ..Default::default()
+            });
             r.set_cutaway_settings(settings_hide(1.5));
             for slope in [-0.75, 0.75] {
                 let (mut mesh, textures, mut batches, cut) = cutaway_test_world();
@@ -848,7 +855,7 @@ mod tests {
                     mesh.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
                 }
                 r.set_world_batches(&mesh, &textures, &batches).unwrap();
-                for count in [1, 2, 3] {
+                for count in 0..=3 {
                     r.set_cutaway_points(&points[..count]);
                     let center = pixel(&render_bytes(&mut r, &device, 2), CX, CY);
                     assert!(if count == 3 { is_green(center) } else { is_red(center) },
