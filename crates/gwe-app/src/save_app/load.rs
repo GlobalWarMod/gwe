@@ -84,7 +84,9 @@ impl SlotRead {
                     return Err(format!("load slot '{slot}': source changed during validation"));
                 }
             }
-            let source = self.key.is_none().then_some(SlotSource::Legacy);
+            // Re-read the selected namespace even if the default resolution
+            // changes between the check above and opening the file.
+            let source = self.confirmed_source.or_else(|| self.key.is_none().then_some(SlotSource::Legacy));
             let raw = manager.load_bytes_limited(slot, source, limit, &|| cancel.cancelled())
                 .map_err(|e| format!("load slot '{slot}': {e}"))?;
             let raw = if let Some(recovery) = &self.recovery {
@@ -471,6 +473,7 @@ pub fn load_slot(
 /// directory even when the own revision journal of this process reports the
 /// own version as deleted; [`SlotSource::Own`] behaves as the default load
 /// (the own namespace / revision journal).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn load_slot_source(
     store: &mut SaveStore,
     slot: &str,
@@ -635,7 +638,8 @@ fn prepare_slot(
 // even when a native read has not returned yet.
 struct LoadRequest {
     transition: Option<WorldSwitch>,
-    revision: u64,
+    // Explicit shared imports are independent of the own writer's journal.
+    revision: Option<u64>,
     #[cfg(feature = "alloc-report")]
     _sample: Option<crate::alloc_report::LoadSample>,
 }
@@ -646,10 +650,11 @@ struct ReadResult {
 }
 
 impl LoadRequest {
-    fn begin(store: &SaveStore, slot: &str) -> Result<Self, String> {
+    fn begin(store: &SaveStore, slot: &str, source: Option<SlotSource>) -> Result<Self, String> {
         Ok(Self {
             transition: begin_load(store)?,
-            revision: store.slot_revision(&gwe_save::ResolvedSlot::key_of(slot)).accepted,
+            revision: (source != Some(SlotSource::Legacy))
+                .then(|| store.slot_revision(&gwe_save::ResolvedSlot::key_of(slot)).accepted),
             #[cfg(feature = "alloc-report")]
             _sample: crate::alloc_report::LoadSample::start(),
         })
@@ -664,7 +669,9 @@ impl LoadRequest {
     ) -> Result<LoadSummary, String> {
         if store.world != self.transition.as_ref().map(WorldSwitch::world)
             || store.level() != output.reader.level()
-            || store.slot_revision(&gwe_save::ResolvedSlot::key_of(slot)).accepted != self.revision
+            || self.revision.is_some_and(|revision| {
+                store.slot_revision(&gwe_save::ResolvedSlot::key_of(slot)).accepted != revision
+            })
         {
             return Err(format!("load slot '{slot}': world or revision changed while reading"));
         }
@@ -676,8 +683,14 @@ impl LoadRequest {
     }
 }
 
-fn read_job(mut reader: SaveStore, slot: &str, limit: usize, cancel: &Cancel) -> ReadResult {
-    let result = prepare_slot(&mut reader, slot, None, limit, cancel, true);
+fn read_job(
+    mut reader: SaveStore,
+    slot: &str,
+    source: Option<SlotSource>,
+    limit: usize,
+    cancel: &Cancel,
+) -> ReadResult {
+    let result = prepare_slot(&mut reader, slot, source, limit, cancel, true);
     ReadResult { reader, result }
 }
 
@@ -688,17 +701,18 @@ pub(crate) fn load_startup(
     slot: &str,
     targets: &mut LoadTargets<'_>,
 ) -> Result<Option<Result<LoadSummary, String>>, String> {
-    let (request, limit) = match LoadRequest::begin(store, slot).and_then(|r| Ok((r, read_limit(store)?))) {
+    let (request, limit) = match LoadRequest::begin(store, slot, None).and_then(|r| Ok((r, read_limit(store)?))) {
         Ok(pair) => pair,
         Err(e) => return Ok(Some(Err(e))),
     };
     let reader = store.read_context();
     let name = slot.to_owned();
-    let output = startup.run("slot", move |cancel| read_job(reader, &name, limit, &cancel))?;
+    let output = startup.run("slot", move |cancel| read_job(reader, &name, None, limit, &cancel))?;
     Ok(output.map(|output| request.finish(store, slot, targets, output)))
 }
 
 pub(crate) struct QuickRead {
+    slot: String,
     request: Option<LoadRequest>,
     cancel: Cancel,
     rx: mpsc::Receiver<ReadResult>,
@@ -707,10 +721,35 @@ pub(crate) struct QuickRead {
 
 impl QuickRead {
     pub fn start(store: &mut SaveStore) -> Result<Self, String> {
+        let read = Self::start_slot(store, super::QUICK_SLOT, None)?;
+        log::info!("quick load (F9): reading slot");
+        Ok(read)
+    }
+
+    /// Pin the source of the selected row even if a namesake appears on disk.
+    pub(crate) fn start_menu(
+        store: &mut SaveStore,
+        slot: &str,
+        source: SlotSource,
+    ) -> Result<Self, String> {
+        let read = Self::start_slot(store, slot, Some(source))?;
+        log::info!("save-menu: reading slot '{slot}' ({})", source.label());
+        Ok(read)
+    }
+
+    pub(crate) fn slot(&self) -> &str {
+        &self.slot
+    }
+
+    fn start_slot(
+        store: &mut SaveStore,
+        slot: &str,
+        source: Option<SlotSource>,
+    ) -> Result<Self, String> {
         if store.reader.upgrade().is_some() {
             return Err("previous slot read is still stopping".into());
         }
-        let request = LoadRequest::begin(store, super::QUICK_SLOT)?;
+        let request = LoadRequest::begin(store, slot, source)?;
         let limit = read_limit(store)?;
         let reader = store.read_context();
         let lease = Arc::new(());
@@ -718,15 +757,15 @@ impl QuickRead {
         let cancel = Cancel::default();
         let worker_cancel = cancel.clone();
         let (tx, rx) = mpsc::sync_channel(1);
-        std::thread::Builder::new().name("gwe-load-quick".into()).spawn(move || {
-            let output = read_job(reader, super::QUICK_SLOT, limit, &worker_cancel);
+        let name = slot.to_owned();
+        std::thread::Builder::new().name("gwe-load-slot".into()).spawn(move || {
+            let output = read_job(reader, &name, source, limit, &worker_cancel);
             drop(lease);
             if !worker_cancel.cancelled() {
                 let _ = tx.send(output);
             }
-        }).map_err(|e| format!("start quick load: {e}"))?;
-        log::info!("quick load (F9): reading slot");
-        Ok(Self { request: Some(request), cancel, rx, ready: None })
+        }).map_err(|e| format!("start slot load: {e}"))?;
+        Ok(Self { slot: slot.to_owned(), request: Some(request), cancel, rx, ready: None })
     }
 
     /// Bound redraw polling while no frame is presented. A result received
@@ -747,7 +786,7 @@ impl QuickRead {
             Err(mpsc::TryRecvError::Disconnected) => return Poll::Ready(Err("slot reader stopped".into())),
         };
         let request = self.request.take().expect("completed read consumed once");
-        Poll::Ready(request.finish(store, super::QUICK_SLOT, targets, output))
+        Poll::Ready(request.finish(store, &self.slot, targets, output))
     }
 }
 
