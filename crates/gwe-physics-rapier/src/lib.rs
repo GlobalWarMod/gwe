@@ -1408,6 +1408,8 @@ struct CrowdStep {
     // Direct edits can affect idle characters or characters outside the batch.
     edits: Vec<CharacterId>,
     modified: Vec<ColliderHandle>,
+    #[cfg(feature = "parallel")]
+    update_counts: Vec<usize>,
     events: Vec<rapier3d::geometry::BroadPhasePairEvent>,
     // IDs with a pending next pose. The last correction wins.
     targets: Vec<CharacterId>,
@@ -1418,6 +1420,62 @@ struct CrowdStep {
     blocked: bool,
     // The full pipeline must resume activation bookkeeping on transition.
     was_query_only: bool,
+}
+
+#[cfg(feature = "parallel")]
+impl CrowdStep {
+    // Translation-only updates: Rapier leaves contained AABBs untouched.
+    // Avoid sending these through its serial bookkeeping on large batches.
+    fn filter_updates(
+        &mut self,
+        tree: &rapier3d::parry::partitioning::Bvh,
+        colliders: &ColliderSet,
+        params: &IntegrationParameters,
+    ) {
+        use rayon::prelude::*;
+        // Rapier 0.36 switches to sparse reinsertion below 1/16 of the
+        // leaves. Keep the original policy and hence the ray tie order.
+        // On this path the tree contains every collider, with no removals.
+        let prefix = colliders.len().div_ceil(16);
+        let modified = &mut self.modified;
+        if modified.len() < prefix + 4096 || rayon::current_num_threads() == 1 {
+            return;
+        }
+
+        let _filter = gwe_profiler::zone!("phys/rapier/query_filter");
+        // Rigid character capsules have no soft CCD or soft motion margin.
+        let prediction = params.prediction_distance() * 0.5;
+        const BLOCK: usize = 512;
+        let counts = &mut self.update_counts;
+        counts.resize((modified.len() - prefix).div_ceil(BLOCK), 0);
+        modified[prefix..]
+            .par_chunks_mut(BLOCK)
+            .zip(counts.par_iter_mut())
+            .for_each(|(batch, count)| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_filter");
+                let mut len = 0;
+                for i in 0..batch.len() {
+                    let handle = batch[i];
+                    let aabb = colliders[handle].compute_collision_aabb(prediction);
+                    if !tree
+                        .leaf_node(handle.into_raw_parts().0)
+                        .is_some_and(|node| node.contains_aabb(&aabb))
+                    {
+                        batch[len] = handle;
+                        len += 1;
+                    }
+                }
+                *count = len;
+            });
+        // Stable in-place merge. Destinations never overtake the next block.
+        let mut end = prefix;
+        for (i, &len) in counts.iter().enumerate() {
+            let start = prefix + i * BLOCK;
+            modified.copy_within(start..start + len, end);
+            end += len;
+        }
+        modified.truncate(end);
+    }
 }
 
 impl RapierPhysicsWorld {
@@ -1517,13 +1575,27 @@ impl RapierPhysicsWorld {
         // tracks writes to both sets until the next full step. Only pass THIS
         // tick's changes to the BVH, once each, including teleports.
         let _z = gwe_profiler::zone!("phys/rapier/query_collision");
-        gwe_profiler::plot("phys/rapier/query_colliders", crowd.modified.len() as f64);
+        gwe_profiler::plot("phys/rapier/query_moved", crowd.modified.len() as f64);
         let params = IntegrationParameters {
             normalized_prediction_distance: self.integration_parameters.prediction_distance(),
             dt: 0.0,
             ..Default::default()
         };
         crowd.events.clear();
+        #[cfg(feature = "parallel")]
+        {
+            let tree = self
+                .broad_phase
+                .as_query_pipeline(
+                    self.narrow_phase.query_dispatcher(),
+                    &self.bodies,
+                    &self.colliders,
+                    QueryFilter::default(),
+                )
+                .bvh;
+            crowd.filter_updates(tree, &self.colliders, &params);
+        }
+        gwe_profiler::plot("phys/rapier/query_colliders", crowd.modified.len() as f64);
         self.broad_phase.update(
             &params,
             &self.colliders,
