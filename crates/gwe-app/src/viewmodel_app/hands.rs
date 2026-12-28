@@ -331,6 +331,7 @@ pub(super) struct HandsGrip {
     model: ViewModelModel,
     item_to_hands: Mat4,
     idle_to_hands: Mat4,
+    stock_grip: Option<Vec3>,
     item_attach: HudOffset,
     anchor: usize,
     hip: LocalPose,
@@ -411,6 +412,7 @@ impl HandsGrip {
             model,
             item_to_hands,
             idle_to_hands: item_to_hands,
+            stock_grip: None,
             item_attach: profile.item_attach,
             anchor: bone,
             pose: hip.clone(),
@@ -431,6 +433,60 @@ impl HandsGrip {
             left: None,
             arm_framing: None,
         })
+    }
+
+    // Shell-by-shell clips can animate lead_gun independently of the
+    // gripping hand. Locate the stock neck behind the trigger in the weapon
+    // mesh. Vertex positions have already been reflected for the renderer.
+    pub(super) fn locate_stock(&mut self, weapon: &ViewModelModel) {
+        if self.actions[Action::Insert as usize].is_none() {
+            return;
+        }
+        let Some(trigger) = weapon.skeleton.find_bone("trigger") else { return };
+        let mut sum = Vec3::ZERO;
+        let mut count = 0;
+        for v in &weapon.mesh.vertices {
+            if v.bones[0] as usize == trigger {
+                sum += Vec3::from_array(v.position);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            let center = HUD_ASSET_BASIS.transform_point3(sum / count as f32);
+            self.stock_grip = Some(center + Vec3::new(0.0, 0.01, -0.052));
+        }
+    }
+
+    fn palm(&self) -> Option<Vec3> {
+        let skeleton = &self.model.skeleton;
+        let joint = |name| {
+            let bone = skeleton.find_bone(name)?;
+            Some(posed_bone(skeleton, &self.pose, bone).w_axis.truncate())
+        };
+        // Midpoint across the curled middle finger and thumb.
+        Some((joint("bip01_r_finger22")? + joint("r_finger01")?) * 0.5)
+    }
+
+    fn support_stock(&mut self, frame: ActionFrame) {
+        if !matches!(
+            frame.action,
+            Action::Open | Action::OpenEmpty | Action::Insert | Action::InsertEmpty
+                | Action::Close | Action::CloseEmpty
+        ) {
+            return;
+        }
+        let Some(stock) = self.stock_grip else { return };
+        let skeleton = &self.model.skeleton;
+        let Some(upper) = skeleton.find_bone("r_upperarm") else { return };
+        let Some(parent) = skeleton.parent(upper) else { return };
+        let Some(palm) = self.palm() else { return };
+        let Some(item) = item_attachment(self.item_attach) else { return };
+        let weapon = posed_bone(skeleton, &self.pose, self.anchor) * item;
+        let shift = weapon.transform_point3(stock) - palm;
+        let local = posed_bone(skeleton, &self.pose, parent).inverse().transform_vector3(shift);
+        if local.is_finite() {
+            self.pose.bones[upper].translation += local * frame.weight;
+        }
     }
 
     pub(super) fn configure_left(
@@ -630,6 +686,7 @@ impl HandsGrip {
                     &mut self.action_pose,
                 );
                 blend(&mut self.pose, &self.action_pose, frame.weight);
+                self.support_stock(frame);
             }
         }
         if let Some(camera) = framing {
@@ -1084,6 +1141,8 @@ mod tests {
         for (section, animation) in [
             ("wpn_ak74_n", ReloadAnimation::Standard),
             ("wpn_mp153_bas", ReloadAnimation::Open),
+            ("wpn_mp153_bas", ReloadAnimation::Insert),
+            ("wpn_mp153_m1", ReloadAnimation::Insert),
         ] {
             let profile = super::super::HudProfiles::from_configs(
                 root,
@@ -1096,6 +1155,8 @@ mod tests {
             .grip
             .expect("separate hands");
             let mut hands = HandsGrip::load(root.to_str().unwrap(), &profile).unwrap();
+            let weapon = ViewModelModel::load(root.to_str().unwrap(), &profile.weapon_visual).unwrap();
+            hands.locate_stock(&weapon);
             let idle = hud_asset_transform(hands.item_to_hands);
             let mut moved = false;
             for tick in [20, 40, 60, 80, 100] {
@@ -1123,6 +1184,12 @@ mod tests {
                 hands.apply_frame_with_left(
                     0.0, GripMovement::default(), 0.0, Some(visual), false, Some(Mat4::IDENTITY),
                 ).unwrap();
+                if animation != ReloadAnimation::Standard {
+                    let palm = hands.item_to_hands.transform_point3(hands.palm().unwrap());
+                    // Both MP-153 variants share the same stock geometry.
+                    let neck = Vec3::new(0.047, -0.086, 0.132);
+                    assert!(palm.distance(neck) < 0.01, "{section} at {tick}: {palm:?}");
+                }
                 for side in ["l", "r"] {
                     let bone = |name: &str| {
                         hands.model.skeleton.find_bone(&format!("{side}_{name}")).unwrap()
