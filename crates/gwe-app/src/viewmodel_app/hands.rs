@@ -262,7 +262,7 @@ fn lower_elbow(
     camera: Mat4,
     weight: f32,
     left: bool,
-    reload: bool,
+    swing_shoulder: bool,
 ) {
     let (hand_name, forearm_name, upper_name, side) = if left {
         ("l_hand", "l_forearm", "l_upperarm", -1.0)
@@ -307,7 +307,7 @@ fn lower_elbow(
     }
     pose.bones[upper] = gwe_anim::Transform::from_mat4(&local);
     let forearm = posed_bone(skeleton, pose, lower);
-    if reload {
+    if swing_shoulder {
         // A bent elbow can still point the cut end of the sleeve back
         // into view. Swing the upper arm around the new elbow while
         // preserving the entire forearm transform and both bone lengths.
@@ -545,15 +545,8 @@ impl HandsGrip {
         if !self.uploaded {
             return None;
         }
-        let framing = if (hold_left && self.left.is_some())
-            || weight > 0.0
-            || visual.is_some_and(|v| v.reload.is_some())
-        {
-            super::primary_camera(renderer.views())
-                .map(|camera| super::camera_world(&camera).inverse() * *weapon_world)
-        } else {
-            None
-        };
+        let framing = super::primary_camera(renderer.views())
+            .map(|camera| super::camera_world(&camera).inverse() * *weapon_world);
         let result = self
             .apply_frame_with_left(weight, movement, dt, visual, hold_left, framing)
             .and_then(|()| {
@@ -639,10 +632,7 @@ impl HandsGrip {
             left_moving = active && (previous_gait > 0.0 || left.gait > 0.0);
             std::mem::replace(&mut left.active, active) != active
         });
-        let framing = weapon_camera
-            .filter(|_| aim_weight > 0.0
-                || visual.is_some_and(|v| v.reload.is_some())
-                || self.left.as_ref().is_some_and(|left| left.active));
+        let framing = weapon_camera;
         let framing_changed = match (self.arm_framing, framing) {
             (Some(before), Some(after)) => !before.abs_diff_eq(after, 1e-4),
             (before, after) => before != after,
@@ -694,13 +684,15 @@ impl HandsGrip {
             let skeleton = &self.model.skeleton;
             let anchor = posed_bone(skeleton, &self.pose, self.anchor);
             if let Some(offset) = inverse_attachment(anchor, self.item_attach) {
-                if let (Some(delta), Some(frame)) = (motion, action) {
-                    let rig = camera * delta * HUD_ASSET_BASIS * offset;
-                    for left in [false, true] {
-                        lower_elbow(skeleton, &mut self.pose, rig, frame.weight, left, true);
-                    }
+                let rig = camera * motion.unwrap_or(Mat4::IDENTITY) * HUD_ASSET_BASIS * offset;
+                // Keep the open support sleeve below the frame even at hip fire.
+                // The detector has its own arm solver and needs the authored pose.
+                if !self.left.as_ref().is_some_and(|left| left.active) {
+                    lower_elbow(skeleton, &mut self.pose, rig, 1.0, true, true);
+                }
+                if let (Some(_), Some(frame)) = (motion, action) {
+                    lower_elbow(skeleton, &mut self.pose, rig, frame.weight, false, true);
                 } else if aim_weight > 0.0 {
-                    let rig = camera * HUD_ASSET_BASIS * offset;
                     lower_elbow(skeleton, &mut self.pose, rig, aim_weight, false, false);
                 }
             }
@@ -986,6 +978,19 @@ mod tests {
             Vec3::from_array(profile.item_attach.pos),
         );
         let weapon = Mat4::from_translation(Vec3::new(0.1, 0.06, -0.5));
+        let left = hands.model.skeleton.find_bone("l_hand").unwrap();
+        let lower = hands.model.skeleton.find_bone("l_forearm").unwrap();
+        let upper = hands.model.skeleton.find_bone("l_upperarm").unwrap();
+        let original = hands.model.global_bone(left);
+        hands.apply_frame_with_left(
+            0.0, GripMovement::default(), 0.0, None, false, Some(weapon),
+        ).unwrap();
+        assert!(hands.model.global_bone(left).abs_diff_eq(original, 1e-4));
+        let rig = weapon * HUD_ASSET_BASIS * hands.item_to_hands;
+        let at = |i| rig * hands.model.global_bone(i).w_axis;
+        assert!(at(lower).y < at(left).y);
+        assert!(at(upper).y < at(lower).y && at(upper).z > at(lower).z);
+
         for weight in [0.0, 0.25, 0.5, 1.0, 0.5, 0.0] {
             hands
                 .apply_frame(weight, GripMovement::default(), 0.0, None)
