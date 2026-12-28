@@ -57,6 +57,7 @@ mod stats_app;
 mod frame_pace;
 mod mt_timeline;
 mod stress;
+mod stress_platform;
 mod frame_telemetry;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -134,6 +135,7 @@ struct Config {
     demo_views: bool,
     stress_tape: Option<String>,
     stress_trace: Option<String>,
+    stress_platform: bool,
     /// Free inspection camera (`--free-cam`): WASD + mouse look, no player
     /// physics and no orbit animation; mutually exclusive with `--play`.
     free_cam: bool,
@@ -435,6 +437,7 @@ impl Default for Config {
             demo_views: false,
             stress_tape: None,
             stress_trace: None,
+            stress_platform: false,
             free_cam: false,
             sim: false,
             sim_agents: 200,
@@ -582,6 +585,7 @@ fn print_help() {
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
     println!("  --demo-views         show the diagnostic ScopeLens and RearView insets during play");
     println!("  --stress-cameras 1|3 select total views for --play (one primary or all demo views)");
+    println!("  --stress-platform     moving foot support in offline --headless --play --body-rig --npcs 0");
     println!("  --stress-tape <csv>  deterministic movement commands, one per local headless tick");
     println!("  --stress-trace <csv> write headless tick, pose, selection and submit timings (metrics)");
     println!("  --viewmodel <ogf>    HUD weapon viewmodel OGF relative to gamedata/meshes (e.g. dynamics/weapons/wpn_9a91/wpn_9a91.ogf); hands profile auto-attached from [actor] player_hud_section (configs/creatures/actor.ltx) unless --hud-suit/--hud-item* is given; off by default (zero cost)");
@@ -1090,6 +1094,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     _ => return Err("--stress-cameras expects 1 or 3 total views".into()),
                 });
             }
+            "--stress-platform" => cfg.stress_platform = true,
             "--stress-tape" => cfg.stress_tape = Some(next("--stress-tape")?),
             "--stress-trace" => cfg.stress_trace = Some(next("--stress-trace")?),
             "--viewmodel" => {
@@ -1938,6 +1943,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
         cfg.demo_views = demo;
     }
     stress::validate_config(&cfg)?;
+    stress_platform::validate(&cfg)?;
     for spec in &cfg.binds {
         gwe_input::parse_bind_spec(spec).map_err(|error| format!("bad --bind '{spec}': {error}"))?;
     }
@@ -3600,6 +3606,16 @@ fn run_headless(
     // CPU copies are no longer needed once uploaded.
     drop(assets);
 
+    let platform = if cfg.stress_platform {
+        stress_platform::validate(cfg)?;
+        if body.is_none() {
+            return Err("platform: missing body rig".into());
+        }
+        let pl = player.as_mut().ok_or("platform: missing player")?;
+        Some(stress_platform::Platform::attach(pl, &mut renderer)?)
+    } else {
+        None
+    };
     let mut trace_audio = audio_app::AudioApp::headless_trace(&cfg.root);
     let start = Instant::now();
     let mut frames_done = 0u64;
@@ -3672,6 +3688,9 @@ fn run_headless(
         if let Some(pl) = player.as_mut() {
             let _z = gwe_profiler::zone!("frame/player");
             let shared = sim.as_mut().map(|rt| &mut rt.sim.physics);
+            if let Some(deck) = &platform {
+                deck.frame(pl, &mut renderer, frames_done, fixed_dt)?;
+            }
             let result = player_frame::advance(pl, net.as_mut(), &pl_input, fixed_dt, false, shared);
             if let Err(e) = result {
                 if stress.is_some() {
@@ -10731,6 +10750,17 @@ mod tests {
         };
         assert!(err.contains("level 'nope'"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn platform_fixture_is_isolated_from_live_worlds_and_actor_meshes() {
+        let valid = ["--stress-platform", "--play", "--headless", "--body-rig", "--npcs", "0"];
+        assert!(parse(&valid).is_ok());
+        assert!(parse(&valid[..4]).is_err());
+        assert!(parse(&valid[0..1]).is_err());
+        for bad in ["--sim", "--host"] {
+            assert!(parse(&[valid.to_vec(), vec![bad]].concat()).is_err());
+        }
     }
 
     #[test]
