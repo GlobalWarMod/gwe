@@ -26,6 +26,8 @@
 //! never resurrect the deleted file, and the slot list reads every file once
 //! (metadata and preview from the same version).
 
+use std::task::Poll;
+
 use gwe_core::SharedCVars;
 use gwe_platform::Key;
 #[cfg(test)]
@@ -145,7 +147,7 @@ pub(crate) trait QuickActionHost {
     /// entered the queue.
     fn quick_save(&mut self) -> Result<u64, String>;
     /// F9 quick load: `Ok(())` when the world was restored.
-    fn quick_load(&mut self) -> Result<(), String>;
+    fn quick_load(&mut self) -> Poll<Result<(), String>>;
     /// A dependent load was refused because the save before it failed before
     /// acceptance: the previous slot file is not loaded.
     fn quick_load_refused(&mut self, save_error: &str);
@@ -164,6 +166,8 @@ pub(crate) struct QuickActionStats {
     pub(crate) refused_loads: usize,
     /// Presses dropped because they belonged to a previous world epoch.
     pub(crate) stale: usize,
+    /// Unfinished load and the input events that depend on its result.
+    pub(crate) deferred: Vec<QuickActionEvent>,
 }
 
 /// Executes the presses of one frame in physical event order and returns the
@@ -191,7 +195,8 @@ pub(crate) fn run_quick_actions<H: QuickActionHost>(
     ordered.sort_by_key(|event| event.seq);
     let batch_epoch = *epoch;
     let mut rejected_save: Option<String> = None;
-    for event in ordered {
+    let mut ordered = ordered.into_iter();
+    while let Some(mut event) = ordered.next() {
         if event.epoch < batch_epoch {
             // Recorded in a previous world epoch: the world it was pressed
             // in is already gone.
@@ -213,9 +218,27 @@ pub(crate) fn run_quick_actions<H: QuickActionHost>(
                 if let Some(error) = rejected_save.take() {
                     host.quick_load_refused(&error);
                     stats.refused_loads += 1;
-                } else if host.quick_load().is_ok() {
-                    stats.loads += 1;
-                    *epoch += 1;
+                } else {
+                    match host.quick_load() {
+                        Poll::Ready(Ok(())) => {
+                            stats.loads += 1;
+                            *epoch += 1;
+                        }
+                        Poll::Ready(Err(_)) => {}
+                        Poll::Pending => {
+                            event.epoch = *epoch;
+                            stats.deferred.push(event);
+                            for mut tail in ordered {
+                                if tail.epoch < batch_epoch {
+                                    stats.stale += 1;
+                                } else {
+                                    tail.epoch = *epoch;
+                                    stats.deferred.push(tail);
+                                }
+                            }
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -223,10 +246,51 @@ pub(crate) fn run_quick_actions<H: QuickActionHost>(
     stats
 }
 
+/// Kept by the window across redraws. A cancelled operation drops both
+/// its private receiver and the rest of the same input batch.
+#[derive(Default)]
+pub(crate) struct QuickQueue {
+    read: Option<save_app::QuickRead>,
+    tail: Vec<QuickActionEvent>,
+}
+
+impl QuickQueue {
+    pub fn pending(&self) -> bool {
+        self.read.is_some()
+    }
+
+    pub fn advance(
+        &mut self,
+        st: &mut WindowedState,
+        store: &mut SaveStore,
+        cvars: &SharedCVars,
+        events: &[QuickActionEvent],
+    ) -> bool {
+        let mut epoch = st.input.quick_epoch();
+        let resuming = self.pending();
+        let events = if resuming { self.tail.as_slice() } else { events };
+        let mut host = WindowQuickHost { st, store, cvars, pending: &mut self.read };
+        self.tail = run_quick_actions(&mut host, events, &mut epoch).deferred;
+        st.input.set_quick_epoch(epoch);
+        if let Some(read) = &mut self.read {
+            if !resuming {
+                st.cancel_local_input();
+                st.input.shift = false;
+            }
+            read.wait_for_redraw();
+        }
+        if resuming || self.pending() {
+            st.last_frame = std::time::Instant::now();
+        }
+        self.pending()
+    }
+}
+
 /// Quick action host over the live windowed state (plan 70 S4).
 pub(crate) struct WindowQuickHost<'a, 'b> {
     pub(crate) st: &'a mut WindowedState,
     pub(crate) store: &'b mut SaveStore,
+    pub(crate) pending: &'b mut Option<save_app::QuickRead>,
     pub(crate) cvars: &'b SharedCVars,
 }
 
@@ -238,8 +302,8 @@ impl QuickActionHost for WindowQuickHost<'_, '_> {
         quick_save(self.st, self.store, self.cvars)
     }
 
-    fn quick_load(&mut self) -> Result<(), String> {
-        quick_load(self.st, self.store, self.cvars).map(|_| ())
+    fn quick_load(&mut self) -> Poll<Result<(), String>> {
+        quick_load(self.st, self.store, self.cvars, self.pending).map(|result| result.map(|_| ()))
     }
 
     fn quick_load_refused(&mut self, save_error: &str) {
@@ -531,12 +595,13 @@ pub(crate) fn quick_save(
 /// finish" error instead of reading the previous one.
 ///
 /// Returns the completed load summary or the refusal message (plan 70 S4).
-pub(crate) fn quick_load(
+fn quick_load(
     st: &mut WindowedState,
     store: &mut SaveStore,
     cvars: &SharedCVars,
-) -> Result<save_app::LoadSummary, String> {
-    let result = {
+    pending: &mut Option<save_app::QuickRead>,
+) -> Poll<Result<save_app::LoadSummary, String>> {
+    let result = if let Some(read) = pending.as_mut() {
         let mut targets = save_app::LoadTargets {
             sim: st.sim.as_mut(),
             player: st.player.as_mut(),
@@ -545,9 +610,19 @@ pub(crate) fn quick_load(
             cull: st.cull.as_mut(),
             cvars,
         };
-        save_app::load_slot(store, QUICK_SLOT, &mut targets)
+        let result = std::task::ready!(read.poll(store, &mut targets));
+        *pending = None;
+        result
+    } else {
+        match save_app::QuickRead::start(store) {
+            Ok(read) => {
+                *pending = Some(read);
+                return Poll::Pending;
+            }
+            Err(error) => Err(error),
+        }
     };
-    match result {
+    Poll::Ready(match result {
         Ok(summary) => {
             // Plan 101A/S3/A1: a successful load is a new world generation for
             // the windowed state (standalone weapon / autosave epoch).
@@ -566,7 +641,9 @@ pub(crate) fn quick_load(
             );
             println!("{line}");
             log::info!("{line}");
-            refresh_menu(st, store, Some(format!("Quick load: slot '{QUICK_SLOT}'")));
+            // The modal menu is closed during a quick load. It refreshes
+            // on open, so the owner need not rescan the save directory.
+            set_menu_status(st, format!("Quick load: slot '{QUICK_SLOT}'"));
             Ok(summary)
         }
         Err(e) => {
@@ -575,7 +652,7 @@ pub(crate) fn quick_load(
             set_menu_status(st, format!("Load failed: {e}"));
             Err(e)
         }
-    }
+    })
 }
 
 /// Polls the autosave timer for one windowed frame and drains the finished
@@ -607,6 +684,34 @@ pub(crate) fn poll_autosave(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_quick_batch_resumes_at_the_load_without_replaying_the_save() {
+        #[derive(Default)]
+        struct Host { saves: usize, polls: usize }
+        impl QuickActionHost for Host {
+            fn quick_save(&mut self) -> Result<u64, String> {
+                self.saves += 1;
+                Ok(self.saves as u64)
+            }
+            fn quick_load(&mut self) -> Poll<Result<(), String>> {
+                self.polls += 1;
+                if self.polls % 2 == 1 { Poll::Pending } else { Poll::Ready(Ok(())) }
+            }
+            fn quick_load_refused(&mut self, _: &str) { panic!("unexpected refusal"); }
+        }
+        use QuickAction::{Load, Save};
+        let mut host = Host::default();
+        let events: Vec<_> = [Save, Load, Load, Save].into_iter().enumerate()
+            .map(|(seq, action)| QuickActionEvent { action, seq: seq as u64, epoch: 4 }).collect();
+        let mut epoch = 4;
+        let first = run_quick_actions(&mut host, &events, &mut epoch);
+        assert_eq!((host.saves, epoch, first.deferred.len()), (1, 4, 3));
+        let next = run_quick_actions(&mut host, &first.deferred, &mut epoch);
+        assert_eq!((host.saves, epoch, next.deferred.len()), (1, 5, 2));
+        let end = run_quick_actions(&mut host, &next.deferred, &mut epoch);
+        assert_eq!((host.saves, epoch, end.deferred.len()), (2, 6, 0));
+    }
 
     #[test]
     fn platform_keys_map_to_ui_keys() {

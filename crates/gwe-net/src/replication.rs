@@ -348,26 +348,50 @@ impl InterestSet {
         } else {
             None
         };
-        let mut next: BTreeSet<u32> = BTreeSet::new();
-        for object in objects {
+        let visible = |object: &InterestObject, was_inside: bool| {
             let sector_ok = match (sector_filter, object.sector) {
                 (None, _) => true,
                 (Some(_), None) => true,
                 (Some(visible), Some(sector)) => visible.contains(&sector),
             };
             if !sector_ok {
-                continue;
+                return false;
             }
             let dx = object.position[0] - viewer[0];
             let dy = object.position[1] - viewer[1];
             let dz = object.position[2] - viewer[2];
             let dist_sq = dx * dx + dy * dy + dz * dz;
-            if !dist_sq.is_finite() {
-                continue;
-            }
-            let was_inside = self.inside.contains(&object.object_id);
             let limit = if was_inside { leave_sq } else { enter_sq };
-            if dist_sq <= limit {
+            dist_sq.is_finite() && dist_sq <= limit
+        };
+        // The host publishes unique ids in order. Merge with the previous set and
+        // touch the tree only at entry/exit instead of rebuilding it per viewer.
+        if objects.windows(2).all(|pair| pair[0].object_id < pair[1].object_id) {
+            let mut previous = self.inside.iter().copied().peekable();
+            let mut entered = Vec::new();
+            let mut left = Vec::new();
+            for object in objects {
+                let id = object.object_id;
+                while let Some(old) = previous.next_if(|&old| old < id) {
+                    left.push(old);
+                }
+                let inside = previous.next_if_eq(&id).is_some();
+                match (inside, visible(object, inside)) {
+                    (false, true) => entered.push(id),
+                    (true, false) => left.push(id),
+                    _ => {}
+                }
+            }
+            left.extend(previous);
+            for id in &left {
+                self.inside.remove(id);
+            }
+            self.inside.extend(entered.iter().copied());
+            return InterestDiff { entered, left, visible: self.inside.len() };
+        }
+        let mut next: BTreeSet<u32> = BTreeSet::new();
+        for object in objects {
+            if visible(object, self.inside.contains(&object.object_id)) {
                 next.insert(object.object_id);
             }
         }
@@ -631,6 +655,24 @@ mod tests {
         assert_eq!(first.entered, vec![1, 3, 5]);
         assert_eq!(a.ids().collect::<Vec<_>>(), vec![1, 3, 5]);
         assert!(!a.contains(4), "NaN position never enters");
+    }
+
+    #[test]
+    fn ordered_interest_matches_shuffled_through_churn_and_hysteresis() {
+        let mut sorted = InterestSet::new(InterestConfig::new(20.0, 5.0).with_sectors(true));
+        let mut shuffled = sorted.clone();
+        for step in 0..50 {
+            let mut objects: Vec<_> = (0..100)
+                .filter(|id| (id + step) % 7 != 0)
+                .map(|id| object(id, [id as f32, 0.0, 0.0], Some(id % 3)))
+                .collect();
+            let viewer = [step as f32, 0.0, 0.0];
+            let sectors = [step % 3, 0];
+            let expected = sorted.update(viewer, &objects, Some(&sectors));
+            objects.reverse();
+            assert_eq!(shuffled.update(viewer, &objects, Some(&sectors)), expected);
+            assert_eq!(shuffled.set(), sorted.set());
+        }
     }
 
     #[test]

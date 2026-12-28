@@ -441,6 +441,7 @@ fn spoofed_connects_are_capped_and_never_emit_connected() {
     );
     assert!(server.peers().is_empty());
     assert_eq!(server.half_open_len(), 4, "half-open cap of 4 must hold");
+    assert_eq!(server.half_open_drops(), 2);
     assert_eq!(sockets.len(), 6);
     assert!(
         server.stats().dropped >= 2,
@@ -481,6 +482,7 @@ fn spoofed_connects_are_capped_and_never_emit_connected() {
     );
     assert!(events2.is_empty());
     assert!(server2.stats().dropped > 0);
+    assert_eq!(server2.half_open_drops(), 0, "total capacity is a separate limit");
 }
 
 #[test]

@@ -22,6 +22,40 @@ use gwe_profiler::ProfileMode;
 use gwe_world::demo;
 use gwe_world::init_task_pool;
 
+/// Count planning attempts by distinct identity, including failed attempts.
+/// The coverage milestones refer to the initial population of a fresh run.
+/// Snapshots and changing populations still report the queue peaks.
+#[derive(Default)]
+struct PlanningProgress {
+    milestones: [Option<u64>; 3],
+    max_backlog: u64,
+    max_age: u64,
+    max_nav_age: u64,
+}
+
+impl PlanningProgress {
+    fn sample(&mut self, w: gwe_headless::sim::Workload, initial: Option<u64>) {
+        self.max_backlog = self.max_backlog.max(w.plan_backlog);
+        self.max_age = self.max_age.max(w.plan_backlog_age_max);
+        self.max_nav_age = self.max_nav_age.max(w.nav_pending_age_max);
+        if let Some(n) = initial.filter(|&n| n != 0 && w.agents_total == n) {
+            for (slot, pct) in self.milestones.iter_mut().zip([50, 95, 100]) {
+                if slot.is_none() && w.unique_planned_ever >= (n * pct).div_ceil(100) {
+                    *slot = Some(w.tick);
+                }
+            }
+        }
+    }
+
+    fn print(&self) {
+        let [half, almost, all] = self.milestones.map(|t| t.map_or_else(|| "-".to_owned(), |v| v.to_string()));
+        println!(
+            "queues   : first_attempt_tick 50%={half} 95%={almost} 100%={all} | max_backlog={} max_age={} max_nav_age={}",
+            self.max_backlog, self.max_age, self.max_nav_age
+        );
+    }
+}
+
 /// Default number of simulated agents.
 const DEFAULT_AGENTS: usize = 1000;
 /// Default number of measured ticks.
@@ -1269,6 +1303,8 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
 
     // Snapshot load (replaces the warm-up: the loaded state is the start state)
     // or the unmeasured warm-up ticks of a fresh world.
+    let mut progress = PlanningProgress::default();
+    let initial_agents = config.load_snapshot.is_none().then_some(sim.agent_count() as u64);
     if let Some(path) = config.load_snapshot.as_deref() {
         let read_start = Instant::now();
         let data = match std::fs::read(path) {
@@ -1298,6 +1334,7 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     } else {
         for _ in 0..config.warmup {
             sim.tick();
+            progress.sample(sim.workload(), initial_agents);
         }
     }
     gwe_profiler::frame_mark!();
@@ -1332,6 +1369,7 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         let tick_start = Instant::now();
         sim.tick();
         let tick_elapsed = tick_start.elapsed();
+        progress.sample(sim.workload(), initial_agents);
         gwe_profiler::frame_mark!();
         let outer_elapsed = frame_start.elapsed();
         service_ms_total += outer_elapsed.saturating_sub(tick_elapsed).as_secs_f64() * 1e3;
@@ -1513,6 +1551,7 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     // simulation actually did, unique by agent `(id, generation)`. Own line with
     // a distinct prefix so the `tools/perf_bench.py` regexes (`^load`, `^spawn`,
     // `^goap`, `^nav-path`, `^counters`) keep parsing the other lines unchanged.
+    progress.print();
     let w = sim.workload();
     println!(
         "workload : tick={} | agents={} alive={} online={} bodies={} | planned_ever={} with_plan={} plan_processed={} plan_solved={} plan_failed={} plan_no_goal={} plan_external={} plan_eligible={} plan_backlog={} plan_age_max={} | nav_waiting={} nav_age_max={} nav_processed={} | in_combat={} moved={} | unique_agents={} unique_planned_ever={} | bodies_requested={} bodies_moved_physics={} bodies_grounded={} bodies_collisions={} bodies_colliding={} ecs_writes={}",
@@ -1909,6 +1948,23 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn planning_progress_includes_warmup_and_keeps_first_threshold_crossing() {
+        let mut p = super::PlanningProgress::default();
+        for (tick, n) in [1, 2, 2, 3].into_iter().enumerate() {
+            p.sample(gwe_headless::sim::Workload {
+                tick: tick as u64,
+                agents_total: 3,
+                unique_planned_ever: n,
+                plan_backlog: 3 - n,
+                plan_backlog_age_max: if n < 3 { tick as u64 } else { 0 },
+                ..Default::default()
+            }, Some(3));
+        }
+        assert_eq!(p.milestones, [Some(1), Some(3), Some(3)]);
+        assert_eq!((p.max_backlog, p.max_age), (2, 2));
+    }
+
     use super::*;
 
     fn args(list: &[&str]) -> Vec<String> {

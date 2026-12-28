@@ -1,6 +1,84 @@
 use super::*;
 
 #[test]
+#[ignore = "real UDP, 16 concurrent clients, loss, reordering and a timed host pause"]
+fn simultaneous_lossy_join_and_host_pause() {
+    use gwe_net_udp::{LinkFaults, TransportConfig};
+
+    let transport = |seed| {
+        TransportConfig::new().with_timeouts(25, 150, 5_000).with_faults(
+            LinkFaults::new().with_loss(0.20).with_duplicate(0.10)
+                .with_delay(0, 8).with_seed(seed),
+        )
+    };
+    let config = ReplicationConfig::default();
+    let mut host = NetSession::host_with_transport(
+        0, 16, "Host", identity(), config, transport(0x3c00),
+    ).expect("host");
+    let addr = loopback_addr(&host);
+    let mut clients: Vec<_> = (1..=16).map(|id| {
+        NetSession::client_with_transport(
+            &addr, &format!("Bot{id}"), identity(), config, transport(0x3c00 + id),
+        ).expect("client")
+    }).collect();
+    let start = Instant::now();
+    assert!(pump_until(&mut host, &mut clients.iter_mut().collect::<Vec<_>>(), |host, clients| {
+        host.joined_count() == 16 && clients.iter().all(|client| client.is_connected())
+    }), "only {} clients joined", host.joined_count());
+    let joined = start.elapsed();
+    let peers: Vec<_> = clients.iter().map(|client| client.assigned_peer().unwrap()).collect();
+    let mut objects = network_objects(16);
+    // Two batches of eight full snapshots, including reliable transport retries.
+    host.replicate_tick(Tick::new(1), &objects);
+    host.replicate_tick(Tick::new(2), &objects);
+    assert!(pump_until(&mut host, &mut clients.iter_mut().collect::<Vec<_>>(), |_, clients| {
+        clients.iter().all(|client| client.replicated_count() == objects.len())
+    }), "initial snapshots did not reach all clients");
+    let first = start.elapsed();
+    let pause = Instant::now();
+    while pause.elapsed() < Duration::from_millis(200) {
+        for client in &mut clients {
+            client.poll();
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let paused = pause.elapsed();
+    for object in &mut objects {
+        object.state.position[0] += 1.25;
+    }
+    let resumed = Instant::now();
+    let mut tick = 2;
+    loop {
+        tick += 1;
+        host.poll_for_world();
+        host.replicate_tick(Tick::new(tick), &objects);
+        for client in &mut clients {
+            client.poll();
+        }
+        if clients.iter().zip(&peers).all(|(client, &peer)| {
+            client.is_connected() && client.assigned_peer() == Some(peer)
+                && host.host_pending_changes(peer, Tick::ZERO).next().is_none()
+                && objects.iter().enumerate().all(|(index, expected)| {
+                    client.replicated_object(0x1_0000 + index as u32).is_some_and(|state| {
+                        gwe_net::diff_mask(&state, &expected.state).is_empty()
+                    })
+                })
+        }) {
+            break;
+        }
+        assert!(resumed.elapsed() < Duration::from_secs(5), "replicas did not converge");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stats = host.transport_stats();
+    eprintln!(
+        "3C lossy join={joined:?} all snapshots={first:?} pause={paused:?} convergence={:?} host drops={} half-open={} retries={}",
+        resumed.elapsed(), stats.dropped, host.half_open_drops(), stats.retransmits,
+    );
+    assert!(stats.dropped > host.half_open_drops());
+    assert_eq!(host.joined_count(), 16);
+}
+
+#[test]
 fn loopback_two_clients_200_npcs_bandwidth_and_cpu() {
     let identity = identity();
     let config = ReplicationConfig::default()

@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::iter::Peekable;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -9,13 +10,18 @@ use gwe_net::{
     Tick, MAX_DESPOWNS, MAX_SNAPSHOT_PARTS, MAX_SNAPSHOT_TOTAL_BYTES, MAX_SPAWNS,
 };
 
-use super::config::{MAX_HOST_RETRY_WINDOW_SNAPSHOTS, MAX_SEND_ATTEMPTS, ReplicatedObject};
+use super::config::{
+    ReplicatedObject, FLAG_MOVING, KIND_NPC, MAX_HOST_RETRY_WINDOW_SNAPSHOTS, MAX_SEND_ATTEMPTS,
+};
 use super::policy::{
     delta_fingerprint, delta_fixed_overhead, distance_sq, is_moving, is_player_kind,
     is_position_only, spawn_record_cost_with, varint_len_u32, Outgoing, PendingKind,
     PendingRecord, SendCounts, SendPriority,
 };
-use super::state::{emit_active_round, record_send, ActiveFullBuild, HostReplication, SnapshotSend};
+use super::state::{
+    emit_active_round, record_send, ActiveFullBuild, ChangeStart, HostReplication, InterestTier,
+    SnapshotSend,
+};
 
 // ---------------------------------------------------------------------------------------------
 // Split full snapshot (plan 53 N2)
@@ -209,6 +215,16 @@ fn split_full_snapshot(
     Ok(parts)
 }
 
+// All inputs are sorted by unique object id. Each cursor advances at most once
+// per entry across a client's entire interest set, including gaps in its ids.
+fn take_ordered<T>(
+    entries: &mut Peekable<impl Iterator<Item = (u32, T)>>,
+    id: u32,
+) -> Option<T> {
+    while entries.next_if(|(key, _)| *key < id).is_some() {}
+    entries.next_if(|(key, _)| *key == id).map(|(_, value)| value)
+}
+
 impl HostReplication {
     /// Publishes the world state at `tick` and returns the per-client messages to send.
     ///
@@ -316,6 +332,16 @@ impl HostReplication {
         let clients = &mut self.clients;
         let stats = &mut self.stats;
         let last_change = &self.last_change;
+        // Share the viewer-independent lookups and classification between clients.
+        let published: Vec<_> = current
+            .iter()
+            .map(|(&id, state)| {
+                let kind = kinds.get(&id).copied().unwrap_or(0);
+                let recent = seq.saturating_sub(last_change.get(&id).copied().unwrap_or(0))
+                    <= recent_window;
+                (id, (state, kind, is_moving(state), recent))
+            })
+            .collect();
         let snapshot_build_seq = &mut self.snapshot_build_seq;
         let max_active_bytes = config.max_active_build_bytes;
         let mut active_bytes_total: usize = clients
@@ -323,6 +349,7 @@ impl HostReplication {
             .filter_map(|client| client.active_full.as_ref().map(|active| active.bytes))
             .sum();
         let mut scratch = DeltaWriter::new();
+        let mut next_changes = Vec::new();
         let mut outgoing: Vec<Outgoing> = Vec::new();
         // Bound first-snapshot construction before interest traversal. Rotate
         // over all slots, so repeated resyncs cannot monopolize the CPU.
@@ -348,14 +375,18 @@ impl HostReplication {
             if client.closed {
                 continue;
             }
-            client
+            let was_capped = client.interest.len() > MAX_SPAWNS;
+            let changes = client
                 .interest
                 .update(client.viewer, &interest_objects, client.visible_sectors.as_deref());
-            let mut visible: BTreeSet<u32> = client.interest.set().clone();
-            if visible.len() > MAX_SPAWNS {
-                visible = visible.into_iter().take(MAX_SPAWNS).collect();
+            let visible: Vec<_> = client.interest.ids().take(MAX_SPAWNS).collect();
+            if was_capped || changes.visible > MAX_SPAWNS {
+                client.last_sent.retain(|id, _| visible.binary_search(id).is_ok());
+            } else {
+                for id in changes.left {
+                    client.last_sent.remove(&id);
+                }
             }
-            client.last_sent.retain(|id, _| visible.contains(id));
             // The confirmed state lives in client.states independently of the
             // ring. Idle scenes never need a periodic full rebuild. Expire only
             // unresolved sends which can no longer be reconstructed on ACK.
@@ -365,6 +396,7 @@ impl HostReplication {
                 }))
             {
                 client.has_full = false;
+                client.changes.clear();
                 client.without_base_since.get_or_insert_with(Instant::now);
                 client.sent.clear();
             }
@@ -626,11 +658,13 @@ impl HostReplication {
             let fixed = delta_fixed_overhead(tick, &header);
             let mut pending: Vec<PendingRecord> = Vec::new();
             // Despawns: lifecycle records, always eligible and selected first under a budget.
+            let mut visible_ids = visible.iter().map(|&id| (id, ())).peekable();
             for &id in client.states.keys() {
-                if !visible.contains(&id) {
+                if take_ordered(&mut visible_ids, id).is_none() {
                     pending.push(PendingRecord {
                         kind: PendingKind::Despawn,
                         priority: SendPriority::High,
+                        overdue: false,
                         critical: true,
                         last_sent: client.last_sent.get(&id).copied().unwrap_or(0),
                         distance_sq: 0.0,
@@ -645,17 +679,24 @@ impl HostReplication {
             let mut full_rate_entities = 0usize;
             let mut far_rate_entities = 0usize;
             let mut idle_rate_entities = 0usize;
+            let mut objects = published.iter().copied().peekable();
+            let mut baseline = client.states.iter().map(|(&id, state)| (id, state)).peekable();
+            let mut sent = client.last_sent.iter().map(|(&id, &seq)| (id, seq)).peekable();
+            let mut previous = client.changes.iter().copied().peekable();
+            next_changes.clear();
+            let mut note_change = |id, tier, divisor| {
+                let start = take_ordered(&mut previous, id)
+                    .unwrap_or(ChangeStart { tick, seq, tier });
+                next_changes.push((id, start));
+                seq.saturating_sub(start.seq) >= divisor
+            };
             for &id in &visible {
-                let Some(state) = current.get(&id) else {
+                let Some((state, kind, moving, recent)) = take_ordered(&mut objects, id) else {
                     continue;
                 };
-                let kind = kinds.get(&id).copied().unwrap_or(0);
                 let dist_sq = distance_sq(client.viewer, state.position);
                 let near = dist_sq <= near_sq;
                 let player_like = is_player_kind(kind);
-                let moving = is_moving(state);
-                let recent = seq.saturating_sub(last_change.get(&id).copied().unwrap_or(0))
-                    <= recent_window;
                 if player_like || near || recent {
                     high_entities += 1;
                 } else if moving {
@@ -663,18 +704,17 @@ impl HostReplication {
                 } else {
                     low_entities += 1;
                 }
-                let tier_divisor = if player_like || near {
+                let (tier, tier_divisor) = if player_like || near {
                     full_rate_entities += 1;
-                    1u64
+                    (InterestTier::Near, 1u64)
                 } else if moving {
                     far_rate_entities += 1;
-                    far_divisor
+                    (InterestTier::FarMoving, far_divisor)
                 } else {
                     idle_rate_entities += 1;
-                    idle_divisor
+                    (InterestTier::FarIdle, idle_divisor)
                 };
-                let base_state = client.states.get(&id).copied();
-                let Some(base_state) = base_state else {
+                let Some(base_state) = take_ordered(&mut baseline, id) else {
                     // Spawn record (new object, entered the interest set, or missing baseline).
                     let record = SpawnRecord::new(id, kind, *state);
                     let cost = spawn_record_cost_with(&mut scratch, &record);
@@ -688,27 +728,34 @@ impl HostReplication {
                     pending.push(PendingRecord {
                         kind: PendingKind::Spawn(record),
                         priority,
+                        overdue: note_change(id, tier, tier_divisor),
                         critical: player_like,
-                        last_sent: client.last_sent.get(&id).copied().unwrap_or(0),
+                        last_sent: take_ordered(&mut sent, id).unwrap_or(0),
                         distance_sq: dist_sq,
                         object_id: id,
                         cost,
                     });
                     continue;
                 };
-                let mask = diff_mask(&base_state, state);
+                let mask = diff_mask(base_state, state);
                 if mask.is_empty() {
                     continue;
                 }
-                let critical = mask.intersects(NetFieldMask::HP.union(NetFieldMask::FLAGS));
-                let priority = if critical || player_like || near || recent {
+                let full_rate = mask.intersects(NetFieldMask::HP.union(NetFieldMask::FLAGS));
+                // Crossing the NPC speed threshold is a pose update. Keep its full
+                // cadence and High class, but rotate with older poses instead of
+                // taking the absolute priority of health, life and team changes.
+                let motion_only_flag = kind == KIND_NPC
+                    && (base_state.flags ^ state.flags) == FLAG_MOVING;
+                let critical = full_rate && (!motion_only_flag || mask.intersects(NetFieldMask::HP));
+                let priority = if full_rate || player_like || near || recent {
                     SendPriority::High
                 } else if moving {
                     SendPriority::Normal
                 } else {
                     SendPriority::Low
                 };
-                let divisor = if critical || player_like { 1u64 } else { tier_divisor };
+                let divisor = if full_rate || player_like { 1u64 } else { tier_divisor };
                 // Distance-based skip below epsilon for far position-only changes: the change
                 // accumulates against the acknowledged baseline until it exceeds the epsilon.
                 if !critical
@@ -724,6 +771,7 @@ impl HostReplication {
                         continue;
                     }
                 }
+                let overdue = note_change(id, tier, tier_divisor);
                 if divisor > 1 && seq % divisor != 0 {
                     stats.rate_skipped += 1;
                     client.traffic.rate_skipped += 1;
@@ -738,13 +786,15 @@ impl HostReplication {
                 pending.push(PendingRecord {
                     kind: PendingKind::Object(mask),
                     priority,
+                    overdue,
                     critical,
-                    last_sent: client.last_sent.get(&id).copied().unwrap_or(0),
+                    last_sent: take_ordered(&mut sent, id).unwrap_or(0),
                     distance_sq: dist_sq,
                     object_id: id,
                     cost,
                 });
             }
+            std::mem::swap(&mut client.changes, &mut next_changes);
             {
                 let traffic = &mut client.traffic;
                 traffic.visible_entities = visible.len();
@@ -765,8 +815,9 @@ impl HostReplication {
                 stats.empty_skipped += 1;
                 continue;
             }
-            // Budget selection: priority class first (High -> Normal -> Low), then critical
-            // records, oldest `last_sent` (fair rotation of deferred records), distance and id.
+            // After one whole cadence period an eligible change competes with high
+            // priority updates. Critical records still win, then oldest send, distance
+            // and id. Keep the original class for accounting; never relax the byte cap.
             let order: Vec<usize> = if budget_bytes == usize::MAX {
                 (0..pending.len()).collect()
             } else {
@@ -774,7 +825,7 @@ impl HostReplication {
                 order.sort_unstable_by_key(|&index| {
                     let record = &pending[index];
                     (
-                        record.priority as u8,
+                        if record.overdue { 0 } else { record.priority as u8 },
                         u8::from(!record.critical),
                         record.last_sent,
                         record.distance_sq.to_bits(),

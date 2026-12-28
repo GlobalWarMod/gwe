@@ -227,6 +227,7 @@ pub struct ClientTrafficStats {
 pub(super) struct PendingRecord {
     pub(super) kind: PendingKind,
     pub(super) priority: SendPriority,
+    pub(super) overdue: bool,
     /// Critical records (despawns, player spawns) sort before ordinary ones in their class.
     pub(super) critical: bool,
     pub(super) last_sent: u64,

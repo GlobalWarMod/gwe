@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 struct Counters {
     live: AtomicU64,
     peak: AtomicU64,
+    load_peak: AtomicU64,
     allocated: AtomicU64,
     freed: AtomicU64,
     allocs: AtomicU64,
@@ -23,6 +24,9 @@ impl Counters {
             let delta = new - old;
             let live = self.live.fetch_add(delta, Relaxed) + delta;
             self.peak.fetch_max(live, Relaxed);
+            let _ = self.load_peak.fetch_update(Relaxed, Relaxed, |peak| {
+                (peak != 0 && live > peak).then_some(live)
+            });
         } else {
             self.live.fetch_sub(old - new, Relaxed);
         }
@@ -68,6 +72,27 @@ unsafe impl GlobalAlloc for Counting {
             COUNTS.resize(layout.size() as u64, new as u64);
         }
         next
+    }
+}
+
+/// One slot request owns the sampling interval. Samples are process-wide
+/// and include every Rust thread, independently of the startup high water.
+pub struct LoadSample(u64);
+
+impl LoadSample {
+    pub fn start() -> Option<Self> {
+        let base = COUNTS.live.load(Relaxed);
+        COUNTS.load_peak.compare_exchange(0, base.max(1), Relaxed, Relaxed).ok()?;
+        Some(Self(base))
+    }
+}
+
+impl Drop for LoadSample {
+    fn drop(&mut self) {
+        let peak = COUNTS.load_peak.swap(0, Relaxed);
+        let live = COUNTS.live.load(Relaxed);
+        println!("memory: rust phase=slot-load baseline={} peak={peak} extra={} live={live}",
+            self.0, peak.saturating_sub(self.0));
     }
 }
 

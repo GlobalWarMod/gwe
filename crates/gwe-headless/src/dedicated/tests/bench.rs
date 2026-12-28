@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use gwe_net_session::net_app::NetSession;
+use gwe_net_session::net_app::{replication::InterestTier, NetSession};
 use gwe_net_session::player::PlayerConfig;
 use gwe_net_session::water_field::WaterField;
 use gwe_render::ViewFocus;
@@ -74,6 +74,25 @@ fn process_rss_kb() -> Option<u64> {
     None
 }
 
+#[derive(Default)]
+struct DeliveryAge {
+    applied: Vec<u64>,
+    max_wait: u64,
+    max_pending: usize,
+}
+
+impl DeliveryAge {
+    fn report(&mut self, tier: &str) {
+        self.applied.sort_unstable();
+        let n = self.applied.len();
+        let percentile = |p: usize| self.applied.get((n * p).div_ceil(100).saturating_sub(1)).copied();
+        eprintln!(
+            "dedicated 3C {tier} dirty-to-apply world ticks: n={n} p50={:?} p95={:?} max={:?} | max pending age={} ticks count/peer={}",
+            percentile(50usize), percentile(95), self.applied.last(), self.max_wait, self.max_pending,
+        );
+    }
+}
+
 /// Wave 23B benchmark: 1000 agents + `clients_count` loopback clients (predictors +
 /// synthetic inputs) over the real dedicated server. Ignored by default (heavy):
 /// `cargo test -p gwe-headless --lib dedicated_1000_agents -- --ignored --nocapture`.
@@ -130,6 +149,11 @@ fn bench_dedicated_1000_agents(clients_count: usize, frames: u64) {
         },
     );
     assert!(joined, "{clients_count} clients must join");
+    let join_transport = server.session().transport_stats();
+    eprintln!(
+        "dedicated 3C admission drops={} of which half-open cap={} retransmits={}",
+        join_transport.dropped, server.session().half_open_drops(), join_transport.retransmits,
+    );
     let peers: Vec<gwe_net::PeerId> = clients
         .iter()
         .map(|client| client.assigned_peer().expect("peer"))
@@ -154,11 +178,35 @@ fn bench_dedicated_1000_agents(clients_count: usize, frames: u64) {
         .collect();
     let rss_before = process_rss_kb();
     let fixed_dt = 1.0f32 / 60.0;
+    let mut ages: [DeliveryAge; 3] = Default::default();
     let start = Instant::now();
     for frame in 0..frames {
         server.tick_once();
         for index in 0..clients_count {
+            let before = clients[index].replicated_tick();
             clients[index].poll();
+            // Observe actual client progress before its ACK can retire the host history.
+            // Tick zero never names a snapshot; repeated polls must not double count it.
+            let applied = clients[index].replicated_tick();
+            let observed = if applied != before { applied } else { gwe_net::Tick::ZERO };
+            let mut pending = [0usize; 3];
+            for (since, tier, included) in server.session().host_pending_changes(peers[index], observed) {
+                let slot = match tier {
+                    InterestTier::Near => 0,
+                    InterestTier::FarMoving => 1,
+                    InterestTier::FarIdle => 2,
+                };
+                let age = server.sim().tick.saturating_sub(since.raw());
+                if included {
+                    ages[slot].applied.push(age);
+                } else {
+                    pending[slot] += 1;
+                    ages[slot].max_wait = ages[slot].max_wait.max(age);
+                }
+            }
+            for (stats, count) in ages.iter_mut().zip(pending) {
+                stats.max_pending = stats.max_pending.max(count);
+            }
             if clients[index].replicated_tick().raw() != 0 {
                 milestones[index][1].get_or_insert_with(|| admission.elapsed().as_micros());
             }
@@ -179,6 +227,15 @@ fn bench_dedicated_1000_agents(clients_count: usize, frames: u64) {
     eprintln!("dedicated 3C per-client [welcome, first applied snapshot, first input applied by server] us from start: {milestones:?}");
     assert!(milestones.iter().flatten().all(Option::is_some));
     let elapsed = start.elapsed().as_secs_f64();
+    for (stats, tier) in ages.iter_mut().zip(["near", "far-moving", "far-idle"]) {
+        stats.report(tier);
+    }
+    let transport = server.session().transport_stats();
+    eprintln!(
+        "dedicated 3C after admission drops={} retransmits={}",
+        transport.dropped.saturating_sub(join_transport.dropped),
+        transport.retransmits.saturating_sub(join_transport.retransmits),
+    );
     let rss_after = process_rss_kb();
     let mut per_client_kb_s = Vec::with_capacity(clients_count);
     let mut per_client_dropped = Vec::with_capacity(clients_count);

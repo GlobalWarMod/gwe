@@ -79,4 +79,4 @@ pub use policy::{
 pub use replica::{
     ClientApplyOutcome, ClientReplication, ClientReplicationStats, EventDisposition,
 };
-pub use state::{HostReplication, HostReplicationStats};
+pub use state::{HostReplication, HostReplicationStats, InterestTier};
