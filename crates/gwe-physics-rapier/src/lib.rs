@@ -426,6 +426,28 @@ fn unchanged_translation(bodies: &RigidBodySet, handle: RigidBodyHandle, pos: Ve
             == pos.to_array().map(f32::to_bits)
 }
 
+#[cfg(feature = "parallel")]
+#[inline]
+fn unchanged_batch_target(
+    bodies: &RigidBodySet,
+    entry: &CharacterEntry,
+    pos: Vector,
+    committed_step: Option<u64>,
+) -> bool {
+    // The last dense query step synchronized both body poses with every
+    // live entry in this range. A single move since then may have queued
+    // another next pose. Also fall back for equal positions containing
+    // zero: set_translation may have preserved a different sign of zero.
+    if committed_step.is_some_and(|step| entry.edited_step != step) {
+        let same = entry.position == pos;
+        if !same || (pos.x != 0.0 && pos.y != 0.0 && pos.z != 0.0) {
+            debug_assert_eq!(same, unchanged_translation(bodies, entry.body, pos));
+            return same;
+        }
+    }
+    unchanged_translation(bodies, entry.body, pos)
+}
+
 /// Limiting result of the horizontal ray fan of [`ControllerMode::Fast`].
 #[derive(Debug, Clone, Copy)]
 struct FanHit {
@@ -1430,6 +1452,9 @@ struct CrowdStep {
     // Dense workers emit only the bits needed by the ordered write pass.
     #[cfg(feature = "parallel")]
     decisions: Vec<u8>,
+    // Valid for reuse only if the previous batch reached step_crowd.
+    #[cfg(feature = "parallel")]
+    dense_range: Option<(CharacterId, usize)>,
     // At most one batch may be deferred between two steps.
     pending: bool,
     // A scheduled player uses Rapier's kinematic friction on the next tick.
@@ -3006,6 +3031,13 @@ impl PhysicsWorld for RapierPhysicsWorld {
         }
         #[cfg(feature = "parallel")]
         let filter = (parallel_apply || self.crowd.pending) && self.filter_body_writes;
+        #[cfg(feature = "parallel")]
+        let committed_step = {
+            let range = (dense && self.crowd.pending).then_some((requests[0].character, n));
+            let consecutive = range.is_some() && self.crowd.dense_range == range;
+            self.crowd.dense_range = range;
+            (consecutive && self.crowd.was_query_only).then_some(self.steps)
+        };
         let outcomes = {
             let ctx = MoveCtx {
                 broad_phase: &self.broad_phase,
@@ -3048,11 +3080,10 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 let result = cached.unwrap_or_else(|| {
                     ctx.compute_move(&entry.setup(), entry.state(), desired, dt, false)
                 });
-                // A previous batch may have queued another target before
-                // the step. Never reuse the decision to skip a body write.
+                // Recheck the target even for a cached rest result.
                 #[cfg(feature = "parallel")]
                 let target = if filter
-                    && unchanged_translation(ctx.bodies, entry.body, result.position)
+                    && unchanged_batch_target(ctx.bodies, entry, result.position, committed_step)
                 {
                     None
                 } else {

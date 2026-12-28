@@ -52,22 +52,30 @@ fn dense_write_flags_keep_order_and_ignore_padding() {
 
 #[test]
 fn unchanged_checks_both_poses_and_exact_target_bits() {
-    let mut bodies = RigidBodySet::new();
-    let h = bodies.insert(RigidBodyBuilder::kinematic_position_based());
-    assert!(unchanged_translation(&bodies, h, Vector::ZERO));
-    assert!(!unchanged_translation(
-        &bodies,
-        h,
-        Vector::new(-0.0, 0., 0.)
-    ));
-    bodies
+    let mut world = RapierPhysicsWorld::new();
+    let id = world
+        .create_character(&CharacterControllerDesc::human(Vec3::ZERO))
+        .unwrap();
+    let entry = world.characters[id.0 as usize].as_ref().unwrap();
+    for step in [None, Some(1)] {
+        assert!(unchanged_batch_target(&world.bodies, entry, Vector::ZERO, step));
+        assert!(!unchanged_batch_target(
+            &world.bodies,
+            entry,
+            Vector::new(-0.0, 0., 0.),
+            step,
+        ));
+    }
+    let h = entry.body;
+    world
+        .bodies
         .get_mut(h)
         .unwrap()
         .set_next_kinematic_translation(Vector::X);
     // Returning to the present position must cancel a pending translation.
-    assert!(!unchanged_translation(&bodies, h, Vector::ZERO));
+    assert!(!unchanged_translation(&world.bodies, h, Vector::ZERO));
     // Reissuing a pending translation may wake the body.
-    assert!(!unchanged_translation(&bodies, h, Vector::X));
+    assert!(!unchanged_translation(&world.bodies, h, Vector::X));
 }
 
 #[test]
@@ -458,6 +466,62 @@ fn dense_targets_match_full_steps_with_holes_edits_and_repeated_batches() {
         .install(|| compare_crowd_with_full_steps(true));
 }
 
+#[test]
+fn dense_targets_track_changes_in_range_and_request_order() {
+    const DT: f32 = 1.0 / 60.0;
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
+            world.filter_body_writes = true;
+            world
+                .add_body(&BodyDesc::static_body(ColliderShape::cuboid(600., 0.5, 600.)))
+                .unwrap();
+            let requests: Vec<_> = (0..=CROWD_STEP_MIN)
+                .map(|i| {
+                    let pos = Vec3::new(1. + (i % 128) as f32 * 3., 4., 1. + (i / 128) as f32 * 3.);
+                    let mut desc = CharacterControllerDesc::human(pos);
+                    desc.mode = ControllerMode::Fast;
+                    let id = world.create_character(&desc).unwrap();
+                    let velocity = if i % 2 == 0 { Vec3::X } else { Vec3::ZERO };
+                    CharacterMoveRequest::new(id, velocity)
+                })
+                .collect();
+            world.step(DT);
+            for (offset, extra, reorder) in [
+                (0, 0, false),
+                (0, 0, false),
+                (1, 0, false),
+                (0, 1, false),
+                (0, 1, true),
+                (0, 1, false),
+                (0, 1, false),
+            ] {
+                let mut batch = requests[offset..offset + CROWD_STEP_MIN + extra].to_vec();
+                if reorder {
+                    batch.rotate_left(1);
+                }
+                world.move_characters_batch(&batch, DT).unwrap();
+                assert!(world.crowd.pending);
+                assert_eq!(
+                    world.crowd.dense_range,
+                    (!reorder).then_some((batch[0].character, batch.len()))
+                );
+                for (request, row) in batch.iter().zip(&world.batch_computed) {
+                    let ch = world.character(request.character).unwrap();
+                    let row = row.as_ref().unwrap();
+                    assert_eq!(
+                        row.target.is_none(),
+                        unchanged_translation(&world.bodies, ch.body, row.position),
+                    );
+                }
+                world.step(DT);
+            }
+        });
+}
+
 fn compare_crowd_with_full_steps(dense: bool) {
     const DT: f32 = 1.0 / 60.0;
     let make = || {
@@ -484,6 +548,7 @@ fn compare_crowd_with_full_steps(dense: bool) {
     };
     let (mut reference, mut requests, outside) = make();
     let (mut actual, _, _) = make();
+    actual.filter_body_writes = true;
     let first = requests[0].character;
     let last = requests[CROWD_STEP_MIN - 1].character;
     requests[0].desired_velocity = Vec3::X * 3.;
@@ -532,6 +597,13 @@ fn compare_crowd_with_full_steps(dense: bool) {
                 assert_eq!(a, b);
             }
         }
+        if tick == 4 {
+            // This entry has already moved, but its batch request is idle.
+            // The body still has two different poses until the next step.
+            for world in [&mut reference, &mut actual] {
+                world.move_character(requests[150].character, Vec3::X, DT).unwrap();
+            }
+        }
         reference.crowd.blocked = true;
         let a = reference.move_characters_batch(&requests, DT).unwrap();
         let b = actual.move_characters_batch(&requests, DT).unwrap();
@@ -542,8 +614,12 @@ fn compare_crowd_with_full_steps(dense: bool) {
             let expected: Vec<_> = requests
                 .iter()
                 .zip(&actual.batch_computed)
-                .filter(|(_, row)| row.as_ref().is_some_and(|r| r.target.is_some()))
-                .map(|(req, _)| req.character)
+                .filter_map(|(req, row)| {
+                    let ch = actual.character(req.character)?;
+                    let write = !unchanged_translation(&actual.bodies, ch.body, ch.position);
+                    assert_eq!(row.as_ref().unwrap().target.is_some(), write);
+                    write.then_some(req.character)
+                })
                 .collect();
             assert_eq!(actual.crowd.targets, expected);
         }
