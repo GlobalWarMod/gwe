@@ -516,6 +516,71 @@ fn action_windows_follow_shotgun_stages_and_jam_clear() {
 }
 
 #[test]
+fn muzzle_effects_respect_low_cover_and_the_confirmed_shot_range() {
+    let mut physics = RapierPhysicsWorld::new();
+    let aim = aim_down_range();
+    let fallback = camera_muzzle_fallback(aim.origin, aim.direction);
+    let clear = Some([0.0, 1.6, -10.0]);
+    assert_eq!(muzzle::clip_to_cover(&physics, aim.origin, fallback, clear), fallback);
+    // The shot hits a narrow edge in front of an otherwise clear muzzle.
+    let edge = Some([0.0, 1.6, -0.30]);
+    let clipped = muzzle::clip_to_cover(&physics, aim.origin, fallback, edge);
+    assert!((-0.30..0.0).contains(&clipped[2]));
+
+    // Now the eye clears the parapet but the lower, offset muzzle does not.
+    physics
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(0.5, 0.1, 0.05))
+                .at(PVec3::new(0.0, 1.46, -0.30)),
+        )
+        .unwrap();
+    physics.step(1.0 / 60.0);
+    assert!(!physics.cast_ray_world(
+        PVec3::from_array(aim.origin), PVec3::from_array(aim.direction), 10.0,
+    ).hit);
+    let clipped = muzzle::clip_to_cover(&physics, aim.origin, fallback, clear);
+    assert!((-0.25..-0.23).contains(&clipped[2]));
+    assert!((clipped[0] / clipped[2] - fallback[0] / fallback[2]).abs() < 1e-5);
+}
+
+#[test]
+fn close_wall_limits_flash_and_tracer_without_changing_the_bullet() {
+    let Some(registry) = load_registry() else {
+        return;
+    };
+    let mut physics = RapierPhysicsWorld::new();
+    physics
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(1.0, 1.0, 0.05))
+                .at(PVec3::new(0.0, 1.6, -0.35)),
+        )
+        .unwrap();
+    physics.step(1.0 / 60.0);
+    for muzzle in [None, Some([0.01, 1.52, -0.85])] {
+        let mut app = WeaponApp::from_section(&registry, "wpn_ak74_n", Some(ROOT), 0).unwrap();
+        let mut fx = RecordingFx::default();
+        app.update(
+            1.0 / 60.0,
+            WeaponInput { fire: true, reload: false },
+            aim_down_range(),
+            &physics,
+            None,
+            muzzle,
+            &mut fx,
+            None,
+        );
+        let bullet = app.manager().latest_bullet().unwrap();
+        assert_eq!(bullet.origin, aim_down_range().origin);
+        assert_eq!(bullet.kind, BulletKind::LevelImpact);
+        assert!((bullet.end[2] + 0.30).abs() < 1e-4);
+        assert_eq!(app.ammo(), (29, 90));
+        assert_eq!(fx.tracers[0].end, bullet.end);
+        assert_eq!(fx.flashes[0].pos, fx.tracers[0].start);
+        assert!((bullet.end[2]..0.0).contains(&fx.tracers[0].start[2]));
+    }
+}
+
+#[test]
 fn hitscan_against_test_physics_world_reports_level_impact() {
     let Some(registry) = load_registry() else {
         return;
