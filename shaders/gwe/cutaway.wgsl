@@ -14,6 +14,7 @@
 //   params.z = mode: 0 = dither (screen-door), 1 = hide (discard in radius)
 //   params.w = dither alpha (0..1, share of discarded pixels inside a cut)
 //   height.x = maximum ray height in metres (app scheduler; reserved here)
+//   height.yz = wall flags for points 0..15 and 16..31 (integer values)
 //   points[i].xyz = world-space cut sphere centre
 //   points[i].w   = cut sphere radius in metres
 const CUTAWAY_MAX_POINTS: i32 = 32;

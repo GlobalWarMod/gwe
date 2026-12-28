@@ -6,10 +6,10 @@
 //! Targets are indexed as `player`, `npc:<i>` (decorative ring actor index),
 //! `agent:<i>` (simulation agent index) or a bare `<i>`: a simulation agent
 //! when `--sim` is active, otherwise a decorative NPC. Each target casts up to
-//! three rays along two directions from chest height (`TARGET_ORIGIN_HEIGHT` above the feet) against
+//! four rays along two axes through chest height (`TARGET_ORIGIN_HEIGHT` above the feet) against
 //! the level geometry only: straight up (`cutaway_max_height`, roofs /
 //! ceilings) and towards the Primary camera (`CAMERA_RAY_MARGIN` before the
-//! camera). An obstructed camera segment is also tested in reverse. Hits become cut spheres of `cutaway_radius` metres, capped by
+//! camera). An obstructed camera segment is also tested in reverse and once inside the gap. Cuts use `cutaway_radius` metres, capped by
 //! `cutaway_max_targets` / `cutaway_max_points`. Recasts happen on the
 //! `cutaway_recast_ms` timer, on a target / camera displacement of more than
 //! [`move_eps`] metres, on a world epoch, target identity or teleport change,
