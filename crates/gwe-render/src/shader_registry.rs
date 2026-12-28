@@ -76,6 +76,10 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("water_xray", true),
     ("world", true),
     ("world_gbuffer", false),
+    // Append so existing shader override priorities stay stable.
+    ("scope_material", false),
+    ("models_scope_glass", true),
+    ("models_lense_scope", true),
 ];
 
 /// One WGSL source record (plan 45 §4.8): a canonical file or a virtual

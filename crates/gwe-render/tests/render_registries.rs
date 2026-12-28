@@ -237,7 +237,7 @@ fn builtin_shader_sources_match_the_canonical_files_on_disk() {
     let mut registered: Vec<String> = registry.names().into_iter().map(str::to_string).collect();
     registered.sort();
     assert_eq!(registered, on_disk, "shader registry drifted from shaders/gwe");
-    assert_eq!(registered.len(), 37);
+    assert_eq!(registered.len(), 40);
 }
 
 #[test]

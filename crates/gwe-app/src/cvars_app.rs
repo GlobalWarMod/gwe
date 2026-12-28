@@ -554,7 +554,9 @@ pub fn sync_first_frame(cfg: &mut Config, startup: CVars, registry: &CVars) {
     }
     let mut effective = registry.clone();
     for name in startup.names() {
-        let already_used = name.starts_with("g_")
+        // Optical targets and the split HUD mesh are created only after
+        // this sync, so a startup console command can still select PiP.
+        let already_used = (name.starts_with("g_") && name != "g_3d_scopes")
             || name.starts_with("ui_")
             || name.starts_with("net_")
             || matches!(
@@ -1018,6 +1020,22 @@ mod tests {
         assert_eq!(showfps_value("full").unwrap(), "3");
         assert_eq!(showfps_value("2").unwrap(), "2");
         assert!(showfps_value("loud").is_err());
+    }
+
+    #[test]
+    fn startup_console_can_select_3d_scopes_before_the_renderer_is_created() {
+        for enabled in [true, false] {
+            let shared = new_registry();
+            let mut registry = lock(&shared);
+            registry.set("g_3d_scopes", if enabled { "0" } else { "1" }).unwrap();
+            let startup = registry.clone();
+            registry.set("g_3d_scopes", if enabled { "1" } else { "0" }).unwrap();
+            registry.set("g_play", "1").unwrap();
+            let mut cfg = Config::default();
+            sync_first_frame(&mut cfg, startup, &registry);
+            assert_eq!(cfg.optic_views, enabled);
+            assert!(!cfg.play, "the world has already been initialized");
+        }
     }
 
     #[test]
