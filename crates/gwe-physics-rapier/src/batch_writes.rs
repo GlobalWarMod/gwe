@@ -358,6 +358,19 @@ fn crowd_filter_keeps_escaping_leaves_in_request_order() {
 
 #[test]
 fn crowd_queries_match_full_steps_and_resume_dynamics() {
+    compare_crowd_with_full_steps(false);
+}
+
+#[test]
+fn dense_targets_match_full_steps_with_holes_edits_and_repeated_batches() {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| compare_crowd_with_full_steps(true));
+}
+
+fn compare_crowd_with_full_steps(dense: bool) {
     const DT: f32 = 1.0 / 60.0;
     let make = || {
         let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
@@ -389,7 +402,9 @@ fn crowd_queries_match_full_steps_and_resume_dynamics() {
     requests[CROWD_STEP_MIN - 1].desired_velocity = -Vec3::X;
     let mut dynamic = None;
     for tick in 0..14 {
-        requests.rotate_right(19);
+        if !dense {
+            requests.rotate_right(19);
+        }
         // Exercise both the two-writer and small serial paths. Most bodies
         // move on the two ticks with a direct correction and a restore.
         if (1..=3).contains(&tick) {
@@ -415,6 +430,16 @@ fn crowd_queries_match_full_steps_and_resume_dynamics() {
         let b = actual.move_characters_batch(&requests, DT).unwrap();
         assert_eq!(a, b);
         assert_eq!(actual.crowd.pending, dynamic.is_none());
+        if dense && actual.crowd.pending {
+            assert_eq!(actual.crowd.decisions.len(), requests.len());
+            let expected: Vec<_> = requests
+                .iter()
+                .zip(&actual.batch_computed)
+                .filter(|(_, row)| row.as_ref().is_some_and(|r| r.target.is_some()))
+                .map(|(req, _)| req.character)
+                .collect();
+            assert_eq!(actual.crowd.targets, expected);
+        }
         for world in [&mut reference, &mut actual] {
             match tick {
                 1 => {
