@@ -286,7 +286,12 @@ fn resting_batch_matches_fresh_queries_on_stop_jump_and_restart() {
 
 #[test]
 fn crowd_filter_keeps_escaping_leaves_in_request_order() {
-    let n = 8_203;
+    for n in [2_051, 8_203] {
+        check_filter_order(n);
+    }
+}
+
+fn check_filter_order(n: usize) {
     let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
     let mut handles = Vec::new();
     for i in 0..n {
