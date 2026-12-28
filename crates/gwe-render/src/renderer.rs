@@ -3372,6 +3372,25 @@ impl Renderer {
             vec![crate::view::primary_view()]
         };
 
+        // Plan 94 D2: the real device limits are validated against every
+        // frame target of this primary size and the computed extra-view
+        // sizes before the first texture is created.
+        crate::size_budget::validate_plan(
+            &device.capabilities(),
+            &crate::size_budget::TargetPlanOptions {
+                width: primary_size.0,
+                height: primary_size.1,
+                demo_views,
+                hdr,
+                deferred: false,
+                shadow: None,
+                msaa_samples: 1,
+                history_targets: 0,
+                budget_bytes: None,
+            },
+        )
+        .map_err(|e| e.into_rhi("renderer init"))?;
+
         // Instanced detail objects (`level.details`): the HDR / legacy
         // variant of `details.wgsl` is compiled once here; models, the atlas
         // and the per-view instances arrive later through `set_details` /
@@ -7818,6 +7837,28 @@ impl Renderer {
             depth: None,
         })?;
         // --- per-view G-buffer targets + lighting group 0 --------------------
+        // Plan 94 D2: the G-buffer targets are validated against the real
+        // device limits (size, checked products, copy budget) before any of
+        // them is allocated; an over-limit set is a named error.
+        {
+            let caps = device.capabilities();
+            for (vi, target) in self.view_targets.iter().enumerate() {
+                let (w, h) = (target.width.max(1), target.height.max(1));
+                for (suffix, format) in [
+                    ("g0", Format::Rgba8UnormSrgb),
+                    ("g1", Format::Rgba16Float),
+                    ("g2", Format::Rgba16Float),
+                    ("depth", DEPTH_FORMAT),
+                ] {
+                    let label = format!("gbuffer-v{vi}-{suffix}");
+                    caps.check_texture_size(&label, w, h, 1, 1)
+                        .and_then(|_| caps.check_copy_staging(&label, w, h, format))
+                        .map_err(|e| {
+                            RhiError::Unsupported(format!("deferred-lite: {e}"))
+                        })?;
+                }
+            }
+        }
         let mut gbuffer: Vec<GbTargetGpu> = Vec::with_capacity(self.view_targets.len());
         let mut total_bytes = 0u64;
         let gb_usage = TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING;
@@ -7987,6 +8028,14 @@ impl Renderer {
         let _z = gwe_profiler::zone!("render/shadow_alloc");
         let n = cascades.clamp(1, MAX_SHADOW_CASCADES) as usize;
         let res = resolution.max(1);
+        // Plan 94 D2: the cascade depth maps are validated against the real
+        // device limits before they are allocated.
+        {
+            let caps = self.device.capabilities();
+            caps.check_texture_size("shadow", res, res, 1, 1)
+                .and_then(|_| caps.check_copy_staging("shadow", res, res, DEPTH_FORMAT))
+                .map_err(|e| RhiError::Unsupported(format!("shadow maps: {e}")))?;
+        }
         let views = self.views.len();
         let mut textures: Vec<Vec<TextureResource>> = Vec::with_capacity(views);
         for vi in 0..views {

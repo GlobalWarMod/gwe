@@ -48,6 +48,7 @@ mod cvars_runtime;
 mod overlays_ui;
 mod os_stats;
 mod registry_app;
+mod resolution_app;
 mod save_app;
 mod save_menu_app;
 mod save_ui;
@@ -1816,9 +1817,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
         }
     }
-    if cfg.width == 0 || cfg.height == 0 {
-        return Err("width/height must be > 0".to_string());
-    }
+    // Plan 94 D2: one final resolution check of the effective CLI values
+    // before anything (world, window, GPU) is created.
+    resolution_app::validate_final_resolution("cli", cfg.width, cfg.height, cfg.test_scene)?;
     if cfg.ui_lua.is_some() && cfg.ui.is_some() {
         return Err("--ui (legacy XML screen) and --ui-lua cannot be combined".to_string());
     }
@@ -2833,6 +2834,32 @@ fn use_demo_views(cfg: &Config) -> bool {
     cfg.demo_views || !(cfg.play || cfg.net_host || cfg.net_connect.is_some())
 }
 
+/// Target plan of the current configuration at `width x height` (plan 94 D2).
+fn target_plan_options(cfg: &Config, width: u32, height: u32) -> gwe_render::TargetPlanOptions {
+    resolution_app::plan_options(
+        width,
+        height,
+        use_demo_views(cfg),
+        cfg.hdr,
+        cfg.deferred,
+        cfg.shadows.then_some((cfg.shadow_res, cfg.shadow_cascades)),
+    )
+}
+
+/// Post-device limit check (plan 94 D2): returns the render size to use.
+/// Strict measurement returns an error without substituting the resolution;
+/// interactive mode reports the downscale with an explicit message.
+fn fit_render_size(cfg: &Config, device: &dyn Device, strict: bool) -> Result<(u32, u32), String> {
+    let opts = target_plan_options(cfg, cfg.width, cfg.height);
+    let bounds = resolution_app::bounds(cfg.test_scene);
+    let fit = resolution_app::fit_device_targets(&device.capabilities(), &opts, bounds, strict)?;
+    if let Some(message) = fit.message() {
+        println!("{message}");
+        log::warn!("{message}");
+    }
+    Ok((fit.width(), fit.height()))
+}
+
 fn new_game_renderer(
     cfg: &Config,
     device: Arc<dyn Device>,
@@ -3471,12 +3498,16 @@ fn run_headless(
             .map_err(rerr)?,
     );
     log_device(&*device);
+    // Plan 94 D2: the real device limits are checked against the requested
+    // size and every frame target before the renderer is created.
+    let (render_w, render_h) =
+        fit_render_size(cfg, &*device, RunRequirements::from_config(cfg).strict)?;
     let mut renderer = new_game_renderer(
         cfg,
         device.clone(),
         RendererConfig {
-            width: cfg.width,
-            height: cfg.height,
+            width: render_w,
+            height: render_h,
             surface_format: None,
             hdr: cfg.hdr,
         },
@@ -5099,22 +5130,30 @@ fn run_windowed(
                                 .map_err(rerr)?,
                         );
                         log_device(&*device);
+                        // Plan 94 D2: the real device limits are checked
+                        // against every frame target before the surface and
+                        // the renderer are configured.
+                        let (render_w, render_h) = fit_render_size(
+                            &cfg,
+                            &*device,
+                            RunRequirements::from_config(&cfg).strict,
+                        )?;
                         let format = device
-                            .configure_surface(&surface, cfg.width, cfg.height, cfg.vsync)
+                            .configure_surface(&surface, render_w, render_h, cfg.vsync)
                             .map_err(rerr)?;
                         log::info!(
                             "surface configured: format {:?}, {}x{}, vsync {}",
                             format,
-                            cfg.width,
-                            cfg.height,
+                            render_w,
+                            render_h,
                             cfg.vsync
                         );
                         let mut renderer = new_game_renderer(
                             &cfg,
                             device.clone(),
                             RendererConfig {
-                                width: cfg.width,
-                                height: cfg.height,
+                                width: render_w,
+                                height: render_h,
                                 surface_format: Some(format),
                                 hdr: cfg.hdr,
                             },
@@ -5266,7 +5305,7 @@ fn run_windowed(
                             cursor_capture_wanted: false,
                             router: ui_router::WindowInputRouter::new(),
                             applied_window_mode: cfg.window_mode,
-                            applied_window_resolution: (cfg.width, cfg.height),
+                            applied_window_resolution: (render_w, render_h),
                             net,
                             cutaway: cutaway_app::CutawayApp::new(cfg.cutaway_entities.clone()),
                             save_menu_was_open: false,
@@ -5929,10 +5968,41 @@ fn run_windowed(
                     Flow::Continue
                 }
                 PlatformEvent::Input(InputEvent::Resized { width, height }) => {
-                    if let Some(st) = state.as_mut() {
-                        match st.device.configure_surface(&st.surface, width, height, cfg.vsync) {
-                            Ok(fmt) => log::info!("surface resized: {}x{} ({:?})", width, height, fmt),
-                            Err(e) => log::warn!("surface reconfigure failed: {e}"),
+                    // Plan 94 D2: the final window size is validated after
+                    // every resize; `0 x n` / `n x 0` is a pause, an
+                    // over-limit size is refused with a warning.
+                    let max_dim = state
+                        .as_ref()
+                        .map(|st| st.device.capabilities().max_texture_dimension_2d)
+                        .unwrap_or(0);
+                    match resolution_app::classify_resize(width, height, cfg.test_scene, max_dim) {
+                        Ok(gwe_render::WindowSize::Paused) => {
+                            log::info!(
+                                "window: {}x{} (minimised) — rendering paused",
+                                width,
+                                height
+                            );
+                        }
+                        Ok(gwe_render::WindowSize::Active { width, height }) => {
+                            if let Some(st) = state.as_mut() {
+                                match st.device.configure_surface(
+                                    &st.surface,
+                                    width,
+                                    height,
+                                    cfg.vsync,
+                                ) {
+                                    Ok(fmt) => log::info!(
+                                        "surface resized: {}x{} ({:?})",
+                                        width,
+                                        height,
+                                        fmt
+                                    ),
+                                    Err(e) => log::warn!("surface reconfigure failed: {e}"),
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("window: resize {}x{} ignored: {e}", width, height);
                         }
                     }
                     wref.request_redraw();
@@ -6907,10 +6977,36 @@ fn run_windowed(
                                     log::info!("{line}");
                                 }
                                 let (w, h) = wref.inner_size();
-                                if let Err(e) =
-                                    st.device.configure_surface(&st.surface, w, h, cfg.vsync)
-                                {
-                                    log::warn!("surface reconfigure failed: {e}");
+                                // Plan 94 D2: reconfigure only a valid,
+                                // non-zero pending size (device limits included).
+                                let max_dim =
+                                    st.device.capabilities().max_texture_dimension_2d;
+                                match resolution_app::classify_resize(
+                                    w,
+                                    h,
+                                    cfg.test_scene,
+                                    max_dim,
+                                ) {
+                                    Ok(gwe_render::WindowSize::Active { width, height }) => {
+                                        if let Err(e) = st.device.configure_surface(
+                                            &st.surface,
+                                            width,
+                                            height,
+                                            cfg.vsync,
+                                        ) {
+                                            log::warn!("surface reconfigure failed: {e}");
+                                        }
+                                    }
+                                    Ok(gwe_render::WindowSize::Paused) => {
+                                        log::info!(
+                                            "window: {}x{} (minimised) — rendering paused",
+                                            w,
+                                            h
+                                        );
+                                    }
+                                    Err(e) => {
+                                        log::warn!("window: {}x{} not applied: {e}", w, h);
+                                    }
                                 }
                                 wref.request_redraw();
                                 return Flow::Continue;
@@ -7386,6 +7482,17 @@ fn main() {
     }
     let mut cfg = cfg;
     cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
+    // Plan 94 D2: one final check of the effective size after CLI + archive
+    // + `--cvar`, before any resource, world or GPU object is created.
+    if let Err(e) = resolution_app::validate_final_resolution(
+        "configured",
+        cfg.width,
+        cfg.height,
+        cfg.test_scene,
+    ) {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
     // Plan 90 L2: run requirements are derived from the command line before
     // any resource (shaders, configs, level, assets) is read.
     let requirements = RunRequirements::from_config(&cfg);

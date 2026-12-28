@@ -186,11 +186,6 @@ fn to_wgpu_stages(s: ShaderStages) -> wgpu::ShaderStages {
     }
     out
 }
-
-fn align_up(v: u32, align: u32) -> u32 {
-    (v + align - 1) / align * align
-}
-
 // ---------------------------------------------------------------------------
 // Adapter-private resource payloads
 // ---------------------------------------------------------------------------
@@ -541,6 +536,9 @@ impl RhiInstance for WgpuInstance {
         }))
         .map_err(|e| self.init_error("request_device", e))?;
 
+        // Real device limits, not the adapter's ideal numbers: `device.limits()`
+        // returns the limits the device was actually created with (plan 94 D2).
+        let device_limits = device.limits();
         let parallel = matches!(
             info.backend,
             wgpu::Backend::Dx12 | wgpu::Backend::Vulkan | wgpu::Backend::Metal
@@ -555,8 +553,11 @@ impl RhiInstance for WgpuInstance {
             compute_shaders: true,
             timestamp_queries: features.contains(wgpu::Features::TIMESTAMP_QUERY),
             gpu_timestamps,
-            max_color_attachments: limits.max_color_attachments,
+            max_color_attachments: device_limits.max_color_attachments,
             bc_textures,
+            max_texture_dimension_2d: device_limits.max_texture_dimension_2d,
+            max_texture_array_layers: device_limits.max_texture_array_layers,
+            max_buffer_size: device_limits.max_buffer_size,
         };
         let adapter_info = AdapterInfo {
             name: info.name.clone(),
@@ -617,12 +618,13 @@ fn poll_device(device: &wgpu::Device, wait: bool) {
     }
 }
 
-/// Validates a texture descriptor against the adapter capabilities before any
-/// backend resource is created: block-compressed formats (BC1..BC5) are
-/// refused with a named error when the adapter has no BC texture support
-/// (`Capabilities::bc_textures == false`).
+/// Validates a texture descriptor against the real device capabilities before
+/// any backend resource is created: block-compressed formats without BC
+/// support, zero / over-limit dimensions (`max_texture_dimension_2d`), layers
+/// and the mip chain (`plan 94 D2`). A descriptor over the device limits is a
+/// named error, never a backend validation panic in `create_texture`.
 fn validate_texture_desc(caps: &Capabilities, desc: &TextureDesc) -> Result<(), RhiError> {
-    caps.check_texture_format(desc.label.as_str(), desc.format)
+    caps.check_texture_desc(desc)
 }
 
 impl WgpuDevice {
@@ -912,7 +914,13 @@ impl Device for WgpuDevice {
                 (bx * 4, by * 4, bx * block_bytes, by)
             } else {
                 let bpp = desc.format.bytes_per_pixel();
-                (m.width, m.height, m.width * bpp, m.height)
+                let row = m.width.checked_mul(bpp).ok_or_else(|| {
+                    RhiError::Unsupported(format!(
+                        "texture '{}': mip {} row pitch {} x {bpp} overflows u32",
+                        desc.label, m.level, m.width
+                    ))
+                })?;
+                (m.width, m.height, row, m.height)
             };
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -1493,13 +1501,37 @@ impl Device for WgpuDevice {
             let bb = wt.format.block_bytes().unwrap_or(0);
             let bx = wt.width.max(1).div_ceil(4);
             let by = wt.height.max(1).div_ceil(4);
-            (bx * 4, by * 4, bx * bb, by)
+            let row = bx.checked_mul(bb).ok_or_else(|| {
+                RhiError::Unsupported(format!(
+                    "readback: compressed row pitch of {} px overflows u32",
+                    wt.width
+                ))
+            })?;
+            (bx * 4, by * 4, row, by)
         } else {
             let bpp = wt.format.bytes_per_pixel();
-            (wt.width, wt.height, wt.width * bpp, wt.height)
+            let row = wt.width.checked_mul(bpp).ok_or_else(|| {
+                RhiError::Unsupported(format!(
+                    "readback: row pitch {} x {bpp} overflows u32",
+                    wt.width
+                ))
+            })?;
+            (wt.width, wt.height, row, wt.height)
         };
-        let padded_row = align_up(row_bytes, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let staging_size = (padded_row as u64) * (rows as u64);
+        // Plan 94 D2: the padded row pitch and the staging size are computed
+        // with checked arithmetic and validated against the real device
+        // `max_buffer_size` before the buffer is created.
+        let padded_row = row_bytes
+            .checked_add(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT - 1)
+            .map(|v| v / wgpu::COPY_BYTES_PER_ROW_ALIGNMENT * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            .ok_or_else(|| {
+                RhiError::Unsupported(format!(
+                    "readback: row pitch {row_bytes} overflows the 256-byte alignment"
+                ))
+            })?;
+        let staging_size = self
+            .caps
+            .checked_copy_staging("gwe-readback", row_bytes as u64, rows)?;
 
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gwe-readback"),
@@ -1550,7 +1582,10 @@ impl Device for WgpuDevice {
             .slice(..)
             .get_mapped_range()
             .map_err(|e| err("get_mapped_range", e))?;
-        let mut data = vec![0u8; (row_bytes as usize) * (rows as usize)];
+        let data_len = (row_bytes as usize)
+            .checked_mul(rows as usize)
+            .ok_or_else(|| RhiError::Unsupported("readback: staging size overflows usize".into()))?;
+        let mut data = vec![0u8; data_len];
         for y in 0..rows as usize {
             let src = y * padded_row as usize;
             let dst = y * row_bytes as usize;
@@ -2518,6 +2553,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             mip_levels: 1,
         };
         assert!(validate_texture_desc(&no_bc, &rgba).is_ok());
+    }
+
+    /// Plan 94 D2: a descriptor over the real device limit is a named error
+    /// before the backend creates the texture (8192 passes, 8193 fails).
+    #[test]
+    fn texture_desc_over_device_limit_is_rejected_by_name() {
+        let caps = Capabilities {
+            max_texture_dimension_2d: 8192,
+            max_texture_array_layers: 4,
+            max_buffer_size: 256 * 1024 * 1024,
+            ..Default::default()
+        };
+        let desc = |w: u32, h: u32, mips: u32| TextureDesc {
+            label: format!("t-{w}x{h}-m{mips}"),
+            width: w,
+            height: h,
+            format: rhi::Format::Rgba8Unorm,
+            usage: TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+            sample_count: 1,
+            mip_levels: mips,
+        };
+        assert!(validate_texture_desc(&caps, &desc(8192, 64, 1)).is_ok());
+        let err = validate_texture_desc(&caps, &desc(8193, 64, 1))
+            .expect_err("8193 must exceed the device limit");
+        assert!(matches!(err, RhiError::Unsupported(_)), "{err:?}");
+        assert!(err.to_string().contains("8193x64"), "{err}");
+        assert!(err.to_string().contains("max_texture_dimension_2d = 8192"), "{err}");
+        assert!(validate_texture_desc(&caps, &desc(64, 8193, 1)).is_err());
+        assert!(validate_texture_desc(&caps, &desc(64, 64, 7)).is_ok());
+        assert!(validate_texture_desc(&caps, &desc(64, 64, 8)).is_err());
+        assert!(validate_texture_desc(&caps, &desc(0, 64, 1)).is_err());
     }
 
     #[test]
