@@ -17,7 +17,29 @@ struct EnvironmentUniform {
     // `fog_phase`: x = Henyey-Greenstein anisotropy g, y = far plane (m,
     // 0 = no clamp).
     fog_phase: vec4<f32>,
+    torch_pos: vec4<f32>,
+    torch_dir: vec4<f32>,
+    lamp_count: vec4<f32>,
+    lamps: array<vec4<f32>, 64>,
 };
+
+fn local_lamp_light(pos: vec3<f32>, normal: vec3<f32>, e: EnvironmentUniform) -> vec3<f32> {
+    if (e.lamp_count.x == 0.0) { return vec3<f32>(0.0); }
+    var lamps = e.lamps;
+    var light = vec3<f32>(0.0);
+    for (var i = 0u; i < u32(e.lamp_count.x); i++) {
+        let lamp = lamps[2u * i];
+        let delta = lamp.xyz - pos;
+        let d2 = dot(delta, delta);
+        let radius2 = lamp.w * lamp.w;
+        if (d2 < radius2) {
+            let diffuse = max(dot(normal, delta) * inverseSqrt(max(d2, 1e-6)), 0.0);
+            let fade = 1.0 - d2 / radius2;
+            light += lamps[2u * i + 1u].rgb * diffuse * fade * fade;
+        }
+    }
+    return light;
+}
 
 const HEIGHT_FOG_EPS: f32 = 1e-3;
 const HEIGHT_FOG_MAX_TAU: f32 = 80.0;

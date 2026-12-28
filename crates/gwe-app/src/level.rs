@@ -35,6 +35,7 @@ mod texture_read;
 pub struct LevelAssets {
     pub level_name: String,
     pub mesh: WorldMesh,
+    pub indoor_lamps: Vec<[f32; 8]>,
     /// Primary (largest decoded) material texture; the single-texture fallback
     /// used by consumers that only need one texture (e.g. the NPC skin
     /// fallback).
@@ -2821,7 +2822,7 @@ fn load_inner(
         mesh.indices.len(),
         batches.len()
     ));
-    drop(level_file);
+    let indoor_lamps = level_file.map(|level| level.point_lights).unwrap_or_default();
 
     // --- level.cform (AABB for the camera) ---------------------------------
     let cform_path = format!("levels/{level_name}/level.cform");
@@ -2936,6 +2937,7 @@ fn load_inner(
     report.push(format!("memory: world geometry={geometry} textures={texture_bytes} cform={collision_bytes} ram={ram}/{} vram={vram}/{} cpu_gpu_payload_overlap={}",
         budget.ram, budget.vram, ram - collision_bytes + vram));
     Ok(LevelAssets {
+        indoor_lamps,
         level_name,
         mesh,
         primary_texture: primary,

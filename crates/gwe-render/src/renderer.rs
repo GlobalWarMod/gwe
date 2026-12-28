@@ -1436,6 +1436,7 @@ pub struct Renderer {
     quad_pipelines: HashMap<Format, Pipeline>,
     /// Shared environment uniform buffer (see [`Renderer::set_environment`]).
     env_buffer: Buffer,
+    indoor_lamps: Vec<[f32; 8]>,
     /// Cutaway occlusion (plan 39, `cutaway.rs`): CPU settings (default
     /// disabled), the cut spheres and the shared 544-byte `CutawayUniform`
     /// buffer bound as group 1 binding 8 of every world material.
@@ -4529,6 +4530,7 @@ impl Renderer {
             world_lmap_sampler,
             quad_pipelines,
             env_buffer,
+            indoor_lamps: Vec::new(),
             cutaway: CutawaySettings::default(),
             cutaway_points: Vec::new(),
             cutaway_contacts: false,
@@ -7706,11 +7708,20 @@ impl Renderer {
         self.weather_visual
     }
 
-    /// Writes the shared environment uniform (`EnvironmentUniform`, 144
-    /// bytes): the historical lighting/fog prefix plus the weather visual v2
-    /// tail (wetness/time + height fog). Stack scratch only (no allocation).
+    /// Replace the current level's point lights. An empty slice disables local lighting.
+    pub fn set_indoor_lamps(&mut self, lamps: &[[f32; 8]]) {
+        self.indoor_lamps.clear();
+        let count = lamps.len().min(crate::weather_visual::MAX_INDOOR_LAMPS);
+        self.indoor_lamps.extend_from_slice(&lamps[..count]);
+    }
+
+    /// Writes weather and local lighting together so per-view updates preserve both.
     fn write_env_uniform(&self, env: &Environment) {
-        let packed = pack_env_uniform(env, &self.tonemap, &self.weather_visual, self.anim_time);
+        let mut packed = pack_env_uniform(env, &self.tonemap, &self.weather_visual, self.anim_time);
+        packed[44] = self.indoor_lamps.len() as f32;
+        for (dst, lamp) in packed[48..].chunks_exact_mut(8).zip(&self.indoor_lamps) {
+            dst.copy_from_slice(lamp);
+        }
         let mut scratch = [0u8; ENV_UNIFORM_BYTES as usize];
         write_uniform_f32(&*self.device, &self.env_buffer, &packed, &mut scratch);
     }

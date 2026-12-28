@@ -1018,6 +1018,8 @@ pub struct LevelFile {
     /// Parsed `fsL_PORTALS` records (`CPortal::level_portal_data_t`).
     pub portals: Vec<LevelPortal>,
     pub portals_len: Option<usize>,
+    /// Point lights: position, radius, diffuse RGB and padding.
+    pub point_lights: Vec<[f32; 8]>,
     pub light_dynamic_len: Option<usize>,
     pub glows_len: Option<usize>,
     pub warnings: Vec<String>,
@@ -1197,7 +1199,25 @@ impl LevelFile {
                     out.portals = portals;
                     out.warnings.extend(warn);
                 }
-                level_chunk::FS_L_LIGHT_DYNAMIC => out.light_dynamic_len = Some(payload.len()),
+                level_chunk::FS_L_LIGHT_DYNAMIC => {
+                    out.light_dynamic_len = Some(payload.len());
+                    // Controller id followed by D3DLIGHT9. Skip directional sun and spots.
+                    let records = payload.chunks_exact(108);
+                    if !records.remainder().is_empty() {
+                        out.warnings.push("invalid dynamic light record size".into());
+                        continue;
+                    }
+                    for record in records {
+                        if record[4..8] != 1u32.to_le_bytes() {
+                            continue;
+                        }
+                        let f = |i: usize| f32::from_le_bytes(record[i..i + 4].try_into().unwrap());
+                        let lamp = [f(56), f(60), f(64), f(80), f(8), f(12), f(16), 0.0];
+                        if lamp.iter().all(|v| v.is_finite()) && lamp[3] > 0.0 {
+                            out.point_lights.push(lamp);
+                        }
+                    }
+                }
                 level_chunk::FS_L_GLOWS => out.glows_len = Some(payload.len()),
                 _ => {}
             }
