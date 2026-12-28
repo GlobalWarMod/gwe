@@ -637,6 +637,8 @@ struct WorldGpu {
     /// Per-material group 1 bind groups (base/lightmap/detail + material
     /// uniform), indexed by [`WorldBatchGpu::material`].
     materials: Vec<WorldMaterialGpu>,
+    /// Unculled fallback for the water SSR visibility check.
+    has_water: bool,
     /// Material batches in draw order (grouped by base texture).
     batches: Vec<WorldBatchGpu>,
     /// Indices of `batches` sorted by `index_start` (legacy range -> batch
@@ -1058,8 +1060,24 @@ struct WaterGeneration {
     /// `true` = deferred-lite scene depth (G-buffer depth), `false` = forward
     /// persistent scene depth target.
     deferred: bool,
+    /// Optional primary-view HDR snapshot and SSR pipeline pair.
+    ssr: bool,
     /// Shared binding counter (`set_sky_textures` / `set_water_normal`).
     bindings: u64,
+}
+
+struct WaterPipelines {
+    pipeline: Pipeline,
+    depth_copy_pipeline: Pipeline,
+    layout: BindGroupLayout,
+    depth_copy_layout: BindGroupLayout,
+}
+
+struct WaterSsrGpu {
+    opaque: TextureResource,
+    pipelines: WaterPipelines,
+    depth_group: BindGroup,
+    water_group: BindGroup,
 }
 
 /// GPU side of the `high` ("GWE water v2") water branch: one complete set of
@@ -1070,6 +1088,7 @@ struct WaterGeneration {
 /// the frame boundary after next so in-flight GPU work never references freed
 /// objects.
 struct WaterHighGpu {
+    ssr: Option<WaterSsrGpu>,
     /// Water surface pipeline (`fs_main` of `water_high_wgsl`): group 0 =
     /// world view + environment, 1 = level material, 2 = shadow group
     /// (unused, bound by the pass), 3 = `water_high_layout`.
@@ -1105,7 +1124,10 @@ impl WaterHighGpu {
             .flatten()
             .map(|t| t.width() as u64 * t.height() as u64 * 4)
             .sum::<u64>();
-        copies + forward
+        let hdr = self.ssr.as_ref().map_or(0, |s| {
+            u64::from(s.opaque.width()) * u64::from(s.opaque.height()) * 8
+        });
+        copies + forward + hdr
     }
 }
 
@@ -1330,6 +1352,7 @@ pub struct Renderer {
     /// `true` = draw water materials with the water shader (`--no-water`
     /// switches it off: water falls back to the plain alpha-blend pipeline).
     water_enabled: bool,
+    water_ssr: bool,
     /// Bound sky atlas / normal map of the water group (replaced by
     /// [`Renderer::set_sky_textures`] / [`Renderer::set_water_normal`]).
     water_sky_tex: Option<TextureResource>,
@@ -4252,6 +4275,7 @@ impl Renderer {
         water_bind_group,
         water_uniform,
         water_enabled: false,
+        water_ssr: false,
         water_sky_tex: None,
         water_normal_tex: None,
         water_fallback,
@@ -4839,6 +4863,9 @@ impl Renderer {
             texture_mips: stats.texture_mips,
             compressed_textures: stats.compressed_textures,
             textures: tex_gpus,
+            has_water: materials
+                .iter()
+                .any(|m| m.water && matches!(m.blend, WorldBlendMode::AlphaBlend)),
             materials,
             batches: drawable,
             batches_by_start,
@@ -6332,6 +6359,34 @@ impl Renderer {
         self.water_enabled
     }
 
+    /// Request screen-space water reflections. Only the primary deferred
+    /// HDR view in High mode can use the scene before transparent draws.
+    pub fn set_water_ssr(&mut self, enabled: bool) {
+        self.water_ssr = enabled;
+    }
+
+    fn water_ssr_requested(&self) -> bool {
+        self.water_ssr
+            && self.water_enabled
+            && self.hdr
+            && self.deferred
+            && self.world.as_ref().is_some_and(|world| world.has_water)
+    }
+
+    fn water_ssr_for_view(&self, vi: usize) -> Option<&WaterSsrGpu> {
+        if vi != PRIMARY_VIEW_INDEX {
+            return None;
+        }
+        let ssr = self.water_high.as_ref()?.ssr.as_ref()?;
+        if self
+            .world_view_list(vi)
+            .is_some_and(|list| list.water_indices().is_empty())
+        {
+            return None;
+        }
+        Some(ssr)
+    }
+
     /// Water shader mode the render path actually uses (`--water xray|high`) —
     /// the effective mode, not the requested one (see [`Self::water_status`]).
     pub fn water_mode(&self) -> WaterMode {
@@ -6411,8 +6466,8 @@ impl Renderer {
         self.water_intensity
     }
 
-    /// GPU bytes of the persistent `high` water targets (depth copies +
-    /// forward depth), `0` in `xray` mode.
+    /// GPU bytes of the persistent `high` water targets (depth copies,
+    /// forward depth, optional HDR snapshot), `0` in `xray` mode.
     pub fn water_high_bytes(&self) -> u64 {
         self.water_high.as_ref().map(|w| w.bytes()).unwrap_or(0)
     }
@@ -6427,6 +6482,7 @@ impl Renderer {
                 .map(|t| (t.width.max(1), t.height.max(1)))
                 .collect(),
             deferred: self.deferred,
+            ssr: self.water_ssr_requested(),
             bindings: self.water_bindings_gen,
         }
     }
@@ -6435,6 +6491,7 @@ impl Renderer {
     /// / binding counter (allocation-free).
     fn water_generation_matches(&self, generation: &WaterGeneration) -> bool {
         generation.deferred == self.deferred
+            && generation.ssr == self.water_ssr_requested()
             && generation.bindings == self.water_bindings_gen
             && generation.sizes.len() == self.view_targets.len()
             && generation
@@ -6458,12 +6515,15 @@ impl Renderer {
     }
 
     /// GPU bytes of the persistent targets a `high` set of `generation` needs
-    /// (linear depth copies + forward-mode scene depth targets).
+    /// (linear depth copies, forward-mode depth and optional HDR target).
     fn water_high_need_bytes(generation: &WaterGeneration) -> u64 {
         let mut total = 0u64;
-        for &(w, h) in &generation.sizes {
+        for (vi, &(w, h)) in generation.sizes.iter().enumerate() {
             let px = w.max(1) as u64 * h.max(1) as u64;
             total += px * 4;
+            if generation.ssr && vi == PRIMARY_VIEW_INDEX {
+                total += px * 8;
+            }
             if !generation.deferred {
                 total += px * 4;
             }
@@ -6528,9 +6588,10 @@ impl Renderer {
         self.water_high_failed_gen = None;
         self.rebuild_gpu_slots();
         log::info!(
-            "renderer: water mode high (GWE water v2: {} views, {:.2} MB depth targets)",
+            "renderer: water mode high (GWE water v2: {} views, {:.2} MB targets, SSR {})",
             views,
-            bytes as f64 / (1024.0 * 1024.0)
+            bytes as f64 / (1024.0 * 1024.0),
+            self.water_high.as_ref().is_some_and(|water| water.ssr.is_some())
         );
         self.publish_status();
     }
@@ -6544,13 +6605,9 @@ impl Renderer {
             .retain(|(retired_at, _)| *retired_at + 2 > now);
     }
 
-    /// Builds the complete `high` water set for `generation` in a temporary
-    /// object: shaders, pipelines, per-view linear depth copies / uniforms /
-    /// forward depth targets and both bind group families. Nothing is
-    /// installed here; an error drops the temporary objects and leaves `self`
-    /// untouched.
-    fn build_water_high(&self, generation: &WaterGeneration) -> Result<WaterHighGpu, RhiError> {
+    fn build_water_pipelines(&self, ssr: bool) -> Result<WaterPipelines, RhiError> {
         let device = self.device.clone();
+        let vars = if ssr { crate::water::VARS_WATER_SSR } else { VARS_NONE };
         let scene_color_format = if self.hdr {
             Format::Rgba16Float
         } else {
@@ -6559,14 +6616,14 @@ impl Renderer {
         // --- shaders -------------------------------------------------------
         let water_shader = device.create_shader(&ShaderDesc {
             label: "water_high.wgsl".to_string(),
-            source: shader_source(device.as_ref(), "water_high.wgsl", self.hdr, VARS_NONE)?,
+            source: shader_source(device.as_ref(), "water_high.wgsl", self.hdr, vars)?,
         })?;
         let depth_shader = device.create_shader(&ShaderDesc {
             label: "water_depth_copy.wgsl".to_string(),
-            source: shader_source(device.as_ref(), "water_depth_copy.wgsl", false, VARS_NONE)?,
+            source: shader_source(device.as_ref(), "water_depth_copy.wgsl", false, vars)?,
         })?;
         // --- group 3 layout (same 5 slots + the depth copy) ----------------
-        let layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+        let mut surface = BindGroupLayoutDesc {
             label: "water-high-layout".to_string(),
             entries: vec![
                 BindGroupLayoutEntry {
@@ -6600,9 +6657,9 @@ impl Renderer {
                     ty: BindingType::Texture2DUnfilterable,
                 },
             ],
-        })?;
+        };
         // --- depth copy group layout (uniform + scene depth) ---------------
-        let depth_copy_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+        let mut copy = BindGroupLayoutDesc {
             label: "water-depth-copy-layout".to_string(),
             entries: vec![
                 BindGroupLayoutEntry {
@@ -6616,7 +6673,26 @@ impl Renderer {
                     ty: BindingType::Texture2DDepth,
                 },
             ],
-        })?;
+        };
+        let mut targets = vec![ColorTargetState {
+            format: Format::R32Float,
+            blend: BlendMode::Replace,
+        }];
+        if ssr {
+            let texture = |binding| BindGroupLayoutEntry {
+                binding,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture2D,
+            };
+            surface.entries.extend([texture(6), texture(7)]);
+            copy.entries.push(texture(2));
+            targets.push(ColorTargetState {
+                format: Format::Rgba16Float,
+                blend: BlendMode::Replace,
+            });
+        }
+        let layout = device.create_bind_group_layout(&surface)?;
+        let depth_copy_layout = device.create_bind_group_layout(&copy)?;
         // --- water surface pipeline (same vertex layout as the xray one) ---
         let pipeline = device.create_pipeline(&PipelineDesc {
             label: "water-high-pipeline".to_string(),
@@ -6687,10 +6763,7 @@ impl Renderer {
             fragment: Some(FragmentState {
                 shader: depth_shader.clone(),
                 entry_point: "fs_main".to_string(),
-                targets: vec![ColorTargetState {
-                    format: Format::R32Float,
-                    blend: BlendMode::Replace,
-                }],
+                targets,
             }),
             primitive: PrimitiveDesc {
                 topology: rhi::PrimitiveTopology::TriangleList,
@@ -6699,7 +6772,59 @@ impl Renderer {
             },
             depth: None,
         })?;
-        // --- per-view resources + bind groups for this generation ----------
+        Ok(WaterPipelines { pipeline, depth_copy_pipeline, layout, depth_copy_layout })
+    }
+
+    /// Reuse the primary depth uniform and depth copy. Lighting and Sky
+    /// write the HDR texture. WaterDepth copies it to the view's colour
+    /// target so Transparent can sample the untouched opaque scene.
+    fn build_water_ssr(
+        &self,
+        depth: &BindGroupDesc,
+        surface: &BindGroupDesc,
+    ) -> Result<WaterSsrGpu, RhiError> {
+        let target = &self.view_targets[PRIMARY_VIEW_INDEX];
+        let need = u64::from(target.width) * u64::from(target.height) * 8;
+        if !self.water_budget_allows(need) {
+            return Err(RhiError::Backend("water SSR exceeds the GPU memory budget".into()));
+        }
+        let pipelines = self.build_water_pipelines(true)?;
+        let opaque = self.device.create_texture(&TextureDesc::new(
+            "water-ssr-opaque",
+            target.width,
+            target.height,
+            Format::Rgba16Float,
+            TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING,
+        ))?;
+        let texture = |binding, tex: &TextureResource| BindGroupEntry {
+            binding,
+            resource: BindingResource::Texture(tex.clone()),
+        };
+        let mut copy = depth.clone();
+        copy.layout = pipelines.depth_copy_layout.clone();
+        copy.label = "water-ssr-copy".into();
+        copy.entries.push(texture(2, &opaque));
+        let mut water = surface.clone();
+        water.layout = pipelines.layout.clone();
+        water.label = "water-ssr-surface".into();
+        water.entries.extend([
+            texture(6, &opaque),
+            texture(7, &self.gbuffer[PRIMARY_VIEW_INDEX].g1),
+        ]);
+        Ok(WaterSsrGpu {
+            opaque,
+            pipelines,
+            depth_group: self.device.create_bind_group(&copy)?,
+            water_group: self.device.create_bind_group(&water)?,
+        })
+    }
+
+    /// Stage a complete High set for atomic installation at the frame boundary.
+    fn build_water_high(&self, generation: &WaterGeneration) -> Result<WaterHighGpu, RhiError> {
+        let device = self.device.clone();
+        let WaterPipelines { pipeline, depth_copy_pipeline, layout, depth_copy_layout } =
+            self.build_water_pipelines(false)?;
+        let mut ssr_inputs = None;
         let views = generation.sizes.len();
         let mut depth_copies = Vec::with_capacity(views);
         let mut depth_copy_uniforms = Vec::with_capacity(views);
@@ -6767,7 +6892,7 @@ impl Renderer {
                     }
                 }
             };
-            let depth_bg = device.create_bind_group(&BindGroupDesc {
+            let depth_desc = BindGroupDesc {
                 label: format!("water-depth-bg-{vi}"),
                 layout: depth_copy_layout.clone(),
                 entries: vec![
@@ -6784,8 +6909,8 @@ impl Renderer {
                         resource: BindingResource::Texture(scene_depth),
                     },
                 ],
-            })?;
-            let water_bg = device.create_bind_group(&BindGroupDesc {
+            };
+            let water_desc = BindGroupDesc {
                 label: format!("water-high-bg-{vi}"),
                 layout: layout.clone(),
                 entries: vec![
@@ -6818,14 +6943,27 @@ impl Renderer {
                         resource: BindingResource::Texture(copy.clone()),
                     },
                 ],
-            })?;
+            };
+            let depth_bg = device.create_bind_group(&depth_desc)?;
+            let water_bg = device.create_bind_group(&water_desc)?;
+            if generation.ssr && vi == PRIMARY_VIEW_INDEX {
+                ssr_inputs = Some((depth_desc, water_desc));
+            }
             depth_copies.push(copy);
             depth_copy_uniforms.push(uniform);
             depth_copy_bind_groups.push(depth_bg);
             water_bind_groups.push(water_bg);
             forward_depths.push(forward);
         }
+        // Allocate last so optional HDR storage never crowds out another
+        // view's depth target. Retry failures only on a new generation.
+        let ssr = ssr_inputs.and_then(|(depth, surface)| {
+            self.build_water_ssr(&depth, &surface)
+                .map_err(|err| log::warn!("water SSR unavailable, using sky reflection: {err}"))
+                .ok()
+        });
         Ok(WaterHighGpu {
+            ssr,
             pipeline,
             depth_copy_pipeline,
             depth_copy_uniforms,
@@ -9355,6 +9493,11 @@ impl Renderer {
             let g0 = fg.import_texture(gb.g0.view().clone());
             let g1 = fg.import_texture(gb.g1.view().clone());
             let g2 = fg.import_texture(gb.g2.view().clone());
+            // Only visible water in the primary view needs a second HDR target.
+            let snapshot = self
+                .water_ssr_for_view(view_index)
+                .map(|ssr| fg.import_texture(ssr.opaque.view().clone()));
+            let opaque = snapshot.unwrap_or(color);
             // 1. GBuffer (`deffer`): opaque + alpha-test world batches, test
             //    objects and skinned instances write G0/G1/G2 + depth (MRT).
             fg.add_pass(PassNode {
@@ -9393,7 +9536,7 @@ impl Renderer {
             fg.add_pass(PassNode {
                 name: format!("{}-lighting", view.name),
                 color: Some(PassAttachment {
-                    resource: color,
+                    resource: opaque,
                     load: AttachmentLoad::ClearColor(CLEAR_BG),
                     store: PassStore::Store,
                 }),
@@ -9401,14 +9544,14 @@ impl Renderer {
                 depth: None,
                 depth_write: false,
                 reads: lighting_reads,
-                writes: vec![color],
+                writes: vec![opaque],
                 payload: ViewPass::Lighting { view_index },
             });
             // 3. Sky: drawn over the lit HDR target (far-plane depth test).
             fg.add_pass(PassNode {
                 name: format!("{}-sky", view.name),
                 color: Some(PassAttachment {
-                    resource: color,
+                    resource: opaque,
                     load: AttachmentLoad::Load,
                     store: PassStore::Store,
                 }),
@@ -9420,18 +9563,26 @@ impl Renderer {
                 }),
                 depth_write: false,
                 reads: Vec::new(),
-                writes: vec![color],
+                writes: vec![opaque],
                 payload: ViewPass::Sky { view_index },
             });
-            // 3b. `high` water: linear scene-depth copy (`R32Float`), the
-            //     water shader reads it for the depth-based absorption /
-            //     shoreline fade / foam (depth itself cannot be sampled
-            //     while attached to the Transparent pass). No `reads` entry:
-            //     the full-screen copy is declared right after the passes that
-            //     produce its source depth, so the deterministic schedule
-            //     (smallest declaration index first) keeps it right before
-            //     Transparent, which consumes the copy texture.
+            // 3b. Linear depth for absorption and optional reflections.
+            // MRT restores the original HDR colour target in the same pass.
+            let mut transparent_reads = Vec::new();
             if let (true, Some(copy_id)) = (water_high, water_depth_copy) {
+                let mut extra_colors = Vec::new();
+                let mut reads = Vec::new();
+                let mut writes = vec![copy_id];
+                if let Some(hdr) = snapshot {
+                    reads.extend([depth, hdr]);
+                    writes.push(color);
+                    extra_colors.push(PassAttachment {
+                        resource: color,
+                        load: AttachmentLoad::ClearColor(CLEAR_BG),
+                        store: PassStore::Store,
+                    });
+                    transparent_reads.extend([copy_id, hdr, g1]);
+                }
                 fg.add_pass(PassNode {
                     name: format!("{}-water-depth", view.name),
                     color: Some(PassAttachment {
@@ -9439,11 +9590,11 @@ impl Renderer {
                         load: AttachmentLoad::ClearColor([0.0; 4]),
                         store: PassStore::Store,
                     }),
-                    extra_colors: Vec::new(),
+                    extra_colors,
                     depth: None,
                     depth_write: false,
-                    reads: Vec::new(),
-                    writes: vec![copy_id],
+                    reads,
+                    writes,
                     payload: ViewPass::WaterDepth { view_index },
                 });
             }
@@ -9464,7 +9615,7 @@ impl Renderer {
                     store: PassStore::Discard,
                 }),
                 depth_write: false,
-                reads: Vec::new(),
+                reads: transparent_reads,
                 writes: vec![color],
                 payload: ViewPass::Transparent { view_index },
             });
@@ -10179,7 +10330,9 @@ impl Renderer {
                 1 => &self.world_blend_pipeline,
                 3 => &self.water_pipeline,
                 4 => match self.water_high.as_ref() {
-                    Some(wh) => &wh.pipeline,
+                    Some(wh) => self
+                        .water_ssr_for_view(view_index)
+                        .map_or(&wh.pipeline, |ssr| &ssr.pipelines.pipeline),
                     None => return,
                 },
                 _ => &self.world_additive_pipeline,
@@ -10195,7 +10348,10 @@ impl Renderer {
                     .as_ref()
                     .and_then(|wh| wh.water_bind_groups.get(view_index))
                 {
-                    Some(bg) => pe.set_bind_group(3, bg, &[]),
+                    Some(bg) => {
+                        let group = self.water_ssr_for_view(view_index).map_or(bg, |ssr| &ssr.water_group);
+                        pe.set_bind_group(3, group, &[]);
+                    }
                     None => return,
                 }
             }
@@ -10580,8 +10736,13 @@ impl Renderer {
         let Some(bg) = wh.depth_copy_bind_groups.get(view_index) else {
             return;
         };
-        pe.set_pipeline(&wh.depth_copy_pipeline);
-        pe.set_bind_group(0, bg, &[]);
+        if let Some(ssr) = self.water_ssr_for_view(view_index) {
+            pe.set_pipeline(&ssr.pipelines.depth_copy_pipeline);
+            pe.set_bind_group(0, &ssr.depth_group, &[]);
+        } else {
+            pe.set_pipeline(&wh.depth_copy_pipeline);
+            pe.set_bind_group(0, bg, &[]);
+        }
         pe.draw(0..3, 0..1);
     }
 
@@ -13778,6 +13939,81 @@ pub(crate) mod tests {
             .zip(b.chunks_exact(4))
             .filter(|(p, q)| p != q)
             .count()
+    }
+
+    #[test]
+    fn water_ssr_reflects_visible_opaque_geometry_and_restores_sky() {
+        let _gpu = gpu_test_lock();
+        let Some((fault, device, mut r)) = fault_test_renderer() else {
+            return;
+        };
+        let (mut mesh, mut textures, batches) = water_test_world();
+        r.views_mut()[0].camera = crate::view::Camera::look_at(
+            Vec3::new(0.0, 2.0, 5.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            60.0,
+        );
+        r.set_environment(Environment {
+            sun_intensity: 0.0,
+            ambient: [0.8; 3],
+            ..Environment::default()
+        });
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.set_water(true);
+        r.set_water_mode(WaterMode::High).unwrap();
+        let forward = render_scene_bytes(&mut r, &device, 2);
+        r.set_water_ssr(true);
+        assert!(forward == render_scene_bytes(&mut r, &device, 2));
+        assert!(!r.water_generation().ssr);
+
+        r.set_water_ssr(false);
+        r.set_deferred(true).unwrap();
+        let sky = render_scene_bytes(&mut r, &device, 2);
+        let bytes = r.water_high_bytes();
+        r.set_water_ssr(true);
+        // The bottom below the water plane must never become a reflector.
+        assert!(sky == render_scene_bytes(&mut r, &device, 2));
+        assert!(r.water_ssr_for_view(0).is_some());
+        assert!(r.water_ssr_for_view(1).is_none());
+        assert_eq!(r.water_high_bytes(), bytes + 128 * 72 * 8);
+        let allocations = (fault.texture_calls(), fault.bind_group_calls());
+        r.set_world_view_ranges(0, &[]).unwrap();
+        assert!(r.water_ssr_for_view(0).is_none());
+        render_scene_bytes(&mut r, &device, 1);
+        assert_eq!(allocations, (fault.texture_calls(), fault.bind_group_calls()));
+        r.clear_world_view_ranges(0);
+
+        // Stand the red bottom up as a bank facing the camera. Its image
+        // must be picked up below the waterline, leaving the wall unchanged.
+        textures[0] = solid_texture([255, 0, 0, 255]);
+        for v in mesh.vertices.chunks_exact_mut(10).take(4) {
+            v[1] = if v[2] < 0.0 { 1.0 } else { 4.0 };
+            v[2] = -2.5;
+            v[6] = 0.0;
+            v[7] = 1.0;
+        }
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let reflection = render_scene_bytes(&mut r, &device, 2);
+        let stable = (fault.texture_calls(), fault.bind_group_calls());
+        assert!(reflection == render_scene_bytes(&mut r, &device, 2));
+        assert_eq!(stable, (fault.texture_calls(), fault.bind_group_calls()));
+        r.set_water_ssr(false);
+        let base = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(r.water_high_bytes(), bytes);
+        let mut reflected = 0;
+        for (i, (a, b)) in base.chunks_exact(4).zip(reflection.chunks_exact(4)).enumerate() {
+            if i / 128 < 30 {
+                assert_eq!(a, b, "opaque scene changed");
+            } else if b[0] > a[0].saturating_add(5) && b[1] <= a[1] {
+                reflected += 1;
+            }
+        }
+        assert!(reflected > 100, "missing red bank reflection ({reflected} pixels)");
+        fault.arm_texture_failure("water-ssr-opaque");
+        r.set_water_ssr(true);
+        assert!(base == render_scene_bytes(&mut r, &device, 2));
+        assert!(r.water_high_active() && r.water_ssr_for_view(0).is_none());
+        assert_eq!(r.water_high_bytes(), bytes);
     }
 
     #[test]

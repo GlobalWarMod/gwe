@@ -18,6 +18,8 @@
 
 use crate::shader_files::{load_shader, VARS_NONE};
 
+pub(crate) const VARS_WATER_SSR: &[(&str, &str)] = &[("water_ssr", "1")];
+
 /// Water shader mode (`--water xray|high`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum WaterMode {
@@ -305,6 +307,18 @@ mod tests {
                 "{name}: placeholder left in shader source"
             );
             naga_validate(name, &src);
+        }
+    }
+
+    #[test]
+    fn water_ssr_is_an_opt_in_shader_pair() {
+        for (file, hdr) in [("water_high.wgsl", true), ("water_depth_copy.wgsl", false)] {
+            let src = load_shader(file, hdr, VARS_WATER_SSR);
+            assert!(src.contains("var opaque_hdr:"));
+            naga_validate(file, &src);
+            let base = load_shader(file, hdr, VARS_NONE);
+            assert!(!base.contains("opaque_hdr"));
+            assert!(!base.contains("trace_water_ray"));
         }
     }
 
