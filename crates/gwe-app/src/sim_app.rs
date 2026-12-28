@@ -20,7 +20,8 @@ use std::time::Instant;
 use gwe_core::fixed_clock::{
     FixedClock, FrameSchedule, PausePolicy, DEFAULT_MAX_STEPS_PER_FRAME,
 };
-use gwe_headless::sim::{ShotEvent, SimConfig, WorldSim};
+use gwe_headless::sim::{BulletKind, ShotEvent, SimConfig, WorldSim};
+use gwe_render::{ImpactFx, ImpactKind, Tracer, IMPACT_DEFAULT_COLOR};
 
 mod phase_windows;
 mod shot_frame;
@@ -34,6 +35,9 @@ pub const MAX_STEPS_PER_FRAME: usize = DEFAULT_MAX_STEPS_PER_FRAME as usize;
 /// Maximum number of tick wall times kept in the ring: fixed, so the runtime
 /// memory does not grow with the number of ticks (4096 samples = 32 KiB).
 const SAMPLE_RING: usize = 4096;
+
+// Leave capacity for player effects and for particles from previous ticks.
+const NPC_CONTACT_FX_PER_TICK: usize = 16;
 
 /// Bounded ring of tick wall times in milliseconds with a running average.
 /// Percentiles sort a copy only when a report asks for them (never per tick).
@@ -136,6 +140,8 @@ pub struct SimRuntime {
     bullet_impact_drained: u64,
     npc_flashes_submitted: u64,
     npc_flashes_skipped: u64,
+    npc_tracers_submitted: u64,
+    npc_impacts_submitted: u64,
 }
 impl SimRuntime {
     /// Builds the world sim for `level` (`level.cform` trimesh, `level.ai` nav
@@ -189,6 +195,8 @@ impl SimRuntime {
             bullet_impact_drained: 0,
             npc_flashes_submitted: 0,
             npc_flashes_skipped: 0,
+            npc_tracers_submitted: 0,
+            npc_impacts_submitted: 0,
         })
     }
 
@@ -219,7 +227,10 @@ impl SimRuntime {
             // volleys. Sound and drain accounting still see every fact.
             let mut attempted = 0usize;
             let mut shown = 0usize;
+            let mut contacts = 0;
+            let mut previous = None;
             for ev in events {
+                let fired = previous.replace(ev);
                 match ev {
                     ShotEvent::ShotFired { tick, origin, direction, seed, .. } => {
                         self.shot_fired_drained += 1;
@@ -232,7 +243,28 @@ impl SimRuntime {
                             attempted += 1;
                         }
                     }
-                    ShotEvent::BulletImpact { .. } => self.bullet_impact_drained += 1,
+                    ShotEvent::BulletImpact { tick, shooter, kind, point, .. } => {
+                        self.bullet_impact_drained += 1;
+                        // The authoritative stream emits the two facts together. Drop an
+                        // orphan (queue overflow) rather than invent a start or a contact.
+                        if let (Some(sink), Some(ShotEvent::ShotFired {
+                            tick: fired_tick, shooter: fired_shooter, origin, direction, ..
+                        })) = (fx.as_deref_mut(), fired) {
+                            if *kind != BulletKind::Miss && tick == fired_tick
+                                && shooter == fired_shooter && contacts < NPC_CONTACT_FX_PER_TICK
+                            {
+                                contacts += 1;
+                                self.npc_tracers_submitted += u64::from(sink.tracer(*tick, Tracer::new(*origin, *point)));
+                                // Simulation supplies the point and shot direction. Use the same
+                                // view-facing approximation as player FX until surface normals arrive.
+                                let mut impact = ImpactFx::new(*point, direction.map(|x| -x), IMPACT_DEFAULT_COLOR);
+                                if *kind == BulletKind::ActorHit {
+                                    impact.kind = ImpactKind::Sparks;
+                                }
+                                self.npc_impacts_submitted += u64::from(sink.impact(*tick, impact));
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -547,9 +579,10 @@ impl SimRuntime {
         ];
         let shot_events = self.sim.shot_summary();
         lines.push(format!(
-            "sim shot events: pending={} dropped={} | NPC flashes submitted={} skipped={}",
+            "sim shot events: pending={} dropped={} | NPC flashes submitted={} skipped={} | NPC tracers={} impacts={}",
             shot_events.pending_events, shot_events.stats.events_dropped,
-            self.npc_flashes_submitted, self.npc_flashes_skipped
+            self.npc_flashes_submitted, self.npc_flashes_skipped,
+            self.npc_tracers_submitted, self.npc_impacts_submitted
         ));
         if let Some(phases) = &self.phase_windows {
             phases.append(&mut lines, &self.sim, self.world_epoch);

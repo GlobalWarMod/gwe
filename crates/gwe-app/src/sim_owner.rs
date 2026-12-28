@@ -890,7 +890,7 @@ mod tests {
     }
 
     #[test]
-    fn npc_flashes_follow_committed_shots_once_with_or_without_audio() {
+    fn npc_fx_follow_committed_shots_once_with_or_without_audio() {
         let root = std::env::var("GWE_ROOT").unwrap_or_else(|_| "D:/Games/GlobalWarRust".into());
         if !std::path::Path::new(&root).join("gamedata/levels/labx8/level.cform").is_file() {
             eprintln!("skip: no labx8 under {root}");
@@ -901,26 +901,31 @@ mod tests {
             let mut queued = Effects::default();
             let mut sink = RecordingSink::default();
             let mut audio = (!owner).then(sim_app::ShotFrame::default);
-            let mut expected = 0;
+            let mut expected_flashes = 0;
+            let mut expected_contacts = 0;
             for _ in 0..120 {
                 let plan = rt.schedule_frame(1.0 / 60.0, false);
                 let before = rt.sim.counters.shots;
+                let before_hits = rt.sim.counters.hits;
                 let fx: &mut dyn WeaponFxSink = if owner { &mut queued } else { &mut sink };
                 rt.run_schedule_with_shots(&plan, audio.as_mut(), Some(fx));
                 let fired = (rt.sim.counters.shots - before) as usize;
                 if let Some(audio) = &mut audio {
                     assert_eq!(audio.take(rt.world_epoch()).unwrap().1.len(), fired);
                 }
-                expected += fired.min(gwe_render::FLASH_MAX);
+                expected_flashes += fired.min(gwe_render::FLASH_MAX);
+                expected_contacts += ((rt.sim.counters.hits - before_hits) as usize).min(16);
                 if owner {
                     queued.play_into(&mut sink, None, 0.0);
                     queued.play_into(&mut sink, None, 0.0);
                 }
-                assert_eq!(sink.visuals.len(), expected);
+                assert_eq!(sink.visuals.len(), expected_flashes + 2 * expected_contacts);
                 assert!(rt.sim.shot_events().is_empty());
             }
-            assert!(expected > 0);
-            assert!(sink.visuals.iter().all(|(kind, _)| *kind == "flash"));
+            assert!(expected_contacts > 0 && expected_contacts < expected_flashes);
+            for (name, count) in [("flash", expected_flashes), ("tracer", expected_contacts), ("impact", expected_contacts)] {
+                assert_eq!(sink.visuals.iter().filter(|(kind, _)| *kind == name).count(), count);
+            }
             (sink.visuals, rt.shot_drain_counts())
         };
         assert_eq!(run(false), run(true));
