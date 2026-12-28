@@ -369,6 +369,7 @@ struct Config {
     /// Force aim mode of the viewmodel (`--viewmodel-aim`, deterministic
     /// screenshots; otherwise the `Aim` action / RMB drives it).
     viewmodel_aim: bool,
+    flashlight: bool,
     /// `--laser`: laser sight (ЛЦУ) on the HUD viewmodel — one physics ray from
     /// the camera through the `dot` bone of the current pose + the additive
     /// dot glow at the hit (`Renderer::set_laser_dot`). Requires `--viewmodel`;
@@ -539,6 +540,7 @@ impl Default for Config {
             save_menu: false,
             viewmodel: None,
             viewmodel_aim: false,
+            flashlight: false,
             laser: false,
             laser_color: None,
             laser_range: None,
@@ -616,6 +618,7 @@ fn print_help() {
     println!("  --weapon-scope <section>  mount a compatible sight or laser module (--laser) on the HUD weapon (--play --weapon)");
     println!("  --weapon-camera-ray  fire synthetic shots from the headless --camera override");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
+    println!("  --flashlight         start with the player flashlight on (L toggles during gameplay)");
     println!("  --laser              laser sight (ЛЦУ) on the HUD viewmodel: ray from the camera through the `dot` bone, additive dot glow at the physics hit; requires --viewmodel (off by default, zero cost)");
     println!("  --laser-color rrggbb dot tint in hex, e.g. ff2010 (default from LaserConfig: ff0000)");
     println!("  --laser-range M      effective laser range in metres, 0.1..=20000 (default 20000 from LaserConfig)");
@@ -1139,6 +1142,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 );
             }
             "--viewmodel-aim" => cfg.viewmodel_aim = true,
+            "--flashlight" => cfg.flashlight = true,
             "--laser" => cfg.laser = true,
             "--laser-color" => {
                 let value = next("--laser-color")?;
@@ -2526,6 +2530,7 @@ fn apply_cloud_options(renderer: &mut Renderer, cfg: &Config, weather: Option<&W
 /// tonemap are the renderer's own defaults (pixel-identical to a run without
 /// the flags); the sky is on by default.
 fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
+    renderer.set_flashlight(cfg.flashlight);
     renderer.set_shadows(shadow_settings(cfg));
     renderer.set_tonemap(tonemap_settings(cfg));
     // Wave 20B water shader branch (`--no-water` keeps the plain blend path).
@@ -4791,6 +4796,13 @@ fn host_panels(st: &WindowedState) -> ui_router::HostPanels {
     }
 }
 
+fn flashlight_pressed(input: &PlayInput, event: &InputEvent, blocked: bool) -> bool {
+    input.focused && input.captured && !input.paused && !blocked
+        && matches!(event, InputEvent::Key {
+            key: gwe_platform::Key::KeyL, pressed: true, repeat: false,
+        })
+}
+
 /// Feeds one gameplay input event into the action state unless an open host
 /// panel blocks gameplay input (plan 75 M3). Returns `true` when the event
 /// reached the action state; the blocking panel gets it through its own
@@ -6047,6 +6059,15 @@ fn run_windowed(
                         if !feed_gameplay_input(&mut st.input, panels, &event) {
                             st.input.end_frame();
                             return Flow::Continue;
+                        }
+                        if key == gwe_platform::Key::KeyL {
+                            let blocked = save_ui::menu_is_open(st)
+                                || st.ui_lua.as_ref().is_some_and(|ui| {
+                                    ui.has_open_modal() || ui.save_menu_open() || ui.editing_text()
+                                });
+                            if flashlight_pressed(&st.input, &event, blocked) {
+                                st.renderer.set_flashlight(!st.renderer.flashlight());
+                            }
                         }
                         if !jump_before && st.input.just_pressed(ActionId::Jump) {
                             if let Some(at) = arrival {
@@ -11398,6 +11419,22 @@ mod tests {
     }
 
     use gwe_platform::Key;
+
+    #[test]
+    fn flashlight_startup_and_gameplay_key() {
+        assert!(!parse(&[]).unwrap().flashlight);
+        assert!(parse(&["--flashlight"]).unwrap().flashlight);
+        let mut input = quick_input(gwe_input::BindingMap::defaults());
+        input.captured = true;
+        input.paused = false;
+        let press = quick_key(Key::KeyL, true, false);
+        assert!(flashlight_pressed(&input, &press, false));
+        assert!(!flashlight_pressed(&input, &press, true));
+        assert!(!flashlight_pressed(&input, &quick_key(Key::KeyL, true, true), false));
+        assert!(!flashlight_pressed(&input, &quick_key(Key::KeyL, false, false), false));
+        input.focused = false;
+        assert!(!flashlight_pressed(&input, &press, false));
+    }
 
     fn quick_key(key: Key, pressed: bool, repeat: bool) -> InputEvent {
 
