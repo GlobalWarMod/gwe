@@ -237,7 +237,7 @@ struct CharacterEntry {
     sliding: bool,
     body: RigidBodyHandle,
     collider: ColliderHandle,
-    // Deduplicate direct corrections until the next successful step.
+    // Deduplicate single moves and corrections until the next successful step.
     edited_step: u64,
     /// Height along `up` of the support surface the capsule last stood on (only while
     /// grounded; `None` when airborne, freshly created or restored from a snapshot).
@@ -1416,7 +1416,7 @@ const CROWD_STEP_MIN: usize = 8192;
 // but propagate the final capsule poses in one pass. No topology changes.
 #[derive(Default)]
 struct CrowdStep {
-    // Direct edits can affect idle characters or characters outside the batch.
+    // Single moves and direct edits may affect characters outside the batch.
     edits: Vec<CharacterId>,
     // Only the prefix can be superseded by a later batch move. Direct
     // corrections after the batch have already synchronized both body poses.
@@ -1432,11 +1432,25 @@ struct CrowdStep {
     decisions: Vec<u8>,
     // At most one batch may be deferred between two steps.
     pending: bool,
-    // Any other motion request, invalid pose or topology edit forces
+    // A scheduled player uses Rapier's kinematic friction on the next tick.
+    single_move: bool,
+    // Motion after a batch, an invalid pose or a topology edit forces
     // normal kinematic interpolation for this step.
     blocked: bool,
     // The full pipeline must resume activation bookkeeping on transition.
     was_query_only: bool,
+}
+
+impl CrowdStep {
+    // The prefix before a batch is published to both bodies and colliders.
+    // Repeated edits, even a later batch move of the same character, must
+    // publish the final pose exactly once.
+    fn record_edit(&mut self, id: CharacterId, ch: &mut CharacterEntry, step: u64) {
+        if ch.edited_step != step {
+            self.edits.push(id);
+            ch.edited_step = step;
+        }
+    }
 }
 
 #[cfg(feature = "parallel")]
@@ -1608,13 +1622,11 @@ impl RapierPhysicsWorld {
         self.triangle_surfaces.get(&handle)?.ids.get(hit.subshape as usize).copied()
     }
 
-    // A restore, teleport or contact correction sets both poses immediately.
-    // The collider is published only on step, even for repeated edits.
+    // Restores, teleports and contact corrections set both poses immediately.
     fn sync_character_pose(&mut self, id: CharacterId) {
         let ch = self.characters[id.0 as usize].as_mut().unwrap();
-        if self.terrain.is_some() && ch.edited_step != self.steps {
-            self.crowd.edits.push(id);
-            ch.edited_step = self.steps;
+        if self.terrain.is_some() {
+            self.crowd.record_edit(id, ch, self.steps);
         }
         self.bodies[ch.body].set_position(Pose::from_translation(ch.position), true);
     }
@@ -1633,7 +1645,7 @@ impl RapierPhysicsWorld {
         self.crowd.blocked = true;
     }
 
-    fn step_crowd(&mut self) {
+    fn step_crowd(&mut self, single_move: bool) {
         let _z = gwe_profiler::zone!("phys/rapier/query_step");
         let crowd = &mut self.crowd;
         gwe_profiler::plot("phys/rapier/query_targets", crowd.targets.len() as f64);
@@ -1642,6 +1654,7 @@ impl RapierPhysicsWorld {
             dt: 0.0,
             ..Default::default()
         };
+        let inv_dt = self.integration_parameters.inv_dt();
         let poses = gwe_profiler::zone!("phys/rapier/query_publish");
         let chars = &self.characters;
         let steps = self.steps;
@@ -1672,6 +1685,38 @@ impl RapierPhysicsWorld {
                 modified.push(ch.collider);
             }
         };
+        // The Full controller uses velocity_at_point on nearby capsules.
+        // Match Rapier's interpolation for centred, translation-only bodies.
+        // Include stopped bodies and corrections (both poses already equal).
+        let interpolate = |bodies: &mut RigidBodySet| {
+            use rapier3d::dynamics::{RigidBodyPosition, RigidBodyType};
+            let _z = gwe_profiler::zone!("phys/rapier/query_velocity");
+            for ch in chars.iter().flatten() {
+                let body = &bodies[ch.body];
+                // Use the same pose arithmetic as the solver, including
+                // rounding around the centre of mass.
+                let velocity = if body.translation() == ch.position {
+                    Vector::ZERO
+                } else {
+                    RigidBodyPosition {
+                        position: *body.position(),
+                        next_position: Pose::from_translation(ch.position),
+                    }
+                    .interpolate_velocity(inv_dt, body.local_center_of_mass())
+                    .linvel
+                };
+                if velocity == body.linvel() {
+                    continue;
+                }
+                // Rapier 0.36 ignores set_linvel for position-based bodies.
+                // Restore position control before any query or solver step.
+                let body = &mut bodies[ch.body];
+                debug_assert_eq!(body.body_type(), RigidBodyType::KinematicPositionBased);
+                body.set_body_type(RigidBodyType::KinematicVelocityBased, false);
+                body.set_linvel(velocity, false);
+                body.set_body_type(RigidBodyType::KinematicPositionBased, false);
+            }
+        };
         let bodies = &mut self.bodies;
         #[cfg(feature = "parallel")]
         let split = crowd.edits.len() + crowd.targets.len() >= 2048
@@ -1688,6 +1733,9 @@ impl RapierPhysicsWorld {
             let (_, moved) = rayon::join(
                 || {
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_bodies");
+                    if single_move {
+                        interpolate(bodies);
+                    }
                     for ch in body_order {
                         bodies[ch.body].set_translation(ch.position, false);
                     }
@@ -1726,6 +1774,9 @@ impl RapierPhysicsWorld {
             );
             moved
         } else {
+            if single_move {
+                interpolate(bodies);
+            }
             for ch in ordered {
                 let rb = &mut bodies[ch.body];
                 rb.set_translation(ch.position, false);
@@ -2492,8 +2543,9 @@ impl PhysicsWorld for RapierPhysicsWorld {
         self.integration_parameters.dt = dt;
         let query_only = self.crowd.pending && !self.crowd.blocked && self.terrain.is_some();
         gwe_profiler::plot("phys/rapier/query_only", f64::from(query_only));
+        let single_move = std::mem::take(&mut self.crowd.single_move);
         if query_only {
-            self.step_crowd();
+            self.step_crowd(single_move);
             self.steps += 1;
             return;
         }
@@ -2744,8 +2796,8 @@ impl PhysicsWorld for RapierPhysicsWorld {
         if !desired_velocity.is_finite() {
             return Err(PhysicsError::InvalidArgument("desired_velocity must be finite"));
         }
+        // A move after a batch still flushes it and forces a full step.
         self.flush_crowd_targets();
-        self.crowd.blocked = true;
         let _zone = gwe_profiler::zone!("phys/character_move");
         // Take the entry out so the (immutable) query structures can be borrowed while the
         // entry's own state is rewritten.
@@ -2776,6 +2828,17 @@ impl PhysicsWorld for RapierPhysicsWorld {
             sliding_down_slope: computed.sliding_down_slope,
             collisions: computed.log.full.unwrap_or_default(),
         };
+        // Scheduled players move before NPCs. Keep Rapier's current pose
+        // intact for a possible full step (e.g. a dynamic body is added).
+        // If a crowd batch follows, its edit prefix commits this target.
+        self.crowd.blocked |= !ch.position.is_finite();
+        if !self.crowd.blocked
+            && self.terrain.is_some()
+            && self.collider_character.len() >= CROWD_STEP_MIN
+        {
+            self.crowd.record_edit(id, &mut ch, self.steps);
+            self.crowd.single_move = true;
+        }
         self.characters[id.0 as usize] = Some(ch);
         Ok(result)
     }
