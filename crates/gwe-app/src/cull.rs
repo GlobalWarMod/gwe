@@ -267,6 +267,7 @@ struct ViewCache {
     /// `view_proj` of the cached result (16 floats, column major) — a change
     /// means the camera moved and the view has to be culled again.
     key: [f32; 16],
+    optic_diagonal: Option<f32>,
     /// Hidden / forbidden revisions the cached view draw list was built with.
     view_hidden_revision: u64,
     view_forbidden_revision: u64,
@@ -309,6 +310,7 @@ impl ViewCache {
         Self {
             valid: false,
             key: [f32::NAN; 16],
+            optic_diagonal: None,
             view_hidden_revision: 0,
             view_forbidden_revision: 0,
             shadow_key: None,
@@ -697,6 +699,7 @@ impl CullContext {
                 let aspect = w as f32 / h.max(1) as f32;
                 (view.camera, aspect, view.is_due(frame_index))
             };
+            let shadow_on = shadow_on && !renderer.uses_primary_shadows(vi);
             let acc = &mut self.acc[vi];
             // A skipped inset normally reuses its last image. On an item
             // change refresh it this frame too, including its caster maps.
@@ -727,7 +730,9 @@ impl CullContext {
                 .as_ref()
                 .map(|c| ShadowKey::new(c, hidden_revision, forbidden_revision));
             let cache = &mut self.views[vi];
+            let diagonal = renderer.optic_diagonal(vi);
             let view_same = cache.valid
+                && cache.optic_diagonal == diagonal
                 && cache.key == key
                 && cache.view_hidden_revision == hidden_revision
                 && cache.view_forbidden_revision == forbidden_revision;
@@ -754,6 +759,7 @@ impl CullContext {
                 (None, 0.0)
             } else {
                 let t0 = Instant::now();
+                cache.optic_diagonal = diagonal;
                 let outcome = if self.spatial {
                     cull_view(&self.world, &camera, aspect, self.detailed, cache)
                 } else {
@@ -991,6 +997,18 @@ fn full_cascades(snapshot: &VisibilitySnapshot, count: u32, cache: &mut ViewCach
     count
 }
 
+/// Rotate the side planes 45 degrees in clip space. Intersecting both
+/// frusta rejects the square target corners outside the ocular without
+/// dropping any box that overlaps the sampled disc.
+fn aperture_frustum(mut rows: [[f32; 4]; 4], limit: f32) -> Frustum {
+    let [x, y, _, _] = rows;
+    for i in 0..4 {
+        rows[0][i] = (x[i] + y[i]) / limit;
+        rows[1][i] = (x[i] - y[i]) / limit;
+    }
+    Frustum::from_view_proj(rows)
+}
+
 /// Frustum-culls the world for one camera and fills `cache.ranges`
 /// with the visible draw ranges grouped by texture (reusing all scratch
 /// buffers).
@@ -1012,6 +1030,7 @@ fn cull_view(
         [cols[3], cols[7], cols[11], cols[15]],
     ];
     let frustum = Frustum::from_view_proj(rows);
+    let aperture = cache.optic_diagonal.map(|limit| aperture_frustum(rows, limit));
 
     // --- visual filter: frustum AABB (one pass over bounds) -
     cache.visible.clear();
@@ -1033,6 +1052,7 @@ fn cull_view(
         }
         let in_frustum = if b.is_valid() {
             frustum.intersects_aabb(b.min, b.max)
+                && aperture.as_ref().is_none_or(|f| f.intersects_aabb(b.min, b.max))
         } else {
             unbounded += 1;
             true
@@ -1071,6 +1091,7 @@ fn cull_view(
         world,
         &cache.visible,
         cache.range_budget,
+        cache.optic_diagonal.is_some(),
         &mut cache.batch_ranges,
         &mut cache.gap_candidates,
         &mut cache.chosen_gaps,
@@ -1122,7 +1143,9 @@ struct DrawListStats {
 ///    `(gap, batch, position)` — equal prices never overshoot), and the merge
 ///    stops as soon as the extra drawn indices would exceed
 ///    [`merge_extra_index_cap`] even if the draw-call target is not reached
-///    (plan 92 R1). Gaps covering a hidden visual or an explicit forbidden
+///    (plan 92 R1). Optical views with the default budget can merge more
+///    gaps up to 256 triangles each, within 10% total overdraw by index
+///    count. Gaps covering a hidden visual or an explicit forbidden
 ///    interval are never candidates (`merge_ranges`, `gap_has_forbidden`),
 /// 4. emits the ranges in texture order (`world.batch_order`) as
 ///    [`WorldBatchRange`] values addressed by batch number (plan 92 R2).
@@ -1133,6 +1156,7 @@ fn build_draw_list(
     world: &CullWorld,
     visuals: &[u32],
     range_budget: u32,
+    optical: bool,
     batch_ranges: &mut Vec<Vec<(u32, u32)>>,
     gap_candidates: &mut Vec<GapCandidate>,
     chosen_gaps: &mut Vec<(u32, u32)>,
@@ -1180,8 +1204,14 @@ fn build_draw_list(
     let mut merges = 0u32;
     let mut forbidden_skips = 0u32;
     let mut added_indices = 0u64;
-    if exact_ranges > target {
-        let need = (exact_ranges - target) as usize;
+    // A small lens target is often limited by draw submission. After the
+    // normal budget, coalesce only cheap gaps, still respecting exclusions.
+    // Exact lists and custom budgets must keep their original semantics.
+    let optical_merge = optical && range_budget == DEFAULT_RANGE_BUDGET_FACTOR;
+    let limit = if optical_merge { visible_batches } else { target };
+    if exact_ranges > limit {
+        let need = (exact_ranges - limit) as usize;
+        let normal = exact_ranges.saturating_sub(target) as usize;
         let mut visible_indices = 0u64;
         for br in batch_ranges.iter() {
             for &(s, e) in br.iter() {
@@ -1218,7 +1248,9 @@ fn build_draw_list(
             if chosen_gaps.len() >= need {
                 break;
             }
-            if added_indices + c.gap as u64 > extra_cap {
+            let cost = added_indices + c.gap as u64;
+            let extra_merge = chosen_gaps.len() >= normal;
+            if cost > extra_cap || (extra_merge && (cost > visible_indices / 10 || c.gap > 256 * 3)) {
                 break;
             }
             added_indices += c.gap as u64;
@@ -1361,6 +1393,7 @@ fn shadow_cascade_ranges(
             world,
             &shadow_caster_lists[c],
             *range_budget,
+            false,
             batch_ranges,
             gap_candidates,
             chosen_gaps,
@@ -1452,6 +1485,23 @@ mod tests {
         c.near = near;
         c.far = far;
         c
+    }
+
+    #[test]
+    fn lens_culling_keeps_rim_and_crossing_bounds_but_skips_unused_corners() {
+        let aperture = aperture_frustum(glam::Mat4::IDENTITY.to_cols_array_2d(), 1.46);
+        for sx in [-1.0, 1.0] {
+            for sy in [-1.0, 1.0] {
+                let hits = |x: f32, y: f32, half: f32| aperture.intersects_aabb(
+                    [sx * x - half, sy * y - half, 0.1],
+                    [sx * x + half, sy * y + half, 0.2],
+                );
+                assert!(hits(1.0, 0.0, 0.01));
+                assert!(hits(0.707, 0.707, 0.01));
+                assert!(hits(0.90, 0.90, 0.20));
+                assert!(!hits(0.90, 0.90, 0.05));
+            }
+        }
     }
 
     #[test]
@@ -2163,6 +2213,34 @@ mod tests {
         assert_eq!(merge_extra_index_cap(12), 6);
         assert_eq!(merge_extra_index_cap(10_000_000), MERGE_EXTRA_INDEX_ABS_CAP);
         assert!(merge_extra_index_cap(1_000_000) < 1_000_000);
+    }
+
+    #[test]
+    fn lens_only_coalesces_small_gaps_and_respects_exact_mode() {
+        let bounds = (0..3).map(|id| {
+            visual_bounds(id, [-1.0; 3], [1.0; 3], 60)
+        }).collect();
+        let world = test_world(
+            bounds,
+            &[draw(0, 0, 0, 60), draw(1, 0, 66, 60), draw(2, 0, 132, 60)],
+        );
+        let cam = camera([0.0, 0.0, 5.0], [0.0; 3], 0.1, 100.0);
+        let mut cache = ViewCache::new(world.batch_count());
+        cache.range_budget = DEFAULT_RANGE_BUDGET_FACTOR;
+        assert_eq!(cull_view(&world, &cam, 1.0, true, &mut cache).ranges, 2);
+        cache.optic_diagonal = Some(1.46);
+        let lens = cull_view(&world, &cam, 1.0, true, &mut cache);
+        assert_eq!((lens.ranges, lens.added_indices), (1, 12));
+        cache.range_budget = 0;
+        assert_eq!(cull_view(&world, &cam, 1.0, true, &mut cache).ranges, 3);
+
+        // A 15-index second gap would take the total to 21/180, over 10%.
+        let world = test_world(
+            (0..3).map(|id| visual_bounds(id, [-1.0; 3], [1.0; 3], 60)).collect(),
+            &[draw(0, 0, 0, 60), draw(1, 0, 66, 60), draw(2, 0, 141, 60)],
+        );
+        cache.range_budget = DEFAULT_RANGE_BUDGET_FACTOR;
+        assert_eq!(cull_view(&world, &cam, 1.0, true, &mut cache).ranges, 2);
     }
 
     #[test]

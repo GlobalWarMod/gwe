@@ -136,7 +136,9 @@ struct Config {
     play: bool,
     /// Keep diagnostic inset cameras even in first-person play.
     demo_views: bool,
+    /// Live initial preference, distinct from physical target availability.
     optic_views: bool,
+    optic_targets: bool,
     stress_tape: Option<String>,
     stress_trace: Option<String>,
     stress_platform: bool,
@@ -440,7 +442,8 @@ impl Default for Config {
             npc_gear: Vec::new(),
             play: false,
             demo_views: false,
-            optic_views: false,
+            optic_views: true,
+            optic_targets: false,
             stress_tape: None,
             stress_trace: None,
             stress_platform: false,
@@ -592,7 +595,7 @@ fn print_help() {
     println!("  --npc-gear BONE=PATH  rigid OGF attachment at the specified joint, repeatable");
     println!("  --npcs N             decorative animated skinned NPCs in front of the player (default 6, 0 = none); no physics/collisions — simulated NPCs are --sim --sim-agents N");
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
-    println!("  --3d-scopes / --no-3d-scopes   render optical cameras for supported weapons in play (default off)");
+    println!("  --3d-scopes / --no-3d-scopes   switch supported sights between PiP and 2D (default PiP, live g_3d_scopes)");
     println!("  --demo-views         show the diagnostic ScopeLens and RearView insets during play");
     println!("  --stress-cameras 1|3 select total views for --play (one primary or all demo views)");
     println!("  --stress-platform     moving foot support in offline --headless --play --body-rig --npcs 0");
@@ -2955,7 +2958,7 @@ fn target_plan_options(cfg: &Config, width: u32, height: u32) -> gwe_render::Tar
         cfg.deferred,
         cfg.shadows.then_some((cfg.shadow_res, cfg.shadow_cascades)),
     );
-    plan.optic_views = cfg.optic_views && cfg.play && !plan.demo_views;
+    plan.optic_views = cfg.optic_targets && cfg.play && !plan.demo_views;
     plan
 }
 
@@ -2980,7 +2983,7 @@ fn new_game_renderer(
 ) -> Result<Renderer, RhiError> {
     let mut r = if use_demo_views(cfg) {
         Renderer::new(device, renderer)
-    } else if cfg.play && cfg.optic_views {
+    } else if cfg.play && cfg.optic_targets {
         Renderer::new_optics(device, renderer)
     } else {
         Renderer::new_primary(device, renderer)
@@ -3699,6 +3702,7 @@ fn run_headless(
     // Shadow maps / tone mapping flags (`--shadows`, `--tonemap`, ...):
     // disabled + default tonemap leaves the frame unchanged.
     apply_render_options(&mut renderer, cfg);
+    let mut optic_runtime = cfg.optic_targets.then(|| cvars_runtime::RuntimeCvars::new(&cvars));
     let mut weather_rt = weather_app::WeatherRuntime::new(cfg);
     let weather_opts = cvars_app::weather_from_cvars(&cvars_app::lock(&cvars));
     let weather_opts_rev = 1u64;
@@ -3790,7 +3794,7 @@ fn run_headless(
         let pl_input = if let Some(replay) = stress.as_mut() {
             let rt = sim.as_ref().ok_or("stress run missing simulation")?;
             let pl = player.as_mut().ok_or("stress run missing player")?;
-            replay.input(rt.ticks(), pl)?
+            replay.input(rt.ticks(), pl, &cvars)?
         } else {
             player::PlayerInput::default()
         };
@@ -3942,9 +3946,13 @@ fn run_headless(
             motion.apply(renderer.views_mut(), sample, 0, fixed_dt, cfg.viewmodel_aim);
         }
         apply_camera_override(renderer.views_mut(), cfg.camera);
-        if let Some(vm) = viewmodel.as_ref() {
+        if let Some(vm) = viewmodel.as_mut() {
+            let pip = optic_runtime.as_mut().is_some_and(|rt| {
+                rt.apply(&cvars, &mut renderer, details.as_mut(), cfg);
+                rt.scopes_3d
+            });
             let optic_visible = vm.prepare_optic(
-                &mut renderer, player.is_some(), false,
+                &mut renderer, pip, player.is_some(), false,
                 weapon.as_ref().map(weapon_app::WeaponApp::visual_frame),
             );
             if let Some(hud) = ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
@@ -6791,11 +6799,11 @@ fn run_windowed(
                         }
                         apply_camera_override(st.renderer.views_mut(), st.camera_override);
                     }
-                    if let Some(vm) = st.viewmodel.as_ref() {
+                    if let Some(vm) = st.viewmodel.as_mut() {
                         let player_view = st.player.is_some()
                             || st.owner.as_ref().is_some_and(|o| o.look.is_some());
                         let optic_visible = vm.prepare_optic(
-                            &mut st.renderer,
+                            &mut st.renderer, st.runtime.scopes_3d,
                             player_view && st.free_cam.is_none() && !paused && !controls_blocked,
                             st.input.held(ActionId::Aim),
                             st.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame)
@@ -7906,7 +7914,7 @@ fn main() {
     // the Lua `gwe.input.*` API (controls screen rebinds apply immediately).
     let shared_bindings = controls_app::shared(bindings.clone());
 
-    cpu_pools::startup(cfg.headless, cfg.sim, use_demo_views(&cfg) || (cfg.play && cfg.optic_views));
+    cpu_pools::startup(cfg.headless, cfg.sim, use_demo_views(&cfg) || (cfg.play && cfg.weapon.is_some()));
 
     // Real game data: decoded once on CPU here, uploaded to the GPU when the
     // renderer is created. Strict mode rejects a failed request before
@@ -8633,8 +8641,9 @@ fn main() {
     // Fix the renderer baseline once, after all startup scripts, load and
     // console commands, including runs with no --load or --exec.
     cvars_app::sync_first_frame(&mut cfg, startup_cvars, &cvars_app::lock(&cvars));
-    // Apply the model gate after the last startup CVar synchronization.
-    cfg.optic_views = cfg.optic_views && cfg.play && !use_demo_views(&cfg)
+    // Resolve capability once, independently of the live mode. Both directions
+    // must work without replacing the renderer, world or player.
+    cfg.optic_targets = cfg.play && !use_demo_views(&cfg)
         && display.viewmodel.as_mut().is_some_and(|v| v.init_pip());
     if cfg.charged_jump && net_session.is_none() {
         if let Some(pl) = player_state.as_mut() {
@@ -11064,12 +11073,17 @@ mod tests {
     }
 
     #[test]
-    fn optic_views_are_opt_in_and_separate_from_demo_views() {
-        assert!(!parse(&["--play"]).unwrap().optic_views);
-        let cfg = parse(&["--play", "--3d-scopes"]).unwrap();
+    fn optic_preference_is_live_but_target_planning_depends_on_the_weapon() {
+        let default = parse(&["--play"]).unwrap();
+        assert!(default.optic_views);
+        assert!(!target_plan_options(&default, 640, 480).optic_views);
+        let mut cfg = parse(&["--play", "--no-3d-scopes"]).unwrap();
+        cfg.optic_targets = true;
+        assert!(!cfg.optic_views);
         assert!(target_plan_options(&cfg, 640, 480).optic_views);
         assert!(!use_demo_views(&cfg));
-        let demo = parse(&["--play", "--3d-scopes", "--demo-views"]).unwrap();
+        let mut demo = parse(&["--play", "--3d-scopes", "--demo-views"]).unwrap();
+        demo.optic_targets = true;
         assert!(!target_plan_options(&demo, 640, 480).optic_views);
         assert!(!parse(&["--3d-scopes", "--no-3d-scopes"]).unwrap().optic_views);
     }
