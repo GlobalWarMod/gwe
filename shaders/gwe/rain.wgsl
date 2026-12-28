@@ -11,6 +11,7 @@ struct RainUniform {
 // `finish_color`; the rain streaks are already in display space and blend
 // over the composited scene, so the streak shader leaves colours untouched.
 #include "finish_identity.wgsl"
+#include "rain_cover.wgsl"
 struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
@@ -21,6 +22,7 @@ struct VsOut {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) depth: f32,
+    @location(3) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -30,12 +32,16 @@ fn vs_main(in: VsIn) -> VsOut {
     out.uv = in.uv;
     out.color = in.color;
     out.depth = max(out.clip.w, 0.0);
+    out.world_pos = in.pos;
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let t = textureSample(rain_tex, rain_sampler, in.uv);
+    if (in.world_pos.y < rain_roof_height(in.world_pos)) {
+        discard;
+    }
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * max(in.depth, 0.0)), 0.0, 1.0);
     let rgb = mix(t.rgb * in.color.rgb, env.fog_color.rgb, fog);

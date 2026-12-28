@@ -616,6 +616,7 @@ struct WorldGpu {
     ib: Buffer,
     // Keep the RHI buffer alive so its staged initialization reaches the GPU.
     _rain_cover_grid: Buffer,
+    rain_cover_group: BindGroup,
     vertex_count: u32,
     index_count: u32,
     /// Size of the largest uploaded material texture (the "primary" one).
@@ -1358,6 +1359,8 @@ pub struct Renderer {
     rain_pipeline: Pipeline,
     /// Bind group layout of the rain group (group 0: uniform + texture + env).
     rain_layout: BindGroupLayout,
+    rain_cover_layout: BindGroupLayout,
+    rain_cover_fallback: BindGroup,
     /// Current rain parameters (`set_rain`).
     rain: RainSettings,
     /// Weather visual v2 settings (`set_weather_visual`): height fog, wet
@@ -1497,6 +1500,25 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out
+}
+
+fn bind_rain_cover(
+    device: &dyn Device,
+    layout: &BindGroupLayout,
+    texture: &TextureResource,
+    grid: &Buffer,
+) -> Result<BindGroup, RhiError> {
+    device.create_bind_group(&BindGroupDesc {
+        label: "precipitation-cover".to_string(),
+        layout: layout.clone(),
+        entries: vec![
+            BindGroupEntry { binding: 9, resource: BindingResource::Texture(texture.clone()) },
+            BindGroupEntry {
+                binding: 10,
+                resource: BindingResource::UniformBuffer { buffer: grid.clone(), offset: 0, size: 16 },
+            },
+        ],
+    })
 }
 
 /// Writes `values` (little-endian f32) into `buffer` at offset 0 without
@@ -2136,6 +2158,26 @@ impl Renderer {
                 },
             ],
         })?;
+        let rain_cover_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "precipitation-cover-layout".to_string(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2DUnfilterable,
+                },
+                BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+            ],
+        })?;
+        let (rain_fallback_texture, rain_fallback_grid) =
+            crate::rain_cover::RainCover::upload(None, &*device)?;
+        let rain_cover_fallback = bind_rain_cover(
+            &*device, &rain_cover_layout, &rain_fallback_texture, &rain_fallback_grid,
+        )?;
         // Weather effects v2 group (group 0 of the `lightning.wgsl` pipeline):
         // per-view `FxUniform` (`view_proj` + reserved params).
         let fx_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
@@ -3044,7 +3086,7 @@ impl Renderer {
         // (occluded by geometry) without writing depth, no culling.
         let rain_pipeline = device.create_pipeline(&PipelineDesc {
             label: "rain-pipeline".to_string(),
-            layout: vec![rain_layout.clone()],
+            layout: vec![rain_layout.clone(), rain_cover_layout.clone()],
             vertex: VertexState {
                 shader: rain_shader.clone(),
                 entry_point: "vs_main".to_string(),
@@ -4200,6 +4242,8 @@ impl Renderer {
         water_intensity: 1.0,
         rain_pipeline,
         rain_layout,
+        rain_cover_layout,
+        rain_cover_fallback,
         rain: RainSettings::default(),
         rain_gpu,
         weather_visual: WeatherVisualSettings::default(),
@@ -4404,6 +4448,9 @@ impl Renderer {
         ordered.sort_by_key(|(_, b)| b.texture);
         let (rain_cover_texture, rain_cover_grid) =
             crate::rain_cover::RainCover::upload(rain_cover, &*self.device)?;
+        let rain_cover_group = bind_rain_cover(
+            &*self.device, &self.rain_cover_layout, &rain_cover_texture, &rain_cover_grid,
+        )?;
 
         // --- vertex / index buffers -----------------------------------------
         // Large uploads are split into chunks so no backend needs a single
@@ -4757,6 +4804,7 @@ impl Renderer {
             vb,
             ib,
             _rain_cover_grid: rain_cover_grid,
+            rain_cover_group,
             vertex_count: stats.vertices,
             index_count: stats.indices,
             texture_width: stats.texture_width,
@@ -10488,6 +10536,8 @@ impl Renderer {
         };
         pe.set_pipeline(&self.rain_pipeline);
         pe.set_bind_group(0, bg, &[]);
+        let cover = self.world.as_ref().map_or(&self.rain_cover_fallback, |world| &world.rain_cover_group);
+        pe.set_bind_group(1, cover, &[]);
         pe.set_vertex_buffer(0, vb, 0);
         pe.set_index_buffer(&self.rain_gpu.ib, IndexFormat::Uint32, 0);
         pe.draw_indexed(0..quads * 6, 0, 0..1);
@@ -13855,6 +13905,33 @@ pub(crate) mod tests {
             let sheltered = render_bytes(&mut r, &device, 2);
             assert_eq!(changed_pixels(&dry, &sheltered), 0, "roof must keep quad dry (deferred={deferred})");
         }
+    }
+
+    #[test]
+    fn rain_streaks_do_not_penetrate_static_cover() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = test_world();
+        let a = [-100.0, 100.0, -100.0];
+        let b = [100.0, 100.0, -100.0];
+        let c = [100.0, 100.0, 100.0];
+        let d = [-100.0, 100.0, 100.0];
+        let roof = crate::rain_cover::RainCover::from_triangles(
+            [-100., 0., -100., 100., 100., 100.], [[a, b, c], [a, c, d]],
+        ).expect("build roof");
+        r.set_world_batches(&mesh, &textures, &batches).expect("open world");
+        r.set_time(1.5);
+        let dry = render_bytes(&mut r, &device, 2);
+        r.set_rain(RainSettings { enabled: true, density: 1.0, ..Default::default() });
+        let open = render_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&dry, &open) > 100, "rain must be visible in the open");
+        r.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&roof))
+            .expect("world with cover");
+        assert_eq!(render_bytes(&mut r, &device, 2), dry, "no rain pixels below the roof");
+        r.set_world_batches(&mesh, &textures, &batches).expect("restore open world");
+        assert_eq!(render_bytes(&mut r, &device, 2), open);
     }
 
     #[test]
