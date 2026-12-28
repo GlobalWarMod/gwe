@@ -1350,9 +1350,26 @@ fn pair_distances(
 ) -> Option<(f32, f32)> {
     let a = &agents[idx];
     let b = &agents[jj];
-    let a_old = a.old;
+    // Two short horizontal moves cannot close the gap between the D3
+    // radius and the smaller swept watch radius (0.75 m). Even at the
+    // coordinate limit, rounding old + disp*t adds at most 1/32 m per
+    // axis. Each endpoint stays within 0.16 m per axis of its proposal,
+    // so the two centres together can close less than 0.46 m. Leave
+    // another millimetre at D3 for the squared-distance comparison.
+    const _: () = assert!(MAX_COORD_M <= 1.0e6 && MAX_CORRECTION_M >= 0.5);
+    const FAR: f32 = MIN_SEPARATION + 2.0 * MAX_CORRECTION_M + 0.001;
     let a_new = positions[idx];
     let b_new = positions[jj];
+    let da = disp[idx];
+    let db = disp[jj];
+    let dx = a_new.x - b_new.x;
+    let dz = a_new.z - b_new.z;
+    if dx * dx + dz * dz >= FAR * FAR
+        && da.x.abs().max(da.z.abs()).max(db.x.abs()).max(db.z.abs()) <= 0.125
+    {
+        return None;
+    }
+    let a_old = a.old;
     // Vertical bounds of the capsule volume (`old ∪ proposed`), grown by the
     // radius: a pair of different floors never interacts.
     let a_lo = a_old.y.min(a_new.y) - (AGENT_HALF_HEIGHT + AGENT_RADIUS);
@@ -1365,8 +1382,6 @@ fn pair_distances(
     let d0 = capsule_distance(a_old, b.old);
     // The start distance is already known. Avoid testing it twice and
     // evaluating clamped endpoints a second time during candidate search.
-    let da = disp[idx];
-    let db = disp[jj];
     if da == Vec3::ZERO && db == Vec3::ZERO {
         return Some((d0, d0));
     }
@@ -1507,6 +1522,36 @@ mod tests {
         probes.reset(1);
         assert_eq!(probes.entries.len(), 256);
         assert_eq!(probes.get(p, || ShiftCheck::Clear), ShiftCheck::Clear);
+    }
+
+    #[test]
+    fn short_sweep_cull_preserves_the_watch_shell_and_long_crossings() {
+        let reach = MIN_SEPARATION + 2.0 * MAX_CORRECTION_M;
+        let mut culled = 0;
+        for x in [0., -1024., MAX_COORD_M - 10.] {
+            for gap in [0., 0.72, 1.47, reach - 0.0001, reach, reach + 0.002, 2.5, 5.] {
+                for step in [0., 0.125, -0.125, 0.126, 3.] {
+                    let end = [Vec3::new(x, 0., 1.), Vec3::new(x + gap, 0., 1.)];
+                    let delta = Vec3::new(step, 0., step.min(0.125));
+                    let old = [end[0] + delta, end[1] - delta];
+                    let agents = [agent(0, 0, old[0], end[0]), agent(1, 1, old[1], end[1])];
+                    let disp = [end[0] - old[0], end[1] - old[1]];
+                    let (minimum, _) = swept_min_distance(old[0], disp[0], old[1], disp[1]);
+                    match pair_distances(0, 1, &agents, &end, &disp) {
+                        None => {
+                            assert!(minimum >= MIN_SEPARATION + MAX_CORRECTION_M);
+                            assert!(capsule_distance(end[0], end[1]) >= reach);
+                            culled += 1;
+                        }
+                        Some((start, swept)) => {
+                            assert_eq!(start, capsule_distance(old[0], old[1]));
+                            assert_eq!(swept, minimum);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(culled > 0);
     }
 
     #[test]
