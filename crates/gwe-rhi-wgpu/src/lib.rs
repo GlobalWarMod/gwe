@@ -897,6 +897,16 @@ impl Device for WgpuDevice {
         desc: &TextureDesc,
         mips: &[TextureMipData<'_>],
     ) -> Result<TextureResource, RhiError> {
+        self.create_texture_with_mips_paced(desc, mips, usize::MAX, &mut |_| Ok(()))
+    }
+
+    fn create_texture_with_mips_paced(
+        &self,
+        desc: &TextureDesc,
+        mips: &[TextureMipData<'_>],
+        max_bytes: usize,
+        charge: &mut dyn FnMut(usize) -> Result<(), RhiError>,
+    ) -> Result<TextureResource, RhiError> {
         let handle = self.make_texture(desc)?;
         let wt = handle
             .texture()
@@ -905,6 +915,9 @@ impl Device for WgpuDevice {
         let compressed = desc.format.is_block_compressed();
         let block_bytes = desc.format.block_bytes().unwrap_or(0);
         for m in mips {
+            if m.level >= u32::BITS {
+                return Err(RhiError::Backend(format!("mip index {} out of range", m.level)));
+            }
             let exp_w = (desc.width >> m.level).max(1);
             let exp_h = (desc.height >> m.level).max(1);
             if m.level >= desc.mip_levels.max(1) || m.width != exp_w || m.height != exp_h {
@@ -932,10 +945,10 @@ impl Device for WgpuDevice {
             // BC formats are copied in whole 4x4 blocks: the copy box is the
             // physical (block-aligned) mip size and the row pitch is the
             // number of block columns times the block size.
-            let (copy_w, copy_h, bytes_per_row, rows) = if compressed {
+            let (copy_w, bytes_per_row, rows) = if compressed {
                 let bx = m.width.max(1).div_ceil(4);
                 let by = m.height.max(1).div_ceil(4);
-                (bx * 4, by * 4, bx * block_bytes, by)
+                (bx * 4, bx * block_bytes, by)
             } else {
                 let bpp = desc.format.bytes_per_pixel();
                 let row = m.width.checked_mul(bpp).ok_or_else(|| {
@@ -944,27 +957,41 @@ impl Device for WgpuDevice {
                         desc.label, m.level, m.width
                     ))
                 })?;
-                (m.width, m.height, row, m.height)
+                (m.width, row, m.height)
             };
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &wt.texture,
-                    mip_level: m.level,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &m.data[..expected],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(rows),
-                },
-                wgpu::Extent3d {
-                    width: copy_w,
-                    height: copy_h,
-                    depth_or_array_layers: 1,
-                },
-            );
+            // Keep the full row pitch. BC origins and extents use physical
+            // texels, even when the last logical mip is smaller than a block.
+            let pitch = bytes_per_row as usize;
+            if rows == 0 || pitch == 0 || pitch.checked_mul(rows as usize) != Some(expected) {
+                return Err(RhiError::Backend("invalid texture row layout".into()));
+            }
+            let rows_per_write = (max_bytes / pitch).clamp(1, rows as usize) as u32;
+            let block_height = if compressed { 4 } else { 1 };
+            for y in (0..rows).step_by(rows_per_write as usize) {
+                let count = rows_per_write.min(rows - y);
+                let start = y as usize * pitch;
+                let data = &m.data[start..start + count as usize * pitch];
+                charge(data.len())?;
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &wt.texture,
+                        mip_level: m.level,
+                        origin: wgpu::Origin3d { x: 0, y: y * block_height, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(count),
+                    },
+                    wgpu::Extent3d {
+                        width: copy_w,
+                        height: count * block_height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
         }
         Ok(handle)
     }
@@ -2490,6 +2517,40 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     #[test]
+    fn paced_rgba_roundtrip_and_retry() {
+        let Some(device) = test_device() else { return };
+        let desc = rhi::TextureDesc {
+            label: "paced".into(),
+            width: 7,
+            height: 5,
+            format: rhi::Format::Rgba8Unorm,
+            usage: rhi::TextureUsage::TEXTURE_BINDING
+                | rhi::TextureUsage::COPY_DST
+                | rhi::TextureUsage::COPY_SRC,
+            sample_count: 1,
+            mip_levels: 1,
+        };
+        let bytes: Vec<u8> = (0..140).collect();
+        let mips = [rhi::TextureMipData { level: 0, width: 7, height: 5, data: &bytes }];
+        let mut writes = 0;
+        let cancelled = device.create_texture_with_mips_paced(&desc, &mips, 60, &mut |_| {
+            writes += 1;
+            if writes == 2 { Err(RhiError::Backend("stop".into())) } else { Ok(()) }
+        });
+        assert!(cancelled.is_err());
+        assert_eq!(writes, 2);
+        for (limit, expected) in [(60, vec![56, 56, 28]), (10, vec![28; 5])] {
+            let mut chunks = Vec::new();
+            let tex = device.create_texture_with_mips_paced(&desc, &mips, limit, &mut |n| {
+                chunks.push(n);
+                Ok(())
+            }).unwrap();
+            assert_eq!(chunks, expected);
+            assert_eq!(device.read_texture(tex.texture()).unwrap().data, bytes);
+        }
+    }
+
+    #[test]
     fn bc1_mip_chain_samples_on_gpu() {
         let Some(device) = test_device() else { return };
         let red = rgb565(255, 0, 0);
@@ -2515,8 +2576,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             sample_count: 1,
             mip_levels: 2,
         };
+        let mut chunks = Vec::new();
         let tex = device
-            .create_texture_with_mips(
+            .create_texture_with_mips_paced(
                 &desc,
                 &[
                     rhi::TextureMipData {
@@ -2532,13 +2594,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         data: &mip1,
                     },
                 ],
+                16,
+                &mut |n| { chunks.push(n); Ok(()) },
             )
             .expect("create BC1 texture with mips");
         // Raw block readback (base level) equals the uploaded blocks.
         let raw = device.read_texture(tex.texture()).expect("read BC1");
         assert_eq!(raw.format, rhi::Format::Bc1RgbaUnorm);
         assert_eq!(raw.data.len(), 32);
-        assert_eq!(&raw.data[..8], &bc1_solid(red)[..]);
+        assert_eq!(chunks, [16, 16, 8]);
+        assert_eq!(raw.data, base);
 
         let out = render_probe(&*device, &tex).expect("render probe");
         assert_eq!(out.len(), 8 * 8 * 4);

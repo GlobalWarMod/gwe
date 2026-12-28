@@ -85,8 +85,8 @@ pub fn mib(name: &str, fallback_mib: usize) -> Result<usize, String> {
         .ok_or_else(|| format!("{name}: invalid budget {count} MiB"))
 }
 
-/// Flush before crossing the quota. One indivisible mip chain can
-/// occupy a dedicated round and is counted explicitly.
+/// Flush before crossing the quota. An indivisible row (or a whole
+/// chain on backends without pacing) can occupy a dedicated round.
 pub struct Upload {
     cancel: Cancel,
     // Optional assets can fail without aborting startup. An error flushing
