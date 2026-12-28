@@ -12,6 +12,7 @@ struct Blocker {
     shape: SharedShape,
     character: Option<CharacterId>,
     sensor: bool,
+    materials: Option<Arc<TriangleMaterials>>,
 }
 
 /// A single committed neighbourhood, without the player's own collider.
@@ -39,6 +40,7 @@ impl RapierPhysicsWorld {
                 shape: co.shared_shape().clone(),
                 character: self.collider_character.get(&handle).copied(),
                 sensor: co.is_sensor(),
+                materials: self.triangle_surfaces.get(&handle).cloned(),
             })
             .collect();
         Ok(CharacterScene {
@@ -73,6 +75,9 @@ impl CharacterScene {
             world
                 .broad_phase
                 .set_aabb(&world.integration_parameters, handle, bounds);
+            if let Some(materials) = b.materials {
+                world.triangle_surfaces.insert(handle, materials);
+            }
             if let Some(other) = b.character {
                 world.collider_character.insert(handle, other);
             }

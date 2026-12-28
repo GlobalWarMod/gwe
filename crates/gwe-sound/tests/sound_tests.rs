@@ -287,6 +287,22 @@ fn director_submits_bank_and_missing_sounds_are_silent() {
 }
 
 #[test]
+fn material_footsteps_keep_priority_and_fall_back_once() {
+    let engine = MockEngine::new();
+    let bank = bank_with(&["footstep_a", "footstep_b", "wood"]);
+    let expected = ["wood", "footstep_a", "footstep_b"].map(|role| bank.sound(role).unwrap());
+    let mut director = SoundDirector::new(engine.clone(), bank, DirectorConfig::default());
+    for id in [Some(expected[0]), Some(SoundId(u64::MAX)), None] {
+        director.update_with_step_sound(ListenerPose::default(), Some((3., id)), None, &[]);
+    }
+    let voices = engine.voices();
+    assert_eq!(voices.iter().map(|v| v.sound).collect::<Vec<_>>(), expected);
+    assert!(voices.iter().all(|v| !v.spatial && v.priority == PRIORITY_STEP));
+    assert_eq!(director.stats().footsteps, 3);
+    assert_eq!(director.stats().missing_sounds, 0);
+}
+
+#[test]
 fn footsteps_follow_player_speed_and_ground() {
     let engine = MockEngine::new();
     let bank = bank_with(&["footstep_a", "footstep_b"]);
