@@ -194,14 +194,27 @@ impl Components {
         self.lane.resize(n, 0);
         self.local.clear();
         self.local.resize(n, u32::MAX);
-        let mut loads = [0usize; MAX_GROUPS];
-        for (i, &p) in self.parent.iter().enumerate() {
+        // Schedule the largest connected components first. An unusually
+        // dense component discovered late must not inherit a full lane.
+        // Bucket by powers of two to avoid sorting or allocating per frame.
+        // Until assigned, lane[root] links the next root of the same size
+        // class. Reverse insertion preserves the root order within a class.
+        let mut heads = [usize::MAX; MAX_EDGES.ilog2() as usize + 1];
+        for (i, &p) in self.parent.iter().enumerate().rev() {
             if p >= 0 || self.weight[i] == 0 {
                 continue;
             }
-            let bucket = (0..count).min_by_key(|&b| loads[b]).unwrap();
-            self.lane[i] = bucket;
-            loads[bucket] += self.weight[i];
+            let class = self.weight[i].ilog2() as usize;
+            self.lane[i] = heads[class];
+            heads[class] = i;
+        }
+        let mut loads = [0usize; MAX_GROUPS];
+        for mut i in heads.into_iter().rev() {
+            while i != usize::MAX {
+                let bucket = (0..count).min_by_key(|&b| loads[b]).unwrap();
+                loads[bucket] += self.weight[i];
+                i = std::mem::replace(&mut self.lane[i], bucket);
+            }
         }
         if self.groups.len() < count {
             self.groups.resize_with(count, Group::default);
@@ -392,6 +405,26 @@ mod tests {
         }
         assert!(!Mode::Components.eligible(MAX_VERTICES + 1, 50, 24));
         assert!(!Mode::Components.eligible(12, MAX_EDGES + 1, 24));
+    }
+
+    #[test]
+    fn late_heavy_component_does_not_inherit_small_components() {
+        let mut scratch = Components {
+            mode: Mode::Movers,
+            ..Default::default()
+        };
+        let mut moved = [false; 17];
+        moved[..9].fill(true);
+        let mut edges: Vec<_> = (0..8).map(|i| (i, 9)).collect();
+        edges.extend((9..17).map(|j| (8, j)));
+        for width in [4, 2, 4] {
+            assert_eq!(scratch.partition(&moved, &edges, width), width);
+            let groups = &scratch.groups[..width];
+            assert_eq!(groups.iter().map(|g| g.pairs.len()).sum::<usize>(), 16);
+            assert_eq!(groups.iter().map(|g| g.pairs.len()).max(), Some(8));
+            let heavy = groups.iter().find(|g| g.slots.contains(&8)).unwrap();
+            assert_eq!(heavy.slots, (8..17).collect::<Vec<_>>());
+        }
     }
 
     #[test]
