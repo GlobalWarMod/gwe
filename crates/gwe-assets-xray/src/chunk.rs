@@ -46,10 +46,18 @@ impl ChunkInfo {
 
 /// Parse a stream of chunks (strict: a malformed tail is an error).
 pub fn read_chunks(data: &[u8]) -> XrayResult<Vec<ChunkInfo>> {
+    read_chunks_bounded(data, 1_048_576)
+}
+
+/// Strict chunk stream with a caller-specific cap on descriptor allocations.
+pub fn read_chunks_bounded(data: &[u8], limit: usize) -> XrayResult<Vec<ChunkInfo>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < data.len() {
-        if pos + 8 > data.len() {
+        if out.len() == limit {
+            return Err(XrayError::invalid("chunk stream", format!("more than {limit} chunks")));
+        }
+        if data.len() - pos < 8 {
             return Err(XrayError::truncated("chunk header", 8, data.len() - pos));
         }
         let id_raw = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
@@ -57,7 +65,7 @@ pub fn read_chunks(data: &[u8]) -> XrayResult<Vec<ChunkInfo>> {
         let id = id_raw & !CHUNK_COMPRESSED;
         let compressed = id_raw & CHUNK_COMPRESSED != 0;
         let data_off = pos + 8;
-        if data_off + size > data.len() {
+        if size > data.len() - data_off {
             return Err(XrayError::truncated("chunk payload", size, data.len() - data_off));
         }
         out.push(ChunkInfo {
@@ -77,7 +85,10 @@ pub fn read_chunks_lenient(data: &[u8]) -> (Vec<ChunkInfo>, Option<String>) {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < data.len() {
-        if pos + 8 > data.len() {
+        if out.len() == 1_048_576 {
+            return (out, Some("chunk descriptor limit exceeded".to_owned()));
+        }
+        if data.len() - pos < 8 {
             return (
                 out,
                 Some(format!(
@@ -91,7 +102,7 @@ pub fn read_chunks_lenient(data: &[u8]) -> (Vec<ChunkInfo>, Option<String>) {
         let id = id_raw & !CHUNK_COMPRESSED;
         let compressed = id_raw & CHUNK_COMPRESSED != 0;
         let data_off = pos + 8;
-        if data_off + size > data.len() {
+        if size > data.len() - data_off {
             return (
                 out,
                 Some(format!(

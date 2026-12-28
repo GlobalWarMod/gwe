@@ -23,7 +23,7 @@
 //!
 //! `creatures/`, `zones/`, `misc/trade/`, `misc/upgrade_infos/`,
 //! `misc/outfit/`, `misc/outfit_upgrades/`, `misc/squad_descr/`,
-//! `misc/simulations/` — plus `trader.ltx` in the configs root when present.
+//! `misc/simulations/`, `misc/items/`, `weapons/` — plus `trader.ltx` in the configs root when present.
 //!
 //! Every file is parsed at most once (deduplicated by lower-case path).
 //! Failures never panic: unreadable/missing files and missing includes go to
@@ -36,11 +36,8 @@
 //! Sections are stored as parsed from each file and merged by name across
 //! files (a repeated section extends the earlier one; later keys override).
 //! `[section]:base1,base2` inheritance is resolved lazily, across files:
-//! own keys win, later bases override earlier bases. The parser already copies
-//! items of bases defined earlier *in the same file* into the section, so the
-//! raw section of such a section contains them as well; cross-file bases are
-//! only visible through the resolving accessors ([`ConfigDb::value`],
-//! [`ConfigDb::resolved_items`], [`ConfigDb::class_of`]) and the typed views.
+//! Own keys win, later bases override earlier bases. Files are parsed raw
+//! so even in-file inheritance is applied after all overrides are known.
 //!
 //! Trade files are special: every `misc/trade/trade_*.ltx` re-declares
 //! `[trader]` and `[supplies_generic]`, so [`TradeDef`] is built from the own
@@ -102,6 +99,8 @@ const GROUP_DIRS: &[&str] = &[
     "misc/outfit_upgrades",
     "misc/squad_descr",
     "misc/simulations",
+    "misc/items",
+    "weapons",
 ];
 
 /// Maximum number of diagnostic strings kept (`stats.errors` /
@@ -151,6 +150,7 @@ pub struct ConfigDbStats {
 /// Typed configuration database (see the module documentation).
 #[derive(Debug, Clone, Default)]
 pub struct ConfigDb {
+    source_root: Option<PathBuf>,
     sections: SectionMap,
     /// Virtual path (under the configs root) of the input file that last
     /// merged each section (provenance for the definitions manifest, N3).
@@ -187,11 +187,11 @@ impl ConfigDb {
     /// [`ConfigDb::errors`] is returned (no panic).
     pub fn load(root: &Path) -> ConfigDb {
         match locate_configs_dir(root) {
-            Some(dir) => load_dir(&dir),
+            Some(dir) => load_dir(&dir, None),
             None => {
                 let t0 = Instant::now();
                 let mut ctx = LoadCtx::default();
-                ctx.error(format!(
+                ctx.error("system.ltx", format!(
                     "{}: configs directory with system.ltx not found",
                     root.display()
                 ));
@@ -203,7 +203,26 @@ impl ConfigDb {
     /// Loads the database from a directory that is the `configs` directory
     /// itself (must contain `system.ltx`).
     pub fn load_configs_dir(dir: &Path) -> ConfigDb {
-        load_dir(dir)
+        load_dir(dir, None)
+    }
+
+    /// The same loader with a synchronous diagnostic sink. The inspector
+    /// sees all file events before truncation to the runtime message budget.
+    pub fn inspect_configs_dir(dir: &Path, inspect: &mut dyn FnMut(&str, ConfigEvent<'_>)) -> Self {
+        load_dir(dir, Some(inspect))
+    }
+
+    /// Whether this generation belongs to the opened root. Never share
+    /// definitions with a VM on another install, even for injected items.
+    pub fn belongs_to(&self, root: &Path) -> bool {
+        self.source_root.as_ref().is_some_and(|source| {
+            locate_configs_dir(root).and_then(|path| path.canonicalize().ok()).as_ref() == Some(source)
+        })
+    }
+
+    /// Winning section of an effective key, including inherited defaults.
+    pub fn value_owner(&self, section: &str, key: &str) -> Option<String> {
+        self.cached_slot(section, key).map(|(owner, _)| owner)
     }
 
     /// Raw section by name (case-insensitive), as parsed/merged from the files.
@@ -379,26 +398,30 @@ impl ConfigDb {
 
 /// Recognises the `configs` directory from `root`.
 pub(crate) fn locate_configs_dir(root: &Path) -> Option<PathBuf> {
-    let candidates = [
-        root.to_path_buf(),
-        root.join("configs"),
-        root.join("gamedata").join("configs"),
-    ];
-    for candidate in candidates {
-        if candidate.join("system.ltx").is_file() {
-            return Some(candidate);
-        }
+    if root.join("system.ltx").is_file() {
+        return Some(root.to_path_buf());
     }
-    None
+    let dir = gwe_assets::resolve_gamedata_path(root).join("configs");
+    dir.join("system.ltx").is_file().then_some(dir)
 }
 
-fn load_dir(dir: &Path) -> ConfigDb {
+/// Config loader events for an offline audit. Paths are relative to configs.
+pub enum ConfigEvent<'a> {
+    /// File read and parsed. References are merged after its includes.
+    Parsed,
+    /// Failed file read or include.
+    Error(&'a str),
+    /// Malformed declaration or unresolved dependency.
+    Warning(&'a str),
+}
+
+fn load_dir(dir: &Path, inspect: Option<&mut dyn FnMut(&str, ConfigEvent<'_>)>) -> ConfigDb {
     let t0 = Instant::now();
-    let mut ctx = LoadCtx::default();
+    let mut ctx = LoadCtx { inspect, ..LoadCtx::default() };
     match AssetRoot::open(dir) {
         Ok(assets) => {
             if !assets.exists("system.ltx") {
-                ctx.error(format!(
+                ctx.error("system.ltx", format!(
                     "{}: system.ltx not found (not a configs directory)",
                     dir.display()
                 ));
@@ -412,13 +435,16 @@ fn load_dir(dir: &Path) -> ConfigDb {
                 }
             }
         }
-        Err(e) => ctx.error(format!("{}: {e}", dir.display())),
+        Err(e) => ctx.error("system.ltx", format!("{}: {e}", dir.display())),
     }
-    finish(ctx, t0)
+    let mut db = finish(ctx, t0);
+    db.source_root = dir.canonicalize().ok();
+    db
 }
 
 #[derive(Default)]
-struct LoadCtx {
+struct LoadCtx<'a> {
+    inspect: Option<&'a mut dyn FnMut(&str, ConfigEvent<'_>)>,
     sections: SectionMap,
     sources: BTreeMap<String, String>,
     visited: HashSet<String>,
@@ -435,15 +461,23 @@ struct LoadCtx {
     upgrade_info_names: Vec<(String, String)>,
 }
 
-impl LoadCtx {
-    fn error(&mut self, message: String) {
+impl LoadCtx<'_> {
+    fn emit(&mut self, path: &str, event: ConfigEvent<'_>) {
+        if let Some(inspect) = self.inspect.as_mut() {
+            inspect(path, event);
+        }
+    }
+
+    fn error(&mut self, path: &str, message: String) {
+        self.emit(path, ConfigEvent::Error(&message));
         self.errors_total += 1;
         if self.errors.len() < MAX_DIAGNOSTICS {
             self.errors.push(message);
         }
     }
 
-    fn warn(&mut self, message: String) {
+    fn warn(&mut self, path: &str, message: String) {
+        self.emit(path, ConfigEvent::Warning(&message));
         self.warnings_total += 1;
         if self.warnings.len() < MAX_DIAGNOSTICS {
             self.warnings.push(message);
@@ -457,7 +491,7 @@ fn walk_dir(assets: &AssetRoot, dir: &str, ctx: &mut LoadCtx) {
         Ok(entries) => entries,
         Err(AssetError::NotFound(_)) => return,
         Err(e) => {
-            ctx.error(format!("{dir}: {e}"));
+            ctx.error(dir, format!("{dir}: {e}"));
             return;
         }
     };
@@ -488,29 +522,30 @@ fn load_file(assets: &AssetRoot, ctx: &mut LoadCtx, path: &str, depth: usize) {
     let text = match assets.read_text(&normalized) {
         Ok(text) => text,
         Err(e) => {
-            ctx.error(format!("{normalized}: {e}"));
+            ctx.error(&normalized, format!("{normalized}: {e}"));
             return;
         }
     };
     ctx.files_parsed += 1;
 
     let doc = LtxDocument::parse_raw(&text);
+    ctx.emit(&normalized, ConfigEvent::Parsed);
     for warning in doc.warnings() {
         // Cross-file `base` sections are resolved by the database; only real
         // syntax/duplicate diagnostics are kept.
         if !warning.contains("unknown base section") {
-            ctx.warn(format!("{normalized}: {warning}"));
+            ctx.warn(&normalized, format!("{normalized}: {warning}"));
         }
     }
     classify_file(ctx, &key, &doc);
 
     if depth >= MAX_INCLUDE_DEPTH {
-        ctx.warn(format!("{normalized}: #include depth limit reached"));
+        ctx.warn(&normalized, format!("{normalized}: #include depth limit reached"));
     } else {
         let base_dir = dir_of(&normalized);
         let includes: Vec<String> = doc.includes().to_vec();
         for include in includes {
-            load_include(assets, ctx, &base_dir, &include, depth + 1);
+            load_include(assets, ctx, &normalized, &base_dir, &include, depth + 1);
         }
     }
 
@@ -526,12 +561,13 @@ fn load_file(assets: &AssetRoot, ctx: &mut LoadCtx, path: &str, depth: usize) {
 fn load_include(
     assets: &AssetRoot,
     ctx: &mut LoadCtx,
+    source: &str,
     base_dir: &str,
     include: &str,
     depth: usize,
 ) {
     let Some(target) = join_virtual(base_dir, include) else {
-        ctx.warn(format!("#include \"{include}\": leaves the configs root"));
+        ctx.warn(source, format!("#include \"{include}\": leaves the configs root"));
         return;
     };
     if include.contains('*') || include.contains('?') {
@@ -542,7 +578,7 @@ fn load_include(
         let entries = match assets.list_dir(dir) {
             Ok(entries) => entries,
             Err(e) => {
-                ctx.error(format!("#include \"{include}\": {e}"));
+                ctx.error(source, format!("#include \"{include}\": {e}"));
                 return;
             }
         };
@@ -560,7 +596,7 @@ fn load_include(
             load_file(assets, ctx, &child, depth);
         }
         if !matched {
-            ctx.warn(format!("#include \"{include}\": no files match"));
+            ctx.warn(source, format!("#include \"{include}\": no files match"));
         }
     } else {
         load_file(assets, ctx, &target, depth);
@@ -645,7 +681,8 @@ fn finish(mut ctx: LoadCtx, t0: Instant) -> ConfigDb {
         }
     }
     for (name, base) in missing {
-        ctx.warn(format!("[{name}]: unknown base section [{base}]"));
+        let source = ctx.sources.get(&name).cloned().unwrap_or_default();
+        ctx.warn(&source, format!("{source}: [{name}]: unknown base section [{base}]"));
     }
 
     let creatures = build_creatures(&ctx.sections, &ctx.creature_sections);
@@ -676,6 +713,7 @@ fn finish(mut ctx: LoadCtx, t0: Instant) -> ConfigDb {
     };
 
     ConfigDb {
+        source_root: None,
         sections: ctx.sections,
         sources: ctx.sources,
         creatures,

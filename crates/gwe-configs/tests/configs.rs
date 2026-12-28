@@ -625,7 +625,7 @@ fn unresolved_base_is_warned_and_inheritance_cycles_terminate() {
     assert_eq!(db.stats().errors, 0);
     assert_eq!(
         db.warnings(),
-        &["[orphan]: unknown base section [missing_base]".to_owned()]
+        &["system.ltx: [orphan]: unknown base section [missing_base]".to_owned()]
     );
     assert_eq!(db.stats().warnings, 1);
     assert_eq!(db.value("orphan", "x"), Some("1"));
@@ -1054,4 +1054,30 @@ fn inheritance_depth_limit_is_shared_between_configs_and_assets() {
     assert_eq!(db.value("cyc_a", "k"), Some("own"));
     let doc = gwe_assets::LtxDocument::parse("[cyc_a]:cyc_b\n[cyc_b]:cyc_a\nk = own\n");
     assert_eq!(doc.get("cyc_a", "k"), Some("own"));
+}
+
+#[test]
+fn audit_observes_one_parse_and_all_diagnostics_before_sample_cap() {
+    use gwe_configs::ConfigEvent;
+    let tree = TempTree::new("inspect");
+    let mut system = String::from("#include \"base.ltx\"\n#include \"BASE.ltx\"\n");
+    for i in 0..132 {
+        system.push_str(&format!("#include \"missing_{i}.ltx\"\n"));
+    }
+    tree.write("configs/system.ltx", &system);
+    tree.write("configs/base.ltx", "[base]\nclass=II_FOOD\n");
+    let mut parsed = Vec::new();
+    let mut errors = Vec::new();
+    let db = ConfigDb::inspect_configs_dir(&tree.configs_dir(), &mut |path, event| {
+        match event {
+            ConfigEvent::Parsed => parsed.push(path.to_owned()),
+            ConfigEvent::Error(message) => errors.push((path.to_owned(), message.to_owned())),
+            ConfigEvent::Warning(message) => panic!("{path}: {message}"),
+        }
+    });
+    assert_eq!(parsed, ["system.ltx", "base.ltx"]);
+    assert_eq!(db.class_of("base"), Some("II_FOOD"));
+    assert_eq!(errors.len(), 132);
+    assert_eq!(errors[131].0, "missing_131.ltx");
+    assert_eq!(db.errors().len(), 128);
 }

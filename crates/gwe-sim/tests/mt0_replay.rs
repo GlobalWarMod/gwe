@@ -129,3 +129,70 @@ fn factory_256_replays_the_same_commits_across_pool_widths() {
 fn factory_10k_replays_the_same_commits_across_pool_widths() {
     compare_replays(10_000);
 }
+
+#[test]
+#[ignore = "requires GWE_ROOT with factory, explicit MT0 lifecycle run"]
+fn factory_lifecycle_save_breaks_8_through_13() {
+    let config = SimConfig {
+        root: std::env::var("GWE_ROOT").expect("set GWE_ROOT to the game root"),
+        level: "factory".into(),
+        agents: 256,
+        combat: true,
+        hz: 60,
+        plan_budget_us: 0,
+        nav_budget_us: 0,
+        ..SimConfig::default()
+    };
+    let mut baseline = WorldSim::new(&config).unwrap();
+    let mut warm = WorldSim::new(&config).unwrap();
+    let command = |sim: &mut WorldSim, tick| match tick {
+        9 => assert!(sim.remove_agent(0)),
+        12 => assert!(sim.respawn_agent(0, None)),
+        _ => {}
+    };
+    for _ in 0..32 {
+        warm.tick();
+    }
+    for tick in 1..=13 {
+        command(&mut baseline, tick);
+        baseline.tick();
+        if tick < 8 {
+            continue;
+        }
+        let bytes = baseline.save_snapshot().unwrap();
+        let mut clean = WorldSim::from_snapshot(&config, &bytes).unwrap();
+        warm.load_snapshot(&bytes).unwrap();
+        let expected = capture(&baseline).agents;
+        for sim in [&clean, &warm] {
+            assert_eq!(capture(sim).agents, expected, "load after {tick}");
+            assert_eq!(sim.agent_snapshot_pair(0).is_none(), (9..12).contains(&tick));
+        }
+        for step in (tick + 1)..=16 {
+            for sim in [&mut clean, &mut warm] {
+                command(sim, step);
+                sim.tick();
+            }
+            assert_eq!(capture(&clean).agents, capture(&warm).agents, "cut {tick} step {step}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires GWE_ROOT with labx8 and partial spawn capacity"]
+fn labx8_partial_spawn_restores_from_original_request() {
+    let config = SimConfig {
+        root: std::env::var("GWE_ROOT").expect("set GWE_ROOT to the game root"),
+        level: "labx8".into(),
+        agents: 30_000,
+        allow_overlap_spawn: false,
+        plan_budget_us: 0,
+        nav_budget_us: 0,
+        ..SimConfig::default()
+    };
+    let mut sim = WorldSim::new(&config).unwrap();
+    assert!((1..config.agents).contains(&sim.agent_count()));
+    let mut restored = WorldSim::from_snapshot(&config, &sim.save_snapshot().unwrap()).unwrap();
+    sim.tick();
+    restored.tick();
+    assert_eq!(capture(&sim).agents, capture(&restored).agents);
+}

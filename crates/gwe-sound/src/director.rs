@@ -640,6 +640,22 @@ impl SoundDirector {
         stats
     }
 
+    /// Drop the old world's voices without unloading the bank or reusing
+    /// voice IDs. A late completion cannot release a new world's voice.
+    /// The desired ambient bed will be restarted on the next update.
+    pub fn detach_sources(&mut self) -> bool {
+        if self.engine.stop_all().is_err() {
+            return false;
+        }
+        self.active.clear();
+        self.ambient_voice = None;
+        self.step_clock = 0.0;
+        self.step_variant = 0;
+        self.last_shots = 0;
+        self.shot_order.clear();
+        true
+    }
+
     /// Stops every voice and shuts the audio engine down.
     pub fn shutdown(&self) {
         let _ = self.engine.stop_all();

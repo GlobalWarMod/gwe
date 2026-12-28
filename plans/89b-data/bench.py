@@ -364,7 +364,7 @@ def game_rows():
         sh_n, sh_calls, sh_tris = get('extra shadow passes (\\d+) / draw calls (\\d+) / triangles (\\d+) per frame')
         assert int(sh_n) == c
         static, = get('^world: .*? (\\d+) triangles \\|')
-        frac, = get('^cull Primary +portal off .*?drawn ([\\d.]+)%')
+        frac, = get('^cull Primary +(?:portal off|frustum [+] far) .*?drawn ([\\d.]+)%')
         marks, = get('^gpu marks: frames expected \\d+ \\| harvested (\\d+)')
         tick = [''] * 4
         if sim:

@@ -2366,9 +2366,15 @@ mod capture_log {
 fn client_resumable_constructor_requests_a_session_token_before_first_exchange() {
     let (mut host, identity) = connect_host(Duration::from_secs(5));
     let addr = loopback_addr(&host);
-    // This is the constructor used by the application client path.
+    // The application sends nothing until it can poll. A cancelled client
+    // never starts a handshake, even if shutdown is followed by a late poll.
+    let mut cancelled = NetSession::prepare_resumable_client(&addr, "Cancel", identity.clone()).unwrap();
+    cancelled.shutdown();
+    cancelled.poll();
+    assert_eq!(cancelled.transport_stats().packets_sent, 0);
     let mut client =
-        NetSession::client_resumable(&addr, "Resumer", identity.clone()).expect("resumable client");
+        NetSession::prepare_resumable_client(&addr, "Resumer", identity.clone()).expect("resumable client");
+    assert_eq!(client.transport_stats().packets_sent, 0);
     assert!(
         client.session_resume_enabled(),
         "working-path client must agree on resume before the first exchange"

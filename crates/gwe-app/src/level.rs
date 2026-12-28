@@ -15,7 +15,7 @@ use gwe_assets::AssetRoot;
 use gwe_assets_xray::ogf::{mt_type, OgfTreeDef};
 use gwe_assets_xray::{
     generate_bc_mips, is_lightmap_name, CformMesh, DdsFile, DdsFormatClass, GeomVertexBuffer,
-    LevelBounds, LevelFile, LevelGeom, LevelVisual, MaterialResolver, ResolvedMaterial, SectorGraph,
+    LevelBounds, LevelFile, LevelGeom, LevelVisual, MaterialResolver, ResolvedMaterial,
     VertexElement,
 };
 use gwe_render::{
@@ -44,15 +44,11 @@ pub struct LevelAssets {
     pub batches: Vec<MaterialBatch>,
     /// Per-visual index ranges of [`LevelAssets::mesh`] (`R-1` culling): one
     /// record per `level` visual that emitted triangles, sorted by `visual`
-    /// id (== index into `bounds.visuals`). Empty when the level table was
-    /// unusable and the VB/IB pairing fallback supplied the geometry.
+    /// id (== index into `bounds.visuals`).
     pub visuals: Vec<VisualDrawRef>,
-    /// World-space bounds + sectors of the `level` visual table (index ==
-    /// visual id); empty (`Default`) for the VB/IB pairing fallback.
+    /// World-space bounds of the `level` visual table (index ==
+    /// visual id).
     pub bounds: LevelBounds,
-    /// Sector / portal graph of the `level` sector table (portal culling,
-    /// `cull.rs`); empty (`Default`) for the VB/IB pairing fallback.
-    pub sectors: SectorGraph,
     /// `(spawn_id, visual id)` of every placeable spawn object that got static
     /// geometry records (statics pass): lets gameplay hide picked-up items by
     /// visual id.
@@ -976,6 +972,31 @@ fn stub_identity_suffix(spec: &MaterialSpec, lightmap: &str, hemi: &str) -> Stri
 /// world-space `OGF_HEADER` box of the visual.
 const TREE_BBOX_TOLERANCE: f32 = 0.05;
 
+// Limit the converted geometry (including copies and staging), independently
+// of the size of source files. Repeated tree instances can amplify a tiny VB.
+const MAX_GEOMETRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+fn reserve_geometry(
+    vertices: &mut Vec<f32>,
+    additional: u64,
+    indices: u64,
+    limit: u64,
+) -> Result<(), String> {
+    let overflow = || "geometry byte count overflow".to_owned();
+    let extra = additional.checked_mul(WORLD_VERTEX_FLOATS as u64).ok_or_else(overflow)?;
+    let total = extra.checked_add(vertices.len() as u64).ok_or_else(overflow)?;
+    // Vertex output + upload, index buckets + merged IB + upload and
+    // transient triangle deduplication (one entry per three indices).
+    let bytes = total.checked_mul(8)
+        .and_then(|v| v.checked_add(indices.checked_mul(24)?))
+        .ok_or_else(overflow)?;
+    if bytes > limit || indices > u32::MAX as u64 || total / WORLD_VERTEX_FLOATS as u64 > u32::MAX as u64 {
+        return Err(format!("geometry requires {bytes} bytes, budget {limit}"));
+    }
+    vertices.try_reserve_exact(usize::try_from(extra).map_err(|_| overflow())?)
+        .map_err(|e| format!("geometry reservation failed: {e}"))
+}
+
 /// Builds the merged world index buffers grouped by material: every `level`
 /// visual contributes its index range, re-based onto the VB slot it
 /// references, into the bucket of its base texture (the empty key holds
@@ -1007,7 +1028,7 @@ fn build_indices_by_material(
     slots: &[Option<VbSlot>],
     vertices: &mut Vec<f32>,
     report: &mut Vec<String>,
-) -> MaterialBuild {
+) -> Result<MaterialBuild, String> {
     let mut buckets: HashMap<String, Vec<u32>> = HashMap::new();
     let mut spans: Vec<VisualSpan> = Vec::new();
     let mut st = VisualStats::default();
@@ -1026,31 +1047,63 @@ fn build_indices_by_material(
     // level's index buffers repeat identical triangles inside one visual /
     // material, which only adds overdraw and z-fighting).
     let mut tri_seen: HashMap<String, HashSet<(u32, u32, u32)>> = HashMap::new();
-    // Tree instances are baked as world-space copies of their shared VB
-    // slice: reserve the vertex storage up front (one copy per instance).
-    {
-        let mut est = 0u64;
-        for visual in &level.visuals {
-            if visual.vtype != mt_type::MT_TREE_ST && visual.vtype != mt_type::MT_TREE_PM {
-                continue;
-            }
-            let Some(c) = visual.container else { continue };
-            let Some(Some(slot)) = slots.get(c.vertex.id as usize) else {
-                continue;
-            };
-            let want = visual
-                .tree_swi_window(geom)
-                .map(|w| w.num_verts as u32)
-                .unwrap_or(c.vertex.count);
-            est += want.min(slot.count.saturating_sub(c.vertex.base)) as u64;
-        }
-        vertices.reserve(est as usize * WORLD_VERTEX_FLOATS);
-    }
-    for (vi, visual) in level.visuals.iter().enumerate() {
+    // Check the complete expansion before baking any instance. The compact
+    // result also prevents a failed validation taking the emission path.
+    let mut tree_vertices = 0u64;
+    let mut indices = 0u64;
+    let mut ranges = Vec::with_capacity(level.visuals.len());
+    for (id, visual) in level.visuals.iter().enumerate() {
         let Some(c) = visual.container else {
             st.no_container += 1;
             continue;
         };
+        let range = match visual.active_index_range_checked(geom) {
+            Ok(range) => range,
+            Err(e) => {
+                st.invalid += 1;
+                st.swi_rejected += 1;
+                if st.swi_diagnostics.len() < 8 {
+                    st.swi_diagnostics.push(format!(
+                        "  swi rejected: visual {id} ({}) shader {}: {e}",
+                        visual.type_name(), visual.shader_id
+                    ));
+                }
+                continue;
+            }
+        };
+        st.swi_windows_skipped += range.rejected.len() as u64;
+        // A container may contain padding between LODs. Only the
+        // selected draw interval must consist of complete triangles.
+        if range.index_count % 3 != 0 {
+            return Err(format!("visual {id}: incomplete triangle in active index range"));
+        }
+        indices = indices.checked_add(u64::from(range.index_count))
+            .ok_or_else(|| format!("visual {id}: index count overflow"))?;
+        if matches!(visual.vtype, mt_type::MT_TREE_ST | mt_type::MT_TREE_PM) {
+            let Some(Some(slot)) = slots.get(c.vertex.id as usize) else {
+                return Err(format!("tree visual {id}: missing VB {}", c.vertex.id));
+            };
+            if c.vertex.base.checked_add(c.vertex.count).is_none_or(|end| end > slot.count) {
+                return Err(format!("tree visual {id}: vertex slice exceeds VB {}", c.vertex.id));
+            }
+            let ib = &geom.index_buffers[c.index.id as usize];
+            let start = range.index_base as usize;
+            let end = start + range.index_count as usize;
+            if range.vertex_count == 0 || start == end || ib.raw[start * 2..end * 2]
+                .chunks_exact(2)
+                .any(|b| u32::from(u16::from_le_bytes([b[0], b[1]])) >= range.vertex_count)
+            {
+                return Err(format!("tree visual {id}: invalid local indices in IB {}", c.index.id));
+            }
+            tree_vertices = tree_vertices.checked_add(u64::from(range.vertex_count))
+                .ok_or_else(|| format!("tree visual {id}: vertex count overflow"))?;
+        }
+        // Do not retain potentially long lists of rejected windows per instance.
+        ranges.push((id, c, range.index_base, range.index_count, range.vertex_count));
+    }
+    reserve_geometry(vertices, tree_vertices, indices, MAX_GEOMETRY_BYTES)?;
+    for (vi, c, range_base, range_count, vertex_count) in ranges {
+        let visual = &level.visuals[vi];
         let vb_id = c.vertex.id as usize;
         // `FVisual::Render` draws with `BaseVertexIndex = c.vertex.base`
         // (`Render(TRIANGLELIST, vBase, ...)`): the index buffer stores
@@ -1062,7 +1115,6 @@ fn build_indices_by_material(
             st.invalid += 1;
             continue;
         };
-        let ib_count = ib.index_count as usize;
         let is_tree = visual.vtype == mt_type::MT_TREE_ST || visual.vtype == mt_type::MT_TREE_PM;
         // Material of this visual (cached by shader id) resolves before the
         // range coverage check: the output bucket is part of the coverage
@@ -1073,30 +1125,6 @@ fn build_indices_by_material(
             .or_insert_with(|| visual_material_spec(level, visual))
             .clone();
         let key = spec.as_ref().map(|s| s.key()).unwrap_or_default();
-        // Active index range with validated slide windows: `MT_PROGRESSIVE`
-        // (inline SWI) and `MT_TREE_PM` (geometry SWI) draw only their
-        // highest-detail validated window; every emitted index must stay
-        // below that window's vertex bound (not the whole VB). A windowed
-        // visual with a missing or invalid window is refused instead of
-        // falling back to its whole container (which stacks every LOD).
-        let checked = match visual.active_index_range_checked(geom) {
-            Ok(r) => r,
-            Err(e) => {
-                st.invalid += 1;
-                st.swi_rejected += 1;
-                if st.swi_diagnostics.len() < 8 {
-                    st.swi_diagnostics.push(format!(
-                        "  swi rejected: visual {vi} ({}) shader {}: {e}",
-                        visual.type_name(),
-                        visual.shader_id
-                    ));
-                }
-                continue;
-            }
-        };
-        st.swi_windows_skipped += checked.rejected.len() as u64;
-        let range_base = checked.index_base;
-        let range_count = checked.index_count;
         if (range_count as usize) < c.index.count as usize {
             let skipped = (c.index.count - range_count) as u64;
             if is_tree {
@@ -1108,25 +1136,12 @@ fn build_indices_by_material(
             }
         }
         let start = range_base as usize;
-        if start >= ib_count {
-            st.invalid += 1;
-            continue;
-        }
-        let avail = (ib_count - start).min(range_count as usize);
-        let count = avail - avail % 3;
+        let count = range_count as usize;
         if count == 0 {
             st.invalid += 1;
             continue;
         }
         let end = start + count;
-        if end
-            .checked_mul(2)
-            .map(|v| v > ib.raw.len())
-            .unwrap_or(true)
-        {
-            st.invalid += 1;
-            continue;
-        }
         st.requested_indices += count as u64;
 
         // Vertex source of the emitted indices: tree instances draw a
@@ -1137,7 +1152,7 @@ fn build_indices_by_material(
         // vertex bound (slide window `num_verts` or the container vertex
         // slice) and by the decoded VB slot.
         let (vsrc, rebase, local_bound) = if is_tree {
-            let vcount = checked.vertex_count.min(slot.count.saturating_sub(vbase));
+            let vcount = vertex_count.min(slot.count.saturating_sub(vbase));
             if vcount == 0 {
                 st.invalid += 1;
                 continue;
@@ -1182,7 +1197,7 @@ fn build_indices_by_material(
             (
                 *slot,
                 vbase,
-                checked.vertex_count.min(slot.count.saturating_sub(vbase)),
+                vertex_count.min(slot.count.saturating_sub(vbase)),
             )
         };
 
@@ -1302,12 +1317,12 @@ fn build_indices_by_material(
         st.tree_bbox_mismatch,
         st.tree_bbox_max_diff
     ));
-    MaterialBuild {
+    Ok(MaterialBuild {
         buckets,
         spans,
         specs,
         stats: st,
-    }
+    })
 }
 
 /// Maps the visual -> material-bucket spans onto the merged index buffer.
@@ -1349,28 +1364,6 @@ fn build_visual_draws(
     }
     out.sort_unstable_by_key(|v| v.visual);
     out
-}
-
-/// Fallback: pair each vertex buffer with the index buffer of the same id and
-/// use the whole buffers (used when the `level` visual table is unusable).
-fn build_indices_from_pairs(geom: &LevelGeom, slots: &[Option<VbSlot>]) -> Vec<u32> {
-    let mut indices: Vec<u32> = Vec::new();
-    for (id, ib) in geom.index_buffers.iter().enumerate() {
-        let Some(Some(slot)) = slots.get(id) else {
-            continue;
-        };
-        for tri in ib.raw.chunks_exact(6) {
-            let a = u16::from_le_bytes([tri[0], tri[1]]) as u32;
-            let b = u16::from_le_bytes([tri[2], tri[3]]) as u32;
-            let cc = u16::from_le_bytes([tri[4], tri[5]]) as u32;
-            if a < slot.count && b < slot.count && cc < slot.count {
-                indices.push(slot.base + a);
-                indices.push(slot.base + b);
-                indices.push(slot.base + cc);
-            }
-        }
-    }
-    indices
 }
 
 /// Shared neutral stub texture drawn for materials whose base texture is not
@@ -1747,21 +1740,16 @@ pub fn load_with_options(
                 ));
                 Some(l)
             }
-            Err(e) => {
-                report.push(format!("level: parse failed ({e}) — falling back to VB/IB pairing"));
-                None
-            }
+            Err(e) => return Err(format!("{level_path}: {e}")),
         },
-        Err(e) => {
-            report.push(format!("level: not readable ({e}) — falling back to VB/IB pairing"));
-            None
-        }
+        Err(e) => return Err(format!("{level_path}: {e}")),
     };
 
     // --- convert to the renderer's world mesh ------------------------------
     let t3 = Instant::now();
-    let mut vertices: Vec<f32> =
-        Vec::with_capacity(geom.total_vertices() as usize * WORLD_VERTEX_FLOATS);
+    let mut vertices = Vec::new();
+    reserve_geometry(&mut vertices, geom.total_vertices(), 0, MAX_GEOMETRY_BYTES)
+        .map_err(|e| format!("{level_path}.geom: {e}"))?;
     let slots = {
         let _z = gwe_profiler::zone!("assets/load_level/convert/vertices");
         decode_vertex_buffers(
@@ -1783,20 +1771,25 @@ pub fn load_with_options(
     let mut visual_emitted: u64 = 0;
     if let Some(level) = &level_file {
         let _z = gwe_profiler::zone!("assets/load_level/convert/indices");
-        let build = build_indices_by_material(&geom, level, &slots, &mut vertices, &mut report);
+        let build = build_indices_by_material(&geom, level, &slots, &mut vertices, &mut report)
+            .map_err(|e| format!("{level_path}: {e}"))?;
+        if build.stats.invalid > 0 || build.stats.dropped_triangles > 0 {
+            let reason = format!(
+                "{level_path}: partial geometry ({} invalid visuals, {} dropped triangles)",
+                build.stats.invalid, build.stats.dropped_triangles
+            );
+            if opts.strict_geometry {
+                return Err(reason);
+            }
+            report.push(reason);
+        }
         material_indices = build.buckets;
         material_specs = build.specs;
         visual_spans = build.spans;
         visual_emitted = build.stats.emitted_indices;
     }
-    if material_indices.values().all(|v| v.is_empty()) {
-        let _z = gwe_profiler::zone!("assets/load_level/convert/indices_pairs");
-        report.push("  no indices from visuals — pairing VB[i] with IB[i] directly".to_string());
-        let idx = build_indices_from_pairs(&geom, &slots);
-        if !idx.is_empty() {
-            material_indices.clear();
-            material_indices.insert(String::new(), idx);
-        }
+    if visual_emitted == 0 {
+        return Err(format!("{level_path}: no valid visual index ranges"));
     }
     let index_ms = t4.elapsed().as_secs_f64() * 1000.0;
 
@@ -2655,45 +2648,18 @@ pub fn load_with_options(
             let t = Instant::now();
             let lb = {
                 let _z = gwe_profiler::zone!("assets/load_level/bounds");
-                LevelBounds::compute(level)
+                LevelBounds::for_render(level)
             };
             report.push(format!(
-                "bounds: {} visuals, {} sectors | {} without usable bounds, {} sectorless, {} shared | {} triangles | {:.1} ms",
+                "bounds: {} visuals | {} without usable bounds | {} triangles | {:.1} ms",
                 lb.visuals.len(),
-                lb.sectors.len(),
                 lb.no_bounds_visuals,
-                lb.sectorless_visuals,
-                lb.shared_visuals,
                 lb.total_triangles,
                 t.elapsed().as_secs_f64() * 1000.0
             ));
             lb
         }
         None => LevelBounds::default(),
-    };
-    // --- sector / portal graph of the level (portal culling) --------------
-    let sectors = match &level_file {
-        Some(level) => {
-            let t = Instant::now();
-            let g = {
-                let _z = gwe_profiler::zone!("assets/load_level/sectors");
-                SectorGraph::build(level, &bounds)
-            };
-            report.push(format!(
-                "sector graph: {} sectors, {} portals ({} valid, {} degenerate, {} bad sector refs), {} sectorless visuals, {} components, {} isolated | {:.3} ms",
-                g.stats.sectors,
-                g.stats.portals,
-                g.stats.valid_portals,
-                g.stats.degenerate_portals,
-                g.stats.bad_sector_portals,
-                g.stats.sectorless_visuals,
-                g.stats.components,
-                g.stats.isolated_sectors,
-                t.elapsed().as_secs_f64() * 1000.0
-            ));
-            g
-        }
-        None => SectorGraph::default(),
     };
     let mapped_indices: u64 = visual_draws.iter().map(|v| v.index_count as u64).sum();
     report.push(format!(
@@ -2810,7 +2776,6 @@ pub fn load_with_options(
         batches,
         visuals: visual_draws,
         bounds,
-        sectors,
         static_visuals: statics_stats.spawn_visuals,
         water,
         rain_cover,
@@ -3150,6 +3115,31 @@ mod tests {
     }
 
     #[test]
+    fn tree_budget_and_malformed_references_fail_before_reserving() {
+        let mut vertices = Vec::new();
+        assert!(reserve_geometry(&mut vertices, 65_536 * 4096, 3, MAX_GEOMETRY_BYTES).is_err());
+        assert!(reserve_geometry(&mut vertices, 1, 3, 64).is_err());
+        assert!(reserve_geometry(&mut vertices, u64::MAX, 0, u64::MAX).is_err());
+        assert_eq!(vertices.capacity(), 0);
+
+        let mut visual = test_visual(0, 0, 3);
+        visual.vtype = mt_type::MT_TREE_ST;
+        let level = LevelFile { visuals: vec![visual; 4096], ..Default::default() };
+        let mut geom = LevelGeom::default();
+        let slots = [Some(VbSlot { base: 0, count: 6 })];
+        let result = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut Vec::new());
+        assert!(result.unwrap().buckets.is_empty());
+        assert_eq!(vertices.capacity(), 0);
+        geom.index_buffers.push(gwe_assets_xray::GeomIndexBuffer {
+            index_count: 3,
+            raw: vec![0, 0, 1, 0, 6, 0],
+        });
+        let result = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut Vec::new());
+        assert!(result.is_err());
+        assert_eq!(vertices.capacity(), 0);
+    }
+
+    #[test]
     fn indices_are_grouped_by_material_without_losing_triangles() {
         // One VB slot (6 vertices) and two index buffers: ib0 has two
         // triangles, visuals reference the same range twice (duplicate).
@@ -3196,7 +3186,7 @@ mod tests {
         };
         let mut report = Vec::new();
         let mut vertices: Vec<f32> = Vec::new();
-        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report).unwrap();
         let buckets = &build.buckets;
         let stats = &build.stats;
         assert_eq!(stats.emitted_indices, 9, "three triangles emitted");
@@ -3422,7 +3412,7 @@ mod tests {
         };
         let mut report = Vec::new();
         let mut vertices: Vec<f32> = Vec::new();
-        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report).unwrap();
         assert_eq!(build.stats.emitted_indices, 3, "one triangle emitted");
         assert_eq!(build.stats.duplicate_triangles, 1);
         assert_eq!(build.buckets[&"mtl\\tile_b".to_string()], vec![10, 11, 12]);
@@ -3468,7 +3458,7 @@ mod tests {
         };
         let mut vertices: Vec<f32> = Vec::new();
         let mut report = Vec::new();
-        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report).unwrap();
         assert_eq!(
             build.buckets[&"mtl\\tile_b".to_string()],
             vec![100, 101, 102, 103, 104, 105],
@@ -3490,7 +3480,7 @@ mod tests {
         };
         let mut vertices: Vec<f32> = Vec::new();
         let mut report = Vec::new();
-        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report).unwrap();
         assert_eq!(
             build.buckets[&"crete\\crete_a|lm=lmap#1_1".to_string()],
             vec![100, 101, 102]
@@ -3530,7 +3520,7 @@ mod tests {
         };
         let mut vertices: Vec<f32> = Vec::new();
         let mut report = Vec::new();
-        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report).unwrap();
         assert_eq!(
             build.buckets[&"mtl\\tile_b".to_string()],
             vec![12, 10, 11, 10, 12, 11],
@@ -3589,7 +3579,7 @@ mod tests {
         };
         let mut vertices: Vec<f32> = Vec::new();
         let mut report = Vec::new();
-        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report).unwrap();
         assert_eq!(
             build.buckets[&"mtl\\tile_b".to_string()],
             vec![10, 11, 12]
@@ -3608,7 +3598,7 @@ mod tests {
         };
         let mut vertices: Vec<f32> = Vec::new();
         let mut report = Vec::new();
-        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report).unwrap();
         assert!(build.buckets.get(&"mtl\\tile_b".to_string()).is_none());
         assert_eq!(build.stats.emitted_indices, 0);
         assert_eq!(build.stats.swi_rejected, 1);
@@ -4613,7 +4603,7 @@ mod tests {
             ..Default::default()
         };
         let mut report = Vec::new();
-        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report).unwrap();
         assert_eq!(build.stats.emitted_indices, 3, "only the clean visual emits");
         assert_eq!(
             build.stats.invalid, 1,
@@ -4686,7 +4676,7 @@ mod tests {
         let slots = decode_vertex_buffers("factory", &geom, false, &mut vertices, &mut Vec::new())
             .expect("clean buffer decodes");
         let mut report = Vec::new();
-        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report).unwrap();
         assert_eq!(build.stats.emitted_indices, 6);
         assert_eq!(build.stats.invalid, 0);
         let bucket: Vec<u32> = build.buckets.values().flatten().copied().collect();
@@ -4717,7 +4707,7 @@ mod tests {
         assert!(line.contains("level 'factory'"), "{line}");
         assert!(line.contains("vertex 1 POSITION0"), "{line}");
         let mut report = Vec::new();
-        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report).unwrap();
         assert_eq!(build.stats.emitted_indices, 0);
         assert_eq!(
             build.stats.invalid, 2,

@@ -1,6 +1,7 @@
-//! Plan 61/H0. Shared visibility semantics and real-level comparison routes.
+//! Plan 61/H0, H1 and H7. Shared visibility semantics and real-level comparison routes.
 
 use super::*;
+use std::sync::Arc;
 use crate::{save_app, Config};
 use gwe_assets_xray::{BoundsSource, LevelBounds};
 use gwe_render::renderer::visibility_probe::{Capture, VisibilityProbe};
@@ -77,7 +78,6 @@ fn room() -> LevelAssets {
         textures: vec![texture.clone()],
         texture,
         static_visuals: vec![(7, 1), (7, 2)],
-        sectors: Default::default(),
         water: Default::default(),
         rain_cover: None,
         focus: Default::default(),
@@ -125,7 +125,7 @@ fn check_mask(ctx: &CullContext, hidden: bool) {
     let mut cache = ViewCache::new(1);
     cache.range_budget = ctx.views[0].range_budget;
     let count = if ctx.spatial {
-        let stats = cull_view(&ctx.world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        let stats = cull_view(&ctx.world, &cam, 16.0 / 9.0, true, &mut cache);
         assert_eq!(stats.culled_far, 1);
         assert_eq!(stats.culled_frustum, 1);
         shadow_cascade_ranges(&ctx.world, &cascades, &mut cache)
@@ -147,6 +147,72 @@ fn check_mask(ctx: &CullContext, hidden: bool) {
     );
 }
 
+/// One mesh with different imported sector tables, including a disconnected
+/// room and broken references. Only the diagnostic importer resolves roots.
+#[test]
+fn frustum_lists_do_not_depend_on_the_sector_or_portal_tables() {
+    use gwe_assets_xray::{LevelFile, LevelPortal, LevelSector, LevelVisual, OgfFile};
+
+    let mut a = room();
+    let mut level = LevelFile::default();
+    for b in &a.bounds.visuals {
+        let mut ogf = OgfFile::default();
+        ogf.header.bbox_min = b.min;
+        ogf.header.bbox_max = b.max;
+        level.visuals.push(LevelVisual {
+            vtype: b.vtype,
+            shader_id: b.shader_id,
+            vertex_count: 4,
+            index_count: b.index_count,
+            container: None,
+            swi_count: 0,
+            ogf,
+        });
+    }
+    level.visuals[0].ogf.children_links = vec![1, 4];
+    level.visuals[3].ogf.children_links = vec![2, 5];
+    let sector = |root_id, portal_ids| LevelSector { root_id, portal_ids };
+    let portal = LevelPortal {
+        sector_front: 0,
+        sector_back: 1,
+        vertices: [
+            [0., -1., -3.], [0., 1., -3.], [0., 1., -1.], [0., -1., -1.],
+            [0.; 3], [0.; 3],
+        ],
+        vertex_count: 4,
+        center: [0., 0., -2.],
+        radius: 2f32.sqrt(),
+    };
+    let bad = LevelPortal { sector_back: u16::MAX, ..portal };
+    let views = gwe_render::default_views((320, 180));
+    let cam = Camera::look_at(glam::Vec3::ZERO, -glam::Vec3::Z, 68.);
+    for (sectors, portals) in [
+        (vec![], vec![]),
+        (vec![sector(0, vec![]), sector(3, vec![])], vec![]),
+        (vec![sector(0, vec![0]), sector(3, vec![0])], vec![portal]),
+        (vec![sector(0, vec![0]), sector(0, vec![0])], vec![portal]),
+        (vec![sector(u32::MAX, vec![1]), sector(3, vec![0])], vec![bad]),
+    ] {
+        level.sectors = sectors;
+        level.portals = portals;
+        a.bounds = LevelBounds::for_render(&level);
+        assert!(a.bounds.sectors.is_empty());
+        assert!(a.bounds.visuals.iter().all(|v| v.sector.is_none()));
+        let mut ctx = CullContext::from_scene(Some(&a), &views, None, &Config::default()).unwrap();
+        assert!(ctx.spatial);
+        let cache = &mut ctx.views[0];
+        cull_view(&ctx.world, &cam, 16. / 9., true, cache);
+        assert_eq!(cache.visible, vec![0, 1, 2, 3]);
+        assert_eq!(cache.ranges, vec![WorldBatchRange {
+            batch: 0,
+            index_start: 0,
+            index_count: 24,
+        }]);
+        CullContext::picked(Some(&mut ctx), &[1, 2]);
+        check_mask(&ctx, true);
+    }
+}
+
 #[test]
 fn pickup_deltas_are_idempotent_and_invalidate_camera_and_shadow_keys() {
     let a = room();
@@ -154,7 +220,6 @@ fn pickup_deltas_are_idempotent_and_invalidate_camera_and_shadow_keys() {
     for no_cull in [false, true] {
         for budget in [0, 2] {
             let cfg = Config {
-                no_portal_cull: true,
                 no_cull,
                 cull_budget: budget,
                 ..Default::default()
@@ -237,12 +302,11 @@ fn first_frame_of_the_same_slot_matches_warm_load_and_cold_start() {
     let mut slot = QuickSlot::new(&a);
     let views = gwe_render::default_views((320, 180));
     for headless in [true, false] {
-        for (no_cull, no_portal_cull) in [(false, true), (true, false), (false, false)] {
+        for no_cull in [false, true] {
             for cull_budget in [0, 2] {
                 let cfg = Config {
                     headless,
                     no_cull,
-                    no_portal_cull,
                     cull_budget,
                     ..Default::default()
                 };
@@ -430,13 +494,12 @@ fn check_route(device: Arc<dyn gwe_rhi::Device>, level: &str) {
     }
     let mut contexts = [0, 2].map(|cull_budget| {
         let cfg = Config {
-            no_portal_cull: true,
             cull_budget,
             ..Default::default()
         };
         let ctx =
             CullContext::from_scene(Some(&a), r.views(), None, &cfg).expect("no level visual map");
-        assert!(ctx.spatial && !ctx.portal_culling());
+        assert!(ctx.spatial);
         ctx
     });
     let poses = routes(level);
@@ -475,7 +538,6 @@ fn check_route(device: Arc<dyn gwe_rhi::Device>, level: &str) {
                 cache.shadow_applied = false;
             }
             ctx.update(&mut r);
-            assert!(ctx.portal_culler.is_none());
             assert!(ctx
                 .views
                 .iter()
@@ -528,7 +590,6 @@ fn check_pickup_frame(device: Arc<dyn gwe_rhi::Device>) {
     for no_cull in [false, true] {
         for cull_budget in [0, 2] {
             let cfg = Config {
-                no_portal_cull: true,
                 no_cull,
                 cull_budget,
                 ..Default::default()

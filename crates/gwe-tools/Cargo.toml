@@ -22,7 +22,9 @@ path = "src/bin/gwe_save_info/main.rs"
 
 [dependencies]
 gwe-addon = { path = "../gwe-addon" }
+gwe-alife = { path = "../gwe-alife" }
 gwe-assets = { path = "../gwe-assets" }
 gwe-assets-xray = { path = "../gwe-assets-xray" }
+gwe-configs = { path = "../gwe-configs" }
 gwe-save = { path = "../gwe-save" }
 png = "0.18"

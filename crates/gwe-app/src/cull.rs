@@ -1,45 +1,37 @@
 //! Mandatory world visibility (items and forbidden ranges), followed by
-//! optional per-view spatial culling (sector graph, frustum, far distance).
+//! optional per-view spatial culling (frustum, far distance).
 //!
 //! `LevelAssets::visuals` maps every `level` visual to one contiguous index
 //! range of the merged world index buffer; `LevelAssets::bounds` carries the
 //! world-space AABB / bounding sphere of every visual (OGF header box — the
-//! same `vis.box` X-Ray's `FBasicVisual` culls against) and its sector.
+//! same `vis.box` X-Ray's `FBasicVisual` culls against).
 //!
 //! Per active view this module:
 //! 1. builds the view frustum from the view camera (`Camera::view_proj` with
 //!    the view's target aspect — the exact matrix the renderer uploads),
-//! 2. portal-culls: the sector/portal graph of the level
-//!    (`gwe_assets_xray::SectorGraph`) is traversed from the sector the eye
-//!    is in (`PortalCuller::visible_sectors`, conservative beam/portal-clip
-//!    traversal) and every visual of a sector outside the visible set is
-//!    dropped — checked against the visible-sector generation marks
-//!    (`ViewCache::sector_visible`), sectorless visuals stay visible,
-//! 3. frustum-culls the remaining visuals (AABB vs the six planes; the far
+//! 2. frustum-culls the allowed visuals (AABB vs the six planes; the far
 //!    plane is the distance limit, so `camera.far` / `--view-far` cuts
 //!    everything beyond it),
-//! 4. groups the visible visuals' index ranges per material batch, sorts
+//! 3. groups the visible visuals' index ranges per material batch, sorts
 //!    them by start, merges adjacent/overlapping ranges (one draw call per
 //!    merged run), orders the batches by texture (as the renderer does) and
 //!    hands the resulting draw list to the renderer for that view
 //!    (`Renderer::set_world_view_ranges`).
 //!
 //! Zero allocations per frame: the visible-id list, per-batch range lists,
-//! merged draw list, sector marks and camera key live in per-view reusable
+//! merged draw list and camera key live in per-view reusable
 //! buffers. A view whose `view_proj` did not change since its last cull
 //! (static cameras, `--play` standing still) reuses its cached draw list
 //! without running the cull again, and views not due this frame
-//! (`frame_interval > 1`) are not re-culled at all. `--no-portal-cull`
-//! disables step 2 (frustum/far only, the `R-1` baseline).
+//! (`frame_interval > 1`) are not re-culled at all.
 //!
-//! Scope: sector/portal + frustum + far distance. No occlusion culling, no
+//! Scope: frustum + far distance. No occlusion culling, no
 //! LOD; tree visuals are tested with their OGF header box (already world
 //! space, see `BoundsSource`), no vertex scan.
 
 use std::time::Instant;
-use std::sync::Arc;
 
-use gwe_assets_xray::{Frustum, PortalCamera, PortalCuller, SectorGraph, VisualBounds};
+use gwe_assets_xray::{Frustum, VisualBounds};
 use gwe_render::{
     compute_shadow_cascades, Camera, Renderer, RenderView, ShadowCascades, WorldBatchRange,
     MAX_SHADOW_CASCADES,
@@ -104,10 +96,6 @@ struct CullWorld {
     batch_order: Vec<usize>,
     /// Triangles of the merged world index buffer (unique geometry).
     total_triangles: u64,
-    /// Triangles summed over the bounds table entries (`b.triangles()`:
-    /// counts duplicate-range visuals too, so it matches the per-visual
-    /// sector-pass statistics).
-    bounds_triangles: u64,
     /// Mapped visuals with geometry baked in local space that the app draws
     /// without a placement transform. Always `0` now: tree instances
     /// (`MT_TREE_ST` / `MT_TREE_PM`) are baked into world space with their
@@ -122,12 +110,6 @@ struct CullWorld {
     /// Bumped whenever [`CullWorld::forbidden`] changes (part of the cull /
     /// shadow cache decision keys).
     forbidden_revision: u64,
-    /// Sector / portal graph of the level (portal culling). `None` when the
-    /// level has no `level` sector table (fallback geometry): the cull then
-    /// stays frustum + far only.
-    /// behind an `Arc` so its address is stable: the cached `PortalCuller`
-    /// of `CullContext` borrows it (see `CullContext::ensure_portal_culler`).
-    graph: Option<Arc<SectorGraph>>,
     /// Static BVH over the visual bounds: all cascades of a view are answered
     /// in one traversal with a cascade intersection mask (plan 92 R3).
     bvh: ShadowBvh,
@@ -151,19 +133,11 @@ impl CullWorld {
         // Full triangle count of the merged index buffer (the bounds table
         // also counts duplicate-range visuals that emit no indices).
         let total_triangles = assets.mesh.triangle_count() as u64;
-        let bounds_triangles: u64 = assets
-            .bounds
-            .visuals
-            .iter()
-            .filter(|b| b.index_count >= 3)
-            .map(|b| b.triangles() as u64)
-            .sum();
         // Tree visuals (`MT_TREE_ST`/`MT_TREE_PM`) are baked into world space
         // with their `OGF_TREEDEF2` transform (level.rs), so their world
         // bounds — the `OGF_HEADER` box X-Ray's `vis.box` uses — describe the
         // drawn geometry exactly and need no always-visible inflation: they
-        // go through the same sector / frustum / far culling as everything
-        // else.
+        // go through the same frustum / far culling as everything else.
         let visibility = VisibilitySnapshot::new(&draw_by_visual, &batch_texture);
         Some(Self {
             bounds: assets.bounds.visuals.clone(),
@@ -171,16 +145,10 @@ impl CullWorld {
             batch_texture,
             batch_order,
             total_triangles,
-            bounds_triangles,
             local_space_visuals: 0,
             visibility,
             forbidden: Vec::new(),
             forbidden_revision: 0,
-            graph: if assets.sectors.sectors.is_empty() {
-                None
-            } else {
-                Some(Arc::new(assets.sectors.clone()))
-            },
             bvh: ShadowBvh::build(&assets.bounds.visuals),
         })
     }
@@ -196,7 +164,7 @@ impl CullWorld {
 
 /// One level-local snapshot. Saves supply stable spawn keys through ItemsApp;
 /// the render thread only sees the visual IDs of the current level layout.
-/// The complete allowed list is independent of bounds, portals, BVH and
+/// The complete allowed list is independent of bounds, BVH and
 /// range budgeting. Rebuild only on publication or an actual mask change.
 #[derive(Default)]
 struct VisibilitySnapshot {
@@ -318,12 +286,6 @@ struct ViewCache {
     gap_candidates: Vec<GapCandidate>,
     /// Chosen `(batch, right_start)` gap boundaries to merge (scratch, reused).
     chosen_gaps: Vec<(u32, u32)>,
-    /// Visible-sector generation marks of the last portal pass
-    /// (`sector_visible[s] == sector_gen` = sector `s` is visible); length
-    /// grows to the sector count of the graph once and is reused.
-    sector_visible: Vec<u32>,
-    /// Generation stamp of the last portal pass (`0` = none yet).
-    sector_gen: u32,
     /// Per-cascade shadow caster visual ids from the BVH query (scratch,
     /// reused; length == MAX_SHADOW_CASCADES).
     shadow_caster_lists: Vec<Vec<u32>>,
@@ -357,8 +319,6 @@ impl ViewCache {
             range_budget: 1,
             gap_candidates: Vec::new(),
             chosen_gaps: Vec::new(),
-            sector_visible: Vec::new(),
-            sector_gen: 0,
             shadow_caster_lists: (0..MAX_SHADOW_CASCADES as usize)
                 .map(|_| Vec::new())
                 .collect(),
@@ -391,13 +351,6 @@ struct ViewAcc {
     visible_visuals_sum: u64,
     culled_frustum_sum: u64,
     culled_far_sum: u64,
-    /// Portal pass: sectors visible per pass (sum) and visuals dropped by
-    /// the sector test.
-    sectors_visible_sum: u64,
-    sector_culled_sum: u64,
-    /// Visuals / triangles left after the sector pass (before the frustum).
-    after_sector_visuals_sum: u64,
-    after_sector_triangles_sum: u64,
     visible_triangles_sum: u64,
     drawn_triangles_sum: u64,
     visible_batches_sum: u64,
@@ -509,26 +462,14 @@ fn install_shadow_lists(
 }
 
 /// Per-view world culling context of the app (zero-alloc per frame once
-/// warmed up). Owns a copy of the visual bounds / draw map / sector graph of
+/// warmed up). Owns a copy of the visual bounds and draw map of
 /// the loaded level, so it outlives the CPU `LevelAssets` dropped after GPU
 /// upload.
 pub struct CullContext {
-    /// Cached portal traversal culler: its scratch buffers are sized from the
-    /// sector graph held by `world.graph` (behind an `Arc`, stable address).
-    /// `None` until the first portal cull / when the level has no sector
-    /// graph. Declared before `world` so it is dropped before the graph it
-    /// borrows (see `ensure_portal_culler`).
-    portal_culler: Option<PortalCuller<'static>>,
-    /// Identity of the graph the cached culler was built for: `(ptr,
-    /// sectors, portals)`. A different graph (re)builds the culler.
-    portal_graph_key: Option<(usize, usize, usize)>,
     world: CullWorld,
     detailed: bool,
     /// False for the diagnostic full draw. Item state is always enforced.
     spatial: bool,
-    /// Portal (sector graph) culling on top of the frustum pass
-    /// (`--no-portal-cull` clears it).
-    portal: bool,
     views: Vec<ViewCache>,
     acc: Vec<ViewAcc>,
     names: Vec<String>,
@@ -542,8 +483,7 @@ impl CullContext {
     /// Builds the context from a loaded level and the renderer's views.
     /// Returns `None` when the level has no visual draw map (fallback VB/IB
     /// pairing path) — culling is then disabled and every view draws the
-    /// full material batches. Portal culling (when the level carries a
-    /// sector graph) is enabled; see [`CullContext::with_portal_culling`].
+    /// full material batches.
     pub fn new(
         assets: &LevelAssets,
         views: &[RenderView],
@@ -553,12 +493,9 @@ impl CullContext {
         let world = CullWorld::from_assets(assets)?;
         let batch_count = world.batch_count();
         Some(Self {
-            portal_culler: None,
-            portal_graph_key: None,
             world,
             detailed,
             spatial: true,
-            portal: true,
             views: (0..views.len())
                 .map(|_| {
                     let mut c = ViewCache::new(batch_count);
@@ -581,8 +518,7 @@ impl CullContext {
         items: Option<&ItemsApp>,
         cfg: &crate::Config,
     ) -> Option<Self> {
-        let mut ctx = Self::new(assets?, views, cfg.cull_stats, cfg.cull_budget)?
-            .with_portal_culling(!cfg.no_portal_cull);
+        let mut ctx = Self::new(assets?, views, cfg.cull_stats, cfg.cull_budget)?;
         ctx.spatial = !cfg.no_cull;
         if let Some(items) = items {
             ctx.restore_items(items);
@@ -590,43 +526,10 @@ impl CullContext {
         Some(ctx)
     }
 
-    /// Enables / disables portal (sector graph) culling on top of the
-    /// frustum pass (`--no-portal-cull`). Enabled by default; a level
-    /// without a sector graph keeps frustum-only culling either way.
-    pub fn with_portal_culling(mut self, enabled: bool) -> Self {
-        self.portal = enabled;
-        self
-    }
-    /// Switches portal (sector graph) culling at runtime (`r_portal_cull`):
-    /// cancels the cached draw lists so the next update re-culls.
-    pub fn set_portal_culling(&mut self, enabled: bool) {
-        if self.portal != enabled {
-            self.portal = enabled;
-            for cache in self.views.iter_mut() {
-                cache.valid = false;
-            }
-        }
-    }
-
     /// Visible visuals / batches of the most recent [`CullContext::update`]
     /// (max over the views processed that frame).
     pub fn last_frame_stats(&self) -> (u32, u32) {
         (self.last_visible_visuals, self.last_visible_batches)
-    }
-
-    /// `true` when a sector graph is loaded and portal culling is on.
-    pub fn portal_culling(&self) -> bool {
-        self.spatial && self.portal && self.world.graph.is_some()
-    }
-
-    /// Number of sectors in the loaded sector graph (`0` = none).
-    pub fn sector_count(&self) -> usize {
-        self.world.graph.as_ref().map_or(0, |g| g.sectors.len())
-    }
-
-    /// Number of portals in the loaded sector graph (`0` = none).
-    pub fn portal_count(&self) -> usize {
-        self.world.graph.as_ref().map_or(0, |g| g.portals.len())
     }
 
     /// Number of visuals in the level bounds table.
@@ -760,38 +663,6 @@ impl CullContext {
             .unwrap_or(false)
     }
 
-    /// Builds (or rebuilds after a graph change) the cached portal culler.
-    ///
-    /// The culler borrows the `SectorGraph` owned by `self.world.graph`
-    /// through an `Arc`: the graph lives at a stable heap address for the
-    /// whole lifetime of this context and is never replaced underneath the
-    /// culler (a new level builds a new `CullContext`). The culler field is
-    /// declared before `world` so it is dropped first; it never dereferences
-    /// the graph from `Drop`. Classic self-referential cache pattern.
-    fn ensure_portal_culler(&mut self) {
-        let Some(graph) = self.world.graph.as_ref() else {
-            self.portal_culler = None;
-            self.portal_graph_key = None;
-            return;
-        };
-        let key = (
-            Arc::as_ptr(graph) as usize,
-            graph.sectors.len(),
-            graph.portals.len(),
-        );
-        if self.portal_graph_key == Some(key) && self.portal_culler.is_some() {
-            return;
-        }
-        // SAFETY: the pointee is kept alive by `self.world.graph` (an `Arc`
-        // at a stable heap address) for the whole lifetime of `self`, the
-        // reference never escapes this context, the field order drops the
-        // culler before the `Arc`, and the key check above rebuilds the
-        // culler whenever the graph differs.
-        let graph_static: &'static SectorGraph = unsafe { &*Arc::as_ptr(graph) };
-        self.portal_culler = Some(PortalCuller::new(graph_static));
-        self.portal_graph_key = Some(key);
-    }
-
     /// Updates the per-view visible draw lists and hands them to the
     /// renderer (`Renderer::set_world_view_ranges`). Call once per frame,
     /// after the view cameras of the frame have been placed and before
@@ -801,15 +672,6 @@ impl CullContext {
         let primary = renderer.primary_size();
         let frame_index = renderer.frame_index();
         let n = renderer.views().len().min(self.views.len());
-        // One portal traversal scratch shared by the views: the passes run
-        // sequentially (0.34 us per query on labx8 — one shared culler is
-        // cheaper than per-view copies). The culler is cached in this context
-        // and its scratch buffers are rebuilt only when the sector graph
-        // changes, so a cull pass allocates nothing for it.
-        let portal_on = self.portal_culling();
-        if portal_on {
-            self.ensure_portal_culler();
-        }
         // Shadow settings + sun direction for the per-cascade caster culling
         // (`compute_shadow_cascades` uses the exact inputs of the renderer's
         // own cascade matrices).
@@ -888,13 +750,8 @@ impl CullContext {
                 (None, 0.0)
             } else {
                 let t0 = Instant::now();
-                let portal = if portal_on {
-                    self.portal_culler.as_mut()
-                } else {
-                    None
-                };
                 let outcome = if self.spatial {
-                    cull_view(&self.world, &camera, aspect, self.detailed, portal, cache)
+                    cull_view(&self.world, &camera, aspect, self.detailed, cache)
                 } else {
                     full_view(&self.world.visibility, cache)
                 };
@@ -939,10 +796,6 @@ impl CullContext {
                 Some(outcome) => {
                     acc.passes += 1;
                     acc.cull_ms_sum += cull_ms;
-                    acc.sectors_visible_sum += outcome.sectors_visible as u64;
-                    acc.sector_culled_sum += outcome.sector_culled as u64;
-                    acc.after_sector_visuals_sum += outcome.after_sector_visuals as u64;
-                    acc.after_sector_triangles_sum += outcome.after_sector_triangles;
                     acc.visible_visuals_sum += outcome.visible_visuals as u64;
                     acc.culled_frustum_sum += outcome.culled_frustum as u64;
                     acc.culled_far_sum += outcome.culled_far as u64;
@@ -977,8 +830,7 @@ impl CullContext {
     /// summary). Empty before the first cull pass.
     pub fn report_lines(&self) -> Vec<String> {
         let mut out = Vec::with_capacity(self.views.len());
-        let portal_on = self.portal_culling();
-        let total_s = self.sector_count().max(1) as f64;
+        let mode = if self.spatial { "frustum + far" } else { "all allowed" };
         for (vi, acc) in self.acc.iter().enumerate() {
             if acc.passes == 0 && acc.cache_hits == 0 {
                 continue;
@@ -986,10 +838,6 @@ impl CullContext {
             let name = self.names.get(vi).map(String::as_str).unwrap_or("?");
             let total_v = self.world.bounds.len().max(1) as f64;
             let total_b = self.world.batch_count().max(1) as f64;
-            let avg_sectors = acc.avg(acc.sectors_visible_sum);
-            let avg_sector_culled = acc.avg(acc.sector_culled_sum);
-            let avg_after_v = acc.avg(acc.after_sector_visuals_sum);
-            let avg_after_tri = acc.avg(acc.after_sector_triangles_sum);
             let avg_vis = acc.avg(acc.visible_visuals_sum);
             let avg_culled = acc.avg(acc.culled_frustum_sum);
             let avg_far = acc.avg(acc.culled_far_sum);
@@ -998,26 +846,13 @@ impl CullContext {
             let avg_tri = acc.avg(acc.visible_triangles_sum);
             let avg_drawn = acc.avg(acc.drawn_triangles_sum);
             let total_tri = self.world.total_triangles.max(1) as f64;
-            let total_after = self.world.bounds_triangles.max(1) as f64;
             let cached = if acc.passes + acc.cache_hits > 0 {
                 acc.cache_hits as f64 / (acc.passes + acc.cache_hits) as f64
             } else {
                 0.0
             };
-            let portal_part = if portal_on {
-                format!(
-                    "portal on | sectors {:.1}/{:.0} visible | after portals {:.0} visuals {:.1}% tris | sector-culled {:.0} visuals",
-                    avg_sectors,
-                    total_s,
-                    avg_after_v,
-                    100.0 * avg_after_tri / total_after,
-                    avg_sector_culled
-                )
-            } else {
-                "portal off".to_string()
-            };
             out.push(format!(
-                "cull {name:<9} {portal_part} | visible {:.0}/{total_v} visuals ({:.1}%) | {:.0}/{total_b} batches ({:.1}%) | {:.0} ranges | tris visible {:.1}% drawn {:.1}% | culled frustum {:.0} + far {:.0} | cull {:.4} ms/pass | passes {} cache hits {} skipped {} ({:.0}% cached, last cached {})",
+                "cull {name:<9} {mode} | visible {:.0}/{total_v} visuals ({:.1}%) | {:.0}/{total_b} batches ({:.1}%) | {:.0} ranges | tris visible {:.1}% drawn {:.1}% | culled frustum {:.0} + far {:.0} | cull {:.4} ms/pass | passes {} cache hits {} skipped {} ({:.0}% cached, last cached {})",
                 avg_vis,
                 100.0 * avg_vis / total_v,
                 avg_batches,
@@ -1056,13 +891,6 @@ impl CullContext {
 #[derive(Default)]
 #[allow(dead_code)] // `empty_visuals`/`unbounded_visuals` are asserted by tests
 struct CullOutcome {
-    /// Sectors visible in the portal pass (`0` when portal culling is off).
-    sectors_visible: u32,
-    /// Visuals dropped by the sector test (portal pass).
-    sector_culled: u32,
-    /// Visuals / triangles left after the sector test, before the frustum.
-    after_sector_visuals: u32,
-    after_sector_triangles: u64,
     visible_visuals: u32,
     culled_frustum: u32,
     culled_far: u32,
@@ -1141,10 +969,8 @@ fn full_view(snapshot: &VisibilitySnapshot, cache: &mut ViewCache) -> CullOutcom
     let batches = cache.ranges.chunk_by(|a, b| a.batch == b.batch).count() as u32;
     CullOutcome {
         visible_visuals: cache.visible.len() as u32,
-        after_sector_visuals: cache.visible.len() as u32,
         visible_batches: batches,
         material_switches: batches.saturating_sub(1),
-        after_sector_triangles: triangles,
         visible_triangles: triangles,
         drawn_triangles: triangles,
         ranges: cache.ranges.len() as u32,
@@ -1161,22 +987,14 @@ fn full_cascades(snapshot: &VisibilitySnapshot, count: u32, cache: &mut ViewCach
     count
 }
 
-/// Portal + frustum-culls the world for one camera and fills `cache.ranges`
+/// Frustum-culls the world for one camera and fills `cache.ranges`
 /// with the visible draw ranges grouped by texture (reusing all scratch
 /// buffers).
-///
-/// `portal` is the shared portal culler (`None` = portal culling off or no
-/// sector graph in the level): its visible sectors are copied into the
-/// per-view generation marks ([`ViewCache::sector_visible`]) and every visual
-/// of a sector outside the set is skipped before the AABB frustum test
-/// (sectorless visuals and invalid bounds are kept conservatively, as the
-/// sector graph traversal does).
 fn cull_view(
     world: &CullWorld,
     camera: &Camera,
     aspect: f32,
     detailed: bool,
-    portal: Option<&mut PortalCuller>,
     cache: &mut ViewCache,
 ) -> CullOutcome {
     let _z = gwe_profiler::zone!("render/world_cull_view");
@@ -1191,51 +1009,12 @@ fn cull_view(
     ];
     let frustum = Frustum::from_view_proj(rows);
 
-    // --- portal pass: visible sectors of the camera -> generation marks ----
-    let mut sectors_visible = 0u32;
-    let mut sector_filter: Option<(usize, u32)> = None;
-    if let Some(culler) = portal {
-        let dir = camera.target - camera.position;
-        let pcam = PortalCamera {
-            position: camera.position.to_array(),
-            forward: dir.to_array(),
-            up: camera.up.to_array(),
-            fov_y_deg: camera.fov_y_deg,
-            aspect,
-            near: camera.near,
-            far: camera.far,
-        };
-        let visible = culler.visible_sectors(&pcam);
-        let n = world.graph.as_ref().map_or(0, |g| g.sectors.len());
-        sectors_visible = visible.len() as u32;
-        if n > 0 {
-            if cache.sector_visible.len() < n {
-                cache.sector_visible.resize(n, 0);
-            }
-            cache.sector_gen = cache.sector_gen.wrapping_add(1);
-            if cache.sector_gen == 0 {
-                cache.sector_visible.fill(0);
-                cache.sector_gen = 1;
-            }
-            let gen = cache.sector_gen;
-            for &s in visible {
-                if let Some(slot) = cache.sector_visible.get_mut(s as usize) {
-                    *slot = gen;
-                }
-            }
-            sector_filter = Some((n, gen));
-        }
-    }
-
-    // --- visual filter: sector marks + frustum AABB (one pass over bounds) -
+    // --- visual filter: frustum AABB (one pass over bounds) -
     cache.visible.clear();
     let mut empty = 0u32;
     let mut unbounded = 0u32;
-    let mut sector_culled = 0u32;
     let mut frustum_culled = 0u32;
     let mut far_culled = 0u32;
-    let mut after_sector_visuals = 0u32;
-    let mut after_sector_triangles = 0u64;
     // Built lazily on the first frustum rejection of the detailed split: the
     // same camera with an effectively infinite far plane; a visual the real
     // frustum drops but this one keeps lies beyond `camera.far`.
@@ -1248,16 +1027,6 @@ fn cull_view(
         if world.visibility.hidden.get(b.visual as usize).copied().unwrap_or(false) {
             continue;
         }
-        if let Some((n, gen)) = sector_filter {
-            if let Some(s) = b.sector {
-                if (s as usize) < n && cache.sector_visible[s as usize] != gen {
-                    sector_culled += 1;
-                    continue;
-                }
-            }
-        }
-        after_sector_visuals += 1;
-        after_sector_triangles += b.triangles() as u64;
         let in_frustum = if b.is_valid() {
             frustum.intersects_aabb(b.min, b.max)
         } else {
@@ -1304,10 +1073,6 @@ fn cull_view(
         &mut cache.ranges,
     );
     CullOutcome {
-        sectors_visible,
-        sector_culled,
-        after_sector_visuals,
-        after_sector_triangles,
         visible_visuals,
         culled_frustum: frustum_culled,
         culled_far: far_culled,
@@ -1532,7 +1297,7 @@ fn build_draw_list(
 /// uploads into that cascade's depth pass: everything outside it is clipped
 /// by the GPU anyway, so dropping it on the CPU leaves the shadow map
 /// unchanged. Casters come from the whole world, not only the camera's
-/// visible visuals: geometry outside the camera frustum (or behind a portal)
+/// visible visuals: geometry outside the camera frustum
 /// still casts its shadow into the view as long as it is inside the cascade's
 /// light box. Hidden visuals and forbidden intervals are excluded exactly as
 /// in the view list (`build_draw_list`).
@@ -1612,16 +1377,6 @@ mod tests {
         max: [f32; 3],
         index_count: u32,
     ) -> VisualBounds {
-        visual_bounds_in(visual, min, max, index_count, Some(0))
-    }
-
-    fn visual_bounds_in(
-        visual: u32,
-        min: [f32; 3],
-        max: [f32; 3],
-        index_count: u32,
-        sector: Option<u32>,
-    ) -> VisualBounds {
         let center = [
             (min[0] + max[0]) * 0.5,
             (min[1] + max[1]) * 0.5,
@@ -1637,7 +1392,7 @@ mod tests {
             max,
             center,
             radius,
-            sector,
+            sector: None,
             batch: None,
             index_count,
             source: BoundsSource::OgfHeader,
@@ -1676,12 +1431,10 @@ mod tests {
             batch_texture,
             batch_order,
             total_triangles,
-            bounds_triangles: total_triangles,
             local_space_visuals: 0,
             visibility,
             forbidden: Vec::new(),
             forbidden_revision: 0,
-            graph: None,
             bvh,
         }
     }
@@ -1754,7 +1507,7 @@ mod tests {
         let world = test_world(bounds, &draws);
         let cam = camera([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], 0.1, 100.0);
         let mut cache = ViewCache::new(world.batch_count());
-        let out = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        let out = cull_view(&world, &cam, 16.0 / 9.0, true, &mut cache);
         assert_eq!(out.visible_visuals, 3, "visuals 0, 1 and 4 are visible");
         assert_eq!(out.empty_visuals, 1, "visual 5 is empty");
         assert_eq!(out.unbounded_visuals, 0);
@@ -1780,14 +1533,14 @@ mod tests {
         );
         // Without the detailed split the far-culled visual counts as frustum.
         let mut cache2 = ViewCache::new(world.batch_count());
-        let out2 = cull_view(&world, &cam, 16.0 / 9.0, false, None, &mut cache2);
+        let out2 = cull_view(&world, &cam, 16.0 / 9.0, false, &mut cache2);
         assert_eq!(out2.culled_far, 0);
         assert_eq!(out2.culled_frustum, 2);
         assert_eq!(cache2.ranges, cache.ranges);
 
         // Turn around: only the visual behind (2) is in front of the camera.
         let cam_back = camera([0.0, 0.0, 5.0], [0.0, 0.0, 10.0], 0.1, 100.0);
-        let out3 = cull_view(&world, &cam_back, 16.0 / 9.0, false, None, &mut cache);
+        let out3 = cull_view(&world, &cam_back, 16.0 / 9.0, false, &mut cache);
         assert_eq!(out3.visible_visuals, 1);
         assert_eq!(cache.ranges.len(), 1);
         assert_eq!(cache.ranges[0].index_start, 12);
@@ -1804,11 +1557,11 @@ mod tests {
         let mut world = test_world(bounds, &draws);
         let cam = camera([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], 0.1, 100.0);
         let mut cache = ViewCache::new(world.batch_count());
-        let out = cull_view(&world, &cam, 16.0 / 9.0, false, None, &mut cache);
+        let out = cull_view(&world, &cam, 16.0 / 9.0, false, &mut cache);
         assert_eq!(out.visible_visuals, 2);
         world.visibility.hidden = vec![false, true];
         world.refresh_visibility();
-        let out = cull_view(&world, &cam, 16.0 / 9.0, false, None, &mut cache);
+        let out = cull_view(&world, &cam, 16.0 / 9.0, false, &mut cache);
         assert_eq!(out.visible_visuals, 1, "hidden visual 1 skipped");
         assert_eq!(out.visible_triangles, 2);
         assert_eq!(cache.ranges.len(), 1);
@@ -1828,18 +1581,18 @@ mod tests {
         let mut cache = ViewCache::new(world.batch_count());
         // far = 100 m: visible.
         let cam = camera([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 0.1, 100.0);
-        let out = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        let out = cull_view(&world, &cam, 16.0 / 9.0, true, &mut cache);
         assert_eq!(out.visible_visuals, 1);
         assert_eq!(cache.ranges.len(), 1);
         // far = 5 m: the near face at z = -10 is beyond the far plane.
         let cam_near = camera([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 0.1, 5.0);
-        let out = cull_view(&world, &cam_near, 16.0 / 9.0, true, None, &mut cache);
+        let out = cull_view(&world, &cam_near, 16.0 / 9.0, true, &mut cache);
         assert_eq!(out.visible_visuals, 0);
         assert_eq!(out.culled_far, 1);
         assert!(cache.ranges.is_empty());
         // A box straddling the far plane is kept (conservative).
         let cam_mid = camera([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 0.1, 12.0);
-        let out = cull_view(&world, &cam_mid, 16.0 / 9.0, true, None, &mut cache);
+        let out = cull_view(&world, &cam_mid, 16.0 / 9.0, true, &mut cache);
         assert_eq!(out.visible_visuals, 1);
         assert_eq!(out.culled_far, 0);
     }
@@ -1855,7 +1608,7 @@ mod tests {
         let mut cache = ViewCache::new(world.batch_count());
         // Unlimited range budget (`0`): exact runs stay separate.
         cache.range_budget = 0;
-        let out = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        let out = cull_view(&world, &cam, 16.0 / 9.0, true, &mut cache);
         assert_eq!(out.visible_visuals, 2);
         assert_eq!(out.visible_batches, 1);
         assert_eq!(out.visible_triangles, 4);
@@ -1879,7 +1632,7 @@ mod tests {
         // Budget `1 * visible_batches`: the gap is drawn through as well, one
         // draw call instead of two (the 6 gap indices are clipped by the GPU).
         cache.range_budget = 1;
-        let out = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        let out = cull_view(&world, &cam, 16.0 / 9.0, true, &mut cache);
         assert_eq!(out.ranges, 1, "budget merges the gap into one draw");
         assert_eq!(out.visible_triangles, 4);
         assert_eq!(out.drawn_triangles, 6);
@@ -1900,7 +1653,7 @@ mod tests {
         let world = test_world(bounds, &[]);
         let cam = camera([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], 0.1, 100.0);
         let mut cache = ViewCache::new(world.batch_count());
-        let out = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        let out = cull_view(&world, &cam, 16.0 / 9.0, true, &mut cache);
         assert_eq!(out.visible_visuals, 1);
         assert_eq!(out.visible_batches, 0);
         assert_eq!(out.ranges, 0);
@@ -1945,7 +1698,7 @@ mod tests {
                 (umin[2] + umax[2]) * 0.5,
             ];
             let cam = camera(eye, [eye[0] + 100.0, eye[1], eye[2]], 0.1, 600.0);
-            let near_out = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
+            let near_out = cull_view(&world, &cam, 16.0 / 9.0, true, &mut cache);
             assert!(
                 near_out.visible_visuals > 0 && near_out.visible_visuals < world.bounds.len() as u32,
                 "{name}: visible {} of {}",
@@ -2003,7 +1756,7 @@ mod tests {
             let short_far = if name == "labx8" { 5.0 } else { 120.0 };
             let cam_near = camera(eye, [eye[0] + 100.0, eye[1], eye[2]], 0.1, short_far);
             let mut cache2 = ViewCache::new(world.batch_count());
-            let far_near = cull_view(&world, &cam_near, 16.0 / 9.0, true, None, &mut cache2);
+            let far_near = cull_view(&world, &cam_near, 16.0 / 9.0, true, &mut cache2);
             assert!(
                 far_near.visible_visuals <= near_out.visible_visuals,
                 "{name}: far {short_far} sees {} vs far 600 sees {}",
@@ -2111,239 +1864,6 @@ mod tests {
         assert!(!ctx.report_lines().is_empty());
     }
 
-    // --- portal (sector graph) culling ------------------------------------
-
-    /// Sector graph with two disjoint boxes and no portals between them:
-    /// only the sector the camera stands in can be visible.
-    fn two_sector_graph() -> SectorGraph {
-        use gwe_assets_xray::portal::SectorNode;
-        let s0 = SectorNode {
-            sector: 0,
-            min: [-2.5, -5.0, -5.0],
-            max: [2.5, 5.0, 5.0],
-            center: [0.0, 0.0, 0.0],
-            volume: 5.0 * 10.0 * 10.0,
-            box_valid: true,
-            ..Default::default()
-        };
-        let s1 = SectorNode {
-            sector: 1,
-            min: [-40.0, -5.0, -5.0],
-            max: [-10.0, 5.0, 5.0],
-            center: [-25.0, 0.0, 0.0],
-            volume: 30.0 * 10.0 * 10.0,
-            box_valid: true,
-            ..Default::default()
-        };
-        SectorGraph {
-            sectors: vec![s0, s1],
-            portals: Vec::new(),
-            visual_sector: vec![Some(1), Some(0), None],
-            sectorless: vec![2],
-            stats: Default::default(),
-        }
-    }
-
-    #[test]
-    fn portal_filter_drops_other_sector_visuals_and_keeps_sectorless() {
-        // visual 0: sector 1 (in front of the camera but not reachable
-        // through any portal); visual 1: sector 0 (the camera's sector);
-        // visual 2: no sector (kept conservatively).
-        let bounds = vec![
-            visual_bounds_in(0, [-30.0, -1.0, -1.0], [-28.0, 1.0, 1.0], 6, Some(1)),
-            visual_bounds_in(1, [-2.4, -1.0, -1.0], [-1.2, 1.0, 1.0], 6, Some(0)),
-            visual_bounds_in(2, [-9.0, -1.0, -1.0], [-8.0, 1.0, 1.0], 6, None),
-        ];
-        let draws = [draw(0, 0, 0, 6), draw(1, 0, 6, 6), draw(2, 0, 12, 6)];
-        let mut world = test_world(bounds, &draws);
-        let graph = two_sector_graph();
-        world.graph = Some(Arc::new(graph.clone()));
-        let cam = camera([0.0, 0.0, 0.0], [-10.0, 0.0, 0.0], 0.1, 100.0);
-        // Frustum only: all three visuals are in front of the camera.
-        let mut cache = ViewCache::new(world.batch_count());
-        let plain = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
-        assert_eq!(plain.visible_visuals, 3);
-        assert_eq!(plain.sectors_visible, 0);
-        assert_eq!(
-            cache.ranges,
-            vec![WorldBatchRange {
-                index_start: 0,
-                index_count: 18,
-                batch: 0,
-            }]
-        );
-        // With the portal pass: only the camera sector + the sectorless one.
-        let mut culler = PortalCuller::new(&graph);
-        let mut p_cache = ViewCache::new(world.batch_count());
-        let out = cull_view(
-            &world,
-            &cam,
-            16.0 / 9.0,
-            true,
-            Some(&mut culler),
-            &mut p_cache,
-        );
-        assert_eq!(out.sectors_visible, 1, "only the camera sector is visible");
-        assert_eq!(out.sector_culled, 1, "visual 0 of sector 1 is sector-culled");
-        assert_eq!(out.after_sector_visuals, 2);
-        assert_eq!(
-            out.visible_visuals, 2,
-            "visuals 1 (sector 0) and 2 (sectorless)"
-        );
-        let expected = vec![WorldBatchRange {
-            index_start: 6,
-            index_count: 12,
-            batch: 0,
-        }];
-        assert_eq!(p_cache.ranges, expected);
-        assert_eq!(p_cache.sector_visible.len(), 2);
-        let gen = p_cache.sector_gen;
-        assert_eq!(p_cache.sector_visible, vec![gen, 0]);
-        // Same camera again: the generation marks are re-stamped, the result
-        // is identical (no stale sector visibility leaks between passes).
-        let out2 = cull_view(
-            &world,
-            &cam,
-            16.0 / 9.0,
-            true,
-            Some(&mut culler),
-            &mut p_cache,
-        );
-        assert_eq!(out2.visible_visuals, 2);
-        assert_eq!(out2.sector_culled, 1);
-        assert_eq!(p_cache.ranges, expected);
-        // Camera outside every sector box: conservative fallback (all
-        // sectors visible) -> the plain frustum set again.
-        let cam_out = camera([0.0, 50.0, 0.0], [-10.0, 50.0, 0.0], 0.1, 100.0);
-        let mut fb_cache = ViewCache::new(world.batch_count());
-        let fb = cull_view(
-            &world,
-            &cam_out,
-            16.0 / 9.0,
-            true,
-            Some(&mut culler),
-            &mut fb_cache,
-        );
-        assert_eq!(fb.sectors_visible, 2, "fallback keeps every sector");
-        assert_eq!(fb.sector_culled, 0);
-        assert_eq!(fb.visible_visuals, 0, "high above the boxes sees nothing");
-    }
-
-    #[test]
-    #[ignore = "requires GWE_TEST_ROOT containing labx8 and factory"]
-    fn portal_cull_is_a_conservative_subset_of_the_frustum_cull_on_real_levels() {
-        // Every visual the portal pass keeps must also pass the frustum-only
-        // cull (the sector test may only remove visuals), and the triangles
-        // can only shrink.
-        let root = visibility_tests::game_root();
-        for name in ["labx8", "factory"] {
-            let a = crate::level::load(&root, Some(name))
-                .unwrap_or_else(|e| panic!("load {name}: {e}"));
-            let world = CullWorld::from_assets(&a)
-                .unwrap_or_else(|| panic!("{name}: no cullable world"));
-            let graph = world.graph.clone().expect("sector graph built");
-            assert!(!graph.sectors.is_empty(), "{name}: no sectors");
-            let (umin, umax) = a.bounds.union_aabb().expect("bounds");
-            let c = if name == "labx8" {
-                [-95.16, -18.71, 69.78]
-            } else { [
-                (umin[0] + umax[0]) * 0.5,
-                umin[1] + 1.7,
-                (umin[2] + umax[2]) * 0.5,
-            ] };
-            let dirs: [[f32; 3]; 4] = [
-                [1.0, 0.0, 0.0],
-                [-1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0],
-                [0.5, -0.1, -0.5],
-            ];
-            let mut culler = PortalCuller::new(&graph);
-            let mut saw_reduction = false;
-            for d in dirs {
-                let cam = camera(
-                    c,
-                    [
-                        c[0] + d[0] * 100.0,
-                        c[1] + d[1] * 100.0,
-                        c[2] + d[2] * 100.0,
-                    ],
-                    0.1,
-                    600.0,
-                );
-                let mut plain_cache = ViewCache::new(world.batch_count());
-                plain_cache.range_budget = 0;
-                let plain = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut plain_cache);
-                assert!(plain.visible_triangles > 0, "{name}: empty reference");
-                let mut p_cache = ViewCache::new(world.batch_count());
-                p_cache.range_budget = 0;
-                let portal = cull_view(
-                    &world,
-                    &cam,
-                    16.0 / 9.0,
-                    true,
-                    Some(&mut culler),
-                    &mut p_cache,
-                );
-                // Every portal-visible visual is frustum-visible.
-                for v in &p_cache.visible {
-                    assert!(
-                        plain_cache.visible.contains(v),
-                        "{name}: visual {v} kept by portals but dropped by the frustum"
-                    );
-                }
-                assert!(portal.visible_visuals <= plain.visible_visuals);
-                assert!(portal.drawn_triangles <= plain.drawn_triangles);
-                assert!(portal.sectors_visible <= graph.sectors.len() as u32);
-                if portal.visible_visuals < plain.visible_visuals {
-                    saw_reduction = true;
-                }
-                for r in &p_cache.ranges {
-                    assert!(r.index_count > 0 && r.index_count % 3 == 0);
-                    assert!(r.index_start + r.index_count <= a.mesh.indices.len() as u32);
-                    assert!((r.batch as usize) < a.batches.len());
-                }
-            }
-            if name == "labx8" {
-                assert!(
-                    saw_reduction,
-                    "labx8: portal culling must cut visible visuals"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn portal_culling_is_on_by_default_and_can_be_disabled() {
-        const ROOT: &str = r"D:\Games\GlobalWarRust";
-        if !std::path::Path::new(ROOT).exists() {
-            eprintln!("skip: {ROOT} is not present");
-            return;
-        }
-        let mut a = match crate::level::load(ROOT, Some("labx8")) {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("skip: labx8 not loadable: {e}");
-                return;
-            }
-        };
-        let views = gwe_render::default_views((640, 360));
-        let ctx = CullContext::new(&a, &views, false, DEFAULT_RANGE_BUDGET_FACTOR)
-            .expect("labx8 has a visual draw map");
-        assert!(ctx.portal_culling(), "portal culling is on by default");
-        assert!(ctx.sector_count() > 0, "labx8 sector graph loaded");
-        assert!(ctx.portal_count() > 0, "labx8 portals loaded");
-        let sectors = ctx.sector_count();
-        let ctx_off = ctx.with_portal_culling(false);
-        assert!(!ctx_off.portal_culling());
-        assert_eq!(ctx_off.sector_count(), sectors);
-        // A level without a sector graph keeps frustum-only culling.
-        a.sectors = SectorGraph::default();
-        let ctx_none = CullContext::new(&a, &views, false, DEFAULT_RANGE_BUDGET_FACTOR)
-            .expect("draw map");
-        assert!(!ctx_none.portal_culling());
-        assert_eq!(ctx_none.sector_count(), 0);
-    }
-
     #[test]
     fn shadow_cascades_cull_casters_per_cascade() {
         // Two visuals straight ahead: a near one (4..6 m) and a far one
@@ -2351,15 +1871,15 @@ mod tests {
         // lambda 0.8) cascade 0 ends ~14.8 m: the near visual is inside its
         // light box, the far one is not; cascade 1 sees the far one.
         let bounds = vec![
-            visual_bounds_in(0, [-1.0, -1.0, -6.0], [1.0, 1.0, -4.0], 6, Some(0)),
-            visual_bounds_in(1, [-1.0, -1.0, -100.0], [1.0, 1.0, -98.0], 6, Some(0)),
+            visual_bounds(0, [-1.0, -1.0, -6.0], [1.0, 1.0, -4.0], 6),
+            visual_bounds(1, [-1.0, -1.0, -100.0], [1.0, 1.0, -98.0], 6),
         ];
         let world = test_world(bounds, &[draw(0, 0, 0, 6), draw(1, 0, 6, 6)]);
         let cam = camera([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 0.1, 600.0);
         let aspect = 16.0 / 9.0;
         let mut cache = ViewCache::new(world.batch_count());
         cache.range_budget = DEFAULT_RANGE_BUDGET_FACTOR;
-        let out = cull_view(&world, &cam, aspect, true, None, &mut cache);
+        let out = cull_view(&world, &cam, aspect, true, &mut cache);
         assert_eq!(out.visible_visuals, 2);
         assert_eq!(cache.ranges.len(), 1, "both visuals share one merged range");
         assert_eq!(cache.ranges[0].index_start, 0);
@@ -2443,7 +1963,7 @@ mod tests {
         let cam = camera([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], 0.1, 100.0);
         let mut cache = ViewCache::new(world.batch_count());
         cache.range_budget = DEFAULT_RANGE_BUDGET_FACTOR;
-        let out = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        let out = cull_view(&world, &cam, 16.0 / 9.0, true, &mut cache);
         assert_eq!(out.visible_visuals, 2, "only the two outer visuals are visible");
         assert_eq!(out.visible_triangles, 4);
         let hidden = (6u32, 12u32);
@@ -2480,7 +2000,6 @@ mod tests {
             &cam,
             16.0 / 9.0,
             true,
-            None,
             &mut cache2,
         );
         assert_eq!(out2.visible_visuals, 3);
@@ -2627,7 +2146,7 @@ mod tests {
         let cam = camera([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], 0.1, 100.0);
         let mut cache = ViewCache::new(world.batch_count());
         cache.range_budget = 1;
-        let out = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        let out = cull_view(&world, &cam, 16.0 / 9.0, true, &mut cache);
         assert_eq!(out.exact_ranges, 2);
         assert_eq!(out.gap_candidates, 1);
         assert_eq!(out.merges, 0, "the costly gap is refused by the price cap");
@@ -2656,7 +2175,7 @@ mod tests {
         let cam = camera([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], 0.1, 100.0);
         let mut cache = ViewCache::new(world.batch_count());
         cache.range_budget = 2;
-        let out = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        let out = cull_view(&world, &cam, 16.0 / 9.0, true, &mut cache);
         // target = min(2 * 1 visible batch, 2 world batches) = 2, so exactly
         // one of the two equal 6-index gaps is merged (tie-break by position).
         assert_eq!(out.exact_ranges, 3);
@@ -2683,7 +2202,7 @@ mod tests {
         );
         // Budget 0 keeps the exact runs: no lost or extra triangles.
         cache.range_budget = 0;
-        let exact = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        let exact = cull_view(&world, &cam, 16.0 / 9.0, true, &mut cache);
         assert_eq!(exact.ranges, 3);
         assert_eq!(exact.merges, 0);
         assert_eq!(exact.drawn_triangles, exact.visible_triangles);
@@ -2705,7 +2224,7 @@ mod tests {
         for budget in [0u32, 1, 2] {
             let mut cache = ViewCache::new(world.batch_count());
             cache.range_budget = budget;
-            let out = cull_view(&world, &cam, aspect, true, None, &mut cache);
+            let out = cull_view(&world, &cam, aspect, true, &mut cache);
             assert_eq!(out.visible_visuals, 2);
             assert_eq!(out.ranges, 2, "budget {budget}: forbidden gap stays open");
             assert_eq!(out.merges, 0);

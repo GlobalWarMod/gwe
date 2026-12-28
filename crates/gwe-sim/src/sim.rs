@@ -52,6 +52,20 @@ use crate::spawn_layout;
 pub use crate::spawn_layout::{SpawnCheckPhase, SpawnDiagnostics};
 use gwe_lua_api::{AgentLogicView, GweCommand, LogicCommand, ScriptValue, Vector as LuaVector};
 
+/// Consistency of occupied ECS slots with their controller centers.
+/// Vacant slots have no pair and are deliberately outside these totals.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PositionDiagnostics {
+    /// Occupied slots lacking either side of the pair.
+    pub missing: usize,
+    /// Pairs with invalid coordinates.
+    pub non_finite: usize,
+    /// Finite pairs with different centers.
+    pub mismatched: usize,
+    /// Greatest Euclidean distance among finite pairs, in meters.
+    pub max_error: f32,
+}
+
 /// Capsule-center height above the ground for the 1.8 m human capsule.
 const CAPSULE_CENTER: f32 = 0.90;
 /// Hard cap of agents one world simulation accepts; [`WorldSim::new`] rejects
@@ -1477,6 +1491,24 @@ enum MotionWrite {
     Finished(Vec3),
 }
 
+fn npc_controller(pos: Vec3) -> CharacterControllerDesc {
+    let mut desc = CharacterControllerDesc::human(pos);
+    desc.max_step_height = 0.35;
+    desc.snap_to_ground = 0.25;
+    desc.mode = ControllerMode::Fast;
+    desc
+}
+
+fn spawn_npc(world: &mut World, id: u32, character: CharacterId, pos: Vec3) -> Entity {
+    world.spawn((
+        Position(cv(pos)),
+        Velocity(CVEC_ZERO),
+        Goal(cv(pos)),
+        Agent::new(EntityId::new(id as u64), 100.0),
+        PhysCharacter(character.0),
+    )).id()
+}
+
 fn reset_unplanned(agent: &mut AgentSim) {
     agent.moving = false;
     agent.idle_ticks = 0;
@@ -1504,7 +1536,7 @@ fn finish_stationary(
     out: &CharacterMoveOutcome,
     counters: &mut TickCounters,
 ) -> bool {
-    if combat && !agent.combat.alive {
+    if !agent.combat.alive {
         return true;
     }
     if agent.moving {
@@ -2174,22 +2206,10 @@ impl WorldSim {
             chunk: 32,
         });
         for (i, pos) in spawns.iter().enumerate() {
-            let mut desc = CharacterControllerDesc::human(*pos);
-            desc.max_step_height = 0.35;
-            desc.snap_to_ground = 0.25;
-            desc.mode = ControllerMode::Fast;
             let character = physics
-                .create_character(&desc)
+                .create_character(&npc_controller(*pos))
                 .map_err(|e| format!("create_character {i} failed: {e}"))?;
-            let entity = world
-                .spawn((
-                    Position(cv(*pos)),
-                    Velocity(CVEC_ZERO),
-                    Goal(cv(*pos)),
-                    Agent::new(EntityId::new(i as u64), 100.0),
-                    PhysCharacter(character.0),
-                ))
-                .id();
+            let entity = spawn_npc(&mut world, i as u32, character, *pos);
             let ws = npc::ws(100.0);
             brains.push(AgentBrain::new(ws), Tier::Full, Context::new(i as u64));
             scheme_rt.push(SchemeRuntime::new(
@@ -2237,7 +2257,8 @@ impl WorldSim {
                 nav_progress_tick: 0,
             });
         }
-        build.spawned = agents.len();
+        let placed = agents.len();
+        build.spawned = placed;
         build.spawn_ms = ms(t);
 
         let alife = if config.alife {
@@ -2310,7 +2331,7 @@ impl WorldSim {
             parallel_combat_moves: match std::env::var("GWE_MT_COMBAT_MOVES").as_deref() {
                 Ok("parallel") => true,
                 Ok("serial") => false,
-                Err(std::env::VarError::NotPresent) => config.agents >= CROWD_MIN,
+                Err(std::env::VarError::NotPresent) => placed >= CROWD_MIN,
                 _ => {
                     eprintln!("Invalid GWE_MT_COMBAT_MOVES (parallel, serial), using serial");
                     false
@@ -2373,7 +2394,7 @@ impl WorldSim {
             speed_source,
             config_level: config.level.clone(),
             config_lua_root: config.lua_root.clone(),
-            combat: combat::CombatCtx::new(config, config.agents, config.hz)?,
+            combat: combat::CombatCtx::new(config, placed, config.hz)?,
             shots: shots::ShotManager::new(config.hz),
             logic,
             scheme_rt,
@@ -2386,7 +2407,7 @@ impl WorldSim {
             lua_selector_scratch: [ScriptValue::Nil, ScriptValue::Nil],
             logic_published_tick: u64::MAX,
             workload: Workload::default(),
-            plan_samples: vec![PlanSample::default(); config.agents],
+            plan_samples: vec![PlanSample::default(); placed],
             order_chunks: Vec::new(),
             plan_tick: PlanTick::default(),
             phase_detail: PhaseDetail::default(),
@@ -2394,8 +2415,8 @@ impl WorldSim {
             unique_planned_ever: 0,
             moved_this_tick: 0,
             motion_writes: Vec::new(),
-            seen_stamp: vec![0u64; config.agents],
-            seen_generation: vec![0u32; config.agents],
+            seen_stamp: vec![0u64; placed],
+            seen_generation: vec![0u32; placed],
             spawn_checks: SpawnCheckpoints {
                 t0: spawns.clone(),
                 t1: None,
@@ -2505,6 +2526,9 @@ impl WorldSim {
         self.shots.reset_phase_times();
         // Per-tick transient inputs of the workload sample belong to the previous
         // world: clear them so the immediate sample has zero per-tick deltas.
+        self.plan_samples.fill(PlanSample::default());
+        self.unique_planned_ever = 0;
+        self.contact_last = agent_contacts::ContactReport::default();
         self.moved_this_tick = 0;
         self.phys_tick = PhysicsTick::default();
         let tick = self.tick;
@@ -2568,6 +2592,9 @@ impl WorldSim {
     /// body actually achieved.
     pub fn agent_snapshot_pair(&self, index: usize) -> Option<AgentSnapshotPair> {
         let agent = self.agents.get(index)?;
+        if agent.removed {
+            return None;
+        }
         let m = &agent.motion;
         Some(AgentSnapshotPair {
             prev: m.prev,
@@ -2607,7 +2634,7 @@ impl WorldSim {
     /// Current model yaw (radians, model forward `+Z`) of agent `index` from
     /// its actual movement direction.
     pub fn agent_yaw(&self, index: usize) -> Option<f32> {
-        self.agents.get(index).map(|a| a.motion.curr.yaw)
+        self.agents.get(index).filter(|a| !a.removed).map(|a| a.motion.curr.yaw)
     }
 
     /// Re-seeds the motion snapshots after a snapshot restore (plan 57 T1):
@@ -2645,25 +2672,36 @@ impl WorldSim {
         self.physics.character_position(character)
     }
 
-    /// Largest `|ECS position - physics position|` over all agents.
-    pub fn ecs_physics_max_error(&self) -> f32 {
-        let mut max_err = 0.0f32;
-        for agent in &self.agents {
-            let Some(ecs) = self.world.get::<Position>(agent.entity) else {
+    /// Checks the one-to-one ECS/controller position mirror on demand.
+    pub fn position_diagnostics(&self) -> PositionDiagnostics {
+        let mut report = PositionDiagnostics::default();
+        for agent in self.agents.iter().filter(|agent| !agent.removed) {
+            let (Some(ecs), Some(phys)) = (
+                self.world.get::<Position>(agent.entity),
+                self.physics.character_position(agent.character),
+            ) else {
+                report.missing += 1;
                 continue;
             };
-            let Some(phys) = self.physics.character_position(agent.character) else {
-                continue;
-            };
-            let dx = ecs.0.x - phys.x;
-            let dy = ecs.0.y - phys.y;
-            let dz = ecs.0.z - phys.z;
-            max_err = max_err.max((dx * dx + dy * dy + dz * dz).sqrt());
+            let delta = Vec3::new(ecs.0.x, ecs.0.y, ecs.0.z) - phys;
+            if !delta.x.is_finite() || !delta.y.is_finite() || !delta.z.is_finite() {
+                report.non_finite += 1;
+            } else if ecs.0 != cv(phys) {
+                report.mismatched += 1;
+                report.max_error = report.max_error.max(delta.length());
+            }
         }
-        max_err
+        report
     }
 
-    /// Deterministic dump of all agent positions (index order) for tests.
+    /// Maximum position error, or infinity if an occupied pair is incomplete.
+    pub fn ecs_physics_max_error(&self) -> f32 {
+        let report = self.position_diagnostics();
+        if report.non_finite == 0 && report.missing == 0 { report.max_error } else { f32::INFINITY }
+    }
+
+    /// Diagnostic dump in slot order. NaN denotes a vacant slot only in this
+    /// test interface. Publishers use agent_position / agent_snapshot_pair.
     pub fn snapshot(&self) -> Vec<[f32; 3]> {
         (0..self.agents.len())
             .map(|i| match self.agent_position(i) {
@@ -2800,6 +2838,16 @@ impl WorldSim {
         self.agents.get(index).map_or(true, |a| a.removed)
     }
 
+    fn retire_script_agent(&mut self, index: usize) {
+        let id = index as u64;
+        self.goal_events.retain(|(entity, _)| *entity != id);
+        self.scheme_events.retain(|(entity, _, _)| *entity != id);
+        if let Some(lua) = self.lua.as_mut() {
+            lua.retire_agent(index as u32);
+            self.logic_published_tick = u64::MAX;
+        }
+    }
+
     /// Removes NPC `index` from the simulation (plan 53 M3).
     ///
     /// The ECS entity is despawned, the physics character capsule is removed,
@@ -2837,8 +2885,12 @@ impl WorldSim {
         agent.motion.actual_speed = 0.0;
         agent.motion.intent = false;
         agent.motion.epoch = agent.motion.epoch.wrapping_add(1);
+        if agent.combat.alive {
+            let count = &mut self.combat.alive_counts[agent.combat.team as usize];
+            *count = count.saturating_sub(1);
+        }
+        agent.combat = combat::AgentCombat::new(index);
         agent.combat.alive = false;
-        agent.combat.target = None;
         // Plan 72/S1: a removed slot forgets its attitude towards the player.
         agent.attitude = crate::attitude::AttitudeState::neutral();
         // Plan 58 D1/D2: removal cancels the active order and drops the queue ticket.
@@ -2865,6 +2917,10 @@ impl WorldSim {
         let _ = self.brains.set_tier(index, Tier::Offline);
         let _ = self.world.despawn(entity);
         let _ = self.physics.remove_character(character);
+        self.nav_tickets.retain(|&(_, slot)| slot != index);
+        self.forget_combat_agent(index);
+        self.forget_shot_agent(index);
+        self.retire_script_agent(index);
         self.plan_samples[index] = PlanSample::default();
         if let Some(valid) = self.pos_valid.get_mut(index) {
             *valid = 0;
@@ -2891,6 +2947,9 @@ impl WorldSim {
         if !agent.removed {
             return false;
         }
+        let Some(generation) = agent.generation.checked_add(1) else {
+            return false; // exhausted slots must never repeat an identity
+        };
         let spawn_pos = pos.unwrap_or(agent.point);
         if !spawn_pos.x.is_finite() || !spawn_pos.y.is_finite() || !spawn_pos.z.is_finite() {
             return false;
@@ -2899,23 +2958,15 @@ impl WorldSim {
         // Plan 101A/E1: a respawned slot is a new identity; release any
         // remaining ALife binding before the generation advances.
         self.release_alife_binding(index);
-        let mut desc = CharacterControllerDesc::human(spawn_pos);
-        desc.max_step_height = 0.35;
-        desc.snap_to_ground = 0.25;
-        desc.mode = ControllerMode::Fast;
-        let Ok(character) = self.physics.create_character(&desc) else {
+        let Ok(character) = self.physics.create_character(&npc_controller(spawn_pos)) else {
             return false;
         };
-        let entity = self
-            .world
-            .spawn((
-                Position(cv(spawn_pos)),
-                Velocity(CVEC_ZERO),
-                Goal(cv(spawn_pos)),
-                Agent::new(EntityId::new(id as u64), 100.0),
-                PhysCharacter(character.0),
-            ))
-            .id();
+        self.retire_script_agent(index);
+        let entity = spawn_npc(&mut self.world, id, character, spawn_pos);
+        if let Some(lua) = self.lua.as_ref() {
+            lua.api.world().set_position(index as u64,
+                LuaVector::new(spawn_pos.x, spawn_pos.y, spawn_pos.z));
+        }
         let section = self.logic.default_section(Scheme::Walker).unwrap_or(0);
         let travel_speed = self.speeds.travel_speed();
         let agent = &mut self.agents[index];
@@ -2954,7 +3005,8 @@ impl WorldSim {
         agent.combat = combat::AgentCombat::new(index);
         // Plan 72/S1: a respawned NPC is a new identity and starts `Neutral`.
         agent.attitude = crate::attitude::AttitudeState::neutral();
-        agent.generation = agent.generation.wrapping_add(1).max(1);
+        agent.generation = generation;
+        self.combat.alive_counts[agent.combat.team as usize] += 1;
         agent.removed = false;
         if let Some(brain) = self.brains.brain_mut(index) {
             *brain = AgentBrain::new(npc::ws(100.0));
@@ -2964,7 +3016,7 @@ impl WorldSim {
             *rt = SchemeRuntime::new(
                 Scheme::Walker,
                 section,
-                0,
+                self.tick,
                 [spawn_pos.x, spawn_pos.y, spawn_pos.z],
             );
         }
@@ -3580,7 +3632,7 @@ impl WorldSim {
                 let mut t = SensorChunk::default();
                 for k in 0..ag_chunk.len() {
                     let i = base + k;
-                    if valid[i] == 0 {
+                    if valid[i] == 0 || !ag_chunk[k].combat.alive {
                         continue;
                     }
                     let p = pos[i];
@@ -4166,7 +4218,7 @@ impl WorldSim {
                 self.pos_buf[i] = cv(pos);
                 self.pos_valid[i] = 1;
             }
-            if self.combat.enabled && !self.agents[i].combat.alive {
+            if !self.agents[i].combat.alive {
                 // Dead bodies keep their ECS position in sync with the physics
                 // capsule, but are excluded from samples/grounded/stuck statistics
                 // and from plan execution.
@@ -4672,7 +4724,7 @@ impl WorldSim {
         if agent.removed || agent.order.failure == Some(NavFailReason::Cancelled) {
             return false;
         }
-        if self.combat.enabled && !agent.combat.alive {
+        if !agent.combat.alive {
             return false;
         }
         if self.combat.enabled {
@@ -4771,7 +4823,7 @@ impl WorldSim {
     }
 
     fn needs_arbitration(a: &AgentSim, tick: u64) -> bool {
-        !a.removed
+        !a.removed && a.combat.alive
             && ((a.order.active && tick > a.order.deadline_tick)
                 || explicit_order(a)
                 || a.pending_order.is_some()
@@ -4810,7 +4862,7 @@ impl WorldSim {
             if !critical {
                 if let Some(pending) = self.agents[i].pending_order.take() {
                     if !self.agents[i].removed
-                        && !(self.combat.enabled && !self.agents[i].combat.alive)
+                        && self.agents[i].combat.alive
                     {
                         let target = pending.target;
                         let (point, dest) =
@@ -4834,7 +4886,7 @@ impl WorldSim {
                 }
                 if let Some(goal_id) = self.agents[i].pending_goal.take() {
                     if !self.agents[i].removed
-                        && !(self.combat.enabled && !self.agents[i].combat.alive)
+                        && self.agents[i].combat.alive
                     {
                         if let Some(brain) = self.brains.brain_mut(i) {
                             brain.set_goal(goal_id);
@@ -4978,7 +5030,7 @@ impl WorldSim {
         if self.agents[index].removed {
             return OrderOutcome::Invalid;
         }
-        if self.combat.enabled && !self.agents[index].combat.alive {
+        if !self.agents[index].combat.alive {
             return OrderOutcome::Invalid;
         }
         if !(target.x.is_finite() && target.y.is_finite() && target.z.is_finite())
@@ -5119,7 +5171,7 @@ impl WorldSim {
         if self.agents[index].removed {
             return OrderOutcome::Invalid;
         }
-        if self.combat.enabled && !self.agents[index].combat.alive {
+        if !self.agents[index].combat.alive {
             return OrderOutcome::Invalid;
         }
         if !(target.x.is_finite() && target.y.is_finite() && target.z.is_finite()) {
@@ -5265,7 +5317,7 @@ impl WorldSim {
         let Some(agent) = self.agents.get(slot) else {
             return false;
         };
-        if agent.removed || (self.combat.enabled && !agent.combat.alive) {
+        if agent.removed || !agent.combat.alive {
             return false;
         }
         self.world
@@ -5284,7 +5336,6 @@ impl WorldSim {
             return;
         }
         let label = self.agents[slot].squad.take();
-        let key = (self.agents[slot].id, self.agents[slot].generation);
         let mut released = u32::MAX;
         if slot < self.alife_slot_member.len() {
             let m = self.alife_slot_member[slot];
@@ -5833,7 +5884,7 @@ impl WorldSim {
                 }
                 let index = entity as usize;
                 if self.agents[index].removed
-                    || (self.combat.enabled && !self.agents[index].combat.alive)
+                    || !self.agents[index].combat.alive
                 {
                     return Some((kind, false));
                 }
@@ -6109,7 +6160,7 @@ impl WorldSim {
                         a.nav_pending
                             && a.nav_ticket == t
                             && !a.removed
-                            && !(self.combat.enabled && !a.combat.alive)
+                            && a.combat.alive
                     }
                     None => false,
                 };
@@ -6288,7 +6339,7 @@ impl WorldSim {
                     let a = &self.agents[q.agent];
                     let valid = a.nav_pending
                         && !a.removed
-                        && !(self.combat.enabled && !a.combat.alive)
+                        && a.combat.alive
                         && a.id == q.id
                         && a.generation == q.generation
                         && a.order.revision == q.order_revision
@@ -6335,7 +6386,7 @@ impl WorldSim {
                             let a = &self.agents[query.agent];
                             let valid = a.nav_pending
                                 && !a.removed
-                                && !(self.combat.enabled && !a.combat.alive)
+                                && a.combat.alive
                                 && a.id == query.id
                                 && a.generation == query.generation
                                 && a.order.revision == query.order_revision
@@ -7167,7 +7218,7 @@ impl WorldSim {
         let mut events = std::mem::take(&mut self.scheme_events);
         let mut i = offset;
         while i < n {
-            if self.agents[i].removed || (self.combat.enabled && !self.agents[i].combat.alive) {
+            if self.agents[i].removed || !self.agents[i].combat.alive {
                 i += SCHEME_EVAL_STRIDE;
                 continue;
             }
@@ -7505,7 +7556,7 @@ impl WorldSim {
                 }
             };
             let idx = entity as usize;
-            if idx >= n {
+            if idx >= n || !self.agent_alive(idx) {
                 continue;
             }
             let Some(family) = self.logic.section(section_id).map(|def| def.scheme) else {
@@ -7574,7 +7625,9 @@ impl WorldSim {
             snapshot.agents.clear();
             snapshot
                 .agents
-                .extend(scheme_rt.iter().enumerate().map(|(i, rt)| AgentLogicView {
+                .extend(scheme_rt.iter().enumerate()
+                    .filter(|(i, _)| !self.agents[*i].removed)
+                    .map(|(i, rt)| AgentLogicView {
                     id: i as u32,
                     scheme: rt.scheme.name(),
                     section: rt.section,
@@ -8846,6 +8899,43 @@ return mod
         assert_eq!(lua.named_events, 4);
         assert_eq!(lua.named_by_kind[6], 1);
         assert_eq!(lua.eval("return test_mod.switched").unwrap().as_i64(), Some(1));
+    }
+
+    #[test]
+    fn lifecycle_lua_retires_slot_views_storage_and_queued_commands() {
+        if !level_available() {
+            return;
+        }
+        let vfs = TempVfs::new("retire_slot");
+        vfs.write_module("test_mod", "return {}");
+        let mut config = small_config(3, 3);
+        config.lua_module = Some("test_mod".into());
+        config.lua_root = Some(vfs.root_string());
+        let mut sim = WorldSim::new(&config).unwrap();
+        sim.tick();
+        let lua = sim.lua().unwrap();
+        lua.eval(r#"
+            db.storage[9] = { bleeding = 0.8 }
+            gwe.command("set_goal", 1, "heal")
+            gwe.command("set_goal", 2, "patrol")
+        "#).unwrap();
+        assert!(lua.script_store.bind_entity(9, EntityId::new(1)));
+        assert!(lua.api.world().position(1).is_some());
+        assert!(sim.remove_agent(1));
+        let lua = sim.lua().unwrap();
+        assert!(lua.api.world().position(1).is_none());
+        assert!(lua.script_store.lock().record(9).is_none());
+        let ids: Vec<_> = lua.api.logic().snapshot().agents.iter().map(|a| a.id).collect();
+        assert_eq!(ids, vec![0, 2]);
+        assert!(lua.api.logic().push_command(LogicCommand::SwitchSection {
+            entity: 1, section: "camper@default".into(),
+        }));
+        assert!(sim.respawn_agent(1, None));
+        let lua = sim.lua().unwrap();
+        assert!(lua.api.world().position(1).is_some());
+        assert!(lua.api.logic().take_commands().is_empty());
+        assert!(matches!(lua.api.take_commands().as_slice(),
+            [GweCommand::SetGoal { entity: 2, .. }]));
     }
 
     #[test]
@@ -12160,17 +12250,17 @@ return mod
         ])
     }
 
-    /// Places agent 0 at `pos` in both the ECS `Position` and the dense
-    /// buffer, and marks a walking free-roam route to `dest` with `path`.
+    /// Places agent 0 at `pos` in ECS, physics and the dense buffer,
+    /// and marks a walking free-roam route to `dest` with `path`.
     fn arm_free_roam_walk(sim: &mut WorldSim, pos: [f32; 3], dest: NodeId, path: Vec<NodeId>) {
         sim.nav_pick_cheap = false;
         let p = CVec3::new(pos[0], pos[1] + sim.nav_y_offset, pos[2]);
         sim.pos_buf[0] = p;
         sim.pos_valid[0] = 1;
         let entity = sim.agents[0].entity;
-        if let Some(mut position) = sim.world.get_mut::<Position>(entity) {
-            position.0 = p;
-        }
+        sim.physics.set_character_position(sim.agents[0].character, Vec3::new(p.x, p.y, p.z))
+            .expect("place test capsule");
+        sim.world.get_mut::<Position>(entity).unwrap().0 = p;
         let point = {
             let graph = sim.nav.as_ref().expect("graph");
             let n = graph.node_position(dest);

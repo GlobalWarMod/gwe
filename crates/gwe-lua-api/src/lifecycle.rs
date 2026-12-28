@@ -41,6 +41,19 @@ impl CommandQueue {
         true
     }
 
+    pub(crate) fn retire_entity(&mut self, id: u64) -> usize {
+        let mut removed = 0;
+        for queue in std::iter::once(&mut self.ready).chain(self.staged.iter_mut()) {
+            let count = queue.len();
+            queue.retain(|(command, _)| !matches!(command,
+                GweCommand::MoveTo { entity, .. } | GweCommand::SetGoal { entity, .. }
+                    if *entity == id
+            ));
+            removed += count - queue.len();
+        }
+        removed
+    }
+
     pub(crate) fn take(&mut self) -> Vec<Command> {
         std::mem::take(&mut self.ready)
     }

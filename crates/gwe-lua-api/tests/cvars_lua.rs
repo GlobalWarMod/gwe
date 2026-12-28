@@ -77,6 +77,22 @@ fn eval_str(api: &LuaApi, source: &str) -> String {
 }
 
 #[test]
+fn legacy_portal_setting_remains_a_readable_disabled_bool() {
+    let vfs = TempVfs::new("legacy-portal");
+    let api = vfs.open(fresh_registry());
+    let value = eval_str(
+        &api,
+        r#"
+        assert(gwe.cvars.set("r_portal_cull", true))
+        assert(gwe.cvars.list("r_portal_cull")[1].value == "0")
+        assert(gwe.cvars.set("r_portal_cull", 0))
+        return gwe.cvars.get("r_portal_cull")
+        "#,
+    );
+    assert_eq!(value, "0");
+}
+
+#[test]
 fn get_set_reset_roundtrip_through_the_shared_registry() {
     let vfs = TempVfs::new("roundtrip");
     let shared = fresh_registry();

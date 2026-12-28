@@ -2,17 +2,11 @@
 //!
 //! The equipment layer (`gwe.actor.equip` / `equipment_stats`) and the trade
 //! layer (`gwe.trade.*`) both read the typed [`ConfigDb`] of the opened root.
-//! Parsing it is the most expensive part of a Lua API open (~175 ms on the GW
-//! configs), and a session that only drives the UI never touches it, so
-//! [`crate::LuaApi::open`] hands both layers a [`LazyConfigs`] handle instead
-//! of parsing eagerly:
-//!
-//! * the first layer that needs its database parses the root once;
-//! * the second layer reuses the same [`ConfigDb`] (no second parse);
-//! * a session that never touches equipment or trade never parses it at all.
+//! An existing item registry provides its immutable generation. Otherwise
+//! the first reader initializes this handle once, independently of other roots.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use gwe_configs::ConfigDb;
@@ -21,7 +15,7 @@ use gwe_configs::ConfigDb;
 #[derive(Clone, Debug)]
 pub struct LazyConfigs {
     root: PathBuf,
-    db: Arc<Mutex<Option<Arc<ConfigDb>>>>,
+    db: Arc<OnceLock<Arc<ConfigDb>>>,
 }
 
 impl LazyConfigs {
@@ -30,8 +24,16 @@ impl LazyConfigs {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
-            db: Arc::new(Mutex::new(None)),
+            db: Arc::default(),
         }
+    }
+
+    pub(crate) fn from_items(root: &std::path::Path, items: &gwe_items::ItemRegistry) -> Self {
+        let configs = Self::new(root);
+        if let Some(db) = items.configs().filter(|db| db.belongs_to(root)) {
+            configs.db.get_or_init(|| Arc::clone(db));
+        }
+        configs
     }
 
     /// Game root this handle parses.
@@ -41,39 +43,24 @@ impl LazyConfigs {
 
     /// Whether the database has already been parsed.
     pub fn is_loaded(&self) -> bool {
-        self.lock().is_some()
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Option<Arc<ConfigDb>>> {
-        self.db
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.db.get().is_some()
     }
 
     /// Parses (once) and returns the config database. Never panics: a root
     /// without configs yields an empty database with one error entry.
     ///
-    /// The parse runs outside the slot lock so a slow parse of one root does
-    /// not block other readers; if another thread published a database while
-    /// this one parsed, the published one wins and is returned (review 95 C4).
+    /// Initialisation is scoped to this generation, never a global lock.
     pub fn get(&self) -> Arc<ConfigDb> {
-        if let Some(db) = self.lock().as_ref() {
-            return db.clone();
-        }
-        let t0 = Instant::now();
-        let db = Arc::new(ConfigDb::load(&self.root));
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        log::debug!(
-            target: "gwe_lua",
-            "configs: parsed {} section(s), {} trade(s), {} upgrade(s) from {} in {:.1} ms (lazy, shared)",
-            db.len(),
-            db.trades().len(),
-            db.upgrades().len(),
-            self.root.display(),
-            ms
-        );
-        let mut slot = self.lock();
-        slot.get_or_insert(db).clone()
+        Arc::clone(self.db.get_or_init(|| {
+            let t0 = Instant::now();
+            let db = Arc::new(ConfigDb::load(&self.root));
+            log::debug!(
+                target: "gwe_lua",
+                "configs: parsed {} sections from {} in {:.1} ms (lazy, shared)",
+                db.len(), self.root.display(), t0.elapsed().as_secs_f64() * 1000.0
+            );
+            db
+        }))
     }
 }
 

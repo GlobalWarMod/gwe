@@ -410,8 +410,8 @@ impl WorldViewStore {
                     pair,
                     capsule: sim.character_position(index),
                     ecs_center: sim.agent_position(index),
-                    alive: !combat || sim.agent_alive(index),
-                    hp: if combat { sim.agent_hp(index) } else { 0.0 },
+                    alive: sim.agent_alive(index),
+                    hp: sim.agent_hp(index),
                     ammo: if combat { sim.agent_ammo(index) } else { 0 },
                     aiming: combat && sim.agent_combat_target(index).is_some(),
                     history_reset: false,
@@ -619,7 +619,20 @@ mod tests {
         })
         .unwrap();
         let mut store = WorldViewStore::new(1);
-        let old = store.publish_world(&sim, 0.).agent(1).unwrap().identity;
+        assert!(!sim.combat_enabled());
+        let first = *store.publish_world(&sim, 0.).agent(1).unwrap();
+        assert_eq!(first.hp, 100.);
+        let old = first.identity;
+        for hit in 1..=5 {
+            assert_eq!(sim.apply_net_damage(1, 20.).unwrap().killed, hit == 5);
+            let damaged = *store.publish_world(&sim, 0.).agent(1).unwrap();
+            assert_eq!(damaged.hp, 100. - 20. * hit as f32);
+            assert_eq!(damaged.alive, hit < 5);
+        }
+        let dead = *store.publish_world(&sim, 0.).agent(1).unwrap();
+        assert!(!dead.alive);
+        assert_eq!(dead.hp, 0.);
+        assert!(sim.apply_net_damage(1, 1.).is_none());
         assert!(sim.remove_agent(1));
         let view = store.publish_world(&sim, 0.3);
         assert_eq!(view.agent_count(), 15);
@@ -634,6 +647,13 @@ mod tests {
         assert_eq!(new.identity, (old.0, old.1 + 1));
         assert!(new.history_reset);
         assert!(store.previous().agent(1).is_none());
+        assert!(new.alive);
+        assert_eq!(new.hp, 100.);
+        assert!(sim.remove_agent(1));
+        assert!(sim.respawn_agent(1, None));
+        let again = store.publish_world(&sim, 0.).agent(1).unwrap();
+        assert!(again.history_reset);
+        assert_eq!(again.identity, (old.0, old.1 + 2));
     }
 
     #[test]

@@ -36,7 +36,7 @@ use gwe_net::{
 use super::players::{seq_after, ServerPlayers};
 use super::replication::{HostReplication, KIND_ITEM, KIND_NPC};
 
-/// Replication key base of world items (NPC agent keys are `0..`; item keys are
+/// Replication key base of world items (first NPC lives below this value, item keys
 /// `ITEM_KEY_BASE + spawn_id` so both fit one host registry).
 pub const ITEM_KEY_BASE: u64 = 1_000_000;
 /// Minimum interval between accepted shots of one peer (milliseconds).
@@ -509,10 +509,27 @@ pub fn resolve_target(replication: &HostReplication, object_id: u32) -> Option<T
     let key = replication.key_of_object_id(object_id)?;
     let kind = replication.kind_of_object_id(object_id)?;
     match kind {
-        KIND_NPC if key < ITEM_KEY_BASE => Some(TargetObject::Npc(key as usize)),
+        KIND_NPC => super::replication::npc_slot(key).map(TargetObject::Npc),
         KIND_ITEM if key >= ITEM_KEY_BASE => Some(TargetObject::Item(key)),
         _ => None,
     }
+}
+
+// A replacement can happen between publications, while the old ObjectId
+// is still mapped by the host. Validate the life before using its slot.
+fn resolve_live_target(
+    replication: &HostReplication,
+    object_id: u32,
+    sim: Option<&WorldSim>,
+) -> Option<TargetObject> {
+    let target = resolve_target(replication, object_id)?;
+    if let (TargetObject::Npc(slot), Some(sim)) = (target, sim) {
+        let expected = super::replication::npc_key(sim.agent_identity(slot)?);
+        if sim.agent_removed(slot) || replication.key_of_object_id(object_id)? != expected {
+            return None;
+        }
+    }
+    Some(target)
 }
 
 /// Outcome of one accepted intent.
@@ -1039,7 +1056,7 @@ impl ServerAuthority {
         let mut damage_done = 0.0f32;
         let mut killed = false;
         if intent.target != 0 {
-            let target = resolve_target(replication, intent.target).ok_or_else(|| {
+            let target = resolve_live_target(replication, intent.target, sim.as_deref()).ok_or_else(|| {
                 IntentRejection::new(
                     IntentRejectCode::UnknownTarget,
                     format!("unknown object {}", intent.target),
@@ -1145,7 +1162,7 @@ impl ServerAuthority {
                 ),
             ));
         }
-        let target = resolve_target(replication, intent.target).ok_or_else(|| {
+        let target = resolve_live_target(replication, intent.target, sim.as_deref()).ok_or_else(|| {
             IntentRejection::new(
                 IntentRejectCode::UnknownTarget,
                 format!("unknown object {}", intent.target),
@@ -1190,7 +1207,7 @@ impl ServerAuthority {
         players: Option<&ServerPlayers>,
         sim: Option<&mut WorldSim>,
     ) -> Result<AcceptedIntent, IntentRejection> {
-        let target = resolve_target(replication, intent.target).ok_or_else(|| {
+        let target = resolve_live_target(replication, intent.target, sim.as_deref()).ok_or_else(|| {
             IntentRejection::new(
                 IntentRejectCode::UnknownTarget,
                 format!("unknown object {}", intent.target),
@@ -1826,6 +1843,29 @@ mod tests {
             ..Default::default()
         };
         WorldSim::new(&cfg).ok()
+    }
+
+    #[test]
+    fn same_tick_respawn_retires_old_network_target_before_and_after_publish() {
+        use super::super::replication::{npc_key, npc_slot, objects_from_sim};
+        let key = npc_key((999_999, u32::MAX));
+        assert_eq!(npc_slot(key), Some(999_999));
+        assert!(key > ITEM_KEY_BASE + u64::from(u32::MAX));
+        assert_eq!(npc_slot(ITEM_KEY_BASE), None);
+        let Some(mut sim) = test_sim(3) else { return };
+        let mut rep = HostReplication::new(super::super::replication::ReplicationConfig::default());
+        let _ = rep.replicate(Tick::new(1), &objects_from_sim(&sim));
+        let old = rep.object_id_of_key(1).unwrap();
+        let other = rep.object_id_of_key(2).unwrap();
+        assert!(sim.remove_agent(1));
+        assert!(sim.respawn_agent(1, None));
+        assert_eq!(resolve_live_target(&rep, old, Some(&sim)), None);
+        let _ = rep.replicate(Tick::new(2), &objects_from_sim(&sim));
+        assert_eq!(resolve_target(&rep, old), None);
+        assert_eq!(rep.object_id_of_key(2), Some(other));
+        let new = rep.object_id_of_key(npc_key((1, 2))).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(resolve_live_target(&rep, new, Some(&sim)), Some(TargetObject::Npc(1)));
     }
 
     #[test]

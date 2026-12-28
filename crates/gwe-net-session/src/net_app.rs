@@ -1138,6 +1138,15 @@ impl NetSession {
         rep_config: replication::ReplicationConfig,
         base_transport: TransportConfig,
     ) -> Result<Self, String> {
+        Self::start_inner(cfg, rep_config, base_transport, false)
+    }
+
+    fn start_inner(
+        cfg: NetConfig,
+        rep_config: replication::ReplicationConfig,
+        base_transport: TransportConfig,
+        defer_connect: bool,
+    ) -> Result<Self, String> {
         let name = validate_name(&cfg.name).map_err(|error| format!("bad name: {error}"))?;
         let now = Instant::now();
         match cfg.role {
@@ -1214,7 +1223,12 @@ impl NetSession {
                     .filter(|value| !value.is_empty())
                     .ok_or_else(|| "missing connect address".to_owned())?
                     .to_owned();
-                let transport = UdpTransport::connect_with(&addr, base_transport)
+                let connect = if defer_connect {
+                    UdpTransport::prepare_client
+                } else {
+                    UdpTransport::connect_with
+                };
+                let transport = connect(&addr, base_transport)
                     .map_err(|error| format!("connect {addr}: {error}"))?;
                 let stats = transport.stats();
                 let payload_limit = transport.max_payload();
@@ -1346,6 +1360,26 @@ impl NetSession {
             name: name.to_owned(),
             identity,
         })
+    }
+
+    /// App startup can include GPU uploads and a slow --exec sequence.
+    /// A cancelled startup must not occupy a server slot.
+    pub fn prepare_resumable_client(addr: &str, name: &str, identity: LevelIdentity) -> Result<Self, String> {
+        let mut session = Self::start_inner(
+            NetConfig {
+                role: NetRole::Client,
+                connect: Some(addr.to_owned()),
+                port: DEFAULT_PORT,
+                max_clients: DEFAULT_MAX_CLIENTS,
+                name: name.to_owned(),
+                identity,
+            },
+            replication::ReplicationConfig::default(),
+            TransportConfig::new(),
+            true,
+        )?;
+        session.enable_session_resume();
+        Ok(session)
     }
 
     /// Starts a host session with a custom [`replication::ReplicationConfig`] (tests, tuning).

@@ -5,6 +5,7 @@
 //! (`prelude.rs`) wraps the mutation natives so `rebind`/`unbind`/`reset`
 //! return `true` or `nil, err`. Bad arguments raise a Lua error (never panic).
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use gwe_input::{
@@ -98,6 +99,9 @@ fn commit_map<R>(
     inner: &InputInner,
     mutate: impl FnOnce(&mut BindingMap) -> R,
 ) -> Result<R, String> {
+    if inner.registering_ui.load(Ordering::Acquire) {
+        return Err("cannot save controls while registering a UI screen".into());
+    }
     let mut map = inner.shared.map();
     let value = mutate(&mut map);
     map.save_file(&inner.controls_path)
@@ -277,6 +281,9 @@ fn conflicts(inner: &InputInner, args: &[ScriptValue]) -> ScriptResult<ScriptVal
 
 fn save(inner: &InputInner, _args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
     let map = inner.shared.map();
+    if inner.registering_ui.load(Ordering::Acquire) {
+        return Ok(ScriptValue::Bool(false));
+    }
     match map.save_file(&inner.controls_path) {
         Ok(()) => Ok(ScriptValue::Bool(true)),
         Err(error) => {

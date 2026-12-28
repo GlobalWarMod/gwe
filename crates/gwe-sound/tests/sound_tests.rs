@@ -605,6 +605,24 @@ fn player_shot_is_accepted_when_the_table_is_full_of_npc_shots() {
 /// re-armed by the next update as soon as a slot is free; an explicit
 /// `stop_ambient` disables that.
 #[test]
+fn detach_drops_old_shots_and_late_completion_cannot_steal_new_ambient() {
+    let engine = MockEngine::new();
+    let bank = bank_with(&["ambient", "shot"]);
+    let mut director = SoundDirector::new(engine.clone(), bank, DirectorConfig::default());
+    assert!(director.play_ambient("ambient"));
+    assert!(director.play_shot([5.0, 0.0, 0.0], 0.35));
+    let old = engine.voices()[0].voice;
+    assert!(director.detach_sources());
+    assert_eq!(director.active_voices(), 0);
+    director.update(0.0, listener(), None, None, &[]);
+    assert_eq!(director.active_voices(), 1);
+    engine.push_event(AudioEvent::VoiceFinished { voice: old });
+    director.update(0.0, listener(), None, None, &[]);
+    assert_eq!(director.active_voices(), 1);
+    assert_eq!(director.stats().ambient_started, 2);
+}
+
+#[test]
 fn ambient_bed_returns_after_being_stolen_until_stopped() {
     let engine = MockEngine::new();
     let bank = bank_with(&["ambient", "shot"]);

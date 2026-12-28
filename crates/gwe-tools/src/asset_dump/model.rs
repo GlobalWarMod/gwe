@@ -291,6 +291,7 @@ pub struct StageRow {
 
 #[derive(Clone, Debug, Default)]
 pub struct Store {
+    pub(super) inventory: Option<super::inventory::Inventory>,
     diagnostics: BTreeMap<DiagnosticKey, Diagnostic>,
     resources: BTreeMap<String, ResourceRecord>,
     incomplete: bool,

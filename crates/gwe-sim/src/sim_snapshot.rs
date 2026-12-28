@@ -9,13 +9,13 @@
 //!
 //! | id | name | payload |
 //! |---|---|---|
-//! | 1 | `Sim` | section version, tick, agent count, hz, dt, GOAP plan budget, per-agent record |
+//! | 1 | `Sim` | version, tick, slot count, hz, dt, GOAP budget, requested count, per-slot state including presence and yaw |
 //! | 2 | `Counters` | [`TickCounters`], [`PhaseTimes`], `measured_ticks`; the trailing `u64 resnapped` and the navigation counter extension are optional for readers (older snapshots without them load as 0; older builds cannot read newer snapshots). Since plan 79/E5 the profiler fields (`PhaseTimes`, `measured_ticks`) are written as zeros: the window is not gameplay state and is reset after a load |
 //! | 3 | `Nav` | nav presence, budgets, floor tolerance, picker, y offset, `PathLimits`, `PathOptions`, ticket counter, graph revision and the age-ordered ticket queue (plan 58 D3) |
 //! | 4 | `Alife` | ALife section version, bridge counters, `alife_rate`, full offline ALife world state, member bindings and squad order keys (plan 58 A1/A2) |
 //! | 5 | `Lua` | Lua presence and module name (VM state is not serializable) |
 //! | 6 | `Combat` | real-combat state (`--combat`, wave 12); payload version 3 (plan 67 W2) stores the per-agent scheduling age marks `candidate_since_tick` / `contact_checked_tick`; older versions are rejected |
-//! | 7 | `Logic` | scheme/selector logic state (wave 18A): per-agent scheme runtime and logic counters (optional on load: a snapshot without the section keeps the freshly built walker state) |
+//! | 7 | `Logic` | scheme/selector logic state (wave 18A): per-agent scheme runtime and logic counters (optional on load: absent means a fresh walker at the restored pose and tick) |
 //! | 8 | `Shots` | shot/bullet manager state (optional: written only when the manager was used; absent in old snapshots) |
 //! | 9 | `Script` | script store index + mirror fields (`gwe-sim::script_store::ScriptStore`, plan 50 §3.5): optional, written only when the store has records; Lua record tables (`db.storage[id]`, `pstor`) are still not serialised |
 //! | 10 | `Profile` | data profile binding (plan 58 R3): profile version, `level.ai`/`level.spawn`/`level.game` hashes, `all.spawn` subgraph prefix hash and the in-memory navigation graph fingerprint |
@@ -118,8 +118,9 @@ pub const ALIFE_SECTION_VERSION: u32 = 3;
 /// the contract-level `CharacterState` with the controller resume state that
 /// also carries `support_y`, plan 93/S1; version 4 stores the durable slot
 /// generation per agent and treats the stored physical capsule id only as a
-/// snapshot-local key, plan 101A/E2 — older versions are rejected).
-pub const SIM_SECTION_VERSION: u32 = 4;
+/// snapshot-local key, plan 101A/E2). Version 5 adds requested capacity,
+/// slot presence and yaw. Version 4 is read as a fully present roster.
+pub const SIM_SECTION_VERSION: u32 = 5;
 /// Margin allowed when checking that a restored support height does not lie
 /// above the capsule centre it was captured for (plan 93/S1).
 const SUPPORT_ABOVE_CAPSULE_EPS: f32 = 1.0e-3;
@@ -144,10 +145,12 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 // Fixed prefix of the `Sim` section: version u32, tick u64, count u64, hz u32,
-// dt f32, max_plans_per_tick u64, time_budget_us u64, chunk u64.
+// dt f32, max_plans_per_tick u64, time_budget_us u64, chunk u64, requested u32 (v5).
 
 /// Decoded per-agent state of one `Sim` record.
 struct AgentRecord {
+    removed: bool,
+    yaw: f32,
     position: CVec3,
     velocity: CVec3,
     goal: CVec3,
@@ -202,6 +205,7 @@ struct AgentRecord {
 
 /// Decoded `Sim` section.
 struct SimSection {
+    requested: usize,
     tick: u64,
     hz: u32,
     dt: f32,
@@ -534,10 +538,14 @@ impl AgentSim {
             goal,
             agent_id,
             generation: self.generation,
+            removed: self.removed,
+            yaw: self.motion.curr.yaw,
             hp,
             max_hp,
             agent_state,
-            character: self.character.0,
+            // The canonical snapshot-local capsule key is independent of
+            // the allocation history of the receiving Rapier arena.
+            character: self.id,
             character_state: char_state,
             point: self.point,
             moving: self.moving,
@@ -711,8 +719,11 @@ fn encode_sim_section_bytes(sec: &SimSection) -> Vec<u8> {
     w.u64(sec.budget_max);
     w.u64(sec.budget_time_us);
     w.u64(sec.budget_chunk);
+    w.u32(sec.requested as u32);
     for rec in &sec.agents {
         write_agent_record(&mut w, rec);
+        w.bool(rec.removed);
+        w.f32(rec.yaw);
     }
     w.finish()
 }
@@ -1779,7 +1790,9 @@ impl WorldSim {
         validate_header_compat(
             &parsed.header,
             &config.level,
-            config.agents,
+            // K may be smaller than N. Keep N for the original waypoint
+            // sampling and compare K to the resulting roster in restore_parsed.
+            (parsed.header.agents as usize).min(config.agents).min(MAX_SIM_AGENTS),
             config.hz,
             config.alife,
             config.lua_module.is_some(),
@@ -1789,12 +1802,65 @@ impl WorldSim {
         Ok(sim)
     }
 
+    /// Both sides of the snapshot boundary require the same live component
+    /// bindings. A vacant slot has no ECS/physics owner. Offline and dead
+    /// characters remain present and are checked exactly like live ones.
+    fn validate_slot_bindings(&self) -> Result<(), String> {
+        let mut capsules = std::collections::HashSet::with_capacity(self.agents.len());
+        for (i, a) in self.agents.iter().enumerate() {
+            if a.generation == 0 || a.id as usize != i {
+                return Err(format!("agent {i} has invalid slot identity"));
+            }
+            if a.removed {
+                if self.world.entities().contains(a.entity)
+                    || self.physics.character_position(a.character).is_some()
+                {
+                    return Err(format!("removed agent {i} still owns a body"));
+                }
+                continue;
+            }
+            let missing = |name| format!("agent {i} has no {name} component");
+            let pos = self.world.get::<Position>(a.entity).ok_or_else(|| missing("Position"))?;
+            let vel = self.world.get::<Velocity>(a.entity).ok_or_else(|| missing("Velocity"))?;
+            let goal = self.world.get::<Goal>(a.entity).ok_or_else(|| missing("Goal"))?;
+            let agent = self.world.get::<Agent>(a.entity).ok_or_else(|| missing("Agent"))?;
+            let phys = self.world.get::<PhysCharacter>(a.entity).ok_or_else(|| missing("PhysCharacter"))?;
+            if agent.id.raw() != u64::from(a.id) || phys.0 != a.character.0 || !capsules.insert(phys.0) {
+                return Err(format!("agent {i} has mismatched Agent/PhysCharacter identity"));
+            }
+            let state = self.physics.character_resume_state(a.character)
+                .ok_or_else(|| format!("agent {i} has no physics character {}", a.character.0))?;
+            if !state.is_finite() || pos.0 != cv(state.position) {
+                return Err(format!("agent {i} ECS Position differs from physics or is not finite"));
+            }
+            if ![vel.0, goal.0].iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
+                || !a.motion.curr.yaw.is_finite()
+            {
+                return Err(format!("agent {i} has non-finite motion"));
+            }
+        }
+        Ok(())
+    }
+
     fn encode_sim_section(&self) -> Result<Vec<u8>, SnapshotError> {
+        self.validate_slot_bindings().map_err(SnapshotError::InvalidData)?;
         let n = self.agents.len();
         let budget = self.brains.plan_budget();
         let mut agents = Vec::with_capacity(n);
         for i in 0..n {
             let agent = &self.agents[i];
+            let brain = self.brains.brain(i)
+                .ok_or_else(|| SnapshotError::InvalidData(format!("agent {i} has no brain")))?;
+            let tier = self.brains.tier(i).unwrap_or(Tier::Full);
+            if agent.removed {
+                // Preserve the deterministic respawn point and RNG. There is
+                // no controller state or live component to publish.
+                let ecs = (CVEC_ZERO, CVEC_ZERO, CVEC_ZERO, u64::from(agent.id),
+                           0.0, 100.0, AgentState::Idle);
+                let state = CharacterResumeState::new(Vec3::ZERO, 0.0, false, None);
+                agents.push(agent.snapshot_record(ecs, state, brain, tier, agent.attitude));
+                continue;
+            }
             let missing = |what: &str| {
                 SnapshotError::InvalidData(format!("agent {i} has no {what} component"))
             };
@@ -1826,11 +1892,6 @@ impl WorldSim {
                         agent.character.0
                     ))
                 })?;
-            let brain = self
-                .brains
-                .brain(i)
-                .ok_or_else(|| SnapshotError::InvalidData(format!("agent {i} has no brain")))?;
-            let tier = self.brains.tier(i).unwrap_or(Tier::Full);
             agents.push(agent.snapshot_record(
                 (
                     pos,
@@ -1848,6 +1909,7 @@ impl WorldSim {
             ));
         }
         Ok(encode_sim_section_bytes(&SimSection {
+            requested: self.build.spawn_requested,
             tick: self.tick,
             hz: self.hz,
             dt: self.dt,
@@ -2252,7 +2314,7 @@ impl WorldSim {
     fn decode_sim_section(&self, data: &[u8]) -> Result<SimSection, SnapshotError> {
         let mut r = Reader::new(data);
         let version = r.u32()?;
-        if version != SIM_SECTION_VERSION {
+        if version != 4 && version != SIM_SECTION_VERSION {
             return Err(SnapshotError::InvalidData(format!(
                 "unsupported Sim section version {version} (expected {SIM_SECTION_VERSION})"
             )));
@@ -2264,6 +2326,13 @@ impl WorldSim {
         let budget_max = r.u64()?;
         let budget_time_us = r.u64()?;
         let budget_chunk = r.u64()?;
+        let requested = if version >= 5 { r.u32()? as usize } else { self.build.spawn_requested };
+        if requested != self.build.spawn_requested || agent_count > requested {
+            return Err(SnapshotError::InvalidData(format!(
+                "Sim requested {requested} agents for {agent_count} slots, world requested {}",
+                self.build.spawn_requested
+            )));
+        }
         if agent_count != self.agents.len() {
             return Err(SnapshotError::InvalidData(format!(
                 "Sim section holds {agent_count} agents, the world has {}",
@@ -2500,7 +2569,15 @@ impl WorldSim {
                     }
                 }
             }
+            let removed = version >= 5 && r.bool()?;
+            let yaw = if version >= 5 {
+                read_finite(&mut r, "agent yaw")?
+            } else {
+                (i as f32 * 2.399_963) % std::f32::consts::TAU
+            };
             agents.push(AgentRecord {
+                removed,
+                yaw,
                 position,
                 velocity,
                 goal,
@@ -2553,6 +2630,7 @@ impl WorldSim {
             )));
         }
         Ok(SimSection {
+            requested,
             tick,
             hz,
             dt,
@@ -2932,6 +3010,29 @@ impl WorldSim {
         // A rejected snapshot in phases 1-3 never mutates this world: neither
         // the tick, ECS, physics, brains, counters nor the navigation, ALife
         // or Lua state changes.
+        // This is the last fallible preparation. No existing body or ECS
+        // entity changes until every missing controller is available.
+        let mut additions = Vec::new();
+        for (i, rec) in decoded.sim.agents.iter().enumerate() {
+            if self.agents[i].removed && !rec.removed {
+                let desc = npc_controller(rec.character_state.position);
+                match self.physics.create_character(&desc) {
+                    Ok(character) => additions.push((i, character)),
+                    Err(err) => {
+                        for (_, character) in additions {
+                            let _ = self.physics.remove_character(character);
+                        }
+                        return Err(format!("cannot prepare agent {i} capsule: {err}"));
+                    }
+                }
+            }
+        }
+        for (i, character) in additions {
+            let agent = &mut self.agents[i];
+            let pos = decoded.sim.agents[i].character_state.position;
+            agent.entity = spawn_npc(&mut self.world, agent.id, character, pos);
+            agent.character = character;
+        }
         self.apply_decoded(&decoded, prepared);
         Ok(())
     }
@@ -3018,6 +3119,9 @@ impl WorldSim {
                     "Nav ticket refers to agent {agent} (world has {n} agents)"
                 ));
             }
+            if d.sim.agents[agent].removed {
+                return Err(format!("Nav ticket refers to removed agent {agent}"));
+            }
             if ticket == 0 {
                 return Err("Nav ticket queue holds ticket 0".to_owned());
             }
@@ -3068,6 +3172,16 @@ impl WorldSim {
                 {
                     return Err(format!("Logic section agent {i} has non-finite values"));
                 }
+                if rt.section_tick > d.sim.tick
+                    || [rt.last_damage_tick, rt.last_heard_tick].iter()
+                        .any(|&t| t != NEVER_TICK && t > d.sim.tick)
+                    || !(0.0..=100.0).contains(&rt.last_hp_pct)
+                {
+                    return Err(format!("Logic section agent {i} has invalid time or HP"));
+                }
+                if self.logic.section(rt.section).is_some_and(|s| s.scheme != rt.scheme) {
+                    return Err(format!("Logic section agent {i} scheme family mismatch"));
+                }
                 if self.logic.section(rt.section).is_none() {
                     return Err(format!(
                         "Logic section agent {i} scheme section {} is out of range",
@@ -3094,6 +3208,7 @@ impl WorldSim {
         probe
             .restore_schedule(&schedule)
             .map_err(|e| format!("invalid planner schedule: {e}"))?;
+        self.validate_slot_bindings()?;
         self.validate_agents(&d.sim)?;
         self.validate_alife_section(&d.alife, &d.sim)?;
         Ok(())
@@ -3111,18 +3226,15 @@ impl WorldSim {
             std::collections::HashSet::with_capacity(sim.agents.len());
         for (i, rec) in sim.agents.iter().enumerate() {
             let agent = &self.agents[i];
-            let entity = agent.entity;
-            if self.world.get::<Position>(entity).is_none() {
-                return Err(format!("agent {i} has no Position component"));
+            if rec.removed && (rec.hp != 0.0 || rec.tier != Tier::Offline || rec.moving
+                || rec.order.active || rec.pending_order.is_some() || rec.pending_goal.is_some()
+                || rec.nav_pending || rec.nav_ticket != 0 || rec.squad.is_some()
+                || rec.brain_goal.is_some() || !rec.brain_plan.is_empty())
+            {
+                return Err(format!("removed agent {i} retains live state"));
             }
-            if self.world.get::<Velocity>(entity).is_none() {
-                return Err(format!("agent {i} has no Velocity component"));
-            }
-            if self.world.get::<Goal>(entity).is_none() {
-                return Err(format!("agent {i} has no Goal component"));
-            }
-            if self.world.get::<Agent>(entity).is_none() {
-                return Err(format!("agent {i} has no Agent component"));
+            if rec.position != cv(rec.character_state.position) {
+                return Err(format!("agent {i} ECS Position differs from physics"));
             }
             // Plan 101A/E2: the physical capsule id is only a snapshot-local
             // key. It must be unique in the snapshot (the old capsule table),
@@ -3137,12 +3249,6 @@ impl WorldSim {
             }
             if rec.generation == 0 {
                 return Err(format!("agent {i} has generation 0"));
-            }
-            if self.physics.character_resume_state(agent.character).is_none() {
-                return Err(format!(
-                    "agent {i} physics character {} does not exist",
-                    agent.character.0
-                ));
             }
             if !rec.character_state.is_finite() {
                 return Err(format!("agent {i} has a non-finite controller state"));
@@ -3413,6 +3519,9 @@ impl WorldSim {
                 ));
             }
             let si = slot as usize;
+            if sim.agents[si].removed || sim.agents[si].hp == 0.0 {
+                return Err(format!("Alife member {member} refers to inactive agent {slot}"));
+            }
             if slot_seen[si] {
                 return Err(format!(
                     "Alife agent slot {slot} is bound to more than one member"
@@ -3527,8 +3636,20 @@ impl WorldSim {
                     .script_store
                     .restore(data)
                     .map_err(|e| format!("cannot restore script store: {e}"))?;
+                for (id, record) in fresh.script_store.lock().iter() {
+                    if record.entity.and_then(|e| usize::try_from(e.raw()).ok())
+                        .and_then(|slot| d.sim.agents.get(slot)).is_some_and(|agent| agent.removed)
+                    {
+                        return Err(format!("Script record {id} refers to a removed agent"));
+                    }
+                }
                 fresh.eval("if __gwe_script_store_rebind then __gwe_script_store_rebind() end")
                     .map_err(|e| format!("cannot rebind script store proxies: {e}"))?;
+            }
+            let view = fresh.api.world();
+            for agent in d.sim.agents.iter().filter(|a| !a.removed) {
+                let p = agent.position;
+                view.set_position(agent.agent_id, LuaVector::new(p.x, p.y, p.z));
             }
             prepared_lua = Some(fresh);
         }
@@ -3542,6 +3663,18 @@ impl WorldSim {
         if let Some(snapshot) = combat.as_ref() {
             let hp: Vec<f32> = d.sim.agents.iter().map(|rec| rec.hp).collect();
             self.validate_combat_against_hp(snapshot, &hp)?;
+            for (i, state) in snapshot.states.iter().enumerate() {
+                for id in [state.target, state.los_candidate, state.last_attacker].into_iter().flatten() {
+                    if d.sim.agents[id as usize].removed {
+                        return Err(format!("Combat agent {i} refers to removed agent {id}"));
+                    }
+                }
+            }
+        }
+        for shooter in &shots.shooters {
+            if shooter.actor != shots::NO_ACTOR && d.sim.agents[shooter.actor as usize].removed {
+                return Err(format!("Shots shooter {} has a removed owner", shooter.id));
+            }
         }
         Ok(PreparedSnapshot {
             lua: prepared_lua,
@@ -3579,12 +3712,29 @@ impl WorldSim {
         self.apply_shots_manager(prepared_shots);
         if let Some(snapshot) = prepared_combat {
             self.apply_combat_snapshot(snapshot);
+        } else {
+            // Legacy optional Combat must not inherit the previous world.
+            self.combat.alive_counts = [0; 2];
+            self.combat.events.clear();
+            for (i, rec) in d.sim.agents.iter().enumerate() {
+                let mut state = combat::AgentCombat::new(i);
+                state.alive = rec.hp > 0.0;
+                self.combat.alive_counts[state.team as usize] += u32::from(state.alive);
+                self.agents[i].combat = state;
+            }
         }
 
         // ---- ECS components, agent state, physics characters ----------------
         for (i, rec) in d.sim.agents.iter().enumerate() {
             let agent = &mut self.agents[i];
             let entity = agent.entity;
+            if rec.removed && !agent.removed {
+                let _ = self.world.despawn(entity);
+                let _ = self.physics.remove_character(agent.character);
+            }
+            agent.removed = rec.removed;
+            agent.motion.curr.yaw = rec.yaw;
+            agent.nav_queued_tick = u64::MAX;
             if let Some(mut p) = self.world.get_mut::<Position>(entity) {
                 p.0 = rec.position;
             }
@@ -3633,6 +3783,9 @@ impl WorldSim {
             // restored state (a snapshot without it made every agent
             // `Neutral` again after a load).
             agent.attitude = rec.attitude;
+            if rec.removed {
+                continue;
+            }
             if let Err(e) =
                 self.physics
                     .set_character_resume_state(agent.character, &rec.character_state)
@@ -3781,6 +3934,18 @@ impl WorldSim {
             self.counters.scheme_eval = *scheme_eval;
             self.counters.scheme_switches = *scheme_switches;
             self.counters.scheme_arrivals = *scheme_arrivals;
+        } else {
+            let section = self.logic.default_section(Scheme::Walker).unwrap_or(0);
+            self.scheme_rt.clear();
+            self.scheme_rt.extend(d.sim.agents.iter().map(|rec| {
+                let p = rec.position;
+                let mut rt = SchemeRuntime::new(Scheme::Walker, section, d.sim.tick, [p.x, p.y, p.z]);
+                rt.last_hp_pct = (rec.hp / rec.max_hp) * 100.0;
+                rt
+            }));
+            self.counters.scheme_eval = 0;
+            self.counters.scheme_switches = 0;
+            self.counters.scheme_arrivals = 0;
         }
         // Transient per-tick buffers never survive a tick boundary.
         self.pull_positions();
@@ -3801,6 +3966,7 @@ impl WorldSim {
         self.lua_selector_cache.clear();
         self.lua_rules_version = 0;
         self.logic_published_tick = u64::MAX;
+        self.publish_logic_snapshot(self.tick);
         // Plan 79/E5: the successful replacement starts a fresh profiler window
         // (times, phase detail, contact totals, combat/shot timers, workload
         // sample) instead of mixing the previous world's intervals with it.
@@ -4765,6 +4931,142 @@ return mod
                 );
             }
         }
+    }
+
+    #[test]
+    fn lifecycle_clean_and_warm_restore_vacant_dead_and_reused_slots() {
+        if !level_available() { return; }
+        let config = determinism_config(4, 4);
+        let mut sim = WorldSim::new(&config).unwrap();
+        sim.tick();
+        let _ = sim.apply_player_hit(2, 15.0, 10.0, false).unwrap();
+        let attitude = sim.agent_attitude_score(2);
+        let initial = sim.save_snapshot().unwrap();
+        assert!(sim.remove_agent(1));
+        assert!(sim.apply_net_damage(3, 100.0).unwrap().killed);
+        let vacant = sim.save_snapshot().unwrap();
+        let mut clean = WorldSim::from_snapshot(&config, &vacant).unwrap();
+        assert!(sim.respawn_agent(1, None));
+        let reused = sim.save_snapshot().unwrap();
+        assert!(sim.remove_agent(2));
+        for bytes in [&vacant, &initial, &reused, &vacant] {
+            sim.load_snapshot(bytes).unwrap();
+            clean.load_snapshot(bytes).unwrap();
+            assert_eq!(sim.agent_attitude_score(2), attitude);
+            assert_eq!(sim.agent_identity(1), clean.agent_identity(1));
+            assert_eq!(sim.agent_removed(1), bytes == &vacant);
+            assert_eq!(sim.combat_summary().dead, usize::from(bytes != &initial));
+            assert_eq!(sim.agent_position(1), clean.agent_position(1));
+            assert!(sim.agent_position(2).is_some());
+            assert_eq!(sim.save_snapshot().unwrap(), clean.save_snapshot().unwrap());
+        }
+        assert!(sim.respawn_agent(1, None));
+        assert_eq!(sim.agent_identity(1), Some((1, 2)));
+        assert!(sim.remove_agent(1));
+        sim.agents[1].generation = u32::MAX;
+        assert!(!sim.respawn_agent(1, None));
+    }
+
+    #[test]
+    fn lifecycle_same_tick_reuse_revokes_incoming_and_outgoing_links() {
+        if !level_available() { return; }
+        let mut sim = WorldSim::new(&determinism_config(4, 4)).unwrap();
+        sim.agents[0].combat.target = Some(1);
+        sim.agents[2].combat.los_candidate = Some(1);
+        sim.agents[3].combat.last_attacker = Some(1);
+        sim.nav_tickets.push((1, 1));
+        sim.agents[1].nav_ticket = 1;
+        sim.agents[1].nav_pending = true;
+        let owner = sim.add_shooter(7, 0, Some(1), 123);
+        let other = sim.add_shooter(8, 0, None, 124);
+        assert!(sim.queue_fire_at(owner, [0.; 3], 2));
+        assert!(sim.queue_fire_at(other, [0.; 3], 1));
+        assert!(sim.remove_agent(1));
+        assert!(!sim.queue_fire_at(other, [0.; 3], 1));
+        assert!(sim.respawn_agent(1, None));
+        assert_eq!(sim.shots().pending_commands(), 0);
+        assert_eq!(sim.shots().shooters[owner as usize].actor, NO_ACTOR);
+        assert!(sim.agents[0].combat.target.is_none());
+        assert!(sim.agents[2].combat.los_candidate.is_none());
+        assert!(sim.agents[3].combat.last_attacker.is_none());
+        assert!(sim.nav_tickets.is_empty());
+        assert_eq!(sim.combat.alive_counts, [2, 2]);
+        sim.save_snapshot().unwrap();
+    }
+
+    #[test]
+    fn lifecycle_rejects_divergent_position_id_and_missing_component() {
+        if !level_available() { return; }
+        let mut sim = WorldSim::new(&determinism_config(3, 3)).unwrap();
+        let good = sim.save_snapshot().unwrap();
+        let mut sec = sim.decode_sim_section(section_bytes(&good, SECTION_SIM)).unwrap();
+        sec.agents[1].position.x += 1.0;
+        let bad = rewrite_section(&good, SECTION_SIM, &encode_sim_section_bytes(&sec));
+        assert_rejected_unchanged(&mut sim, &bad, "divergent Position", "Position");
+        let entity = sim.agents[1].entity;
+        let p = sim.agent_position(1).unwrap();
+        sim.world.get_mut::<Position>(entity).unwrap().0.x += 1.0;
+        assert_eq!(sim.position_diagnostics().mismatched, 1);
+        assert!(sim.save_snapshot().unwrap_err().contains("Position"));
+        assert!(sim.load_snapshot(&good).unwrap_err().contains("Position"));
+        sim.world.get_mut::<Position>(entity).unwrap().0.x = f32::NAN;
+        assert_eq!(sim.position_diagnostics().non_finite, 1);
+        sim.world.entity_mut(entity).remove::<Position>();
+        assert_eq!(sim.position_diagnostics().missing, 1);
+        sim.world.entity_mut(entity).insert(Position(p));
+        sim.world.get_mut::<Agent>(entity).unwrap().id = EntityId::new(2);
+        assert!(sim.save_snapshot().unwrap_err().contains("identity"));
+        sim.world.get_mut::<Agent>(entity).unwrap().id = EntityId::new(1);
+        sim.world.entity_mut(entity).remove::<PhysCharacter>();
+        assert!(sim.save_snapshot().unwrap_err().contains("PhysCharacter"));
+        assert!(sim.load_snapshot(&good).unwrap_err().contains("PhysCharacter"));
+    }
+
+    #[test]
+    fn lifecycle_legacy_v4_without_logic_rebuilds_from_the_restored_pose() {
+        if !level_available() { return; }
+        let config = determinism_config(128, 128);
+        let mut warm = WorldSim::new(&config).unwrap();
+        for _ in 0..15 { warm.tick(); }
+        let good = warm.save_snapshot().unwrap();
+        let sec = warm.decode_sim_section(section_bytes(&good, SECTION_SIM)).unwrap();
+        let mut v4 = Writer::with_capacity(4096);
+        v4.u32(4);
+        v4.u64(sec.tick);
+        v4.u64(sec.agents.len() as u64);
+        v4.u32(sec.hz);
+        v4.f32(sec.dt);
+        v4.u64(sec.budget_max);
+        v4.u64(sec.budget_time_us);
+        v4.u64(sec.budget_chunk);
+        for agent in &sec.agents { write_agent_record(&mut v4, agent); }
+        let legacy = rewrite_section(&good, SECTION_SIM, &v4.finish());
+        let parsed = container::parse_container(&legacy).unwrap();
+        let sections: Vec<_> = parsed.sections().iter().copied()
+            .filter(|(id, _)| *id != SECTION_LOGIC).collect();
+        let no_logic = container::encode_container(&parsed.header, &sections).unwrap();
+        for _ in 0..166 { warm.tick(); }
+        let mut future = section_bytes(&good, SECTION_LOGIC).to_vec();
+        future[9..17].copy_from_slice(&600_u64.to_le_bytes());
+        let bad = rewrite_section(&good, SECTION_LOGIC, &future);
+        assert_rejected_unchanged(&mut warm, &bad, "future scheme tick", "invalid time");
+        warm.load_snapshot(&no_logic).unwrap();
+        let mut clean = WorldSim::from_snapshot(&config, &no_logic).unwrap();
+        for (i, rt) in warm.scheme_rt.iter().enumerate() {
+            let p = warm.agent_position(i).unwrap();
+            assert_eq!(rt.home, [p.x, p.y, p.z]);
+            assert_eq!(rt.section_tick, 15);
+            assert_eq!(rt.patrol_cursor, 0);
+        }
+        assert_eq!(warm.encode_logic_section(), clean.encode_logic_section());
+        for step in 1..=600 {
+            warm.tick();
+            clean.tick();
+            assert!(warm.encode_logic_section() == clean.encode_logic_section(),
+                "Logic diverged at step {step} after a legacy load");
+        }
+        warm.load_snapshot(&good).unwrap();
+        assert_eq!(warm.encode_logic_section(), section_bytes(&good, SECTION_LOGIC));
     }
 
     /// Plan 58 R3: semantically corrupted payloads inside a valid container

@@ -229,6 +229,13 @@ impl ItemsApp {
         self.actor.clone()
     }
 
+    /// Publish the startup UI's actor and the same wallet its callbacks use.
+    /// No game loop or save reader can observe an intermediate state here.
+    pub fn install_ui_actor(&mut self, actor: SharedActor) {
+        self.inventory = actor.inventory().clone();
+        self.actor = actor;
+    }
+
     /// Live inventory (tests / host-side reads).
     #[allow(dead_code)]
     pub fn inventory(&self) -> &SharedInventory {

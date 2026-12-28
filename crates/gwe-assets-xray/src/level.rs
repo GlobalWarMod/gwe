@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::chunk::{read_chunks_lenient, ChunkInfo, Cursor};
+use crate::chunk::{read_chunks_bounded, read_chunks_lenient, ChunkInfo, Cursor};
 use crate::error::{XrayError, XrayResult};
 use crate::ogf::{mt_type, mt_type_name, FSlideWindow, FSlideWindowItem, OgfFile, OgfGeomContainer};
 
@@ -195,7 +195,8 @@ impl LevelGeom {
                             *r = cur.u32()?;
                         }
                         let count = cur.u32()?;
-                        let need = count as usize * 8;
+                        let need = (count as usize).checked_mul(8)
+                            .ok_or_else(|| XrayError::invalid("level.geom swi", "byte count overflow"))?;
                         if cur.remaining() < need {
                             return Err(XrayError::truncated("level.geom swi", need, cur.remaining()));
                         }
@@ -274,6 +275,9 @@ fn parse_vb_chunk(payload: &[u8]) -> XrayResult<Vec<GeomVertexBuffer>> {
             format!("vertex buffer count {count} is too large"),
         ));
     }
+    if cur.remaining() < count as usize * 12 {
+        return Err(XrayError::truncated("level.geom vb", count as usize * 12, cur.remaining()));
+    }
     let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {
         let (decl, vertex_size) = parse_vertex_decl(&mut cur)?;
@@ -305,6 +309,9 @@ fn parse_ib_chunk(payload: &[u8]) -> XrayResult<Vec<GeomIndexBuffer>> {
             "level.geom ib",
             format!("index buffer count {count} is too large"),
         ));
+    }
+    if cur.remaining() < count as usize * 4 {
+        return Err(XrayError::truncated("level.geom ib", count as usize * 4, cur.remaining()));
     }
     let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {
@@ -715,12 +722,18 @@ impl LevelVisual {
         if base > avail {
             return Err(SwiRangeError::ContainerOutOfRange);
         }
-        let count = (c.index.count as usize).min(avail - base);
+        let count = c.index.count as usize;
+        if count > avail - base {
+            return Err(SwiRangeError::ContainerOutOfRange);
+        }
         let vavail = match geom.vertex_buffers.get(c.vertex.id as usize) {
             Some(vb) => (vb.vertex_count as usize).saturating_sub(c.vertex.base as usize),
             None => usize::MAX,
         };
-        let vertex_count = (c.vertex.count as usize).min(vavail);
+        let vertex_count = c.vertex.count as usize;
+        if vertex_count > vavail {
+            return Err(SwiRangeError::ContainerOutOfRange);
+        }
         Ok((
             SwiIndexView {
                 indices: &ib.raw[base * 2..(base + count) * 2],
@@ -1010,19 +1023,79 @@ pub struct LevelFile {
     pub warnings: Vec<String>,
 }
 
+// Child links and sector roots use source IDs as dense array offsets.
+// Sorting accepts out-of-order input without allocating by max ID.
+fn ordered_chunks(data: &[u8], context: &'static str) -> XrayResult<Vec<ChunkInfo>> {
+    let mut chunks = read_chunks_bounded(data, 262_144)
+        .map_err(|e| XrayError::invalid(context, e.to_string()))?;
+    chunks.sort_unstable_by_key(|ch| ch.id);
+    for (expected, ch) in chunks.iter().enumerate() {
+        if ch.id as usize != expected {
+            return Err(XrayError::invalid(context, format!("expected ID {expected}, found {}", ch.id)));
+        }
+        if ch.compressed {
+            return Err(XrayError::CompressedChunk { context, id: ch.id });
+        }
+    }
+    Ok(chunks)
+}
+
 impl LevelFile {
+    fn validate_links(&self) -> XrayResult<()> {
+        // Iterative DFS handles deep hierarchies and shared subtrees.
+        let mut state = vec![0u8; self.visuals.len()];
+        let mut stack = Vec::new();
+        for start in 0..state.len() {
+            if state[start] != 0 {
+                continue;
+            }
+            stack.push((start, 0usize));
+            state[start] = 1;
+            while let Some((id, next)) = stack.pop() {
+                let Some(&link) = self.visuals[id].ogf.children_links.get(next) else {
+                    state[id] = 2;
+                    continue;
+                };
+                stack.push((id, next + 1));
+                let Some(mark) = state.get_mut(link as usize) else {
+                    return Err(XrayError::invalid("level visuals", format!("visual {id}: missing child {link}")));
+                };
+                if *mark == 1 {
+                    return Err(XrayError::invalid("level visuals", format!("cycle from visual {id} to {link}")));
+                }
+                if *mark == 0 {
+                    *mark = 1;
+                    stack.push((link as usize, 0));
+                }
+            }
+        }
+        for (index, sector) in self.sectors.iter().enumerate() {
+            if sector.root_id as usize >= state.len() {
+                return Err(XrayError::invalid("level sectors", format!("sector {index}: missing root {}", sector.root_id)));
+            }
+        }
+        Ok(())
+    }
+
+
     /// Parse the `level` file. Visuals are parsed as OGF streams with depth 0.
     pub fn parse(data: &[u8]) -> XrayResult<Self> {
         let _z = gwe_profiler::zone!("assets/parse/level");
-        let (chunks, tail_err) = read_chunks_lenient(data);
+        let chunks = read_chunks_bounded(data, 4096)?;
         let mut out = LevelFile {
             chunks: chunks.clone(),
             ..Default::default()
         };
-        if let Some(e) = tail_err {
-            out.warnings.push(format!("chunk stream: {e}"));
-        }
+        let mut tables = std::collections::HashSet::new();
         for ch in &chunks {
+            if matches!(ch.id, level_chunk::FS_L_VISUALS | level_chunk::FS_L_SECTORS | level_chunk::FS_L_SHADERS) {
+                if !tables.insert(ch.id) {
+                    return Err(XrayError::invalid("level", format!("duplicate table {}", ch.id)));
+                }
+                if ch.compressed {
+                    return Err(XrayError::CompressedChunk { context: "level", id: ch.id });
+                }
+            }
             if ch.compressed {
                 out.warnings.push(format!("chunk 0x{:X} is compressed (skipped)", ch.id));
                 continue;
@@ -1040,17 +1113,14 @@ impl LevelFile {
                 level_chunk::FS_L_SHADERS => {
                     let mut cur = Cursor::new(payload);
                     let count = cur.u32()?;
+                    if count > 65_536 || count as usize > cur.remaining() {
+                        return Err(XrayError::invalid("level shaders", format!("invalid count {count}")));
+                    }
                     out.shader_count = count;
-                    let mut i = 0u32;
-                    while i < count && !cur.is_empty() {
-                        match cur.string_z() {
-                            Ok(s) => out.shaders.push(s),
-                            Err(_) => {
-                                out.warnings.push(format!("shaders: string {i} truncated"));
-                                break;
-                            }
-                        }
-                        i += 1;
+                    for index in 0..count {
+                        out.shaders.push(cur.string_z().map_err(|e| {
+                            XrayError::invalid("level shaders", format!("shader {index}: {e}"))
+                        })?);
                     }
                     let entries: Vec<LevelShader> = out
                         .shaders
@@ -1061,17 +1131,9 @@ impl LevelFile {
                     out.shader_entries = entries;
                 }
                 level_chunk::FS_L_VISUALS => {
-                    let (vis_chunks, vis_tail) = read_chunks_lenient(payload);
-                    if let Some(e) = vis_tail {
-                        out.warnings.push(format!("visuals stream: {e}"));
-                    }
-                    for vc in &vis_chunks {
-                        if vc.compressed {
-                            out.warnings.push(format!("visual chunk 0x{:X} compressed (skipped)", vc.id));
-                            continue;
-                        }
+                    for vc in ordered_chunks(payload, "level visuals")? {
                         let vp = &payload[vc.offset..vc.end()];
-                        match OgfFile::parse_depth(vp, 0, 1) {
+                        match OgfFile::parse_level_visual(vp) {
                             Ok(ogf) => {
                                 let mut swi_count = ogf.swi.as_ref().map(|s| s.sw.len()).unwrap_or(0);
                                 if swi_count == 0 {
@@ -1089,22 +1151,16 @@ impl LevelFile {
                                     ogf,
                                 });
                             }
-                            Err(e) => out.warnings.push(format!("visual {}: {e}", vc.id)),
+                            Err(e) => return Err(XrayError::invalid("level visuals", format!("visual {}: {e}", vc.id))),
                         }
                     }
                 }
                 level_chunk::FS_L_SECTORS => {
-                    let (sec_chunks, sec_tail) = read_chunks_lenient(payload);
-                    if let Some(e) = sec_tail {
-                        out.warnings.push(format!("sectors stream: {e}"));
-                    }
-                    for sc in &sec_chunks {
-                        if sc.compressed {
-                            continue;
-                        }
+                    for sc in ordered_chunks(payload, "level sectors")? {
                         let sp = &payload[sc.offset..sc.end()];
-                        let (sub, _) = read_chunks_lenient(sp);
+                        let sub = read_chunks_bounded(sp, 4096)?;
                         let mut sector = LevelSector::default();
+                        let mut root = None;
                         for s in &sub {
                             if s.compressed {
                                 continue;
@@ -1121,13 +1177,17 @@ impl LevelFile {
                                     }
                                 }
                                 sector_chunk::FS_P_ROOT => {
-                                    if d.len() >= 4 {
-                                        sector.root_id = u32::from_le_bytes(d[..4].try_into().unwrap());
+                                    if d.len() != 4 || root.is_some() {
+                                        return Err(XrayError::invalid("level sectors", format!("sector {}: invalid root", sc.id)));
                                     }
+                                    root = Some(u32::from_le_bytes(d.try_into().unwrap()));
                                 }
                                 _ => {}
                             }
                         }
+                        sector.root_id = root.ok_or_else(|| {
+                            XrayError::invalid("level sectors", format!("sector {}: missing root", sc.id))
+                        })?;
                         out.sectors.push(sector);
                     }
                 }
@@ -1142,6 +1202,7 @@ impl LevelFile {
                 _ => {}
             }
         }
+        out.validate_links()?;
         Ok(out)
     }
 
@@ -1352,7 +1413,13 @@ impl CformMesh {
             return Err(XrayError::truncated("cform vertices", vbytes, cur.remaining()));
         }
         let vraw = cur.read_bytes(vbytes)?;
-        let mut vertices = Vec::with_capacity(declared_verts as usize);
+        if cur.remaining() < fbytes {
+            return Err(XrayError::truncated("cform faces", fbytes, cur.remaining()));
+        }
+        let fraw = cur.read_bytes(fbytes)?;
+        let mut vertices = Vec::new();
+        vertices.try_reserve_exact(declared_verts as usize)
+            .map_err(|e| XrayError::invalid("cform vertices", e.to_string()))?;
         let mut bad_verts = 0usize;
         let mut bad_vert_samples: Vec<u32> = Vec::new();
         for (i, chunk) in vraw.chunks_exact(12).enumerate() {
@@ -1377,11 +1444,9 @@ impl CformMesh {
                 ),
             ));
         }
-        if cur.remaining() < fbytes {
-            return Err(XrayError::truncated("cform faces", fbytes, cur.remaining()));
-        }
-        let fraw = cur.read_bytes(fbytes)?;
-        let mut faces = Vec::with_capacity(declared_faces as usize);
+        let mut faces = Vec::new();
+        faces.try_reserve_exact(declared_faces as usize)
+            .map_err(|e| XrayError::invalid("cform faces", e.to_string()))?;
         let mut bad_faces = 0usize;
         let mut bad_face_samples: Vec<u32> = Vec::new();
         let nverts = vertices.len();

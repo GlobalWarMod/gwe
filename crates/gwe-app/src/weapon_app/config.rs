@@ -11,9 +11,8 @@
 //!   rejected);
 //! * reserve ammo -> `magazine * RESERVE_MULTIPLIER` (3x magazine;
 //!   `startup_ammo` in the GW configs is not read by `gwe-items`);
-//! * `hit_power` -> `damage` (most GW firearms do not define `hit_power` —
-//!   they carry the hit power on the ammo `k_hit` key, which `gwe-items`
-//!   does not parse — so those keep the manager default [`SHOT_DAMAGE`]);
+//! * Weapon-specific `hit_power` -> `damage`. The generic
+//!   `default_weapon_params` template keeps the manager's [`SHOT_DAMAGE`].
 //! * `rpm` -> `interval_ticks = round(hz * 60 / rpm)` at [`WEAPON_HZ`]
 //!   (default [`DEFAULT_RPM`] = 600 when absent);
 //! * `fire_modes` / `ammo_class` are parsed and kept in [`WeaponSetup`] for
@@ -265,7 +264,7 @@ pub fn resolve_setup(
         .weapon
         .as_ref()
         .ok_or_else(|| WeaponError::NoWeaponStats(def.section.clone()))?;
-    let config = config_from_stats(&def.section, stats, WEAPON_HZ)?;
+    let config = config_from_registry(registry, &def.section, WEAPON_HZ)?;
     let (viewmodel_model, model_source) = resolve_viewmodel_model(root, def.visual.as_deref());
     Ok(WeaponSetup {
         section: def.section.clone(),
@@ -305,5 +304,14 @@ pub fn config_from_registry(
         .weapon
         .as_ref()
         .ok_or_else(|| WeaponError::NoWeaponStats(def.section.clone()))?;
-    config_from_stats(&def.section, stats, hz)
+    let mut config = config_from_stats(&def.section, stats, hz)?;
+    // The global X-Ray template carries the generic hit_power placeholder.
+    // Keep the shot manager's damage default until a weapon (or a weapon
+    // family) supplies its own value. The resolved LTX remains available.
+    if registry.configs().and_then(|db| db.value_owner(&def.section, "hit_power")).as_deref()
+        == Some("default_weapon_params")
+    {
+        config.damage = SHOT_DAMAGE;
+    }
+    Ok(config)
 }

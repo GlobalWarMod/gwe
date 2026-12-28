@@ -884,6 +884,8 @@ Engine cvar registry (`gwe-core::cvars`): typed values with ranges and flags (`a
 
 Built-in cvars (`register_engine_cvars`, 33): render — `r_deferred`, `r_shadows`, `r_shadow_res`, `r_tonemap` (`none|reinhard|aces|xray`), `r_exposure`, `r_vsync`, `r_water`, `r_clouds`, `r_cloud_shadow`, `r_cloud_density`, `r_cloud_opacity`, `r_rain`, `r_sky`, `r_pbr`, `r_hdr`, `r_view_far`, `r_cull`, `r_portal_cull`, `r_statics`, `r_fixed_time`, `r_weather`, `r_weather_hour`, `r_shader_cache`, `r_shader_dir`, `r_sync_shaders`; game/sim — `g_sim_agents`, `g_fixed_time`; input — `in_sensitivity`; sound — `snd_enabled`, `snd_volume`; network — `net_port`, `net_max_clients`; console — `con_open`, `con_height`, `con_font_scale`.
 
+`r_portal_cull` is retained for compatibility. Both `0` and `1` are valid writes. `gwe.cvars.get("r_portal_cull")` always returns `"0"`. The engine logs one deprecation warning per run and omits the setting when writing the profile. Spatial culling of the world depends on `r_cull` at startup.
+
 Values coming from the command line (`--cvar name=value` and the mapping of the other flags) are locked for the session: the `appdata/gwe_settings.ltx` archive never overrides them (priority CLI > file > default); `gwe.cvars.reset` clears the lock.
 
 ### `gwe.cvars` limitations
@@ -1485,6 +1487,9 @@ Application run: `gwe.exe --root <game folder> --level factory --ui-lua ui_demo 
 
 ### `gwe.ui` limitations
 
+- During `--ui-lua` startup the module works on copies of the actor, inventory, input bindings and settings. Reads see earlier writes. File writes and saving bindings (including changes that save automatically) are unavailable until the screen is verified. Failed registration discards the changes and event handlers. This applies only to initial loading.
+- This VM runs with JIT disabled. Each call from the host has a budget of 20 million Lua instructions or 2 seconds, whichever comes first. A native call can run to completion. Once the budget expires, Lua cannot start another host mutation within that call.
+- Before the first frame, the application merges render settings from the module, saved game and `--exec`. If a changed setting was already used to load resources or start the game, the log reports that it requires a restart.
 - A screen comes only from a module script: `scripts/<module>/main.lua` calls `gwe.ui.screen(...)` on load; the application (`--ui-lua <module>`) requires the requested screen to exist, otherwise it reports an error listing the registered screens.
 - `gwe.ui` only builds the tree: textures and fonts are supplied by the host from the application assets (`gamedata/textures`, `gamedata/fonts`), file paths are never read from Lua. Screen layers (`handle.layer`) and moving screens between layers are not wired up yet.
 - Building is synchronous and runs on the VM thread at call time (module load, reload, an explicit `gwe.ui.screen`), never per frame; a build cannot be spread over frames — one transaction is open during a build, and a nested `gwe.ui.screen` from a callback or a build raises `a screen build is already in progress`.

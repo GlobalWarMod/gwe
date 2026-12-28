@@ -166,6 +166,11 @@ impl SharedActor {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Startup UI code must see its own writes without borrowing the live wallet.
+    pub(crate) fn detached(&self) -> Self {
+        Self::new(self.lock().clone(), self.inventory.detached())
+    }
+
     /// Current vitals + wallet snapshot.
     pub fn snapshot(&self) -> ActorSnapshot {
         let s = self.lock();

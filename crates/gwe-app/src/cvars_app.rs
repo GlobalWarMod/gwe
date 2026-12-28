@@ -282,7 +282,7 @@ fn updated_archive_text(registry: &CVars, previous: &str) -> Option<String> {
     saved.apply_archive(previous);
     let before = saved.archive_text();
     for name in registry.names() {
-        if !registry.is_cli_locked(name) {
+        if !registry.is_cli_locked(name) && saved.get(name) != registry.get(name) {
             if let Some(value) = registry.get(name) {
                 // Both registries have identical definitions.
                 saved.set(name, value).expect("validated cvar value");
@@ -474,7 +474,6 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
     cfg.no_statics = !b("r_statics");
     cfg.draw_colliders = b("r_draw_colliders");
     cfg.no_cull = !b("r_cull");
-    cfg.no_portal_cull = !b("r_portal_cull");
     cfg.cull_budget = i("r_cull_budget").max(0) as u32;
     cfg.cull_stats = b("r_cull_stats");
     cfg.view_far = view_far_from_cvars(registry);
@@ -540,6 +539,34 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
     if !rspec.is_empty() {
         cfg.rspec = Some(rspec);
     }
+}
+
+/// Merge late startup writes (UI module, save, --exec) before constructing
+/// the renderer. Assets, game session and scripts are already initialized.
+/// Their settings stay in the registry for the next run.
+pub fn sync_first_frame(cfg: &mut Config, startup: CVars, registry: &CVars) {
+    if registry.revision() == startup.revision() {
+        return;
+    }
+    let mut effective = registry.clone();
+    for name in startup.names() {
+        let already_used = name.starts_with("g_")
+            || name.starts_with("ui_")
+            || name.starts_with("net_")
+            || matches!(
+                name,
+                "r_pbr" | "r_statics" | "r_draw_colliders" | "r_preset" | "r_rspec"
+                    | "r_sync_shaders" | "r_shader_dir" | "r_shader_cache" | "r_profile"
+                    | "r_resolution"
+            );
+        if already_used && startup.get(name) != registry.get(name) {
+            log::warn!("cvars: {name} has already been used for startup and requires restart");
+            if let Some(value) = startup.get(name) {
+                effective.set(name, value).expect("validated startup value");
+            }
+        }
+    }
+    sync_cfg_from_cvars(cfg, &effective);
 }
 
 /// Writes the settings a loaded render preset derived (`apply_preset_to_config`)
@@ -979,6 +1006,30 @@ mod tests {
         assert_eq!(showfps_value("full").unwrap(), "3");
         assert_eq!(showfps_value("2").unwrap(), "2");
         assert!(showfps_value("loud").is_err());
+    }
+
+    #[test]
+    fn legacy_portal_profiles_and_cli_cannot_change_spatial_culling() {
+        for legacy in [0, 1] {
+            for spatial in [0, 1] {
+                let mut reg = CVars::new();
+                register_engine_cvars(&mut reg);
+                let profile = format!("[cvars]\nr_portal_cull = {legacy}\nr_cull = {spatial}\n");
+                assert!(reg.apply_archive(&profile).is_empty());
+                assert_eq!(reg.get_bool("r_portal_cull"), Some(false));
+                let cli = cli_cvars_from_args(&["--no-portal-cull".into()]).unwrap();
+                apply_cli(&mut reg, &cli, &["r_portal_cull=1".into()]).unwrap();
+                assert_eq!(reg.get("r_portal_cull"), Some("0"));
+                let mut cfg = Config::default();
+                sync_cfg_from_cvars(&mut cfg, &reg);
+                assert_eq!(cfg.no_cull, spatial == 0);
+
+                reg.set("r_exposure", "2").unwrap();
+                let saved = updated_archive_text(&reg, &profile).unwrap();
+                assert!(!saved.contains("r_portal_cull"));
+                assert_eq!(saved.contains("r_cull = 0"), spatial == 0);
+            }
+        }
     }
 
     #[test]

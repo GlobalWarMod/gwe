@@ -236,6 +236,32 @@ fn healthy_root_passes_and_report_has_manifest_and_stage_table() {
 }
 
 #[test]
+fn delivery_tracks_content_and_does_not_overwrite_an_existing_file() {
+    let root = temp_root("delivery");
+    let path = root.dir.join("gamedata/meshes/sample.ogf");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut bytes = healthy_ogf();
+    fs::write(&path, &bytes).unwrap();
+    let scan = |name: &str| {
+        let file = root.dir.join(name);
+        let out = run(&["--strict","--root",root.dir.to_str().unwrap(),"--json","--manifest",file.to_str().unwrap()]);
+        let data = fs::read_to_string(file).unwrap();
+        assert_eq!(json_string(&stdout(&out),"run_id"), json_string(&data,"run_id"));
+        assert!(data.contains("meshes/sample.ogf"));
+        assert!(!data.contains(root.dir.to_str().unwrap()));
+        data
+    };
+    let first = scan("first.json");
+    assert_eq!(first, scan("second.json"));
+    bytes[10] = 2;
+    fs::write(&path, &bytes).unwrap();
+    assert_ne!(json_string(&first,"run_id"),json_string(&scan("third.json"),"run_id"));
+    let out = run(&["--strict","--root",root.dir.to_str().unwrap(),"--manifest",path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
 fn success_is_not_decided_by_a_five_failure_threshold() {
     let root = temp_root("threshold");
     for i in 0..9 {

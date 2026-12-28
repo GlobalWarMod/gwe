@@ -11,15 +11,17 @@
 //!   cannot decode is `unsupported` at `values`, and `--samples` never changes
 //!   the diagnostics.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 
+use gwe_alife::{spawn::SpawnFile, AlifeError};
 use gwe_assets::{AssetError, AssetRoot, LtxDocument};
+use gwe_configs::{ConfigDb, ConfigEvent};
 use gwe_assets_xray::chunk::read_chunks_lenient;
 use gwe_assets_xray::dds::{DdsFile, DdsFormatClass};
 use gwe_assets_xray::level::{
-    is_lightmap_name, AllSpawnHeader, CformMesh, LevelAiHeader, LevelFile, LevelGeom, LevelGame,
+    is_lightmap_name, CformMesh, LevelAiHeader, LevelFile, LevelGeom, LevelGame,
     SpawnSummary,
 };
 use gwe_assets_xray::materials::{LevelTextures, MaterialResolver};
@@ -31,8 +33,6 @@ use super::model::{
     normalize_resource, DiagnosticKey, Kind, Severity, Stage, Status, Store,
 };
 
-/// Prefix cap of `spawns/all.spawn` (the file can be 100+ MB).
-const ALL_SPAWN_PREFIX: usize = 256 * 1024;
 /// DDS header prefix (`DDS_HEADER` + magic).
 const DDS_HEADER_PREFIX: usize = 148;
 /// `level.ai` header prefix.
@@ -115,14 +115,23 @@ fn is_read_error(e: &AssetError) -> bool {
 }
 
 /// Full strict scan of the asset root for the requested level.
-pub fn scan(root: &AssetRoot, level: &str) -> Store {
+pub fn scan(root: &AssetRoot, levels: &[String], delivery: bool) -> Store {
     let mut st = Store::new();
-    scan_configs(root, &mut st);
-    scan_level(root, level, &mut st);
+    st.inventory = delivery.then(super::inventory::Inventory::default);
+    let configs = scan_configs(root, &mut st);
+    scan_all_spawn(root, configs.as_ref(), &mut st);
+    drop(configs);
+    for level in levels {
+        scan_level(root, level, &mut st);
+    }
     scan_ogf(root, &mut st);
     scan_omf(root, &mut st);
-    scan_dds(root, level, &mut st);
+    scan_dds(root, levels, &mut st);
     scan_thm(root, &mut st);
+    if let Some(mut inv) = st.inventory.take() {
+        inv.finish(root, &mut st);
+        st.inventory = Some(inv);
+    }
     st.fill_unchecked();
     st
 }
@@ -131,11 +140,48 @@ pub fn scan(root: &AssetRoot, level: &str) -> Store {
 // configs/**/*.ltx
 // ---------------------------------------------------------------------------
 
-fn scan_configs(root: &AssetRoot, st: &mut Store) {
+fn scan_configs(root: &AssetRoot, st: &mut Store) -> Option<ConfigDb> {
     let files = collect(root, "configs", ".ltx", st);
+    let mut pending = BTreeMap::new();
     for vp in &files {
         st.register(vp, Kind::Ltx, file_size(root, vp));
         st.pass(vp, Stage::Discovered);
+        pending.insert(vp.to_ascii_lowercase(), vp.as_str());
+    }
+
+    // Only the runtime loader defines the generation. The callback sees
+    // every diagnostic, even after the bounded runtime samples are full.
+    let mut inspected = BTreeSet::new();
+    let configs = root.find("configs/system.ltx").ok().and_then(|path| {
+        let dir = path.parent()?;
+        Some(ConfigDb::inspect_configs_dir(dir, &mut |source, event| {
+            let key = format!("configs/{source}").to_ascii_lowercase();
+            let vp = pending.get(&key).copied();
+            let target = vp.unwrap_or("configs/system.ltx");
+            if let Some(vp) = vp {
+                inspected.insert(vp);
+            }
+            match event {
+                ConfigEvent::Parsed => {
+                    st.pass(target, Stage::Read);
+                    st.pass(target, Stage::Parsed);
+                    st.pass(target, Stage::References);
+                }
+                ConfigEvent::Error(message) if vp.is_none() => st.report_at(
+                    target, Stage::References, &key, "config.missing_include", Severity::Error, message,
+                ),
+                ConfigEvent::Error(message) => st.report_at(
+                    target, Stage::Read, "", "config.read_error", Severity::Error, message,
+                ),
+                ConfigEvent::Warning(message) => st.report_at(
+                    target, Stage::Parsed, "", "config.ltx_warning", Severity::Warning, message,
+                ),
+            }
+        }))
+    });
+
+    // Standalone LTX outside the generation still belongs to the inventory.
+    for vp in files.iter().filter(|vp| !inspected.contains(vp.as_str())) {
         match LtxDocument::load(root, vp) {
             Ok(doc) => {
                 st.pass(vp, Stage::Read);
@@ -190,6 +236,7 @@ fn scan_configs(root: &AssetRoot, st: &mut Store) {
             }
         }
     }
+    configs
 }
 
 // ---------------------------------------------------------------------------
@@ -434,6 +481,9 @@ fn scan_level(root: &AssetRoot, level: &str, st: &mut Store) {
         let resolver = MaterialResolver::new(root);
         let mut refs_failed = false;
         for m in resolver.resolve_base_textures(lf, level) {
+            if let (Some(inv), Some(path)) = (&mut st.inventory, &m.texture_path) {
+                inv.reference(path, level);
+            }
             if !m.exists {
                 refs_failed = true;
                 st.report_at(
@@ -461,7 +511,11 @@ fn scan_level(root: &AssetRoot, level: &str, st: &mut Store) {
             }
         }
         for name in &lmap_names {
-            if !resolver.resolve(name, level).exists {
+            let material = resolver.resolve(name, level);
+            if let (Some(inv), Some(path)) = (&mut st.inventory, &material.texture_path) {
+                inv.reference(path, level);
+            }
+            if !material.exists {
                 refs_failed = true;
                 st.report_at(
                     &level_vp,
@@ -502,47 +556,43 @@ fn scan_level(root: &AssetRoot, level: &str, st: &mut Store) {
             st.pass(&level_vp, Stage::References);
         }
     }
+}
 
-    // spawns/all.spawn (streamed prefix only, the file can be 100+ MB)
-    let all_vp = "spawns/all.spawn";
-    if root.exists(all_vp) {
-        let size = file_size(root, all_vp);
-        st.register(all_vp, Kind::Spawn, size);
-        st.pass(all_vp, Stage::Discovered);
-        match read_prefix(root, all_vp, ALL_SPAWN_PREFIX) {
-            None => st.report_at(
-                all_vp,
-                Stage::Read,
-                "",
-                "spawn.read_error",
-                Severity::Error,
-                "cannot read the spawns/all.spawn prefix",
-            ),
-            Some(prefix) => {
-                let whole = size <= ALL_SPAWN_PREFIX as u64 && prefix.len() as u64 == size;
-                let _hdr = AllSpawnHeader::parse_prefix(&prefix);
-                let (_chunks, tail) = read_chunks_lenient(&prefix);
-                if whole {
-                    st.pass(all_vp, Stage::Read);
-                    match tail {
-                        Some(e) => st.report_at(
-                            all_vp,
-                            Stage::Parsed,
-                            "",
-                            "spawn.parse_error",
-                            Severity::Error,
-                            e,
-                        ),
-                        None => st.pass(all_vp, Stage::Parsed),
-                    }
-                } else {
-                    // The file is bigger than the prefix cap: both stages are
-                    // limited by the cap by design, not by a refusal.
-                    st.stage(all_vp, Stage::Read, Status::SkippedLimit);
-                    st.stage(all_vp, Stage::Parsed, Status::SkippedLimit);
-                }
+// The global table is scanned once per run, independently of the map count.
+// The bounded reader validates the complete header and object graph and
+// seeks past unrelated patrol paths and the embedded navigation graph.
+fn scan_all_spawn(root: &AssetRoot, configs: Option<&ConfigDb>, st: &mut Store) {
+    let vp = "spawns/all.spawn";
+    let Ok(path) = root.find(vp) else { return };
+    st.register(vp, Kind::Spawn, file_size(root, vp));
+    st.pass(vp, Stage::Discovered);
+    let spawn = match SpawnFile::load_all_spawn_file(&path) {
+        Ok(spawn) => spawn,
+        Err(e @ AlifeError::Io { .. }) => {
+            st.report_at(vp, Stage::Read, "", "spawn.read_error", Severity::Error, e.to_string());
+            return;
+        }
+        Err(e) => {
+            st.report_at(vp, Stage::Parsed, "", "spawn.parse_error", Severity::Error, e.to_string());
+            return;
+        }
+    };
+    st.pass(vp, Stage::Read);
+    st.pass(vp, Stage::Parsed);
+    if let Some(db) = configs {
+        let mut sections = BTreeMap::new();
+        for object in &spawn.objects {
+            sections.entry(object.section.trim().to_ascii_lowercase()).or_insert(object.spawn_id);
+        }
+        for (section, first) in sections {
+            if db.class_of(&section).is_none() {
+                st.report_at(
+                    vp, Stage::References, &section, "spawn.unresolved_class", Severity::Warning,
+                    format!("object {first}: section [{section}] has no resolved class"),
+                );
             }
         }
+        st.pass(vp, Stage::References);
     }
 }
 
@@ -553,15 +603,34 @@ fn scan_level(root: &AssetRoot, level: &str, st: &mut Store) {
 fn scan_ogf(root: &AssetRoot, st: &mut Store) {
     let files = collect(root, "meshes", ".ogf", st);
     for vp in &files {
-        st.register(vp, Kind::Ogf, file_size(root, vp));
+        let size = file_size(root, vp);
+        st.register(vp, Kind::Ogf, size);
         st.pass(vp, Stage::Discovered);
-        match root.read(vp) {
+        const MODEL_LIMIT: u64 = 256 << 20;
+        if size > MODEL_LIMIT {
+            st.stage(vp, Stage::Parsed, Status::SkippedLimit);
+            st.report_at(vp, Stage::Read, "", "ogf.size_limit", Severity::Error,
+                format!("model size {size} exceeds {MODEL_LIMIT} bytes"));
+            continue;
+        }
+        let read = || -> Result<Vec<u8>, String> {
+            let file = File::open(root.find(vp).map_err(|e| e.to_string())?).map_err(|e|e.to_string())?;
+            let mut data = Vec::new();
+            file.take(size + 1).read_to_end(&mut data).map_err(|e|e.to_string())?;
+            if data.len() as u64 != size { return Err("model size changed while scanning".into()); }
+            Ok(data)
+        };
+        match read() {
             Err(e) => st.report_at(vp, Stage::Read, "", "ogf.read_error", Severity::Error, e.to_string()),
             Ok(d) => {
                 st.pass(vp, Stage::Read);
+                if let Some(inv) = &mut st.inventory {
+                    inv.hashes.insert(vp.clone(), super::model::fnv1a64(&d));
+                }
                 match OgfFile::parse(&d) {
                     Ok(ogf) => {
                         st.pass(vp, Stage::Parsed);
+                        super::inventory::model(st, vp, &ogf);
                         for w in &ogf.warnings {
                             st.report_at(
                                 vp,
@@ -663,9 +732,11 @@ fn scan_omf(root: &AssetRoot, st: &mut Store) {
 // textures/**/*.dds (+ levels/<level>/**, meshes/**)
 // ---------------------------------------------------------------------------
 
-fn scan_dds(root: &AssetRoot, level: &str, st: &mut Store) {
+fn scan_dds(root: &AssetRoot, levels: &[String], st: &mut Store) {
     let mut files = collect(root, "textures", ".dds", st);
-    files.extend(collect(root, &format!("levels/{level}"), ".dds", st));
+    for level in levels {
+        files.extend(collect(root, &format!("levels/{level}"), ".dds", st));
+    }
     files.extend(collect(root, "meshes", ".dds", st));
     files.sort();
     files.dedup();
@@ -688,6 +759,9 @@ fn scan_dds(root: &AssetRoot, level: &str, st: &mut Store) {
         match DdsFile::parse_header(&prefix) {
             Ok(dds) => {
                 st.pass(vp, Stage::Parsed);
+                if let Some(inv) = &mut st.inventory {
+                    inv.texture(vp, &dds, size);
+                }
                 if dds.format == DdsFormatClass::Unsupported {
                     st.stage(vp, Stage::Values, Status::Unsupported);
                 } else {

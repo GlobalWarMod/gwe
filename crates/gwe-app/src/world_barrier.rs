@@ -116,6 +116,19 @@ struct RegistryState {
     active: Option<WorldId>,
 }
 
+impl RegistryState {
+    // A close revokes the ID immediately. The last outstanding task or
+    // switch owns the entry until its Drop, including unwinding callbacks.
+    fn reclaim(&mut self, world: WorldId) {
+        if let Some(i) = self.worlds.iter().position(|entry| {
+            entry.world == world && entry.closed && entry.transition == Transition::Idle
+                && entry.tasks.still_running == 0
+        }) {
+            self.worlds.swap_remove(i);
+        }
+    }
+}
+
 /// Process-wide registry of live worlds and their bound sessions.
 static REGISTRY: OnceLock<Mutex<RegistryState>> = OnceLock::new();
 static NEXT_WORLD: AtomicU64 = AtomicU64::new(1);
@@ -141,7 +154,9 @@ pub fn mount_world() -> WorldId {
 
 /// A command-line load can advance the simulation before the window mounts.
 pub(crate) fn mount_world_at(epoch: Epoch) -> WorldId {
-    let id = WorldId(NEXT_WORLD.fetch_add(1, Ordering::Relaxed));
+    let id = WorldId(NEXT_WORLD
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("world IDs exhausted"));
     with_state(|state| {
         state.worlds.push(WorldEntry {
             transition: Transition::Idle,
@@ -158,7 +173,11 @@ pub(crate) fn mount_world_at(epoch: Epoch) -> WorldId {
 /// Marks `world` as the world the application currently shows (the mount of a
 /// map, after the barrier commit).
 pub fn set_active_world(world: WorldId) {
-    with_state(|state| state.active = Some(world));
+    with_state(|state| {
+        if state.worlds.iter().any(|entry| entry.world == world && !entry.closed) {
+            state.active = Some(world);
+        }
+    });
 }
 
 /// The world the application currently shows (`None` before the first mount).
@@ -214,6 +233,7 @@ pub fn close_world(world: WorldId) {
         if state.active == Some(world) {
             state.active = None;
         }
+        state.reclaim(world);
     });
 }
 
@@ -239,6 +259,7 @@ impl Drop for Reservation {
             if let Some(entry) = state.worlds.iter_mut().find(|e| e.world == self.0) {
                 entry.transition = Transition::Idle;
             }
+            state.reclaim(self.0);
         });
     }
 }
@@ -334,6 +355,7 @@ impl Drop for WorldTask {
             } else {
                 entry.tasks.cancelled += 1;
             }
+            state.reclaim(self.world);
         });
     }
 }
@@ -343,6 +365,7 @@ impl Drop for WorldTask {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SwitchError {
     Busy(WorldId),
+    EpochExhausted(WorldId),
     MissingDrain,
     TasksRunning(u32),
     SessionChanged(WorldId),
@@ -362,6 +385,7 @@ impl std::fmt::Display for SwitchError {
         match self {
             Self::MissingDrain => write!(f, "world tasks have not been drained"),
             Self::TasksRunning(n) => write!(f, "{n} world tasks still running"),
+            Self::EpochExhausted(world) => write!(f, "world {} has exhausted its epochs", world.0),
             Self::Busy(world) => write!(f, "world {} is already switching", world.0),
             Self::SessionChanged(world) => write!(f, "session changed for world {}", world.0),
             Self::Closed => write!(f, "world switch is already finished"),
@@ -415,22 +439,23 @@ impl WorldSwitch {
     /// accepted, the target epoch is `from_epoch + 1`. `Err` when the world is
     /// not mounted.
     pub fn begin(world: WorldId) -> Result<Self, SwitchError> {
-        let (epoch, binding) = with_state(|state| {
+        let (epoch, to_epoch, binding) = with_state(|state| {
             let entry = state.worlds.iter_mut()
                 .find(|e| e.world == world && !e.closed)
                 .ok_or(SwitchError::NoWorld(world))?;
             if entry.transition != Transition::Idle {
                 return Err(SwitchError::Busy(world));
             }
+            let next = entry.epoch.checked_add(1).ok_or(SwitchError::EpochExhausted(world))?;
             entry.transition = Transition::Preparing;
-            Ok((entry.epoch, entry.session))
+            Ok((entry.epoch, next, entry.session))
         })?;
         Ok(Self {
             reservation: Some(Reservation(world)),
             binding,
             world,
             from_epoch: epoch,
-            to_epoch: epoch + 1,
+            to_epoch,
             phase: SwitchPhase::Sealed,
             revision: None,
             drain: None,
@@ -651,6 +676,41 @@ impl<E: std::fmt::Display> std::fmt::Display for CommitError<E> {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn closed_world_reclaimed_after_last_task_and_reservation() {
+        let registered = |world| with_state(|s| s.worlds.iter().any(|e| e.world == world));
+        let exhausted = mount_world_at(Epoch::MAX);
+        assert!(matches!(WorldSwitch::begin(exhausted), Err(SwitchError::EpochExhausted(_))));
+        close_world(exhausted);
+        assert!(!registered(exhausted));
+        let other = mount_world();
+        let retiring = mount_world();
+        let task = WorldTask::accept(retiring, 1).unwrap();
+        let switch = WorldSwitch::begin(retiring).unwrap();
+        close_world(retiring);
+        assert!(task.cancellation_requested());
+        assert_eq!(bind_session(retiring, WorldRole::Host), 0);
+        set_active_world(retiring);
+        assert_ne!(active_world(), Some(retiring));
+        drop(task);
+        assert!(registered(retiring));
+        drop(switch);
+        assert!(!registered(retiring));
+        let last = mount_world();
+        let task = WorldTask::accept(last, 1).unwrap();
+        close_world(last);
+        drop(task);
+        assert!(!registered(last));
+        for _ in 0..100_000 {
+            let id = mount_world();
+            close_world(id);
+            close_world(id);
+            assert!(!registered(id));
+        }
+        assert_eq!(world_epoch(other), Some(1));
+        close_world(other);
+    }
 
     #[test]
     fn two_independent_worlds_bind_their_own_sessions() {

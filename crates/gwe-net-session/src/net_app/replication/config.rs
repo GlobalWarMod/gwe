@@ -230,7 +230,7 @@ impl ReplicationConfig {
 /// One replicated world object seen by the host.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReplicatedObject {
-    /// Host-local stable key (for [`objects_from_sim`] the agent index); new keys are registered
+    /// Host-local stable key (for [`objects_from_sim`] the agent identity); new keys are registered
     /// in ascending key order so dynamic [`gwe_core::ObjectId`] assignment is deterministic.
     pub key: u64,
     /// Entity kind passed to clients in the spawn record ([`KIND_NPC`], player, item, ...).
@@ -241,12 +241,34 @@ pub struct ReplicatedObject {
     pub sector: Option<u32>,
 }
 
+// First lives keep the legacy numeric key. Later lives use a separate
+// domain above all ITEM_KEY_BASE + u32 spawn IDs. Only ObjectId goes over
+// the wire, so replacing a life becomes a normal despawn + spawn delta.
+const NEW_LIFE: u64 = 1 << 63;
+const SLOT_BITS: u32 = 20;
+const _: () = assert!(gwe_sim::sim::MAX_SIM_AGENTS <= 1 << SLOT_BITS);
+
+pub(crate) fn npc_key((id, generation): (u32, u32)) -> u64 {
+    if generation == 1 {
+        u64::from(id)
+    } else {
+        NEW_LIFE | (u64::from(generation) << SLOT_BITS) | u64::from(id)
+    }
+}
+
+pub(crate) fn npc_slot(key: u64) -> Option<usize> {
+    let slot = (key & ((1 << SLOT_BITS) - 1)) as u32;
+    let generation = if key & NEW_LIFE == 0 { 1 } else { (key >> SLOT_BITS) as u32 };
+    (generation != 0 && (slot as usize) < gwe_sim::sim::MAX_SIM_AGENTS
+        && key == npc_key((slot, generation))).then_some(slot as usize)
+}
+
 /// Builds the replicated object list of the simulation world ([`WorldSim`]): one
-/// [`KIND_NPC`] object per agent (`key` = agent index), position/velocity from ECS components,
+/// [`KIND_NPC`] object per agent (`key` includes the spawn generation), position/velocity from ECS components,
 /// hp/alive/team from the combat state, yaw from the horizontal velocity, animation clip from
 /// the horizontal speed (`0` idle, `1` walk, `2` run) and a position-derived phase.
 ///
-/// Keys are ascending and unique, so host ids are deterministic for a given agent count.
+/// Keys are unique. The host sorts them for deterministic ID allocation.
 pub fn objects_from_sim(sim: &WorldSim) -> Vec<ReplicatedObject> {
     let count = sim.agent_count();
     let mut out = Vec::with_capacity(count);
@@ -290,7 +312,7 @@ pub fn objects_from_sim(sim: &WorldSim) -> Vec<ReplicatedObject> {
             flags |= FLAG_MOVING;
         }
         out.push(ReplicatedObject {
-            key: index as u64,
+            key: npc_key(sim.agent_identity(index).expect("present slot")),
             kind: KIND_NPC,
             state: ObjectState {
                 position: [x, y, z],

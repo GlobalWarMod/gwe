@@ -326,6 +326,16 @@ impl DdsFile {
         &data[off..]
     }
 
+    // DDSD_PITCH describes level zero. Lower levels use their tight row size.
+    fn stored_size(&self, level: u32, width: u32, height: u32) -> u64 {
+        if level == 0 && self.format.bytes_per_pixel().is_some()
+            && self.header.flags & flags::DDSD_PITCH != 0
+        {
+            return u64::from(self.header.pitch_or_linear_size) * u64::from(height);
+        }
+        self.format.level_size(width, height)
+    }
+
     /// Mip chain validated against the buffer length this file was parsed
     /// from (`DdsFile::file_len`).
     pub fn mip_chain(&self) -> DdsMipChain {
@@ -356,8 +366,8 @@ impl DdsFile {
         // Size of the declared chain regardless of what the file holds.
         {
             let (mut w, mut h) = (self.header.width, self.header.height);
-            for _ in 0..levels {
-                let size = usize::try_from(self.format.level_size(w, h)).unwrap_or(usize::MAX);
+            for level in 0..levels {
+                let size = usize::try_from(self.stored_size(level, w, h)).unwrap_or(usize::MAX);
                 chain.expected_bytes = chain.expected_bytes.saturating_add(size);
                 w = (w / 2).max(1);
                 h = (h / 2).max(1);
@@ -369,7 +379,7 @@ impl DdsFile {
         for level in 0..levels {
             // Checked level size / offset arithmetic (plan 86 / M2): a huge or
             // malformed header cuts the chain instead of overflowing.
-            let Ok(size) = usize::try_from(self.format.level_size(width, height)) else {
+            let Ok(size) = usize::try_from(self.stored_size(level, width, height)) else {
                 chain.truncated = true;
                 break;
             };
@@ -402,8 +412,8 @@ impl DdsFile {
     }
 
     /// Raw bytes of one mip level (`data` is the whole file buffer): the BC
-    /// block payload goes to the GPU as is, unpacked levels are tightly packed
-    /// pixels. `None` when the level is missing or does not fit in `data`.
+    /// block payload goes to the GPU as is. Level zero includes declared row
+    /// padding. `None` when the level is missing or does not fit in `data`.
     pub fn mip_data<'a>(&self, data: &'a [u8], level: u32) -> Option<&'a [u8]> {
         let chain = self.mip_chain_for_len(data.len());
         let m = chain.get(level)?;
@@ -451,36 +461,36 @@ pub fn dxgi_format_name(fmt: u32) -> &'static str {
         62 => "R8_UINT",
         63 => "R8_SNORM",
         64 => "R8_SINT",
-        71 => "BC1_TYPELESS",
-        72 => "BC1_UNORM",
-        73 => "BC1_UNORM_SRGB",
-        74 => "BC2_TYPELESS",
-        75 => "BC2_UNORM",
-        76 => "BC2_UNORM_SRGB",
-        77 => "BC3_TYPELESS",
-        78 => "BC3_UNORM",
-        79 => "BC3_UNORM_SRGB",
-        80 => "BC4_TYPELESS",
-        81 => "BC4_UNORM",
-        82 => "BC4_SNORM",
-        83 => "BC5_TYPELESS",
-        84 => "BC5_UNORM",
-        85 => "BC5_SNORM",
-        86 => "B5G6R5_UNORM",
-        87 => "B5G5R5A1_UNORM",
-        88 => "B8G8R8A8_UNORM",
-        89 => "B8G8R8X8_UNORM",
-        90 => "R10G10B10_XR_BIAS_A2_UNORM",
-        91 => "B8G8R8A8_TYPELESS",
-        92 => "B8G8R8A8_UNORM_SRGB",
-        93 => "B8G8R8X8_TYPELESS",
-        94 => "B8G8R8X8_UNORM_SRGB",
-        95 => "BC6H_TYPELESS",
-        96 => "BC6H_UF16",
-        97 => "BC6H_SF16",
-        98 => "BC7_TYPELESS",
-        99 => "BC7_UNORM",
-        100 => "BC7_UNORM_SRGB",
+        70 => "BC1_TYPELESS",
+        71 => "BC1_UNORM",
+        72 => "BC1_UNORM_SRGB",
+        73 => "BC2_TYPELESS",
+        74 => "BC2_UNORM",
+        75 => "BC2_UNORM_SRGB",
+        76 => "BC3_TYPELESS",
+        77 => "BC3_UNORM",
+        78 => "BC3_UNORM_SRGB",
+        79 => "BC4_TYPELESS",
+        80 => "BC4_UNORM",
+        81 => "BC4_SNORM",
+        82 => "BC5_TYPELESS",
+        83 => "BC5_UNORM",
+        84 => "BC5_SNORM",
+        85 => "B5G6R5_UNORM",
+        86 => "B5G5R5A1_UNORM",
+        87 => "B8G8R8A8_UNORM",
+        88 => "B8G8R8X8_UNORM",
+        89 => "R10G10B10_XR_BIAS_A2_UNORM",
+        90 => "B8G8R8A8_TYPELESS",
+        91 => "B8G8R8A8_UNORM_SRGB",
+        92 => "B8G8R8X8_TYPELESS",
+        93 => "B8G8R8X8_UNORM_SRGB",
+        94 => "BC6H_TYPELESS",
+        95 => "BC6H_UF16",
+        96 => "BC6H_SF16",
+        97 => "BC7_TYPELESS",
+        98 => "BC7_UNORM",
+        99 => "BC7_UNORM_SRGB",
         _ => "",
     }
 }
@@ -581,6 +591,11 @@ fn parse_header_inner(data: &[u8]) -> XrayResult<(DdsFile, usize)> {
         let misc_flag = cur.u32()?;
         let array_size = cur.u32()?;
         let misc_flags2 = cur.u32()?;
+        if array_size != 1 || resource_dimension != 3 {
+            return Err(XrayError::invalid("dds DX10", format!(
+                "unsupported dimension {resource_dimension} or array size {array_size}"
+            )));
+        }
         dx10 = Some(DdsDx10Header {
             dxgi_format,
             resource_dimension,
@@ -599,6 +614,12 @@ fn parse_header_inner(data: &[u8]) -> XrayResult<(DdsFile, usize)> {
     if !header.pixel_format.has_fourcc() {
         if let DdsFormatClass::Unpacked { bits } = format {
             validate_packed_masks(&header.pixel_format, bits)?;
+        }
+    }
+    if let Some(bpp) = format.bytes_per_pixel() {
+        let row = width * bpp;
+        if header_flags & flags::DDSD_PITCH != 0 && pitch_or_linear_size < row {
+            return Err(XrayError::invalid("dds pitch", format!("row requires {row} bytes, pitch {pitch_or_linear_size}")));
         }
     }
     let dxgi_format = dx10.as_ref().map(|d| d.dxgi_format);
@@ -683,18 +704,16 @@ fn classify(pf: &DdsPixelFormat, dx10: Option<&DdsDx10Header>) -> (DdsFormatClas
             name.to_owned()
         };
         let class = match d.dxgi_format {
-            71 | 72 | 73 => DdsFormatClass::Bc1,
-            74 | 75 | 76 => DdsFormatClass::Bc2,
-            77 | 78 | 79 => DdsFormatClass::Bc3,
-            80 | 81 | 82 => DdsFormatClass::Bc4,
-            83 | 84 | 85 => DdsFormatClass::Bc5,
-            28 | 29 | 30 | 31 | 32 => DdsFormatClass::Unpacked { bits: 32 },
-            88 | 89 | 90 | 91 | 92 | 93 | 94 => DdsFormatClass::Unpacked { bits: 32 },
-            49 | 50 | 51 | 52 | 34 | 35 | 36 | 37 | 38 | 54 | 56 | 57 | 58 | 59 => {
-                DdsFormatClass::Unpacked { bits: 16 }
-            }
-            61 | 62 | 63 | 64 => DdsFormatClass::Unpacked { bits: 8 },
-            86 | 87 => DdsFormatClass::Unpacked { bits: 16 },
+            // Typeless, signed, integer and floating point views require
+            // an explicit conversion. Do not reinterpret them as UNORM.
+            71 | 72 => DdsFormatClass::Bc1,
+            74 | 75 => DdsFormatClass::Bc2,
+            77 | 78 => DdsFormatClass::Bc3,
+            80 => DdsFormatClass::Bc4,
+            83 => DdsFormatClass::Bc5,
+            28 | 29 | 87 | 88 | 91 | 93 => DdsFormatClass::Unpacked { bits: 32 },
+            49 | 85 | 86 => DdsFormatClass::Unpacked { bits: 16 },
+            61 => DdsFormatClass::Unpacked { bits: 8 },
             _ => DdsFormatClass::Unsupported,
         };
         return (class, format!("DX10 {shown}"));
@@ -798,7 +817,12 @@ fn decode_unpacked(
     if bpp == 0 {
         return Err("zero bytes per pixel".to_owned());
     }
-    let Some(need) = w.checked_mul(h).and_then(|p| p.checked_mul(bpp)) else {
+    let pitch = if header.flags & flags::DDSD_PITCH != 0 {
+        header.pitch_or_linear_size as usize
+    } else {
+        w * bpp
+    };
+    let Some(need) = pitch.checked_mul(h) else {
         return Err(format!("pixel data size overflow for {w}x{h}x{bpp}"));
     };
     if payload.len() < need {
@@ -814,45 +838,45 @@ fn decode_unpacked(
     let (mut rm, mut gm, mut bm, mut am) = (pf.r_bit_mask, pf.g_bit_mask, pf.b_bit_mask, pf.a_bit_mask);
     if let Some(d) = dx10 {
         match d.dxgi_format {
-            28 | 29 | 30 | 31 | 32 => {
+            28 | 29 => {
                 rm = 0x0000_00ff;
                 gm = 0x0000_ff00;
                 bm = 0x00ff_0000;
                 am = 0xff00_0000;
             }
-            88 | 91 | 92 => {
+            87 | 91 => {
                 rm = 0x00ff_0000;
                 gm = 0x0000_ff00;
                 bm = 0x0000_00ff;
                 am = 0xff00_0000;
             }
-            89 | 93 | 94 => {
+            88 | 93 => {
                 rm = 0x00ff_0000;
                 gm = 0x0000_ff00;
                 bm = 0x0000_00ff;
                 am = 0;
             }
-            49 | 50 | 51 | 52 | 34 => {
+            49 => {
                 rm = 0x00ff;
                 gm = 0xff00;
                 bm = 0;
                 am = 0;
             }
-            61 | 62 | 63 | 64 => {
+            61 => {
                 rm = 0xff;
                 gm = 0;
                 bm = 0;
                 am = 0;
             }
-            // B5G6R5_UNORM (86): R bits 15..11, G 10..5, B 4..0.
-            86 => {
+            // B5G6R5_UNORM (85): R bits 15..11, G 10..5, B 4..0.
+            85 => {
                 rm = 0xF800;
                 gm = 0x07E0;
                 bm = 0x001F;
                 am = 0;
             }
-            // B5G5R5A1_UNORM (87): A bit 15, R bits 14..10, G 9..5, B 4..0.
-            87 => {
+            // B5G5R5A1_UNORM (86): A bit 15, R bits 14..10, G 9..5, B 4..0.
+            86 => {
                 rm = 0x7C00;
                 gm = 0x03E0;
                 bm = 0x001F;
@@ -865,7 +889,7 @@ fn decode_unpacked(
     let mut out = vec![0u8; w * h * 4];
     for y in 0..h {
         for x in 0..w {
-            let p = (y * w + x) * bpp;
+            let p = y * pitch + x * bpp;
             let px = match bpp {
                 1 => payload[p] as u32,
                 2 => u16::from_le_bytes([payload[p], payload[p + 1]]) as u32,
@@ -1214,8 +1238,12 @@ pub fn dds_cube_atlas(bytes: &[u8]) -> XrayResult<DdsCubeAtlas> {
     let bb = info.block_bytes as usize;
     let bw = (face / 4) as usize;
     let bh = (face / 4) as usize;
-    let face_bytes = bw * bh * bb;
-    let need = dds.data_offset + info.faces as usize * face_bytes;
+    let face_bytes = bw.checked_mul(bh).and_then(|n| n.checked_mul(bb))
+        .ok_or_else(|| XrayError::invalid("dds cubemap", "face byte count overflow"))?;
+    let need = face_bytes.checked_mul(info.faces as usize)
+        .and_then(|n| n.checked_add(dds.data_offset))
+        .filter(|&n| n <= 512 * 1024 * 1024)
+        .ok_or_else(|| XrayError::invalid("dds cubemap", "atlas exceeds 512 MiB"))?;
     if bytes.len() < need {
         return Err(XrayError::invalid(
             "dds cubemap",

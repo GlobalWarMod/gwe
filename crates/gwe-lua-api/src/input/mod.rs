@@ -32,6 +32,7 @@ pub(crate) mod natives;
 pub(crate) mod prelude;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gwe_input::{BindingMap, Context};
@@ -77,6 +78,12 @@ impl SharedInput {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn detached(&self) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(self.lock().clone())),
+        }
     }
 
     /// Copy of the current binding layout.
@@ -154,6 +161,7 @@ pub(crate) struct InputInner {
     pub(crate) shared: SharedInput,
     /// Saved layout path (`<root>/appdata/controls.ltx`).
     pub(crate) controls_path: PathBuf,
+    pub(crate) registering_ui: Arc<AtomicBool>,
 }
 
 /// Host-side `gwe.input` handle owned by [`crate::LuaApi`].
@@ -167,11 +175,13 @@ impl LuaInput {
         host: Arc<dyn ScriptHost>,
         shared: SharedInput,
         controls_path: PathBuf,
+        registering_ui: Arc<AtomicBool>,
     ) -> Self {
         Self {
             inner: Arc::new(InputInner {
                 shared,
                 controls_path,
+                registering_ui,
             }),
             host,
         }
