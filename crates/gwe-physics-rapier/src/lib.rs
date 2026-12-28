@@ -1470,14 +1470,13 @@ struct CrowdStep {
 }
 
 impl CrowdStep {
-    // Rapier 0.36.1 computes shift^-1 * next * current^-1 * shift
-    // in RigidBodyPosition::pose_errors. Character capsules never rotate
-    // and their centre of mass is at the origin. Drop the quaternion
-    // operations, but keep both translations around the centre of mass:
-    // simplifying this to (to - from) * inv_dt can change the last bits.
+    // Characters only translate. Expand Rapier 0.36's pose_errors for
+    // identity rotations, keeping both shifts about the centre of mass.
+    // Reassociating these operations changes the velocity seen by Full.
     #[inline]
-    fn capsule_velocity(from: Vector, to: Vector, inv_dt: f32) -> Vector {
-        ((to - from) - from + from) * inv_dt
+    fn translation_velocity(from: Vector, to: Vector, local_com: Vector, inv_dt: f32) -> Vector {
+        let com = from + local_com;
+        (((to - com) - from) + com) * inv_dt
     }
 
     // The Full controller samples velocity_at_point on nearby capsules.
@@ -1512,13 +1511,16 @@ impl CrowdStep {
                 let Some(Some(ch)) = slots.get(index) else { continue };
                 let body = &bodies[ch.body];
                 debug_assert_eq!(*body.rotation(), Rotation::IDENTITY);
-                debug_assert_eq!(body.local_center_of_mass(), Vector::ZERO);
-                let from = body.translation();
-                let moved = from != ch.position;
-                let velocity = if moved {
-                    Self::capsule_velocity(from, ch.position, inv_dt)
-                } else {
+                let moved = body.translation() != ch.position;
+                let velocity = if !moved {
                     Vector::ZERO
+                } else {
+                    Self::translation_velocity(
+                        body.translation(),
+                        ch.position,
+                        body.local_center_of_mass(),
+                        inv_dt,
+                    )
                 };
                 if velocity != Vector::ZERO {
                     *mask |= bit;
