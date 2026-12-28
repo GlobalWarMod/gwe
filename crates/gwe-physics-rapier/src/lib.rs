@@ -1429,7 +1429,7 @@ struct CrowdStep {
     targets: Vec<CharacterId>,
     // Dense workers emit only the bits needed by the ordered write pass.
     #[cfg(feature = "parallel")]
-    decisions: Vec<BatchDecision>,
+    decisions: Vec<u8>,
     // At most one batch may be deferred between two steps.
     pending: bool,
     // Any other motion request, invalid pose or topology edit forces
@@ -1440,23 +1440,28 @@ struct CrowdStep {
 }
 
 #[cfg(feature = "parallel")]
-#[derive(Default)]
-struct BatchDecision {
-    write: bool,
-    invalid: bool,
-    reused: bool,
-}
-
-#[cfg(feature = "parallel")]
 impl CrowdStep {
+    // One byte per request. Keep the writes in request order and combine
+    // the other two flags eight at a time, even on big-endian targets.
+    const WRITE: u8 = 1;
+    const INVALID: u8 = 2;
+    const REUSED: u8 = 4;
+
     fn defer_dense(&mut self, first: CharacterId) {
         let _bodies = gwe_profiler::zone!("phys/batch/apply_bodies");
         let mut reused = 0usize;
-        for (i, decision) in self.decisions.iter().enumerate() {
-            reused += usize::from(decision.reused);
-            self.blocked |= decision.invalid;
-            if decision.write {
-                self.targets.push(CharacterId(first.0 + i as u32));
+        let (words, tail) = self.decisions.as_chunks::<8>();
+        let mut last = [0; 8];
+        last[..tail.len()].copy_from_slice(tail);
+        for (i, &bytes) in words.iter().chain([&last]).enumerate() {
+            let flags = u64::from_le_bytes(bytes);
+            reused += (flags & u64::from_le_bytes([Self::REUSED; 8])).count_ones() as usize;
+            self.blocked |= flags & u64::from_le_bytes([Self::INVALID; 8]) != 0;
+            let mut writes = flags & u64::from_le_bytes([Self::WRITE; 8]);
+            while writes != 0 {
+                let offset = i as u32 * 8 + writes.trailing_zeros() / 8;
+                self.targets.push(CharacterId(first.0 + offset));
+                writes &= writes - 1;
             }
         }
         gwe_profiler::plot("phys/batch/body_writes", self.targets.len() as f64);
@@ -2960,13 +2965,13 @@ impl PhysicsWorld for RapierPhysicsWorld {
                                 let outcome = compute(slot, req, entry.as_ref());
                                 let decision = if let (Some(entry), Some(row)) = (entry, slot) {
                                     entry.apply(row);
-                                    BatchDecision {
-                                        write: row.target.is_some(),
-                                        invalid: row.target.is_some() && !row.position.is_finite(),
-                                        reused: row.reused,
-                                    }
+                                    let write = row.target.is_some();
+                                    let invalid = write && !row.position.is_finite();
+                                    (u8::from(write) * CrowdStep::WRITE)
+                                        | (u8::from(invalid) * CrowdStep::INVALID)
+                                        | (u8::from(row.reused) * CrowdStep::REUSED)
                                 } else {
-                                    BatchDecision::default()
+                                    0
                                 };
                                 (outcome, decision)
                             },
