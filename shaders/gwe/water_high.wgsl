@@ -350,18 +350,21 @@ fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
 #if water_ssr
     // Trace large forms with a low-slope normal. Full-frequency ripples
     // still contribute to the glint and the existing sky response.
-    if (view_dir.y > 0.0 && abs(in.normal.y) > 0.8 && thickness > 0.02 && roughness < 0.80) {
+    if (view_dir.y > 0.0 && abs(in.normal.y) > 0.8 && thickness > 0.02 && roughness < 0.96) {
         let up = vec3<f32>(0.0, 1.0, 0.0);
         let wave_n = select(-n, n, n.y >= 0.0);
         let macro_n = safe_normalize(mix(up, wave_n, 0.18));
         let reflected = reflect(-view_dir, macro_n);
         let hit = trace_water_ray(in.pos.xy, in.depth, reflected);
-        let confidence = hit.a * (1.0 - smoothstep(0.18, 0.80, roughness))
+        // The scene lobe already loses intensity with roughness. Reserve
+        // the additional fade for breaking waves so that clear weather
+        // with a strong wind still shows the bank.
+        let confidence = hit.a * (1.0 - smoothstep(0.70, 0.96, roughness))
             * smoothstep(0.0, 0.06, reflected.y);
         // Replace the reflected lobe on a hit. Misses retain the original
         // faint sky sheen. Do not add a second reflection over the sky.
         let f = 0.02 + 0.98 * pow(1.0 - clamp(dot(view_dir, macro_n), 0.0, 1.0), 5.0);
-        let scene_weight = f * (1.0 - 0.85 * roughness) * 0.75;
+        let scene_weight = f * (1.0 - 0.50 * roughness) * 0.85;
         color = mix(color, mix(body_col, hit.rgb, scene_weight) + sun_spec, confidence);
     }
 #endif
