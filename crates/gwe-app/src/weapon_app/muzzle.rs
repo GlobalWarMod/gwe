@@ -3,6 +3,7 @@
 //! bone), else a camera-local offset in front of / below the eye.
 
 use glam::Vec3;
+use gwe_physics::{PhysicsWorld, Vec3 as PVec3};
 
 use crate::viewmodel_app::ViewModelApp;
 
@@ -16,6 +17,41 @@ pub const FALLBACK_FORWARD: f32 = 0.45;
 pub const FALLBACK_RIGHT: f32 = 0.12;
 /// Camera-local fallback muzzle offset below the eye (metres).
 pub const FALLBACK_DOWN: f32 = 0.12;
+
+/// Keep confirmed shot effects on the eye side of cover. A low parapet
+/// can block the path to the offset muzzle even when the shot clears it.
+/// Conversely, a door edge may catch the shot but miss the muzzle ray.
+/// Limiting the latter by the confirmed range prevents a backward tracer.
+pub(super) fn clip_to_cover(
+    physics: &dyn PhysicsWorld,
+    origin: [f32; 3],
+    muzzle: [f32; 3],
+    contact: Option<[f32; 3]>,
+) -> [f32; 3] {
+    const CLEARANCE: f32 = 0.01;
+    let eye = Vec3::from_array(origin);
+    let offset = Vec3::from_array(muzzle) - eye;
+    let length = offset.length();
+    if !length.is_finite() || length <= 1e-5 {
+        return origin;
+    }
+    let direction = offset / length;
+    let mut limit = contact.map_or(f32::INFINITY, |p| eye.distance(Vec3::from_array(p)));
+    let hit = physics.cast_ray_world(
+        PVec3::from_array(origin),
+        PVec3::from_array(direction.to_array()),
+        (length + CLEARANCE).min(limit),
+    );
+    if hit.hit {
+        limit = limit.min(hit.distance);
+    }
+    let available = (limit - CLEARANCE).max(0.0);
+    if available < length {
+        (eye + direction * available).to_array()
+    } else {
+        muzzle
+    }
+}
 
 /// World-space muzzle position from the HUD viewmodel's current-pose bone
 /// (first matching name in [`MUZZLE_BONES`]); `None` when the model is not

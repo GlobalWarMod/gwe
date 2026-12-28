@@ -587,7 +587,7 @@ impl WeaponApp {
             self.step_tick(tick, aim, physics, exclude_character);
         }
         if plan.steps > 0 {
-            self.drain_events(muzzle, fx, audio.as_deref_mut());
+            self.drain_events(physics, muzzle, fx, audio.as_deref_mut());
         }
         plan.steps
     }
@@ -746,6 +746,7 @@ impl WeaponApp {
 
     fn drain_events(
         &mut self,
+        physics: &dyn PhysicsWorld,
         muzzle: Option<[f32; 3]>,
         fx: &mut dyn WeaponFxSink,
         mut audio: Option<&mut AudioApp>,
@@ -758,19 +759,19 @@ impl WeaponApp {
         self.manager.clear_events();
         self.events_drained += self.events.len() as u64;
         for i in 0..self.events.len() {
-            let ev = self.events[i];
-            self.handle_event(ev, muzzle, fx, audio.as_deref_mut());
+            self.handle_event(i, physics, muzzle, fx, audio.as_deref_mut());
         }
     }
 
     fn handle_event(
         &mut self,
-        ev: ShotEvent,
+        index: usize,
+        physics: &dyn PhysicsWorld,
         muzzle: Option<[f32; 3]>,
         fx: &mut dyn WeaponFxSink,
         mut audio: Option<&mut AudioApp>,
     ) {
-        match ev {
+        match self.events[index] {
             ShotEvent::ShotFired {
                 tick,
                 shooter,
@@ -780,8 +781,19 @@ impl WeaponApp {
                 ammo,
                 ..
             } => {
-                let muzzle_pos =
-                    muzzle.unwrap_or_else(|| camera_muzzle_fallback(origin, direction));
+                // Standalone hitscan emits the contact immediately after the
+                // shot. Never use another tick's impact if the queue was cut.
+                let contact = match self.events.get(index + 1) {
+                    Some(ShotEvent::BulletImpact { tick: t, shooter: s, point, .. })
+                        if (*t, *s) == (tick, shooter) => Some(*point),
+                    _ => None,
+                };
+                let muzzle_pos = muzzle::clip_to_cover(
+                    physics,
+                    origin,
+                    muzzle.unwrap_or_else(|| camera_muzzle_fallback(origin, direction)),
+                    contact,
+                );
                 let flash = MuzzleFlash::new(muzzle_pos, direction);
                 if fx.muzzle_flash(tick, flash) {
                     self.flashes_spawned += 1;
