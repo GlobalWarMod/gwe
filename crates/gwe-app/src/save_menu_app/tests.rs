@@ -39,6 +39,7 @@ fn view(slot: &str, valid: bool) -> SlotView {
         },
         preview: None,
         pending: false,
+        recovery_tick: None,
     }
 }
 
@@ -55,6 +56,7 @@ fn pending_view(slot: &str) -> SlotView {
         },
         preview: None,
         pending: true,
+        recovery_tick: None,
     }
 }
 

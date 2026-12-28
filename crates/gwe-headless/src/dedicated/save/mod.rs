@@ -306,7 +306,7 @@ pub fn load_save(
     expect: &SaveExpect<'_>,
     sim: &mut WorldSim,
 ) -> Result<LoadedSave, String> {
-    load_generation(root, raw, expect, sim, None)
+    load_generation(root, raw, expect, sim, Instant::now(), None)
 }
 
 fn load_generation(
@@ -314,9 +314,9 @@ fn load_generation(
     raw: &str,
     expect: &SaveExpect<'_>,
     sim: &mut WorldSim,
+    read_started: Instant,
     recovery: Option<(gwe_save::slot::PreviousGeneration, String)>,
 ) -> Result<LoadedSave, String> {
-    let read_started = Instant::now();
     let mut recovered_from = None;
     let slot_name = if validate_slot_name(raw).is_ok() {
         Some(raw.to_owned())
@@ -405,7 +405,7 @@ fn load_generation(
             let age_ms = unix_ms().saturating_sub(previous.metadata.saved_at_ms);
             let reason = format!("{error}, previous tick {}, snapshot age {} ms",
                 previous.metadata.tick, age_ms);
-            return load_generation(root, raw, expect, sim, Some((previous, reason.clone())))
+            return load_generation(root, raw, expect, sim, read_started, Some((previous, reason.clone())))
                 .map_err(|why| format!("save '{raw}': {reason}, recovery refused: {why}"));
         }
         Err(error) => return Err(format!("save '{raw}': {error}")),

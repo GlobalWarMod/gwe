@@ -95,7 +95,7 @@ pub enum SimNamedEvent {
         /// Damage applied.
         damage: f32,
     },
-    /// The headless actor stand-in (agent index 0) took damage.
+    /// Legacy event shape. An NPC hit no longer emits actor damage.
     ActorDamaged {
         /// Damaged entity (agent index).
         entity: u32,
@@ -505,13 +505,8 @@ pub struct LuaBridge {
     pub named_delivered: u64,
     /// Named events dropped because the per-tick event budget ran out.
     pub named_throttled: u64,
-    /// `scheme_switched` events dropped because the per-tick
-    /// `SCHEME_EVENT_BUDGET` in [`crate::sim`] was full (plan 80 S3).
-    ///
-    /// Before 80A the overflow vanished without a trace (`named_throttled`
-    /// stayed `0`); this counter only reports the loss and does not change
-    /// delivery. It is not part of the binary snapshot: the Lua bridge is
-    /// reopened fresh on load, like every other counter here.
+    /// Obsolete scheme targets and commands refused before switching when
+    /// the world queue is full. Committed switches do not use the effect quota.
     pub scheme_events_dropped: u64,
     /// Queued named events per kind (index = [`SimNamedEvent::kind_index`]):
     /// `[hit, actor_damaged, death, hear, squad_alert, trade_started]`.
@@ -901,11 +896,7 @@ impl LuaBridge {
             }
         }
         if !self.pending_named.is_empty() {
-            // Named gameplay events (`gwe.events.on(name, fn)`): one VM chunk
-            // per tick dispatches the whole batch through the
-            // `gwe.events._dispatch` prelude helper and returns the total
-            // number of handler calls (one VM roundtrip per tick, not per
-            // event — keeps the tick budget flat when combat is dense).
+            // Batch named events in FIFO order and sum the handler counts.
             let events = std::mem::take(&mut self.pending_named);
             // Bound bytecode size even if a large battle generates thousands
             // of mandatory facts. Handlers enqueue commands for one later drain.

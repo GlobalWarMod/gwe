@@ -4615,7 +4615,7 @@ impl WindowedState {
         self.input.clear();
         self.input.captured = false;
         self.router = ui_router::WindowInputRouter::new();
-        self.stop_owner()?;
+        self.revoke_owner_input()?;
         self.cancel_local_input();
         self.owner_tail = None;
         self.sim_shots = self.sim_shots.take().map(|_| Default::default());
@@ -6320,6 +6320,10 @@ fn run_windowed(
                     }
                     drop(controls);
                     let (dt_raw, dt) = if switched { (0.0, 0.0) } else { (dt_raw, dt) };
+                    let requested = frame_pace::sanitize_cap(
+                        cvars_app::lock(&cvars_for_handler).get_i32("r_fps_cap").unwrap_or(0),
+                    );
+                    let fps_cap = frame_pace::effective_cap(requested, cfg.vsync);
                     let controls_blocked = switched || controls_blocked;
                     let mut owner_input = sim_owner::Input::default();
                     owner_input.tape = cfg.net_auto_move;
@@ -6338,6 +6342,7 @@ fn run_windowed(
                             .then_some(cfg.charged_jump);
                         if let Some(pl) = st.player.as_mut().filter(|_| !scheduled) {
                             pl.automate(owner_input.auto);
+                            pl.player_clock_mut().set_output_cap(fps_cap);
                             let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
                             match player_frame::advance(pl, st.net.as_mut(), &input, dt_raw, paused, shared) {
                                 Ok(n) => moved = Some(n),
@@ -6423,7 +6428,7 @@ fn run_windowed(
                     // Consume each local player step immediately before its matching
                     // world step. Only the final committed view is pinned for rendering.
                     let mut sim_snap = None;
-                    let world_plan = st.sim.as_mut().map(|rt| rt.schedule_frame(dt_raw, paused));
+                    let world_plan = st.sim.as_mut().map(|rt| rt.schedule_paced(dt_raw, paused, fps_cap));
                     if let Some(plan) = world_plan {
                         st.frame_stats.timeline.schedule(&plan);
                         let WindowedState {
@@ -7266,10 +7271,6 @@ fn run_windowed(
                     // wait would halve the frame rate (60 Hz + cap 60 -> 30).
                     // Read live from the registry, so a console / `--cvar`
                     // change applies without a restart.
-                    let requested = frame_pace::sanitize_cap(
-                        cvars_app::lock(&cvars_for_handler).get_i32("r_fps_cap").unwrap_or(0),
-                    );
-                    let fps_cap = frame_pace::effective_cap(requested, cfg.vsync);
                     if st.last_cap != Some(requested) {
                         let reason = match (cfg.vsync, requested) {
                             (true, _) => "vsync",

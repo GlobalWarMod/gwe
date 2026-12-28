@@ -750,6 +750,19 @@ impl WindowedState {
         )?);
         Ok(())
     }
+    /// Discard unconsumed input from a retired UI context. Do not execute it
+    /// as part of the normal owner shutdown drain.
+    pub(super) fn revoke_owner_input(&mut self) -> Result<(), String> {
+        if let Some(owner) = self.owner.as_ref() {
+            let cancelled = owner.commands.lock().unwrap_or_else(|e| e.into_inner()).revoke()
+                + owner.movement.as_ref().map_or(0, movement::Driver::revoke);
+            if cancelled != 0 {
+                log::debug!("input ownership changed, cancelled {cancelled} pending commands");
+            }
+        }
+        self.stop_owner()
+    }
+
     pub(super) fn stop_owner(&mut self) -> Result<(), String> {
         let Some(mut owner) = self.owner.take() else {
             return Ok(());
@@ -758,6 +771,8 @@ impl WindowedState {
         let mut world = owner.close()?;
         if let Some(port) = movement {
             self.frame_stats.timeline.finish_player(port.pose().tick);
+        } else if world.player.is_some() {
+            self.frame_stats.timeline.finish_player(world.rt.ticks());
         }
         owner.effects.account(world.weapon.as_mut());
         let mut tail = std::mem::take(&mut *owner.output.lock().unwrap());

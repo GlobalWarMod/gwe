@@ -580,7 +580,7 @@ impl DedicatedServer {
         }
         let poll_s = poll_started.elapsed().as_secs_f64() * 1e6;
         self.place_pending_demo_item();
-        let _ = self.session.begin_world_tick(self.settings.tick_rate, None, &mut self.sim);
+        let _ = self.session.begin_world_tick(None, &mut self.sim);
         if let Some(shared) = self.lua_net.as_ref() {
             // Drain queued outgoing RPCs and publish session state to Lua (`poll` also
             // calls `sync_net_shared`; this is a cheap idempotent sync for the first tick).
@@ -594,8 +594,11 @@ impl DedicatedServer {
         self.sim.tick();
         self.session.commit_world_tick(&self.sim);
         self.tick_lan_beacon();
-        let tick_ms = tick_started.elapsed().as_secs_f64() * 1e3;
         self.ticks += 1;
+        // The owner pays for snapshot capture and queue submission. Include
+        // both in the tick latency, even though disk publication is detached.
+        self.maybe_checkpoint();
+        let tick_ms = tick_started.elapsed().as_secs_f64() * 1e3;
         self.tick_sum_ms += tick_ms;
         if tick_ms > self.tick_max_ms {
             self.tick_max_ms = tick_ms;
@@ -607,7 +610,6 @@ impl DedicatedServer {
         if self.poll_us.len() < SAMPLE_CAP {
             self.poll_us.push(poll_s);
         }
-        self.maybe_checkpoint();
     }
 
     /// Runs the server at the fixed 60 Hz wall-clock pace until `stop` is set, the server's

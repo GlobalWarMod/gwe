@@ -1234,6 +1234,7 @@ impl ClientPredictor {
         let max_pitch = player.controller.cfg.max_pitch;
         player.controller.player.yaw = wrap_angle(self.model_yaw + look_yaw);
         player.controller.player.pitch = clamp_pitch(self.model_pitch + look_pitch, max_pitch);
+        self.clock.set_output_cap(player.player_clock().output_cap());
         let steps = self.clock.advance(frame_dt, paused);
         for index in 0..steps {
             if self.pending.len() >= MAX_PENDING_COMMANDS {

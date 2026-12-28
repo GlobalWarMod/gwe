@@ -1093,8 +1093,6 @@ pub struct NetSession {
     started: Instant,
     /// Host: accumulator of real time towards 60 Hz player ticks.
     player_accum: f64,
-    /// Fractional player steps in units of 1/world_hz on fixed-tick hosts.
-    player_phase: u64,
     /// Last poll instant used for the player tick accumulator.
     last_player_poll: Instant,
     /// Host: player ticks since the last `PlayerStates` broadcast.
@@ -1231,7 +1229,6 @@ impl NetSession {
                     remote_players: players::RemotePlayers::new(),
                     started: now,
                     player_accum: 0.0,
-                    player_phase: 0,
                     last_player_poll: now,
                     player_ticks_since_broadcast: 0,
                     player_broadcasts: 0,
@@ -1299,7 +1296,6 @@ impl NetSession {
                     remote_players: players::RemotePlayers::new(),
                     started: now,
                     player_accum: 0.0,
-                    player_phase: 0,
                     last_player_poll: now,
                     player_ticks_since_broadcast: 0,
                     player_broadcasts: 0,
@@ -3173,11 +3169,18 @@ impl NetSession {
         picked
     }
 
+    // The absolute tick owns the phase, including after a checkpoint. Only
+    // multiply the phase within a second so even very old worlds cannot wrap.
+    fn player_steps_at(tick: u64, world_hz: u32) -> u64 {
+        let hz = u64::from(world_hz.max(1));
+        let rate = u64::from(PLAYER_TICK_HZ);
+        ((tick % hz) * rate % hz + rate) / hz
+    }
+
     /// After local movement and before the NPC world step. Keep the 60 Hz
     /// authoritative player rate for dedicated worlds running at other rates.
     pub fn begin_world_tick(
         &mut self,
-        hz: u32,
         local: Option<&crate::player::PlayerSystem>,
         sim: &mut gwe_sim::sim::WorldSim,
     ) -> Vec<u32> {
@@ -3191,10 +3194,7 @@ impl NetSession {
                 );
                 server.set_host_state(Some(state));
             }
-            self.player_phase += u64::from(PLAYER_TICK_HZ);
-            let scale = u64::from(hz.max(1));
-            while self.player_phase >= scale {
-                self.player_phase -= scale;
+            for _ in 0..Self::player_steps_at(sim.tick, sim.hz) {
                 server.step();
                 self.player_ticks += 1;
                 self.player_ticks_since_broadcast += 1;
@@ -5332,6 +5332,18 @@ mod tests {
         assert_eq!(names, vec!["net_intent_rejected".to_owned()]);
         client.shutdown();
         host.shutdown();
+    }
+
+    #[test]
+    fn player_schedule_uses_absolute_world_phase_at_any_restore_tick() {
+        for hz in [10u32, 30, 40, 59, 60, 90, 120, 144] {
+            for origin in [0u64, 1, 31, 99_999, u64::MAX - 144] {
+                let steps: u64 = (origin..origin + u64::from(hz))
+                    .map(|tick| NetSession::player_steps_at(tick, hz))
+                    .sum();
+                assert_eq!(steps, u64::from(PLAYER_TICK_HZ));
+            }
+        }
     }
 
     fn session_test_sim(agents: usize) -> Option<gwe_sim::sim::WorldSim> {

@@ -873,13 +873,16 @@ pub struct SlotView {
     /// A write (or delete) of this slot was accepted and has not finished yet:
     /// the name is reserved, the file on disk is not the accepted version.
     pub pending: bool,
+    /// Only populated when the primary is damaged. The load command checks
+    /// both files again and requests confirmation before installing anything.
+    pub recovery_tick: Option<u64>,
 }
 
 impl SlotView {
     /// `true` when the slot can be loaded right now (valid file, no pending
     /// write that would replace it).
     pub fn can_load(&self) -> bool {
-        self.info.is_valid() && !self.pending
+        !self.pending && (self.info.is_valid() || self.recovery_tick.is_some())
     }
 }
 
@@ -951,7 +954,9 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
         let cached = cache
             .entries
             .get(&cache_key)
-            .filter(|entry| entry.key == key && entry.view.info.path == path)
+            // The invalid row depends on a second physical file. Its tick
+            // must disappear if the backup was repaired, replaced or moved.
+            .filter(|entry| entry.view.info.is_valid() && entry.key == key && entry.view.info.path == path)
             .map(|entry| entry.view.clone());
         if let Some(mut view) = cached {
             view.pending = pending;
@@ -965,10 +970,18 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
         match manager.read_slot_source(&resolved.name, resolved.source) {
             Ok((info, file)) => {
                 cache.reads += 1;
+                let recovery_tick = if !pending && file.is_none() && resolved.source == SlotSource::Own
+                    && info.size <= gwe_save::MAX_FILE_BYTES as u64
+                {
+                    manager.previous_generation(&resolved.name).ok().map(|copy| copy.metadata.tick)
+                } else {
+                    None
+                };
                 let view = SlotView {
                     info,
                     preview: file.as_ref().and_then(preview_from_file),
                     pending,
+                    recovery_tick,
                 };
                 cache.entries.insert(
                     cache_key.clone(),
@@ -989,7 +1002,7 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
                         slot: resolved.name, path, size: key.len, metadata: None,
                         error: Some(error.to_string()), source: resolved.source,
                     },
-                    preview: None, pending,
+                    preview: None, pending, recovery_tick: None,
                 });
             }
         }
@@ -1018,6 +1031,7 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
             },
             preview: None,
             pending: true,
+            recovery_tick: None,
         });
         listed.push((key, SlotSource::Own));
     }
@@ -1034,6 +1048,7 @@ pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
             },
             preview: None,
             pending: false,
+            recovery_tick: None,
         });
     }
     cache.entries.retain(|key, _| listed.contains(key));
@@ -1089,7 +1104,10 @@ pub fn slot_row_label(view: &SlotView) -> String {
             format_saved_at(meta.saved_at_ms)
         ),
         None if view.pending => format!("{} | saving...", view.info.slot),
-        None => format!("{} | invalid save", view.info.slot),
+        None => match view.recovery_tick {
+            Some(tick) => format!("{} | damaged, backup tick {tick}", view.info.slot),
+            None => format!("{} | invalid save", view.info.slot),
+        },
     };
     if view.pending && view.info.metadata.is_some() {
         label.push_str(" | saving...");
@@ -1167,9 +1185,15 @@ pub fn slot_detail_text(view: &SlotView) -> String {
             info.path.display()
         );
     }
+    if let Some(tick) = view.recovery_tick {
+        return format!(
+            "Slot '{}' — {}. Backup tick {tick}. Select Load to request recovery.",
+            info.slot, info.error.as_deref().unwrap_or("damaged primary")
+        );
+    }
     if !info.is_valid() {
         return format!(
-            "Slot '{}' is invalid: {}\nFile: {}\n{} B — the slot cannot be loaded; Delete removes the file.",
+            "Slot '{}' is invalid: {}\nFile: {}\n{} B — the slot cannot be loaded.",
             info.slot,
             info.error.as_deref().unwrap_or("unknown parse error"),
             info.path.display(),
@@ -1350,6 +1374,7 @@ mod tests {
             info: info.clone(),
             preview: None,
             pending: false,
+            recovery_tick: None,
         };
         assert_eq!(
             slot_row_label(&old),
@@ -1383,6 +1408,7 @@ mod tests {
             info,
             preview: Some(preview.clone()),
             pending: false,
+            recovery_tick: None,
         };
         let detail = slot_detail_text(&new);
         assert!(detail.contains("preview: HP 90/100 | AMMO 8/30 | money 500"), "{detail}");
@@ -1404,6 +1430,7 @@ mod tests {
             },
             preview: None,
             pending: false,
+            recovery_tick: None,
         };
         assert_eq!(slot_row_label(&broken), "broken | invalid save");
         assert!(slot_detail_text(&broken).contains("bad magic"));

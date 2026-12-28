@@ -30,7 +30,7 @@ fn replay(root: &str, fps: u32, perturb: bool) -> Vec<Commit> {
     while rt.ticks() < 240 {
         frames += 1;
         assert!(frames < 700);
-        let plan = rt.schedule_frame(1.0 / fps as f32, false);
+        let plan = rt.schedule_paced(1.0 / fps as f32, false, fps);
         let inputs = WorldInput {
             player: Some(&mut pl),
             host: None,
@@ -74,11 +74,30 @@ fn divergence(a: &[Commit], b: &[Commit]) -> Option<u64> {
 }
 
 #[test]
+fn paced_world_balances_ten_seconds_including_jitter_and_overload() {
+    for cap in [10, 15, 20, 30, 60, 144] {
+        let mut clock = FixedClock::new(60, 4);
+        for frame in 0..10 * cap {
+            let jitter = if frame % 2 == 0 { -0.001 } else { 0.001 };
+            clock.schedule_paced(1.0 / cap as f32 + jitter, PausePolicy::Run, cap);
+        }
+        assert!(clock.tick().abs_diff(600) <= 1, "cap={cap}");
+        assert_eq!(clock.dropped_steps(), 0);
+        let previous = clock.remainder();
+        let stalled = clock.schedule_paced(1.0, PausePolicy::Run, cap);
+        assert!(stalled.steps <= 7 && stalled.clipped_time > 0.0 && stalled.dropped_steps > 0);
+        let accounted =
+            stalled.steps as f64 * stalled.step + stalled.remainder + stalled.lost_time();
+        assert!((1.0 + previous - accounted).abs() < 1e-6);
+    }
+}
+
+#[test]
 #[ignore = "requires labx8 level assets"]
-fn tick_tape_matches_live_rapier_at_30_60_144_and_catch_up() {
+fn tick_tape_matches_live_rapier_at_10_15_20_30_60_144() {
     let root = std::env::var("GWE_TEST_ROOT").expect("real asset root");
     let baseline = replay(&root, 60, false);
-    for fps in [30, 144, 15, 60] {
+    for fps in [30, 144, 15, 60, 10, 20] {
         let start = Instant::now();
         let other = replay(&root, fps, false);
         let first = divergence(&baseline, &other);

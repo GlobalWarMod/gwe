@@ -301,6 +301,10 @@ impl SimRuntime {
     /// the clock already consumed the time (a cancelled step is reported as
     /// simulated, never silently replayed).
     pub fn schedule_frame(&mut self, raw_dt: f32, paused: bool) -> FrameSchedule {
+        self.schedule_paced(raw_dt, paused, 0)
+    }
+
+    pub(crate) fn schedule_paced(&mut self, raw_dt: f32, paused: bool, cap: u32) -> FrameSchedule {
         let _z = gwe_profiler::zone!("sim/schedule");
         // `ticks` is the single tick counter: a tick executed outside the
         // schedule (`tick_once` by a deterministic one-tick driver, a save
@@ -310,7 +314,7 @@ impl SimRuntime {
             let remainder = self.clock.remainder();
             self.clock.restore(self.ticks, remainder);
         }
-        self.clock.schedule(raw_dt, PausePolicy::from_paused(paused))
+        self.clock.schedule_paced(raw_dt, PausePolicy::from_paused(paused), cap)
     }
 
     /// Runs exactly the fixed ticks of `plan` (`plan.ticks()`) and returns how
@@ -361,7 +365,7 @@ impl SimRuntime {
         }
         for tick in plan.ticks() {
             if let Some(input) = &mut input {
-                input.before(&mut self.sim, tick, self.hz)?;
+                input.before(&mut self.sim, tick)?;
             }
             self.tick_collect(sounds.as_deref_mut(), &mut fx);
             if let Some(input) = &mut input {

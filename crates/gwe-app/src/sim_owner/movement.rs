@@ -157,6 +157,10 @@ impl Driver {
         Ok((pose.tick, pose.published, jump))
     }
 
+    pub(super) fn revoke(&self) -> usize {
+        self.port.0.lock().unwrap_or_else(|e| e.into_inner()).inputs.revoke()
+    }
+
     pub fn stop(&self) {
         self.port
             .0

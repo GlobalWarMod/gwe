@@ -632,6 +632,13 @@ pub struct FixedClock {
     clipped_time: f64,
 }
 
+/// Preserve the ordinary cap for uncapped or independently threaded owners.
+pub fn paced_step_limit(hz: u32, normal: u32, output_hz: u32) -> u32 {
+    if output_hz == 0 { return normal; }
+    let ceiling = (MAX_FRAME_DT * f64::from(hz)).ceil() as u32;
+    normal.max(hz.div_ceil(output_hz).saturating_add(1).min(ceiling))
+}
+
 impl FixedClock {
     /// Creates a clock at rate `hz` with a catch-up cap of `max_steps` steps per
     /// frame. `hz == 0` is treated as 1 Hz by the rule.
@@ -722,8 +729,16 @@ impl FixedClock {
     /// The returned schedule is the only source of the frame's step count and
     /// tick numbers: the caller runs exactly `schedule.ticks()` in every phase.
     pub fn schedule(&mut self, raw_dt: f32, policy: PausePolicy) -> FrameSchedule {
+        self.schedule_paced(raw_dt, policy, 0)
+    }
+
+    /// Synchronous fallback when a deliberate output limit exceeds the normal
+    /// catch-up window. Allow the requested interval plus one jitter step,
+    /// bounded by the existing wall-time clamp. Never adapt to a slow GPU.
+    pub fn schedule_paced(&mut self, raw_dt: f32, policy: PausePolicy, output_hz: u32) -> FrameSchedule {
         let held = policy.is_held();
-        let plan = plan_fixed_steps(self.remainder, raw_dt, held, self.hz, self.max_steps);
+        let limit = paced_step_limit(self.hz, self.max_steps, output_hz);
+        let plan = plan_fixed_steps(self.remainder, raw_dt, held, self.hz, limit);
         self.frames += 1;
         if held {
             self.held_frames += 1;

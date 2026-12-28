@@ -75,12 +75,13 @@ impl WindowedState {
         self.input.captured = desired && win.is_cursor_captured();
         if changed || old != self.input.captured {
             if !self.input.captured {
-                self.stop_owner()?;
+                self.revoke_owner_input()?;
             }
             self.cancel_local_input();
             self.router = ui_router::WindowInputRouter::new();
         }
-        self.input.paused = blocked || ((self.playing() || self.free_cam.is_some()) && !self.input.captured);
+        self.input.paused =
+            blocked || ((self.playing() || self.free_cam.is_some()) && !self.input.captured);
         Ok(())
     }
 

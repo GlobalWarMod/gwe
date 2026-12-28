@@ -616,6 +616,11 @@ fn generation_recovery_requires_confirmation_of_both_exact_files() {
     set_weather(&cvars, "live", "3");
     for damage in [b"damage-1", b"damage-2"] {
         std::fs::write(&path, damage).unwrap();
+        let views = list_save_views(&store).unwrap();
+        assert_eq!(views.len(), 1);
+        assert!(views[0].can_load());
+        assert_eq!(views[0].recovery_tick, Some(previous.metadata.tick));
+        assert!(super::super::meta::slot_row_label(&views[0]).contains("backup tick"));
         let error = load_slot(&mut store, QUICK_SLOT, &mut t).unwrap_err();
         assert!(error.contains("previous generation tick"), "{error}");
         assert_eq!(weather(&cvars), ("live".to_owned(), 3));

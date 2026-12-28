@@ -4708,7 +4708,7 @@ return mod
         std::fs::write(module.join("main.lua"), r#"
             local mod = {}
             function mod.on_load()
-                observed = db.actor.health
+                mod.observed = db.actor.health
                 db.actor.radiation = 0
                 gwe.actor.set_hp(100)
                 gwe.actor.set_money(0)
@@ -4739,7 +4739,9 @@ return mod
             for ticks in [0, 1, 599] {
                 for _ in 0..ticks { sim.tick(); }
                 sim.lua().unwrap().eval(r#"
-                    assert(observed == 0.5 and db.actor.health == 0.5 and db.actor.power == 0.75)
+                    assert(progress.observed == 0.5, "on_load saw " .. tostring(progress.observed))
+                    assert(db.actor.health == 0.5, "restored HP " .. tostring(db.actor.health))
+                    assert(db.actor.power == 0.75, "restored power " .. tostring(db.actor.power))
                     assert(db.actor.radiation == 0.3 and db.actor:has_info("paid"))
                     assert(gwe.inventory.money() == 50 and gwe.inventory.count("bread") == 1)
                 "#).unwrap();

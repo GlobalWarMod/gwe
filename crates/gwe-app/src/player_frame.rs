@@ -40,7 +40,7 @@ impl WorldInput<'_> {
         }
     }
 
-    pub fn before(&mut self, world: &mut gwe_headless::sim::WorldSim, tick: u64, hz: u32) -> Result<(), String> {
+    pub fn before(&mut self, world: &mut gwe_headless::sim::WorldSim, tick: u64) -> Result<(), String> {
         if let Some(pl) = self.player.as_mut() {
             let _zone = gwe_profiler::zone!("player/fixed_step");
             let input = self.auto.map_or(self.input, |charged| crate::net_auto_input(tick, charged));
@@ -49,7 +49,7 @@ impl WorldInput<'_> {
             self.input.jump_release = false;
         }
         if let Some(host) = self.host.as_mut() {
-            let picked = host.begin_world_tick(hz, self.player.as_deref(), world);
+            let picked = host.begin_world_tick(self.player.as_deref(), world);
             crate::cull::CullContext::picked(self.cull.as_deref_mut(), &picked);
         }
         Ok(())

@@ -8,7 +8,8 @@
 //!
 //! * every transition (jump press, jump release, fire, reload) is queued as an
 //!   ordered command with its own action number and arrival time;
-//! * `take` drains **all** commands that arrived before the tick into one
+//! * `take` combines compatible edges into one tick. Further weapon commands
+//!   and repeated jump fronts wait in FIFO order. For the selected
 //!   ordered input: the latest presentation state wins, the one-shot fronts
 //!   are OR-ed, so a press and its release inside one tick are both delivered
 //!   in physical order and resolve into at most one take-off;
@@ -172,18 +173,35 @@ impl Commands {
         Ok(())
     }
 
-    /// Takes the input of one fixed tick: every transition queued since the
-    /// previous tick is drained and merged in order into one input, so a tick
-    /// sees all its commands and resolves a single take-off. With nothing
-    /// queued the held baseline is returned.
+    /// Called only on input ownership loss. Ordinary autosaves and window
+    /// close drain their accepted commands instead.
+    pub(super) fn revoke(&mut self) -> usize {
+        let cancelled = self.edges.len();
+        self.edges.clear();
+        self.held = Input::default();
+        self.stop = true;
+        cancelled
+    }
+
+    /// Never collapse two shots, or reorder a reload and a fire. The two
+    /// opposite jump fronts of a tap may still share one step.
     pub(crate) fn take(&mut self) -> Input {
         let Some(first) = self.edges.pop_front() else {
             return self.held;
         };
         gwe_profiler::plot("mt6/input_age_ms", first.at.elapsed().as_secs_f64() * 1000.);
         let mut merged = first.input;
-        while let Some(next) = self.edges.pop_front() {
-            merged.merge(next.input);
+        while let Some(next) = self.edges.front() {
+            let input = &next.input;
+            if ((merged.weapon.fire || merged.weapon.reload)
+                && (input.weapon.fire || input.weapon.reload))
+                || (merged.movement.jump && input.movement.jump)
+                || (merged.movement.jump_release && input.movement.jump_release)
+                || (merged.movement.jump_release && input.movement.jump)
+            {
+                break;
+            }
+            merged.merge(self.edges.pop_front().unwrap().input);
         }
         merged
     }
@@ -353,6 +371,23 @@ mod tests {
         assert!(release.movement.jump_release && !release.movement.jump_held);
         let idle = q.take();
         assert!(!idle.movement.jump_release && !idle.movement.jump_held);
+    }
+
+    #[test]
+    fn weapon_commands_remain_ordered_and_can_be_revoked_on_focus_loss() {
+        let mut q = Commands::default();
+        for fire in [true, true, false, true] {
+            let mut input = Input::default();
+            input.weapon.fire = fire;
+            input.weapon.reload = !fire;
+            q.offer(input).unwrap();
+        }
+        assert!(q.take().weapon.fire);
+        assert!(q.take().weapon.fire);
+        assert!(q.take().weapon.reload);
+        assert_eq!(q.revoke(), 1);
+        assert!(!q.take().has_edge());
+        assert!(q.offer(Input::default()).is_err());
     }
 
     #[test]

@@ -59,12 +59,22 @@ pub struct FixedClock {
     dropped_steps: u64,
     /// Cumulative time dropped by the cap and the frame limit (not cleared by reset).
     dropped_time: f64,
+    output_hz: u32,
 }
 
 impl FixedClock {
     /// Creates a clock with no accumulated time.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Only a frame-bound player needs the software output deadline.
+    pub fn set_output_cap(&mut self, hz: u32) {
+        self.output_hz = hz;
+    }
+
+    pub(crate) fn output_cap(&self) -> u32 {
+        self.output_hz
     }
 
     /// Mirror the owner's single scheduling decision without consuming dt twice.
@@ -76,7 +86,7 @@ impl FixedClock {
     }
 
     /// Adds `frame_dt` real seconds and returns how many fixed steps to run
-    /// (`0..=MAX_STEPS_PER_FRAME`).
+    /// (bounded by the step limit for the configured output rate).
     ///
     /// A paused frame runs nothing and leaves the residual time and the
     /// interpolation factor frozen (pause never accumulates debt). A non-finite
@@ -86,7 +96,8 @@ impl FixedClock {
     /// kept below one step and the loss is counted — and `alpha` always stays in
     /// `[0, 1)`.
     pub fn advance(&mut self, frame_dt: f32, paused: bool) -> u32 {
-        let plan = plan_fixed_steps(self.acc, frame_dt, paused, FIXED_HZ, MAX_STEPS_PER_FRAME);
+        let limit = gwe_core::fixed_clock::paced_step_limit(FIXED_HZ, MAX_STEPS_PER_FRAME, self.output_hz);
+        let plan = plan_fixed_steps(self.acc, frame_dt, paused, FIXED_HZ, limit);
         self.acc = plan.remainder;
         self.alpha = plan.alpha;
         self.dropped_steps += u64::from(plan.dropped_steps);
