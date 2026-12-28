@@ -478,6 +478,14 @@ fn compare_crowd_with_full_steps(dense: bool) {
         // Scheduled player moves happen before the NPC batch. Cover a
         // repeated player move, a move also in the batch, a correction,
         // and a later transition to dynamic physics.
+        // The extra player moves once and then disappears from both
+        // lists. Its velocity must be cleared even without a new target.
+        if tick == 0 || tick == 1 {
+            let id = if tick == 0 { outside } else { first };
+            for world in [&mut reference, &mut actual] {
+                world.move_character(id, Vec3::X, DT).unwrap();
+            }
+        }
         if matches!(tick, 2..=4 | 6 | 8..=10) {
             for id in [outside, outside, first] {
                 let velocity = Vec3::X * 3.;
@@ -579,14 +587,15 @@ fn compare_crowd_with_full_steps(dense: bool) {
             let unique: std::collections::HashSet<_> = modified.iter().collect();
             assert_eq!(modified.len(), unique.len());
             let handle = actual.character(outside).unwrap().collider;
-            assert_eq!(unique.contains(&handle), matches!(tick, 2..=4 | 6 | 8));
-            if matches!(tick, 2..=4 | 6 | 8) {
-                for ch in actual.characters.iter().flatten() {
-                    let body = &actual.bodies[ch.body];
-                    let expected = &reference.bodies[ch.body];
-                    assert_eq!(body.body_type(), expected.body_type());
-                    assert_eq!(body.linvel(), expected.linvel(), "velocity at tick {tick}");
-                }
+            assert_eq!(unique.contains(&handle), matches!(tick, 0 | 2..=4 | 6 | 8));
+            for (i, ch) in actual.characters.iter().enumerate() {
+                let Some(ch) = ch else { continue };
+                let body = &actual.bodies[ch.body];
+                let expected = &reference.bodies[ch.body];
+                assert_eq!(body.body_type(), expected.body_type());
+                assert_eq!(body.linvel(), expected.linvel(), "velocity at tick {tick}");
+                let tracked = actual.crowd.velocity_masks[i / 64] & (1 << (i % 64)) != 0;
+                assert_eq!(tracked, expected.linvel() != Vector::ZERO);
             }
             if tick == 1 || tick == 2 {
                 // Tiny translations may leave the BVH leaf unchanged.
