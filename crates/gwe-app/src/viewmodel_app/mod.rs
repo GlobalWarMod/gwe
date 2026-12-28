@@ -455,8 +455,9 @@ impl ViewModelApp {
             hands.attach(renderer);
         }
         renderer.show_optic(false);
+        renderer.clear_hud_weapon_laser();
         if let Some(module) = &self.laser_mount {
-            if let Err(e) = renderer.set_hud_weapon_optic(
+            if let Err(e) = renderer.set_hud_weapon_laser(
                 &module.model.mesh, &module.model.texture, module.local,
             ) {
                 log::warn!("laser module upload failed: {e}");
