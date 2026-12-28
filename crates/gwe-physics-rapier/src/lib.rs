@@ -1425,6 +1425,9 @@ struct CrowdStep {
     events: Vec<rapier3d::geometry::BroadPhasePairEvent>,
     // IDs with a pending next pose. The last correction wins.
     targets: Vec<CharacterId>,
+    // Dense workers emit only the bits needed by the ordered write pass.
+    #[cfg(feature = "parallel")]
+    decisions: Vec<BatchDecision>,
     // At most one batch may be deferred between two steps.
     pending: bool,
     // Any other motion request, invalid pose or topology edit forces
@@ -1435,7 +1438,29 @@ struct CrowdStep {
 }
 
 #[cfg(feature = "parallel")]
+#[derive(Default)]
+struct BatchDecision {
+    write: bool,
+    invalid: bool,
+    reused: bool,
+}
+
+#[cfg(feature = "parallel")]
 impl CrowdStep {
+    fn defer_dense(&mut self, first: CharacterId) {
+        let _bodies = gwe_profiler::zone!("phys/batch/apply_bodies");
+        let mut reused = 0usize;
+        for (i, decision) in self.decisions.iter().enumerate() {
+            reused += usize::from(decision.reused);
+            self.blocked |= decision.invalid;
+            if decision.write {
+                self.targets.push(CharacterId(first.0 + i as u32));
+            }
+        }
+        gwe_profiler::plot("phys/batch/body_writes", self.targets.len() as f64);
+        gwe_profiler::plot("phys/batch/rest_reused", reused as f64);
+    }
+
     // Translation-only updates: Rapier leaves contained AABBs untouched.
     // Avoid sending these through its serial bookkeeping on large batches.
     fn filter_updates(
@@ -2881,21 +2906,35 @@ impl PhysicsWorld for RapierPhysicsWorld {
                     // queries read the separate, immutable MoveCtx, including
                     // when the Full controller can see other capsules.
                     let start = requests[0].character.0 as usize;
-                    computed
+                    let resolved = computed
                         .par_iter_mut()
                         .zip(requests.par_iter())
                         .zip(self.characters[start..start + n].par_iter_mut())
+                        .with_min_len(16)
                         .map_init(
                             || gwe_profiler::tracy_zone!(rayon, "worker/phys/compute_dense"),
                             |_, ((slot, req), entry)| {
                                 let outcome = compute(slot, req, entry.as_ref());
-                                if let (Some(entry), Some(row)) = (entry, slot) {
+                                let decision = if let (Some(entry), Some(row)) = (entry, slot) {
                                     entry.apply(row);
-                                }
-                                outcome
+                                    BatchDecision {
+                                        write: row.target.is_some(),
+                                        invalid: row.target.is_some() && !row.position.is_finite(),
+                                        reused: row.reused,
+                                    }
+                                } else {
+                                    BatchDecision::default()
+                                };
+                                (outcome, decision)
                             },
-                        )
-                        .collect()
+                        );
+                    if self.crowd.pending {
+                        let mut outcomes = Vec::new();
+                        resolved.unzip_into_vecs(&mut outcomes, &mut self.crowd.decisions);
+                        outcomes
+                    } else {
+                        resolved.map(|(outcome, _)| outcome).collect()
+                    }
                 } else {
                     computed
                         .par_iter_mut()
@@ -2930,7 +2969,13 @@ impl PhysicsWorld for RapierPhysicsWorld {
             if !dense {
                 self.apply_scattered_entries(n);
             }
-            self.apply_batch_targets(requests);
+            if dense && self.crowd.pending {
+                // Consecutive IDs and indexed unzip preserve request order,
+                // including holes. No second read of all controller states.
+                self.crowd.defer_dense(requests[0].character);
+            } else {
+                self.apply_batch_targets(requests);
+            }
             return Ok(outcomes);
         }
         let _apply = gwe_profiler::zone!("phys/batch/apply_serial");
