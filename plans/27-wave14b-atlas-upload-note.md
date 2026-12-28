@@ -1,5 +1,15 @@
 # Wave 14B note → waves 15/16: incremental UI atlas upload (gwe-render / gwe-rhi)
 
+> **Статус на 28.12.2026 — Частично реализовано** · [Сводка](README.md#status) · `becdfb2`
+>
+> CPU отдаёт изменившиеся страницы через `dirty_page_updates_since`. Поведение покрыто тестами.
+>
+> **Осталось**
+>
+> `LuaUiApp` всё ещё вызывает `set_ui_textures` для всего набора. Обновлять существующую страницу и добавлять новую без пересоздания остальных.
+>
+> Проверено по [`ui/text.rs:672`](../crates/gwe-ui/src/text.rs#L672), [`app/ui_lua_app.rs:837`](../crates/gwe-app/src/ui_lua_app.rs#L837).
+
 Состояние на конец волны 14B (агент 14B; `gwe-render/**`, `gwe-rhi/**` не трогались):
 
 ## Что уже есть (CPU / `gwe-ui` / `gwe-app`)

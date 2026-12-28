@@ -1,6 +1,16 @@
 # 94. Отказы, завершение и восстановление процесса
 
-27.12.2026 · Ревью и план работ · Код `d5b2367`. Сверено до `fd18261`, изменения поиска контактных пар не затрагивают рассмотренные ветки. Например, `app/main:938–963` означает `crates/gwe-app/src/main.rs` на первом срезе. Готовые программы и библиотеки привязаны к SHA-256, их точный коммит неизвестен. Реализация открыта.
+> **Статус на 28.12.2026 — Частично реализовано** · [Сводка](README.md#status) · `becdfb2`
+>
+> Выполнены S1–S3, F3 и D2. Ограничены чтение и остановка писателя, укреплена запись слота и проверка размеров целей GPU.
+>
+> **Осталось**
+>
+> Закрыть D1 для частично готового мира в `Suspended`, D4 для потери устройства и тайм-аутов. Пройти матрицу повторных отказов и восстановления.
+>
+> Проверено по [`save/io.rs:2941`](../crates/gwe-save/src/io.rs#L2941), [`render/renderer.rs:8083`](../crates/gwe-render/src/renderer.rs#L8083).
+
+27.12.2026 · Ревью и план работ · Код `d5b2367`. Сверено до `fd18261`, изменения поиска контактных пар не затрагивают рассмотренные ветки. Например, `app/main:938–963` означает `crates/gwe-app/src/main.rs` на первом срезе. Готовые программы и библиотеки привязаны к SHA-256, их точный коммит неизвестен.
 
 [Проверки](#measure94) · [Окно и GPU](#device94) · [Запись и выход](#save94) · [Задачи и память](#fault94) · [Диагностика](#diag94) · [Этапы](#waves94) · [Стенд и данные](#run94)
 
@@ -480,7 +490,7 @@ window,0,0.026,1.81,0,0,test result: ok. 7 passed
 - **94C (P1):** D4 — `poll` без бесконечного ожидания и device-lost/uncaptured-error колбэки; D5 — ограниченные каналы/таймауты `ready_rx`/`join`/`send`; F1 — изоляция паник в parallel-мутациях (63/84); F2 — включённые лимиты Lua VM (`max_instructions_per_call`, лимит памяти, таймауты `recv`).
 - **94D/94E:** приёмка и повтор прогонов.
 
-**Статус:** реализация по плану 94 не начата; первый шаг — 94A (D1 + S3) и 94B/S1–S2 (P0).
+В исходной очереди первыми этапами были 94A (D1 + S3) и 94B/S1–S2 (P0).
 
 **Статус 94B (S1 + S2) — 2026-12-27, `agent/94b-io` (ветка `e22d4a5`), merge `248e1b5`:** сделано (без S4, D3, F3). **S1 (`gwe-save/src/io.rs`):** `SlotIo::stop` не делает безлимитный `join` — ждёт `State::worker_exited` с дедлайном (`stop_timeout`, `DEFAULT_SHUTDOWN_TIMEOUT_MS = 5000` мс); по таймауту — отсоединение потока, `abort_pending`, `eprintln`-диагностика, `ShutdownOutcome::Detached { waited_ms, failed_ops }`; `shutdown(self) -> ShutdownOutcome`, `Drop` идёт тем же путём; `set_shutdown_timeout`/`shutdown_timeout`. `process_op`: порядок `settle` → `deliver_sink` → `done.notify_all()`; `worker_loop` ставит `worker_exited`. **S2:** убран обход `|| !other_work` — одиночная запись сверх бюджета принимается только без другой работы и при `bytes <= max_job_bytes` (`DEFAULT_MAX_JOB_BYTES = 128 MiB`, `set_max_job_bytes`/`max_job_bytes`); `PendingDelete.deadline` — `delete_slot` с нулевым/истёкшим сроком → `Timeout` без постановки, в `run_op` просрочка → `SlotError::Io{TimedOut}` (файл не удаляется); при coalesce заменённая задача сохраняет свой `JobId` и получает `JobStatus::Superseded` (sink не вызывается), новая автосохранность получает новый `JobId`; `abort_pending` возвращает число снятых операций, `settle` → `deliver_sink` вне замка → `done.notify_all()`, `State::aborted` защищает от повторной публикации отсоединённым worker. **Тесты (+8 в `io.rs`):** `shutdown_joins_a_normal_writer_and_reports_it`, `a_hung_sink_does_not_block_shutdown_past_the_timeout`, `a_stuck_writer_does_not_block_drop_and_fails_pending_operations`, `the_completion_sink_is_delivered_before_a_blocked_waiter_is_woken`, `an_oversized_job_is_capped_by_max_job_bytes`, `an_expired_delete_is_refused_before_queueing_and_never_applies`, `coalesced_autosaves_keep_separate_receipts_for_each_caller`, `abort_pending_delivers_every_outcome_to_the_sink_before_waking_waiters`; обновлён `autosaves_coalesce_but_mandatory_saves_do_not`. **Проверка в main:** `gwe-save` lib 56/0 + `registry` 6/0; `gwe-app --bin gwe -- save_app::` 71/0/1; `cargo check -p gwe-app -p gwe-headless` ок. **API/поведение:** `JobStatus::Superseded`, `ShutdownOutcome { Joined, Detached }`, `SlotIo::shutdown -> ShutdownOutcome`, `set_max_job_bytes`/`set_shutdown_timeout` и константы; coalesce-автосохранность получает новый `JobId` (старый → `Superseded`, sink не зовётся); `delete_slot` таймаут — дедлайн операции; одиночная запись ограничена 128 МиБ. `gwe-app/save_app/io.rs` обрабатывает `Superseded`. **Ограничения:** жёсткого убийства зависшего потока нет — после таймаута он отсоединяется и завершается, когда вернётся из блокирующего вызова; «процесс завершился за N» для вовсе не возвращающегося вызова требует внешнего наблюдателя (94R1/E). **Остаток 94B:** S4, D3 (`main.rs`/`renderer.rs`), F3; 94A (D1, S3, D2), 94C (D4, D5, F1, F2).
 

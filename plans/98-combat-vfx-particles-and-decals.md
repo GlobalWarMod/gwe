@@ -1,5 +1,15 @@
 # 98. Боевые эффекты, частицы, дым и следы попаданий
 
+> **Статус на 28.12.2026 — Частично реализовано** · [Сводка](README.md#status) · `becdfb2`
+>
+> В 98A введены тик, ID и учёт отказов. Подтверждённое попадание NPC даёт трассер и эффект в опубликованной точке, промах — вспышку. Лимит составляет 16 пар эффектов за тик.
+>
+> **Осталось**
+>
+> Передавать нормаль и материал контакта, точку остановки при промахе, устранить ограничение одиночного `pending_shot`. В 98B–D добавить слои поглощения, пулы эффектов, декали, свет и нагрузочную приёмку.
+>
+> Проверено по [`sim/shots/mod.rs:478`](../crates/gwe-sim/src/shots/mod.rs#L478), [`app/sim_app.rs:257`](../crates/gwe-app/src/sim_app.rs#L257).
+
 27.12.2026 · Ревью и план · `fd18261` · [Протокол измерений и программы](visual-review-96-99.md). Пример привязки — `render/bullet_fx:25–37` означает `crates/gwe-render/src/bullet_fx.rs`. Смежные задачи — [68](68-atmosphere-weather-vegetation-water-and-effects.md), [72](72-weapons-ballistics-and-damage-review.md), [80](80-events-queues-delivery-and-determinism.md), [96](96-first-person-body-weapons-and-optics.md), [99](99-indirect-lighting-contact-shadows-and-reflections.md).
 
 ## 1. Итог
@@ -139,6 +149,6 @@
 | M3 нет исполнителя | Подтверждено | `gwe-render/src/fx_registry.rs:20` («data only: pools and frame path untouched») | частично 68/X3 | 98B | P1 |
 | §5 пулы/отбор | Подтверждено | `bullet_fx.rs:31–37` (128/64/128), `694–699` (`drain(0..1)` = O(n) на вставку); `renderer.rs:3742` (56 320 Б/вид), `6949–6987` (геометрия до `is_due`), `8038` | частично 68/X2 | 98B | P1 |
 
-**Волны:** 98A (P0/P1: канал FX с тиком/ID и возвратом отказа, единый факт выстрела с нормалью и материалом, дренаж без звука, один `pending_shot`, очистка FX при F9, трассер вдоль взгляда) → 98B (M2–M3: аддитивное смешение/порядок воды, исполнитель эффектов из `fx_registry`, пулы и O(1)-вставка, геометрия после `is_due`). Реализация не начата.
+**Волны:** 98A (P0/P1: канал FX с тиком/ID и возвратом отказа, единый факт выстрела с нормалью и материалом, дренаж без звука, один `pending_shot`, очистка FX при F9, трассер вдоль взгляда) → 98B (M2–M3: аддитивное смешение/порядок воды, исполнитель эффектов из `fx_registry`, пулы и O(1)-вставка, геометрия после `is_due`).
 
 **Статус 98A — 2026-12-27, `agent/98a` (ветка `170a39f`):** сделано (P0). `sim_owner.rs`: `MAX_EFFECTS = 512` и отдельный `MAX_SOUND_EFFECTS = 512`, `FxEvent { id, tick, item }`, два резерва с возвратом `false` и счётчиками `dropped_visual`/`dropped_sound`, монотонный ID только при приёме, `absorb` сохраняет тик/ID и считает отказы, `play`/`play_into` сохраняют порядок. `gwe-sim/src/shots/mod.rs`: `push_event -> bool`, `push_combat_shot(...) -> bool` (атомарно `ShotFired` + `BulletRecord` + `BulletImpact`). `combat.rs`: `combat_fire_attempt` считает hit/miss до публикации, детерминированный `seed`, `ActorHit`/`Miss`. `sim_app.rs`: счётчики дренажа (`shot_events_drained`/`shot_fired_drained`/`bullet_impact_drained`, `shot_drain_counts()`), учёт при любом потребителе. `weapon_app`: `WeaponFxSink` с тиком, `defer_shot -> bool`, `fx_refused()`. Тесты: +8. Проверка в main: `gwe-sim --lib` 200/0/11; `gwe-render --lib` 288/0; `gwe-app` целевые 26/0/2; `cargo check -p gwe-app -p gwe-headless` ок. Ограничения: `main.rs` не тронут; `Output::merge` переносит `Shot`/`Click` только при включённом звуке в воркере. **Остаток 98:** 98B.

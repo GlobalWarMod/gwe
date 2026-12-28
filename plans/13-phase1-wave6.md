@@ -1,5 +1,15 @@
 # 13. Фаза 1 (волна 6): материалы в рендере, единый мир (ALife+Lua), `gwe-ui` v0, ввод платформы
 
+> **Статус на 28.12.2026 — Реализовано** · [Сводка](README.md#status) · `becdfb2`
+>
+> `set_world_batches`, связка WorldSim, ALife и Lua, импорт старого UI и платформенный ввод реализованы (`c4cf4cc`).
+>
+> **Границы реализации**
+>
+> Карты освещения и событие урона добавлены в 26 и 22. Ограничения UI v0 относятся к исходному импортёру.
+>
+> Проверено по [`render/renderer.rs:4362`](../crates/gwe-render/src/renderer.rs#L4362), [`app/ui_lua_app.rs`](../crates/gwe-app/src/ui_lua_app.rs).
+
 **Дата:** 2026-12-24. `cargo test --workspace` — **446 тестов, 0 ошибок** (было 411); release-прогоны на
 `D:\Games\GlobalWarRust` (Windows, Core Ultra 9 285K 24 потока, RTX 5070/Vulkan).
 

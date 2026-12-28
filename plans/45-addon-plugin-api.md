@@ -1,6 +1,16 @@
 # 45. API аддонов и плагинов GWE — полная спецификация
 
-**Статус документа:** проект (спека, без реализации; код движка не менялся).
+> **Статус на 28.12.2026 — Частично реализовано** · [Сводка](README.md#status) · `becdfb2`
+>
+> API-0/1a/2a/2b включают `RegistryApp`, реестры, VFS, разрешение зависимостей, lock-файл, импорт и SDK ABI v1.
+>
+> **Осталось**
+>
+> По 82 завершить `AddonHost` в игре и dedicated, жизненный цикл и изоляцию Lua, загрузчик нативных библиотек, совместимость в сети и сейвах, адаптер `addons.*`.
+>
+> Проверено по [`app/registry_app.rs:49`](../crates/gwe-app/src/registry_app.rs#L49), [`addon/resolve_order.rs`](../crates/gwe-addon/src/resolve_order.rs).
+
+**Исходный статус документа:** проект (спека, без реализации; код движка не менялся).
 **Дата:** 2026-12-25. **Репозиторий:** `gwe` (`plans/45-addon-plugin-api.md`).
 **Связанные документы:** [`README.md`](README.md) (очередь), [`08-scripting.md`](08-scripting.md) (скрипты),
 [`23-roadmap-waves13-16.md`](23-roadmap-waves13-16.md) / [`24-roadmap-waves17-20.md`](24-roadmap-waves17-20.md)

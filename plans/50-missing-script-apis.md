@@ -1,5 +1,15 @@
 # 50. Отсутствующие в GWE X-Ray-скриптовые API: разбор, объём, дизайн
 
+> **Статус на 28.12.2026 — Реализовано** · [Сводка](README.md#status) · `becdfb2`
+>
+> Разбор 12 API завершён. Есть `db`/`ScriptStore`, ini, VFS, lfs, require, монотонное время, `StoryIndex` и новые узлы Lua UI.
+>
+> **Границы реализации**
+>
+> Открыты `gwe.level`, CTime, поиск story-объектов из Lua, `sound_object`, патрули, отношения, перенос интерфейсов и адаптер `pstor`. Marshal и исключённые методы форка вне объёма.
+>
+> Проверено по [`lua-api/xray_compat.rs:145`](../crates/gwe-lua-api/src/xray_compat.rs#L145), [`lua-api/ui/fields.rs:1`](../crates/gwe-lua-api/src/ui/fields.rs#L1).
+
 Аналитический отчёт (без правок кода). Создан только этот файл.
 Срез: **2026-12-26, ~10:10** (включая незакоммиченные файлы W0-агента в `gwe-script-lua`/`gwe-lua-api`).
 
