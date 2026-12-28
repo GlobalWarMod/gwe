@@ -14,6 +14,7 @@
 //   params.z = mode: 0 = dither (screen-door), 1 = hide (discard in radius)
 //   params.w = dither alpha (0..1, share of discarded pixels inside a cut)
 //   height.x = maximum ray height in metres (app scheduler; reserved here)
+//   height.yz = wall flags for points 0..15 and 16..31 (integer values)
 //   points[i].xyz = world-space cut sphere centre
 //   points[i].w   = cut sphere radius in metres
 const CUTAWAY_MAX_POINTS: i32 = 32;
@@ -39,7 +40,7 @@ fn cutaway_bayer4x4(x: u32, y: u32) -> f32 {
 
 // Cut strength at `world_pos`: maximum over the active cut spheres of
 // `1 - smoothstep(0.65 r, r, d)` (0 outside every sphere, 1 inside 0.65 r).
-fn cutaway_fade(world_pos: vec3<f32>) -> f32 {
+fn cutaway_fade(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
     let count = i32(cutaway.params.x);
     if (count <= 0) {
         return 0.0;
@@ -49,7 +50,18 @@ fn cutaway_fade(world_pos: vec3<f32>) -> f32 {
     for (var i: i32 = 0; i < n; i = i + 1) {
         let p = cutaway.points[i];
         let r = max(p.w, 1e-4);
-        let d = distance(world_pos, p.xyz);
+        var delta = world_pos - p.xyz;
+        let mask = u32(cutaway.height[1 + i / 16]);
+        if ((mask & (1u << (u32(i) % 16u))) != 0u) {
+            // Reject floor and ceiling fragments inside a wall cut.
+            if (normal.y * normal.y >= 0.36 * dot(normal, normal)) {
+                continue;
+            }
+            delta = delta * vec3<f32>(2.0, 1.0, 2.0);
+        }
+        let d2 = dot(delta, delta);
+        if (d2 >= r * r) { continue; }
+        let d = sqrt(d2);
         if (d < r) {
             fade = max(fade, 1.0 - smoothstep(r * CUTAWAY_FALLOFF_INNER, r, d));
         }
@@ -61,11 +73,11 @@ fn cutaway_fade(world_pos: vec3<f32>) -> f32 {
 // Bayer screen-door (`threshold < fade * alpha`) in `dither` mode. With zero
 // cut points (`params.x < 0.5`) the uniform branch returns immediately, so a
 // frame without cuts is bit-identical to the pre-cutaway shader.
-fn cutaway_discard(world_pos: vec3<f32>, frag_xy: vec2<f32>) -> bool {
+fn cutaway_discard(world_pos: vec3<f32>, frag_xy: vec2<f32>, normal: vec3<f32>) -> bool {
     if (cutaway.params.x < 0.5) {
         return false;
     }
-    let fade = cutaway_fade(world_pos);
+    let fade = cutaway_fade(world_pos, normal);
     if (fade <= 0.0) {
         return false;
     }
