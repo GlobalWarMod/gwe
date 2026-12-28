@@ -341,7 +341,15 @@ fn crowd_filter_keeps_escaping_leaves_in_request_order() {
             .build()
             .unwrap();
         crowd.modified.clone_from(&handles);
-        workers.install(|| crowd.filter_updates(tree, &world.colliders, &params));
+        workers.install(|| {
+            CrowdStep::filter_updates(
+                &mut crowd.modified,
+                &mut crowd.update_counts,
+                tree,
+                &world.colliders,
+                &params,
+            )
+        });
         let want = if threads == 1 { &handles } else { &expected };
         assert_eq!(crowd.modified.len(), want.len());
         assert_eq!(&crowd.modified, want);
@@ -410,6 +418,9 @@ fn crowd_queries_match_full_steps_and_resume_dynamics() {
         for world in [&mut reference, &mut actual] {
             match tick {
                 1 => {
+                    // A correction after the batch writes the body immediately.
+                    // Multiple edits must keep the last pose through publication.
+                    world.translate_character(first, Vec3::new(0., 1., -6.)).unwrap();
                     // Correct a moving capsule and an initially idle one.
                     world
                         .translate_character(first, Vec3::new(0., 1., -8.))
