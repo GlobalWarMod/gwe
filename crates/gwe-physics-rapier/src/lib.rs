@@ -1408,6 +1408,9 @@ const CROWD_STEP_MIN: usize = 8192;
 struct CrowdStep {
     // Direct edits can affect idle characters or characters outside the batch.
     edits: Vec<CharacterId>,
+    // Only the prefix can be superseded by a later batch move. Direct
+    // corrections after the batch have already synchronized both body poses.
+    edits_before_batch: usize,
     modified: Vec<ColliderHandle>,
     #[cfg(feature = "parallel")]
     update_counts: Vec<usize>,
@@ -1428,7 +1431,8 @@ impl CrowdStep {
     // Translation-only updates: Rapier leaves contained AABBs untouched.
     // Avoid sending these through its serial bookkeeping on large batches.
     fn filter_updates(
-        &mut self,
+        modified: &mut Vec<ColliderHandle>,
+        counts: &mut Vec<usize>,
         tree: &rapier3d::parry::partitioning::Bvh,
         colliders: &ColliderSet,
         params: &IntegrationParameters,
@@ -1438,7 +1442,6 @@ impl CrowdStep {
         // leaves. Keep the original policy and hence the ray tie order.
         // On this path the tree contains every collider, with no removals.
         let prefix = colliders.len().div_ceil(16);
-        let modified = &mut self.modified;
         if modified.len() < prefix + 4096 || rayon::current_num_threads() == 1 {
             return;
         }
@@ -1447,7 +1450,6 @@ impl CrowdStep {
         // Rigid character capsules have no soft CCD or soft motion margin.
         let prediction = params.prediction_distance() * 0.5;
         const BLOCK: usize = 512;
-        let counts = &mut self.update_counts;
         counts.resize((modified.len() - prefix).div_ceil(BLOCK), 0);
         modified[prefix..]
             .par_chunks_mut(BLOCK)
@@ -1542,26 +1544,33 @@ impl RapierPhysicsWorld {
         let _z = gwe_profiler::zone!("phys/rapier/query_step");
         let crowd = &mut self.crowd;
         gwe_profiler::plot("phys/rapier/query_targets", crowd.targets.len() as f64);
-        let poses = gwe_profiler::zone!("phys/rapier/query_poses");
+        let params = IntegrationParameters {
+            normalized_prediction_distance: self.integration_parameters.prediction_distance(),
+            dt: 0.0,
+            ..Default::default()
+        };
+        let poses = gwe_profiler::zone!("phys/rapier/query_publish");
         let chars = &self.characters;
         let steps = self.steps;
         // Creation or removal blocks this path until a full step. Edits
         // precede batch targets, and each modified slot occurs exactly once.
         let entry = |id: &CharacterId| chars[id.0 as usize].as_ref().unwrap();
-        let ordered = crowd.edits.iter().map(entry).chain(
-            crowd
-                .targets
-                .iter()
-                .map(entry)
-                .filter(|ch| ch.edited_step != steps),
-        );
+        let targets = crowd
+            .targets
+            .iter()
+            .map(entry)
+            .filter(|ch| ch.edited_step != steps);
+        let ordered = crowd.edits.iter().map(entry).chain(targets.clone());
         let modified = &mut crowd.modified;
         modified.clear();
         // One centred capsule per position-controlled body. The two sets
-        // have independent change lists. Both read the final controller
-        // positions in the same order and join before the BVH update.
+        // have independent change lists. Both read final controller
+        // positions and join before any writes to the BVH.
         let colliders = &mut self.colliders;
-        let mut publish = |ch: &CharacterEntry, position: Vector| {
+        let publish = |colliders: &mut ColliderSet,
+                       modified: &mut Vec<ColliderHandle>,
+                       ch: &CharacterEntry,
+                       position: Vector| {
             if colliders[ch.collider].translation() != position {
                 let co = &mut colliders[ch.collider];
                 debug_assert_eq!(co.parent(), Some(ch.body));
@@ -1576,9 +1585,14 @@ impl RapierPhysicsWorld {
             && rayon::current_num_threads() > 1;
         #[cfg(not(feature = "parallel"))]
         let split = false;
-        if split {
-            let body_order = ordered.clone();
-            rayon::join(
+        let moved = if split {
+            // sync_character_pose wrote the suffix after the last batch.
+            // Colliders still need every edit, including that suffix.
+            let body_order = crowd.edits[..crowd.edits_before_batch]
+                .iter()
+                .map(entry)
+                .chain(targets);
+            let (_, moved) = rayon::join(
                 || {
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_bodies");
                     for ch in body_order {
@@ -1586,19 +1600,47 @@ impl RapierPhysicsWorld {
                     }
                 },
                 || {
-                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_colliders");
-                    for ch in ordered {
-                        publish(ch, ch.position);
+                    {
+                        let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_colliders");
+                        for ch in ordered {
+                            publish(colliders, modified, ch, ch.position);
+                        }
                     }
+                    let moved = modified.len();
+                    // Filtering needs only the newly published colliders and
+                    // the still immutable tree. Rapier exposes the tree via
+                    // QueryPipeline. Bind an empty body set to that view so
+                    // the other worker retains exclusive access to the bodies.
+                    #[cfg(feature = "parallel")]
+                    {
+                        let empty = RigidBodySet::new();
+                        let view = self.broad_phase.as_query_pipeline(
+                            self.narrow_phase.query_dispatcher(),
+                            &empty,
+                            colliders,
+                            QueryFilter::default(),
+                        );
+                        CrowdStep::filter_updates(
+                            modified,
+                            &mut crowd.update_counts,
+                            view.bvh,
+                            colliders,
+                            &params,
+                        );
+                    }
+                    moved
                 },
             );
+            moved
         } else {
             for ch in ordered {
                 let rb = &mut bodies[ch.body];
                 rb.set_translation(ch.position, false);
-                publish(ch, rb.translation());
+                publish(colliders, modified, ch, rb.translation());
             }
-        }
+            modified.len()
+        };
+        gwe_profiler::plot("phys/rapier/query_moved", moved as f64);
         crowd.edits.clear();
         crowd.targets.clear();
         crowd.pending = false;
@@ -1609,26 +1651,7 @@ impl RapierPhysicsWorld {
         // tracks writes to both sets until the next full step. Only pass THIS
         // tick's changes to the BVH, once each, including teleports.
         let _z = gwe_profiler::zone!("phys/rapier/query_collision");
-        gwe_profiler::plot("phys/rapier/query_moved", crowd.modified.len() as f64);
-        let params = IntegrationParameters {
-            normalized_prediction_distance: self.integration_parameters.prediction_distance(),
-            dt: 0.0,
-            ..Default::default()
-        };
         crowd.events.clear();
-        #[cfg(feature = "parallel")]
-        {
-            let tree = self
-                .broad_phase
-                .as_query_pipeline(
-                    self.narrow_phase.query_dispatcher(),
-                    &self.bodies,
-                    &self.colliders,
-                    QueryFilter::default(),
-                )
-                .bvh;
-            crowd.filter_updates(tree, &self.colliders, &params);
-        }
         gwe_profiler::plot("phys/rapier/query_colliders", crowd.modified.len() as f64);
         self.broad_phase.update(
             &params,
@@ -2737,6 +2760,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         {
             self.crowd.blocked = true;
         } else {
+            self.crowd.edits_before_batch = self.crowd.edits.len();
             self.crowd.pending = true;
         }
         drop(validate);
