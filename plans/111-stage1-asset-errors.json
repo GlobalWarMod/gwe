@@ -1,0 +1,1200 @@
+{
+  "manifest": {
+    "profile": "gw-default",
+    "level": "factory,labx8",
+    "root": "gamedata",
+    "run_id": "8dbf4e2376dc5fb7",
+    "samples": "all",
+    "required_stages": [
+      "level:parsed",
+      "ogf:parsed",
+      "dds:parsed"
+    ],
+    "resources": 40563,
+    "bytes": 16921212612,
+    "baseline": null,
+    "verdict": "fail"
+  },
+  "counts": {
+    "diagnostics_unique": 831,
+    "errors": 117,
+    "warnings": 714,
+    "occurrences": 846,
+    "excused": 0,
+    "new_errors": 117,
+    "new_warnings": 714,
+    "examples": 831
+  },
+  "errors": [
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "crete\\crete_fence_03",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'crete\\crete_fence_03' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "crete\\crete_stena_ch_15",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'crete\\crete_stena_ch_15' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "crete\\crete_wall_roof1",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'crete\\crete_wall_roof1' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "crete\\crete_walls_05",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'crete\\crete_walls_05' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "crete\\crete_walls_06",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'crete\\crete_walls_06' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "det\\det_gayka",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'det\\det_gayka' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "door\\door_gate_metal_04",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'door\\door_gate_metal_04' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "door\\door_j04",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'door\\door_j04' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "floor\\floor_linoleum_03",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'floor\\floor_linoleum_03' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "mtl\\mtl_bayda_con",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'mtl\\mtl_bayda_con' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "mtl\\mtl_colored_alum",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'mtl\\mtl_colored_alum' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "mtl\\mtl_factory_tunel_shlak02",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'mtl\\mtl_factory_tunel_shlak02' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "mtl\\mtl_garage_gate_01_bl",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'mtl\\mtl_garage_gate_01_bl' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "mtl\\mtl_grid",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'mtl\\mtl_grid' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "mtl\\mtl_trash_box",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'mtl\\mtl_trash_box' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "roof\\roof_schiffer_04",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'roof\\roof_schiffer_04' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "sign\\sign_director",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'sign\\sign_director' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "ston\\ston_bitum_m_01",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'ston\\ston_bitum_m_01' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "ston\\ston_brick_trub2",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'ston\\ston_brick_trub2' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "ston\\ston_plints",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'ston\\ston_plints' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "ston\\ston_white_wall_a",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'ston\\ston_white_wall_a' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "ston\\ston_white_wall_b",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'ston\\ston_white_wall_b' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "tile\\tile_marble_2",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'tile\\tile_marble_2' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "veh\\veh_katok",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'veh\\veh_katok' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "wall\\wall_ceiling_03",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'wall\\wall_ceiling_03' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "wall\\wall_ceiling_04",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'wall\\wall_ceiling_04' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "wall\\wall_stucco_13",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'wall\\wall_stucco_13' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "wall\\wall_wallpaper_04",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'wall\\wall_wallpaper_04' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "wall\\wall_walls_paint_04",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'wall\\wall_walls_paint_04' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "wall\\wall_walls_paint_06",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'wall\\wall_walls_paint_06' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "wind\\wind_99",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'wind\\wind_99' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "wind\\wind_j05a",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'wind\\wind_j05a' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "levels/factory/level",
+      "stage": "references",
+      "nested": "wind\\wind_okno_a_02",
+      "code": "mat.texture_missing",
+      "severity": "error",
+      "message": "base texture 'wind\\wind_okno_a_02' not found for level 'factory'",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_darkstalker/dark_3_4.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_darkstalker/dark_3_6.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_bandit2a_face1.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_bandit2a_face2.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_bandit2a_face3.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_bandit_2_face1.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_bandit_2_face2.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_bandit_2_face3.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_exo.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_merecenary2a_face1.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_merecenary2a_face2.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_merecenary2a_face3.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_merecenary2b_face1.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_merecenary2b_face2.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_merecenary2b_face3.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_merecenary2c_face1.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_merecenary2c_face2.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_merecenary2c_face3.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_merecenary_2_face1.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_merecenary_2_face2.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/actors/stalker_zombied/stalker_zombied_merecenary_2_face3.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/devices/dev_detector_1/dev_detector_1.ogf",
+      "stage": "parsed",
+      "nested": "",
+      "code": "ogf.parse_error",
+      "severity": "error",
+      "message": "compressed chunk 0x1 in ogf header is not supported",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/devices/dev_detector_1/dev_detector_1_lod.ogf",
+      "stage": "parsed",
+      "nested": "",
+      "code": "ogf.parse_error",
+      "severity": "error",
+      "message": "compressed chunk 0x1 in ogf header is not supported",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/devices/dev_detector_2/dev_detector_2.ogf",
+      "stage": "parsed",
+      "nested": "",
+      "code": "ogf.parse_error",
+      "severity": "error",
+      "message": "compressed chunk 0x1 in ogf header is not supported",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/devices/dev_detector_2/dev_detector_2_lod.ogf",
+      "stage": "parsed",
+      "nested": "",
+      "code": "ogf.parse_error",
+      "severity": "error",
+      "message": "compressed chunk 0x1 in ogf header is not supported",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/devices/dev_detector_2/dev_diolator_detector_2_hud.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/devices/dev_detector_3/dev_diolator_detector_3_hud.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/devices/dev_detector_4/dev_diolator_detector_4_hud.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_abakan/wpn_abakan_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_ammo/ammo_300_win.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_ammo/ammo_44_mag.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_ammo/ammo_44_mag_boom.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_awm/wpn_awm_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_bas/wpn_gauss/wpn_gauss_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_beretta92fs/wpn_beretta92fs_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_bm16/wpn_bm16_full.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_desert_eagle/wpn_desert_eagle_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_desert_eagle/wpn_desert_eagle_nimble_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_eat/food/wpn_eat_kolbasa.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_fn2000/wpn_fn2000_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_fort/wpn_fort_snag.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_g36/wpn_g36.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_g36/wpn_g36_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_grenades/wpn_f1_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_grenades/wpn_gd5_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_grenades/wpn_rgd5_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_groza/wpn_groza_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_knife/wpn_knife_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_m249/wpn_m249_hud.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_m249/wpn_m249_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_p90/wpn_p90_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_protecta/wpn_protecta.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_protecta/wpn_protecta_ac10632.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_protecta/wpn_protecta_ac10632_hud.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_protecta/wpn_protecta_eot.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_protecta/wpn_protecta_eot_hud.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_protecta/wpn_protecta_hud.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_protecta/wpn_protecta_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_protecta/wpn_protecta_micro-t1.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_protecta/wpn_protecta_micro-t1_hud.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_rg6/wpn_rg6_hud.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_rpk/wpn_rpk16_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_rpk/wpn_rpk74_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_sa58/wpn_sa58_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_sig550/wpn_sig550_lucky_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_spas12/wpn_spas12_hud.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_spas12/wpn_spas12_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_spas12/wpn_spas12_nimble_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_sv98/wpn_sv98_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_sv98/wpn_sv98m_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_svd/wpn_svd.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_svd/wpn_svd_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_svd/wpn_svd_nimble_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_svu/wpn_svu_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_upgrade/wpn_scope_micro-t1_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_vector/wpn_vector_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_vpo101/wpn_vpo101_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_wa2000/wpn_wa2000_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_winchester1300/wpn_winchester1300.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_winchester1300/wpn_winchester1300_hud.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_winchester1300/wpn_winchester1300_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/dynamics/weapons/wpn_winchester1300/wpn_winchester1300_trapper_lod.ogf",
+      "stage": "parsed",
+      "nested": "partial",
+      "code": "stage.not_passed",
+      "severity": "error",
+      "message": "mandatory stage 'parsed' was not passed (status 'partial')",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/globalwar_weapons/wpn_hand_animations/wpn_bas_hand_hud_animation.omf",
+      "stage": "parsed",
+      "nested": "motion[445]:tdl_kriss_reload_hand",
+      "code": "omf.motion_walk_error",
+      "severity": "error",
+      "message": "motion 'tdl_kriss_reload_hand' was parsed with a walk error: tdl_kriss_reload_hand: slot 9 of 42 at byte 5752824: unexpected end of data while reading bytes: need 1 bytes, have 0",
+      "occurrences": 1,
+      "excused": false
+    },
+    {
+      "resource": "meshes/globalwar_weapons/wpn_hand_animations/wpn_hand_abakan_hud_animation.omf",
+      "stage": "parsed",
+      "nested": "motion[510]:tdl_kriss_reload_hand",
+      "code": "omf.motion_walk_error",
+      "severity": "error",
+      "message": "motion 'tdl_kriss_reload_hand' was parsed with a walk error: tdl_kriss_reload_hand: slot 9 of 42 at byte 6058919: unexpected end of data while reading bytes: need 1 bytes, have 0",
+      "occurrences": 1,
+      "excused": false
+    }
+  ]
+}

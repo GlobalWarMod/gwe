@@ -304,19 +304,19 @@ fn supported_unpacked_and_dx10_formats_decode() {
     let dds = DdsFile::parse(&data).unwrap();
     assert_eq!(dds.rgba8.as_deref(), Some(&[10u8, 20, 0, 255][..]));
 
-    // DX10 B8G8R8A8_UNORM (88): channel order swapped.
-    let data = dx10_header(1, 1, 88, 1, &[1, 2, 3, 4]);
+    // DX10 B8G8R8A8_UNORM (87): channel order swapped.
+    let data = dx10_header(1, 1, 87, 1, &[1, 2, 3, 4]);
     let dds = DdsFile::parse(&data).unwrap();
     assert_eq!(dds.rgba8.as_deref(), Some(&[3u8, 2, 1, 4][..]));
 
-    // DX10 B5G6R5_UNORM (86): 16 bpp 5-6-5 layout (0xF800 = red).
-    let data = dx10_header(1, 1, 86, 1, &[0x00, 0xF8]);
+    // DX10 B5G6R5_UNORM (85): 16 bpp 5-6-5 layout (0xF800 = red).
+    let data = dx10_header(1, 1, 85, 1, &[0x00, 0xF8]);
     let dds = DdsFile::parse(&data).unwrap();
     assert_eq!(dds.format, DdsFormatClass::Unpacked { bits: 16 });
     assert_eq!(dds.rgba8.as_deref(), Some(&[255u8, 0, 0, 255][..]));
 
-    // DX10 B5G5R5A1_UNORM (87): 16 bpp 5-5-5-1 layout (0x7C00 = red, no alpha).
-    let data = dx10_header(1, 1, 87, 1, &[0x00, 0x7C]);
+    // DX10 B5G5R5A1_UNORM (86): 16 bpp 5-5-5-1 layout (0x7C00 = red, no alpha).
+    let data = dx10_header(1, 1, 86, 1, &[0x00, 0x7C]);
     let dds = DdsFile::parse(&data).unwrap();
     assert_eq!(dds.format, DdsFormatClass::Unpacked { bits: 16 });
     assert_eq!(dds.rgba8.as_deref(), Some(&[255u8, 0, 0, 0][..]));
@@ -447,4 +447,25 @@ fn header_constants_and_struct_are_usable() {
     let pf: DdsPixelFormat = h.pixel_format;
     assert_eq!(pf.rgb_bit_count, 32);
     assert_eq!(pf.r_bit_mask, 0xFF_0000);
+}
+
+#[test]
+fn dxgi_views_and_row_padding_never_change_neighboring_pixels() {
+    for fmt in [34, 70, 73, 76, 79, 81, 82, 84, 89, 90, 92, 94] {
+        let dds = DdsFile::parse(&dx10_header(1, 1, fmt, 1, &[0; 16])).unwrap();
+        assert_eq!(dds.format, DdsFormatClass::Unsupported, "DXGI {fmt}");
+        assert!(dds.rgba8.is_none());
+    }
+    let dds = DdsFile::parse(&dx10_header(1, 1, 75, 1, &[0; 16])).unwrap();
+    assert_eq!(dds.format_desc, "DX10 BC2_UNORM_SRGB");
+    let dds = DdsFile::parse(&dx10_header(1, 1, 88, 1, &[3, 2, 1, 0])).unwrap();
+    assert_eq!(dds.rgba8.unwrap(), [1, 2, 3, 255]);
+    let masks = [0xff, 0xff00, 0xff0000, 0];
+    let mut bytes = dds_raw(1, 2, 0x100f, 4, 2, 0x40, &[0; 4], 24, masks,
+        &[1, 2, 3, 200, 4, 5, 6, 201, 7, 8, 9]);
+    let dds = DdsFile::parse(&bytes).unwrap();
+    assert_eq!(dds.mip_data(&bytes, 1).unwrap(), [7, 8, 9]);
+    assert_eq!(dds.rgba8.unwrap(), [1, 2, 3, 255, 4, 5, 6, 255]);
+    bytes[20] = 2;
+    assert!(DdsFile::parse_header(&bytes).is_err());
 }

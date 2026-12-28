@@ -58,6 +58,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+pub(super) use config::{npc_key, npc_slot};
 pub use config::{
     objects_from_sim, ReplicatedObject, ReplicationConfig, ASSEMBLY_TIMEOUT_MS,
     DEFAULT_COALESCE_RESEND, DEFAULT_FAR_EPSILON_M, DEFAULT_FAR_RATE_DIVISOR,

@@ -628,6 +628,8 @@ impl HasDisplayHandle for WinitWindow {
 }
 
 struct WinitApp {
+    #[cfg(feature = "lifecycle-probe")]
+    probe_frame: Option<u32>,
     desc: WindowDesc,
     handler: EventHandler,
     window: Option<(Arc<WinitWindow>, WindowRef)>,
@@ -650,6 +652,8 @@ struct WinitApp {
 impl WinitApp {
     fn new(desc: WindowDesc, handler: EventHandler) -> Self {
         Self {
+            #[cfg(feature = "lifecycle-probe")]
+            probe_frame: std::env::var("GWE_RECREATE_AT").ok().and_then(|v| v.parse().ok()),
             desc,
             handler,
             window: None,
@@ -831,9 +835,14 @@ impl ApplicationHandler for WinitApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
+        // A queued close/focus event from a retired native window does not
+        // belong to the replacement, even if both share one game session.
+        if self.window.as_ref().is_none_or(|(win, _)| win.window.id() != window_id) {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => {
                 self.dispatch(event_loop, PlatformEvent::Input(InputEvent::CloseRequested));
@@ -943,6 +952,10 @@ impl ApplicationHandler for WinitApp {
                     .map_or(false, |state| !state.accepts_redraw());
                 if !hidden {
                     self.dispatch(event_loop, PlatformEvent::RedrawRequested);
+                    #[cfg(feature = "lifecycle-probe")]
+                    if let Some(left) = self.probe_frame.as_mut() {
+                        *left = left.saturating_sub(1);
+                    }
                 }
             }
             _ => {}
@@ -968,6 +981,22 @@ impl ApplicationHandler for WinitApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(feature = "lifecycle-probe")]
+        if self.probe_frame == Some(0) && self.window.is_some() && !event_loop.exiting() {
+            self.probe_frame = None;
+            let old = self.window.as_ref().unwrap().1.clone();
+            self.suspended(event_loop);
+            (self.handler)(&old, PlatformEvent::Suspended);
+            if std::env::var_os("GWE_CLOSE_SUSPENDED").is_some() {
+                (self.handler)(&old, PlatformEvent::Input(InputEvent::CloseRequested));
+                self.exit(event_loop);
+                return;
+            }
+            drop(old);
+            if !event_loop.exiting() {
+                self.resumed(event_loop);
+            }
+        }
         // Recover even when the OS changes foreground ownership before a
         // Focused(false) event is delivered (for example during startup).
         if let Some((win, _)) = &self.window {
@@ -988,12 +1017,14 @@ impl ApplicationHandler for WinitApp {
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
         if let Some((win, wref)) = &self.window {
             win.release_capture();
-            let _ = (self.handler)(wref, PlatformEvent::Suspended);
+            if (self.handler)(wref, PlatformEvent::Suspended) == Flow::Exit {
+                self.exit(event_loop);
+            }
         }
         self.window = None;
         self.window_state = None;
         self.focused = false;
-        let _ = event_loop;
+        self.modifiers = ModifiersState::empty();
     }
 }
 

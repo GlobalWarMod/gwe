@@ -1,17 +1,14 @@
 //! Item registry: parses the game's LTX item configs into [`ItemDef`]s.
 //!
-//! Loading expands `#include` directives (like the engine), collects the raw
-//! sections of `configs/system.ltx` (own sections), `configs/weapons/*.ltx`,
-//! `configs/misc/items/*.ltx` and `configs/misc/outfit/*.ltx`, resolves
-//! `[section]:base1,base2` inheritance across files and builds one [`ItemDef`]
-//! per section that carries an `inv_name`. Every failure is a warning; a
-//! missing root yields an empty registry.
+//! Items are a view of one immutable [`ConfigDb`] generation. The same
+//! include graph and inheritance order drive Lua, the manifest and the server.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
-use gwe_assets::{AssetRoot, LtxDocument};
+use gwe_configs::ConfigDb;
 
 /// Maximum warnings kept in [`ItemRegistry::warnings`].
 const MAX_WARNINGS: usize = 64;
@@ -48,6 +45,17 @@ impl ItemKind {
     /// `S_FOOD`, `ARTEFACT`, ...) to an [`ItemKind`].
     pub fn from_class(class: &str) -> Self {
         let token = class.trim().to_ascii_uppercase();
+        // Script aliases and engine CLSIDs of attachments share the
+        // weapon prefix but must never acquire a firing profile.
+        match token.as_str() {
+            "WP_SCOPE" | "WP_SILEN" | "WP_GLAUN" | "W_SCOPE" | "W_SILENC" | "W_GLAUNC" => {
+                return Self::Item;
+            }
+            "S_VOG25" | "S_OG7B" | "S_M209" | "A_VOG25" | "A_OG7B" | "A_M209" => {
+                return Self::Ammo;
+            }
+            _ => {}
+        }
         if token.starts_with("AMMO") {
             return Self::Ammo;
         }
@@ -183,6 +191,7 @@ pub struct RegistryStats {
 /// Item definitions parsed from the game configs.
 #[derive(Clone, Debug, Default)]
 pub struct ItemRegistry {
+    configs: Option<Arc<ConfigDb>>,
     defs: Vec<ItemDef>,
     index: HashMap<String, usize>,
     warnings: Vec<String>,
@@ -201,94 +210,27 @@ impl ItemRegistry {
     pub fn load(root: &Path) -> Self {
         let _z = gwe_profiler::zone!("items/load_registry");
         let t0 = Instant::now();
+        let mut reg = Self::from_config(Arc::new(ConfigDb::load(root)));
+        reg.stats.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        reg
+    }
+
+    /// The exact definition generation used by this registry, if loaded.
+    pub fn configs(&self) -> Option<&Arc<ConfigDb>> {
+        self.configs.as_ref()
+    }
+
+    /// Builds the item index without reopening any configuration files.
+    pub fn from_config(configs: Arc<ConfigDb>) -> Self {
+        let t0 = Instant::now();
         let mut reg = Self::default();
-        let assets = match AssetRoot::open(root) {
-            Ok(a) => a,
-            Err(e) => {
-                push_warning(&mut reg.warnings, format!("root {}: {e}", root.display()));
-                reg.stats.warnings = reg.warnings.len();
-                reg.stats.load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                return reg;
-            }
-        };
         let mut warnings = Vec::new();
-        let mut text = String::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut files = 0usize;
-
-        // `configs/system.ltx`: own sections only (its includes pull the big
-        // world configs; the item-related dirs are loaded explicitly below).
-        if let Ok(system) = assets.read_text("configs/system.ltx") {
-            files += 1;
-            for raw in system.lines() {
-                let line = raw.trim();
-                if line.starts_with('#') && line.contains("#include") {
-                    continue;
-                }
-                text.push_str(raw);
-                text.push('\n');
-            }
-        } else {
-            push_warning(&mut warnings, "configs/system.ltx not readable".to_owned());
+        for message in configs.errors().iter().chain(configs.warnings()).take(MAX_WARNINGS) {
+            warnings.push(message.clone());
         }
-
-        // File roots: weapons / items / outfit ltx files (include expansion).
-        let mut roots: Vec<String> = Vec::new();
-        for dir in ["configs/weapons", "configs/misc/items", "configs/misc/outfit"] {
-            match assets.list_dir(dir) {
-                Ok(entries) => {
-                    for entry in entries {
-                        if entry.ends_with('/') {
-                            continue;
-                        }
-                        if entry.to_ascii_lowercase().ends_with(".ltx") {
-                            roots.push(format!("{dir}/{entry}"));
-                        }
-                    }
-                }
-                Err(_) => {}
-            }
-        }
-        for root in &roots {
-            expand_file(&assets, root, &mut text, &mut seen, 0, &mut warnings, &mut files);
-        }
-
-        let doc = LtxDocument::parse(&text);
-        reg.stats.sections_scanned = doc.len();
-        // Raw sections (own items; in-file inheritance already applied by the
-        // parser) keyed by lower-case name.
-        let mut raw: HashMap<String, RawSection> = HashMap::new();
-        let mut order: Vec<String> = Vec::new();
-        for sec in doc.sections() {
-            match raw.get_mut(&sec.name) {
-                Some(existing) => {
-                    for (k, v) in &sec.items {
-                        match existing.items.iter_mut().find(|(ek, _)| ek == k) {
-                            Some(slot) => slot.1 = v.clone(),
-                            None => existing.items.push((k.clone(), v.clone())),
-                        }
-                    }
-                    if existing.base.is_empty() {
-                        existing.base = sec.base.clone();
-                    }
-                }
-                None => {
-                    raw.insert(
-                        sec.name.clone(),
-                        RawSection {
-                            base: sec.base.clone(),
-                            items: sec.items.clone(),
-                        },
-                    );
-                    order.push(sec.name.clone());
-                }
-            }
-        }
-
-        let mut cache: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        for name in &order {
-            let mut stack = Vec::new();
-            let items = resolve_items(name, &raw, &mut cache, &mut stack, &mut warnings, 0);
+        reg.stats.sections_scanned = configs.len();
+        for name in configs.sections_with_value("inv_name") {
+            let items = configs.resolved_items(name);
             if let Some(def) = build_def(name, &items, &mut warnings) {
                 let idx = reg.defs.len();
                 match def.kind {
@@ -303,7 +245,8 @@ impl ItemRegistry {
             }
         }
         reg.stats.total = reg.defs.len();
-        reg.stats.files_loaded = files;
+        reg.stats.files_loaded = configs.stats().files_parsed;
+        reg.configs = Some(configs);
         reg.warnings = warnings;
         reg.warnings.truncate(MAX_WARNINGS);
         reg.stats.warnings = reg.warnings.len();
@@ -348,175 +291,10 @@ impl ItemRegistry {
     }
 }
 
-struct RawSection {
-    base: Vec<String>,
-    items: Vec<(String, String)>,
-}
-
 fn push_warning(warnings: &mut Vec<String>, message: String) {
     if warnings.len() < MAX_WARNINGS {
         warnings.push(message);
     }
-}
-
-/// Recursively resolves a section's base chain across files (cycle-safe).
-fn resolve_items(
-    name: &str,
-    raw: &HashMap<String, RawSection>,
-    cache: &mut HashMap<String, Vec<(String, String)>>,
-    stack: &mut Vec<String>,
-    warnings: &mut Vec<String>,
-    depth: usize,
-) -> Vec<(String, String)> {
-    if let Some(items) = cache.get(name) {
-        return items.clone();
-    }
-    let Some(sec) = raw.get(name) else {
-        return Vec::new();
-    };
-    if depth > 32 || stack.iter().any(|s| s == name) {
-        push_warning(warnings, format!("section [{name}]: inheritance cycle"));
-        return sec.items.clone();
-    }
-    stack.push(name.to_owned());
-    let mut merged: Vec<(String, String)> = Vec::new();
-    for base in &sec.base {
-        if base == name {
-            continue;
-        }
-        let base_items = resolve_items(base, raw, cache, stack, warnings, depth + 1);
-        for (k, v) in base_items {
-            match merged.iter_mut().find(|(mk, _)| *mk == k) {
-                Some(slot) => slot.1 = v,
-                None => merged.push((k, v)),
-            }
-        }
-    }
-    // Own keys override inherited ones (the parser already merged keys that
-    // were inherited inside the same file; re-applying them is idempotent).
-    for (k, v) in &sec.items {
-        match merged.iter_mut().find(|(mk, _)| mk == k) {
-            Some(slot) => slot.1 = v.clone(),
-            None => merged.push((k.clone(), v.clone())),
-        }
-    }
-    stack.pop();
-    cache.insert(name.to_owned(), merged.clone());
-    merged
-}
-
-/// Expands `#include` directives of `path` into `out` (relative to the
-/// including file, wildcards supported; each file once per `seen`).
-fn expand_file(
-    assets: &AssetRoot,
-    path: &str,
-    out: &mut String,
-    seen: &mut HashSet<String>,
-    depth: usize,
-    warnings: &mut Vec<String>,
-    files: &mut usize,
-) {
-    if depth > 32 {
-        push_warning(warnings, format!("{path}: include depth limit"));
-        return;
-    }
-    let unified = path.replace('\\', "/");
-    let lower = unified.to_ascii_lowercase();
-    // Large non-item config families: skip their include trees.
-    if lower.contains("/upgrades/")
-        || lower.contains("/sound_layers/")
-        || lower.ends_with("weapon_sounds.ltx")
-        || lower.ends_with("weapon_upgrades.ltx")
-    {
-        return;
-    }
-    if !seen.insert(lower.clone()) {
-        return;
-    }
-    let text = match assets.read_text(path) {
-        Ok(t) => t,
-        Err(e) => {
-            push_warning(warnings, format!("{path}: {e}"));
-            return;
-        }
-    };
-    *files += 1;
-    let dir = match unified.rfind('/') {
-        Some(pos) => &unified[..pos],
-        None => "",
-    };
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.starts_with('#') && line.contains("#include") {
-            let Some(start) = line.find('"') else {
-                continue;
-            };
-            let rest = &line[start + 1..];
-            let Some(end) = rest.find('"') else {
-                continue;
-            };
-            let name = &rest[..end];
-            let target = join_path(dir, name);
-            if name.contains('*') || name.contains('?') {
-                let (d, pattern) = match target.rfind('/') {
-                    Some(pos) => (&target[..pos], &target[pos + 1..]),
-                    None => ("", target.as_str()),
-                };
-                match assets.list_dir(d) {
-                    Ok(entries) => {
-                        for entry in entries {
-                            if entry.ends_with('/') || !wildcard(pattern, &entry) {
-                                continue;
-                            }
-                            let child = if d.is_empty() {
-                                entry
-                            } else {
-                                format!("{d}/{entry}")
-                            };
-                            expand_file(assets, &child, out, seen, depth + 1, warnings, files);
-                        }
-                    }
-                    Err(e) => push_warning(warnings, format!("{d}: {e}")),
-                }
-            } else if !target.split('/').any(|c| c == "..") {
-                expand_file(assets, &target, out, seen, depth + 1, warnings, files);
-            }
-        } else {
-            out.push_str(raw);
-            out.push('\n');
-        }
-    }
-}
-
-fn join_path(dir: &str, name: &str) -> String {
-    let name = name.replace('\\', "/");
-    if name.starts_with('/') || dir.is_empty() {
-        name
-    } else {
-        format!("{dir}/{name}")
-    }
-}
-
-fn wildcard(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
-    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
-    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
-    dp[0][0] = true;
-    for i in 0..p.len() {
-        if p[i] == '*' && dp[i][0] {
-            dp[i + 1][0] = true;
-        }
-    }
-    for i in 1..=p.len() {
-        for j in 1..=t.len() {
-            dp[i][j] = match p[i - 1] {
-                '*' => dp[i - 1][j] || dp[i][j - 1],
-                '?' => dp[i - 1][j - 1],
-                c => dp[i - 1][j - 1] && c == t[j - 1],
-            };
-        }
-    }
-    dp[p.len()][t.len()]
 }
 
 /// Strips whitespace around a config value and one pair of surrounding
@@ -607,16 +385,7 @@ fn build_def(
     if name_id.is_empty() {
         return None;
     }
-    let class = lookup(items, "class")
-        .map(|c| {
-            c.trim()
-                .trim_matches('"')
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_owned()
-        })
-        .unwrap_or_default();
+    let class = lookup(items, "class").map(strip_quotes).unwrap_or_default();
     let kind = ItemKind::from_class(&class);
     let weight = match lookup(items, "inv_weight") {
         Some(raw) => match parse_f32(items, "inv_weight") {

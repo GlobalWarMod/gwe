@@ -35,7 +35,7 @@ impl OmfFile {
         if let Some(e) = tail_err {
             out.warnings.push(format!("chunk stream: {e}"));
         }
-        let mut motions_raw: Option<Vec<u8>> = None;
+        let mut motions_raw = None;
         for ch in &chunks {
             out.chunks.push((ch.id, ch.size));
             if ch.compressed {
@@ -48,7 +48,7 @@ impl OmfFile {
                     Ok(p) => out.smparams = Some(p),
                     Err(e) => out.warnings.push(format!("OGF_S_SMPARAMS: {e}")),
                 },
-                chunk_id::OGF_S_MOTIONS => motions_raw = Some(payload.to_vec()),
+                chunk_id::OGF_S_MOTIONS => motions_raw = Some(payload),
                 other => out
                     .warnings
                     .push(format!("unknown OMF chunk 0x{other:X} ({} bytes)", ch.size)),
@@ -56,7 +56,7 @@ impl OmfFile {
         }
         if let Some(raw) = motions_raw {
             let slots = out.smparams.as_ref().map(|p| p.slot_count).filter(|&s| s > 0);
-            match parse_motions(&raw, slots) {
+            match parse_motions(raw, slots) {
                 Ok(m) => out.motions = Some(m),
                 Err(e) => out.warnings.push(format!("OGF_S_MOTIONS: {e}")),
             }

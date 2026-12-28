@@ -311,3 +311,86 @@ fn item_registries_are_send_sync_and_fit_the_hub() {
     assert_eq!(handle.read().len(), 4);
     assert!(hub.contains::<ItemRegistries>());
 }
+
+#[test]
+fn shared_item_generation_includes_external_bases_and_standalone_items() {
+    use std::sync::Arc;
+    let tree = TempRoot::new("generation");
+    tree.write("gamedata/configs/system.ltx", "#include \"defs/*.ltx\"\n#include \"items.ltx\"\n");
+    tree.write("gamedata/configs/defs/a.ltx", "[base]\nclass = II_FOOD\ninv_weight=1\n");
+    tree.write("gamedata/configs/defs/b.ltx", "[base]\ninv_weight=2\n");
+    tree.write("gamedata/configs/items.ltx", "[test]:base\ninv_name=st_item\n");
+    tree.write("gamedata/configs/weapons/gun.ltx", "[scope]\nclass=WP_SCOPE\ninv_name=st_scope\n");
+    tree.write("gamedata/configs/misc/items/extra.ltx", "[ammo]\nclass=S_VOG25\ninv_name=st_ammo\n");
+    let db = Arc::new(gwe_configs::ConfigDb::load(&tree.root));
+    let items = ItemRegistry::from_config(db.clone());
+    assert!(Arc::ptr_eq(items.configs().unwrap(), &db));
+    assert_eq!(items.len(), 3);
+    assert_eq!(items.get("TEST").unwrap().weight, 2.0);
+    assert_eq!(items.get("test").unwrap().class, "II_FOOD");
+    assert_eq!(items.get("scope").unwrap().kind, ItemKind::Item);
+    assert!(items.get("scope").unwrap().weapon.is_none());
+    assert_eq!(items.get("ammo").unwrap().kind, ItemKind::Ammo);
+    assert_eq!(items.defs(), ItemRegistry::load(&tree.root.join("gamedata")).defs());
+    tree.write("gamedata/configs/defs/b.ltx", "[base]\ninv_weight=3\n");
+    assert_eq!(ItemRegistry::from_config(db).defs(), items.defs());
+    assert_eq!(ItemRegistry::load(&tree.root).get("test").unwrap().weight, 3.0);
+}
+
+#[test]
+fn definitions_65536_are_stable_across_loads() {
+    use std::fmt::Write as _;
+    let tree = TempRoot::new("bulk");
+    let mut ltx = String::from("[base]\nclass=II_FOOD\n");
+    for i in 0..65_536 {
+        writeln!(ltx, "[item_{i}]:base\ninv_name=name_{i}\ncost={i}").unwrap();
+    }
+    tree.write("gamedata/configs/system.ltx", &ltx);
+    let first = ItemRegistry::load(&tree.root);
+    let second = ItemRegistry::load(&tree.root.join("gamedata/configs"));
+    assert_eq!(first.len(), 65_536);
+    assert_eq!(first.get("ITEM_65535").unwrap().cost, 65_535);
+    assert_eq!(first.defs(), second.defs());
+    eprintln!("65536 definitions: {:.1} / {:.1} ms", first.stats().load_ms, second.stats().load_ms);
+}
+
+#[test]
+fn real_spawn_22081_and_item_classes_match_the_generation() {
+    let path = Path::new(REAL_ROOT).join("gamedata/spawns/all.spawn");
+    if !path.is_file() {
+        eprintln!("skipping external fixture {}", path.display());
+        return;
+    }
+    let items = ItemRegistry::load(Path::new(REAL_ROOT));
+    let db = items.configs().unwrap();
+    assert!(items.len() >= 1281);
+    assert_eq!(items.get("bandage").unwrap().class, "II_FOOD");
+    assert_eq!(items.get("animation_hit_wpn_knife").unwrap().class, "WP_KNIFE");
+    assert_eq!(db.value_owner("animation_hit_wpn_knife", "class").as_deref(), Some("wpn_knife"));
+    assert_eq!(db.value_owner("wpn_ak74_n", "hit_power").as_deref(), Some("default_weapon_params"));
+    assert_eq!(items.get("wpn_ak74_n").unwrap().weapon.as_ref().unwrap().hit_power, Some(0.08));
+    assert_eq!(items.get("wpn_m79").unwrap().weapon.as_ref().unwrap().hit_power, Some(0.95));
+    let repeated = ItemRegistry::load(&Path::new(REAL_ROOT).join("gamedata"));
+    assert_eq!(items.defs(), repeated.defs());
+    for def in items.defs() {
+        assert_eq!(def.class, db.class_of(&def.section).unwrap_or(""), "{}", def.section);
+        if matches!(def.class.as_str(), "WP_SCOPE" | "WP_SILEN" | "WP_GLAUN") {
+            assert!(def.weapon.is_none(), "{} is an attachment", def.section);
+        }
+        if let Some(stats) = &def.weapon {
+            let ammo: Vec<_> = db.value(&def.section, "ammo_class").unwrap_or_default()
+                .split(',').map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
+                .filter(|s| !s.is_empty()).collect();
+            assert_eq!(stats.ammo_class, ammo, "{}", def.section);
+        }
+    }
+    let t = std::time::Instant::now();
+    let spawn = gwe_alife::spawn::SpawnFile::load_all_spawn_file(&path).unwrap();
+    assert_eq!(spawn.objects.len(), 22_081);
+    let classes = || spawn.objects.iter().map(|o| db.class_of(&o.section)).collect::<Vec<_>>();
+    let first = classes();
+    assert!(first.iter().any(Option::is_some));
+    assert_eq!(first, classes());
+    eprintln!("{} items, {} weapons, {} ammo in {:.1} ms, {} spawn records in {:?}",
+        items.len(), items.stats().weapons, items.stats().ammo, items.stats().load_ms, first.len(), t.elapsed());
+}

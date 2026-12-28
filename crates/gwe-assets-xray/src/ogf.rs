@@ -217,7 +217,8 @@ impl FSlideWindowItem {
             *r = cur.u32()?;
         }
         let count = cur.u32()?;
-        let need = count as usize * 8;
+        let need = (count as usize).checked_mul(8)
+            .ok_or_else(|| XrayError::invalid("swi", "byte count overflow"))?;
         if cur.remaining() < need {
             return Err(XrayError::truncated("swi", need, cur.remaining()));
         }
@@ -568,7 +569,22 @@ impl OgfFile {
     }
 
     pub fn parse_depth(data: &[u8], depth: usize, max_depth: usize) -> XrayResult<Self> {
-        let (chunks, tail_err) = read_chunks_lenient(data);
+        Self::parse_inner(data, depth, max_depth, false)
+    }
+
+    pub(crate) fn parse_level_visual(data: &[u8]) -> XrayResult<Self> {
+        Self::parse_inner(data, 0, 1, true)
+    }
+
+    fn parse_inner(data: &[u8], depth: usize, max_depth: usize, level: bool) -> XrayResult<Self> {
+        if data.len() > 512 * 1024 * 1024 || depth > 16 {
+            return Err(XrayError::invalid("ogf", "exceeds file or nesting budget"));
+        }
+        let (chunks, tail_err) = if level {
+            (crate::chunk::read_chunks_bounded(data, 4096)?, None)
+        } else {
+            read_chunks_lenient(data)
+        };
         let mut out = OgfFile {
             total_bytes: data.len(),
             chunks: chunks.clone(),
@@ -600,11 +616,14 @@ impl OgfFile {
         }
         out.header = header;
 
-        let mut motions_raw: Option<Vec<u8>> = None;
-        let mut ikdata_raw: Option<Vec<u8>> = None;
+        let mut motions_raw = None;
+        let mut ikdata_raw = None;
 
         for ch in &chunks {
             if ch.compressed {
+                if level {
+                    return Err(XrayError::CompressedChunk { context: "level visual", id: ch.id });
+                }
                 // Unknown-compressed payloads are skipped with a warning.
                 if ch.id != chunk_id::OGF_HEADER {
                     out.warnings
@@ -641,11 +660,13 @@ impl OgfFile {
                 },
                 chunk_id::OGF_GCONTAINER => match parse_geom_container(payload) {
                     Ok(c) => out.container = Some(c),
+                    Err(e) if level => return Err(XrayError::invalid("OGF_GCONTAINER", e.to_string())),
                     Err(e) => out.warnings.push(format!("OGF_GCONTAINER: {e}")),
                 },
                 chunk_id::OGF_CHILDREN => parse_children(payload, depth, max_depth, &mut out),
                 chunk_id::OGF_CHILDREN_L => match parse_children_links(payload) {
                     Ok(ids) => out.children_links = ids,
+                    Err(e) if level => return Err(XrayError::invalid("OGF_CHILDREN_L", e.to_string())),
                     Err(e) => out.warnings.push(format!("OGF_CHILDREN_L: {e}")),
                 },
                 chunk_id::OGF_S_BONE_NAMES => match parse_bones(payload) {
@@ -656,10 +677,10 @@ impl OgfFile {
                     Ok(p) => out.smparams = Some(p),
                     Err(e) => out.warnings.push(format!("OGF_S_SMPARAMS: {e}")),
                 },
-                chunk_id::OGF_S_MOTIONS => motions_raw = Some(payload.to_vec()),
+                chunk_id::OGF_S_MOTIONS => motions_raw = Some(payload),
                 chunk_id::OGF_S_IKDATA => {
                     out.ikdata_len = Some(payload.len());
-                    ikdata_raw = Some(payload.to_vec());
+                    ikdata_raw = Some(payload);
                 }
                 chunk_id::OGF_S_USERDATA => {
                     out.userdata = Some(crate::chunk::bytes_to_string(payload));
@@ -716,7 +737,7 @@ impl OgfFile {
 
         if let Some(raw) = ikdata_raw {
             if !out.bones.is_empty() {
-                match parse_ikdata(&raw, out.bones.len()) {
+                match parse_ikdata(raw, out.bones.len()) {
                     Ok(ik) => out.ikdata = ik,
                     Err(e) => out.warnings.push(format!("OGF_S_IKDATA: {e}")),
                 }
@@ -725,7 +746,7 @@ impl OgfFile {
 
         if let Some(raw) = motions_raw {
             let slots = out.smparams.as_ref().map(|p| p.slot_count).filter(|&s| s > 0);
-            match parse_motions(&raw, slots) {
+            match parse_motions(raw, slots) {
                 Ok(m) => out.motions = Some(m),
                 Err(e) => out.warnings.push(format!("OGF_S_MOTIONS: {e}")),
             }
@@ -1018,7 +1039,7 @@ fn parse_vertices(payload: &[u8]) -> XrayResult<OgfVertices> {
     let mut cur = Cursor::new(payload);
     let format = cur.u32()?;
     let count = cur.u32()?;
-    let raw = cur.rest().to_vec();
+    let raw = cur.rest();
     // The declared format decides the stride; the payload length must cover
     // the whole declared vertex array. Never derive the stride from
     // divisibility: a short slice would index past its end in the decoders.
@@ -1028,17 +1049,16 @@ fn parse_vertices(payload: &[u8]) -> XrayResult<OgfVertices> {
         count,
         stride: info.stride as u32,
         format_name: info.display_name(format),
-        raw,
+        raw: raw.to_vec(),
     })
 }
 
 fn parse_indices(payload: &[u8]) -> XrayResult<OgfIndices> {
     let mut cur = Cursor::new(payload);
     let count = cur.u32()?;
-    let want = (count as usize).saturating_mul(2);
-    let avail = cur.remaining();
-    let take = want.min(avail);
-    let raw = cur.rest()[..take].to_vec();
+    let want = (count as usize).checked_mul(2)
+        .ok_or_else(|| XrayError::invalid("OGF_INDICES", "byte count overflow"))?;
+    let raw = cur.read_bytes(want)?.to_vec();
     Ok(OgfIndices { count, raw })
 }
 
@@ -1096,6 +1116,9 @@ fn parse_children_links(payload: &[u8]) -> XrayResult<Vec<u32>> {
     if count as usize > 1_000_000 {
         return Err(XrayError::invalid("children_l", format!("count {count} is too large")));
     }
+    if cur.remaining() < count as usize * 4 {
+        return Err(XrayError::truncated("children_l", count as usize * 4, cur.remaining()));
+    }
     let mut ids = Vec::with_capacity(count as usize);
     for _ in 0..count {
         ids.push(cur.u32()?);
@@ -1108,6 +1131,9 @@ fn parse_bones(payload: &[u8]) -> XrayResult<Vec<OgfBone>> {
     let count = cur.u32()?;
     if count > 4096 {
         return Err(XrayError::invalid("bone_names", format!("bone count {count} is too large")));
+    }
+    if cur.remaining() < count as usize * 62 {
+        return Err(XrayError::truncated("bone_names", count as usize * 62, cur.remaining()));
     }
     let mut bones = Vec::with_capacity(count as usize);
     for _ in 0..count {
@@ -1173,6 +1199,9 @@ fn parse_motion_refs2(payload: &[u8]) -> XrayResult<Vec<String>> {
     let count = cur.u32()?;
     if count as usize > 4096 {
         return Err(XrayError::invalid("motion_refs2", format!("count {count} is too large")));
+    }
+    if cur.remaining() < count as usize {
+        return Err(XrayError::truncated("motion_refs2", count as usize, cur.remaining()));
     }
     let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {

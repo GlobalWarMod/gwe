@@ -906,6 +906,27 @@ impl LuaBridge {
         released
     }
 
+    pub(crate) fn retire_agent(&mut self, slot: u32) {
+        use SimNamedEvent::*;
+        let id = u64::from(slot);
+        self.script_remove_entity(id);
+        let rejected = self.api.retire_entity(id) as u64;
+        self.commands_rejected += rejected;
+        self.commands_total += rejected;
+        self.pending_named.retain(|event| match *event {
+            Hit { attacker, victim, .. } => attacker != slot && victim != slot,
+            ActorDamaged { entity, attacker, .. } => entity != slot && attacker != slot,
+            Death { entity, killer } => entity != slot && killer != slot,
+            Hear { source, .. } => source != slot,
+            SquadAlert { .. } => true,
+            TradeStarted { trader, actor } => trader != slot && actor != slot,
+            SchemeSwitched { entity, .. } => entity != slot,
+        });
+        self.pending_events.retain(|event| !matches!(event,
+            GweEvent::GoalReached { entity, .. } | GweEvent::Damage { entity, .. } if *entity == id
+        ));
+    }
+
     /// Releases the script record bound to an ECS entity (entity despawn) and
     /// drops its Lua entry; returns the removed object id.
     pub fn script_remove_entity(&mut self, entity: u64) -> Option<u32> {

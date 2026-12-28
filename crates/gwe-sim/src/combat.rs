@@ -262,7 +262,7 @@ pub(crate) struct Weapon {
     pub hit_chance: f32,
 }
 
-/// Combat state of one agent (unused — defaults — when combat is disabled).
+/// Life and combat state. Health and damage apply regardless of the AI mode.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AgentCombat {
     /// `false` once the agent died (`hp <= 0`).
@@ -338,7 +338,7 @@ impl AgentCombat {
 /// phase swaps it in without any fallible operation, so a rejected section
 /// never touches the live combat or shot state.
 pub(crate) struct CombatSnapshot {
-    states: Vec<AgentCombat>,
+    pub(super) states: Vec<AgentCombat>,
     alive_counts: [u32; 2],
     shots: u64,
     hits: u64,
@@ -704,10 +704,10 @@ impl WorldSim {
         self.combat.enabled
     }
 
-    /// Whether agent `index` is alive (always `true` for valid indices when combat is off).
+    /// Life reflects authoritative damage even when combat AI is disabled.
     #[inline]
     pub fn agent_alive(&self, index: usize) -> bool {
-        self.agents.get(index).map_or(false, |a| a.combat.alive)
+        self.agents.get(index).is_some_and(|a| !a.removed && a.combat.alive)
     }
 
     /// ECS health of agent `index`.
@@ -786,8 +786,7 @@ impl WorldSim {
     ///
     /// Returns `None` for an invalid index or a dead agent (a corpse is not
     /// hostile); a lethal hit resets the attitude through
-    /// [`WorldSim::combat_kill`]. Nothing is serialized yet: restoring a
-    /// snapshot starts every agent `Neutral`.
+    /// [`WorldSim::combat_kill`]. The score is part of the Sim snapshot.
     pub fn apply_player_hit(
         &mut self,
         index: usize,
@@ -827,10 +826,15 @@ impl WorldSim {
         if n == 0 {
             return s;
         }
+        let mut present = 0usize;
         let mut alive = 0usize;
         let mut team0 = 0usize;
         let mut team1 = 0usize;
         for i in 0..n {
+            if self.agents[i].removed {
+                continue;
+            }
+            present += 1;
             let c = &self.agents[i].combat;
             if c.alive {
                 alive += 1;
@@ -878,7 +882,7 @@ impl WorldSim {
         s.avg_interval_s = t / cnt;
         s.avg_accuracy = a / cnt;
         s.alive = alive;
-        s.dead = n - alive;
+        s.dead = present - alive;
         s.alive_team0 = team0;
         s.alive_team1 = team1;
         s.squad_alerts = self.combat.squad_alerts;
@@ -1201,6 +1205,32 @@ impl WorldSim {
         } else {
             gather(0, positions, alive);
         }
+    }
+
+    /// Slot references are valid only during the referenced life. Retire
+    /// incoming links synchronously, including deferred LOS/fire requests.
+    pub(super) fn forget_combat_agent(&mut self, slot: usize) {
+        let id = slot as u32;
+        for i in 0..self.agents.len() {
+            if self.agents[i].combat.target == Some(id) {
+                self.combat_drop_target(i, true);
+                let state = &mut self.agents[i].combat;
+                state.contact_checked_tick = 0;
+                state.timed_action = NO_ACTION;
+            }
+            let state = &mut self.agents[i].combat;
+            if state.los_candidate == Some(id) {
+                state.los_candidate = None;
+                state.candidate_since_tick = 0;
+            }
+            if state.last_attacker == Some(id) {
+                state.last_attacker = None;
+            }
+        }
+        self.combat.acquire_reqs.clear();
+        self.combat.fire_reqs.clear();
+        self.combat.stale_reqs.clear();
+        self.combat.events.retain(|&(entity, _)| entity != slot as u64);
     }
 
     /// Drops the current target, clears combat facts and optionally replans.
@@ -1821,6 +1851,11 @@ impl WorldSim {
             agent.path_cursor = 0;
             agent.dest_node = None;
             agent.nav_pending = false;
+            agent.nav_ticket = 0;
+            agent.nav_start = NavStartCache::invalid();
+            agent.pending_goal = None;
+            agent.pending_order = None;
+            agent.order = OrderIntent::inactive();
             agent.heading = Vec3::ZERO;
         }
         if let Some(mut a) = self.world.get_mut::<Agent>(entity) {
@@ -3104,14 +3139,12 @@ impl WorldSim {
 
     /// Wave 22C: `true` while agent `index` is alive in the combat state.
     pub fn net_agent_alive(&self, index: usize) -> bool {
-        self.agents
-            .get(index)
-            .map_or(false, |agent| agent.combat.alive)
+        self.agent_alive(index)
     }
 
     /// Wave 22C: 3D distance (metres) between `from` and agent `target`, `None` for a bad index.
     pub fn net_agent_distance(&self, from: [f32; 3], target: usize) -> Option<f32> {
-        if target >= self.agents.len() || !from.iter().all(|v| v.is_finite()) {
+        if self.agent_removed(target) || !from.iter().all(|v| v.is_finite()) {
             return None;
         }
         let pos = self.combat_ecs_pos(target);
@@ -3127,7 +3160,7 @@ impl WorldSim {
     /// capsule is transparent, `from` is normally outside the world), matching the
     /// combat LOS rules. Bad indices or non-finite origins return `false`.
     pub fn net_line_of_sight(&self, from: [f32; 3], target: usize) -> bool {
-        if target >= self.agents.len() || !from.iter().all(|v| v.is_finite()) {
+        if self.agent_removed(target) || !from.iter().all(|v| v.is_finite()) {
             return false;
         }
         let pos = self.combat_ecs_pos(target);
@@ -4498,6 +4531,13 @@ mod tests {
         place_agent(&mut sim, 1, 10.0, TEST_Y, 0.0);
         place_agent(&mut sim, 2, 300.0, TEST_Y, 0.0);
         place_agent(&mut sim, 3, 12.0, TEST_Y, 0.0);
+        // This fixture saves immediately after sensing, without the normal
+        // movement commit that reconciles the synthetic sensor positions.
+        for i in 0..sim.agent_count() {
+            let p = sim.agent_position(i).unwrap();
+            sim.physics.set_character_position(sim.agents[i].character, Vec3::new(p.x, p.y, p.z))
+                .expect("place the snapshot fixture's capsule");
+        }
         let mut c = TickCounters::default();
         let mut valid_attempts = 0u32;
         for tick in 1..=60u64 {

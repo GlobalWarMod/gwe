@@ -246,6 +246,17 @@ impl LogicShared {
         true
     }
 
+    pub(crate) fn retire_entity(&self, id: u64) -> usize {
+        let mut inner = self.lock();
+        inner.snapshot.agents.retain(|a| u64::from(a.id) != id);
+        let before = inner.commands.len();
+        inner.commands.retain(|(command, _)| match command {
+            LogicCommand::SetScheme { entity, .. }
+            | LogicCommand::SwitchSection { entity, .. } => *entity != id,
+        });
+        before - inner.commands.len()
+    }
+
     /// Takes every queued command since the last drain (FIFO order).
     pub fn take_commands(&self) -> Vec<LogicCommand> {
         let mut inner = self.lock();

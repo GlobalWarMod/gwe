@@ -213,9 +213,12 @@ pub fn visual_batch_map(level: &LevelFile) -> Vec<Option<u32>> {
 /// `index == LevelFile::visuals` index; `batch` follows the
 /// `LevelFile::material_groups()` order.
 pub fn compute_visual_bounds(level: &LevelFile) -> Vec<VisualBounds> {
+    visual_bounds_with_sectors(level, &assign_sectors(level).sector_of)
+}
+
+fn visual_bounds_with_sectors(level: &LevelFile, sector_of: &[Option<u32>]) -> Vec<VisualBounds> {
     let _z = gwe_profiler::zone!("assets/bounds/visuals");
     let n = level.visuals.len();
-    let assignment = assign_sectors(level);
     let batch = visual_batch_map(level);
     let mut out = Vec::with_capacity(n);
     for (i, v) in level.visuals.iter().enumerate() {
@@ -234,7 +237,7 @@ pub fn compute_visual_bounds(level: &LevelFile) -> Vec<VisualBounds> {
             max,
             center,
             radius,
-            sector: assignment.sector_of[i],
+            sector: sector_of.get(i).copied().flatten(),
             batch: batch[i],
             index_count: v.index_count,
             source,
@@ -494,12 +497,23 @@ pub struct LevelBounds {
 }
 
 impl LevelBounds {
+    /// OGF boxes for rendering. Skip hierarchy walks and sector boxes entirely.
+    /// Membership and diagnostic counters are left unset. Use compute() for tools.
+    pub fn for_render(level: &LevelFile) -> Self {
+        let mut out = Self {
+            visuals: visual_bounds_with_sectors(level, &[]),
+            ..Self::default()
+        };
+        out.recount();
+        out
+    }
+
     /// Computes the bounds bundle from the `level` file alone (OGF header
     /// boxes; no `level.geom` needed).
     pub fn compute(level: &LevelFile) -> Self {
         let _z = gwe_profiler::zone!("assets/bounds/level");
         let assignment = assign_sectors(level);
-        let visuals = compute_visual_bounds(level);
+        let visuals = visual_bounds_with_sectors(level, &assignment.sector_of);
         let sectors = compute_sector_bounds(level, &visuals);
         let mut out = LevelBounds {
             visuals,

@@ -3,10 +3,9 @@
 //!
 //! # Model
 //!
-//! * [`ItemRegistry::load`] parses the game's item configs
-//!   (`configs/system.ltx`, `configs/weapons/*.ltx`, `configs/misc/items/*.ltx`,
-//!   `configs/misc/outfit/*.ltx`; `#include` directives are expanded and
-//!   section inheritance `[section]:base` is resolved across files) into
+//! * [`ItemRegistry::load`] builds a view of [`gwe_configs::ConfigDb`]
+//!   including the system graph and supplementary item roots. The same
+//!   immutable generation supplies Lua and equipment with all resolved
 //!   [`ItemDef`]s. Broken sections / unparsable numbers are collected in
 //!   [`ItemRegistry::warnings`], never a panic; a missing root yields an empty
 //!   registry.

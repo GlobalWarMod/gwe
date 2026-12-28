@@ -10,7 +10,7 @@
 //!   chunks `1..=count` hold per-motion data: name, key length, then per-bone
 //!   key channels (rotation `CKeyQR`/`CKeyQT8`/`CKeyQT16` + translation).
 
-use crate::chunk::{read_chunks_lenient, Cursor};
+use crate::chunk::{read_chunks_bounded, Cursor};
 use crate::error::{XrayError, XrayResult};
 
 /// Motion flag: effect (non-looping) motion (`esmFX`).
@@ -40,6 +40,17 @@ pub const FL_TKEY_16_IS_BIT: u8 = 1 << 2;
 /// number (`0xffff_ffff`) must be rejected before it sizes any allocation.
 /// Real rigs stay far below this; tools keep headroom without trusting files.
 pub const MAX_MOTION_SLOTS: usize = 4096;
+const MAX_CHANNELS: usize = 1_048_576;
+const MAX_MOTION_BYTES: usize = 256 * 1024 * 1024;
+const MAX_MOTION_FRAMES: u32 = 1_048_576;
+const MAX_NAME_BYTES: usize = 4096;
+
+fn motion_name(cur: &mut Cursor<'_>) -> XrayResult<String> {
+    if !cur.rest().iter().take(MAX_NAME_BYTES + 1).any(|&b| b == 0) {
+        return Err(XrayError::invalid("motion name", "missing NUL within 4096 bytes"));
+    }
+    Ok(cur.string_z()?.to_ascii_lowercase())
+}
 
 /// A bone reference inside a partition of `S_SMPARAMS`.
 #[derive(Debug, Clone, Default)]
@@ -133,6 +144,9 @@ impl SmParams {
 /// error, and every counted list must fit in the remaining payload bytes.
 pub fn parse_smparams(data: &[u8]) -> XrayResult<SmParams> {
     let mut cur = Cursor::new(data);
+    if data.len() > 16 * 1024 * 1024 {
+        return Err(XrayError::invalid("smparams", "metadata exceeds 16 MiB"));
+    }
     let version = cur.u16()?;
     if version == 0 || version > 4 {
         return Err(XrayError::invalid(
@@ -153,16 +167,19 @@ pub fn parse_smparams(data: &[u8]) -> XrayResult<SmParams> {
     let mut slot_owners: Vec<(u32, String)> = Vec::new();
     let mut max_slot: Option<u32> = None;
     for _ in 0..part_count {
-        let name = cur.string_z()?.to_ascii_lowercase();
+        let name = motion_name(&mut cur)?;
         let bone_count = cur.u16()?;
         // Each bone entry needs at least an empty name (NUL) and a u32 slot.
         let min_bones = bone_count as usize * 5;
         if cur.remaining() < min_bones {
             return Err(XrayError::truncated("smparams bones", min_bones, cur.remaining()));
         }
+        if bone_count as usize > MAX_MOTION_SLOTS {
+            return Err(XrayError::invalid("smparams", format!("part {name}: too many bones {bone_count}")));
+        }
         let mut bones = Vec::with_capacity(bone_count as usize);
         for _ in 0..bone_count {
-            let bname = cur.string_z()?.to_ascii_lowercase();
+            let bname = motion_name(&mut cur)?;
             let slot = cur.u32()?;
             if slot as usize >= MAX_MOTION_SLOTS {
                 return Err(XrayError::invalid(
@@ -198,7 +215,7 @@ pub fn parse_smparams(data: &[u8]) -> XrayResult<SmParams> {
     }
     let mut motion_defs = Vec::with_capacity(motion_count as usize);
     for _ in 0..motion_count {
-        let name = cur.string_z()?.to_ascii_lowercase();
+        let name = motion_name(&mut cur)?;
         let flags = cur.u32()?;
         let bone_or_part = cur.u16()?;
         let motion = cur.u16()?;
@@ -377,7 +394,12 @@ pub fn parse_motions(data: &[u8], slots: Option<usize>) -> XrayResult<MotionSet>
             ));
         }
     }
-    let (chunks, _tail_err) = read_chunks_lenient(data);
+    if data.len() > MAX_MOTION_BYTES {
+        return Err(XrayError::invalid("smotions", "motion stream exceeds 256 MiB"));
+    }
+    let chunks = read_chunks_bounded(data, 65_536)?;
+    let mut key_budget = MAX_MOTION_BYTES;
+    let mut name_budget = 8 * 1024 * 1024usize;
     if chunks.is_empty() {
         return Err(XrayError::invalid("smotions", "no chunks in OGF_S_MOTIONS"));
     }
@@ -412,8 +434,13 @@ pub fn parse_motions(data: &[u8], slots: Option<usize>) -> XrayResult<MotionSet>
         }
         let payload = &data[ch.offset..ch.end()];
         let mut cur = Cursor::new(payload);
-        match cur.string_z() {
-            Ok(name) => mc.name = name.to_ascii_lowercase(),
+        match motion_name(&mut cur) {
+            Ok(name) => {
+                name_budget = name_budget.checked_sub(name.len()).ok_or_else(|| {
+                    XrayError::invalid("smotions", "motion names exceed 8 MiB")
+                })?;
+                mc.name = name;
+            }
             Err(e) => {
                 mc.walk_error = Some(format!("motion name: {e}"));
                 set.motions.push(mc);
@@ -434,12 +461,23 @@ pub fn parse_motions(data: &[u8], slots: Option<usize>) -> XrayResult<MotionSet>
         }
         if let Some(slots) = slots {
             mc.channel_slots = slots;
-            let mut channels = Vec::with_capacity(slots);
+            if mc.key_len > MAX_MOTION_FRAMES {
+                mc.walk_error = Some(format!("{}: frame count {} exceeds limit", mc.name, mc.key_len));
+                set.motions.push(mc);
+                continue;
+            }
+            // Never reserve all declared slots for a short clip. Only retain
+            // complete channels and charge the decoded key widths (QT8 expands).
+            let mut channels = Vec::new();
             for slot in 0..slots {
-                match read_channel(&mut cur, slot, mc.key_len) {
+                let offset = ch.offset + cur.position();
+                if set.total_channels + channels.len() == MAX_CHANNELS {
+                    return Err(XrayError::invalid("smotions", format!("{}: channel budget exceeded at {offset}", mc.name)));
+                }
+                match read_channel(&mut cur, slot, mc.key_len, &mut key_budget) {
                     Ok(ch) => channels.push(ch),
                     Err(e) => {
-                        mc.walk_error = Some(format!("slot {slot} of {slots}: {e}"));
+                        mc.walk_error = Some(format!("{}: slot {slot} of {slots} at byte {offset}: {e}", mc.name));
                         break;
                     }
                 }
@@ -473,8 +511,18 @@ fn key_bytes(count: usize, width: usize, what: &str) -> XrayResult<usize> {
     })
 }
 
-fn read_channel(cur: &mut Cursor<'_>, slot: usize, key_len: u32) -> XrayResult<MotionChannel> {
+fn read_channel(
+    cur: &mut Cursor<'_>,
+    slot: usize,
+    key_len: u32,
+    budget: &mut usize,
+) -> XrayResult<MotionChannel> {
     let flags = cur.u8()?;
+    let rotations = if flags & FL_RKEY_ABSENT != 0 { 1 } else { key_len };
+    let translations = if flags & FL_TKEY_PRESENT != 0 { key_len } else { 0 };
+    let bytes = rotations as usize * 8 + translations as usize * 6;
+    let remaining = budget.checked_sub(bytes)
+        .ok_or_else(|| XrayError::invalid("smotions", "decoded key budget exceeded"))?;
     let mut ch = MotionChannel {
         slot,
         flags,
@@ -530,6 +578,7 @@ fn read_channel(cur: &mut Cursor<'_>, slot: usize, key_len: u32) -> XrayResult<M
     } else {
         ch.init_t = cur.vec3()?;
     }
+    *budget = remaining;
     Ok(ch)
 }
 
@@ -643,5 +692,27 @@ mod tests {
         assert_eq!(m.channels.len(), 1, "partial channels stay for diagnostics");
         let err = m.walk_error.as_ref().expect("walk error recorded");
         assert!(err.contains("slot 1 of 3"), "{err}");
+    }
+
+    #[test]
+    fn short_clips_do_not_reserve_slot_arrays_and_later_motion_survives() {
+        let mut stream = Vec::new();
+        for id in 1u32..=4097 {
+            let mut clip = z("short");
+            clip.extend(1u32.to_le_bytes());
+            if id == 4097 {
+                clip.push(FL_RKEY_ABSENT);
+                clip.extend([0u8; 20]);
+            }
+            stream.extend(id.to_le_bytes());
+            stream.extend((clip.len() as u32).to_le_bytes());
+            stream.extend(clip);
+        }
+        let set = parse_motions(&stream, Some(MAX_MOTION_SLOTS)).unwrap();
+        assert!(set.motions[..4096].iter().all(|m| m.channels.capacity() == 0));
+        assert!(set.motions[0].walk_error.as_ref().unwrap().contains("at byte"));
+        let set = parse_motions(&stream, Some(1)).unwrap();
+        assert!(set.motions.last().unwrap().walk_error.is_none());
+        assert_eq!(set.total_channels, 1);
     }
 }

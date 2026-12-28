@@ -1250,9 +1250,7 @@ impl SimNpcView {
                     // --- combat signals of the sim (`--combat`) --------------
                     // The hp/ammo deltas and the pulse timers were refreshed
                     // for every agent above; only the state machine consumes
-                    // them here (without combat every agent is alive, has no
-                    // target and no weapon: only the movement signals drive
-                    // the machine).
+                    // them here. Damage and death also exist without combat AI.
                     let alive = view.alive;
                     // The fire direction is held until the pulse ends: losing
                     // the target mid-burst keeps the aim overlay (plan 57 L5).

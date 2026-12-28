@@ -13,7 +13,6 @@
 //!   sky / rain / weather / clouds (`apply_sky_options`, which reloads the
 //!   weather file and the cloud overrides);
 //! * details: radius / scale live (`DetailsSystem::apply_live_options`);
-//! * culler: portal culling (`CullContext::set_portal_culling`);
 //! * profiler mode (`gwe_profiler::set_mode`);
 //! * app state: frozen time `r_fixed_time` and `r_view_far` (read by the frame
 //!   loops from [`RuntimeCvars::fixed_time`] / [`RuntimeCvars::view_far`]);
@@ -37,7 +36,7 @@ use gwe_render::{
 };
 
 use super::cvars_app;
-use super::{cull, details, weather_app, Config};
+use super::{details, weather_app, Config};
 
 /// What a changed cvar does at runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,8 +64,6 @@ pub enum ChangeKind {
     ViewFar,
     /// Detail objects (`r_detail*`).
     Details,
-    /// Portal culling (`r_portal_cull`).
-    PortalCull,
     /// Profiler mode (`r_profile`).
     Profile,
     /// Applied by the console / statistics overlay (`con_*`, `r_showfps`).
@@ -95,7 +92,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_shadow_cascades",
     "r_shadow_distance",
     "r_shadow_pcf",
-    // Deferred / water / app state / details / cull / profiler
+    // Deferred / water / app state / details / profiler
     "r_contact_ao",
     "r_contact_shadows",
     "r_local_bounce",
@@ -109,7 +106,6 @@ const TRACKED_CVARS: &[&str] = &[
     "r_details",
     "r_detail_density",
     "r_detail_height",
-    "r_portal_cull",
     "r_profile",
     // Weather (baseline weather file, sky, clouds, FX)
     "r_sky",
@@ -208,7 +204,6 @@ pub fn classify_change(name: &str) -> ChangeKind {
         "r_view_far" => ChangeKind::ViewFar,
         "r_detail_radius" | "r_detail_scale" | "r_details" | "r_detail_density"
         | "r_detail_height" => ChangeKind::Details,
-        "r_portal_cull" => ChangeKind::PortalCull,
         "r_profile" => ChangeKind::Profile,
         "con_open" | "con_height" | "con_font_scale" | "r_showfps" => ChangeKind::Console,
         "r_backend" | "r_vsync" | "r_hdr" | "r_pbr" | "r_statics" | "r_cull" | "r_cull_stats"
@@ -246,7 +241,6 @@ struct CvarValues {
     water: bool,
     water_mode: WaterMode,
     details: details::DetailsOptions,
-    portal_cull: bool,
     profile: Option<gwe_profiler::ProfileMode>,
     sky: bool,
     rain: bool,
@@ -300,7 +294,6 @@ impl CvarValues {
                 scale: f("r_detail_scale", details::DEFAULT_SCALE),
                 height: f("r_detail_height", details::DEFAULT_HEIGHT),
             },
-            portal_cull: b("r_portal_cull", true),
             profile: gwe_profiler::ProfileMode::parse(reg.get_enum("r_profile").unwrap_or("off")),
             sky: b("r_sky", true),
             rain: b("r_rain", true),
@@ -444,7 +437,6 @@ impl RuntimeCvars {
         registry: &gwe_core::SharedCVars,
         renderer: &mut Renderer,
         mut details: Option<&mut details::DetailsSystem>,
-        mut cull: Option<&mut cull::CullContext>,
         cfg: &Config,
     ) -> bool {
         let Some(CvarChanges { values, changed }) = self.poll_changes(registry)
@@ -463,7 +455,6 @@ impl RuntimeCvars {
         let mut water = false;
         let mut water_mode = false;
         let mut detail_live = false;
-        let mut portal = false;
         let mut profile = false;
         for (name, value) in &changed {
             match classify_change(name) {
@@ -476,7 +467,6 @@ impl RuntimeCvars {
                 ChangeKind::Water => water = true,
                 ChangeKind::WaterMode => water_mode = true,
                 ChangeKind::Details => detail_live = true,
-                ChangeKind::PortalCull => portal = true,
                 ChangeKind::Profile => profile = true,
                 ChangeKind::FixedTime | ChangeKind::ViewFar => {}
                 ChangeKind::Console => {}
@@ -584,19 +574,6 @@ impl RuntimeCvars {
                 }
             }
         }
-        if portal {
-            let on = values.portal_cull;
-            match cull.as_deref_mut() {
-                Some(c) => {
-                    c.set_portal_culling(on);
-                    log::info!("cvars: portal culling {}", if on { "on" } else { "off" });
-                }
-                None => log::info!(
-                    "cvars: portal culling {} (culling disabled for this run)",
-                    if on { "on" } else { "off" }
-                ),
-            }
-        }
         if profile {
             if let Some(mode) = values.profile {
                 gwe_profiler::set_mode(mode);
@@ -691,7 +668,7 @@ mod tests {
         assert_eq!(classify_change("r_fixed_time"), ChangeKind::FixedTime);
         assert_eq!(classify_change("r_view_far"), ChangeKind::ViewFar);
         assert_eq!(classify_change("r_detail_scale"), ChangeKind::Details);
-        assert_eq!(classify_change("r_portal_cull"), ChangeKind::PortalCull);
+        assert_eq!(classify_change("r_portal_cull"), ChangeKind::Ignored);
         assert_eq!(classify_change("r_profile"), ChangeKind::Profile);
         assert_eq!(classify_change("con_height"), ChangeKind::Console);
         assert_eq!(classify_change("r_showfps"), ChangeKind::Console);
@@ -867,7 +844,7 @@ mod tests {
         let cfg = Config::default();
 
         for _ in 0..100 {
-            assert!(!rt.apply(&registry, &mut renderer, None, None, &cfg));
+            assert!(!rt.apply(&registry, &mut renderer, None, &cfg));
         }
         assert_eq!((rt.builds, rt.applies, rt.checks), (0, 0, 100));
 
@@ -875,11 +852,11 @@ mod tests {
             let mut reg = cvars_app::lock(&registry);
             reg.set("r_exposure", "0.5").unwrap();
         }
-        assert!(rt.apply(&registry, &mut renderer, None, None, &cfg));
+        assert!(rt.apply(&registry, &mut renderer, None, &cfg));
         assert_eq!(renderer.tonemap().exposure, 0.5);
         assert_eq!((rt.builds, rt.applies), (1, 1));
         for _ in 0..10 {
-            assert!(!rt.apply(&registry, &mut renderer, None, None, &cfg));
+            assert!(!rt.apply(&registry, &mut renderer, None, &cfg));
         }
         assert_eq!((rt.builds, rt.applies), (1, 1), "one apply per change");
 
@@ -889,10 +866,10 @@ mod tests {
             reg.set("r_shadows", "1").unwrap();
             reg.set("r_shadow_distance", "30").unwrap();
         }
-        assert!(rt.apply(&registry, &mut renderer, None, None, &cfg));
+        assert!(rt.apply(&registry, &mut renderer, None, &cfg));
         assert_eq!(rt.fixed_time, Some(12.5));
         assert_eq!(renderer.shadows().max_distance, 30.0);
-        assert!(!rt.apply(&registry, &mut renderer, None, None, &cfg));
+        assert!(!rt.apply(&registry, &mut renderer, None, &cfg));
         assert_eq!((rt.builds, rt.applies), (2, 2));
         assert_eq!(rt.applied_changes, 1 + 3);
 
@@ -907,19 +884,19 @@ mod tests {
             let mut reg = cvars_app::lock(&registry);
             reg.set("r_water_mode", "high").unwrap();
         }
-        assert!(rt.apply(&registry, &mut renderer, None, None, &cfg));
+        assert!(rt.apply(&registry, &mut renderer, None, &cfg));
         let high = renderer.water_status();
         assert_eq!(high.requested, WaterMode::High);
         assert_eq!(high.effective, WaterMode::High, "high became effective");
         assert!(renderer.water_high_active());
         assert!(high.error.is_none());
-        assert!(!rt.apply(&registry, &mut renderer, None, None, &cfg));
+        assert!(!rt.apply(&registry, &mut renderer, None, &cfg));
         assert_eq!(renderer.water_mode(), WaterMode::High, "repeat is idempotent");
         {
             let mut reg = cvars_app::lock(&registry);
             reg.set("r_water_mode", "xray").unwrap();
         }
-        assert!(rt.apply(&registry, &mut renderer, None, None, &cfg));
+        assert!(rt.apply(&registry, &mut renderer, None, &cfg));
         let xray = renderer.water_status();
         assert_eq!(xray.requested, WaterMode::Xray);
         assert_eq!(xray.effective, WaterMode::Xray);

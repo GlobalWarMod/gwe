@@ -188,9 +188,6 @@ struct Config {
     /// Draw-range budget factor of the culler (`--cull-budget`, default 1;
     /// `0` = every exact visible run, unlimited draw calls).
     cull_budget: u32,
-    /// Disable portal (sector graph) culling on top of the frustum pass
-    /// (`--no-portal-cull`; A/B baseline — portal culling is on by default).
-    no_portal_cull: bool,
     /// Skip the spawn static objects (`--no-statics`).
     no_statics: bool,
     /// Append the `level.cform` collider overlay (`--draw-colliders`).
@@ -457,7 +454,6 @@ impl Default for Config {
             view_far: None,
             fixed_time: None,
             cull_budget: cull::DEFAULT_RANGE_BUDGET_FACTOR,
-            no_portal_cull: false,
             no_statics: false,
             draw_colliders: false,
             pbr: true,
@@ -618,12 +614,12 @@ fn print_help() {
     println!("  --dialog <id>        open the X-Ray dialogue <id> in the dialogue panel (gwe-dialogs)");
     println!("  --dialog-profile N   also check that dialog <id> is offered to NPC profile N");
     println!("  --no-cull            disable spatial culling, keep pickup and exclusion masks");
-    println!("  --cull-stats         per-view visible visuals/batches/ranges + portal/frustum/far cull split");
+    println!("  --cull-stats         per-view visible visuals/batches/ranges + frustum/far cull split");
     println!("  --view-far M         override the camera far plane of every view in meters (play default 700 m)");
     println!("  --fixed-time S       freeze the animation clock (orbit + play, weather/water/rain) at S seconds");
     println!("  --camera X,Y,Z,YAW,PITCH  free camera override in meters / degrees (all views, after orbit/player camera)");
     println!("  --cull-budget N      draw-range budget factor of the culler (default 2, 0 = exact runs)");
-    println!("  --no-portal-cull     disable portal (sector graph) culling: frustum + far only (A/B)");
+    println!("  --no-portal-cull     legacy flag, ignored (world culling already uses frustum + far)");
     println!("  --no-statics         skip the spawn static objects from level.spawn (default: drawn)");
     println!("  --draw-colliders     draw the level.cform collider trimesh (green additive lines, debug)");
     println!("  --no-pbr             disable PBR-lite world materials (THM bump maps / specular; default on)");
@@ -1242,7 +1238,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     .parse()
                     .map_err(|e| format!("bad --cull-budget: {e}"))?;
             }
-            "--no-portal-cull" => cfg.no_portal_cull = true,
+            "--no-portal-cull" => {} // Compatibility notice via the CVar mapping.
             "--no-statics" => cfg.no_statics = true,
             "--items-selftest" => cfg.items_selftest = true,
             "--report-shaders" => cfg.report_shaders = true,
@@ -1968,7 +1964,7 @@ fn start_net_session(
         net_app::NetSession::host(cfg.net_port, cfg.net_max_clients, &cfg.net_name, identity)
     } else {
         let addr = cfg.net_connect.as_deref().unwrap_or("");
-        net_app::NetSession::client_resumable(addr, &cfg.net_name, identity)
+        net_app::NetSession::prepare_resumable_client(addr, &cfg.net_name, identity)
     }
 }
 
@@ -2682,18 +2678,7 @@ fn print_cull_mode(cull: &Option<cull::CullContext>, cfg: &Config) {
             c.hidden_visuals()
         ),
         Some(c) => println!(
-            "world culling: {} + frustum + far on {} visuals / {} batches ({} local-space tree visuals always visible, range budget x{}, detailed stats {})",
-            if c.portal_culling() {
-                format!(
-                    "portal ({} sectors / {} portals)",
-                    c.sector_count(),
-                    c.portal_count()
-                )
-            } else if c.sector_count() > 0 {
-                "no portal (--no-portal-cull)".to_string()
-            } else {
-                "no portal (no sector graph)".to_string()
-            },
+            "world culling: frustum + far on {} visuals / {} batches ({} local-space tree visuals always visible, range budget x{}, detailed stats {})",
             c.total_visuals(),
             c.total_batches(),
             c.uncullable_visuals(),
@@ -3219,7 +3204,7 @@ fn exit_save_decision(
             "fatal error exit: no new snapshot is written to the main slot".to_string(),
         ),
         ExitReason::Cancelled => ExitSaveDecision::Skip(
-            "cancelled before the first presented frame: no new snapshot is written to the main slot"
+            "cancelled before the first presented frame on the current surface: no new snapshot is written to the main slot"
                 .to_string(),
         ),
         ExitReason::Normal | ExitReason::WindowClose | ExitReason::Escape => {
@@ -4422,7 +4407,12 @@ fn quick_actions_allowed(
 }
 
 struct WindowedState {
-    surface: rhi::Surface,
+    // The device and its uploaded world outlive the native window. Only the
+    // surface holds a SharedWindow and must be released before Suspended returns.
+    surface: Option<rhi::Surface>,
+    instance: WgpuInstance,
+    surface_format: rhi::Format,
+    presented_since_attach: bool,
     device: Arc<dyn Device>,
     renderer: Renderer,
     start: Instant,
@@ -4570,6 +4560,50 @@ fn frame_weapon_input(
     weapon_app::WeaponInput {
         fire: playing && !paused && !blocked && input.just_pressed(ActionId::Fire),
         reload: playing && !paused && !blocked && input.just_pressed(ActionId::Reload),
+    }
+}
+
+impl WindowedState {
+    fn detach_window(&mut self) -> Result<(), String> {
+        self.surface = None;
+        self.presented_since_attach = false;
+        self.input.clear();
+        self.input.captured = false;
+        self.router = ui_router::WindowInputRouter::new();
+        self.stop_owner()?;
+        self.owner_tail = None;
+        self.sim_shots = self.sim_shots.take().map(|_| Default::default());
+        Ok(())
+    }
+
+    fn attach_window(&mut self, window: &WindowRef, cfg: &Config) -> Result<(), String> {
+        if self.surface.is_some() {
+            return Ok(());
+        }
+        let surface = self.instance.create_surface(&SharedWindow::new(window.clone())).map_err(rerr)?;
+        let (w, h) = window.inner_size();
+        let size = resolution_app::classify_resize(
+            w, h, cfg.test_scene, self.device.capabilities().max_texture_dimension_2d,
+        ).map_err(|e| format!("resume window size: {e}"))?;
+        let (width, height) = match size {
+            gwe_render::WindowSize::Active { width, height } => (width, height),
+            gwe_render::WindowSize::Paused => self.applied_window_resolution,
+        };
+        let format = self.device.configure_surface(&surface, width, height, cfg.vsync).map_err(rerr)?;
+        if format != self.surface_format {
+            return Err(format!("resume surface format changed from {:?} to {format:?}", self.surface_format));
+        }
+        self.surface = Some(surface);
+        self.frame_pacer = frame_pace::FramePacer::new();
+        self.motion = Default::default();
+        let capture = self.cursor_capture_wanted && !self.input.paused
+            && !host_panels(self).blocks_gameplay() && !save_ui::menu_is_open(self);
+        window.set_cursor_capture(capture);
+        self.input.captured = window.is_cursor_captured();
+        self.last_frame = Instant::now();
+        window.request_redraw();
+        log::info!("window reattached: epoch {} tick {}", self.world_generation, self.visible_tick());
+        Ok(())
     }
 }
 
@@ -4890,7 +4924,7 @@ fn run_windowed(
                         requested = ExitReason::Fatal;
                     }
                 }
-                let world_established = state.as_ref().is_some_and(|st| st.frames_done > 0);
+                let world_established = state.as_ref().is_some_and(|st| st.presented_since_attach);
                 let reason = requested.effective(world_established);
                 {
                     let mut s = status.borrow_mut();
@@ -5105,6 +5139,17 @@ fn run_windowed(
                 Flow::Exit
             };
 
+            // A late event from the previous window cannot submit a command,
+            // advance the clock or save a suspended session.
+            if state.as_ref().is_some_and(|st| st.surface.is_none()) {
+                match &event {
+                    PlatformEvent::Resumed(_) | PlatformEvent::Suspended => {}
+                    PlatformEvent::Input(InputEvent::CloseRequested) => {
+                        return finish(&mut state, wref, ExitReason::WindowClose);
+                    }
+                    _ => return Flow::Continue,
+                }
+            }
             // ---- in-game console input routing (plan 40 §2) -----------------
             // While open the console consumes every input event (typing, wheel
             // scroll, clicks) so the game / Lua UI / HUD never see it; while
@@ -5227,6 +5272,13 @@ fn run_windowed(
             }
             match event {
                 PlatformEvent::Resumed(window) => {
+                    if let Some(st) = state.as_mut() {
+                        if let Err(e) = st.attach_window(&window, &cfg) {
+                            record_first_error(&error, e);
+                            return finish(&mut state, wref, ExitReason::Fatal);
+                        }
+                        return Flow::Continue;
+                    }
                     let result: Result<WindowedState, String> = (|| {
                         let shared = SharedWindow::new(window.clone());
                         let instance = WgpuInstance::with_backend(cfg.backend).map_err(rerr)?;
@@ -5358,7 +5410,10 @@ fn run_windowed(
                             world_views,
                             sim_shots: (sim.is_some() && audio_for_handler.borrow().is_some())
                                 .then(sim_app::ShotFrame::default),
-                            surface,
+                            surface: Some(surface),
+                            instance,
+                            surface_format: format,
+                            presented_since_attach: false,
                             device,
                             renderer,
                             start: started_at,
@@ -5407,8 +5462,9 @@ fn run_windowed(
                             // Gameplay wants the cursor: free-cam always, play
                             // when there is no Lua UI menu (menu keeps it free
                             // until Enter / a click enters the game).
+                            let pause_reason = st.ui_lua.as_ref().and_then(|ui| ui.startup_pause_reason());
                             st.cursor_capture_wanted = cfg.free_cam
-                                || (cfg.play && st.playing() && st.ui_lua.is_none());
+                                || (cfg.play && st.playing() && pause_reason.is_none());
                             if cfg.free_cam {
                                 // Capture the cursor for mouse look (Escape
                                 // toggles the release) and log the controls.
@@ -5430,7 +5486,7 @@ fn run_windowed(
                                 }
                             }
                             if cfg.play && st.playing() {
-                                if st.ui_lua.is_some() {
+                                if let Some(reason) = pause_reason {
                                     // Lua UI menu: keep the cursor free so the
                                     // screen is clickable; Escape / a UI click
                                     // switches between menu and gameplay.
@@ -5438,7 +5494,7 @@ fn run_windowed(
                                     st.input.captured = window.is_cursor_captured();
                                     st.input.paused = true;
                                     log::info!(
-                                        "play+ui_lua: cursor left free for the Lua UI menu (captured {}, paused {})",
+                                        "play+ui_lua: {reason} owns input (captured {}, paused {}). Close the panel, then press Enter or click to play",
                                         st.input.captured,
                                         st.input.paused
                                     );
@@ -6076,7 +6132,7 @@ fn run_windowed(
                         Ok(gwe_render::WindowSize::Active { width, height }) => {
                             if let Some(st) = state.as_mut() {
                                 match st.device.configure_surface(
-                                    &st.surface,
+                                    st.surface.as_ref().expect("attached window"),
                                     width,
                                     height,
                                     cfg.vsync,
@@ -6215,21 +6271,19 @@ fn run_windowed(
 
                     // Runtime cvar layer (plan 40 §3): one lock + revision
                     // compare when nothing changed; on a change the renderer /
-                    // details / culler / profiler are re-configured through
+                    // details / profiler are re-configured through
                     // their setters (the rest warns "requires restart" once).
                     {
                         let WindowedState {
                             runtime,
                             renderer,
                             details,
-                            cull,
                             ..
                         } = st;
                         runtime.apply(
                             &cvars_for_handler,
                             renderer,
                             details.as_mut(),
-                            cull.as_mut(),
                             &cfg,
                         );
                     }
@@ -6321,7 +6375,21 @@ fn run_windowed(
                         .sim
                         .as_ref()
                         .map_or(st.world_generation, |rt| rt.world_epoch());
-                    if st.world_views.epoch() != ui_epoch {
+                    let switched = st.world_views.epoch() != ui_epoch;
+                    if switched {
+                        // This frame was sampled in the previous world. Present
+                        // the restored state before advancing either clock.
+                        st.input.clear();
+                        early_input.clear();
+                        st.owner_tail = None;
+                        st.motion = Default::default();
+                        st.sim_shots = st.sim_shots.take().map(|_| Default::default());
+                        st.router = ui_router::WindowInputRouter::new();
+                        st.last_frame = Instant::now();
+                        st.runtime.apply(&cvars_for_handler, &mut st.renderer, st.details.as_mut(), &cfg);
+                        if let Some(audio) = audio_for_handler.borrow_mut().as_mut() {
+                            audio.detach_sources();
+                        }
                         let (tick, remainder) = match st.sim.as_ref() {
                             Some(rt) => (rt.ticks(), rt.accumulator()),
                             None => st
@@ -6349,6 +6417,8 @@ fn run_windowed(
                         ui.poll_input_capture();
                     }
                     drop(controls);
+                    let (dt_raw, dt) = if switched { (0.0, 0.0) } else { (dt_raw, dt) };
+                    let controls_blocked = switched || controls_blocked;
                     let mut owner_input = sim_owner::Input::default();
                     let player_zone = gwe_profiler::zone!("frame/player");
                     // 1) player step: fixed 60 Hz steps accumulated from the real
@@ -7035,7 +7105,7 @@ fn run_windowed(
                         }
                         let acq_t0 = if tele_metrics { Some(Instant::now()) } else { None };
                         let _zpresent = gwe_profiler::zone!("present");
-                        let acquired = st.device.acquire_frame(&st.surface);
+                        let acquired = st.device.acquire_frame(st.surface.as_ref().expect("attached window"));
                         if let Some(t) = acq_t0 {
                             acquire_ms = t.elapsed().as_secs_f64() * 1000.0;
                             attempt.phases.pre_acquire_ms = pre_acquire_ms;
@@ -7092,7 +7162,7 @@ fn run_windowed(
                                 ) {
                                     Ok(gwe_render::WindowSize::Active { width, height }) => {
                                         if let Err(e) = st.device.configure_surface(
-                                            &st.surface,
+                                            st.surface.as_ref().expect("attached window"),
                                             width,
                                             height,
                                             cfg.vsync,
@@ -7144,6 +7214,7 @@ fn run_windowed(
                         Ok(report) => {
                             let stats_zone = gwe_profiler::zone!("frame/statistics");
                             st.frames_done += 1;
+                            st.presented_since_attach = true;
                             status.borrow_mut().frames_presented = st.frames_done;
                             // Plan 62 M1: the presented attempt metadata is
                             // taken from `FrameReport::frame_index` (the
@@ -7493,7 +7564,17 @@ fn run_windowed(
                 }
                 PlatformEvent::Input(_) => Flow::Continue,
                 PlatformEvent::Suspended => {
-                    state = None;
+                    if let Some(st) = state.as_mut().filter(|st| st.surface.is_some()) {
+                        early_input.clear();
+                        wref.set_cursor_capture(false);
+                        if let Some(audio) = audio_for_handler.borrow_mut().as_mut() {
+                            audio.detach_sources();
+                        }
+                        if let Err(e) = st.detach_window() {
+                            record_first_error(&error, e);
+                            return finish(&mut state, wref, ExitReason::Fatal);
+                        }
+                    }
                     Flow::Continue
                 }
             }
@@ -7563,6 +7644,8 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Capture migration warnings from archived settings and legacy switches.
+    init_logging(cfg.log_level.as_deref());
     // ---- CVars (plan 40 §1): one shared registry, archive < CLI ----------
     // Precedence: CLI (`--flag` mappings + `--cvar`) > archive file
     // (`<root>/appdata/gwe_settings.ltx`) > default. The effective values are
@@ -7603,7 +7686,6 @@ fn main() {
     // any resource (shaders, configs, level, assets) is read.
     let requirements = RunRequirements::from_config(&cfg);
     let status: Rc<RefCell<RunStatus>> = Rc::new(RefCell::new(RunStatus::default()));
-    init_logging(cfg.log_level.as_deref());
     for warning in &cvar_warnings {
         log::warn!("cvars: {warning}");
     }
@@ -7629,7 +7711,6 @@ fn main() {
         println!("{line}");
         log::info!("{line}");
     }
-    init_logging(cfg.log_level.as_deref());
     log::info!(
         "requirements: strict {} | diagnostic scene {} | game mode {} | allow fallback {}",
         requirements.strict,
@@ -7780,17 +7861,19 @@ fn main() {
     }
     let actual_level: Option<String> = assets.as_ref().map(|a| a.level_name.clone());
     let mut save_store = save_app::SaveStore::new(&cfg.root, actual_level.as_deref());
+    save_store.require_components(cfg.sim, cfg.play);
     // World simulation (`--sim`) and the first-person player (`--play`): both need
     // a real loaded level (`level.cform`).
     let mut sim: Option<sim_app::SimRuntime> = None;
     let mut player_state: Option<player::PlayerSystem> = None;
+    let mut prepared_items = None;
     if cfg.sim || cfg.play {
         match &assets {
             Some(a) => {
                 let level = a.level_name.clone();
                 let focus = a.focus;
                 if cfg.sim {
-                    let sim_built = save_app::identity::build_sim(&mut save_store, !cfg.headless, || {
+                    let build_sim = || save_app::identity::build_sim(&mut save_store, !cfg.headless, || {
                         if cfg.sim_combat {
                             sim_app::SimRuntime::new_with_combat(
                                 &cfg.root,
@@ -7802,6 +7885,8 @@ fn main() {
                             sim_app::SimRuntime::new(&cfg.root, &level, cfg.sim_agents)
                         }
                     });
+                    let (sim_built, registry) = items_app::prepare_during_sim(&cfg.root, build_sim);
+                    prepared_items = registry;
                     match sim_built {
                         Ok(rt) => {
                             for line in rt.build_lines() {
@@ -7905,12 +7990,10 @@ fn main() {
     // HUD model from the already loaded item registry.
     let items_app: Option<items_app::ItemsApp> = if root_exists {
         let _z = gwe_profiler::zone!("assets/load_items");
-        let level = assets.as_deref().map(|a| a.level_name.clone());
-        let static_visuals: Vec<(u32, u32)> = assets
-            .as_deref()
-            .map(|a| a.static_visuals.clone())
-            .unwrap_or_default();
-        let app = items_app::ItemsApp::load(&cfg.root, level.as_deref(), &static_visuals);
+        let static_visuals = assets.as_deref().map_or(&[][..], |a| a.static_visuals.as_slice());
+        let app = items_app::ItemsApp::install(
+            &cfg.root, actual_level.as_deref(), static_visuals, prepared_items,
+        );
         let line = app.report_line();
         println!("{line}");
         log::info!("{line}");
@@ -8292,6 +8375,10 @@ fn main() {
             }
         }
     }
+    let mut items_app = items_app;
+    let mut shared_bindings = shared_bindings;
+    let mut cvars = cvars;
+    let startup_cvars = cvars_app::lock(&cvars).clone();
     let mut ui_lua: Option<ui_lua_app::LuaUiApp> = None;
     if let Some(module) = cfg.ui_lua.as_deref() {
         let _z = gwe_profiler::zone!("assets/load_ui_lua");
@@ -8299,29 +8386,14 @@ fn main() {
         if !root_exists {
             println!("ui-lua: disabled (root '{}' does not exist)", cfg.root);
         } else {
-            let (shared_items, shared_inventory, shared_actor) = match items_app.as_ref() {
-                Some(app) => (
-                    app.shared_items(),
-                    app.shared_inventory(),
-                    app.shared_actor(),
-                ),
-                None => {
-                    let inventory = gwe_lua_api::SharedInventory::empty();
-                    let actor =
-                        gwe_lua_api::SharedActor::new(Default::default(), inventory.clone());
-                    (gwe_lua_api::SharedItems::empty(), inventory, actor)
-                }
-            };
             match ui_lua_app::LuaUiApp::load_with_gameplay(
                 &cfg.root,
                 module,
                 cfg.ui_screen.as_deref(),
                 &cfg.ui_lang,
-                shared_bindings.clone(),
-                shared_items,
-                shared_inventory,
-                shared_actor,
-                cvars.clone(),
+                &mut shared_bindings,
+                items_app.as_mut(),
+                &mut cvars,
             ) {
                 Ok(app) => {
                     println!(
@@ -8435,7 +8507,6 @@ fn main() {
             }
         }
     }
-    let mut items_app = items_app;
     if cfg.items_selftest {
         let ok = items_app::run_selftest(items_app.as_mut(), ui_lua.as_mut());
         let line = format!("items selftest: {}", if ok { "OK" } else { "FAILED" });
@@ -8471,9 +8542,6 @@ fn main() {
                     summary.lua_hooks,
                     summary.lua_failures
                 );
-                // The loaded Weather/Time cvars must reach the start-up renderer
-                // configuration (weather / sky / cloud / water settings).
-                cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
             }
             Err(e) => {
                 eprintln!("error: --load {slot}: {e}");
@@ -8725,7 +8793,6 @@ fn main() {
                 }
             }
         }
-        cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
     }
     if let Some(failure) = exec_failure {
         // Strict start-up scenario (plans 67 V4, 70 S3): a mandatory load
@@ -8754,6 +8821,9 @@ fn main() {
         );
         std::process::exit(EXEC_FAILED_EXIT_CODE);
     }
+    // Fix the renderer baseline once, after all startup scripts, load and
+    // console commands, including runs with no --load or --exec.
+    cvars_app::sync_first_frame(&mut cfg, startup_cvars, &cvars_app::lock(&cvars));
     if cfg.charged_jump && net_session.is_none() {
         if let Some(pl) = player_state.as_mut() {
             pl.controller.enable_charged_jump();
@@ -9271,8 +9341,6 @@ mod tests {
     #[test]
     fn default_config_matches_renderer_defaults() {
         let cfg = parse(&[]).expect("default args");
-        // Portal culling is on by default; shadows and tone mapping are not.
-        assert!(!cfg.no_portal_cull);
         assert!(!cfg.no_cull);
         assert!(!cfg.shadows);
         assert_eq!(cfg.shadow_res, 2048);
@@ -9421,7 +9489,7 @@ mod tests {
 
 
     #[test]
-    fn portal_shadow_and_tonemap_flags_parse() {
+    fn legacy_portal_shadow_and_tonemap_flags_parse() {
         let cfg = parse(&[
             "--no-portal-cull",
             "--shadows",
@@ -9441,7 +9509,7 @@ mod tests {
             "0",
         ])
         .expect("valid flags");
-        assert!(cfg.no_portal_cull);
+        assert!(!cfg.no_cull, "legacy switch keeps frustum and far culling");
         assert!(cfg.shadows);
         assert_eq!(cfg.shadow_res, 1024);
         assert_eq!(cfg.shadow_cascades, 4);

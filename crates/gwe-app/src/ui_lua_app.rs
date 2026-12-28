@@ -175,54 +175,27 @@ impl LuaUiApp {
         screen: Option<&str>,
         lang: &str,
     ) -> Result<Self, String> {
-        Self::load_with_input(
-            root,
-            module,
-            screen,
-            lang,
-            gwe_lua_api::SharedInput::default_map(),
-        )
-    }
-
-    /// Same as [`LuaUiApp::load`] but with the live binding layout shared
-    /// with the application: `gwe.input.rebind/unbind/reset` from Lua take
-    /// effect on the live input and key capture is polled by the host.
-    pub fn load_with_input(
-        root: &str,
-        module: &str,
-        screen: Option<&str>,
-        lang: &str,
-        input: gwe_lua_api::SharedInput,
-    ) -> Result<Self, String> {
-        let items = SharedItems::empty();
-        let inventory = SharedInventory::empty();
-        let actor = SharedActor::new(Default::default(), inventory.clone());
         Self::load_with_gameplay(
             root,
             module,
             screen,
             lang,
-            input,
-            items,
-            inventory,
-            actor,
-            crate::cvars_app::new_registry(),
+            &mut gwe_lua_api::SharedInput::default_map(),
+            None,
+            &mut crate::cvars_app::new_registry(),
         )
     }
 
-    /// Same as [`LuaUiApp::load_with_input`] plus the live gameplay handles
-    /// shared with `gwe.items.*` / `gwe.inventory.*` / `gwe.actor.*`.
-    #[allow(clippy::too_many_arguments)]
+    /// Startup is the only publisher. Until the screen is valid even a
+    /// successful on_load hook can only mutate the candidate's private state.
     pub fn load_with_gameplay(
         root: &str,
         module: &str,
         screen: Option<&str>,
         lang: &str,
-        input: gwe_lua_api::SharedInput,
-        items: SharedItems,
-        inventory: SharedInventory,
-        actor: SharedActor,
-        cvars: SharedCVars,
+        input: &mut gwe_lua_api::SharedInput,
+        items: Option<&mut crate::items_app::ItemsApp>,
+        cvars: &mut SharedCVars,
     ) -> Result<Self, String> {
         let _z = gwe_profiler::zone!("ui_lua/load");
         let root_path = Path::new(root);
@@ -246,36 +219,26 @@ impl LuaUiApp {
 
         // ---- Lua API + module ------------------------------------------
         let t_open = Instant::now();
-        let api = LuaApi::open(
-            root_path,
-            LuaApiConfig::new()
-                .with_lang(lang)
-                .with_input(input)
-                .with_items(items)
-                .with_inventory(inventory.clone())
-                .with_actor(actor)
-                .with_cvars(cvars),
-        )
-            .map_err(|e| format!("open Lua API on '{}': {e}", root_path.display()))?;
-        let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
-        let vfs_path = format!("scripts/{module}/main.lua");
-        let t_load = Instant::now();
-        api.load_module_vfs(module, &vfs_path)
-            .map_err(|e| format!("load module '{module}' from '{vfs_path}': {e}"))?;
-        let module_load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-
         let screen_name = screen.unwrap_or(module).to_owned();
-        if !api.ui().has_screen(&screen_name) {
-            let names = api.ui().screen_names();
-            return Err(format!(
-                "module '{module}' does not define screen '{screen_name}' (registered screens: {})",
-                if names.is_empty() {
-                    "none".to_owned()
-                } else {
-                    names.join(", ")
-                }
-            ));
+        let (registry, actor) = match items.as_ref() {
+            Some(app) => (app.shared_items(), app.shared_actor()),
+            None => (SharedItems::empty(), SharedActor::default()),
+        };
+        let (api, module_time) = LuaApi::open_ui_screen(
+            root_path, module, &screen_name, lang, input, registry, &actor, cvars,
+        )
+        .map_err(|e| format!("load UI module '{module}': {e}"))?;
+        let open_ms = t_open.elapsed().saturating_sub(module_time).as_secs_f64() * 1000.0;
+        let module_load_ms = module_time.as_secs_f64() * 1000.0;
+        let vfs_path = format!("scripts/{module}/main.lua");
+
+        // No fallible work remains. The first frame, saves and callbacks now
+        // share a single generation, including writes made by the module.
+        if let Some(app) = items {
+            app.install_ui_actor(api.actor().clone());
         }
+        *input = api.input().shared().clone();
+        *cvars = api.cvars().clone();
 
         let mut report = Vec::new();
         report.push(format!(
@@ -435,6 +398,39 @@ impl LuaUiApp {
     /// HUD overlay is attached.
     pub fn has_hud(&self) -> bool {
         self.hud.is_some()
+    }
+
+    /// A passive HUD or a closed overlay should not pause first-person play.
+    /// A Lua screen without a HUD retains the usual menu semantics.
+    pub fn startup_pause_reason(&self) -> Option<&'static str> {
+        if self.save_menu_open() {
+            Some("save menu")
+        } else if self.dialog().is_some_and(|d| d.is_open()) {
+            Some("dialog")
+        } else if self.hud().is_some_and(|h| h.is_inventory_open()) {
+            Some("inventory")
+        } else if self.has_open_modal() || self.focus_holds_capture() || self.is_capturing_input() {
+            Some("modal or keyboard focus")
+        } else if !self.screen.is_empty() && (!self.has_hud() || self.has_menu_controls()) {
+            Some("Lua menu")
+        } else {
+            None
+        }
+    }
+
+    /// Before the first layout pass, distinguish a passive overlay from a
+    /// menu with an attached HUD. Ignore controls inside closed/hidden panels.
+    fn has_menu_controls(&self) -> bool {
+        let Ok(screen) = self.api.ui().access(&self.screen) else {
+            return false;
+        };
+        let tree = screen.tree();
+        tree.nodes().iter().any(|node| {
+            node.focusable
+                && node.state != gwe_ui::State::Disabled
+                && std::iter::successors(Some(node), |n| n.parent.map(|id| tree.node(id)))
+                    .all(|n| n.visible && !matches!(&n.kind, gwe_ui::NodeKind::Modal(m) if !m.open))
+        })
     }
 
     /// HUD overlay accessor.
@@ -1905,6 +1901,97 @@ mod tests {
         // `__white` always resolves to the 1x1 solid fallback.
         let white = decode_lua_texture(&gamedata, "__white").expect("white");
         assert_eq!((white.width, white.height), (1, 1));
+    }
+
+    #[test]
+    fn startup_screen_publishes_all_handles_or_none() {
+        use crate::{cvars_app, items_app::ItemsApp, save_app, Config};
+
+        let root = save_app::tests::fake_level_root("ui_startup");
+        let dir = root.join("gamedata/scripts/txn");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(root.join("appdata")).unwrap();
+        let script = dir.join("main.lua");
+        let mut items = ItemsApp::from_parts(gwe_items::ItemRegistry::empty(), vec![], &[]);
+        let original = items.shared_actor();
+        original.inventory().set_money(7);
+        let before_rev = original.inventory().revision();
+        let mut input = gwe_lua_api::SharedInput::default_map();
+        let mut cvars = cvars_app::new_registry();
+        let startup = cvars_app::lock(&cvars).clone();
+        let change = r#"
+            assert(gwe.inventory.add_money(10) == 17)
+            assert(gwe.actor.state().money == 17)
+            gwe.actor.set_hp(43)
+            assert(gwe.cvars.set("r_exposure", 1.75))
+            assert(gwe.cvars.set("g_play", true))
+            assert(not gwe.input.save())
+            assert(not gwe.input.reset())
+            gwe.events.on("accepted", function() gwe.inventory.add_money(1) end)
+        "#;
+        let screen = r#"
+            gwe.ui.screen("panel", function(v)
+                v:view({ width = "100%", height = "100%" })
+            end)
+        "#;
+        for (tail, expected) in [
+            ("gwe.input.capture_key(function() end)", "does not define screen"),
+            ("error('registration failed')", "registration failed"),
+            ("local a = 0 for i = 1, 100000000 do a = a + i end", "budget exceeded"),
+        ] {
+            fs::write(&script, format!("{change}{tail}")).unwrap();
+            let error = LuaUiApp::load_with_gameplay(
+                root.to_str().unwrap(), "txn", Some("panel"), "rus",
+                &mut input, Some(&mut items), &mut cvars,
+            ).err().expect("bad registration");
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(items.inventory().money(), 7);
+            assert_eq!(items.inventory().revision(), before_rev);
+            assert_eq!(items.actor().snapshot().hp, 100.);
+            assert!(!input.is_capturing());
+            assert_eq!(cvars_app::lock(&cvars).revision(), startup.revision());
+            assert!(!root.join("appdata/controls.ltx").exists());
+        }
+
+        // Include a large, valid source. No candidate survives a failed load.
+        let padding = "x".repeat(1024 * 1024);
+        fs::write(&script, format!("{change}{screen}--{padding}")).unwrap();
+        let mut ui = LuaUiApp::load_with_gameplay(
+            root.to_str().unwrap(), "txn", Some("panel"), "rus",
+            &mut input, Some(&mut items), &mut cvars,
+        ).unwrap();
+        assert_eq!(ui.emit_event("accepted", &[]), 1);
+        assert_eq!(items.inventory().money(), 18);
+        assert_eq!(items.actor().snapshot().money, 18);
+        assert_eq!(items.actor().snapshot().hp, 43.);
+        assert_eq!(original.inventory().money(), 7);
+        assert_eq!(ui.startup_pause_reason(), Some("Lua menu"));
+        ui.enable_hud();
+        assert!(ui.startup_pause_reason().is_none());
+        ui.hud_mut().unwrap().set_inventory_open(true);
+        assert_eq!(ui.startup_pause_reason(), Some("inventory"));
+        ui.hud_mut().unwrap().set_inventory_open(false);
+        assert!(ui.startup_pause_reason().is_none());
+        ui.api().eval(r#"
+            gwe.ui.screen("panel", function(v)
+                v:button("OK", { id = "accept" })
+            end)
+        "#).unwrap();
+        assert_eq!(ui.startup_pause_reason(), Some("Lua menu"));
+        ui.api().eval(r#"gwe.ui.set_visible("panel", "accept", false)"#).unwrap();
+        assert!(ui.startup_pause_reason().is_none());
+        assert_eq!(ui.api().eval("return gwe.input.save()").unwrap().as_bool(), Some(true));
+        assert!(root.join("appdata/controls.ltx").is_file());
+
+        let mut cfg = Config::default();
+        cvars_app::sync_first_frame(&mut cfg, startup.clone(), &cvars_app::lock(&cvars));
+        assert_eq!(cfg.exposure, 1.75);
+        assert!(!cfg.play, "the world has already been created");
+        cvars_app::lock(&cvars).set("r_exposure", "2").unwrap();
+        cvars_app::sync_first_frame(&mut cfg, startup, &cvars_app::lock(&cvars));
+        assert_eq!(cfg.exposure, 2.);
+        drop(ui);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

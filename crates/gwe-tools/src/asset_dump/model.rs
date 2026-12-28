@@ -291,6 +291,7 @@ pub struct StageRow {
 
 #[derive(Clone, Debug, Default)]
 pub struct Store {
+    pub(super) inventory: Option<super::inventory::Inventory>,
     diagnostics: BTreeMap<DiagnosticKey, Diagnostic>,
     resources: BTreeMap<String, ResourceRecord>,
     incomplete: bool,
@@ -499,6 +500,8 @@ pub struct BaselineEntry {
     pub code: String,
     pub resource: String,
     pub note: String,
+    /// Delivery profiles identify the nested reference and engine version.
+    pub target: Option<(String, String)>,
 }
 
 /// Baseline / exception file (TSV, `#` comments):
@@ -535,12 +538,20 @@ impl Baseline {
                     idx + 1
                 ));
             }
+            let target = match cols.len() {
+                4 | 5 => None,
+                7 if !cols[4].is_empty() && !cols[6].is_empty() => {
+                    Some((cols[5].to_owned(), cols[6].to_owned()))
+                }
+                _ => return Err(format!("baseline line {}: expected 4, 5 or 7 columns including a note and version for delivery", idx+1)),
+            };
             let entry = BaselineEntry {
                 profile: cols[0].to_owned(),
                 stage,
                 code: cols[2].to_owned(),
                 resource: normalize_resource(cols[3]),
                 note: cols.get(4).map(|s| (*s).to_owned()).unwrap_or_default(),
+                target,
             };
             if entries.contains(&entry) {
                 continue;
@@ -573,6 +584,9 @@ pub fn apply_baseline(store: &mut Store, baseline: &Baseline, profile: &str) -> 
             if entry.stage == diag.key.stage
                 && entry.resource == diag.key.resource
                 && entry.code == diag.key.code
+                && entry.target.as_ref().is_none_or(|(nested, version)| {
+                    nested == &diag.key.nested && version == env!("CARGO_PKG_VERSION")
+                })
             {
                 diag.excused = true;
                 used[i] = true;
@@ -593,7 +607,8 @@ pub fn apply_baseline(store: &mut Store, baseline: &Baseline, profile: &str) -> 
     }
     for entry in &stale {
         store.diag(
-            DiagnosticKey::new(&entry.resource, entry.stage, "", "baseline.stale_entry"),
+            DiagnosticKey::new(&entry.resource, entry.stage,
+                entry.target.as_ref().map_or("", |(nested, _)| nested), "baseline.stale_entry"),
             Severity::Warning,
             format!(
                 "baseline entry no longer observed: code '{}' (stage '{}', profile '{}')",
@@ -785,6 +800,25 @@ gw-default\tparsed\togf.parse_error\tmeshes/missing.ogf
         assert!(store
             .diagnostics()
             .any(|d| d.key.code == "baseline.stale_entry" && d.severity == Severity::Warning));
+    }
+
+    #[test]
+    fn delivery_exceptions_are_bound_to_one_reference_and_engine_version() {
+        let mut store = Store::new();
+        for name in ["a", "b", "c"] {
+            store.report_at("levels/factory/level", Stage::References, name,
+                "mat.texture_missing", Severity::Error, "missing");
+        }
+        let text = format!(
+            "gw\treferences\tmat.texture_missing\tlevels/factory/level\tartist re-export\ta\t{}\n\
+             gw\treferences\tmat.texture_missing\tlevels/factory/level\tartist re-export\tb\tprevious",
+            env!("CARGO_PKG_VERSION")
+        );
+        let baseline = Baseline::parse("test", &text).unwrap();
+        let outcome = apply_baseline(&mut store, &baseline, "gw");
+        assert_eq!(outcome.matched, 1);
+        assert_eq!(outcome.stale.len(), 1);
+        assert_eq!(store.count_new_errors(), 2);
     }
 
     #[test]

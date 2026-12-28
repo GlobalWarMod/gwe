@@ -68,9 +68,9 @@ struct SlotRead {
 impl SlotRead {
     fn recheck(&self, store: &SaveStore, slot: &str) -> Result<u64, String> {
         let current = self.key.as_ref().map_or(0, |key| store.slot_revision(key).accepted);
-        // No local writer revision covers files inherited from another run.
-        // Confirm the exact selected bytes before touching the live recipients.
-        if (self.revision == 0 && current == 0) || self.confirmed_source.is_some() {
+        // The journal only tracks this writer. An importer may also replace
+        // an already committed slot without changing its local revision.
+        if self.revision == current {
             let manager = store.slot_manager();
             if let Some(expected) = self.confirmed_source {
                 if store.resolve_slot(slot)?.source != expected {
@@ -426,7 +426,7 @@ pub fn load_slot(
     slot: &str,
     targets: &mut LoadTargets<'_>,
 ) -> Result<LoadSummary, String> {
-    load_slot_inner(store, slot, None, targets)
+    load_slot_inner(store, slot, None, targets, || {})
 }
 
 /// Loads `slot` from the explicitly chosen `source` (plan 70 S2).
@@ -441,7 +441,7 @@ pub fn load_slot_source(
     source: SlotSource,
     targets: &mut LoadTargets<'_>,
 ) -> Result<LoadSummary, String> {
-    load_slot_inner(store, slot, Some(source), targets)
+    load_slot_inner(store, slot, Some(source), targets, || {})
 }
 
 fn load_slot_inner(
@@ -449,6 +449,7 @@ fn load_slot_inner(
     slot: &str,
     source: Option<SlotSource>,
     targets: &mut LoadTargets<'_>,
+    before_install: impl FnOnce(),
 ) -> Result<LoadSummary, String> {
     // Plan 53 N1: refuse before touching the world/file while a network session is active.
     let mut transition = match store.world {
@@ -741,14 +742,14 @@ fn load_slot_inner(
     // All detached validation is complete. A host may have started or the
     // slot may have changed since we began. Close the race before the first
     // live mutation. Early returns below release the world without a new epoch.
-    if transition.is_none() && read.confirmed_source.is_some()
-        && read.recheck(store, slot)? != read.revision {
+    let current = read.recheck(store, slot)?;
+    if transition.is_none() && current != read.revision {
         return Err(format!("load slot '{slot}': revision changed during validation"));
     }
     let permit = if let Some(switch) = transition.as_mut() {
         let epoch = targets.sim.as_deref().map_or(switch.from_epoch(), |rt| rt.world_epoch());
-        let current = read.recheck(store, slot)?;
         switch.verify(epoch, read.revision, current).map_err(|e| e.to_string())?;
+        before_install();
         if gwe_net_session::net_app::network_session_active() {
             return Err(LOAD_REFUSED_NETWORK_SESSION.to_owned());
         }
@@ -1200,6 +1201,16 @@ mod tests {
         .expect("save");
         assert_eq!(saved_tick, 4201);
 
+        // A degraded startup is not an explicit request for a sim-only save.
+        let previous = store.slot_manager().load_bytes(&slot).unwrap();
+        store.require_components(true, true);
+        let incomplete = SaveInputs {
+            sim: Some(&saved), player: None, items: None, ui_lua: None, cvars: &cvars,
+        };
+        assert!(save_to_slot(&mut store, &slot, &incomplete).unwrap_err().contains("player"));
+        assert_eq!(store.slot_manager().load_bytes(&slot).unwrap(), previous);
+        store.require_components(true, false);
+
         // Single-player F9 path (no active session) still restores the world.
         let mut offline = SimRuntime::new(REAL_ROOT, level, 1).expect("offline sim");
         offline.sim.tick = 600;
@@ -1252,7 +1263,18 @@ mod tests {
                 assert_eq!(rt.world_epoch(), epoch + n);
                 assert_eq!(world_barrier::world_epoch(world), Some(epoch + n));
             }
-            world_barrier::close_world(world);
+            // Cancel at the last owner boundary, after the detached checks.
+            let rt = targets.sim.as_deref_mut().unwrap();
+            rt.tick_once();
+            let retained = rt.sim.tick;
+            assert_ne!(retained, saved_tick);
+            let result = load_slot_inner(&mut store, &slot, None, &mut targets, || {
+                world_barrier::close_world(world);
+            });
+            assert!(result.is_err());
+            assert_eq!(targets.sim.as_deref().unwrap().sim.tick, retained);
+            assert_eq!(targets.sim.as_deref().unwrap().world_epoch(), epoch + 2);
+            assert_eq!(world_barrier::world_epoch(world), None);
             assert!(load_slot(&mut store, &slot, &mut targets).is_err());
             store.world = None;
         }

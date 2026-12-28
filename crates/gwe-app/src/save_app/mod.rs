@@ -329,6 +329,7 @@ pub fn build_save_file(
     inputs: &SaveInputs<'_>,
 ) -> Result<(SaveFile, usize), String> {
     let _z = gwe_profiler::zone!("save/build");
+    store.check_components(inputs.sim.is_some(), inputs.player.is_some())?;
     validate_slot_name(slot).map_err(|e| format!("bad slot name '{slot}': {e}"))?;
     let identity = {
         let _zone = gwe_profiler::zone!("save/identity");

@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 /// Shared, thread-safe registry handle (`gwe-app` console, renderer, Lua API).
 pub type SharedCVars = Arc<Mutex<CVars>>;
@@ -301,6 +301,8 @@ struct Entry {
     default: String,
     value: String,
     cli_locked: bool,
+    /// Retired settings accept validated writes but always read as the default.
+    retirement_notice: Option<&'static Once>,
 }
 
 /// Registry of configuration variables.
@@ -320,6 +322,10 @@ impl CVars {
     /// Registers `def`. Returns `false` when the name already exists (the
     /// existing definition is kept untouched).
     pub fn register(&mut self, def: CVarDef) -> bool {
+        self.register_entry(def, None)
+    }
+
+    fn register_entry(&mut self, def: CVarDef, retirement_notice: Option<&'static Once>) -> bool {
         if self.index.contains_key(def.name) {
             return false;
         }
@@ -337,6 +343,7 @@ impl CVars {
             default: default.clone(),
             value: default,
             cli_locked: false,
+            retirement_notice,
         });
         true
     }
@@ -425,6 +432,10 @@ impl CVars {
                 expected: entry.def.kind.describe(),
             });
         };
+        if let Some(notice) = entry.retirement_notice {
+            notice.call_once(|| log::warn!("cvars: {key}: {}", entry.def.help));
+            return Ok(SetOutcome { changed: false });
+        }
         let changed = parsed != entry.value;
         entry.value = parsed;
         if changed {
@@ -553,6 +564,9 @@ impl CVars {
     pub fn restore(&mut self, snapshot: &CVarsSnapshot) -> bool {
         let mut changed = false;
         for (name, value) in &snapshot.entries {
+            if self.get(name) == Some(value.as_str()) {
+                continue;
+            }
             if let Ok(outcome) = self.set(name, value) {
                 changed |= outcome.changed;
             }
@@ -669,7 +683,6 @@ pub fn register_engine_cvars(cvars: &mut CVars) {
         ("r_hdr", "1", Bool, "HDR pipeline with tone mapping", arch),
         ("r_view_far", "250.0", Float { min: 10.0, max: 5000.0 }, "Far plane of view cameras (m)", arch),
         ("r_cull", "1", Bool, "Frustum / far culling", arch),
-        ("r_portal_cull", "1", Bool, "Portal (sector graph) culling", arch),
         ("r_statics", "1", Bool, "Spawn static level objects", arch),
         ("r_fixed_time", "-1.0", Float { min: -1.0, max: 100000.0 }, "Frozen animation time in seconds (-1 = off)", arch),
         ("r_weather", "", Str { max_len: 64 }, "Weather file name (weathers/<name>.ltx)", arch),
@@ -749,6 +762,17 @@ pub fn register_engine_cvars(cvars: &mut CVars) {
     for (name, default, kind, help, flags) in defs {
         cvars.register(CVarDef::new(name, default, *kind, help).flags(*flags));
     }
+    // A single notice per process, shared by profile, CLI, console and Lua.
+    static PORTAL_NOTICE: Once = Once::new();
+    cvars.register_entry(
+        CVarDef::new(
+            "r_portal_cull",
+            "0",
+            Bool,
+            "Portal culling was removed. Legacy values are ignored and always read as 0.",
+        ),
+        Some(&PORTAL_NOTICE),
+    );
 }
 
 #[cfg(test)]
@@ -782,6 +806,21 @@ mod tests {
         assert!(!c.register(CVarDef::new("r_deferred", "1", CVarKind::Bool, "dup")));
         assert_eq!(c.len(), before);
         assert_eq!(c.get_bool("r_deferred"), Some(false));
+    }
+
+    #[test]
+    fn retired_portal_setting_stays_off_without_invalidating_runtime_state() {
+        let mut c = registry();
+        let initial = c.revision();
+        assert_eq!(c.get_bool("r_portal_cull"), Some(false));
+        for value in ["1", "off", "on", "0"] {
+            assert!(!c.set("r_portal_cull", value).unwrap().changed);
+            assert_eq!(c.get("r_portal_cull"), Some("0"));
+        }
+        assert!(!c.toggle("r_portal_cull").unwrap().changed);
+        assert!(c.set("r_portal_cull", "invalid").is_err());
+        assert_eq!(c.revision(), initial);
+        assert!(!c.archive_text().contains("r_portal_cull"));
     }
 
     #[test]

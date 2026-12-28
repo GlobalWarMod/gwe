@@ -758,6 +758,54 @@ fn per_call_budgets_stop_runaway_scripts() {
 }
 
 #[test]
+fn shutdown_cancels_running_lua_and_joins_the_worker() {
+    let host = LuaEngine::new()
+        .spawn_vm(VmConfig::new("cancel").with_limits(
+            VmLimits::UNLIMITED.with_max_time(Duration::from_secs(8)),
+        ))
+        .unwrap();
+    assert!(!host.capabilities().jit);
+    let (started, wait) = std::sync::mpsc::channel();
+    host.register_fn("started", native(move |_| {
+        started.send(()).unwrap();
+        Ok(ScriptValue::Nil)
+    })).unwrap();
+    let running = host.clone();
+    let call = std::thread::spawn(move || running.eval("started(); while true do end"));
+    wait.recv_timeout(Duration::from_secs(3)).unwrap();
+    let begin = std::time::Instant::now();
+    host.shutdown().unwrap();
+    assert!(begin.elapsed() < Duration::from_secs(4));
+    assert!(call.join().unwrap().is_err());
+    assert!(host.eval("return true").is_err());
+}
+
+#[test]
+fn late_native_result_cannot_start_another_host_mutation() {
+    let host = LuaEngine::new()
+        .spawn_vm(VmConfig::new("late-native").with_limits(
+            VmLimits::UNLIMITED.with_max_time(Duration::from_millis(25)),
+        ))
+        .unwrap();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let observed = writes.clone();
+    host.register_fn("slow", native(|_| {
+        std::thread::sleep(Duration::from_millis(60));
+        Ok(ScriptValue::Nil)
+    })).unwrap();
+    host.register_fn("write", native(move |_| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        Ok(ScriptValue::Nil)
+    })).unwrap();
+    let error = host.eval("pcall(slow); pcall(write)").unwrap_err();
+    assert!(matches!(error, ScriptError::BudgetExceeded(_)));
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    host.eval("write()").unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    host.shutdown().unwrap();
+}
+
+#[test]
 fn parallel_vms_run_on_independent_threads() {
     let engine = LuaEngine::new();
     let ids: Vec<_> = (0..6)

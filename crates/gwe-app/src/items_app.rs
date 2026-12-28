@@ -24,7 +24,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
-use std::time::Instant;
 
 use gwe_alife::spawn::SpawnFile;
 use gwe_items::{ItemRegistry, WorldItem};
@@ -86,6 +85,27 @@ pub struct ItemsApp {
     spawn_warning: Option<String>,
 }
 
+/// Load only immutable definitions off the owner thread. The world, spawn
+/// bindings and gameplay handles stay on the owner. A failed spawn of the
+/// worker falls back to the same synchronous loader during publication.
+pub(crate) fn prepare_during_sim<T>(
+    root: &str,
+    build_sim: impl FnOnce() -> T,
+) -> (T, Option<ItemRegistry>) {
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("gwe-item-registry".into())
+            .spawn_scoped(scope, || ItemRegistry::load(Path::new(root)));
+        let sim = build_sim();
+        let _zone = gwe_profiler::zone!("startup/item_registry_join");
+        let registry = worker.ok().map(|worker| match worker.join() {
+            Ok(registry) => registry,
+            Err(error) => std::panic::resume_unwind(error),
+        });
+        (sim, registry)
+    })
+}
+
 impl ItemsApp {
     fn base(registry: ItemRegistry, registry_ms: f64) -> Self {
         let items = SharedItems::new(registry);
@@ -122,11 +142,20 @@ impl ItemsApp {
     /// spawn item list of `level` (when given and readable) and maps spawn
     /// objects to the static visual records `static_visuals`
     /// (`(spawn_id, visual_id)` pairs from `LevelAssets::static_visuals`).
+    #[cfg(test)]
     pub fn load(root: &str, level: Option<&str>, static_visuals: &[(u32, u32)]) -> Self {
+        Self::install(root, level, static_visuals, None)
+    }
+
+    pub(crate) fn install(
+        root: &str,
+        level: Option<&str>,
+        static_visuals: &[(u32, u32)],
+        prepared: Option<ItemRegistry>,
+    ) -> Self {
         let _z = gwe_profiler::zone!("items/load");
-        let t0 = Instant::now();
-        let registry = ItemRegistry::load(Path::new(root));
-        let registry_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let registry = prepared.unwrap_or_else(|| ItemRegistry::load(Path::new(root)));
+        let registry_ms = registry.stats().load_ms;
         let mut app = Self::base(registry, registry_ms);
         for (spawn_id, visual) in static_visuals {
             app.visuals_by_spawn
@@ -227,6 +256,13 @@ impl ItemsApp {
     /// Shared actor vitals handle (`gwe.actor.*`).
     pub fn shared_actor(&self) -> SharedActor {
         self.actor.clone()
+    }
+
+    /// Publish the startup UI's actor and the same wallet its callbacks use.
+    /// No game loop or save reader can observe an intermediate state here.
+    pub fn install_ui_actor(&mut self, actor: SharedActor) {
+        self.inventory = actor.inventory().clone();
+        self.actor = actor;
     }
 
     /// Live inventory (tests / host-side reads).
@@ -900,7 +936,11 @@ mod tests {
         assert!(app.spawn_warning().is_none());
         // Synthetic static mapping: first spawn gets visual 7.
         let first = app.world()[0].spawn_id;
-        let app = ItemsApp::load(ROOT, Some("labx8"), &[(first, 7)]);
+        let owner = std::thread::current().id();
+        let (actual, prepared) = super::prepare_during_sim(ROOT, || std::thread::current().id());
+        assert_eq!(owner, actual);
+        assert_eq!(prepared.as_ref().unwrap().defs(), app.items().registry().defs());
+        let app = ItemsApp::install(ROOT, Some("labx8"), &[(first, 7)], prepared);
         assert_eq!(app.world()[0].visual_index, Some(7));
         assert_eq!(app.visuals_for_spawn(first), &[7]);
     }

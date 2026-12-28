@@ -154,6 +154,7 @@ pub struct AudioApp {
     director: SoundDirector,
     listener: ListenerPose,
     footstep_cursor: FootstepCursor,
+    detach_pending: bool,
     steps: HashMap<u16, ActorSteps>,
     previous_step: Option<SoundId>,
     trace_steps: bool,
@@ -305,6 +306,7 @@ impl AudioApp {
             director,
             listener: ListenerPose::default(),
             footstep_cursor: FootstepCursor::default(),
+            detach_pending: false,
             steps,
             previous_step: None,
             trace_steps: Self::trace_enabled(),
@@ -315,6 +317,13 @@ impl AudioApp {
             sample_rate: device.sample_rate,
             channels: device.channels,
         })
+    }
+
+    pub fn detach_sources(&mut self) {
+        self.footstep_cursor = FootstepCursor::default();
+        self.previous_step = None;
+        self.listener = ListenerPose::default();
+        self.detach_pending = !self.director.detach_sources();
     }
 
     /// Per-frame listener, footsteps, committed NPC shots and voice updates.
@@ -360,6 +369,12 @@ impl AudioApp {
         sim_shots: Option<(SimSnapshot, &[PositionalShot])>,
     ) {
         let _z = gwe_profiler::zone!("audio/frame");
+        if self.detach_pending {
+            self.detach_pending = !self.director.detach_sources();
+            if self.detach_pending {
+                return;
+            }
+        }
         if let Some(p) = player.as_ref() {
             self.listener = p.listener_pose();
         }
@@ -376,13 +391,13 @@ impl AudioApp {
     pub fn play_weapon_shot(&mut self, position: [f32; 3], volume: f32) -> bool {
         // Player weapon outranks NPC shots (PRIORITY_PLAYER_SHOT > PRIORITY_SHOT,
         // plan 73 A3): a full table of NPC fire cannot reject it.
-        self.director.play_player_shot(position, volume)
+        !self.detach_pending && self.director.play_player_shot(position, volume)
     }
 
     /// Starts a one-shot click/reload sound of the named bank role (returns
     /// `false` when the loaded bank has no such role).
     pub fn play_click(&mut self, role: &str) -> bool {
-        self.director.play_ui(role)
+        !self.detach_pending && self.director.play_ui(role)
     }
 
     /// Whether the loaded sound bank has `role` (click/reload sound checks).

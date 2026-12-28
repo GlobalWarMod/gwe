@@ -55,7 +55,36 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use gwe_assets_xray::chunk::{read_chunks_lenient, Cursor};
+use gwe_assets_xray::chunk::{read_chunks_bounded, Cursor};
+
+const MAX_SPAWN_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_GRAPH_BYTES: usize = 128 * 1024 * 1024;
+const MAX_RECORDS: usize = 131_072;
+const MAX_TABLES: usize = 4096;
+
+fn check_size(size: u64) -> AlifeResult<()> {
+    if size > MAX_SPAWN_BYTES {
+        return Err(AlifeError::invalid("spawn file", format!("{size} bytes exceeds 512 MiB")));
+    }
+    Ok(())
+}
+
+fn check_table(id: u32, size: usize) -> AlifeResult<()> {
+    if id == ALL_SPAWN_HEADER_CHUNK && size != 44 {
+        return Err(AlifeError::invalid("all.spawn header", format!("expected 44 bytes, found {size}")));
+    }
+    if id == ALL_SPAWN_OBJECTS_CHUNK && size > MAX_GRAPH_BYTES {
+        return Err(AlifeError::invalid("all.spawn objects", format!("graph exceeds 128 MiB ({size} bytes)")));
+    }
+    Ok(())
+}
+
+fn check_count(header: &SpawnHeader, actual: usize) -> AlifeResult<()> {
+    if header.object_count as usize != actual {
+        return Err(AlifeError::invalid("all.spawn", format!("declared {} objects, found {actual}", header.object_count)));
+    }
+    Ok(())
+}
 
 use crate::error::{AlifeError, AlifeResult};
 
@@ -117,6 +146,9 @@ impl SpawnHeader {
         graph_guid.copy_from_slice(c.read_bytes(16)?);
         let object_count = c.u32()?;
         let level_count = c.u32()?;
+        if object_count as usize > MAX_RECORDS {
+            return Err(AlifeError::invalid("all.spawn header", format!("object count {object_count} exceeds {MAX_RECORDS}")));
+        }
         Ok(Self {
             version,
             guid,
@@ -191,10 +223,9 @@ impl SpawnFile {
     /// Parse per-level `level.spawn` (flat `[id][size][packet]` list).
     pub fn parse_level_spawn(data: &[u8]) -> AlifeResult<Self> {
         let mut out = SpawnFile::default();
-        let (chunks, tail) = read_chunks_lenient(data);
-        if let Some(err) = tail {
-            out.warnings.push(format!("level.spawn: {err}"));
-        }
+        check_size(data.len() as u64)?;
+        let chunks = read_chunks_bounded(data, MAX_RECORDS)
+            .map_err(|e| AlifeError::invalid("level.spawn", e.to_string()))?;
         out.objects.reserve(chunks.len());
         for ch in chunks {
             if ch.compressed {
@@ -211,11 +242,15 @@ impl SpawnFile {
     /// Parse a whole global `all.spawn` buffer (header chunk 0 + spawn graph
     /// chunk 1; chunks 2..4 are not parsed here).
     pub fn parse_all_spawn(data: &[u8]) -> AlifeResult<Self> {
-        let (chunks, tail) = read_chunks_lenient(data);
-        let mut out = SpawnFile::default();
-        if let Some(err) = tail {
-            out.warnings.push(format!("all.spawn: {err}"));
+        check_size(data.len() as u64)?;
+        let chunks = read_chunks_bounded(data, MAX_TABLES)
+            .map_err(|e| AlifeError::invalid("all.spawn", e.to_string()))?;
+        for id in [ALL_SPAWN_HEADER_CHUNK, ALL_SPAWN_OBJECTS_CHUNK] {
+            if chunks.iter().filter(|ch| ch.id == id).count() > 1 {
+                return Err(AlifeError::invalid("all.spawn", format!("duplicate chunk {id}")));
+            }
         }
+        let mut out = SpawnFile::default();
         let header_chunk = chunks
             .iter()
             .find(|c| c.id == ALL_SPAWN_HEADER_CHUNK)
@@ -226,7 +261,8 @@ impl SpawnFile {
         if header_chunk.compressed {
             return Err(AlifeError::invalid("all.spawn header", "compressed chunk is not supported"));
         }
-        out.header = Some(SpawnHeader::parse(&data[header_chunk.offset..header_chunk.end()])?);
+        check_table(header_chunk.id, header_chunk.size)?;
+        let header = SpawnHeader::parse(&data[header_chunk.offset..header_chunk.end()])?;
         let obj_chunk = chunks
             .iter()
             .find(|c| c.id == ALL_SPAWN_OBJECTS_CHUNK)
@@ -237,7 +273,10 @@ impl SpawnFile {
         if obj_chunk.compressed {
             return Err(AlifeError::invalid("all.spawn objects", "compressed chunk is not supported"));
         }
+        check_table(obj_chunk.id, obj_chunk.size)?;
         let objects = parse_spawn_graph(&data[obj_chunk.offset..obj_chunk.end()])?;
+        check_count(&header, objects.len())?;
+        out.header = Some(header);
         out.objects = objects;
         Ok(out)
     }
@@ -252,10 +291,16 @@ impl SpawnFile {
         };
         let mut file = File::open(path).map_err(io_err)?;
         let file_len = file.metadata().map_err(io_err)?.len();
+        check_size(file_len)?;
+        let mut tables = 0;
         let mut pos = 0u64;
         let mut header: Option<SpawnHeader> = None;
         let mut objects: Option<Vec<SpawnObject>> = None;
-        while pos + 8 <= file_len && (header.is_none() || objects.is_none()) {
+        while pos + 8 <= file_len {
+            tables += 1;
+            if tables > MAX_TABLES {
+                return Err(AlifeError::invalid("all.spawn", "too many top-level chunks"));
+            }
             file.seek(SeekFrom::Start(pos)).map_err(io_err)?;
             let mut hdr = [0u8; 8];
             file.read_exact(&mut hdr).map_err(io_err)?;
@@ -269,6 +314,12 @@ impl SpawnFile {
                     (file_len - data_off) as usize,
                 ));
             }
+            check_table(id, size as usize)?;
+            if (id == ALL_SPAWN_HEADER_CHUNK && header.is_some())
+                || (id == ALL_SPAWN_OBJECTS_CHUNK && objects.is_some())
+            {
+                return Err(AlifeError::invalid("all.spawn", format!("duplicate chunk {id}")));
+            }
             if id == ALL_SPAWN_HEADER_CHUNK {
                 let mut buf = vec![0u8; size as usize];
                 file.read_exact(&mut buf).map_err(io_err)?;
@@ -280,6 +331,9 @@ impl SpawnFile {
             }
             pos = data_off + size;
         }
+        if pos != file_len {
+            return Err(AlifeError::invalid("all.spawn", "trailing incomplete chunk header"));
+        }
         let header = header.ok_or(AlifeError::MissingChunk {
             context: "all.spawn",
             chunk: ALL_SPAWN_HEADER_CHUNK,
@@ -288,6 +342,7 @@ impl SpawnFile {
             context: "all.spawn",
             chunk: ALL_SPAWN_OBJECTS_CHUNK,
         })?;
+        check_count(&header, objects.len())?;
         Ok(SpawnFile {
             header: Some(header),
             objects,
@@ -354,11 +409,7 @@ impl SpawnFile {
 
 /// Parse the spawn graph chunk (`all.spawn` chunk 1) into objects.
 fn parse_spawn_graph(payload: &[u8]) -> AlifeResult<Vec<SpawnObject>> {
-    let (subs, tail) = read_chunks_lenient(payload);
-    if let Some(err) = tail {
-        // Not fatal: the vertex stream is still readable.
-        let _ = err;
-    }
+    let subs = read_chunks_bounded(payload, MAX_TABLES)?;
     let vertex_stream = subs
         .iter()
         .find(|c| c.id == 1 && !c.compressed)
@@ -367,7 +418,13 @@ fn parse_spawn_graph(payload: &[u8]) -> AlifeResult<Vec<SpawnObject>> {
             context: "spawn graph",
             chunk: 1,
         })?;
-    let (vertices, _) = read_chunks_lenient(vertex_stream);
+    let vertices = read_chunks_bounded(vertex_stream, MAX_RECORDS)?;
+    if let Some(count) = subs.iter().find(|c| c.id == 0 && !c.compressed) {
+        let declared = Cursor::new(&payload[count.offset..count.end()]).u32()? as usize;
+        if declared != vertices.len() {
+            return Err(AlifeError::invalid("all.spawn graph", format!("declared {declared} vertices, found {}", vertices.len())));
+        }
+    }
     let mut objects = Vec::with_capacity(vertices.len());
     for vch in vertices {
         if vch.compressed {
@@ -377,7 +434,7 @@ fn parse_spawn_graph(payload: &[u8]) -> AlifeResult<Vec<SpawnObject>> {
             ));
         }
         let vpayload = &vertex_stream[vch.offset..vch.end()];
-        let (inner, _) = read_chunks_lenient(vpayload);
+        let inner = read_chunks_bounded(vpayload, 64)?;
         let mut spawn_id: Option<u32> = None;
         let mut wrapper: Option<&[u8]> = None;
         for c in inner {
@@ -400,7 +457,7 @@ fn parse_spawn_graph(payload: &[u8]) -> AlifeResult<Vec<SpawnObject>> {
         let wrapper = wrapper.ok_or_else(|| {
             AlifeError::invalid("spawn graph vertex", format!("vertex {spawn_id} has no entity chunk"))
         })?;
-        let (wchunks, _) = read_chunks_lenient(wrapper);
+        let wchunks = read_chunks_bounded(wrapper, 64)?;
         let spawn_chunk = wchunks
             .iter()
             .find(|c| c.id == 0 && !c.compressed)
@@ -429,8 +486,14 @@ fn parse_packet(packet: &[u8], spawn_id: u32) -> AlifeResult<SpawnObject> {
             format!("object {spawn_id}: packet id {m} != M_SPAWN ({M_SPAWN})"),
         ));
     }
-    let section = c.string_z()?;
-    let name = c.string_z()?;
+    let mut read_name = || {
+        if !c.rest().iter().take(513).any(|&b| b == 0) {
+            return Err(AlifeError::invalid("spawn packet", format!("object {spawn_id}: string exceeds 512 bytes or lacks NUL")));
+        }
+        Ok(c.string_z()?)
+    };
+    let section = read_name()?;
+    let name = read_name()?;
     let _game_id = c.u8()?;
     let _rp = c.u8()?;
     let position = c.vec3()?;
@@ -573,4 +636,24 @@ pub fn story_name_from_spawn_ini(ini: &str) -> Option<String> {
         return (!name.is_empty()).then(|| name.to_string());
     }
     None
+}
+
+#[cfg(test)]
+mod input_limits {
+    use super::*;
+
+    #[test]
+    fn reject_oversized_and_inconsistent_all_spawn_before_allocation() {
+        assert!(check_size(MAX_SPAWN_BYTES + 1).is_err());
+        assert!(check_table(ALL_SPAWN_OBJECTS_CHUNK, MAX_GRAPH_BYTES + 1).is_err());
+        let mut header = [0u8; 44];
+        header[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(SpawnHeader::parse(&header).is_err());
+        header[36..40].copy_from_slice(&1u32.to_le_bytes());
+        assert!(check_count(&SpawnHeader::parse(&header).unwrap(), 0).is_err());
+        let mut graph = vec![0, 0, 0, 0, 4, 0, 0, 0];
+        graph.extend(u32::MAX.to_le_bytes());
+        graph.extend([1, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(parse_spawn_graph(&graph).is_err());
+    }
 }

@@ -61,6 +61,11 @@ impl SharedInventory {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Copy the stacks and wallet without bumping the live HUD revision.
+    pub(crate) fn detached(&self) -> Self {
+        Self::new(self.lock().clone())
+    }
+
     /// Change counter of the live inventory: bumped on every mutation
     /// (`add`, `remove`, `add_money`, `spend_money`, `set_money`,
     /// `with_lock`). Read it once per frame to detect changes without

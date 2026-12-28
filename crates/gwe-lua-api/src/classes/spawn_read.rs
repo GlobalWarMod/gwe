@@ -266,19 +266,22 @@ pub struct SpawnList {
 /// database and the built-in class registry (pure function, no Lua).
 pub fn resolve_classes(records: Vec<SpawnObjectHead>, configs: &ConfigDb) -> Vec<ResolvedRecord> {
     let registry = ClassRegistry::builtin();
+    let mut resolved = std::collections::HashMap::new();
     records
         .into_iter()
         .map(|head| {
-            let class_text = configs.class_of(&head.section).map(|text| text.to_owned());
-            let class_name = class_text.as_deref().and_then(|text| {
-                registry
-                    .by_clsid_text(text)
-                    .or_else(|| registry.get(text))
-                    .map(|def| def.name.to_owned())
-            });
-            let class_id = class_text
-                .as_deref()
-                .map(|text| i64::from(gwe_classes::clsid_from_text(text)));
+            let section = head.section.trim().to_ascii_lowercase();
+            let (class_text, class_name, class_id) = resolved.entry(section).or_insert_with_key(|key| {
+                let text = configs.class_of(key);
+                let name = text.and_then(|alias| {
+                    registry.by_clsid_text(alias).or_else(|| registry.get(alias))
+                });
+                (
+                    text.map(str::to_owned),
+                    name.map(|def| def.name.to_owned()),
+                    text.map(|alias| i64::from(gwe_classes::clsid_from_text(alias))),
+                )
+            }).clone();
             ResolvedRecord {
                 head,
                 class_text,

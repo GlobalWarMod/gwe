@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, ThreadId};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gwe_script::{
     DrainBudget, DrainStats, EventBatch, NativeFn, ReloadReport, SandboxLevel, ScriptCapabilities,
@@ -111,7 +111,8 @@ pub struct LuaHost {
     commands: Sender<Command>,
     events: Sender<EventBatch>,
     join: Mutex<Option<JoinHandle<()>>>,
-    shutdown: AtomicBool,
+    shutdown: Arc<AtomicBool>,
+    limited: bool,
     /// Thread that owns the Lua state (the VM thread). Every blocking host
     /// request waits for a reply from it, so a request issued *by* that thread
     /// (a native callback calling back into the host) would wait for itself
@@ -124,14 +125,20 @@ impl LuaHost {
     pub(crate) fn spawn(
         config: VmConfig,
         id: VmId,
-        capabilities: ScriptCapabilities,
+        mut capabilities: ScriptCapabilities,
         fs: Option<Arc<dyn ScriptFs>>,
     ) -> ScriptResult<Self> {
+        let limited = !config.limits.is_unlimited();
+        if limited {
+            capabilities.jit = false; // install_budget_hook disables compiled traces
+        }
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let thread_name = format!("gwe-script-{}-{}", config.name, id.0);
         let thread_capabilities = capabilities.clone();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cancelled = shutdown.clone();
         let handle = thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
@@ -143,6 +150,7 @@ impl LuaHost {
                     command_rx,
                     event_rx,
                     ready_tx,
+                    cancelled,
                 )
             })
             .map_err(|error| ScriptError::native(format!("failed to spawn Lua thread: {error}")))?;
@@ -155,7 +163,8 @@ impl LuaHost {
                 commands: command_tx,
                 events: event_tx,
                 join: Mutex::new(Some(handle)),
-                shutdown: AtomicBool::new(false),
+                shutdown,
+                limited,
                 thread: vm_thread,
             }),
             Ok(Err(error)) => {
@@ -216,9 +225,26 @@ impl LuaHost {
             .send(build(reply_tx))
             .map_err(|_| ScriptError::closed("VM thread is gone"))?;
         let _z = gwe_profiler::zone!("script/wait_reply");
-        reply_rx
-            .recv()
-            .map_err(|_| ScriptError::closed("VM thread exited before replying"))?
+        if !self.limited {
+            return reply_rx
+                .recv()
+                .map_err(|_| ScriptError::closed("VM thread exited before replying"))?;
+        }
+        // A slow native cannot be preempted safely. Report the wait, then
+        // require the real reply before letting the caller reuse its state.
+        match reply_rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(reply) => reply,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(ScriptError::closed("VM thread exited before replying"))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                log::warn!("Lua VM {}: {what} still running after 250 ms", self.id.0);
+                let reply = reply_rx.recv()
+                    .map_err(|_| ScriptError::closed("VM thread exited before replying"))?;
+                log::info!("Lua VM {}: {what} finished", self.id.0);
+                reply
+            }
+        }
     }
 
     /// Last error raised by an event handler (a failing handler never aborts
@@ -436,12 +462,9 @@ impl ScriptHost for LuaHost {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(handle) = handle {
-            let _ = handle.join();
+            handle.join().map_err(|_| ScriptError::closed("Lua VM panicked during shutdown"))?;
         }
-        match reply {
-            Some(Err(error)) => Err(error),
-            _ => Ok(()),
-        }
+        reply.unwrap_or_else(|| Err(ScriptError::closed("Lua VM closed without shutdown acknowledgement")))
     }
 }
 
@@ -506,9 +529,10 @@ fn vm_main(
     commands: Receiver<Command>,
     events: Receiver<EventBatch>,
     ready: SyncSender<ScriptResult<()>>,
+    cancelled: Arc<AtomicBool>,
 ) {
     let init = gwe_profiler::zone!("worker/lua/init");
-    let mut runtime = match VmRuntime::new(config, id, capabilities, fs, events) {
+    let mut runtime = match VmRuntime::new(config, id, capabilities, fs, events, cancelled.clone()) {
         Ok(runtime) => runtime,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -524,6 +548,9 @@ fn vm_main(
                 let _ = reply.send(Ok(()));
                 break;
             }
+            // Drop queued replies after revocation. No new user code enters
+            // the outgoing generation while the shutdown message is in flight.
+            _ if cancelled.load(Ordering::Acquire) => continue,
             command => {
                 let _execution = VmExecutionGuard::enter();
                 runtime.execute(command);
@@ -581,11 +608,25 @@ impl Subscribers {
 // ---------------------------------------------------------------------------
 
 struct Budget {
+    cancelled: Arc<AtomicBool>,
     active: bool,
     instructions: i64,
     check_instructions: bool,
     deadline: Option<Instant>,
     exceeded: Option<&'static str>,
+}
+
+impl Budget {
+    /// Check both sides of host calls as a native can take longer than the
+    /// entire budget without executing another page of Lua instructions.
+    fn interrupted(&mut self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            self.exceeded = Some("VM shutdown");
+        } else if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            self.exceeded = Some("time limit per call");
+        }
+        self.exceeded.is_some()
+    }
 }
 
 /// Enter a top-level user call. Nested calls (including an object destroyed
@@ -609,6 +650,7 @@ fn run_with_budget<T>(
     }
     let result = body();
     let mut budget = slot.borrow_mut();
+    budget.interrupted();
     budget.active = false;
     budget.deadline = None;
     match budget.exceeded.take() {
@@ -617,7 +659,11 @@ fn run_with_budget<T>(
     }
 }
 
-fn install_budget_hook(lua: &Lua, limits: &VmLimits) -> ScriptResult<Rc<RefCell<Budget>>> {
+fn install_budget_hook(
+    lua: &Lua,
+    limits: &VmLimits,
+    cancelled: Arc<AtomicBool>,
+) -> ScriptResult<Rc<RefCell<Budget>>> {
     // LuaJIT never calls count hooks from compiled traces, so a VM with per-call
     // budgets runs in interpreter mode (`jit.off()` turns the JIT engine off for
     // the whole state). VMs without limits keep the JIT enabled.
@@ -626,6 +672,7 @@ fn install_budget_hook(lua: &Lua, limits: &VmLimits) -> ScriptResult<Rc<RefCell<
         .exec()
         .map_err(|error| ScriptError::native(format!("failed to disable JIT for limits: {error}")))?;
     let budget = Rc::new(RefCell::new(Budget {
+        cancelled,
         active: false,
         instructions: i64::MAX,
         check_instructions: limits.max_instructions_per_call.is_some(),
@@ -647,11 +694,8 @@ fn install_budget_hook(lua: &Lua, limits: &VmLimits) -> ScriptResult<Rc<RefCell<
                     return Err(mlua::Error::runtime(BUDGET_MARKER));
                 }
             }
-            if let Some(deadline) = budget.deadline {
-                if Instant::now() >= deadline {
-                    budget.exceeded = Some("time limit per call");
-                    return Err(mlua::Error::runtime(BUDGET_MARKER));
-                }
+            if budget.interrupted() {
+                return Err(mlua::Error::runtime(BUDGET_MARKER));
             }
             Ok(VmState::Continue)
         },
@@ -737,6 +781,7 @@ impl VmRuntime {
         capabilities: ScriptCapabilities,
         fs: Option<Arc<dyn ScriptFs>>,
         events: Receiver<EventBatch>,
+        cancelled: Arc<AtomicBool>,
     ) -> ScriptResult<Self> {
         // `Strict` VMs are hermetic: no script file system, no loader commands.
         let loader = match config.sandbox {
@@ -747,7 +792,7 @@ impl VmRuntime {
         let budget = if config.limits.is_unlimited() {
             None
         } else {
-            Some(install_budget_hook(&lua, &config.limits)?)
+            Some(install_budget_hook(&lua, &config.limits, cancelled)?)
         };
         let pending_sub_ops = Rc::new(RefCell::new(Vec::new()));
         let active_module = Rc::new(RefCell::new(None));
@@ -1102,6 +1147,16 @@ impl VmRuntime {
     }
 
     fn op_register_fn(&mut self, name: &str, function: NativeFn) -> ScriptResult<()> {
+        let budget = self.budget.clone();
+        let check = move || -> mlua::Result<()> {
+            if let Some(slot) = &budget {
+                let mut b = slot.borrow_mut();
+                if b.active && b.interrupted() {
+                    return Err(mlua::Error::runtime(BUDGET_MARKER));
+                }
+            }
+            Ok(())
+        };
         let callback = self
             .lua
             .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<Value> {
@@ -1109,7 +1164,9 @@ impl VmRuntime {
                 for arg in args.iter() {
                     script_args.push(from_lua(arg)?);
                 }
+                check()?;
                 let result = function(&script_args).map_err(to_lua_err)?;
+                check()?;
                 to_lua(lua, result)
             })
             .map_err(|error| map_lua_error(name, error))?;

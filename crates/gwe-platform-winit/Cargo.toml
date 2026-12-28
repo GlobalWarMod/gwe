@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Explicit desktop QA build only. Drives the real winit window lifecycle.
+lifecycle-probe = []
+
 [dependencies]
 gwe-platform = { path = "../gwe-platform" }
 winit = "0.30.13"

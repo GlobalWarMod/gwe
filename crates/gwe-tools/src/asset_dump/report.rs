@@ -19,7 +19,9 @@ pub const STRICT_USAGE: &str = "usage: gwe-asset-dump --strict --root <path> [--
 
   --strict         run the strict check instead of the informational dump
   --root <path>    game directory containing gamedata/ (or the gamedata dir itself)
-  --level <name>   level directory under gamedata/levels (default: factory)
+  --level <name>   level directory under gamedata/levels (repeatable, default: factory)
+  --manifest <new-file>  also write a deterministic delivery inventory with full file checksums
+  --timings        report scan timings to stderr, separately from canonical JSON
   --samples N|all  how many example diagnostics to print: 0 = none, 'all' = every unique
                    diagnostic (display only: the unique count never depends on it)
   --json           print the machine-readable report instead of the text one
@@ -43,6 +45,9 @@ const DEFAULT_REQUIRED: &[(Kind, Stage)] = &[
 struct StrictArgs {
     root: String,
     level: String,
+    levels: Vec<String>,
+    manifest: Option<String>,
+    timings: bool,
     samples: usize,
     json: bool,
     profile: String,
@@ -52,7 +57,9 @@ struct StrictArgs {
 
 fn parse_args(raw: &[String]) -> Result<Option<StrictArgs>, String> {
     let mut root = None;
-    let mut level = "factory".to_owned();
+    let mut levels = Vec::new();
+    let mut manifest = None;
+    let mut timings = false;
     let mut samples = 5usize;
     let mut json = false;
     let mut profile = "gw-default".to_owned();
@@ -78,7 +85,15 @@ fn parse_args(raw: &[String]) -> Result<Option<StrictArgs>, String> {
             "--strict" => {}
             "--json" => json = true,
             "--root" => root = Some(value("--root")?),
-            "--level" => level = value("--level")?,
+            "--level" => {
+                let name = value("--level")?;
+                if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', ',']) {
+                    return Err(format!("invalid level name '{name}'"));
+                }
+                levels.push(name);
+            }
+            "--manifest" => manifest = Some(value("--manifest")?),
+            "--timings" => timings = true,
             "--samples" => {
                 let v = value("--samples")?;
                 samples = if v.eq_ignore_ascii_case("all") {
@@ -103,9 +118,17 @@ fn parse_args(raw: &[String]) -> Result<Option<StrictArgs>, String> {
         }
     }
     let root = root.ok_or("--root is required")?;
+    if levels.is_empty() {
+        levels.push("factory".to_owned());
+    }
+    levels.sort();
+    levels.dedup();
     Ok(Some(StrictArgs {
         root,
-        level,
+        level: levels.join(","),
+        levels,
+        manifest,
+        timings,
         samples,
         json,
         profile,
@@ -204,6 +227,9 @@ fn build_run_id(
         buf.push_str(rec.kind.as_str());
         buf.push('\t');
         buf.push_str(&rec.bytes.to_string());
+        if let Some(hash) = store.inventory.as_ref().and_then(|inv| inv.hashes.get(&rec.path)) {
+            buf.push_str(&format!("\t{hash:016x}"));
+        }
         buf.push('\n');
     }
     format!("{:016x}", fnv1a64(buf.as_bytes()))
@@ -311,7 +337,17 @@ pub fn run(raw: &[String]) -> ExitCode {
         },
     };
 
-    let mut store = scan::scan(&root, &args.level);
+    if let Some(baseline) = &baseline {
+        if args.manifest.is_some() && baseline.entries.iter().any(|entry| {
+            entry.profile == args.profile && (entry.target.is_none()
+                || matches!(entry.code.as_str(), "level.not_found" | "delivery.case_collision" |
+                    "delivery.checksum" | "ogf.invalid_window" | "ogf.size_limit"))
+        }) {
+            eprintln!("error: delivery exceptions require a note, nested id and engine version. Missing levels, ambiguous paths, invalid ranges and limits cannot be excused.");
+            return ExitCode::from(2);
+        }
+    }
+    let (mut store, phases) = scan::scan(&root, &args.levels, args.manifest.is_some());
     let required = required_stages(&args.require);
     finalize_required(&mut store, &required);
     if let Some(b) = &baseline {
@@ -345,10 +381,24 @@ pub fn run(raw: &[String]) -> ExitCode {
         verdict,
     };
 
+    if let (Some(path), Some(inv)) = (&args.manifest, &store.inventory) {
+        let result = fs::File::create_new(path).and_then(|file| {
+            inv.write(&mut std::io::BufWriter::new(file), &store, &report.run_id, &args.profile, &args.levels)
+        });
+        if let Err(e) = result {
+            eprintln!("error: cannot write delivery manifest '{path}': {e}");
+            return ExitCode::from(2);
+        }
+    }
     if args.json {
         println!("{}", render_json(&report));
     } else {
         print!("{}", render_text(&report, t0.elapsed().as_secs_f64()));
+    }
+    if args.timings {
+        let phases = phases.iter().map(|(name, ms)| format!("{}:{ms:.3}", jstr(name))).collect::<Vec<_>>();
+        eprintln!(r#"{{"run_id":{},"elapsed_ms":{:.3},"scan_ms":{{{}}}}}"#,
+            jstr(&report.run_id), t0.elapsed().as_secs_f64()*1000.0, phases.join(","));
     }
     ExitCode::from(verdict.exit_code())
 }
@@ -505,7 +555,7 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn jstr(s: &str) -> String {
+pub(super) fn jstr(s: &str) -> String {
     format!("\"{}\"", json_escape(s))
 }
 

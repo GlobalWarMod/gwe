@@ -12,7 +12,8 @@
 //! [`LuaApi::invalidate_script_cache`].
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use gwe_assets::{AssetError, AssetRoot};
 use gwe_script::ScriptValue;
@@ -41,6 +42,7 @@ pub struct AssetFs {
     max_file_bytes: usize,
     max_total_bytes: usize,
     written: AtomicU64,
+    pub(crate) registering_ui: Arc<AtomicBool>,
 }
 
 impl AssetFs {
@@ -54,6 +56,7 @@ impl AssetFs {
             max_file_bytes: MAX_WRITE_FILE_BYTES,
             max_total_bytes: MAX_WRITE_TOTAL_BYTES,
             written: AtomicU64::new(0),
+            registering_ui: Arc::default(),
         }
     }
 
@@ -89,6 +92,9 @@ impl AssetFs {
     }
 
     fn write_path(&self, path: &str) -> FsResult<PathBuf> {
+        if self.registering_ui.load(Ordering::Acquire) {
+            return Err(format!("cannot modify '{path}' while registering a UI screen"));
+        }
         let Some(root) = &self.write_root else {
             return Err(format!(
                 "'{path}' is not writable: the script file system has no writable area configured"
@@ -175,7 +181,9 @@ impl ScriptFs for AssetFs {
     }
 
     fn writable(&self, path: &str) -> bool {
-        self.write_root.is_some() && Self::writable_components(path).is_some()
+        !self.registering_ui.load(Ordering::Acquire)
+            && self.write_root.is_some()
+            && Self::writable_components(path).is_some()
     }
 
     fn list_dir(&self, path: &str) -> FsResult<Vec<String>> {

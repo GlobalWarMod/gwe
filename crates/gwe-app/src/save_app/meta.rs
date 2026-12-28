@@ -120,6 +120,8 @@ impl PreviousOffer {
 pub struct SaveStore {
     /// Set only after the window has mounted a concrete world.
     pub(super) world: Option<crate::world_barrier::WorldId>,
+    require_sim: bool,
+    require_player: bool,
     root: String,
     /// When set, slot files live under this directory's `appdata/saves`
     /// instead of the game root's (plan 93 S0: tests isolate their saves in a
@@ -159,6 +161,8 @@ impl SaveStore {
     pub fn new(root: &str, level: Option<&str>) -> Self {
         Self {
             world: None,
+            require_sim: false,
+            require_player: false,
             root: root.to_owned(),
             saves_root: None,
             level: level.map(str::to_owned),
@@ -173,6 +177,21 @@ impl SaveStore {
             prior_world_jobs: 0,
             menu_deletes: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn require_components(&mut self, sim: bool, player: bool) {
+        self.require_sim = sim;
+        self.require_player = player;
+    }
+
+    pub(super) fn check_components(&self, sim: bool, player: bool) -> Result<(), String> {
+        if self.require_sim && !sim {
+            return Err("cannot save an incomplete world: requested simulation is missing".into());
+        }
+        if self.require_player && !player {
+            return Err("cannot save an incomplete world: requested player is missing".into());
+        }
+        Ok(())
     }
 
     /// Game root directory.

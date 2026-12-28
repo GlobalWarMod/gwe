@@ -32,11 +32,10 @@ impl WorldSim {
     /// (`u32::MAX` when the registration is refused, see
     /// [`Self::try_add_shooter`]).
     pub fn add_shooter(&mut self, id: u64, peer: u32, actor: Option<usize>, seed: u64) -> u32 {
-        let slot = self.shots.add_shooter(id, peer, actor, seed);
-        if slot == u32::MAX {
+        self.try_add_shooter(id, peer, actor, seed).unwrap_or_else(|_| {
             self.shots.stats.rejected += 1;
-        }
-        slot
+            u32::MAX
+        })
     }
 
     /// Registers a shooter with an explicit weapon config; returns its slot
@@ -85,6 +84,9 @@ impl WorldSim {
         seed: u64,
         config: ShotWeaponConfig,
     ) -> Result<u32, ShotRegisterError> {
+        if let Some(slot) = actor.filter(|&slot| self.agent_removed(slot)) {
+            return Err(ShotRegisterError::UnknownActor(slot as u32));
+        }
         let ctx = ShotInvariantContext {
             tick: Some(self.tick),
             agents: Some(self.agents.len()),
@@ -94,6 +96,10 @@ impl WorldSim {
 
     /// Queues a shot command for the next tick; `false` when the queue is full.
     pub fn queue_shot(&mut self, cmd: ShotCommand) -> bool {
+        if cmd.target.is_some_and(|id| self.agent_removed(id as usize)) {
+            self.shots.stats.rejected += 1;
+            return false;
+        }
         self.shots.queue_command(cmd, self.tick)
     }
 
@@ -155,6 +161,36 @@ impl WorldSim {
     /// Shot-manager diagnostics snapshot.
     pub fn shot_summary(&self) -> ShotSummary {
         self.shots.summary()
+    }
+
+    /// A shooter has its own durable identity. Detach the disappearing
+    /// body and retire already queued work for either end of the shot.
+    pub(crate) fn forget_shot_agent(&mut self, slot: usize) {
+        let id = slot as u32;
+        let shots = &mut self.shots;
+        let before = shots.commands.len();
+        shots.commands.retain(|cmd| {
+            cmd.target != Some(id)
+                && shots.shooters.get(cmd.shooter as usize).is_none_or(|s| s.actor != id)
+        });
+        shots.stats.rejected += (before - shots.commands.len()) as u64;
+        for shooter in &mut shots.shooters {
+            if shooter.actor == id {
+                shooter.actor = NO_ACTOR;
+            }
+        }
+        shots.events.retain(|event| match event {
+            ShotEvent::Damage { target, .. } => *target != id,
+            ShotEvent::BulletImpact { target, .. } => *target != Some(id),
+            ShotEvent::ShotFired { actor, .. } | ShotEvent::DryFire { actor, .. }
+            | ShotEvent::Misfire { actor, .. } | ShotEvent::Jammed { actor, .. } => *actor != Some(id),
+            _ => true,
+        });
+        for bullet in &mut shots.bullets {
+            if bullet.target == Some(id) {
+                bullet.target = None;
+            }
+        }
     }
 
     // ---- tick phase ---------------------------------------------------------

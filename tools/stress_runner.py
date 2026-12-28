@@ -34,7 +34,7 @@ BASE = """--headless --play --sim --combat --width 1920 --height 1080 --fixed-ti
 --no-vsync --fps-cap 0 --no-audio --no-sync-shaders --shader-cache off --autosave off
 --profile metrics --shadows""".split()
 PRESETS = {
-    "route": (256, 64, "--no-portal-cull --shadow-res 1024 --details off"),
+    "route": (256, 64, "--shadow-res 1024 --details off"),
     "s0": (30000, 9000, """--sim-distance 5000 --rpreset extreme --shadow-res 4096
            --shadow-distance 500 --view-far 5000 --details on --detail-radius 60
            --detail-density 0.99 --weather weather_default_groza --weather-fx high

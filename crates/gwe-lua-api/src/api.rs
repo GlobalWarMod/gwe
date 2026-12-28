@@ -48,7 +48,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gwe_assets::{decode_text, AssetRoot};
 use gwe_script::{
@@ -469,6 +469,54 @@ pub struct LuaApi {
     script_store: Option<ScriptStoreRef>,
 }
 impl LuaApi {
+    /// Load a startup UI in an isolated VM. The caller publishes this API's
+    /// actor, wallet, input and cvars together, only after the screen exists.
+    /// The duration covers the module itself, excluding the VM and assets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_ui_screen(
+        root: &Path,
+        module: &str,
+        screen: &str,
+        lang: &str,
+        input: &SharedInput,
+        items: SharedItems,
+        actor: &SharedActor,
+        cvars: &gwe_core::SharedCVars,
+    ) -> Result<(Self, Duration), LuaApiError> {
+        let actor = actor.detached();
+        let registry = cvars.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let config = LuaApiConfig::new()
+            .with_vm_name("ui")
+            .with_limits(
+                VmLimits::UNLIMITED
+                    .with_max_instructions(20_000_000)
+                    .with_max_time(Duration::from_secs(2)),
+            )
+            .with_lang(lang)
+            .with_input(input.detached())
+            .with_items(items)
+            .with_inventory(actor.inventory().clone())
+            .with_actor(actor)
+            .with_cvars(Arc::new(Mutex::new(registry)));
+        let api = Self::open(root, config)?;
+        // Non-transactional writes remain blocked until publication. On
+        // failure the gate stays closed through VM shutdown and finalizers.
+        let registering = &api.input.inner().registering_ui;
+        registering.store(true, Ordering::Release);
+        let start = Instant::now();
+        api.load_module_vfs(module, &format!("scripts/{module}/main.lua"))?;
+        let elapsed = start.elapsed();
+        if !api.ui.has_screen(screen) {
+            let names = api.ui.screen_names();
+            let available = if names.is_empty() { "none".into() } else { names.join(", ") };
+            return Err(gwe_script::ScriptError::NotFound(format!(
+                "module '{module}' does not define screen '{screen}' (registered screens: {available})"
+            )).into());
+        }
+        registering.store(false, Ordering::Release);
+        Ok((api, elapsed))
+    }
+
     /// Opens an asset root, spawns the Lua VM and registers the `gwe` API.
     ///
     /// `root` may be a directory that contains `gamedata/` or the `gamedata`
@@ -486,6 +534,7 @@ impl LuaApi {
             None => default_write_root(&assets),
         };
         let fs = Arc::new(AssetFs::new(assets.clone(), write_root.clone()));
+        let registering_ui = fs.registering_ui.clone();
         let host = engine.spawn_vm_with_fs(config.vm_config(), fs)?;
         let opened_at = Instant::now();
         let level_name: Arc<RwLock<String>> = Arc::new(RwLock::new(config.level_name.clone()));
@@ -523,13 +572,9 @@ impl LuaApi {
         } else {
             config.items.clone()
         };
-        // Equipment + trade: a handle handed in by the host is used as is
-        // (`Some`, even when it is still empty). Otherwise both layers share
-        // one *lazy* `ConfigDb` of the opened root: it is parsed on the first
-        // equipment / trade call, so a UI-only session pays nothing, and the
-        // traders / outfits are read at most once per session (previously
-        // `open` parsed the config tree up to three times eagerly).
-        let configs = crate::configs::LazyConfigs::new(root);
+        // Reuse the registry generation even when the host already read it.
+        // Changes on disk must not change the classes of live objects.
+        let configs = crate::configs::LazyConfigs::from_items(root, items.registry());
         let equipment = match config.equipment.clone() {
             Some(equipment) => equipment,
             None => SharedEquipment::lazy(configs.clone()),
@@ -546,6 +591,7 @@ impl LuaApi {
             host.clone(),
             config.input.clone(),
             root.join("appdata").join("controls.ltx"),
+            registering_ui,
         );
         input::natives::register(&host, input.inner())?;
         register_natives(
@@ -1010,6 +1056,16 @@ impl LuaApi {
     pub fn dispatch(&self, budget: DrainBudget) -> Result<DrainStats, LuaApiError> {
         let _zone = gwe_profiler::zone!("lua_api/dispatch");
         Ok(self.host.drain_events(budget)?)
+    }
+
+    /// Host-only slot barrier. Revoke both views and pending commands at
+    /// despawn and again immediately before reusing a vacant numeric ID.
+    #[doc(hidden)]
+    pub fn retire_entity(&self, id: u64) -> usize {
+        self.world().remove(id);
+        let logic = self.logic.retire_entity(id);
+        let mut commands = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+        logic + commands.retire_entity(id)
     }
 
     /// Takes every command queued by Lua since the last collection.

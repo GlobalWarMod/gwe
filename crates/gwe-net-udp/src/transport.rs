@@ -81,6 +81,7 @@ pub struct UdpTransport {
     role: Role,
     config: TransportConfig,
     started: Instant,
+    pending_remote: Option<SocketAddr>,
     peers: BTreeMap<PeerId, PeerState>,
     addr_index: HashMap<SocketAddr, PeerId>,
     half_open: BTreeMap<SocketAddr, HalfOpen>,
@@ -108,6 +109,7 @@ impl UdpTransport {
             role: Role::Server,
             config,
             started: Instant::now(),
+            pending_remote: None,
             peers: BTreeMap::new(),
             addr_index: HashMap::new(),
             half_open: BTreeMap::new(),
@@ -129,6 +131,14 @@ impl UdpTransport {
 
     /// Binds a client socket and starts the handshake with `peer_addr` using custom limits/timers.
     pub fn connect_with(peer_addr: &str, config: TransportConfig) -> Result<Self, TransportError> {
+        let mut transport = Self::prepare_client(peer_addr, config)?;
+        transport.start_handshake();
+        Ok(transport)
+    }
+
+    /// Validate and bind during startup, but start the network timeout and
+    /// send Connect only once the owner is ready to pump incoming packets.
+    pub fn prepare_client(peer_addr: &str, config: TransportConfig) -> Result<Self, TransportError> {
         let remote = resolve_addr(peer_addr)?;
         let local: SocketAddr = if remote.is_ipv4() {
             "0.0.0.0:0"
@@ -140,11 +150,12 @@ impl UdpTransport {
                 .map_err(|err| TransportError::Other(format!("local bind address: {err}")))?
         };
         let socket = DatagramSocket::bind_addr(local, config.faults)?;
-        let mut transport = Self {
+        Ok(Self {
             socket,
             role: Role::Client,
             config,
             started: Instant::now(),
+            pending_remote: Some(remote),
             peers: BTreeMap::new(),
             addr_index: HashMap::new(),
             half_open: BTreeMap::new(),
@@ -155,20 +166,24 @@ impl UdpTransport {
             closed: false,
             connect_window_start_ms: 0,
             connect_window_count: 0,
-        };
+        })
+    }
+
+    fn start_handshake(&mut self) {
+        let Some(remote) = self.pending_remote.take() else { return };
+        self.started = Instant::now();
         let mut state =
-            PeerState::new(PeerId::SERVER, remote, Handshake::Connecting, 0, &transport.config);
+            PeerState::new(PeerId::SERVER, remote, Handshake::Connecting, 0, &self.config);
         // Send the first Connect right away so the server sees the client without waiting for
         // the first timer tick.
         state.send_control(
             PacketKind::Connect,
             &[],
-            &mut transport.socket,
+            &mut self.socket,
             0,
         );
-        transport.peers.insert(PeerId::SERVER, state);
-        transport.addr_index.insert(remote, PeerId::SERVER);
-        Ok(transport)
+        self.peers.insert(PeerId::SERVER, state);
+        self.addr_index.insert(remote, PeerId::SERVER);
     }
 
     /// Effective configuration.
@@ -817,6 +832,7 @@ impl Transport for UdpTransport {
         if self.closed {
             return;
         }
+        self.start_handshake();
         let now_ms = self.now_ms();
         self.expire_half_open(now_ms);
         self.socket.flush_delayed(now_ms);

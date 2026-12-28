@@ -10,6 +10,7 @@
 //! The informational dump in `main.rs` stays untouched; strict mode is an
 //! independent path selected by `--strict`.
 
+mod inventory;
 pub mod model;
 pub mod report;
 pub mod scan;

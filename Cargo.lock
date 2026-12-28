@@ -1745,8 +1745,10 @@ name = "gwe-tools"
 version = "0.1.0"
 dependencies = [
  "gwe-addon",
+ "gwe-alife",
  "gwe-assets",
  "gwe-assets-xray",
+ "gwe-configs",
  "gwe-save",
  "png",
 ]
