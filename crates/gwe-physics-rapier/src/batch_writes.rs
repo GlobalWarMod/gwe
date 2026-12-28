@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn translation_velocity_preserves_rapier_rounding() {
+    use rapier3d::dynamics::RigidBodyPosition;
+
+    let mut differs_from_naive = false;
+    for x in [-1024.5, -12.75, -0.0, 0.0, 0.1, 150.25, 1000000.0] {
+        let from = Vector::new(x, 0.92, -x);
+        for to in [from, from + Vector::splat(0.03), Vector::new(0.3, -0.15, 5.)] {
+            for local_com in [Vector::ZERO, Vector::new(0.08, -0.12, 0.33)] {
+                let poses = RigidBodyPosition {
+                    position: Pose::from_translation(from),
+                    next_position: Pose::from_translation(to),
+                };
+                for inv_dt in [30., 60., 144.] {
+                    let expected = poses.interpolate_velocity(inv_dt, local_com).linvel;
+                    let actual = CrowdStep::translation_velocity(from, to, local_com, inv_dt);
+                    assert_eq!(actual, expected);
+                    differs_from_naive |= expected != (to - from) * inv_dt;
+                }
+            }
+        }
+    }
+    assert!(differs_from_naive);
+}
+
+#[test]
 fn dense_write_flags_keep_order_and_ignore_padding() {
     for n in 0u32..=33 {
         for invalid in [None, Some(n / 2), Some(n.saturating_sub(1))] {
