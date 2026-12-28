@@ -332,10 +332,7 @@ fn real_level_player_items_weather_roundtrip() {
 #[ignore = "1000-agent factory save/load timing (run with --ignored --nocapture)"]
 fn real_level_factory_1000_agents_timing() {
     const LEVEL: &str = "factory";
-    if !real_level_ready(LEVEL) {
-        eprintln!("skip: {LEVEL} level files are not present under {REAL_ROOT}");
-        return;
-    }
+    assert!(real_level_ready(LEVEL), "{LEVEL} is required under {REAL_ROOT}");
     let mut rt = SimRuntime::new_with_combat(REAL_ROOT, LEVEL, 1000, true).expect("sim");
     for _ in 0..30 {
         rt.tick_once();
@@ -344,18 +341,32 @@ fn real_level_factory_1000_agents_timing() {
     let mut store = saves.store(REAL_ROOT, Some(LEVEL));
     let cvars = cvars_app::new_registry();
     let slot = format!("gwe-test-1000-{}", std::process::id());
-    let report = save_to_slot(
-        &mut store,
-        &slot,
-        &SaveInputs {
-            sim: Some(&rt),
-            player: None,
-            items: None,
-            ui_lua: None,
-            cvars: &cvars,
-        },
-    )
-    .expect("save 1000");
+    let inputs = SaveInputs {
+        sim: Some(&rt),
+        player: None,
+        items: None,
+        ui_lua: None,
+        cvars: &cvars,
+    };
+    // save_ms covers disk publication only. Measure the user-facing cost
+    // independently and compare identical snapshots with a warm identity.
+    let measure = |store: &mut SaveStore, phase: &str| {
+        let start = std::time::Instant::now();
+        let report = save_to_slot(store, &slot, &inputs).expect("save 1000");
+        let wall = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "factory 1000 {phase}: build={:.2} encode={:.2} write={:.2} wall={wall:.2} ms",
+            report.build_ms, report.encode_ms, report.save_ms
+        );
+        report
+    };
+    let report = measure(&mut store, "cold");
+    let warm = measure(&mut store, "warm");
+    assert_eq!(report.bytes, warm.bytes);
+    store.invalidate_identity();
+    let start = std::time::Instant::now();
+    store.identity().expect("recompute identity");
+    println!("factory 1000 identity={:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
     let mut rt2 = SimRuntime::new_with_combat(REAL_ROOT, LEVEL, 1000, true).expect("sim2");
     let mut targets = LoadTargets {
         sim: Some(&mut rt2),
@@ -367,8 +378,8 @@ fn real_level_factory_1000_agents_timing() {
     };
     let summary = load_slot(&mut store, &slot, &mut targets).expect("load 1000");
     println!(
-        "1000 agents factory: slot {} bytes, encode {:.2} ms, save total {:.2} ms, load {:.2} ms",
-        report.bytes, report.encode_ms, report.save_ms, summary.load_ms
+        "1000 agents factory: slot {} bytes, load {:.2} ms",
+        report.bytes, summary.load_ms
     );
     assert!(report.encode_ms <= 20.0, "encode budget: {} ms", report.encode_ms);
     assert!(summary.load_ms <= 50.0, "load budget: {} ms", summary.load_ms);
