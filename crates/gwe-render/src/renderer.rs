@@ -15691,9 +15691,13 @@ pub(crate) mod tests {
     #[test]
     fn underground_blocks_weather_and_flashlight_is_reversible() {
         let _gpu = gpu_test_lock();
-        let Some((device, mut r)) = test_renderer() else {
-            return;
-        };
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 256,
+            height: 144,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
         let (mesh, textures, batches) = test_world();
         r.set_world_batches(&mesh, &textures, &batches).unwrap();
         let center = Vec3::new(-2., 1., 0.);
@@ -15711,7 +15715,8 @@ pub(crate) mod tests {
             assert!(dark == render_bytes(&mut r, &device, 2), "weather leaked indoors");
             r.set_flashlight(true);
             let lit = render_bytes(&mut r, &device, 2);
-            assert!(changed_pixels(&dark, &lit) > 500, "torch did not light receiver");
+            let changed = changed_pixels(&dark, &lit);
+            assert!(changed > 500, "torch changed {changed} pixels, deferred={deferred}");
             r.set_flashlight(false);
             assert!(dark == render_bytes(&mut r, &device, 2));
             r.set_underground(false);
