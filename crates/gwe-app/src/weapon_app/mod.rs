@@ -846,7 +846,7 @@ impl WeaponApp {
                     }
                 }
                 log::info!(
-                    "weapon: impact bullet {} tick {} {:?} at ({:.2}, {:.2}, {:.2}) | tracer {} | impact {}",
+                    "weapon: impact bullet {} tick {} {:?} at ({:.2}, {:.2}, {:.2}) | material {surface:?} | tracer {} | impact {}",
                     bullet,
                     tick,
                     kind,
