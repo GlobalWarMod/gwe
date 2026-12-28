@@ -23,6 +23,10 @@ pub(super) struct FloorProbes {
 struct Face {
     vertices: [u32; 3],
     energy: [[u8; 3]; 3],
+    // Albedo times slope and the second lightmap's static sun visibility
+    // are stored separately. Weather can change without rebuilding probes.
+    diffuse: [u8; 3],
+    sun_mask: [u8; 3],
 }
 
 fn cell(p: Vec3) -> (i32, i32) {
@@ -205,16 +209,24 @@ impl FloorProbes {
                     continue;
                 }
                 let mut energy = [[0; 3]; 3];
+                let mut sun_mask = [0; 3];
+                let slope = normal.normalize().y.abs();
                 if let Some(lm) = textures.get(b.lightmap as usize) {
                     let k = if b.lightmap_base_uv { 3 } else { 8 };
-                    let slope = normal.normalize().y.abs();
-                    energy = verts.map(|v| {
+                    let uvs = verts.map(|v| {
                         let uv = Vec2::from_slice(&v[k..]);
-                        let uv = if b.lightmap_base_uv {
+                        if b.lightmap_base_uv {
                             uv - uv.floor()
                         } else {
                             uv
-                        };
+                        }
+                    });
+                    // Match world_gbuffer.wgsl. Without a visibility page,
+                    // avoid inventing sunlight under an unlit roof.
+                    if let Some(hemi) = textures.get(b.hemi as usize) {
+                        sun_mask = uvs.map(|uv| (rgb(hemi, uv).y * 255.).round() as u8);
+                    }
+                    energy = uvs.map(|uv| {
                         let e = diffuse * rgb(lm, uv) * slope * 2.;
                         e.to_array().map(|x| (x * 255.).round() as u8)
                     });
@@ -223,6 +235,10 @@ impl FloorProbes {
                 out.faces.push(Face {
                     vertices: [tri[0], tri[1], tri[2]],
                     energy,
+                    diffuse: (diffuse * slope)
+                        .to_array()
+                        .map(|x| (x * 255.).round() as u8),
+                    sun_mask,
                 });
                 visit_cells(p, |i| {
                     out.offsets[i] -= 1;
@@ -233,7 +249,7 @@ impl FloorProbes {
         Ok(out)
     }
 
-    fn sample(&self, pos: Vec3) -> Vec3 {
+    fn sample(&self, pos: Vec3, sunlight: Vec3) -> Vec3 {
         let mut nearest = 1.5;
         let mut light = Vec3::ZERO;
         let bucket_ids =
@@ -243,7 +259,12 @@ impl FloorProbes {
             .rev()
             .chain(bucket_ids(LARGE).iter().rev())
         {
-            let Face { vertices, energy } = &self.faces[id as usize];
+            let Face {
+                vertices,
+                energy,
+                diffuse,
+                sun_mask,
+            } = &self.faces[id as usize];
             let p = vertices.map(|i| self.positions[i as usize]);
             let a = (p[1] - p[0]).xz();
             let b = (p[2] - p[0]).xz();
@@ -261,16 +282,22 @@ impl FloorProbes {
             }
             nearest = distance;
             let [r, s, t] = energy.map(|e| Vec3::from_array(e.map(f32::from)) / 255.);
-            light = (r * w + s * u + t * v) * (1. - distance.max(0.) / 1.5);
+            let visibility =
+                Vec3::from_array(sun_mask.map(f32::from)).dot(Vec3::new(w, u, v)) * (2. / 255.);
+            let reflected =
+                sunlight * Vec3::from_array(diffuse.map(f32::from)) * (visibility / 255.);
+            light = (r * w + s * u + t * v + reflected) * (1. - distance.max(0.) / 1.5);
         }
         light
     }
 
     // Skin shaders ignore alpha. Transport RGB8 as an exact negative integer
     // in the existing instance record, identical for both submission paths.
-    pub(super) fn tint(&self, pos: Vec3, mut tint: [f32; 4]) -> [f32; 4] {
+    pub(super) fn tint(&self, pos: Vec3, mut tint: [f32; 4], env: &crate::Environment) -> [f32; 4] {
+        let incidence = Vec3::from_array(env.sun_dir).normalize_or_zero().y.max(0.);
+        let sunlight = Vec3::from_array(env.sun_color) * (env.sun_intensity.max(0.) * incidence);
         let [r, g, b] = self
-            .sample(pos)
+            .sample(pos, sunlight)
             .to_array()
             .map(|x| (x.clamp(0., 1.) * 255.).round() as u32);
         tint[3] = -((r | (g << 8) | (b << 16)) as f32);
@@ -296,6 +323,60 @@ mod tests {
             assert_eq!(rgb(&t, Vec2::new(0.5, 0.)), Vec3::X);
             assert_eq!(rgb(&t, Vec2::new(0.625, 0.)), Vec3::Z);
         }
+    }
+
+    #[test]
+    fn floor_probes_follow_sun_and_material_only_on_exposed_surfaces() {
+        let mut mesh = WorldMesh::default();
+        for (x, z) in [(-2., -2.), (2., -2.), (0., 2.)] {
+            mesh.vertices
+                .extend_from_slice(&[x, 0., z, 0., 0., 0., 1., 0., 0., 0.]);
+        }
+        mesh.indices = (0..3).collect();
+        let textures = [
+            WorldTexture::rgba8(1, 1, vec![255, 0, 0, 255]),
+            WorldTexture::rgba8(1, 1, vec![0, 0, 0, 255]),
+            WorldTexture::rgba8(1, 1, vec![0, 128, 0, 255]),
+        ];
+        let sample = |hemi| {
+            FloorProbes::build(
+                &mesh,
+                &textures,
+                &[MaterialBatch {
+                    index_count: 3,
+                    texture: 0,
+                    lightmap: 1,
+                    hemi,
+                    ..Default::default()
+                }],
+            )
+            .unwrap()
+        };
+        let sun = crate::Environment {
+            sun_dir: Vec3::Y.to_array(),
+            sun_color: [1.; 3],
+            sun_intensity: 0.5,
+            ..Default::default()
+        };
+        let open = sample(2);
+        let tint = |env| open.tint(Vec3::ZERO, [1.; 4], &env)[3];
+        assert_eq!(tint(sun), -128.);
+        assert_eq!(
+            tint(crate::Environment {
+                sun_intensity: 0.,
+                ..sun
+            }),
+            0.
+        );
+        assert_eq!(
+            tint(crate::Environment {
+                sun_dir: Vec3::NEG_Y.to_array(),
+                ..sun
+            }),
+            0.
+        );
+        assert_eq!(sample(1).sample(Vec3::ZERO, Vec3::ONE), Vec3::ZERO);
+        assert_eq!(sample(u32::MAX).sample(Vec3::ZERO, Vec3::ONE), Vec3::ZERO);
     }
 
     #[test]
@@ -337,15 +418,21 @@ mod tests {
         assert!(matches!(partial, Err("budget exceeded")));
         assert!(failed_bytes < bytes);
         let probes = FloorProbes::build(&mesh, &textures, &batches).unwrap();
-        assert_eq!(probes.sample(Vec3::ZERO), Vec3::ZERO);
-        assert_eq!(probes.sample(Vec3::NEG_Y * 0.5), Vec3::X);
-        assert_eq!(probes.sample(Vec3::X * 1.9), Vec3::ZERO);
+        assert_eq!(probes.sample(Vec3::ZERO, Vec3::ONE), Vec3::ZERO);
+        assert_eq!(probes.sample(Vec3::NEG_Y * 0.5, Vec3::ONE), Vec3::X);
+        assert_eq!(probes.sample(Vec3::X * 1.9, Vec3::ONE), Vec3::ZERO);
         // Same directory bucket, a kilometre away from the floor.
-        assert_eq!(probes.sample(Vec3::new(1024., -0.5, 0.)), Vec3::ZERO);
+        assert_eq!(
+            probes.sample(Vec3::new(1024., -0.5, 0.), Vec3::ONE),
+            Vec3::ZERO
+        );
         batches[1].blend = WorldBlendMode::AlphaTest;
         let probes = FloorProbes::build(&mesh, &textures, &batches).unwrap();
-        assert!((probes.sample(Vec3::ZERO).x - 2. / 3.).abs() < 1e-5);
-        assert_eq!(probes.sample(Vec3::Y), Vec3::ZERO);
-        assert_eq!(probes.tint(Vec3::NEG_Y * 0.5, [1.; 4]), [1., 1., 1., -255.]);
+        assert!((probes.sample(Vec3::ZERO, Vec3::ONE).x - 2. / 3.).abs() < 1e-5);
+        assert_eq!(probes.sample(Vec3::Y, Vec3::ONE), Vec3::ZERO);
+        assert_eq!(
+            probes.tint(Vec3::NEG_Y * 0.5, [1.; 4], &crate::Environment::default()),
+            [1., 1., 1., -255.]
+        );
     }
 }
