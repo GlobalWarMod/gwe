@@ -22,6 +22,7 @@ pub mod chunk;
 pub mod details;
 pub mod dds;
 pub mod error;
+pub mod footsteps;
 pub mod level;
 pub mod materials;
 pub mod ogf;

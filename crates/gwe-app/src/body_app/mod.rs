@@ -50,14 +50,16 @@
 //! # Limits
 //!
 //! One instance (the single `HudLayer::Body` slot), no OMF clips (the
-//! third-person clips move the whole body; the legs are procedural), no
-//! foot IK / stair or slope snapping (the model origin is the player's feet),
+//! third-person clips move the whole body; the legs are procedural),
+//! two short ground probes (no persistent lock to a moving platform),
 //! no separate hands/arms rig (that is the viewmodel), no alpha-tested skins
 //! (opaque skinned pipeline).
 
 pub mod cli;
 pub mod config;
 pub mod gait;
+mod feet;
+pub(crate) use feet::{FootProbes, ProbeCache};
 pub mod mask;
 pub mod model;
 #[cfg(test)]
@@ -94,6 +96,7 @@ pub struct BodyInput {
     pub grounded: bool,
     /// Crouch key held (`ActionId::Crouch`).
     pub crouch: bool,
+    pub(crate) support: [Option<feet::Surface>; 2],
 }
 
 impl BodyInput {
@@ -109,6 +112,7 @@ impl BodyInput {
             speed: p.horizontal_velocity.length(),
             gait_cycles: pl.controller.gait_cycles_at(pl.alpha()),
             grounded: p.grounded,
+            support: [None; 2],
             crouch,
         }
     }
@@ -178,6 +182,8 @@ pub struct BodyApp {
     /// Reused pose buffer of the current frame (no per-frame allocation).
     pose: LocalPose,
     gait: Gait,
+    feet: feet::Feet,
+    probes: ProbeCache,
     mask_preset: MaskPreset,
     /// Where the model path came from (`--body-visual`, `actor.ltx`, ...).
     source: String,
@@ -253,6 +259,8 @@ impl BodyApp {
         ));
         report.append(&mut body.report);
         Self {
+            feet: feet::Feet::new(&body),
+            probes: ProbeCache::default(),
             model: body,
             rig,
             bind,
@@ -398,9 +406,22 @@ impl BodyApp {
         }
     }
 
+    pub(crate) fn foot_probes(&self) -> Option<FootProbes> {
+        self.visible.then(|| self.feet.probes(&self.gait)).flatten()
+    }
+
+    pub(crate) fn report_feet(&self) {
+        self.feet.report();
+    }
+
     /// Advances the procedural gait by `dt` seconds and recomputes the bone
     /// palette **only when the pose changed** (returns the changed flag).
-    fn step_gait(&mut self, input: &BodyInput, dt: f32) -> bool {
+    fn step_gait(
+        &mut self,
+        mut input: BodyInput,
+        dt: f32,
+        physics: Option<&dyn gwe_physics::PhysicsWorld>,
+    ) -> bool {
         let gait_input = GaitInput {
             speed: input.speed,
             grounded: input.grounded,
@@ -417,10 +438,15 @@ impl BodyApp {
                 input.crouch
             );
         }
-        if !changed {
+        if let (Some(world), Some(probes)) = (physics, self.foot_probes()) {
+            self.probes.sample(world, probes, &mut input, dt);
+        }
+        let support_changed = self.feet.update(&input, dt);
+        if !changed && !support_changed {
             return false;
         }
         self.gait.apply(&self.rig, &self.bind, &mut self.pose);
+        self.feet.apply(&self.gait, &mut self.model, &mut self.pose);
         match self.model.apply_pose(&self.pose) {
             Ok(()) => {
                 self.pose_rev = self.pose_rev.wrapping_add(1);
@@ -446,16 +472,24 @@ impl BodyApp {
     /// no first-person player (the instance is cleared: 0 draw calls). When
     /// neither the pose nor the model matrix changed (standing still), the
     /// upload is skipped — the renderer keeps the previous instance.
-    pub fn update(&mut self, renderer: &mut Renderer, input: Option<&BodyInput>, dt: f32) {
+    pub fn update(
+        &mut self,
+        renderer: &mut Renderer,
+        input: Option<&BodyInput>,
+        dt: f32,
+        physics: Option<&dyn gwe_physics::PhysicsWorld>,
+    ) {
         let _z = gwe_profiler::zone!("body/update");
         let Some(input) = input.filter(|_| self.visible) else {
+            self.feet.reset();
+            self.probes = ProbeCache::default();
             if self.uploaded_model.is_some() {
                 renderer.clear_hud_skinned_instance(HudLayer::Body);
                 self.uploaded_model = None;
             }
             return;
         };
-        self.step_gait(input, dt);
+        self.step_gait(*input, dt, physics);
         let model = gait::body_model_matrix(input.feet, input.yaw);
         let same_model = self
             .uploaded_model

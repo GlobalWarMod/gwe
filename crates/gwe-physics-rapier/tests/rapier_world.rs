@@ -1751,6 +1751,15 @@ fn material_contacts_follow_triangle_order_on_both_sides() {
             assert_eq!(hit.normal.y, y);
         }
     }
+    let player = world.create_character(&CharacterControllerDesc::human(Vec3::Y)).unwrap();
+    world.step(DT);
+    let state = world.character_resume_state(player).unwrap();
+    let (scene, _, _) = world.character_scene(player).unwrap().into_queries(&state).unwrap();
+    for queries in [&world, &scene] {
+        assert_eq!(queries.footstep_material(Vec3::new(-5., 0., -5.)), Some(4));
+        assert_eq!(queries.footstep_material(Vec3::new(5., 0., 5.)), Some(9));
+        assert_eq!(queries.footstep_material(Vec3::Y), None);
+    }
     world.set_triangle_materials(body, [4].into_iter(), [(4, "metal")].into_iter());
     assert_eq!(world.cast_ray(Vec3::new(-5.0, 1.0, -5.0), -Vec3::Y, 2.0).surface, None);
 }

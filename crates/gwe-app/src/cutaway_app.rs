@@ -9,7 +9,9 @@
 //! four rays along two axes through chest height (`TARGET_ORIGIN_HEIGHT` above the feet) against
 //! the level geometry only: straight up (`cutaway_max_height`, roofs /
 //! ceilings) and towards the Primary camera (`CAMERA_RAY_MARGIN` before the
-//! camera). An obstructed camera segment is also tested in reverse and once inside the gap. Cuts use `cutaway_radius` metres, capped by
+//! camera). An obstructed camera segment is also tested in reverse and once
+//! inside the gap. In Both mode only obstructed targets need a roof probe.
+//! Cuts use `cutaway_radius` metres, capped by
 //! `cutaway_max_targets` / `cutaway_max_points`. Recasts happen on the
 //! `cutaway_recast_ms` timer, on a target / camera displacement of more than
 //! [`move_eps`] metres, on a world epoch, target identity or teleport change,
@@ -27,6 +29,7 @@ use std::time::Instant;
 use glam::Vec3;
 use gwe_core::{CVars, SharedCVars};
 use gwe_physics::{PhysicsWorld, Vec3 as PVec3};
+use gwe_render::cutaway::CUTAWAY_MAX_PLANE_DISTANCE;
 use gwe_render::{
     CutawayCasts, CutawayMode, CutawaySettings, CutPoint, Renderer, CUTAWAY_MAX_POINTS,
     CUTAWAY_MAX_TARGETS,
@@ -309,6 +312,14 @@ impl<T: PhysicsWorld + ?Sized> CutawayWorld for T {
     }
 }
 
+/// Points on different surface classes cannot replace one another: the
+/// shader explicitly protects floors from wall cuts.
+fn covered(points: &[CutPoint], hit: Vec3, wall: bool, distance: f32) -> bool {
+    points.iter().any(|p| {
+        p.wall == wall && p.center.distance_squared(hit) <= distance * distance
+    })
+}
+
 /// Gives every target's line of sight a chance before checking ceilings.
 fn cast_cuts<W: CutawayWorld + ?Sized>(
     world: &W,
@@ -326,6 +337,10 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
     // Only blocked segments need a reverse query. Keep both ends bounded
     // by the original sight line, even for paper-thin or solid colliders.
     let mut blocked = [None; MAX_TARGETS];
+    // Remain in the cut core (including the narrower wall ellipsoid).
+    // Leave room for contact rounding at the boundary of the depth test.
+    let inset = (settings.radius * 0.25).min(CUTAWAY_MAX_PLANE_DISTANCE - POINT_DUPLICATE_EPS);
+    let merge = POINT_DUPLICATE_EPS.min(inset);
     for toward_camera in [true, false] {
         let enabled = if toward_camera {
             settings.casts.uses_camera()
@@ -342,6 +357,9 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
             if !feet.is_finite() {
                 continue;
             }
+            if !toward_camera && settings.casts.uses_camera() && blocked[index].is_none() {
+                continue;
+            }
             let origin = feet + Vec3::Y * TARGET_ORIGIN_HEIGHT;
             let (direction, length) = if toward_camera {
                 let to_camera = camera_pos - origin;
@@ -349,7 +367,16 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
                 if !distance.is_finite() || distance <= CAMERA_RAY_MARGIN + 0.05 {
                     continue;
                 }
-                (to_camera / distance, distance - CAMERA_RAY_MARGIN)
+                let direction = to_camera / distance;
+                let mut length = distance - CAMERA_RAY_MARGIN;
+                // A lower camera must not cut through the target's own
+                // support floor. Bound the entire segment, including the
+                // reverse and interior probes, above its depth tolerance.
+                if direction.y < 0.0 {
+                    let drop = TARGET_ORIGIN_HEIGHT - CUTAWAY_MAX_PLANE_DISTANCE - POINT_DUPLICATE_EPS;
+                    length = length.min(drop / -direction.y);
+                }
+                (direction, length)
             } else {
                 (Vec3::Y, settings.max_height)
             };
@@ -361,12 +388,11 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
                 if toward_camera {
                     let end = origin + direction * length;
                     let remaining = (end - hit).dot(direction);
-                    if remaining > POINT_DUPLICATE_EPS {
+                    if remaining > merge {
                         blocked[index] = Some((end, direction, remaining));
                     }
                 }
-                if !out.iter().any(|point| point.center.distance(hit) <= POINT_DUPLICATE_EPS)
-                {
+                if !covered(out, hit, wall, merge) {
                     out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
                 }
             }
@@ -383,17 +409,18 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
                     // which does not identify a surface. Merge opposing
                     // faces already covered by the first cut.
                     let depth = (end - hit).dot(direction);
-                    if depth > 0.0 && depth <= remaining
-                        && !out.iter().any(|p| p.center.distance(hit) <= p.radius * 0.5)
-                    {
+                    if depth > 0.0 && depth <= remaining {
                         // Start inside the fully cut core. A hit at zero
                         // means the probe is still inside a solid, so stop.
-                        let inset = settings.radius * 0.25;
+                        // Another target may cover the far face but not
+                        // this line's middle layer. Probe independently.
                         let gap = remaining - depth - 2.0 * inset;
-                        if gap > POINT_DUPLICATE_EPS {
+                        if gap > merge {
                             gaps[index] = Some((end - direction * (remaining - inset), direction, gap));
                         }
-                        out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
+                        if !covered(out, hit, wall, inset) {
+                            out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
+                        }
                     }
                 }
             }
@@ -406,7 +433,7 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
                 if let Some((hit, wall)) = world.cast_cutaway_ray(start, direction, gap) {
                     let depth = (hit - start).dot(direction);
                     if depth > 0.0 && depth <= gap
-                        && !out.iter().any(|p| p.center.distance(hit) <= p.radius * 0.25)
+                        && !covered(out, hit, wall, inset)
                     {
                         out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
                     }
@@ -1580,6 +1607,85 @@ mod tests {
             assert!(points[2].center.distance(origin + axis * 3.49) < 0.001);
             assert!(points[1].center.distance(origin + axis * 5.01) < 0.001);
             assert_eq!(world.cast_cutaway_ray(origin, axis, 8.0), Some(before));
+        }
+    }
+
+    #[test]
+    fn nearby_layers_and_both_faces_of_a_thick_wall_need_separate_cuts() {
+        use gwe_physics::{BodyDesc, ColliderShape};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+        let settings = settings_enabled(CutawayCasts::Camera);
+        for thick in [true, false] {
+            let mut world = RapierPhysicsWorld::new();
+            // The outside faces are 50 cm apart, inside the old 75 cm
+            // merge distance but beyond the fragment plane tolerance.
+            let faces: &[(f32, f32)] = if thick {
+                &[(0.0, 0.25)]
+            } else {
+                &[(-0.24, 0.01), (0.24, 0.01)]
+            };
+            for &(x, half) in faces {
+                world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(half, 3.0, 6.0))
+                    .at(PVec3::new(x, 1.0, 0.0))).unwrap();
+            }
+            world.step(1.0 / 60.0);
+            for sign in [-1.0_f32, 1.0] {
+                for slope in [0.0, 2.0] {
+                    let feet = Vec3::new(2.0 * sign, 0.0, slope * 2.0);
+                    let camera = Vec3::Y - feet;
+                    let mut points = Vec::new();
+                    let casts = cast_cuts(&world, &[feet], camera, &settings, &mut points, 32);
+                    assert!(casts <= 3);
+                    assert_eq!(points.len(), 2, "thick={thick}, feet={feet:?}, {points:?}");
+                    assert!(points.iter().all(|p| p.wall));
+                    assert!((points[0].center.x - 0.25 * sign).abs() < 0.001);
+                    assert!((points[1].center.x + 0.25 * sign).abs() < 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lower_camera_never_cuts_support_floor_or_roof_on_a_clear_line() {
+        use gwe_physics::{BodyDesc, ColliderShape};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+        let mut world = RapierPhysicsWorld::new();
+        for y in [-0.1, 2.5] {
+            world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(4.0, 0.1, 4.0))
+                .at(PVec3::new(0.0, y, 0.0))).unwrap();
+        }
+        world.step(1.0 / 60.0);
+        let mut points = Vec::new();
+        for camera in [-Vec3::Y * 3.0, Vec3::new(3.0, 1.0, 0.0)] {
+            assert_eq!(cast_cuts(&world, &[Vec3::ZERO], camera,
+                &settings_enabled(CutawayCasts::Both), &mut points, 32), 1);
+            assert!(points.is_empty());
+        }
+        // The explicit overhead inspection mode is independent of the camera.
+        assert_eq!(cast_cuts(&world, &[Vec3::ZERO], -Vec3::Y,
+            &settings_enabled(CutawayCasts::Up), &mut points, 32), 1);
+        assert_eq!(points.len(), 1);
+        assert!((points[0].center.y - 2.4).abs() < 0.001);
+    }
+
+    #[test]
+    fn shared_far_contact_keeps_each_middle_layer_within_four_rays_per_target() {
+        let camera = Vec3::new(8.0, 1.0, 0.0);
+        let feet: Vec<_> = (0..MAX_TARGETS + 2).map(|i| Vec3::Z * i as f32).collect();
+        let mut scripted = Vec::new();
+        for fraction in [0.25, 0.9, 0.5] {
+            for &target in feet.iter().take(MAX_TARGETS) {
+                scripted.push(Some((target + Vec3::Y).lerp(camera, fraction)));
+            }
+        }
+        let world = MockWorld::new(&scripted);
+        let mut points = Vec::new();
+        assert_eq!(cast_cuts(&world, &feet, camera,
+            &settings_enabled(CutawayCasts::Both), &mut points, 32), 4 * MAX_TARGETS as u32);
+        assert_eq!(world.calls().len(), 4 * MAX_TARGETS);
+        for &target in feet.iter().take(MAX_TARGETS) {
+            let middle = (target + Vec3::Y).lerp(camera, 0.5);
+            assert!(points.iter().any(|p| p.center == middle));
         }
     }
 

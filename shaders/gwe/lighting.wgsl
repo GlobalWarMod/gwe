@@ -31,6 +31,42 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     return out;
 }
 
+// A signed, one-pixel depth derivative from the more continuous side.
+// Sky or missing neighbours must not tilt the surface at a silhouette.
+fn contact_slope(q: vec2<i32>, axis: vec2<i32>, size: vec2<i32>, depth: f32) -> f32 {
+    let a = q - axis;
+    let b = q + axis;
+    let da = select(1.0, textureLoad(depth_tex, max(a, vec2<i32>(0)), 0), all(a >= vec2<i32>(0)));
+    let db = select(1.0, textureLoad(depth_tex, min(b, size - vec2<i32>(1)), 0), all(b < size));
+    let lo = select(2.0, depth - da, da < 1.0);
+    let hi = select(2.0, db - depth, db < 1.0);
+    return select(lo, hi, abs(hi) < abs(lo));
+}
+
+// Differentiate inverse projection before the homogeneous divide. Its
+// positive scale cancels in the cross product. Reject disconnected surfaces
+// (> eight pixels of depth change per pixel) instead of borrowing a normal.
+fn contact_normal(q: vec2<i32>, size: vec2<f32>, depth: f32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let dx = contact_slope(q, vec2<i32>(1, 0), vec2<i32>(size), depth);
+    let dy = contact_slope(q, vec2<i32>(0, 1), vec2<i32>(size), depth);
+    let inv = light.inv_view_proj;
+    let ray = inv[2].xyz - pos * inv[2].w;
+    let x = (inv[0].xyz - pos * inv[0].w) * (2.0 / size.x);
+    let y = (inv[1].xyz - pos * inv[1].w) * (-2.0 / size.y);
+    if (max(abs(dx), abs(dy)) >= 2.0 ||
+        max(dx * dx, dy * dy) * dot(ray, ray) > 64.0 * max(dot(x, x), dot(y, y))) {
+        return vec3<f32>(0.0);
+    }
+    let raw = cross(x + ray * dx, y + ray * dy);
+    let geo = raw * inverseSqrt(max(dot(raw, raw), 1e-30));
+    return select(-geo, geo, dot(geo, n) >= 0.0);
+}
+
+fn opaque_contact(q: vec2<i32>) -> bool {
+    let normal = textureLoad(g1_tex, q, 0).xyz;
+    return dot(normal, normal) < 2.0;
+}
+
 // Full-resolution, fixed spiral. Missing taps count as open space so
 // occlusion fades at silhouettes and borders without a history buffer.
 fn contact_ao(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>, depth: f32) -> f32 {
@@ -57,7 +93,9 @@ fn contact_ao(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>, d
         let delta = wp.xyz / wp.w - pos;
         let dist = max(length(delta), 0.001);
         let horizon = max((dot(n, delta) - 0.012) / dist - 0.10, 0.0);
-        sum += horizon * (1.0 - smoothstep(0.10, 0.42, dist));
+        if (horizon > 0.0 && dist < 0.42 && opaque_contact(q)) {
+            sum += horizon * (1.0 - smoothstep(0.10, 0.42, dist));
+        }
     }
     return min(sum * (0.75 / 8.0), 0.25) * (1.0 - smoothstep(10.0, 18.0, depth));
 }
@@ -90,7 +128,7 @@ fn sun_contact(pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, depth: f32, size: vec
             continue;
         }
         let gap = -p.z - 1.0 / wp.w;
-        if (gap > 0.002 && gap < thickness && dot(wp.xyz / wp.w - pos, n) > 0.014) {
+        if (gap > 0.002 && gap < thickness && dot(wp.xyz / wp.w - pos, n) > 0.014 && opaque_contact(q)) {
             return 0.40 * (1.0 - smoothstep(0.16, 0.35, 0.05 * f32(i)))
                 * (1.0 - smoothstep(6.0, 12.0, depth));
         }
@@ -131,18 +169,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let spec = pow(ndh, gloss) * g2.a * vis;
         color = color + env.sun_color.rgb * (env.sun_dir.w * spec * 0.85);
     }
-    // Cloud shadow (`clouds.rs`): scales only the dynamic sun contribution
-    // (`color - g0 * g2`), the static / ambient term `g0 * g2` stays.
-    if (light.params.w > 0.5 && depth < 12.0 && vis > 0.0 && env.sun_dir.w > 0.0
-        && ndl > 0.05 && g1.w > 0.0 && dot(g1.xyz, g1.xyz) < 2.0) {
-        color -= (color - g0.rgb * g2.rgb) * sun_contact(world_pos, n, l, depth, size);
+    let solid = dot(g1.xyz, g1.xyz) < 2.0;
+    let ao = light.params.z > 0.5 && depth < 18.0 && solid;
+    let contact = light.params.w > 0.5 && depth < 12.0 && vis > 0.0 && env.sun_dir.w > 0.0
+        && ndl > 0.05 && g1.w > 0.0 && solid;
+    var geometric = vec3<f32>(0.0);
+    if (ao || contact) {
+        geometric = contact_normal(coord, size, d, world_pos, n);
     }
+    // A missing normal contributes neither AO nor a direct contact shadow.
+    if (contact && dot(geometric, l) > 0.05) {
+        color -= (color - g0.rgb * g2.rgb) * sun_contact(world_pos, geometric, l, depth, size);
+    }
+    // Cloud shadow scales only the dynamic sun contribution.
     let cloud_vis = cloud_shadow_factor(world_pos, l);
     color = g0.rgb * g2.rgb + (color - g0.rgb * g2.rgb) * cloud_vis;
-    if (light.params.z > 0.5 && depth < 18.0 && dot(g1.xyz, g1.xyz) < 2.0) {
-        // Lightmapped surfaces contain at least 1.2 * ambient in G2.
+    if (ao && dot(geometric, geometric) > 0.5) {
         // Leave the baked irradiance, sun and specular contributions intact.
-        color -= g0.rgb * min(g2.rgb, env.ambient.rgb) * contact_ao(coord, size, world_pos, n, depth);
+        color -= g0.rgb * min(g2.rgb, env.ambient.rgb) * contact_ao(coord, size, world_pos, geometric, depth);
     }
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * depth), 0.0, 1.0);

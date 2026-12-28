@@ -39,6 +39,8 @@ pub(crate) struct Input {
     pub camera: Vec3,
     pub muzzle: Option<[f32; 3]>,
     pub ray: Option<(Vec3, Vec3)>,
+    /// Model-specific boot offsets, absent when the body rig is disabled.
+    pub foot_probes: Option<crate::body_app::FootProbes>,
     /// Near-wall ray of the camera for the cutaway path (added on master).
     pub wall_ray: Option<crate::viewmodel_app::near_wall::Ray>,
     pub cuts: cutaway_app::CutawayOptions,
@@ -103,6 +105,7 @@ impl Input {
             muzzle: later.muzzle,
             ray: later.ray,
             wall_ray: later.wall_ray,
+            foot_probes: later.foot_probes,
             cuts: later.cuts,
             rendered: later.rendered,
             cut_revision: later.cut_revision,

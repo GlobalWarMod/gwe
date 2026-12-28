@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gwe_audio::{
-    Attenuation, AudioEngine, AudioEvent, ListenerPose, VoiceDesc, VoiceId, VoiceIdGen,
+    Attenuation, AudioEngine, AudioEvent, ListenerPose, SoundId, VoiceDesc, VoiceId, VoiceIdGen,
 };
 
 use crate::bank::{SoundBank, SoundBankStats};
@@ -189,6 +189,7 @@ pub struct SoundDirector {
     listener: ListenerPose,
     step_clock: f32,
     step_variant: usize,
+    default_steps: Vec<SoundId>,
     ambient_voice: Option<VoiceId>,
     /// Ambient bed the caller wants playing (`play_ambient`); re-armed after a
     /// steal/finish so the level background never disappears for good (73 A3).
@@ -202,6 +203,7 @@ impl SoundDirector {
     /// Creates the director and submits every loaded bank sound to `engine`.
     pub fn new(engine: Arc<dyn AudioEngine>, bank: SoundBank, cfg: DirectorConfig) -> Self {
         bank.submit_to(&*engine);
+        let default_steps = cfg.footstep_names.iter().filter_map(|name| bank.sound(name)).collect();
         Self {
             engine,
             bank,
@@ -212,6 +214,7 @@ impl SoundDirector {
             listener: ListenerPose::default(),
             step_clock: 0.0,
             step_variant: 0,
+            default_steps,
             ambient_voice: None,
             ambient_desired: None,
             last_shots: 0,
@@ -289,9 +292,21 @@ impl SoundDirector {
         sim: Option<SimSnapshot>,
         shots: &[PositionalShot],
     ) {
+        self.update_with_step_sound(listener, footstep.map(|speed| (speed, None)), sim, shots);
+    }
+
+    /// Like `update_with_footstep`, with an optional bank sample for this contact.
+    /// Missing samples keep the configured default rotation.
+    pub fn update_with_step_sound(
+        &mut self,
+        listener: ListenerPose,
+        footstep: Option<(f32, Option<SoundId>)>,
+        sim: Option<SimSnapshot>,
+        shots: &[PositionalShot],
+    ) {
         self.update_frame(listener, sim, shots, |director| {
-            if let Some(speed) = footstep {
-                director.play_footstep(speed);
+            if let Some((speed, sample)) = footstep {
+                director.play_step_sound(speed, sample);
             }
         });
     }
@@ -391,23 +406,20 @@ impl SoundDirector {
     /// Starts one footstep voice (alternating the footstep variants that
     /// exist in the bank). Returns `false` when no footstep sound is loaded.
     pub fn play_footstep(&mut self, speed: f32) -> bool {
-        let available: Vec<&str> = self
-            .cfg
-            .footstep_names
-            .iter()
-            .filter(|name| self.bank.has(name))
-            .map(|name| name.as_str())
-            .collect();
-        if available.is_empty() {
-            self.stats.missing_sounds += 1;
-            return false;
-        }
-        let name = available[self.step_variant % available.len()];
-        let Some(sound) = self.bank.sound(name) else {
+        self.play_step_sound(speed, None)
+    }
+
+    fn play_step_sound(&mut self, speed: f32, sample: Option<SoundId>) -> bool {
+        let sound = if let Some(id) = sample.filter(|&id| self.bank.audio(id).is_some()) {
+            id
+        } else if !self.default_steps.is_empty() {
+            let sound = self.default_steps[self.step_variant % self.default_steps.len()];
+            self.step_variant = self.step_variant.wrapping_add(1);
+            sound
+        } else {
             self.stats.missing_sounds += 1;
             return false;
         };
-        self.step_variant = self.step_variant.wrapping_add(1);
         let faster = ((speed - self.cfg.step_min_speed)
             / (self.cfg.step_run_speed - self.cfg.step_min_speed).max(0.1))
         .clamp(0.0, 1.0);

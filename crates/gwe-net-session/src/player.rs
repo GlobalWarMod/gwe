@@ -2202,6 +2202,9 @@ pub struct PlayerSystem {
     pub character: CharacterId,
     /// Backend of the standalone player world (when no shared sim world is used).
     own_world: Option<RapierPhysicsWorld>,
+    // Last two confirmed contacts, indexed by half-cycle parity. The render
+    // interpolation may still show the preceding step after a long frame.
+    step_materials: [Option<u16>; 2],
     /// Soft foliage volume (bush / leaf cards, non-solid): the capsule is
     /// slowed to [`FOLIAGE_SPEED_SCALE`] while it overlaps this field.
     foliage: FoliageField,
@@ -2356,7 +2359,23 @@ impl PlayerSystem {
         dt: f32,
         shared: Option<&mut RapierPhysicsWorld>,
     ) -> Result<MoveOutcome, String> {
-        let out = self.apply_once(input, dt, shared)?;
+        self.apply_single(input, dt, shared, true)
+    }
+
+    /// The material on each side of the player's interpolated step clock.
+    pub fn step_materials(&self) -> [Option<u16>; 2] {
+        self.step_materials
+    }
+
+    /// Remote server characters and replayed inputs have no new local audio.
+    pub(crate) fn apply_single(
+        &mut self,
+        input: &PlayerInput,
+        dt: f32,
+        shared: Option<&mut RapierPhysicsWorld>,
+        sample_steps: bool,
+    ) -> Result<MoveOutcome, String> {
+        let out = self.apply_once(input, dt, shared, sample_steps)?;
         self.clock.reset();
         self.alpha = 1.0;
         self.pending_jump = false;
@@ -2407,6 +2426,7 @@ impl PlayerSystem {
                 &step_input,
                 crate::player_clock::FIXED_DT,
                 shared.as_deref_mut(),
+                true,
             )?;
         }
         if !paused {
@@ -2640,6 +2660,7 @@ impl PlayerSystem {
         input: &PlayerInput,
         dt: f32,
         shared: Option<&mut RapierPhysicsWorld>,
+        sample_steps: bool,
     ) -> Result<MoveOutcome, String> {
         let character = self.character;
         // Bushes / foliage cards are non-solid but slow the capsule to
@@ -2661,20 +2682,18 @@ impl PlayerSystem {
         if !self.water.is_empty() {
             scale *= self.water.wade_speed_scale([feet.x, feet.y, feet.z]);
         }
-        match shared {
-            Some(world) => {
-                let mut back = RapierPlayerPhysics { world, character };
-                self.controller.apply_scaled(input, dt, &mut back, scale)
-            }
-            None => {
-                let world = self
-                    .own_world
-                    .as_mut()
-                    .ok_or_else(|| "player has no physics world".to_string())?;
-                let mut back = RapierPlayerPhysics { world, character };
-                self.controller.apply_scaled(input, dt, &mut back, scale)
-            }
+        let world = shared.or(self.own_world.as_mut())
+            .ok_or_else(|| "player has no physics world".to_string())?;
+        let mut back = RapierPlayerPhysics { world, character };
+        let outcome = self.controller.apply_scaled(input, dt, &mut back, scale)?;
+        let [before, after] = self.controller.gait_cycles;
+        let contact = (after * 2.0) as u64;
+        if sample_steps && contact > (before * 2.0) as u64 {
+            let at = ((contact as f64 * 0.5 - before) / (after - before)) as f32;
+            let position = feet.lerp(self.controller.player.position, at);
+            self.step_materials[contact as usize & 1] = back.world.footstep_material(to_p(position));
         }
+        Ok(outcome)
     }
 
     /// Places the render views from the player camera (interpolated eye).
@@ -2815,6 +2834,7 @@ fn create_player_system(
         controller: PlayerController::new(feet, *cfg),
         character,
         own_world: None,
+        step_materials: [None; 2],
         foliage,
         water,
         clock: FixedClock::new(),
@@ -4869,6 +4889,44 @@ jump_speed = 1\n";
     }
 
     #[test]
+    fn footstep_materials_latch_on_contacts_in_shared_and_standalone_worlds() {
+        let cfg = PlayerConfig::default();
+        for standalone in [false, true] {
+            let mut world = RapierPhysicsWorld::with_gravity(PVec3::new(0., cfg.gravity, 0.));
+            let body = world.add_body(&BodyDesc::static_body(flat_ground_shape())).unwrap();
+            world.set_triangle_materials(body, [41, 41].into_iter(), [(41, "sand")].into_iter());
+            world.step(FIXED_DT);
+            let mut sys = PlayerSystem::new_shared_at(
+                &mut world,
+                cfg,
+                PVec3::new(0., cfg.capsule_center_offset() + 0.05, 0.),
+                FoliageField::empty(),
+                WaterField::default(),
+            ).unwrap();
+            let mut shared = Some(world);
+            if standalone { sys.own_world = shared.take(); }
+            for _ in 0..30 {
+                sys.apply(&PlayerInput::default(), FIXED_DT, shared.as_mut()).unwrap();
+            }
+            assert_eq!(sys.step_materials(), [None, None]);
+            let input = PlayerInput { forward: 1., ..Default::default() };
+            for _ in 0..60 {
+                sys.apply_frame(&input, FIXED_DT, false, shared.as_mut()).unwrap();
+                if sys.controller.gait_cycles_at(1.) >= 0.5 { break }
+                assert_eq!(sys.step_materials(), [None, None]);
+            }
+            assert_eq!(sys.step_materials(), [None, Some(41)]);
+            sys.physics_world_mut(shared.as_mut()).unwrap()
+                .set_triangle_materials(body, [52, 52].into_iter(), [(52, "mud")].into_iter());
+            for _ in 0..60 {
+                sys.apply(&input, FIXED_DT, shared.as_mut()).unwrap();
+                if sys.controller.gait_cycles_at(1.) >= 1.0 { break }
+            }
+            assert_eq!(sys.step_materials(), [Some(52), Some(41)]);
+        }
+    }
+
+    #[test]
     fn fixed_step_distance_is_frame_rate_independent() {
         // 2 s of wall time delivered at 60 FPS, 429 FPS and 15 FPS: the same
         // walk input must cover the same distance (v*T - v^2/(2a)).
@@ -5470,6 +5528,7 @@ jump_speed = 1\n";
                 controller: PlayerController::new(spawn_feet, cfg),
                 character: ch,
                 own_world: None,
+                step_materials: [None; 2],
                 foliage: field,
                 water: WaterField::default(),
                 clock: FixedClock::new(),

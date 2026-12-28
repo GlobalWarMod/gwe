@@ -7,7 +7,7 @@
 //!   [`crate::Renderer::set_cutaway_points`].
 //! * [`CutawayUniform`] — fixed 544-byte uniform (`shaders/gwe/cutaway.wgsl`,
 //!   group 1 binding 8): `params = { count, default_radius, mode, alpha }`,
-//!   `height = { max_height, wall_mask_low16, wall_mask_high16, 0 }`,
+//!   `height = { max_height, wall_mask_low16, wall_mask_high16, plane_distance_squared }`,
 //!   `points[32] = { center.xyz, radius }`.
 //! * [`cutout_fade`] / [`cutout_should_discard`] — CPU reference of the WGSL
 //!   cutout: `1 - smoothstep(0.65 r, r, d)` per sphere; `Hide` discards where
@@ -30,6 +30,9 @@ pub const CUTAWAY_MIN_RADIUS: f32 = 0.05;
 pub const CUTAWAY_MAX_RADIUS: f32 = 256.0;
 /// Inner fraction of the cut sphere radius where the fade reaches `1`.
 pub const CUTAWAY_FALLOFF_INNER: f32 = 0.65;
+/// Maximum separation between a hit and the fragment plane, in metres.
+/// The ray scheduler also limits layer merging and probe offsets to this depth.
+pub const CUTAWAY_MAX_PLANE_DISTANCE: f32 = 0.30;
 /// Ordered 4x4 Bayer matrix (row-major) used by the dither mode.
 pub const CUTAWAY_BAYER4X4: [u32; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 /// Floats of [`CutawayUniform`]: 2 `vec4` + 32 `vec4` = 136.
@@ -191,7 +194,7 @@ impl CutPoint {
 pub struct CutawayUniform {
     /// `{ count, default_radius, mode, alpha }`.
     pub params: [f32; 4],
-    /// `{ max_height, wall_mask_low16, wall_mask_high16, 0 }`.
+    /// `{ max_height, wall_mask_low16, wall_mask_high16, plane_distance_squared }`.
     pub height: [f32; 4],
     /// `32 × { center.xyz, radius }`.
     pub points: [[f32; 4]; CUTAWAY_MAX_POINTS],
@@ -217,6 +220,7 @@ impl CutawayUniform {
         let mut out = CutawayUniform::default();
         out.params = [0.0, s.radius, s.mode.code(), s.alpha];
         out.height[0] = s.max_height;
+        out.height[3] = CUTAWAY_MAX_PLANE_DISTANCE * CUTAWAY_MAX_PLANE_DISTANCE;
         let cap = if s.enabled { (s.max_points as usize).min(CUTAWAY_MAX_POINTS) } else { 0 };
         let mut n = 0usize;
         for p in points {
@@ -303,7 +307,8 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
-/// CPU reference of `cutaway_fade` in `cutaway.wgsl`: maximum cut strength at
+/// CPU reference of the shape and falloff, before material and surface
+/// normal rejection in `cutaway.wgsl`. Maximum cut strength at
 /// `world_pos` over the effective (sanitized, capped) cut points,
 /// `1 - smoothstep(0.65 r, r, d)` inside a sphere and `0` outside every
 /// sphere. Disabled settings / no points give `0`.
@@ -336,7 +341,7 @@ pub fn cutout_fade(world_pos: Vec3, points: &[CutPoint], settings: &CutawaySetti
     }
     fade.clamp(0.0, 1.0)
 }
-/// CPU reference of `cutaway_discard` in `cutaway.wgsl`: whether the fragment
+/// CPU reference for an eligible surface: whether the fragment
 /// at `world_pos` in pixel `(x, y)` is discarded. `Hide` discards whenever the
 /// fade is positive; `Dither` discards when
 /// `cutaway_bayer_threshold(x, y) < fade * alpha`.
@@ -529,6 +534,7 @@ mod tests {
         assert_eq!(f(2), 1.0, "hide code");
         assert_eq!(f(3), 0.75, "alpha");
         assert_eq!(f(4), 60.0, "max_height in height.x");
+        assert_eq!(f(7), CUTAWAY_MAX_PLANE_DISTANCE.powi(2));
         assert_eq!(&[f(8), f(9), f(10), f(11)], &[1.0, 2.0, 3.0, 4.0]);
         assert_eq!(&u.to_floats()[8..12], &[1.0, 2.0, 3.0, 4.0]);
         // Point i sits at byte 32 + 16 * i (vec4 aligned); the last ends at 544.
@@ -617,7 +623,7 @@ mod tests {
             "@group(1) @binding(8) var<uniform> cutaway: CutawayUniform;",
             "fn cutaway_bayer4x4(x: u32, y: u32) -> f32 {",
             "fn cutaway_fade(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {",
-            "fn cutaway_discard(world_pos: vec3<f32>, frag_xy: vec2<f32>, normal: vec3<f32>) -> bool {",
+            "fn cutaway_discard(world_pos: vec3<f32>, frag_xy: vec2<f32>, normal: vec3<f32>, blend_code: f32) -> bool {",
             "if (cutaway.params.x < 0.5) {",
             "1.0 - smoothstep(r * CUTAWAY_FALLOFF_INNER, r, d)",
             "return threshold < fade * clamp(cutaway.params.w, 0.0, 1.0);",
@@ -631,7 +637,7 @@ mod tests {
         ] {
             for needle in [
                 "@group(1) @binding(8) var<uniform> cutaway: CutawayUniform;",
-                "if (obj.cam_pos.w > 0.5 && cutaway_discard(in.world_pos, in.clip.xy, in.normal)) {",
+                "if (obj.cam_pos.w > 0.5 && cutaway_discard(in.world_pos, in.clip.xy, in.normal, material.params.z)) {",
                 "discard;",
             ] {
                 assert!(src.contains(needle), "{name}: missing {needle}");
@@ -808,6 +814,75 @@ mod tests {
                 let centre = pixel(&img, CX, CY);
                 assert!(if visible { is_green(centre) } else { is_red(centre) },
                     "deferred={deferred} normal={normal:?} centre={centre:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_cutaway_only_removes_confirmed_layers_at_oblique_angles() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return; };
+        for deferred in [false, true] {
+            let mut r = test_renderer(&device, deferred);
+            // Visibility, independent of the sun facing away from the flipped
+            // middle panel. All three red walls have the same radiance.
+            r.set_environment(crate::Environment {
+                ambient: [0.8; 3],
+                sun_intensity: 0.0,
+                ..Default::default()
+            });
+            r.set_cutaway_settings(settings_hide(1.5));
+            for slope in [-0.75, 0.75] {
+                let (mut mesh, textures, mut batches, cut) = cutaway_test_world();
+                // Three parallel red walls. The centre of each lies in the
+                // neighbouring ellipsoid but 0.4 m off its plane. Reversing
+                // the middle normal must not change the depth test.
+                let quad = mesh.vertices.split_off(40);
+                mesh.indices.truncate(6);
+                batches[1].index_count = 18;
+                let mut points = Vec::new();
+                for dx in [-0.5, 0.5, 0.0] {
+                    let center = cut.center + Vec3::X * dx;
+                    points.push(CutPoint::new(center, 1.5).with_wall(true));
+                    let base = (mesh.vertices.len() / 10) as u32;
+                    let sign = if dx == 0.0 { -1.0 } else { 1.0 };
+                    for vertex in quad.chunks_exact(10) {
+                        let mut v = vertex.to_vec();
+                        v[0] = center.x + slope * v[2];
+                        v[5..8].copy_from_slice(&[sign, 0.0, -slope * sign]);
+                        mesh.vertices.extend(v);
+                    }
+                    mesh.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+                }
+                r.set_world_batches(&mesh, &textures, &batches).unwrap();
+                for count in 0..=3 {
+                    r.set_cutaway_points(&points[..count]);
+                    let center = pixel(&render_bytes(&mut r, &device, 2), CX, CY);
+                    assert!(if count == 3 { is_green(center) } else { is_red(center) },
+                        "deferred={deferred}, slope={slope}, count={count}, center={center:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_cutaway_preserves_alpha_tested_and_blended_batches() {
+        use crate::world::WorldBlendMode;
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return; };
+        for deferred in [false, true] {
+            let mut r = test_renderer(&device, deferred);
+            let (mesh, textures, mut batches, cut) = cutaway_test_world();
+            r.set_cutaway_settings(settings_hide(1.5));
+            for blend in [WorldBlendMode::AlphaTest, WorldBlendMode::AlphaBlend] {
+                batches[1].blend = blend;
+                r.set_world_batches(&mesh, &textures, &batches).unwrap();
+                r.set_cutaway_points(&[]);
+                let baseline = pixel(&render_bytes(&mut r, &device, 2), CX, CY);
+                assert!(is_red(baseline), "deferred={deferred}, blend={blend:?}, {baseline:?}");
+                r.set_cutaway_points(&[cut]);
+                let center = pixel(&render_bytes(&mut r, &device, 2), CX, CY);
+                assert_eq!(center, baseline, "deferred={deferred}, blend={blend:?}");
             }
         }
     }

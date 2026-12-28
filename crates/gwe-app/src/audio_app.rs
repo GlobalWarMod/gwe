@@ -6,7 +6,7 @@
 //!
 //! * listener pose from the player camera (`PlayerSystem`: feet + eye height,
 //!   look direction of `yaw`/`pitch`);
-//! * footsteps driven by the player horizontal speed and ground contact;
+//! * material-specific footsteps at visible, confirmed half-cycle contacts;
 //! * NPC combat shots from the simulation's `ShotEvent::ShotFired` events
 //!   (`--sim --combat`), played positionally at the shooter (never as a
 //!   non-spatial voice in the listener's head);
@@ -20,11 +20,13 @@
 //! fallback. When no weapon sample exists (the light test root), a synthesized
 //! gunshot placeholder is registered instead.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gwe_audio::{AudioEngine, ListenerPose};
+use gwe_assets_xray::footsteps::{actor_steps, ActorSteps};
+use gwe_audio::{AudioEngine, ListenerPose, SoundId};
 use gwe_audio_cpal::{AudioConfig, CpalAudio};
 use gwe_sound::{
     synth, BankConfig, DirectorConfig, PlayerState, PositionalShot, SimSnapshot, SoundBank,
@@ -109,12 +111,53 @@ impl FootstepCursor {
     }
 }
 
+/// Parse and register once, after the base roles so they retain budget priority.
+/// Repeated paths in the material table map to one bank entry.
+fn register_steps(root: &Path, bank: &mut SoundBank) -> HashMap<u16, ActorSteps> {
+    let path = root.join("gamedata/gamemtl.xr");
+    let Some(lists) = std::fs::read(path).ok().and_then(|bytes| actor_steps(&bytes).ok()) else {
+        return HashMap::new();
+    };
+    let mut steps = HashMap::new();
+    for list in lists {
+        for sample in &list.samples {
+            bank.register(sample, format!("gamedata/sounds/{sample}"));
+        }
+        steps.insert(list.material, list);
+    }
+    steps
+}
+
+/// Choose from preloaded samples in table order. Do not repeat the last
+/// audible variant after a missed frame or a transition to a shared list.
+fn step_sample<'a>(
+    list: &'a ActorSteps,
+    bank: &SoundBank,
+    contact: u64,
+    previous: Option<SoundId>,
+) -> Option<(SoundId, &'a str)> {
+    let count = list.samples.len();
+    if count == 0 { return None }
+    let first = contact.wrapping_sub(1) as usize % count;
+    for offset in 0..count {
+        let path = &list.samples[(first + offset) % count];
+        let id = bank.sound(path)?;
+        if Some(id) != previous || count == 1 {
+            return Some((id, path));
+        }
+    }
+    None
+}
+
 /// Running sound of the app: engine + bank + director.
 pub struct AudioApp {
     director: SoundDirector,
     listener: ListenerPose,
     footstep_cursor: FootstepCursor,
     detach_pending: bool,
+    steps: HashMap<u16, ActorSteps>,
+    previous_step: Option<SoundId>,
+    trace_steps: bool,
     /// Chosen role -> file lines (logged at start, repeated in the summary).
     role_lines: Vec<String>,
     fallback: bool,
@@ -134,11 +177,26 @@ impl AudioApp {
             println!("audio: disabled (--no-audio)");
             return None;
         }
+        Self::open(root, master_volume, false)
+    }
+
+    /// Opt-in headless diagnostic. Identical asset loading, contact cursor
+    /// and voice selection, without opening a device or a window.
+    pub fn headless_trace(root: &str) -> Option<Self> {
+        if !Self::trace_enabled() { return None }
+        Self::open(root, 0.0, true)
+    }
+
+    fn trace_enabled() -> bool {
+        std::env::var("GWE_TRACE_STEPS").as_deref() == Ok("1")
+    }
+
+    fn open(root: &str, master_volume: f32, force_null: bool) -> Option<Self> {
         let started = Instant::now();
         let engine = match CpalAudio::start(AudioConfig {
             max_voices: MAX_VOICES,
             master_volume,
-            force_null: false,
+            force_null,
             device_name: None,
         }) {
             Ok(engine) => engine,
@@ -194,7 +252,13 @@ impl AudioApp {
                 }
             }
         }
+        let mut steps = register_steps(root_path, &mut bank);
         let bank_stats = bank.load(root_path);
+        for list in steps.values_mut() {
+            list.samples.retain(|sample| bank.has(sample));
+        }
+        let count = steps.values().filter(|list| !list.samples.is_empty()).count();
+        role_lines.push(format!("audio: {count} materials with actor footsteps"));
         for err in bank.errors() {
             log::warn!("audio: bank: {err}");
         }
@@ -243,6 +307,9 @@ impl AudioApp {
             listener: ListenerPose::default(),
             footstep_cursor: FootstepCursor::default(),
             detach_pending: false,
+            steps,
+            previous_step: None,
+            trace_steps: Self::trace_enabled(),
             role_lines,
             fallback,
             device_name: device.name.clone(),
@@ -254,6 +321,7 @@ impl AudioApp {
 
     pub fn detach_sources(&mut self) {
         self.footstep_cursor = FootstepCursor::default();
+        self.previous_step = None;
         self.listener = ListenerPose::default();
         self.detach_pending = !self.director.detach_sources();
     }
@@ -266,10 +334,27 @@ impl AudioApp {
         paused: bool,
         player: Option<PlayerState>,
         gait_cycles: Option<(u64, f64)>,
+        materials: [Option<u16>; 2],
         sim_shots: Option<(SimSnapshot, &[PositionalShot])>,
     ) {
-        let footstep = if self.footstep_cursor.crossed(gait_cycles, paused) {
-            player.as_ref().map(PlayerState::horizontal_speed)
+        let crossed = self.footstep_cursor.crossed(gait_cycles, paused);
+        let footstep = if let (true, Some(p), Some((_, contact))) =
+            (crossed, player.as_ref(), self.footstep_cursor.contact)
+        {
+            let material = materials[contact as usize & 1];
+            let list = material.and_then(|id| self.steps.get(&id));
+            let sample = list.and_then(|list| {
+                step_sample(list, self.director.bank(), contact, self.previous_step)
+            });
+            if self.trace_steps {
+                println!(
+                    "audio: step {contact} material {material:?} {} sample {}",
+                    list.map_or("unknown", |l| l.name.as_str()),
+                    sample.map_or("fallback", |(_, path)| path),
+                );
+            }
+            self.previous_step = sample.map(|(id, _)| id);
+            Some((p.horizontal_speed(), self.previous_step))
         } else {
             None
         };
@@ -280,7 +365,7 @@ impl AudioApp {
     pub fn present(
         &mut self,
         player: Option<PlayerState>,
-        footstep: Option<f32>,
+        footstep: Option<(f32, Option<SoundId>)>,
         sim_shots: Option<(SimSnapshot, &[PositionalShot])>,
     ) {
         let _z = gwe_profiler::zone!("audio/frame");
@@ -297,7 +382,7 @@ impl AudioApp {
             Some((snapshot, shots)) => (Some(snapshot), shots),
             None => (None, &[][..]),
         };
-        self.director.update_with_footstep(self.listener, footstep, sim, shots);
+        self.director.update_with_step_sound(self.listener, footstep, sim, shots);
     }
 
     /// Starts the `shot` bank voice for a local player weapon shot (`--weapon`)
@@ -374,6 +459,30 @@ impl AudioApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn footstep_samples_rotate_without_repeats_and_allow_missing_roles() {
+        let mut bank = SoundBank::new();
+        for role in ["a", "b"] {
+            bank.register_decoded(role, Arc::new(synth::gunshot(44_100, 0)));
+        }
+        bank.load(Path::new("."));
+        let mut list = ActorSteps {
+            material: 2,
+            name: "grass".to_owned(),
+            samples: vec!["a".to_owned(), "b".to_owned()],
+        };
+        let (first, _) = step_sample(&list, &bank, 1, None).unwrap();
+        assert_eq!(Some(first), bank.sound("a"));
+        let (second, _) = step_sample(&list, &bank, 3, Some(first)).unwrap();
+        assert_eq!(Some(second), bank.sound("b"));
+        list.samples.truncate(1);
+        assert!(step_sample(&list, &bank, 4, Some(first)).is_some());
+        list.samples[0] = "missing".to_owned();
+        assert!(step_sample(&list, &bank, 5, None).is_none());
+        list.samples.clear();
+        assert!(step_sample(&list, &bank, 6, None).is_none());
+    }
 
     #[test]
     fn only_new_visible_contacts_emit_footsteps() {
