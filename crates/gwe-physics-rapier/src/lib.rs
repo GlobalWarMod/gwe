@@ -1453,33 +1453,62 @@ impl RapierPhysicsWorld {
         let poses = gwe_profiler::zone!("phys/rapier/query_poses");
         let chars = &self.characters;
         let steps = self.steps;
-        // Creation or removal blocks this path until a full step.
-        let entry = |id: CharacterId| chars[id.0 as usize].as_ref().unwrap();
-        let edits = crowd.edits.drain(..).map(entry);
-        let moves = crowd
-            .targets
-            .drain(..)
-            .map(entry)
-            .filter(|ch| ch.edited_step != steps);
-        crowd.modified.clear();
-        // Preserve first-write order (direct edits, then unique batch targets).
-        // Each character has exactly one centred, unrotated capsule. Mirror the
-        // parent pose immediately instead of running Rapier's generic pass over
-        // all modified bodies, their attachments, mass properties and joints.
-        for ch in edits.chain(moves) {
-            let rb = &mut self.bodies[ch.body];
-            rb.set_translation(ch.position, false);
-            // A contact can return a proposed move to the committed pose.
-            // Serial batches also include all unchanged characters.
-            if self.colliders[ch.collider].translation() == rb.translation() {
-                continue;
+        // Creation or removal blocks this path until a full step. Edits
+        // precede batch targets, and each modified slot occurs exactly once.
+        let entry = |id: &CharacterId| chars[id.0 as usize].as_ref().unwrap();
+        let ordered = crowd.edits.iter().map(entry).chain(
+            crowd
+                .targets
+                .iter()
+                .map(entry)
+                .filter(|ch| ch.edited_step != steps),
+        );
+        let modified = &mut crowd.modified;
+        modified.clear();
+        // One centred capsule per position-controlled body. The two sets
+        // have independent change lists. Both read the final controller
+        // positions in the same order and join before the BVH update.
+        let colliders = &mut self.colliders;
+        let mut publish = |ch: &CharacterEntry, position: Vector| {
+            if colliders[ch.collider].translation() != position {
+                let co = &mut colliders[ch.collider];
+                debug_assert_eq!(co.parent(), Some(ch.body));
+                debug_assert_eq!(co.position_wrt_parent(), Some(&Pose::IDENTITY));
+                co.set_translation(position);
+                modified.push(ch.collider);
             }
-            let co = &mut self.colliders[ch.collider];
-            debug_assert_eq!(co.parent(), Some(ch.body));
-            debug_assert_eq!(co.position_wrt_parent(), Some(&Pose::IDENTITY));
-            co.set_translation(rb.translation());
-            crowd.modified.push(ch.collider);
+        };
+        let bodies = &mut self.bodies;
+        #[cfg(feature = "parallel")]
+        let split = crowd.edits.len() + crowd.targets.len() >= 2048
+            && rayon::current_num_threads() > 1;
+        #[cfg(not(feature = "parallel"))]
+        let split = false;
+        if split {
+            let body_order = ordered.clone();
+            rayon::join(
+                || {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_bodies");
+                    for ch in body_order {
+                        bodies[ch.body].set_translation(ch.position, false);
+                    }
+                },
+                || {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_colliders");
+                    for ch in ordered {
+                        publish(ch, ch.position);
+                    }
+                },
+            );
+        } else {
+            for ch in ordered {
+                let rb = &mut bodies[ch.body];
+                rb.set_translation(ch.position, false);
+                publish(ch, rb.translation());
+            }
         }
+        crowd.edits.clear();
+        crowd.targets.clear();
         crowd.pending = false;
         crowd.was_query_only = true;
         drop(poses);

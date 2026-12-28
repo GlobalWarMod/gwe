@@ -318,6 +318,15 @@ fn crowd_queries_match_full_steps_and_resume_dynamics() {
     let mut dynamic = None;
     for tick in 0..14 {
         requests.rotate_right(19);
+        // Exercise both the two-writer and small serial paths. Most bodies
+        // move on the two ticks with a direct correction and a restore.
+        if (1..=3).contains(&tick) {
+            for req in &mut requests {
+                if req.character != first && req.character != last {
+                    req.desired_velocity = if tick == 3 { Vec3::ZERO } else { Vec3::Z };
+                }
+            }
+        }
         if tick == 2 {
             // A restore before the batch can also be followed by a move.
             for world in [&mut reference, &mut actual] {
@@ -406,6 +415,21 @@ fn crowd_queries_match_full_steps_and_resume_dynamics() {
             assert_eq!(modified.len(), unique.len());
             let handle = actual.character(outside).unwrap().collider;
             assert_eq!(unique.contains(&handle), tick == 2);
+            if tick == 1 || tick == 2 {
+                assert!(modified.len() >= CROWD_STEP_MIN - 2);
+                for req in &requests {
+                    let ch = actual.character(req.character).unwrap();
+                    let expected = reference.character(req.character).unwrap();
+                    assert_eq!(
+                        actual.bodies[ch.body].position(),
+                        reference.bodies[expected.body].position()
+                    );
+                    assert_eq!(
+                        actual.colliders[ch.collider].position(),
+                        reference.colliders[expected.collider].position()
+                    );
+                }
+            }
         }
         if tick == 2 {
             let old = Vec3::new(-16., 4., 0.);
