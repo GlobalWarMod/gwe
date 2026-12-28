@@ -311,7 +311,8 @@ fn resting_batch_matches_fresh_queries_on_stop_jump_and_restart() {
 
 #[test]
 fn crowd_filter_keeps_escaping_leaves_in_request_order() {
-    for n in [2_051, 8_203] {
+    // At 547 entries the bulk minimum is 35, leaving exactly 512.
+    for n in [546, 547, 2_051, 8_203] {
         check_filter_order(n);
     }
 }
@@ -394,7 +395,7 @@ fn check_filter_order(n: usize) {
                     &params,
                 )
             });
-            let want = if pool.current_num_threads() == 1 {
+            let want = if pool.current_num_threads() == 1 || n == 546 {
                 &handles
             } else {
                 &expected
@@ -474,6 +475,17 @@ fn compare_crowd_with_full_steps(dense: bool) {
                 world.set_character_state(outside, &idle).unwrap();
             }
         }
+        // Scheduled player moves happen before the NPC batch. Cover a
+        // repeated player move, a move also in the batch, a correction,
+        // and a later transition to dynamic physics.
+        if matches!(tick, 2..=4 | 6 | 8..=10) {
+            for id in [outside, outside, first] {
+                let velocity = Vec3::X * 3.;
+                let a = reference.move_character(id, velocity, DT).unwrap();
+                let b = actual.move_character(id, velocity, DT).unwrap();
+                assert_eq!(a, b);
+            }
+        }
         reference.crowd.blocked = true;
         let a = reference.move_characters_batch(&requests, DT).unwrap();
         let b = actual.move_characters_batch(&requests, DT).unwrap();
@@ -537,6 +549,10 @@ fn compare_crowd_with_full_steps(dense: bool) {
                         .unwrap();
                     assert_ne!(new, last);
                 }
+                9 => {
+                    // A single move after the batch keeps full interpolation.
+                    world.move_character(outside, -Vec3::X, DT).unwrap();
+                }
                 10 => {
                     // The new box overlaps the approaching kinematic capsule.
                     let pos = world.character_position(first).unwrap() + Vec3::X * 0.4;
@@ -554,7 +570,7 @@ fn compare_crowd_with_full_steps(dense: bool) {
         }
         assert_eq!(
             actual.crowd.was_query_only,
-            matches!(tick, 0..=4 | 6 | 8 | 9)
+            matches!(tick, 0..=4 | 6 | 8)
         );
         assert_eq!(actual.stats().steps, reference.stats().steps);
         if actual.crowd.was_query_only {
@@ -563,7 +579,15 @@ fn compare_crowd_with_full_steps(dense: bool) {
             let unique: std::collections::HashSet<_> = modified.iter().collect();
             assert_eq!(modified.len(), unique.len());
             let handle = actual.character(outside).unwrap().collider;
-            assert_eq!(unique.contains(&handle), tick == 2);
+            assert_eq!(unique.contains(&handle), matches!(tick, 2..=4 | 6 | 8));
+            if matches!(tick, 2..=4 | 6 | 8) {
+                for ch in actual.characters.iter().flatten() {
+                    let body = &actual.bodies[ch.body];
+                    let expected = &reference.bodies[ch.body];
+                    assert_eq!(body.body_type(), expected.body_type());
+                    assert_eq!(body.linvel(), expected.linvel(), "velocity at tick {tick}");
+                }
+            }
             if tick == 1 || tick == 2 {
                 // Tiny translations may leave the BVH leaf unchanged.
                 // All poses still need to reach the collider set.
