@@ -476,8 +476,7 @@ impl Preprocessor<'_> {
                             "!hdr" => !self.hdr,
                             "optic" => self.vars.contains(&("optic", "1")),
                             "gtao" => self.vars.contains(&("gtao", "1")),
-                            "rt_gi_extra" | "rt_disk" | "rt_motion_vectors" | "rt_rough"
-                            | "rt_temporal_reactive" | "rt_geometry_debug" | "rt_shadow_filter" => self.vars.contains(&(rest, "1")),
+                            "rt_gi_extra" | "rt_disk" | "rt_motion_vectors" | "rt_rough" | "rt_temporal_reactive" | "rt_geometry_debug" | "rt_shadow_filter" | "rt_hybrid" => self.vars.contains(&(rest, "1")),
                             "!rt_skip_volume" => !self.vars.contains(&("rt_skip_volume", "1")),
                             "rt_gi_surface" => self.vars.contains(&(rest, "1")),
                             "reduced_gi" => self.vars.contains(&("reduced_gi", "1")),
@@ -487,7 +486,7 @@ impl Preprocessor<'_> {
                             "water_ssr" => self.vars.contains(&("water_ssr", "1")),
                             other => {
                                 return Err(format!(
-                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr`, `optic`, `gtao`, `ray_query`, `ray_temporal`, `reduced_gi`, `rt_geometry_debug`, `rt_gi_extra`, `rt_gi_surface`, `rt_disk`, `rt_motion_vectors`, `rt_rough`, `!rt_skip_volume`, `local_bounce`, `water_ssr`, `rt_temporal_reactive`, `rt_shadow_filter`)"
+                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr`, `optic`, `gtao`, `ray_query`, `ray_temporal`, `reduced_gi`, `rt_geometry_debug`, `rt_gi_extra`, `rt_gi_surface`, `rt_disk`, `rt_motion_vectors`, `rt_rough`, `!rt_skip_volume`, `local_bounce`, `water_ssr`, `rt_temporal_reactive`, `rt_shadow_filter`, `rt_hybrid`)"
                                 ))
                             }
                         };

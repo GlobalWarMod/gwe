@@ -25,6 +25,8 @@ pub struct RayOptions {
     pub shadow_filter: bool,
     /// Limit occlusion to the shadowed lamp contribution.
     pub shadow_isolation: bool,
+    /// Prefer nearby screen hits, with a ray query for unreliable or missing samples.
+    pub reflection_hybrid: bool,
     /// Gloss-dependent reflection filtering.
     pub roughness: f32,
     /// Reproject nearby skinned receivers using bone motion.
@@ -57,6 +59,7 @@ impl Default for RayOptions {
             shadow_radius: 1.0,
             shadow_filter: false,
             shadow_isolation: false,
+            reflection_hybrid: false,
             roughness: 0.0,
             motion_vectors: false,
             resolution_scale: 1.0,
@@ -97,6 +100,7 @@ impl Renderer {
 pub(super) struct Variant {
     extra: bool,
     surface: bool,
+    hybrid: bool,
     rough: bool,
     motion: bool,
     reactive: bool,
@@ -113,6 +117,7 @@ impl Variant {
         for (name, enabled) in [
             ("rt_gi_extra", self.extra),
             ("rt_gi_surface", self.surface),
+            ("rt_hybrid", self.hybrid),
             ("rt_rough", self.rough),
             ("rt_motion_vectors", history && self.motion),
             ("rt_temporal_reactive", history && self.reactive),
@@ -139,11 +144,13 @@ impl RayOptions {
 
     pub(super) fn variant(self, flags: u32) -> Variant {
         let gi = flags & VISUAL_RT_GI != 0;
+        let reflections = flags & VISUAL_RT_REFLECTIONS != 0;
         let temporal = flags & VISUAL_RT_TEMPORAL != 0;
         Variant {
             extra: gi && (self.gi_dynamic || self.bounce_limit() > 1 || self.gi_surface && self.gi_bounces > 0),
             surface: gi && self.gi_surface && self.gi_bounces > 0,
-            rough: flags & VISUAL_RT_REFLECTIONS != 0 && self.roughness > 0.0,
+            hybrid: reflections && self.reflection_hybrid,
+            rough: reflections && (self.roughness > 0.0 || self.reflection_hybrid),
             motion: temporal && self.motion_vectors,
             reactive: temporal && flags & VISUAL_RT_TEMPORAL_REACTIVE != 0,
             disk: self.shadow_radius != 1.0 || self.shadow_isolation,
@@ -337,6 +344,27 @@ fn specialize_lens_filter_only_for_soft_shadows_with_nonzero_radius() {
     }
     opt.shadow_radius = 0.0;
     assert!(!opt.variant(VISUAL_RT_SOFT).shadow_filter);
+}
+
+#[test]
+fn hybrid_reflections_specialize_only_with_reflections_and_reuse_the_rough_filter() {
+    let base = RayOptions::default();
+    let mut opt = RayOptions {
+        reflection_hybrid: true,
+        ..base
+    };
+    assert_eq!(base.variant(VISUAL_RT_GI), opt.variant(VISUAL_RT_GI));
+    let active = opt.variant(VISUAL_RT_REFLECTIONS);
+    assert_ne!(base.variant(VISUAL_RT_REFLECTIONS), active);
+    let mut vars = Vec::new();
+    active.add_defines(&mut vars, false);
+    assert!(vars.contains(&("rt_hybrid", "1")));
+    assert!(vars.contains(&("rt_rough", "1")));
+    opt.roughness = 1.5;
+    assert_eq!(active, opt.variant(VISUAL_RT_REFLECTIONS));
+    opt.reflection_hybrid = false;
+    let rough_only = opt.variant(VISUAL_RT_REFLECTIONS);
+    assert!(rough_only.rough && !rough_only.hybrid);
 }
 
 #[test]
