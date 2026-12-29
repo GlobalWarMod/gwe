@@ -1,6 +1,7 @@
 //! Multi-view renderer: builds a `FrameGraph` per view, encodes views in
 //! parallel (rayon) into separate `CommandEncoder`s and submits them together.
 
+mod cloud_history;
 mod submission;
 pub use submission::{PassGeometry, ResidentGeometry, SubmittedGeometry};
 
@@ -1685,6 +1686,8 @@ pub struct Renderer {
     /// pipeline, per-view uniforms / bind groups and the current settings.
     sky_layout: BindGroupLayout,
     sky_pipeline: Pipeline,
+    sky_desc: PipelineDesc,
+    cloud_history: Option<cloud_history::History>,
     sky_gpu: SkyGpu,
     sky: SkySettings,
     /// `true` while a weather sky cube atlas is bound (`sky_params.y`); the
@@ -3581,7 +3584,7 @@ impl Renderer {
         // --- sky pipeline (full-screen triangle at the far plane) -----------
         // Drawn last in the Scene pass at z = 1.0 with a LessEqual depth test
         // and no depth write: only pixels no geometry covered get sky.
-        let sky_pipeline = device.create_pipeline(&PipelineDesc {
+        let sky_desc = PipelineDesc {
             label: "sky-pipeline".to_string(),
             layout: vec![sky_layout.clone()],
             vertex: VertexState {
@@ -3607,7 +3610,8 @@ impl Renderer {
                 depth_write: false,
                 depth_compare: CompareFunction::LessEqual,
             }),
-        })?;
+        };
+        let sky_pipeline = device.create_pipeline(&sky_desc)?;
 
         // --- water pipeline (wave 20B) --------------------------------------
         // `effects\water` materials: transparent pass, alpha blend, depth test
@@ -4820,6 +4824,8 @@ impl Renderer {
             shadow_last: ShadowFrameStat::default(),
             sky_layout,
             sky_pipeline,
+            sky_desc,
+            cloud_history: None,
             sky_gpu,
             sky: SkySettings::default(),
             contact_ao: false,
@@ -10407,6 +10413,7 @@ impl Renderer {
         let mut active = std::mem::take(&mut self.scratch_active);
         active.clear();
         active.extend((0..self.views.len()).filter(|&i| self.view_active_at(i, frame_index)));
+        self.prepare_cloud_history(active.contains(&PRIMARY_VIEW_INDEX))?;
         if let Some(history) = &mut self.ray_history {
             let t = &self.view_targets[PRIMARY_VIEW_INDEX];
             let budget = if active.contains(&PRIMARY_VIEW_INDEX) && self.ray_lighting.is_some() {
@@ -11578,6 +11585,11 @@ impl Renderer {
         let enc_start = Instant::now();
         let _zencode = gwe_profiler::zone!(self.view_encode_zones[view_index]);
         let mut encoder = self.device.begin_encoder(&view.name)?;
+        if view_index == PRIMARY_VIEW_INDEX {
+            if let Some(history) = &self.cloud_history {
+                history.record(&mut *encoder, &self.sky_gpu.bind_groups[view_index]);
+            }
+        }
         if self.deferred && view_index == PRIMARY_VIEW_INDEX {
             self.record_local_maps(&mut *encoder);
         }
@@ -12422,7 +12434,7 @@ impl Renderer {
         // geometry always covers it and closed levels stay unaffected.
         if self.sky.enabled && !self.underground {
             if let Some(bg) = self.sky_gpu.bind_groups.get(view_index) {
-                pe.set_pipeline(&self.sky_pipeline);
+                self.bind_sky_pipeline(pe, view_index);
                 pe.set_bind_group(0, bg, &[]);
                 pe.draw(0..3, 0..1);
             }
@@ -12651,7 +12663,7 @@ impl Renderer {
             return;
         }
         if let Some(bg) = self.sky_gpu.bind_groups.get(view_index) {
-            pe.set_pipeline(&self.sky_pipeline);
+            self.bind_sky_pipeline(pe, view_index);
             pe.set_bind_group(0, bg, &[]);
             pe.draw(0..3, 0..1);
         }
@@ -16640,6 +16652,42 @@ pub(crate) mod tests {
         assert!(relief == render_bytes(&mut r, &device, 2));
         r.set_clouds(CloudSettings::default(), profile);
         assert!(relief != render_bytes(&mut r, &device, 2));
+    }
+
+    #[test]
+    fn cloud_history_composites_volume_and_releases_when_disabled() {
+        use crate::clouds::{CloudProfileKind, CloudProfiles, CloudQuality};
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 129, height: 73, surface_format: None, hdr: true,
+        }).unwrap();
+        let eye = Vec3::new(0.0, 100.0, 0.0);
+        r.views_mut()[0].camera = crate::Camera::look_at(eye, eye + Vec3::new(0.0, 0.6, 1.0), 16.);
+        r.set_sky(SkySettings::default());
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS | VISUAL_CLOUD_VOLUME, 60);
+        r.set_clouds(CloudSettings {
+            speed_scale: 0., quality: CloudQuality::High, ..Default::default()
+        }, CloudProfiles::by_kind(CloudProfileKind::Mixed));
+        let original = render_bytes(&mut r, &device, 2);
+        let mut controls = r.sky_clock.controls;
+        controls.cloud_structure = 1.;
+        r.set_sky_controls(controls);
+        let structure = render_bytes(&mut r, &device, 2);
+        assert!(original != structure);
+        controls.cloud_scatter = 1.;
+        r.set_sky_controls(controls);
+        let lit = render_bytes(&mut r, &device, 2);
+        assert!(lit != structure);
+        controls.cloud_temporal = 1.;
+        r.set_sky_controls(controls);
+        let cached = render_bytes(&mut r, &device, 3);
+        assert!(r.cloud_history.is_some());
+        assert!(cached != lit);
+        controls.cloud_temporal = 0.;
+        r.set_sky_controls(controls);
+        assert!(lit == render_bytes(&mut r, &device, 2));
+        assert!(r.cloud_history.is_none());
     }
 
     #[test]
