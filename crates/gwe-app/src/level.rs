@@ -2787,6 +2787,7 @@ fn load_inner(
     }
     // Keep an index into the existing payload for the NPC fallback.
     let primary_clone_bytes = 0u64;
+    texture_read::report_cache();
     let textures_payload_bytes: u64 = textures.iter().map(|t| t.data.len() as u64).sum();
     report.push(format!(
         "material copies: primary texture clone {:.2} MB, texture payload {:.2} MB, key->group index copies {:.2} MB, group->mesh index copies {:.2} MB, mesh vertices {:.2} MB, mesh indices {:.2} MB",
@@ -3197,7 +3198,7 @@ mod tests {
         let tex = parsed.texture;
         assert!(tex.is_valid());
         assert_eq!((tex.width, tex.height, tex.mips), (4, 4, 3));
-        assert_eq!(tex.data, payload[32..]);
+        assert_eq!(tex.data[..], payload[32..]);
         let base = synthetic_dxt1_dds(8, 8, 1, &payload[..32]);
         let tex = parse_dds_biased(&base, 1).unwrap().texture;
         assert_eq!((tex.width, tex.height, tex.mips), (4, 4, 3));

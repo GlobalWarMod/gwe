@@ -10,6 +10,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 pub(super) struct Request {
     file: std::fs::File,
+    key: Option<Key>,
     plan: Plan,
 }
 
@@ -90,16 +91,27 @@ impl Request {
         bias: u32,
     ) -> Result<Self, String> {
         cancel.check()?;
-        let mut file = std::fs::File::open(root.find(path).map_err(|e| e.to_string())?)
+        let resolved = std::path::absolute(root.find(path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-        let len = usize::try_from(file.metadata().map_err(|e| e.to_string())?.len())
-            .map_err(|_| "DDS length overflow")?;
+        let mut file = std::fs::File::open(&resolved).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        let key = meta
+            .modified()
+            .ok()
+            .filter(|_| resolved.is_absolute())
+            .map(|modified| Key {
+                path: resolved,
+                modified,
+                bytes: meta.len(),
+                bias,
+            });
+        let len = usize::try_from(meta.len()).map_err(|_| "DDS length overflow")?;
         let mut header = [0; 148];
         let n = len.min(header.len());
         file.read_exact(&mut header[..n])
             .map_err(|e| e.to_string())?;
         let plan = Plan::new(&header[..n], len, bias)?;
-        Ok(Self { file, plan })
+        Ok(Self { file, plan, key })
     }
 
     pub(super) fn cost(&self) -> usize {
@@ -108,13 +120,25 @@ impl Request {
 
     pub(super) fn load(mut self, cancel: &Cancel, bias: u32) -> Result<ParsedTexture, String> {
         cancel.check()?;
+        let Some(key) = self.key.take().filter(|key| key.bias == bias) else {
+            return self.decode(cancel, bias);
+        };
+        if let Some(hit) = cache().lookup(&key) {
+            return Ok(hit);
+        }
+        let decoded = self.decode(cancel, bias)?;
+        cancel.check()?;
+        Ok(cache().publish(key, decoded))
+    }
+
+    fn decode(mut self, cancel: &Cancel, bias: u32) -> Result<ParsedTexture, String> {
         self.file
             .seek(SeekFrom::Start(self.plan.offset as u64))
             .map_err(|e| e.to_string())?;
         let bytes = cancel.read_exact(self.file, self.plan.bytes)?;
         cancel.check()?;
         if let Some(mut texture) = self.plan.stored {
-            texture.data = bytes;
+            texture.data = bytes.into();
             if !texture.is_valid() {
                 return Err("inconsistent BC mip chain".into());
             }
@@ -169,4 +193,171 @@ mod tests {
         assert_eq!((tail.offset, tail.bytes, tail.decode), (128 + 32, 24, 0));
         assert_eq!(tail.stored.unwrap().mips, 3);
     }
+}
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
+};
+
+#[derive(Hash, Eq, PartialEq, Clone)]
+struct Key {
+    path: std::path::PathBuf,
+    modified: std::time::SystemTime,
+    bytes: u64,
+    bias: u32,
+}
+
+struct Entry {
+    data: Weak<Vec<u8>>,
+    width: u32,
+    height: u32,
+    mips: u32,
+    format: WorldTextureFormat,
+    desc: String,
+    no_mip_bc: bool,
+    generated_mips: u32,
+    generated_bytes: u64,
+}
+
+// Scene owners can outlive the bounded FIFO. The weak index does not pin them.
+// No file reads, decoding or GPU work under the process-wide lock.
+#[derive(Default)]
+struct Cache {
+    entries: HashMap<Key, Entry>,
+    order: VecDeque<Key>,
+    hot: VecDeque<Arc<Vec<u8>>>,
+    retained: usize,
+    hits: u64,
+    reused: u64,
+    published: u64,
+}
+
+fn cache() -> MutexGuard<'static, Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn report_cache() {
+    let c = cache();
+    let stats = (c.hits, c.published, c.reused, c.retained);
+    drop(c);
+    log::info!(
+        "DDS cache cumulative hits={} published={} reused_bytes={} hot_bytes={}",
+        stats.0,
+        stats.1,
+        stats.2,
+        stats.3
+    );
+}
+
+impl Cache {
+    fn lookup(&mut self, key: &Key) -> Option<ParsedTexture> {
+        let e = self.entries.get(key)?;
+        let data = e.data.upgrade()?;
+        self.hits += 1;
+        self.reused += data.len() as u64;
+        Some(ParsedTexture {
+            texture: WorldTexture {
+                width: e.width,
+                height: e.height,
+                format: e.format,
+                mips: e.mips,
+                data,
+            },
+            format_desc: e.desc.clone(),
+            no_mip_bc: e.no_mip_bc,
+            generated_mips: e.generated_mips,
+            generated_bytes: e.generated_bytes,
+            gen_ms: 0.0,
+        })
+    }
+
+    fn publish(&mut self, key: Key, decoded: ParsedTexture) -> ParsedTexture {
+        // A parallel reader may have finished while we decoded.
+        if let Some(hit) = self.lookup(&key) {
+            return hit;
+        }
+        const LIMIT: usize = 128 << 20;
+        const MAX_KEYS: usize = 32768;
+        if !self.entries.contains_key(&key) {
+            if self.order.len() >= MAX_KEYS {
+                self.entries.remove(&self.order.pop_front().unwrap());
+            }
+            self.order.push_back(key.clone());
+        }
+        let t = &decoded.texture;
+        self.published += 1;
+        self.entries.insert(
+            key,
+            Entry {
+                data: Arc::downgrade(&t.data),
+                width: t.width,
+                height: t.height,
+                mips: t.mips,
+                format: t.format,
+                desc: decoded.format_desc.clone(),
+                no_mip_bc: decoded.no_mip_bc,
+                generated_mips: decoded.generated_mips,
+                generated_bytes: decoded.generated_bytes,
+            },
+        );
+        if t.data.capacity() <= LIMIT {
+            self.retained += t.data.capacity();
+            self.hot.push_back(t.data.clone());
+            while self.retained > LIMIT || self.hot.len() > 4096 {
+                self.retained -= self.hot.pop_front().unwrap().capacity();
+            }
+        }
+        decoded
+    }
+}
+
+#[test]
+fn shared_payload_respects_bias_version_and_scene_lifetime() {
+    let mut c = Cache::default();
+    let key = Key {
+        path: "root/a.dds".into(),
+        modified: std::time::UNIX_EPOCH,
+        bytes: 132,
+        bias: 0,
+    };
+    let a = c.publish(
+        key.clone(),
+        ParsedTexture {
+            texture: WorldTexture::rgba8(1, 1, vec![1; 4]),
+            format_desc: String::new(),
+            no_mip_bc: false,
+            generated_mips: 0,
+            generated_bytes: 0,
+            gen_ms: 0.0,
+        },
+    );
+    c.hot.clear();
+    let b = c.lookup(&key).unwrap();
+    assert!(Arc::ptr_eq(&a.texture.data, &b.texture.data));
+    assert_eq!(c.reused, 4);
+    assert!(c
+        .lookup(&Key {
+            bias: 1,
+            ..key.clone()
+        })
+        .is_none());
+    assert!(c
+        .lookup(&Key {
+            bytes: 133,
+            ..key.clone()
+        })
+        .is_none());
+    assert!(c
+        .lookup(&Key {
+            path: "other/a.dds".into(),
+            ..key.clone()
+        })
+        .is_none());
+    drop((a, b));
+    assert!(c.lookup(&key).is_none());
 }
