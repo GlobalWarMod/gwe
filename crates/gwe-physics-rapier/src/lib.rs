@@ -3066,8 +3066,15 @@ impl PhysicsWorld for RapierPhysicsWorld {
         let position = to_vec(desc.position);
 
         // Kinematic query body so that rays/overlaps can hit the character capsule.
-        let rb = RigidBodyBuilder::kinematic_position_based()
-            .pose(Pose::from_translation(position));
+        // A prepared wave must pass through the query step or rejoin.
+        // Set the final query mode at construction so the first move
+        // does not recompute mass properties for a second time.
+        let rb = if self.crowd.prepared.is_some() && !self.crowd.blocked {
+            RigidBodyBuilder::kinematic_velocity_based()
+        } else {
+            RigidBodyBuilder::kinematic_position_based()
+        }
+        .pose(Pose::from_translation(position));
         let body = self.bodies.insert(rb);
         let collider = self.colliders.insert_with_parent(
             ColliderBuilder::capsule_y(desc.half_height, desc.radius).friction(0.0),
@@ -3121,8 +3128,22 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 self.terrain_probes.prepare_walk();
             }
             self.batch_computed.resize_with(count, || None);
+            // Allocate publication scratch alongside controller batches.
+            self.crowd.targets.reserve(count);
+            self.crowd.modified.reserve(count.div_ceil(16));
+            self.crowd.velocity_masks.reserve(count.div_ceil(64));
+            #[cfg(feature = "parallel")]
+            self.crowd.staged.resize_with(count, || None);
             let mut tree = self.crowd.prepared.take()
                 .unwrap_or_else(|| Box::new(self.broad_phase.clone()));
+            if count == CROWD_STEP_MIN {
+                // Earlier controllers were created before we knew this
+                // would be a crowd. Direct moves and full rejoin restore
+                // position control before the solver integrates them.
+                for ch in self.characters.iter().flatten() {
+                    self.bodies[ch.body].set_body_type(RigidBodyType::KinematicVelocityBased, false);
+                }
+            }
             self.register_crowd(&mut tree);
             self.crowd.prepared = Some(tree);
         }
@@ -3429,7 +3450,10 @@ impl PhysicsWorld for RapierPhysicsWorld {
             let range = (dense && self.crowd.pending).then_some((requests[0].character, n));
             let consecutive = range.is_some() && self.crowd.dense_range == range;
             self.crowd.dense_range = range;
-            (consecutive && self.crowd.was_query_only).then_some(self.steps)
+            // Fresh controllers have identical current and queued poses.
+            // Any teleport or direct move since spawn is tagged as an edit.
+            let fresh = range.is_some() && self.crowd.spawning;
+            (fresh || (consecutive && self.crowd.was_query_only)).then_some(self.steps)
         };
         let outcomes = {
             let ctx = MoveCtx {

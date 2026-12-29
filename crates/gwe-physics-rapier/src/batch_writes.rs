@@ -687,6 +687,16 @@ fn prepared_player_tail_allows_further_spawns_and_teleports() {
     assert_eq!(hit(&world, -8.), None);
     assert_eq!(hit(&world, -12.), Some(player));
     assert_eq!(hit(&world, -16.), Some(extra));
+    // With no new batch, even prepared characters which never moved
+    // must rejoin the ordinary solver in position control.
+    world.step(DT);
+    assert!(!world.crowd.was_query_only);
+    for ch in world.characters.iter().flatten() {
+        let body = &world.bodies[ch.body];
+        assert_eq!(body.body_type(), RigidBodyType::KinematicPositionBased);
+        assert_eq!(body.translation(), ch.position);
+        assert_eq!(body.linvel(), Vector::ZERO);
+    }
 }
 
 #[test]
