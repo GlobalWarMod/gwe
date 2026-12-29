@@ -2288,7 +2288,7 @@ impl WorldSim {
             return true;
         }
         // Do not spend ammunition or advance RNG without a valid shot ID.
-        if self.shots.bullet_ids_exhausted() {
+        if self.shots.bullet_ids_exhausted() || !self.combat_flight_available() {
             return false;
         }
         self.agents[i].combat.last_shot_tick = tick;
@@ -2327,41 +2327,43 @@ impl WorldSim {
         // sequence is unchanged.
         let seed =
             ((rng_before ^ (rng_before >> 32)) as u32) ^ (tick as u32).wrapping_mul(0x9E37_79B9);
-        let (kind, end, target) = if hit {
-            (
-                BulletKind::ActorHit,
-                [to.x, to.y + COMBAT_EYE_HEIGHT, to.z],
-                Some(t as u32),
-            )
-        } else {
-            (
-                BulletKind::Miss,
-                [
-                    origin[0] + dir[0] * wpn.range,
-                    origin[1] + dir[1] * wpn.range,
-                    origin[2] + dir[2] * wpn.range,
-                ],
-                None,
-            )
-        };
-        let hp_before = if hit { self.combat_hp(t) } else { 0.0 };
-        let hp_after = (hp_before - wpn.damage).max(0.0);
-        // Record actual HP loss, including overkill, as for world hitscan.
-        self.shots.push_combat_shot(
-            tick, i as u32, origin, dir, seed, ammo, kind, end, target, hp_before - hp_after,
-        );
-        if hit {
-            counters.hits += 1;
-            counters.damage_total += wpn.damage as f64;
-            self.combat_set_hp(t, hp_after);
-            self.combat.events.push((t as u64, wpn.damage as f64));
-            // All simulation slots are NPCs. Player damage is owned by Actor.
-            self.combat_emit_named(SimNamedEvent::Hit {
-                attacker: i as u32,
-                victim: t as u32,
-                damage: wpn.damage,
-            });
-            self.combat_on_damaged(i, t, hp_before, hp_after, tick, counters);
+        if !self.defer_combat_shot(tick, i as u32, origin, dir, seed, ammo, wpn.range, wpn.damage, hit) {
+            let (kind, end, target) = if hit {
+                (
+                    BulletKind::ActorHit,
+                    [to.x, to.y + COMBAT_EYE_HEIGHT, to.z],
+                    Some(t as u32),
+                )
+            } else {
+                (
+                    BulletKind::Miss,
+                    [
+                        origin[0] + dir[0] * wpn.range,
+                        origin[1] + dir[1] * wpn.range,
+                        origin[2] + dir[2] * wpn.range,
+                    ],
+                    None,
+                )
+            };
+            let hp_before = if hit { self.combat_hp(t) } else { 0.0 };
+            let hp_after = (hp_before - wpn.damage).max(0.0);
+            // Record actual HP loss, including overkill, as for world hitscan.
+            self.shots.push_combat_shot(
+                tick, i as u32, origin, dir, seed, ammo, kind, end, target, hp_before - hp_after,
+            );
+            if hit {
+                counters.hits += 1;
+                counters.damage_total += wpn.damage as f64;
+                self.combat_set_hp(t, hp_after);
+                self.combat.events.push((t as u64, wpn.damage as f64));
+                // All simulation slots are NPCs. Player damage is owned by Actor.
+                self.combat_emit_named(SimNamedEvent::Hit {
+                    attacker: i as u32,
+                    victim: t as u32,
+                    damage: wpn.damage,
+                });
+                self.combat_on_damaged(i, t, hp_before, hp_after, tick, counters);
+            }
         }
         // Plan 58 C1: the actual result (`hit / miss / target killed`) is
         // synced into the WS with priority over the nominal effect, then the
@@ -4740,6 +4742,27 @@ mod tests {
     /// seed and remaining magazine) followed by one `ShotEvent::BulletImpact`
     /// with a real bullet id — on the shared shot event stream, because ALife
     /// combat fires outside the ShotManager command queue.
+    #[test]
+    fn npc_projectile_spends_once_and_waits_for_contact() {
+        if !combat_assets_available() {return;}
+        let mut sim = combat_test_world(2);
+        place_pair(&mut sim, 0, 1, 0.0);
+        arm_fire_step(&mut sim, 0, 1, 3, test_weapon(45.0, 10.0, 1.0, 1));
+        assert!(sim.set_shot_speed(1));
+        sim.clear_shot_events();
+        begin_combat_tick(&mut sim, 7);
+        let hp=sim.combat_hp(1);
+        let mut c = TickCounters::default();
+        sim.combat_fire(7, &mut c);
+        sim.shots_phase(7, &mut c);
+        assert_eq!(sim.agents[0].combat.ammo,2);
+        assert_eq!(sim.combat_hp(1),hp);
+        assert!(matches!(sim.shot_events(),[ShotEvent::ShotFired{shooter:0,..}]));
+        assert!(sim.shots().active());
+        sim.forget_shot_agent(0);
+        assert!(!sim.shots().active());
+    }
+
     #[test]
     fn combat_shot_is_published_as_shot_fired_and_bullet_impact_pair() {
         if !combat_assets_available() {

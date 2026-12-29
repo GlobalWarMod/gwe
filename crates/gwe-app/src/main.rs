@@ -629,7 +629,7 @@ fn print_help() {
     println!("  --weapon-laser <section>  mount a laser alongside the sight (--laser enables the beam)");
     println!("  --weapon-scope <section>  mount a compatible sight or laser module (--laser) on the HUD weapon (--play --weapon)");
     println!("  --weapon-camera-ray  fire synthetic shots from the headless --camera override");
-    println!("  --projectile-speed N  player projectile speed in m/s (1..5000, default hitscan)");
+    println!("  --projectile-speed N  player and NPC projectile speed in m/s (1..5000, default hitscan)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
     println!("  --moving-prop auto|ID  animate a spawn mesh for rendering checks (visual only, --fixed-time 0/1 for rest/moved)");
@@ -8247,6 +8247,9 @@ fn main() {
                         Ok(mut rt) => {
                             rt.sim.configure_campaign_clock(cfg.campaign_epoch_ms, cfg.campaign_scale)
                                 .expect("validated campaign settings on a fresh world");
+                            if cfg.projectile_speed != 0 {
+                                assert!(rt.sim.set_shot_speed(cfg.projectile_speed));
+                            }
                             for line in rt.build_lines() {
                                 println!("{line}");
                                 log::info!("{line}");
