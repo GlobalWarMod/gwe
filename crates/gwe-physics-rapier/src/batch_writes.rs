@@ -650,6 +650,46 @@ fn prepared_crowd_handles_removal_and_dynamic_body_before_publication() {
 }
 
 #[test]
+fn prepared_player_tail_allows_further_spawns_and_teleports() {
+    const DT: f32 = 1.0 / 60.0;
+    let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
+    world.guard_npc_walks(true);
+    world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(600., 0.5, 600.))
+        .at(Vec3::new(0., -0.5, 0.))).unwrap();
+    world.step(DT);
+    let mut requests = Vec::new();
+    for i in 0..CROWD_STEP_MIN + 3 {
+        let at = Vec3::new((i % 128) as f32 * 4., 1., (i / 128) as f32 * 4.);
+        let mut desc = CharacterControllerDesc::human(at);
+        desc.mode = ControllerMode::Fast;
+        let id = world.create_character(&desc).unwrap();
+        requests.push(CharacterMoveRequest::new(id, Vec3::ZERO));
+    }
+    let player = world.create_character(&CharacterControllerDesc::human(
+        Vec3::new(-8., 1., 0.),
+    )).unwrap();
+    let tail = requests.len() + 1;
+    assert_eq!(world.crowd.registered_tail, tail);
+    assert_eq!(world.batch_computed.len(), tail);
+    let extra = world.create_character(&CharacterControllerDesc::human(
+        Vec3::new(-16., 1., 0.),
+    )).unwrap();
+    assert_eq!(world.crowd.registered_tail, tail);
+    world.set_character_position(player, Vec3::new(-12., 1., 0.)).unwrap();
+    let hit = |w: &RapierPhysicsWorld, x| {
+        w.cast_ray(Vec3::new(x, 4., 0.), -Vec3::Y, 8.).character
+    };
+    assert_eq!(hit(&world, -12.), None);
+    assert_eq!(hit(&world, -16.), None);
+    world.move_characters_batch(&requests, DT).unwrap();
+    world.step(DT);
+    assert!(world.crowd.was_query_only);
+    assert_eq!(hit(&world, -8.), None);
+    assert_eq!(hit(&world, -12.), Some(player));
+    assert_eq!(hit(&world, -16.), Some(extra));
+}
+
+#[test]
 fn first_crowd_registration_preserves_velocity_queries_and_full_rejoin() {
     compare_crowd_with_full_steps(true, true);
 }

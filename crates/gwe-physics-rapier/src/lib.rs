@@ -1564,6 +1564,9 @@ struct CrowdStep {
     spawning: bool,
     // Keep pre-spawn query visibility until the real step publishes the tree.
     prepared: Option<Box<BroadPhaseBvh>>,
+    // The first Full controller often closes the initial NPC wave.
+    // Zero means no early tail registration, any later insert invalidates it.
+    registered_tail: usize,
     // At most one batch may be deferred between two steps.
     pending: bool,
     // A scheduled player uses Rapier's kinematic friction on the next tick.
@@ -2132,6 +2135,28 @@ fn terrain_capsule<const WAYS: usize>(
     }
 }
 
+const PROBE_BITS: u32 = 15;
+
+fn prepare_probes<T: Copy, const N: usize, const WAYS: usize>(
+    slots: &ProbeSlots<T, N, WAYS>,
+) -> &[std::sync::Mutex<[Option<([u32; N], T)>; WAYS]>] {
+    slots.get_or_init(|| {
+        (0..1 << PROBE_BITS)
+            .map(|_| std::sync::Mutex::new([None; WAYS]))
+            .collect()
+    })
+}
+
+impl TerrainProbes {
+    // Keep allocation and OnceLock contention out of the first parallel
+    // batch. No synthetic queries, no results inserted before movement.
+    fn prepare_walk(&self) {
+        prepare_probes(&self.ground);
+        prepare_probes(&self.fans);
+        prepare_probes(&self.walk);
+    }
+}
+
 fn terrain_query<T: Copy, const N: usize, const WAYS: usize>(
     slots: &ProbeSlots<T, N, WAYS>,
     input: [f32; N],
@@ -2139,13 +2164,8 @@ fn terrain_query<T: Copy, const N: usize, const WAYS: usize>(
 ) -> T {
     let key = input.map(f32::to_bits);
     let hash = key.iter().fold(0u32, |h, v| h.rotate_left(9) ^ v);
-    const BITS: u32 = 15;
-    let slots = slots.get_or_init(|| {
-        (0..1 << BITS)
-            .map(|_| std::sync::Mutex::new([None; WAYS]))
-            .collect()
-    });
-    let index = (hash.wrapping_mul(0x9e37_79b9) >> (32 - BITS)) as usize;
+    let slots = prepare_probes(slots);
+    let index = (hash.wrapping_mul(0x9e37_79b9) >> (32 - PROBE_BITS)) as usize;
     let Ok(mut entry) = slots[index].try_lock() else {
         return query();
     };
@@ -2950,9 +2970,16 @@ impl PhysicsWorld for RapierPhysicsWorld {
         let spawning = std::mem::take(&mut self.crowd.spawning);
         if let Some(mut tree) = self.crowd.prepared.take() {
             if query_only {
-                // Register any tail and the player. Otherwise the full
-                // pipeline will handle those and any changes to the level.
-                self.register_crowd(&mut tree);
+                // A queued next pose leaves the original collider intact.
+                // A restore or teleport changes the current pose as well.
+                if self.crowd.registered_tail != self.collider_character.len()
+                    || self.crowd.edits.iter().any(|id| {
+                        let ch = self.characters[id.0 as usize].as_ref().unwrap();
+                        self.bodies[ch.body].translation() != self.colliders[ch.collider].translation()
+                    })
+                {
+                    self.register_crowd(&mut tree);
+                }
             }
             self.broad_phase = *tree;
             self.crowd.was_query_only = true;
@@ -3075,8 +3102,24 @@ impl PhysicsWorld for RapierPhysicsWorld {
             && !self.crowd.blocked
             && self.terrain.is_some()
             && self.crowd.edits.is_empty()
-            && self.collider_character.len() % CROWD_STEP_MIN == 0
         {
+            let count = self.collider_character.len();
+            // The player usually arrives last. Prepare the remainder once,
+            // even if more Full controllers are added before the first tick.
+            if count % CROWD_STEP_MIN != 0 {
+                if self.crowd.prepared.is_none()
+                    || self.crowd.registered_tail != 0
+                    || !matches!(desc.mode, ControllerMode::Full)
+                {
+                    return Ok(id);
+                }
+                self.crowd.registered_tail = count;
+            }
+            if count == CROWD_STEP_MIN && self.movement_mesh().is_some() {
+                let _z = gwe_profiler::zone!("phys/rapier/prepare_walk");
+                self.terrain_probes.prepare_walk();
+            }
+            self.batch_computed.resize_with(count, || None);
             let mut tree = self.crowd.prepared.take()
                 .unwrap_or_else(|| Box::new(self.broad_phase.clone()));
             self.register_crowd(&mut tree);
