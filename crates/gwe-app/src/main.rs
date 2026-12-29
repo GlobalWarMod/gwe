@@ -4489,6 +4489,9 @@ fn run_headless(
         // at the player's feet, after the camera/player are final and before
         // `renderer.frame`; `None` (flag absent) = no HUD calls at all.
         if let Some(b) = body.as_mut() {
+            if let Some(ui) = ui_lua.as_ref() {
+                b.sync_outfit(&mut renderer, &cfg.root, ui.api().equipment());
+            }
             let input = player
                 .as_ref()
                 .map(|pl| body_app::BodyInput::from_player(pl, false));
@@ -7658,6 +7661,9 @@ fn run_windowed(
                     // are final and before `renderer.frame`. Disabled
                     // (`--body-rig` absent) = `None`, no HUD API calls at all.
                     if let Some(b) = st.body.as_mut() {
+                        if let Some(ui) = st.ui_lua.as_ref() {
+                            b.sync_outfit(&mut st.renderer, &cfg.root, ui.api().equipment());
+                        }
                         // Plan 75 M3: no crouch change behind an open host panel.
                         let crouch = !paused && !controls_blocked && st.input.held(ActionId::Crouch);
                         let input = st

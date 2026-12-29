@@ -59,6 +59,7 @@ pub mod cli;
 pub mod config;
 pub mod gait;
 mod feet;
+mod outfit;
 pub(crate) use feet::{FootProbes, ProbeCache};
 pub mod mask;
 pub mod model;
@@ -178,6 +179,7 @@ pub struct BodyStats {
 /// The first-person body rig: loaded model, gait and the per-frame upload into
 /// `HudLayer::Body`.
 pub struct BodyApp {
+    outfit: outfit::Outfit,
     model: BodyModel,
     /// Precomputed gait bone handles of the skeleton.
     rig: GaitRig,
@@ -235,9 +237,7 @@ impl BodyApp {
     ) -> Result<Self, String> {
         let root =
             AssetRoot::open(root_path).map_err(|e| format!("asset root '{root_path}': {e}"))?;
-        // The app has no worn-outfit state yet (see `config.rs`), so the
-        // outfit lookup is not passed a section: `--body-visual` else
-        // `[actor] visual` of `actor.ltx` else the built-in default.
+        // Start with the actor until the shared equipment state is available.
         let resolved = config::resolve_visual(&root, model, None)?;
         let body = BodyModel::load_in(&root, &resolved.relative, &preset.mask())?;
         Ok(Self::from_model(body, resolved, preset, cast_shadow))
@@ -273,6 +273,7 @@ impl BodyApp {
             mask_preset: preset,
             source: resolved.source,
             report,
+            outfit: outfit::Outfit::default(),
             visible: true,
             cast_shadow,
             frames: 0,

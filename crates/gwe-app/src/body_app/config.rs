@@ -7,11 +7,7 @@
 //!    `--viewmodel`, relative to `gamedata/meshes`);
 //! 2. `actor_visual` of the worn suit — `configs/misc/outfit/*.ltx`
 //!    (`[novice_outfit] actor_visual = actors\stalker_neutral\stalker_neutral_1.ogf`,
-//!    read by `CustomOutfit.cpp` into `m_ActorVisual`). The app has no worn-suit
-//!    state yet (`ItemsApp`/Lua inventory keep the equipped sections only as
-//!    data), so this entry point exists and is tested, but the default
-//!    resolution falls through to the next step; when an equipped-outfit state
-//!    appears, the caller passes its section to [`outfit_actor_visual`];
+//!    read by `CustomOutfit.cpp` into `m_ActorVisual`). The body rig follows the shared outfit slot.
 //! 3. `[actor] visual` of `configs/creatures/actor.ltx`
 //!    (`actors\stalker_hero\stalker_hero_1.ogf`) — the model of the actor
 //!    without a suit;
