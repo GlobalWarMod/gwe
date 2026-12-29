@@ -2467,6 +2467,57 @@ fn underground_focus_uses_walkable_graph_instead_of_roof() {
 }
 
 impl PlayerSystem {
+    /// Place the destination world's existing capsule near an all.spawn marker.
+    /// Drop onto the local floor only, never search another storey on failure.
+    pub fn arrive(
+        &mut self,
+        shared: Option<&mut RapierPhysicsWorld>,
+        feet: [f32; 3],
+        angle: [f32; 3],
+    ) -> Result<(), String> {
+        let marker = Vec3::from(feet);
+        if !marker.is_finite() || !Vec3::from(angle).is_finite() {
+            return Err("invalid arrival marker".into());
+        }
+        let world = shared.or(self.own_world.as_mut()).ok_or("missing arrival physics")?;
+        let cfg = self.controller.cfg.clone();
+        let top = to_p(marker + Vec3::Y * 0.6);
+        let hit = world.cast_ray_world(top, PVec3::new(0., -1., 0.), 2.1);
+        if !hit.hit || !hit.distance.is_finite() || hit.normal.y < SPAWN_WALKABLE_NORMAL_Y {
+            return Err("arrival has no walkable floor".into());
+        }
+        // A pitched floor touches the rounded capsule above the centre ray's hit.
+        let lift = cfg.capsule_radius * (hit.normal.y.recip() - 1.).max(0.);
+        let at = Vec3::new(marker.x, top.y - hit.distance + SPAWN_GAP + lift, marker.z);
+        let center = to_p(at + Vec3::Y * cfg.capsule_center_offset());
+        if !spawn_support_ok(world, center, &cfg)
+            || world.capsule_sweep(center, PVec3::ZERO, cfg.capsule_half_height,
+                cfg.capsule_radius, Some(self.character)).is_some()
+        {
+            return Err("arrival capsule blocked or unsupported".into());
+        }
+        let mut next = PlayerController::new(at, cfg);
+        if self.controller.charged.is_some() {
+            next.enable_charged_jump();
+        }
+        // X-Ray's forward is +Z rotated by -heading. GWE looks down -Z.
+        next.player.yaw = wrap_angle(PI - angle[1]);
+        next.player.pitch = clamp_pitch(angle[0], next.cfg.max_pitch);
+        next.player.grounded = true;
+        world.set_character_state(self.character, &CharacterState {
+            position: center,
+            vertical_velocity: 0.,
+            grounded: true,
+        }).map_err(|e| format!("arrival character: {e}"))?;
+        self.controller = next;
+        self.step_materials = [None; 2];
+        self.clock = FixedClock::new();
+        self.alpha = 0.;
+        self.pending_jump = false;
+        self.view_offset = Vec3::ZERO;
+        Ok(())
+    }
+
     /// Creates the player in a freshly built standalone level physics world
     /// (`level.cform`), spawning on the floor near `focus`.
     pub fn new_standalone(
@@ -4071,6 +4122,32 @@ mod tests {
             .unwrap();
         world.step(FIXED_DT);
         world
+    }
+
+    #[test]
+    fn arrival_resets_motion_and_rejects_bad_markers_atomically() {
+        let mut world = test_world();
+        let focus = ViewFocus { center: Vec3::ZERO, radius: 4. };
+        let mut sys = spawn_player(&mut world, &PlayerConfig::default(), focus).unwrap();
+        sys.pending_jump = true;
+        sys.controller.player.velocity = Vec3::X;
+        sys.controller.enable_charged_jump();
+        sys.view_offset = Vec3::X;
+        for _ in 0..2 {
+            sys.arrive(Some(&mut world), [2., 0., 0.], [0., PI, 0.]).unwrap();
+        }
+        let at = sys.controller.player.position;
+        assert_eq!(at, sys.controller.prev_position);
+        assert_eq!(sys.controller.player.velocity, Vec3::ZERO);
+        assert_eq!(sys.controller.player.yaw, 0.);
+        assert!(sys.controller.charged.is_some());
+        assert!(!sys.pending_jump);
+        assert_eq!(sys.view_offset, Vec3::ZERO);
+        add_static_box(&mut world, Vec3::new(5., 1., 0.), Vec3::splat(0.35));
+        for marker in [[5., 0., 0.], [200., 0., 0.], [f32::NAN; 3]] {
+            assert!(sys.arrive(Some(&mut world), marker, [0.; 3]).is_err());
+            assert_eq!(sys.controller.player.position, at);
+        }
     }
 
     /// Adds a static box (`center` = box center, `half` = half extents) and steps once.
