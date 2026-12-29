@@ -143,7 +143,7 @@ impl WorldSim {
             return Vec::new();
         }
         let mut squads = std::collections::BTreeMap::<u32, Vec<usize>>::new();
-        let mut singles = Vec::new();
+        let mut singles = Vec::with_capacity(n.min(limit));
         // Rotate the scan so repeated visits do not always pick slot zero.
         let first = (self.tick % n as u64) as usize;
         for offset in 0..n {
@@ -164,19 +164,29 @@ impl WorldSim {
                 singles.push(i);
             }
         }
-        squads
-            .into_values()
-            .filter(|v| v.len() <= 16)
-            .chain(singles.into_iter().map(|i| vec![i]))
-            .filter_map(|indices| {
-                indices
-                    .into_iter()
-                    .map(|i| self.member_packet(i))
-                    .collect::<Result<Vec<_>, _>>()
-                    .ok()
-            })
-            .take(limit)
-            .collect()
+        let mut parties = Vec::with_capacity(limit.min(squads.len() + singles.len()));
+        for indices in squads.into_values().filter(|v| v.len() <= 16) {
+            let party = indices
+                .into_iter()
+                .map(|i| self.member_packet(i))
+                .collect::<Result<Vec<_>, _>>();
+            if let Ok(party) = party {
+                parties.push(party);
+                if parties.len() == limit {
+                    return parties;
+                }
+            }
+        }
+        // Singletons need no temporary index vector or fallible party collection.
+        for i in singles {
+            if let Ok(packet) = self.member_packet(i) {
+                parties.push(vec![packet]);
+                if parties.len() == limit {
+                    break;
+                }
+            }
+        }
+        parties
     }
 
     /// Validate every tombstone before touching physics or ALife bindings.

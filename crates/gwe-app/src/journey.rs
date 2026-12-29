@@ -341,7 +341,8 @@ impl Journey {
         }
         let (dest, started, generation) = self.pending.as_ref()?;
         if *generation != epoch
-            || started.elapsed().as_secs() > 60
+            // After a ready vote only the session can decide or disconnect.
+            || (!(client && self.waiting.is_some()) && started.elapsed().as_secs() > 60)
             || (self.waiting.is_none() && self.catchup.is_none() && loader.failed(&dest.level))
         {
             log::warn!(

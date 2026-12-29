@@ -219,5 +219,7 @@ fn dedicated_options(level: &str) -> DedicatedOptions {
         save: None,
         load: None,
         demo_item: true,
+        travel_route: Vec::new(),
+        travel_wait_peers: 1,
     }
 }

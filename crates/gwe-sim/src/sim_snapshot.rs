@@ -1847,9 +1847,6 @@ impl WorldSim {
             root: self.config_root.clone(),
         };
 
-        let sim = self
-            .encode_sim_section()
-            .map_err(|e| format!("cannot encode Sim section: {e}"))?;
         // Plan 79/E5: the profiler window is not gameplay state and is reset
         // after a successful load, so the snapshot stores it as zeros (the
         // section layout is unchanged). A saved world and the same world right
@@ -1878,7 +1875,6 @@ impl WorldSim {
                 .map_err(|e| format!("cannot encode Shots section: {e}"))?
         };
         let mut sections: Vec<(u32, &[u8])> = vec![
-            (SECTION_SIM, &sim),
             (SECTION_COUNTERS, &counters),
             (SECTION_NAV, &nav),
             (SECTION_ALIFE, &alife),
@@ -1908,7 +1904,11 @@ impl WorldSim {
         if let Some(ref data) = facts {
             sections.push((SECTION_FACTS, data));
         }
-        container::append_container(&header, &sections, prefix, trailer_capacity)
+        container::append_streamed_container(
+            &header, &sections, prefix, trailer_capacity,
+            Some((SECTION_SIM, 96 + self.agents.len() * 512)),
+            |w| self.write_sim_section(w),
+        )
             .map_err(|e| format!("cannot encode snapshot container: {e}"))
     }
 
@@ -2007,12 +2007,18 @@ impl WorldSim {
         Ok(())
     }
 
+    #[cfg(test)]
     fn encode_sim_section(&self) -> Result<Vec<u8>, SnapshotError> {
+        let mut w = Writer::with_capacity(96 + self.agents.len() * 512);
+        self.write_sim_section(&mut w)?;
+        Ok(w.finish())
+    }
+
+    fn write_sim_section(&self, w: &mut Writer) -> Result<(), SnapshotError> {
         self.validate_slot_bindings().map_err(SnapshotError::InvalidData)?;
         let n = self.agents.len();
         let budget = self.brains.plan_budget();
-        let mut w = Writer::with_capacity(96 + n * 512);
-        write_sim_header(&mut w, &SimSection {
+        write_sim_header(w, &SimSection {
             requested: self.build.spawn_requested,
             tick: self.tick,
             hz: self.hz,
@@ -2033,30 +2039,27 @@ impl WorldSim {
                 let ecs = (CVEC_ZERO, CVEC_ZERO, CVEC_ZERO, u64::from(agent.id),
                            0.0, 100.0, AgentState::Idle);
                 let state = CharacterResumeState::new(Vec3::ZERO, 0.0, false, None);
-                agent.write_snapshot_record(&mut w, ecs, state, brain, tier, agent.attitude);
+                agent.write_snapshot_record(w, ecs, state, brain, tier, agent.attitude);
                 continue;
             }
             let missing = |what: &str| {
                 SnapshotError::InvalidData(format!("agent {i} has no {what} component"))
             };
-            let pos = self
-                .world
-                .get::<Position>(agent.entity)
+            let entity = self.world.get_entity(agent.entity).map_err(|_| missing("Position"))?;
+            let pos = entity
+                .get::<Position>()
                 .ok_or_else(|| missing("Position"))?
                 .0;
-            let vel = self
-                .world
-                .get::<Velocity>(agent.entity)
+            let vel = entity
+                .get::<Velocity>()
                 .ok_or_else(|| missing("Velocity"))?
                 .0;
-            let goal = self
-                .world
-                .get::<Goal>(agent.entity)
+            let goal = entity
+                .get::<Goal>()
                 .ok_or_else(|| missing("Goal"))?
                 .0;
-            let comp = self
-                .world
-                .get::<Agent>(agent.entity)
+            let comp = entity
+                .get::<Agent>()
                 .ok_or_else(|| missing("Agent"))?;
             let char_state = self
                 .physics
@@ -2068,7 +2071,7 @@ impl WorldSim {
                     ))
                 })?;
             agent.write_snapshot_record(
-                &mut w,
+                w,
                 (
                     pos,
                     vel,
@@ -2084,7 +2087,7 @@ impl WorldSim {
                 agent.attitude,
             );
         }
-        Ok(w.finish())
+        Ok(())
     }
 
     fn encode_nav_section(&self) -> Vec<u8> {
@@ -4903,6 +4906,28 @@ return mod
         }
         assert_eq!(a.counters.move_errors, 0);
         assert_eq!(b.counters.move_errors, 0);
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark with GWE_TEST_ROOT"]
+    fn travel_pack_large_roster() {
+        for n in [50_000, 100_000] {
+            let mut cfg = determinism_config(n, 0);
+            cfg.root = std::env::var("GWE_TEST_ROOT").unwrap();
+            cfg.level = "l01_escape".into();
+            let mut sim = WorldSim::new(&cfg).unwrap();
+            sim.warm_travel_graph();
+            let mut samples = Vec::new();
+            for _ in 0..21 {
+                let bindings = RouteFileCheck::read(&cfg.root, &cfg.level, || false).unwrap();
+                let start = std::time::Instant::now();
+                let blob = sim.travel_snapshot(bindings).unwrap();
+                samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                std::hint::black_box(&blob);
+            }
+            samples.sort_by(f64::total_cmp);
+            eprintln!("travel_pack agents={} median_ms={:.3} max_ms={:.3}", sim.agents.len(), samples[10], samples[20]);
+        }
     }
 
     #[test]
