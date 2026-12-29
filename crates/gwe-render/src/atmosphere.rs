@@ -50,7 +50,33 @@ fn integrate(y: f32, sun: f32, aerosol: f32) -> [Vec3; 3] {
     [ray, mie, through]
 }
 
-pub(crate) fn pack(dst: &mut [f32], sun_y: f32, haze: f32) {
+// Camera, flashlight and wetness updates may rewrite the environment each
+// frame. Neither they nor the solar azimuth affect the scattering integrals.
+#[derive(Default)]
+pub(crate) struct SkyLut {
+    values: Option<([f32; 2], [f32; FLOATS])>,
+}
+
+impl SkyLut {
+    pub(crate) fn get(&mut self, sun_y: f32, haze: f32) -> &[f32; FLOATS] {
+        let key = [sun_y, haze.clamp(0., 2.)];
+        if self
+            .values
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached != key)
+        {
+            self.values = None;
+        }
+        let (_, table) = self.values.get_or_insert_with(|| {
+            let mut table = [0.; FLOATS];
+            pack(&mut table, key[0], key[1]);
+            (key, table)
+        });
+        table
+    }
+}
+
+fn pack(dst: &mut [f32], sun_y: f32, haze: f32) {
     debug_assert_eq!(dst.len(), FLOATS);
     let aerosol = 0.004 + 0.046 * haze.clamp(0., 2.);
     for (i, row) in dst.chunks_exact_mut(12).enumerate() {
@@ -108,6 +134,20 @@ mod tests {
             };
             assert_eq!(x, expected, "index {i}");
         }
+    }
+
+    #[test]
+    fn lut_reuses_columns_and_invalidates_each_input() {
+        let mut lut = SkyLut::default();
+        for (sun, haze) in [(0.8, 0.2), (0.25, 0.2), (0.25, 0.9), (-0.04, 2.)] {
+            let mut direct = [0.; FLOATS];
+            pack(&mut direct, sun, haze);
+            assert_eq!(lut.get(sun, haze), &direct);
+            // Mark a spare lane in the cached table to detect a rebuild.
+            lut.values.as_mut().unwrap().1[3] = 1.;
+            assert_eq!(lut.get(sun, haze)[3], 1.);
+        }
+        assert_eq!(lut.get(-0.04, 3.)[3], 1.);
     }
 
     #[test]
