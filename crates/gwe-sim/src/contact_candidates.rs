@@ -144,13 +144,25 @@ struct Grid<'a> {
 }
 
 fn prepare<T: Copy>(values: &mut Vec<T>, n: usize, first: usize, empty: T) -> bool {
-    if values.len() >= n {
+    if values.capacity() >= n {
         values.truncate(n);
-        values[first..].fill(empty);
+        let start = first.min(values.len());
+        values[start..].fill(empty);
+        values.resize(n, empty);
         return true;
     }
+    // Avoid reallocating both dense arrays in every worker for one
+    // extra arrival. Keep the existing range count and memory ceiling.
+    let target = (n + grid::ARRIVAL_SLOTS).min(MAX_AGENTS);
+    let capacity = if n >= SMALL_MAX && (n > 65_536 || target <= 65_536)
+        && block_limit(n) == block_limit(target)
+    {
+        target
+    } else {
+        n
+    };
     values.clear();
-    if values.try_reserve_exact(n).is_err() {
+    if values.try_reserve_exact(capacity).is_err() {
         return false;
     }
     values.resize(n, empty);
@@ -600,7 +612,7 @@ pub(super) fn update_pose(previous: &mut Vec3, unchanged: &mut bool, old: Vec3, 
 impl Workers {
     pub(super) fn prepare_rows(&mut self, n: usize) -> bool {
         // Keep space for arrivals without reallocating the entire row cache.
-        let capacity = if n > self.overflow.capacity() { n.saturating_add(128).min(MAX_AGENTS) } else { n };
+        let capacity = if n > self.overflow.capacity() { n.saturating_add(grid::ARRIVAL_SLOTS).min(MAX_AGENTS) } else { n };
         if self.fixed.try_reserve_exact(capacity.saturating_sub(self.fixed.len())).is_err()
             || self.unchanged.try_reserve_exact(capacity.saturating_sub(self.unchanged.len())).is_err()
             || self.rows.try_reserve_exact(capacity.saturating_sub(self.rows.len())).is_err()
@@ -689,6 +701,20 @@ mod tests {
     }
 
     #[test]
+    fn arrival_reuses_dense_worker_arrays() {
+        for n in [50_000, 100_030] {
+            let mut values = Vec::new();
+            assert!(prepare(&mut values, n, 0, 0u16));
+            let capacity = values.capacity();
+            values.fill(1);
+            assert!(prepare(&mut values, n + 1, n / 2, 0));
+            assert_eq!(values.capacity(), capacity);
+            assert_eq!(values.len(), n + 1);
+            assert!(values[n / 2..].iter().all(|&x| x == 0));
+        }
+    }
+
+    #[test]
     fn arrival_after_prime_preserves_exact_pairs() {
         let n = 32_768;
         let mut rows = scene(n + 2, 1.8);
@@ -704,6 +730,14 @@ mod tests {
         let poses: Vec<_> = rows[..n].iter().map(|r| r.old).collect();
         pool.install(|| cached.prime(&rows[..n], &poses));
         let ptr = cached.workers.overflow.as_ptr();
+        assert!(cached.next_rectangles.capacity() >= n + 2);
+        assert!(cached.order.capacity() >= n + 2);
+        assert!(cached.rank.capacity() >= n + 2);
+        assert!(cached.stamp.capacity() >= n + 2);
+        for block in &cached.workers.blocks {
+            assert!(block.stamps.capacity() >= n + 2);
+            assert!(block.allowance.capacity() >= n + 2);
+        }
         rows[n].old = rows[0].old + Vec3::X;
         rows[n].proposed = rows[0].old + Vec3::X * 0.1;
         rows[n+1].old = rows[1].old + Vec3::Z;
