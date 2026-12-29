@@ -21,6 +21,7 @@ use rhi::{
 };
 
 mod backend;
+mod ray_query;
 mod deferred_writes;
 #[cfg(test)]
 mod indirect_test;
@@ -478,6 +479,17 @@ impl RhiInstance for WgpuInstance {
         surface: Option<&Surface>,
         desc: &DeviceDesc,
     ) -> Result<Box<dyn Device>, RhiError> {
+        ray_query::Profile::requested().open(|profile| self.open_with_profile(surface, desc, profile))
+    }
+}
+
+impl WgpuInstance {
+    fn open_with_profile(
+        &self,
+        surface: Option<&Surface>,
+        desc: &DeviceDesc,
+        profile: ray_query::Profile,
+    ) -> Result<Box<dyn Device>, RhiError> {
         let wsurf = match surface {
             Some(s) => Some(
                 s.backend::<WgpuSurface>()
@@ -539,17 +551,34 @@ impl RhiInstance for WgpuInstance {
         if pipeline_cache_supported {
             required_features |= wgpu::Features::PIPELINE_CACHE;
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let mut request = wgpu::DeviceDescriptor {
             label: Some(desc.label.as_str()),
             required_features,
             required_limits,
             ..Default::default()
-        }))
-        .map_err(|e| self.init_error("request_device", e))?;
+        };
+        match profile.supported(info.backend, features, &limits) {
+            Ok(true) => {
+                request.required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+                request.required_limits = request.required_limits
+                    .using_acceleration_structure_values(limits.clone());
+                // SAFETY: explicit opt-in to wgpu 31's experimental API, which may
+                // contain UB even in safe calls. Report any such bugs upstream.
+                request.experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
+            }
+            Ok(false) => {}
+            Err(reason) => eprintln!("RT profile {profile:?} unavailable ({reason}), using off"),
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(&request))
+            .map_err(|e| self.init_error("request_device", e))?;
 
         // Real device limits, not the adapter's ideal numbers: `device.limits()`
         // returns the limits the device was actually created with (plan 94 D2).
         let device_limits = device.limits();
+        let rt = device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+        if rt {
+            eprintln!("RT profile {profile:?}: Vulkan ray queries enabled on device");
+        }
         let parallel = matches!(
             info.backend,
             wgpu::Backend::Dx12 | wgpu::Backend::Vulkan | wgpu::Backend::Metal
@@ -561,7 +590,7 @@ impl RhiInstance for WgpuInstance {
         let caps = Capabilities {
             parallel_encoding: parallel,
             multi_view: true,
-            rt: false,
+            rt,
             mesh_shaders: features.contains(wgpu::Features::EXPERIMENTAL_MESH_SHADER),
             bindless: features.contains(wgpu::Features::BUFFER_BINDING_ARRAY)
                 && features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY),
