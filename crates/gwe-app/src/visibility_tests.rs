@@ -652,6 +652,19 @@ fn visibility_reference_routes() {
 #[test]
 #[ignore = "requires Vulkan and full GlobalWar data in GWE_TEST_ROOT"]
 fn atlas_gpu_handoff() {
+    atlas_handoff(false);
+}
+
+#[path = "../../gwe-headless/src/process_memory.rs"]
+mod atlas_memory;
+
+#[test]
+#[ignore = "requires Vulkan and full GlobalWar data in GWE_TEST_ROOT"]
+fn atlas_live_handoff() {
+    atlas_handoff(true);
+}
+
+fn atlas_handoff(live: bool) {
     use std::time::Instant;
     let instance = gwe_rhi_wgpu::WgpuInstance::new().unwrap();
     let device: Arc<dyn gwe_rhi::Device> =
@@ -689,6 +702,77 @@ fn atlas_gpu_handoff() {
         ("l01_escape", [31.207,19.58,694.041,0.,0.], "l02_garbage", [30.431,2.089,-326.702,0.,0.]),
         ("pripyat", [-78.036,-5.441,100.685,0.,0.], "labx8", [-79.782,-14.403,71.925,0.,0.]),
     ] {
+        if live {
+            use gwe_headless::sim::{SimConfig, WorldSim};
+            let sim = |level: &str| {
+                let w = WorldSim::new(&SimConfig {
+                    level: level.into(), root: game_root().into(), agents: 100,
+                    plan_budget_us: 0, nav_budget_us: 0, ..Default::default()
+                }).unwrap();
+                assert_eq!(w.agent_count(), 100);
+                w
+            };
+            std::thread::scope(|scope| {
+                let mut src = load(a, ca);
+                let mut current = sim(a);
+                frame(&mut src);
+                let before = atlas_memory::process_rss_kb();
+                let (ready, wait) = std::sync::mpsc::sync_channel(0);
+                let (go, commands) = std::sync::mpsc::sync_channel(0);
+                let (done, results) = std::sync::mpsc::sync_channel(0);
+                let load = &load;
+                let frame = &frame;
+                let start = Instant::now();
+                let loader = scope.spawn(move || {
+                    let mut next = sim(b);
+                    let mut dst = load(b, cb);
+                    let initial = dst.frame_index();
+                    if ready.send(()).is_err() { return; }
+                    let mut count = 0;
+                    while commands.recv().is_ok() {
+                        assert_eq!(dst.frame_index(), initial + count);
+                        assert_eq!(next.tick().move_errors, 0);
+                        frame(&mut dst);
+                        count += 1;
+                        if done.send(()).is_err() { break; }
+                    }
+                });
+                let mut active = Vec::new();
+                loop {
+                    let t = Instant::now();
+                    assert_eq!(current.tick().move_errors, 0);
+                    frame(&mut src);
+                    active.push(t.elapsed().as_secs_f64()*1000.);
+                    match wait.try_recv() {
+                        Ok(()) => break,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => (),
+                        Err(_) => panic!("scene loader stopped"),
+                    }
+                }
+                let setup = start.elapsed().as_secs_f64()*1000.;
+                let mut times = Vec::new();
+                for _ in 0..101 {
+                    let prev = src.frame_index();
+                    let t = Instant::now();
+                    go.send(()).unwrap();
+                    results.recv().unwrap();
+                    times.push(t.elapsed().as_secs_f64()*1000.);
+                    assert_eq!(prev, src.frame_index());
+                    assert_eq!(current.tick().move_errors, 0);
+                    frame(&mut src);
+                }
+                let first = times.remove(0);
+                times.sort_by(f64::total_cmp);
+                active.sort_by(f64::total_cmp);
+                eprintln!("5W-live {a}->{b} setup_ms={setup:.2} active_frames={} active_p95_ms={:.3} active_max_ms={:.3} first_ms={first:.3} warm_p95_ms={:.3} allocated_mib={:?} rss_before_kib={before:?} rss_both_kib={:?} process_peak_kib={:?}",
+                    active.len(),active[(active.len()*95).div_ceil(100)-1],active.last().unwrap(),times[94],
+                    memory(),atlas_memory::process_rss_kb(),atlas_memory::peak_rss_kb());
+                drop(go);
+                loader.join().unwrap();
+            });
+            eprintln!("5W-live released_mib={:?} released_rss_kib={:?}", memory(), atlas_memory::process_rss_kb());
+            continue;
+        }
         let mut src = load(a,ca);
         let cold = frame(&mut src);
         let single = memory();
