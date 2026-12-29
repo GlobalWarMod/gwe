@@ -366,6 +366,7 @@ struct BatchMove {
 // A contact correction can bring the capsule back to the exact start of
 // the previous move. Reuse that query only for identical input bits.
 struct CachedMove {
+    spawned: bool,
     start: Vector,
     desired: Vector,
     id: CharacterId,
@@ -403,7 +404,8 @@ impl BatchMove {
         desired: Vector,
     ) -> Option<MoveComputation> {
         let previous = self.cached.as_ref()?;
-        if previous.id != id || previous.dt != dt || !same_pose(entry, previous.start, self.support_y)
+        if previous.id != id || previous.dt != dt || previous.spawned == entry.grounded
+            || !same_pose(entry, previous.start, if previous.spawned { None } else { self.support_y })
             || previous.desired.to_array().map(f32::to_bits) != desired.to_array().map(f32::to_bits)
         {
             return None;
@@ -3509,6 +3511,53 @@ pub fn move_sim_batch(
 }
 
 impl RapierPhysicsWorld {
+    /// Compute idle Fast queries for an unpublished travel scene. This only
+    /// fills query scratch. The first batch checks ID, dt, pose, support,
+    /// grounded state and desired velocity again before using any result.
+    #[doc(hidden)]
+    pub fn warm_spawn_moves(&mut self, ids: &[CharacterId], dt: f32) {
+        if self.steps != 0 || !self.crowd.spawning || self.crowd.blocked
+            || self.terrain.is_none() || !dt.is_finite() || dt <= 0.0 { return; }
+        self.batch_computed.resize_with(ids.len(), || None);
+        {
+            let ctx = MoveCtx {
+                broad_phase: &self.broad_phase,
+                guard_walk: self.guard_walk,
+                probes: self.cache_movement().then_some(&self.terrain_probes),
+                terrain: self.terrain.as_deref(),
+                mesh: self.movement_mesh().and_then(|h| self.colliders[h].shape().as_trimesh()),
+                dispatcher: self.narrow_phase.query_dispatcher(),
+                bodies: &self.bodies,
+                colliders: &self.colliders,
+                collider_body: &self.collider_body,
+                collider_character: &self.collider_character,
+                gravity: self.gravity,
+                bodies_by_id: &self.bodies_by_id,
+            };
+            let chars = &self.characters;
+            let fill = |(slot, &id): (&mut Option<BatchMove>, &CharacterId)| {
+                let Some(entry) = chars.get(id.0 as usize).and_then(Option::as_ref) else { return };
+                if entry.grounded || entry.support_y.is_some() || entry.vertical_velocity.to_bits() != 0
+                    || !matches!(entry.desc.mode, ControllerMode::Fast) { return; }
+                let result = ctx.compute_move(&entry.setup(), entry.state(), Vector::ZERO, dt, false);
+                if result.log.count != 0 { return; }
+                let mut row = BatchMove::new(&result, None);
+                row.cached = Some(CachedMove {
+                    spawned: true, start: entry.position, desired: Vector::ZERO,
+                    id, dt, translation: result.translation,
+                });
+                *slot = Some(row);
+            };
+            #[cfg(feature = "parallel")]
+            {
+                use rayon::prelude::*;
+                self.batch_computed.par_iter_mut().zip(ids.par_iter()).for_each(fill);
+            }
+            #[cfg(not(feature = "parallel"))]
+            self.batch_computed.iter_mut().zip(ids).for_each(fill);
+        }
+    }
+
     fn resolve_batch(
         &mut self,
         requests: &[CharacterMoveRequest],
@@ -3652,7 +3701,8 @@ impl RapierPhysicsWorld {
                     && matches!(entry.desc.mode, ControllerMode::Fast)
                     && entry.grounded
                     && entry.vertical_velocity.to_bits() == 0;
-                let cached = if cacheable {
+                let cached = if cacheable || (!entry.grounded && entry.vertical_velocity.to_bits() == 0
+                    && ctx.terrain.is_some() && matches!(entry.desc.mode, ControllerMode::Fast)) {
                     slot.as_ref()
                         .and_then(|row| row.cached_result(req.character, dt, entry, desired))
                 } else {
@@ -3681,6 +3731,7 @@ impl RapierPhysicsWorld {
                     && entry.support_y.map(f32::to_bits) == result.support_y.map(f32::to_bits)
                 {
                     row.cached = Some(CachedMove {
+                        spawned: false,
                         start: entry.position,
                         desired,
                         id: req.character,
