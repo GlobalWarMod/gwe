@@ -8862,7 +8862,7 @@ impl Renderer {
         let controls = self.sky_clock.controls;
         out[40] = controls.water_refraction.clamp(0., 1.);
         out[41] = controls.water_shallow.clamp(0., 1.);
-        out[42] = u8::from(self.water_ssr) as f32;
+        out[42] = crate::water::pack_optics(self.water_ssr, &controls);
         out[43] = controls.water_reflection_fade.clamp(0., 1.);
         out[44] = controls.water_swell.clamp(0., 1.);
         out[45] = controls.water_impacts.clamp(0., 1.);

@@ -131,6 +131,21 @@ pub fn clear_water_status() {
     LAST_WATER_STATUS.with(|cell| *cell.borrow_mut() = None);
 }
 
+// Keep WaterUniform within 256 bytes. Sign carries the SSR flag, while
+// three UNORM8 controls fit exactly in the 24 significant bits of an f32.
+// With no tuning the original 0/1 values stay bit-identical.
+pub(crate) fn pack_optics(ssr: bool, controls: &crate::celestial::SkyControls) -> f32 {
+    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+    let bits = byte(controls.water_displacement)
+        | (byte(controls.water_rain_rings) << 8)
+        | (byte(controls.water_rt_resolve) << 16);
+    if ssr {
+        (bits + 1) as f32
+    } else {
+        -(bits as f32) + 0.0
+    }
+}
+
 /// Floats of the per-frame `WaterUniform` (16 `vec4` = 256 bytes ≤ 256 budget).
 pub const WATER_UNIFORM_FLOATS: usize = 64;
 /// Size in bytes of the per-frame `WaterUniform`.
@@ -313,6 +328,25 @@ mod tests {
         assert_eq!(WaterMode::Xray.as_str(), "xray");
         assert_eq!(WaterMode::High.as_str(), "high");
         assert!(!WaterMode::Xray.is_high() && WaterMode::High.is_high());
+    }
+
+    #[test]
+    fn water_optics_tuning_preserves_ssr_and_all_three_channels() {
+        let mut c = crate::celestial::SkyControls::default();
+        for ssr in [false, true] {
+            for [waves, rings, rays] in [[0, 0, 0], [1, 128, 254], [255, 255, 255]] {
+                c.water_displacement = waves as f32 / 255.;
+                c.water_rain_rings = rings as f32 / 255.;
+                c.water_rt_resolve = rays as f32 / 255.;
+                let value = pack_optics(ssr, &c);
+                assert_eq!(value > 0.5, ssr);
+                let code = value.abs() as u32 - u32::from(ssr);
+                assert_eq!([code & 255, (code >> 8) & 255, code >> 16], [waves, rings, rays]);
+                if code == 0 {
+                    assert_eq!(value.to_bits(), (u8::from(ssr) as f32).to_bits());
+                }
+            }
+        }
     }
 
     #[test]
