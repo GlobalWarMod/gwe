@@ -7456,7 +7456,8 @@ impl Renderer {
     }
 
     fn water_ssr_requested(&self) -> bool {
-        self.water_ssr
+        // The same opaque snapshot feeds transmission and reflection.
+        (self.water_ssr || self.sky_clock.controls.water_refraction > 0.)
             && self.water_enabled
             && self.hdr
             && self.deferred
@@ -8667,7 +8668,7 @@ impl Renderer {
         }
     }
 
-    /// Packs the per-frame `WaterUniform` (10 `vec4` = 160 bytes):
+    /// Packs the per-frame `WaterUniform` (12 `vec4` = 192 bytes):
     /// `params` (time, rain density, sky atlas flag, wind ripple gain),
     /// `misc` (sky rotation, wind speed, wind direction xz), `zenith`,
     /// `horizon`, `ground`, `sky_color` (sky gradient / tint) and `wave`
@@ -8714,6 +8715,10 @@ impl Renderer {
         out[25] = wp.roughness;
         out[26] = wp.foam;
         out[27] = wp.absorb_scale;
+        let controls = self.sky_clock.controls;
+        out[40] = controls.water_refraction.clamp(0., 1.);
+        out[41] = controls.water_shallow.clamp(0., 1.);
+        out[42] = u8::from(self.water_ssr) as f32;
         out[28..31].copy_from_slice(&s.sun_color);
         out[31] = u8::from(
             self.visual_flags & VISUAL_WATER_CLOUDS != 0 && s.enabled && !self.underground,
@@ -8733,7 +8738,7 @@ impl Renderer {
                     let night = crate::water::night_reflection(
                         sample, controls, wp.roughness, open, out[31] > 0.,
                     );
-                    out[32..].copy_from_slice(&night);
+                    out[32..40].copy_from_slice(&night);
                 }
             }
         }
@@ -17035,6 +17040,14 @@ pub(crate) mod tests {
         r.set_deferred(true).unwrap();
         let sky = render_scene_bytes(&mut r, &device, 2);
         let bytes = r.water_high_bytes();
+        let mut controls = r.sky_clock.controls;
+        controls.water_refraction = 1.;
+        r.set_sky_controls(controls);
+        render_scene_bytes(&mut r, &device, 2);
+        assert!(r.water_ssr_for_view(0).is_some());
+        assert_eq!(r.water_uniform_floats()[40..43], [1., 0., 0.]);
+        controls.water_refraction = 0.;
+        r.set_sky_controls(controls);
         r.set_water_ssr(true);
         // The bottom below the water plane must never become a reflector.
         assert!(sky == render_scene_bytes(&mut r, &device, 2));

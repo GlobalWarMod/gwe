@@ -130,8 +130,8 @@ pub fn clear_water_status() {
     LAST_WATER_STATUS.with(|cell| *cell.borrow_mut() = None);
 }
 
-/// Floats of the per-frame `WaterUniform` (10 `vec4` = 160 bytes ≤ 256 budget).
-pub const WATER_UNIFORM_FLOATS: usize = 40;
+/// Floats of the per-frame `WaterUniform` (12 `vec4` = 192 bytes ≤ 256 budget).
+pub const WATER_UNIFORM_FLOATS: usize = 48;
 /// Size in bytes of the per-frame `WaterUniform`.
 pub const WATER_UNIFORM_BYTES: u64 = (WATER_UNIFORM_FLOATS * 4) as u64;
 /// Size of the per-view depth-copy uniform (`view_proj` + `inv_view_proj`).
@@ -316,8 +316,8 @@ mod tests {
 
     #[test]
     fn water_uniform_fits_the_budget() {
-        assert_eq!(WATER_UNIFORM_FLOATS, 40);
-        assert_eq!(WATER_UNIFORM_BYTES, 160);
+        assert_eq!(WATER_UNIFORM_FLOATS, 48);
+        assert_eq!(WATER_UNIFORM_BYTES, 192);
         assert!(WATER_UNIFORM_BYTES <= 256, "uniform budget is 256 bytes");
         assert_eq!(WATER_DEPTH_UNIFORM_BYTES, 128);
         let module = naga::front::wgsl::parse_str(&water_high_wgsl(true)).unwrap();
@@ -327,6 +327,8 @@ mod tests {
         assert_eq!(u64::from(*span), WATER_UNIFORM_BYTES);
         assert_eq!(members[8].name.as_deref(), Some("stars"));
         assert_eq!(members[9].name.as_deref(), Some("moon"));
+        assert_eq!(members[10].name.as_deref(), Some("optics"));
+        assert_eq!(members[11].name.as_deref(), Some("motion"));
     }
 
     #[test]
