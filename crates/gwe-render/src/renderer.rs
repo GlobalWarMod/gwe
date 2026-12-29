@@ -1733,6 +1733,7 @@ pub struct Renderer {
     /// switches it off: water falls back to the plain alpha-blend pipeline).
     water_enabled: bool,
     water_ssr: bool,
+    water_contacts: [[f32; 4]; 4],
     /// Bound sky atlas / normal map of the water group (replaced by
     /// [`Renderer::set_sky_textures`] / [`Renderer::set_water_normal`]).
     water_sky_tex: Option<TextureResource>,
@@ -4857,6 +4858,7 @@ impl Renderer {
         water_uniform,
         water_enabled: false,
         water_ssr: false,
+        water_contacts: [[0., 0., 0., -10.]; 4],
         water_sky_tex: None,
         water_normal_tex: None,
         water_fallback,
@@ -5597,6 +5599,7 @@ impl Renderer {
             self.device.ray_scene(bytemuck::cast_slice(&positions), bytemuck::cast_slice(&indices), bytemuck::cast_slice(&energy))
                 .unwrap_or_else(|e| { eprintln!("RT scene disabled: {e}"); None })
         } else { None };
+        self.water_contacts.fill([0., 0., 0., -10.]);
         self.world = Some(WorldGpu {
             blockers: lamp_blockers::Blockers::build(mesh, batches, &self.indoor_lamps, &dynamic),
             dynamic,
@@ -5930,6 +5933,7 @@ impl Renderer {
         self.next_dynamic.clear();
         self.ray_history = None;
         self.ray_lighting = None;
+        self.water_contacts.fill([0., 0., 0., -10.]);
         self.world = None;
     }
 
@@ -7455,6 +7459,27 @@ impl Renderer {
         self.water_ssr = enabled;
     }
 
+    /// Feed the moving actor's contact with the water plane. Old waves keep
+    /// travelling after the actor stops. Time and distance gate new crests.
+    pub fn set_water_contact(&mut self, position: Option<[f32; 3]>) {
+        let now = self.anim_time;
+        let [x, _, z, last] = self.water_contacts[0];
+        if now < last {
+            self.water_contacts.fill([0., 0., 0., -10.]);
+        }
+        let Some([px, py, pz]) = position else { return };
+        if ![px, py, pz].into_iter().all(f32::is_finite) {
+            return;
+        }
+        if now >= last && (now - last < 0.18
+            || (now - last < 1.4 && (px - x).hypot(pz - z) < 0.22))
+        {
+            return;
+        }
+        self.water_contacts.rotate_right(1);
+        self.water_contacts[0] = [px, py, pz, now];
+    }
+
     fn water_ssr_requested(&self) -> bool {
         // The same opaque snapshot feeds transmission and reflection.
         (self.water_ssr || self.sky_clock.controls.water_refraction > 0.)
@@ -8668,7 +8693,7 @@ impl Renderer {
         }
     }
 
-    /// Packs the per-frame `WaterUniform` (12 `vec4` = 192 bytes):
+    /// Packs the per-frame `WaterUniform` (16 `vec4` = 256 bytes):
     /// `params` (time, rain density, sky atlas flag, wind ripple gain),
     /// `misc` (sky rotation, wind speed, wind direction xz), `zenith`,
     /// `horizon`, `ground`, `sky_color` (sky gradient / tint) and `wave`
@@ -8719,6 +8744,11 @@ impl Renderer {
         out[40] = controls.water_refraction.clamp(0., 1.);
         out[41] = controls.water_shallow.clamp(0., 1.);
         out[42] = u8::from(self.water_ssr) as f32;
+        out[44] = controls.water_swell.clamp(0., 1.);
+        out[45] = controls.water_impacts.clamp(0., 1.);
+        for (dst, src) in out[48..].chunks_exact_mut(4).zip(self.water_contacts) {
+            dst.copy_from_slice(&src);
+        }
         out[28..31].copy_from_slice(&s.sun_color);
         out[31] = u8::from(
             self.visual_flags & VISUAL_WATER_CLOUDS != 0 && s.enabled && !self.underground,
@@ -17009,6 +17039,26 @@ pub(crate) mod tests {
                 r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
             }
         }
+    }
+
+    #[test]
+    fn water_contacts_follow_motion_and_reset_on_rewind() {
+        let _gpu = gpu_test_lock();
+        let Some((_, _, mut r)) = fault_test_renderer() else { return };
+        for i in 0..5 {
+            r.anim_time = i as f32;
+            r.set_water_contact(Some([i as f32, 1., 0.]));
+            r.set_water_contact(Some([99., 1., 0.]));
+        }
+        r.anim_time = 4.5;
+        r.set_water_contact(Some([4.01, 1., 0.]));
+        r.set_water_contact(None);
+        let packed = r.water_uniform_floats();
+        assert_eq!(packed[48..52], [4., 1., 0., 4.]);
+        assert_eq!(packed[60..64], [1., 1., 0., 1.]);
+        r.anim_time = 0.;
+        r.set_water_contact(None);
+        assert!(r.water_contacts.iter().all(|p| p[3] < 0.));
     }
 
     #[test]
