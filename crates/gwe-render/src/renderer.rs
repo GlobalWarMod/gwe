@@ -5741,6 +5741,9 @@ impl Renderer {
         self.crowd_stats = Default::default();
         self.local_casters.clear();
         self.crowd_hiz.get_mut().unwrap().clear();
+        if self.device.capabilities().rt {
+            self.ray_actors.fit(mesh);
+        }
         self.skinned = Some(gpu);
         Ok(stats)
     }
@@ -9859,9 +9862,12 @@ impl Renderer {
                 let actors = if self.skinned.as_ref().is_some_and(|s| s.batch_instances_count > 0) {
                     self.crowd_actors.as_slice()
                 } else { &[] };
-                let models = self.ray_actors.select(actors, self.views[PRIMARY_VIEW_INDEX].camera.position,
+                self.ray_actors.select(actors, self.views[PRIMARY_VIEW_INDEX].camera.position,
                     *range as f32 * self.ray_budget);
-                self.device.update_ray_actors(scene, models);
+                let palettes = self.skinned.as_ref()
+                    .map_or(&[][..], |s| s.batch_palettes_staging.as_slice());
+                let boxes = self.ray_actors.animate(palettes, actors);
+                self.device.update_ray_actors(scene, boxes);
             }
         }
         self.prepare_crowd(&active);
