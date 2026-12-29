@@ -8290,6 +8290,14 @@ impl Renderer {
                 Some((view.camera.target - view.camera.position).to_array()),
                 wind,
             );
+            if self.underground && dust > 0 && (self.flashlight || !self.indoor_lamps.is_empty()) {
+                let torch = self.flashlight.then(|| {
+                    let eye = &self.views[0].camera;
+                    (eye.position, (eye.target - eye.position).normalize_or_zero())
+                });
+                let start = (quads - dust) as usize * 4 * crate::bullet_fx::BULLET_FX_VERTEX_FLOATS;
+                crate::bullet_fx::light_smoke(&mut staging[start..], &self.indoor_lamps, torch);
+            }
             let marks = self.bullet_fx.insert_marks(&mut staging, cam_pos, dust);
             let (quads, dust) = (quads + marks, dust + marks);
             self.bullet_fx_gpu.view_quads[vi] = quads;

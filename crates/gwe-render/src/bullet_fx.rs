@@ -1041,6 +1041,48 @@ pub(crate) fn build_batches(
     ((additive + visible) as u32, visible as u32)
 }
 
+/// Sample env.wgsl attenuation once per visible plume. Smoke scatters
+/// from every direction, so there is no surface normal factor.
+pub(crate) fn light_smoke(
+    vertices: &mut [f32],
+    lamps: &[[f32; 8]],
+    torch: Option<(glam::Vec3, glam::Vec3)>,
+) {
+    use glam::Vec3;
+    const N: usize = BULLET_FX_VERTEX_FLOATS;
+    let smooth = |lo: f32, hi: f32, x: f32| {
+        let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    for quad in vertices.chunks_exact_mut(4 * N) {
+        if quad[9] != KIND_SMOKE {
+            continue;
+        }
+        let center = (Vec3::from_slice(quad) + Vec3::from_slice(&quad[3 * N..])) * 0.5;
+        let mut rgb = Vec3::ZERO;
+        for lamp in lamps.iter().take(crate::weather_visual::MAX_INDOOR_LAMPS) {
+            let d2 = center.distance_squared(Vec3::from_slice(lamp));
+            let r2 = lamp[3] * lamp[3];
+            if d2 < r2 {
+                let fade = 1.0 - d2 / r2;
+                rgb += Vec3::from_slice(&lamp[4..]) * fade * fade;
+            }
+        }
+        if let Some((eye, dir)) = torch {
+            let ray = center - eye;
+            let d2 = ray.length_squared().max(0.0001);
+            let angle = ray.dot(dir) / d2.sqrt();
+            let beam = smooth(0.88, 0.99, angle) + 1.4 * smooth(0.974, 0.999, angle);
+            let power = beam * (1.0 - smooth(400.0, 900.0, d2)) / (1.0 + 0.055 * d2);
+            rgb += Vec3::new(1.0, 0.96, 0.86) * power;
+        }
+        let light = rgb.dot(Vec3::new(0.2126, 0.7152, 0.0722)).clamp(0.0, 2.0);
+        for vertex in quad.chunks_exact_mut(N) {
+            vertex[6] = light;
+        }
+    }
+}
+
 fn view_depth(delta: [f32; 3], forward: Option<[f32; 3]>) -> f32 {
     let axis = forward.unwrap_or(delta);
     delta[0] * axis[0] + delta[1] * axis[1] + delta[2] * axis[2]
@@ -1537,6 +1579,26 @@ mod tests {
                 assert_eq!(a, b, "only the pulse envelope can change over time");
             }
         }
+    }
+
+    #[test]
+    fn smoke_light_is_local_and_tracks_the_primary_beam() {
+        use glam::Vec3;
+        let mut quad = Vec::new();
+        push_billboard(
+            &mut quad, [0.0, 0.0, 2.0], ([1., 0., 0.], [0., 1., 0.]),
+            0.5, [0.5, 0., 0., 0.4], [KIND_SMOKE, 0.1],
+        );
+        let lamp = [0., 0., 2., 1., 1., 1., 1., 0.];
+        light_smoke(&mut quad, &[lamp], None);
+        assert!(quad.chunks_exact(BULLET_FX_VERTEX_FLOATS).all(|v| (v[6] - 1.).abs() < 1e-5));
+        light_smoke(&mut quad, &[], Some((Vec3::ZERO, Vec3::Z)));
+        assert!(quad[6] > 1.);
+        let mut distant = lamp;
+        distant[2] = 4.;
+        light_smoke(&mut quad, &[distant], Some((Vec3::ZERO, Vec3::X)));
+        assert_eq!(quad[6], 0.);
+        assert_eq!((quad[5], quad[8]), (0.5, 0.4));
     }
 
     #[test]
