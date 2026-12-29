@@ -110,6 +110,7 @@ pub struct SaveMenuApp {
     /// carries only the slot name, so an own and a legacy row with the same
     /// name stay distinguishable; plan 70 S2).
     pending_delete: Option<(String, SlotSource)>,
+    pub(crate) strings: Option<std::sync::Arc<gwe_ui_xray::StringTable>>,
     tree: UiTree,
     engine: LayoutEngine,
     layout: Option<UiLayout>,
@@ -153,6 +154,7 @@ impl SaveMenuApp {
             scanning: false,
             first_scan: false,
             pending_delete: None,
+            strings: None,
             tree: UiTree::new(theme),
             engine: LayoutEngine::new(),
             layout: None,
@@ -560,6 +562,19 @@ impl SaveMenuApp {
                         self.request_delete()
                     }
                 }
+                UiKey::Tab | UiKey::BackTab | UiKey::Left | UiKey::Right => {
+                    // Trap traversal inside the two modal choices. Start on Cancel.
+                    if let Some(nodes) = &self.nodes {
+                        let target = if self.tree.focused() == Some(nodes.close_button) {
+                            nodes.delete_button
+                        } else {
+                            nodes.close_button
+                        };
+                        self.tree.set_focus(Some(target));
+                        self.redraw_pending = true;
+                    }
+                    None
+                }
                 UiKey::Escape => self.request_close(),
                 _ => None,
             };
@@ -776,6 +791,24 @@ impl SaveMenuApp {
         let mut tree = UiTree::new(self.theme.clone());
         let root = tree.root();
         let nodes = build_save_menu(&mut tree, root, &self.model);
+        if let Some(strings) = &self.strings {
+            let confirming = self.model.confirm_delete.is_some();
+            for (id, key) in [
+                (nodes.save_button, "ui_mm_save"),
+                (nodes.load_button, "ui_mm_load"),
+                (nodes.delete_button, if confirming { "gw_evo_ui_confirm" } else { "ui_mm_delete" }),
+                (nodes.close_button, if confirming { "ui_mm_cancel" } else { "gw_evo_ui_close" }),
+            ] {
+                if let Some(label) = strings.resolve(key).filter(|s| !s.trim().is_empty()) {
+                    tree.set_text(id, label);
+                }
+            }
+        }
+        // Keep Cancel selected even when Tab came before the next layout.
+        if self.model.confirm_delete.is_some() && self.nodes.as_ref().is_some_and(|old|
+            self.tree.focused() == Some(old.close_button)) {
+            tree.set_focus(Some(nodes.close_button));
+        }
         self.tree = tree;
         // A fresh tree shares revision 0 with the previous one: drop the
         // layout cache so the new tree is laid out for real.
