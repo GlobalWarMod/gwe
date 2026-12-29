@@ -1046,6 +1046,7 @@ pub(crate) fn build_batches(
 pub(crate) fn light_smoke(
     vertices: &mut [f32],
     lamps: &[[f32; 8]],
+    blocked: impl Fn(usize, glam::Vec3) -> bool,
     torch: Option<(glam::Vec3, glam::Vec3)>,
 ) {
     use glam::Vec3;
@@ -1060,10 +1061,10 @@ pub(crate) fn light_smoke(
         }
         let center = (Vec3::from_slice(quad) + Vec3::from_slice(&quad[3 * N..])) * 0.5;
         let mut rgb = Vec3::ZERO;
-        for lamp in lamps.iter().take(crate::weather_visual::MAX_INDOOR_LAMPS) {
+        for (i, lamp) in lamps.iter().take(crate::weather_visual::MAX_INDOOR_LAMPS).enumerate() {
             let d2 = center.distance_squared(Vec3::from_slice(lamp));
             let r2 = lamp[3] * lamp[3];
-            if d2 < r2 {
+            if d2 < r2 && !blocked(i, center) {
                 let fade = 1.0 - d2 / r2;
                 rgb += Vec3::from_slice(&lamp[4..]) * fade * fade;
             }
@@ -1595,13 +1596,15 @@ mod tests {
             0.5, [0.5, 0., 0., 0.4], [KIND_SMOKE, 0.1],
         );
         let lamp = [0., 0., 2., 1., 1., 1., 1., 0.];
-        light_smoke(&mut quad, &[lamp], None);
+        light_smoke(&mut quad, &[lamp], |_, _| true, None);
+        assert_eq!(quad[6], 0.);
+        light_smoke(&mut quad, &[lamp], |_, _| false, None);
         assert!(quad.chunks_exact(BULLET_FX_VERTEX_FLOATS).all(|v| (v[6] - 1.).abs() < 1e-5));
-        light_smoke(&mut quad, &[], Some((Vec3::ZERO, Vec3::Z)));
+        light_smoke(&mut quad, &[], |_, _| false, Some((Vec3::ZERO, Vec3::Z)));
         assert!(quad[6] > 1.);
         let mut distant = lamp;
         distant[2] = 4.;
-        light_smoke(&mut quad, &[distant], Some((Vec3::ZERO, Vec3::X)));
+        light_smoke(&mut quad, &[distant], |_, _| false, Some((Vec3::ZERO, Vec3::X)));
         assert_eq!(quad[6], 0.);
         assert_eq!((quad[5], quad[8]), (0.5, 0.4));
     }
@@ -1619,15 +1622,15 @@ mod tests {
             Vec3::new(v[6], (gb & 4095) as f32 / 2047.5, (gb >> 12) as f32 / 2047.5)
         };
         let lamp = [0., 0., 2., 1., 1., 2., 4., 0.];
-        light_smoke(&mut quad, &[lamp], None);
+        light_smoke(&mut quad, &[lamp], |_, _| false, None);
         for v in quad.chunks_exact(BULLET_FX_VERTEX_FLOATS) {
             assert!(decode(v).distance(Vec3::new(0.5, 1., 2.)) < 0.001);
             assert_eq!((v[5], v[8]), (0.5, 0.4));
         }
-        light_smoke(&mut quad, &[], Some((Vec3::ZERO, Vec3::Z)));
+        light_smoke(&mut quad, &[], |_, _| false, Some((Vec3::ZERO, Vec3::Z)));
         let beam = decode(&quad);
         assert!(beam.x > beam.y && beam.y > beam.z);
-        light_smoke(&mut quad, &[], None);
+        light_smoke(&mut quad, &[], |_, _| false, None);
         assert_eq!(decode(&quad), Vec3::ZERO);
     }
 

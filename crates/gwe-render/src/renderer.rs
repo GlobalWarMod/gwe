@@ -8302,7 +8302,14 @@ impl Renderer {
                     (eye.position, (eye.target - eye.position).normalize_or_zero())
                 });
                 let start = (quads - dust) as usize * 4 * crate::bullet_fx::BULLET_FX_VERTEX_FLOATS;
-                crate::bullet_fx::light_smoke(&mut staging[start..], &self.indoor_lamps, torch);
+                let blockers = self.world.as_ref().map(|w| &w.blockers)
+                    .filter(|b| b.table(&self.indoor_lamps).is_some());
+                crate::bullet_fx::light_smoke(
+                    &mut staging[start..],
+                    &self.indoor_lamps,
+                    |i, center| blockers.is_some_and(|b| b.blocked(i, center)),
+                    torch,
+                );
             }
             let marks = self.bullet_fx.insert_marks(&mut staging, cam_pos, dust);
             let (quads, dust) = (quads + marks, dust + marks);
