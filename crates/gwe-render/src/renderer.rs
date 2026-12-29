@@ -4961,6 +4961,21 @@ impl Renderer {
         self.upload_world_paced(mesh, textures, batches, rain_cover, 16 << 20, |_, _| Ok(()))
     }
 
+    /// Record the transform used by a successful rigid vertex upload.
+    pub fn set_world_rigid_pose(
+        &mut self,
+        vertices: std::ops::Range<usize>,
+        rest: Vec3,
+        half: Vec3,
+        pose: impl FnOnce() -> Mat4,
+    ) {
+        if let Some(world) = &mut self.world {
+            if world.rays.is_some() && self.ray_options.dynamic_objects && self.ray_options.motion_vectors {
+                world.dynamic.pose(vertices, rest, half, pose());
+            }
+        }
+    }
+
     /// Replace one rigid object's complete interleaved vertex slice in the
     /// buffer shared by color and depth passes. Ranges count vertices and
     /// original (pre-sort) batches. Include all affected batches or use
@@ -10098,6 +10113,8 @@ impl Renderer {
                 },
                 self.skinned.as_ref().map_or(&[][..], |s| s.batch_palettes_staging.as_slice()),
                 &self.ray_actors,
+                self.world.as_mut().map(|world| &mut world.dynamic),
+                self.ray_options.motion_vectors && self.ray_options.dynamic_objects,
             );
         }
         if let Some(world) = &mut self.world {
