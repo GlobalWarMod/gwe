@@ -1702,6 +1702,7 @@ pub struct Renderer {
     sky_cube_bound: bool,
     authored_sky: bool,
     sky_clock: crate::celestial::SkyClock,
+    sky_lut: crate::atmosphere::SkyLut,
     /// `true` while a weather clouds texture is bound (`sky_params.z`).
     clouds_bound: bool,
     /// Last time a pipeline cache snapshot was taken (`pipeline_cache.bin`
@@ -4853,6 +4854,7 @@ impl Renderer {
         sky_cube_bound: false,
         authored_sky: false,
         sky_clock: Default::default(),
+        sky_lut: Default::default(),
         clouds_bound: false,
         last_pipeline_cache_save: std::time::Instant::now(),
         pipeline_cache_writer,
@@ -7043,7 +7045,7 @@ impl Renderer {
     /// in the two reserved padding slots of the same uniform and are kept.
     pub fn set_environment(&mut self, env: Environment) {
         self.environment = env;
-        self.write_env_uniform(&self.environment);
+        self.write_env_uniform(self.environment);
     }
 
     /// Environment currently applied to the scene shaders.
@@ -7170,7 +7172,7 @@ impl Renderer {
     pub fn set_tonemap(&mut self, settings: TonemapSettings) {
         let _z = gwe_profiler::zone!("render/set_tonemap");
         self.tonemap = settings.sanitized();
-        self.write_env_uniform(&self.environment);
+        self.write_env_uniform(self.environment);
         // HDR Composite tone mapping quads carry their own `{ rect, tonemap }`
         // uniform: rewrite the exposure / mode slots (the rect stays).
         if !self.tonemap_quads.is_empty() {
@@ -8511,8 +8513,8 @@ impl Renderer {
         if self.underground { [0., 0., 0., 1.] } else { CLEAR_BG }
     }
 
-    fn write_env_uniform(&self, env: &Environment) {
-        let (lit, baked_dim) = self.celestial_light(*env);
+    fn write_env_uniform(&mut self, env: Environment) {
+        let (lit, baked_dim) = self.celestial_light(env);
         let mut packed = pack_env_uniform(&lit, &self.tonemap, &self.weather_visual, self.anim_time);
         packed[45] = baked_dim;
         let controls = self.sky_clock.controls;
@@ -8538,11 +8540,8 @@ impl Renderer {
             let elevation = if sun == Vec3::ZERO { packed[1] } else { sun.y };
             packed[46] = controls.sky_lut.min(1.);
             packed[47] = controls.sky_multiscatter.max(0.).min(1.);
-            crate::atmosphere::pack(
-                &mut packed[crate::weather_visual::ATMOSPHERE_START..],
-                elevation,
-                sky.haze * controls.haze,
-            );
+            packed[crate::weather_visual::ATMOSPHERE_START..]
+                .copy_from_slice(self.sky_lut.get(elevation, sky.haze * controls.haze));
         }
         if !self.underground && (controls.aerial_perspective > 0. || controls.fog_volume > 0.) {
             crate::atmosphere::pack_mist(
@@ -8782,7 +8781,7 @@ impl Renderer {
         self.environment = env;
         // Keep the shared environment uniform in sync with the sampled hour
         // (the flash write in `prepare_weather_fx` builds on this value).
-        self.write_env_uniform(&self.environment);
+        self.write_env_uniform(self.environment);
         self.water_intensity = w.water_intensity;
         // Weather-derived FX keys follow the sampled hour (bolt period /
         // duration, flare section, far plane); the FX mode and the enable
@@ -8917,7 +8916,7 @@ impl Renderer {
         // changed the settings. Default settings write nothing here.
         if self.flashlight || self.weather_visual.affects_env() || self.env_visual_dirty {
             let env = self.environment;
-            self.write_env_uniform(&env);
+            self.write_env_uniform(env);
             self.env_visual_dirty = false;
         }
         // The reflected discharge must use the same flash as the sky.
@@ -9096,7 +9095,7 @@ impl Renderer {
                     env.sun_color[k] += f * tb.sun_color * 0.35 * BOLT_COLOR[k];
                 }
             }
-            self.write_env_uniform(&env);
+            self.write_env_uniform(env);
         }
         self.fx_env_flashed = flashed;
     }
