@@ -137,8 +137,11 @@ impl Platform for LoadingWindow {
         self.app.loading = false;
         win.set_title(&self.app.desc.title);
         let (width, height) = win.inner_size();
+        // The loading handler may already have consumed a monitor change.
+        let scale_factor = self.app.window.as_ref().unwrap().0.window.scale_factor();
         for event in [
             PlatformEvent::Resumed(win.clone()),
+            PlatformEvent::Input(InputEvent::ScaleFactorChanged { scale_factor }),
             PlatformEvent::Input(InputEvent::Focused(self.app.focused)),
             PlatformEvent::Input(InputEvent::Resized { width, height }),
         ] {
@@ -910,6 +913,12 @@ impl ApplicationHandler for WinitApp {
                     }
                     self.window_created = true;
                     self.dispatch(event_loop, PlatformEvent::Resumed(wref));
+                    if !event_loop.exiting() {
+                        let scale_factor = win.window.scale_factor();
+                        self.dispatch(event_loop, PlatformEvent::Input(
+                            InputEvent::ScaleFactorChanged { scale_factor },
+                        ));
+                    }
                 }
                 Err(err) => {
                     self.record_failure(
