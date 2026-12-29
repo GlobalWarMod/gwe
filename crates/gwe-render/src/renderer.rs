@@ -8461,6 +8461,16 @@ impl Renderer {
         self.env_visual_dirty = true;
     }
 
+    /// Multiplier for the simulation's drying clock, never for rain buildup.
+    pub fn surface_drying_rate(&self) -> f32 {
+        let k = self.sky_clock.controls.wet_drying;
+        if self.underground || k <= 0. { return 1.; }
+        let sky = self.sky_for_background().sanitized();
+        let sun = sky.sun_dir[1].clamp(0., 1.) * sky.sun_intensity.clamp(0., 1.);
+        let wind = (self.rain.wind_velocity.max(0.) / 20.).min(1.);
+        1. + k.min(1.) * (2. * sun + wind)
+    }
+
     /// Weather visual v2 settings currently applied (sanitized).
     pub fn weather_visual(&self) -> WeatherVisualSettings {
         self.weather_visual
@@ -8510,6 +8520,17 @@ impl Renderer {
         if !self.underground {
             packed[surface] = controls.terrain_stochastic.clamp(0., 1.);
             packed[surface + 1] = controls.terrain_relief.clamp(0., 1.);
+            packed[surface + 2] = controls.wet_patches.clamp(0., 1.);
+            if self.rain.enabled && self.rain.density > 0. {
+                packed[surface + 3] = controls.rain_splashes.clamp(0., 1.) * self.rain.density.min(1.);
+                if controls.rain_slant > 0. && self.rain.wind_direction.is_finite() {
+                    let wind = (self.rain.wind_velocity / 20.).clamp(0., 1.);
+                    let slope = (10f32.to_radians() * wind).tan() * controls.rain_slant.min(1.);
+                    let (z, x) = self.rain.wind_direction.to_radians().sin_cos();
+                    packed[19] = slope * x;
+                    packed[27] = slope * z;
+                }
+            }
         }
         if !self.underground && self.clear_weather_sky() && controls.sky_lut > 0. {
             let sky = self.sky_for_background().sanitized();
@@ -18055,6 +18076,17 @@ pub(crate) mod tests {
             r.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&roof))
                 .expect("upload world with roof");
             let sheltered = render_bytes(&mut r, &device, 2);
+            let mut controls = crate::celestial::SkyControls::default();
+            controls.wet_patches = 1.;
+            controls.rain_slant = 1.;
+            controls.rain_splashes = 1.;
+            controls.wet_drying = 1.;
+            r.set_sky_controls(controls);
+            r.set_rain(RainSettings { wind_velocity: 10., enabled: false, ..Default::default() });
+            assert!(r.surface_drying_rate() >= 1.5);
+            assert!(sheltered == render_bytes(&mut r, &device, 2));
+            r.set_sky_controls(Default::default());
+            assert_eq!(r.surface_drying_rate(), 1.);
             assert_eq!(changed_pixels(&dry, &sheltered), 0, "roof must keep quad dry (deferred={deferred})");
 
             // End the roof halfway across the right panel at x=2.
