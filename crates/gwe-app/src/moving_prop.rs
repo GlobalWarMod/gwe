@@ -38,11 +38,14 @@ pub(crate) fn priority(section: &str, name: &str, class: Option<&str>) -> Option
 
 #[derive(Clone, Debug)]
 pub(crate) struct Props {
-    pub(crate) vertices: Range<usize>,
     bodies: Vec<Prop>,
 }
 
 impl Props {
+    pub fn vertex_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.bodies.iter().map(|p| p.vertices.clone())
+    }
+
     pub fn prepare(level: &mut LevelAssets, selector: &str) -> Option<Self> {
         let configs = level.registry.as_ref().and_then(|r| r.configs());
         let probe = selector.strip_prefix("box@");
@@ -83,14 +86,13 @@ impl Props {
             bodies.push(Prop::prepare(level, index)?);
         }
         bodies.sort_by_key(|p| p.vertices.start);
-        let vertices = bodies.first()?.vertices.start..bodies.last()?.vertices.end;
         let doors = bodies.iter().filter(|p| p.door).count();
         println!(
             "moving-prop: bodies={} doors={doors} dynamic={}",
             bodies.len(),
             bodies.len() - doors
         );
-        Some(Self { vertices, bodies })
+        Some(Self { bodies })
     }
 
     pub fn before_tick(&mut self, world: &mut dyn PhysicsWorld) -> Result<(), String> {
@@ -322,7 +324,6 @@ mod tests {
         other.center += Vec3::X * 5.;
         other.pivot += Vec3::X * 5.;
         let mut group = Props {
-            vertices: 3..5,
             bodies: vec![p.clone(), other],
         };
         group.advance_local(&mut world, 1).unwrap();
