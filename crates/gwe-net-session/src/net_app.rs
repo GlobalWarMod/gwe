@@ -4449,6 +4449,57 @@ mod tests {
     }
 
     #[test]
+    fn travel_survives_wan_and_revokes_votes_on_departure() {
+        let root = map_root("travel-wan");
+        let map = session_map(&root.to_string_lossy(), &WorldMap::ready("map1")).unwrap();
+        let wan = |seed| TransportConfig::new()
+            .with_timeouts(100, 250, 10_000)
+            .with_faults(gwe_net_udp::LinkFaults::new()
+                .with_loss(0.15)
+                .with_delay(25, 65)
+                .with_duplicate(0.10)
+                .with_seed(seed));
+        let mut host = NetSession::host_with_transport(
+            0, 4, "Host", map.identity.clone(), Default::default(), wan(1401),
+        ).unwrap();
+        let mut client = NetSession::client_with_transport(
+            &loopback_addr(&host), "Client", map.identity.clone(), Default::default(), wan(1402),
+        ).unwrap();
+        let wait = |h: &mut NetSession, c: &mut NetSession, done: fn(&NetSession, &NetSession)->bool| {
+            let start = Instant::now();
+            while !done(h, c) {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                h.poll();
+                c.poll();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(&mut host, &mut client, |h,c| h.joined_count()==1 && c.is_connected());
+        for gate in 1..=2 {
+            host.travel_begin("map1", gate).unwrap();
+            host.travel_ready(map.clone()).unwrap();
+            wait(&mut host, &mut client, |_,c| c.travel_target().is_some());
+            assert_eq!(client.travel_target(), Some(("map1",gate)));
+            client.travel_ready(map.clone()).unwrap();
+            wait(&mut host, &mut client, |h,_| h.travel_committed());
+            if gate == 1 {
+                host.travel_finish(None).unwrap();
+                wait(&mut host, &mut client, |_,c| c.travel_committed());
+                client.travel_finish(None).unwrap();
+            } else {
+                // Simulate departure between the unanimous vote and installation.
+                host.clients.clear();
+                host.travel_poll();
+                assert!(host.travel_target().is_none());
+                assert!(host.travel_finish(None).is_err());
+            }
+        }
+        client.shutdown();
+        host.shutdown();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn travel_barrier_requires_matching_maps_and_resets_epoch() {
         let root = map_root("travel-gate");
         let map = session_map(&root.to_string_lossy(), &WorldMap::ready("map1")).unwrap();

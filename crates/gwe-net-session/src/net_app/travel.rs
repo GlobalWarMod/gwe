@@ -115,20 +115,32 @@ impl NetSession {
             self.travel.pending = None;
             return;
         }
+        // A host vote only authorizes installation. A late join or drop
+        // before travel_finish invalidates the unanimous vote.
+        if self.role == NetRole::Host && (p.votes.len() != self.clients.len()
+            || self.clients.iter().any(|c| !p.votes.contains_key(&c.peer)))
+        {
+            self.travel_abort();
+            return;
+        }
         if p.committed {
             return;
         }
         if p.start.elapsed() > Duration::from_secs(60) {
+            // After voting ready the host may already have switched while
+            // its reliable commit is still being retransmitted. Never
+            // silently resume the old world in that ambiguous state.
+            if self.role == NetRole::Client && p.map.is_some() {
+                if p.start.elapsed() > Duration::from_secs(90) {
+                    self.travel.pending = None;
+                    self.fail("travel decision timed out".into());
+                }
+                return;
+            }
             self.travel_abort();
             return;
         }
         if self.role != NetRole::Host {
-            return;
-        }
-        if p.votes.len() != self.clients.len()
-            || self.clients.iter().any(|c| !p.votes.contains_key(&c.peer))
-        {
-            self.travel_abort();
             return;
         }
         let Some(map) = &p.map else { return };
@@ -252,7 +264,7 @@ impl NetSession {
                 return None;
             }
             let p = self.travel.pending.as_mut()?;
-            if p.committed {
+            if p.committed && !(self.role == NetRole::Host && b[12] == 4) {
                 return None;
             }
             match (self.role, b[12]) {
