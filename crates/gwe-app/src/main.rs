@@ -5353,15 +5353,15 @@ fn run_outcome(
 
 fn scene_load_options(load: &Config) -> level::LoadOptions {
     level::LoadOptions {
-                    statics: !load.no_statics,
-                    draw_colliders: load.draw_colliders,
-                    pbr: load.pbr,
-                    strict_geometry: load.strict_geom,
-                    prop_doors: load.moving_prop.is_some(),
-                    probe_boxes: load.moving_prop.as_deref() == Some("boxes"),
-                    probe_box: load.moving_prop.as_deref().and_then(|s| s.strip_prefix("box@"))
-                        .and_then(|id| id.parse().ok()),
-                }
+        statics: !load.no_statics,
+        draw_colliders: load.draw_colliders,
+        pbr: load.pbr,
+        strict_geometry: load.strict_geom,
+        prop_doors: load.moving_prop.is_some(),
+        probe_boxes: load.moving_prop.as_deref() == Some("boxes"),
+        probe_box: load.moving_prop.as_deref().and_then(|s| s.strip_prefix("box@"))
+            .and_then(|id| id.parse().ok()),
+    }
 }
 
 impl WindowedState {
@@ -7840,7 +7840,7 @@ fn run_windowed(
                         let acq_t0 = if tele_metrics { Some(Instant::now()) } else { None };
                         let _zpresent = gwe_profiler::zone!("present");
                         #[cfg(test)]
-                        let inject = st.frames_done == 4 && GPU_PROBE.swap(false, std::sync::atomic::Ordering::Relaxed);
+                        let inject = st.frames_done == 30 && GPU_PROBE.swap(false, std::sync::atomic::Ordering::Relaxed);
                         #[cfg(not(test))]
                         let inject = false;
                         let acquired = if inject {
@@ -13221,7 +13221,7 @@ fn window_gpu_recovery_factory() {
         "--weapon", "wpn_m4_ru556", "--weapon-scope", "acog",
         "--weapon-laser", "lsa_1", "--laser", "--deferred", "--viewmodel-aim",
         "--clouds", "rts", "--sim", "--sim-agents", "1000",
-        "--sim-render", "32", "--frames", "24",
+        "--sim-render", "32", "--net-auto-move", "--frames", "90",
     ].into_iter().map(str::to_owned).collect();
     startup::mark("start");
     let cfg = parse_args_from(args.iter().cloned(), None).unwrap();
