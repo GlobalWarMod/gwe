@@ -2278,7 +2278,10 @@ impl WorldSim {
             self.combat.replan_other += 1;
             return true;
         }
-        // Shoot.
+        // Do not spend ammunition or advance RNG without a valid shot ID.
+        if self.shots.bullet_ids_exhausted() {
+            return false;
+        }
         self.agents[i].combat.last_shot_tick = tick;
         let ammo = self.agents[i].combat.ammo.saturating_sub(1);
         self.agents[i].combat.ammo = ammo;
@@ -2332,14 +2335,15 @@ impl WorldSim {
                 None,
             )
         };
+        let hp_before = if hit { self.combat_hp(t) } else { 0.0 };
+        let hp_after = (hp_before - wpn.damage).max(0.0);
+        // Record actual HP loss, including overkill, as for world hitscan.
         self.shots.push_combat_shot(
-            tick, i as u32, origin, dir, seed, ammo, kind, end, target,
+            tick, i as u32, origin, dir, seed, ammo, kind, end, target, hp_before - hp_after,
         );
         if hit {
             counters.hits += 1;
             counters.damage_total += wpn.damage as f64;
-            let hp_before = self.combat_hp(t);
-            let hp_after = (hp_before - wpn.damage).max(0.0);
             self.combat_set_hp(t, hp_after);
             self.combat.events.push((t as u64, wpn.damage as f64));
             // All simulation slots are NPCs. Player damage is owned by Actor.

@@ -148,3 +148,21 @@ return {}
     assert!(draw.vertex_count() > 0);
     assert!(draw.glyph_quads > 0);
 }
+
+#[test]
+fn shared_ui_catalog_prefers_primary_then_english_then_literal() {
+    let vfs = TempVfs::new("fallback");
+    vfs.write("configs/text/rus/strings.xml", RUS_XML.as_bytes());
+    vfs.write("configs/text/eng/strings.xml", ENG_XML.as_bytes());
+    vfs.write("configs/text/eng/extra.xml", br#"<string_table><string id="extra"><text>Extra</text></string></string_table>"#);
+    for lang in ["rus", "deu", "eng"] {
+        let api = vfs.open(LuaApiConfig::new().with_lang(lang));
+        assert_eq!(api.loc_lang(), lang);
+        assert_eq!(api.strings().fallback_added, match lang { "rus" => 1, "deu" => 2, _ => 0 });
+        assert_eq!(eval_str(&api, "gwe.loc('extra', 'missing')"), "Extra");
+        assert_eq!(eval_str(&api, "tostring(gwe.loc_has('extra'))"), "true");
+        assert_eq!(eval_str(&api, "gwe.loc('absent', 'literal')"), "literal");
+        assert_eq!(eval_str(&api, "gwe.loc('ui_demo_title')"),
+            if lang == "rus" { "Демо интерфейса GWE" } else { "GWE UI demo" });
+    }
+}

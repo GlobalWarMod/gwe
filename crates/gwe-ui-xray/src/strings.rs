@@ -45,6 +45,15 @@ impl StringTable {
         table
     }
 
+    /// One lookup policy for XML layouts, Lua screens and host-side dialogs.
+    pub fn load_ui(root: &Path, lang: &str) -> Self {
+        if lang == "eng" {
+            Self::load(root, lang)
+        } else {
+            Self::load_with_fallback(root, lang, "eng")
+        }
+    }
+
     /// Load `lang` and fill missing ids from `fallback_lang` (X-Ray loads
     /// fallback languages for untranslated strings).
     pub fn load_with_fallback(root: &Path, lang: &str, fallback_lang: &str) -> Self {

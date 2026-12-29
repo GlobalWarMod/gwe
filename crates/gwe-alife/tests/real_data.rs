@@ -343,6 +343,7 @@ fn spawn_files_real_data() {
     let fs = SpawnFile::parse_level_spawn(&fs_bytes).unwrap();
     assert_eq!(fs.count_section("actor"), 1);
     assert_eq!(fs.count_section("level_changer"), 1);
+    assert_eq!(fs.transitions.len(), 1);
     assert_eq!(fs.count_section("graph_point"), 2);
     let actor = fs.objects_in_section("actor").next().unwrap();
     assert_eq!(actor.section, "actor");
@@ -357,6 +358,15 @@ fn spawn_files_real_data() {
     assert_eq!(header.object_count, 22_081);
     assert_eq!(header.level_count, 35);
     assert_eq!(all.objects.len(), 22_081);
+    assert_eq!(all.transitions.len(), 125);
+    let (graph, _) = GameGraph::load_from_spawn_file(&spawn_path).unwrap();
+    let mut broken = all.transitions[0].clone();
+    broken.level = "missing_destination".into();
+    assert!(broken.validate_graph(&graph).is_err());
+    broken.target = u16::MAX;
+    assert!(broken.validate_graph(&graph).is_err());
+    assert!(all.transitions.iter().any(|t| t.shapes.len() == 3));
+    assert!(all.transitions.iter().any(|t| t.validate_graph(&graph).is_ok()));
     assert_eq!(all.distinct_sections(), 239);
     assert_eq!(all.count_section("smart_terrain"), 569);
     assert_eq!(all.count_section("smart_cover"), 3_449);

@@ -83,11 +83,7 @@ fn refuse_case_colliding_slot_name(store: &SaveStore, slot: &str) -> Result<(), 
         }
     }
     if let Some(io) = store.slot_io_opt() {
-        if let Some(pending) = io
-            .pending_slots()
-            .into_iter()
-            .find(|name| name != slot && name.eq_ignore_ascii_case(slot))
-        {
+        if let Some(pending) = io.conflicting_write_name(slot) {
             return Err(format!(
                 "slot '{slot}' collides with the pending write of slot '{pending}': the names differ only in letter case and are the same file on Windows; wait for that write or use its spelling"
             ));

@@ -1,10 +1,10 @@
-//! Stage 5A. Derive the initial 1:1 timeline directly from the saved tick
+//! Stage 5A. Derive the campaign timeline directly from the saved tick
 //! and frequency, so restoring a world cannot lose fractional milliseconds.
 //! Neither host elapsed time nor visual weather phase participates here.
 
 use crate::sim::WorldSim;
 
-/// Time since campaign start at the last completed simulation tick.
+/// Time since calendar origin at the last completed simulation tick.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CampaignTime {
     /// Complete 24-hour days elapsed.
@@ -18,10 +18,15 @@ pub struct CampaignTime {
 impl CampaignTime {
     /// Converts the timestamp saved by existing fixed-rate worlds.
     pub fn from_ticks(ticks: u64, hz: u32) -> Option<Self> {
-        if hz == 0 {
+        Self::at(ticks, hz, 0, 1)
+    }
+
+    fn at(ticks: u64, hz: u32, epoch_ms: u64, scale: u32) -> Option<Self> {
+        if hz == 0 || !(1..=60).contains(&scale) {
             return None;
         }
-        let scaled = u128::from(ticks) * 1000;
+        let scaled =
+            u128::from(ticks) * 1000 * u128::from(scale) + u128::from(epoch_ms) * u128::from(hz);
         let ms = scaled / u128::from(hz);
         Some(Self {
             day: (ms / 86_400_000) as u64,
@@ -32,9 +37,29 @@ impl CampaignTime {
 }
 
 impl WorldSim {
-    /// Interprets a saved simulation timestamp without changing its wire format.
+    /// Set the calendar origin and integer campaign seconds per physical second.
+    /// Only available before the first tick. Runtime changes would reprice elapsed ticks.
+    pub fn configure_campaign_clock(
+        &mut self,
+        epoch_ms: u64,
+        scale: u32,
+    ) -> Result<(), &'static str> {
+        if self.tick != 0 || !(1..=60).contains(&scale) {
+            return Err("configure campaign scale 1..=60 before the first tick");
+        }
+        self.campaign_epoch_ms = epoch_ms;
+        self.campaign_scale = scale;
+        Ok(())
+    }
+
+    /// Interprets a saved simulation timestamp including the initial calendar offset.
     pub fn campaign_time(&self) -> Option<CampaignTime> {
-        CampaignTime::from_ticks(self.tick, self.hz)
+        CampaignTime::at(
+            self.tick,
+            self.hz,
+            self.campaign_epoch_ms,
+            self.campaign_scale,
+        )
     }
 }
 
@@ -73,6 +98,16 @@ mod tests {
         }
         assert!(CampaignTime::from_ticks(u64::MAX, 1).is_some());
         assert_eq!(CampaignTime::from_ticks(1, 0), None);
+    }
+
+    #[test]
+    fn scaled_clock_crosses_midnight_at_all_physical_rates() {
+        for hz in [30u32, 60, 144] {
+            let at = CampaignTime::at(hz.into(), hz, 86_399_000, 6).unwrap();
+            assert_eq!((at.day, at.day_ms, at.remainder), (1, 5000, 0));
+        }
+        assert!(CampaignTime::at(u64::MAX, 1, u64::MAX, 60).is_some());
+        assert!(CampaignTime::at(1, 1, 0, 0).is_none());
     }
 
     #[test]

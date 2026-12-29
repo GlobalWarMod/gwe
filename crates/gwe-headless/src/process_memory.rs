@@ -1,7 +1,7 @@
 /// Current process resident set size in KiB (Windows `GetProcessMemoryInfo`, Linux
 /// `/proc/self/status`, `None` elsewhere).
 #[cfg(windows)]
-pub fn process_rss_kb() -> Option<u64> {
+fn memory_kb(peak: bool) -> Option<u64> {
     use std::ffi::c_void;
     #[repr(C)]
     struct ProcessMemoryCounters {
@@ -35,7 +35,13 @@ pub fn process_rss_kb() -> Option<u64> {
         counters.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
         let ok = GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb);
         if ok != 0 {
-            Some((counters.working_set_size / 1024) as u64)
+            Some(
+                ((if peak {
+                    counters.peak_working_set_size
+                } else {
+                    counters.working_set_size
+                }) / 1024) as u64,
+            )
         } else {
             None
         }
@@ -43,10 +49,10 @@ pub fn process_rss_kb() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn process_rss_kb() -> Option<u64> {
+fn memory_kb(peak: bool) -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
+        if let Some(rest) = line.strip_prefix(if peak { "VmHWM:" } else { "VmRSS:" }) {
             return rest
                 .split_whitespace()
                 .next()
@@ -57,6 +63,16 @@ pub fn process_rss_kb() -> Option<u64> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn process_rss_kb() -> Option<u64> {
+fn memory_kb(_peak: bool) -> Option<u64> {
     None
+}
+
+pub fn process_rss_kb() -> Option<u64> {
+    memory_kb(false)
+}
+
+/// High water mark since process start. Run each comparison in a fresh process.
+#[allow(dead_code)]
+pub fn peak_rss_kb() -> Option<u64> {
+    memory_kb(true)
 }
