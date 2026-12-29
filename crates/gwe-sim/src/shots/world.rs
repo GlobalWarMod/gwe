@@ -19,7 +19,30 @@ pub(crate) struct ShotDamageOutcome {
     pub killed: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Flight {
+    bullet_id: u64,
+    shooter: u32,
+    seed: u32,
+    origin: Vec3,
+    direction: Vec3,
+    damage: f32,
+    range: f32,
+    traveled: f32,
+}
+
 impl WorldSim {
+    /// Set linear projectile speed in m/s for registered shooters. Zero selects
+    /// legacy hitscan. Changing speed mid-flight would alter an accepted shot.
+    pub fn set_shot_speed(&mut self, speed: u32) -> bool {
+        if speed > 5000 || !self.shots.flights.is_empty() {
+            return false;
+        }
+        self.shots.flight_speed = speed;
+        self.shots.dirty = true;
+        true
+    }
+
     // ---- public shot-manager API -------------------------------------------
 
     /// Shot/bullet manager state, bullet pool, events and statistics.
@@ -201,6 +224,9 @@ impl WorldSim {
     pub(crate) fn shots_phase(&mut self, tick: u64, counters: &mut TickCounters) {
         let start = Instant::now();
         self.shots.advance_reloads(tick);
+        let mut flights = std::mem::take(&mut self.shots.flights);
+        flights.retain_mut(|f| self.advance_flight(f, tick, counters));
+        self.shots.flights = flights;
         if !self.shots.commands.is_empty() {
             let mut cmds = std::mem::take(&mut self.shots.commands);
             for k in 0..cmds.len() {
@@ -238,6 +264,10 @@ impl WorldSim {
                 }
             }
         }
+        if self.shots.flights.len() >= SHOT_BULLET_POOL {
+            self.shots.reject(cmd.shooter, ShotReject::QueueFull, tick);
+            return;
+        }
         let decision = self.shots.resolve_fire(cmd.shooter, origin, dir, tick);
         let FireDecision::Fire {
             bullet_id,
@@ -245,19 +275,38 @@ impl WorldSim {
             seed,
             damage,
             range,
-            shooter_actor,
+            ..
         } = decision
         else {
             return;
         };
         counters.shots += 1;
-        // Hitscan against the level trimesh + character capsules (shooter excluded).
+        let mut flight = Flight {
+            bullet_id, shooter: cmd.shooter, seed, origin, direction, damage, range, traveled: 0.,
+        };
+        if self.advance_flight(&mut flight, tick, counters) {
+            self.shots.flights.push(flight);
+        }
+    }
+
+    fn advance_flight(&mut self, f: &mut Flight, tick: u64, counters: &mut TickCounters) -> bool {
+        let Flight { bullet_id, shooter, seed, origin, direction, damage, range, traveled } = *f;
+        let shooter_actor = self.shots.shooters.get(shooter as usize)
+            .map(|s| s.actor as usize).filter(|&a| a < self.agents.len());
+        let remaining = range - traveled;
+        let step = if self.shots.flight_speed == 0 { remaining } else {
+            remaining.min(self.shots.flight_speed as f32 / self.hz.max(1) as f32)
+        };
         let exclude = shooter_actor
             .filter(|&a| a < self.agents.len())
             .map(|a| self.agents[a].character);
         let hit = self
             .physics
-            .cast_ray_excluding(origin, direction, range, None, exclude);
+            .cast_ray_excluding(origin + direction * traveled, direction, step, None, exclude);
+        if !hit.hit && step < remaining && traveled + step > traveled && traveled + step < range {
+            f.traveled += step;
+            return true;
+        }
         let (kind, end, target_agent) = if hit.hit {
             match hit.character {
                 Some(ch) => match self.agents.iter().position(|a| a.character == ch) {
@@ -280,11 +329,11 @@ impl WorldSim {
                     {
                         outcome = Some((t, out));
                         self.shots.stats.hits += 1;
-                        self.shots.stats.damage_total += f64::from(damage);
+                        self.shots.stats.damage_total += f64::from(out.hp_before - out.hp_after);
                         if out.killed {
                             self.shots.stats.kills += 1;
                         }
-                        if let Some(s) = self.shots.shooters.get_mut(cmd.shooter as usize) {
+                        if let Some(s) = self.shots.shooters.get_mut(shooter as usize) {
                             s.hits = s.hits.saturating_add(1);
                         }
                     }
@@ -298,11 +347,11 @@ impl WorldSim {
         } else {
             self.shots.stats.misses += 1;
         }
-        let applied = outcome.map_or(0.0, |_| damage);
+        let applied = outcome.map_or(0.0, |(_, out)| out.hp_before - out.hp_after);
         let record = BulletRecord {
             id: bullet_id,
             tick,
-            shooter: cmd.shooter,
+            shooter,
             origin: origin.to_array(),
             end: end.to_array(),
             kind,
@@ -315,7 +364,7 @@ impl WorldSim {
             tick,
             normal: hit.hit.then_some(hit.normal.to_array()),
             surface: hit.surface,
-            shooter: cmd.shooter,
+            shooter,
             bullet: bullet_id,
             kind,
             point: end.to_array(),
@@ -324,14 +373,15 @@ impl WorldSim {
         if let Some((t, out)) = outcome {
             self.shots.push_event(ShotEvent::Damage {
                 tick,
-                shooter: cmd.shooter,
+                shooter,
                 target: t as u32,
-                amount: damage,
+                amount: applied,
                 hp_before: out.hp_before,
                 hp_after: out.hp_after,
                 killed: out.killed,
             });
         }
+        false
     }
 
     /// Applies one shot hit to `target` through the existing health/combat path.
@@ -358,7 +408,7 @@ impl WorldSim {
         let hp_after = (hp_before - amount).max(0.0);
         self.combat_set_hp(target, hp_after);
         counters.hits += 1;
-        counters.damage_total += f64::from(amount);
+        counters.damage_total += f64::from(hp_before - hp_after);
         let killed = hp_after <= 0.0;
         let shooter = shooter.filter(|&s| s < self.agents.len());
         if self.combat.enabled && shooter.is_some() {
@@ -492,6 +542,22 @@ impl WorldSim {
         w.u64(st.reload_stages);
         w.u64(st.repairs);
         w.f32(st.condition_restored);
+        if self.shots.flight_speed != 0 {
+            w.u32(u32::from_le_bytes(*b"FLT1"));
+            w.u32(self.shots.flight_speed);
+            w.u32(self.shots.flights.len() as u32);
+            for f in &self.shots.flights {
+                w.u64(f.bullet_id);
+                w.u32(f.shooter);
+                w.u32(f.seed);
+                for v in [f.origin, f.direction] {
+                    for x in v.to_array() { w.f32(x); }
+                }
+                w.f32(f.damage);
+                w.f32(f.range);
+                w.f32(f.traveled);
+            }
+        }
         w.finish()
     }
 
@@ -710,13 +776,42 @@ impl WorldSim {
             stats.repairs = r.u64().map_err(err)?;
             stats.condition_restored = r.f32().map_err(err)?;
         }
+        let mut manager = ShotManager::new(self.hz);
+        if !r.is_empty() {
+            if r.u32().map_err(err)? != u32::from_le_bytes(*b"FLT1") {
+                return Err("invalid projectile extension".into());
+            }
+            manager.flight_speed = r.u32().map_err(err)?;
+            let count = r.u32().map_err(err)? as usize;
+            if !(1..=5000).contains(&manager.flight_speed) || count > SHOT_BULLET_POOL {
+                return Err("invalid projectile limits".into());
+            }
+            let mut last = 0;
+            for _ in 0..count {
+                let bullet_id = r.u64().map_err(err)?;
+                let shooter = r.u32().map_err(err)?;
+                let seed = r.u32().map_err(err)?;
+                let origin = Vec3::new(r.f32().map_err(err)?,r.f32().map_err(err)?,r.f32().map_err(err)?);
+                let direction = Vec3::new(r.f32().map_err(err)?,r.f32().map_err(err)?,r.f32().map_err(err)?);
+                let damage = r.f32().map_err(err)?;
+                let range = r.f32().map_err(err)?;
+                let traveled = r.f32().map_err(err)?;
+                if bullet_id <= last || bullet_id >= next_bullet_id || shooter as usize >= shooters.len()
+                    || !origin.is_finite() || !direction.is_finite() || (direction.length_squared() - 1.).abs() > 0.0001
+                    || !damage.is_finite() || damage <= 0. || !range.is_finite()
+                    || !(0. < traveled && traveled < range) {
+                    return Err("invalid in-flight projectile".into());
+                }
+                last = bullet_id;
+                manager.flights.push(Flight { bullet_id, shooter, seed, origin, direction, damage, range, traveled });
+            }
+        }
         if !r.is_empty() {
             return Err(format!(
                 "cannot restore shot state: Shots section has {} trailing bytes",
                 r.remaining()
             ));
         }
-        let mut manager = ShotManager::new(self.hz);
         manager.shooters = shooters;
         manager.reloading = reloading;
         manager.next_bullet_id = next_bullet_id;

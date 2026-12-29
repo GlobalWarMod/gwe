@@ -1330,6 +1330,8 @@ pub struct MemoryReport {
 /// The GPU device / queue pair. `Send + Sync`: resources may be created from
 /// any thread and buffer uploads (`write_buffer`) are thread-safe.
 pub trait Device: Send + Sync {
+    /// Non-zero first_instance in indexed indirect draws.
+    fn indirect_first_instance(&self) -> bool { false }
     fn adapter_info(&self) -> AdapterInfo;
     fn capabilities(&self) -> Capabilities;
 

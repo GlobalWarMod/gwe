@@ -1783,6 +1783,7 @@ fn apply_command_to_player(
 /// One buffered remote state sample.
 #[derive(Clone, Copy, Debug)]
 struct RemoteSample {
+    ground_m: f64,
     at_ms: u64,
     state: PlayerState,
 }
@@ -1804,6 +1805,8 @@ pub struct RemoteActorView {
 /// Interpolated / extrapolated remote player view of one peer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RemotePlayerView {
+    /// Horizontal arc length through grounded network samples in this track.
+    pub ground_m: f64,
     /// Remote peer.
     pub peer: PeerId,
     /// Interpolated feet position in meters.
@@ -1979,9 +1982,21 @@ impl RemotePlayers {
                     samples.clear();
                 }
             }
+            let state = state.sanitized();
+            let ground_m = samples.back().map_or(0., |prev| {
+                let prior = &prev.state;
+                if !prior.grounded || !state.grounded
+                    || prior.flags & state.flags & PLAYER_FLAG_ALIVE == 0 {
+                    return prev.ground_m;
+                }
+                let dx = state.position[0] - prior.position[0];
+                let dz = state.position[2] - prior.position[2];
+                prev.ground_m + f64::from(dx.hypot(dz))
+            });
             samples.push_back(RemoteSample {
+                ground_m,
                 at_ms: now_ms,
-                state: state.sanitized(),
+                state,
             });
             while samples.len() > REMOTE_SAMPLES {
                 samples.pop_front();
@@ -2017,9 +2032,11 @@ impl RemotePlayers {
         let newest_age_ms = now_ms.saturating_sub(newest.at_ms) as f32;
         let target = (now_ms as f64 - f64::from(INTERP_DELAY_MS)).max(0.0);
         let mut view = view_from_state(peer, &newest.state);
+        view.ground_m = newest.ground_m;
         if target <= samples.front()?.at_ms as f64 {
             let first = samples.front()?;
             view = view_from_state(peer, &first.state);
+            view.ground_m = first.ground_m;
             view.newest_age_ms = newest_age_ms;
             return Some(view);
         }
@@ -2043,6 +2060,9 @@ impl RemotePlayers {
                 view.position[0] += delta.x;
                 view.position[1] += delta.y;
                 view.position[2] += delta.z;
+                if view.grounded && view.flags & PLAYER_FLAG_ALIVE != 0 {
+                    view.ground_m += f64::from(delta.x.hypot(delta.z));
+                }
                 view.extrapolated_ms = extrap_ms;
             }
             return Some(view);
@@ -2066,6 +2086,7 @@ impl RemotePlayers {
             1.0
         };
         let mut view = view_from_state(peer, &b.state);
+        view.ground_m = a.ground_m + (b.ground_m - a.ground_m) * f64::from(t);
         for i in 0..3 {
             view.position[i] = a.state.position[i] + (b.state.position[i] - a.state.position[i]) * t;
             view.velocity[i] = a.state.velocity[i] + (b.state.velocity[i] - a.state.velocity[i]) * t;
@@ -2093,6 +2114,7 @@ impl Default for RemotePlayers {
 
 fn view_from_state(peer: PeerId, state: &PlayerState) -> RemotePlayerView {
     RemotePlayerView {
+        ground_m: 0.,
         peer,
         position: state.position,
         velocity: state.velocity,
@@ -2883,6 +2905,7 @@ mod tests {
         let mid = players.sample(remote, 250).unwrap();
         assert!((mid.position[0] - 1.5).abs() < 1e-4, "interpolated x {}", mid.position[0]);
         assert_eq!(mid.extrapolated_ms, 0.0);
+        assert!((mid.ground_m - 1.5).abs() < 1e-5);
         assert!(!mid.is_extrapolated());
         // Yaw interpolation takes the short way across the ±pi seam.
         assert!(mid.yaw.abs() > 2.9, "yaw across the seam: {}", mid.yaw);
@@ -2894,6 +2917,7 @@ mod tests {
         // Extrapolation: now 350 -> target 250, newest sample at 200 -> 50 ms extrapolated.
         let extrap = players.sample(remote, 350).unwrap();
         assert!((extrap.extrapolated_ms - 50.0).abs() < 1e-3, "{extrap:?}");
+        assert!((extrap.ground_m - 2.1).abs() < 1e-4);
         assert!((extrap.position[0] - 2.1).abs() < 1e-3, "x {}", extrap.position[0]);
 
         // Bound: at now 900 the target is 800 (600 ms past the newest sample) but extrapolation

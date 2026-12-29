@@ -446,6 +446,7 @@ struct SimActor {
     source: Option<(u64, (u32, u32))>,
     remote_key: Option<(u16, u32)>,
     remote_ground_frame: Option<u64>,
+    remote_ground_m: f64,
     tint: [f32; 4],
     /// Layered animation player (plan 57 L3): base locomotion layer with its
     /// own phase plus the upper-body overlay (aim/fire/reload/hit); with
@@ -518,6 +519,7 @@ impl SimActor {
             source: None,
             remote_key: None,
             remote_ground_frame: None,
+            remote_ground_m: 0.,
             tint,
             sm,
             direction: DirectionSelector::default(),
@@ -1523,7 +1525,14 @@ impl SimNpcView {
                         self.updates, view.grounded, remote.alive, view.extrapolated_ms, remote.feet,
                     );
                     let continuous = remote_continuous(actor.remote_ground_frame, contact);
-                    let step = remote_step(prev_feet, feet, dt, continuous);
+                    // Preserve the arc across packet corners instead of taking
+                    // a chord between render frames. A correction cannot replay
+                    // distance already consumed during extrapolation.
+                    let delta = view.ground_m - actor.remote_ground_m;
+                    let step = remote_step(Vec3::ZERO, Vec3::X * delta.max(0.) as f32, dt, continuous);
+                    if !continuous || delta >= 0. || delta < -f64::from(EXTRAP_MAX_SPEED * MAX_EXTRAPOLATION_MS / 1000.) {
+                        actor.remote_ground_m = view.ground_m;
+                    }
                     actor.remote_ground_frame = contact;
                     actor.update_direction(lib, dt, step, prev_feet, feet);
                     let _ = actor.sm.update_with_step(lib, &sig, dt, step);

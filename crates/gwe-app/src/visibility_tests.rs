@@ -646,3 +646,68 @@ fn visibility_reference_routes() {
     check_route(device.clone(), "labx8");
     check_route(device, "factory");
 }
+
+// Plan 5W.2: measure static GPU residency and a completed offscreen frame.
+// Separate renderers share only the device. Never frame the inactive scene.
+#[test]
+#[ignore = "requires Vulkan and full GlobalWar data in GWE_TEST_ROOT"]
+fn atlas_gpu_handoff() {
+    use std::time::Instant;
+    let instance = gwe_rhi_wgpu::WgpuInstance::new().unwrap();
+    let device: Arc<dyn gwe_rhi::Device> =
+        Arc::from(instance.open_device(None, &DeviceDesc::default()).unwrap());
+    let memory = || {
+        device.poll(true);
+        device.allocator_report().map(|r| r.allocated_bytes / 1048576)
+    };
+    let load = |name: &str, camera| {
+        let start = Instant::now();
+        let data = crate::level::load(&game_root(), Some(name)).unwrap();
+        let cpu = start.elapsed();
+        assert!(!data.batches.is_empty());
+        let upload = Instant::now();
+        let mut r = Renderer::new(device.clone(), RendererConfig {
+            width: 1280, height: 720, surface_format: None, hdr: true,
+        }).unwrap();
+        r.set_world_batches(&data.mesh, &data.textures, &data.batches).unwrap();
+        crate::apply_camera_override(r.views_mut(), Some(camera));
+        for v in r.views_mut() { v.frame_interval = 1; }
+        drop(data);
+        device.poll(true);
+        eprintln!("5W {name} cpu_ms={:.2} setup_ms={:.2} allocated_mib={:?}",
+            cpu.as_secs_f64()*1000., upload.elapsed().as_secs_f64()*1000., memory());
+        r
+    };
+    let frame = |r: &mut Renderer| {
+        let start = Instant::now();
+        let report = r.frame(None).unwrap();
+        assert!(report.views.first().is_some_and(|v| v.rendered));
+        device.poll(true);
+        start.elapsed().as_secs_f64()*1000.
+    };
+    for (a, ca, b, cb) in [
+        ("l01_escape", [31.207,19.58,694.041,0.,0.], "l02_garbage", [30.431,2.089,-326.702,0.,0.]),
+        ("pripyat", [-78.036,-5.441,100.685,0.,0.], "labx8", [-79.782,-14.403,71.925,0.,0.]),
+    ] {
+        let mut src = load(a,ca);
+        let cold = frame(&mut src);
+        let single = memory();
+        let mut dst = load(b,cb);
+        let first = frame(&mut dst);
+        let both = memory();
+        let mut times = Vec::new();
+        for _ in 0..100 {
+            let prev = src.frame_index();
+            times.push(frame(&mut dst));
+            assert_eq!(src.frame_index(), prev);
+            let prev = dst.frame_index();
+            frame(&mut src);
+            assert_eq!(dst.frame_index(), prev);
+        }
+        times.sort_by(f64::total_cmp);
+        drop(src);
+        let remaining = memory();
+        drop(dst);
+        eprintln!("5W {a}->{b} cold_a_ms={cold:.3} first_b_ms={first:.3} warm_b_p95_ms={:.3} single_mib={single:?} both_mib={both:?} b_mib={remaining:?} released_mib={:?}",times[94],memory());
+    }
+}

@@ -1396,6 +1396,8 @@ impl StartupWrites {
 /// Multi-view renderer. Owns all GPU resources and the view list.
 #[allow(dead_code)]
 pub struct Renderer {
+    crowd_hiz_enabled: bool,
+    crowd_hiz: std::sync::Mutex<HashMap<usize, crowd_hiz::Cache>>,
     startup_writes: StartupWrites,
     contact_shadows: bool,
     contact_ao: bool,
@@ -4522,7 +4524,7 @@ impl Renderer {
         log::info!("cpu pools: encode_requested={requested} encode_actual={width}");
         gwe_profiler::plot("cpu/encode_threads", width as f64);
         let mut me = Self {
-            device,
+            device: device.clone(),
             views,
             primary_size,
             surface_format: config.surface_format,
@@ -4572,6 +4574,8 @@ impl Renderer {
                 ..Default::default()
             },
             crowd_stats: Default::default(),
+            crowd_hiz_enabled: std::env::var("GWE_CROWD_HIZ").as_deref()==Ok("1") && device.indirect_first_instance() && device.capabilities().supports_depth_cull(),
+            crowd_hiz: Default::default(),
             crowd_actors: Vec::new(),
             crowd_color_distance: f32::INFINITY,
             crowd_indices: Vec::new(),
@@ -8546,6 +8550,7 @@ impl Renderer {
         if !enabled {
             self.deferred = false;
             self.gbuffer_pipelines = None;
+            self.crowd_hiz.get_mut().unwrap().clear();
             self.gbuffer.clear();
             // `high` water: the depth copy pass must sample the (transient)
             // forward scene depth again instead of the G-buffer depth; the
@@ -8929,6 +8934,7 @@ impl Renderer {
             gtao: None,
         });
         self.set_gtao(self.gtao);
+        self.crowd_hiz.get_mut().unwrap().clear();
         self.gbuffer = gbuffer;
         self.upload_lamp_blockers();
         // A deferred → forward → deferred roundtrip can finish between
@@ -11168,7 +11174,18 @@ impl Renderer {
                 ViewPass::GBuffer { view_index: vi } => {
                     let _z = gwe_profiler::tracy_zone!("render/pass/gbuffer");
                     let vi = *vi;
-                    begin(&mut |pe| self.record_gbuffer(pe, vi));
+                    let split = self.crowd_hiz_enabled && !self.crowd_actors.is_empty();
+                    begin(&mut |pe| {
+                        self.record_gbuffer(pe, vi);
+                        if !split { self.record_crowd_gbuffer(pe, vi, None); }
+                    });
+                    if split {
+                        drop(begin);
+                        let args = self.crowd_indirect(vi, encoder)?;
+                        for color in &mut desc.colors { color.load = LoadOpColor::Load; }
+                        if let Some(depth) = &mut desc.depth { depth.load = LoadOpDepth::Load; }
+                        encoder.begin_render_pass(&desc, &mut |pe| self.record_crowd_gbuffer(pe, vi, args.as_ref()));
+                    }
                 }
                 ViewPass::Lighting { view_index: vi } => {
                     let _z = gwe_profiler::tracy_zone!("render/pass/lighting");
@@ -11542,6 +11559,11 @@ impl Renderer {
         }
         // Opaque + alpha-test world batches (same range order as forward).
         self.record_world_pass_gbuffer(pe, view_index);
+    }
+
+    fn record_crowd_gbuffer(&self, pe: &mut dyn RenderPassEncoder, view_index: usize, args: Option<&Buffer>) {
+        let Some(pipes) = &self.gbuffer_pipelines else { return; };
+        let mut offset = 0;
         // Skinned instances, same draw order as the forward scene pass.
         for skin in self.skinned.iter().chain(&self.skin_parts) {
             if let Some(bg0) = skin.view_bind_groups.get(view_index) {
@@ -11575,7 +11597,16 @@ impl Renderer {
                     pe.set_bind_group(0, bg0, &[]);
                     pe.set_bind_group(1, bg1, &[]);
                     for d in draws {
-                        pe.draw_indexed(d.indices.clone(), 0, d.instances.clone());
+                        if let Some(args) = args {
+                            for index in d.instances.clone() {
+                                if pe.draw_indexed_indirect(args, offset).is_err() {
+                                    pe.draw_indexed(d.indices.clone(), 0, index..index+1);
+                                }
+                                offset += 40;
+                            }
+                        } else {
+                            pe.draw_indexed(d.indices.clone(), 0, d.instances.clone());
+                        }
                     }
                 }
             }
@@ -14872,6 +14903,45 @@ pub(crate) mod tests {
                 previous = Some(actual);
             }
         }
+    }
+
+    #[test]
+    fn crowd_hiz_matches_direct_mixed_depth_and_first_instance() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else { return };
+        if !device.indirect_first_instance() || !device.capabilities().supports_depth_cull() {
+            return;
+        }
+        let (ground, mut textures, materials) = flat_world_quad(0., 0, WorldBlendMode::Opaque);
+        // Both fixture meshes otherwise use the same grey and upward normal.
+        textures[0] = solid_texture([16, 24, 160, 255]);
+        r.set_world_batches(&ground, &textures, &materials).unwrap();
+        for (i, view) in r.views_mut().iter_mut().enumerate() {
+            view.frame_interval = 1;
+            view.camera = crate::Camera::look_at(
+                Vec3::new(i as f32 - 1., 5., 5.), Vec3::ZERO, 48.,
+            );
+        }
+        r.set_deferred(true).unwrap();
+        r.crowd_hiz_enabled = false;
+        let (mesh, texture, actors) = skinned_test_quad();
+        r.set_skinned_mesh(&mesh, &texture).unwrap();
+        let empty = read_view_bytes(&mut r, &device, 0, 3);
+        let mut pair = [actors[0]; 2];
+        for (actor, y) in pair.iter_mut().zip([-0.5, 0.5]) {
+            actor.model = Mat4::from_translation(Vec3::Y * y)
+                * Mat4::from_scale(Vec3::splat(0.25));
+        }
+        pair[1].tint = [1., 0.1, 0.1, 1.];
+        r.set_skinned_population(&pair, &[(1, 1), (2, 1)]).unwrap();
+        let direct = [0, 1, 2].map(|i| read_view_bytes(&mut r, &device, i, 3));
+        assert!(direct[0] != empty, "fixture must show the second actor");
+        r.crowd_hiz_enabled = true;
+        for (i, reference) in direct.iter().enumerate() {
+            let actual = read_view_bytes(&mut r, &device, i, 3);
+            assert!(&actual == reference, "indirect changed view {i}");
+        }
+        assert_eq!(r.crowd_hiz.lock().unwrap().len(), 3);
     }
 
     #[test]
@@ -19457,3 +19527,5 @@ fn w1_high_completion_overrides_cpu_frame_age() {
     assert!(!fallback.ready(4));
     assert!(fallback.ready(5));
 }
+
+mod crowd_hiz;
