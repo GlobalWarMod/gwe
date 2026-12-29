@@ -231,6 +231,8 @@ pub struct DedicatedOptions {
     pub load: Option<String>,
     /// Adds a synthetic `medkit` item near the player spawn (`--net-demo-item`).
     pub demo_item: bool,
+    pub travel_route: Vec<String>,
+    pub travel_wait_peers: usize,
 }
 
 impl Default for DedicatedOptions {
@@ -243,6 +245,8 @@ impl Default for DedicatedOptions {
             save: None,
             load: None,
             demo_item: false,
+        travel_route: Vec::new(),
+        travel_wait_peers: 1,
         }
     }
 }
