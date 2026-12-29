@@ -143,6 +143,8 @@ pub(super) struct Components {
     mode: Mode,
     parent: Vec<i32>,
     weight: Vec<u32>,
+    // Touched roots, including roots later merged into another component.
+    touched: Vec<u64>,
     lane: Vec<usize>,
     local: Vec<u32>,
     groups: Vec<Group>,
@@ -190,6 +192,8 @@ impl Components {
         self.parent.resize(n, -1);
         self.weight.clear();
         self.weight.resize(n, 0);
+        self.touched.clear();
+        self.touched.resize(n.div_ceil(64), 0);
         self.movable.clear();
         let mut visit = |(i, j)| {
             let (a_moves, b_moves) = (writable(i), writable(j));
@@ -200,7 +204,9 @@ impl Components {
             self.movable.push((i, j));
             if !a_moves || !b_moves {
                 let k = if a_moves { i } else { j };
-                self.weight[root(&mut self.parent, k as usize)] += 1;
+                let a = root(&mut self.parent, k as usize);
+                self.touched[a / 64] |= 1 << (a % 64);
+                self.weight[a] += 1;
                 return;
             }
             let mut a = root(&mut self.parent, i as usize);
@@ -213,6 +219,7 @@ impl Components {
                 self.parent[b] = a as i32;
                 self.weight[a] += self.weight[b];
             }
+            self.touched[a / 64] |= 1 << (a % 64);
             self.weight[a] += 1;
         };
         // Fixed pairs only contribute to the residual. Classify them on
@@ -254,16 +261,7 @@ impl Components {
         } else {
             width.saturating_mul(3).min(MAX_GROUPS)
         };
-        let count = self
-            .parent
-            .iter()
-            .zip(&self.weight)
-            .filter(|&(&v, &weight)| v < 0 && weight != 0)
-            .take(limit)
-            .count();
-        if count < 2 {
-            return 0;
-        }
+        let mut roots = 0usize;
         self.lane.resize(n, 0);
         // Schedule the largest connected components first. An unusually
         // dense component discovered late must not inherit a full lane.
@@ -271,26 +269,54 @@ impl Components {
         // Until assigned, lane[root] links the next root of the same size
         // class. Reverse insertion preserves the root order within a class.
         let mut heads = [usize::MAX; MAX_EDGES.ilog2() as usize + 1];
-        for (i, &p) in self.parent.iter().enumerate().rev() {
-            if p >= 0 || self.weight[i] == 0 {
-                continue;
+        for (word, &bits) in self.touched.iter().enumerate().rev() {
+            let mut pending = bits;
+            while pending != 0 {
+                let bit = 63 - pending.leading_zeros();
+                pending ^= 1 << bit;
+                let i = word * 64 + bit as usize;
+                if self.parent[i] < 0 {
+                    roots += 1;
+                    let class = self.weight[i].ilog2() as usize;
+                    self.lane[i] = heads[class];
+                    heads[class] = i;
+                }
             }
-            let class = self.weight[i].ilog2() as usize;
-            self.lane[i] = heads[class];
-            heads[class] = i;
+        }
+        let count = roots.min(limit);
+        if count < 2 {
+            return 0;
         }
         // Pack the lane as the tie-breaker so the hot loop only needs
         // a contiguous unsigned minimum, without a second index scan.
         const SHIFT: u32 = MAX_GROUPS.next_power_of_two().ilog2();
         const _: () = assert!(MAX_EDGES <= (u32::MAX >> SHIFT) as usize);
         let mut loads: [u32; MAX_GROUPS] = std::array::from_fn(|lane| lane as u32);
-        for mut i in heads.into_iter().rev() {
+        for mut i in heads[1..].iter().rev().copied() {
             while i != usize::MAX {
                 let least = loads[..count].iter().copied().min().unwrap();
                 let bucket = (least & ((1 << SHIFT) - 1)) as usize;
                 loads[bucket] += self.weight[i] << SHIFT;
                 i = std::mem::replace(&mut self.lane[i], bucket);
             }
+        }
+        // Each remaining component adds one edge. Fill a level in lane
+        // order before advancing to the next. Previously selected lanes
+        // automatically qualify again, so their initial loads suffice.
+        const _: () = assert!(MAX_GROUPS <= u64::BITS as usize);
+        let mut i = heads[0];
+        let mut level = loads[..count].iter().copied().min().unwrap() >> SHIFT;
+        while i != usize::MAX {
+            let mut pending = 0u64;
+            for (bucket, &load) in loads[..count].iter().enumerate() {
+                pending |= u64::from(load >> SHIFT <= level) << bucket;
+            }
+            while i != usize::MAX && pending != 0 {
+                let bucket = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                i = std::mem::replace(&mut self.lane[i], bucket);
+            }
+            level += 1;
         }
         if self.groups.len() < count {
             self.groups.resize_with(count, Group::default);
@@ -689,7 +715,12 @@ mod tests {
             ..Default::default()
         };
         let mut moved = vec![false; 50_000];
-        let weights: Vec<usize> = (0..256).map(|i| 1 + (i * 43) % 97).collect();
+        // Force multiple full unit-weight rounds and an incomplete last
+        // round, including the case where lane 63 wins a tie.
+        let weights: Vec<usize> = (0..256)
+            .map(|i| 1 + (i * 43) % 97)
+            .chain(std::iter::repeat_n(1, 237))
+            .collect();
         moved[..weights.len()].fill(true);
         // Every writer has its own component, but many share anchors.
         let edges: Vec<_> = weights.iter().enumerate().flat_map(|(i, &weight)| {
