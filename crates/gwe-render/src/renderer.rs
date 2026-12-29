@@ -8779,14 +8779,14 @@ impl Renderer {
         let mut env = cycle.base_env;
         w.apply_to_environment(&mut env);
         self.environment = env;
-        // Keep the shared environment uniform in sync with the sampled hour
-        // (the flash write in `prepare_weather_fx` builds on this value).
-        self.write_env_uniform(self.environment);
         self.water_intensity = w.water_intensity;
         // Weather-derived FX keys follow the sampled hour (bolt period /
         // duration, flare section, far plane); the FX mode and the enable
         // switches stay as configured by `--weather-fx`/cvar'ы.
         apply_weather_fx_keys(&mut self.fx, &w, cycle.flares_ltx.as_deref());
+        // Keep the shared environment uniform in sync with the sampled hour
+        // (the flash write in `prepare_weather_fx` builds on this value).
+        self.write_env_uniform(self.environment);
     }
 
     /// Adds the lightning flash of this frame to the packed sky uniform
