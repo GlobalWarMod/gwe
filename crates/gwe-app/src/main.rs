@@ -8271,6 +8271,25 @@ fn main() {
     run_configured(cfg, std::env::args().skip(1).collect());
 }
 
+/// Run alone because logging and worker pools are process-global.
+#[test]
+#[ignore = "requires GWE_TEST_ROOT, GWE_TEST_SHADERS and Vulkan"]
+fn rendered_gameplay_equipment() {
+    let root = std::env::var("GWE_TEST_ROOT").unwrap();
+    let shaders = std::env::var("GWE_TEST_SHADERS").unwrap();
+    let args: Vec<String> = [
+        "--root", &root, "--headless", "--level", "factory",
+        "--shader-dir", &shaders, "--backend", "vulkan", "--play",
+        "--weapon", "wpn_m4_ru556", "--weapon-scope", "acog",
+        "--weapon-laser", "lsa_1", "--laser", "--deferred", "--viewmodel-aim",
+        "--clouds", "rts", "--sim", "--sim-agents", "5000",
+        "--sim-render", "32", "--frames", "180",
+    ].into_iter().map(str::to_owned).collect();
+    startup::mark("start");
+    let cfg = parse_args_from(args.iter().cloned(), None).unwrap();
+    run_configured(cfg, args);
+}
+
 // Run separately so global logging and worker pools belong to this scenario.
 #[test]
 #[ignore = "requires GWE_TEST_ROOT, GWE_TEST_SHADERS and Vulkan"]

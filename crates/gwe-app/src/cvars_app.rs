@@ -1408,7 +1408,7 @@ mod tests {
         let mut reg = CVars::new();
         register_engine_cvars(&mut reg);
         reg.set_from_cli("r_clouds_mode", "rts").unwrap();
-        let resolve = |reg| resolve_clouds(&CloudSettings::default(),
+        let resolve = |reg: &CVars| resolve_clouds(&CloudSettings::default(),
             &cloud_overrides_from_cvars(reg), &CloudOverrides::default(), None);
         let actual = resolve(&reg);
         let expected = CloudSettings::preset(CloudPreset::Rts);
