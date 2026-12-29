@@ -1873,9 +1873,6 @@ pub struct WorldSim {
     /// Age-ordered ticket queue of pending path requests (`(ticket, agent)`),
     /// ascending by ticket; compacted lazily (plan 58, D3).
     nav_tickets: Vec<(u64, usize)>,
-    /// Snapshot copies of the ticket queue / scratch buffers of the collect
-    /// phase (reused, never reallocated per tick once warmed).
-    nav_tickets_work: Vec<(u64, usize)>,
     /// Admitted batch queries in issue order (reused scratch, plan 58 D3).
     nav_batch: Vec<NavQuery>,
     /// Reused ring-node buffer of the local detour / intermediate leg / ground
@@ -2563,7 +2560,6 @@ impl WorldSim {
             },
             nav_fastfail: Vec::new(),
             nav_tickets: Vec::new(),
-            nav_tickets_work: Vec::new(),
             nav_batch: Vec::new(),
             nav_ring: Vec::new(),
             nav_ticket_next: 1,
@@ -3618,7 +3614,7 @@ impl WorldSim {
             let t = Instant::now();
             {
                 let _z = gwe_profiler::zone!("sim/nav_follow");
-                self.nav_follow();
+                self.nav_follow(&mut counters);
             }
             nav_follow_ns = t.elapsed().as_nanos() as u64;
         }
@@ -6265,84 +6261,113 @@ impl WorldSim {
     }
 
     /// Advances the path cursor of every walking agent and picks its steering target.
-    fn nav_follow(&mut self) {
+    /// Count pending requests before advancing each independent cursor. A
+    /// continuation must wait until the next tick to enter this count.
+    fn nav_follow(&mut self, counters: &mut TickCounters) {
         let Some(graph) = self.nav.as_ref() else {
             return;
         };
         let y_offset = self.nav_y_offset;
         let radius_sq = NAV_NODE_RADIUS * NAV_NODE_RADIUS;
-        for i in 0..self.agents.len() {
-            if !self.agents[i].moving {
-                continue;
-            }
-            if self.agents[i].dest_node.is_none() {
-                // Straight-line fallback (no graph destination): steer at the point.
-                self.agents[i].steer_target = self.agents[i].point;
-                continue;
-            }
-            let pos = if self.pos_valid[i] != 0 {
-                self.pos_buf[i]
-            } else {
-                CVEC_ZERO
-            };
-            if self.agents[i].path.is_empty() {
-                // Path not solved yet: stand still instead of pushing straight at the goal.
-                let p = Vec3::new(pos.x, pos.y, pos.z);
-                self.agents[i].steer_target = p;
-                continue;
-            }
-            let last = self.agents[i].path.len() - 1;
-            let mut cursor = self.agents[i].path_cursor.min(last);
-            while cursor < last {
-                let node = graph.node_position(self.agents[i].path[cursor]);
-                let dx = node[0] - pos.x;
-                let dz = node[2] - pos.z;
-                if dx * dx + dz * dz <= radius_sq
-                    && (node[1] + y_offset - pos.y).abs() <= NAV_ARRIVAL_HEIGHT
-                {
-                    cursor += 1;
-                } else {
-                    break;
+        let positions = &self.pos_buf;
+        let valid = &self.pos_valid;
+        let follow = |base: usize, agents: &mut [AgentSim]| {
+            let mut pending = 0u64;
+            let mut resume = Vec::new();
+            for (offset, agent) in agents.iter_mut().enumerate() {
+                pending += u64::from(agent.nav_pending && !agent.removed);
+                let i = base + offset;
+                if !agent.moving {
+                    continue;
                 }
-            }
-            self.agents[i].path_cursor = cursor;
-            let node = graph.node_position(self.agents[i].path[cursor]);
-            self.agents[i].steer_target = Vec3::new(node[0], node[1] + y_offset, node[2]);
-            // Intermediate leg (plan 58, D2): the path ends at a leg node that
-            // is not the order's final goal node. Once the agent reaches it,
-            // continue towards the same original goal.
-            if cursor == last {
-                let dx = node[0] - pos.x;
-                let dz = node[2] - pos.z;
-                let near = dx * dx + dz * dz <= radius_sq
-                    && (node[1] + y_offset - pos.y).abs() <= NAV_ARRIVAL_HEIGHT;
-                let leg_goal = {
-                    let agent = &self.agents[i];
+                if agent.dest_node.is_none() {
+                    // Straight-line fallback (no graph destination): steer at the point.
+                    agent.steer_target = agent.point;
+                    continue;
+                }
+                let pos = if valid[i] != 0 {
+                    positions[i]
+                } else {
+                    CVEC_ZERO
+                };
+                if agent.path.is_empty() {
+                    // Path not solved yet: stand still instead of pushing straight at the goal.
+                    let p = Vec3::new(pos.x, pos.y, pos.z);
+                    agent.steer_target = p;
+                    continue;
+                }
+                let last = agent.path.len() - 1;
+                let mut cursor = agent.path_cursor.min(last);
+                while cursor < last {
+                    let node = graph.node_position(agent.path[cursor]);
+                    let dx = node[0] - pos.x;
+                    let dz = node[2] - pos.z;
+                    if dx * dx + dz * dz <= radius_sq
+                        && (node[1] + y_offset - pos.y).abs() <= NAV_ARRIVAL_HEIGHT
+                    {
+                        cursor += 1;
+                    } else {
+                        break;
+                    }
+                }
+                agent.path_cursor = cursor;
+                let node = graph.node_position(agent.path[cursor]);
+                agent.steer_target = Vec3::new(node[0], node[1] + y_offset, node[2]);
+                // Intermediate leg (plan 58, D2): the path ends at a leg node that
+                // is not the order's final goal node. Once the agent reaches it,
+                // continue towards the same original goal.
+                if cursor == last {
+                    let dx = node[0] - pos.x;
+                    let dz = node[2] - pos.z;
+                    let near = dx * dx + dz * dz <= radius_sq
+                        && (node[1] + y_offset - pos.y).abs() <= NAV_ARRIVAL_HEIGHT;
                     if near
                         && agent.order.active
                         && !agent.order.paused
-                        && agent.nav_pending == false
+                        && !agent.nav_pending
                         && agent.dest_node != agent.order.goal_node
+                        && agent.order.goal_node.is_some()
                     {
-                        agent.order.goal_node
-                    } else {
-                        None
+                        agent.dest_node = agent.order.goal_node;
+                        agent.path.clear();
+                        agent.path_cursor = 0;
+                        agent.nav_pending = true;
+                        agent.nav_retry_tick = 0;
+                        agent.stuck_ticks = 0;
+                        resume.push(i);
                     }
-                };
-                if let Some(goal) = leg_goal {
-                    let agent = &mut self.agents[i];
-                    agent.dest_node = Some(goal);
-                    agent.path.clear();
-                    agent.path_cursor = 0;
-                    agent.nav_pending = true;
-                    agent.nav_retry_tick = 0;
-                    agent.stuck_ticks = 0;
-                    let t = self.nav_ticket_next.max(1);
-                    self.nav_ticket_next = t.wrapping_add(1).max(1);
-                    agent.nav_ticket = t;
-                    self.nav_tickets.push((t, i));
                 }
             }
+            (pending, resume)
+        };
+        let (pending, mut resume) = if crowd_parallel(self.agents.len()) {
+            self.agents
+                .par_chunks_mut(CROWD_CHUNK)
+                .enumerate()
+                .map(|(chunk, agents)| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/nav/follow");
+                    follow(chunk * CROWD_CHUNK, agents)
+                })
+                .reduce(
+                    || (0, Vec::new()),
+                    |(na, mut a), (nb, b)| {
+                        a.extend(b);
+                        (na + nb, a)
+                    },
+                )
+        } else {
+            follow(0, &mut self.agents)
+        };
+        counters.nav_backlog = pending;
+        counters.nav_backlog_sum = pending;
+        // Only completed intermediate legs need a fresh ticket. Preserve
+        // slot order independently of how Rayon divided the chunks.
+        resume.sort_unstable();
+        for i in resume {
+            let t = self.nav_ticket_next.max(1);
+            self.nav_ticket_next = t.wrapping_add(1).max(1);
+            self.agents[i].nav_ticket = t;
+            self.nav_tickets.push((t, i));
         }
     }
 
@@ -6368,41 +6393,26 @@ impl WorldSim {
         let floor_tol = self.nav_floor_tolerance;
         let steep = self.nav_options.steep;
         let graph_rev = self.nav_graph_revision;
-        // Compact the persistent age-ordered ticket queue (lazy deletion).
-        {
-            let mut w = 0usize;
-            for k in 0..self.nav_tickets.len() {
-                let (t, i) = self.nav_tickets[k];
-                let live = match self.agents.get(i) {
-                    Some(a) => {
-                        a.nav_pending
-                            && a.nav_ticket == t
-                            && !a.removed
-                            && a.combat.alive
-                    }
-                    None => false,
-                };
-                if live {
-                    self.nav_tickets[w] = (t, i);
-                    w += 1;
-                }
-            }
-            self.nav_tickets.truncate(w);
-        }
-        self.nav_tickets_work.clear();
-        self.nav_tickets_work.extend_from_slice(&self.nav_tickets);
+        // Compact in issue order as we admit requests. No ticket is
+        // appended until the deferred fast failures below. Keep every live
+        // waiter, including retries, missing positions and over-quota rows.
         let prep_quota = if self.nav_budget > 0 {
             self.nav_budget
         } else {
             usize::MAX
         };
         let mut prepared = 0usize;
-        let work_len = self.nav_tickets_work.len();
-        for w in 0..work_len {
-            let (ticket, i) = self.nav_tickets_work[w];
-            if !self.agents[i].nav_pending || self.agents[i].nav_ticket != ticket {
+        let mut live = 0;
+        for read in 0..self.nav_tickets.len() {
+            let (ticket, i) = self.nav_tickets[read];
+            let Some(a) = self.agents.get(i) else { continue };
+            if !a.nav_pending || a.nav_ticket != ticket || a.removed || !a.combat.alive {
                 continue;
             }
+            if live != read {
+                self.nav_tickets[live] = (ticket, i);
+            }
+            live += 1;
             if tick < self.agents[i].nav_retry_tick {
                 counters.nav_retry_wait += 1;
                 continue;
@@ -6500,6 +6510,7 @@ impl WorldSim {
                 graph_revision: graph_rev,
             });
         }
+        self.nav_tickets.truncate(live);
         for k in 0..self.nav_fastfail.len() {
             let (agent, reason) = self.nav_fastfail[k];
             counters.nav_failed += 1;
@@ -6665,12 +6676,6 @@ impl WorldSim {
             }
         }
         counters.nav_queries_max = counters.nav_queries;
-        counters.nav_backlog = self
-            .agents
-            .iter()
-            .filter(|a| a.nav_pending && !a.removed)
-            .count() as u64;
-        counters.nav_backlog_sum = counters.nav_backlog;
     }
 
     /// Ensures agent `index` is queued in the age-ordered ticket queue. A fresh
@@ -11802,7 +11807,7 @@ return mod
         // Reaching the leg node continues to the same original goal node.
         sim.pos_buf[0] = CVec3::new(2.5, y_off, 0.0);
         sim.agents[0].path_cursor = sim.agents[0].path.len() - 1;
-        sim.nav_follow();
+        sim.nav_follow(&mut c1);
         assert_eq!(sim.agents[0].dest_node, Some(2), "continues to the final node");
         assert!(sim.agents[0].nav_pending);
         let mut c2 = TickCounters::default();
@@ -11854,6 +11859,40 @@ return mod
     /// Plan 58 D3: the path queue is age (ticket) ordered, both preparation and
     /// A* are bounded by the quota, the tail is served, cancelled requests are
     /// dropped and a graph revision invalidates the cached start.
+    #[test]
+    fn review58_d3_parallel_leg_tickets_keep_slot_order_and_pre_follow_backlog() {
+        if !level_available() {
+            return;
+        }
+        let mut cfg = small_config(CROWD_MIN + 1, 4);
+        cfg.allow_overlap_spawn = true;
+        let mut sim = WorldSim::new(&cfg).unwrap();
+        install_synthetic_nav(&mut sim, graph_line3(), [0.0, 0.0, 0.0]);
+        let slots = [0, CROWD_CHUNK - 1, CROWD_CHUNK, CROWD_MIN];
+        for i in slots {
+            sim.pos_valid[i] = 1;
+            sim.pos_buf[i] = CVec3::new(2.5, sim.nav_y_offset, 0.);
+            let a = &mut sim.agents[i];
+            a.moving = true;
+            a.path = vec![1];
+            a.dest_node = Some(1);
+            a.order.active = true;
+            a.order.goal_node = Some(2);
+        }
+        sim.agents[2].nav_pending = true;
+        sim.agents[3].nav_pending = true;
+        sim.agents[3].removed = true;
+        sim.nav_ticket_next = u64::MAX;
+        let mut c = TickCounters::default();
+        sim.nav_follow(&mut c);
+        assert_eq!((c.nav_backlog, c.nav_backlog_sum), (1, 1));
+        assert_eq!(sim.nav_tickets, vec![(u64::MAX, 0), (1, slots[1]), (2, slots[2]), (3, slots[3])]);
+        assert_eq!(sim.nav_ticket_next, 4);
+        sim.nav_follow(&mut c);
+        assert_eq!(c.nav_backlog, 5);
+        assert_eq!(sim.nav_tickets.len(), 4);
+    }
+
     #[test]
     fn review58_d3_ticket_queue_quota_and_cancel() {
         if !level_available() {
@@ -12016,12 +12055,12 @@ return mod
                 "tick {tick}: {} start bindings exceed the quota 32",
                 c.nav_binds
             );
+            sim.solve_nav_queries(tick, &mut c);
             assert!(
                 c.nav_queries <= 32,
                 "tick {tick}: {} A* queries exceed the quota 32",
                 c.nav_queries
             );
-            sim.solve_nav_queries(tick, &mut c);
             total_solved += c.nav_solved;
             total_binds += c.nav_binds;
             if tick == 0 {

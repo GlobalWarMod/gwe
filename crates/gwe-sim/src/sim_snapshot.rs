@@ -3999,7 +3999,6 @@ impl WorldSim {
         self.nav_graph_revision = d.nav.graph_revision;
         self.nav_tickets.clear();
         self.nav_tickets.extend_from_slice(&d.nav.tickets);
-        self.nav_tickets_work.clear();
         self.nav_batch.clear();
         self.nav_ring.clear();
 
@@ -4110,7 +4109,6 @@ impl WorldSim {
         self.nav_queries.clear();
         self.nav_node_queries.clear();
         self.nav_fastfail.clear();
-        self.nav_tickets_work.clear();
         self.nav_batch.clear();
         self.nav_ring.clear();
         self.goal_events.clear();
