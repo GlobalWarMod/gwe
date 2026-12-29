@@ -191,6 +191,8 @@ struct Config {
     load: Option<String>,
     /// `--net-demo-item`: add a synthetic `medkit` near the player spawn (`--dedicated`).
     net_demo_item: bool,
+    travel_route: Vec<String>,
+    travel_wait_peers: Option<usize>,
     /// `--headless`: accepted for CLI compatibility (the dedicated server never renders).
     headless: bool,
 }
@@ -247,6 +249,8 @@ impl Default for Config {
             save: None,
             load: None,
             net_demo_item: false,
+            travel_route: Vec::new(),
+            travel_wait_peers: None,
             headless: false,
         }
     }
@@ -560,6 +564,16 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
                 }
                 config.reconnect_grace_s = Some(value);
             }
+            "--travel-route" => {
+                let route = next_value(args, &mut index, "--travel-route")?;
+                config.travel_route = route.split(',').map(str::to_owned).collect();
+                if config.travel_route.iter().any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')) {
+                    return Err("invalid --travel-route".into());
+                }
+            }
+            "--travel-wait-peers" => {
+                config.travel_wait_peers = Some(next_value(args, &mut index, "--travel-wait-peers")?.parse::<usize>().ok().filter(|n| *n > 0).ok_or("invalid --travel-wait-peers")?);
+            }
             "--net-demo-item" => config.net_demo_item = true,
             "--frames" => {
                 config.frames = next_value(args, &mut index, "--frames")?
@@ -625,6 +639,12 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
     }
     if !config.lan_discover && config.lan_timeout_ms != DEFAULT_LAN_TIMEOUT_MS {
         return Err("--lan-timeout-ms requires --lan-discover".to_owned());
+    }
+    if !config.travel_route.is_empty() && !config.dedicated {
+        return Err("--travel-route requires --dedicated".into());
+    }
+    if config.travel_wait_peers.is_some() && config.travel_route.is_empty() {
+        return Err("--travel-wait-peers requires --travel-route".into());
     }
     if !config.dedicated {
         let dedicated_only = [
@@ -1904,6 +1924,8 @@ fn run_dedicated(config: &Config) -> ExitCode {
         save: config.save.clone(),
         load: config.load.clone(),
         demo_item: config.net_demo_item,
+        travel_route: config.travel_route.clone(),
+        travel_wait_peers: config.travel_wait_peers.unwrap_or(1),
     };
     match gwe_headless::dedicated::run_cli(&options) {
         Ok(_summary) => ExitCode::SUCCESS,
@@ -2165,6 +2187,8 @@ mod tests {
                 save: None,
                 load: None,
                 net_demo_item: false,
+            travel_route: Vec::new(),
+            travel_wait_peers: None,
                 headless: false,
             }
         );
@@ -2540,6 +2564,16 @@ mod tests {
         assert!(registry.is_cli_locked("r_exposure"));
         assert_eq!(registry.get_f32("r_exposure"), Some(1.25));
         log_cvars_line(&registry);
+    }
+
+    #[test]
+    fn dedicated_route_requires_valid_destinations_and_peers() {
+        for args0 in [vec!["--travel-route", "a"], vec!["--dedicated","--travel-route","a,../b"],vec!["--dedicated","--travel-route","a","--travel-wait-peers","0"]] {
+            assert!(parse_args(&args(&args0)).is_err());
+        }
+        let c = parse_args(&args(&["--dedicated","--travel-route","a,b","--travel-wait-peers","2"])).unwrap().unwrap();
+        assert_eq!(c.travel_route, ["a", "b"]);
+        assert_eq!(c.travel_wait_peers, Some(2));
     }
 
     #[test]

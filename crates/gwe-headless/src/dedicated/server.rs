@@ -53,6 +53,7 @@ struct DedicatedLan {
 
 /// The dedicated server: authoritative [`WorldSim`] + host [`NetSession`] stepped at 60 Hz.
 pub struct DedicatedServer {
+    rotation: Option<Rotation>,
     settings: ServerSettings,
     root: String,
     level: String,
@@ -407,7 +408,9 @@ impl DedicatedServer {
             // The checkpoint interval counts from server readiness, not from world loading.
             Instant::now(),
         );
+        let rotation = Rotation::new(options, sim_cfg, &settings)?;
         Ok(Self {
+            rotation,
             settings,
             root,
             level,
@@ -582,6 +585,16 @@ impl DedicatedServer {
             log::error!("dedicated: session fatal: {fatal}");
         }
         let poll_s = poll_started.elapsed().as_secs_f64() * 1e6;
+        if let Some(mut rotation) = self.rotation.take() {
+            match rotation.advance(self) {
+                Ok(true) => self.rotation = Some(rotation),
+                Ok(false) => emit("dedicated: route complete"),
+                Err(error) => {
+                    self.session.travel_abort();
+                    emit(&format!("dedicated: route aborted: {error}"));
+                }
+            }
+        }
         self.place_pending_demo_item();
         let _ = self.session.begin_world_tick(None, &mut self.sim);
         if let Some(shared) = self.lua_net.as_ref() {
@@ -949,3 +962,7 @@ impl DedicatedServer {
         }
     }
 }
+
+#[path = "rotation.rs"]
+mod rotation;
+use rotation::Rotation;
