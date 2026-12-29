@@ -67,7 +67,7 @@ impl WorldSim {
             return Err("travel reserve already assigned".into());
         }
         for i in start..self.agents.len() {
-            self.remove_agent(i);
+            self.remove_agent_inner(i, true);
         }
         Ok(())
     }
@@ -522,4 +522,32 @@ fn npc_travel_residents_are_atomic_and_generation_checked() {
     sim.advance_offline(600).unwrap();
     let warm = WorldSim::from_snapshot(&cfg, &sim.save_snapshot().unwrap()).unwrap();
     assert!(warm.agent_removed(0) && warm.agent_removed(4));
+}
+
+#[test]
+#[ignore = "large travel regression with GWE_TEST_ROOT"]
+fn npc_travel_spawn_reserve_matches_full_physics_step() {
+    let cfg = SimConfig {
+        root: std::env::var("GWE_TEST_ROOT").unwrap(),
+        level: "l02_garbage".into(),
+        agents: 10_032,
+        ..SimConfig::default()
+    };
+    let mut reference = WorldSim::new(&cfg).unwrap();
+    let mut staged = WorldSim::new(&cfg).unwrap();
+    for index in 10_000..10_032 {
+        assert!(reference.remove_agent(index));
+    }
+    staged.reserve_travel_slots(32).unwrap();
+    for step in 1..=3 {
+        let start = std::time::Instant::now();
+        reference.tick();
+        let full = start.elapsed();
+        let start = std::time::Instant::now();
+        staged.tick();
+        eprintln!("travel reserve step={step} reference={full:?} staged={:?}", start.elapsed());
+        let a = reference.save_snapshot().unwrap();
+        let b = staged.save_snapshot().unwrap();
+        assert!(a == b, "different snapshot on step {step}");
+    }
 }

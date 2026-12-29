@@ -1,15 +1,17 @@
-//! Dedicated diagnostic map rotation. Each hop starts a fresh match.
+//! Collective campaign travel. Inactive levels remain frozen in optional save sections.
 use super::*;
 use gwe_alife::{GameGraph, SpawnFile};
 use net_app::players::ServerPlayers;
 use std::thread::JoinHandle;
 
 struct Prepared {
+    source_check: Option<gwe_sim::sim::RouteFileCheck>,
     sim: WorldSim,
     players: ServerPlayers,
     items: DedicatedItems,
     map: net_app::SessionMap,
     gate: u32,
+    frozen: Option<Vec<u8>>,
 }
 
 pub(super) struct Rotation {
@@ -19,10 +21,16 @@ pub(super) struct Rotation {
     job: Option<JoinHandle<Result<Prepared, String>>>,
     ready: Option<Prepared>,
     started: Instant,
+    campaign: bool,
     next_tick: u64,
 }
 
-fn prepare(cfg: SimConfig, source: String) -> Result<Prepared, String> {
+fn prepare(
+    cfg: SimConfig,
+    source: String,
+    frozen: Option<Section>,
+    target: Option<gwe_sim::campaign_clock::CampaignTime>,
+) -> Result<Prepared, String> {
     let path = Path::new(&cfg.root).join("gamedata/spawns/all.spawn");
     let (graph, _) = GameGraph::load_from_spawn_file(&path).map_err(|e| e.to_string())?;
     let spawn = SpawnFile::load_all_spawn_file(&path).map_err(|e| e.to_string())?;
@@ -47,7 +55,27 @@ fn prepare(cfg: SimConfig, source: String) -> Result<Prepared, String> {
     let r = &cfg.root;
     let l = &cfg.level;
     let map = net_app::session_map(r, &net_app::WorldMap::ready(l)).map_err(|e| e.to_string())?;
-    let sim = WorldSim::new(&cfg).map_err(|e| e.to_string())?;
+    let mut sim = WorldSim::new(&cfg).map_err(|e| e.to_string())?;
+    let frozen = if let Some(section) = frozen {
+        let (snapshot, loot) = unpack(&section, save::save_fingerprint(map.identity()))?;
+        sim.load_snapshot(snapshot)?;
+        // Catch up the private copy only. A cancelled transfer must leave the
+        // archived world intact. The residual streaming time is aligned at commit.
+        let debt = sim.offline_ticks_until(target.ok_or("invalid campaign clock")?)?;
+        sim.advance_offline(debt)?;
+        emit(&format!(
+            "dedicated: offline {} elapsed_ticks={debt}",
+            cfg.level
+        ));
+        net_app::server_save::decode_items_section(loot)?;
+        emit(&format!(
+            "dedicated: restored frozen {} tick={}",
+            cfg.level, sim.tick
+        ));
+        Some(loot.to_vec())
+    } else {
+        None
+    };
     let mut players = ServerPlayers::load(
         r,
         l,
@@ -61,12 +89,15 @@ fn prepare(cfg: SimConfig, source: String) -> Result<Prepared, String> {
     if let Some(w) = warning {
         return Err(w.to_string());
     }
+    sim.warm_travel_graph();
     Ok(Prepared {
+        source_check: gwe_sim::sim::RouteFileCheck::read(r, &source, || false).ok(),
         sim,
         players,
         items: DedicatedItems { world },
         map,
         gate,
+        frozen,
     })
 }
 
@@ -79,8 +110,8 @@ impl Rotation {
         if o.travel_route.is_empty() {
             return Ok(None);
         }
-        if o.save.is_some() || o.load.is_some() || cfg.lua_module.is_some() || o.demo_item {
-            return Err("diagnostic rotation requires a fresh match without saves, Lua modules or demo items".into());
+        if cfg.lua_module.is_some() || o.demo_item {
+            return Err("campaign travel excludes Lua modules and demo items".into());
         }
         if Path::new(&cfg.root)
             .join("gamedata/scripts/gwe_travel.lua")
@@ -99,6 +130,7 @@ impl Rotation {
             job: None,
             ready: None,
             started: Instant::now(),
+            campaign: o.save.is_some() || o.load.is_some(),
             next_tick: 0,
         }))
     }
@@ -113,10 +145,17 @@ impl Rotation {
                 self.started = Instant::now();
                 let cfg = self.cfg.clone();
                 let source = host.level.clone();
+                let key = format!("Campaign/{}", cfg.level);
+                let frozen = host
+                    .unknown_sections
+                    .iter()
+                    .find(|s| self.campaign && s.name == key)
+                    .cloned();
+                let target = host.sim.campaign_time();
                 self.job = Some(
                     std::thread::Builder::new()
                         .name("dedicated-prepare".into())
-                        .spawn(move || prepare(cfg, source))
+                        .spawn(move || prepare(cfg, source, frozen, target))
                         .map_err(|e| e.to_string())?,
                 );
                 return Ok(true);
@@ -144,7 +183,32 @@ impl Rotation {
             return Ok(true);
         }
         let now = Instant::now();
-        let p = self.ready.take().unwrap();
+        let mut p = self.ready.take().unwrap();
+        let campaign = if self.campaign {
+            p.sim.align_travel_clock(&host.sim)?;
+            let target = format!("Campaign/{}", self.cfg.level);
+            let section = pack(
+                &host.level,
+                save::save_fingerprint(&host.identity),
+                host.sim
+                    .append_travel_snapshot(p.source_check.take(), Vec::new(), 0)?,
+                session.freeze_travel_items()?,
+            )?;
+            let items = session.stage_travel_items(p.frozen.as_deref())?;
+            if host
+                .unknown_sections
+                .iter()
+                .filter(|s| s.name != target)
+                .count()
+                + 6
+                > gwe_save::MAX_SECTIONS
+            {
+                return Err("campaign section limit exceeded".into());
+            }
+            Some((target, section, items))
+        } else {
+            None
+        };
         session.travel_finish(Some(p.players))?;
         host.identity = p.map.identity().clone();
         host.level = self.cfg.level.clone();
@@ -156,6 +220,12 @@ impl Rotation {
         let old = std::mem::replace(&mut host.sim, p.sim);
         session.sync_world_clock(host.sim.tick, host.sim.hz);
         session.configure_items(&p.items);
+        if let Some((target, section, items)) = campaign {
+            session.install_travel_items(items, p.frozen.is_some());
+            host.unknown_sections
+                .retain(|s| s.name != target && s.name != section.name);
+            host.unknown_sections.push(section);
+        }
         let _ = std::thread::Builder::new()
             .name("dedicated-retire".into())
             .spawn(move || drop(old));
@@ -168,4 +238,42 @@ impl Rotation {
         self.next_tick = host.ticks + u64::from(host.settings.tick_rate) * 2;
         Ok(self.route.len() > 0)
     }
+}
+
+fn pack(level: &str, hash: [u8; 16], mut sim: Vec<u8>, loot: Vec<u8>) -> Result<Section, String> {
+    let name = format!("Campaign/{level}");
+    if name.len() > gwe_save::MAX_SECTION_NAME_BYTES
+        || sim.len() + loot.len() + 20 > gwe_save::MAX_SECTION_BYTES
+    {
+        return Err("campaign level too large".into());
+    }
+    let n = sim.len() as u32;
+    sim.extend(loot);
+    sim.extend(n.to_le_bytes());
+    sim.extend(hash);
+    Ok(Section::new(name, 1, sim))
+}
+
+fn unpack(s: &Section, hash: [u8; 16]) -> Result<(&[u8], &[u8]), String> {
+    let n = s.bytes.len();
+    if s.version != 1 || n < 20 || s.bytes[n - 16..] != hash {
+        return Err("invalid frozen world identity".into());
+    }
+    let split = u32::from_le_bytes(s.bytes[n - 20..n - 16].try_into().unwrap()) as usize;
+    s.bytes[..n - 20]
+        .split_at_checked(split)
+        .ok_or("truncated frozen world".into())
+}
+#[test]
+fn dedicated_route_campaign_sections() {
+    let mut section = pack("factory", [3; 16], vec![1, 2], vec![3, 4]).unwrap();
+    assert_eq!(
+        unpack(&section, [3; 16]).unwrap(),
+        (&[1, 2][..], &[3, 4][..])
+    );
+    assert!(unpack(&section, [4; 16]).is_err());
+    section.bytes[4] = 255;
+    assert!(unpack(&section, [3; 16]).is_err());
+    section.bytes.clear();
+    assert!(unpack(&section, [3; 16]).is_err());
 }

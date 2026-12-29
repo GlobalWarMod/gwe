@@ -3103,3 +3103,46 @@ mod tests {
         store.replace_item(8, "bread", 1, [0.0; 3], None).unwrap();
         assert!(store.item(ITEM_KEY_BASE + 8).is_some());
     }
+
+
+/// Inventory follows the current session, not a frozen level.
+pub struct TravelItems(super::server_save::SavedItems);
+
+impl super::NetSession {
+    /// Capture only world loot, without retaining reusable peer ids.
+    pub fn freeze_travel_items(&self) -> Result<Vec<u8>, String> {
+        let mut items = self.wave22c.authority.items().items.clone();
+        for item in &mut items {
+            item.taken |= item.taken_by.take().is_some();
+        }
+        super::server_save::encode_items_section(&super::server_save::SavedItems {
+            items,
+            inventories: Vec::new(),
+        })
+    }
+
+    /// Validate the destination before beginning the reliable transfer.
+    pub fn stage_travel_items(&self, frozen: Option<&[u8]>) -> Result<TravelItems, String> {
+        let mut saved = match frozen {
+            Some(data) => super::server_save::decode_items_section(data)?,
+            None => super::server_save::SavedItems { items: Vec::new(), inventories: Vec::new() },
+        };
+        if !saved.inventories.is_empty() || saved.items.iter().any(|i| i.taken_by.is_some()) {
+            return Err("frozen loot contains stale peer bindings".into());
+        }
+        saved.inventories = self.wave22c.authority.items().inventories.iter().map(|(p, v)| (*p, v.clone())).collect();
+        super::server_save::validate_items(&saved)?;
+        Ok(TravelItems(saved))
+    }
+
+    /// Call immediately after travel_finish and configuring the map defaults.
+    pub fn install_travel_items(&mut self, staged: TravelItems, restored: bool) {
+        let dest = self.wave22c.authority.items_mut();
+        if restored {
+            dest.items = staged.0.items;
+            dest.generations.clear();
+            dest.next_generation = 0;
+        }
+        dest.inventories = staged.0.inventories.into_iter().collect();
+    }
+}
