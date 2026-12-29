@@ -311,7 +311,10 @@ impl DedicatedServer {
                     replication::KIND_ITEM
                 ));
                 // ---- wave 44E: apply the decoded server sections to the session ----
-                if let Some(decoded) = pending_sections {
+                if let Some(mut decoded) = pending_sections {
+                    let cursor = unknown_sections.iter().find(|s| s.name=="TravelInventory");
+                    if cursor.is_some_and(|s|s.version!=1){return Err("unsupported inventory cursor".into());}
+                    session.restore_inventory_cursor(cursor.map(|s|s.bytes.as_slice()), &mut decoded)?;
                     let apply_started = Instant::now();
                     let applied = session.apply_server_sections(decoded).map_err(|e| {
                         format!(
