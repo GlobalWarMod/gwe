@@ -2122,8 +2122,6 @@ impl Renderer {
         }
     }
 
-    /// Apply live visual cvars. Bits 0..8 select PCSS, soft RT, SSGI, RT GI,
-    /// reflections, extra lamps, NPC proxies, temporal filtering and terrain.
     pub fn set_indirect_options(&mut self, quality: [u32; 2], weight: f32) {
         let quality = quality.map(|x| x.min(2));
         let weight = weight.clamp(0.0, 0.9);
@@ -2136,6 +2134,8 @@ impl Renderer {
         }
     }
 
+    /// Apply live visual cvars. Bits 0..8 select PCSS, soft RT, SSGI, RT GI,
+    /// reflections, extra lamps, NPC proxies, temporal filtering and terrain.
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
         self.ray_controller.set_target(target_fps);
         let changed = self.visual_flags ^ flags;
@@ -5493,7 +5493,7 @@ impl Renderer {
                         &indices[first..], &mut energy);
                 }
             }
-            log::info!("RT static energy {} bytes, indices and lighting {:?}", energy.len() * 4, start_energy.elapsed());
+            log::info!(target: "gwe_render::renderer::floor_probes", "RT static energy {} bytes, indices and lighting {:?}", energy.len() * 4, start_energy.elapsed());
             self.device.ray_scene(bytemuck::cast_slice(&positions), bytemuck::cast_slice(&indices), bytemuck::cast_slice(&energy))
                 .unwrap_or_else(|e| { eprintln!("RT scene disabled: {e}"); None })
         } else { None };

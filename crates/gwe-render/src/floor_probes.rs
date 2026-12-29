@@ -112,7 +112,6 @@ fn reserve<T>(
     Ok(())
 }
 
-// Sample RGB only, without expanding an entire BC atlas in CPU memory.
 // Primitive IDs follow the filtered opaque index stream, including unlit faces.
 pub(super) fn append_energy(mesh: &WorldMesh, textures: &[WorldTexture], b: &MaterialBatch,
     indices: &[u32], out: &mut Vec<u32>) {
@@ -137,6 +136,7 @@ pub(super) fn append_energy(mesh: &WorldMesh, textures: &[WorldTexture], b: &Mat
     }
 }
 
+// Sample RGB only, without expanding an entire BC atlas in CPU memory.
 fn rgb(t: &WorldTexture, uv: Vec2) -> Vec3 {
     use WorldTextureFormat::*;
     let x = (uv.x * t.width as f32) as i64;
@@ -669,6 +669,10 @@ mod tests {
             },
         ];
         let mut bytes = 0;
+        let mut energy = Vec::new();
+        append_energy(&mesh, &textures, &batches[1], &mesh.indices[3..], &mut energy);
+        append_energy(&mesh, &textures, &batches[0], &mesh.indices[..3], &mut energy);
+        assert_eq!(energy, [0, 255]);
         let complete =
             FloorProbes::try_build(&mesh, &textures, &batches, BUDGET, &mut bytes).unwrap();
         assert_eq!(complete.faces.len(), 2);
