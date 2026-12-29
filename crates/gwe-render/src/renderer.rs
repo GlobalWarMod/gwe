@@ -7731,6 +7731,7 @@ impl Renderer {
         self.indoor_lamps.clear();
         let count = lamps.len().min(crate::weather_visual::MAX_INDOOR_LAMPS);
         self.indoor_lamps.extend_from_slice(&lamps[..count]);
+        self.env_visual_dirty = true;
     }
 
     /// Writes weather and local lighting together so per-view updates preserve both.
@@ -12486,6 +12487,18 @@ pub(crate) mod tests {
         let reflected = render_bytes(&mut r, &device, 2);
         assert!(direct.chunks_exact(4).zip(reflected.chunks_exact(4))
             .enumerate().any(|(i, (a, b))| i % 128 < 64 && b[0] > a[0]));
+        // A lamp behind the right panel must cast onto the skinned panel.
+        r.set_local_bounce(false);
+        r.set_indoor_lamps(&[[1.5, 1.0, 0.65, 5.0, 1.0, 1.0, 1.0, 0.0]]);
+        r.set_contact_shadows(false);
+        let exposed = render_bytes(&mut r, &device, 2);
+        r.set_contact_shadows(true);
+        let shaded = render_bytes(&mut r, &device, 2);
+        assert!(exposed.chunks_exact(4).zip(shaded.chunks_exact(4))
+            .enumerate().any(|(i, (a, b))| i % 128 < 64 && b[0] < a[0]));
+        r.set_contact_shadows(false);
+        assert!(render_bytes(&mut r, &device, 2) == exposed);
+        r.set_local_bounce(true);
         r.set_underground(false);
         batches[0].lightmap = 3;
         r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();

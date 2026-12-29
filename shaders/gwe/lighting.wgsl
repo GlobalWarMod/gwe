@@ -263,13 +263,19 @@ fn local_bounce(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>,
 #endif
 // Six 5 cm steps toward the sun. For the perspective game camera the
 // inverse VP basis lengths give the horizontal and vertical FOV tangents.
-fn sun_contact(pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, depth: f32, size: vec2<f32>) -> f32 {
+fn sun_contact(pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, depth: f32, size: vec2<f32>, lamp: bool) -> f32 {
     let tangent = vec2<f32>(length(light.inv_view_proj[0].xyz), length(light.inv_view_proj[1].xyz));
     let pixel = 2.0 * depth * tangent.x / size.x;
     let thickness = clamp(0.035 + pixel, 0.035, 0.09);
     let origin = (light.view * vec4<f32>(pos + n * 0.012, 1.0)).xyz;
-    let step = (light.view * vec4<f32>(l * 0.05, 0.0)).xyz;
-    for (var i = 1; i <= 6; i++) {
+    // Keep the sun kernel unchanged. For the strongest local lamp trace
+    // a finite segment, excluding the light itself and geometry behind it.
+    let span = select(0.30, min(length(l), 2.4), lamp);
+    let count = select(6, clamp(i32(ceil(span / 0.12)), 6, 20), lamp);
+    let stride = select(0.05, span / f32(count + 1), lamp);
+    let direction = select(l, safe_normalize(l), lamp);
+    let step = (light.view * vec4<f32>(direction * stride, 0.0)).xyz;
+    for (var i = 1; i <= count; i++) {
         let p = origin + step * f32(i);
         if (p.z >= -0.01) {
             break;
@@ -289,7 +295,11 @@ fn sun_contact(pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, depth: f32, size: vec
             continue;
         }
         let gap = -p.z - 1.0 / wp.w;
-        if (gap > 0.002 && gap < thickness && dot(wp.xyz / wp.w - pos, n) > 0.014 && opaque_contact(q)) {
+        if (gap > 0.002 && gap < max(thickness, select(0.0, stride, lamp)) && dot(wp.xyz / wp.w - pos, n) > 0.014 && opaque_contact(q)) {
+            if (lamp) {
+                return 0.85 * (1.0 - smoothstep(1.8, 2.4, stride * f32(i)))
+                    * (1.0 - smoothstep(6.0, 12.0, depth));
+            }
             return 0.40 * (1.0 - smoothstep(0.16, 0.35, 0.05 * f32(i)))
                 * (1.0 - smoothstep(6.0, 12.0, depth));
         }
@@ -349,7 +359,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     // A missing normal contributes neither AO nor a direct contact shadow.
     if (contact && dot(geometric, l) > 0.05) {
-        color -= (color - g0.rgb * g2.rgb) * sun_contact(world_pos, geometric, l, depth, size);
+        color -= (color - g0.rgb * g2.rgb) * sun_contact(world_pos, geometric, l, depth, size, false);
     }
     // Cloud shadow scales only the dynamic sun contribution.
     let cloud_vis = cloud_shadow_factor(world_pos, l);
@@ -381,7 +391,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let face = contact_normal(coord, size, d, world_pos, n);
             let dir = lamps.delta / max(length(lamps.delta), 0.32);
             if (dot(face, dir) > 0.05) {
-                color -= g0.rgb * lamps.direct * sun_contact(world_pos, face, dir, depth, size);
+                color -= g0.rgb * lamps.direct * sun_contact(world_pos, face, lamps.delta, depth, size, true);
             }
         }
     }
