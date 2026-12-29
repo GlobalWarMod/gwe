@@ -118,7 +118,7 @@ pub use load::load_slot_source;
 pub(crate) use load::{load_startup, QuickRead};
 #[allow(unused_imports)]
 pub use meta::{
-    console_saves, format_save_list, list_save_views, list_saves, preview_summary,
+    console_saves, format_saved_at, format_save_list, list_save_views, list_saves, preview_summary,
     slot_detail_text, slot_row_label, SlotView, SaveIdentity, SaveStore,
 };
 #[allow(unused_imports)]
