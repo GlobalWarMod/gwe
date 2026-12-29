@@ -11781,7 +11781,7 @@ impl Renderer {
                                     pe.draw_indexed(d.indices.clone(), 0, index..index+count);
                                     pe.set_bind_group(1, compact, &[]);
                                 }
-                                offset += 40 * u64::from(count);
+                                offset += 44 * u64::from(count);
                             }
                         } else {
                             pe.draw_indexed(d.indices.clone(), 0, d.instances.clone());

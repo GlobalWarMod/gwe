@@ -22,6 +22,36 @@ fn reduce(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+// Four independent 8x8 tiles per workgroup. Each lane consumes four
+// adjacent pixels, so intermediate maxima never leave workgroup memory.
+const TILE_MAX: &str = r#"
+@group(0) @binding(0) var src: texture_depth_2d;
+@group(0) @binding(1) var dst: texture_storage_2d<r32float, write>;
+var<workgroup> partial: array<f32,64>;
+@compute @workgroup_size(64)
+fn reduce(@builtin(workgroup_id) g:vec3<u32>, @builtin(local_invocation_index) lane:u32) {
+    let tile = g.xy * 2u + vec2<u32>((lane >> 4u) & 1u, lane >> 5u);
+    let base = tile * 8u + 2u * vec2<u32>(lane & 3u, (lane >> 2u) & 3u);
+    let size = textureDimensions(src);
+    var far = 0.0;
+    for (var y=0u; y<2u; y++) {
+        for (var x=0u; x<2u; x++) {
+            let p = base + vec2<u32>(x,y);
+            if all(p < size) {
+                let d = textureLoad(src, vec2<i32>(p), 0);
+                far = max(far, select(1.0, d, d>=0.0 && d<=1.0));
+            }
+        }
+    }
+    partial[lane]=far;
+    workgroupBarrier();
+    if (lane & 15u)==0u && all(tile < textureDimensions(dst)) {
+        for(var j=1u; j<16u; j++) { far=max(far,partial[lane+j]); }
+        textureStore(dst,vec2<i32>(tile),vec4<f32>(far));
+    }
+}
+"#;
+
 /// Per-view resources tied to one immutable input texture. Rebuild whenever
 /// the depth attachment is replaced, even if its dimensions are unchanged.
 /// Recording never submits, waits for completion, or reads back on the CPU.
@@ -41,14 +71,23 @@ impl DepthPyramid {
         input: &TextureResource,
         extra: TextureUsage,
     ) -> Result<Self, RhiError> {
-        Self::limited(device, input, extra, usize::MAX)
+        Self::build_impl(device, input, extra, false)
     }
 
-    pub(crate) fn limited(
+    /// Compute only mip 3 for crowd draws, without two intermediate textures.
+    pub(crate) fn tiles(
         device: &dyn Device,
         input: &TextureResource,
         extra: TextureUsage,
-        levels: usize,
+    ) -> Result<Self, RhiError> {
+        Self::build_impl(device, input, extra, true)
+    }
+
+    fn build_impl(
+        device: &dyn Device,
+        input: &TextureResource,
+        extra: TextureUsage,
+        tiles: bool,
     ) -> Result<Self, RhiError> {
         if !device.capabilities().supports_depth_cull()
             || !matches!(input.format(), Format::Depth32Float | Format::R32Float)
@@ -63,8 +102,9 @@ impl DepthPyramid {
         loop {
             let src = chain.last().unwrap_or(input);
             let depth = src.format() == Format::Depth32Float;
-            let w = src.width().div_ceil(2);
-            let h = src.height().div_ceil(2);
+            let stride = if tiles { 8 } else { 2 };
+            let w = src.width().div_ceil(stride);
+            let h = src.height().div_ceil(stride);
             let dst = device.create_texture(&TextureDesc::new(
                 "H3 max",
                 w,
@@ -74,10 +114,11 @@ impl DepthPyramid {
             ))?;
             let slot = &mut kernels[depth as usize];
             if slot.is_none() {
+                let kernel = if tiles { TILE_MAX } else { REDUCE };
                 let source = if depth {
-                    REDUCE.to_owned()
+                    kernel.to_owned()
                 } else {
-                    REDUCE
+                    kernel
                         .replace("texture_depth_2d", "texture_2d<f32>")
                         .replace("p), 0);", "p), 0).x;")
                 };
@@ -126,9 +167,14 @@ impl DepthPyramid {
                     },
                 ],
             })?;
-            steps.push((pipeline.clone(), group, [w.div_ceil(8), h.div_ceil(8), 1]));
+            let span = if tiles { 2 } else { 8 };
+            steps.push((
+                pipeline.clone(),
+                group,
+                [w.div_ceil(span), h.div_ceil(span), 1],
+            ));
             chain.push(dst);
-            if (w == 1 && h == 1) || chain.len() >= levels {
+            if (w == 1 && h == 1) || tiles {
                 break;
             }
         }
