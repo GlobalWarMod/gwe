@@ -1331,6 +1331,7 @@ struct WaterGeneration {
     deferred: bool,
     /// Optional primary-view HDR snapshot and SSR pipeline pair.
     ssr: bool,
+    water_rt: bool,
     /// Shared binding counter (sky, water normal and G-buffer depth).
     bindings: u64,
 }
@@ -1342,7 +1343,13 @@ struct WaterPipelines {
     depth_copy_layout: BindGroupLayout,
 }
 
+struct WaterRayGpu {
+    pipeline: Pipeline,
+    group: BindGroup,
+}
+
 struct WaterSsrGpu {
+    ray: Option<WaterRayGpu>,
     clouds: BindGroup,
     opaque: TextureResource,
     pipelines: WaterPipelines,
@@ -5605,6 +5612,10 @@ impl Renderer {
             self.device.ray_scene(bytemuck::cast_slice(&positions), bytemuck::cast_slice(&indices), bytemuck::cast_slice(&energy))
                 .unwrap_or_else(|e| { eprintln!("RT scene disabled: {e}"); None })
         } else { None };
+        // The new ray scene can have a different group 2 layout.
+        if self.water_high.as_ref().is_some_and(|set| set.generation.water_rt) {
+            self.water_bindings_gen = self.water_bindings_gen.wrapping_add(1);
+        }
         self.water_contacts.fill([0., 0., 0., -10.]);
         self.world = Some(WorldGpu {
             blockers: lamp_blockers::Blockers::build(mesh, batches, &self.indoor_lamps, &dynamic),
@@ -7495,6 +7506,14 @@ impl Renderer {
             && self.world.as_ref().is_some_and(|world| world.has_water)
     }
 
+    fn water_rt_requested(&self) -> bool {
+        self.water_ssr
+            && self.sky_clock.controls.water_rt > 0.
+            && self.water_ssr_requested()
+            && self.ray_lighting.is_some()
+            && self.world.as_ref().is_some_and(|world| world.rays.is_some())
+    }
+
     fn water_ssr_for_view(&self, vi: usize) -> Option<&WaterSsrGpu> {
         if vi != PRIMARY_VIEW_INDEX {
             return None;
@@ -7605,6 +7624,7 @@ impl Renderer {
                 .collect(),
             deferred: self.deferred,
             ssr: self.water_ssr_requested(),
+            water_rt: self.water_rt_requested(),
             bindings: self.water_bindings_gen,
         }
     }
@@ -7614,6 +7634,7 @@ impl Renderer {
     fn water_generation_matches(&self, generation: &WaterGeneration) -> bool {
         generation.deferred == self.deferred
             && generation.ssr == self.water_ssr_requested()
+            && generation.water_rt == self.water_rt_requested()
             && generation.bindings == self.water_bindings_gen
             && generation.sizes.len() == self.view_targets.len()
             && generation
@@ -7701,6 +7722,9 @@ impl Renderer {
     fn install_water_high(&mut self, set: WaterHighGpu) {
         let bytes = set.bytes();
         let views = set.generation.sizes.len();
+        if set.ssr.as_ref().is_some_and(|ssr| ssr.ray.is_some()) {
+            log::info!("renderer: water RT fallback ready (shared lighting TLAS)");
+        }
         if let Some(old) = self.water_high.replace(set) {
             self.retire_water_high(old);
         }
@@ -7738,8 +7762,12 @@ impl Renderer {
         self.water_high_retired.retain(|(marker, _)| !marker.ready(now));
     }
 
-    fn build_water_pipelines(&self, cloud_layout: Option<&BindGroupLayout>) -> Result<WaterPipelines, RhiError> {
-        let ssr = cloud_layout.is_some();
+    fn build_water_pipelines(
+        &self,
+        group_two: Option<&BindGroupLayout>,
+        ray: bool,
+    ) -> Result<WaterPipelines, RhiError> {
+        let ssr = group_two.is_some();
         let device = self.device.clone();
         let vars = if ssr { crate::water::VARS_WATER_SSR } else { VARS_NONE };
         let scene_color_format = if self.hdr {
@@ -7750,7 +7778,15 @@ impl Renderer {
         // --- shaders -------------------------------------------------------
         let water_shader = device.create_shader(&ShaderDesc {
             label: "water_high.wgsl".to_string(),
-            source: shader_source(device.as_ref(), "water_high.wgsl", self.hdr, vars)?,
+            // As in lighting_variant, use native WGSL for ray queries.
+            source: if ray {
+                let src = crate::shader_files::active_resolver()
+                    .load("water_high.wgsl", self.hdr, crate::water::VARS_WATER_RT)
+                    .map_err(RhiError::Backend)?;
+                rhi::ShaderSource::Wgsl(src)
+            } else {
+                shader_source(device.as_ref(), "water_high.wgsl", self.hdr, vars)?
+            },
         })?;
         let depth_shader = device.create_shader(&ShaderDesc {
             label: "water_depth_copy.wgsl".to_string(),
@@ -7824,6 +7860,16 @@ impl Renderer {
                 ty: BindingType::Texture2D,
             };
             surface.entries.extend([texture(6), texture(7)]);
+            if ray {
+                // Leave group 2 intact for the lighting TLAS and energy buffer.
+                for (binding, ty) in [(9, BindingType::UniformBuffer),
+                    (10, BindingType::Texture2D), (11, BindingType::SamplerFiltering)]
+                {
+                    surface.entries.push(BindGroupLayoutEntry {
+                        binding, ty, visibility: ShaderStages::FRAGMENT,
+                    });
+                }
+            }
             copy.entries.push(texture(2));
             targets.push(ColorTargetState {
                 format: Format::Rgba16Float,
@@ -7838,7 +7884,7 @@ impl Renderer {
             layout: vec![
                 self.world_layout.clone(),
                 self.world_texture_layout.clone(),
-                cloud_layout.unwrap_or(&self.shadow_sample_layout).clone(),
+                group_two.unwrap_or(&self.shadow_sample_layout).clone(),
                 layout.clone(),
             ],
             vertex: VertexState {
@@ -7943,8 +7989,8 @@ impl Renderer {
                 entry(7, BindingType::SamplerFiltering),
             ],
         })?;
-        let pipelines = self.build_water_pipelines(Some(&layout))?;
-        let clouds = self.device.create_bind_group(&BindGroupDesc {
+        let pipelines = self.build_water_pipelines(Some(&layout), false)?;
+        let cloud_desc = BindGroupDesc {
             label: "water-ssr-clouds".into(),
             layout,
             entries: vec![
@@ -7965,7 +8011,8 @@ impl Renderer {
                     resource: BindingResource::Sampler(self.world_sampler.clone()),
                 },
             ],
-        })?;
+        };
+        let clouds = self.device.create_bind_group(&cloud_desc)?;
         let opaque = self.device.create_texture(&TextureDesc::new(
             "water-ssr-opaque",
             target.width,
@@ -7988,7 +8035,27 @@ impl Renderer {
             texture(6, &opaque),
             texture(7, &self.gbuffer[PRIMARY_VIEW_INDEX].g1),
         ]);
+        let build_ray = |layout: &BindGroupLayout| -> Result<WaterRayGpu, RhiError> {
+            let rt = self.build_water_pipelines(Some(layout), true)?;
+            let mut desc = water.clone();
+            desc.label = "water-rt-surface".into();
+            desc.layout = rt.layout;
+            desc.entries.extend(cloud_desc.entries.into_iter().map(|mut entry| {
+                entry.binding += 4;
+                entry
+            }));
+            Ok(WaterRayGpu {
+                pipeline: rt.pipeline,
+                group: self.device.create_bind_group(&desc)?,
+            })
+        };
+        let ray = if self.water_rt_requested() {
+            self.world.as_ref().and_then(|w| w.rays.as_ref()).and_then(|(layout, _, _)| {
+                build_ray(layout).map_err(|e| log::warn!("water RT unavailable, keeping SSR: {e}")).ok()
+            })
+        } else { None };
         Ok(WaterSsrGpu {
+            ray,
             clouds,
             opaque,
             pipelines,
@@ -8001,7 +8068,7 @@ impl Renderer {
     fn build_water_high(&self, generation: &WaterGeneration) -> Result<WaterHighGpu, RhiError> {
         let device = self.device.clone();
         let WaterPipelines { pipeline, depth_copy_pipeline, layout, depth_copy_layout } =
-            self.build_water_pipelines(None)?;
+            self.build_water_pipelines(None, false)?;
         let mut ssr_inputs = None;
         let views = generation.sizes.len();
         let mut depth_copies = Vec::with_capacity(views);
@@ -8779,6 +8846,12 @@ impl Renderer {
         out[43] = controls.water_reflection_fade.clamp(0., 1.);
         out[44] = controls.water_swell.clamp(0., 1.);
         out[45] = controls.water_impacts.clamp(0., 1.);
+        if self.water_rt_requested() {
+            if let Some((_, _, range)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) {
+                out[46] = controls.water_rt.clamp(0., 1.);
+                out[47] = (*range as f32).min(16.) * self.ray_budget.clamp(0., 1.);
+            }
+        }
         for (dst, src) in out[48..].chunks_exact_mut(4).zip(self.water_contacts) {
             dst.copy_from_slice(&src);
         }
@@ -12301,14 +12374,22 @@ impl Renderer {
             WorldBlendMode::Additive => 2,
         };
         if code != *bound_pipeline {
+            // Use the live lighting group. Budget changes select an existing
+            // pipeline without reallocating either the snapshot or the TLAS.
+            let ray = if code == 4 && self.ray_budget > 0. && self.water_rt_requested() {
+                self.water_ssr_for_view(view_index).and_then(|ssr| ssr.ray.as_ref())
+                    .zip(world.rays.as_ref())
+            } else { None };
             let pipeline = match code {
                 0 => &self.world_pipeline,
                 1 => &self.world_blend_pipeline,
                 3 => &self.water_pipeline,
                 4 => match self.water_high.as_ref() {
-                    Some(wh) => self
-                        .water_ssr_for_view(view_index)
-                        .map_or(&wh.pipeline, |ssr| &ssr.pipelines.pipeline),
+                    Some(wh) => match ray {
+                        Some((rt, _)) => &rt.pipeline,
+                        None => self.water_ssr_for_view(view_index)
+                            .map_or(&wh.pipeline, |ssr| &ssr.pipelines.pipeline),
+                    },
                     None => return,
                 },
                 _ => &self.world_additive_pipeline,
@@ -12330,7 +12411,10 @@ impl Renderer {
                     .and_then(|wh| wh.water_bind_groups.get(view_index))
                 {
                     Some(bg) => {
-                        let group = if let Some(ssr) = self.water_ssr_for_view(view_index) {
+                        let group = if let Some((rt, (_, scene, _))) = ray {
+                            pe.set_bind_group(2, scene, &[]);
+                            &rt.group
+                        } else if let Some(ssr) = self.water_ssr_for_view(view_index) {
                             pe.set_bind_group(2, &ssr.clouds, &[]);
                             &ssr.water_group
                         } else { bg };
@@ -17183,11 +17267,15 @@ pub(crate) mod tests {
         let bytes = r.water_high_bytes();
         let mut controls = r.sky_clock.controls;
         controls.water_refraction = 1.;
+        controls.water_rt = 1.;
         r.set_sky_controls(controls);
+        assert!(!r.water_generation().water_rt, "refraction alone cannot request RT");
+        assert_eq!(r.water_uniform_floats()[46..48], [0., 0.]);
         render_scene_bytes(&mut r, &device, 2);
         assert!(r.water_ssr_for_view(0).is_some());
         assert_eq!(r.water_uniform_floats()[40..43], [1., 0., 0.]);
         controls.water_refraction = 0.;
+        controls.water_rt = 0.;
         r.set_sky_controls(controls);
         r.set_water_ssr(true);
         // The bottom below the water plane must never become a reflector.
