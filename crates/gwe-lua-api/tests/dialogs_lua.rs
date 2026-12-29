@@ -881,3 +881,57 @@ fn retired_or_reused_dialog_participant_cannot_grant_rewards() {
     "#).unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn quest_journal_survives_reload_and_turn_in_commits_once() {
+    let (api, root) = api_with_branch("quest_journal");
+    api.inventory().set_money(7);
+    let d = api.dialogs();
+    assert_eq!(eval_int(&api, r#"
+        local q = gwe.quests
+        assert(q.accept("visit","factory","exit","info","visited",25))
+        assert(not q.accept("visit","other","exit","info","foo",500))
+        assert(not q.turn_in("visit"))
+        assert(q.accept("deliver","factory","trader","item","bread",11))
+        assert(not q.turn_in("deliver"))
+        return #q.journal()
+    "#), 2);
+    let snapshot = || {
+        let mut w = gwe_save::Writer::new();
+        d.encode_state(&mut w);
+        w.into_vec()
+    };
+    let bytes = snapshot();
+    d.reset_state();
+    assert_eq!(eval_int(&api, "return #gwe.quests.journal()"), 0);
+    d.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
+    api.inventory().add("bread", 1);
+    assert_eq!(eval_int(&api, r#"
+        local q = gwe.quests
+        local j = q.journal()
+        assert(j[1].id == "deliver" and j[1].ready)
+        assert(j[2].level == "factory" and j[2].target == "exit")
+        assert(not j[2].ready)
+        gwe.dialogs.set_info("visited", true)
+        assert(q.journal()[2].ready)
+        assert(q.turn_in("visit") and q.turn_in("deliver"))
+        assert(not q.turn_in("visit"))
+        assert(q.accept("cancel","factory","exit","info","visited",25))
+        assert(q.cancel("cancel") and not q.turn_in("cancel"))
+        return #q.journal()
+    "#), 3);
+    assert_eq!(api.inventory().count("bread"), 0);
+    assert_eq!(api.inventory().money(), 43);
+    let bytes = snapshot();
+    d.reset_state();
+    d.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
+    assert_eq!(eval_int(&api, r#"
+        for _, task in ipairs(gwe.quests.journal()) do
+            assert(task.target == nil and not task.ready)
+            assert(not gwe.quests.turn_in(task.id))
+        end
+        return #gwe.quests.journal()
+    "#), 3);
+    assert_eq!(api.inventory().money(), 43);
+    std::fs::remove_dir_all(root).unwrap();
+}
