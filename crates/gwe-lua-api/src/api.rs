@@ -543,7 +543,7 @@ impl LuaApi {
             Arc::new(RwLock::new(Arc::new(WorldView::new())));
         let commands: Arc<Mutex<CommandQueue>> = Arc::default();
         let dropped_commands = Arc::new(AtomicU64::new(0));
-        let strings = Arc::new(StringTable::load(root, &config.lang));
+        let strings = Arc::new(StringTable::load_ui(root, &config.lang));
         let loc_missing: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         log::debug!(
             target: "gwe_lua",

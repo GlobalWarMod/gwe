@@ -37,11 +37,7 @@ impl UiResources {
 
     pub fn load_with_lang(root: &Path, lang: &str) -> Self {
         let gamedata = crate::normalize_gamedata_root(root);
-        let strings = if lang == "eng" {
-            StringTable::load(&gamedata, lang)
-        } else {
-            StringTable::load_with_fallback(&gamedata, lang, "eng")
-        };
+        let strings = StringTable::load_ui(&gamedata, lang);
         let fonts = FontBook::load(&gamedata, lang);
         let textures = TextureCatalog::load(&gamedata);
         let colors = ColorDefs::load(&gamedata);
