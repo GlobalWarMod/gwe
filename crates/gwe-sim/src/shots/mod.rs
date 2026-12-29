@@ -492,6 +492,7 @@ impl ShotManager {
         kind: BulletKind,
         end: [f32; 3],
         target: Option<u32>,
+        applied_damage: f32,
     ) -> bool {
         // The fact pair needs two event slots: refuse atomically before
         // touching the bullet id or the pool, so a shot is never half
@@ -522,7 +523,7 @@ impl ShotManager {
             kind,
             seed,
             target,
-            damage: 0.0,
+            damage: applied_damage,
         });
         let impact = self.push_event(ShotEvent::BulletImpact {
             tick,
