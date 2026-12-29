@@ -19,11 +19,11 @@ fn visible(i:u32) -> bool {
 }
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation_index) lane:u32){
- let head=ids[4096u+group.x];
- let start=head*10u;
+ let head=args[group.x*11u+10u];
+ let start=head*11u;
  let count=args[start+1u];
  if(lane<count){
-    let i=start+lane*10u;
+    let i=start+lane*11u;
     keep[lane]=select(0u,args[i+3u]+1u,visible(i));
  }
  workgroupBarrier();
@@ -47,26 +47,26 @@ pub(super) struct Cache {
     args: Buffer,
     ids: Buffer,
     skin: Option<BindGroup>,
-    heads: Vec<u32>,
-    scratch: Vec<[u32; 10]>,
+
+    scratch: Vec<[u32; 11]>,
 }
 
 impl Cache {
     fn new(device: &dyn Device, depth: &TextureResource) -> Result<Self, RhiError> {
-        let pyramid = DepthPyramid::limited(device, depth, TextureUsage::NONE, 3)?;
+        let pyramid = DepthPyramid::tiles(device, depth, TextureUsage::NONE)?;
         let z = pyramid
             .levels()
-            .get(2)
+            .first()
             .ok_or_else(|| RhiError::Unsupported("small view".into()))?;
         let args = device.create_buffer(&BufferDesc::new(
             "crowd indirect",
-            (40 * MAX) as u64,
+            (44 * MAX) as u64,
             BufferUsage::STORAGE | BufferUsage::INDIRECT | BufferUsage::COPY_DST,
         ))?;
         let ids = device.create_buffer(&BufferDesc::new(
-            "stable crowd IDs and group starts",
-            (8 * MAX) as u64,
-            BufferUsage::STORAGE | BufferUsage::COPY_DST,
+            "stable crowd IDs",
+            (4 * MAX) as u64,
+            BufferUsage::STORAGE,
         ))?;
         let layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "crowd cull".into(),
@@ -107,7 +107,7 @@ impl Cache {
                     resource: BindingResource::StorageBuffer {
                         buffer: args.clone(),
                         offset: 0,
-                        size: (MAX * 40) as u64,
+                        size: (MAX * 44) as u64,
                     },
                 },
                 BindGroupEntry {
@@ -115,7 +115,7 @@ impl Cache {
                     resource: BindingResource::StorageBuffer {
                         buffer: ids.clone(),
                         offset: 0,
-                        size: (8 * MAX) as u64,
+                        size: (4 * MAX) as u64,
                     },
                 },
             ],
@@ -127,7 +127,7 @@ impl Cache {
             args,
             ids,
             skin: None,
-            heads: Vec::new(),
+
             scratch: Vec::new(),
         })
     }
@@ -245,7 +245,7 @@ impl Renderer {
         let size = glam::vec2(w as f32, h as f32);
         let rows = &mut cache.scratch;
         rows.clear();
-        cache.heads.clear();
+        let mut groups = 0;
         for part in self.skinned.iter().chain(&self.skin_parts) {
             if part.batch_view_bind_groups.get(vi).is_none() {
                 continue;
@@ -260,10 +260,8 @@ impl Renderer {
                     };
                     let head = rows.len() as u32;
                     let count = (d.instances.end - j).min(64);
-                    if (j - d.instances.start) % 64 == 0 {
-                        cache.heads.push(head);
-                    }
-                    let mut row = [0; 10];
+
+                    let mut row = [0; 11];
                     row[..5].copy_from_slice(&[
                         d.indices.len() as u32,
                         count,
@@ -273,10 +271,16 @@ impl Renderer {
                     ]);
                     if let Some((lo, hi)) = part.geometry.probe_bounds(idx as usize) {
                         if let Some(r) = rect(vp, size, lo, hi) {
-                            row[5..].copy_from_slice(&r);
+                            row[5..10].copy_from_slice(&r);
                         }
                     }
                     rows.push(row);
+                    // The last word is disjoint from the indirect command and
+                    // bounds. Use the first N rows to send N group offsets.
+                    if (j - d.instances.start) % 64 == 0 {
+                        rows[groups][10] = head;
+                        groups += 1;
+                    }
                 }
             }
         }
@@ -287,21 +291,16 @@ impl Renderer {
         FIRST_DISPATCH.call_once(|| {
             log::info!(
                 "crowd Hi-Z active: view={vi} size={w}x{h} indirect_draws={}",
-                cache.heads.len()
+                groups
             )
         });
         self.device
             .write_buffer(&cache.args, 0, bytemuck::cast_slice(rows));
-        self.device.write_buffer(
-            &cache.ids,
-            (MAX * 4) as u64,
-            bytemuck::cast_slice(&cache.heads),
-        );
         cache.pyramid.record(encoder)?;
         encoder.dispatch(
             &cache.pipeline,
             std::slice::from_ref(&cache.group),
-            [cache.heads.len() as u32, 1, 1],
+            [groups as u32, 1, 1],
         )?;
         Ok(Some((cache.args.clone(), cache.skin.clone().unwrap())))
     }
@@ -399,8 +398,7 @@ fn crowd_hiz_gpu_kernel() -> Result<(), RhiError> {
         bytemuck::cast_slice(&[0.4f32; 17 * 17]),
     )?;
     let cache = Cache::new(device.as_ref(), &depth)?;
-    device.write_buffer(&cache.ids, (MAX * 4) as u64, bytemuck::bytes_of(&0u32));
-    let args = [3u32, 1, 0, 5, 0, 0, 0, 2, 2, 0.6f32.to_bits()];
+    let args = [3u32, 1, 0, 5, 0, 0, 0, 2, 2, 0.6f32.to_bits(), 0];
     device.write_buffer(&cache.args, 0, bytemuck::cast_slice(&args));
     let mut encoder = device.begin_encoder("crowd Hi-Z kernel")?;
     cache.pyramid.record(encoder.as_mut())?;
