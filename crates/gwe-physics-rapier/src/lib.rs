@@ -1800,6 +1800,7 @@ impl CrowdStep {
         staged: &[Option<ColliderUpdate>],
         colliders: &mut ColliderSet,
         modified: &mut Vec<ColliderHandle>,
+        required_prefix: usize,
     ) -> usize {
         let mut count = 0;
         let mut escapes = 0;
@@ -1814,7 +1815,9 @@ impl CrowdStep {
         // through small batches and invalid bounds without filtering.
         let minimum = colliders.len().div_ceil(16);
         let mut padding = if valid && count >= minimum + 512 {
-            minimum.saturating_sub(escapes)
+            // Always forward the initial direct edits (e.g. the player),
+            // even if the crowd alone already fills the bulk update.
+            minimum.saturating_sub(escapes).max(required_prefix)
         } else {
             count
         };
@@ -1919,8 +1922,13 @@ impl RapierPhysicsWorld {
     // capsules. Build their query index without integrating any body.
     fn register_crowd(&mut self, tree: &mut BroadPhaseBvh) {
         let _z = gwe_profiler::zone!("phys/rapier/register_crowd");
+        // Parry 0.31 inserts new leaves without its usual motion margin.
+        // Allow 5 cm per side for the first grounding pass. This pipeline
+        // only indexes the initial kinematic crowd against static terrain.
+        // Actual shapes, casts and every regular step keep their own settings.
+        const SPAWN_PADDING: f32 = 0.05;
         rapier3d::pipeline::CollisionPipeline::new().step(
-            self.integration_parameters.prediction_distance(),
+            self.integration_parameters.prediction_distance().max(2.0 * SPAWN_PADDING),
             &mut self.islands,
             tree,
             &mut self.narrow_phase,
@@ -2014,35 +2022,30 @@ impl RapierPhysicsWorld {
                 },
                 || {
                     let empty = RigidBodySet::new();
-                    // On the first grounding pass even idle capsules can
-                    // leave their spawn bounds. Stream the changed colliders
-                    // in the original order and let Rapier check containment
-                    // once. Later passes benefit from prefiltering sparse edits.
-                    let moved = if spawning {
+                    let view = self.broad_phase.as_query_pipeline(
+                        self.narrow_phase.query_dispatcher(),
+                        &empty,
+                        colliders,
+                        QueryFilter::default(),
+                    );
+                    CrowdStep::stage_colliders(
+                        &mut crowd.staged,
+                        &crowd.edits,
+                        &crowd.targets,
+                        chars,
+                        steps,
+                        view.bvh,
+                        colliders,
+                        params.prediction_distance() * 0.5,
+                    );
+                    let moved = {
                         let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_colliders");
-                        for ch in ordered.clone() {
-                            publish(colliders, modified, ch, ch.position);
-                        }
-                        modified.len()
-                    } else {
-                        let view = self.broad_phase.as_query_pipeline(
-                            self.narrow_phase.query_dispatcher(),
-                            &empty,
+                        CrowdStep::publish_staged(
+                            &crowd.staged,
                             colliders,
-                            QueryFilter::default(),
-                        );
-                        CrowdStep::stage_colliders(
-                            &mut crowd.staged,
-                            &crowd.edits,
-                            &crowd.targets,
-                            chars,
-                            steps,
-                            view.bvh,
-                            colliders,
-                            params.prediction_distance() * 0.5,
-                        );
-                        let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_colliders");
-                        CrowdStep::publish_staged(&crowd.staged, colliders, modified)
+                            modified,
+                            if spawning { prefix.len() } else { 0 },
+                        )
                     };
                     if overlap {
                         let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_collision");

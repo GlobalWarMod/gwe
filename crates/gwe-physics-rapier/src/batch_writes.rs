@@ -536,7 +536,7 @@ fn check_filter_order(n: usize) {
             });
             crowd.modified.clear();
             let moved = CrowdStep::publish_staged(
-                &crowd.staged, &mut colliders, &mut crowd.modified,
+                &crowd.staged, &mut colliders, &mut crowd.modified, 0,
             );
             assert_eq!(moved, n);
             let want = if n == 546 { &handles } else { &expected };
@@ -708,6 +708,52 @@ fn prepared_player_tail_allows_further_spawns_and_teleports() {
         assert_eq!(body.body_type(), RigidBodyType::KinematicPositionBased);
         assert_eq!(body.translation(), ch.position);
         assert_eq!(body.linvel(), Vector::ZERO);
+    }
+}
+
+#[test]
+fn first_crowd_bounds_cover_motion_without_enlarging_ray_hits() {
+    const DT: f32 = 1.0 / 60.0;
+    let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
+    world.guard_npc_walks(true);
+    world
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(600., 0.5, 600.))
+                .at(Vec3::new(0., -0.5, 0.)),
+        )
+        .unwrap();
+    world.step(DT);
+    let mut requests = Vec::new();
+    for i in 0..CROWD_STEP_MIN {
+        let at = Vec3::new((i % 128) as f32 * 4., 5., (i / 128) as f32 * 4.);
+        let mut desc = CharacterControllerDesc::human(at);
+        desc.mode = ControllerMode::Fast;
+        let id = world.create_character(&desc).unwrap();
+        // One outlier escapes the initial leaf. All other poses move 2 cm.
+        let dx = if i + 1 == CROWD_STEP_MIN { 0.30 } else { 0.02 };
+        let velocity = Vec3::new(dx / DT, 0.6, 0.);
+        requests.push(CharacterMoveRequest::new(id, velocity));
+    }
+    world.move_characters_batch(&requests, DT).unwrap();
+    world.step(DT);
+    assert!(world.crowd.was_query_only);
+    #[cfg(feature = "parallel")]
+    if rayon::current_num_threads() > 1 {
+        assert!(world.crowd.modified.len() < requests.len() / 2);
+    }
+    for i in [0, CROWD_STEP_MIN - 2, CROWD_STEP_MIN - 1] {
+        let id = requests[i].character;
+        let ch = world.character(id).unwrap();
+        assert_eq!(world.colliders[ch.collider].translation(), ch.position);
+        if i + 1 == CROWD_STEP_MIN {
+            assert!(world.crowd.modified.contains(&ch.collider));
+        }
+        let pos = world.character_position(id).unwrap();
+        let dx = pos.x - (i % 128) as f32 * 4.;
+        assert!((dx - requests[i].desired_velocity.x * DT).abs() < 0.0001);
+        let hit = |dx| world.cast_ray(pos + Vec3::new(dx, 2., 0.), -Vec3::Y, 4.).character;
+        assert_eq!(hit(ch.desc.radius - 0.01), Some(id));
+        assert_eq!(hit(-ch.desc.radius - 0.01), None);
     }
 }
 
