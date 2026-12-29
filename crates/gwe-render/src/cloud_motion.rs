@@ -5,6 +5,15 @@ use crate::{
     clouds::{CloudProfileKind, CLOUD_UNIFORM_FLOATS},
 };
 
+// Store UNORM8 controls as an exactly representable integer in footprint.w.
+fn control_byte(value: f32) -> f32 {
+    if value.is_finite() {
+        (value.clamp(0., 1.) * 255.).round()
+    } else {
+        0.
+    }
+}
+
 pub(crate) fn apply(
     out: &mut [f32; CLOUD_UNIFORM_FLOATS],
     kind: CloudProfileKind,
@@ -23,6 +32,7 @@ pub(crate) fn apply(
             }
         }
     }
+    out[59] = control_byte(sky.cloud_structure);
     out[56] = sky.shadow_edge.clamp(0.2, 2.);
     out[57] = sky.shadow_debug.clamp(0., 1.);
     if sky.front > 0. {
@@ -57,6 +67,20 @@ mod tests {
         clouds_profile::{pack_cloud_view, CloudWeather},
         CloudProfiles, CloudSettings,
     };
+
+    #[test]
+    fn structure_keeps_uniform_size_and_legacy_modes() {
+        let sky = SkyControls { cloud_structure: 1.5, ..Default::default() };
+        let mut u = [0.; CLOUD_UNIFORM_FLOATS];
+        u[2] = 1.;
+        apply(&mut u, CloudProfileKind::Clear, sky);
+        assert_eq!(u[59], 0.);
+        u[7] = 2.;
+        apply(&mut u, CloudProfileKind::Clear, sky);
+        assert_eq!(u[59], 255.);
+        assert_eq!(std::mem::size_of_val(&u), 256);
+        assert_eq!(control_byte(f32::NAN), 0.);
+    }
 
     #[test]
     fn moon_mask_is_independent_of_day_and_respects_the_horizon() {
