@@ -599,10 +599,12 @@ pub(super) fn update_pose(previous: &mut Vec3, unchanged: &mut bool, old: Vec3, 
 
 impl Workers {
     pub(super) fn prepare_rows(&mut self, n: usize) -> bool {
-        if self.fixed.try_reserve_exact(n.saturating_sub(self.fixed.len())).is_err()
-            || self.unchanged.try_reserve_exact(n.saturating_sub(self.unchanged.len())).is_err()
-            || self.rows.try_reserve_exact(n.saturating_sub(self.rows.len())).is_err()
-            || self.overflow.try_reserve_exact(n.saturating_sub(self.overflow.len())).is_err()
+        // Keep space for arrivals without reallocating the entire row cache.
+        let capacity = if n > self.overflow.capacity() { n.saturating_add(128).min(MAX_AGENTS) } else { n };
+        if self.fixed.try_reserve_exact(capacity.saturating_sub(self.fixed.len())).is_err()
+            || self.unchanged.try_reserve_exact(capacity.saturating_sub(self.unchanged.len())).is_err()
+            || self.rows.try_reserve_exact(capacity.saturating_sub(self.rows.len())).is_err()
+            || self.overflow.try_reserve_exact(capacity.saturating_sub(self.overflow.len())).is_err()
         {
             return false;
         }
@@ -684,6 +686,33 @@ mod tests {
         }
         world.step(1. / 60.);
         world
+    }
+
+    #[test]
+    fn arrival_after_prime_preserves_exact_pairs() {
+        let n = 32_768;
+        let mut rows = scene(n + 2, 1.8);
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.id = i as u32;
+            row.proposed = row.old;
+        }
+        let world = world();
+        let mut cached = AgentContacts::new();
+        let mut reference = AgentContacts::new();
+        reference.workers.mode = Mode::Serial;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let poses: Vec<_> = rows[..n].iter().map(|r| r.old).collect();
+        pool.install(|| cached.prime(&rows[..n], &poses));
+        let ptr = cached.workers.overflow.as_ptr();
+        rows[n].old = rows[0].old + Vec3::X;
+        rows[n].proposed = rows[0].old + Vec3::X * 0.1;
+        rows[n+1].old = rows[1].old + Vec3::Z;
+        rows[n+1].proposed = rows[1].old + Vec3::Z * 0.15;
+        let expected = solve(&mut reference, &rows, &world);
+        let got = pool.install(|| solve(&mut cached, &rows, &world));
+        assert_eq!(cached.workers.overflow.as_ptr(), ptr);
+        assert_eq!(expected, got);
+        assert_eq!(reference.watch, cached.watch);
     }
 
     fn scene(n: usize, spacing: f32) -> Vec<ContactAgent> {

@@ -155,7 +155,7 @@ impl DedicatedServer {
             options.demo_item
         ));
         // ---- simulation world ----
-        let migration = migration::Link::open(&root, &level,
+        let mut migration = migration::Link::open(&root, &level,
             !options.travel_route.is_empty() || !options.travel_squad.is_empty())?;
         let sim_cfg = SimConfig {
             root: root.clone(),
@@ -259,6 +259,7 @@ impl DedicatedServer {
             pending_sections = loaded.server_sections;
             load_raw = Some(raw.to_owned());
         }
+        if let Some(link) = migration.as_mut() { link.restore(&mut sim, &mut unknown_sections)?; }
         // ---- host session with the shared replication config ----
         let rep_config = replication::ReplicationConfig::default()
             .with_snapshot_hz(settings.snapshot_hz)
@@ -311,7 +312,10 @@ impl DedicatedServer {
                     replication::KIND_ITEM
                 ));
                 // ---- wave 44E: apply the decoded server sections to the session ----
-                if let Some(decoded) = pending_sections {
+                if let Some(mut decoded) = pending_sections {
+                    let cursor = unknown_sections.iter().find(|s| s.name=="TravelInventory");
+                    if cursor.is_some_and(|s|s.version!=1){return Err("unsupported inventory cursor".into());}
+                    session.restore_inventory_cursor(cursor.map(|s|s.bytes.as_slice()), &mut decoded)?;
                     let apply_started = Instant::now();
                     let applied = session.apply_server_sections(decoded).map_err(|e| {
                         format!(
@@ -609,7 +613,7 @@ impl DedicatedServer {
             }
         }
         if let Some(mut link) = self.migration.take() {
-            match link.poll(&mut self.sim) {
+            match link.poll(&mut self.sim, &mut self.unknown_sections) {
                 Ok(()) => self.migration = Some(link),
                 Err(e) => emit(&format!("dedicated: migration suspended: {e}")),
             }

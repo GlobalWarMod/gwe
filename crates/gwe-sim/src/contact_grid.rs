@@ -100,6 +100,27 @@ impl super::AgentContacts {
     ) -> Option<u64> {
         use rayon::prelude::*;
         let n = agents.len();
+        // A newly arrived party adds a small tail to the compact list after
+        // travel priming. Empty rectangles own no cells. The ordinary patch
+        // inserts them and invalidates earlier neighbours. Shifted inputs
+        // still pass the full identity, pose and rectangle checks below.
+        let old = self.rectangles.len();
+        if (32_768..=MAX_CACHED).contains(&n)
+            && old >= 8192 && n > old && n - old <= 128
+            && self.workers.motion_poses(old).is_some()
+            && self.workers.prepare_rows(n)
+        {
+            self.rectangles.resize(n, [1, 0, 1, 0]);
+            self.order.extend(old as u32..n as u32);
+            self.rank.extend(old as u32..n as u32);
+            self.valid.resize(n, true);
+            self.in_long.resize(n, false);
+            self.moved.resize(n, false);
+            self.disp.resize(n, super::Vec3::ZERO);
+            self.allowance.resize(n, 0.);
+            self.budget.resize(n, 0.);
+            self.in_pair.resize(n, false);
+        }
         let additional = n.saturating_sub(self.next_rectangles.len());
         if !(32_768..=MAX_CACHED).contains(&n)
             || !self.workers.allows_parallel_motion()
