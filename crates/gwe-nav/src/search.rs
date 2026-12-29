@@ -705,9 +705,9 @@ impl NavGraph {
         // runs the same code as the pre-options A*, only with the O(1)
         // reachability rejection added.
         if opts.is_neutral() {
-            self.search_inner::<false>(ctx, from, to, limits, blocked, opts)
+            self.search_inner::<false>(ctx, from, to, limits, blocked, opts, |_, _| false)
         } else {
-            self.search_inner::<true>(ctx, from, to, limits, blocked, opts)
+            self.search_inner::<true>(ctx, from, to, limits, blocked, opts, |_, _| false)
         }
     }
 
@@ -863,6 +863,7 @@ impl NavGraph {
         limits: PathLimits,
         blocked: Option<&[bool]>,
         opts: &PathOptions,
+        closed: impl Fn(NodeId, NodeId) -> bool,
     ) -> PathResult {
         let n = self.node_count();
         if from as usize >= n {
@@ -905,7 +906,7 @@ impl NavGraph {
             // The node key alone would let a cheap deep label shadow a
             // shallower admissible one; search the `(node, depth)` state graph
             // instead (plan 58, G4).
-            return self.search_depth_limited::<OPTIONS>(ctx, from, to, limits, blocked, opts);
+            return self.search_depth_limited::<OPTIONS>(ctx, from, to, limits, blocked, opts, closed);
         }
         let allow_steep = opts.allow_steep;
         let penalty = opts.effective_penalty();
@@ -973,7 +974,7 @@ impl NavGraph {
                 0
             };
             for (slot, &next) in self.links_slice(id).iter().enumerate() {
-                if is_blocked(next) {
+                if is_blocked(next) || closed(id, next) {
                     continue;
                 }
                 let next_state = ctx.states[next as usize];
@@ -1054,6 +1055,7 @@ impl NavGraph {
         limits: PathLimits,
         blocked: Option<&[bool]>,
         opts: &PathOptions,
+        closed: impl Fn(NodeId, NodeId) -> bool,
     ) -> PathResult {
         let max_depth = limits.max_path_nodes;
         let max_expansions = limits.max_expansions;
@@ -1132,7 +1134,7 @@ impl NavGraph {
                 0
             };
             for (slot, &next) in self.links_slice(label.node).iter().enumerate() {
-                if is_blocked(next) {
+                if is_blocked(next) || closed(label.node, next) {
                     continue;
                 }
                 let next_pos = self.node_position(next);
@@ -1278,6 +1280,24 @@ impl NavGraph {
                 },
             )
             .collect()
+    }
+
+    /// Parallel A* with an immutable per-batch link exclusion predicate.
+    /// Static reachability is only a negative precheck, never proof that a
+    /// path survives temporary closures.
+    pub fn find_paths_excluding_links(
+        &self,
+        queries: &[(NodeId, NodeId)],
+        limits: PathLimits,
+        opts: &PathOptions,
+        closed: impl Fn(NodeId, NodeId) -> bool + Sync,
+    ) -> Vec<PathResult> {
+        use rayon::prelude::*;
+        queries.par_iter().map(|&(from, to)| {
+            with_thread_context(|ctx| {
+                self.search_inner::<true>(ctx, from, to, limits, None, opts, &closed)
+            })
+        }).collect()
     }
 
     /// Deterministic parallel batch of point-to-point queries with a node

@@ -44,6 +44,7 @@ impl WorldInput<'_> {
     pub fn before(&mut self, world: &mut gwe_headless::sim::WorldSim, tick: u64) -> Result<(), String> {
         if let Some(prop) = &mut self.prop {
             prop.before_tick(&mut world.physics)?;
+            prop.sync_passages(world);
         }
         if let Some(pl) = self.player.as_mut() {
             let _zone = gwe_profiler::zone!("player/fixed_step");

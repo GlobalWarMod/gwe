@@ -658,6 +658,7 @@ fn print_help() {
     println!("  --projectile-speed N  player and NPC projectile speed in m/s (1..5000, default hitscan)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
+    println!("  --moving-prop interactive  Interact within 2 m to swing a door or push a physics prop");
     println!("  --moving-prop all     all physics props and doors, or inventory boxes on maps without either");
     println!("  --moving-prop boxes   test paper boxes at every inventory box spawn");
     println!("  --moving-prop auto|door|body|ID|box@ID|all|boxes  drive spawn bodies in offline --play or --sim (120-tick cycle)");
@@ -7220,7 +7221,14 @@ fn run_windowed(
                         // (plan 55 B5): a wall or closed door between the eye and the
                         // item rejects the pick; characters are ignored.
                         let shared = st.sim.as_ref().map(|rt| &rt.sim.physics);
+                        let used_prop = match (st.player.as_ref(), st.prop.as_mut()) {
+                            (Some(pl), Some(props)) => pl.physics_world(shared).is_some_and(|world| {
+                                props.interact(world, weapon_app::aim_from_player(pl))
+                            }),
+                            _ => false,
+                        };
                         let picked = match (st.player.as_ref(), st.items.as_mut()) {
+                            _ if used_prop => None,
                             (Some(pl), Some(app)) => {
                                 let eye = pl.controller.eye().to_array();
                                 let physics = pl

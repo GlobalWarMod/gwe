@@ -2111,6 +2111,11 @@ impl RapierPhysicsWorld {
 
     fn step_crowd(&mut self, single_move: bool, spawning: bool) {
         let single_move = single_move || spawning;
+        // A wider change-detection margin lets a walking capsule stay in
+        // its BVH leaf across more query steps. Only the index is padded:
+        // the collider, prediction distance and controller stay unchanged.
+        let previous_margin = self.broad_phase.adaptive_change_detection_margin;
+        self.broad_phase.adaptive_change_detection_margin = true;
         let _z = gwe_profiler::zone!("phys/rapier/query_step");
         let crowd = &mut self.crowd;
         gwe_profiler::plot("phys/rapier/query_targets", crowd.targets.len() as f64);
@@ -2217,6 +2222,7 @@ impl RapierPhysicsWorld {
                         params.prediction_distance() * 0.5,
                     );
                     let moved = {
+                        let _writes = gwe_profiler::zone!("phys/rapier/query_writes");
                         let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_colliders");
                         CrowdStep::publish_staged(
                             &crowd.staged,
@@ -2227,6 +2233,7 @@ impl RapierPhysicsWorld {
                         )
                     };
                     if overlap {
+                        let _bvh = gwe_profiler::zone!("phys/rapier/query_bvh");
                         let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_collision");
                         self.broad_phase.update(
                             &params, colliders, &empty, modified, &crowd.departed, &mut crowd.events,
@@ -2270,6 +2277,7 @@ impl RapierPhysicsWorld {
                 &mut crowd.events,
             );
         }
+        self.broad_phase.adaptive_change_detection_margin = previous_margin;
         // Default collision types exclude kinematic/kinematic and kinematic/fixed.
         crowd.departed.clear();
         debug_assert!(crowd.events.is_empty());

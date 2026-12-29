@@ -1916,6 +1916,7 @@ pub struct WorldSim {
     /// Revision of the loaded navigation graph (invalidates cached starts and
     /// in-flight queries when the graph changes; plan 58, D3).
     nav_graph_revision: u64,
+    closed_doors: std::collections::BTreeMap<u64, DoorPassage>,
     /// Cheap destination picker (`--nav-pick-cheap`).
     nav_pick_cheap: bool,
     /// Offline ALife bridge (`--alife`).
@@ -2125,6 +2126,33 @@ struct SensorChunk {
     wounds: u64,
     /// `(agent, new hp)` of the wounds applied in this chunk (rare).
     wounded: Vec<(usize, f32)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct DoorPassage {
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+impl DoorPassage {
+    fn intersects(self, mut a: [f32; 3], mut b: [f32; 3], offset: f32) -> bool {
+        a[1] += offset;
+        b[1] += offset;
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for i in [0, 2, 1] {
+            let d = b[i] - a[i];
+            if d == 0.0 {
+                if a[i] < self.min[i] || a[i] > self.max[i] { return false; }
+                continue;
+            }
+            let t = (self.min[i] - a[i]) / d;
+            let u = (self.max[i] - a[i]) / d;
+            lo = lo.max(t.min(u));
+            hi = hi.min(t.max(u));
+            if lo > hi { return false; }
+        }
+        true
+    }
 }
 
 impl WorldSim {
@@ -2611,6 +2639,7 @@ impl WorldSim {
             nav_ring: Vec::new(),
             nav_ticket_next: 1,
             nav_graph_revision: 0,
+            closed_doors: Default::default(),
             nav_pick_cheap: config.nav_pick_cheap,
             alife,
             alife_rate: config.alife_rate.max(1),
@@ -2924,6 +2953,11 @@ impl WorldSim {
         self.speed_source
     }
 
+    /// Controller support at the last committed move, without a terrain query.
+    pub fn character_supported(&self, index: usize) -> bool {
+        self.agents.get(index).and_then(|a| self.physics.character_grounded(a.character)) == Some(true)
+    }
+
     /// Physics capsule-center position of agent `index`.
     pub fn character_position(&self, index: usize) -> Option<Vec3> {
         let character = self.agents.get(index)?.character;
@@ -2979,6 +3013,41 @@ impl WorldSim {
     pub fn agents_without_goal(&self) -> usize {
         self.agents.iter().filter(|a| a.goals_reached == 0).count()
     }
+    /// Publish the actual physics passage state at a tick boundary. A closed
+    /// doorway cuts crossing links, including links with both endpoints outside.
+    /// Returns true only for a change to the obstacle set.
+    pub fn set_door_passage(&mut self, id: u64, min: [f32; 3], max: [f32; 3], passable: bool) -> bool {
+        let door = DoorPassage { min, max };
+        if passable {
+            if self.closed_doors.remove(&id).is_none() { return false; }
+        } else {
+            if !(0..3).all(|i| min[i].is_finite() && max[i].is_finite() && min[i] <= max[i]) {
+                return false;
+            }
+            if self.closed_doors.insert(id, door) == Some(door) { return false; }
+        }
+        self.nav_graph_revision = self.nav_graph_revision.wrapping_add(1);
+        if passable { return true; }
+        let Some(graph) = self.nav.as_ref() else { return true; };
+        let mut requeue = Vec::new();
+        for (index, agent) in self.agents.iter_mut().enumerate() {
+            if !agent.moving || agent.path.is_empty() || agent.dest_node.is_none() { continue; }
+            let affected = agent.path.windows(2).skip(agent.path_cursor.saturating_sub(1))
+                .any(|edge| match (graph.try_node_position(edge[0]), graph.try_node_position(edge[1])) {
+                    (Some(a), Some(b)) => door.intersects(a, b, self.nav_y_offset),
+                    _ => true,
+                });
+            if affected {
+                agent.path.clear();
+                agent.path_cursor = 0;
+                agent.heading = Vec3::ZERO;
+                requeue.push(index);
+            }
+        }
+        for index in requeue { self.queue_nav_request(index, 0); }
+        true
+    }
+
     /// Whether a `level.ai` navigation graph is loaded.
     #[inline]
     pub fn nav_available(&self) -> bool {
@@ -6955,11 +7024,22 @@ impl WorldSim {
                 let Some(graph) = self.nav.as_ref() else {
                     break;
                 };
-                let results = graph.find_paths_nodes_batch_with_options(
-                    &self.nav_node_queries,
-                    self.nav_limits,
-                    &self.nav_options,
-                );
+                let results = if self.closed_doors.is_empty() {
+                    graph.find_paths_nodes_batch_with_options(
+                        &self.nav_node_queries, self.nav_limits, &self.nav_options,
+                    )
+                } else {
+                    let doors = &self.closed_doors;
+                    let offset = self.nav_y_offset;
+                    graph.find_paths_excluding_links(
+                        &self.nav_node_queries, self.nav_limits, &self.nav_options,
+                        |from, to| {
+                            let a = graph.node_position(from);
+                            let b = graph.node_position(to);
+                            doors.values().any(|d| d.intersects(a, b, offset))
+                        },
+                    )
+                };
                 let steep = self.nav_options.steep;
                 for (k, result) in results.into_iter().enumerate() {
                     let Some(query) = self.nav_batch.get(k).copied() else {
@@ -11868,6 +11948,50 @@ return mod
         let p = CVec3::new(pos[0], pos[1] + sim.nav_y_offset, pos[2]);
         sim.pos_buf[0] = p;
         sim.pos_valid[0] = 1;
+    }
+
+    #[test]
+    fn door_passage_filters_crossing_links_and_preserves_other_floors() {
+        let graph = synthetic_nav_graph(&[
+            ([0., 0., 0.], &[1, 2]),
+            ([2., 0., 0.], &[0, 3]),
+            ([0., 0., 2.], &[0, 3]),
+            ([2., 0., 2.], &[1, 2]),
+        ]);
+        let door = DoorPassage { min: [0.9, 0., -0.5], max: [1.1, 2., 0.5] };
+        assert!(!door.intersects([0., 3., 0.], [2., 3., 0.], 0.9));
+        for cap in [0, 4] {
+            let paths = graph.find_paths_excluding_links(
+                &[(0, 1), (1, 0)], PathLimits::default().max_path_nodes(cap),
+                &PathOptions::new(), |a, b| door.intersects(graph.node_position(a), graph.node_position(b), 0.9),
+            );
+            assert!(matches!(&paths[0], PathResult::Found(p) if p.nodes == [0, 2, 3, 1]));
+            assert!(matches!(&paths[1], PathResult::Found(p) if p.nodes == [1, 3, 2, 0]));
+        }
+    }
+
+    #[test]
+    fn door_passage_requeues_only_once_and_reopens() {
+        if !level_available() { return; }
+        let mut sim = WorldSim::new(&small_config(4, 4)).unwrap();
+        install_synthetic_nav(&mut sim, graph_line3(), [0., 0., 0.]);
+        let goal = Vec3::new(5., sim.nav_y_offset, 0.);
+        assert_eq!(sim.order_agent_to(0, goal, None, false, OrderSource::Lua), OrderOutcome::Applied);
+        let mut counters = TickCounters::default();
+        sim.begin_walk(0, &mut counters);
+        sim.collect_nav_queries(0, &mut counters);
+        sim.solve_nav_queries(0, &mut counters);
+        assert_eq!(sim.agents[0].path, vec![0, 1, 2]);
+        let (min, max) = ([1., -1., -0.5], [1.1, 2., 0.5]);
+        assert!(sim.set_door_passage(8, min, max, false));
+        assert!(sim.agent_nav_pending(0) && sim.agents[0].path.is_empty());
+        let ticket = sim.agent_nav_ticket(0);
+        assert!(!sim.set_door_passage(8, min, max, false));
+        assert_eq!(ticket, sim.agent_nav_ticket(0));
+        assert!(sim.set_door_passage(8, min, max, true));
+        sim.collect_nav_queries(1, &mut counters);
+        sim.solve_nav_queries(1, &mut counters);
+        assert_eq!(sim.agents[0].path, vec![0, 1, 2]);
     }
 
     /// Line of three nodes `0 <-> 1 <-> 2` on one floor, 2.5 m apart.

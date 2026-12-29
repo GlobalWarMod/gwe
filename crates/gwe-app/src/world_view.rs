@@ -46,6 +46,7 @@ pub struct AgentView {
     /// ECS position used by cutaway and headless trample, distinct from interpolation.
     pub ecs_center: Option<glam::Vec3>,
     pub alive: bool,
+    pub grounded: bool,
     /// Ticks since lethal damage, saturated for restored corpses.
     pub death_age: u32,
     pub hp: f32,
@@ -479,6 +480,7 @@ impl WorldViewStore {
                     capsule: sim.character_position(index),
                     ecs_center: sim.agent_position(index),
                     alive: sim.agent_alive(index),
+                    grounded: sim.character_supported(index),
                     death_age: sim.agent_death_age(index),
                     hp: sim.agent_hp(index),
                     ammo: if combat { sim.agent_ammo(index) } else { 0 },
