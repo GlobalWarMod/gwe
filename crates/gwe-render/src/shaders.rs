@@ -561,11 +561,15 @@ mod tests {
     /// Parses + validates one WGSL source with naga (the same front-end the
     /// wgpu backend uses), panicking with the annotated source on error.
     fn naga_validate(name: &str, src: &str) {
+        validate_with(name, src, naga::valid::Capabilities::empty());
+    }
+
+    fn validate_with(name: &str, src: &str, caps: naga::valid::Capabilities) {
         let module = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{name}: WGSL parse error:\n{}", e.emit_to_string(src)));
         let mut validator = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
+            caps,
         );
         validator.validate(&module).unwrap_or_else(|e| {
             panic!("{name}: WGSL validation error:\n{}", e.emit_to_string(src))
@@ -582,7 +586,7 @@ mod tests {
                 vars.extend(extra);
                 let src = load_shader("lighting.wgsl", hdr, &vars).replace("RT_RADIUS_METRES", "9.0");
                 assert!(src.contains("rayQueryInitialize"));
-                naga_validate("ray_query", &src);
+                validate_with("ray_query", &src, naga::valid::Capabilities::RAY_QUERY);
             }
         }
     }
