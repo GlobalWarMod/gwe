@@ -7548,8 +7548,7 @@ fn run_windowed(
                         let world = laser_world(st.sim.as_ref(), st.player.as_ref());
                         if vm.laser_enabled() {
                             if st.threaded {
-                                owner_input.ray = vm.laser_ray(&mut st.renderer)
-                                    .map(viewmodel_app::laser::Request::new);
+                                owner_input.ray = vm.worker_laser_request(&mut st.renderer);
                             }
                             if let Some(owner) = &st.owner {
                                 if let Some(current) = owner_input.ray {

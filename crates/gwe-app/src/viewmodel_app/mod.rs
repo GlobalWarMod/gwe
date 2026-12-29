@@ -279,6 +279,7 @@ pub struct ViewModelApp {
     /// Laser sight state (`--laser`); `None` = disabled (zero cost: no ray,
     /// no `set_laser_dot` / `clear_laser_dot` call).
     laser: Option<LaserState>,
+    laser_generation: u64,
     laser_mount: Option<Box<optic::MountedSight>>,
     /// Applied HUD model transform (`applied` item_root) of the last
     /// [`ViewModelApp::update`] frame — the frame the laser bone is read in.
@@ -375,6 +376,7 @@ impl ViewModelApp {
             aim_frames: 0,
             upload_error_logged: false,
             laser: None,
+            laser_generation: laser::next_generation(),
             laser_mount: None,
             last_applied: None,
             rig_local: hud_rig_local(),
@@ -435,6 +437,7 @@ impl ViewModelApp {
     /// [`ViewModelApp::update`] supplies the instance transform and palette.
     pub fn attach(&mut self, renderer: &mut Renderer) -> Result<(), String> {
         let _z = gwe_profiler::zone!("viewmodel/attach");
+        self.laser_generation = laser::next_generation();
         if let Some(pose) = self.near_wall.as_mut() {
             pose.reset();
         }
@@ -482,6 +485,9 @@ impl ViewModelApp {
     /// uploaded) — 0 draw calls, no uniform writes.
     #[allow(dead_code)]
     pub fn set_visible(&mut self, visible: bool) {
+        if self.visible != visible {
+            self.laser_generation = laser::next_generation();
+        }
         self.visible = visible;
     }
 
@@ -547,6 +553,7 @@ impl ViewModelApp {
     pub fn set_pose(&mut self, pose: &LocalPose) -> Result<(), String> {
         self.model.apply_pose(pose)?;
         self.pose_rev = self.pose_rev.wrapping_add(1);
+        self.laser_generation = laser::next_generation();
         self.aim_cache.invalidate();
         Ok(())
     }
@@ -896,6 +903,11 @@ impl ViewModelApp {
             dot_world
         };
         Some((cam.position, target))
+    }
+
+    pub(crate) fn worker_laser_request(&mut self, renderer: &mut Renderer) -> Option<laser::Request> {
+        let ray = self.laser_ray(renderer)?;
+        Some(laser::Request::new(ray, self.laser_generation))
     }
 
     pub(crate) fn present_worker_laser(
