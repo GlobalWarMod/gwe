@@ -453,6 +453,7 @@ impl World {
                     p.sync(&mut self.rt.sim.physics)?;
                 }
                 let local = self.player.as_mut().map(|pl| crate::player_frame::WorldInput {
+                    prop: None,
                     player: Some(pl),
                     input: input.movement,
                     auto: input.auto,
