@@ -6872,6 +6872,9 @@ fn run_windowed(
                     let background_tape = cfg.net_auto_move && cfg.frames > 0
                         && st.threaded && !st.input.focused && st.surface.is_some()
                         && st.cursor_capture_wanted && !st.input_layer_open();
+                    #[cfg(test)]
+                    let background_tape = background_tape || GPU_TRAVEL.load(std::sync::atomic::Ordering::Relaxed)
+                        || GPU_RESTAGED.load(std::sync::atomic::Ordering::Relaxed);
                     let paused = (playing || menu_open)
                         && (!cfg.net_auto_move || (st.input.blocked && !background_tape))
                         && st.net.is_none() && (st.input.paused || !st.input.captured);
@@ -8142,7 +8145,10 @@ fn run_windowed(
                             }
                             gwe_profiler::frame_mark!();
                             #[cfg(test)]
-                            let probe_done = GPU_COMMITTED.load(std::sync::atomic::Ordering::Relaxed);
+                            let probe_done = GPU_COMMITTED.load(std::sync::atomic::Ordering::Relaxed)
+                                && st.sim.as_ref().is_some_and(|rt| rt.ticks() >= 10);
+                            #[cfg(test)]
+                            if probe_done { GPU_PLAYED.store(true, std::sync::atomic::Ordering::Relaxed); }
                             #[cfg(not(test))]
                             let probe_done = false;
                             if probe_done || (cfg.frames > 0 && st.frames_done >= cfg.frames) {
@@ -13270,6 +13276,8 @@ static GPU_TRAVEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 #[cfg(test)]
 static GPU_RESTAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
+static GPU_PLAYED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
 static GPU_COMMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
@@ -13290,5 +13298,6 @@ fn window_gpu_recovery_during_travel() {
     GPU_TRAVEL.store(true, std::sync::atomic::Ordering::Relaxed);
     run_configured(cfg, args);
     assert!(GPU_COMMITTED.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(GPU_PLAYED.load(std::sync::atomic::Ordering::Relaxed));
     assert!(GPU_PRESENTED.load(std::sync::atomic::Ordering::Relaxed));
 }
