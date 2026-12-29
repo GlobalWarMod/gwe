@@ -14,6 +14,15 @@ pub(crate) struct Dispatch(Option<Instant>);
 const METRICS: usize = 8;
 pub(crate) type Times = Option<[u64; METRICS]>;
 
+/// One synchronous handoff per crowd, with nested joins local to the pool.
+pub(crate) fn in_pool(op: impl FnOnce() + Send) {
+    #[cfg(test)]
+    if factory::active() {
+        return factory::capture_in_pool(op);
+    }
+    rayon::scope(|_| op());
+}
+
 impl Dispatch {
     pub(crate) fn begin() -> Self {
         let enabled = gwe_profiler::enabled();
@@ -162,6 +171,17 @@ mod factory {
     type Batches = [[u64; METRICS]; 2];
     thread_local! {
         static CAPTURE: Cell<Option<Batches>> = const { Cell::new(None) };
+    }
+
+    // The test enables capture on the owner. Move only that tick's samples
+    // across the join and restore the worker's previous thread-local state.
+    pub(super) fn capture_in_pool(op: impl FnOnce() + Send) {
+        let samples = CAPTURE.take();
+        CAPTURE.set(rayon::scope(|_| {
+            let previous = CAPTURE.replace(samples);
+            op();
+            CAPTURE.replace(previous)
+        }));
     }
 
     pub(super) fn active() -> bool {
