@@ -10047,6 +10047,13 @@ impl Renderer {
                     underground: self.underground,
                     flash: self.fx_flash_intensity,
                 },
+                if self.ray_options.motion_vectors && self.skinned.as_ref().is_some_and(|s| s.batch_instances_count > 0) {
+                    &self.crowd_actors
+                } else {
+                    &[]
+                },
+                self.skinned.as_ref().map_or(&[][..], |s| s.batch_palettes_staging.as_slice()),
+                &self.ray_actors,
             );
         }
         if let Some(world) = &mut self.world {
