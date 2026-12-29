@@ -773,9 +773,9 @@ pub struct PhaseDetail {
     pub combat_fire_ms: f64,
     /// Shot/bullet manager phase (`sim/shots`).
     pub shots_ms: f64,
-    /// Order arbiter at the tick boundary.
+    /// Order arbitration and pre-planning queue capture at the tick boundary.
     pub orders_ms: f64,
-    /// Workload counter passes (before/after planning and the post-commit sample).
+    /// Workload counter passes (after planning and the post-commit sample).
     pub workload_ms: f64,
     /// External frame of inter-character contact resolution: collect + resolve
     /// + apply corrections (the `ContactTotals::ms_total` only covers the
@@ -3269,33 +3269,20 @@ impl WorldSim {
     /// stamps newly waiting agents with the current tick. It no longer seeds
     /// `planned_ever` from clean brains holding a goal or a plan: that used to
     /// count external orders and restored states as planning attempts.
-    fn workload_before_planning(&mut self, tick: u64) {
-        let _z = gwe_profiler::zone!("sim/workload/before");
-        let (agents, brains) = (&self.agents, &self.brains);
-        let capture = |base: usize, rows: &mut [PlanSample]| {
-            for (offset, row) in rows.iter_mut().enumerate() {
-                let i = base + offset;
-                let Some(brain) = brains.brain(i).filter(|b| b.dirty && !agents[i].removed) else {
-                    row.queued = false;
-                    continue;
-                };
-                if !row.queued {
-                    row.since = tick;
-                }
-                row.queued = true;
-                row.goal = brain.goal;
+    fn capture_plan_queue(
+        agents: &[AgentSim], brains: &BrainSet, base: usize, rows: &mut [PlanSample], tick: u64,
+    ) {
+        for (offset, row) in rows.iter_mut().enumerate() {
+            let i = base + offset;
+            let Some(brain) = brains.brain(i).filter(|b| b.dirty && !agents[i].removed) else {
+                row.queued = false;
+                continue;
+            };
+            if !row.queued {
+                row.since = tick;
             }
-        };
-        if crowd_parallel(agents.len()) {
-            self.plan_samples
-                .par_chunks_mut(CROWD_CHUNK)
-                .enumerate()
-                .for_each(|(chunk, rows)| {
-                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/plan_capture");
-                    capture(chunk * CROWD_CHUNK, rows);
-                });
-        } else {
-            capture(0, &mut self.plan_samples);
+            row.queued = true;
+            row.goal = brain.goal;
         }
     }
 
@@ -3661,9 +3648,8 @@ impl WorldSim {
         // goals and queue stamps are captured before the planning phase, the real
         // `plan_batch` participants (solved / failed), the no_goal rejections and
         // the backlog are classified right after it.
-        let t = Instant::now();
-        self.workload_before_planning(tick);
-        let mut workload_ns = t.elapsed().as_nanos() as u64;
+        // Before-planning capture is included in orders_ns.
+        let mut workload_ns = 0u64;
         let t = Instant::now();
         let report = {
             let _z = gwe_profiler::zone!("sim/planning");
@@ -3930,18 +3916,9 @@ impl WorldSim {
         if n == 0 {
             return;
         }
-        // Health of the staggered slice, read once up front: the ECS is not touched
-        // inside the parallel pass (wounds are written back afterwards).
-        let mut slice_hp: Vec<f32> = Vec::with_capacity(n / SENSOR_STRIDE + 1);
-        for i in (slot..n).step_by(SENSOR_STRIDE) {
-            let entity = self.agents[i].entity;
-            slice_hp.push(
-                self.world
-                    .get::<Agent>(entity)
-                    .map(|a| a.hp)
-                    .unwrap_or(0.0),
-            );
-        }
+        // Read the staggered health sample beside the ray on the worker.
+        // No ECS writes occur until all sensor jobs have joined.
+        let world = &self.world;
         let pos = &self.pos_buf[..n];
         let valid = &self.pos_valid[..n];
         let physics = &self.physics;
@@ -3986,7 +3963,7 @@ impl WorldSim {
                         }
                         let alert_roll = next_f32(&mut rng);
                         let wound_roll = next_f32(&mut rng);
-                        let hp = slice_hp[(i - slot) / SENSOR_STRIDE];
+                        let hp = world.get::<Agent>(ag_chunk[k].entity).map_or(0.0, |a| a.hp);
                         if let Some(brain) = br_chunk.get_mut(k) {
                             let busy = brain.ws.get_fact(npc::F_ALERT)
                                 || brain.ws.get_fact(npc::F_IN_COMBAT)
@@ -5218,22 +5195,37 @@ impl WorldSim {
         let n = self.agents.len();
         if !crowd_parallel(n) {
             self.arbitrate_range(0..n, tick);
+            Self::capture_plan_queue(&self.agents, &self.brains, 0, &mut self.plan_samples, tick);
             return;
         }
 
-        // Expiration, pause and resume can only affect the slot being
-        // processed. Resolve targets and apply orders in original slot order.
-        self.agents
-            .par_chunks(CROWD_CHUNK)
-            .map(|chunk| {
+        // Arbitration can only change the issuing slot's brain. Capture the
+        // untouched chunks while they are hot. For chunks with orders, defer
+        // the complete sample (including the old queue age) until after the
+        // ordered serial changes. Both scans share one worker dispatch.
+        let (agents, brains) = (&self.agents, &self.brains);
+        self.plan_samples
+            .par_chunks_mut(CROWD_CHUNK)
+            .enumerate()
+            .map(|(chunk, rows)| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/order_scan");
-                chunk.iter().any(|a| Self::needs_arbitration(a, tick))
+                let base = chunk * CROWD_CHUNK;
+                let pending = agents[base..base + rows.len()].iter()
+                    .any(|a| Self::needs_arbitration(a, tick));
+                if !pending {
+                    Self::capture_plan_queue(agents, brains, base, rows, tick);
+                }
+                pending
             })
             .collect_into_vec(&mut self.order_chunks);
         for block in 0..self.order_chunks.len() {
             if self.order_chunks[block] {
                 let start = block * CROWD_CHUNK;
-                self.arbitrate_range(start..(start + CROWD_CHUNK).min(n), tick);
+                let end = (start + CROWD_CHUNK).min(n);
+                self.arbitrate_range(start..end, tick);
+                Self::capture_plan_queue(
+                    &self.agents, &self.brains, start, &mut self.plan_samples[start..end], tick,
+                );
             }
         }
     }
@@ -11825,7 +11817,16 @@ return mod
         }
         sim.arbitrate_orders(1, &mut counters);
         assert!(sim.agents[CROWD_MIN].order.active);
+        let mut reference = sim.plan_samples.clone();
         sim.arbitrate_orders(2, &mut counters);
+        // Original ordering: capture the whole roster after all expirations.
+        WorldSim::capture_plan_queue(&sim.agents, &sim.brains, 0, &mut reference, 2);
+        for (row, expected) in sim.plan_samples.iter().zip(reference) {
+            assert_eq!(row.queued, expected.queued);
+            assert_eq!(row.since, expected.since);
+            assert_eq!(row.goal, expected.goal);
+            assert_eq!(row.planned_once, expected.planned_once);
+        }
         for i in [0, CROWD_CHUNK - 1, CROWD_CHUNK, CROWD_MIN] {
             assert_eq!(sim.agents[i].order.failure, Some(NavFailReason::Cancelled));
             assert!(!sim.agents[i].order.active);
