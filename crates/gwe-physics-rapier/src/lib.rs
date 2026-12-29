@@ -476,6 +476,7 @@ struct MoveCtx<'a> {
     broad_phase: &'a BroadPhaseBvh,
     guard_walk: bool,
     terrain: Option<&'a BroadPhaseBvh>,
+    mesh: Option<&'a rapier3d::parry::shape::TriMesh>,
     dispatcher: &'a dyn QueryDispatcher,
     bodies: &'a RigidBodySet,
     colliders: &'a ColliderSet,
@@ -1117,6 +1118,22 @@ impl MoveCtx<'_> {
         let low_above_ground = (step_h - LOW_RAY_STEP_MARGIN).max(LOW_RAY_MIN_ABOVE_GROUND);
         let low = (low_above_ground < r + o - 1.0e-3)
             .then_some(low_above_ground - (hh + r + o));
+        // A single conservative box encloses the whole fan, including the
+        // low step ray. Reject only empty space. A BVH overlap still requires
+        // the original per-ray walkable/backface and slide handling.
+        if let Some(mesh) = self.mesh {
+            let end = pos + dir * max_toi;
+            let scale = pos.abs().max(end.abs()).max_element().max(max_toi).max(hh + r + o);
+            let pad = Vector::splat(1.0e-3 + 16.0 * f32::EPSILON * scale);
+            let extent = lateral.abs() * side + up.abs() * hh.max(-low.unwrap_or(0.0)) + pad;
+            let bounds = rapier3d::parry::bounding_volume::Aabb::new(
+                pos.min(end) - extent,
+                pos.max(end) + extent,
+            );
+            if mesh.bvh().intersect_aabb(&bounds).next().is_none() {
+                return fan;
+            }
+        }
         let core = [
             (0.0, -hh),
             (0.0, 0.0),
@@ -2249,12 +2266,21 @@ impl RapierPhysicsWorld {
         }
     }
 
+    // index_terrain guarantees one static obstacle. Only the identity pose
+    // lets the world-space ray bounds query the local mesh BVH directly.
+    fn movement_mesh(&self) -> Option<ColliderHandle> {
+        self.terrain.as_ref()?;
+        let handle = self.bodies_by_id.values().next()?.collider;
+        (self.colliders[handle].position() == &Pose::IDENTITY).then_some(handle)
+    }
+
     /// Read-only context for resolving character moves (usable from rayon workers).
     fn move_ctx(&self) -> MoveCtx<'_> {
         MoveCtx {
             broad_phase: &self.broad_phase,
             guard_walk: self.guard_walk,
             terrain: self.terrain.as_deref(),
+            mesh: self.movement_mesh().and_then(|h| self.colliders[h].shape().as_trimesh()),
             dispatcher: self.narrow_phase.query_dispatcher(),
             bodies: &self.bodies,
             colliders: &self.colliders,
@@ -3177,6 +3203,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 broad_phase: &self.broad_phase,
                 guard_walk: self.guard_walk,
                 terrain: self.terrain.as_deref(),
+                mesh: self.movement_mesh().and_then(|h| self.colliders[h].shape().as_trimesh()),
                 dispatcher: self.narrow_phase.query_dispatcher(),
                 bodies: &self.bodies,
                 colliders: &self.colliders,
@@ -3478,6 +3505,46 @@ mod stage4_contacts {
         assert!(world.add_joint(&fixed(a, c)).is_err());
         assert_eq!(world.joint_count(), 0);
         assert!(world.joints.is_empty());
+    }
+
+    #[test]
+    fn empty_fan_shortcut_preserves_low_and_side_hits() {
+        let mut world = RapierPhysicsWorld::new();
+        // One thin side post and one curb below the centre rays.
+        let mesh = ColliderShape::trimesh(
+            vec![
+                Vec3::new(0.4, 1.1, 0.15),
+                Vec3::new(0.4, 1.6, 0.21),
+                Vec3::new(0.4, 1.1, 0.27),
+                Vec3::new(0.4, 0.0, 1.8),
+                Vec3::new(0.4, 0.48, 2.0),
+                Vec3::new(0.4, 0.0, 2.2),
+            ],
+            vec![[0, 2, 1], [3, 5, 4]],
+        );
+        world.add_body(&BodyDesc::static_body(mesh)).unwrap();
+        world.step(1. / 60.);
+        let q = world.query_pipeline(QueryFilter::default());
+        let mut ctx = world.move_ctx();
+        let indexed = ctx.mesh.take().expect("single static mesh");
+        for (z, blocked) in [(0., true), (1., false), (2., true)] {
+            let cast = |ctx: &MoveCtx<'_>| {
+                ctx.horizontal_limit(
+                    &q, Vector::new(0., 1., z), Vector::Y, Vector::X,
+                    0.2, 0.5, 0.3, 0.02, 0.7, 0.2,
+                )
+            };
+            ctx.mesh = None;
+            let reference = cast(&ctx);
+            assert_eq!(reference.blocked, blocked, "z={z}");
+            ctx.mesh = Some(indexed);
+            let hit = cast(&ctx);
+            assert_eq!(hit.travel.to_bits(), reference.travel.to_bits());
+            assert_eq!(hit.handle, reference.handle);
+            assert_eq!(hit.normal, reference.normal);
+        }
+        world.add_body(&BodyDesc::dynamic(ColliderShape::sphere(0.2))).unwrap();
+        assert!(world.move_ctx().mesh.is_none());
     }
 
     #[test]
