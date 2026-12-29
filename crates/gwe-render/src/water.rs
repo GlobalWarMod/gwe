@@ -18,6 +18,7 @@
 
 use crate::shader_files::{load_shader, VARS_NONE};
 
+pub(crate) const VARS_WATER_RT: &[(&str, &str)] = &[("water_ssr", "1"), ("ray_query", "1")];
 pub(crate) const VARS_WATER_SSR: &[(&str, &str)] = &[("water_ssr", "1")];
 
 /// Water shader mode (`--water xray|high`).
@@ -400,6 +401,25 @@ mod tests {
             assert!(!base.contains("opaque_hdr"));
             assert!(!base.contains("trace_water_ray"));
         }
+    }
+
+    #[test]
+    fn water_ray_variant_reuses_scene_and_keeps_texture_count() {
+        let ssr = load_shader("water_high.wgsl", true, VARS_WATER_SSR);
+        let rt = load_shader("water_high.wgsl", true, VARS_WATER_RT);
+        assert!(!ssr.contains("rayQueryInitialize"));
+        assert_eq!(rt.matches("rayQueryInitialize").count(), 1);
+        assert_eq!(ssr.matches("texture_2d<").count(), rt.matches("texture_2d<").count());
+        let module = naga::front::wgsl::parse_str(&rt)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&rt)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::RAY_QUERY,
+        ).validate(&module).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&rt)));
+        let bindings: Vec<_> = module.global_variables.iter()
+            .filter_map(|(_, v)| v.binding.as_ref())
+            .filter(|b| b.group == 2).map(|b| b.binding).collect();
+        assert_eq!(bindings, [0, 1]);
     }
 
     #[test]
