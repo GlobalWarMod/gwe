@@ -746,6 +746,7 @@ struct WorldMaterialGpu {
 }
 /// One drawable material range of the world mesh (full material batch).
 struct WorldBatchGpu {
+    bounds: [f32; 4],
     index_start: u32,
     index_count: u32,
     /// Index into [`WorldGpu::materials`].
@@ -757,6 +758,13 @@ struct WorldBatchGpu {
 
 #[path = "local_casters.rs"]
 mod local_casters;
+#[path = "local_maps.rs"]
+mod local_maps;
+#[path = "local_projection.rs"]
+mod local_projection;
+#[path = "local_skin.rs"]
+mod local_skin;
+
 
 #[path = "lamp_blockers.rs"]
 mod lamp_blockers;
@@ -1193,6 +1201,7 @@ struct GbTargetGpu {
     depth: TextureResource,
     /// Per-view `LightUniform` (inverse view-projection, view matrix, camera
     /// position, clear colour, target size).
+    local: local_maps::Maps,
     light_uniform: Buffer,
     /// Lighting pass group 0: uniform + environment + G0/G1/G2 + depth.
     light_bind_group: BindGroup,
@@ -5137,6 +5146,7 @@ impl Renderer {
                 }
             };
             drawable.push(WorldBatchGpu {
+                bounds: local_maps::bounds(mesh, b.index_start, b.index_count),
                 index_start: b.index_start,
                 index_count: b.index_count,
                 material,
@@ -5620,7 +5630,7 @@ impl Renderer {
         if self.crowd_options.byte_limit == 0 || n == 0 {
             return 0;
         }
-        let ids = parts * n * self.views.len() as u64 * crate::crowd::PASSES as u64 * 4;
+        let ids = parts * n * (self.views.len() as u64 * crate::crowd::PASSES as u64 + 1) * 4;
         n * (crate::skinned::SKIN_INSTANCE_BYTES + u64::from(bones) * SKIN_MATRIX_BYTES as u64)
             + ids.next_multiple_of(16)
     }
@@ -6354,6 +6364,9 @@ impl Renderer {
         let _zone = gwe_profiler::zone!("render/crowd_lists");
         let out = &mut self.crowd_indices;
         out.clear();
+        if self.contact_shadows && self.deferred && (self.flashlight || self.underground) {
+            local_skin::append_indices(out, main, &self.skin_parts, &self.crowd_actors);
+        }
         let bones = main.bones as usize;
         let poses = bytemuck::cast_slice(&main.batch_palettes_staging);
         for (idx, &vi) in active.iter().enumerate() {
@@ -6475,7 +6488,7 @@ impl Renderer {
         } else {
             parts.iter().map(|(_, m)| m.count_ones() as usize).sum()
         };
-        let ids = slots as u64 * self.views.len() as u64 * crate::crowd::PASSES as u64 * 4;
+        let ids = slots as u64 * (self.views.len() as u64 * crate::crowd::PASSES as u64 + 1) * 4;
         let cap = |need: u64, old: u64| {
             if need <= old {
                 Ok(old)
@@ -8612,6 +8625,9 @@ impl Renderer {
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::Texture2DDepth,
                 },
+                BindGroupLayoutEntry { binding: 6, visibility: ShaderStages::FRAGMENT, ty: BindingType::Texture2DDepth },
+                BindGroupLayoutEntry { binding: 7, visibility: ShaderStages::FRAGMENT, ty: BindingType::Texture2DDepth },
+                BindGroupLayoutEntry { binding: 8, visibility: ShaderStages::FRAGMENT, ty: BindingType::UniformBuffer },
             ],
         })?;
         // --- GBuffer MRT targets + lighting pass pipeline --------------------
@@ -8871,6 +8887,7 @@ impl Renderer {
                 BufferUsage::UNIFORM | BufferUsage::COPY_DST,
             ))?;
             device.write_buffer(&light_uniform, 0, &[0u8; LIGHT_UNIFORM_BYTES as usize]);
+            let local = local_maps::Maps::new(self, vi == PRIMARY_VIEW_INDEX)?;
             let light_bind_group = device.create_bind_group(&BindGroupDesc {
                 label: format!("gbuffer-light-bg-{vi}"),
                 layout: light_layout.clone(),
@@ -8907,6 +8924,11 @@ impl Renderer {
                         binding: 5,
                         resource: BindingResource::Texture(depth.clone()),
                     },
+                    BindGroupEntry { binding: 6, resource: BindingResource::Texture(local.depth[0].clone()) },
+                    BindGroupEntry { binding: 7, resource: BindingResource::Texture(local.depth[1].clone()) },
+                    BindGroupEntry { binding: 8, resource: BindingResource::UniformBuffer {
+                        buffer: local.params.clone(), offset: 0, size: 144,
+                    }},
                 ],
             })?;
             let entry = GbTargetGpu {
@@ -8918,6 +8940,7 @@ impl Renderer {
                 depth,
                 light_uniform,
                 light_bind_group,
+                local,
             };
             total_bytes += entry.bytes();
             gbuffer.push(entry);
@@ -10724,6 +10747,9 @@ impl Renderer {
         let enc_start = Instant::now();
         let _zencode = gwe_profiler::zone!(self.view_encode_zones[view_index]);
         let mut encoder = self.device.begin_encoder(&view.name)?;
+        if self.deferred && view_index == PRIMARY_VIEW_INDEX {
+            self.record_local_maps(&mut *encoder);
+        }
         let gpu_base = if self.gpu_timers.is_some() {
             Some(view_index as u32 * GPU_SLOTS_PER_VIEW)
         } else {
@@ -15985,6 +16011,26 @@ pub(crate) mod tests {
         }
     }
 
+    // A real skinned caster outside the camera frustum. Only its projected
+    // shadow can change the visible wall.
+    fn local_quad(r: &mut Renderer, half: f32, horizontal: bool) {
+        let vertices = [(-half,-half),(half,-half),(half,half),(-half,half)]
+            .map(|(x,y)| crate::skinned::SkinnedVertex {
+                position: if horizontal { [x,0.,y] } else { [x,y,0.] },
+                uv: [0.;2], normal: [0.,1.,0.], bones: [0;4], weights: [1.,0.,0.,0.],
+            });
+        let mesh = SkinnedMesh {
+            vertices: vertices.to_vec(), indices: vec![0,1,2,0,2,3,2,1,0,3,2,0], bone_count: 1,
+        };
+        r.set_skinned_mesh(&mesh, &solid_texture([255;4])).unwrap();
+    }
+
+    fn move_local_quad(r: &mut Renderer, position: Vec3) {
+        r.set_skinned_instances(&[SkinnedInstance {
+            model: Mat4::from_translation(position), tint: [1.;4], skin: &[Mat4::IDENTITY],
+        }]).unwrap();
+    }
+
     #[test]
     fn underground_blocks_weather_and_flashlight_is_reversible() {
         let _gpu = gpu_test_lock();
@@ -16016,15 +16062,16 @@ pub(crate) mod tests {
             assert!(changed > 500, "torch changed {changed} pixels, deferred={deferred}");
             if deferred {
                 r.set_contact_shadows(true);
-                r.local_casters.push([-2., 0., 0.5, 0.26]);
+                local_quad(&mut r, 0.028, false);
+                move_local_quad(&mut r, Vec3::new(-1.784, 1., 0.9));
                 let shadow = render_bytes(&mut r, &device, 2);
                 assert!(changed_pixels(&lit, &shadow) > 100);
-                // A body at the shoulder cannot eclipse the whole flashlight.
-                r.local_casters[0] = [-1.76, 0., 1., 0.26];
+                r.set_contact_shadows(false);
                 assert!(render_bytes(&mut r, &device, 2) == lit);
-                r.local_casters[0][0] += 4.;
+                r.set_contact_shadows(true);
+                move_local_quad(&mut r, Vec3::new(2., 1., 0.9));
                 assert!(render_bytes(&mut r, &device, 2) == lit);
-                r.local_casters.clear();
+                r.set_skinned_instances(&[]).unwrap();
                 r.set_contact_shadows(false);
             }
             r.set_flashlight(false);
@@ -16049,20 +16096,35 @@ pub(crate) mod tests {
         batches[0].lightmap = 2;
         batches[0].hemi = 2;
         r.set_underground(true);
-        r.set_indoor_lamps(&[[-2., 1., 2., 6., 1., 1., 1., 0.]]);
+        r.set_indoor_lamps(&[[-2., 3., 2., 6., 1., 1., 1., 0.]]);
         r.set_world_batches(&mesh, &textures, &batches).unwrap();
         let center = Vec3::new(-2., 1., 0.);
         r.views_mut()[0].camera = crate::Camera::look_at(center + Vec3::Z, center, 60.);
         r.set_deferred(true).unwrap();
         r.set_contact_shadows(true);
         let empty = render_bytes(&mut r, &device, 2);
-        r.local_casters.push([-2.3, 0., 0.5, 0.26]);
+        local_quad(&mut r, 0.15, true);
+        move_local_quad(&mut r, Vec3::new(-2.2, 2., 1.));
         let left = render_bytes(&mut r, &device, 2);
-        r.local_casters[0][0] = -1.7;
+        move_local_quad(&mut r, Vec3::new(-1.8, 2., 1.));
         let right = render_bytes(&mut r, &device, 2);
         assert!(changed_pixels(&left, &right) > 100);
         assert!(changed_pixels(&empty, &left) > 100);
-        r.local_casters.clear();
+        r.set_skinned_instances(&[]).unwrap();
+        assert!(render_bytes(&mut r, &device, 2) == empty);
+
+        // Republish a rigid panel behind the camera and between lamp and wall.
+        let mut panel = mesh.clone();
+        for v in panel.vertices.chunks_exact_mut(WORLD_VERTEX_FLOATS).skip(4) {
+            v[0] = -2.0 + (v[0] - 2.0) * 0.2;
+            v[2] = 1.15 + (v[1] - 1.0) * 0.15;
+            v[1] = 2.15;
+        }
+        panel.indices[6..].copy_from_slice(&[4,6,5,4,7,6]);
+        r.set_world_batches(&panel, &textures, &batches).unwrap();
+        let blocked = render_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&empty, &blocked) > 100);
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
         assert!(render_bytes(&mut r, &device, 2) == empty);
     }
 
