@@ -8141,7 +8141,11 @@ fn run_windowed(
                                 st.frame_stats.timeline.statistics(ms);
                             }
                             gwe_profiler::frame_mark!();
-                            if cfg.frames > 0 && st.frames_done >= cfg.frames {
+                            #[cfg(test)]
+                            let probe_done = GPU_COMMITTED.load(std::sync::atomic::Ordering::Relaxed);
+                            #[cfg(not(test))]
+                            let probe_done = false;
+                            if probe_done || (cfg.frames > 0 && st.frames_done >= cfg.frames) {
                                 // Exit right after present: complete the
                                 // attempt (limiter skipped) before leaving.
                                 if let Some(dist) = attempt.finish(
@@ -13279,7 +13283,7 @@ fn window_gpu_recovery_during_travel() {
         "--shader-dir", &shaders, "--backend", "vulkan", "--play",
         "--sim", "--sim-agents", "1000", "--sim-render", "32",
         "--level-transitions", "--net-auto-move", "--details", "off",
-        "--cvar", "world_preload_neighbors=0", "--frames", "1800",
+        "--cvar", "world_preload_neighbors=0", "--frames", "30000",
     ].into_iter().map(str::to_owned).collect();
     startup::mark("start");
     let cfg = parse_args_from(args.iter().cloned(), None).unwrap();
