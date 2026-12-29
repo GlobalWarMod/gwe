@@ -1738,6 +1738,23 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
     load_with_options(root_path, level_arg, LoadOptions::default())
 }
 
+/// Keep the active world's Rayon jobs independent of parallel material
+/// lookup, file reads and texture decoding. Foreground startup retains its
+/// existing pool. Reuse this small pool across consecutive transitions.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn load_background(root: &str, level: &str, cancel: &crate::startup::Cancel) -> Result<LevelAssets, String> {
+    static WORKERS: std::sync::OnceLock<Result<rayon::ThreadPool, String>> = std::sync::OnceLock::new();
+    cancel.check()?;
+    let pool = WORKERS.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cpus.saturating_sub(2).clamp(1, 3))
+            .thread_name(|n| format!("gwe-preload-{n}"))
+            .build().map_err(|e| format!("asset workers: {e}"))
+    }).as_ref().map_err(Clone::clone)?;
+    pool.install(|| load_cancelable(root, Some(level), LoadOptions::default(), cancel))
+}
+
 /// Loads a whole level, optionally without the spawn static objects
 /// (`opts.statics = false`) or with the collider debug overlay
 /// (`opts.draw_colliders = true`).

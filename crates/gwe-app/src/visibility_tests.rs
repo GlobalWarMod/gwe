@@ -744,7 +744,7 @@ fn atlas_handoff(live: bool) {
                 let loader = scope.spawn(move || {
                     let mut next = sim(b);
                     progress.store(1, Ordering::Release);
-                    let data = crate::level::load(&game_root(), Some(b)).unwrap();
+                    let data = crate::level::load_background(&game_root(), b, &crate::startup::Cancel::default()).unwrap();
                     assert!(!data.batches.is_empty());
                     progress.store(2, Ordering::Release);
                     let mut dst = Renderer::new(gpu.clone(), RendererConfig {
@@ -793,13 +793,16 @@ fn atlas_handoff(live: bool) {
                 });
                 let mut active = Vec::new();
                 let mut peaks = [0.0_f64; 6];
+                let mut worst = (0.0,0.0,0usize);
                 let mut over = [0usize; 6];
                 loop {
                     let t = Instant::now();
                     assert_eq!(current.tick().move_errors, 0);
+                    let tick_ms = t.elapsed().as_secs_f64()*1000.;
                     frame(&mut src);
                     let elapsed = t.elapsed().as_secs_f64()*1000.;
                     let stage = phase.load(Ordering::Acquire);
+                    if elapsed > worst.0 + worst.1 { worst = (tick_ms, elapsed - tick_ms, stage); }
                     peaks[stage] = peaks[stage].max(elapsed);
                     over[stage] += usize::from(elapsed > 1000.0/60.0);
                     active.push(elapsed);
@@ -811,7 +814,7 @@ fn atlas_handoff(live: bool) {
                         Err(_) => panic!("scene loader stopped"),
                     }
                 }
-                eprintln!("5W-live {b} end_phase=sim,assets,renderer,upload,finish,ready max_ms={peaks:.3?} over_16ms={over:?}");
+                eprintln!("5W-live {b} end_phase=sim,assets,renderer,upload,finish,ready max_ms={peaks:.3?} over_16ms={over:?} worst_tick_frame_phase={worst:.3?}");
                 let setup = start.elapsed().as_secs_f64()*1000.;
                 let mut times = Vec::new();
                 for _ in 0..101 {
