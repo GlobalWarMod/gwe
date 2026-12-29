@@ -13310,16 +13310,27 @@ pub(crate) mod tests {
         r.set_contact_shadows(true);
         r.set_flashlight(true);
         let baseline = render_bytes(&mut r, &device, 2);
-        for _ in 0..2 {
-            r.set_visual_options(511, 60);
+        // Repeat the round trip with all optional specializations together.
+        // Individually valid shader variants can still conflict when combined.
+        for extended in [false, true] {
+            let flags = if extended {
+                511 | VISUAL_RT_TEMPORAL_REACTIVE | VISUAL_TERRAIN_VARIATION
+            } else {
+                511
+            };
+            r.set_visual_options(flags, 60);
             assert!(r.ray_history.is_some() && r.ray_lighting.is_some());
             assert!(r.local_bounce_active(PRIMARY_VIEW_INDEX));
             r.set_ray_options(RayOptions {
                 resolution_scale: 0.5, denoiser: true, checkerboard: true,
-                motion_vectors: true, volume: 1, gi_dynamic: true, gi_bounces: 2,
-                geometry_debug: 1,
+                motion_vectors: true, volume: if extended { 3 } else { 1 },
+                gi_dynamic: true, gi_bounces: 2, gi_surface: extended,
+                shadow_filter: extended, reflection_hybrid: extended,
+                material_pbr: extended, budget_guard: extended, geometry_debug: 1,
                 ..Default::default()
             });
+            assert_eq!(r.ray_options.material_pbr, extended);
+            assert!(r.ray_history.is_some(), "unexpected fallback without history");
             assert!(r.ray_lighting.as_ref().unwrap().gather.is_some());
             render_bytes(&mut r, &device, 3);
             r.set_ray_options(RayOptions::default());
