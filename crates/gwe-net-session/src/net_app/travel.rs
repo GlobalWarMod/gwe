@@ -270,6 +270,13 @@ impl NetSession {
             }
             rep.client_joined(*peer);
         }
+        // Held players move with the campaign but have no active transport
+        // and must neither vote nor receive replication until they reconnect.
+        if let Some(server) = players.as_mut() {
+            for held in &self.reconnect.grace_entries {
+                server.add_peer(held.peer)?;
+            }
+        }
         let map = self.travel.pending.take().unwrap().map.unwrap();
         if self.role == NetRole::Host {
             let hash = map.network_identity().combined_hash();
