@@ -3007,7 +3007,7 @@ impl WorldSim {
             let candidate_since_tick = r.u64().map_err(err)?;
             let contact_checked_tick = r.u64().map_err(err)?;
             let (maneuver, suppressed_until, supporting_until, pressure_source) = if version >= 4 {
-                tactics::decode(&mut r, n, tick, cover_ticks, self.nav.as_ref())?
+                tactics::decode(&mut r, n, tick, cover_ticks, self.nav.as_ref(), self.nav_y_offset)?
             } else {
                 (None, 0, 0, None)
             };
@@ -3263,6 +3263,9 @@ fn validate_combat_states(
             ("target", s.target),
             ("LOS candidate", s.los_candidate),
             ("attacker", s.last_attacker),
+            ("pressure source", s.pressure_source),
+            ("maneuver threat", s.maneuver.map(|m| m.threat)),
+            ("maneuver support", s.maneuver.and_then(|m| m.support)),
         ] {
             if let Some(other) = r {
                 if other as usize >= n {
@@ -3333,7 +3336,10 @@ fn validate_combat_states(
             ));
         }
         let me = i as u32;
-        if s.target == Some(me) || s.los_candidate == Some(me) || s.last_attacker == Some(me) {
+        if s.target == Some(me) || s.los_candidate == Some(me) || s.last_attacker == Some(me)
+            || s.pressure_source == Some(me)
+            || s.maneuver.is_some_and(|m| m.threat == me || m.support == Some(me))
+        {
             return Err(format!("Combat section agent {i} refers to itself"));
         }
         if !s.alive {
@@ -3342,7 +3348,7 @@ fn validate_combat_states(
                     "Combat section dead agent {i} keeps a target, candidate or attacker"
                 ));
             }
-            if s.retreating || s.panic || s.cover_side != 0 || s.timed_action != NO_ACTION {
+            if s.retreating || s.panic || s.cover_side != 0 || s.timed_action != NO_ACTION || s.maneuver.is_some() {
                 return Err(format!(
                     "Combat section dead agent {i} keeps a retreat/panic/cover/timed action"
                 ));

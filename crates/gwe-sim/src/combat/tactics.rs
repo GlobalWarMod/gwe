@@ -40,6 +40,7 @@ impl WorldSim {
             let state = &agent.combat;
             if state.maneuver.is_none()
                 && state.alive
+                && !agent.removed
                 && tick < state.supporting_until
                 && tick >= state.suppressed_until
                 && !self.combat_is_panicking(i)
@@ -65,6 +66,16 @@ impl WorldSim {
             let arrived = horizontal_distance(own, maneuver.destination) <= ARRIVAL_RADIUS
                 && (own.y - maneuver.destination.y).abs() <= NAV_ARRIVAL_HEIGHT;
             let eligible = self.combat_maneuver_valid(i, maneuver, tick)
+                && maneuver.support.is_none_or(|support| {
+                    record_los(
+                        combat_ray(
+                            &self.physics,
+                            self.combat_ecs_pos(support as usize),
+                            self.combat_ecs_pos(threat),
+                        ),
+                        counters,
+                    )
+                })
                 && !reserved.contains(&maneuver.node)
                 && (maneuver.support.is_none() || !group.is_some_and(|key| flanks.contains(&key)));
 
@@ -109,7 +120,11 @@ impl WorldSim {
             }
             let agent = &self.agents[i];
             let state = &agent.combat;
-            if !state.alive || state.maneuver.is_some() || self.combat_is_panicking(i) {
+            if !state.alive
+                || agent.removed
+                || state.maneuver.is_some()
+                || self.combat_is_panicking(i)
+            {
                 continue;
             }
             let pressed = tick < state.suppressed_until;
@@ -164,6 +179,8 @@ impl WorldSim {
         let state = &agent.combat;
         let threat = maneuver.threat as usize;
         if !state.alive
+            || agent.removed
+            || self.agents[threat].removed
             || self.combat_is_panicking(i)
             || !self.agents[threat].combat.alive
             || !self.combat_hostile(i, threat)
@@ -186,6 +203,7 @@ impl WorldSim {
             && agent.squad.is_some()
             && agent.squad == supporter.squad
             && gunner.alive
+            && !supporter.removed
             && gunner.target == state.target
             && gunner.ammo > 0
             && !self.combat_is_panicking(support as usize)
@@ -213,6 +231,14 @@ impl WorldSim {
         let graph = self.nav.as_ref()?;
         let own = self.combat_ecs_pos(i);
         let enemy = self.combat_ecs_pos(threat as usize);
+        if let Some(support) = support {
+            if !record_los(
+                combat_ray(&self.physics, self.combat_ecs_pos(support as usize), enemy),
+                counters,
+            ) {
+                return None;
+            }
+        }
         let floor = own.y - self.nav_y_offset;
         let filter = NodeFilter::floor(floor, NAV_ARRIVAL_HEIGHT);
         let start = graph.nearest_node_filtered([own.x, floor, own.z], 1.0, &filter)?;
@@ -338,6 +364,7 @@ pub(super) fn decode(
     tick: u64,
     hold: u64,
     graph: Option<&NavGraph>,
+    nav_y_offset: f32,
 ) -> Result<(Option<Maneuver>, u64, u64, Option<u32>), String> {
     let bad = || "invalid combat maneuver snapshot".to_owned();
     let err = |e: SnapshotError| e.to_string();
@@ -369,6 +396,10 @@ pub(super) fn decode(
             || threat as usize >= n
             || support.is_some_and(|id| id as usize >= n || id == threat)
         {
+            return Err(bad());
+        }
+        let [x, y, z] = graph.node_position(node);
+        if destination != Vec3::new(x, y + nav_y_offset, z) {
             return Err(bad());
         }
         Some(Maneuver {
