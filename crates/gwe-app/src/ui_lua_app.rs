@@ -146,6 +146,7 @@ pub struct LuaUiApp {
     uploaded_screen_count: usize,
     uploaded_once: bool,
     texture_revision: u64,
+    user_scale: f32,
     key: Option<FrameKey>,
     /// Named-node rects already logged (`GWE_UI_RECTS` debug aid).
     rects_logged: bool,
@@ -166,6 +167,15 @@ pub struct LuaUiApp {
 }
 
 impl LuaUiApp {
+    // The layout engine already adapts to physical pixels. Preserve the same
+    // retained tree (including edit focus) for text, pointer and drawing.
+    pub fn set_user_scale(&mut self, scale: f32) {
+        if self.user_scale != scale {
+            self.user_scale = scale;
+            self.key = None;
+        }
+    }
+
     /// Opens the Lua API on `root`, loads `scripts/<module>/main.lua` and
     /// selects `screen` (default: the module name). Layout/draw/textures are
     /// built lazily by the first [`LuaUiApp::frame`] call.
@@ -278,6 +288,7 @@ impl LuaUiApp {
             uploaded_screen_count: 0,
             uploaded_once: false,
             texture_revision: 0,
+            user_scale: 1.0,
             key: None,
             rects_logged: false,
             stats,
@@ -363,6 +374,7 @@ impl LuaUiApp {
             uploaded_screen_count: 0,
             uploaded_once: false,
             texture_revision: 0,
+            user_scale: 1.0,
             key: None,
             rects_logged: false,
             stats,
@@ -721,7 +733,7 @@ impl LuaUiApp {
             if log_rects {
                 // Debug aid for automated UI tests (`GWE_UI_RECTS=1`): log
                 // the pixel rect of every named node once.
-                let _ = screen.layout(viewport, 1.0, shaper);
+                let _ = screen.layout(viewport, self.user_scale, shaper);
                 for (name, rect) in screen.named_rects() {
                     log::info!(
                         target: "ui_lua",
@@ -733,7 +745,7 @@ impl LuaUiApp {
                     );
                 }
             }
-            let draw = screen.draw(viewport, 1.0, shaper);
+            let draw = screen.draw(viewport, self.user_scale, shaper);
             let rebuilt = draw.build_count != builds_before;
             let key = FrameKey {
                 stamp,
@@ -932,7 +944,7 @@ impl LuaUiApp {
             let api = &self.api;
             let shaper = &mut self.shaper;
             if let Ok(mut screen) = api.ui().access(&self.screen) {
-                let _ = screen.layout(viewport, 1.0, shaper);
+                let _ = screen.layout(viewport, self.user_scale, shaper);
             }
         }
         match self.api.ui().send_event(&self.screen, event) {
@@ -985,7 +997,7 @@ impl LuaUiApp {
             return;
         }
         if let Ok(mut screen) = self.api.ui().access(&self.screen) {
-            let _ = screen.layout(viewport, 1.0, &mut self.shaper);
+            let _ = screen.layout(viewport, self.user_scale, &mut self.shaper);
         }
         match self.api.ui().send_text(&self.screen, text) {
             Ok(result) => {
@@ -2231,4 +2243,17 @@ mod tests {
         assert_eq!(tex.data, vec![10, 20, 30, 255]);
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+pub fn parse_scale(value: &str) -> Result<f32, String> {
+    value.parse::<f32>().ok().filter(|v| (0.75..=2.0).contains(v))
+        .ok_or_else(|| "--lua-ui-scale requires a number in 0.75..2".to_owned())
+}
+
+#[test]
+fn lua_scale_rejects_nonfinite_and_out_of_bounds() {
+    for s in ["NaN", "inf", "0", "0.74", "2.01", ""] {
+        assert!(parse_scale(s).is_err());
+    }
+    for n in [0.75, 1.0, 1.5, 2.0] { assert_eq!(parse_scale(&n.to_string()), Ok(n)); }
 }

@@ -307,6 +307,7 @@ impl WeaponApp {
         next.condition = previous.condition;
         next.misfire = previous.misfire;
         next.rng = previous.rng;
+        manager.set_standalone_speed(self.manager.standalone_speed());
         self.manager = manager;
         self.shooter = shooter;
         self.events.clear();
@@ -477,6 +478,10 @@ impl WeaponApp {
     #[allow(dead_code)]
     pub fn tick(&self) -> u64 {
         self.tick
+    }
+
+    pub fn set_projectile_speed(&mut self, speed: u32) -> bool {
+        self.manager.set_standalone_speed(speed)
     }
 
     /// Standalone shot manager (diagnostics / tests).
@@ -904,6 +909,18 @@ impl WeaponApp {
                         if *id == bullet && (*t, *s) == (tick, shooter) => [-direction[0], -direction[1], -direction[2]],
                     _ => [0.0, 1.0, 0.0],
                 };
+                if self.manager.standalone_speed() != 0 && !matches!(
+                    index.checked_sub(1).and_then(|i| self.events.get(i)),
+                    Some(ShotEvent::ShotFired { bullet: id, .. }) if *id == bullet
+                ) {
+                    if let Some(record) = self.manager.bullets().find(|r| r.id == bullet) {
+                        if fx.tracer(tick, Tracer::new(record.origin, point)) {
+                            self.tracers_spawned += 1;
+                        } else {
+                            self.fx_refused += 1;
+                        }
+                    }
+                }
                 let mut impact_ok = false;
                 if kind != BulletKind::Miss {
                     let impact = contact_fx(point, normal, contact_normal, surface, kind);

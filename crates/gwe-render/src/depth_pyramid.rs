@@ -41,6 +41,15 @@ impl DepthPyramid {
         input: &TextureResource,
         extra: TextureUsage,
     ) -> Result<Self, RhiError> {
+        Self::limited(device, input, extra, usize::MAX)
+    }
+
+    pub(crate) fn limited(
+        device: &dyn Device,
+        input: &TextureResource,
+        extra: TextureUsage,
+        levels: usize,
+    ) -> Result<Self, RhiError> {
         if !device.capabilities().supports_depth_cull()
             || !matches!(input.format(), Format::Depth32Float | Format::R32Float)
             || input.width() == 0
@@ -119,7 +128,7 @@ impl DepthPyramid {
             })?;
             steps.push((pipeline.clone(), group, [w.div_ceil(8), h.div_ceil(8), 1]));
             chain.push(dst);
-            if w == 1 && h == 1 {
+            if (w == 1 && h == 1) || chain.len() >= levels {
                 break;
             }
         }

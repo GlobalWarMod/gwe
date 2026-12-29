@@ -166,6 +166,7 @@ struct Config {
     ui: Option<String>,
     /// Localization language of the UI screen (`--ui-lang`, default `rus`).
     ui_lang: String,
+    lua_ui_scale: f32,
     /// Lua UI module to load (`--ui-lua <module>`):
     /// `<root>/gamedata/scripts/<module>/main.lua`.
     ui_lua: Option<String>,
@@ -420,6 +421,7 @@ struct Config {
     /// `--weapon-auto <ticks>`: synthetic firing every N weapon ticks (auto
     /// reload when empty; tests/benches; `0` = off, default).
     weapon_auto: u64,
+    projectile_speed: u32,
     weapon_camera_ray: bool,
 }
 
@@ -465,6 +467,7 @@ impl Default for Config {
             sim_combat: false,
             ui: None,
             ui_lang: "rus".to_string(),
+            lua_ui_scale: 1.0,
             ui_lua: None,
             ui_screen: None,
             no_cull: false,
@@ -564,6 +567,7 @@ impl Default for Config {
             weapon_scope: None,
             weapon_laser: None,
             weapon_auto: 0,
+            projectile_speed: 0,
             weapon_camera_ray: false,
         }
     }
@@ -625,6 +629,7 @@ fn print_help() {
     println!("  --weapon-laser <section>  mount a laser alongside the sight (--laser enables the beam)");
     println!("  --weapon-scope <section>  mount a compatible sight or laser module (--laser) on the HUD weapon (--play --weapon)");
     println!("  --weapon-camera-ray  fire synthetic shots from the headless --camera override");
+    println!("  --projectile-speed N  player projectile speed in m/s (1..5000, default hitscan)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
     println!("  --moving-prop auto|ID  animate a spawn mesh for rendering checks (visual only, --fixed-time 0/1 for rest/moved)");
@@ -650,6 +655,7 @@ fn print_help() {
     println!("  --ui <screen>        GlobalWar UI screen to overlay (e.g. gw_main_tiles, maingame_16, ui_mm_opt)");
     println!("  --ui-lang rus|eng    UI localization language (default rus)");
     println!("  --ui-lua <module>    Lua UI module (scripts/<module>/main.lua) drawn through the UI pass");
+    println!("  --lua-ui-scale N      Lua screen accessibility multiplier, 0.75..2 (default 1)");
     println!("  --ui-screen <name>   Lua UI screen to present (default: the module name)");
     println!("  --ui-hud            attach the Rust HUD + inventory overlay (with --ui-lua)");
     println!("  --hud-inventory     start with the HUD inventory panel open");
@@ -706,6 +712,9 @@ fn print_help() {
     println!("  --weather-rain-layers N   rain layers: 1 legacy (default) | 2 near streaks + far veil");
     println!("  --weather-gust F          wind gust factor 0..=1 (default 0)");
     println!("  --weather-gust-period S   wind gust period seconds 0.5..=60 (default 4)");
+    println!("  --campaign-scale N   new world clock multiplier (1..60, default 1), including offline ALife and dynamic weather");
+    println!("  --campaign-epoch-ms N  initial campaign timestamp in milliseconds (default 0, restored from saves)");
+    println!("  --probe-transitions  report level changer volumes and player crossings without teleporting (--play)");
     println!("  --weather-dynamic [seed]  dynamic weather transitions: hold 240 s / blend 10 s between clear|pasmurno|rain|groza (deterministic seed, default 1; default off)");
     println!("  --no-weather-dynamic      disable dynamic weather (same as `--weather-dynamic off` / `r_weather_dynamic 0`)");
     println!("  --weather-dynamic-seed N  dynamic weather PRNG seed, 0..=2147483647 (default 1; alias of r_weather_dynamic_seed)");
@@ -1219,6 +1228,11 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--body-shadow" => cfg.body_shadow = true,
             "--free-cam" => cfg.free_cam = true,
+            "--projectile-speed" => {
+                cfg.projectile_speed = next("--projectile-speed")?.parse::<u32>().ok()
+                    .filter(|n| (1..=5000).contains(n))
+                    .ok_or("--projectile-speed expects 1..5000 m/s")?;
+            }
             "--weapon" => {
                 let value = next("--weapon")?;
                 cfg.weapon = Some(
@@ -1299,6 +1313,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.ui_lang = lang;
             }
             "--ui-lua" => cfg.ui_lua = Some(next("--ui-lua")?),
+            "--lua-ui-scale" => cfg.lua_ui_scale = ui_lua_app::parse_scale(&next("--lua-ui-scale")?)?,
             "--ui-screen" => cfg.ui_screen = Some(next("--ui-screen")?),
             "--ui-hud" => cfg.ui_hud = true,
             "--hud-inventory" => cfg.hud_inventory = true,
@@ -2004,6 +2019,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
         && (!cfg.headless || !cfg.play || cfg.camera.is_none() || cfg.weapon_auto == 0 || cfg.demo_views)
     {
         return Err("--weapon-camera-ray requires --headless --play --camera --weapon-auto without --demo-views".into());
+    }
+    if cfg.projectile_speed > 0 && cfg.weapon.is_none() {
+        return Err("--projectile-speed requires --weapon".into());
     }
     if cfg.weapon_auto > 0 && cfg.weapon.is_none() {
         return Err("--weapon-auto requires --weapon".to_string());
@@ -3763,6 +3781,7 @@ fn emit_run_outcome(
 
 fn run_headless(
     cfg: &Config,
+    mut transitions: Option<transition_probe::Tracker>,
     assets: Option<Arc<level::LevelAssets>>,
     mut display: Box<DisplayAssets>,
     mut weapon: Option<weapon_app::WeaponApp>,
@@ -4025,6 +4044,10 @@ fn run_headless(
             );
         }
         if let Some(pl) = player.as_ref() {
+            if let Some(t) = transitions.as_mut() {
+                let v = pl.controller.player.position;
+                t.sample([v.x, v.y, v.z]);
+            }
             pl.apply_views(renderer.views_mut(), focus.unwrap_or_default());
         } else {
             match focus {
@@ -4719,6 +4742,7 @@ struct WindowedState {
     instance: WgpuInstance,
     surface_format: rhi::Format,
     presented_since_attach: bool,
+    surface_retry: SurfaceRetry,
     device: Arc<dyn Device>,
     renderer: Renderer,
     start: Instant,
@@ -4894,10 +4918,10 @@ impl WindowedState {
         Ok(())
     }
 
-    fn attach_window(&mut self, window: &WindowRef, cfg: &Config) -> Result<(), String> {
-        if self.surface.is_some() {
-            return Ok(());
-        }
+    // Keep focus, simulation owner, save session and frame history alive.
+    // Release the obsolete swapchain before configuring the same native window.
+    fn recreate_surface(&mut self, window: &WindowRef, cfg: &Config) -> Result<(), String> {
+        self.surface = None;
         let surface = self.instance.create_surface(&SharedWindow::new(window.clone())).map_err(rerr)?;
         let (w, h) = window.inner_size();
         let size = resolution_app::classify_resize(
@@ -4914,6 +4938,16 @@ impl WindowedState {
         self.surface = Some(surface);
         self.frame_pacer = frame_pace::FramePacer::new();
         self.motion = Default::default();
+        self.last_frame = Instant::now();
+        Ok(())
+    }
+
+    fn attach_window(&mut self, window: &WindowRef, cfg: &Config) -> Result<(), String> {
+        if self.surface.is_some() {
+            return Ok(());
+        }
+        self.recreate_surface(window, cfg)?;
+        self.surface_retry = SurfaceRetry::default();
         self.input.focused = true;
         self.reconcile_input(window, true)?;
         self.last_frame = Instant::now();
@@ -5169,6 +5203,7 @@ fn initialize_window_state(
 fn run_windowed(
     mut startup: startup::Startup,
     cfg: &Config,
+    mut transitions: Option<transition_probe::Tracker>,
     assets: Option<Arc<level::LevelAssets>>,
     mut display: Box<DisplayAssets>,
     weapon: Option<weapon_app::WeaponApp>,
@@ -5795,6 +5830,7 @@ fn run_windowed(
                             instance,
                             surface_format: format,
                             presented_since_attach: false,
+                            surface_retry: SurfaceRetry::default(),
                             device,
                             renderer,
                             start: started_at,
@@ -6916,6 +6952,13 @@ fn run_windowed(
                             fc.apply(st.renderer.views_mut());
                         }
                     } else {
+                        if let Some(t) = transitions.as_mut() {
+                            if let Some(ctrl) = st.player.as_ref().map(|p| &p.controller)
+                                .or_else(|| st.owner.as_ref()?.look.as_ref()) {
+                                let v = ctrl.player.position;
+                                t.sample([v.x, v.y, v.z]);
+                            }
+                        }
                         if let Some(pl) = st.player.as_ref() {
                             pl.apply_views(st.renderer.views_mut(), st.focus.unwrap_or_default());
                         } else if let Some(owner) = st.owner.as_ref().filter(|o| o.look.is_some()) {
@@ -7466,6 +7509,21 @@ fn run_windowed(
                                 wref.request_redraw();
                                 return Flow::Continue;
                             }
+                            Err(e @ (RhiError::SurfaceLost(_) | RhiError::SurfaceValidation(_)))
+                                if st.surface_retry.take() => {
+                                let tick_end = st.visible_tick();
+                                let _ = attempt.finish(
+                                    &mut st.frame_stats, Some(frame_pace::SkipReason::AcquireFailed),
+                                    Some(paused), tick_end, None, 0.0, 0.0,
+                                );
+                                log::warn!("recreating surface after acquire failure: {e}");
+                                if let Err(reason) = st.recreate_surface(wref, &cfg) {
+                                    record_first_error(&error, format!("{e}, recreate failed: {reason}"));
+                                    return finish(&mut state, wref, ExitReason::Fatal);
+                                }
+                                wref.request_redraw_after(std::time::Duration::from_millis(16));
+                                return Flow::Continue;
+                            }
                             Err(e) => {
                                 log::error!("acquire_frame failed: {e}");
                                 record_first_error(&error, e.to_string());
@@ -7497,6 +7555,7 @@ fn run_windowed(
                             let stats_zone = gwe_profiler::zone!("frame/statistics");
                             st.frames_done += 1;
                             st.presented_since_attach = true;
+                            st.surface_retry.presented();
                             if st.frames_done == 1 {
                                 startup::mark("first-present");
                             }
@@ -8322,6 +8381,9 @@ fn main() {
             cfg.weapon_auto,
         ) {
             Ok(mut w) => {
+                if let Some(weapon) = w.as_mut() {
+                    assert!(weapon.set_projectile_speed(cfg.projectile_speed));
+                }
                 if let (Some(weapon), Some(items)) = (w.as_mut(), items_app.as_ref()) {
                     weapon.bind_inventory(items.shared_inventory());
                 }
@@ -8347,11 +8409,16 @@ fn main() {
     let section = weapon.as_ref().map(|w| w.setup().section.clone());
     let model = weapon.as_ref().and_then(|w| w.viewmodel_model()).map(str::to_owned);
     let has_sim = sim.is_some();
+    let mut transitions = None;
     if cfg.transition_probe {
         if let (Some(a), Some(p)) = (assets.as_ref(), player_state.as_ref()) {
             let pos = p.controller.player.position;
-            match transition_probe::check(&cfg.root, &a.level_name, [pos.x, pos.y, pos.z]) {
-                Ok((zones, hits)) => println!("transition-probe level={} zones={zones} hits={hits:?}", a.level_name),
+            match transition_probe::Tracker::new(&cfg.root, &a.level_name) {
+                Ok(mut probe) => {
+                    let hits = probe.sample([pos.x, pos.y, pos.z]);
+                    println!("transition-probe level={} zones={} hits={hits:?}", a.level_name, probe.len());
+                    transitions = Some(probe);
+                }
                 Err(e) => log::warn!("transition-probe: {e}"),
             }
         } else {
@@ -8393,6 +8460,7 @@ fn main() {
                         t.elapsed().as_secs_f64() * 1000.0
                     );
                     let mut app = app;
+                    app.set_user_scale(cfg.lua_ui_scale);
                     // `--ui-hud`: attach the Rust HUD + inventory overlay
                     // (reads the live shared gameplay state, same UI frame).
                     if cfg.ui_hud {
@@ -8855,6 +8923,7 @@ fn main() {
         drop(console);
         run_headless(
             &cfg,
+            transitions,
             assets,
             display,
             weapon,
@@ -8871,6 +8940,7 @@ fn main() {
         run_windowed(
             startup,
             &cfg,
+            transitions,
             assets,
             display,
             weapon,
@@ -12512,4 +12582,39 @@ fn campaign_weather_follows_publication_and_rebases_on_load() {
     assert_eq!(w.advance(Some((1, 86_400_500)), 0.1), 1.);
     assert_eq!(w.advance(Some((1, 86_400_500)), 0.1), 0.);
     assert_eq!(w.advance(Some((2, 200_000_000)), 0.1), 0.);
+}
+
+/// Bound reconfiguration loops even if each replacement succeeds but cannot present.
+#[derive(Default)]
+struct SurfaceRetry {
+    used: bool,
+    good_frames: u8,
+}
+
+impl SurfaceRetry {
+    fn take(&mut self) -> bool {
+        if self.used { return false; }
+        self.used = true;
+        self.good_frames = 0;
+        true
+    }
+
+    fn presented(&mut self) {
+        if self.used {
+            self.good_frames += 1;
+            if self.good_frames == 60 { self.used = false; }
+        }
+    }
+}
+
+#[test]
+fn surface_retry_requires_stable_presentation() {
+    let mut retry = SurfaceRetry::default();
+    assert!(retry.take());
+    assert!(!retry.take());
+    for _ in 0..59 { retry.presented(); }
+    assert!(!retry.take());
+    retry.presented();
+    assert!(retry.take());
+    assert!(!retry.take());
 }
