@@ -770,7 +770,7 @@ mod tests {
         let env = Environment::default();
         let tm = TonemapSettings::default();
         let packed = pack_env_uniform(&env, &tm, &v, 12.0);
-        assert_eq!(packed.len(), 48 + 32 * 8 + 4 + 72 * 4);
+        assert_eq!(packed.len(), 48 + 32 * 8 + 4 + 72 * 4 + 4 + 8 * 16);
         assert_eq!(
             &packed[..16],
             &crate::shadow::pack_environment_with_tonemap(&env, &tm)[..],

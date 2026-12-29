@@ -497,12 +497,20 @@ mod tests {
                 "let trans = exp(-thickness * absorb);",
                 "let murk = surf_light * vec3<f32>(0.11, 0.135, 0.085) * (0.35 + 0.65 * depth_t);",
                 "let shore = smoothstep(0.0, 0.08, thickness);",
-                "let crest_foam = smoothstep(0.78, 0.97, foam_noise) * (0.45 + 0.55 * foam_detail);",
+                "out.depth = out.clip.w;",
+                "let foam_mask = wind_break * breaking * fragments * 0.35;",
+                "fn rain_packet(",
+                "let ripple = (lead - tail * 0.60) * mask;",
                 "let body_opacity = clamp((0.80 + 0.20 * depth_t) * (0.84 + 0.16 * clamp(base.a, 0.0, 1.0)), 0.0, 1.0);",
                 "return vec4<f32>(finish_color(color, env), clamp(alpha * clear * clear, 0.0, 1.0));",
             ] {
                 assert!(src.contains(needle), "water high shader missing {needle}");
             }
+        }
+        for hdr in [false, true] {
+            let src = water_high_wgsl(hdr);
+            assert!(!src.contains("rain_foam") && !src.contains("foam_noise"));
+            assert!(!src.contains("max(out.clip.w,"));
         }
         // No thin bright shoreline foam band (`shore_foam`) — it read as a
         // line artifact along the bank while wading.
