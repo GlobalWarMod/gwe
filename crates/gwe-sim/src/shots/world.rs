@@ -19,6 +19,9 @@ pub(crate) struct ShotDamageOutcome {
     pub killed: bool,
 }
 
+// FLT1 separates agent slots from registered shooter slots.
+const NPC_OWNER: u32 = 1 << 31;
+
 #[derive(Clone, Copy)]
 pub(super) struct Flight {
     pub(super) bullet_id: u64,
@@ -40,6 +43,31 @@ impl WorldSim {
         }
         self.shots.flight_speed = speed;
         self.shots.dirty = true;
+        true
+    }
+
+    pub(crate) fn combat_flight_available(&self) -> bool {
+        self.shots.flight_speed == 0 || self.shots.flights.len() < SHOT_BULLET_POOL
+    }
+
+    pub(crate) fn defer_combat_shot(&mut self, tick:u64, actor:u32, origin:[f32;3], mut direction:[f32;3],
+        seed:u32, ammo:u32, range:f32, damage:f32, aimed:bool) -> bool {
+        if self.shots.flight_speed == 0 {return false;}
+        // Preserve the single combat RNG draw. A miss is deflected and can
+        // still strike another body or scenery on the actual trajectory.
+        if !aimed {
+            let sign=if seed & 1 == 0 {1.0} else {-1.0};
+            let [x,y,z]=direction;
+            direction=[0.8*x+sign*0.6*z,y,0.8*z-sign*0.6*x];
+        }
+        let bullet_id=self.shots.take_bullet_id().expect("combat checked id capacity");
+        self.shots.push_event(ShotEvent::ShotFired {
+            bullet:bullet_id, tick, shooter:actor, actor:Some(actor), origin,direction,seed,ammo,
+        });
+        self.shots.flights.push(Flight {
+            bullet_id, shooter:actor|NPC_OWNER, seed, origin:Vec3::from_array(origin),
+            direction:Vec3::from_array(direction), damage,range,traveled:0.,
+        });
         true
     }
 
@@ -191,6 +219,7 @@ impl WorldSim {
     pub(crate) fn forget_shot_agent(&mut self, slot: usize) {
         let id = slot as u32;
         let shots = &mut self.shots;
+        shots.flights.retain(|f| f.shooter != (NPC_OWNER | id));
         let before = shots.commands.len();
         shots.commands.retain(|cmd| {
             cmd.target != Some(id)
@@ -291,8 +320,12 @@ impl WorldSim {
 
     fn advance_flight(&mut self, f: &mut Flight, tick: u64, counters: &mut TickCounters) -> bool {
         let Flight { bullet_id, shooter, seed, origin, direction, damage, range, traveled } = *f;
-        let shooter_actor = self.shots.shooters.get(shooter as usize)
-            .map(|s| s.actor as usize).filter(|&a| a < self.agents.len());
+        let npc = shooter & NPC_OWNER != 0;
+        let shooter = shooter & !NPC_OWNER;
+        let shooter_actor = if npc {Some(shooter as usize)} else {
+            self.shots.shooters.get(shooter as usize)
+                .map(|s| s.actor as usize).filter(|&a| a < self.agents.len())
+        };
         let remaining = range - traveled;
         let step = if self.shots.flight_speed == 0 { remaining } else {
             remaining.min(self.shots.flight_speed as f32 / self.hz.max(1) as f32)
@@ -328,13 +361,17 @@ impl WorldSim {
                         self.apply_shot_damage(shooter_actor, t, damage, tick, counters)
                     {
                         outcome = Some((t, out));
-                        self.shots.stats.hits += 1;
-                        self.shots.stats.damage_total += f64::from(out.hp_before - out.hp_after);
-                        if out.killed {
-                            self.shots.stats.kills += 1;
-                        }
-                        if let Some(s) = self.shots.shooters.get_mut(shooter as usize) {
-                            s.hits = s.hits.saturating_add(1);
+                        if npc {
+                            self.combat_projectile_event(shooter, t, out.hp_before - out.hp_after);
+                        } else {
+                            self.shots.stats.hits += 1;
+                            self.shots.stats.damage_total += f64::from(out.hp_before - out.hp_after);
+                            if out.killed {
+                                self.shots.stats.kills += 1;
+                            }
+                            if let Some(s) = self.shots.shooters.get_mut(shooter as usize) {
+                                s.hits = s.hits.saturating_add(1);
+                            }
                         }
                     }
                 } else {
@@ -342,9 +379,9 @@ impl WorldSim {
                     target = Some(t as u32);
                 }
             }
-        } else if kind == BulletKind::LevelImpact {
+        } else if !npc && kind == BulletKind::LevelImpact {
             self.shots.stats.level_impacts += 1;
-        } else {
+        } else if !npc {
             self.shots.stats.misses += 1;
         }
         let applied = outcome.map_or(0.0, |(_, out)| out.hp_before - out.hp_after);
@@ -796,7 +833,10 @@ impl WorldSim {
                 let damage = r.f32().map_err(err)?;
                 let range = r.f32().map_err(err)?;
                 let traveled = r.f32().map_err(err)?;
-                if bullet_id <= last || bullet_id >= next_bullet_id || shooter as usize >= shooters.len()
+                let invalid_owner = if shooter & NPC_OWNER != 0 {
+                    (shooter & !NPC_OWNER) as usize >= self.agents.len()
+                } else { shooter as usize >= shooters.len() };
+                if bullet_id <= last || bullet_id >= next_bullet_id || invalid_owner
                     || !origin.is_finite() || !direction.is_finite() || (direction.length_squared() - 1.).abs() > 0.0001
                     || !damage.is_finite() || damage <= 0. || !range.is_finite()
                     || !(0. < traveled && traveled < range) {
