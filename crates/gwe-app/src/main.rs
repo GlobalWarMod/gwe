@@ -4709,6 +4709,7 @@ struct WindowedState {
     instance: WgpuInstance,
     surface_format: rhi::Format,
     presented_since_attach: bool,
+    surface_retry: SurfaceRetry,
     device: Arc<dyn Device>,
     renderer: Renderer,
     start: Instant,
@@ -4883,10 +4884,10 @@ impl WindowedState {
         Ok(())
     }
 
-    fn attach_window(&mut self, window: &WindowRef, cfg: &Config) -> Result<(), String> {
-        if self.surface.is_some() {
-            return Ok(());
-        }
+    // Keep focus, simulation owner, save session and frame history alive.
+    // Release the obsolete swapchain before configuring the same native window.
+    fn recreate_surface(&mut self, window: &WindowRef, cfg: &Config) -> Result<(), String> {
+        self.surface = None;
         let surface = self.instance.create_surface(&SharedWindow::new(window.clone())).map_err(rerr)?;
         let (w, h) = window.inner_size();
         let size = resolution_app::classify_resize(
@@ -4903,6 +4904,16 @@ impl WindowedState {
         self.surface = Some(surface);
         self.frame_pacer = frame_pace::FramePacer::new();
         self.motion = Default::default();
+        self.last_frame = Instant::now();
+        Ok(())
+    }
+
+    fn attach_window(&mut self, window: &WindowRef, cfg: &Config) -> Result<(), String> {
+        if self.surface.is_some() {
+            return Ok(());
+        }
+        self.recreate_surface(window, cfg)?;
+        self.surface_retry = SurfaceRetry::default();
         self.input.focused = true;
         self.reconcile_input(window, true)?;
         self.last_frame = Instant::now();
@@ -5782,6 +5793,7 @@ fn run_windowed(
                             instance,
                             surface_format: format,
                             presented_since_attach: false,
+                            surface_retry: SurfaceRetry::default(),
                             device,
                             renderer,
                             start: started_at,
@@ -7447,6 +7459,21 @@ fn run_windowed(
                                 wref.request_redraw();
                                 return Flow::Continue;
                             }
+                            Err(e @ (RhiError::SurfaceLost(_) | RhiError::SurfaceValidation(_)))
+                                if st.surface_retry.take() => {
+                                let tick_end = st.visible_tick();
+                                let _ = attempt.finish(
+                                    &mut st.frame_stats, Some(frame_pace::SkipReason::AcquireFailed),
+                                    Some(paused), tick_end, None, 0.0, 0.0,
+                                );
+                                log::warn!("recreating surface after acquire failure: {e}");
+                                if let Err(reason) = st.recreate_surface(wref, &cfg) {
+                                    record_first_error(&error, format!("{e}, recreate failed: {reason}"));
+                                    return finish(&mut state, wref, ExitReason::Fatal);
+                                }
+                                wref.request_redraw_after(std::time::Duration::from_millis(16));
+                                return Flow::Continue;
+                            }
                             Err(e) => {
                                 log::error!("acquire_frame failed: {e}");
                                 record_first_error(&error, e.to_string());
@@ -7478,6 +7505,7 @@ fn run_windowed(
                             let stats_zone = gwe_profiler::zone!("frame/statistics");
                             st.frames_done += 1;
                             st.presented_since_attach = true;
+                            st.surface_retry.presented();
                             if st.frames_done == 1 {
                                 startup::mark("first-present");
                             }
@@ -12486,4 +12514,39 @@ fn campaign_weather_follows_publication_and_rebases_on_load() {
     assert_eq!(w.advance(Some((1, 86_400_500)), 0.1), 1.);
     assert_eq!(w.advance(Some((1, 86_400_500)), 0.1), 0.);
     assert_eq!(w.advance(Some((2, 200_000_000)), 0.1), 0.);
+}
+
+/// Bound reconfiguration loops even if each replacement succeeds but cannot present.
+#[derive(Default)]
+struct SurfaceRetry {
+    used: bool,
+    good_frames: u8,
+}
+
+impl SurfaceRetry {
+    fn take(&mut self) -> bool {
+        if self.used { return false; }
+        self.used = true;
+        self.good_frames = 0;
+        true
+    }
+
+    fn presented(&mut self) {
+        if self.used {
+            self.good_frames += 1;
+            if self.good_frames == 60 { self.used = false; }
+        }
+    }
+}
+
+#[test]
+fn surface_retry_requires_stable_presentation() {
+    let mut retry = SurfaceRetry::default();
+    assert!(retry.take());
+    assert!(!retry.take());
+    for _ in 0..59 { retry.presented(); }
+    assert!(!retry.take());
+    retry.presented();
+    assert!(retry.take());
+    assert!(!retry.take());
 }
