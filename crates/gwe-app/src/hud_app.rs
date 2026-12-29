@@ -376,6 +376,17 @@ impl HudApp {
     /// the HUD. `None` removes the badge entirely (offline frames draw no extra nodes); a
     /// changed value schedules one rebuild.
     pub fn set_net_indicator(&mut self, indicator: Option<crate::net_app::intents::NetIndicator>) {
+        // The badge prints a single decimal. Compare that same quantized
+        // value before allocating text or invalidating the entire HUD.
+        // f64 preserves the f32 sample exactly while multiplying by ten.
+        let indicator = indicator.map(|mut value| {
+            value.rtt_ms = if value.rtt_ms.is_finite() && value.rtt_ms > 0.0 {
+                ((f64::from(value.rtt_ms) * 10.0).round_ties_even() / 10.0) as f32
+            } else {
+                0.0
+            };
+            value
+        });
         if self.net_indicator == indicator {
             return;
         }
@@ -1650,9 +1661,22 @@ mod tests {
         assert!(hud.draw().glyph_quads > base_glyphs, "badge text shaped");
         let active_rev = hud.revision();
         // Same indicator: no rebuild, no extra nodes.
-        hud.set_net_indicator(Some(indicator));
+        hud.set_net_indicator(Some(indicator.clone()));
         assert!(!hud.sync([1920.0, 1080.0], 1.0 / 60.0, &mut shaper));
         assert_eq!(hud.revision(), active_rev);
+        for rtt_ms in [1.451, 1.49, 1.501, 1.549] {
+            hud.set_net_indicator(Some(NetIndicator { rtt_ms, ..indicator }));
+            assert!(!hud.sync([1920.0, 1080.0], 0.0, &mut shaper));
+            assert_eq!(hud.revision(), active_rev);
+        }
+        for rtt_ms in [1.551, 1.25, f32::NAN] {
+            let changed = NetIndicator { rtt_ms, ..indicator };
+            hud.set_net_indicator(Some(changed.clone()));
+            assert!(hud.sync([1920.0, 1080.0], 0.0, &mut shaper));
+            assert_eq!(hud.net_badge_text(), format_net_indicator(&changed));
+        }
+        hud.set_net_indicator(Some(NetIndicator { rtt_ms: -1., ..indicator }));
+        assert!(!hud.sync([1920.0, 1080.0], 0.0, &mut shaper));
         // Offline again: badge removed, geometry returns to the baseline.
         hud.set_net_indicator(None);
         assert_eq!(hud.net_badge_text(), "");
