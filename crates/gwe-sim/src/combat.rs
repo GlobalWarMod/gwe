@@ -277,6 +277,8 @@ pub(crate) struct Weapon {
 pub(crate) struct AgentCombat {
     /// `false` once the agent died (`hp <= 0`).
     pub alive: bool,
+    // Presentation only. Loaded corpses without a timestamp are already settled.
+    death_tick: u64,
     /// Synthetic team (`index & 1`).
     pub team: u8,
     /// Current enemy agent index.
@@ -323,6 +325,7 @@ impl AgentCombat {
     pub(crate) fn new(index: usize) -> Self {
         Self {
             alive: true,
+            death_tick: u64::MAX,
             team: (index & 1) as u8,
             target: None,
             los_candidate: None,
@@ -847,6 +850,19 @@ impl WorldSim {
     #[inline]
     pub fn agent_alive(&self, index: usize) -> bool {
         self.agents.get(index).is_some_and(|a| !a.removed && a.combat.alive)
+    }
+
+    /// Completed ticks since lethal damage. A restored corpse with unknown
+    /// history uses the terminal pose, even immediately after loading.
+    #[inline]
+    pub fn agent_death_age(&self, index: usize) -> u32 {
+        match self.agents.get(index) {
+            Some(a) if !a.removed && !a.combat.alive => self.tick
+                .checked_sub(a.combat.death_tick)
+                .unwrap_or(u64::MAX)
+                .min(u32::MAX as u64) as u32,
+            _ => 0,
+        }
     }
 
     /// ECS health of agent `index`.
@@ -1982,6 +1998,7 @@ impl WorldSim {
         {
             let a = &mut self.agents[victim].combat;
             a.alive = false;
+            a.death_tick = self.tick;
             let team = a.team as usize;
             if team < 2 {
                 self.combat.alive_counts[team] = self.combat.alive_counts[team].saturating_sub(1);
@@ -2980,6 +2997,7 @@ impl WorldSim {
             let contact_checked_tick = r.u64().map_err(err)?;
             states.push(AgentCombat {
                 alive,
+                death_tick: u64::MAX,
                 team,
                 target,
                 los_candidate,
