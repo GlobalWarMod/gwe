@@ -7,8 +7,17 @@ use std::time::Instant;
 #[test]
 #[ignore = "requires GWE_ROOT with Factory, runs two full combat worlds"]
 fn factory_navigation_admission() {
+    compare([32, 64]);
+}
+
+#[test]
+#[ignore = "requires GWE_ROOT with Factory, runs two full combat worlds"]
+fn mt27_navigation_admission_48() {
+    compare([32, 48]);
+}
+
+fn compare(quotas: [usize; 2]) {
     let root = std::env::var("GWE_ROOT").expect("set GWE_ROOT to the game root");
-    let quotas = [32, 64];
     println!(
         "npc,quota,tick,queries,expansions,deferred,retry,pending,age,limits,alive,nav_ms,tick_ms"
     );
