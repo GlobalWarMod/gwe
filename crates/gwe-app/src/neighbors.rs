@@ -287,7 +287,7 @@ fn run(
         };
         *loading.lock().unwrap() = Some(n.clone());
         let start = std::time::Instant::now();
-        let result = (|| -> Result<_, String> {
+        let build = || -> Result<_, String> {
             let mut data = level::load_background_options(&root, &n, stop, opts)?;
             if data.level_name != n || data.batches.is_empty() {
                 return Err("unexpected or empty scene".into());
@@ -366,9 +366,14 @@ fn run(
                 },
                 bytes,
             ))
-        })();
+        };
+        let (result, identity) =
+            super::save_app::identity::stage_neighbor(&root, &n, cfg.is_some(), build);
         match result {
-            Ok(scene) => {
+            Ok(mut scene) => {
+                if let Some(local) = scene.0.local.as_mut() {
+                    local.identity = identity;
+                }
                 log::info!(
                     "neighbors: staged {n} bytes={} ms={:.1}",
                     scene.1,

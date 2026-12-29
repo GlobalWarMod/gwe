@@ -1,4 +1,4 @@
-//! One live, unbound NPC in transit. Local handles, targets, commands,
+//! Live NPCs in transit, grouped by the campaign mailbox. Local handles, targets, commands,
 //! paths and physics never cross levels. The campaign owns packet delivery
 //! and maps the stable identity to a new (slot, generation) after admission.
 use super::*;
@@ -72,8 +72,14 @@ impl WorldSim {
 
     /// Does not remove the source until the caller owns its queued packet.
     pub fn export_npc(&self, index: usize) -> Result<Vec<u8>, String> {
+        if self.agent_squad(index).is_some() {
+            return Err("NPC is squad-bound".into());
+        }
+        self.member_packet(index)
+    }
+    fn member_packet(&self, index: usize) -> Result<Vec<u8>, String> {
         let a = self.agents.get(index).ok_or("missing source NPC")?;
-        if a.removed || !a.combat.alive || a.squad.is_some() {
+        if a.removed || !a.combat.alive {
             return Err("NPC unavailable or squad-bound".into());
         }
         let hp = self
@@ -103,76 +109,166 @@ impl WorldSim {
         Ok(b)
     }
 
-    /// All rejection paths precede publication. A failed arrival stays queued.
-    pub fn import_npc(&mut self, bytes: &[u8], feet: [f32; 3]) -> Result<usize, String> {
-        let p = Packet::decode(bytes)?;
-        if !feet.iter().all(|v| v.is_finite()) {
-            return Err("invalid arrival marker".into());
+    fn party_indices(&self, index: usize) -> Result<Vec<usize>, String> {
+        if !self.alife_slot_live(index) {
+            return Err("unavailable party initiator".into());
         }
-        // Team parity is part of the save format.
-        let i = self
-            .agents
-            .iter()
-            .rposition(|a| a.removed && a.generation < u32::MAX && a.id % 2 == p.id % 2)
-            .ok_or("no free NPC travel slot for team")?;
-        let pos = (0..=16)
-            .find_map(|k| {
-                let angle = (k as f32) * std::f32::consts::FRAC_PI_4;
-                let radius = if k == 0 {
-                    0.
-                } else if k <= 8 {
-                    0.95
-                } else {
-                    1.9
-                };
-                let top = Vec3::new(
-                    feet[0] + radius * angle.cos(),
-                    feet[1] + 0.65,
-                    feet[2] + radius * angle.sin(),
-                );
-                let hit = self
-                    .physics
-                    .cast_ray_world(top, Vec3::new(0., -1., 0.), 2.1);
-                if !hit.hit || hit.normal.y < 0.7 {
-                    return None;
+        let mut slots = vec![index];
+        if let Some(label) = self.agent_squad(index) {
+            for (i, a) in self.agents.iter().enumerate() {
+                if i != index && a.squad == Some(label) && !a.removed && a.combat.alive {
+                    slots.push(i);
+                    if slots.len() > 16 {
+                        return Err("party exceeds travel capacity".into());
+                    }
                 }
-                let center = Vec3::new(
-                    top.x,
-                    top.y - hit.distance + spawn_layout::CAPSULE_CENTER + spawn_layout::SPAWN_GAP,
-                    top.z,
-                );
-                (spawn_layout::valid_spawn(&self.physics, center)
-                    && self
-                        .physics
-                        .capsule_sweep(
-                            center,
-                            Vec3::ZERO,
-                            spawn_layout::CAPSULE_HALF_HEIGHT,
-                            spawn_layout::CAPSULE_RADIUS,
-                            None,
-                        )
-                        .is_none())
-                .then_some(center)
+            }
+        }
+        Ok(slots)
+    }
+    pub fn party_size(&self, index: usize) -> Result<usize, String> {
+        self.party_indices(index).map(|v| v.len())
+    }
+    fn next_party_label(&self) -> u32 {
+        let used: std::collections::BTreeSet<_> =
+            self.agents.iter().filter_map(|a| a.squad).collect();
+        (PARTY_BASE..)
+            .find(|s| !used.contains(s))
+            .expect("bounded agent count")
+    }
+    pub fn form_travel_party(&mut self, indices: &[usize]) -> Result<(), String> {
+        if !(2..=16).contains(&indices.len())
+            || indices.iter().enumerate().any(|(k, &i)| {
+                indices[..k].contains(&i)
+                    || !self.alife_slot_live(i)
+                    || self.agent_squad(i).is_some()
             })
-            .ok_or("no supported NPC arrival near marker")?;
-        if !self.respawn_agent(i, Some(pos)) {
-            return Err("cannot create NPC body".into());
+        {
+            return Err("invalid travel party".into());
         }
-        let a = &mut self.agents[i];
-        a.rng = p.rng;
-        a.combat.ammo = p.ammo;
-        a.combat.last_shot_tick = self.tick.saturating_sub(p.shot_age);
-        a.combat.last_damaged_tick = self.tick.saturating_sub(p.damage_age);
-        a.attitude = AttitudeState::from_score(p.attitude);
-        self.world
-            .get_mut::<Agent>(a.entity)
-            .expect("just spawned")
-            .hp = p.hp;
-        if let Some(brain) = self.brains.brain_mut(i) {
-            brain.ws.set_num(npc::N_HP, p.hp);
-            brain.ws.set_num(npc::N_AMMO, p.ammo as f32);
+        let label = self.next_party_label();
+        for &i in indices {
+            self.agents[i].squad = Some(label);
         }
-        Ok(i)
+        Ok(())
+    }
+    pub fn export_party(&mut self, index: usize) -> Result<Vec<Vec<u8>>, String> {
+        let indices = self.party_indices(index)?;
+        let packets = indices
+            .iter()
+            .map(|&i| self.member_packet(i))
+            .collect::<Result<Vec<_>, _>>()?;
+        for i in indices {
+            assert!(self.remove_agent(i));
+        }
+        Ok(packets)
+    }
+    pub fn import_npc(&mut self, bytes: &[u8], feet: [f32; 3]) -> Result<usize, String> {
+        self.import_party(&[bytes.to_vec()], feet).map(|v| v[0])
+    }
+    pub fn import_party(
+        &mut self,
+        packets: &[Vec<u8>],
+        feet: [f32; 3],
+    ) -> Result<Vec<usize>, String> {
+        if !(1..=16).contains(&packets.len()) {
+            return Err("invalid party size".into());
+        }
+        let mut plan: Vec<(usize, Vec3, Packet)> = Vec::new();
+        for bytes in packets {
+            let p = Packet::decode(bytes)?;
+            if plan.iter().any(|(_, _, q)| q.id == p.id) {
+                return Err("duplicate party member".into());
+            }
+            if !feet.iter().all(|v| v.is_finite()) {
+                return Err("invalid arrival marker".into());
+            }
+            // Team parity is part of the save format.
+            let i = self
+                .agents
+                .iter()
+                .enumerate()
+                .rposition(|(idx, a)| {
+                    !plan.iter().any(|(i, _, _)| *i == idx)
+                        && a.removed
+                        && a.generation < u32::MAX
+                        && a.id % 2 == p.id % 2
+                })
+                .ok_or("no free NPC travel slot for team")?;
+            let pos = (0..=16)
+                .find_map(|k| {
+                    let angle = (k as f32) * std::f32::consts::FRAC_PI_4;
+                    let radius = if k == 0 {
+                        0.
+                    } else if k <= 8 {
+                        0.95
+                    } else {
+                        1.9
+                    };
+                    let top = Vec3::new(
+                        feet[0] + radius * angle.cos(),
+                        feet[1] + 0.65,
+                        feet[2] + radius * angle.sin(),
+                    );
+                    let hit = self
+                        .physics
+                        .cast_ray_world(top, Vec3::new(0., -1., 0.), 2.1);
+                    if !hit.hit || hit.normal.y < 0.7 {
+                        return None;
+                    }
+                    let center = Vec3::new(
+                        top.x,
+                        top.y - hit.distance
+                            + spawn_layout::CAPSULE_CENTER
+                            + spawn_layout::SPAWN_GAP,
+                        top.z,
+                    );
+                    (plan.iter().all(|(_, v, _)| {
+                        (v.x - center.x).powi(2) + (v.z - center.z).powi(2)
+                            >= (2. * spawn_layout::CAPSULE_RADIUS + 0.02).powi(2)
+                    }) && spawn_layout::valid_spawn(&self.physics, center)
+                        && self
+                            .physics
+                            .capsule_sweep(
+                                center,
+                                Vec3::ZERO,
+                                spawn_layout::CAPSULE_HALF_HEIGHT,
+                                spawn_layout::CAPSULE_RADIUS,
+                                None,
+                            )
+                            .is_none())
+                    .then_some(center)
+                })
+                .ok_or("no supported NPC arrival near marker")?;
+            plan.push((i, pos, p));
+        }
+        let label = (plan.len() > 1).then(|| self.next_party_label());
+        let mut result = Vec::new();
+        for (i, pos, p) in plan {
+            if !self.respawn_agent(i, Some(pos)) {
+                for j in result {
+                    self.remove_agent(j);
+                }
+                return Err("cannot create NPC body".into());
+            }
+            let a = &mut self.agents[i];
+            a.squad = label;
+            a.rng = p.rng;
+            a.combat.ammo = p.ammo;
+            a.combat.last_shot_tick = self.tick.saturating_sub(p.shot_age);
+            a.combat.last_damaged_tick = self.tick.saturating_sub(p.damage_age);
+            a.attitude = AttitudeState::from_score(p.attitude);
+            self.world
+                .get_mut::<Agent>(a.entity)
+                .expect("just spawned")
+                .hp = p.hp;
+            if let Some(brain) = self.brains.brain_mut(i) {
+                brain.ws.set_num(npc::N_HP, p.hp);
+                brain.ws.set_num(npc::N_AMMO, p.ammo as f32);
+            }
+            result.push(i);
+        }
+        Ok(result)
     }
 }
 
@@ -234,5 +330,48 @@ fn npc_travel_roundtrip_with_vacant_slots() {
         WorldSim::from_snapshot(&config, &source.save_snapshot().unwrap())
             .unwrap()
             .agent_removed(0)
+    );
+}
+
+#[test]
+fn npc_travel_party_atomic_and_persistent() {
+    let root = std::env::var("GWE_TEST_ROOT").unwrap_or_else(|_| r"D:\Games\GlobalWarRust".into());
+    if !std::path::Path::new(&root)
+        .join("gamedata/levels/labx8/level.cform")
+        .is_file()
+    {
+        return;
+    }
+    let cfg = SimConfig {
+        root,
+        level: "labx8".into(),
+        agents: 6,
+        ..SimConfig::default()
+    };
+    let mut sim = WorldSim::new(&cfg).unwrap();
+    let pos = sim.agent_position(4).unwrap();
+    let feet = [pos.x, pos.y - spawn_layout::CAPSULE_CENTER, pos.z];
+    sim.reserve_travel_slots(2).unwrap();
+    assert!(sim.form_travel_party(&[0, 0]).is_err());
+    sim.form_travel_party(&[0, 1]).unwrap();
+    assert_eq!(sim.party_size(1), Ok(2));
+    assert!(sim.export_npc(1).is_err());
+    let saved = sim.save_snapshot().unwrap();
+    let mut sim = WorldSim::from_snapshot(&cfg, &saved).unwrap();
+    let packets = sim.export_party(1).unwrap();
+    assert_eq!(packets.len(), 2);
+    assert!(sim.agent_removed(0) && sim.agent_removed(1));
+    let before = sim.save_snapshot().unwrap();
+    assert!(sim
+        .import_party(&[packets[0].clone(), packets[0].clone()], feet)
+        .is_err());
+    assert_eq!(before, sim.save_snapshot().unwrap());
+    let slots = sim.import_party(&packets, feet).unwrap();
+    assert_eq!(slots.len(), 2);
+    let restored = WorldSim::from_snapshot(&cfg, &sim.save_snapshot().unwrap()).unwrap();
+    assert_eq!(restored.party_size(slots[1]), Ok(2));
+    assert_eq!(
+        restored.agent_squad(slots[0]),
+        restored.agent_squad(slots[1])
     );
 }

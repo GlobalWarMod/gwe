@@ -75,7 +75,12 @@ struct Zone {
     inside: bool,
 }
 
-pub(super) struct Tracker(Vec<Zone>, Option<Vec3>, Option<usize>);
+pub(super) struct Tracker(
+    Vec<Zone>,
+    Option<Vec3>,
+    Option<usize>,
+    pub(super) super::offline_routes::Routes,
+);
 
 impl Tracker {
     pub(super) fn new(root: &str, level: &str) -> Result<Self, Box<dyn std::error::Error>> {
@@ -118,7 +123,12 @@ impl Tracker {
                 inside: false,
             });
         }
-        Ok(Self(zones, None, None))
+        Ok(Self(
+            zones,
+            None,
+            None,
+            super::offline_routes::Routes::from_spawn(&graph, &spawn),
+        ))
     }
     pub(super) fn len(&self) -> usize {
         self.0.len()
@@ -225,6 +235,7 @@ fn transition_probe_rearms_only_after_exit() {
         }],
         None,
         None,
+        Default::default(),
     );
     assert_eq!(t.sample([1., 0., 0.]), [17]);
     assert!(t.take_destination().is_none());
@@ -272,6 +283,7 @@ fn transition_probe_sweeps_thin_shapes_and_skips_teleports() {
             }],
             None,
             None,
+            Default::default(),
         );
         assert!(t.sample([-1., 0., 0.]).is_empty());
         assert_eq!(t.sample([1., 0., 0.]), [2]);

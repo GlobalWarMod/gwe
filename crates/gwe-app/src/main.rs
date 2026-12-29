@@ -46,6 +46,7 @@ mod transition_probe;
 mod neighbors;
 mod journey;
 mod transit;
+mod offline_routes;
 mod weather_app;
 #[cfg(test)]
 mod weather_app_tests;
@@ -161,7 +162,7 @@ struct Config {
     transition_probe: bool,
     level_transitions: bool,
     travel_route: Vec<String>,
-    npc_travel:Option<(usize,String)>,
+    npc_travel: Option<(Vec<usize>, String)>,
     sim_render: usize,
     /// Culling distance of the simulated agents from the camera (`--sim-distance`, default 100 m).
     sim_distance: f32,
@@ -729,7 +730,7 @@ fn print_help() {
     println!("  --weather-gust-period S   wind gust period seconds 0.5..=60 (default 4)");
     println!("  --campaign-scale N   new world clock multiplier (1..60, default 1), including offline ALife and dynamic weather");
     println!("  --campaign-epoch-ms N  initial campaign timestamp in milliseconds (default 0, restored from saves)");
-    println!("  --npc-travel I:LEVEL  send one NPC through a linked exit (--headless --sim --play)");
+    println!("  --npc-travel I[,J]:LEVEL  send an NPC or party through a linked exit (--headless --sim --play)");
     println!("  --travel-route A,B   exercise linked destinations in headless --play");
     println!("  --level-transitions  experimental offline travel via level changers (--play)");
     println!("  --probe-transitions  report level changer volumes and player crossings without teleporting (--play)");
@@ -1310,7 +1311,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--npc-travel" => {
                 let spec=next("--npc-travel")?;
                 let (index,level)=spec.split_once(':').ok_or("expected --npc-travel index:level")?;
-                cfg.npc_travel=Some((index.parse().map_err(|_|"invalid NPC index")?,level.into()));
+                let indices = index.split(',').map(|s| s.parse::<usize>().map_err(|_|"invalid NPC index")).collect::<Result<Vec<_>,_>>()?;
+                if indices.is_empty() || indices.len()>16 { return Err("invalid travel party size".into()); }
+                cfg.npc_travel = Some((indices,level.into()));
                 cfg.level_transitions=true;
             }
             "--travel-route" => {
@@ -4009,7 +4012,11 @@ fn run_headless(
                 }
             }
         }
-        if let Some((index,dest))=npc_trip.take(){
+        if let Some((indices,dest))=npc_trip.take(){
+            let index = indices[0];
+            if indices.len()>1 {
+                sim.as_mut().ok_or("missing simulation")?.sim.form_travel_party(&indices)?;
+            }
             journey.traffic.send(sim.as_mut().ok_or("missing simulation")?,transitions.as_ref().ok_or("missing graph")?,index,&dest,save_store)?;
         }
         let _zframe = gwe_profiler::zone!("frame");
@@ -8133,10 +8140,14 @@ fn main() {
         }
     }
     let mut cfg = cfg;
-    if cfg.level_transitions {
-        if let Err(e)=transit::configure(&mut cfg){eprintln!("travel startup: {e}");std::process::exit(2);}
-    }
     cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
+    // The CVAR specifies live actors. Add arrival slots only after applying it.
+    if cfg.level_transitions {
+        if let Err(e) = transit::configure(&mut cfg) {
+            eprintln!("travel startup: {e}");
+            std::process::exit(2);
+        }
+    }
     // Plan 94 D2: one final check of the effective size after CLI + archive
     // + `--cvar`, before any resource, world or GPU object is created.
     if let Err(e) = resolution_app::validate_final_resolution(
