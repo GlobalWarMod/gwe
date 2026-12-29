@@ -636,6 +636,22 @@ mod tests {
     }
 
     #[test]
+    fn indirect_lighting_bounds_extra_rays_and_checks_visible_hit_material() {
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.push(("ray_query", "1"));
+        let src = load_shader("ray_indirect.wgsl", false, &vars);
+        assert_eq!(src.matches("RayDesc(1u, 5u,").count(), 2);
+        assert_eq!(src.matches("rt_hit(").count(), 1);
+        assert!(src.contains("!sampled && remaining > 0.15"));
+        assert!(src.contains("maps.effects.x > 0.5 || maps.effects.y > 1.5"));
+        assert!(src.contains("maps.flash.xyz - at"));
+        assert!(src.contains("hit.instance_index != 0u"));
+        let depth = src.find("reflection_depth_confidence(").unwrap();
+        assert!(depth < src.find("textureLoad(g0_tex").unwrap());
+        assert!(src.contains("min(surface.rgb * energy, vec3<f32>(1.0))"));
+    }
+
+    #[test]
     fn ordinary_lighting_excludes_the_local_gather() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("local_bounce", "1"));
