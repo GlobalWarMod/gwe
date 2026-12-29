@@ -2929,6 +2929,13 @@ impl NetSession {
         }
         if self.travel_target().is_some(){return;}
         let outgoing = self.host_rep.replicate(tick, objects);
+        if let Some(server) = self.server_players.as_ref() {
+            for client in &self.clients {
+                if let Some(state) = server.state_of(client.peer) {
+                    self.host_rep.record_shooter(client.peer, tick, state.position);
+                }
+            }
+        }
         let limit = self.transport.max_payload();
         for message in outgoing {
             let bytes = self.travel_bytes(message.peer,message.message.encode_envelope());

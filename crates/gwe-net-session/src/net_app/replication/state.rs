@@ -28,6 +28,7 @@ use super::policy::{
 /// the entry `rejected`, and identical content is suspended after [`MAX_SEND_ATTEMPTS`]
 /// permanent refusals.
 pub(super) struct SentSnapshot {
+    shooter: Option<[f32; 3]>,
     tick: Tick,
     /// Publication sequence recorded in last_sent, independent of world ticks.
     seq: u64,
@@ -172,6 +173,7 @@ pub(super) fn record_send(
         client.traffic.history_evictions += 1;
     }
     client.sent.push_back(SentSnapshot {
+        shooter: None,
         tick: send.tick,
         seq,
         full,
@@ -324,6 +326,7 @@ pub(super) struct ChangeStart {
 /// object states (updated on acknowledgements only for the records actually sent at that tick,
 /// so budget-deferred records stay pending), bounded sent history and wave 23B scheduling state.
 pub(super) struct HostClient {
+    acked_shooter: Option<[f32; 3]>,
     pub(super) interest: InterestSet,
     pub(super) viewer: [f32; 3],
     pub(super) visible_sectors: Option<Vec<u32>>,
@@ -373,6 +376,7 @@ impl HostClient {
             interest: InterestSet::new(config.interest),
             viewer,
             visible_sectors: None,
+            acked_shooter: None,
             acked_tick: Tick::ZERO,
             states: BTreeMap::new(),
             has_full: false,
@@ -415,6 +419,20 @@ pub struct HostReplication {
 }
 
 impl HostReplication {
+    // A spectator's interest-set viewer is not an authoritative firing origin.
+    pub(crate) fn record_shooter(&mut self, peer: PeerId, tick: Tick, position: [f32; 3]) {
+        if let Some(sent) = self.clients.get_mut(&peer).and_then(|c| c.sent.back_mut()) {
+            if sent.tick == tick && sent.shooter.is_none() {
+                sent.shooter = Some(position);
+            }
+        }
+    }
+
+    pub(crate) fn observed_shot(&self, peer: PeerId, tick: Tick, id: u32) -> Option<([f32; 3], [f32; 3])> {
+        let target = self.observed_position(peer, tick, id)?;
+        Some((self.clients.get(&peer)?.acked_shooter?, target))
+    }
+
     // Only the most recent acknowledged view belongs to this shooter. The
     // ring time is server-owned; delaying an ACK cannot extend its lifetime.
     pub(crate) fn observed_position(&self, peer: PeerId, tick: Tick, id: u32) -> Option<[f32; 3]> {
@@ -981,6 +999,7 @@ impl HostReplication {
         for &id in &entry.despawned {
             client.states.remove(&id);
         }
+        client.acked_shooter = entry.shooter;
         client.acked_tick = tick;
         client.has_full = true;
         client.failed_fingerprint = 0;

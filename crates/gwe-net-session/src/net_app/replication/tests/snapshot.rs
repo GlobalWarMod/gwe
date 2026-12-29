@@ -530,10 +530,13 @@ fn observed_shot_requires_fresh_acknowledged_target() {
     let objects = [object(10, 1.0, 100.0)];
     let _ = host.replicate(t, &objects);
     let id = host.object_id_of_key(10).unwrap();
-    assert_eq!(host.observed_position(peer1(), t, id), None);
+    let shooter = [0.5, 1., 2.];
+    host.record_shooter(peer1(), t, shooter);
+    assert_eq!(host.observed_shot(peer1(), t, id), None);
     assert!(host.ack_client(peer1(), t));
     let _ = host.replicate(Tick::new(21), &[object(10, 2.0, 100.0)]);
-    assert_eq!(host.observed_position(peer1(), t, id), Some(objects[0].state.position));
+    host.record_shooter(peer1(), Tick::new(21), [2., 1., 2.]);
+    assert_eq!(host.observed_shot(peer1(), t, id), Some((shooter, objects[0].state.position)));
     assert_eq!(host.observed_position(peer1(), Tick::new(21), id), None);
     assert_eq!(host.observed_position(peer1(), t, id + 1), None);
     host.snapshots.front_mut().unwrap().2 -= std::time::Duration::from_millis(201);
