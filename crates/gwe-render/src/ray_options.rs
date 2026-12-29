@@ -31,6 +31,8 @@ pub struct RayOptions {
     pub checkerboard: bool,
     /// Depth-guided reconstruction of diffuse rays.
     pub denoiser: bool,
+    /// Respond to sustained overload and delay failed quality retries.
+    pub budget_guard: bool,
     /// Primary Lighting GPU budget in ms, zero disables this limit.
     pub budget_ms: f32,
     /// Volumetric lights: off, low or high.
@@ -56,6 +58,7 @@ impl Default for RayOptions {
             resolution_scale: 1.0,
             checkerboard: false,
             denoiser: false,
+            budget_guard: false,
             budget_ms: 0.0,
             volume: 0,
             density: 1.0,
@@ -71,7 +74,8 @@ impl Renderer {
             return;
         }
         self.ray_options = next;
-        self.ray_controller.set_light_limit(next.budget_ms);
+        self.ray_controller
+            .options_changed(next.budget_ms, next.budget_guard, self.frame_index);
         let flags = self.visual_flags;
         if old.variant(flags) != next.variant(flags)
             || (flags & VISUAL_RT_GI != 0
@@ -269,6 +273,7 @@ fn specialize_only_active_expensive_paths() {
     opt.roughness = 1.5;
     opt.gi_dynamic = true;
     opt.budget_ms = 1.0;
+    opt.budget_guard = true;
     assert_eq!(active, opt.variant(flags));
     opt.volume = 1;
     assert_ne!(active, opt.variant(flags));
