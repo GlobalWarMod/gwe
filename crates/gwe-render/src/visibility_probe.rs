@@ -8,6 +8,9 @@
 
 use super::*;
 
+#[path = "hiz_probe.rs"]
+mod hiz_probe;
+
 const ID_SHADER: &str = r#"
 struct World {
     view_proj: mat4x4<f32>,
@@ -123,7 +126,10 @@ impl VisibilityProbe {
                     view.width,
                     view.height,
                     format,
-                    TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+                    TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC
+                        | if format == DEPTH_FORMAT && device.capabilities().supports_depth_cull() {
+                            TextureUsage::TEXTURE_BINDING
+                        } else { TextureUsage::NONE },
                 ))
             };
             targets.push((
@@ -193,10 +199,14 @@ impl VisibilityProbe {
                 .iter()
                 .map(read)
                 .collect::<Result<Vec<_>, _>>()?;
+            let pixels = read(depth)?;
+            if device.capabilities().supports_depth_cull() {
+                hiz_probe::compare(device.as_ref(), depth, &pixels)?;
+            }
             views.push(ViewCapture {
                 scene: read(&renderer.view_targets[vi].texture)?,
                 ids: read(ids)?,
-                depth: read(depth)?,
+                depth: pixels,
                 shadows,
             });
         }
