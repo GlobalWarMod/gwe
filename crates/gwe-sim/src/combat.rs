@@ -3390,6 +3390,20 @@ impl WorldSim {
     /// path (ECS `Agent::hp = 0`, movement cancelled, brain offline, death counters) without
     /// touching the RNG, so server-authoritative shots stay deterministic.
     pub fn apply_net_damage(&mut self, target: usize, amount: f32) -> Option<NetDamageOutcome> {
+        self.apply_external_damage(target, amount, true)
+    }
+
+    /// Apply damage from a local physics event through the normal death path.
+    pub fn apply_physics_damage(&mut self, target: usize, amount: f32) -> Option<NetDamageOutcome> {
+        self.apply_external_damage(target, amount, false)
+    }
+
+    fn apply_external_damage(
+        &mut self,
+        target: usize,
+        amount: f32,
+        shot: bool,
+    ) -> Option<NetDamageOutcome> {
         if target >= self.agents.len() || !amount.is_finite() || amount <= 0.0 {
             return None;
         }
@@ -3404,8 +3418,10 @@ impl WorldSim {
         }
         let hp_after = (hp_before - amount).max(0.0);
         self.combat_set_hp(target, hp_after);
-        self.counters.shots += 1;
-        self.counters.hits += 1;
+        if shot {
+            self.counters.shots += 1;
+            self.counters.hits += 1;
+        }
         self.counters.damage_total += f64::from(amount);
         let tick = self.tick;
         self.agents[target].combat.last_damaged_tick = tick;

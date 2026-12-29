@@ -122,6 +122,7 @@ impl BindingMap {
         map.add_binding(ActionId::Aim, Binding::mouse(MouseButton::Right), 0, g);
         map.add_binding(ActionId::Fire, Binding::mouse(MouseButton::Left), 0, g);
         map.add_binding(ActionId::Flashlight, Binding::key(Key::KeyL), 0, g);
+        map.add_binding(ActionId::ThrowGrenade, Binding::key(Key::KeyG), 0, g);
         map.add_binding(ActionId::Reload, Binding::key(Key::KeyR), 0, g);
         map.add_binding(ActionId::Inventory, Binding::key(Key::KeyI), 0, g);
         map.add_alternate(ActionId::Inventory, Binding::key(Key::Tab), g);
