@@ -500,7 +500,8 @@ mod tests {
                 "out.depth = out.clip.w;",
                 "let foam_mask = wind_break * breaking * fragments * 0.35;",
                 "fn rain_packet(",
-                "let ripple = (lead - tail * 0.60) * mask;",
+                "let rim = ring_slope(front / width);",
+                "let delta = n - undisturbed;",
                 "let body_opacity = clamp((0.80 + 0.20 * depth_t) * (0.84 + 0.16 * clamp(base.a, 0.0, 1.0)), 0.0, 1.0);",
                 "return vec4<f32>(finish_color(color, env), clamp(alpha * clear * clear, 0.0, 1.0));",
             ] {
