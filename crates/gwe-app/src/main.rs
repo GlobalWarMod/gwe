@@ -705,6 +705,9 @@ fn print_help() {
     println!("  --weather-rain-layers N   rain layers: 1 legacy (default) | 2 near streaks + far veil");
     println!("  --weather-gust F          wind gust factor 0..=1 (default 0)");
     println!("  --weather-gust-period S   wind gust period seconds 0.5..=60 (default 4)");
+    println!("  --campaign-scale N   new world clock multiplier (1..60, default 1), including offline ALife and dynamic weather");
+    println!("  --campaign-epoch-ms N  initial campaign timestamp in milliseconds (default 0, restored from saves)");
+    println!("  --probe-transitions  report level changer volumes and player crossings without teleporting (--play)");
     println!("  --weather-dynamic [seed]  dynamic weather transitions: hold 240 s / blend 10 s between clear|pasmurno|rain|groza (deterministic seed, default 1; default off)");
     println!("  --no-weather-dynamic      disable dynamic weather (same as `--weather-dynamic off` / `r_weather_dynamic 0`)");
     println!("  --weather-dynamic-seed N  dynamic weather PRNG seed, 0..=2147483647 (default 1; alias of r_weather_dynamic_seed)");

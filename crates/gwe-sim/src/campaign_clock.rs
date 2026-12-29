@@ -111,6 +111,30 @@ mod tests {
     }
 
     #[test]
+    fn campaign_clock_multi_day_publications_do_not_drift() {
+        for hz in [30u32, 59, 144] {
+            for scale in [1u32, 7, 60] {
+                let epoch = 86_399_999;
+                let end = 7 * 86_400 * u64::from(hz);
+                let mut elapsed = 0u64;
+                let mut previous = epoch;
+                for tick in (0..end).step_by(10937).chain([end]) {
+                    let stamp = CampaignTime::at(tick, hz, epoch, scale).unwrap();
+                    let ms = stamp.day * 86_400_000 + u64::from(stamp.day_ms);
+                    assert!(ms >= previous);
+                    elapsed += ms - previous;
+                    previous = ms;
+                    assert_eq!(
+                        elapsed * u64::from(hz) + u64::from(stamp.remainder),
+                        tick * 1000 * u64::from(scale)
+                    );
+                }
+                assert_eq!(elapsed, 7 * 86_400_000 * u64::from(scale));
+            }
+        }
+    }
+
+    #[test]
     fn campaign_clock_alife_never_borrows_a_future_interval() {
         for rate in [1u64, 15, 60, 127] {
             let mut spent = 0.0;
