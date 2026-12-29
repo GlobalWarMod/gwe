@@ -214,6 +214,16 @@ pub(super) fn valid_spawn(physics: &RapierPhysicsWorld, center: Vec3) -> bool {
     }
     let rest = CAPSULE_HALF_HEIGHT + (CAPSULE_RADIUS + 0.02) / hit.normal.y;
     let settled = Vec3::new(center.x, center.y + (rest - hit.distance), center.z);
+    // A grazing side triangle can win the nearest-hit tie after a one-ULP
+    // change in floor height. Validate the settled pose on both sides of
+    // the rounding boundary before admitting a slope spawn.
+    if hit.normal.y < 0.99999 {
+        for y in [settled.y.next_down(), settled.y.next_up(), settled.y - 0.02] {
+            if !support_ok(physics, Vec3::new(center.x, y, center.z)) {
+                return false;
+            }
+        }
+    }
     support_ok(physics, settled)
         && !physics.capsule_blocked(settled, CAPSULE_HALF_HEIGHT, CAPSULE_RADIUS)
         && !inside_static(physics, settled)

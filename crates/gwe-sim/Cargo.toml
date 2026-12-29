@@ -9,6 +9,8 @@ name = "gwe_sim"
 path = "src/lib.rs"
 
 [dependencies]
+gwe-anim = { path = "../gwe-anim" }
+glam = "0.34"
 gwe-core = { path = "../gwe-core" }
 gwe-world = { path = "../gwe-world" }
 gwe-profiler = { path = "../gwe-profiler" }

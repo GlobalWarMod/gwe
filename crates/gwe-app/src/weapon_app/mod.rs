@@ -33,8 +33,9 @@
 //!   Click/reload sounds use the `weapon_empty` / `weapon_reload` bank roles
 //!   when present, otherwise they are skipped with one log note.
 //! * **Scope** — single shots only (`Action::Fire` edge; `fire_modes` not
-//!   applied, auto/queue later), no inventory/equipment wiring, no saved
-//!   state, no network intents, no HUD reload stage animations.
+//!   applied). A matching equipped instance owns its persistent magazine.
+//!   The three-magazine synthetic reserve is for unbound demos only.
+//!   No network intents or automatic transfer from inventory ammo boxes.
 
 pub mod config;
 pub mod muzzle;
@@ -250,6 +251,9 @@ impl WeaponVisualFrame {
 /// `--sim`, [`WeaponApp::update`]) its private owner keeps the fractional
 /// remainder instead of zeroing the catch-up backlog.
 pub struct WeaponApp {
+    inventory: Option<(gwe_lua_api::SharedInventory, String)>,
+    inventory_revision: Option<u64>,
+    equipped: Option<u64>,
     setup: WeaponSetup,
     manager: ShotManager,
     shooter: u32,
@@ -279,6 +283,11 @@ pub struct WeaponApp {
 }
 
 impl WeaponApp {
+    pub(crate) fn bind_inventory(&mut self, bag: gwe_lua_api::SharedInventory) {
+        self.inventory = Some((bag, self.setup.section.clone()));
+        self.inventory_revision = None;
+    }
+
     pub(crate) fn cancel_input(&mut self) {
         self.manager.cancel_input(self.shooter);
     }
@@ -363,6 +372,9 @@ impl WeaponApp {
             });
         }
         Ok(Self {
+            inventory: None,
+            inventory_revision: None,
+            equipped: None,
             setup,
             manager,
             shooter,
@@ -676,6 +688,49 @@ impl WeaponApp {
         physics: &dyn PhysicsWorld,
         exclude: Option<CharacterId>,
     ) {
+        // The simulation owner also uses this path. Never lock the inventory
+        // during audio, rendering or Lua dispatch. Bare --weapon benchmarks
+        // skip the lookup after the first miss until inventory changes.
+        if let Some((bag, _)) = self.inventory.as_ref() {
+            let revision = bag.revision();
+            let may_consume = self.manager.pending_commands() != 0
+                || (self.auto_every > 0 && tick % self.auto_every == 0);
+            if self.inventory_revision != Some(revision) || may_consume {
+                self.inventory_revision = Some(revision);
+                let (inventory, section) = self.inventory.take().unwrap();
+                let bound = inventory.equipped_shot_tick(&section, |id, rounds| {
+                    let shooter = &mut self.manager.shooters[self.shooter as usize];
+                    if self.equipped != Some(id) {
+                        shooter.reload_stage = gwe_headless::sim::ShotReloadStage::None;
+                        shooter.reload_end_tick = NO_TICK;
+                        shooter.reload_stage_end_tick = NO_TICK;
+                        shooter.reload_rounds_left = 0;
+                        shooter.reload_clear_jam = false;
+                        shooter.misfire = false;
+                        self.visual_reload = None;
+                    }
+                    self.equipped = Some(id);
+                    shooter.magazine = u32::from(rounds);
+                    // Synthetic bench reserve must never refill a persistent copy.
+                    shooter.reserve = 0;
+                    self.step_manager(tick, aim, physics, exclude);
+                    rounds.saturating_sub(self.ammo().0 as u16)
+                });
+                self.inventory = Some((inventory, section));
+                if bound {
+                    return;
+                }
+                if self.equipped.is_some() {
+                    let shooter = &mut self.manager.shooters[self.shooter as usize];
+                    shooter.magazine = 0;
+                    shooter.reserve = 0;
+                }
+            }
+        }
+        self.step_manager(tick, aim, physics, exclude);
+    }
+
+    fn step_manager(&mut self, tick: u64, aim: WeaponAim, physics: &dyn PhysicsWorld, exclude: Option<CharacterId>) {
         self.tick = tick;
         if self.auto_every > 0 && self.tick % self.auto_every == 0 {
             self.auto_fire(aim);

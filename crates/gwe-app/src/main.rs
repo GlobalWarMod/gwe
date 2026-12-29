@@ -8261,7 +8261,7 @@ fn main() {
     };
     // Weapon gameplay (`--weapon <section>`): stats + visual from the item
     // registry (`gwe-items`) mapped to the Shot/Bullet Manager weapon config;
-    // local/SP only (no network intents, no inventory wiring). `None`
+    // local/SP only, bound to the equipped copy when available. `None`
     // (flag absent) = no `ShotManager`, no FX records, no audio calls.
     let weapon: Option<weapon_app::WeaponApp> = {
         let shared_items = items_app.as_ref().map(|app| app.shared_items());
@@ -8272,7 +8272,12 @@ fn main() {
             Some(&cfg.root),
             cfg.weapon_auto,
         ) {
-            Ok(w) => w,
+            Ok(mut w) => {
+                if let (Some(weapon), Some(items)) = (w.as_mut(), items_app.as_ref()) {
+                    weapon.bind_inventory(items.shared_inventory());
+                }
+                w
+            }
             Err(e) => {
                 eprintln!("error: --weapon: {e}");
                 log::error!("--weapon: {e}");

@@ -420,6 +420,20 @@ impl Inventory {
         true
     }
 
+    /// Consume confirmed shots from the equipped copy without touching other stacks.
+    pub fn consume_equipped_rounds(&mut self, id: u64, count: u16) -> bool {
+        let Some(copy) = self.instances.get_mut(&id).filter(|v| v.slot.is_some()) else {
+            return false;
+        };
+        let Some((_, n, _)) = &mut copy.magazine else { return false };
+        let Some(left) = n.checked_sub(count) else { return false };
+        *n = left;
+        if left == 0 {
+            copy.magazine = None;
+        }
+        true
+    }
+
     /// Transfer one whole box into a compatible magazine. No partial boxes are discarded.
     pub fn load_box(&mut self, reg: &crate::ItemRegistry, id: u64, section: &str, per_box: u16) -> bool {
         let key = Self::key(section);

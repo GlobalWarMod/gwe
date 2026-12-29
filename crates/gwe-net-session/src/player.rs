@@ -924,7 +924,17 @@ pub struct PlayerController {
     charged: Option<ChargedJump>,
 }
 
-#[derive(Clone, Debug, Default)]
+// Only for rewind to a locally predicted ACK. Save/load, respawn and
+// control changes must keep discarding the held key.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JumpPrediction {
+    input: crate::jump_input::JumpInput,
+    tick: crate::jump_input::JumpTick,
+    last: Option<u8>,
+    charged: Option<ChargedJump>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 struct ChargedJump {
     // Presentation only. Count the return on simulation ticks so a click
     // shorter than one render frame is still visible to the camera.
@@ -986,6 +996,24 @@ impl MotionResume {
 }
 
 impl PlayerController {
+    pub(crate) fn jump_prediction(&self) -> JumpPrediction {
+        JumpPrediction {
+            input: self.jump_input,
+            tick: self.jump_tick,
+            last: self.last_jump_ticks,
+            charged: self.charged,
+        }
+    }
+
+    pub(crate) fn rewind_jump(&mut self, snapshot: JumpPrediction) {
+        if self.charged.is_some() == snapshot.charged.is_some() {
+            self.jump_input = snapshot.input;
+            self.jump_tick = snapshot.tick;
+            self.last_jump_ticks = snapshot.last;
+            self.charged = snapshot.charged;
+        }
+    }
+
     pub fn motion_resume(&self) -> MotionResume {
         MotionResume {
             gait: self.gait_cycles,
@@ -1935,7 +1963,7 @@ fn level_physics(
         .and_then(|b| parse_gamemtl_lenient(&b));
     let veg = classify_cform(mesh, materials.as_ref());
     let mut trimesh = build_cform_trimesh(mesh, &veg.solid_faces);
-    gwe_sim::spawn_collision::append(&root, level, &mut trimesh);
+    gwe_sim::spawn_collision::append_with_materials(&root, level, &mut trimesh, materials.as_ref());
     let (solid_verts, indices) = (trimesh.vertices, trimesh.indices);
     if indices.is_empty() {
         return Err(format!("cform '{vpath}': no valid triangles"));

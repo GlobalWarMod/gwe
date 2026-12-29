@@ -1088,3 +1088,50 @@ fn ui_takeover_cancels_the_zero_tick_shot_and_reload() {
     app.update(0.05, WeaponInput::default(), aim, &physics, None, None, &mut fx, None);
     assert_eq!(app.shots_fired(), 0);
 }
+
+#[test]
+fn equipped_shot_tick_spends_only_confirmed_rounds_from_the_worn_copy() {
+    let Some(registry) = load_registry() else { return };
+    let section = "wpn_pm_bas";
+    let db = gwe_items::EquipmentDb::from_config(registry.configs().unwrap());
+    let mut gear = gwe_items::EquipmentState::new();
+    let inv = gwe_lua_api::SharedInventory::empty();
+    let ammo = registry.get(section).unwrap().weapon.as_ref().unwrap()
+        .ammo_class.iter().find(|k| registry.get(k).is_some()).unwrap();
+    let (a,b) = inv.with_lock(|bag| {
+        bag.add(section, 2);
+        let a = bag.identify(section).unwrap();
+        let b = bag.identify(section).unwrap();
+        bag.add(ammo, 2);
+        assert!(bag.load_box(&registry, a, ammo, 5));
+        assert!(bag.load_box(&registry, b, ammo, 1));
+        gear.equip_instance(bag, &db, b).unwrap();
+        (a,b)
+    });
+    let mut app = WeaponApp::from_section(&registry, section, Some(ROOT), 0).unwrap();
+    app.bind_inventory(inv.clone());
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    let fire = WeaponInput { fire: true, reload: false };
+    let step = |app: &mut WeaponApp, fx: &mut RecordingFx, input| {
+        app.update(1.0 / 60.0, input, aim_down_range(), &physics, None, None, fx, None);
+    };
+    step(&mut app, &mut fx, fire);
+    assert_eq!(app.shots_fired(), 1);
+    assert_eq!(app.ammo(), (0,0));
+    let revision = inv.revision();
+    step(&mut app, &mut fx, fire);
+    assert_eq!(revision, inv.revision());
+    inv.with_lock(|bag| {
+        assert!(bag.instances().find(|v| v.id == b).unwrap().magazine.is_none());
+        gear.equip_instance(bag, &db, a).unwrap();
+    });
+    step(&mut app, &mut fx, WeaponInput::default());
+    assert_eq!(app.ammo(), (5,0));
+    app.begin_world(0,0.).unwrap();
+    step(&mut app, &mut fx, fire);
+    assert_eq!(app.ammo(), (4,0));
+    inv.with_lock(|bag| {
+        assert_eq!(bag.instances().find(|v| v.id == a).unwrap().magazine.as_ref().unwrap().1,4);
+    });
+}

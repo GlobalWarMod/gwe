@@ -1037,6 +1037,7 @@ struct PredictedSample {
     grounded: bool,
     vertical: f32,
     jump_buffer: f32,
+    jump: crate::player::JumpPrediction,
     edge_grace: f32,
 }
 
@@ -1226,6 +1227,7 @@ impl ClientPredictor {
             grounded: auth.grounded,
             vertical: auth.velocity[1],
             jump_buffer: 0.0,
+            jump: player.controller.jump_prediction(),
             edge_grace,
         });
         self.stats.acks_received += 1;
@@ -1335,6 +1337,7 @@ impl ClientPredictor {
                 grounded: player.controller.player.grounded,
                 vertical: state_from_player_opt(PeerId::SERVER, seq, player, shared.as_deref()).velocity[1],
                 jump_buffer: player.controller.jump_buffer(),
+                jump: player.controller.jump_prediction(),
                 edge_grace: player.controller.edge_grace(),
             });
             while self.history.len() > MAX_PENDING_COMMANDS + 8 {
@@ -1407,7 +1410,7 @@ impl ClientPredictor {
             // once from the server with neutral timers and bounded pending input.
             self.prune_acked_pending(Some(ack));
             self.restore_and_replay(
-                &auth, Vec3::from_array(auth.position), 0.0,
+                &auth, Vec3::from_array(auth.position), None, 0.0,
                 if auth.grounded { EDGE_GRACE_SECS } else { 0.0 },
                 player, shared,
             )?;
@@ -1466,6 +1469,9 @@ impl ClientPredictor {
         self.restore_and_replay(
             &auth,
             auth_pos,
+            // Never replay a grounded hold across an authoritative loss
+            // of support: it would synthesize a takeoff on the next tick.
+            (sample.grounded == auth.grounded).then_some(sample.jump),
             sample.jump_buffer,
             sample.edge_grace,
             player,
@@ -1492,6 +1498,7 @@ impl ClientPredictor {
         &mut self,
         auth: &PlayerState,
         auth_pos: Vec3,
+        jump: Option<crate::player::JumpPrediction>,
         jump_buffer: f32,
         edge_grace: f32,
         player: &mut PlayerSystem,
@@ -1504,7 +1511,10 @@ impl ClientPredictor {
         player.controller.set_jump_buffer(jump_buffer);
         player.controller.set_edge_grace(edge_grace);
         self.prune_history(ack);
-        self.set_or_insert_sample(auth, auth_pos, jump_buffer, edge_grace);
+        if let Some(snapshot) = jump {
+            player.controller.rewind_jump(snapshot);
+        }
+        self.set_or_insert_sample(auth, auth_pos, player.controller.jump_prediction(), jump_buffer, edge_grace);
         let mut cursor = 0usize;
         while cursor < self.history.len() && !seq_after(self.history[cursor].seq, ack) {
             cursor += 1;
@@ -1538,6 +1548,7 @@ impl ClientPredictor {
                 sample.position = position;
                 sample.grounded = grounded;
                 sample.vertical = vertical;
+                sample.jump = player.controller.jump_prediction();
                 sample.jump_buffer = jump_buffer;
                 sample.edge_grace = edge_grace;
                 cursor += 1;
@@ -1549,6 +1560,7 @@ impl ClientPredictor {
                         position,
                         grounded,
                         vertical,
+                        jump: player.controller.jump_prediction(),
                         jump_buffer,
                         edge_grace,
                     },
@@ -1596,6 +1608,7 @@ impl ClientPredictor {
         &mut self,
         auth: &PlayerState,
         position: Vec3,
+        jump: crate::player::JumpPrediction,
         jump_buffer: f32,
         edge_grace: f32,
     ) {
@@ -1604,6 +1617,7 @@ impl ClientPredictor {
             sample.position = position;
             sample.grounded = auth.grounded;
             sample.vertical = auth.velocity[1];
+            sample.jump = jump;
             sample.jump_buffer = jump_buffer;
             sample.edge_grace = edge_grace;
             return;
@@ -1620,6 +1634,7 @@ impl ClientPredictor {
                 position,
                 grounded: auth.grounded,
                 vertical: auth.velocity[1],
+                jump,
                 jump_buffer,
                 edge_grace,
             },
@@ -4441,6 +4456,33 @@ mod tests {
         println!(
             "I4 jump replay: launches ref/snapped {reference_launches}/{snapped_launches}, max vertical diff {max_vertical_diff:.4} m, horizontal offset {horizontal_offset:.3} m"
         );
+    }
+
+    #[test]
+    fn jump_phases_snap_replays_hold_from_ack_and_refreshes_pending_samples() {
+        let (mut world, mut player, mut predictor, peer) = synced_client();
+        player.controller.enable_charged_jump();
+        let idle = PlayerInput::default();
+        run_frames(&mut world, &mut player, &mut predictor, 20, &idle);
+        run_frames(&mut world, &mut player, &mut predictor, 1, &input(0., 0., false, true));
+        let hold = PlayerInput { jump_held: true, ..idle };
+        run_frames(&mut world, &mut player, &mut predictor, 4, &hold);
+        assert_eq!(player.controller.jump_hold_ticks(), 4);
+        // ACK 24 was itself rewritten by the correction at ACK 22.
+        for (ack, expected) in [(22, 5), (24, 6)] {
+            let sample = history_position(&predictor, ack);
+            let mut auth = state_from_player(peer, ack, &player, &world);
+            auth.position = [sample.x + 3., sample.y, sample.z];
+            predictor.on_states(&PlayerStatesPacket::new(Tick::new(ack.into()), vec![auth]), peer);
+            run_frames(&mut world, &mut player, &mut predictor, 1, &hold);
+            assert_eq!(player.controller.jump_hold_ticks(), expected);
+            assert!(player.controller.player.grounded);
+        }
+        assert_eq!(predictor.stats().snapped, 2);
+        let release = PlayerInput { jump_release: true, ..idle };
+        run_frames(&mut world, &mut player, &mut predictor, 1, &release);
+        assert_eq!(player.controller.last_jump_ticks(), Some(6));
+        assert!(!player.controller.player.grounded);
     }
 
     #[test]

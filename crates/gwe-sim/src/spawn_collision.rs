@@ -3,19 +3,34 @@
 use gwe_assets::{AssetRoot, LtxDocument};
 use gwe_assets_xray::{
     ogf::{self, BonePrimitive, OgfFile},
-    vegetation::{CformSurface, CformTrimesh},
+    vegetation::{CformSurface, CformTrimesh, GameMaterials},
 };
 
 pub fn append(root: &AssetRoot, level: &str, mesh: &mut CformTrimesh) {
+    append_with_materials(root, level, mesh, None)
+}
+
+/// Reuse the level's effective material table for physical impact queries.
+pub fn append_with_materials(
+    root: &AssetRoot,
+    level: &str,
+    mesh: &mut CformTrimesh,
+    materials: Option<&GameMaterials>,
+) {
     if !level.eq_ignore_ascii_case("labx8") || mesh.indices.is_empty() {
         return;
     }
-    if let Err(e) = load(root, level, mesh) {
+    if let Err(e) = load(root, level, mesh, materials) {
         eprintln!("spawn collision skipped: {e}");
     }
 }
 
-fn load(root: &AssetRoot, level: &str, mesh: &mut CformTrimesh) -> Result<(), String> {
+fn load(
+    root: &AssetRoot,
+    level: &str,
+    mesh: &mut CformTrimesh,
+    materials: Option<&GameMaterials>,
+) -> Result<(), String> {
     let data = root
         .read(&format!("levels/{level}/level.spawn"))
         .map_err(|e| e.to_string())?;
@@ -31,6 +46,21 @@ fn load(root: &AssetRoot, level: &str, mesh: &mut CformTrimesh) -> Result<(), St
         ("box", "box_metall_01"),
         ("box", "box_paper"),
         ("fence", "wood_fence_1"),
+        ("balon", "balon_01"),
+        ("balon", "balon_02"),
+        ("balon", "balon_02a"),
+        ("balon", "balon_02link"),
+        ("balon", "gaz_balon"),
+        ("balon", "bidon"),
+        ("box", "box_bottle_1"),
+        ("firestation", "ognetushitel"),
+        ("el_tehnika", "komp_block"),
+        ("el_tehnika", "komp_monitor"),
+        ("el_tehnika", "transiver"),
+        ("kitchen_room", "freezer"),
+        ("stul", "stul_school_01"),
+        ("stul", "stul_school_01_br"),
+        ("stul", "stul_wood_01"),
     ] {
         let objects = spawn
             .objects
@@ -39,7 +69,7 @@ fn load(root: &AssetRoot, level: &str, mesh: &mut CformTrimesh) -> Result<(), St
         if objects.clone().next().is_none() {
             continue;
         }
-        let local = match proxy(root, &doc, folder, section) {
+        let local = match proxy(root, &doc, folder, section, materials) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("spawn collision skipped for {section}: {e}");
@@ -62,11 +92,11 @@ fn load(root: &AssetRoot, level: &str, mesh: &mut CformTrimesh) -> Result<(), St
                     z + (sp * ch * sb + sh * cb) * a + (sh * sb - sp * ch * cb) * b + cp * ch * d,
                 ]);
             }
-            for tri in &local.indices {
+            for (tri, &material) in local.indices.iter().zip(&local.materials) {
                 mesh.indices.push(tri.map(|i| base + i));
                 mesh.surfaces.push(CformSurface {
                     face: u32::MAX,
-                    material: u16::MAX,
+                    material,
                     sector: u16::MAX,
                     suppress_shadows: false,
                     suppress_wm: true,
@@ -81,6 +111,7 @@ fn load(root: &AssetRoot, level: &str, mesh: &mut CformTrimesh) -> Result<(), St
 struct Proxy {
     vertices: Vec<[f32; 3]>,
     indices: Vec<[u32; 3]>,
+    materials: Vec<u16>,
 }
 
 // Validate and tessellate once per model. Never infer solid walls from visual bounds.
@@ -89,13 +120,19 @@ fn proxy(
     doc: &LtxDocument,
     folder: &str,
     section: &str,
+    materials: Option<&GameMaterials>,
 ) -> Result<Proxy, String> {
     let path = doc
         .get(section, "visual")
         .unwrap_or("")
         .trim()
         .replace('\\', "/");
-    if !path.eq_ignore_ascii_case(&format!("dynamics/{folder}/{section}.ogf")) {
+    let visual = match section {
+        "komp_block" => "komp_blok",
+        "balon_02link" => "balon_02",
+        _ => section,
+    };
+    if !path.eq_ignore_ascii_case(&format!("dynamics/{folder}/{visual}.ogf")) {
         return Err("unexpected spawn visual".into());
     }
     let bytes = root
@@ -107,19 +144,55 @@ fn proxy(
         .ok_or("missing IK")?;
     let shapes = ogf::bone_primitives(raw, file.bones.len()).map_err(|e| e.to_string())?;
 
-    let &(shape, 0) = shapes.first().ok_or("missing primitive")? else {
-        return Err("unsupported flags".into());
-    };
-    let bind = file.ikdata.first().ok_or("missing root")?;
-    if !shape.valid()
-        || bind.rest_rotate != [0.; 3]
-        || !file.bones[0].parent.is_empty()
-        || !bind
-            .rest_translate
-            .iter()
-            .all(|v| v.is_finite() && v.abs() < 1.)
+    let skeleton = gwe_anim::Skeleton::from_ogf(&file).map_err(|e| e.to_string())?;
+    if skeleton.bind_source() != gwe_anim::BindPoseSource::IkData
+        || skeleton.bone_count() != shapes.len()
+        || shapes.len() > 128
     {
-        return Err("invalid root pose".into());
+        return Err("unusable spawn bind pose".into());
+    }
+    let mut model = Proxy::default();
+    for (i, (shape, flags)) in shapes.into_iter().enumerate() {
+        // Only include shapes that permit both physical contact and picking.
+        if flags != 0 || shape == BonePrimitive::None {
+            continue;
+        }
+        let local = primitive(shape)?;
+        let base = model.vertices.len() as u32;
+        let bind = skeleton.bind_global(i);
+        for v in local.vertices {
+            let world = bind.transform_point3(v.into());
+            if !world.is_finite() || world.abs().max_element() > 5. {
+                return Err("invalid bind extent".into());
+            }
+            model.vertices.push(world.to_array());
+        }
+        let name = file.ikdata[i].game_mtl.trim().replace('/', "\\");
+        let material = materials
+            .and_then(|table| {
+                table
+                    .materials
+                    .iter()
+                    .find(|m| m.name.eq_ignore_ascii_case(&name))
+            })
+            .and_then(|m| u16::try_from(m.id).ok())
+            .unwrap_or(u16::MAX);
+        model
+            .materials
+            .extend(std::iter::repeat_n(material, local.indices.len()));
+        model
+            .indices
+            .extend(local.indices.into_iter().map(|tri| tri.map(|k| base + k)));
+    }
+    if model.indices.is_empty() {
+        return Err("no shared collision shapes".into());
+    }
+    Ok(model)
+}
+
+fn primitive(shape: BonePrimitive) -> Result<Proxy, String> {
+    if !shape.valid() {
+        return Err("invalid spawn shape".into());
     }
     let mut m = Proxy::default();
     match shape {
@@ -128,16 +201,18 @@ fn proxy(
             axis,
             height,
             radius,
-        } if folder == "balon" && axis == [0., 1., 0.] && radius <= 1. && height <= 3. => {
+        } if radius <= 1. && height <= 3. => {
+            let rotation = glam::Quat::from_rotation_arc(
+                glam::Vec3::Y,
+                glam::Vec3::from_array(axis).normalize(),
+            );
             const N: u32 = 24;
             for sign in [-0.5, 0.5] {
                 for i in 0..N {
                     let (s, c) = (std::f32::consts::TAU * i as f32 / N as f32).sin_cos();
-                    m.vertices.push([
-                        center[0] + radius * c,
-                        center[1] + height * sign,
-                        center[2] + radius * s,
-                    ]);
+                    let point = rotation * glam::Vec3::new(radius * c, height * sign, radius * s);
+                    m.vertices
+                        .push((glam::Vec3::from_array(center) + point).to_array());
                 }
             }
             for a in 0..N {
@@ -152,7 +227,7 @@ fn proxy(
             center,
             basis,
             half,
-        } if folder != "balon" && half.iter().all(|&h| h <= 2.) => {
+        } if half.iter().all(|&h| h <= 2.) => {
             for bits in 0..8 {
                 let mut v = center;
                 for i in 0..3 {
@@ -180,11 +255,6 @@ fn proxy(
         }
         _ => return Err("unexpected shape".into()),
     }
-    for v in &mut m.vertices {
-        for (x, t) in v.iter_mut().zip(bind.rest_translate) {
-            *x += t;
-        }
-    }
     Ok(m)
 }
 
@@ -197,9 +267,16 @@ fn barrel_302_blocks_the_review_ray() {
     };
     let root = AssetRoot::open(&dir).unwrap();
     let mut m = CformTrimesh::default();
-    load(&root, "labx8", &mut m).unwrap();
+    let table = root
+        .read("gamemtl.xr")
+        .ok()
+        .and_then(|data| gwe_assets_xray::vegetation::parse_gamemtl_lenient(&data));
+    load(&root, "labx8", &mut m, table.as_ref()).unwrap();
     assert_eq!(m.indices.len(), m.surfaces.len());
-    assert_eq!(m.indices.len(), 11 * 92 + 16 * 12);
+    assert_eq!(m.indices.len(), 10184);
+    if table.is_some() {
+        assert!(m.surfaces.iter().any(|s| s.material != u16::MAX));
+    }
     let mut world = RapierPhysicsWorld::new();
     let verts = m
         .vertices

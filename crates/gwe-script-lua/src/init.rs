@@ -61,7 +61,46 @@ pub(crate) fn create_lua(config: &VmConfig, loader: Option<&ScriptLoader>) -> Sc
             .install(&lua, config.sandbox)
             .map_err(|error| map_lua_error("script-loader", error))?;
     }
+    // Standard installs its VFS-backed io table during loader setup.
+    guard_file_operations(&lua).map_err(|error| map_lua_error("file operations", error))?;
     Ok(lua)
+}
+
+// A rejected transaction cannot undo file writes or rewind a cached
+// iterator. Wrap both LuaJIT handles and the standard VFS implementation.
+// Use rawget so an absent library never triggers the lazy module loader.
+fn guard_file_operations(lua: &Lua) -> mlua::Result<()> {
+    let check = lua.create_function(|lua, ()| crate::vm::check_hook_access(lua))?;
+    lua.load(r#"
+        local check = ...
+        local function guard(f)
+            return function(...)
+                check()
+                return f(...)
+            end
+        end
+        local function protect(t, keys)
+            for _, k in ipairs(keys) do
+                local f = rawget(t, k)
+                if f then t[k] = guard(f) end
+            end
+        end
+        protect(_G, {"loadfile", "dofile"})
+        local io = rawget(_G, "io")
+        if not io then return end
+        protect(io, {"open", "input", "output", "tmpfile", "popen"})
+        local methods = getmetatable(io.stdout).__index
+        for _, t in ipairs({io, methods}) do
+            protect(t, {"read", "write", "seek", "flush", "close", "setvbuf"})
+            local lines = t.lines
+            t.lines = function(...)
+                check()
+                return guard(lines(...))
+            end
+        end
+    "#)
+    .set_name("strict-file-guards")
+    .call::<()>(check)
 }
 
 // Install before scripts can cache references. A table journal cannot

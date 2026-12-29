@@ -2240,7 +2240,7 @@ impl WorldSim {
                 "fallback-no-table"
             };
             let mut trimesh = build_cform_trimesh(mesh, &veg.solid_faces);
-            crate::spawn_collision::append(&root, &config.level, &mut trimesh);
+            crate::spawn_collision::append_with_materials(&root, &config.level, &mut trimesh, parsed.as_ref());
             if !trimesh.rejected.is_empty() {
                 eprintln!(
                     "warning: cform trimesh skipped {} face(s): {} degenerate, {} repeated-vertex, {} non-finite, {} bad-vertex, {} bad-face (samples: {:?})",
@@ -10755,6 +10755,20 @@ return mod
             d.tick_ms
         );
     }
+
+    #[test]
+    fn factory_rejects_spawn_seams_before_first_gravity_step() {
+        let Ok(root) = std::env::var("GWE_ROOT") else { return };
+        let sim = WorldSim::new(&level_config(&root, "factory", 1)).unwrap();
+        for p in [
+            Vec3::new(75.85513, 2.2355459, 136.68312),
+            Vec3::new(85.0855, 1.6346784, -162.19185),
+        ] {
+            assert!(spawn_layout::support_ok(&sim.physics, p));
+            assert!(!spawn_layout::valid_spawn(&sim.physics, p), "unstable point {p:?}");
+        }
+    }
+
 
     /// Real game asset root: the default `D:\Games\GlobalWarRust` when present,
     /// else the workspace game tree `C:\Games\stalker\GW\GlobalWar` (contains

@@ -1717,8 +1717,10 @@ name = "gwe-sim"
 version = "0.1.0"
 dependencies = [
  "bevy_ecs",
+ "glam 0.34.4",
  "gwe-ai",
  "gwe-alife",
+ "gwe-anim",
  "gwe-assets",
  "gwe-assets-xray",
  "gwe-core",

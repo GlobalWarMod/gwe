@@ -1225,3 +1225,47 @@ fn strict_hooks_cannot_consume_suspended_threads_or_external_facts() {
     api.save().invoke_load_hooks_strict(&section).unwrap();
     api.eval("check_threads()").unwrap();
 }
+
+#[test]
+fn strict_hooks_cannot_use_cached_io_or_advance_open_files() {
+    for sandbox in [gwe_script::SandboxLevel::Standard, gwe_script::SandboxLevel::Trusted] {
+        let root = TempRoot::new("strict_files");
+        let api = LuaApi::open(root.root(), LuaApiConfig::new().with_sandbox(sandbox)).unwrap();
+        api.eval(r#"
+            local open, output, write = io.open, io.output, io.stdout.write
+            local initial = output()
+            local probe = function() end
+            if type(io.stdout) == "userdata" then
+                local f = assert(io.tmpfile())
+                assert(f:write("first\nsecond\n"))
+                assert(f:seek("set", 0))
+                local next_line = f:lines()
+                probe = function()
+                    assert(not pcall(next_line))
+                    assert(not pcall(f.seek, f, "set", 1))
+                    assert(not pcall(f.close, f))
+                    assert(not pcall(f.write, f, "changed"))
+                end
+                function check_file()
+                    assert(next_line() == "first")
+                    assert(next_line() == "second")
+                    assert(f:close())
+                end
+            else
+                function check_file() end
+            end
+            local function attempt()
+                assert(not pcall(open, "missing", "r"))
+                assert(not pcall(output, io.stderr))
+                assert(not pcall(write, io.stdout, ""))
+                probe()
+            end
+            gwe.save.on_save(function(w) attempt(); w:u8(19) end)
+            gwe.save.on_load(function(r) assert(r:u8() == 19); attempt() end)
+            function check_defaults() assert(output() == initial) end
+        "#).unwrap();
+        let section = api.save().collect_save_sections_strict().unwrap().section;
+        api.save().invoke_load_hooks_strict(&section).unwrap();
+        api.eval("check_defaults(); check_file()").unwrap();
+    }
+}

@@ -61,6 +61,20 @@ impl SharedInventory {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Serialize a single local weapon tick with swaps and saves. The callback
+    /// returns the number of confirmed rounds spent and must not re-enter inventory.
+    pub fn equipped_shot_tick(&self, section: &str, step: impl FnOnce(u64, u16) -> u16) -> bool {
+        let mut bag = self.lock();
+        let equipped = bag.instances().find(|v| v.slot.is_some() && v.section == section)
+            .map(|v| (v.id, v.magazine.as_ref().map_or(0, |(_, n, _)| *n)));
+        let Some((id, rounds)) = equipped else { return false };
+        let spent = step(id, rounds);
+        if spent > 0 && bag.consume_equipped_rounds(id, spent) {
+            self.bump();
+        }
+        true
+    }
+
     /// Copy the stacks and wallet without bumping the live HUD revision.
     pub(crate) fn detached(&self) -> Self {
         Self::new(self.lock().clone())
