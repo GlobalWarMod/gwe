@@ -50,6 +50,7 @@ pub(crate) fn create_lua(config: &VmConfig, loader: Option<&ScriptLoader>) -> Sc
     if !matches!(config.sandbox, SandboxLevel::Trusted) {
         harden(&lua).map_err(|error| map_lua_error("sandbox", error))?;
     }
+    guard_random_state(&lua).map_err(|error| map_lua_error("math", error))?;
     lua.load(PRELUDE)
         .set_name("prelude")
         .exec()
@@ -61,6 +62,23 @@ pub(crate) fn create_lua(config: &VmConfig, loader: Option<&ScriptLoader>) -> Sc
             .map_err(|error| map_lua_error("script-loader", error))?;
     }
     Ok(lua)
+}
+
+// LuaJIT keeps the RNG state inside native closures, outside the table
+// journal. Gate both functions before any script can cache a reference.
+// Forward all arguments and results unchanged, including randomseed's
+// empty return list. Ordinary draws still use the original LuaJIT stream.
+fn guard_random_state(lua: &Lua) -> mlua::Result<()> {
+    let math: mlua::Table = lua.globals().get("math")?;
+    for name in ["random", "randomseed"] {
+        let original: mlua::Function = math.get(name)?;
+        let guarded = lua.create_function(move |lua, args: mlua::MultiValue| {
+            crate::vm::check_hook_access(lua)?;
+            original.call::<mlua::MultiValue>(args)
+        })?;
+        math.set(name, guarded)?;
+    }
+    Ok(())
 }
 
 /// Removes remaining file-system / process escape hatches for restricted sandboxes.

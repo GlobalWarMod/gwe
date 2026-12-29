@@ -792,7 +792,10 @@ struct SavedTable {
     entries: Vec<(Value, Value)>,
 }
 
-struct LuaTableJournal(Vec<SavedTable>);
+struct LuaTableJournal {
+    tables: Vec<SavedTable>,
+    environments: Vec<(Function, Table)>,
+}
 
 impl LuaTableJournal {
     fn capture(vm: &VmRuntime) -> mlua::Result<Self> {
@@ -803,6 +806,8 @@ impl LuaTableJournal {
         pending.extend(vm.modules.values().map(|m| m.export.clone()));
         let mut seen = HashSet::new();
         let mut tables = Vec::new();
+        let mut environments = Vec::new();
+        let mut functions = HashSet::new();
         let mut total = 0;
         while let Some(table) = pending.pop() {
             if !seen.insert(table.to_pointer()) {
@@ -821,19 +826,33 @@ impl LuaTableJournal {
                     return Err(mlua::Error::runtime("save journal entry limit exceeded"));
                 }
                 for v in [&key, &value] {
-                    if let Value::Table(child) = v {
-                        pending.push(child.clone());
+                    match v {
+                        Value::Table(child) => pending.push(child.clone()),
+                        // A module may return a table of functions with a
+                        // separate private environment (Lua 5.1 getfenv).
+                        Value::Function(f) if functions.insert(f.to_pointer()) => {
+                            if let Some(env) = f.environment() {
+                                pending.push(env.clone());
+                                environments.push((f.clone(), env));
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 entries.push((key, value));
             }
             tables.push(SavedTable { table, meta, entries });
         }
-        Ok(Self(tables))
+        Ok(Self { tables, environments })
     }
 
     fn restore(self) -> mlua::Result<()> {
-        for SavedTable { table, meta, entries } in self.0 {
+        for (f, env) in self.environments {
+            if f.environment().is_none_or(|current| current.to_pointer() != env.to_pointer()) {
+                f.set_environment(env)?;
+            }
+        }
+        for SavedTable { table, meta, entries } in self.tables {
             table.clear()?;
             table.set_metatable(meta)?;
             for (key, value) in entries {
