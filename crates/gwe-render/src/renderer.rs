@@ -3,6 +3,7 @@
 
 mod cloud_history;
 mod submission;
+mod water_mesh;
 pub use submission::{PassGeometry, ResidentGeometry, SubmittedGeometry};
 
 use std::collections::HashMap;
@@ -878,6 +879,7 @@ struct WorldGpu {
     materials: Vec<WorldMaterialGpu>,
     /// Unculled fallback for the water SSR visibility check.
     has_water: bool,
+    water_mesh: water_mesh::Surface,
     /// Material batches in draw order (grouped by base texture).
     batches: Vec<WorldBatchGpu>,
     draw_by_source: Vec<u32>,
@@ -5103,6 +5105,10 @@ impl Renderer {
             if hi < vertices.start || lo >= vertices.end {
                 continue;
             }
+            if world.materials[batch.material as usize].water {
+                // This optional refinement is for static surfaces only.
+                world.water_mesh = water_mesh::Surface::Off;
+            }
             if vertices.contains(&lo) && vertices.contains(&hi) {
                 batch.bounds = sphere.to_array();
             } else {
@@ -5640,6 +5646,7 @@ impl Renderer {
             texture_mips: stats.texture_mips,
             compressed_textures: stats.compressed_textures,
             textures: tex_gpus,
+            water_mesh: water_mesh::Surface::capture(mesh, batches),
             has_water: materials
                 .iter()
                 .any(|m| m.water && matches!(m.blend, WorldBlendMode::AlphaBlend)),
@@ -7825,7 +7832,7 @@ impl Renderer {
                 },
                 BindGroupLayoutEntry {
                     binding: 5,
-                    visibility: ShaderStages::FRAGMENT,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
                     ty: BindingType::Texture2DUnfilterable,
                 },
                 BindGroupLayoutEntry {
@@ -8286,6 +8293,11 @@ impl Renderer {
         self.release_retired_water_high();
         if self.water_retry_pending() {
             let _ = self.prepare_water_high();
+        }
+        if self.water_high_active() && self.sky_clock.controls.water_displacement > 0. {
+            if let Some(world) = &mut self.world {
+                world.water_mesh.prepare(&*self.device);
+            }
         }
     }
 
@@ -12449,7 +12461,11 @@ impl Renderer {
             pe.set_bind_group(1, &m.bind_group, &[]);
             *bound_material = material;
         }
-        pe.draw_indexed(index_start..index_start + index_count, 0, 0..1);
+        if code == 4 {
+            self.draw_water_range(pe, world, index_start, index_count);
+        } else {
+            pe.draw_indexed(index_start..index_start + index_count, 0, 0..1);
+        }
     }
 
     /// Records one world pass of the scene for `view_index`: opaque
@@ -12874,6 +12890,29 @@ impl Renderer {
         pe.draw(0..3, 0..1);
     }
 
+    fn draw_water_range(
+        &self,
+        pe: &mut dyn RenderPassEncoder,
+        world: &WorldGpu,
+        start: u32,
+        count: u32,
+    ) {
+        if self.sky_clock.controls.water_displacement > 0. {
+            if let Some(surface) = world.water_mesh.gpu() {
+                if let Some(range) = surface.range(start, count) {
+                    pe.set_vertex_buffer(0, &surface.vb, 0);
+                    pe.set_index_buffer(&surface.ib, IndexFormat::Uint32, 0);
+                    // Instance 1 identifies the refined vertex payload in vs_main.
+                    pe.draw_indexed(range, 0, 1..2);
+                    pe.set_vertex_buffer(0, &world.vb, 0);
+                    pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
+                    return;
+                }
+            }
+        }
+        pe.draw_indexed(start..start + count, 0, 0..1);
+    }
+
     /// Records the forward `high` water pass: only the flagged water
     /// materials (`effects\water`), alpha blended over the finished scene
     /// with the `high` water pipeline (depth test against the scene depth,
@@ -12908,7 +12947,7 @@ impl Renderer {
                     pe.set_bind_group(1, &m.bind_group, &[]);
                     bound_material = r.material;
                 }
-                pe.draw_indexed(r.index_start..r.index_start + r.index_count, 0, 0..1);
+                self.draw_water_range(pe, world, r.index_start, r.index_count);
             }
         } else {
             for b in &world.batches {
@@ -12922,7 +12961,7 @@ impl Renderer {
                     pe.set_bind_group(1, &m.bind_group, &[]);
                     bound_material = b.material;
                 }
-                pe.draw_indexed(b.index_start..b.index_start + b.index_count, 0, 0..1);
+                self.draw_water_range(pe, world, b.index_start, b.index_count);
             }
         }
     }
@@ -17409,6 +17448,38 @@ pub(crate) mod tests {
         assert!(base == render_scene_bytes(&mut r, &device, 2));
         assert!(r.water_high_active() && r.water_ssr_for_view(0).is_none());
         assert_eq!(r.water_high_bytes(), bytes);
+    }
+
+    #[test]
+    fn water_displacement_refines_sparse_surfaces_and_restores_original_draws() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else { return };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.views_mut()[0].camera = crate::view::Camera::look_at(
+            Vec3::new(0.0, 2.0, 5.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            60.0,
+        );
+        r.set_water(true);
+        r.set_water_mode(WaterMode::High).unwrap();
+        let mut controls = r.sky_clock.controls;
+        let initial = r.resident_geometry()[0];
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            let flat = render_bytes(&mut r, &device, 2);
+            if !deferred {
+                assert_eq!(r.resident_geometry()[0], initial);
+            }
+            controls.water_displacement = 1.;
+            r.set_sky_controls(controls);
+            let displaced = render_bytes(&mut r, &device, 2);
+            assert!(r.resident_geometry()[0].indices > initial.indices);
+            assert!(changed_pixels(&flat, &displaced) > 10);
+            controls.water_displacement = 0.;
+            r.set_sky_controls(controls);
+            assert!(render_bytes(&mut r, &device, 2) == flat);
+        }
     }
 
     #[test]
