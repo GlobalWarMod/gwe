@@ -888,6 +888,15 @@ fn compare_crowd_with_full_steps(dense: bool, spawning: bool) {
             actual.crowd.was_query_only,
             matches!(tick, 0..=4 | 6 | 8)
         );
+        if spawning && tick == 0 {
+            let pipeline = actual.query_pipeline(QueryFilter::default());
+            for ch in actual.characters.iter().flatten() {
+                let co = &actual.colliders[ch.collider];
+                assert_eq!(co.translation(), ch.position);
+                let leaf = pipeline.bvh.leaf_node(ch.collider.into_raw_parts().0).unwrap();
+                assert!(leaf.contains_aabb(&co.compute_aabb()));
+            }
+        }
         assert_eq!(actual.stats().steps, reference.stats().steps);
         if actual.crowd.was_query_only {
             assert!(actual.crowd.events.is_empty());

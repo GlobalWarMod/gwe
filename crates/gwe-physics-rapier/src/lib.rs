@@ -1931,7 +1931,8 @@ impl RapierPhysicsWorld {
         );
     }
 
-    fn step_crowd(&mut self, single_move: bool) {
+    fn step_crowd(&mut self, single_move: bool, spawning: bool) {
+        let single_move = single_move || spawning;
         let _z = gwe_profiler::zone!("phys/rapier/query_step");
         let crowd = &mut self.crowd;
         gwe_profiler::plot("phys/rapier/query_targets", crowd.targets.len() as f64);
@@ -2013,23 +2014,33 @@ impl RapierPhysicsWorld {
                 },
                 || {
                     let empty = RigidBodySet::new();
-                    let view = self.broad_phase.as_query_pipeline(
-                        self.narrow_phase.query_dispatcher(),
-                        &empty,
-                        colliders,
-                        QueryFilter::default(),
-                    );
-                    CrowdStep::stage_colliders(
-                        &mut crowd.staged,
-                        &crowd.edits,
-                        &crowd.targets,
-                        chars,
-                        steps,
-                        view.bvh,
-                        colliders,
-                        params.prediction_distance() * 0.5,
-                    );
-                    let moved = {
+                    // On the first grounding pass even idle capsules can
+                    // leave their spawn bounds. Stream the changed colliders
+                    // in the original order and let Rapier check containment
+                    // once. Later passes benefit from prefiltering sparse edits.
+                    let moved = if spawning {
+                        let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_colliders");
+                        for ch in ordered.clone() {
+                            publish(colliders, modified, ch, ch.position);
+                        }
+                        modified.len()
+                    } else {
+                        let view = self.broad_phase.as_query_pipeline(
+                            self.narrow_phase.query_dispatcher(),
+                            &empty,
+                            colliders,
+                            QueryFilter::default(),
+                        );
+                        CrowdStep::stage_colliders(
+                            &mut crowd.staged,
+                            &crowd.edits,
+                            &crowd.targets,
+                            chars,
+                            steps,
+                            view.bvh,
+                            colliders,
+                            params.prediction_distance() * 0.5,
+                        );
                         let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_colliders");
                         CrowdStep::publish_staged(&crowd.staged, colliders, modified)
                     };
@@ -2986,7 +2997,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
             self.crowd.was_query_only = true;
         }
         if query_only {
-            self.step_crowd(single_move || spawning);
+            self.step_crowd(single_move, spawning);
             self.steps += 1;
             return;
         }
@@ -3130,7 +3141,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
             self.batch_computed.resize_with(count, || None);
             // Allocate publication scratch alongside controller batches.
             self.crowd.targets.reserve(count);
-            self.crowd.modified.reserve(count.div_ceil(16));
+            self.crowd.modified.reserve(count);
             self.crowd.velocity_masks.reserve(count.div_ceil(64));
             #[cfg(feature = "parallel")]
             self.crowd.staged.resize_with(count, || None);
