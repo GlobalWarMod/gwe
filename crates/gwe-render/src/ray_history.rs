@@ -27,7 +27,8 @@ impl Lighting {
 
 const ACTORS: usize = 8;
 const JOINTS: usize = 12;
-const PARAM_FLOATS: usize = 20 + ACTORS * JOINTS * 8;
+const RIGID_START: usize = 20 + ACTORS * JOINTS * 8;
+const PARAM_FLOATS: usize = RIGID_START + rt_objects::RIGID_LIMIT * rt_objects::RIGID_FLOATS;
 
 struct Pose {
     id: u64,
@@ -207,6 +208,8 @@ impl History {
         actors: &[crate::crowd::Actor],
         palettes: &[f32],
         rig: &local_skin::RayActors,
+        objects: Option<&mut rt_objects::Objects>,
+        rigid_motion: bool,
     ) {
         if budget <= 0.0 {
             self.previous = None;
@@ -230,12 +233,20 @@ impl History {
         }
         self.motion
             .capture(&mut data, eye, actors, palettes, rig.stride, &rig.parts);
+        if let Some(objects) = objects {
+            if rigid_motion {
+                data[18] = objects.capture(&mut data[RIGID_START..], eye) as f32;
+            } else {
+                objects.reset_motion();
+            }
+        }
         if let Some((matrix, ..)) = prev {
             data[..16].copy_from_slice(&matrix.to_cols_array());
             data[16] = 1.0;
         }
         self.slot ^= 1;
-        device.write_buffer(&self.params, 0, bytemuck::cast_slice(&data));
+        let used = RIGID_START + data[18] as usize * rt_objects::RIGID_FLOATS;
+        device.write_buffer(&self.params, 0, bytemuck::cast_slice(&data[..used]));
     }
 }
 

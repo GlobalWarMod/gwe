@@ -284,7 +284,17 @@ impl Prop {
         self.pose(pose);
         renderer
             .update_world_vertices(&self.frame, self.vertices.clone(), self.batches.clone())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        renderer.set_world_rigid_pose(
+            self.vertices.clone(),
+            self.center,
+            self.half,
+            || glam::Mat4::from_rotation_translation(
+                Quat::from_array(pose.rotation.to_array()),
+                Vec3::from_array(pose.position.to_array()),
+            ),
+        );
+        Ok(())
     }
 }
 
