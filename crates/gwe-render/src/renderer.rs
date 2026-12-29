@@ -2068,6 +2068,13 @@ pub fn view_worker_budget(available: usize, views: usize) -> usize {
     if count < 2 { 0 } else { count }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recording {
+    Full,
+    OpaquePrefix,
+    AfterOpaque,
+}
+
 impl Renderer {
     /// Internal startup bridge for the application. Scope the pacing policy
     /// to this renderer and drop it before any gameplay frame or on unwind.
@@ -4633,7 +4640,12 @@ impl Renderer {
         // Parallel view encoding: one worker per view, never one per core.
         let parallel_encode = device.capabilities().parallel_encoding;
         let requested = if parallel_encode {
-            view_worker_budget(std::thread::available_parallelism().map_or(1, usize::from), views.len())
+            {
+                let jobs = if matches!(std::env::var("GWE_CROWD_HIZ").as_deref(), Ok("1" | "auto" | "force")) {
+                    views.len().max(2)
+                } else { views.len() };
+                view_worker_budget(std::thread::available_parallelism().map_or(1, usize::from), jobs)
+            }
         } else {
             0
         };
@@ -5849,6 +5861,21 @@ impl Renderer {
         self.ray_history = None;
         self.ray_lighting = None;
         self.world = None;
+    }
+
+    /// Transfer only level-owned resources. Keep the active surface, camera and HUD.
+    pub fn exchange_level(&mut self, staged: &mut Self) -> Result<(), RhiError> {
+        if !Arc::ptr_eq(&self.device, &staged.device) || staged.world.is_none() {
+            return Err(RhiError::Backend("incompatible staged world".into()));
+        }
+        std::mem::swap(&mut self.world, &mut staged.world);
+        std::mem::swap(&mut self.ray_lighting, &mut staged.ray_lighting);
+        self.ray_history = None;
+        self.set_indoor_lamps(&staged.indoor_lamps);
+        self.details.exchange_models(&mut staged.details);
+        self.clear_bullet_fx();
+        self.clear_laser_dot();
+        Ok(())
     }
 
     /// Summary of the currently uploaded world mesh, if any.
@@ -11191,13 +11218,50 @@ impl Renderer {
             }
             scene_base = gpu_base.map(|base| base + shadow_cascade_count + 1);
         }
-        let scene = self.execute_graph_with_schedule(&fg, &sched, &mut *encoder, scene_base)?;
+        // Opaque draws and Hi-Z depend on each other on the GPU only. Encode
+        // them concurrently, then submit both buffers in dependency order.
+        // Restrict this to one view and imported MRTs: no transient or scope
+        // texture can cross this split. Keep one timestamp interval for both.
+        let pool = self.encode_pool.as_ref().filter(|_| {
+            self.parallel_encode && self.crowd_hiz_enabled && self.views.len() == 1
+                && self.last_draw_hint >= 256 && shadow_prefix.is_none()
+                && sched.order.first().is_some_and(|&i| {
+                    let pass = &fg.passes()[i];
+                    matches!(pass.payload, ViewPass::GBuffer { .. })
+                        && pass.writes.iter().all(|&id| fg.imported_view(id).is_some())
+                })
+                && self.use_crowd_hiz(view_index)
+        });
+        let (scene, commands) = if let Some(pool) = pool {
+            let (prefix, tail) = pool.install(|| rayon::join(
+                || -> Result<_, RhiError> {
+                    let stats = self.execute_graph_with_schedule(
+                        &fg, &sched, &mut *encoder, scene_base, Recording::OpaquePrefix,
+                    )?;
+                    Ok((stats, encoder.finish()?))
+                },
+                || -> Result<_, RhiError> {
+                    let mut tail = self.device.begin_encoder("crowd-and-lighting")?;
+                    let stats = self.execute_graph_with_schedule(
+                        &fg, &sched, &mut *tail, scene_base, Recording::AfterOpaque,
+                    )?;
+                    Ok((stats, tail.finish()?))
+                },
+            ));
+            let (mut stats, prefix) = prefix?;
+            let (rest, commands) = tail?;
+            shadow_prefix = Some(prefix);
+            stats.extend(rest);
+            (stats, commands)
+        } else {
+            let stats = self.execute_graph_with_schedule(&fg, &sched, &mut *encoder, scene_base, Recording::Full)?;
+            (stats, encoder.finish()?)
+        };
         if submitted.is_empty() {
             submitted = scene;
         } else {
             submitted.extend(scene);
         }
-        let commands = encoder.finish()?;
         let counts = if submitted.is_empty() {
             self.count_view_draws(view_index)
         } else {
@@ -11459,7 +11523,7 @@ impl Renderer {
         gpu_base: Option<u32>,
     ) -> Result<Vec<PassGeometry>, RhiError> {
         let sched = fg.schedule();
-        self.execute_graph_with_schedule(fg, &sched, encoder, gpu_base)
+        self.execute_graph_with_schedule(fg, &sched, encoder, gpu_base, Recording::Full)
     }
 
     /// Executes a scheduled graph. When `gpu_base` is `Some(base)` and GPU
@@ -11472,6 +11536,7 @@ impl Renderer {
         sched: &crate::framegraph::Schedule,
         encoder: &mut dyn CommandEncoder,
         gpu_base: Option<u32>,
+        recording: Recording,
     ) -> Result<Vec<PassGeometry>, RhiError> {
         let gpu_base = gpu_base.filter(|&base| {
             let capacity = if base == self.present_mark_base {
@@ -11484,7 +11549,7 @@ impl Renderer {
             self.gpu_timers.is_some() && sched.order.len() < (capacity - offset) as usize
         });
         if let (Some(base), Some(timers)) = (gpu_base, self.gpu_timers.as_ref()) {
-            encoder.write_timestamp(timers, base);
+            if recording != Recording::AfterOpaque { encoder.write_timestamp(timers, base); }
         }
         let measure = gwe_profiler::mode().collects_metrics();
         let mut submitted = if measure {
@@ -11627,10 +11692,13 @@ impl Renderer {
                     let _z = gwe_profiler::tracy_zone!("render/pass/gbuffer");
                     let vi = *vi;
                     let split = self.crowd_hiz_enabled && self.use_crowd_hiz(vi);
-                    begin(&mut |pe| {
-                        self.record_gbuffer(pe, vi);
-                        if !split { self.record_crowd_gbuffer(pe, vi, None); }
-                    });
+                    if recording != Recording::AfterOpaque {
+                        begin(&mut |pe| {
+                            self.record_gbuffer(pe, vi);
+                            if !split { self.record_crowd_gbuffer(pe, vi, None); }
+                        });
+                        if recording == Recording::OpaquePrefix { return Ok(submitted); }
+                    }
                     if split {
                         drop(begin);
                         let args = self.crowd_indirect(vi, encoder)?;
@@ -15546,6 +15614,33 @@ pub(crate) mod tests {
         let reference = read_view_bytes(&mut r, &device, 0, 3);
         r.crowd_hiz_enabled = true;
         assert_eq!(read_view_bytes(&mut r, &device, 0, 3), reference);
+    }
+
+    #[test]
+    fn crowd_hiz_parallel_prefix_matches_serial() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        if !device.indirect_first_instance() || !device.capabilities().supports_depth_cull()
+            || !device.capabilities().parallel_encoding { return; }
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
+        let (ground, textures, materials) = flat_world_quad(0., 0, WorldBlendMode::Opaque);
+        r.set_world_batches(&ground, &textures, &materials).unwrap();
+        r.views_mut()[0].camera = crate::Camera::look_at(Vec3::new(0., 5., 5.), Vec3::ZERO, 48.);
+        r.set_deferred(true).unwrap();
+        let (mesh, texture, actors) = skinned_test_quad();
+        r.set_skinned_mesh(&mesh, &texture).unwrap();
+        r.set_skinned_population(&actors[..1], &[(1, 1)]).unwrap();
+        r.crowd_hiz_enabled = true;
+        r.crowd_hiz_forced = true;
+        r.parallel_encode = false;
+        let reference = read_view_bytes(&mut r, &device, 0, 2);
+        r.encode_pool = Some(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
+        r.parallel_encode = true;
+        r.last_draw_hint = 256;
+        assert!(r.encode_view(0).unwrap().shadow_prefix.is_some());
+        assert_eq!(read_view_bytes(&mut r, &device, 0, 1), reference);
     }
 
     #[test]

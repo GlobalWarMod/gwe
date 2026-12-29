@@ -59,7 +59,15 @@ fn crosses(shape: &TriggerShape, start: Vec3, end: Vec3) -> bool {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Destination {
+    pub level: String,
+    pub position: [f32; 3],
+    pub angle: [f32; 3],
+}
+
 struct Zone {
+    destination: Option<Destination>,
     id: u32,
     origin: Vec3,
     inverse: Mat3,
@@ -67,7 +75,7 @@ struct Zone {
     inside: bool,
 }
 
-pub(super) struct Tracker(Vec<Zone>, Option<Vec3>);
+pub(super) struct Tracker(Vec<Zone>, Option<Vec3>, Option<usize>);
 
 impl Tracker {
     pub(super) fn new(root: &str, level: &str) -> Result<Self, Box<dyn std::error::Error>> {
@@ -78,7 +86,11 @@ impl Tracker {
         let objects: HashMap<_, _> = spawn.objects.iter().map(|o| (o.spawn_id, o)).collect();
         let mut zones = Vec::new();
         for t in &spawn.transitions {
-            if t.validate_graph(&graph)?.0 != source {
+            let Ok((from, to)) = t.validate_graph(&graph) else {
+                log::warn!("transition-probe invalid edge spawn={}", t.spawn_id);
+                continue;
+            };
+            if from != source {
                 continue;
             }
 
@@ -86,6 +98,19 @@ impl Tracker {
             let [x, y, z] = o.angle;
             let rotation = Mat3::from_euler(glam::EulerRot::YXZ, -y, -x, -z);
             zones.push(Zone {
+                destination: (from != to
+                    && Vec3::from(t.position).is_finite()
+                    && Vec3::from(t.angles).is_finite()
+                    && std::path::Path::new(&t.level)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        == Some(t.level.as_str())
+                    && !t.level.contains(['/', '\\', ':']))
+                .then(|| Destination {
+                    level: t.level.clone(),
+                    position: t.position,
+                    angle: t.angles,
+                }),
                 id: t.spawn_id,
                 origin: Vec3::from(o.position),
                 inverse: rotation.transpose(),
@@ -93,13 +118,25 @@ impl Tracker {
                 inside: false,
             });
         }
-        Ok(Self(zones, None))
+        Ok(Self(zones, None, None))
     }
     pub(super) fn len(&self) -> usize {
         self.0.len()
     }
 
+    /// Consumed once per sample. The caller still owns gameplay authorization.
+    pub(super) fn select_link(&mut self, level: &str) -> Result<(), String> {
+        self.2 = Some(self.0.iter().position(|z| z.destination.as_ref().is_some_and(|d| d.level == level))
+            .ok_or_else(||format!("no linked destination {level}"))?);
+        Ok(())
+    }
+
+    pub(super) fn take_destination(&mut self) -> Option<Destination> {
+        self.0.get(self.2.take()?)?.destination.clone()
+    }
+
     pub(super) fn sample(&mut self, pos: [f32; 3]) -> Vec<u32> {
+        self.2 = None;
         let mut entries = Vec::new();
         let position = Vec3::from(pos);
         if !position.is_finite() {
@@ -111,7 +148,10 @@ impl Tracker {
             let d = p.distance_squared(position);
             d > 0. && d <= 64.
         });
-        for z in &mut self.0 {
+        // The first sample on arrival seeds all overlapping zones without
+        // bouncing straight back. A discontinuity must also exit before re-entry.
+        for (index, z) in self.0.iter_mut().enumerate() {
+            let before = entries.len();
             let local = z.inverse * (position - z.origin);
             let hit = z.shapes.iter().any(|s| contains(s, local));
             if !hit
@@ -131,6 +171,9 @@ impl Tracker {
                 }
                 log::info!("transition-probe spawn={} inside={hit}", z.id);
             }
+            if entries.len() != before && previous.is_some() && z.destination.is_some() {
+                self.2.get_or_insert(index);
+            }
         }
         entries
     }
@@ -140,6 +183,11 @@ impl Tracker {
 fn transition_probe_rearms_only_after_exit() {
     let mut t = Tracker(
         vec![Zone {
+            destination: Some(Destination {
+                level: "target".into(),
+                position: [1., 2., 3.],
+                angle: [0.; 3],
+            }),
             id: 17,
             origin: Vec3::X,
             inverse: Mat3::IDENTITY,
@@ -147,12 +195,21 @@ fn transition_probe_rearms_only_after_exit() {
             inside: false,
         }],
         None,
+        None,
     );
     assert_eq!(t.sample([1., 0., 0.]), [17]);
+    assert!(t.take_destination().is_none());
     assert!(t.sample([f32::NAN; 3]).is_empty());
     assert!(t.sample([1., 0., 0.]).is_empty());
     assert!(t.sample([0.; 3]).is_empty());
     assert_eq!(t.sample([1., 0., 0.]), [17]);
+    let dest = t.take_destination().unwrap();
+    assert_eq!(dest.level, "target");
+    assert_eq!(dest.position, [1., 2., 3.]);
+    assert!(t.take_destination().is_none());
+    t.sample([21., 0., 0.]);
+    assert_eq!(t.sample([1., 0., 0.]), [17]);
+    assert!(t.take_destination().is_none());
 }
 
 #[test]
@@ -173,6 +230,11 @@ fn transition_probe_sweeps_thin_shapes_and_skips_teleports() {
     for shape in [b, TriggerShape::Sphere([0.; 3], 0.05)] {
         let mut t = Tracker(
             vec![Zone {
+                destination: Some(Destination {
+                    level: "test".into(),
+                    position: [0.; 3],
+                    angle: [0.; 3],
+                }),
                 id: 2,
                 origin: Vec3::ZERO,
                 inverse: Mat3::IDENTITY,
@@ -180,9 +242,11 @@ fn transition_probe_sweeps_thin_shapes_and_skips_teleports() {
                 inside: false,
             }],
             None,
+            None,
         );
         assert!(t.sample([-1., 0., 0.]).is_empty());
         assert_eq!(t.sample([1., 0., 0.]), [2]);
+        assert!(t.take_destination().is_some());
         assert!(t.sample([-20., 0., 0.]).is_empty());
         assert!(t.sample([-1., 2., 0.]).is_empty());
         assert!(t.sample([1., 2., 0.]).is_empty());

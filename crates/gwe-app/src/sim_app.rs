@@ -469,6 +469,7 @@ impl SimRuntime {
         self.clock.restore(ticks, acc);
     }
 
+    pub(crate) fn enter_epoch(&mut self, epoch:u64){self.world_epoch=epoch;}
     pub(crate) fn world_epoch(&self) -> u64 {
         self.world_epoch
     }

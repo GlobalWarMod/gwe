@@ -331,6 +331,13 @@ struct World {
     time: Instant,
 }
 
+// Window initialization and the first redraw can be separated by shader
+// compilation or an OS stall. Start local player and world clocks together
+// at redraw. Subsequent stalls must still reach the fixed clock unchanged.
+pub(super) fn gameplay_delta(threaded: bool, attempt: u64, elapsed: f32) -> f32 {
+    if threaded && attempt == 1 { 0.0 } else { elapsed }
+}
+
 // Initial registration of a crowd can exceed the normal four-step window.
 // Keep the unscheduled portion in the owner's time cursor, so the next
 // cycle sees it again. Never enlarge a batch or bypass the long-stall clamp.
@@ -877,6 +884,22 @@ mod tests {
     use super::*;
     use gwe_core::fixed_clock::{FixedClock, PausePolicy};
 
+
+    #[test]
+    fn first_local_redraw_excludes_setup_but_preserves_runtime_stalls() {
+        let mut clock = FixedClock::new(60, 4);
+        let setup = 0.570;
+        let first = clock.schedule(gameplay_delta(true, 1, setup), PausePolicy::Run);
+        assert_eq!(first.steps, 0);
+        assert_eq!(first.lost_time(), 0.);
+        assert_eq!(clock.remainder(), 0.);
+        let second = clock.schedule(gameplay_delta(true, 2, 0.017), PausePolicy::Run);
+        assert_eq!(second.ticks().collect::<Vec<_>>(), [1]);
+        let stall = clock.schedule(gameplay_delta(true, 3, setup), PausePolicy::Run);
+        assert_eq!(stall.steps, 4);
+        assert!(stall.dropped_steps > 0 && stall.lost_time() > 0.3);
+        assert_eq!(gameplay_delta(false, 1, setup), setup);
+    }
 
     #[test]
     fn cold_owner_repays_elapsed_time_without_increasing_batch_size() {
