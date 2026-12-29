@@ -512,4 +512,45 @@ fn real_stance_reduces_horizontal_slip() {
         eprintln!("split {bone} lift {:.2} mm", 1000. * lift);
         assert!((lift - expected).abs() < 0.015);
     }
+
+    let agents = |i: usize| {
+        Some(AgentView {
+            index: i as u32,
+            identity: (i as u32, 1),
+            alive: true,
+            grounded: true,
+            ..Default::default()
+        })
+    };
+    world.publish(6, 0., LIMIT, agents);
+    let crowd = world.publish(7, 0., LIMIT, agents);
+    let ids: [usize; LIMIT] = std::array::from_fn(|i| i);
+    let idle = vec![skins[0].clone(); LIMIT];
+    let mut group = Batch::default();
+    let before = std::time::Instant::now();
+    for frame in 1..=1000 {
+        group.apply(
+            Some(crowd),
+            None,
+            frame,
+            1. / 60.,
+            Vec3::ZERO,
+            &ids,
+            &[Mat4::IDENTITY; LIMIT],
+            &[view; LIMIT],
+            &idle,
+            sk,
+            lib,
+            mask,
+        );
+        group.contacts = group.pending.resolve(&scene);
+    }
+    eprintln!(
+        "stance budget {:.3} us/frame",
+        before.elapsed().as_secs_f64() * 1000.
+    );
+    assert_eq!(group.pending.0.iter().flatten().count(), LIMIT);
+    for (i, palette) in group.corrected.iter().enumerate() {
+        assert_eq!(!palette.is_empty(), i < LIMIT / 2);
+    }
 }
