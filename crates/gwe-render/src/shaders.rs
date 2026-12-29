@@ -642,6 +642,12 @@ mod tests {
                     .replace("RT_RADIUS_METRES", "16.0");
                 assert!(gather.contains("fn fs_gather("));
                 assert!(!history.contains("fn fs_gather("));
+                assert!(!history.contains("fn rt_layer_overlay("));
+                reduced.push(("rt_geometry_debug", "1"));
+                let debug = load_shader("lighting.wgsl", hdr, &reduced)
+                    .replace("RT_RADIUS_METRES", "16.0");
+                assert!(debug.contains("fn rt_layer_overlay("));
+                validate_with("rt_geometry_debug", &debug, naga::valid::Capabilities::RAY_QUERY);
                 validate_with("reduced_gi", &gather, naga::valid::Capabilities::RAY_QUERY);
                 assert!(history.contains("fn rt_temporal("));
                 assert!(history.contains("fn rt_reflection("));

@@ -8866,6 +8866,9 @@ impl Renderer {
         if let Some((layout, _)) = rays {
             layouts.push(layout.clone());
             vars.push(("ray_query", "1"));
+            if self.ray_options.geometry_debug > 0 {
+                vars.push(("rt_geometry_debug", "1"));
+            }
             if let Some(history) = &self.ray_history {
                 layouts.push(history.layout.clone());
                 vars.push(("ray_temporal", "1"));
@@ -13189,6 +13192,7 @@ pub(crate) mod tests {
             r.set_ray_options(RayOptions {
                 resolution_scale: 0.5, denoiser: true, checkerboard: true,
                 motion_vectors: true, volume: 1, gi_dynamic: true, gi_bounces: 2,
+                geometry_debug: 1,
                 ..Default::default()
             });
             assert!(r.ray_lighting.as_ref().unwrap().gather.is_some());

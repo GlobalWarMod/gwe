@@ -762,6 +762,19 @@ mod tests {
     }
 
     #[test]
+    fn live_ray_controls_have_documented_defaults() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plans/visual-controls-31.md");
+        let text = std::fs::read_to_string(path).unwrap();
+        for &(name, default, _, _) in cvars_app::RAY_CONTROLS {
+            let prefix = format!("| `{name}` |");
+            let row = text.lines().find(|line| line.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("missing documentation for {name}"));
+            assert_eq!(row.split('|').nth(3).unwrap().trim(), default, "{name}");
+        }
+    }
+
+    #[test]
     fn rt_profile_and_budget_are_bounded_and_independent_of_bounce() {
         let registry = cvars_app::new_registry();
         let mut reg = cvars_app::lock(&registry);

@@ -9,6 +9,8 @@ pub struct RayOptions {
     pub npc_distance: f32,
     /// Trace moving doors and physics meshes.
     pub dynamic_objects: bool,
+    /// Diagnostic ray overlay: off, NPCs or moving objects.
+    pub geometry_debug: u32,
     /// Evaluate local light at indirect hits.
     pub gi_dynamic: bool,
     /// Maximum diffuse ray bounces.
@@ -41,6 +43,7 @@ impl Default for RayOptions {
             npc_geometry: false,
             npc_distance: 6.0,
             dynamic_objects: false,
+            geometry_debug: 0,
             gi_dynamic: false,
             gi_bounces: 1,
             shadow_radius: 1.0,
@@ -66,7 +69,8 @@ impl Renderer {
         }
         self.ray_options = next;
         self.ray_controller.set_light_limit(next.budget_ms);
-        if old.resolution_scale != next.resolution_scale
+        if (old.geometry_debug == 0) != (next.geometry_debug == 0)
+            || old.resolution_scale != next.resolution_scale
             || old.checkerboard != next.checkerboard
             || old.denoiser != next.denoiser
         {

@@ -107,7 +107,7 @@ impl Renderer {
             }
         }
         data[52..56].copy_from_slice(&[opt.resolution_scale, flag(opt.checkerboard),
-            flag(opt.denoiser), flag(opt.dynamic_objects)]);
+            flag(opt.denoiser), opt.geometry_debug as f32]);
         // Preserve the original full-budget flags (0 soft, 1 hard).
         let reduction = 1.0 - self.ray_budget;
         data[35] = if maps.hard_edges {

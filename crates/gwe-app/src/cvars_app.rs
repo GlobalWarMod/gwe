@@ -55,6 +55,7 @@ pub(super) const VISUAL_SWITCHES: &[(&str, bool, &str)] = &[
 ];
 
 pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
+    ("r_rt_geometry_debug", "0", CVarKind::Int { min: 0, max: 2 }, "Visualize RT hits: off, NPCs, moving objects"),
     ("r_rt_npc_geometry", "0", CVarKind::Bool, "Skin nearby opaque NPC triangles for ray tracing"),
     ("r_rt_npc_distance", "6", CVarKind::Float { min: 1.0, max: 24.0 }, "Maximum distance for skinned ray geometry in metres"),
     ("r_rt_dynamic_objects", "0", CVarKind::Bool, "Trace moving doors and physics meshes"),
@@ -97,6 +98,7 @@ impl VisualOptions {
             strength: ["r_rt_gi_strength", "r_rt_reflection_strength"]
                 .map(|name| (reg.get_f32(name).unwrap_or(1.0) * 20.0).round() as u32),
             advanced: gwe_render::renderer::RayOptions {
+                geometry_debug: reg.get_i32("r_rt_geometry_debug").unwrap_or(0) as u32,
                 npc_geometry: reg.get_bool("r_rt_npc_geometry").unwrap_or(false),
                 npc_distance: reg.get_f32("r_rt_npc_distance").unwrap_or(6.0),
                 dynamic_objects: reg.get_bool("r_rt_dynamic_objects").unwrap_or(false),
