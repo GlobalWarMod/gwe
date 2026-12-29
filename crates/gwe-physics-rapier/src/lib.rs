@@ -1529,6 +1529,8 @@ fn record_rapier_step(c: &rapier3d::counters::Counters) {
 }
 
 const CROWD_STEP_MIN: usize = 8192;
+#[cfg(any(feature = "parallel", all(target_arch = "x86_64", target_feature = "sse", not(miri))))]
+const LARGE_CROWD_BODIES: usize = 32_768;
 
 #[cfg(feature = "parallel")]
 struct ColliderUpdate {
@@ -1620,6 +1622,14 @@ impl CrowdStep {
                 _mm_prefetch(std::ptr::from_ref(body.position()).cast(), _MM_HINT_T0);
                 _mm_prefetch(std::ptr::from_ref(body.vels()).cast(), _MM_HINT_T0);
                 _mm_prefetch(std::ptr::from_ref(body.mass_properties()).cast(), _MM_HINT_T0);
+                // On large arenas the two poses and mass data may span
+                // additional cache lines. Keep the sparse mask lookahead.
+                if bodies.len() >= LARGE_CROWD_BODIES {
+                    _mm_prefetch(std::ptr::from_ref(body.next_position()).cast(), _MM_HINT_T0);
+                    _mm_prefetch(std::ptr::from_ref(body.activation()).cast(), _MM_HINT_T0);
+                    let com = &body.mass_properties().local_mprops.local_com;
+                    _mm_prefetch(std::ptr::from_ref(com).cast(), _MM_HINT_T0);
+                }
             }
         }
     }
@@ -1886,6 +1896,45 @@ impl CrowdStep {
             .collect_into_vec(staged);
     }
 
+    // On large player steps the BVH branch has its own parallel preparation
+    // and refit. Feed those jobs from the current worker and let another
+    // worker steal the independent body writes. Both must finish before rejoin.
+    fn publish_parallel(
+        colliders_first: bool,
+        bodies: impl FnOnce() + Send,
+        colliders: impl FnOnce() -> usize + Send,
+    ) -> usize {
+        let start = gwe_profiler::enabled().then(std::time::Instant::now);
+        let elapsed = || start.map_or(0, |t| t.elapsed().as_nanos() as u64);
+        let publish = || {
+            bodies();
+            elapsed()
+        };
+        let update = || (colliders(), elapsed());
+        let (body_end, (moved, collider_end)) = if colliders_first {
+            let (collision, body_end) = rayon::join(update, publish);
+            (body_end, collision)
+        } else {
+            rayon::join(publish, update)
+        };
+        if start.is_some() {
+            // End offsets include scheduling. The gaps measure exposed
+            // branch work and the final handoff, not CPU idle time.
+            let joined = elapsed();
+            for (name, value) in [
+                ("mt/rapier/bodies_end_ms", body_end),
+                ("mt/rapier/colliders_end_ms", collider_end),
+                ("mt/rapier/after_bodies_ms", collider_end.saturating_sub(body_end)),
+                ("mt/rapier/after_colliders_ms", body_end.saturating_sub(collider_end)),
+                ("mt/rapier/join_tail_ms", joined.saturating_sub(body_end.max(collider_end))),
+            ] {
+                gwe_profiler::record_ns(name, value);
+                gwe_profiler::plot(name, value as f64 * 1e-6);
+            }
+        }
+        moved
+    }
+
     fn publish_staged(
         staged: &[Option<ColliderUpdate>],
         colliders: &mut ColliderSet,
@@ -2112,7 +2161,8 @@ impl RapierPhysicsWorld {
         crowd.events.clear();
         #[cfg(feature = "parallel")]
         let parallel_moved = if split {
-            let (_, moved) = rayon::join(
+            let moved = CrowdStep::publish_parallel(
+                overlap && !spawning && bodies.len() >= LARGE_CROWD_BODIES,
                 || {
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_bodies");
                     publish_bodies(bodies);

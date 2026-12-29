@@ -837,13 +837,28 @@ fn first_crowd_registration_preserves_velocity_queries_and_full_rejoin() {
     compare_crowd_with_full_steps(true, true);
 }
 
+#[cfg(feature = "parallel")]
+#[test]
+fn large_player_batches_match_full_steps_with_colliders_first() {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| compare_crowd_size(true, false, LARGE_CROWD_BODIES));
+}
+
 fn compare_crowd_with_full_steps(dense: bool, spawning: bool) {
+    compare_crowd_size(dense, spawning, CROWD_STEP_MIN);
+}
+
+fn compare_crowd_size(dense: bool, spawning: bool, count: usize) {
     const DT: f32 = 1.0 / 60.0;
     let make = |prepare: bool| {
         let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
+        let depth = (count.div_ceil(128) as f32 * 4. + 16.).max(600.);
         world
             .add_body(
-                &BodyDesc::static_body(ColliderShape::cuboid(600., 0.5, 600.))
+                &BodyDesc::static_body(ColliderShape::cuboid(600., 0.5, depth))
                     .at(Vec3::new(0., -0.5, 0.)),
             )
             .unwrap();
@@ -853,7 +868,7 @@ fn compare_crowd_with_full_steps(dense: bool, spawning: bool) {
             world.crowd.spawning = prepare;
         }
         let mut requests = Vec::new();
-        for i in 0..CROWD_STEP_MIN {
+        for i in 0..count {
             let at = Vec3::new((i % 128) as f32 * 4., 1., (i / 128) as f32 * 4.);
             let mut desc = CharacterControllerDesc::human(at);
             desc.mode = ControllerMode::Fast;
