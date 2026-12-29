@@ -2424,6 +2424,21 @@ impl RapierPhysicsWorld {
             return false;
         }
         let _zone = gwe_profiler::zone!("phys/capsule_blocked");
+        let shape = Capsule::new_y(half_height, radius);
+        let pose = Pose::from_translation(to_vec(center));
+        if let Some(h) = self.movement_mesh() {
+            let co = &self.colliders[h];
+            if let Some(mesh) = co.shape().as_trimesh() {
+                use rapier3d::parry::query::details::intersection_test_support_map_support_map;
+                use rapier3d::parry::shape::Shape;
+                // Same triangle-first GJK as Parry's composite dispatcher. The
+                // single identity terrain lets us traverse its BVH directly.
+                let bounds = shape.compute_aabb(&pose);
+                return !co.is_sensor() && mesh.bvh().intersect_aabb(&bounds).any(|id| {
+                    intersection_test_support_map_support_map(&pose, &mesh.triangle(id), &shape)
+                });
+            }
+        }
         let world_only = |handle: ColliderHandle, collider: &Collider| {
             !collider.is_sensor() && !self.collider_character.contains_key(&handle)
         };
@@ -2434,8 +2449,6 @@ impl RapierPhysicsWorld {
             &self.colliders,
             QueryFilter::default().predicate(&world_only),
         );
-        let shape = Capsule::new_y(half_height, radius);
-        let pose = Pose::from_translation(to_vec(center));
         let blocked = queries.intersect_shape(pose, &shape).next().is_some();
         blocked
     }
@@ -3505,6 +3518,51 @@ mod stage4_contacts {
         assert!(world.add_joint(&fixed(a, c)).is_err());
         assert_eq!(world.joint_count(), 0);
         assert!(world.joints.is_empty());
+    }
+
+    #[test]
+    fn terrain_capsule_matches_dispatcher_at_edges_and_after_topology_changes() {
+        let mut world = RapierPhysicsWorld::new();
+        let mesh = ColliderShape::trimesh(
+            vec![
+                Vec3::new(-2., 0., -2.),
+                Vec3::new(2., 0., -2.),
+                Vec3::new(-2., 0., 2.),
+                Vec3::new(2., 0., 2.),
+                Vec3::new(2., 2., 2.),
+            ],
+            vec![[0, 2, 1], [1, 2, 3], [1, 3, 4]],
+        );
+        world.add_body(&BodyDesc::static_body(mesh)).unwrap();
+        world.step(1. / 60.);
+        assert!(world.movement_mesh().is_some());
+        let check = |world: &RapierPhysicsWorld| {
+            let pipeline = world.query_pipeline(QueryFilter::default());
+            for hh in [0., 0.46, 0.55] {
+                let capsule = Capsule::new_y(hh, 0.35);
+                let touch = hh + 0.35;
+                for y in [0., touch.next_down(), touch, touch.next_up(), 1.5] {
+                    for x in [-2.4, -2., 0., 1.65, 2., 2.35, 3.] {
+                        for z in [-2., 0., 1.95, 2.1] {
+                            let center = Vec3::new(x, y, z);
+                            let pose = Pose::from_translation(to_vec(center));
+                            let expected = pipeline.intersect_shape(pose, &capsule).next().is_some();
+                            assert_eq!(
+                                world.capsule_blocked(center, hh, 0.35),
+                                expected,
+                                "center={center:?} half_height={hh}",
+                            );
+                        }
+                    }
+                }
+            }
+        };
+        check(&world);
+        world.add_body(&BodyDesc::dynamic(ColliderShape::sphere(0.25))
+            .at(Vec3::new(3., 1.5, 0.))).unwrap();
+        world.step(1. / 60.);
+        assert!(world.movement_mesh().is_none());
+        check(&world);
     }
 
     #[test]
