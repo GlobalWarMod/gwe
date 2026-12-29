@@ -13417,7 +13417,7 @@ pub(crate) mod tests {
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn test_device() -> Option<Arc<dyn Device>> {
+    pub(super) fn test_device() -> Option<Arc<dyn Device>> {
         let inst = WgpuInstance::new().ok()?;
         let dev = inst.open_device(None, &DeviceDesc::default()).ok()?;
         Some(Arc::from(dev))
@@ -18364,7 +18364,7 @@ pub(crate) mod tests {
 
     /// Decodes raw `Rgba16Float` texels (`w x h`, 8 bytes per pixel) into
     /// RGBA8 (`0..=255`, clamped) so tests can compare pixels uniformly.
-    fn decode_f16_rgba_to_u8(data: &[u8], w: u32, h: u32) -> Vec<u8> {
+    pub(super) fn decode_f16_rgba_to_u8(data: &[u8], w: u32, h: u32) -> Vec<u8> {
         fn half_to_f32(bits: u16) -> f32 {
             let sign = (bits >> 15) as u32;
             let exp = ((bits >> 10) & 0x1F) as i32;
