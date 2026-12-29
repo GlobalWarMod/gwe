@@ -392,17 +392,16 @@ pub fn place_spawns(
     for p in &spawns {
         reserve.insert(*p);
     }
-    let mut invalid_final = before - spawns.len();
+    let invalid_final = before - spawns.len();
 
-    let mut supplemented = 0usize;
-    if spawns.len() < requested {
-        supplemented = supplement(physics, candidates, nav, &mut reserve, &mut spawns, requested);
-        // Supplemented points are validated when created; this retain only
-        // guards against a dropped primary point freeing a place.
-        let before = spawns.len();
-        spawns.retain(|p| valid_spawn(physics, *p));
-        invalid_final += before - spawns.len();
-    }
+    // The terrain is immutable throughout placement. Each primary was checked
+    // above and each supplement is checked before insertion. Repeating every
+    // capsule and support query here cannot invalidate another point.
+    let supplemented = if spawns.len() < requested {
+        supplement(physics, candidates, nav, &mut reserve, &mut spawns, requested)
+    } else {
+        0
+    };
     let capacity = spawns.len();
     Ok(Placement {
         spawns,
@@ -475,6 +474,54 @@ fn spread_nodes_covers_ragged_graphs_once_and_spreads_prefix() {
     assert!(spread_nodes(256).take(4).eq([0, 128, 64, 192]));
 }
 
+#[allow(clippy::too_many_arguments)]
+fn place_nodes(
+    physics: &RapierPhysicsWorld,
+    mut nodes: impl Iterator<Item = [f32; 3]>,
+    pool: Option<&rayon::ThreadPool>,
+    reserve: &mut ReserveGrid,
+    candidates: &mut Vec<Vec3>,
+    spawns: &mut Vec<Vec3>,
+    requested: usize,
+    separation: f32,
+) {
+    use rayon::prelude::*;
+    let mut batch = Vec::new();
+    let mut checked = Vec::new();
+    while spawns.len() < requested {
+        batch.clear();
+        batch.extend(nodes.by_ref().take((requested - spawns.len()).min(2048)));
+        if batch.is_empty() {
+            break;
+        }
+        let probe = |pos: &[f32; 3]| {
+            if !pos.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let origin = Vec3::new(pos[0], pos[1] + 1.2, pos[2]);
+            let center = probe_floor(physics, origin, 2.4)?;
+            ((center.y - pos[1]).abs() <= 1.3
+                && reserve.is_free(center, separation)
+                && valid_spawn(physics, center)).then_some(center)
+        };
+        if let Some(pool) = pool.filter(|_| batch.len() >= 128) {
+            pool.install(|| batch.par_iter().map(probe).collect_into_vec(&mut checked));
+        } else {
+            checked.clear();
+            checked.extend(batch.iter().map(probe));
+        }
+        // Indexed collection preserves graph order. Earlier winners within
+        // this batch can only remove space from the original reservation.
+        for &center in checked.iter().flatten() {
+            if reserve.is_free(center, separation) {
+                reserve.insert(center);
+                candidates.push(center);
+                spawns.push(center);
+            }
+        }
+    }
+}
+
 /// Deterministic supplementation of the candidate set when the sampled
 /// candidates cannot host the requested crowd.
 ///
@@ -497,31 +544,17 @@ fn supplement(
 ) -> usize {
     let start = candidates.len();
     if let Some(graph) = nav {
-        // Reserve room for the first stride before filling narrow gaps.
-        // Fall back to the original spacing to preserve dense-level capacity.
+        // Keep large cold loads off the live simulation's Rayon pool. Bound
+        // concurrency and speculative work even on machines with many cores.
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| (n.get() / 4).clamp(1, 3));
+        let pool = (workers > 1 && requested.saturating_sub(spawns.len()) >= 8192)
+            .then(|| rayon::ThreadPoolBuilder::new().num_threads(workers).build().ok())
+            .flatten();
         for separation in [1.4, SPAWN_MIN_SEPARATION] {
-            for id in spread_nodes(graph.node_count() as usize) {
-                if spawns.len() >= requested {
-                    break;
-                }
-                let pos = graph.node_position(id as NodeId);
-                if !(pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite()) {
-                    continue;
-                }
-                // Probe from 1.2 m above the node (nodes sit at floor..floor+1 m):
-                // a floor far from the node height belongs to another storey.
-                let origin = Vec3::new(pos[0], pos[1] + 1.2, pos[2]);
-                if let Some(center) = probe_floor(physics, origin, 2.4) {
-                    if (center.y - pos[1]).abs() <= 1.3
-                        && reserve.is_free(center, separation)
-                        && valid_spawn(physics, center)
-                    {
-                        reserve.insert(center);
-                        candidates.push(center);
-                        spawns.push(center);
-                    }
-                }
-            }
+            let nodes = spread_nodes(graph.node_count() as usize)
+                .map(|id| graph.node_position(id as NodeId));
+            place_nodes(physics, nodes, pool.as_ref(), reserve, candidates, spawns, requested, separation);
         }
     }
     if spawns.len() < requested && !candidates.is_empty() {
@@ -782,6 +815,31 @@ mod tests {
         assert_eq!(placed.spawns.len(), 1, "second floor 1.2 m above conflicts: {:?} supp={}", placed.spawns, placed.supplemented);
         let diag = diagnose(&physics, &placed.spawns);
         assert_eq!(diag.overlapping_pairs, 0);
+    }
+
+    #[test]
+    fn travel_spawn_parallel_batches_match_serial_reservations() {
+        let mut physics = RapierPhysicsWorld::new();
+        floor(&mut physics, -100.0, 100.0, -100.0, 100.0, 0.0);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let nodes = (0..4096).map(|i| [(i % 64) as f32 * 0.6, 0.0, (i / 64) as f32 * 0.6]);
+        let mut reserve = ReserveGrid::new();
+        let mut expected = Vec::new();
+        for pos in nodes.clone() {
+            let origin = Vec3::new(pos[0], 1.2, pos[2]);
+            let center = probe_floor(&physics, origin, 2.4).unwrap();
+            if reserve.is_free(center, 1.4) && valid_spawn(&physics, center) {
+                reserve.insert(center);
+                expected.push(center);
+            }
+        }
+        assert!(!expected.is_empty());
+        let mut spawns = Vec::new();
+        let mut candidates = Vec::new();
+        place_nodes(&physics, nodes, Some(&pool), &mut ReserveGrid::new(),
+            &mut candidates, &mut spawns, 4096, 1.4);
+        assert_eq!(spawns, expected);
+        assert_eq!(candidates, expected);
     }
 
     #[test]
