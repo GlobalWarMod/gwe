@@ -16976,21 +16976,70 @@ pub(crate) mod tests {
         };
         let no_maps = capture(&mut r, 2, 1.);
         assert!(no_maps == capture(&mut r, 3, 1.));
-        r.set_shadows(ShadowSettings {
-            enabled: true, resolution: 512, cascades: 2, max_distance: 16.,
-            ..Default::default()
-        });
-        let base = capture(&mut r, 2, 1.);
-        assert!(base == capture(&mut r, 3, 0.));
-        let shafts = capture(&mut r, 3, 1.);
-        let gain = |x: usize| {
-            let i = (36 * 128 + x) * 4;
-            i32::from(shafts[i + 1]) - i32::from(base[i + 1])
-        };
-        assert!(gain(96) > 1 && gain(32) < gain(96) / 2,
-            "sun volume under roof / in opening: {} / {}", gain(32), gain(96));
+        // At six metres the open half of the wall sees all eight samples.
+        // Move the splits through the ray without changing its integral.
+        let mut open_gain = None;
+        for (cascades, max_distance, split_lambda) in [
+            (1, 16., 0.8), (2, 16., 0.8), (3, 7., 0.), (4, 6.5, 0.),
+        ] {
+            r.set_shadows(ShadowSettings {
+                enabled: true, resolution: 512, cascades, max_distance, split_lambda,
+                ..Default::default()
+            });
+            let base = capture(&mut r, 2, 1.);
+            assert!(base == capture(&mut r, 3, 0.));
+            let shafts = capture(&mut r, 3, 1.);
+            let gain = |x: usize| {
+                let i = (36 * 128 + x) * 4;
+                i32::from(shafts[i + 1]) - i32::from(base[i + 1])
+            };
+            assert!(gain(96) > 1 && gain(32) < gain(96) / 2,
+                "{cascades} cascades, sun volume under roof / in opening: {} / {}", gain(32), gain(96));
+            let reference = *open_gain.get_or_insert(gain(96));
+            assert!(gain(96).abs_diff(reference) <= 1,
+                "{cascades} cascades changed open-air gain from {reference} to {}", gain(96));
+        }
         r.set_underground(true);
         assert!(capture(&mut r, 2, 1.) == capture(&mut r, 3, 1.));
+    }
+
+    #[test]
+    fn local_volume_respects_light_coverage_and_indoor_quality_levels() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
+        let (mesh, textures, batches) = test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let target = Vec3::new(-2., 1., 0.);
+        r.views_mut()[0].camera = crate::Camera::look_at(target + Vec3::Z, target, 60.);
+        r.set_deferred(true).unwrap();
+        r.set_underground(true);
+        r.set_contact_shadows(true);
+        let capture = |r: &mut Renderer, volume| {
+            r.set_ray_options(RayOptions { volume, density: 2., ..Default::default() });
+            render_bytes(r, &device, 2)
+        };
+        assert!(capture(&mut r, 0) == capture(&mut r, 3));
+        for (beam, lamp) in [(true, false), (false, true), (true, true)] {
+            r.set_flashlight(beam);
+            let overhead = [[-2., 3., 1., 6., 1., 1., 1., 0.]];
+            r.set_indoor_lamps(if lamp { &overhead } else { &[] });
+            let base = capture(&mut r, 0);
+            let low = capture(&mut r, 1);
+            let high = capture(&mut r, 2);
+            assert!(high == capture(&mut r, 3));
+            for lit in [&low, &high] {
+                assert!(changed_pixels(&base, lit) > 100, "beam={beam}, lamp={lamp}");
+                assert!(mean_lum(lit) > mean_lum(&base));
+                if !lamp {
+                    // Left of the offset lens, the entire ray misses the cone.
+                    let i = (36 * 128 + 12) * 4;
+                    assert_eq!(&base[i..i + 4], &lit[i..i + 4]);
+                }
+            }
+        }
     }
 
     #[test]
