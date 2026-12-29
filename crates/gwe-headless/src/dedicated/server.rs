@@ -395,6 +395,10 @@ impl DedicatedServer {
             let manager = SlotManager::for_appdata_kind(&root, gwe_save::slot::SlotKind::Server);
             SlotIo::with_limits(manager, 1, gwe_save::DEFAULT_MAX_PENDING_BYTES)
         });
+        let rotation = Rotation::new(options, sim_cfg, &settings)?;
+        if rotation.is_some() && (options.save.is_some() || options.load.is_some()) {
+            sim.warm_travel_graph();
+        }
         emit(&format!(
             "dedicated: protocol v{} | ready for {} client(s) | tick={} startup_ms={:.2}",
             gwe_net::PROTOCOL_VERSION,
@@ -408,7 +412,6 @@ impl DedicatedServer {
             // The checkpoint interval counts from server readiness, not from world loading.
             Instant::now(),
         );
-        let rotation = Rotation::new(options, sim_cfg, &settings)?;
         Ok(Self {
             rotation,
             settings,

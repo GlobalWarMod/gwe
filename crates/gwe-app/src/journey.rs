@@ -53,11 +53,9 @@ pub(crate) fn validate_archive(name: &str, data: &[u8]) -> Result<(), String> {
 fn pack(
     name: &str,
     sim: Option<&SimRuntime>,
-    items: &ItemsApp,
+    loot: Writer,
     check: Option<gwe_headless::sim::RouteFileCheck>,
 ) -> Result<Arc<Vec<u8>>, String> {
-    let mut loot = Writer::new();
-    items.encode_state(&mut loot);
     let mut header = Writer::new();
     header.u32(MAGIC);
     header.str(name);
@@ -221,8 +219,15 @@ pub struct Active<'a> {
     pub world: WorldId,
     pub details: &'a mut Option<super::details::DetailsSystem>,
 }
+struct Packed {
+    data: Arc<Vec<u8>>,
+    residents: Option<super::transit::PreparedResidents>,
+}
+type Job = std::thread::JoinHandle<(SimRuntime, Result<Packed, String>)>;
 #[derive(Default)]
 pub struct Journey {
+    packing: Option<(Job, Scene)>,
+
     waiting: Option<Scene>,
     networked: bool,
     route_check: Option<std::thread::JoinHandle<Option<gwe_headless::sim::RouteFileCheck>>>,
@@ -243,6 +248,14 @@ impl Drop for Mount {
     }
 }
 impl Journey {
+    pub fn packing(&self) -> bool {
+        self.packing.is_some()
+    }
+    pub fn working(&self) -> bool {
+        self.packing
+            .as_ref()
+            .is_some_and(|(job, _)| !job.is_finished())
+    }
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -251,6 +264,26 @@ impl Journey {
         loader: &mut super::neighbors::Neighbors,
         mut a: Active<'_>,
     ) -> Option<u64> {
+        // Return ownership before any cancellation, policy or epoch checks.
+        let completed = if self.working() {
+            return None;
+        } else if let Some((job, scene)) = self.packing.take() {
+            let (rt, result) = job.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            *a.sim = Some(rt);
+            match result {
+                Ok(packed) => Some((scene, packed)),
+                Err(err) => {
+                    log::warn!("travel snapshot rejected: {err}");
+                    if let Some(net) = a.net.as_mut() {
+                        net.travel_abort()
+                    }
+                    self.pending = None;
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         let epoch = super::world_barrier::world_epoch(a.world)?;
         let client = a
             .net
@@ -281,13 +314,25 @@ impl Journey {
             self.installed = Some(epoch);
             self.traffic = Traffic::load(a.store);
         }
-        if let (Some(rt), Some(t)) = (a.sim.as_mut(), a.tracker.as_ref()) {
-            self.traffic.step(
-                rt,
-                t,
-                a.store,
-                self.pending.as_ref().map(|(d, _, _)| d.level.as_str()),
-            );
+        if completed.is_none() {
+            if let (Some(rt), Some(t)) = (a.sim.as_mut(), a.tracker.as_ref()) {
+                self.traffic.step(
+                    rt,
+                    t,
+                    a.store,
+                    self.pending.as_ref().map(|(d, _, _)| d.level.as_str()),
+                );
+            }
+        }
+        if let Some((scene, packed)) = completed {
+            if self.pending.is_none() || a.net.as_ref().is_some_and(|net| !net.travel_committed()) {
+                self.pending = None;
+                if let Some(net) = a.net.as_mut() {
+                    net.travel_abort()
+                }
+                return None;
+            }
+            return self.finish(loader, a, scene, packed, client);
         }
         let tracker = a.tracker.as_mut()?;
         let local = tracker.take_gate();
@@ -485,11 +530,87 @@ impl Journey {
                 return None;
             }
         }
+        let check = self
+            .route_check
+            .take()
+            .filter(|w| w.is_finished())
+            .and_then(|w| w.join().ok().flatten());
+        let source = a.store.level()?.to_owned();
+        let mut loot = Writer::new();
+        a.items.as_ref()?.encode_state(&mut loot);
+        if a.sim.is_some() {
+            // Spawn before taking ownership so an OS thread limit cannot lose the live world.
+            let (tx, rx) = std::sync::mpsc::channel::<SimRuntime>();
+            let work = std::thread::Builder::new()
+                .name("gwe-travel-pack".into())
+                .spawn(move || {
+                    let rt = rx.recv().expect("travel sender");
+                    let t = Instant::now();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let data = pack(&source, Some(&rt), loot, check)?;
+                        let archive = t.elapsed();
+                        let residents = Some(Traffic::prepare_residents(&rt));
+                        log::info!(
+                            "travel archive {} background=true pack_ms={:.3} worker_ms={:.3}",
+                            source,
+                            archive.as_secs_f64() * 1000.,
+                            t.elapsed().as_secs_f64() * 1000.
+                        );
+                        Ok(Packed { data, residents })
+                    }))
+                    .unwrap_or_else(|_| Err("travel packing panicked".into()));
+                    (rt, result)
+                });
+            match work {
+                Ok(job) => {
+                    tx.send(a.sim.take().unwrap()).expect("travel worker");
+                    self.packing = Some((job, scene));
+                }
+                Err(e) => {
+                    if let Some(net) = a.net.as_mut() {
+                        net.travel_abort()
+                    }
+                    self.pending = None;
+                    log::warn!("travel packing thread: {e}");
+                }
+            }
+            return None;
+        }
+        let data = match pack(&source, None, loot, check) {
+            Ok(data) => data,
+            Err(e) => {
+                log::warn!("travel archive failed: {e}");
+                if let Some(net) = a.net.as_mut() {
+                    net.travel_abort()
+                }
+                self.pending = None;
+                return None;
+            }
+        };
+        self.finish(
+            loader,
+            a,
+            scene,
+            Packed {
+                data,
+                residents: None,
+            },
+            client,
+        )
+    }
+    fn finish(
+        &mut self,
+        loader: &mut super::neighbors::Neighbors,
+        mut a: Active<'_>,
+        mut scene: Scene,
+        packed: Packed,
+        client: bool,
+    ) -> Option<u64> {
         let (dest, started, generation) = self.pending.take()?;
         let source = a.store.level()?.to_owned();
         let install = Instant::now();
         let server = scene.local.as_mut().and_then(|l| l.server.take());
-        let result = self.install(&source, &dest, &mut scene, &mut a, generation);
+        let result = self.install(&source, &dest, &mut scene, &mut a, generation, packed);
         if let Ok(e) = result {
             if let Some(net) = a.net.as_mut() {
                 if let Err(e) = net.travel_finish(server) {
@@ -531,6 +652,7 @@ impl Journey {
         scene: &mut Scene,
         a: &mut Active<'_>,
         generation: u64,
+        packed: Packed,
     ) -> Result<u64, String> {
         let player = a.player.as_mut().ok_or("no local player")?;
         let items = a.items.as_mut().ok_or("no local inventory")?;
@@ -542,20 +664,10 @@ impl Journey {
         guard
             .verify(generation, generation, guard.from_epoch())
             .map_err(|e| e.to_string())?;
-        let check = self
-            .route_check
-            .take()
-            .filter(|w| w.is_finished())
-            .and_then(|w| w.join().ok().flatten());
-        let pack_start = Instant::now();
-        let prefetched = check.is_some();
-        let snapshot = pack(source, a.sim.as_ref(), items, check)?;
-        log::info!(
-            "travel archive {} prefetched={} pack_ms={:.3}",
-            source,
-            prefetched,
-            pack_start.elapsed().as_secs_f64() * 1000.
-        );
+        let Packed {
+            data: snapshot,
+            residents,
+        } = packed;
         let mut next = scene.local.take().ok_or("missing staged world")?;
         let result = guard.commit(|| -> Result<(), String> {
             if next.sim.is_some() != a.sim.is_some() {
@@ -595,8 +707,8 @@ impl Journey {
             if let Some((root, identity)) = next.identity.take() {
                 a.store.install_travel_identity(&root, identity);
             }
-            if let Some(old) = next.sim.as_ref() {
-                self.traffic.exchanged(old, &d.level, a.store);
+            if let Some(old) = residents {
+                self.traffic.exchanged_prepared(old, &d.level, a.store);
             }
             a.store.world_installed();
             Ok(())

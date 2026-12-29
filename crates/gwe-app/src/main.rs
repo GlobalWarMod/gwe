@@ -3966,7 +3966,7 @@ fn run_headless(
         // Network session poll (wave 21C): non-blocking handshake / ping-pong /
         // status; a fatal error (handshake rejected, host lost) stops the run.
         if let Some(session) = net.as_mut() {
-            if sim.is_some() { session.poll_for_world(); } else { session.poll(); }
+            if sim.is_some() || journey.packing() { session.poll_for_world(); } else { session.poll(); }
             if !cfg.level_transitions && session.travel_target().is_some(){session.travel_abort();}
             if let Some(err) = session.take_fatal() {
                 session.shutdown();
@@ -3984,7 +3984,7 @@ fn run_headless(
                 return Err(err);
             }
         }
-        if let Some(session) = net.as_mut().filter(|_| sim.is_none()) {
+        if let Some(session) = net.as_mut().filter(|_| sim.is_none() && !journey.packing()) {
             let picked = session.service_world(None);
             cull::CullContext::picked(cull.as_mut(), &picked);
         }
@@ -4035,6 +4035,11 @@ fn run_headless(
                     w.begin_world(tick, sim.as_ref().map_or(0., |rt| rt.accumulator()))?;
                 }
             }
+        }
+        if journey.packing() {
+            // Keep submitting the last published scene while the immutable source tick is owned by the packer.
+            renderer.frame(None).map_err(rerr)?;
+            continue;
         }
         if let Some((indices,dest))=npc_trip.take(){
             let index = indices[0];
@@ -6655,6 +6660,21 @@ fn run_windowed(
                     let Some(st) = state.as_deref_mut() else {
                         return Flow::Continue;
                     };
+                    if journey.working() {
+                        if let Some(session) = st.net.as_mut() { session.poll_for_world(); }
+                        // Pump the surface without sampling input or mutating either world.
+                        if let Some(surface) = st.surface.as_ref() {
+                            if let Ok(frame) = st.device.acquire_frame(surface) {
+                                if let Err(e) = st.renderer.frame(Some(frame)) {
+                                    record_first_error(&error, e.to_string());
+                                    return finish(&mut state, wref, ExitReason::Fatal);
+                                }
+                            }
+                        }
+                        st.last_frame = Instant::now();
+                        wref.request_redraw();
+                        return Flow::Continue;
+                    }
                     // A menu read or suspended input batch resumes before new world
                     // work. Poll redraws never advance either simulation clock.
                     if st.pending_load.is_some()
@@ -6720,7 +6740,7 @@ fn run_windowed(
                     // Network session poll (wave 21C): non-blocking socket drain +
                     // app handshake / ping-pong / status; a fatal error ends the run.
                     if let Some(session) = st.net.as_mut() {
-                        if st.sim.is_some() { session.poll_for_world(); } else { session.poll(); }
+                        if st.sim.is_some() || journey.packing() { session.poll_for_world(); } else { session.poll(); }
                         if !cfg.level_transitions && session.travel_target().is_some(){session.travel_abort();}
                         if let Some(err) = session.take_fatal() {
                             log::error!("{err}");
@@ -6740,7 +6760,7 @@ fn run_windowed(
                     }
                     // Wave 22C: apply queued client intents to the authoritative world and
                     // broadcast the resulting gameplay events; hide picked item visuals.
-                    if let Some(session) = st.net.as_mut().filter(|_| st.sim.is_none()) {
+                    if let Some(session) = st.net.as_mut().filter(|_| st.sim.is_none() && !journey.packing()) {
                         let picked = session.service_world(None);
                         cull::CullContext::picked(st.cull.as_mut(), &picked);
                     }
@@ -6835,7 +6855,7 @@ fn run_windowed(
                         }
                         0.
                     } else { dt_raw };
-                    if !quick.is_empty() {
+                    if !journey.packing() && !quick.is_empty() {
                         let modal = st.ui_lua.as_ref().map_or(false, |ui| {
                             ui.has_open_modal()
                                 || ui.save_menu_open()
@@ -6888,6 +6908,13 @@ fn run_windowed(
                             st.world_generation = epoch;
                             status.borrow_mut().travel_level = neighbors.source_name();
                         }
+                    }
+                    if journey.packing() {
+                        let tick = attempt.attempt.tick_start;
+                        let _ = attempt.finish(&mut st.frame_stats, Some(frame_pace::SkipReason::Aborted),
+                                    Some(true), tick, None, 0.0, 0.0);
+                        wref.request_redraw();
+                        return Flow::Continue;
                     }
                     let ui_epoch = st
                         .sim

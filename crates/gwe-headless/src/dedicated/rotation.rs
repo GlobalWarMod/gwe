@@ -5,6 +5,7 @@ use net_app::players::ServerPlayers;
 use std::thread::JoinHandle;
 
 struct Prepared {
+    source_check: Option<gwe_sim::sim::RouteFileCheck>,
     sim: WorldSim,
     players: ServerPlayers,
     items: DedicatedItems,
@@ -24,7 +25,12 @@ pub(super) struct Rotation {
     next_tick: u64,
 }
 
-fn prepare(cfg: SimConfig, source: String, frozen: Option<Section>) -> Result<Prepared, String> {
+fn prepare(
+    cfg: SimConfig,
+    source: String,
+    frozen: Option<Section>,
+    target: Option<gwe_sim::campaign_clock::CampaignTime>,
+) -> Result<Prepared, String> {
     let path = Path::new(&cfg.root).join("gamedata/spawns/all.spawn");
     let (graph, _) = GameGraph::load_from_spawn_file(&path).map_err(|e| e.to_string())?;
     let spawn = SpawnFile::load_all_spawn_file(&path).map_err(|e| e.to_string())?;
@@ -53,6 +59,14 @@ fn prepare(cfg: SimConfig, source: String, frozen: Option<Section>) -> Result<Pr
     let frozen = if let Some(section) = frozen {
         let (snapshot, loot) = unpack(&section, save::save_fingerprint(map.identity()))?;
         sim.load_snapshot(snapshot)?;
+        // Catch up the private copy only. A cancelled transfer must leave the
+        // archived world intact. The residual streaming time is aligned at commit.
+        let debt = sim.offline_ticks_until(target.ok_or("invalid campaign clock")?)?;
+        sim.advance_offline(debt)?;
+        emit(&format!(
+            "dedicated: offline {} elapsed_ticks={debt}",
+            cfg.level
+        ));
         net_app::server_save::decode_items_section(loot)?;
         emit(&format!(
             "dedicated: restored frozen {} tick={}",
@@ -75,7 +89,9 @@ fn prepare(cfg: SimConfig, source: String, frozen: Option<Section>) -> Result<Pr
     if let Some(w) = warning {
         return Err(w.to_string());
     }
+    sim.warm_travel_graph();
     Ok(Prepared {
+        source_check: gwe_sim::sim::RouteFileCheck::read(r, &source, || false).ok(),
         sim,
         players,
         items: DedicatedItems { world },
@@ -133,12 +149,13 @@ impl Rotation {
                 let frozen = host
                     .unknown_sections
                     .iter()
-                    .find(|s| s.name == key)
+                    .find(|s| self.campaign && s.name == key)
                     .cloned();
+                let target = host.sim.campaign_time();
                 self.job = Some(
                     std::thread::Builder::new()
                         .name("dedicated-prepare".into())
-                        .spawn(move || prepare(cfg, source, frozen))
+                        .spawn(move || prepare(cfg, source, frozen, target))
                         .map_err(|e| e.to_string())?,
                 );
                 return Ok(true);
@@ -173,7 +190,8 @@ impl Rotation {
             let section = pack(
                 &host.level,
                 save::save_fingerprint(&host.identity),
-                host.sim.save_snapshot()?,
+                host.sim
+                    .append_travel_snapshot(p.source_check.take(), Vec::new(), 0)?,
                 session.freeze_travel_items()?,
             )?;
             let items = session.stage_travel_items(p.frozen.as_deref())?;
