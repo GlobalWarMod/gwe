@@ -622,6 +622,20 @@ mod tests {
     }
 
     #[test]
+    fn reflection_strength_and_silhouette_recovery_respect_the_ray_budget() {
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.push(("ray_query", "1"));
+        let src = load_shader("ray_reflections.wgsl", false, &vars);
+        let disabled = src.find("if (strength <= 0.0)").unwrap();
+        assert!(disabled < src.find("rayQueryInitialize(").unwrap());
+        assert!(src.contains("let weight = strength *"));
+        assert!(src.contains("if (detailed && match_weight < 1.0)"));
+        assert!(src.contains("proximity * reflection_depth_confidence(tap"));
+        let reject = src.find("if (match_weight <= 0.0)").unwrap();
+        assert!(reject < src.find("textureLoad(g0_tex").unwrap());
+    }
+
+    #[test]
     fn ordinary_lighting_excludes_the_local_gather() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("local_bounce", "1"));
