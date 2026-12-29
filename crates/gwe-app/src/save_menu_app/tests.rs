@@ -703,3 +703,46 @@ fn localized_slot_prompt_keeps_cancel_focus_on_monitor_change() {
     assert_eq!(menu.model.status, "Löschen — Abbrechen");
     assert!(menu.is_open());
 }
+
+#[test]
+fn localized_slot_metadata_preserves_payload_and_recovery() {
+    for (lang, level, failed) in [
+        ("ger", "Gebiet", "Laden fehlgeschlagen"),
+        ("pol", "Lokacja", "Nie udało się wczytać"),
+        ("rus", "Локация", "Не удалось загрузить"),
+    ] {
+        let table = gwe_ui_xray::StringTable::empty(lang);
+        let (_, detail) = locale::row(Some(&table), &view("quick", true));
+        assert!(detail.contains(level));
+        assert!(detail.contains("factory"));
+        let mut damaged = view("quick", false);
+        damaged.recovery_tick = Some(417);
+        let (label, _) = locale::row(Some(&table), &damaged);
+        assert!(label.contains("417"));
+        assert_eq!(locale::status(Some(&table), "Load failed: 'Saving slot'".into()),
+            format!("{failed}: 'Saving slot'"));
+    }
+}
+
+#[test]
+#[ignore = "requires GWE_TEST_ROOT with eng/rus/ger/pol game catalogs"]
+fn real_save_menu_catalogs() {
+    let root = std::path::PathBuf::from(std::env::var_os("GWE_TEST_ROOT").unwrap());
+    for lang in ["eng", "rus", "ger", "pol"] {
+        let table = gwe_ui_xray::StringTable::load_ui(&root, lang);
+        eprintln!("{lang}: {} files, {} entries, {} fallback, {} warnings",
+            table.files_loaded, table.len(), table.fallback_added, table.warnings.len());
+        assert!(table.files_loaded > 0);
+        for id in ["ui_mm_save_game", "ui_mm_load_game", "ui_mm_save", "ui_mm_delete",
+            "ui_mm_cancel", "gw_evo_ui_close", "gw_evo_ui_confirm", "ui_mm_delete_existing_file_q"] {
+            assert!(table.resolve(id).is_some_and(|s| !s.trim().is_empty()), "{lang} {id}");
+        }
+        let mut menu = app();
+        menu.strings = Some(std::sync::Arc::new(table));
+        menu.open_with(&[view("quick", true)], "ready");
+        menu.sync([1920., 1080.], 0., &mut test_shaper());
+        let nodes = menu.nodes.as_ref().unwrap();
+        assert_eq!(menu.tree.node(nodes.load_button).text(),
+            menu.strings.as_ref().unwrap().resolve("ui_mm_load_game"));
+    }
+}
