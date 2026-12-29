@@ -53,6 +53,7 @@ mod tests {
 
     fn fired(tick: u64, x: f32) -> ShotEvent {
         ShotEvent::ShotFired {
+            bullet: 1,
             tick,
             shooter: 7,
             actor: Some(7),

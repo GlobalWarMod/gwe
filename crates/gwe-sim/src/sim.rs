@@ -5825,7 +5825,7 @@ impl WorldSim {
         let mut skipped = 0u64;
         let mut substitutes = 0u64;
         if online > 0 {
-            let mut cursor = self.alife_order_cursor % online;
+            let mut cursor = alife_resume_index(&self.alife_online, self.alife_order_cursor);
             let mut visited = 0usize;
             while visited < online {
                 let squad = self.alife_online[cursor];
@@ -5952,7 +5952,7 @@ impl WorldSim {
                 }
                 cursor = next_cursor;
             }
-            self.alife_order_cursor = cursor;
+            self.alife_order_cursor = ALIFE_CURSOR_ID | self.alife_online[cursor].id as usize;
         }
         let bound_step = &self.alife_squad_bound_step;
         if let Some(bridge) = self.alife.as_mut() {
@@ -7997,10 +7997,43 @@ mod mt4_nav_queue;
 #[path = "mt4_steering.rs"]
 mod mt4_steering;
 
+// Keep legacy save cursors (indices) readable. New cursors use a tagged
+// stable squad id so removing a lower id cannot skip the next pending squad.
+const ALIFE_CURSOR_ID: usize = 1 << 31;
+
+fn alife_resume_index(online: &[OnlineSquad], saved: usize) -> usize {
+    if online.is_empty() {
+        return 0;
+    }
+    if saved & ALIFE_CURSOR_ID == 0 {
+        return saved % online.len();
+    }
+    let id = saved & !ALIFE_CURSOR_ID;
+    // AlifeBridge exports squads in ascending dense world id order.
+    online.partition_point(|s| (s.id as usize) < id) % online.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn alife_order_cursor_survives_membership_changes() {
+        let squad = |id| OnlineSquad {
+            id,
+            members: 4,
+            position: [0.; 3],
+            occupying: false,
+        };
+        let saved = ALIFE_CURSOR_ID | 7;
+        assert_eq!(alife_resume_index(&[squad(2), squad(7), squad(9)], saved), 1);
+        assert_eq!(alife_resume_index(&[squad(7), squad(9)], saved), 0);
+        assert_eq!(alife_resume_index(&[squad(2), squad(9)], saved), 1);
+        assert_eq!(alife_resume_index(&[squad(2), squad(3)], saved), 0);
+        assert_eq!(alife_resume_index(&[squad(2), squad(9)], 1), 1);
+        assert_eq!(alife_resume_index(&[], saved), 0);
+    }
 
     const ROOT: &str = r"D:\Games\GlobalWarRust";
 

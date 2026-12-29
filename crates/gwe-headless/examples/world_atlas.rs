@@ -48,6 +48,15 @@ impl Placement {
             self.origin[1] + s * x + c * z,
         ]
     }
+    fn local(&self, world: [f64; 2]) -> [f64; 2] {
+        let (s, c) = self.angle.sin_cos();
+        let x = world[0] - self.origin[0];
+        let z = world[1] - self.origin[1];
+        [
+            self.anchor[0] + c * x + s * z,
+            self.anchor[1] - s * x + c * z,
+        ]
+    }
     fn extent(&self, b: Rect) -> Rect {
         let mut out = [
             f64::INFINITY,
@@ -140,6 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rows,
         "level,id,ai,spawn,heading_deg,pda_u,pda_v,x_m,z_m,xmin,zmin,xmax,zmax,status"
     )?;
+    let mut transforms = BTreeMap::new();
     let mut placed = BTreeMap::new();
     for (name, local, global, angle) in &levels {
         let folder = data.join("levels").join(name);
@@ -165,6 +175,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "{u:.3},{v:.3},{x:.2},{z:.2},{l:.2},{t:.2},{r:.2},{d:.2},candidate"
             )?;
             placed.insert(name, projection.extent(c));
+            transforms.insert(name.as_str(), projection);
         } else {
             writeln!(
                 rows,
@@ -202,6 +213,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    let mut points = File::create(out.join("endpoints.csv"))?;
+    writeln!(
+        points,
+        "level_id,level,vertex,local_x,local_y,local_z,world_x,world_z,pda_u,pda_v"
+    )?;
+    let mut seen = std::collections::BTreeSet::new();
+    for pairs in links.values() {
+        for &(i, j) in pairs {
+            for id in [i as u32, j] {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let v = graph.vertex(id).ok_or("missing endpoint")?;
+                let name = &graph.level(v.level_id).ok_or("missing level")?.name;
+                let [x, y, z] = v.level_point.map(f64::from);
+                write!(points, "{},{name},{id},{x},{y},{z},", v.level_id)?;
+                if let Some(t) = transforms.get(name.as_str()) {
+                    let [wx, wz] = t.world([x, z]);
+                    let [lx, lz] = t.local([wx, wz]);
+                    if !((lx - x).hypot(lz - z) < 1e-8) {
+                        return Err("invalid endpoint projection".into());
+                    }
+                    writeln!(
+                        points,
+                        "{wx:.6},{wz:.6},{:.6},{:.6}",
+                        wx / scale,
+                        -wz / scale
+                    )?;
+                } else {
+                    writeln!(points, ",,,")?;
+                }
+            }
+        }
+    }
     let mut edges = File::create(out.join("routes.csv"))?;
     writeln!(
         edges,
@@ -230,6 +275,17 @@ fn atlas_keeps_meters() {
     };
     assert_eq!(p.world([5., 7.]), p.origin);
     assert_eq!(p.world([8., 7.]), [21000., -6997.]);
+    for angle in [0_f64, 37., -90., 179.] {
+        let t = Placement {
+            angle: angle.to_radians(),
+            origin: [1e6, -1e6],
+            ..p
+        };
+        for x in [0., 0.001, 341.] {
+            let [u, v] = t.local(t.world([x, 42.]));
+            assert!((u - x).hypot(v - 42.) < 1e-8);
+        }
+    }
     assert!(rect("1,1,1,5").is_none());
     assert!(rect("0,0,nan,1").is_none());
     assert!(!overlap([0., 0., 1., 1.], [1., 0., 2., 1.]));

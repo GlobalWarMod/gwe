@@ -74,6 +74,7 @@ impl ShotManager {
         let dir = Vec3::from_array(cmd.direction);
         let decision = self.resolve_fire(cmd.shooter, origin, dir, tick);
         let FireDecision::Fire {
+            bullet_id,
             direction,
             seed,
             range,
@@ -93,8 +94,6 @@ impl ShotManager {
         } else {
             (BulletKind::Miss, origin + direction * range)
         };
-        let bullet_id = self.next_bullet_id;
-        self.next_bullet_id += 1;
         match kind {
             BulletKind::LevelImpact => self.stats.level_impacts += 1,
             BulletKind::Miss => self.stats.misses += 1,

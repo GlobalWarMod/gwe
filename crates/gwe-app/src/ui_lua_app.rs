@@ -145,6 +145,7 @@ pub struct LuaUiApp {
     uploaded_atlas_rev: Option<u64>,
     uploaded_screen_count: usize,
     uploaded_once: bool,
+    texture_revision: u64,
     key: Option<FrameKey>,
     /// Named-node rects already logged (`GWE_UI_RECTS` debug aid).
     rects_logged: bool,
@@ -276,6 +277,7 @@ impl LuaUiApp {
             uploaded_atlas_rev: None,
             uploaded_screen_count: 0,
             uploaded_once: false,
+            texture_revision: 0,
             key: None,
             rects_logged: false,
             stats,
@@ -360,6 +362,7 @@ impl LuaUiApp {
             uploaded_atlas_rev: None,
             uploaded_screen_count: 0,
             uploaded_once: false,
+            texture_revision: 0,
             key: None,
             rects_logged: false,
             stats,
@@ -694,6 +697,10 @@ impl LuaUiApp {
             }
             None => 0,
         };
+        // Another overlay or a replacement renderer may own the same slots.
+        if self.texture_revision != renderer.ui_texture_revision() {
+            self.uploaded_once = false;
+        }
         // ---- 1) cached layout + draw list (zero alloc on cache hit) ------
         enum Step {
             Cached,
@@ -811,27 +818,46 @@ impl LuaUiApp {
         let pages_len = self.shaper.pages().len();
         let need_atlas =
             self.uploaded_atlas_rev != Some(atlas_rev) || self.atlas_textures.len() != pages_len;
-        if need_atlas {
-            self.atlas_textures.clear();
-            self.atlas_textures.reserve(pages_len);
-            for page in self.shaper.pages() {
-                self.atlas_textures.push(WorldTexture::rgba8(
-                    page.width,
-                    page.height,
-                    page.pixels.clone(),
-                ));
-            }
-        }
         let need_screen = self.uploaded_screen_count != self.textures.len();
-        let total_textures = self.textures.len() + self.atlas_textures.len();
+        let total_textures = self.textures.len() + pages_len;
         if !self.uploaded_once || need_atlas || need_screen {
-            let mut upload: Vec<WorldTexture> =
-                Vec::with_capacity(self.textures.len() + self.atlas_textures.len());
-            upload.extend(self.textures.iter().cloned());
-            upload.extend(self.atlas_textures.iter().cloned());
-            renderer
-                .set_ui_textures(upload)
-                .map_err(|e| format!("set_ui_textures: {e}"))?;
+            let mut patched = false;
+            if self.uploaded_once && !need_screen && self.atlas_textures.len() == pages_len {
+                if let Some(previous) = self.uploaded_atlas_rev.filter(|&rev| rev < atlas_rev) {
+                    let offset = self.textures.len();
+                    let updates: Vec<_> = self.shaper.dirty_pages_since(previous)
+                        .into_iter()
+                        .map(|id| {
+                            let page = &self.shaper.pages()[id as usize];
+                            (offset + id as usize, WorldTexture::rgba8(
+                                page.width, page.height, page.pixels.clone(),
+                            ))
+                        })
+                        .collect();
+                    patched = renderer.patch_ui_textures(self.texture_revision, &updates)
+                        .map_err(|e| format!("patch_ui_textures: {e}"))?;
+                    if patched {
+                        for (slot, texture) in updates {
+                            self.atlas_textures[slot - offset] = texture;
+                        }
+                    }
+                }
+            }
+            if !patched {
+                if need_atlas {
+                    self.atlas_textures.clear();
+                    self.atlas_textures.extend(self.shaper.pages().iter().map(|page| {
+                        WorldTexture::rgba8(page.width, page.height, page.pixels.clone())
+                    }));
+                }
+                let mut upload = Vec::with_capacity(total_textures);
+                upload.extend(self.textures.iter().cloned());
+                upload.extend(self.atlas_textures.iter().cloned());
+                renderer
+                    .set_ui_textures(upload)
+                    .map_err(|e| format!("set_ui_textures: {e}"))?;
+            }
+            self.texture_revision = renderer.ui_texture_revision();
             self.uploaded_once = true;
             self.uploaded_atlas_rev = Some(atlas_rev);
             self.uploaded_screen_count = self.textures.len();

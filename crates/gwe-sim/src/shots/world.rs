@@ -240,6 +240,7 @@ impl WorldSim {
         }
         let decision = self.shots.resolve_fire(cmd.shooter, origin, dir, tick);
         let FireDecision::Fire {
+            bullet_id,
             direction,
             seed,
             damage,
@@ -267,13 +268,6 @@ impl WorldSim {
             }
         } else {
             (BulletKind::Miss, origin + direction * range, None)
-        };
-        // Plan 72 S4: the id is allocated with checked arithmetic (an
-        // increment at the u64 boundary cannot wrap); `resolve_fire` already
-        // refused the shot when the sequence is exhausted.
-        let Some(bullet_id) = self.shots.take_bullet_id() else {
-            debug_assert!(false, "resolve_fire returned Fire with no bullet id left");
-            return;
         };
         // Damage through the existing combat/health path (alive targets only).
         let mut target = target_agent.map(|t| t as u32);

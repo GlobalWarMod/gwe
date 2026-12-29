@@ -763,6 +763,7 @@ fn combat_shot_emits_shot_fired_and_bullet_impact_pair() {
     assert_eq!(
         ev[0],
         ShotEvent::ShotFired {
+            bullet: 1,
             tick: 11,
             shooter: 3,
             actor: Some(3),

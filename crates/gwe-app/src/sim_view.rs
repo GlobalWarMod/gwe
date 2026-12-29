@@ -653,7 +653,11 @@ impl SimActor {
             || pair.curr.tick.saturating_sub(self.anim_tick) > MAX_CATCHUP_TICKS);
         self.advance_sim_pair(lib, pair, sig, dt);
         if resume_death {
-            let age = pair.curr.tick.saturating_sub(death_tick) as f32 * finite_nonneg(dt);
+            let age = if death_tick == u64::MAX {
+                f32::MAX
+            } else {
+                pair.curr.tick.saturating_sub(death_tick) as f32 * finite_nonneg(dt)
+            };
             // seek wraps at duration, so use the last representable sample.
             let last = lib.clip(AnimState::Death).duration.next_down().max(0.);
             self.sm.seek(lib, age.min(last));
@@ -891,7 +895,11 @@ impl Pulse {
             if agent.hp + 0.5 < self.hp { self.hit = HIT_PULSE; }
         }
         if new_death {
-            self.death_tick = agent.pair.curr.tick;
+            self.death_tick = if agent.death_age == u32::MAX {
+                u64::MAX
+            } else {
+                agent.pair.curr.tick.saturating_sub(u64::from(agent.death_age))
+            };
         }
         self.hp = agent.hp;
         self.ammo = agent.ammo;
@@ -2549,6 +2557,21 @@ mod tests {
             "resumed root moves: {} vs stop {stop_x}",
             frame.feet.x
         );
+    }
+
+    #[test]
+    fn first_publication_uses_simulated_death_time() {
+        let mut pulse = Pulse::default();
+        let mut agent = crate::world_view::AgentView {
+            death_age: 48, alive: false, ..Default::default()
+        };
+        agent.pair.curr.tick = 100;
+        pulse.observe(&agent, 0.);
+        assert_eq!(pulse.death_tick, 52);
+        agent.identity.1 += 1;
+        agent.death_age = u32::MAX;
+        pulse.observe(&agent, 0.);
+        assert_eq!(pulse.death_tick, u64::MAX);
     }
 
     #[test]

@@ -356,6 +356,11 @@ pub(crate) struct Geometry {
     pub(crate) mask: u64,
 }
 impl Geometry {
+    #[cfg(feature = "visibility-tests")]
+    pub(crate) fn probe_bounds(&self, index: usize) -> Option<(Vec3, Vec3)> {
+        self.frame_bounds.get(index)?.map(|b| (b.lo, b.hi))
+    }
+
     pub(crate) fn build(
         mesh: &SkinnedMesh,
         texture_bytes: u64,

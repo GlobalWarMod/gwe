@@ -174,6 +174,19 @@ fn level_dataset_factory_and_labx8() {
     }
     assert_eq!(labx8.graph.vertex_count(), 41);
     assert_eq!(labx8.graph.edge_count(), 84);
+    let mut exits = 0;
+    for local in 0..41 {
+        let global = labx8.global_vertex_id(local).unwrap();
+        assert_eq!(labx8.local_vertex_id(global), Some(local));
+        let edges = labx8.global_game_graph.neighbors(global);
+        assert_eq!(edges.len(), labx8.graph.neighbors(local).len() + labx8.exits(local).count());
+        for edge in labx8.exits(local) {
+            assert_eq!(labx8.local_vertex_id(edge.to), None);
+            exits += 1;
+        }
+    }
+    assert!(exits > 0);
+    assert_eq!(labx8.global_vertex_id(41), None);
     assert_eq!(labx8.routing_level_id(), 31);
     // The 41 graph_point positions of level.spawn equal the 41 game graph
     // vertex positions of level labx8 (checked as sets of rounded triples).
@@ -240,6 +253,9 @@ fn level_dataset_factory_and_labx8() {
     assert!(factory.graph_source.has_synthetic_edges());
     assert_eq!(factory.routing_level_id(), 0);
     assert_eq!(factory.graph.vertex_count(), 104);
+    assert_eq!(factory.global_vertex_id(0), None);
+    assert_eq!(factory.local_vertex_id(0), None);
+    assert_eq!(factory.exits(0).count(), 0);
     assert_eq!(factory.graph.edge_count(), 536);
     // The local graph connects its points: every vertex has outgoing edges
     // and a path exists to a far vertex.

@@ -51,6 +51,8 @@ pub struct VisibilityProbe {
 }
 
 pub struct ViewCapture {
+    /// H4 diagnostic only. An actor qualifies only if every active part is hidden.
+    pub occluded_actors: Vec<u64>,
     pub scene: Vec<u8>,
     pub ids: Vec<u8>,
     pub depth: Vec<u8>,
@@ -126,10 +128,13 @@ impl VisibilityProbe {
                     view.width,
                     view.height,
                     format,
-                    TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC
+                    TextureUsage::RENDER_ATTACHMENT
+                        | TextureUsage::COPY_SRC
                         | if format == DEPTH_FORMAT && device.capabilities().supports_depth_cull() {
                             TextureUsage::TEXTURE_BINDING
-                        } else { TextureUsage::NONE },
+                        } else {
+                            TextureUsage::NONE
+                        },
                 ))
             };
             targets.push((
@@ -200,10 +205,32 @@ impl VisibilityProbe {
                 .map(read)
                 .collect::<Result<Vec<_>, _>>()?;
             let pixels = read(depth)?;
+            let mut occluded_actors = Vec::new();
             if device.capabilities().supports_depth_cull() {
                 hiz_probe::compare(device.as_ref(), depth, &pixels)?;
+                if !renderer.crowd_actors.is_empty() {
+                    let (w, h) = (depth.width(), depth.height());
+                    let vp = renderer.views[vi].camera.view_proj(w as f32 / h as f32);
+                    let oracle = hiz_probe::Oracle::new(&pixels, w, h);
+                    for (i, actor) in renderer.crowd_actors.iter().enumerate() {
+                        let mut hidden = 0;
+                        for part in renderer.skinned.iter().chain(&renderer.skin_parts) {
+                            let g = &part.geometry;
+                            if g.mask & actor.mask != 0
+                                && g.probe_bounds(i)
+                                    .is_some_and(|(lo, hi)| oracle.hidden(vp, lo, hi))
+                            {
+                                hidden |= g.mask;
+                            }
+                        }
+                        if actor.mask != 0 && hidden & actor.mask == actor.mask {
+                            occluded_actors.push(actor.id);
+                        }
+                    }
+                }
             }
             views.push(ViewCapture {
+                occluded_actors,
                 scene: read(&renderer.view_targets[vi].texture)?,
                 ids: read(ids)?,
                 depth: pixels,
