@@ -57,8 +57,12 @@ impl Ray {
                 let end = barrel + offset;
                 let length = end.length();
                 let direction = end / length;
-                if let Some(hit) = self.cast(world, direction, length + 0.05) {
-                    let depth = hit * direction.dot(self.direction);
+                // The ADS release margin is measured along the camera axis.
+                // Oblique hip rays need extra travel to cover that depth.
+                let forward = direction.dot(self.direction);
+                let range = length + RELEASE_MARGIN / forward;
+                if let Some(hit) = self.cast(world, direction, range) {
+                    let depth = hit * forward;
                     closest = Some(closest.map_or(depth, |d| d.min(depth)));
                 }
             }
@@ -407,6 +411,27 @@ mod tests {
             assert!((depth - 1.08).abs() < 0.001);
             pose.probe(&cam, Source::Local(Some(&world)), dt);
             assert_eq!(pose.distance, Some(depth));
+        }
+    }
+
+    #[test]
+    fn oblique_barrel_keeps_the_full_ads_release_margin_at_a_jamb() {
+        let mut world = RapierPhysicsWorld::new();
+        let dt = 1.0 / 60.0;
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(0.1, 0.5, 0.02))
+                    .at(PhysicsVec3::new(0.4, 1.0, -1.01)),
+            )
+            .unwrap();
+        world.step(dt);
+        let mut pose = Pose::new(true, None);
+        pose.set_barrel(Mat4::IDENTITY, Some(Vec3::new(0.4, -0.1, -1.0)));
+        for (retreat, blocked) in [(0.0, true), (0.059, true), (0.061, false)] {
+            let eye = Vec3::Y + Vec3::Z * retreat;
+            let cam = Camera::look_at(eye, eye - Vec3::Z, 75.0);
+            pose.probe(&cam, Source::Local(Some(&world)), dt);
+            assert_eq!(pose.blocks_aim(), blocked);
         }
     }
 
