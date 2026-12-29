@@ -1054,7 +1054,12 @@ mod tests {
     fn factory_owner_replay() {
         let root = std::env::var("GWE_ROOT").unwrap();
         for n in [10_000, 50_000] {
-            let rt = sim_app::SimRuntime::new_with_combat(&root, "factory", n, true).unwrap();
+            let mut rt = sim_app::SimRuntime::new_with_combat(&root, "factory", n, true).unwrap();
+            // The serial reference below deliberately starts without the cache.
+            let initial = rt.sim.save_snapshot().unwrap();
+            rt.sim.warm_travel_contacts();
+            assert!(rt.sim.save_snapshot().unwrap() == initial, "warm-up changed world n={n}");
+            drop(initial);
             let mut views = world_view::WorldViewStore::new(rt.world_epoch());
             views.publish_world(&rt.sim, 0.);
             let world = Box::new(World {
