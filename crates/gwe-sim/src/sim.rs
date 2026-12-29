@@ -5749,7 +5749,7 @@ impl WorldSim {
         let online = self.alife_online.len();
         // Labels are rebuilt from the new binding below.
         for agent in &mut self.agents {
-            agent.squad = None;
+            if !agent.squad.is_some_and(travel_label) { agent.squad = None; }
         }
         let members_len = self.alife_member_slot.len();
         // 1) Online membership marks of this step (B1): members and squads
@@ -5887,7 +5887,7 @@ impl WorldSim {
                 let mut found: Option<usize> = None;
                 for off in 0..n {
                     let cand = (start + off) % n;
-                    if self.alife_occupied.get(cand) || !self.alife_slot_live(cand) {
+                    if self.alife_occupied.get(cand) || self.agents[cand].squad.is_some_and(travel_label) || !self.alife_slot_live(cand) {
                         continue;
                     }
                     found = Some(cand);
@@ -8117,6 +8117,12 @@ pub use shots::{
 };
 #[path = "npc_travel.rs"]
 mod npc_travel;
+// The upper half of the label space is reserved for travelling parties.
+// These groups share combat alerts but have no local ALife member slots.
+const PARTY_BASE: u32 = 1 << 31;
+fn travel_label(id: u32) -> bool {
+    (PARTY_BASE..PARTY_BASE + MAX_SIM_AGENTS as u32).contains(&id)
+}
 
 #[path = "sim_snapshot.rs"]
 mod sim_snapshot;

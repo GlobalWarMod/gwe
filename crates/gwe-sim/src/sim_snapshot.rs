@@ -2113,7 +2113,7 @@ impl WorldSim {
         let Some(bridge) = self.alife.as_ref() else {
             if self.alife_member_slot.iter().any(|&s| s != u32::MAX)
                 || self.alife_slot_member.iter().any(|&m| m != u32::MAX)
-                || self.agents.iter().any(|a| a.squad.is_some())
+                || self.agents.iter().any(|a| a.squad.is_some_and(|s| !travel_label(s)))
             {
                 return Err(
                     "cannot save snapshot: ALife is disabled but bindings or squad labels remain"
@@ -2235,6 +2235,7 @@ impl WorldSim {
         }
         for (si, agent) in self.agents.iter().enumerate() {
             match (agent.squad, seen_slot[si]) {
+                (Some(id), false) if travel_label(id) => continue,
                 (Some(_), false) => {
                     return Err(format!(
                         "cannot save snapshot: agent {si} carries an ALife squad label without a member binding"
@@ -3649,7 +3650,7 @@ impl WorldSim {
             if alife.member_slots.iter().any(|&s| s != u32::MAX) {
                 return Err("Alife section holds member bindings without an ALife world".to_owned());
             }
-            if sim.agents.iter().any(|rec| rec.squad.is_some()) {
+            if sim.agents.iter().any(|rec| rec.squad.is_some_and(|s| !travel_label(s))) {
                 return Err(
                     "snapshot agents carry ALife squad labels without an ALife world".to_owned(),
                 );
@@ -3741,6 +3742,7 @@ impl WorldSim {
         // directions (V2: mismatched `agent.squad` and `member_slots`).
         for (i, rec) in sim.agents.iter().enumerate() {
             match rec.squad {
+                Some(id) if travel_label(id) && slot_member[i] == u32::MAX => continue,
                 Some(squad) => {
                     if squad as usize >= state.squads.len() {
                         return Err(format!(
