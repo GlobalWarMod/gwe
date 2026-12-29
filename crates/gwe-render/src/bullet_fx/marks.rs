@@ -7,6 +7,8 @@ use glam::Vec3;
 
 pub(crate) const MARK_MAX: usize = 96;
 const LIFE: f32 = 45.0;
+const RANGE: f32 = 40.0;
+const FADE_DISTANCE: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkMaterial {
@@ -77,13 +79,15 @@ impl BulletFx {
         let start = out.len();
         for m in &self.marks {
             let delta = Vec3::from_array(eye) - Vec3::from_array(m.pos);
+            let distance_sq = delta.length_squared();
             if (!m.glass && delta.dot(Vec3::from_array(m.normal)) <= 0.0)
-                || delta.length_squared() > 40.0 * 40.0
+                || distance_sq >= RANGE * RANGE
             {
                 continue;
             }
             let [r, g, b] = m.tint;
-            let fade = ((LIFE - m.age) / 5.0).clamp(0.0, 1.0);
+            let age_fade = ((LIFE - m.age) / 5.0).clamp(0.0, 1.0);
+            let fade = age_fade * ((RANGE - distance_sq.sqrt()) / FADE_DISTANCE).min(1.0);
             let kind = if m.glass { 6.0 } else { 5.0 };
             push_billboard(out, m.pos, m.axes, m.radius, [r, g, b, fade], [kind, m.rim]);
         }
@@ -178,6 +182,28 @@ mod tests {
         assert_eq!(fx.insert_marks(&mut verts, [0.0, 0.0, -41.0], 0), 0);
         for v in verts.chunks_exact(BULLET_FX_VERTEX_FLOATS) {
             assert_eq!((v[2], v[9]), (0.0, 6.0));
+        }
+    }
+
+    #[test]
+    fn range_fade_combines_with_age_on_both_sides_of_glass_and_front_of_wood() {
+        for (material, side) in [
+            (MarkMaterial::Glass, -1.0),
+            (MarkMaterial::Glass, 1.0),
+            (MarkMaterial::Wood, 1.0),
+        ] {
+            let mut fx = BulletFx::new();
+            fx.add_mark(hit(), material, MARK_MAX);
+            fx.advance_marks(LIFE - 2.5);
+            let mut verts = Vec::new();
+            for (distance, alpha) in [(36.0, 0.5), (38.0, 0.25), (39.5, 0.0625)] {
+                verts.clear();
+                assert_eq!(fx.insert_marks(&mut verts, [0.0, 0.0, side * distance], 0), 1);
+                for v in verts.chunks_exact(BULLET_FX_VERTEX_FLOATS) {
+                    assert_eq!(v[8], alpha);
+                }
+            }
+            assert_eq!(fx.insert_marks(&mut verts, [0.0, 0.0, side * 40.0], 0), 0);
         }
     }
 
