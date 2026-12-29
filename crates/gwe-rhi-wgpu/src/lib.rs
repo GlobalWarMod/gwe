@@ -327,7 +327,7 @@ impl WgpuShader {
     }
 }
 struct WgpuBindGroupLayout(wgpu::BindGroupLayout);
-struct WgpuBindGroup(wgpu::BindGroup);
+struct WgpuBindGroup(wgpu::BindGroup, Option<Box<Mutex<ray_scene::Actors>>>);
 struct WgpuPipeline(wgpu::RenderPipeline);
 struct WgpuFinishedCommands {
     buffer: Mutex<Option<wgpu::CommandBuffer>>,
@@ -875,6 +875,12 @@ impl WgpuDevice {
 }
 
 impl Device for WgpuDevice {
+    fn update_ray_actors(&self, scene: &rhi::BindGroup, models: &[[f32; 16]]) {
+        if let Some(state) = scene.backend::<WgpuBindGroup>().and_then(|bg| bg.1.as_ref()) {
+            state.lock().unwrap().update(self, models);
+        }
+    }
+
     fn ray_scene(&self, positions: &[u8], indices: &[u8])
         -> Result<Option<(BindGroupLayout, rhi::BindGroup, u32)>, RhiError> {
         self.build_scene(positions, indices)
@@ -1308,7 +1314,7 @@ impl Device for WgpuDevice {
             layout: &layout.0,
             entries: &entries,
         });
-        Ok(rhi::BindGroup::new(WgpuBindGroup(bg)))
+        Ok(rhi::BindGroup::new(WgpuBindGroup(bg, None)))
     }
 
     fn mip_view(&self, texture: &TextureResource, level: u32) -> Result<TextureView, RhiError> {
