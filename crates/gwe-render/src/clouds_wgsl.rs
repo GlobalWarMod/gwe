@@ -636,7 +636,7 @@ mod tests {
         let w = CloudWeather::from_weather(20.0, 0.0);
         let u = pack_cloud_uniform(&s, &p, w, 12.5);
         assert_eq!(u.len(), CLOUD_UNIFORM_FLOATS);
-        assert_eq!(CLOUD_UNIFORM_BYTES, 224);
+        assert_eq!(CLOUD_UNIFORM_BYTES, 256);
         assert_eq!(u[0], 1.0, "procedural mode");
         assert_eq!(u[1], 1.0, "high quality");
         assert_eq!(u[2] as usize, p.layers.len());

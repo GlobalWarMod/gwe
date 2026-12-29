@@ -479,6 +479,7 @@ pub(crate) fn pack_cloud_view(
     } else {
         profile.layers.len().min(CLOUD_LAYERS_MAX)
     };
+    out[56] = 1.0; // Default edge width for standalone users.
     out[0] = mode;
     out[1] = if s.quality == CloudQuality::High {
         1.0
@@ -490,7 +491,7 @@ pub(crate) fn pack_cloud_view(
     out[4] = s.scale;
     out[5] = s.density_scale;
     out[6] = s.opacity_scale;
-    // Spare component of shape. Keep the old 224-byte layout and path at 0.
+    // Spare component of shape. Keep the legacy layer offsets and path at 0.
     if relief && count > 0 {
         out[7] = if volume && s.quality == CloudQuality::High { 2.0 } else { 1.0 };
     }

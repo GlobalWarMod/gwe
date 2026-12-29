@@ -10874,6 +10874,8 @@ impl Renderer {
                     packed[16] = 0.0;
                 }
                 self.cloud_convection.apply(&mut packed, sun);
+                crate::cloud_motion::apply(&mut packed, self.cloud_profile.kind, self.sky_clock.controls);
+                if self.underground { packed[57] = 0.0; }
             } else {
                 // A hidden sky must not leave moving cloud shadows or water reflections.
                 packed[2] = 0.0;
