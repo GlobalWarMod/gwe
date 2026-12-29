@@ -1,6 +1,6 @@
 //! Surface-aligned bullet marks share the depth-sampling alpha pass.
 use super::{
-    billboard_axes, push_billboard, push_capped, seed_roll, BulletFx, ImpactFx,
+    billboard_axes, push_billboard, seed_roll, BulletFx, ImpactFx,
     BULLET_FX_VERTEX_FLOATS,
 };
 use glam::Vec3;
@@ -50,20 +50,24 @@ impl BulletFx {
         if material == Wood {
             axes.0 = axes.0.map(|x| x * 0.58);
         }
-        push_capped(
-            &mut self.marks,
-            cap,
-            Mark {
-                pos: hit.pos,
-                normal: hit.normal,
-                axes,
-                glass: material == Glass,
-                radius,
-                tint,
-                rim,
-                age: hit.age,
-            },
-        );
+        // A full pool can evict the oldest mark without shifting every survivor.
+        self.trim_marks(cap - 1);
+        self.marks.push_back(Mark {
+            pos: hit.pos,
+            normal: hit.normal,
+            axes,
+            glass: material == Glass,
+            radius,
+            tint,
+            rim,
+            age: hit.age,
+        });
+    }
+
+    pub(super) fn trim_marks(&mut self, cap: usize) {
+        while self.marks.len() > cap {
+            self.marks.pop_front();
+        }
     }
 
     pub(super) fn advance_marks(&mut self, dt: f32) {
@@ -204,6 +208,27 @@ mod tests {
                 }
             }
             assert_eq!(fx.insert_marks(&mut verts, [0.0, 0.0, side * 40.0], 0), 0);
+        }
+    }
+
+    #[test]
+    fn sustained_fire_preserves_mark_order_and_capacity_after_shrinking() {
+        let mut fx = BulletFx::new();
+        let capacity = fx.marks.capacity();
+        let count = MARK_MAX * 3 + 2;
+        for i in 0..count {
+            let mut impact = hit();
+            impact.pos[0] = i as f32;
+            fx.add_mark(impact, MarkMaterial::Metal, MARK_MAX);
+        }
+        let mut settings = fx.settings();
+        settings.max_impacts = 4;
+        fx.set_settings(settings);
+        fx.advance_marks(0.1);
+        assert_eq!(fx.marks.capacity(), capacity);
+        assert_eq!(fx.marks.len(), 4);
+        for (i, mark) in fx.marks.iter().enumerate() {
+            assert_eq!(mark.pos[0], (count - 4 + i) as f32);
         }
     }
 
