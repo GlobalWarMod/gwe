@@ -519,7 +519,9 @@ fn cast_tracking_slabs<W: CutawayWorld + ?Sized>(
                     // A solid at the start can return zero depth or no usable
                     // normal. Probe wide gaps from the far side in either case.
                     let spare = !reverse && !settings.casts.uses_up();
-                    if spare && gap > 2.0 * inset {
+                    // A half-metre wall seen obliquely can leave a long
+                    // apparent gap. Reserve blind retries for metre-wide voids.
+                    if spare && gap > 1.0 {
                         *probe = Some((start + direction * gap, -direction, gap));
                     }
                     if let Some((hit, wall)) = world.cast_cutaway_ray(start, direction, gap) {
