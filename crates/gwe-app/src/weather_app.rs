@@ -410,7 +410,12 @@ impl WeatherRuntime {
         let mut visual = visual_settings_from(opts, sample);
         if opts.enabled && opts.wet < 0.0 {
             let previous = self.surface_wetness.unwrap_or(visual.wetness);
-            let wetness = math::advance_surface_wetness(previous, visual.wetness, dt);
+            let elapsed = if visual.wetness < previous {
+                dt * renderer.surface_drying_rate()
+            } else {
+                dt
+            };
+            let wetness = math::advance_surface_wetness(previous, visual.wetness, elapsed);
             self.surface_wetness = Some(wetness);
             // Avoid rewriting the renderer settings for sub-visible changes.
             visual.wetness = (wetness * 255.0).round() / 255.0;
