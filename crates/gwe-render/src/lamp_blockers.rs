@@ -147,6 +147,12 @@ impl Blockers {
         false
     }
 
+    // The geometry belongs to the uploaded world. A temporary lamp override
+    // disables use of this table but must not prevent a later restore.
+    pub(super) fn upload_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub(super) fn table(&self, lamps: &[[f32; 8]]) -> Option<&[u8]> {
         (!self.bytes.is_empty() && lamps == self.lamps).then_some(&self.bytes)
     }
