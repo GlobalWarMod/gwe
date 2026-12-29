@@ -1623,7 +1623,7 @@ pub struct Renderer {
     /// Replaced `high` sets retired at an earlier boundary: kept alive until
     /// the frame boundary after next so in-flight GPU work never references
     /// freed objects (`(retired_at_frame_index, set)`).
-    water_high_retired: Vec<(u64, WaterHighGpu)>,
+    water_high_retired: Vec<(WaterRetirement, WaterHighGpu)>,
     /// Reason of the last failed `high` preparation (`None` after success /
     /// `xray`); the effective mode is the working fallback meanwhile.
     water_high_error: Option<String>,
@@ -7130,17 +7130,22 @@ impl Renderer {
 
     fn retire_water_high(&mut self, old: WaterHighGpu) {
         if old.submitted_once {
-            self.water_high_retired.push((self.frame_index, old));
+            let marker = WaterRetirement {
+                frame: self.frame_index,
+                done: self.device.submitted_work_done(),
+            };
+            self.water_high_retired.push((marker, old));
         }
     }
 
-    /// Releases `high` sets retired at an earlier frame boundary: a replaced
-    /// set is kept through the frame that replaced it and the next submitted
-    /// frame (two boundaries), never freed while in-flight GPU work may use it.
+    /// Poll only while a replaced set is actually pending.
     fn release_retired_water_high(&mut self) {
+        if self.water_high_retired.is_empty() {
+            return;
+        }
+        self.device.poll(false);
         let now = self.frame_index;
-        self.water_high_retired
-            .retain(|(retired_at, _)| *retired_at + 2 > now);
+        self.water_high_retired.retain(|(marker, _)| !marker.ready(now));
     }
 
     fn build_water_pipelines(&self, ssr: bool) -> Result<WaterPipelines, RhiError> {
@@ -19327,4 +19332,31 @@ pub(crate) mod tests {
         assert!(world.view_ranges[0].is_none());
         assert!(world.shadow_ranges[0].iter().all(|s| s.is_none()));
     }
+}
+
+struct WaterRetirement {
+    frame: u64,
+    done: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl WaterRetirement {
+    fn ready(&self, now: u64) -> bool {
+        match &self.done {
+            Some(done) => done.load(std::sync::atomic::Ordering::Acquire),
+            None => now.saturating_sub(self.frame) >= 2,
+        }
+    }
+}
+
+#[test]
+fn w1_high_completion_overrides_cpu_frame_age() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let done = Arc::new(AtomicBool::new(false));
+    let marker = WaterRetirement { frame: 3, done: Some(done.clone()) };
+    assert!(!marker.ready(99));
+    done.store(true, Ordering::Release);
+    assert!(marker.ready(99));
+    let fallback = WaterRetirement { frame: 3, done: None };
+    assert!(!fallback.ready(4));
+    assert!(fallback.ready(5));
 }

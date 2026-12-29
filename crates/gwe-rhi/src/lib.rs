@@ -1406,6 +1406,12 @@ pub trait Device: Send + Sync {
     /// Advances GPU work; `wait = true` blocks until submitted work completes.
     fn poll(&self, wait: bool);
 
+    /// Nonblocking marker for work submitted before this call, when supported.
+    /// Readers use Acquire ordering after polling the device.
+    fn submitted_work_done(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
     /// GPU allocator usage snapshot; `None` when the backend cannot report it
     /// (the default). Cheap enough to poll from the statistics overlay a few
     /// times per second.
