@@ -45,6 +45,7 @@ mod sim_owner;
 mod transition_probe;
 mod neighbors;
 mod journey;
+mod transit;
 mod weather_app;
 #[cfg(test)]
 mod weather_app_tests;
@@ -160,6 +161,7 @@ struct Config {
     transition_probe: bool,
     level_transitions: bool,
     travel_route: Vec<String>,
+    npc_travel:Option<(usize,String)>,
     sim_render: usize,
     /// Culling distance of the simulated agents from the camera (`--sim-distance`, default 100 m).
     sim_distance: f32,
@@ -470,6 +472,7 @@ impl Default for Config {
             transition_probe: false,
             level_transitions: false,
             travel_route: Vec::new(),
+            npc_travel:None,
             sim_render: 64,
             sim_distance: sim_view::DEFAULT_CULL_DISTANCE,
             sim_combat: false,
@@ -726,6 +729,7 @@ fn print_help() {
     println!("  --weather-gust-period S   wind gust period seconds 0.5..=60 (default 4)");
     println!("  --campaign-scale N   new world clock multiplier (1..60, default 1), including offline ALife and dynamic weather");
     println!("  --campaign-epoch-ms N  initial campaign timestamp in milliseconds (default 0, restored from saves)");
+    println!("  --npc-travel I:LEVEL  send one NPC through a linked exit (--headless --sim --play)");
     println!("  --travel-route A,B   exercise linked destinations in headless --play");
     println!("  --level-transitions  experimental offline travel via level changers (--play)");
     println!("  --probe-transitions  report level changer volumes and player crossings without teleporting (--play)");
@@ -1302,6 +1306,12 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.sim_agents = next("--sim-agents")?
                     .parse()
                     .map_err(|e| format!("bad --sim-agents: {e}"))?
+            }
+            "--npc-travel" => {
+                let spec=next("--npc-travel")?;
+                let (index,level)=spec.split_once(':').ok_or("expected --npc-travel index:level")?;
+                cfg.npc_travel=Some((index.parse().map_err(|_|"invalid NPC index")?,level.into()));
+                cfg.level_transitions=true;
             }
             "--travel-route" => {
                 cfg.travel_route = next("--travel-route")?.split(',').map(str::to_owned).collect();
@@ -2124,6 +2134,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
     if cfg.level_transitions {
         cfg.npcs = 0;
     } // Demo actors have no level ownership.
+    if cfg.npc_travel.is_some() && (!cfg.headless || !cfg.sim) {
+        return Err("--npc-travel requires --headless --sim".into());
+    }
     if !cfg.travel_route.is_empty() && !cfg.headless {
         return Err("--travel-route requires --headless".into());
     }
@@ -3886,6 +3899,7 @@ fn run_headless(
     let mut first_after_travel = None;
     let travel_world = cfg.level_transitions.then(journey::Mount::new);
     let mut route_frame = 0;
+    let mut npc_trip=cfg.npc_travel.clone();
     let mut prop = assets.as_ref().and_then(|a| a.moving_prop.clone());
     let mut cull = cull::CullContext::from_scene(
         assets.as_deref(), renderer.views(), items.as_ref(), cfg,
@@ -3994,6 +4008,9 @@ fn run_headless(
                     w.begin_world(tick, sim.as_ref().map_or(0., |rt| rt.accumulator()))?;
                 }
             }
+        }
+        if let Some((index,dest))=npc_trip.take(){
+            journey.traffic.send(sim.as_mut().ok_or("missing simulation")?,transitions.as_ref().ok_or("missing graph")?,index,&dest,save_store)?;
         }
         let _zframe = gwe_profiler::zone!("frame");
         // 1) World schedule (plan 62 §4 T1): the world clock is the single owner
@@ -8116,6 +8133,9 @@ fn main() {
         }
     }
     let mut cfg = cfg;
+    if cfg.level_transitions {
+        if let Err(e)=transit::configure(&mut cfg){eprintln!("travel startup: {e}");std::process::exit(2);}
+    }
     cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
     // Plan 94 D2: one final check of the effective size after CLI + archive
     // + `--cvar`, before any resource, world or GPU object is created.
@@ -8385,6 +8405,12 @@ fn main() {
                                 .expect("validated campaign settings on a fresh world");
                             if cfg.projectile_speed != 0 {
                                 assert!(rt.sim.set_shot_speed(cfg.projectile_speed));
+                            }
+                            if cfg.level_transitions && cfg.load.is_none(){
+                                let count=rt.sim.agent_count();
+                                if let Err(e)=rt.sim.reserve_travel_slots(transit::RESERVE.min(count)){
+                                    eprintln!("travel reserve: {e}");std::process::exit(2);
+                                }
                             }
                             for line in rt.build_lines() {
                                 println!("{line}");

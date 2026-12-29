@@ -125,9 +125,38 @@ impl Tracker {
     }
 
     /// Consumed once per sample. The caller still owns gameplay authorization.
+    pub(super) fn link(&self, level: &str) -> Option<&Destination> {
+        self.0
+            .iter()
+            .filter_map(|z| z.destination.as_ref())
+            .find(|d| d.level == level)
+    }
+
+    pub(super) fn npc_crossing(&self, from: Vec3, to: Vec3) -> Option<&Destination> {
+        if !from.is_finite() || !to.is_finite() || from.distance_squared(to) > 64. {
+            return None;
+        }
+        self.0.iter().find_map(|z| {
+            let d = z.destination.as_ref()?;
+            let a = z.inverse * (from - z.origin);
+            let b = z.inverse * (to - z.origin);
+            if z.shapes.iter().any(|s| contains(s, a)) {
+                return None;
+            }
+            z.shapes
+                .iter()
+                .any(|s| contains(s, b) || crosses(s, a, b))
+                .then_some(d)
+        })
+    }
+
     pub(super) fn select_link(&mut self, level: &str) -> Result<(), String> {
-        self.2 = Some(self.0.iter().position(|z| z.destination.as_ref().is_some_and(|d| d.level == level))
-            .ok_or_else(||format!("no linked destination {level}"))?);
+        self.2 = Some(
+            self.0
+                .iter()
+                .position(|z| z.destination.as_ref().is_some_and(|d| d.level == level))
+                .ok_or_else(|| format!("no linked destination {level}"))?,
+        );
         Ok(())
     }
 

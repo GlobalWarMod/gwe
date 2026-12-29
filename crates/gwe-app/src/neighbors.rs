@@ -74,14 +74,14 @@ pub struct Neighbors {
     job: Option<Job>,
     opts: level::LoadOptions,
     config: Option<super::Config>,
-    frozen: Vec<String>,
+    frozen: super::journey::Archive,
     target: Option<String>,
 }
 impl Neighbors {
     pub fn new(cfg: &super::Config, assets: Option<&level::LevelAssets>) -> Self {
         Self {
             root: cfg.root.clone(),
-            frozen: Vec::new(),
+            frozen: Default::default(),
             config: cfg.level_transitions.then(|| cfg.clone()),
             target: None,
             source: assets.map(|a| a.level_name.clone()),
@@ -146,7 +146,7 @@ impl Neighbors {
             self.target = target.map(str::to_owned);
         }
     }
-    pub fn rebase(&mut self, name: &str, frozen: Vec<String>) {
+    pub fn rebase(&mut self, name: &str, frozen: super::journey::Archive) {
         self.frozen = frozen;
         self.invalidate();
         self.source = Some(name.to_owned());
@@ -197,8 +197,7 @@ impl Neighbors {
             .spawn(move || {
                 if let Err(e) = run(
                     root, name, mode, pos, gpu, opts, &stop, rx, resident, waiting, cfg, target,
-                    frozen,
-                    active,
+                    frozen, active,
                 ) {
                     if !stop.cancelled() {
                         log::warn!("neighbors: {e}")
@@ -244,7 +243,7 @@ fn run(
     idle: Arc<std::sync::atomic::AtomicBool>,
     cfg: Option<super::Config>,
     target: Option<String>,
-    frozen: Vec<String>,
+    frozen: super::journey::Archive,
     loading: Loading,
 ) -> Result<(), String> {
     let mut gates = exits(&root, &name)?;
@@ -347,8 +346,14 @@ fn run(
             stop.check()?;
             let local = cfg
                 .as_ref()
-                .filter(|_| !frozen.contains(&n))
-                .map(|cfg| Local::prepare(cfg, &mut data, &renderer))
+                .map(|cfg| {
+                    Local::prepare(
+                        cfg,
+                        &mut data,
+                        &renderer,
+                        frozen.get(&n).map(|b| b.as_slice()),
+                    )
+                })
                 .transpose()?;
             let details = cfg
                 .as_ref()
@@ -405,7 +410,7 @@ fn neighbor_handoff() {
         job: None,
         opts: level::LoadOptions::default(),
         config: None,
-        frozen: Vec::new(),
+        frozen: Default::default(),
         target: None,
     };
     let pos = Vec3::ZERO;
