@@ -2630,6 +2630,23 @@ impl RapierPhysicsWorld {
 
 
     /// Removes a body entry and its Rapier objects; shared by `remove_body` and `remove_character`.
+    /// Reserve a vacant NPC slot before the first movement batch. The private
+    /// spawn BVH has not been published yet. Its next registration (normally
+    /// the player on the scene worker) consumes the collider removal journal.
+    /// Never relax the full-step fallback for live or mixed worlds.
+    pub fn reserve_spawn_slot(&mut self, id: CharacterId) -> Result<(), PhysicsError> {
+        if self.crowd.spawning && self.crowd.prepared.is_some()
+            && !self.crowd.blocked && !self.crowd.pending
+            && self.crowd.edits.is_empty() && !self.crowd.single_move
+            && self.collider_character.len() > CROWD_STEP_MIN
+        {
+            self.remove_character_internal(id)?;
+            self.crowd.registered_tail = 0;
+            return Ok(());
+        }
+        self.remove_character(id)
+    }
+
     fn remove_character_internal(&mut self, id: CharacterId) -> Result<CharacterEntry, PhysicsError> {
         let entry = self
             .characters

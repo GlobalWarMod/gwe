@@ -67,7 +67,7 @@ impl WorldSim {
             return Err("travel reserve already assigned".into());
         }
         for i in start..self.agents.len() {
-            self.remove_agent(i);
+            self.remove_agent_inner(i, true);
         }
         Ok(())
     }
