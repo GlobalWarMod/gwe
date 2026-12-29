@@ -595,3 +595,49 @@ fn npc_travel_spawn_reserve_matches_full_physics_step() {
         assert!(a == b, "different snapshot on step {step}");
     }
 }
+
+#[test]
+#[ignore = "release travel benchmark with GWE_TEST_ROOT"]
+fn npc_travel_tick_budget() {
+    let count = std::env::var("GWE_TRAVEL_COUNT").unwrap_or_else(|_| "100000".into())
+        .parse::<usize>().unwrap();
+    assert!((10_000..=100_000).contains(&count));
+    for run in 1..=3 {
+        let start = std::time::Instant::now();
+        let mut sim = WorldSim::new(&SimConfig {
+            root: std::env::var("GWE_TEST_ROOT").unwrap(),
+            level: "l02_garbage".into(),
+            agents: count + 32,
+            ..SimConfig::default()
+        }).unwrap();
+        assert_eq!(sim.agent_count(), count + 32);
+        let pos = sim.agent_position(count).unwrap();
+        sim.reserve_travel_slots(32).unwrap();
+        let player = sim.physics.create_character(&CharacterControllerDesc::human(Vec3::new(pos.x, pos.y, pos.z))).unwrap();
+        sim.warm_travel_graph();
+        sim.warm_travel_contacts();
+        let load = start.elapsed().as_secs_f64() * 1000.;
+        let mut samples = Vec::new();
+        let mut exits = Vec::new();
+        for step in 0..540 {
+            if step % 50 == 40 {
+                assert!(sim.remove_agent(step * 13 + 19));
+            }
+            sim.physics.move_character(player, Vec3::ZERO, sim.dt).unwrap();
+            let start = std::time::Instant::now();
+            sim.tick();
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            samples.push(ms);
+            if step % 50 == 40 { exits.push(ms); }
+        }
+        let first = samples[0];
+        let avg = samples.iter().sum::<f64>() / samples.len() as f64;
+        samples.sort_by(f64::total_cmp);
+        let exit = exits.iter().sum::<f64>() / exits.len() as f64;
+        let phases = sim.avg_phase_times();
+        let d = sim.avg_phase_detail();
+        eprintln!("travel20 n={count} run={run} load={load:.2} avg={avg:.3} first={first:.2} p95={:.2} p99={:.2} max={:.2} exit={exit:.2} over={} contacts={:.2} world={:.2} batch={:.2} bookkeeping={:.2}",
+            samples[512], samples[534], samples[539], samples.iter().filter(|&&ms| ms > 1000./60.).count(),
+            d.contacts_ms, phases.world_step_ms, phases.move_batch_ms, d.orders_ms+d.workload_ms);
+    }
+}

@@ -339,6 +339,8 @@ pub struct AgentContacts {
     rectangles: Vec<[i32; 4]>,
     /// Per-slot proposals from the parallel motion pass. Never a committed grid.
     next_rectangles: Vec<[i32; 4]>,
+    previous_agents: Vec<usize>,
+    changed_rectangles: Vec<u64>,
     /// Dedup stamps for candidate enumeration.
     stamp: Vec<u32>,
     /// Stamp epoch of the current pass (0 is never valid after the first use).
@@ -587,6 +589,7 @@ impl AgentContacts {
                 v.reserve_exact(target.saturating_sub(v.len()));
             }
             let target = (n + grid::ARRIVAL_SLOTS).min(grid::MAX_CACHED);
+            reserve(&mut self.previous_agents, target);
             reserve(&mut self.order, target);
             reserve(&mut self.rank, target);
             reserve(&mut self.valid, target);

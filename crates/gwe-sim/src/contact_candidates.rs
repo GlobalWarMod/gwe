@@ -633,6 +633,45 @@ impl Workers {
             .then_some((&mut self.fixed, &mut self.unchanged))
     }
 
+    pub(super) fn compact_departures(&mut self, map: &[u32], n: usize) {
+        self.measured_ranges = 0;
+        // Patch disjoint rows before shifting any storage. Rebuild only
+        // lists that actually referenced a departed slot.
+        self.rows.par_iter_mut().zip(self.overflow.par_iter_mut())
+            .with_min_len(512)
+            .for_each(|(row, overflow)| {
+                if row.len == INVALID { return; }
+                let len = row.len as usize;
+                for entry in row.neighbours.iter_mut().chain(overflow).take(len) {
+                    let [a, b, c] = entry.slot;
+                    let mapped = map[u32::from_le_bytes([a, b, c, 0]) as usize];
+                    if mapped == u32::MAX {
+                        row.len = INVALID;
+                        break;
+                    }
+                    let [a, b, c, _] = mapped.to_le_bytes();
+                    entry.slot = [a, b, c];
+                }
+            });
+        // A departure usually moves a single contiguous suffix. The source
+        // and destination overlap, so keep the copies in ascending order.
+        let mut start = 0;
+        for end in 0..=map.len() {
+            if end < map.len() && map[end] != u32::MAX { continue; }
+            if start < end && map[start] as usize != start {
+                let to = map[start] as usize;
+                self.fixed.copy_within(start..end, to);
+                self.rows.copy_within(start..end, to);
+                self.overflow.copy_within(start..end, to);
+            }
+            start = end + 1;
+        }
+        self.rows.truncate(n);
+        self.overflow.truncate(n);
+        self.fixed.truncate(n);
+        self.unchanged.truncate(n);
+    }
+
     pub(super) fn clear_rows(&mut self) {
         self.measured_ranges = 0;
         self.rows.clear();
@@ -747,6 +786,42 @@ mod tests {
         assert_eq!(cached.workers.overflow.as_ptr(), ptr);
         assert_eq!(expected, got);
         assert_eq!(reference.watch, cached.watch);
+    }
+
+    #[test]
+    fn middle_departures_preserve_order_and_contacts() {
+        let n = 32_800;
+        // A uniformly packed lattice overflows the bounded worker pair lists
+        // and exercises the serial fallback. Keep a few close pairs instead.
+        let mut rows = scene(n, 1.8);
+        for i in [3, 10, 53, 1024, 21000] {
+            rows[i + 1].old = rows[i].old + Vec3::X * 0.65;
+        }
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.id = i as u32;
+            row.proposed = row.old;
+        }
+        let world = world();
+        let mut cached = AgentContacts::new();
+        cached.workers.mode = Mode::Parallel;
+        let mut reference = AgentContacts::new();
+        reference.workers.mode = Mode::Serial;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let poses: Vec<_> = rows.iter().map(|r| r.old).collect();
+        pool.install(|| cached.prime(&rows, &poses));
+        rows[10].proposed = rows[10].proposed + Vec3::X * 0.2;
+        pool.install(|| solve(&mut cached, &rows, &world));
+        for removed in [[0, 54, 21000], [10, 1024, 32796]] {
+            for i in removed.into_iter().rev() {
+                rows.remove(i);
+            }
+            rows[2].proposed = rows[2].proposed + Vec3::Z * 0.12;
+            let expected = solve(&mut reference, &rows, &world);
+            let got = pool.install(|| solve(&mut cached, &rows, &world));
+            assert_eq!(expected, got);
+            assert_eq!(reference.watch, cached.watch);
+            assert_eq!(cached.previous_agents.len(), rows.len());
+        }
     }
 
     fn scene(n: usize, spacing: f32) -> Vec<ContactAgent> {
