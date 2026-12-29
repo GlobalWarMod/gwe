@@ -49,7 +49,10 @@ fn local_lamp_light(pos: vec3<f32>, normal: vec3<f32>, e: EnvironmentUniform) ->
         let d2 = dot(delta, delta);
         let radius2 = lamp.w * lamp.w;
         if (d2 < radius2) {
-            let diffuse = max(dot(normal, delta) * inverseSqrt(max(d2, 1e-6)), 0.0);
+            // Approximate broad fixtures and nearby scatter on moving surfaces.
+            // Keep the fill local to each lamp, with a fully dark back side.
+            let cosine = dot(normal, delta) * inverseSqrt(max(d2, 1e-6));
+            let diffuse = 1.8 * max(0.0, 0.4 + 0.6 * cosine);
             let fade = 1.0 - d2 / radius2;
             let rgb = lamps[2u * i + 1u].rgb * diffuse * fade * fade;
             result.total += rgb;

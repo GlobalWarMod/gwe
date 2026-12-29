@@ -12515,6 +12515,17 @@ pub(crate) mod tests {
         let reflected = render_bytes(&mut r, &device, 2);
         assert!(direct.chunks_exact(4).zip(reflected.chunks_exact(4))
             .enumerate().any(|(i, (a, b))| i % 128 < 64 && b[0] > a[0]));
+        // A grazing fixture along the panel plane should still illuminate
+        // clothing. An out-of-range fixture must leave it completely dark.
+        r.set_local_bounce(false);
+        r.set_contact_shadows(false);
+        let unlit = render_bytes(&mut r, &device, 2);
+        r.set_indoor_lamps(&[[0., 3., 0., 0.5, 1., 1., 1., 0.]]);
+        assert!(render_bytes(&mut r, &device, 2) == unlit);
+        r.set_indoor_lamps(&[[0., 3., 0., 5., 1., 1., 1., 0.]]);
+        let grazing = render_bytes(&mut r, &device, 2);
+        assert!(unlit.chunks_exact(4).zip(grazing.chunks_exact(4))
+            .enumerate().any(|(i, (a, b))| i % 128 < 64 && b[0] > a[0]));
         // A lamp behind the right panel must cast onto the skinned panel.
         r.set_local_bounce(false);
         r.set_indoor_lamps(&[[1.5, 1.0, 0.65, 5.0, 1.0, 1.0, 1.0, 0.0]]);

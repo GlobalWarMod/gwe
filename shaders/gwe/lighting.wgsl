@@ -415,15 +415,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (light.params.w > 0.5 && solid && depth < 12.0 && dot(lamps.delta, lamps.delta) > 0.0) {
             let face = contact_normal(coord, size, d, world_pos, n);
             let dir = lamps.delta / max(length(lamps.delta), 0.32);
-            if (dot(face, dir) > 0.05) {
-                var shade = 0.0;
-                if (light.params.w > 1.5 && lamp_blocked(world_pos, lamps.delta, lamps.index)) {
-                    shade = 0.95 * (1.0 - smoothstep(6.0, 12.0, depth));
-                } else {
-                    shade = sun_contact(world_pos, face, lamps.delta, depth, size, true);
-                }
-                color -= g0.rgb * lamps.direct * shade;
+            var shade = 0.0;
+            if (light.params.w > 1.5 && lamp_blocked(world_pos, lamps.delta, lamps.index)) {
+                shade = 0.95 * (1.0 - smoothstep(6.0, 12.0, depth));
+            } else if (dot(face, dir) > 0.05) {
+                shade = sun_contact(world_pos, face, lamps.delta, depth, size, true);
             }
+            color -= g0.rgb * lamps.direct * shade;
         }
     }
     let density = max(env.fog_color.w, 0.0);
