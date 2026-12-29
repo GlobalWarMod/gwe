@@ -1621,6 +1621,81 @@ impl CrowdStep {
         }
     }
 
+    // Only the first query step can have a complete, newly registered
+    // crowd. Later steps use the sparse velocity masks to avoid touching
+    // every body (Rapier marks even an unchanged iter_mut entry modified).
+    #[cfg(feature = "parallel")]
+    fn publish_spawn(
+        masks: &mut Vec<u64>,
+        chars: &[Option<CharacterEntry>],
+        bodies: &mut RigidBodySet,
+        inv_dt: f32,
+    ) -> bool {
+        use rayon::prelude::*;
+
+        if !masks.is_empty() || bodies.len() != chars.len() + 1 {
+            return false;
+        }
+        let _zone = gwe_profiler::zone!("phys/rapier/query_velocity");
+        // iter_mut rebuilds Rapier's modified list. Consume it completely
+        // including the terrain. Check every generation before writing a
+        // single pose, since interpolation must still see the old translation.
+        let mut rows: Vec<_> = {
+            let _z = gwe_profiler::zone!("phys/rapier/spawn_stage");
+            bodies.iter_mut().skip(1).collect()
+        };
+        if !rows.par_iter().zip(chars).with_min_len(512).all(|((handle, _), slot)| {
+            slot.as_ref().is_some_and(|ch| ch.body == *handle)
+        }) {
+            return false;
+        }
+
+        masks.resize(chars.len().div_ceil(64), 0);
+        rows.par_chunks_mut(64)
+            .zip(chars.par_chunks(64))
+            .zip(masks.par_iter_mut())
+            .with_min_len(4)
+            .for_each(|((bodies, slots), mask)| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/spawn_velocity");
+                let mut moving = 0;
+                for (i, ((_, body), slot)) in bodies.iter_mut().zip(slots).enumerate() {
+                    let pos = slot.as_ref().unwrap().position;
+                    let vel = Self::query_velocity(body, pos, inv_dt);
+                    if vel != Vector::ZERO {
+                        moving |= 1u64 << i;
+                    }
+                    Self::write_pose(body, pos, vel);
+                }
+                *mask = moving;
+            });
+        true
+    }
+
+    #[inline]
+    fn query_velocity(body: &RigidBody, pos: Vector, inv_dt: f32) -> Vector {
+        debug_assert_eq!(*body.rotation(), Rotation::IDENTITY);
+        if body.translation() == pos {
+            Vector::ZERO
+        } else {
+            Self::translation_velocity(body.translation(), pos, body.local_center_of_mass(), inv_dt)
+        }
+    }
+
+    #[inline]
+    fn write_pose(body: &mut RigidBody, pos: Vector, velocity: Vector) {
+        body.set_translation(pos, false);
+        if velocity != body.linvel() {
+            // Rapier 0.36 ignores set_linvel for position-based bodies.
+            // Keep velocity control across query-only ticks. Switching
+            // twice per update recomputes mass properties twice. Both modes
+            // are kinematic to friction queries. Rejoin restores position
+            // control before running the integrator.
+            debug_assert!(body.is_kinematic());
+            body.set_body_type(RigidBodyType::KinematicVelocityBased, false);
+            body.set_linvel(velocity, false);
+        }
+    }
+
     // The Full controller samples velocity_at_point on nearby capsules.
     // Visit the union of pending moves and previous movers, in slot order.
     // Post-batch corrections set both poses, so only a previous mover can
@@ -1657,42 +1732,15 @@ impl CrowdStep {
                 active &= active - 1;
                 let Some(Some(ch)) = slots.get(index) else { continue };
                 let body = &bodies[ch.body];
-                debug_assert_eq!(*body.rotation(), Rotation::IDENTITY);
-                let moved = body.translation() != ch.position;
-                let velocity = if !moved {
-                    Vector::ZERO
-                } else {
-                    Self::translation_velocity(
-                        body.translation(),
-                        ch.position,
-                        body.local_center_of_mass(),
-                        inv_dt,
-                    )
-                };
+                let velocity = Self::query_velocity(body, ch.position, inv_dt);
                 if velocity != Vector::ZERO {
                     *mask |= bit;
                 }
-                let changed = velocity != body.linvel();
-                if !changed && !moved
-                    && body.next_position().translation == ch.position
+                if velocity != body.linvel() || body.translation() != ch.position
+                    || body.next_position().translation != ch.position
                 {
-                    continue;
+                    Self::write_pose(&mut bodies[ch.body], ch.position, velocity);
                 }
-                // Consume the old pose before publishing the new one. Do
-                // both writes while this body is still hot in the cache.
-                let body = &mut bodies[ch.body];
-                body.set_translation(ch.position, false);
-                if !changed {
-                    continue;
-                }
-                // Rapier 0.36 ignores set_linvel for position-based bodies.
-                // Keep velocity control across query-only ticks. Switching
-                // twice per update recomputes mass properties twice. Both
-                // modes are kinematic to the character friction queries.
-                // No integrator runs until rejoin restores position control.
-                debug_assert!(body.is_kinematic());
-                body.set_body_type(RigidBodyType::KinematicVelocityBased, false);
-                body.set_linvel(velocity, false);
             }
         }
     }
@@ -1986,6 +2034,13 @@ impl RapierPhysicsWorld {
         let prefix = &crowd.edits[..crowd.edits_before_batch];
         let mut publish_bodies = |bodies: &mut RigidBodySet| {
             if single_move {
+                #[cfg(feature = "parallel")]
+                if spawning && crowd.targets.len() >= CROWD_STEP_MIN
+                    && rayon::current_num_threads() > 1
+                    && CrowdStep::publish_spawn(masks, chars, bodies, inv_dt)
+                {
+                    return;
+                }
                 CrowdStep::interpolate(
                     masks,
                     chars,

@@ -758,6 +758,36 @@ fn first_crowd_bounds_cover_motion_without_enlarging_ray_hits() {
 }
 
 #[test]
+fn spawn_velocity_validates_the_whole_layout_before_writing() {
+    let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
+    world
+        .add_body(&BodyDesc::static_body(ColliderShape::cuboid(50., 0.5, 50.)))
+        .unwrap();
+    // Two full masks and a partial last word. Leave the second word idle.
+    for i in 0..129 {
+        let start = Vec3::new(i as f32, 1., 0.);
+        let id = world.create_character(&CharacterControllerDesc::human(start)).unwrap();
+        if i == 0 || i == 128 {
+            world.characters[id.0 as usize].as_mut().unwrap().position.y += 0.125;
+        }
+    }
+    let mut masks = Vec::new();
+    let mut publish = |world: &mut RapierPhysicsWorld| {
+        CrowdStep::publish_spawn(&mut masks, &world.characters, &mut world.bodies, 60.)
+    };
+    world.characters.swap(127, 128);
+    assert!(!publish(&mut world));
+    let first = world.characters[0].as_ref().unwrap().body;
+    assert_eq!(world.bodies[first].translation().y, 1.);
+    assert_eq!(world.bodies[first].linvel(), Vector::ZERO);
+    world.characters.swap(127, 128);
+    assert!(publish(&mut world));
+    assert_eq!(masks, [1, 0, 1]);
+    assert_eq!(world.bodies[first].translation().y, 1.125);
+    assert_eq!(world.bodies[first].linvel().y, 7.5);
+}
+
+#[test]
 fn first_crowd_registration_preserves_velocity_queries_and_full_rejoin() {
     compare_crowd_with_full_steps(true, true);
 }
@@ -812,7 +842,7 @@ fn compare_crowd_with_full_steps(dense: bool, spawning: bool) {
         }
         // Exercise both the two-writer and small serial paths. Most bodies
         // move on the two ticks with a direct correction and a restore.
-        if (1..=3).contains(&tick) {
+        if (1..=3).contains(&tick) || (spawning && tick == 0) {
             for req in &mut requests {
                 if req.character != first && req.character != last {
                     req.desired_velocity = if tick == 3 { Vec3::ZERO } else { Vec3::Z };
