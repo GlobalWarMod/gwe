@@ -25,3 +25,6 @@ pub mod agent_contacts;
 pub mod attitude;
 
 pub mod spawn_collision;
+
+/// Exact campaign time at the current fixed simulation rate.
+pub mod campaign_clock;

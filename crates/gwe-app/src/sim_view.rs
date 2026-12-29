@@ -645,6 +645,23 @@ impl SimActor {
         self.sm.reset_signals(lib, sig);
     }
 
+    // A long cull resets locomotion, but a corpse must not stand up and
+    // die again. Recover the visual phase without replaying skipped events.
+    fn advance_published(&mut self, lib: &AnimLibrary, pair: &AgentSnapshotPair,
+                         sig: &AnimSignals, dt: f32, death_tick: u64) {
+        let resume_death = sig.dead && (!self.primed || self.motion_epoch != pair.epoch
+            || pair.curr.tick.saturating_sub(self.anim_tick) > MAX_CATCHUP_TICKS);
+        self.advance_sim_pair(lib, pair, sig, dt);
+        if resume_death {
+            let age = pair.curr.tick.saturating_sub(death_tick) as f32 * finite_nonneg(dt);
+            // seek wraps at duration, so use the last representable sample.
+            let last = lib.clip(AnimState::Death).duration.next_down().max(0.);
+            self.sm.seek(lib, age.min(last));
+            self.curr_frame.pose = capture_pose(&self.sm, lib);
+            self.prev_frame = self.curr_frame;
+        }
+    }
+
     /// Advances the actor's animation from the simulation's completed-tick
     /// snapshot pair (plan 57 L2/T1). Frames are shifted to the pair's
     /// `prev`/`curr` snapshots on every accepted tick, including frames that
@@ -855,6 +872,7 @@ fn layer_mask_for(
 /// animation state out of the all-slot pass, including the first publication.
 #[derive(Clone, Copy, Default)]
 struct Pulse {
+    death_tick: u64,
     key: Option<(u32, u32)>,
     hp: f32,
     ammo: u32,
@@ -865,11 +883,15 @@ struct Pulse {
 
 impl Pulse {
     fn observe(&mut self, agent: &crate::world_view::AgentView, dt: f32) {
+        let new_death = !agent.alive && (self.alive || self.key != Some(agent.identity));
         if self.key != Some(agent.identity) {
             *self = Self { key: Some(agent.identity), ..Self::default() };
         } else if self.alive && agent.alive {
             if agent.ammo < self.ammo { self.fire = FIRE_PULSE; }
             if agent.hp + 0.5 < self.hp { self.hit = HIT_PULSE; }
+        }
+        if new_death {
+            self.death_tick = agent.pair.curr.tick;
         }
         self.hp = agent.hp;
         self.ammo = agent.ammo;
@@ -1424,7 +1446,7 @@ impl SimNpcView {
                         ..Default::default()
                     };
                     let before_transitions = actor.sm.transitions();
-                    actor.advance_sim_pair(lib, pair, &sig, sim.header().dt);
+                    actor.advance_published(lib, pair, &sig, sim.header().dt, pulse.death_tick);
                     let after_transitions = actor.sm.transitions();
                     if after_transitions > before_transitions {
                         transitions[actor.sm.state().index()] +=
@@ -2527,6 +2549,21 @@ mod tests {
             "resumed root moves: {} vs stop {stop_x}",
             frame.feet.x
         );
+    }
+
+    #[test]
+    fn t1_culled_death_resumes_without_replaying_the_fall() {
+        let lib = t1_library();
+        let skeleton = t1_skeleton();
+        let mut actor = t1_actor(&lib, &skeleton);
+        let mut sig = t1_signals(0.);
+        sig.dead = true;
+        actor.advance_published(&lib, &t1_route_pair(603, 0.), &sig, T1_DT, 600);
+        assert!((actor.curr_frame.pose.base.time - 3. * T1_DT).abs() < 0.001);
+        actor.advance_published(&lib, &t1_route_pair(1200, 0.), &sig, T1_DT, 600);
+        let end = lib.clip(AnimState::Death).duration;
+        assert!(end > 0. && actor.curr_frame.pose.base.time > end - 0.001);
+        assert_eq!(actor.curr_frame.pose.base.time, actor.prev_frame.pose.base.time);
     }
 
     #[test]

@@ -137,6 +137,7 @@ pub struct GraphLoadInfo {
 /// Reusing the scratch avoids heap allocations in the offline tick.
 #[derive(Debug, Clone)]
 pub struct PathScratch {
+    tree: Option<(u32, std::sync::Arc<()>)>,
     dist: Vec<f32>,
     prev: Vec<u32>,
     heap: BinaryHeap<HeapEntry>,
@@ -147,6 +148,7 @@ impl PathScratch {
     /// `edge_count` edges (pre-reserves the heap so a run does not grow it).
     pub fn new(vertex_count: usize, edge_count: usize) -> Self {
         Self {
+            tree: None,
             dist: vec![f32::INFINITY; vertex_count],
             prev: vec![u32::MAX; vertex_count],
             heap: BinaryHeap::with_capacity(edge_count.saturating_add(vertex_count).max(8)),
@@ -205,6 +207,9 @@ impl PartialOrd for HeapEntry {
 /// Parsed X-Ray game graph with CSR adjacency.
 #[derive(Debug, Clone)]
 pub struct GameGraph {
+    // Shared only by immutable clones. A scratch retains the token, so
+    // allocator address reuse cannot make a replacement graph match.
+    identity: std::sync::Arc<()>,
     header: GameGraphHeader,
     vertices: Vec<GraphVertex>,
     edge_starts: Vec<u32>,
@@ -417,6 +422,7 @@ impl GameGraph {
         edge_starts.push(csr.len() as u32);
 
         Ok(Self {
+            identity: Default::default(),
             header,
             vertices,
             edge_starts,
@@ -491,6 +497,7 @@ impl GameGraph {
             nodes_offset: 0,
         };
         Ok(Self {
+            identity: Default::default(),
             header,
             vertices,
             edge_starts,
@@ -575,10 +582,9 @@ impl GameGraph {
 
     /// Outgoing edges of a vertex.
     pub fn neighbors(&self, vertex: u32) -> &[GraphEdge] {
-        let Some(&start) = self.edge_starts.get(vertex as usize) else {
+        let Some(&[start, end]) = self.edge_starts.get(vertex as usize..).and_then(|s| s.first_chunk::<2>()) else {
             return &[];
         };
-        let end = self.edge_starts[vertex as usize + 1];
         &self.edges[start as usize..end as usize]
     }
 
@@ -637,9 +643,11 @@ impl GameGraph {
         scratch.dist.fill(f32::INFINITY);
         scratch.prev.fill(u32::MAX);
         scratch.heap.clear();
+        scratch.tree = None;
         if from as usize >= n {
             return;
         }
+        scratch.tree = Some((from, self.identity.clone()));
         scratch.dist[from as usize] = 0.0;
         scratch.heap.push(HeapEntry {
             dist: 0.0,
@@ -677,14 +685,17 @@ impl GameGraph {
         out: &mut Vec<u32>,
     ) -> Option<f32> {
         let n = self.vertices.len();
-        if from as usize >= n || to as usize >= n || scratch.dist.len() != n {
+        out.clear();
+        let (source, identity) = scratch.tree.as_ref()?;
+        if *source != from || !std::sync::Arc::ptr_eq(identity, &self.identity)
+            || from as usize >= n || to as usize >= n || scratch.dist.len() != n
+        {
             return None;
         }
         let distance = scratch.dist[to as usize];
         if !distance.is_finite() {
             return None;
         }
-        out.clear();
         let mut cur = to;
         out.push(cur);
         while cur != from {
@@ -764,6 +775,7 @@ impl GameGraph {
         header.death_point_count = 0;
         Some((
             GameGraph {
+                identity: Default::default(),
                 header,
                 vertices,
                 edge_starts,
@@ -854,4 +866,31 @@ fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
     dx * dx + dy * dy + dz * dz
+}
+
+#[test]
+fn route_tree_is_bound_to_source_and_graph_and_failure_clears_output() {
+    let make = |distance| GameGraph::from_edges(
+        0, "test", &[[0.; 3]; 4], &[(0, 1, distance), (1, 2, 1.)],
+    ).unwrap();
+    let graph = make(2.);
+    let other = make(7.);
+    let mut scratch = PathScratch::new(0, 0);
+    let mut out = vec![99];
+    assert!(graph.path_from_scratch(0, 2, &scratch, &mut out).is_none());
+    assert!(out.is_empty());
+    graph.dijkstra(0, &mut scratch);
+    assert_eq!(graph.clone().path_from_scratch(0, 2, &scratch, &mut out), Some(3.));
+    assert_eq!(out, [0, 1, 2]);
+    for (g, a, b) in [(&other, 0, 2), (&graph, 1, 2), (&graph, 0, 3), (&graph, 0, 4)] {
+        out.push(99);
+        assert!(g.path_from_scratch(a, b, &scratch, &mut out).is_none());
+        assert!(out.is_empty());
+    }
+    for id in [4, u32::MAX] {
+        assert!(graph.neighbors(id).is_empty());
+        assert_eq!(graph.edge_distance(id, 0), None);
+        graph.dijkstra(id, &mut scratch);
+        assert!(graph.path_from_scratch(0, 0, &scratch, &mut out).is_none());
+    }
 }
