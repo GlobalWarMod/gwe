@@ -3757,6 +3757,7 @@ fn emit_run_outcome(
 
 fn run_headless(
     cfg: &Config,
+    mut transitions: Option<transition_probe::Tracker>,
     assets: Option<Arc<level::LevelAssets>>,
     mut display: Box<DisplayAssets>,
     mut weapon: Option<weapon_app::WeaponApp>,
@@ -4015,6 +4016,10 @@ fn run_headless(
             );
         }
         if let Some(pl) = player.as_ref() {
+            if let Some(t) = transitions.as_mut() {
+                let v = pl.controller.player.position;
+                t.sample([v.x, v.y, v.z]);
+            }
             pl.apply_views(renderer.views_mut(), focus.unwrap_or_default());
         } else {
             match focus {
@@ -5158,6 +5163,7 @@ fn initialize_window_state(
 fn run_windowed(
     mut startup: startup::Startup,
     cfg: &Config,
+    mut transitions: Option<transition_probe::Tracker>,
     assets: Option<Arc<level::LevelAssets>>,
     mut display: Box<DisplayAssets>,
     weapon: Option<weapon_app::WeaponApp>,
@@ -6897,6 +6903,13 @@ fn run_windowed(
                             fc.apply(st.renderer.views_mut());
                         }
                     } else {
+                        if let Some(t) = transitions.as_mut() {
+                            if let Some(ctrl) = st.player.as_ref().map(|p| &p.controller)
+                                .or_else(|| st.owner.as_ref()?.look.as_ref()) {
+                                let v = ctrl.player.position;
+                                t.sample([v.x, v.y, v.z]);
+                            }
+                        }
                         if let Some(pl) = st.player.as_ref() {
                             pl.apply_views(st.renderer.views_mut(), st.focus.unwrap_or_default());
                         } else if let Some(owner) = st.owner.as_ref().filter(|o| o.look.is_some()) {
@@ -8321,11 +8334,16 @@ fn main() {
     let section = weapon.as_ref().map(|w| w.setup().section.clone());
     let model = weapon.as_ref().and_then(|w| w.viewmodel_model()).map(str::to_owned);
     let has_sim = sim.is_some();
+    let mut transitions = None;
     if cfg.transition_probe {
         if let (Some(a), Some(p)) = (assets.as_ref(), player_state.as_ref()) {
             let pos = p.controller.player.position;
-            match transition_probe::check(&cfg.root, &a.level_name, [pos.x, pos.y, pos.z]) {
-                Ok((zones, hits)) => println!("transition-probe level={} zones={zones} hits={hits:?}", a.level_name),
+            match transition_probe::Tracker::new(&cfg.root, &a.level_name) {
+                Ok(mut probe) => {
+                    let hits = probe.sample([pos.x, pos.y, pos.z]);
+                    println!("transition-probe level={} zones={} hits={hits:?}", a.level_name, probe.len());
+                    transitions = Some(probe);
+                }
                 Err(e) => log::warn!("transition-probe: {e}"),
             }
         } else {
@@ -8829,6 +8847,7 @@ fn main() {
         drop(console);
         run_headless(
             &cfg,
+            transitions,
             assets,
             display,
             weapon,
@@ -8845,6 +8864,7 @@ fn main() {
         run_windowed(
             startup,
             &cfg,
+            transitions,
             assets,
             display,
             weapon,
