@@ -692,11 +692,22 @@ fn atlas_handoff(live: bool) {
             cpu.as_secs_f64()*1000., upload.elapsed().as_secs_f64()*1000., memory());
         r
     };
+    // Bound the wait to this submission even if the second scene submits
+    // further transfers. A device-wide blocking poll can drain both queues.
+    let complete = |dev: &dyn gwe_rhi::Device| {
+        let marker = dev.submitted_work_done().expect("queue completion signal");
+        let start = Instant::now();
+        while !marker.load(std::sync::atomic::Ordering::Acquire) {
+            dev.poll(false);
+            assert!(start.elapsed().as_secs() < 30, "GPU completion timeout");
+            std::thread::yield_now();
+        }
+    };
     let frame = |r: &mut Renderer| {
         let start = Instant::now();
         let report = r.frame(None).unwrap();
         assert!(report.views.first().is_some_and(|v| v.rendered));
-        device.poll(true);
+        if live { complete(device.as_ref()); } else { device.poll(true); }
         start.elapsed().as_secs_f64()*1000.
     };
     for (a, ca, b, cb) in [
@@ -721,12 +732,54 @@ fn atlas_handoff(live: bool) {
                 let (ready, wait) = std::sync::mpsc::sync_channel(0);
                 let (go, commands) = std::sync::mpsc::sync_channel(0);
                 let (done, results) = std::sync::mpsc::sync_channel(0);
-                let load = &load;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                let phase = Arc::new(AtomicUsize::new(0));
+                let progress = phase.clone();
+                let (grant, permit) = std::sync::mpsc::sync_channel::<()>(0);
+                let gpu = device.clone();
+                let quota = std::env::var("GWE_ATLAS_UPLOAD_MIB").ok()
+                    .and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 64) << 20;
                 let frame = &frame;
                 let start = Instant::now();
                 let loader = scope.spawn(move || {
                     let mut next = sim(b);
-                    let mut dst = load(b, cb);
+                    progress.store(1, Ordering::Release);
+                    let data = crate::level::load(&game_root(), Some(b)).unwrap();
+                    assert!(!data.batches.is_empty());
+                    progress.store(2, Ordering::Release);
+                    let mut dst = Renderer::new(gpu.clone(), RendererConfig {
+                        width: 1280, height: 720, surface_format: None, hdr: true,
+                    }).unwrap();
+                    progress.store(3, Ordering::Release);
+                    let mut used = 0usize;
+                    let mut total = 0usize;
+                    let mut rounds = 0usize;
+                    let stats = dst.upload_world_paced(
+                        &data.mesh, &data.textures, &data.batches, None, quota,
+                        |dev, n| {
+                            if used == 0 || n > quota.saturating_sub(used) {
+                                if used != 0 { dev.submit(Vec::new())?; }
+                                permit.recv().map_err(|_| gwe_rhi::RhiError::Backend(
+                                    "active scene stopped".into()
+                                ))?;
+                                rounds += 1;
+                                used = 0;
+                            }
+                            used += n;
+                            total += n;
+                            Ok(())
+                        },
+                    ).unwrap();
+                    assert_eq!(stats.indices as usize, data.mesh.indices.len());
+                    assert!(rounds > 1);
+                    progress.store(4, Ordering::Release);
+                    gpu.submit(Vec::new()).unwrap();
+                    complete(gpu.as_ref());
+                    crate::apply_camera_override(dst.views_mut(), Some(cb));
+                    for v in dst.views_mut() { v.frame_interval = 1; }
+                    drop(data);
+                    eprintln!("5W-live upload {b} bytes={total} quota={quota} rounds={rounds}");
+                    progress.store(5, Ordering::Release);
                     let initial = dst.frame_index();
                     if ready.send(()).is_err() { return; }
                     let mut count = 0;
@@ -739,17 +792,26 @@ fn atlas_handoff(live: bool) {
                     }
                 });
                 let mut active = Vec::new();
+                let mut peaks = [0.0_f64; 6];
+                let mut over = [0usize; 6];
                 loop {
                     let t = Instant::now();
                     assert_eq!(current.tick().move_errors, 0);
                     frame(&mut src);
-                    active.push(t.elapsed().as_secs_f64()*1000.);
+                    let elapsed = t.elapsed().as_secs_f64()*1000.;
+                    let stage = phase.load(Ordering::Acquire);
+                    peaks[stage] = peaks[stage].max(elapsed);
+                    over[stage] += usize::from(elapsed > 1000.0/60.0);
+                    active.push(elapsed);
+                    // No accumulated credits. At most one new batch per completed frame.
+                    let _ = grant.try_send(());
                     match wait.try_recv() {
                         Ok(()) => break,
                         Err(std::sync::mpsc::TryRecvError::Empty) => (),
                         Err(_) => panic!("scene loader stopped"),
                     }
                 }
+                eprintln!("5W-live {b} end_phase=sim,assets,renderer,upload,finish,ready max_ms={peaks:.3?} over_16ms={over:?}");
                 let setup = start.elapsed().as_secs_f64()*1000.;
                 let mut times = Vec::new();
                 for _ in 0..101 {
