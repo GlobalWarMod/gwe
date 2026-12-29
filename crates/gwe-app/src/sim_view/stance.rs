@@ -190,3 +190,58 @@ fn stance_releases_after_gap_teleport_or_identity_change() {
         step
     );
 }
+
+#[test]
+#[ignore = "requires installed NPC skeleton and marked walk clip"]
+fn real_stance_reduces_horizontal_slip() {
+    use crate::world_view::{AgentView, WorldViewStore};
+    let root = std::env::var("GWE_TEST_ROOT").unwrap();
+    let v = super::SimNpcView::load(&root, 1).unwrap();
+    let sk = &v.model.skeleton;
+    let lib = &v.model.library;
+    let mask = v.layer_mask.weights();
+    let mut view = SimPose::default();
+    view.base.clip = gwe_anim::AnimState::Walk;
+    let clip = layer_clip(lib, &view.base);
+    let mark = clip
+        .events
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("left foot"))
+        .expect("left stance");
+    let (a, b) = mark.intervals[0];
+    view.base.time = (a + b) * 0.5;
+    let mut skins = [Vec::new()];
+    LayeredScratch::default().sample_view_skinning(lib, sk, &view, mask, &mut skins[0]);
+    let foot = sk.find_bone("bip01_l_foot").unwrap();
+    let ankle = |skin: &[Mat4]| (skin[foot] * sk.bind_global(foot)).w_axis.truncate();
+    let base = ankle(&skins[0]);
+    let mut batch = Batch::default();
+    let mut world = WorldViewStore::new(1);
+    let mut error = 0.;
+    for i in 1..=4 {
+        let w = world.publish(i, 0., 1, |_| {
+            Some(AgentView {
+                alive: true,
+                grounded: true,
+                ..Default::default()
+            })
+        });
+        let shift = if i == 4 { Vec3::X * 0.04 } else { Vec3::ZERO };
+        batch.apply(
+            Some(w),
+            i,
+            Vec3::ZERO,
+            &[0],
+            &[Mat4::from_translation(shift)],
+            &[view],
+            &skins,
+            sk,
+            lib,
+            mask,
+        );
+        error = (ankle(batch.skin(0, &skins[0])) + shift - base).length();
+    }
+    eprintln!("stance drift: 40 -> {:.2} mm", error * 1000.);
+    assert!(error < 0.04);
+    assert_eq!(ankle(&skins[0]), base);
+}

@@ -545,3 +545,20 @@ mod tests {
         assert_eq!(p.frame[1], pose.position.y);
     }
 }
+
+#[test]
+#[ignore = "requires installed levels and spawn meshes"]
+fn real_interactive_door_spawns() {
+    let root=std::env::var("GWE_TEST_ROOT").unwrap();
+    for level in ["labx8","l01_escape","l02_garbage"] {
+        let mut scene=crate::level::load_cancelable(&root,Some(level),
+            crate::level::LoadOptions{statics:true,prop_doors:true,..Default::default()},
+            &crate::startup::Cancel::default()).unwrap();
+        if let Some(props)=Props::prepare(&mut scene,"interactive") {
+            let count=props.bodies.iter().filter(|b|b.door).count();
+            eprintln!("{level}: {count} interactive doors of {} bodies",props.bodies.len());
+            if count>0 {return;}
+        }
+    }
+    panic!("no real interactive door");
+}
