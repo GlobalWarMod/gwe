@@ -14,7 +14,7 @@
 //!   the scene `Depth32Float` into linear view depth in an `R32Float` copy
 //!   (depth cannot be sampled while it is a pass attachment).
 //!
-//! The `xray` mode keeps the old shader untouched (default).
+//! Both modes can reflect the procedural clouds using the sky's noise and wind.
 
 use crate::shader_files::{load_shader, VARS_NONE};
 
@@ -311,6 +311,21 @@ mod tests {
     }
 
     #[test]
+    fn water_clouds_use_the_view_noise_and_skip_volume_sampling() {
+        for src in [
+            crate::shaders::water_wgsl(true),
+            water_high_wgsl(true),
+            load_shader("water_high.wgsl", true, VARS_WATER_SSR),
+        ] {
+            assert!(src.contains("@group(2) @binding(5) var<uniform> clouds: CloudUniform;"));
+            assert!(src.contains("@group(2) @binding(6) var cloud_noise_tex: texture_2d<f32>;"));
+            assert!(src.contains("@group(2) @binding(7) var cloud_noise_sampler: sampler;"));
+            assert!(src.contains("deck.shape.w = min(deck.shape.w, 1.0);"));
+            assert!(src.contains("cloud_sky(reflected, sun.xyz, deck,"));
+        }
+    }
+
+    #[test]
     fn water_ssr_is_an_opt_in_shader_pair() {
         for (file, hdr) in [("water_high.wgsl", true), ("water_depth_copy.wgsl", false)] {
             let src = load_shader(file, hdr, VARS_WATER_SSR);
@@ -346,7 +361,7 @@ mod tests {
                 "cos(dot(d0, p) * 4.833 + t * 6.88)",
                 "let fresnel = 0.02 + 0.98 * pow(1.0 - cos_v, 5.0);",
                 "let refl_weight = clamp(fresnel * (1.0 - 0.85 * roughness) * 0.16, 0.0, 0.20);",
-                "let refl = water_sky(rs) * (0.72 * (1.0 - env.torch_dir.w));",
+                "let refl = water_sky(rs, reflected, in.world_pos) * (0.72 * (1.0 - env.torch_dir.w));",
                 "let shininess = mix(1400.0, 70.0, roughness);",
                 "let sun_spec = env.sun_color.rgb",
                 "let depth_t = clamp(1.0 - exp(-thickness * 1.15 * absorb_scale), 0.0, 1.0);",

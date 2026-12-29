@@ -215,10 +215,8 @@ pub fn sky_wgsl(hdr: bool) -> String {
 // Water (wave 20B): X-Ray `water_soft` surface (`effects\water` materials)
 // ---------------------------------------------------------------------------
 
-/// Size of the per-frame water uniform (`WaterUniform`): shared by the
-/// `xray` template (6 `vec4` used: `params`, `misc`, `zenith`, `horizon`,
-/// `ground`, `sky_color`) and the `high` template (8 `vec4`: `wave` +
-/// `extra` appended), 128 bytes ≤ 256 budget (defined in `crate::water`).
+/// Size of the per-frame `WaterUniform` shared by both water modes
+/// (8 `vec4`, 128 bytes ≤ 256 budget, defined in `crate::water`).
 pub use crate::water::WATER_UNIFORM_BYTES;
 
 /// Water shader (X-Ray `water_soft` port, see [`crate::water`]): base texture
@@ -228,8 +226,8 @@ pub use crate::water::WATER_UNIFORM_BYTES;
 /// rain ripples and fog.
 ///
 /// Bind groups: 0 = view (`view_proj`/`model`/`cam_pos` + environment),
-/// 1 = material (base texture + sampler), 2 = per-view shadow group (bound by
-/// the pass, unused by this shader), 3 = water group (`WaterUniform`, sky
+/// 1 = material (base texture + sampler), 2 = per-view shadow group (cloud
+/// uniform, noise and sampler), 3 = water group (`WaterUniform`, sky
 /// atlas + sampler, normal map + sampler).
 pub fn water_wgsl(hdr: bool) -> String {
     load_shader("water_xray.wgsl", hdr, VARS_NONE)
