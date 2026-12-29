@@ -46,6 +46,12 @@ impl Overlap {
         }
     }
 
+    // When the ECS side finishes last, after_owner_ms is zero even on a
+    // long step. Compute the reverse gap on this tick, before aggregation.
+    fn after_physics(&self) -> u64 {
+        self.collect.saturating_sub(self.first.saturating_add(self.physics))
+    }
+
     pub(super) fn publish(&self, slow: bool) {
         macro_rules! metric {
             ($key:literal, $value:expr) => {{
@@ -61,6 +67,7 @@ impl Overlap {
         metric!("physics_ms", self.physics);
         metric!("owner_done_ms", self.collect);
         metric!("after_owner_ms", self.exposed);
+        metric!("after_physics_ms", self.after_physics());
         metric!("join_tail_ms", self.tail);
     }
 }
@@ -240,11 +247,14 @@ mod tests {
             }
         );
         let owner_last = Overlap::from_offsets(1, 4, 9, 10);
+        assert_eq!(physics_last.after_physics(), 0);
+        assert_eq!(owner_last.after_physics(), 5);
         assert_eq!(owner_last.exposed, 0);
         assert_eq!(owner_last.tail, 1);
         let late = Overlap::from_offsets(9, 10, 3, 10);
         assert_eq!(late.exposed, 7);
         assert_eq!(late.physics, 1);
+        assert_eq!(late.after_physics(), 0);
         assert_eq!(late.tail, 0);
     }
 }
