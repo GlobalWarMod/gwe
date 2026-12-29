@@ -1,5 +1,5 @@
 //! Timed weather effects. The normal weather machine is suspended while a
-//! clip owns the sky. All textures and lightning still go through its caches.
+//! clip owns the sky. Keep only the two surrounding DDS keys on the GPU.
 use super::{math, WeatherRuntime, WeatherRuntimeCvars};
 use gwe_render::{Renderer, Weather};
 use std::path::Path;
@@ -124,34 +124,38 @@ fn load(root: &str, selection: &str) -> Option<Vec<(u32, Weather)>> {
 }
 
 impl Playback {
-    fn surge_glow(&self, frame: &Weather, time: f32) -> f32 {
-        if !(frame.name.contains("surge") || frame.name.contains("blowout")) {
-            return 0.;
-        }
+    fn phase(&self, time: f32) -> f32 {
         let Some(((start, _), (end, _))) = self.keys.first().zip(self.keys.last()) else {
             return 0.;
         };
+        ((time - self.start - *start as f32) / (end - start).max(1) as f32).clamp(0., 1.)
+    }
+
+    fn surge_glow(&self, frame: &Weather, phase: f32) -> f32 {
+        if !(frame.name.contains("surge") || frame.name.contains("blowout")) {
+            return 0.;
+        }
         // The imported blowout tracks have grey fog even at peak. Fade the
         // extra light at both ends without changing the authored sky texture.
-        let u = (time - self.start - *start as f32) / (end - start).max(1) as f32;
-        let envelope = (4.0 * u * (1.0 - u)).clamp(0.0, 1.0);
+        let envelope = 4.0 * phase * (1.0 - phase);
         let red = (frame.fog_color[0] - frame.fog_color[1]).max(0.0);
         envelope * (0.78 + 2.0 * red).min(1.0)
     }
 
-    fn sample(&self, out: &mut Weather, time: f32) -> bool {
+    // Keep nearest-key strings in the public sample, but give the sky pass
+    // both adjacent keys and the continuous position between them.
+    fn sample(&self, out: &mut Weather, time: f32) -> Option<(usize, f32)> {
         let t = (time - self.start).max(0.0);
         let end = self.keys.partition_point(|(at, _)| *at as f32 <= t);
-        let Some((b, next)) = self.keys.get(end) else {
-            return false;
-        };
+        let (b, next) = self.keys.get(end)?;
         if end == 0 {
             math::copy_weather_into(out, next);
-        } else {
-            let (a, prev) = &self.keys[end - 1];
-            math::blend_weather_into(out, prev, next, (t - *a as f32) / (*b - *a) as f32);
+            return Some((0, 0.));
         }
-        true
+        let (a, prev) = &self.keys[end - 1];
+        let blend = (t - *a as f32) / (*b - *a) as f32;
+        math::blend_weather_into(out, prev, next, blend);
+        Some((end, blend))
     }
 }
 
@@ -201,7 +205,7 @@ impl WeatherRuntime {
         if self.effect.keys.is_empty() && !self.effect.active {
             return false;
         }
-        if !self.effect.sample(&mut self.sample, t) {
+        let Some((end, blend)) = self.effect.sample(&mut self.sample, t) else {
             self.effect.keys.clear();
             if self.effect.active {
                 self.effect.active = false;
@@ -221,7 +225,7 @@ impl WeatherRuntime {
                 log::info!("weather effect finished, restored weather");
             }
             return false;
-        }
+        };
         if !self.effect.active || changed || self.effect.generation != generation {
             self.effect.active = true;
             self.effect.generation = generation;
@@ -232,16 +236,26 @@ impl WeatherRuntime {
         let frame = std::mem::replace(&mut self.sample, math::empty_weather());
         // The tint follows the authored fog during a surge. Other clips
         // keep their own lighting, including non-surge weather effects.
-        let glow = self.effect.surge_glow(&frame, t);
+        let phase = self.effect.phase(t);
+        let glow = self.effect.surge_glow(&frame, phase);
         renderer.set_weather_event(Some(glow));
         self.apply_owned(renderer, &frame);
         self.apply_fx(renderer, &frame);
-        math::assign_str(&mut self.want_sky, &frame.sky_texture);
-        self.want_clouds.clear();
-        // Keep the baseline cloud profile and cache. The renderer suppresses
-        // all extra layers while an event cube is bound.
         self.sample = frame;
-        self.sync_sky_textures(renderer);
+        // Don't retain a decoded CPU copy of every cube in a long blowout.
+        // The renderer requests only new names as the interval advances.
+        let pair = [end.saturating_sub(1), end].map(|i| self.effect.keys[i].1.sky_texture.as_str());
+        match renderer.set_event_sky_textures(pair, blend, phase, |name| {
+            let tex = math::load_sky_texture(&self.root, name);
+            if tex.is_none() {
+                log::warn!("weather effect: sky texture '{name}' unavailable");
+            }
+            tex
+        }) {
+            Ok(true) => self.texture_reloads += 1,
+            Ok(false) => {}
+            Err(e) => log::warn!("weather effect: sky upload failed: {e}"),
+        }
         renderer.set_authored_sky(true);
         self.set_visuals(renderer, &opts.visual, dt);
         true
@@ -262,21 +276,44 @@ mod tests {
             ..Default::default()
         };
         let mut sample = math::empty_weather();
-        assert!(clip.sample(&mut sample, 9.0));
+        assert_eq!(clip.sample(&mut sample, 9.0), Some((1, 0.2)));
         assert_eq!(sample.sky_texture, "sky_a");
         assert!((sample.sky_color[0] - 0.2).abs() < 0.001);
-        assert!(clip.sample(&mut sample, 22.0));
+        assert_eq!(clip.sample(&mut sample, 22.0), Some((1, 0.85)));
         assert_eq!(sample.sky_texture, "sky_b");
-        assert!(!clip.sample(&mut sample, 25.0));
-        assert_eq!(clip.surge_glow(&sample, 15.0), 0.);
+        assert!(clip.sample(&mut sample, 25.0).is_none());
+        assert_eq!(clip.surge_glow(&sample, clip.phase(15.0)), 0.);
         sample.name = "fx_blowout_night".into();
-        assert_eq!(clip.surge_glow(&sample, 5.0), 0.);
-        assert!(clip.surge_glow(&sample, 15.0) > 0.7);
-        assert_eq!(clip.surge_glow(&sample, 25.0), 0.);
+        assert_eq!(clip.surge_glow(&sample, clip.phase(5.0)), 0.);
+        assert!(clip.surge_glow(&sample, clip.phase(15.0)) > 0.7);
+        assert_eq!(clip.surge_glow(&sample, clip.phase(25.0)), 0.);
         assert!(parse("clip", config, Some("absent")).is_none());
         assert!(parse("clip", &config.replace("00:00:30=a", "00:00:00=a"), None).is_none());
         assert!(load(".", "../clip").is_none());
         assert!(seconds("00:60:00").is_none());
+    }
+
+    #[test]
+    fn event_pair_changes_only_on_key_boundaries_and_holds_before_the_first_key() {
+        let text = "[00:01:00]\nsky_texture=a\nsky_color=1,1,1\n[00:02:00]\nsky_texture=b\nsky_color=1,1,1\n[00:04:00]\nsky_texture=c\nsky_color=1,1,1";
+        let clip = Playback {
+            keys: parse("weather_surge", text, None).unwrap(),
+            start: 10.,
+            ..Default::default()
+        };
+        let mut sample = math::empty_weather();
+        assert_eq!(clip.sample(&mut sample, 20.), Some((0, 0.)));
+        assert_eq!(clip.phase(20.), 0.);
+        assert_eq!(clip.sample(&mut sample, 70.), Some((1, 0.)));
+        assert_eq!(clip.sample(&mut sample, 85.), Some((1, 0.25)));
+        assert_eq!(sample.sky_texture, "a");
+        assert_eq!(clip.sample(&mut sample, 115.), Some((1, 0.75)));
+        assert_eq!(sample.sky_texture, "b");
+        assert_eq!(clip.sample(&mut sample, 130.), Some((2, 0.)));
+        assert_eq!(sample.sky_texture, "b");
+        assert_eq!(clip.phase(160.), 0.5);
+        assert!(clip.sample(&mut sample, 250.).is_none());
+        assert_eq!(clip.phase(260.), 1.);
     }
 
     #[test]

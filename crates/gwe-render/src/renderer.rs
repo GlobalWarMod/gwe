@@ -1057,6 +1057,22 @@ struct SkyGpu {
     /// Weather `sky_texture` cube atlas (3x2 faces) and `clouds_texture`.
     sky_texture: Option<TextureResource>,
     clouds_texture: Option<TextureResource>,
+    event: EventSky,
+}
+
+#[derive(Default)]
+struct EventSky {
+    names: [String; 2],
+    next: Option<TextureResource>,
+    blend: f32,
+    phase: f32,
+}
+
+impl SkyGpu {
+    // When one DDS is missing, keep the other for the whole interval.
+    fn atlas(&self) -> Option<&TextureResource> {
+        self.sky_texture.as_ref().or(self.event.next.as_ref())
+    }
 }
 
 /// GPU side of the cloud layer system (wave 21, `clouds.rs`): the 256x256
@@ -2062,6 +2078,7 @@ fn make_water_bind_group(
     sampler_repeat: &Sampler,
     sky_tex: &TextureResource,
     normal_tex: &TextureResource,
+    next_sky: &TextureResource,
 ) -> Result<BindGroup, RhiError> {
     device.create_bind_group(&BindGroupDesc {
         label: "water-bg".to_string(),
@@ -2090,6 +2107,10 @@ fn make_water_bind_group(
             BindGroupEntry {
                 binding: 4,
                 resource: BindingResource::Sampler(sampler_repeat.clone()),
+            },
+            BindGroupEntry {
+                binding: 8,
+                resource: BindingResource::Texture(next_sky.clone()),
             },
         ],
     })
@@ -2711,6 +2732,11 @@ impl Renderer {
                     binding: 4,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::SamplerFiltering,
+                },
+                BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
                 },
             ],
         })?;
@@ -3904,36 +3930,10 @@ impl Renderer {
             BufferUsage::UNIFORM | BufferUsage::COPY_DST,
         ))?;
         device.write_buffer(&water_uniform, 0, &[0u8; WATER_UNIFORM_BYTES as usize]);
-        let water_bind_group = device.create_bind_group(&BindGroupDesc {
-            label: "water-bg".to_string(),
-            layout: water_layout.clone(),
-            entries: vec![
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::UniformBuffer {
-                        buffer: water_uniform.clone(),
-                        offset: 0,
-                        size: WATER_UNIFORM_BYTES,
-                    },
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Texture(water_fallback.clone()),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::Sampler(world_lmap_sampler.clone()),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::Texture(water_normal_fallback.clone()),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: BindingResource::Sampler(world_sampler.clone()),
-                },
-            ],
-        })?;
+        let water_bind_group = make_water_bind_group(
+            &*device, &water_layout, &water_uniform, &world_lmap_sampler, &world_sampler,
+            &water_fallback, &water_normal_fallback, &water_fallback,
+        )?;
 
         // --- rain streak resources (wave 20B, second layer wave 24) --------
         // One reusable vertex buffer per view of `RAIN_BUFFER_QUADS` quads
@@ -4364,6 +4364,7 @@ impl Renderer {
             bind_groups: sky_bind_groups,
             fallback: sky_fallback,
             sky_texture: None,
+            event: EventSky::default(),
             clouds_texture: None,
         };
 
@@ -7265,12 +7266,79 @@ impl Renderer {
         };
         let sky_tex = upload("sky-atlas", &textures.sky)?;
         let clouds_tex = upload("sky-clouds", &textures.clouds)?;
+        self.sky_gpu.event = EventSky::default();
         self.sky_gpu.sky_texture = sky_tex;
         self.sky_gpu.clouds_texture = clouds_tex;
         self.sky_cube_bound = self.sky_gpu.sky_texture.is_some();
         self.clouds_bound = self.sky_gpu.clouds_texture.is_some();
         self.rebuild_sky_bind_groups()?;
         self.rebuild_water_bind_group()
+    }
+
+    /// Advance the timed sky without keeping a CPU cache of the whole clip.
+    /// GPU handles are reused in either order (A-B-A), including repeated keys.
+    /// Returns true only when the bindings changed.
+    pub fn set_event_sky_textures(
+        &mut self,
+        pair: [&str; 2],
+        position: f32,
+        phase: f32,
+        mut load: impl FnMut(&str) -> Option<WorldTexture>,
+    ) -> Result<bool, RhiError> {
+        let width = self.sky_clock.controls.surge_blend.clamp(0., 1.);
+        let (names, blend) = if pair[0] == pair[1] || width == 0. {
+            ([pair[usize::from(position >= 0.5)], ""], 0.)
+        } else {
+            // Compress the crossfade about the original nearest-key switch.
+            let t = ((position - 0.5) / width + 0.5).clamp(0., 1.);
+            (pair, t * t * (3. - 2. * t))
+        };
+        let gpu = &self.sky_gpu;
+        if gpu.event.names == names {
+            self.sky_gpu.event.blend = blend;
+            self.sky_gpu.event.phase = phase;
+            return Ok(false);
+        }
+        let mut resolve = |name: &str| -> Result<Option<TextureResource>, RhiError> {
+            if name.is_empty() {
+                return Ok(None);
+            }
+            if name == gpu.event.names[0] {
+                return Ok(gpu.sky_texture.clone());
+            }
+            if name == gpu.event.names[1] {
+                return Ok(gpu.event.next.clone());
+            }
+            load(name).filter(WorldTexture::is_valid)
+                .map(|texture| upload_world_texture(&*self.device, "event-sky", &texture))
+                .transpose()
+        };
+        let first = resolve(names[0])?;
+        let next = resolve(names[1])?;
+        self.sky_gpu.sky_texture = first;
+        self.sky_gpu.clouds_texture = None;
+        self.sky_gpu.event = EventSky { names: names.map(str::to_owned), next, phase, blend };
+        self.sky_cube_bound = self.sky_gpu.atlas().is_some();
+        self.clouds_bound = false;
+        self.rebuild_sky_bind_groups()?;
+        self.rebuild_water_bind_group()?;
+        Ok(true)
+    }
+
+    // Only the authored atlas branch reads these values. The cloud tint
+    // (sky) and gradient zenith (water) are both unused in that branch.
+    fn event_sky_params(&self) -> Option<[f32; 4]> {
+        if self.underground || !self.authored_sky || !self.sky_cube_bound {
+            return None;
+        }
+        let envelope = self.sky_clock.effect?;
+        let event = &self.sky_gpu.event;
+        let controls = self.sky_clock.controls;
+        let blend = if self.sky_gpu.sky_texture.is_some() && event.next.is_some() {
+            event.blend
+        } else { 0. };
+        Some([blend, event.phase, envelope * controls.surge_front,
+              envelope * controls.surge_arcs * self.fx_flash_intensity])
     }
 
     /// Rebuilds the sky pass bind groups from the bound sky atlas, the
@@ -7281,10 +7349,12 @@ impl Renderer {
     fn rebuild_sky_bind_groups(&mut self) -> Result<(), RhiError> {
         let sky_ref = self
             .sky_gpu
-            .sky_texture
-            .as_ref()
+            .atlas()
             .unwrap_or(&self.sky_gpu.fallback);
-        let clouds_ref = if self.clouds_legacy {
+        // Both cloud paths are suspended while an event owns the sky.
+        let clouds_ref = if let Some(next) = &self.sky_gpu.event.next {
+            next
+        } else if self.clouds_legacy {
             self.sky_gpu
                 .clouds_texture
                 .as_ref()
@@ -7652,7 +7722,7 @@ impl Renderer {
             label: "water_depth_copy.wgsl".to_string(),
             source: shader_source(device.as_ref(), "water_depth_copy.wgsl", false, vars)?,
         })?;
-        // --- group 3 layout (same 5 slots + the depth copy) ----------------
+        // --- group 3 layout (shared sky and normal bindings + depth) ----------------
         let mut surface = BindGroupLayoutDesc {
             label: "water-high-layout".to_string(),
             entries: vec![
@@ -7685,6 +7755,11 @@ impl Renderer {
                     binding: 5,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::Texture2DUnfilterable,
+                },
+                BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
                 },
             ],
         };
@@ -7864,8 +7939,8 @@ impl Renderer {
         let usage = TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING;
         let sky_tex = self
             .sky_gpu
-            .sky_texture
-            .clone()
+            .atlas()
+            .cloned()
             .unwrap_or_else(|| self.water_fallback.clone());
         let normal_tex = self
             .water_normal_tex
@@ -7971,6 +8046,12 @@ impl Renderer {
                     BindGroupEntry {
                         binding: 5,
                         resource: BindingResource::Texture(copy.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 8,
+                        resource: BindingResource::Texture(
+                            self.sky_gpu.event.next.as_ref().unwrap_or(&sky_tex).clone(),
+                        ),
                     },
                 ],
             };
@@ -8126,8 +8207,8 @@ impl Renderer {
     fn rebuild_water_bind_group(&mut self) -> Result<(), RhiError> {
         let sky_tex = self
             .sky_gpu
-            .sky_texture
-            .clone()
+            .atlas()
+            .cloned()
             .unwrap_or_else(|| self.water_fallback.clone());
         let normal_tex = self
             .water_normal_tex
@@ -8141,6 +8222,7 @@ impl Renderer {
             &self.world_sampler,
             &sky_tex,
             &normal_tex,
+            self.sky_gpu.event.next.as_ref().unwrap_or(&sky_tex),
         )?;
         // The `high` water group shares the sky atlas / normal map: bump the
         // binding generation so a complete set is rebuilt (temporary object,
@@ -8586,6 +8668,10 @@ impl Renderer {
             out[23] = self.sky_clock.palette(1. - self.sky_open(), self.rain.density);
             out[2] = self.sky_clock.controls.twilight;
         }
+        if let Some(event) = self.event_sky_params() {
+            out[2] = 2.;
+            out[8..12].copy_from_slice(&event);
+        }
         out[24] = wp.amplitude;
         out[25] = wp.roughness;
         out[26] = wp.foam;
@@ -8615,6 +8701,8 @@ impl Renderer {
             self.write_env_uniform(&env);
             self.env_visual_dirty = false;
         }
+        // The reflected discharge must use the same flash as the sky.
+        self.prepare_weather_fx(frame_index);
         if self.water_enabled {
             let packed = self.water_uniform_floats();
             let device = self.device.clone();
@@ -8669,7 +8757,6 @@ impl Renderer {
                 }
             }
         }
-        self.prepare_weather_fx(frame_index);
     }
 
     /// Packs and uploads the cutaway uniform (`CutawayUniform`, 544 bytes)
@@ -10841,6 +10928,10 @@ impl Renderer {
                 let clear = self.clear_weather_sky();
                 packed[39] = self.sky_background_mode(clear);
                 packed[51] = self.sky_horizon_mode();
+                if let Some(event) = self.event_sky_params() {
+                    packed[41] = 2.; // Event atlas, separate from ordinary weather cubes.
+                    packed[44..48].copy_from_slice(&event);
+                }
                 if let Some(sample) = self.sky_clock.sample().filter(|_| clear) {
                     let controls = self.sky_clock.controls;
                     // Reuse inactive legacy texture parameters in gradient mode.
