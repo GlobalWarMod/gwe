@@ -430,9 +430,9 @@ impl SimNpcFrameStats {
 /// mutable player so two completed ticks can be interpolated at render time.
 type SimPose = LayeredPoseView;
 
-// Preserve batch parallelism while skipping identical leading/trailing palettes.
+// Preserve batch parallelism while skipping identical palettes throughout the batch.
 // Local skin matrices depend on pose and layer mask, not the actor's root.
-fn cache_pose<T: PartialEq>(poses: &mut Vec<T>, index: usize, pose: T, dirty: &mut std::ops::Range<usize>) {
+fn cache_pose<T: PartialEq>(poses: &mut Vec<T>, index: usize, pose: T, dirty: &mut Vec<usize>) {
     if poses.get(index) == Some(&pose) {
         return;
     }
@@ -441,24 +441,61 @@ fn cache_pose<T: PartialEq>(poses: &mut Vec<T>, index: usize, pose: T, dirty: &m
     } else {
         poses[index] = pose;
     }
-    dirty.start = dirty.start.min(index);
-    dirty.end = index + 1;
+    dirty.push(index);
+}
+
+// Gather changed slots in place, keeping the GPU-facing actor order stable
+// after sampling. Only Vec headers move; skeleton matrices stay allocated.
+fn with_changed_slots<T,U>(dirty: &[usize], poses: &mut [T], palettes: &mut [U],
+    sample: impl FnOnce(&[T], &mut [U])) {
+    let n = dirty.len();
+    if n == 0 { return; }
+    if dirty[n - 1] - dirty[0] == n - 1 {
+        let start = dirty[0];
+        sample(&poses[start..start+n], &mut palettes[start..start+n]);
+        return;
+    }
+    for (i,&slot) in dirty.iter().enumerate() {
+        poses.swap(i,slot);
+        palettes.swap(i,slot);
+    }
+    sample(&poses[..n], &mut palettes[..n]);
+    for (i,&slot) in dirty.iter().enumerate().rev() {
+        poses.swap(i,slot);
+        palettes.swap(i,slot);
+    }
+}
+
+#[test]
+fn pose_cache_preserves_clean_islands_and_actor_order() {
+    for slots in [&[1,2,4][..], &[0,2,4], &[1,2,3], &[]] {
+        let mut poses = [0,1,2,3,4];
+        let mut out = [10,11,12,13,14];
+        with_changed_slots(slots, &mut poses, &mut out, |p,o| {
+            assert_eq!(p,slots);
+            for (a,b) in p.iter().zip(o) { *b += a+1; }
+        });
+        assert_eq!(poses,[0,1,2,3,4]);
+        for i in poses {
+            assert_eq!(out[i], 10+i+if slots.contains(&i) { i+1 } else {0});
+        }
+    }
 }
 
 #[test]
 fn pose_cache_skips_unchanged_slots_and_resamples_after_eviction() {
     let mut poses = vec![1, 2, 3];
-    let mut dirty = 3..3;
+    let mut dirty = Vec::new();
     for (i, p) in [1, 2, 3].into_iter().enumerate() {
         cache_pose(&mut poses, i, p, &mut dirty);
     }
     assert!(dirty.is_empty());
     cache_pose(&mut poses, 1, 4, &mut dirty);
-    assert_eq!(dirty, 1..2);
+    assert_eq!(dirty, [1]);
     poses.clear();
-    let mut dirty = 1..1;
+    dirty.clear();
     cache_pose(&mut poses, 0, 1, &mut dirty);
-    assert_eq!(dirty, 0..1);
+    assert_eq!(dirty, [0]);
 }
 
 /// Rendered state of one actor at one completed simulation snapshot: feet
@@ -1055,6 +1092,7 @@ pub struct SimNpcView {
     frame_states: [u32; AnimState::COUNT],
     /// Reused rendered pose per selected slot (plan 57 T1).
     render_poses: Vec<SimPose>,
+    dirty_slots: Vec<usize>,
     /// Minimum actual speed (m/s) at which the walk clip leaves the stride
     /// clamp floor (`v_ref * MIN_STRIDE_RATE`); below it the actor stands.
     walk_min_speed: f32,
@@ -1121,6 +1159,7 @@ impl SimNpcView {
             transitions: [0; AnimState::COUNT],
             frame_states: [0; AnimState::COUNT],
             render_poses: Vec::new(),
+            dirty_slots: Vec::new(),
             walk_min_speed,
             layer_profile,
             layer_mask,
@@ -1620,7 +1659,7 @@ impl SimNpcView {
         self.render_poses.truncate(count);
         self.models.reserve(count);
         self.render_poses.reserve(count - self.render_poses.len());
-        let mut dirty = count..count;
+        self.dirty_slots.clear();
         {
             let states = &self.states;
             let selected = &self.selected;
@@ -1641,7 +1680,7 @@ impl SimNpcView {
                 models.push(
                     Mat4::from_translation(frame.feet) * Mat4::from_rotation_y(frame.yaw),
                 );
-                cache_pose(render_poses, models.len() - 1, frame.pose, &mut dirty);
+                cache_pose(render_poses, models.len() - 1, frame.pose, &mut self.dirty_slots);
             }
         }
 
@@ -1655,17 +1694,12 @@ impl SimNpcView {
                 p.resize(bone_count, Mat4::IDENTITY);
             }
         }
-        if !dirty.is_empty() {
+        if !self.dirty_slots.is_empty() {
             let _zs = gwe_profiler::zone!("sim/npc_sample_batch");
             let lib = &self.model.library;
             let skeleton = &self.model.skeleton;
-            sample_layered_skinning_batch(
-                lib,
-                skeleton,
-                self.layer_mask.weights(),
-                &self.render_poses[dirty.clone()],
-                &mut self.palettes[dirty],
-            );
+            with_changed_slots(&self.dirty_slots, &mut self.render_poses, &mut self.palettes,
+                |views, out| sample_layered_skinning_batch(lib, skeleton, self.layer_mask.weights(), views, out));
         }
         self.last_sample_ms = t_sample.elapsed().as_secs_f64() * 1000.0;
 
