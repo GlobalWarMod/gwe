@@ -1737,7 +1737,22 @@ impl WorldSim {
     /// allocation-free.
     pub fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         let _z = gwe_profiler::zone!("save/world_snapshot");
-        self.encode_snapshot(true, true)
+        self.encode_snapshot(true, true, None)
+    }
+
+    /// Warm only the immutable graph digest on the level construction worker.
+    /// Never reuse filesystem bindings between independent operations.
+    pub fn warm_travel_graph(&self) {
+        let _zone = gwe_profiler::zone!("worker/travel/graph_digest");
+        let _ = bind_graph([(0, 0); 4], &self.nav, self.build.geometry_revision);
+    }
+
+    /// The caller prepares bindings for this transition while streaming the
+    /// destination. A stale or foreign check falls back to fresh reads.
+    pub fn travel_snapshot(&self, check: RouteFileCheck) -> Result<Vec<u8>, String> {
+        let _z = gwe_profiler::zone!("save/world_snapshot");
+        let bindings = check.finish(&self.config_root, &self.config_level).ok();
+        self.encode_snapshot(true, true, bindings)
     }
 
     /// Plan 72 S4 test helper: encodes a snapshot without the `Shots`
@@ -1745,7 +1760,7 @@ impl WorldSim {
     /// itself refuses (the reader must still reject them).
     #[cfg(test)]
     fn save_snapshot_without_shot_invariants(&self) -> Result<Vec<u8>, String> {
-        self.encode_snapshot(false, true)
+        self.encode_snapshot(false, true, None)
     }
 
     /// Plan 72 S1 test helper: encodes a snapshot without the `Combat`
@@ -1753,13 +1768,13 @@ impl WorldSim {
     /// (the reader must still reject every crafted combat payload).
     #[cfg(test)]
     fn save_snapshot_without_combat_invariants(&self) -> Result<Vec<u8>, String> {
-        self.encode_snapshot(true, false)
+        self.encode_snapshot(true, false, None)
     }
 
     /// Shared encoder behind [`Self::save_snapshot`]; `validate_shots` and
     /// `validate_combat` are only honoured in test builds (production always
     /// validates).
-    fn encode_snapshot(&self, validate_shots: bool, validate_combat: bool) -> Result<Vec<u8>, String> {
+    fn encode_snapshot(&self, validate_shots: bool, validate_combat: bool, bindings: Option<FileBindings>) -> Result<Vec<u8>, String> {
         // Plan 67 W1: refuse to encode (and therefore publish) a snapshot of
         // a route state the snapshot reader would reject: the shared
         // invariant runs on every agent before anything is serialised. The
@@ -1824,7 +1839,7 @@ impl WorldSim {
             .encode_combat_section()
             .map_err(|e| format!("cannot encode Combat section: {e}"))?;
         let logic = self.encode_logic_section();
-        let profile = self.encode_profile_section();
+        let profile = self.encode_profile_section(bindings);
         let schedule = self.encode_schedule_section();
         #[cfg(test)]
         let shots_section = if validate_shots {
@@ -2303,13 +2318,16 @@ impl WorldSim {
     }
 
     /// Encodes the level data profile binding (`Profile` section, plan 58 R3).
-    fn encode_profile_section(&self) -> Vec<u8> {
-        let profile = compute_data_profile(
-            &self.config_root,
-            &self.config_level,
-            &self.nav,
-            self.build.geometry_revision,
-        );
+    fn encode_profile_section(&self, bindings: Option<FileBindings>) -> Vec<u8> {
+        let profile = match bindings {
+            Some(files) => bind_graph(files, &self.nav, self.build.geometry_revision),
+            None => compute_data_profile(
+                &self.config_root,
+                &self.config_level,
+                &self.nav,
+                self.build.geometry_revision,
+            ),
+        };
         let mut w = Writer::with_capacity(128);
         write_data_profile(&mut w, &profile);
         w.finish()
@@ -4860,6 +4878,23 @@ return mod
         }
         assert_eq!(a.counters.move_errors, 0);
         assert_eq!(b.counters.move_errors, 0);
+    }
+
+    #[test]
+    fn travel_snapshot_prefetch_preserves_last_tick_and_rejects_foreign_bindings() {
+        let mut cfg = determinism_config(8, 0);
+        cfg.root = std::env::var("GWE_TEST_ROOT").unwrap_or(cfg.root);
+        if !std::path::Path::new(&cfg.root).join("gamedata/levels/labx8/level.cform").is_file() {
+            return;
+        }
+        let mut sim = WorldSim::new(&cfg).unwrap();
+        sim.warm_travel_graph();
+        let same = RouteFileCheck::read(&cfg.root, &cfg.level, || false).unwrap();
+        let foreign = RouteFileCheck::read(&cfg.root, "absent", || false).unwrap();
+        sim.tick();
+        let live = sim.save_snapshot().unwrap();
+        assert_eq!(live, sim.travel_snapshot(same).unwrap());
+        assert_eq!(live, sim.travel_snapshot(foreign).unwrap());
     }
 
     #[test]

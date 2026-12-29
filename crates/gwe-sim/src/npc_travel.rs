@@ -46,6 +46,14 @@ impl Packet {
 }
 
 impl WorldSim {
+    /// Faction from the current ALife binding. A migrated party has a local
+    /// label only, so the campaign must retain its original faction separately.
+    pub fn travel_faction(&self, index: usize) -> Option<String> {
+        let id = self.agent_squad(index)?;
+        let faction = self.alife()?.world.squad(id)?.faction.trim();
+        (!faction.is_empty()).then(|| faction.to_ascii_lowercase())
+    }
+
     /// Constructor helper. Create the world with live_count + n slots first.
     pub fn reserve_travel_slots(&mut self, n: usize) -> Result<(), String> {
         if self.tick != 0 || n > self.agents.len() {

@@ -162,6 +162,8 @@ impl SpawnHeader {
 /// One spawn object with the fields stored in the common spawn packet head.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpawnObject {
+    /// Global game vertex from the ALife state, if assigned.
+    pub game_vertex: Option<u16>,
     /// Spawn id: `_SPAWN_ID` vertex id in `all.spawn`, entity chunk index in
     /// `level.spawn`.
     pub spawn_id: u32,
@@ -611,6 +613,7 @@ fn parse_packet(packet: &[u8], spawn_id: u32, transitions: &mut Vec<Transition>)
         respawn_time,
         flags,
         version,
+        game_vertex: story.game_vertex,
         story_id: story.story_id,
         spawn_story_id: story.spawn_story_id,
         story_name: story.story_name,
@@ -620,6 +623,7 @@ fn parse_packet(packet: &[u8], spawn_id: u32, transitions: &mut Vec<Transition>)
 /// Story data read from the object state block after the spawn packet head.
 #[derive(Debug, Default)]
 struct PacketStory {
+    game_vertex: Option<u16>,
     story_id: Option<u32>,
     spawn_story_id: Option<u32>,
     story_name: Option<String>,
@@ -666,8 +670,8 @@ fn parse_packet_story(c: &mut Cursor<'_>, version: u16) -> PacketStory {
         return out;
     };
     let mut s = Cursor::new(state);
-    if s.u16().is_err()
-        || s.f32().is_err()
+    let Ok(vertex) = s.u16() else { return out };
+    if s.f32().is_err()
         || s.u32().is_err()
         || s.u32().is_err()
         || s.u32().is_err()
@@ -686,6 +690,7 @@ fn parse_packet_story(c: &mut Cursor<'_>, version: u16) -> PacketStory {
     let Ok(spawn_story) = s.u32() else {
         return out;
     };
+    out.game_vertex = (vertex != u16::MAX).then_some(vertex);
     out.story_id = (story != INVALID_STORY_ID).then_some(story);
     out.spawn_story_id = (spawn_story != INVALID_STORY_ID).then_some(spawn_story);
     out.story_name = story_name_from_spawn_ini(&ini);

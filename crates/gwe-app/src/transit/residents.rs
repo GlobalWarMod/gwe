@@ -1,7 +1,6 @@
 use super::*;
 use crate::offline_routes::{Front, Routes};
 
-const PARTIES: usize = 8;
 #[derive(Default)]
 pub(super) struct Dormant {
     due: u64,
@@ -31,7 +30,7 @@ impl Dormant {
         };
         let mut slots = BTreeSet::new();
         let n = r.u32().map_err(|e| e.to_string())? as usize;
-        if n > PARTIES * 16 {
+        if n > MAX_SIM_AGENTS {
             return Err("invalid departure count".into());
         }
         for _ in 0..n {
@@ -43,7 +42,7 @@ impl Dormant {
             d.gone.push((id, g));
         }
         let count = r.u32().map_err(|e| e.to_string())? as usize;
-        if count > PARTIES {
+        if count > MAX_SIM_AGENTS {
             return Err("invalid resident count".into());
         }
         for _ in 0..count {
@@ -55,7 +54,9 @@ impl Dormant {
             for _ in 0..size {
                 let p = r.bytes_limited(48, "resident").map_err(|e| e.to_string())?;
                 let (id, _) = WorldSim::npc_packet_identity(p)?;
-                if id as usize >= MAX_SIM_AGENTS || !slots.insert(id) || slots.len() > PARTIES * 16
+                if id as usize >= MAX_SIM_AGENTS
+                    || !slots.insert(id)
+                    || slots.len() > MAX_SIM_AGENTS
                 {
                     return Err("invalid resident slot".into());
                 }
@@ -93,14 +94,18 @@ impl Ticket {
         let lead = &self.identities[0];
         let seed = ((lead.1 as u64) << 32) ^ lead.2 as u64 ^ self.next_ms;
         self.next_ms = time.saturating_add(DWELL_MS);
-        let next = if self.packets.len() > 1 {
+        let next = if self.packets.len() > 1 || !self.faction.is_empty() {
             routes
                 .strategic(
                     front,
                     &self.dst,
                     &self.previous,
                     active,
-                    side(&self.packets),
+                    if self.faction.is_empty() {
+                        side(&self.packets)
+                    } else {
+                        0
+                    },
                     self.packets.len(),
                     seed,
                     self.goal.as_deref(),
@@ -137,7 +142,8 @@ impl Traffic {
     // Called only after a successful exchange. The archived source remains immutable.
     pub fn exchanged(&mut self, source: &SimRuntime, destination: &str, store: &mut SaveStore) {
         self.dormant.remove(destination);
-        let parties: VecDeque<_> = source.sim.resident_parties(PARTIES).into();
+        self.politics.freeze(source);
+        let parties: VecDeque<_> = source.sim.resident_parties(source.sim.agent_count()).into();
         if !parties.is_empty() {
             log::info!("NPC dormant {} parties={}", source.level, parties.len());
             self.dormant.insert(
@@ -175,12 +181,34 @@ impl Traffic {
         }
         front
     }
+    pub(super) fn due_factions(&self, time: u64) -> BTreeSet<String> {
+        let mut factions = BTreeSet::new();
+        for (name, d) in &self.dormant {
+            if d.due > time {
+                continue;
+            }
+            if let Some(p) = d.parties.front().and_then(|g| g.first()) {
+                let (i, g) = WorldSim::npc_packet_identity(p).unwrap();
+                let f = self.politics.name(&Actor(name.clone(), i, g));
+                if !f.is_empty() {
+                    factions.insert(f.to_owned());
+                }
+            }
+        }
+        for t in self.waiting.iter().take(512) {
+            if t.next_ms != 0 && t.next_ms <= time && !t.faction.is_empty() {
+                factions.insert(t.faction.clone());
+            }
+        }
+        factions
+    }
     pub(super) fn release(
         &mut self,
-        routes: &Routes,
+        tracker: &Tracker,
         time: u64,
         locked: Option<&str>,
         front: &Front,
+        views: &BTreeMap<String, Front>,
     ) -> bool {
         let mut dirty = false;
         for (name, d) in &mut self.dormant {
@@ -207,6 +235,8 @@ impl Traffic {
                 .map(|slot| self.aliases.get(slot).unwrap_or(slot).clone())
                 .collect();
             let mut msg = Ticket {
+                faction: self.politics.name(&slots[0]).to_owned(),
+                objective: None,
                 identities,
                 previous: String::new(),
                 next_ms: deadline,
@@ -215,11 +245,18 @@ impl Traffic {
                 packets,
                 goal: None,
             };
-            if !msg.advance(routes, front, "", time) {
+            if !msg.advance(
+                &tracker.3,
+                views.get(&msg.faction).unwrap_or(front),
+                "",
+                time,
+            ) {
                 d.parties.push_back(msg.packets);
                 continue;
             }
+            self.politics.assign(&mut msg, &tracker.4);
             for slot in slots {
+                self.politics.remove(&slot);
                 self.aliases.remove(&slot);
                 d.gone.push((slot.1, slot.2));
             }
@@ -249,6 +286,21 @@ mod tests {
         p
     }
     #[test]
+    fn more_than_eight_groups_keep_their_order_across_save() {
+        let mut t = Traffic::default();
+        t.dormant.insert(
+            "source".into(),
+            Dormant {
+                due: 123,
+                parties: (0..100).map(|id| vec![packet(id)]).collect(),
+                gone: vec![],
+            },
+        );
+        let saved = Traffic::decode(&t.encode()).unwrap();
+        assert_eq!(saved.dormant["source"].parties, t.dormant["source"].parties);
+    }
+
+    #[test]
     fn resident_journal_validates_slots_and_keeps_orders() {
         let mut t = Traffic::default();
         let group = vec![packet(3), packet(2), packet(4)];
@@ -262,6 +314,8 @@ mod tests {
             },
         );
         t.waiting.push_back(Ticket {
+            faction: String::new(),
+            objective: None,
             identities: vec![Actor("source".into(), 0, 1)],
             previous: "source".into(),
             next_ms: 99,

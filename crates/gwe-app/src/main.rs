@@ -46,6 +46,8 @@ mod transition_probe;
 mod neighbors;
 mod journey;
 mod transit;
+mod diplomacy;
+mod territory;
 mod offline_routes;
 mod weather_app;
 #[cfg(test)]
@@ -8419,6 +8421,11 @@ fn main() {
                                 prepared.as_ref().map(|(mesh, bytes)| (mesh, *bytes)),
                             )
                         });
+                        if load.level_transitions {
+                            if let Ok(rt) = &result {
+                                rt.sim.warm_travel_graph();
+                            }
+                        }
                         (result, save_store, prepared)
                     }));
                     save_store = store;

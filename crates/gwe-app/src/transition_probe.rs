@@ -82,6 +82,7 @@ pub(super) struct Tracker(
     Option<Vec3>,
     Option<usize>,
     pub(super) super::offline_routes::Routes,
+    pub(super) std::sync::Arc<super::territory::Sites>,
 );
 
 impl Tracker {
@@ -138,6 +139,7 @@ impl Tracker {
             None,
             None,
             super::offline_routes::Routes::from_spawn(graph, spawn),
+            std::sync::Arc::new(super::territory::Sites::from_spawn(graph, spawn)),
         ))
     }
     pub(super) fn len(&self) -> usize {
@@ -246,6 +248,7 @@ fn transition_probe_rearms_only_after_exit() {
         None,
         None,
         Default::default(),
+        Default::default(),
     );
     assert_eq!(t.sample([1., 0., 0.]), [17]);
     assert!(t.take_destination().is_none());
@@ -293,6 +296,7 @@ fn transition_probe_sweeps_thin_shapes_and_skips_teleports() {
             }],
             None,
             None,
+            Default::default(),
             Default::default(),
         );
         assert!(t.sample([-1., 0., 0.]).is_empty());
