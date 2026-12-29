@@ -1082,15 +1082,23 @@ impl Pass<'_> {
                 }
             }
             // If projections exhausted the budget against a neighbour, veto
-            // the horizontal step as a whole. Revert only a new penetration
-            // and keep the solved vertical state. A veto replaces all prior
-            // trials for this agent and consumes the entire remaining budget.
-            if capsule_distance(positions[ii], positions[jj]) < 2. * AGENT_RADIUS
-                && capsule_distance(agents[ii].old, agents[jj].old) >= 2. * AGENT_RADIUS
-            {
+            // the step as a whole. A residual from a preceding tick must
+            // not disable this guard and allow a deeper penetration.
+            let distance = capsule_distance(positions[ii], positions[jj]);
+            if distance < 2. * AGENT_RADIUS {
+                let diameter = capsule_distance(agents[ii].old, agents[jj].old)
+                    .min(2. * AGENT_RADIUS);
+                if distance + PENETRATION_EPS >= diameter {
+                    continue;
+                }
                 let retreat = |k: usize| {
                     let mut target = agents[k].old;
-                    target.y = positions[k].y;
+                    // A step-up can move farther than the requested stride.
+                    // Cancel its rise as well if a neighbour owns the landing.
+                    let rise = positions[k].y - target.y;
+                    if !(0.09..=0.35).contains(&rise) {
+                        target.y = positions[k].y;
+                    }
                     // Preserve corrections that already pushed this agent
                     // back past its starting point to resolve an older overlap.
                     let d = positions[k] - target;
@@ -1100,7 +1108,6 @@ impl Pass<'_> {
                         .then_some(target)
                 };
                 let (a, b) = (retreat(ii), retreat(jj));
-                let diameter = 2. * AGENT_RADIUS;
                 // Two approaching movers can each block a unilateral retreat.
                 // Validate both destinations before publishing either one.
                 let mut targets = [(ii, a), (jj, b)];
@@ -1588,6 +1595,21 @@ mod tests {
             budget: &mut [0., 0.], probes: None, writes: &mut [],
         };
         assert!(pass.project(&world, &agents, &mut positions, &mut report));
+        assert_eq!(positions, [at(-0.4), at(0.4)]);
+
+        // An existing 10 mm overlap must not grow to 300 mm.
+        let mut touching = agents;
+        touching[0].old = at(-0.345);
+        touching[1].old = at(0.345);
+        positions = [at(-0.2), at(0.2)];
+        assert!(pass.project(&world, &touching, &mut positions, &mut report));
+        assert_eq!(positions, [at(-0.345), at(0.345)]);
+
+        // A 32 cm step onto an occupied landing must be cancelled in Y too.
+        let mut ascending = agents;
+        ascending[0].proposed.y += 0.32;
+        positions = [ascending[0].proposed, ascending[1].proposed];
+        assert!(pass.project(&world, &ascending, &mut positions, &mut report));
         assert_eq!(positions, [at(-0.4), at(0.4)]);
 
         // Factory 6222 descends 33 mm per stride. The 20 mm skin must

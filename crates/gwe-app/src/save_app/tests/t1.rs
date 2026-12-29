@@ -794,3 +794,74 @@ fn missing_dialogs_and_equipment_sections_reset_previous_state() {
     let _ = store.slot_manager().delete(&base);
     let _ = store.slot_manager().delete(&bare);
 }
+
+/// Exercise the F5/F9 owner paths with the actual inventory shared by the UI.
+/// Selecting another copy of the same section must not change the saved copy.
+#[test]
+fn quick_load_restores_exact_equipped_copy_magazine_and_modules() {
+    use std::time::{Duration, Instant};
+    let Some(mut world) = World::new() else { return };
+    let items = world.items.shared_items();
+    let inv = world.items.shared_inventory();
+    let mut ui = crate::ui_lua_app::LuaUiApp::load_overlay_only(
+        REAL_ROOT, "rus", gwe_lua_api::SharedInput::default_map(),
+        items.clone(), inv.clone(), world.items.shared_actor(), world.cvars.clone(),
+    ).expect("overlay");
+    let registry = items.registry();
+    let db = gwe_items::EquipmentDb::from_config(registry.configs().expect("item configs"));
+    let (weapon, ammo) = registry.defs().iter().find_map(|def| {
+        let w = def.weapon.as_ref()?;
+        db.slot_of(&def.section)?;
+        if w.mag_size.unwrap_or_default() < 5 { return None; }
+        let ammo = w.ammo_class.iter().find(|key| registry.get(key).is_some())?;
+        Some((def.section.as_str(), ammo.as_str()))
+    }).expect("equippable weapon with five compatible rounds");
+    let (first, second) = inv.with_lock(|bag| {
+        bag.add(weapon, 2);
+        let a = bag.identify(weapon).unwrap();
+        let b = bag.identify(weapon).unwrap();
+        bag.wear(a, 200);
+        bag.wear(b, 3500);
+        bag.add(ammo, 1);
+        assert!(bag.load_box(registry, b, ammo, 5));
+        bag.add("acog", 1);
+        assert!(bag.install_module(b, "acog"));
+        (a, b)
+    });
+    let equipment = ui.api().equipment().clone();
+    equipment.equip_instance(&inv, second).expect("equip second");
+    let copies = || inv.with_lock(|bag| bag.instances().cloned().collect::<Vec<_>>());
+    let saved = copies();
+    assert!(saved.iter().any(|v| v.id == second && v.slot.is_some()));
+    let saves = TempSaves::new("instance-f9");
+    let mut store = saves.store(REAL_ROOT, Some(LEVEL));
+    let world_id = crate::world_barrier::mount_world_at(world.sim.world_epoch());
+    store.bind_world(world_id);
+    submit_interactive_save(&mut store, QUICK_SLOT, &SaveInputs {
+        ui_lua: Some(&ui), ..world.inputs()
+    }, false).expect("F5");
+    equipment.equip_instance(&inv, first).expect("swap copies");
+    inv.with_lock(|bag| bag.wear(second, 1000));
+    inv.set_money(0);
+    assert_ne!(copies(), saved);
+    let mut read = QuickRead::start(&mut store).expect("F9");
+    let started = Instant::now();
+    loop {
+        let mut targets = LoadTargets {
+            sim: Some(&mut world.sim), player: None, items: Some(&mut world.items),
+            ui_lua: Some(&mut ui), cull: None, cvars: &world.cvars,
+        };
+        if let std::task::Poll::Ready(result) = read.poll(&mut store, &mut targets) {
+            result.expect("install quick save");
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    crate::world_barrier::close_world(world_id);
+    assert_eq!(inv.money(), 500);
+    assert_eq!(copies(), saved);
+    assert_eq!(inv.count(weapon), 1);
+    assert_eq!(inv.count(ammo), 0);
+    assert_eq!(inv.count("acog"), 0);
+}

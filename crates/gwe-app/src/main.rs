@@ -3931,18 +3931,6 @@ fn run_headless(
             } else {
                 frames_done + 1
             };
-            // Plan 68 D1: a save captures the weather machine state of the
-            // completed tick from the runtime owner (`sync_state`), not the
-            // throttled cvar publication. Only the ticks the autosave timer
-            // can fire on pay for it.
-            let sync_state_due = if sim.is_some() {
-                autosave_timer.due_at(tick)
-            } else {
-                autosave_timer.due_at_ms(autosave_timer.now_ms())
-            };
-            if sync_state_due {
-                weather_rt.sync_state(&cvars);
-            }
             let inputs = save_app::SaveInputs {
                 sim: sim.as_ref(),
                 player: player.as_ref(),
@@ -3954,13 +3942,14 @@ fn run_headless(
             // Background write (plan 53 S1): the frame only captures + encodes;
             // the result is printed when the completion mailbox is drained
             // below (the IO thread also logs it).
-            match save_app::autosave_if_due(
+            match save_app::autosave_with_sync(
                 save_store,
                 &mut autosave_timer,
                 autosave_secs,
                 tick,
                 busy,
                 &inputs,
+                || weather_rt.sync_state(&cvars),
             ) {
                 save_app::AutosaveOutcome::Queued(job) => {
                     let line = format!(
@@ -5638,6 +5627,7 @@ fn run_windowed(
                             player: player.as_mut(),
                             items: items.as_mut(),
                             cull: cull.as_mut(),
+                            weather_owner: Some(&mut st.weather),
                             save_store: Some(&mut *save_store_for_handler.borrow_mut()),
                             registries: Some(registry_for_handler.as_ref()),
                             mandatory_failure: None,
@@ -6987,10 +6977,10 @@ fn run_windowed(
                     if st.sim_view.is_some() {
                         let sdt = if paused { 0.0 } else { dt };
                         // Wave 22B: remote network players at the interpolation clock.
-                        let remote_actors: Vec<sim_view::RemoteActorView> = st
+                        let remote_actors = st
                             .net
                             .as_ref()
-                            .map(|session| session.remote_actors(session.session_ms()))
+                            .map(|session| session.remote_views(session.session_ms()))
                             .unwrap_or_default();
                         if let (Some(sv), Some(view)) = (st.sim_view.as_mut(), frame_world.as_deref()) {
                             let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
@@ -8698,6 +8688,7 @@ fn main() {
                 player: player_state.as_mut(),
                 items: items_app.as_mut(),
                 cull: None,
+                weather_owner: None,
                 save_store: Some(&mut save_store),
                 registries: Some(&registries),
                 mandatory_failure: None,

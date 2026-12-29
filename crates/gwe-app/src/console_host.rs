@@ -66,6 +66,8 @@ pub struct AppConsoleHost<'a> {
     pub cull: Option<&'a mut crate::cull::CullContext>,
     /// Save store (`save` / `load` / `saves`); `None` = saves unavailable.
     pub save_store: Option<&'a mut save_app::SaveStore>,
+    /// Startup exec runs before the live weather owner exists.
+    pub weather_owner: Option<&'a mut crate::weather_app::WeatherRuntime>,
     /// Registry hub of the application (`registry_list` / `registry_owner`,
     /// plan 45 API-2b); `None` = the hub is not available in this session.
     pub registries: Option<&'a crate::registry_app::RegistryApp>,
@@ -162,12 +164,16 @@ impl AppConsoleHost<'_> {
             items,
             lua,
             save_store,
+            weather_owner,
             cvars,
             ..
         } = self;
         let Some(store) = save_store.as_deref_mut() else {
             return Err("save: no save store configured for this session".to_owned());
         };
+        if let Some(weather) = weather_owner.as_deref_mut() {
+            weather.sync_state(cvars);
+        }
         save_app::console_save(
             store,
             slot,
@@ -777,6 +783,7 @@ mod tests {
             player: None,
             items: None,
             cull: None,
+            weather_owner: None,
             save_store: None,
             registries: Some(&registries),
             mandatory_failure: None,
@@ -902,6 +909,7 @@ mod tests {
             player: None,
             items: None,
             cull: None,
+            weather_owner: None,
             save_store: None,
             registries: None,
             mandatory_failure: None,
@@ -956,6 +964,7 @@ mod tests {
             player: None,
             items: None,
             cull: None,
+            weather_owner: None,
             save_store: Some(&mut store),
             registries: None,
             mandatory_failure: None,
@@ -1005,6 +1014,7 @@ mod tests {
             player: None,
             items: None,
             cull: None,
+            weather_owner: None,
             save_store: None,
             registries: None,
             mandatory_failure: None,
@@ -1036,6 +1046,7 @@ mod tests {
             player: None,
             items: None,
             cull: None,
+            weather_owner: None,
             save_store: None,
             registries: Some(&registries),
             mandatory_failure: None,
@@ -1129,6 +1140,7 @@ mod tests {
             player: None,
             items: None,
             cull: None,
+            weather_owner: None,
             save_store: None,
             registries: None,
             mandatory_failure: None,
@@ -1166,6 +1178,7 @@ mod tests {
             player: None,
             items: None,
             cull: None,
+            weather_owner: None,
             save_store: None,
             registries: None,
             mandatory_failure: None,
@@ -1292,6 +1305,7 @@ mod tests {
             player: None,
             items: None,
             cull: None,
+            weather_owner: None,
             save_store: Some(store),
             registries: None,
             mandatory_failure: None,
@@ -1487,6 +1501,7 @@ gwe.save.on_load(function(r) r:u32(); error("boom in on_load") end)
             player: None,
             items: None,
             cull: None,
+            weather_owner: None,
             save_store: Some(&mut store),
             registries: None,
             mandatory_failure: None,

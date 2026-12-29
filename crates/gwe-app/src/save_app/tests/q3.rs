@@ -508,6 +508,7 @@ fn console_host_save_and_load_commands_use_the_ordered_writer() {
             player: None,
             items: None,
             cull: None,
+            weather_owner: None,
             save_store: Some(store),
             registries: None,
             mandatory_failure: None,

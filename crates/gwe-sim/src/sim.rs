@@ -2239,7 +2239,8 @@ impl WorldSim {
             } else {
                 "fallback-no-table"
             };
-            let trimesh = build_cform_trimesh(mesh, &veg.solid_faces);
+            let mut trimesh = build_cform_trimesh(mesh, &veg.solid_faces);
+            crate::spawn_collision::append(&root, &config.level, &mut trimesh);
             if !trimesh.rejected.is_empty() {
                 eprintln!(
                     "warning: cform trimesh skipped {} face(s): {} degenerate, {} repeated-vertex, {} non-finite, {} bad-vertex, {} bad-face (samples: {:?})",
@@ -11223,33 +11224,23 @@ return mod
         let mut config = small_config(1, 4);
         config.no_nav = true;
         let mut sim = WorldSim::new(&config).expect("world sim must build");
-        let spawn = sim.character_position(0).expect("character");
-        // Pick a horizontal direction with clear space for the approach and a
-        // wall placed 0.75 m ahead of the capsule centre.
-        let dirs = [
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec3::new(-1.0, 0.0, 0.0),
-            Vec3::new(0.0, 0.0, 1.0),
-            Vec3::new(0.0, 0.0, -1.0),
-        ];
-        let clear = |sim: &WorldSim, dir: Vec3| {
-            let hit = sim.physics.cast_ray_world(spawn, dir, 1.4);
-            !hit.hit
-        };
-        let Some(dir) = dirs.iter().copied().find(|&d| clear(&sim, d)) else {
-            eprintln!("skip: no clear direction around the spawn for the wall test");
-            return;
-        };
-        let wall = if dir.x != 0.0 {
-            ColliderShape::cuboid(0.2, 1.2, 1.0)
-        } else {
-            ColliderShape::cuboid(1.0, 1.2, 0.2)
-        };
+        // A single ray at chest height cannot guarantee capsule clearance.
+        // Use a controlled flat lane outside the authored geometry.
+        let spawn = Vec3::new(500.0, 100.91, 500.0);
+        sim.physics.set_character_position(sim.agents[0].character, spawn).unwrap();
+        sim.physics.add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(10.0, 0.5, 10.0))
+                .at(Vec3::new(500.0, 99.5, 500.0)),
+        ).expect("add floor");
+        let dir = Vec3::new(1.0, 0.0, 0.0);
+        let wall = ColliderShape::cuboid(0.2, 1.2, 4.0);
         let wall_pos = spawn + dir * 0.75;
         sim.physics
             .add_body(&BodyDesc::static_body(wall).at(wall_pos))
             .expect("add wall body");
         sim.physics.step(sim.dt);
+        drive_agents(&mut sim, Vec3::new(0.0, 0.0, 0.0), 2);
+        let epoch = sim.agent_motion_epoch(0).expect("fixture teleport");
         let start = sim.character_position(0).expect("character");
         let path0 = sim.agent_path_distance(0).expect("path");
         // 1) Push into the wall for 90 ticks at ~3 m/s (intent still 3 m/s).
@@ -11271,15 +11262,7 @@ return mod
             "intent stays separate from the achieved speed"
         );
         // 2) Slide along the wall (perpendicular to the blocked direction).
-        let perp = Vec3::new(dir.z, 0.0, -dir.x);
-        let along = if !sim.physics.cast_ray_world(blocked, perp, 2.5).hit {
-            perp
-        } else if !sim.physics.cast_ray_world(blocked, -perp, 2.5).hit {
-            -perp
-        } else {
-            eprintln!("skip slide: no clear perpendicular direction");
-            return;
-        };
+        let along = Vec3::new(0.0, 0.0, 1.0);
         drive_agents(&mut sim, along * 3.0, 60);
         let path_slide = sim.agent_path_distance(0).expect("path");
         let slide = path_slide - path_blocked;
@@ -11302,7 +11285,7 @@ return mod
             actual_exit > 1.0,
             "leaving the wall resumes the actual speed: {actual_exit}"
         );
-        assert_eq!(sim.agent_motion_epoch(0), Some(0), "no teleport on the wall run");
+        assert_eq!(sim.agent_motion_epoch(0), Some(epoch), "no teleport on the wall run");
     }
 
     #[test]
