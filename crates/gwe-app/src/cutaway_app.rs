@@ -492,7 +492,7 @@ fn cast_tracking_slabs<W: CutawayWorld + ?Sized>(
                     let depth = (end - hit).dot(direction);
                     if depth > 0.0 && depth <= remaining {
                         // Start inside the fully cut core. A hit at zero
-                        // means the probe is still inside a solid, so stop.
+                        // means the probe is still inside a solid.
                         // Another target may cover the far face but not
                         // this line's middle layer. Probe independently.
                         let gap = remaining - depth - 2.0 * inset;
@@ -516,13 +516,22 @@ fn cast_tracking_slabs<W: CutawayWorld + ?Sized>(
                         return casts;
                     }
                     casts += 1;
+                    // A solid at the start can return zero depth or no usable
+                    // normal. Probe wide gaps from the far side in either case.
+                    let spare = !reverse && !settings.casts.uses_up();
+                    // A half-metre wall seen obliquely can leave a long
+                    // apparent gap. Reserve blind retries for metre-wide voids.
+                    if spare && gap > 1.0 {
+                        *probe = Some((start + direction * gap, -direction, gap));
+                    }
                     if let Some((hit, wall)) = world.cast_cutaway_ray(start, direction, gap) {
                         let depth = (hit - start).dot(direction);
                         // Camera has no upward query. Spend that fourth ray from
                         // the opposite end, stopping short of the third contact.
                         let remaining = gap - depth - inset;
-                        if !reverse && !settings.casts.uses_up() && depth > 0.0 && remaining > merge {
-                            *probe = Some((start + direction * gap, -direction, remaining));
+                        if spare && depth > 0.0 {
+                            *probe = (remaining > merge)
+                                .then_some((start + direction * gap, -direction, remaining));
                         }
                         if depth > 0.0 && depth <= gap
                             && allowed(index, hit, wall)
@@ -1762,6 +1771,19 @@ mod tests {
     #[test]
     fn camera_segment_selects_three_slabs_or_walls_without_changing_physics() {
         check_camera_layers(false);
+    }
+
+    #[test]
+    fn camera_finds_middle_slab_when_first_interior_probe_has_no_normal() {
+        let near = Vec3::Y * 3.0;
+        let far = Vec3::Y * 8.0;
+        let middle = Vec3::Y * 6.0;
+        let world = MockWorld::new(&[Some(near), Some(far), None, Some(middle)]);
+        let settings = settings_enabled(CutawayCasts::Camera);
+        let mut points = Vec::new();
+        let casts = cast_cuts(&world, &[Vec3::ZERO], Vec3::Y * 10.0, &settings, &mut points, None);
+        assert_eq!(casts, 4);
+        assert_eq!(points[2].center, middle);
     }
 
     #[test]

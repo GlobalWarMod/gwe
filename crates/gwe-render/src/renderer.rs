@@ -5274,7 +5274,20 @@ impl Renderer {
             uniforms,
             view_bind_groups,
         });
+        self.upload_lamp_blockers();
         Ok(stats)
+    }
+
+    // Only the primary deferred view traces static blockers. The tail of
+    // LightUniform survives all per-frame writes to the 176-byte header.
+    fn upload_lamp_blockers(&self) {
+        let (Some(world), Some(gb)) = (&self.world, self.gbuffer.get(PRIMARY_VIEW_INDEX)) else {
+            return;
+        };
+        let bytes = world.blockers.upload_bytes();
+        if !bytes.is_empty() {
+            self.device.write_buffer(&gb.light_uniform, 176, bytes);
+        }
     }
 
     /// Sets the visible world draw ranges of one view (`R-1` frustum culling).
@@ -8904,6 +8917,7 @@ impl Renderer {
         });
         self.set_gtao(self.gtao);
         self.gbuffer = gbuffer;
+        self.upload_lamp_blockers();
         // A deferred → forward → deferred roundtrip can finish between
         // frames. Dimensions and flags match, but the sampled depth view
         // now refers to a different allocation. Advance only after commit.
@@ -10211,11 +10225,10 @@ impl Renderer {
                 }
                 if view_index == PRIMARY_VIEW_INDEX && self.contact_shadows {
                     data[172..176].copy_from_slice(&1.0_f32.to_le_bytes());
-                    if self.underground {
-                        if let Some(table) = self.world.as_ref().and_then(|w| w.blockers.table(&self.indoor_lamps)) {
-                            data[172..176].copy_from_slice(&2.0_f32.to_le_bytes());
-                            self.device.write_buffer(&gb.light_uniform, 176, table);
-                        }
+                    if self.underground && self.world.as_ref().is_some_and(|world| {
+                        world.blockers.table(&self.indoor_lamps).is_some()
+                    }) {
+                        data[172..176].copy_from_slice(&2.0_f32.to_le_bytes());
                     }
                 }
                 self.device.write_buffer(&gb.light_uniform, 0, &data);
@@ -12615,6 +12628,15 @@ pub(crate) mod tests {
         let occluded = render_bytes(&mut r, &device, 2);
         assert!(hidden.chunks_exact(4).zip(occluded.chunks_exact(4))
             .enumerate().any(|(i, (a, b))| i % 128 < 64 && b[0] < a[0]));
+        r.set_contact_shadows(false);
+        // Recreate the deferred target after world upload. Its new uniform
+        // must have the same off-screen blockers even after a lamp override.
+        r.set_indoor_lamps(&[]);
+        r.set_deferred(false).unwrap();
+        r.set_deferred(true).unwrap();
+        r.set_indoor_lamps(&[[1.5, 1.0, 0.65, 5.0, 1.0, 1.0, 1.0, 0.0]]);
+        r.set_contact_shadows(true);
+        assert!(render_bytes(&mut r, &device, 2) == occluded);
         r.set_contact_shadows(false);
         r.clear_world_view_ranges(0);
         r.set_local_bounce(true);
