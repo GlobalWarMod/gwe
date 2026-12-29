@@ -111,6 +111,10 @@ impl NetSession {
         let Some(p) = self.travel.pending.as_ref() else {
             return;
         };
+        if self.role == NetRole::Client && !self.is_connected() {
+            self.travel.pending = None;
+            return;
+        }
         if p.committed {
             return;
         }
@@ -183,6 +187,9 @@ impl NetSession {
         self.last_player_poll = Instant::now();
         self.player_ticks_since_broadcast = 0;
         self.world_ms = None;
+        self.wave22c.pending_intents.clear();
+        self.wave22c.pending_game_events.clear();
+        self.wave22c.authority.configure_items(&[], |_| Vec::new());
         Ok(())
     }
     pub(super) fn travel_bytes(&self, peer: PeerId, b: Vec<u8>) -> Vec<u8> {
