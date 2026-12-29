@@ -304,6 +304,7 @@ impl DialogHost for HostState<'_> {
     }
 
     fn set_fact(&mut self, name: &str, value: bool) {
+        if name.starts_with(quests::PREFIX) { return; }
         if value {
             self.facts.insert(name.to_owned());
         } else {
@@ -1635,6 +1636,9 @@ fn info_native(shared: &SharedDialogs, _args: &[ScriptValue]) -> ScriptResult<Sc
     ]))
 }
 
+mod quests;
+use quests::{quest_accept, quest_finish, quest_journal};
+
 fn set_info_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
     let id = str_arg(args, 0, "id")?;
     let on = match args.get(1) {
@@ -1719,6 +1723,9 @@ pub(crate) fn register_natives(
     reg!("gwe.dialogs._close", close_native);
     reg!("gwe.dialogs._info", info_native);
     reg!("gwe.dialogs._context", context_native);
+    reg!("gwe.dialogs._quest_accept", quest_accept);
+    reg!("gwe.dialogs._quest_finish", quest_finish);
+    reg!("gwe.dialogs._quest_journal", quest_journal);
     reg!("gwe.dialogs._set_info", set_info_native);
     reg!("gwe.dialogs._has_info", has_info_native);
     staged!("gwe.dialogs._register_predicate", register_predicate_native);
@@ -1743,6 +1750,23 @@ local dl = gwe.dialogs
 local native_open, native_select, native_close = dl._open, dl._select, dl._close
 dl._open, dl._select, dl._close = nil, nil, nil
 local checking = false
+local qa, qf, qj = dl._quest_accept, dl._quest_finish, dl._quest_journal
+dl._quest_accept, dl._quest_finish, dl._quest_journal = nil, nil, nil
+gwe.quests = {
+    accept = function(id, level, target, kind, condition, reward)
+        if checking then return false end
+        return qa(id, level, target, kind, condition, reward or 0)
+    end,
+    turn_in = function(id)
+        if checking then return false end
+        return qf(id, true)
+    end,
+    cancel = function(id)
+        if checking then return false end
+        return qf(id, false)
+    end,
+    journal = function() return qj() end,
+}
 local owner, bind = __gwe_owner, gwe._bind
 
 local function dl_str(value, what, fname, level)
