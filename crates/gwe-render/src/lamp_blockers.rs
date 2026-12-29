@@ -49,16 +49,30 @@ impl Blockers {
                     if score <= list[7].0 {
                         continue;
                     }
+                    // Both ray tests are two-sided. Reversed faces and split vertices
+                    // at material seams should only consume one of the eight slots.
+                    if list
+                        .iter()
+                        .take_while(|entry| entry.0 > 0.0)
+                        .any(|(_, face)| {
+                            face.contains(&a) && face.contains(&b) && face.contains(&c)
+                        })
+                    {
+                        continue;
+                    }
                     let i = list.partition_point(|entry| entry.0 >= score);
                     list[i..].rotate_right(1);
-                    list[i] = (score, [a, b - a, c - a]);
+                    list[i] = (score, [a, b, c]);
                 }
             }
         }
         let mut bytes = Vec::with_capacity(lamps.len() * 8 * 48);
-        for (score, tri) in best.iter().flatten().copied() {
-            for v in tri {
-                for f in v.extend(score).to_array() {
+        // Keep exact positions until selection ends, then pack edges for both ray tests.
+        for (score, tri) in best.iter_mut().flatten() {
+            let [a, b, c] = *tri;
+            *tri = [a, b - a, c - a];
+            for v in *tri {
+                for f in v.extend(*score).to_array() {
                     bytes.extend_from_slice(&f.to_le_bytes());
                 }
             }
@@ -116,6 +130,19 @@ mod tests {
         assert!(!b.blocked(0, Vec3::Z * 0.99));
         assert!(!b.blocked(0, Vec3::Z * 1.5));
         assert!(!b.blocked(0, Vec3::X * 3.));
+    }
+
+    #[test]
+    fn repeated_faces_leave_room_for_a_distant_wall() {
+        let (mut mesh, _, mut batches) = super::super::tests::test_world();
+        mesh.vertices.extend_from_within(..3 * WORLD_VERTEX_FLOATS);
+        mesh.indices = [0, 1, 2, 10, 9, 8, 1, 2, 0].repeat(3);
+        mesh.indices.extend([4, 5, 6]);
+        batches[0].index_count = mesh.indices.len() as u32;
+        let lamps = [[-2., 1., 2., 10., 1., 1., 1., 0.]];
+        let b = Blockers::build(&mesh, &batches[..1], &lamps);
+        assert!(b.blocked(0, Vec3::new(7., 0., -2.)));
+        assert_eq!(b.triangles[0][2].0, 0.);
     }
 
     #[test]
