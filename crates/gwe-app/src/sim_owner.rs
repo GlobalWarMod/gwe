@@ -402,6 +402,10 @@ impl World {
         let began = self.time;
         let mut starting = self.rt.ticks() == 0;
         let mut peak_carry = Duration::ZERO;
+        // Hold the first ten observations until shutdown. Logging between
+        // steps would add its own latency to the cold-start backlog.
+        let trace_start = starting && gwe_profiler::mode().collects_metrics();
+        let mut cold = Vec::with_capacity(if trace_start { 10 } else { 0 });
         loop {
             let due = self.time
                 + Duration::from_secs_f64((1. / self.rt.hz as f64 - self.rt.accumulator()).max(0.));
@@ -434,6 +438,8 @@ impl World {
             gwe_profiler::plot("mt6/late_ms", late);
             for tick in batch.ticks() {
                 let _step = gwe_profiler::zone!("mt6/step");
+                let measure = (trace_start && steps < 10)
+                    .then(|| (Instant::now(), self.rt.sim.times.world_step_ms));
                 let plan = single_step(batch, tick);
                 let input = commands.lock().unwrap().take();
                 let pose = movement.as_ref().map(movement::Port::pose);
@@ -519,6 +525,16 @@ impl World {
                     let mut out = output.lock().unwrap();
                     out.merge(plan, frame, &mut effects, shots);
                 }
+                if let Some((start, before)) = measure {
+                    cold.push((
+                        tick,
+                        (start - began).as_secs_f64() * 1000.,
+                        start.elapsed().as_secs_f64() * 1000.,
+                        self.rt.sim.times.world_step_ms - before,
+                        carry.as_secs_f64() * 1000.,
+                        plan.dropped_steps,
+                    ));
+                }
                 steps += plan.steps as u64;
                 lost += plan.dropped_steps as u64;
                 clips += plan.clipped_time;
@@ -529,6 +545,11 @@ impl World {
             "mt6 startup: peak_carry_ms={:.3}",
             peak_carry.as_secs_f64() * 1000.
         );
+        for (tick, start, step, physics, backlog, dropped) in cold {
+            println!(
+                "mt6 cold: tick={tick} start_ms={start:.3} step_ms={step:.3} world_step_ms={physics:.3} batch_carry_ms={backlog:.3} dropped={dropped}"
+            );
+        }
         let out = output.lock().unwrap();
         println!("mt6 owner: ticks={steps} elapsed_s={elapsed:.4} hz={:.3} dropped_steps={lost} clipped_ms={:.3} max_late_ms={late_ms:.3} skipped_views={} replaced_views={} dropped_effects={}",steps as f64/elapsed.max(1e-9),clips*1000.,self.views.skipped(),out.replaced,out.dropped);
         Ok(())
