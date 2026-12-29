@@ -133,6 +133,21 @@ impl Cache {
     }
 }
 
+// Setup is per pixel, but projection and compaction also cost per instance.
+// Factory's 15,192-index mesh stayed cheaper as a direct batch even at 1024 actors.
+fn worthwhile(indices: u64, instances: u64, pixels: u64) -> bool {
+    indices >= 4_000_000.max(2 * pixels).max(16_000 * instances)
+}
+
+#[test]
+fn crowd_hiz_policy_accounts_for_geometry_per_instance() {
+    for n in [256, 1024] {
+        assert!(!worthwhile(n * 15_192, n, 1280 * 720));
+    }
+    assert!(worthwhile(256 * 60_000, 256, 1280 * 720));
+    assert!(!worthwhile(256 * 60_000, 256, 3840 * 2160));
+}
+
 impl Renderer {
     // Decide before splitting GBuffer: below the break-even workload even
     // building a pyramid costs more than the direct instanced path.
@@ -164,7 +179,7 @@ impl Renderer {
             }
         }
         let pixels = u64::from(depth.width()) * u64::from(depth.height());
-        instances > 0 && (self.crowd_hiz_forced || indices >= 4_000_000.max(2 * pixels))
+        instances > 0 && (self.crowd_hiz_forced || worthwhile(indices, instances as u64, pixels))
     }
 
     pub(super) fn crowd_indirect(
