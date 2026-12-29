@@ -573,6 +573,21 @@ mod tests {
     }
 
     #[test]
+    fn ray_queries_are_isolated_to_opt_in_lighting() {
+        for hdr in [false, true] {
+            assert!(!lighting_wgsl(hdr).contains("rayQueryInitialize"));
+            let mut vars = VARS_SHADOW_1.to_vec();
+            vars.push(("ray_query", "1"));
+            for extra in [None, Some(("gtao", "1")), Some(("local_bounce", "1"))] {
+                vars.extend(extra);
+                let src = load_shader("lighting.wgsl", hdr, &vars).replace("RT_RADIUS_METRES", "9.0");
+                assert!(src.contains("rayQueryInitialize"));
+                naga_validate("ray_query", &src);
+            }
+        }
+    }
+
+    #[test]
     fn ordinary_lighting_excludes_the_local_gather() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("local_bounce", "1"));

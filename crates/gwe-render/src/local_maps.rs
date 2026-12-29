@@ -22,6 +22,7 @@ pub(super) struct Maps {
     pub(super) depth: [TextureResource; 2],
     pub(super) params: Buffer,
     slots: Vec<Slot>,
+    pub(super) hard_edges: bool,
 }
 impl Maps {
     pub(super) fn new(r: &Renderer, primary: bool) -> Result<Self, RhiError> {
@@ -72,6 +73,7 @@ impl Maps {
             depth,
             params,
             slots,
+            hard_edges: std::env::var("GWE_LOCAL_SHADOW_FILTER").as_deref() == Ok("hard"),
         })
     }
 }
@@ -81,6 +83,7 @@ impl Renderer {
         let maps = &self.gbuffer[PRIMARY_VIEW_INDEX].local;
         let cam = &self.views[PRIMARY_VIEW_INDEX].camera;
         let mut data = [0f32; 36];
+        data[35] = u8::from(maps.hard_edges) as f32;
         if self.contact_shadows && (self.flashlight || self.underground) {
             let lamps = if self.underground {
                 self.indoor_lamps.as_slice()

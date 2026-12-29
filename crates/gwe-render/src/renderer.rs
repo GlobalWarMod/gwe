@@ -773,6 +773,8 @@ mod lamp_blockers;
 /// GPU side of the world mesh (static level geometry) uploaded via
 /// [`Renderer::set_world`] / [`Renderer::set_world_batches`].
 struct WorldGpu {
+    dynamic: Option<std::ops::Range<usize>>,
+    rays: Option<(BindGroupLayout, BindGroup, u32)>,
     blockers: lamp_blockers::Blockers,
     floor_probes: Option<FloorProbes>,
     vb: Buffer,
@@ -1489,6 +1491,8 @@ pub struct Renderer {
     ui: UiGpu,
 
     /// Optional static world geometry (real level) drawn in every view.
+    next_dynamic: Option<std::ops::Range<usize>>,
+    ray_lighting: Option<LightingPipelines>,
     world: Option<WorldGpu>,
     /// Optional skinned mesh + instances drawn in the scene pass of every view.
     skinned: Option<SkinnedGpu>,
@@ -2042,7 +2046,7 @@ impl Renderer {
     /// Prefer horizon AO over contact AO. Keep both settings independent so
     /// switching this off restores the previous quality without a rebuild.
     pub fn set_gtao(&mut self, enabled: bool) {
-        self.gtao = enabled;
+        if self.gtao != enabled { self.gtao = enabled; self.refresh_ray_lighting(); }
         if let Some(pipes) = &self.gbuffer_pipelines {
             if enabled && pipes.gtao.is_none() {
                 match self.build_lighting(&pipes.light_layout, true) {
@@ -4576,6 +4580,8 @@ impl Renderer {
             ui_pipeline,
             ui_uniform,
             ui: UiGpu::new(),
+            next_dynamic: None,
+            ray_lighting: None,
             world: None,
             skinned: None,
             skin_parts: Vec::new(),
@@ -4853,6 +4859,10 @@ impl Renderer {
         let staging: Vec<_> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
         #[cfg(target_endian = "big")]
         let bytes = staging.as_slice();
+        // A static BLAS must never cast the old silhouette after a move.
+        if world.dynamic.as_ref().is_none_or(|r| vertices.start < r.start || vertices.end > r.end) {
+            world.rays = None;
+        }
         self.device.write_buffer(&world.vb, offset, bytes);
         let candidates = if batches.is_empty() {
             0..world.draw_by_source.len()
@@ -5327,7 +5337,32 @@ impl Renderer {
             })
             .collect();
         let resolver = RangeResolver::new(generation, index_count, batch_entries, material_flags);
+        let dynamic = self.next_dynamic.take();
+        let rays = if self.device.capabilities().rt {
+            let positions: Vec<[f32;3]> = mesh.vertices.chunks_exact(WORLD_VERTEX_FLOATS)
+                .map(|v| [v[0], v[1], v[2]]).collect();
+            let mut indices = Vec::new();
+            for batch in &drawable {
+                if materials[batch.material as usize].blend == WorldBlendMode::Opaque {
+                    let start = batch.index_start as usize;
+                    let part = &mesh.indices[start..start + batch.index_count as usize];
+                    if let Some(range) = &dynamic {
+                        for tri in part.chunks_exact(3) {
+                            if !tri.iter().any(|&v| range.contains(&(v as usize))) {
+                                indices.extend_from_slice(tri);
+                            }
+                        }
+                    } else {
+                        indices.extend_from_slice(part);
+                    }
+                }
+            }
+            self.device.ray_scene(bytemuck::cast_slice(&positions), bytemuck::cast_slice(&indices))
+                .unwrap_or_else(|e| { eprintln!("RT scene disabled: {e}"); None })
+        } else { None };
         self.world = Some(WorldGpu {
+            dynamic,
+            rays,
             blockers: lamp_blockers::Blockers::build(mesh, batches, &self.indoor_lamps),
             floor_probes: if self.floor_probes {
                 FloorProbes::build(mesh, textures, batches)
@@ -5364,6 +5399,7 @@ impl Renderer {
             view_bind_groups,
         });
         self.upload_lamp_blockers();
+        self.refresh_ray_lighting();
         Ok(stats)
     }
 
@@ -8551,19 +8587,55 @@ impl Renderer {
 
     // Keep horizon searches out of the default shader module. Compile the
     // extra pair only on first use, including the combined bounce variant.
-    fn build_lighting(
+    /// Exclude a moving vertex range from the next static acceleration structure.
+    pub fn set_next_dynamic_vertices(&mut self, range: Option<std::ops::Range<usize>>) {
+        self.next_dynamic = range;
+    }
+
+    fn refresh_ray_lighting(&mut self) {
+        self.ray_lighting = None;
+        let Some((layout, _, range)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) else { return };
+        let Some(pipes) = &self.gbuffer_pipelines else { return };
+        match self.lighting_variant(&pipes.light_layout, self.gtao, Some((layout, *range))) {
+            Ok(pipeline) => {
+                eprintln!("RT local shadows active, range {range} m");
+                self.ray_lighting = Some(pipeline);
+            }
+            Err(e) => eprintln!("RT lighting disabled: {e}"),
+        }
+    }
+
+    fn build_lighting(&self, layout: &BindGroupLayout, gtao: bool) -> Result<LightingPipelines, RhiError> {
+        self.lighting_variant(layout, gtao, None)
+    }
+
+    fn lighting_variant(
         &self,
         light_layout: &BindGroupLayout,
         gtao: bool,
+        rays: Option<(&BindGroupLayout, u32)>,
     ) -> Result<LightingPipelines, RhiError> {
         let device = &self.device;
         let mut vars = VARS_SHADOW_1.to_vec();
         if gtao {
             vars.push(("gtao", "1"));
         }
+        let mut layouts = vec![light_layout.clone(), self.shadow_sample_layout.clone()];
+        if let Some((layout, _)) = rays {
+            layouts.push(layout.clone());
+            vars.push(("ray_query", "1"));
+        }
+        let source_for = |vars: &[(&str, &str)]| -> Result<rhi::ShaderSource, RhiError> {
+            if let Some((_, range)) = rays {
+                let src = crate::shader_files::active_resolver().load("lighting.wgsl", self.hdr, vars)
+                    .map_err(RhiError::Backend)?;
+                return Ok(rhi::ShaderSource::Wgsl(src.replace("RT_RADIUS_METRES", &format!("{range}.0"))));
+            }
+            shader_source(device.as_ref(), "lighting.wgsl", self.hdr, vars)
+        };
         let lighting_shader = device.create_shader(&ShaderDesc {
             label: "lighting.wgsl".to_string(),
-            source: shader_source(device.as_ref(), "lighting.wgsl", self.hdr, &vars)?,
+            source: source_for(&vars)?,
         })?;
         let scene_color_format = if self.hdr {
             Format::Rgba16Float
@@ -8572,7 +8644,7 @@ impl Renderer {
         };
         let build_light = |shader: &Shader, label: &str, fragment: &str| device.create_pipeline(&PipelineDesc {
             label: label.to_string(),
-            layout: vec![light_layout.clone(), self.shadow_sample_layout.clone()],
+            layout: layouts.clone(),
             vertex: VertexState {
                 shader: shader.clone(),
                 entry_point: "vs_main".to_string(),
@@ -8597,7 +8669,7 @@ impl Renderer {
         // Drivers can retain register pressure from a second entry point
         // in the same module. Compile the gather only in the opt-in variant.
         vars.push(("local_bounce", "1"));
-        let source = shader_source(device.as_ref(), "lighting.wgsl", self.hdr, &vars)?;
+        let source = source_for(&vars)?;
         let has_bounce = match &source {
             rhi::ShaderSource::Wgsl(src) => src.contains("fn fs_bounce("),
             rhi::ShaderSource::SpirV { entry_points, .. } => entry_points.iter().any(|ep| {
@@ -9030,6 +9102,7 @@ impl Renderer {
         self.set_gtao(self.gtao);
         self.crowd_hiz.get_mut().unwrap().clear();
         self.gbuffer = gbuffer;
+        self.refresh_ray_lighting();
         self.upload_lamp_blockers();
         // A deferred → forward → deferred roundtrip can finish between
         // frames. Dimensions and flags match, but the sampled depth view
@@ -11790,7 +11863,10 @@ impl Renderer {
         let Some(gb) = self.gbuffer.get(view_index) else {
             return;
         };
-        let pipes = if view_index == PRIMARY_VIEW_INDEX && self.gtao {
+        let rays = self.world.as_ref().and_then(|w| w.rays.as_ref())
+            .zip(self.ray_lighting.as_ref()).filter(|_| view_index == PRIMARY_VIEW_INDEX);
+        let pipes = if let Some((_, pipeline)) = rays { pipeline }
+        else if view_index == PRIMARY_VIEW_INDEX && self.gtao {
             pipes.gtao.as_ref().unwrap_or(&pipes.ordinary)
         } else {
             &pipes.ordinary
@@ -11802,6 +11878,7 @@ impl Renderer {
         };
         pe.set_pipeline(pipeline);
         pe.set_bind_group(0, &gb.light_bind_group, &[]);
+        if let Some(((_, bg, _), _)) = rays { pe.set_bind_group(2, bg, &[]); }
         if let Some(sbg) = self.shadow_gpu.sample_bind_groups.get(self.shadow_source(view_index)) {
             pe.set_bind_group(1, sbg, &[]);
         }
@@ -16178,6 +16255,51 @@ pub(crate) mod tests {
             r.set_underground(false);
             assert!(changed_pixels(&dark, &render_bytes(&mut r, &device, 2)) > 500);
         }
+    }
+
+    #[test]
+    fn lamp_penumbra_changes_receiver_with_identical_geometry() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 960,
+            height: 540,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        let (mesh, mut textures, mut batches) = test_world();
+        textures[0] = solid_texture([215, 215, 215, 255]);
+        textures.push(solid_texture([200, 200, 200, 255]));
+        batches[0].lightmap = 2;
+        batches[0].hemi = 2;
+        r.set_underground(true);
+        r.set_indoor_lamps(&[[-2., 3., 2., 6., 1., 1., 1., 0.]]);
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let center = Vec3::new(-2., 1., 0.);
+        r.views_mut()[0].camera = crate::Camera::look_at(center + Vec3::Z, center, 60.);
+        r.set_deferred(true).unwrap();
+        r.set_contact_shadows(true);
+        local_quad(&mut r, 0.145, false);
+        let mut widths = Vec::new();
+        for (pose, z) in [("near", 0.22), ("far", 1.0)] {
+            move_local_quad(&mut r, Vec3::new(-2., 1. + z, z));
+            r.gbuffer[0].local.hard_edges = true;
+            let hard = render_bytes(&mut r, &device, 2);
+            r.gbuffer[0].local.hard_edges = false;
+            let soft = render_bytes(&mut r, &device, 2);
+            let edge = |img: &[u8]| img.chunks_exact(4).skip(270*960).take(960)
+                .zip(hard.chunks_exact(4).skip(270*960)).filter(|(a,b)| a[0].abs_diff(b[0]) > 2).count();
+            widths.push(edge(&soft));
+            if let Some(dir) = std::env::var_os("GWE_SHADOW_CAPTURE") {
+                for (id, frame) in [("hard", hard), ("soft", soft)] {
+                    let path = std::path::Path::new(&dir).join(format!("{pose}-{id}.png"));
+                    let mut png = png::Encoder::new(std::fs::File::create(path).unwrap(), 960, 540);
+                    png.set_color(png::ColorType::Rgba);
+                    png.write_header().unwrap().write_image_data(&frame).unwrap();
+                }
+            }
+        }
+        assert!(widths[1] > widths[0] && widths[0] > 0, "{widths:?}");
     }
 
     #[test]

@@ -3088,6 +3088,7 @@ fn upload_paced(
 ) -> Result<gwe_render::ViewFocus, String> {
     let _z = gwe_profiler::zone!("assets/upload");
     let t = Instant::now();
+    renderer.set_next_dynamic_vertices(assets.moving_prop.as_ref().map(|p| p.vertices.clone()));
     let stats = renderer
         .upload_world_paced(
             &assets.mesh, &assets.textures, &assets.batches, assets.rain_cover.as_ref(),
@@ -8109,7 +8110,6 @@ fn main() {
         match result {
             Ok(mut loaded) => {
                 collision = loaded.collision.take();
-                prepared_items = loaded.registry.take();
                 if let Some(selector) = &cfg.moving_prop {
                     loaded.moving_prop = moving_prop::Prop::prepare(&mut loaded, selector);
                     if loaded.moving_prop.is_none() {
@@ -8117,6 +8117,7 @@ fn main() {
                         std::process::exit(2);
                     }
                 }
+                prepared_items = loaded.registry.take();
                 prepared_spawn = loaded.spawn.take();
                 for line in &loaded.report {
                     println!("  {line}");

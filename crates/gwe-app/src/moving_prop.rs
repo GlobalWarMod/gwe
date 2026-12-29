@@ -6,7 +6,7 @@ use std::ops::Range;
 /// Opt-in render probe. The spawn mesh moves, its collision stays unchanged.
 #[derive(Clone, Debug)]
 pub(crate) struct Prop {
-    vertices: Range<usize>,
+    pub(crate) vertices: Range<usize>,
     batches: Range<usize>,
     rest: Vec<f32>,
     frame: Vec<f32>,

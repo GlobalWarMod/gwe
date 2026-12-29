@@ -1330,6 +1330,11 @@ pub struct MemoryReport {
 /// The GPU device / queue pair. `Send + Sync`: resources may be created from
 /// any thread and buffer uploads (`write_buffer`) are thread-safe.
 pub trait Device: Send + Sync {
+    /// Build a static opaque triangle scene once on world publication.
+    /// Returns the fragment layout, scene binding and local ray budget in metres.
+    fn ray_scene(&self, _positions: &[u8], _indices: &[u8])
+        -> Result<Option<(BindGroupLayout, BindGroup, u32)>, RhiError> { Ok(None) }
+
     /// Non-zero first_instance in indexed indirect draws.
     fn indirect_first_instance(&self) -> bool { false }
     fn adapter_info(&self) -> AdapterInfo;

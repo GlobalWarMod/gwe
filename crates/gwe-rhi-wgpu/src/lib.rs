@@ -22,6 +22,7 @@ use rhi::{
 
 mod backend;
 mod ray_query;
+mod ray_scene;
 mod deferred_writes;
 #[cfg(test)]
 mod indirect_test;
@@ -874,6 +875,11 @@ impl WgpuDevice {
 }
 
 impl Device for WgpuDevice {
+    fn ray_scene(&self, positions: &[u8], indices: &[u8])
+        -> Result<Option<(BindGroupLayout, rhi::BindGroup, u32)>, RhiError> {
+        self.build_scene(positions, indices)
+    }
+
     fn adapter_info(&self) -> AdapterInfo {
         self.info.clone()
     }
