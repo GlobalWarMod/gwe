@@ -19,12 +19,17 @@ fn bits(v: Vec3) -> [u32; 3] {
 }
 
 fn check(sim: &mut WorldSim, reversed: bool) -> (f64, f64) {
+    sim.combat_prepare_scan();
+    check_prepared(sim, reversed)
+}
+
+fn check_prepared(sim: &mut WorldSim, reversed: bool) -> (f64, f64) {
     let initial = state(sim);
     let mut run = |parallel| {
         restore(sim, &initial);
         let start = Instant::now();
         if parallel {
-            sim.build_requests_parallel();
+            sim.build_requests_parallel(None);
         } else {
             sim.build_requests_seq();
         }
@@ -86,6 +91,32 @@ fn real_factory_steering_ab_ba() {
             parallel.push(b);
         }
     }
+    // Cover panic, retreat, death and closing distance across chunk boundaries.
+    for i in [0, 63, 64, 255, 256, sim.agents.len() - 1] {
+        let c = &mut sim.agents[i].combat;
+        c.alive = true;
+        c.last_attacker = Some(2);
+        c.retreating = i % 2 == 0;
+        c.panic = !c.retreating;
+        c.panic_until_tick = sim.tick + 1;
+    }
+    sim.agents[1].combat.alive = false;
+    sim.agents[3].combat.alive = true;
+    sim.agents[3].combat.target = Some(2);
+    sim.brains.brain_mut(3).unwrap().apply_plan(npc::GOAL_COMBAT, vec![npc::ACT_CLOSE_DISTANCE]);
+    sim.agents[2].combat.alive = true;
+    check(&mut sim, true);
+    // A projectile killed this attacker after perception, before steering.
+    sim.combat_kill(2, 0, &mut TickCounters::default());
+    assert_eq!(sim.combat.scan_alive[2], 1);
+    assert_eq!(sim.combat.steering_alive[2], 0);
+    check_prepared(&mut sim, false);
+    for a in &mut sim.agents {
+        a.combat.panic = false;
+        a.combat.retreating = false;
+        a.combat.target = None;
+    }
+    check(&mut sim, false);
     let entity = sim.agents[0].entity;
     sim.world.entity_mut(entity).remove::<Position>();
     sim.pos_valid.fill(0);
