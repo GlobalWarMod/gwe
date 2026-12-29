@@ -300,6 +300,13 @@ impl WeatherRuntime {
     /// cycle is active (the startup weather file is then parsed once to seed
     /// the texture key); everything else is loaded lazily on first use, so a
     /// default run (all features off) pays nothing.
+    pub(crate) fn invalidate_gpu(&mut self) {
+        self.last_opts_rev = u64::MAX;
+        self.last_generation = u64::MAX;
+        self.last_hour_idx = -1;
+        self.last_fx_key = (f32::NAN, 0., 0., String::new(), String::new());
+    }
+
     pub fn new(cfg: &crate::Config) -> Self {
         let cycle_secs = if cfg.weather_cycle.is_finite() {
             cfg.weather_cycle.max(0.0)

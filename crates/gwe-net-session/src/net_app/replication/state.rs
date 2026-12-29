@@ -400,7 +400,7 @@ pub struct HostReplication {
     pub(super) registry: ReplicationRegistry,
     pub(super) kinds: BTreeMap<u32, u16>,
     pub(super) current: Arc<BTreeMap<u32, ObjectState>>,
-    pub(super) snapshots: VecDeque<(Tick, Arc<BTreeMap<u32, ObjectState>>)>,
+    pub(super) snapshots: VecDeque<(Tick, Arc<BTreeMap<u32, ObjectState>>, Instant)>,
     pub(super) clients: BTreeMap<PeerId, HostClient>,
     pub(super) last_publish: Option<Instant>,
     last_world_slot: Option<u128>,
@@ -415,6 +415,23 @@ pub struct HostReplication {
 }
 
 impl HostReplication {
+    // Only the most recent acknowledged view belongs to this shooter. The
+    // ring time is server-owned; delaying an ACK cannot extend its lifetime.
+    pub(crate) fn observed_position(&self, peer: PeerId, tick: Tick, id: u32) -> Option<[f32; 3]> {
+        let client = self.clients.get(&peer)?;
+        if !client.has_full || tick == Tick::ZERO || tick != client.acked_tick {
+            return None;
+        }
+        let (_, states, published) = self.snapshots.iter().rev().find(|(t, _, _)| *t == tick)?;
+        if published.elapsed() > std::time::Duration::from_millis(200) {
+            return None;
+        }
+        let position = client.states.get(&id)?.position;
+        // A budget-deferred update may have left this client with a much
+        // older pose than the snapshot tick. Do not rewind to that pose.
+        (states.get(&id)?.position == position).then_some(position)
+    }
+
     /// Creates a host replication state with `config`.
     pub fn new(config: ReplicationConfig) -> Self {
         Self {
@@ -888,9 +905,9 @@ impl HostReplication {
         {
             return false;
         }
-        let snapshot = match self.snapshots.iter().find(|(snapshot_tick, _)| *snapshot_tick == tick)
+        let snapshot = match self.snapshots.iter().find(|(snapshot_tick, _, _)| *snapshot_tick == tick)
         {
-            Some((_, snapshot)) => snapshot.clone(),
+            Some((_, snapshot, _)) => snapshot.clone(),
             None => {
                 // Acknowledged snapshot evicted from the ring: force a full snapshot next publish.
                 if let Some(client) = self.clients.get_mut(&peer) {

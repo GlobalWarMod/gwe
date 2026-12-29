@@ -305,7 +305,7 @@ impl HostReplication {
         self.kinds.retain(|id, _| current.contains_key(id));
         let current = Arc::new(current);
         self.current = current.clone();
-        self.snapshots.push_back((tick, current.clone()));
+        self.snapshots.push_back((tick, current.clone(), std::time::Instant::now()));
         while self.snapshots.len() > self.config.history.max(1) {
             self.snapshots.pop_front();
         }
@@ -398,7 +398,7 @@ impl HostReplication {
             // unresolved sends which can no longer be reconstructed on ACK.
             if client.has_full && (client.sent.len() >= super::config::SENT_HISTORY
                 || client.oldest_outstanding().is_some_and(|sent| {
-                    snapshots.front().is_some_and(|(first, _)| sent < *first)
+                    snapshots.front().is_some_and(|(first, _, _)| sent < *first)
                 }))
             {
                 client.has_full = false;

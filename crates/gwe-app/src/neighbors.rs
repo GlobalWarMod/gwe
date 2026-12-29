@@ -144,7 +144,7 @@ impl Neighbors {
                                 .is_some_and(|m| m.lock().unwrap().is_empty()))
             })
     }
-    fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self) {
         if let Some(job) = &self.job {
             job.cancel.cancel();
             let _ = job.tx.try_send(Vec3::ZERO);

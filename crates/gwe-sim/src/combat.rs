@@ -3450,8 +3450,16 @@ impl WorldSim {
             return false;
         }
         let pos = self.combat_ecs_pos(target);
+        self.net_observed_los(from, [pos.x, pos.y, pos.z])
+    }
+
+    /// Check a recorded NPC pose against statics without moving the live body.
+    pub fn net_observed_los(&self, from: [f32; 3], feet: [f32; 3]) -> bool {
+        if !from.iter().chain(&feet).all(|v| v.is_finite()) {
+            return false;
+        }
         let origin = Vec3::new(from[0], from[1], from[2]);
-        let goal = Vec3::new(pos.x, pos.y + 0.6, pos.z);
+        let goal = Vec3::new(feet[0], feet[1] + 0.6, feet[2]);
         let dx = goal.x - origin.x;
         let dy = goal.y - origin.y;
         let dz = goal.z - origin.z;

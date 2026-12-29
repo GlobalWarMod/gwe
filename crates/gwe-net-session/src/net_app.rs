@@ -3897,7 +3897,7 @@ impl NetSession {
                     log::debug!("net: script waiting for a replicated NPC to fire at");
                     return;
                 };
-                Intent::fire(seq, tick, id, 0.0, 0.0)
+                Intent::fire(seq, self.replicated_tick(), id, 0.0, 0.0)
             }
             intents::ScriptAction::Interact(target, context) => {
                 let Some(id) = self.script_target(target, false) else {

@@ -521,3 +521,21 @@ fn sibling_without_prior_hp_write_cannot_revert_damage() {
     assert!(!apply_all(&mut client, &damage)[0].applied);
     assert_eq!(client.object(0x1_0000).unwrap().hp, 100.0);
 }
+
+#[test]
+fn observed_shot_requires_fresh_acknowledged_target() {
+    let mut host = HostReplication::new(ReplicationConfig::default());
+    host.client_joined(peer1());
+    let t = Tick::new(20);
+    let objects = [object(10, 1.0, 100.0)];
+    let _ = host.replicate(t, &objects);
+    let id = host.object_id_of_key(10).unwrap();
+    assert_eq!(host.observed_position(peer1(), t, id), None);
+    assert!(host.ack_client(peer1(), t));
+    let _ = host.replicate(Tick::new(21), &[object(10, 2.0, 100.0)]);
+    assert_eq!(host.observed_position(peer1(), t, id), Some(objects[0].state.position));
+    assert_eq!(host.observed_position(peer1(), Tick::new(21), id), None);
+    assert_eq!(host.observed_position(peer1(), t, id + 1), None);
+    host.snapshots.front_mut().unwrap().2 -= std::time::Duration::from_millis(201);
+    assert_eq!(host.observed_position(peer1(), t, id), None);
+}

@@ -96,9 +96,19 @@ pub struct LoadingWindow {
     app: WinitApp,
 }
 
+fn desktop_loop() -> Result<EventLoop<()>, winit::error::EventLoopError> {
+    #[cfg(all(windows, feature = "lifecycle-probe"))]
+    {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        return EventLoop::builder().with_any_thread(true).build();
+    }
+    #[cfg(not(all(windows, feature = "lifecycle-probe")))]
+    EventLoop::new()
+}
+
 impl LoadingWindow {
     pub fn open(desc: WindowDesc) -> Result<Self, PlatformError> {
-        let events = EventLoop::new()
+        let events = desktop_loop()
             .map_err(|e| PlatformError(format!("{}: {e}", WindowStage::EventLoop)))?;
         let handler: EventHandler = Box::new(|_, event| match event {
             PlatformEvent::Input(InputEvent::CloseRequested) => Flow::Exit,
@@ -165,7 +175,7 @@ impl Platform for LoadingWindow {
 
 impl Platform for WinitPlatform {
     fn run(self: Box<Self>, desc: WindowDesc, handler: EventHandler) -> Result<(), PlatformError> {
-        let event_loop = EventLoop::new()
+        let event_loop = desktop_loop()
             .map_err(|e| PlatformError(format!("{}: {e}", WindowStage::EventLoop)))?;
         let mut app = WinitApp::new(desc, handler);
         let run_result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
