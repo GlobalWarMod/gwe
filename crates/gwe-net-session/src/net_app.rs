@@ -1906,8 +1906,14 @@ impl NetSession {
         let packet = PlayerStatesPacket::new(packet.tick, states);
         let message = NetMessage::PlayerStates(packet);
         if self.travel_target().is_some() { return; }
+        let bytes = message.encode_envelope();
+        let mut tagged = None;
         for peer in joined {
-            let bytes = self.travel_bytes(peer,message.encode_envelope());
+            let bytes = if self.travel.epochs.contains_key(&peer) {
+                tagged.get_or_insert_with(|| self.travel_bytes(peer, bytes.clone())).as_slice()
+            } else {
+                bytes.as_slice()
+            };
             if let Err(error) = self.transport.send(peer, Channel::Unreliable, &bytes) {
                 log::debug!(
                     "net: player states to peer {} failed: {error}",
@@ -2867,9 +2873,9 @@ impl NetSession {
                 let disconnect = NetMessage::Disconnect(Disconnect {
                     reason: "host shutting down".to_owned(),
                 });
-                let bytes = disconnect.encode_envelope();
                 let peers: Vec<PeerId> = self.clients.iter().map(|client| client.peer).collect();
                 for peer in peers {
+                    let bytes = self.travel_bytes(peer, disconnect.encode_envelope());
                     let _ = self.transport.send(peer, Channel::ReliableOrdered, &bytes);
                 }
                 let status = self.refresh_status(now);
@@ -4470,6 +4476,7 @@ mod tests {
         assert_eq!(client.travel_input(PeerId::SERVER,Channel::Unreliable,&wire),Some(&[1,2][..]));
         client.shutdown();
         host.shutdown();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
