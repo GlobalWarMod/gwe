@@ -7200,10 +7200,9 @@ impl Renderer {
     }
 
     /// Update local time without replacing the selected weather file.
+    /// Each complete 24-hour cycle advances the optional sky calendar.
     pub fn set_sky_hour(&mut self, hour: f32) {
-        let hour = if hour.is_finite() { hour.rem_euclid(24.) } else { 12. };
-        if self.sky_clock.hour != Some(hour) {
-            self.sky_clock.hour = Some(hour);
+        if self.sky_clock.set_hour(hour) {
             self.env_visual_dirty = true;
         }
     }
@@ -8718,7 +8717,8 @@ impl Renderer {
             // the flare use the direction *towards* the sun (`y > 0` daytime);
             // `Weather::sun_dir_vector` already negates X-Ray's downward
             // `sun_dir` light direction.
-            let sky_sun = self.sky.sun_dir;
+            let sample = self.sky_clock.sample().filter(|_| self.clear_weather_sky());
+            let sky_sun = sample.and_then(|s| s.sun).unwrap_or(self.sky.sun_dir);
             let sun_dir = if sky_sun == [0.0, 0.0, 0.0] {
                 let ep = self.environment.pack();
                 [ep[0], ep[1], ep[2]]
@@ -8726,9 +8726,11 @@ impl Renderer {
                 sky_sun
             };
             let sun_color = self.sky.sun_color;
-            let sun_intensity = if self.clear_weather_sky()
-                && self.sky_clock.hour.is_some_and(|h| crate::celestial::night(h) > 0.5)
-            { 0.0 } else { self.sky.sun_intensity };
+            let sun_intensity = if sample.is_some_and(|s| s.night > 0.5) {
+                0.0
+            } else {
+                self.sky.sun_intensity
+            };
             let mut staging = std::mem::take(&mut self.fx_gpu.staging);
             let view_count = self.views.len().min(self.fx_gpu.vbs.len());
             for vi in 0..view_count {
@@ -10838,15 +10840,16 @@ impl Renderer {
                 sky_sun = Some([packed[20], packed[21], packed[22], packed[23]]);
                 let clear = self.clear_weather_sky();
                 packed[39] = self.sky_background_mode(clear);
-                if let Some(hour) = self.sky_clock.hour.filter(|_| clear) {
+                if let Some(sample) = self.sky_clock.sample().filter(|_| clear) {
                     let controls = self.sky_clock.controls;
                     // Reuse inactive legacy texture parameters in gradient mode.
-                    packed[19] = hour + 1.;
+                    packed[19] = sample.hour + 1.;
                     packed[27] = controls.stars;
+                    packed[40] = sample.sidereal;
                     packed[44] = controls.moon;
-                    packed[45] = controls.phase;
+                    packed[45] = sample.phase;
                     packed[46] = self.sky_clock.palette(1. - self.sky_open(), self.rain.density);
-                    packed[47] = controls.twilight;
+                    packed[47] = sample.twilight(controls.twilight);
                 }
                 packed[51] = self.sky_horizon_mode();
                 self.device.write_buffer(buf, 0, &f32_bytes(&packed));
