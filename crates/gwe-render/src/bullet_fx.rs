@@ -905,7 +905,15 @@ pub(crate) fn build_batches(
         quads += 1;
     }
 
-    let mut smoke = [(0.0_f32, 0_usize); FLASH_MAX];
+    #[derive(Clone, Copy, Default)]
+    struct SmokeCandidate {
+        distance: f32,
+        index: usize,
+        extinction: f32,
+        center: [f32; 3],
+        depth: f32,
+    }
+    let mut smoke = [SmokeCandidate::default(); FLASH_MAX];
     let mut candidates = 0;
     for (index, f) in flashes.iter().enumerate() {
         if quads >= BULLET_FX_MAX_QUADS {
@@ -918,10 +926,22 @@ pub(crate) fn build_batches(
             if candidates < FLASH_MAX && f.age > f.life && f.age < f.life + SMOKE_LIFE
                 && f.direction != [0.0; 3]
             {
-                let delta = sub(smoke_center(f, wind), cam_pos);
+                let center = smoke_center(f, wind);
+                let delta = sub(center, cam_pos);
                 let distance = length(delta);
-                if (0.25..32.0).contains(&distance) && view_depth(delta, forward) > 0.0 {
-                    smoke[candidates] = (distance, index);
+                let depth = view_depth(delta, forward);
+                if (0.25..32.0).contains(&distance) && depth > 0.0 {
+                    // Faded shots must not displace visible smoke from the view budget.
+                    let t = (f.age - f.life) / SMOKE_LIFE;
+                    let near = ((distance - 0.25) / 0.35).clamp(0.0, 1.0);
+                    let far = ((32.0 - distance) / 12.0).clamp(0.0, 1.0);
+                    let extinction = smoke_extinction(t) * near * far;
+                    if extinction <= 1e-4 {
+                        continue;
+                    }
+                    smoke[candidates] = SmokeCandidate {
+                        distance, index, extinction, center, depth,
+                    };
                     candidates += 1;
                 }
             }
@@ -997,12 +1017,12 @@ pub(crate) fn build_batches(
     let keep = candidates.min(SMOKE_MAX_PER_VIEW).min(BULLET_FX_MAX_QUADS - quads);
     if candidates > keep {
         smoke[..candidates].select_nth_unstable_by(keep, |a, b| {
-            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+            a.distance.total_cmp(&b.distance).then_with(|| a.index.cmp(&b.index))
         });
+        smoke[..keep].sort_unstable_by_key(|candidate| candidate.index);
     }
-    for (slot, &(_, index)) in smoke[..keep].iter().enumerate() {
-        let delta = sub(smoke_center(&flashes[index], wind), cam_pos);
-        order[dust + slot] = (view_depth(delta, forward), CloudIndex::Smoke(index));
+    for (slot, candidate) in smoke[..keep].iter().enumerate() {
+        order[dust + slot] = (candidate.depth, CloudIndex::Smoke(slot));
     }
     let order = &mut order[..dust + keep];
     order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -1012,7 +1032,9 @@ pub(crate) fn build_batches(
         let index = match source {
             CloudIndex::Dust(index) => index,
             CloudIndex::Smoke(index) => {
-                visible += push_smoke(out, &flashes[index], cam_pos, wind) as usize;
+                let c = smoke[index];
+                push_smoke(out, &flashes[c.index], cam_pos, c.center, c.distance, c.extinction);
+                visible += 1;
                 continue;
             }
         };
@@ -1142,19 +1164,16 @@ fn smoke_extinction(t: f32) -> f32 {
     0.15 * attack * attack * (3.0 - 2.0 * attack) * (1.0 - t).powi(2)
 }
 
-fn push_smoke(out: &mut Vec<f32>, f: &MuzzleFlash, eye: [f32; 3], wind: [f32; 3]) -> bool {
+fn push_smoke(
+    out: &mut Vec<f32>,
+    f: &MuzzleFlash,
+    eye: [f32; 3],
+    center: [f32; 3],
+    distance: f32,
+    extinction: f32,
+) {
     let t = (f.age - f.life) / SMOKE_LIFE;
-    let center = smoke_center(f, wind);
-    let distance = length(sub(center, eye));
-    // Limit angular coverage, fade at the eye and let distant shots keep
-    // just the flash. A short ramp keeps the transition free of a pop.
     let width = (f.size.min(0.5) * (0.35 + 0.8 * t * (2.0 - t))).min(distance * 0.48);
-    let near = ((distance - 0.25) / 0.35).clamp(0.0, 1.0);
-    let far = ((32.0 - distance) / 12.0).clamp(0.0, 1.0);
-    let extinction = smoke_extinction(t) * near * far;
-    if extinction <= 1e-4 {
-        return false;
-    }
     push_billboard(
         out,
         center,
@@ -1164,7 +1183,6 @@ fn push_smoke(out: &mut Vec<f32>, f: &MuzzleFlash, eye: [f32; 3], wind: [f32; 3]
         [width * 0.5, 0.0, 0.0, extinction],
         [KIND_SMOKE, t],
     );
-    true
 }
 
 fn dust_center(i: &ImpactFx) -> [f32; 3] {
@@ -1735,6 +1753,22 @@ mod tests {
         pool.advance(0.11);
         assert!(pool.is_empty());
         assert_eq!(pool.build_vertices(&mut out, eye), 0);
+    }
+
+    #[test]
+    fn faded_shots_do_not_exhaust_the_smoke_budget() {
+        let shot = |z| MuzzleFlash::new([0.0, 0.0, z], [1.0, 0.0, 0.0]);
+        let mut pool = BulletFx::new();
+        for _ in 0..SMOKE_MAX_PER_VIEW {
+            assert!(pool.push_muzzle_flash(shot(2.0)));
+        }
+        pool.advance(SMOKE_LIFE - 0.041);
+        assert!(pool.push_muzzle_flash(shot(5.0)));
+        pool.advance(FLASH_DEFAULT_LIFE + 0.04);
+        assert_eq!(pool.flashes().len(), SMOKE_MAX_PER_VIEW + 1);
+        let mut out = Vec::new();
+        assert_eq!(pool.build_vertices(&mut out, [0.0; 3]), 1);
+        assert_eq!(out[9], KIND_SMOKE);
     }
 
     #[test]
