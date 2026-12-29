@@ -1108,7 +1108,16 @@ fn strict_journal_reverts_aliases_cycles_and_late_install_failures() {
     assert_eq!(eval_i64(&api, "return check_progress()"), 1);
     api.eval("accept = true").unwrap();
     let (_, journal) = api.save().prepare_load_hooks_strict(&section).unwrap();
+    let host = api.host().clone();
+    std::thread::spawn(move || {
+        assert!(host.eval("unexpected = true").is_err());
+        assert!(host.call("gwe.save._commit_journal", &[]).is_err());
+    }).join().unwrap();
+    // Even the original caller cannot open a nested transaction.
+    assert!(api.host().call("gwe.save._begin_journal", &[]).is_err());
     drop(journal);
+    let host = api.host().clone();
+    std::thread::spawn(move || host.eval("return 1").unwrap()).join().unwrap();
     assert_eq!(eval_i64(&api, "return check_progress()"), 1);
     assert_eq!(eval_i64(&api, "return restored or 0"), 0);
     api.save().invoke_load_hooks_strict(&section).unwrap();

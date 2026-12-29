@@ -522,15 +522,16 @@ pub(crate) fn register(host: &Arc<dyn ScriptHost>) -> Result<LuaSave, LuaApiErro
 /// Undo mutations to globally reachable Lua tables if the host rejects a
 /// later portion of the load. Private closure upvalues are outside this journal.
 #[must_use]
-pub struct PendingLuaState(Option<Arc<dyn ScriptHost>>);
+// Journal ownership is tied to the calling thread, including rollback in Drop.
+pub struct PendingLuaState(Option<Arc<dyn ScriptHost>>, std::marker::PhantomData<std::rc::Rc<()>>);
 
 impl PendingLuaState {
     fn begin(save: &LuaSave, kind: &str) -> Result<Self, LuaApiError> {
         if save.hook_count(kind)? == 0 {
-            return Ok(Self(None));
+            return Ok(Self(None, std::marker::PhantomData));
         }
         save.host.call("gwe.save._begin_journal", &[])?;
-        Ok(Self(Some(save.host.clone())))
+        Ok(Self(Some(save.host.clone()), std::marker::PhantomData))
     }
 
     pub fn commit(mut self) {

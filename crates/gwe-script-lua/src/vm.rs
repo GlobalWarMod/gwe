@@ -109,6 +109,9 @@ pub struct LuaHost {
     id: VmId,
     capabilities: ScriptCapabilities,
     commands: Sender<Command>,
+    // Serialize admission with the enqueue itself. Never hold this lock while
+    // waiting for Lua: a native may be waiting on another host thread.
+    journal_owner: Mutex<Option<ThreadId>>,
     events: Sender<EventBatch>,
     join: Mutex<Option<JoinHandle<()>>>,
     shutdown: Arc<AtomicBool>,
@@ -161,6 +164,7 @@ impl LuaHost {
                 id,
                 capabilities,
                 commands: command_tx,
+                journal_owner: Mutex::new(None),
                 events: event_tx,
                 join: Mutex::new(Some(handle)),
                 shutdown,
@@ -221,9 +225,35 @@ impl LuaHost {
             return Err(ScriptError::closed("VM has been shut down"));
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.commands
-            .send(build(reply_tx))
-            .map_err(|_| ScriptError::closed("VM thread is gone"))?;
+        let command = build(reply_tx);
+        let begin = matches!(&command, Command::Call { function, .. }
+            if function == "gwe.save._begin_journal");
+        let finish = matches!(&command, Command::Call { function, .. }
+            if matches!(function.as_str(), "gwe.save._commit_journal" | "gwe.save._rollback_journal"));
+        {
+            let mut owner = self.journal_owner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = *owner {
+                if active != thread::current().id() || begin {
+                    return Err(ScriptError::native("VM busy with save transaction"));
+                }
+            }
+            if finish && owner.is_none() {
+                return Err(ScriptError::native("missing save journal"));
+            }
+            self.commands.send(command)
+                .map_err(|_| ScriptError::closed("VM thread is gone"))?;
+            if begin {
+                *owner = Some(thread::current().id());
+            }
+        }
+        let result = self.wait_reply(what, reply_rx);
+        if finish || (begin && result.is_err()) {
+            *self.journal_owner.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        result
+    }
+
+    fn wait_reply<T>(&self, what: &str, reply_rx: mpsc::Receiver<ScriptResult<T>>) -> ScriptResult<T> {
         let _z = gwe_profiler::zone!("script/wait_reply");
         if !self.limited {
             return reply_rx
