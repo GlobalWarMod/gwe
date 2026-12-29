@@ -218,7 +218,7 @@ fn real_factory_grounded_ab_ba() {
             let mut pt = PhysicsTick::default();
             let start = Instant::now();
             if dense {
-                store_grounded(&mut sim.world, &sim.agents, &outcomes, &mut writes, &mut pt);
+                store_grounded(&mut sim.world, &sim.request_entities, &outcomes, &mut writes, &mut pt);
             } else {
                 let mut state = sim.world.query::<(Option<&mut Position>, Option<&mut Velocity>)>();
                 let mut query = state.query_mut(&mut sim.world);

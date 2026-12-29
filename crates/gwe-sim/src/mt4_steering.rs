@@ -30,6 +30,7 @@ fn check(sim: &mut WorldSim, reversed: bool) -> (f64, f64) {
         }
         let us = start.elapsed().as_secs_f64() * 1e6;
         assert_eq!(sim.requests.len(), sim.agents.len());
+        assert!(sim.request_entities.iter().copied().eq(sim.agents.iter().map(|a| a.entity)));
         let result = sim
             .agents
             .iter()

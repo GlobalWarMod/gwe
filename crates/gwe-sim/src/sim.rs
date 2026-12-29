@@ -1653,15 +1653,16 @@ enum MotionWrite {
 // for the entire suffix, never writing the mismatched row or the prefix twice.
 fn store_grounded(
     world: &mut World,
-    agents: &[AgentSim],
+    entities: &[Entity],
     outcomes: &[CharacterMoveOutcome],
     writes: &mut [MotionWrite],
     pt: &mut PhysicsTick,
 ) {
     let mut matched = 0;
     let mut dense = world.query::<(Entity, &mut Position, &mut Velocity)>();
-    for ((entity, pos, vel), agent) in dense.iter_mut(world).zip(agents).take(outcomes.len()) {
-        if entity != agent.entity {
+    debug_assert!(entities.len() >= outcomes.len());
+    for ((entity, pos, vel), &expected) in dense.iter_mut(world).zip(entities).take(outcomes.len()) {
+        if entity != expected {
             break;
         }
         let out = &outcomes[matched];
@@ -1675,7 +1676,7 @@ fn store_grounded(
         let mut query = state.query_mut(world);
         for (i, out) in outcomes.iter().enumerate().skip(matched) {
             if pt.record_grounded(out) {
-                let (pos, vel) = query.get_mut(agents[i].entity).unwrap_or_default();
+                let (pos, vel) = query.get_mut(entities[i]).unwrap_or_default();
                 writes[i] = store_motion(pos, vel, out);
             }
         }
@@ -1845,6 +1846,9 @@ pub struct WorldSim {
     aabb_min: Vec3,
     aabb_max: Vec3,
     requests: Vec<CharacterMoveRequest>,
+    // Same slots and lifetime as requests. Preserve generation checks
+    // without streaming the entire AgentSim array again on the owner.
+    request_entities: Vec<Entity>,
     parallel_combat_moves: bool,
     fallback_point: Vec3,
     wp_grid: WaypointGrid,
@@ -2534,6 +2538,7 @@ impl WorldSim {
             aabb_min,
             aabb_max,
             requests: Vec::new(),
+            request_entities: Vec::new(),
             parallel_combat_moves: match std::env::var("GWE_MT_COMBAT_MOVES").as_deref() {
                 Ok("parallel") => true,
                 Ok("serial") => false,
@@ -4002,13 +4007,15 @@ impl WorldSim {
         let agents: &mut [AgentSim] = &mut self.agents;
         let brains: &mut [AgentBrain] = self.brains.brains_mut();
         let requests: &mut [CharacterMoveRequest] = &mut self.requests;
+        self.request_entities.resize(n, Entity::PLACEHOLDER);
         let _z = gwe_profiler::zone!("sim/moves/parallel");
         agents
             .par_chunks_mut(STEER_CHUNK)
             .zip(brains.par_chunks_mut(STEER_CHUNK))
             .zip(requests.par_chunks_mut(STEER_CHUNK))
+            .zip(self.request_entities.par_chunks_mut(STEER_CHUNK))
             .enumerate()
-            .for_each(|(c, ((ag_chunk, br_chunk), rq_chunk))| {
+            .for_each(|(c, (((ag_chunk, br_chunk), rq_chunk), ids))| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/moves");
                 let base = c * STEER_CHUNK;
                 for k in 0..ag_chunk.len() {
@@ -4082,6 +4089,7 @@ impl WorldSim {
                     } else {
                         Vec3::ZERO
                     };
+                    ids[k] = ag.entity;
                     rq_chunk[k] = CharacterMoveRequest::new(ag.character, velocity);
                 }
             });
@@ -4111,11 +4119,13 @@ impl WorldSim {
     fn build_requests_seq(&mut self) {
         let _z = gwe_profiler::zone!("sim/moves/serial");
         self.requests.clear();
+        self.request_entities.clear();
         let nav = self.nav.is_some();
         let max_turn = NAV_TURN_RATE * self.dt;
         let step = speed_step(self.dt);
         let max_cur = max_plausible_steps(self.dt);
         for i in 0..self.agents.len() {
+            self.request_entities.push(self.agents[i].entity);
             let mut dir = (0.0f32, 0.0f32);
             let mut wants_move = false;
             if self.agents[i].moving && !self.agents[i].removed {
@@ -4314,7 +4324,7 @@ impl WorldSim {
             if overlap {
                 self.motion_writes.resize(outcomes.len(), MotionWrite::Deferred);
                 store_grounded(
-                    &mut self.world, &self.agents, outcomes, &mut self.motion_writes, &mut pt,
+                    &mut self.world, &self.request_entities, outcomes, &mut self.motion_writes, &mut pt,
                 );
             } else {
                 for out in outcomes {
@@ -9498,7 +9508,9 @@ return mod
             out
         }).collect();
         let mut pt = PhysicsTick::default();
-        store_grounded(&mut sim.world, &sim.agents, &outcomes, &mut writes, &mut pt);
+        sim.build_requests();
+        assert!(sim.request_entities.iter().copied().eq(sim.agents.iter().map(|a| a.entity)));
+        store_grounded(&mut sim.world, &sim.request_entities, &outcomes, &mut writes, &mut pt);
         assert_eq!((pt.grounded, pt.collisions, pt.colliding), (4, 10, 5));
         for (i, a) in sim.agents.iter().enumerate() {
             let pos = sim.world.get::<Position>(a.entity).map(|p| p.0);
