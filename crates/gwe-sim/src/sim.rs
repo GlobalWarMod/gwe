@@ -1909,6 +1909,8 @@ pub struct WorldSim {
     alife_member_online_step: Vec<u8>,
     alife_squad_online_step: Vec<u8>,
     /// A2: round-robin cursor of the ALife squad order attempts.
+    pub(crate) campaign_epoch_ms: u64,
+    pub(crate) campaign_scale: u32,
     alife_order_cursor: usize,
     /// A2: last source order key per squad (position, state tag, leader) used
     /// to drop repeats before the graph snap.
@@ -2578,6 +2580,8 @@ impl WorldSim {
             alife_squad_bound_step: vec![0u32; alife_squads],
             alife_member_online_step: vec![0u8; alife_members],
             alife_squad_online_step: vec![0u8; alife_squads],
+            campaign_epoch_ms: 0,
+            campaign_scale: 1,
             alife_order_cursor: 0,
             alife_squad_last_pos: vec![[f32::NAN; 3]; alife_squads],
             alife_squad_last_state: vec![0xFFu8; alife_squads],
@@ -3665,7 +3669,7 @@ impl WorldSim {
         let t = Instant::now();
         if self.alife.is_some() {
             if let Some(seconds) = crate::campaign_clock::offline_step_seconds(tick, self.alife_rate, self.hz) {
-                self.step_alife(seconds);
+                self.step_alife(seconds * self.campaign_scale as f32);
             }
         }
         let alife_ns = t.elapsed().as_nanos() as u64;
