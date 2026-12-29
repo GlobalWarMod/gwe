@@ -3994,7 +3994,13 @@ impl WorldSim {
     fn build_requests_parallel(&mut self) {
         let n = self.agents.len();
         let combat = self.combat.enabled;
+        // combat_prepare_scan reads the live ECS after scripts/restores.
+        // Positions do not change until commit. Kills since the scan
+        // update the separate steering mask, never perception's snapshot.
         let world = &self.world;
+        let positions = &self.combat.pos;
+        let alive = &self.combat.steering_alive;
+        let tick = self.tick;
         self.requests.clear();
         let nav = self.nav.is_some();
         let max_turn = NAV_TURN_RATE * self.dt;
@@ -4089,30 +4095,19 @@ impl WorldSim {
                     } else {
                         Vec3::ZERO
                     };
+                    let velocity = if combat {
+                        Self::steer_combat(
+                            &ag.combat, br_chunk.get(k), tick, i, velocity, n,
+                            |slot| positions[slot],
+                            |slot| alive.get(slot) == Some(&1),
+                        )
+                    } else {
+                        velocity
+                    };
                     ids[k] = ag.entity;
                     rq_chunk[k] = CharacterMoveRequest::new(ag.character, velocity);
                 }
             });
-        if combat {
-            // The first pass has exclusive access to each heading and speed.
-            // Only after it joins can workers borrow all agents for target lookup.
-            let _z = gwe_profiler::zone!("sim/moves/combat");
-            let agents = &self.agents;
-            let brains = self.brains.brains();
-            let tick = self.tick;
-            self.requests
-                .par_chunks_mut(STEER_CHUNK)
-                .enumerate()
-                .for_each(|(chunk, requests)| {
-                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/combat_moves");
-                    for (k, request) in requests.iter_mut().enumerate() {
-                        let i = chunk * STEER_CHUNK + k;
-                        request.desired_velocity = Self::combat_velocity_for(
-                            world, agents, brains.get(i), tick, i, request.desired_velocity,
-                        );
-                    }
-                });
-        }
     }
 
     /// Sequential steering loop (combat mode reads the ECS; also the defensive fallback).
