@@ -4964,6 +4964,7 @@ struct WindowedState {
     surface_format: rhi::Format,
     presented_since_attach: bool,
     surface_retry: SurfaceRetry,
+    gpu_retry: SurfaceRetry,
     device: Arc<dyn Device>,
     renderer: Renderer,
     start: Instant,
@@ -5348,6 +5349,81 @@ fn run_outcome(
         ));
     }
     Ok(())
+}
+
+fn scene_load_options(load: &Config) -> level::LoadOptions {
+    level::LoadOptions {
+        statics: !load.no_statics,
+        draw_colliders: load.draw_colliders,
+        pbr: load.pbr,
+        strict_geometry: load.strict_geom,
+        prop_doors: load.moving_prop.is_some(),
+        probe_boxes: load.moving_prop.as_deref() == Some("boxes"),
+        probe_box: load.moving_prop.as_deref().and_then(|s| s.strip_prefix("box@"))
+            .and_then(|id| id.parse().ok()),
+    }
+}
+
+impl WindowedState {
+    // Cold recovery only. Keep the CPU world and invalidate all old-device
+    // preparation before recreating the surface and publishing a new renderer.
+    #[inline(never)]
+    fn recover_gpu(&mut self, w: &WindowRef, cfg: &Config, neighbors: &mut neighbors::Neighbors,
+                   vars: &gwe_core::SharedCVars) -> Result<(), String> {
+        let start = Instant::now();
+        let mut load = cfg.clone();
+        cvars_app::sync_cfg_from_cvars(&mut load, &cvars_app::lock(vars));
+        let (width, height) = self.applied_window_resolution;
+        load.width = width;
+        load.height = height;
+        load.level = neighbors.source_name();
+        neighbors.invalidate();
+        self.surface = None;
+        let cancel = startup::Cancel::default();
+        let mut assets = if let Some(name) = load.level.as_deref() {
+            let mut a = level::load_cancelable(&load.root, Some(name), scene_load_options(&load), &cancel)
+                .map_err(|e| e.to_string())?;
+            if a.level_name != name { return Err("reloaded level changed identity".into()); }
+            a.collision.take();
+            if let Some(selector) = load.moving_prop.as_deref() {
+                a.moving_prop = moving_prop::Props::prepare(&mut a, selector);
+            }
+            Some(a)
+        } else { None };
+        let instance = WgpuInstance::with_backend(load.backend).map_err(rerr)?;
+        let surface = instance.create_surface(&SharedWindow::new(w.clone())).map_err(rerr)?;
+        let mut display = Box::new(DisplayAssets {
+            npcs: self.npcs.take(), sim_view: self.sim_view.take(),
+            viewmodel: self.viewmodel.take(), offhand: self.offhand.take(),
+            body: self.body.take(), ui: self.ui.take(), details: None,
+        });
+        let result = prepare_gpu(&load, instance, surface, assets.as_ref(), &mut display, &cancel);
+        self.npcs = display.npcs.take();
+        self.sim_view = display.sim_view.take();
+        self.viewmodel = display.viewmodel.take();
+        self.offhand = display.offhand.take();
+        self.body = display.body.take();
+        self.ui = display.ui.take();
+        let gpu = result?;
+        self.cull = cull::CullContext::from_scene(assets.as_ref(), gpu.renderer.views(), self.items.as_ref(), &load);
+        drop(assets.take());
+        self.details = display.details.take();
+        self.renderer = gpu.renderer;
+        self.device = gpu.device;
+        self.instance = gpu.instance;
+        self.surface = Some(gpu.surface);
+        self.surface_format = gpu.format;
+        self.focus = gpu.focus;
+        if let Some(ui) = self.ui_lua.as_mut() { ui.reattach(); }
+        self.weather.invalidate_gpu();
+        self.frame_pacer = frame_pace::FramePacer::new();
+        self.motion = Default::default();
+        self.last_frame = Instant::now();
+        self.presented_since_attach = false;
+        log::warn!("GPU restored at tick {} in {:.1} ms", self.visible_tick(), start.elapsed().as_secs_f64()*1000.);
+        w.request_redraw();
+        Ok(())
+    }
 }
 
 struct GpuStartup {
@@ -6093,6 +6169,7 @@ fn run_windowed(
                             surface_format: format,
                             presented_since_attach: false,
                             surface_retry: SurfaceRetry::default(),
+                            gpu_retry: SurfaceRetry::default(),
                             device,
                             renderer,
                             start: started_at,
@@ -7762,7 +7839,15 @@ fn run_windowed(
                         }
                         let acq_t0 = if tele_metrics { Some(Instant::now()) } else { None };
                         let _zpresent = gwe_profiler::zone!("present");
-                        let acquired = st.device.acquire_frame(st.surface.as_ref().expect("attached window"));
+                        #[cfg(test)]
+                        let inject = st.frames_done == 30 && GPU_PROBE.swap(false, std::sync::atomic::Ordering::Relaxed);
+                        #[cfg(not(test))]
+                        let inject = false;
+                        let acquired = if inject {
+                            Err(RhiError::Backend("GPU device lost: lifecycle probe".into()))
+                        } else {
+                            st.device.acquire_frame(st.surface.as_ref().expect("attached window"))
+                        };
                         if let Some(t) = acq_t0 {
                             acquire_ms = t.elapsed().as_secs_f64() * 1000.0;
                             attempt.phases.pre_acquire_ms = pre_acquire_ms;
@@ -7870,7 +7955,6 @@ fn run_windowed(
                             }
                             Err(e) => {
                                 log::error!("acquire_frame failed: {e}");
-                                record_first_error(&error, e.to_string());
                                 let tick_end =
                                     st.visible_tick();
                                 let _ = attempt.finish(
@@ -7882,6 +7966,14 @@ fn run_windowed(
                                     0.0,
                                     0.0,
                                 );
+                                if st.gpu_retry.device_loss(&e) {
+                                    match st.recover_gpu(wref, &cfg, &mut neighbors, &cvars_for_handler) {
+                                        Ok(()) => return Flow::Continue,
+                                        Err(reason) => record_first_error(&error, format!("{e}, GPU recovery failed: {reason}")),
+                                    }
+                                } else {
+                                    record_first_error(&error, e.to_string());
+                                }
                                 return finish(&mut state, wref, ExitReason::Fatal);
                             }
                         }
@@ -7900,6 +7992,9 @@ fn run_windowed(
                             st.frames_done += 1;
                             st.presented_since_attach = true;
                             st.surface_retry.presented();
+                            #[cfg(test)]
+                            if st.gpu_retry.used { GPU_PRESENTED.store(true, std::sync::atomic::Ordering::Relaxed); }
+                            st.gpu_retry.presented();
                             if st.frames_done == 1 {
                                 startup::mark("first-present");
                             }
@@ -8039,7 +8134,6 @@ fn run_windowed(
                         }
                         Err(e) => {
                             log::error!("frame failed: {e}");
-                            record_first_error(&error, e.to_string());
                             let tick_end = st.visible_tick();
                             let _ = attempt.finish(
                                 &mut st.frame_stats,
@@ -8050,6 +8144,14 @@ fn run_windowed(
                                 0.0,
                                 0.0,
                             );
+                            if st.gpu_retry.device_loss(&e) {
+                                match st.recover_gpu(wref, &cfg, &mut neighbors, &cvars_for_handler) {
+                                    Ok(()) => return Flow::Continue,
+                                    Err(reason) => record_first_error(&error, format!("{e}, GPU recovery failed: {reason}")),
+                                }
+                            } else {
+                                record_first_error(&error, e.to_string());
+                            }
                             return finish(&mut state, wref, ExitReason::Fatal);
                         }
                     }
@@ -8554,16 +8656,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
             level::load_cancelable(
                 &load.root,
                 load.level.as_deref(),
-                level::LoadOptions {
-                    statics: !load.no_statics,
-                    draw_colliders: load.draw_colliders,
-                    pbr: load.pbr,
-                    strict_geometry: load.strict_geom,
-                    prop_doors: load.moving_prop.is_some(),
-                    probe_boxes: load.moving_prop.as_deref() == Some("boxes"),
-                    probe_box: load.moving_prop.as_deref().and_then(|s| s.strip_prefix("box@"))
-                        .and_then(|id| id.parse().ok()),
-                },
+                scene_load_options(&load),
                 &cancel,
             )
         }));
@@ -13030,6 +13123,10 @@ struct SurfaceRetry {
 }
 
 impl SurfaceRetry {
+    fn device_loss(&mut self, error: &RhiError) -> bool {
+        matches!(error, RhiError::Backend(reason) if reason.starts_with("GPU device lost: ")) && self.take()
+    }
+
     fn take(&mut self) -> bool {
         if self.used { return false; }
         self.used = true;
@@ -13092,4 +13189,43 @@ fn prolonged_timeouts_recover_once_then_back_off_until_stable() {
     assert!(!retry.take());
     for _ in 0..59 { retry.presented(); }
     assert!(retry.take());
+}
+
+#[test]
+fn gpu_recovery_is_bounded_and_excludes_validation_errors() {
+    let mut retry = SurfaceRetry::default();
+    let loss = RhiError::Backend("GPU device lost: removed".into());
+    assert!(!retry.device_loss(&RhiError::Backend("shader validation".into())));
+    assert!(!retry.device_loss(&RhiError::SurfaceTimeout));
+    assert!(retry.device_loss(&loss));
+    for _ in 0..59 { retry.presented(); }
+    assert!(!retry.device_loss(&loss));
+    retry.presented();
+    assert!(retry.device_loss(&loss));
+}
+
+#[cfg(test)]
+static GPU_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static GPU_PRESENTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+#[test]
+#[ignore = "run alone with gwe-platform-winit/lifecycle-probe, Vulkan and game data"]
+fn window_gpu_recovery_factory() {
+    let root = std::env::var("GWE_TEST_ROOT").unwrap();
+    let shaders = std::env::var("GWE_TEST_SHADERS").unwrap();
+    let args: Vec<String> = [
+        "--root", &root, "--windowed", "--level", "factory",
+        "--shader-dir", &shaders, "--backend", "vulkan", "--play",
+        "--weapon", "wpn_m4_ru556", "--weapon-scope", "acog",
+        "--weapon-laser", "lsa_1", "--laser", "--deferred", "--viewmodel-aim",
+        "--clouds", "rts", "--sim", "--sim-agents", "1000",
+        "--sim-render", "32", "--net-auto-move", "--frames", "90",
+    ].into_iter().map(str::to_owned).collect();
+    startup::mark("start");
+    let cfg = parse_args_from(args.iter().cloned(), None).unwrap();
+    GPU_PROBE.store(true, std::sync::atomic::Ordering::Relaxed);
+    run_configured(cfg, args);
+    assert!(GPU_PRESENTED.load(std::sync::atomic::Ordering::Relaxed));
 }

@@ -1091,19 +1091,34 @@ impl ServerAuthority {
                     format!("agent {agent} is not alive"),
                 ));
             }
-            let distance = sim.net_agent_distance(from, agent).ok_or_else(|| {
-                IntentRejection::new(
-                    IntentRejectCode::UnknownTarget,
-                    format!("invalid agent index {agent}"),
-                )
-            })?;
+            let observed = replication.observed_position(peer, intent.tick, intent.target)
+                .filter(|pos| sim.agent_position(agent).is_some_and(|live| {
+                    // Large discontinuities invalidate historic poses.
+                    (pos[0] - live.x).powi(2) + (pos[1] - live.y).powi(2)
+                        + (pos[2] - live.z).powi(2) <= 16.0
+                }));
+            let distance = if let Some(pos) = observed {
+                ((pos[0] - from[0]).powi(2) + (pos[1] + 0.6 - from[1]).powi(2)
+                    + (pos[2] - from[2]).powi(2)).sqrt()
+            } else {
+                sim.net_agent_distance(from, agent).ok_or_else(|| {
+                    IntentRejection::new(
+                        IntentRejectCode::UnknownTarget,
+                        format!("invalid agent index {agent}"),
+                    )
+                })?
+            };
             if distance > MAX_FIRE_RANGE {
                 return Err(IntentRejection::new(
                     IntentRejectCode::OutOfRange,
                     format!("target is {distance:.1} m away (max {MAX_FIRE_RANGE:.0} m)"),
                 ));
             }
-            if !sim.net_line_of_sight(from, agent) {
+            let visible = match observed {
+                Some(pos) => sim.net_observed_los(from, pos),
+                None => sim.net_line_of_sight(from, agent),
+            };
+            if !visible {
                 return Err(IntentRejection::new(
                     IntentRejectCode::Blocked,
                     format!("no line of sight to object {} ({distance:.1} m)", intent.target),
