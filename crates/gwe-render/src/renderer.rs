@@ -8659,10 +8659,14 @@ impl Renderer {
         out[12..15].copy_from_slice(&s.horizon_color);
         out[15] = s.haze;
         out[16..19].copy_from_slice(&s.ground_color);
-        out[19] = self.sky_background_mode(self.clear_weather_sky());
+        let clear = self.clear_weather_sky();
+        out[19] = self.sky_background_mode(clear);
+        if clear {
+            crate::sky::pack_atmosphere(&mut out[8..16], self.sky_clock);
+        }
         out[20..23].copy_from_slice(&s.sky_color);
         out[23] = self.sky_horizon_mode();
-        if let Some(hour) = self.sky_clock.hour.filter(|_| self.clear_weather_sky()) {
+        if let Some(hour) = self.sky_clock.hour.filter(|_| clear) {
             // No atlas rotation / horizon remap in the gradient path.
             out[4] = hour + 1.;
             out[23] = self.sky_clock.palette(1. - self.sky_open(), self.rain.density);
@@ -10931,6 +10935,9 @@ impl Renderer {
                 if let Some(event) = self.event_sky_params() {
                     packed[41] = 2.; // Event atlas, separate from ordinary weather cubes.
                     packed[44..48].copy_from_slice(&event);
+                }
+                if clear {
+                    crate::sky::pack_atmosphere(&mut packed[28..36], self.sky_clock);
                 }
                 if let Some(sample) = self.sky_clock.sample().filter(|_| clear) {
                     let controls = self.sky_clock.controls;
@@ -16734,6 +16741,36 @@ pub(crate) mod tests {
             .zip(b.chunks_exact(4))
             .filter(|(p, q)| p != q)
             .count()
+    }
+
+    #[test]
+    fn atmosphere_changes_both_clear_sky_and_water_without_rebinding() {
+        let _gpu = gpu_test_lock();
+        let Some((fault, device, mut r)) = fault_test_renderer() else { return };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.views_mut()[0].camera = crate::view::Camera::look_at(
+            Vec3::new(0., 3., 5.), Vec3::new(0., 1., 0.), 60.,
+        );
+        r.set_sky(SkySettings { sun_dir: [0., 0.5, -0.866], ..Default::default() });
+        r.set_sky_hour(12.);
+        r.set_water(true);
+        for mode in [WaterMode::Xray, WaterMode::High] {
+            r.set_water_mode(mode).unwrap();
+            let mut controls = crate::celestial::SkyControls::default();
+            r.set_sky_controls(controls);
+            let day = render_scene_bytes(&mut r, &device, 2);
+            let resources = (fault.texture_calls(), fault.bind_group_calls());
+            controls.scattering = 0.;
+            r.set_sky_controls(controls);
+            let gradient = render_scene_bytes(&mut r, &device, 2);
+            // Top rows see the sky, bottom centre sees the water quad.
+            let row = 128 * 4;
+            assert_ne!(day[..8 * row], gradient[..8 * row], "{mode:?} sky");
+            let lake = 50 * row + 50 * 4..50 * row + 78 * 4;
+            assert_ne!(day[lake.clone()], gradient[lake], "{mode:?} water");
+            assert_eq!(resources, (fault.texture_calls(), fault.bind_group_calls()));
+        }
     }
 
     #[test]
