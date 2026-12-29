@@ -1846,6 +1846,8 @@ pub struct WorldSim {
     aabb_min: Vec3,
     aabb_max: Vec3,
     requests: Vec<CharacterMoveRequest>,
+    // Scratch only. Never published, serialized or read by the next step.
+    batch_outcomes: Vec<CharacterMoveOutcome>,
     // Same slots and lifetime as requests. Preserve generation checks
     // without streaming the entire AgentSim array again on the owner.
     request_entities: Vec<Entity>,
@@ -2542,6 +2544,7 @@ impl WorldSim {
             aabb_min,
             aabb_max,
             requests: Vec::new(),
+            batch_outcomes: Vec::new(),
             request_entities: Vec::new(),
             parallel_combat_moves: match std::env::var("GWE_MT_COMBAT_MOVES").as_deref() {
                 Ok("parallel") => true,
@@ -3715,7 +3718,8 @@ impl WorldSim {
         let t = Instant::now();
         let mut outcomes: Vec<CharacterMoveOutcome> = {
             let _z = gwe_profiler::zone!("sim/move_batch");
-            match self.physics.move_characters_batch(&self.requests, dt) {
+            let buffer = std::mem::take(&mut self.batch_outcomes);
+            match gwe_physics_rapier::move_sim_batch(&mut self.physics, &self.requests, dt, buffer) {
                 Ok(outcomes) => outcomes,
                 Err(_) => {
                     counters.move_errors += 1;
@@ -3740,6 +3744,11 @@ impl WorldSim {
         {
             let _z = gwe_profiler::zone!("sim/commit");
             self.commit(&outcomes, &mut counters);
+            // Keep the large output allocation only while the crowd needs it.
+            if outcomes.len() >= 32_768 {
+                outcomes.clear();
+                self.batch_outcomes = outcomes;
+            }
         }
         let commit_ns = t.elapsed().as_nanos() as u64;
 

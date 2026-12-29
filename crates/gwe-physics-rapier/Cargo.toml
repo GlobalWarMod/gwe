@@ -18,6 +18,8 @@ rapier3d = { version = "0.36.1", default-features = false, features = ["dim3", "
 rayon = "1"
 
 [features]
+# Workspace-only buffer exchange with gwe-sim.
+sim-internal = []
 default = ["parallel"]
 # Enables Rapier's rayon-based multi-threaded solver/broad-phase.
 parallel = ["rapier3d/parallel"]

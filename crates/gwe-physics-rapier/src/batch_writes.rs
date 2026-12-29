@@ -586,6 +586,7 @@ fn dense_targets_track_changes_in_range_and_request_order() {
                 })
                 .collect();
             world.step(DT);
+            let mut buffer = Vec::with_capacity(requests.len());
             for (offset, extra, reorder) in [
                 (0, 0, false),
                 (0, 0, false),
@@ -599,8 +600,19 @@ fn dense_targets_track_changes_in_range_and_request_order() {
                 if reorder {
                     batch.rotate_left(1);
                 }
-                world.move_characters_batch(&batch, DT).unwrap();
+                // Leave the previous results in place. The next batch may
+                // shrink, grow, start at another ID or leave the dense path.
+                let storage = buffer.as_ptr();
+                buffer = world.resolve_batch(&batch, DT, buffer).unwrap();
                 assert!(world.crowd.pending);
+                if !reorder {
+                    assert_eq!(storage, buffer.as_ptr());
+                }
+                assert_eq!(buffer.len(), batch.len());
+                for (out, req) in buffer.iter().zip(&batch) {
+                    assert_eq!(out.character, req.character);
+                    assert_eq!(out.position, world.character_position(req.character).unwrap());
+                }
                 assert_eq!(
                     world.crowd.dense_range,
                     (!reorder).then_some((batch[0].character, batch.len()))
