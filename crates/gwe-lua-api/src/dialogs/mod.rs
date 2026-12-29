@@ -426,6 +426,8 @@ struct DialogInner {
     events: Vec<String>,
     infos: BTreeSet<String>,
     facts: BTreeSet<String>,
+    quest_timers: quests::QuestTimers,
+    quest_catalog: Option<gwe_assets::ltx::LtxDocument>,
     relation: i32,
     faction: Option<String>,
     /// Script predicates: name → owning module (`None` = host).
@@ -447,6 +449,8 @@ impl DialogInner {
             events: Vec::new(),
             infos: BTreeSet::new(),
             facts: BTreeSet::new(),
+            quest_timers: quests::QuestTimers::default(),
+            quest_catalog: None,
             relation: 0,
             faction: None,
             predicates: BTreeMap::new(),
@@ -1637,7 +1641,7 @@ fn info_native(shared: &SharedDialogs, _args: &[ScriptValue]) -> ScriptResult<Sc
 }
 
 mod quests;
-use quests::{quest_accept, quest_finish, quest_journal};
+use quests::{quest_accept, quest_accept_catalog, quest_catalog, quest_finish, quest_journal};
 
 fn set_info_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
     let id = str_arg(args, 0, "id")?;
@@ -1724,6 +1728,8 @@ pub(crate) fn register_natives(
     reg!("gwe.dialogs._info", info_native);
     reg!("gwe.dialogs._context", context_native);
     reg!("gwe.dialogs._quest_accept", quest_accept);
+    reg!("gwe.dialogs._quest_accept_catalog", quest_accept_catalog);
+    reg!("gwe.dialogs._quest_catalog", quest_catalog);
     reg!("gwe.dialogs._quest_finish", quest_finish);
     reg!("gwe.dialogs._quest_journal", quest_journal);
     reg!("gwe.dialogs._set_info", set_info_native);
@@ -1752,11 +1758,18 @@ dl._open, dl._select, dl._close = nil, nil, nil
 local checking = false
 local qa, qf, qj = dl._quest_accept, dl._quest_finish, dl._quest_journal
 dl._quest_accept, dl._quest_finish, dl._quest_journal = nil, nil, nil
+local qac, qc = dl._quest_accept_catalog, dl._quest_catalog
+dl._quest_accept_catalog, dl._quest_catalog = nil, nil
 gwe.quests = {
-    accept = function(id, level, target, kind, condition, reward)
+    accept = function(id, level, target, kind, condition, reward, duration_ms)
         if checking then return false end
-        return qa(id, level, target, kind, condition, reward or 0)
+        return qa(id, level, target, kind, condition, reward or 0, duration_ms)
     end,
+    accept_catalog = function(id, level, target, duration_ms)
+        if checking then return false end
+        return qac(id, level, target, duration_ms)
+    end,
+    catalog = function() return qc() end,
     turn_in = function(id)
         if checking then return false end
         return qf(id, true)
@@ -2083,6 +2096,7 @@ impl SharedDialogs {
         inner.events.clear();
         inner.infos.clear();
         inner.facts.clear();
+        inner.quest_timers = quests::QuestTimers::default();
         inner.relation = 0;
         inner.faction = None;
     }
@@ -2128,6 +2142,7 @@ impl SharedDialogs {
         append_events(&mut inner.events, &events);
         inner.infos = infos.into_iter().collect();
         inner.facts = facts.into_iter().collect();
+        inner.quest_timers = quests::QuestTimers::restore(&inner.facts);
         inner.relation = relation;
         inner.faction = faction.filter(|f| !f.is_empty());
         Ok(())
