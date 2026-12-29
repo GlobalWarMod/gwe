@@ -1600,6 +1600,15 @@ impl Device for WgpuDevice {
         Ok(())
     }
 
+    fn submitted_work_done(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        let marker = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = marker.clone();
+        self.queue.on_submitted_work_done(move || {
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        Some(marker)
+    }
+
     fn poll(&self, wait: bool) {
         poll_device(&self.device, wait);
     }
