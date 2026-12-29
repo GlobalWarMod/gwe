@@ -16929,7 +16929,7 @@ pub(crate) mod tests {
         r.set_sky_hour(0.);
         r.set_water(true);
         // The small test target must still resolve centimetre ripples.
-        let eye = Vec3::new(0., 0.65, 5.);
+        let eye = Vec3::new(0., 1.65, 1.);
         let [x, y, z] = r.sky_clock.sample().unwrap().moon;
         r.views_mut()[0].camera = crate::view::Camera::look_at(eye, eye + Vec3::new(x, -y, z), 60.);
         for mode in [WaterMode::Xray, WaterMode::High] {
