@@ -6,9 +6,9 @@ use super::*;
 use rayon::prelude::*;
 
 const MAX_GROUPS: usize = 64;
-const MAX_VERTICES: usize = 65_536;
-// Preserve the original aggregate bound on local copies of shared anchors.
-const MAX_LOCAL_SLOTS: usize = 4 * 32_768;
+const MAX_VERTICES: usize = super::grid::MAX_CACHED;
+// Bound two full lanes on local copies of shared anchors.
+const MAX_LOCAL_SLOTS: usize = 2 * MAX_VERTICES;
 const MAX_EDGES: usize = 262_144;
 
 #[derive(Default)]
@@ -47,21 +47,21 @@ impl Group {
 
     fn remap(&mut self) {
         const SIZE: usize = Group::WORKER_EDGES * 4;
-        const _: () = assert!(SIZE.is_power_of_two() && SIZE < 1 << 16);
+        const _: () = assert!(SIZE.is_power_of_two() && SIZE <= 1 << 12);
         debug_assert!(self.slots.is_empty() && self.pairs.len() <= Self::WORKER_EDGES);
         let mut table = [u32::MAX; SIZE];
         for (i, j) in &mut self.pairs {
             for slot in [i, j] {
                 let key = *slot;
                 let mut k = (key.wrapping_mul(0x9e37_79b9) >> (32 - SIZE.ilog2())) as usize;
-                while table[k] != u32::MAX && table[k] >> 16 != key {
+                while table[k] != u32::MAX && table[k] >> 12 != key {
                     k = (k + 1) & (SIZE - 1);
                 }
                 if table[k] == u32::MAX {
-                    table[k] = (key << 16) | self.slots.len() as u32;
+                    table[k] = (key << 12) | self.slots.len() as u32;
                     self.slots.push(key as usize);
                 }
-                *slot = table[k] & 0xffff;
+                *slot = table[k] & 0xfff;
             }
         }
     }
@@ -339,10 +339,10 @@ impl Components {
         // before any worker starts, retaining the original fallback.
         let defer = self.movable.len() * 2 <= remaining;
         self.local.clear();
-        // The low 16 bits hold a group-local slot. A shared anchor may
+        // The low 17 bits hold a group-local slot. A shared anchor may
         // appear in several groups. Tag it with the current lane instead
         // of sweeping all slots again to clear them after each group.
-        const _: () = assert!(MAX_VERTICES <= 1 << 16 && MAX_GROUPS < 1 << 16);
+        const _: () = assert!(MAX_VERTICES <= 1 << 17 && MAX_GROUPS < 1 << 15);
         for (lane, group) in self.groups[..count].iter_mut().enumerate() {
             if defer && group.pairs.len() <= Group::WORKER_EDGES {
                 continue;
@@ -351,16 +351,16 @@ impl Components {
             for (i, j) in &mut group.pairs {
                 for slot in [i, j] {
                     let idx = *slot as usize;
-                    if self.local[idx] >> 16 != lane as u32 {
+                    if self.local[idx] >> 17 != lane as u32 {
                         if remaining == 0 {
                             // No positions or budgets have been touched yet.
                             return 0;
                         }
                         remaining -= 1;
-                        self.local[idx] = ((lane as u32) << 16) | group.slots.len() as u32;
+                        self.local[idx] = ((lane as u32) << 17) | group.slots.len() as u32;
                         group.slots.push(idx);
                     }
-                    *slot = self.local[idx] & 0xffff;
+                    *slot = self.local[idx] & 0x1ffff;
                 }
             }
         }

@@ -221,5 +221,6 @@ fn dedicated_options(level: &str) -> DedicatedOptions {
         demo_item: true,
         travel_route: Vec::new(),
         travel_wait_peers: 1,
+        travel_squad: Vec::new(),
     }
 }

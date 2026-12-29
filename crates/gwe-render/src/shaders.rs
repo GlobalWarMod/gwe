@@ -606,11 +606,19 @@ mod tests {
 
     #[test]
     fn flashlight_penumbra_respects_the_ray_budget() {
-        for (disk, taps) in [(false, 3), (true, 4)] {
+        for (disk, filter, taps) in [
+            (false, false, 3),
+            (true, false, 4),
+            (false, true, 4),
+            (true, true, 4),
+        ] {
             let mut vars = VARS_SHADOW_1.to_vec();
             vars.push(("ray_query", "1"));
             if disk {
                 vars.push(("rt_disk", "1"));
+            }
+            if filter {
+                vars.push(("rt_shadow_filter", "1"));
             }
             let src = load_shader("lighting.wgsl", false, &vars).replace("RT_RADIUS_METRES", "16.0");
             let beam = src.split_once("fn beam_occlusion(").unwrap().1;
@@ -619,6 +627,10 @@ mod tests {
             assert!(fallback.contains("!refine || !visual(2u) || scale == 0.0"));
             assert_eq!(fallback.matches("rt_hit(").count(), 1);
             assert_eq!(disk.matches("rt_hit(").count(), taps);
+            assert_eq!(disk.contains("ring < 3u"), filter);
+            if filter {
+                assert!(disk.contains("ring == 0u && (hits == 0.0 || hits == 4.0)"));
+            }
             let call = src.split_once("let occ = beam_occlusion(").unwrap().1;
             let args = call.split_once(");").unwrap().0;
             assert!(args.contains("beam_mask"));
@@ -634,6 +646,9 @@ mod tests {
             assert_eq!(src.matches("fn local_volume(").count(), 1);
             assert!(src.contains("volume_visibility(beam_depth,"));
             assert!(src.contains("volume_visibility(lamp_depth,"));
+            assert!(src.contains("fn volume_sun_visible("));
+            assert!(src.contains("fogged += sun_volume("));
+            assert!(!src.contains("rayQueryInitialize("));
             assert!(!src.contains("#include"));
             let fog = src.rfind("fogged = height_fog_mix(").unwrap();
             let volume = src.rfind("local_volume(world_pos,").unwrap();
@@ -703,7 +718,31 @@ mod tests {
                 let enabled = bits & (1 << i) != 0;
                 assert_eq!(src.contains(marker), enabled != (key == "rt_skip_volume"), "{key} in {bits}");
             }
+            assert_eq!(src.contains("fn sun_volume("), src.contains("fn local_volume("));
             validate_with("specialized_ray_query", &src, naga::valid::Capabilities::RAY_QUERY);
+        }
+    }
+
+    #[test]
+    fn reactive_history_preserves_the_single_tap_variant() {
+        for motion in [false, true] {
+            let mut vars = VARS_SHADOW_1.to_vec();
+            vars.extend([("ray_query", "1"), ("ray_temporal", "1")]);
+            if motion {
+                vars.push(("rt_motion_vectors", "1"));
+            }
+            let plain = load_shader("lighting.wgsl", motion, &vars);
+            assert!(!plain.contains("rt_reactive_tap("));
+            assert_eq!(plain.matches("rt_prior[").count(), 1);
+            vars.push(("rt_temporal_reactive", "1"));
+            let src = load_shader("lighting.wgsl", motion, &vars)
+                .replace("RT_RADIUS_METRES", "16.0");
+            assert!(src.contains("fn rt_reactive_tap("));
+            assert_eq!(
+                src.matches("rayQueryInitialize(").count(),
+                plain.matches("rayQueryInitialize(").count()
+            );
+            validate_with("reactive_history", &src, naga::valid::Capabilities::RAY_QUERY);
         }
     }
 
@@ -728,12 +767,61 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_reflections_validate_screen_crossings_before_the_only_ray() {
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.extend([("ray_query", "1"), ("rt_rough", "1")]);
+        let ordinary = load_shader("lighting.wgsl", false, &vars);
+        assert!(!ordinary.contains("reflection_screen_t("));
+        assert!(!ordinary.contains("reflection_outdoor("));
+        assert!(!ordinary.contains("floor_lobe"));
+
+        vars.push(("rt_hybrid", "1"));
+        let src = load_shader("ray_reflections.wgsl", false, &vars);
+        assert_eq!(src.matches("rayQueryInitialize(").count(), 1);
+        let mut tail = src.as_str();
+        for marker in [
+            "select(6u, 8u, detailed)",
+            "reflection_depth_confidence(pixel, -hit.z",
+            "dot(surface, dir)",
+            "return candidate",
+            "env.torch_dir.w > 0.0 || primitive >= plane",
+            "rt_energy[plane + primitive]",
+            "if (quality > 0u)",
+            "let t = reflection_screen_t(",
+            "if (t > 0.0) { return ReflectionHit(",
+            "rayQueryInitialize(",
+            "if (hit.instance_index == 0u)",
+            "reflection_outdoor(hit.primitive_index, baked)",
+        ] {
+            tail = tail
+                .split_once(marker)
+                .unwrap_or_else(|| panic!("missing or misplaced hybrid reflection step: {marker}"))
+                .1;
+        }
+        for hdr in [false, true] {
+            if hdr {
+                vars.extend([("ray_temporal", "1"), ("rt_gi_extra", "1"), ("reduced_gi", "1")]);
+            }
+            let src = load_shader("lighting.wgsl", hdr, &vars).replace("RT_RADIUS_METRES", "16.0");
+            assert!(src.contains("floor_lobe"));
+            assert!(src.contains("smoothstep(8.0, 64.0, gloss)"));
+            validate_with("hybrid_reflections", &src, naga::valid::Capabilities::RAY_QUERY);
+        }
+    }
+
+    #[test]
     fn reflection_strength_and_silhouette_recovery_respect_the_ray_budget() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("ray_query", "1"));
         let src = load_shader("ray_reflections.wgsl", false, &vars);
         let disabled = src.find("if (strength <= 0.0)").unwrap();
-        assert!(disabled < src.find("rayQueryInitialize(").unwrap());
+        // The trace helper is declared first. The call site must remain
+        // behind the strength guard for both screen and hardware queries.
+        let trace = src.find("let hit = reflection_trace(").unwrap();
+        assert!(disabled < trace);
+        assert_eq!(src.matches("reflection_trace(").count(), 2);
+        let helper = src.split_once("fn reflection_trace(").unwrap().1;
+        assert!(helper.split_once("fn rt_reflection(").unwrap().0.contains("rayQueryInitialize("));
         assert!(src.contains("let weight = strength *"));
         assert!(src.contains("if (detailed && match_weight < 1.0)"));
         assert!(src.contains("proximity * reflection_depth_confidence(tap"));
@@ -794,6 +882,26 @@ mod tests {
     }
 
     #[test]
+    fn indirect_surface_reuses_one_projection_and_bounds_ray_cost() {
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.extend([("ray_query", "1"), ("rt_gi_extra", "1")]);
+        let base = load_shader("ray_indirect.wgsl", false, &vars);
+        assert!(!base.contains("textureLoad(g2_tex"));
+        vars.push(("rt_gi_surface", "1"));
+        let src = load_shader("ray_indirect.wgsl", false, &vars);
+        assert_eq!(src.matches("gi_visible_surface(").count(), 2);
+        assert!(src.contains("mix(surface.rgb, visible.rgb"));
+        assert!(src.contains("mix(baked, visible.radiance"));
+        assert_eq!(src.matches("rayQueryInitialize(").count(), base.matches("rayQueryInitialize(").count());
+        for reduced in [false, true] {
+            if reduced { vars.push(("reduced_gi", "1")); }
+            let shader = load_shader("lighting.wgsl", true, &vars)
+                .replace("RT_RADIUS_METRES", "16.0");
+            validate_with("gi_surface", &shader, naga::valid::Capabilities::RAY_QUERY);
+        }
+    }
+
+    #[test]
     fn indirect_lighting_bounds_extra_rays_and_checks_visible_hit_material() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("ray_query", "1"));
@@ -831,6 +939,31 @@ mod tests {
             assert!(bounce.contains("fn fs_bounce("));
             assert!(bounce.contains("fn local_bounce("));
             naga_validate("lighting_bounce", &bounce);
+        }
+    }
+
+    #[test]
+    fn material_pbr_specializes_both_world_and_deferred_lighting() {
+        let pbr = ("material_pbr", "1");
+        assert!(!load_shader("world_gbuffer.wgsl", false, VARS_NONE).contains("metal_class"));
+        let world = load_shader("world_gbuffer.wgsl", false, &[pbr]);
+        assert!(world.contains("material.params2.z == 32.0"));
+        assert!(world.contains("-1.0 - spec_factor"));
+        naga_validate("world_material_pbr", &world);
+
+        for hdr in [false, true] {
+            assert!(!lighting_wgsl(hdr).contains("fn material_brdf("));
+            let mut vars = VARS_SHADOW_1.to_vec();
+            vars.push(pbr);
+            let src = load_shader("lighting.wgsl", hdr, &vars);
+            assert!(src.contains("g2.a = -1.0 - g2.a"));
+            assert!(src.contains("sun_response = material_brdf("));
+            assert!(src.contains("torch_response = material_brdf("));
+            assert!(!src.contains("pow(ndh, gloss)"));
+            naga_validate("lighting_material_pbr", &src);
+            vars.extend([("gtao", "1"), ("local_bounce", "1"), ("ray_query", "1")]);
+            let rt = load_shader("lighting.wgsl", hdr, &vars).replace("RT_RADIUS_METRES", "16.0");
+            validate_with("ray_material_pbr", &rt, naga::valid::Capabilities::RAY_QUERY);
         }
     }
 

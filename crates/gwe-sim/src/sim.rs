@@ -4302,6 +4302,23 @@ impl WorldSim {
         }
     }
 
+    /// Populate exact stationary pair rows on the scene worker. No physics
+    /// step or gameplay clock advance. Movers invalidate their own entries.
+    pub fn warm_travel_contacts(&mut self) {
+        if !(8192..=102_400).contains(&self.agents.len()) { return; }
+        self.contact_positions.clear();
+        self.contact_agents.clear();
+        for (i,a) in self.agents.iter().enumerate() {
+            if a.removed { continue; }
+            let Some(pos) = self.physics.character_position(a.character) else {return};
+            self.contact_positions.push(pos);
+            self.contact_agents.push(agent_contacts::ContactAgent {
+                agent:i, id:a.id, generation:a.generation, character:a.character, old:pos, proposed:pos,
+            });
+        }
+        self.contacts.prime(&self.contact_agents, &self.contact_positions);
+    }
+
     /// Plan 55 N3: resolves the inter-character capsule contacts of the tick's
     /// proposals and applies the corrections to the physics characters.
     ///

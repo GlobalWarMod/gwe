@@ -8,6 +8,9 @@ pub(super) struct Travel {
     serial: u64,
     pub(super) epochs: HashMap<PeerId, u64>,
     pending: Option<Pending>,
+    redirect: Option<String>,
+    staged: Option<Box<NetSession>>,
+    staging: bool,
 }
 struct Pending {
     start: Instant,
@@ -23,7 +26,65 @@ fn valid(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
+// A remote server cannot choose a new endpoint. Only local configuration
+// can authorize a different port on the same numeric host.
+fn endpoint(source: &str, level: &str, ports: &str) -> Option<String> {
+    let mut addr: std::net::SocketAddr = source.parse().ok()?;
+    let port = ports
+        .split(',')
+        .filter_map(|s| s.split_once('='))
+        .find(|(k, _)| *k == level)?
+        .1
+        .parse::<u16>()
+        .ok()?;
+    if port == 0 || addr.port() == port {
+        return None;
+    }
+    addr.set_port(port);
+    Some(addr.to_string())
+}
+#[test]
+fn travel_endpoint_is_local_policy() {
+    assert_eq!(
+        endpoint("127.0.0.1:42", "map", "x=20,map=43").as_deref(),
+        Some("127.0.0.1:43")
+    );
+    for s in ["map=0", "map=42", "x=43", "map=192.0.2.1:43"] {
+        assert!(endpoint("127.0.0.1:42", "map", s).is_none());
+    }
+}
 impl NetSession {
+    /// One-shot administrative handoff. No world barrier or epoch change for peers staying here.
+    pub fn travel_offer(&mut self, player: &str, level: &str, gate: u32) -> Result<bool, String> {
+        if self.role != NetRole::Host || self.travel.pending.is_some() || !valid(level) {
+            return Err("invalid transfer".into());
+        }
+        let mut matching = self.clients.iter().filter(|c| c.name == player);
+        let Some(peer) = matching.next().map(|c| c.peer) else {
+            return Ok(false);
+        };
+        if matching.next().is_some() {
+            return Err("ambiguous travel player".into());
+        }
+        self.offer_peer(peer,level,gate)?;
+        Ok(true)
+    }
+    /// Offer a validated edge to one joined peer, leaving other streams intact.
+    pub fn offer_peer(&mut self, peer: PeerId, level: &str, gate:u32) -> Result<(),String> {
+        if self.role!=NetRole::Host || self.travel.pending.is_some() || !valid(level)
+            || !self.clients.iter().any(|c| c.peer==peer) {
+            return Err("unavailable travel peer".into());
+        }
+        self.travel.serial = self
+            .travel
+            .serial
+            .checked_add(1)
+            .ok_or("travel counter overflow")?;
+        let mut data = gate.to_le_bytes().to_vec();
+        data.extend(level.as_bytes());
+        self.control(peer, 5, &data)
+    }
+
     pub fn travel_peer_count(&self) -> usize {
         self.clients.len()
     }
@@ -84,6 +145,13 @@ impl NetSession {
             self.travel_abort();
             return Err("wrong or duplicate travel destination".into());
         }
+        if let Some(addr) = self.travel.redirect.as_ref() {
+            let mut next = Self::client_map(addr, &self.name, map.clone())?;
+            next.travel.staging = true;
+            self.travel.staged = Some(Box::new(next));
+            p.map = Some(map);
+            return Ok(());
+        }
         p.map = Some(map);
         if self.role == NetRole::Client {
             self.control(PeerId::SERVER, 2, &hash.to_le_bytes())?;
@@ -92,6 +160,10 @@ impl NetSession {
         Ok(())
     }
     pub fn travel_abort(&mut self) {
+        self.travel.redirect = None;
+        if let Some(mut next) = self.travel.staged.take() {
+            next.shutdown()
+        }
         if let Some(p) = self.travel.pending.take() {
             if p.committed && self.role == NetRole::Client {
                 self.fail("travel failed after commit".into());
@@ -112,15 +184,33 @@ impl NetSession {
             return;
         };
         if self.role == NetRole::Client && !self.is_connected() {
-            self.travel.pending = None;
+            self.travel_abort();
             return;
         }
         // A host vote only authorizes installation. A late join or drop
         // before travel_finish invalidates the unanimous vote.
-        if self.role == NetRole::Host && (p.votes.len() != self.clients.len()
-            || self.clients.iter().any(|c| !p.votes.contains_key(&c.peer)))
+        if self.role == NetRole::Host
+            && (p.votes.len() != self.clients.len()
+                || self.clients.iter().any(|c| !p.votes.contains_key(&c.peer)))
         {
             self.travel_abort();
+            return;
+        }
+        if self.travel.redirect.is_some() {
+            if p.start.elapsed() > Duration::from_secs(60) {
+                self.travel_abort();
+                return;
+            }
+            if let Some(next) = self.travel.staged.as_mut() {
+                next.poll();
+                if next.take_fatal().is_some() {
+                    self.travel_abort();
+                    return;
+                }
+                if next.is_connected() {
+                    self.travel.pending.as_mut().unwrap().committed = true;
+                }
+            }
             return;
         }
         if p.committed {
@@ -163,6 +253,13 @@ impl NetSession {
     ) -> Result<(), String> {
         if !self.travel_committed() {
             return Err("travel is not committed".into());
+        }
+        if let Some(mut next) = self.travel.staged.take() {
+            next.travel.staging = false;
+            self.shutdown();
+            std::mem::swap(self, &mut next);
+            log::info!("travel independent session connected {}", self.connect_addr);
+            return Ok(());
         }
         let mut rep = replication::HostReplication::new(self.host_rep.config());
         rep.set_max_payload(self.transport.max_payload().saturating_sub(HEADER));
@@ -240,7 +337,8 @@ impl NetSession {
             let body = &b[13..];
             if self.role == NetRole::Client
                 && self.is_connected()
-                && b[12] == 1
+                && !self.travel.staging
+                && matches!(b[12], 1 | 5)
                 && body.len() > 4
                 && seq > self.travel.serial
                 && self.travel.pending.is_none()
@@ -248,6 +346,10 @@ impl NetSession {
                 let level = std::str::from_utf8(&body[4..]).ok()?;
                 if !valid(level) {
                     return None;
+                }
+                if b[12] == 5 {
+                    let ports = std::env::var("GWE_TRAVEL_PORTS").ok()?;
+                    self.travel.redirect = Some(endpoint(&self.connect_addr, level, &ports)?);
                 }
                 self.travel.serial = seq;
                 self.travel.pending = Some(Pending {

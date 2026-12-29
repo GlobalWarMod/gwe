@@ -7,7 +7,7 @@ const MAX_RANGES: usize = 32;
 const COMPACT_RANGES: usize = 24;
 const BLOCK_BUDGET: usize = 17 * 1024 * 1024;
 const SMALL_MAX: usize = 32_768;
-const MAX_AGENTS: usize = SMALL_MAX * 2;
+const MAX_AGENTS: usize = super::grid::MAX_CACHED;
 const MAX_PAIRS_PER_RANGE: usize = 16_384;
 const MIN_RANGE: usize = 256;
 const AUTO_MIN: usize = 4096;
@@ -36,15 +36,15 @@ impl Default for Mode {
 }
 
 // Exact, ordered broad-phase neighbours. Only canonical complete grids
-// qualify, so slots fit in u16. Dense rows still run the full search.
-// Bounded at 25 MiB per world including fixed poses, independent of
+// qualify, so slots fit in 24 bits. Dense rows still run the full search.
+// Bounded at 52 MiB per world including fixed poses, independent of
 // the number of workers. Dense clusters benefit from longer rows.
 const NEIGHBOURS: usize = 128;
-// Twenty slots and the length fit in 62 bytes. Keep overflow separate so
+// Twenty slots and the length fit in 82 bytes. Keep overflow separate so
 // a scan of short rows does not stride over 108 unused slots each time.
 const INLINE: usize = 20;
 type Overflow = [Neighbour; NEIGHBOURS - INLINE];
-const EMPTY_SLOT: Neighbour = Neighbour { slot: [0; 2], result: PairResult::Clear };
+const EMPTY_SLOT: Neighbour = Neighbour { slot: [0; 3], result: PairResult::Clear };
 const INVALID: u16 = u16::MAX;
 
 // A lookup reads the length, a slot and often the previous result. Keep
@@ -52,7 +52,7 @@ const INVALID: u16 = u16::MAX;
 // The slot is always in memory only. Native bytes avoid a padding byte.
 #[derive(Clone, Copy)]
 struct Neighbour {
-    slot: [u8; 2],
+    slot: [u8; 3],
     result: PairResult,
 }
 
@@ -65,7 +65,7 @@ struct Row {
 
 const _: () = assert!(
     MAX_AGENTS * (size_of::<Row>() + size_of::<Overflow>()
-        + size_of::<Vec3>() + size_of::<bool>()) <= 25 * 1024 * 1024
+        + size_of::<Vec3>() + size_of::<bool>()) <= 52 * 1024 * 1024
 );
 
 impl Row {
@@ -97,10 +97,27 @@ pub(super) struct Workers {
 
 // Both lists and the dense arrays share one budget across all ranges.
 // The final watch lists are owned by the serial solver.
+fn next_stamp(local: usize, stamps: &mut [u16]) -> u16 {
+    let stamp = (local % u16::MAX as usize + 1) as u16;
+    if local != 0 && stamp == 1 {
+        stamps.fill(0);
+    }
+    stamp
+}
+
+#[test]
+fn stamps_clear_before_reusing_a_local_ordinal() {
+    let mut stamps = [1, 2, u16::MAX];
+    assert_eq!(next_stamp(65534, &mut stamps), u16::MAX);
+    assert_eq!(stamps[0], 1);
+    assert_eq!(next_stamp(65535, &mut stamps), 1);
+    assert_eq!(stamps, [0; 3]);
+}
+
 fn block_limit(slots: usize) -> usize {
     let arrays = slots * (size_of::<u16>() + size_of::<f32>());
     let pairs = 2 * MAX_PAIRS_PER_RANGE * size_of::<(u32, u32)>();
-    (BLOCK_BUDGET / (arrays + pairs)).min(MAX_RANGES)
+    ({if slots > 65_536 {23 * 1024 * 1024} else {BLOCK_BUDGET}} / (arrays + pairs)).min(MAX_RANGES)
 }
 
 #[derive(Default)]
@@ -165,13 +182,11 @@ impl Block {
         {
             return false;
         }
-        // Stamp by local ordinal, not slot. Even at MAX_AGENTS the
-        // source slice is shorter than 65536 (at least two ranges).
-        debug_assert!(order.len() <= u16::MAX as usize);
+        // A skewed partition can span more than one stamp generation.
         let mut reused = 0u64;
         let mut rebuilt = 0u64;
         for (local, &i) in order.iter().enumerate() {
-            let stamp = (local + 1) as u16;
+            let stamp = next_stamp(local, &mut self.stamps);
             let idx = i as usize;
             if !grid.valid[idx] || grid.long[idx] {
                 continue;
@@ -183,7 +198,7 @@ impl Block {
                 let prefix = &mut cached.neighbours[..len.min(INLINE)];
                 let tail = &mut overflow[local][..len.saturating_sub(INLINE)];
                 for neighbour in prefix.iter_mut().chain(tail) {
-                    let j = u16::from_ne_bytes(neighbour.slot);
+                    let j = { let [a,b,c] = neighbour.slot; u32::from_le_bytes([a,b,c,0]) };
                     if self.watch.len() == limit || self.extra.len() == limit {
                         return false;
                     }
@@ -277,7 +292,7 @@ impl Block {
                                     &mut overflow[local][at - INLINE]
                                 };
                                 *slot = Neighbour {
-                                    slot: (j as u16).to_ne_bytes(),
+                                    slot: { let [a,b,c,_] = (j as u32).to_le_bytes(); [a,b,c] },
                                     result,
                                 };
                             }
@@ -854,7 +869,7 @@ mod tests {
             assert_eq!(serial, parallel, "population {n}");
             let (ranges, bytes) = reference.test_grid_equivalence(&actual);
             assert_eq!(ranges, expected, "population {n}");
-            assert!(bytes <= 17 * 1024 * 1024, "{bytes} bytes at {n}");
+            assert!(bytes <= 23 * 1024 * 1024, "{bytes} bytes at {n}");
         }
     }
 
@@ -1045,7 +1060,7 @@ mod tests {
             assert_eq!(ends[ranges - 1], n);
             assert!(ends[0] > 0);
             assert!(ends[..ranges].windows(2).all(|p| p[0] < p[1]));
-            assert!(ends[0] <= u16::MAX as usize);
+            assert!(ends[..ranges].iter().all(|&end| end <= n));
             let start = if heavy == 0 { 0 } else { initial[heavy - 1] };
             assert!(ends[ranges / 2] > start && ends[ranges / 2] < initial[heavy]);
             assert_eq!(partition(&blocks, &ends[..ranges - 1], n, ranges), initial);
@@ -1057,14 +1072,14 @@ mod tests {
     }
 
     #[test]
-    fn weighted_ranges_fit_local_stamps_and_keep_the_last_slot() {
+    fn weighted_ranges_cover_population_and_keep_the_last_slot() {
         for n in [2, AUTO_MIN - 1, AUTO_MIN, SMALL_MAX, 50_000, MAX_AGENTS] {
             for ranges in 2..=MAX_RANGES.min(n) {
                 let mut start = boundary(n, 0, ranges);
                 assert_eq!(start, 0);
                 for r in 1..=ranges {
                     let end = boundary(n, r, ranges);
-                    assert!(end > start && end - start <= u16::MAX as usize);
+                    assert!(end > start && end - start <= MAX_AGENTS);
                     start = end;
                 }
                 assert_eq!(start, n);

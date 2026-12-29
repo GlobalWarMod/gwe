@@ -744,7 +744,7 @@ mod tests {
         let registry = cvars_app::new_registry();
         let mut runtime = RuntimeCvars::new(&registry);
         let mut cfg = Config::default();
-        let defaults = (1 << 0) | (1 << 6) | (1 << 8);
+        let defaults = (1 << 0) | (1 << 6) | (1 << 8) | (1 << 11);
         assert_eq!(cfg.visual_options.flags, defaults);
         for (bit, &(name, enabled, _)) in cvars_app::VISUAL_SWITCHES.iter().enumerate() {
             assert_eq!(classify_change(name), ChangeKind::VisualOptions);
@@ -791,6 +791,9 @@ mod tests {
             assert_ne!(CvarValues::read(&reg).visual_options.advanced, defaults, "{name}");
             reg.set(name, default).unwrap();
         }
+        assert!(reg.set("r_volumetric_lights", "4").is_err());
+        reg.set("r_volumetric_lights", "3").unwrap();
+        assert_eq!(CvarValues::read(&reg).visual_options.advanced.volume, 3);
         assert_eq!(classify_change("r_rt_target_fps"), ChangeKind::VisualOptions);
         assert_eq!(CvarValues::read(&reg).visual_options.target_fps, 60);
         assert!(reg.set_from_cli("r_rt_profile", "4").is_err());

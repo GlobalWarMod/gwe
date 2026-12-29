@@ -15,7 +15,6 @@ alloc-report = []
 tracy = ["gwe-physics-rapier/tracy", "gwe-profiler/tracy", "gwe-rhi-wgpu/tracy"]
 
 [dependencies]
-mlua = { version = "0.12.3", features = ["luajit", "vendored"] }
 gwe-configs = { path = "../gwe-configs" }
 gwe-core = { path = "../gwe-core" }
 gwe-platform = { path = "../gwe-platform" }

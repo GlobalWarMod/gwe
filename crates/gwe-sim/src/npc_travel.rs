@@ -255,6 +255,13 @@ impl WorldSim {
         }
         Ok(())
     }
+    /// Select only the saved escort, never arbitrary residents from the map.
+    pub fn escort_packets(&self) -> Result<Vec<Vec<u8>>,String> {
+        let Some(i) = self.agents.iter().position(|a| !a.removed && a.combat.alive && a.squad.is_some_and(|label| label >= PARTY_BASE)) else {
+            return Ok(Vec::new());
+        };
+        self.party_indices(i)?.into_iter().map(|j| self.member_packet(j)).collect()
+    }
     pub fn export_party(&mut self, index: usize) -> Result<Vec<Vec<u8>>, String> {
         let indices = self.party_indices(index)?;
         let packets = indices
@@ -539,6 +546,7 @@ fn npc_travel_spawn_reserve_matches_full_physics_step() {
         assert!(reference.remove_agent(index));
     }
     staged.reserve_travel_slots(32).unwrap();
+    staged.warm_travel_contacts();
     for step in 1..=3 {
         let start = std::time::Instant::now();
         reference.tick();

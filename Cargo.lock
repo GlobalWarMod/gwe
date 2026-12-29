@@ -1359,7 +1359,6 @@ dependencies = [
  "gwe-viewmodel",
  "gwe-world",
  "log",
- "mlua",
  "png",
  "rayon",
  "windows-sys 0.59.0",
@@ -1462,6 +1461,7 @@ name = "gwe-headless"
 version = "0.1.0"
 dependencies = [
  "bevy_ecs",
+ "glam 0.34.4",
  "gwe-ai",
  "gwe-alife",
  "gwe-assets",
@@ -1484,6 +1484,7 @@ dependencies = [
  "gwe-world",
  "libc",
  "log",
+ "mlua",
  "rayon",
 ]
 

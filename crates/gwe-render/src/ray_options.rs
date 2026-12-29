@@ -3,6 +3,8 @@ use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayOptions {
+    /// Deferred GGX sun and flashlight response, including raster-only views.
+    pub material_pbr: bool,
     /// Skin nearby opaque NPC triangles for ray tracing.
     pub npc_geometry: bool,
     /// Maximum distance for skinned ray geometry in metres.
@@ -13,14 +15,20 @@ pub struct RayOptions {
     pub geometry_debug: u32,
     /// Evaluate local light at indirect hits.
     pub gi_dynamic: bool,
+    /// Match indirect hits with depth-tested visible material texels.
+    pub gi_surface: bool,
     /// Maximum diffuse ray bounces.
     pub gi_bounces: u32,
     /// Relative gain of the second diffuse segment. Zero skips the ray.
     pub gi_second_strength: f32,
     /// Local emitter radius multiplier.
     pub shadow_radius: f32,
+    /// Refine partial ray visibility across the flashlight lens.
+    pub shadow_filter: bool,
     /// Limit occlusion to the shadowed lamp contribution.
     pub shadow_isolation: bool,
+    /// Prefer nearby screen hits, with a ray query for unreliable or missing samples.
+    pub reflection_hybrid: bool,
     /// Gloss-dependent reflection filtering.
     pub roughness: f32,
     /// Reproject nearby skinned receivers using bone motion.
@@ -31,31 +39,38 @@ pub struct RayOptions {
     pub checkerboard: bool,
     /// Depth-guided reconstruction of diffuse rays.
     pub denoiser: bool,
+    /// Respond to sustained overload and delay failed quality retries.
+    pub budget_guard: bool,
     /// Primary Lighting GPU budget in ms, zero disables this limit.
     pub budget_ms: f32,
-    /// Volumetric lights: off, low or high.
+    /// Volumetric lights: off, low, high, or high with shadowed sunlight.
     pub volume: u32,
-    /// Local scattering density multiplier.
+    /// Volumetric scattering density multiplier.
     pub density: f32,
 }
 
 impl Default for RayOptions {
     fn default() -> Self {
         Self {
+            material_pbr: false,
             npc_geometry: false,
             npc_distance: 6.0,
             dynamic_objects: false,
             geometry_debug: 0,
             gi_dynamic: false,
+            gi_surface: false,
             gi_bounces: 1,
             gi_second_strength: 1.0,
             shadow_radius: 1.0,
+            shadow_filter: false,
             shadow_isolation: false,
+            reflection_hybrid: false,
             roughness: 0.0,
             motion_vectors: false,
             resolution_scale: 1.0,
             checkerboard: false,
             denoiser: false,
+            budget_guard: false,
             budget_ms: 0.0,
             volume: 0,
             density: 1.0,
@@ -71,9 +86,17 @@ impl Renderer {
             return;
         }
         self.ray_options = next;
-        self.ray_controller.set_light_limit(next.budget_ms);
+        if old.material_pbr != next.material_pbr {
+            if let Err(e) = self.refresh_material_pipelines() {
+                self.ray_options.material_pbr = old.material_pbr;
+                log::warn!("Keeping previous deferred material pipelines: {e}");
+            }
+        }
+        self.ray_controller
+            .options_changed(next.budget_ms, next.budget_guard, self.frame_index);
         let flags = self.visual_flags;
-        if old.variant(flags) != next.variant(flags)
+        if old.material_pbr != self.ray_options.material_pbr
+            || old.variant(flags) != next.variant(flags)
             || (flags & VISUAL_RT_GI != 0
                 && (old.resolution_scale != next.resolution_scale
                     || old.checkerboard != next.checkerboard))
@@ -90,9 +113,13 @@ impl Renderer {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Variant {
     extra: bool,
+    surface: bool,
+    hybrid: bool,
     rough: bool,
     motion: bool,
+    reactive: bool,
     disk: bool,
+    shadow_filter: bool,
     volume: bool,
     debug: bool,
     temporal: bool,
@@ -103,9 +130,13 @@ impl Variant {
     pub(super) fn add_defines(self, vars: &mut Vec<(&'static str, &'static str)>, history: bool) {
         for (name, enabled) in [
             ("rt_gi_extra", self.extra),
+            ("rt_gi_surface", self.surface),
+            ("rt_hybrid", self.hybrid),
             ("rt_rough", self.rough),
             ("rt_motion_vectors", history && self.motion),
+            ("rt_temporal_reactive", history && self.reactive),
             ("rt_disk", self.disk),
+            ("rt_shadow_filter", self.shadow_filter),
             ("rt_skip_volume", !self.volume),
             ("rt_geometry_debug", self.debug),
         ] {
@@ -127,12 +158,19 @@ impl RayOptions {
 
     pub(super) fn variant(self, flags: u32) -> Variant {
         let gi = flags & VISUAL_RT_GI != 0;
+        let reflections = flags & VISUAL_RT_REFLECTIONS != 0;
         let temporal = flags & VISUAL_RT_TEMPORAL != 0;
         Variant {
-            extra: gi && (self.gi_dynamic || self.bounce_limit() > 1),
-            rough: flags & VISUAL_RT_REFLECTIONS != 0 && self.roughness > 0.0,
+            extra: gi && (self.gi_dynamic || self.bounce_limit() > 1 || self.gi_surface && self.gi_bounces > 0),
+            surface: gi && self.gi_surface && self.gi_bounces > 0,
+            hybrid: reflections && self.reflection_hybrid,
+            rough: reflections && (self.roughness > 0.0 || self.reflection_hybrid),
             motion: temporal && self.motion_vectors,
+            reactive: temporal && flags & VISUAL_RT_TEMPORAL_REACTIVE != 0,
             disk: self.shadow_radius != 1.0 || self.shadow_isolation,
+            shadow_filter: flags & VISUAL_RT_SOFT != 0
+                && self.shadow_filter
+                && self.shadow_radius > 0.0,
             volume: self.volume != 0,
             debug: self.geometry_debug != 0,
             temporal,
@@ -269,16 +307,79 @@ fn specialize_only_active_expensive_paths() {
     opt.roughness = 1.5;
     opt.gi_dynamic = true;
     opt.budget_ms = 1.0;
+    opt.budget_guard = true;
     assert_eq!(active, opt.variant(flags));
     opt.volume = 1;
     assert_ne!(active, opt.variant(flags));
     let volume = opt.variant(flags);
-    opt.volume = 2;
-    assert_eq!(volume, opt.variant(flags));
+    for level in [2, 3] {
+        opt.volume = level;
+        assert_eq!(volume, opt.variant(flags));
+    }
     opt.shadow_radius = 2.0;
     assert!(opt.variant(flags).disk);
     opt.denoiser = true;
     assert!(opt.variant(flags).gather);
+}
+
+#[test]
+fn reactive_filter_needs_history_but_not_object_motion() {
+    let opts = RayOptions::default();
+    let reactive = VISUAL_RT_TEMPORAL_REACTIVE;
+    assert_eq!(opts.variant(0), opts.variant(reactive));
+    let temporal = opts.variant(VISUAL_RT_TEMPORAL);
+    let filtered = opts.variant(VISUAL_RT_TEMPORAL | reactive);
+    assert_ne!(temporal, filtered);
+    for (variant, history, enabled) in [
+        (temporal, true, false),
+        (filtered, false, false),
+        (filtered, true, true),
+    ] {
+        let mut vars = Vec::new();
+        variant.add_defines(&mut vars, history);
+        assert_eq!(vars.contains(&("rt_temporal_reactive", "1")), enabled);
+        assert!(!vars.contains(&("rt_motion_vectors", "1")));
+    }
+}
+
+#[test]
+fn specialize_lens_filter_only_for_soft_shadows_with_nonzero_radius() {
+    let base = RayOptions::default();
+    let mut opt = RayOptions {
+        shadow_filter: true,
+        ..base
+    };
+    assert_eq!(base.variant(0), opt.variant(0));
+    assert!(!base.variant(VISUAL_RT_SOFT).shadow_filter);
+    for radius in [1.0, 3.0] {
+        opt.shadow_radius = radius;
+        let mut vars = Vec::new();
+        opt.variant(VISUAL_RT_SOFT).add_defines(&mut vars, false);
+        assert!(vars.contains(&("rt_shadow_filter", "1")));
+    }
+    opt.shadow_radius = 0.0;
+    assert!(!opt.variant(VISUAL_RT_SOFT).shadow_filter);
+}
+
+#[test]
+fn hybrid_reflections_specialize_only_with_reflections_and_reuse_the_rough_filter() {
+    let base = RayOptions::default();
+    let mut opt = RayOptions {
+        reflection_hybrid: true,
+        ..base
+    };
+    assert_eq!(base.variant(VISUAL_RT_GI), opt.variant(VISUAL_RT_GI));
+    let active = opt.variant(VISUAL_RT_REFLECTIONS);
+    assert_ne!(base.variant(VISUAL_RT_REFLECTIONS), active);
+    let mut vars = Vec::new();
+    active.add_defines(&mut vars, false);
+    assert!(vars.contains(&("rt_hybrid", "1")));
+    assert!(vars.contains(&("rt_rough", "1")));
+    opt.roughness = 1.5;
+    assert_eq!(active, opt.variant(VISUAL_RT_REFLECTIONS));
+    opt.reflection_hybrid = false;
+    let rough_only = opt.variant(VISUAL_RT_REFLECTIONS);
+    assert!(rough_only.rough && !rough_only.hybrid);
 }
 
 #[test]
@@ -303,4 +404,17 @@ fn second_bounce_gain_only_changes_the_secondary_path() {
         assert_eq!(opt.bounce_limit(), n);
         assert!(!opt.variant(VISUAL_RT_GI).extra);
     }
+}
+
+#[test]
+fn gi_surface_requires_primary_rays_and_keeps_the_extra_segment_optional() {
+    let mut opt = RayOptions::default();
+    let base = opt.variant(0);
+    opt.gi_surface = true;
+    assert_eq!(base, opt.variant(0));
+    let active = opt.variant(VISUAL_RT_GI);
+    assert!(active.extra && active.surface);
+    assert_eq!(opt.bounce_limit(), 1);
+    opt.gi_bounces = 0;
+    assert!(!opt.variant(VISUAL_RT_GI).surface);
 }

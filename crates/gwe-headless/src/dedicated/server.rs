@@ -54,6 +54,7 @@ struct DedicatedLan {
 /// The dedicated server: authoritative [`WorldSim`] + host [`NetSession`] stepped at 60 Hz.
 pub struct DedicatedServer {
     rotation: Option<Rotation>,
+    handoff: Option<handoff::Offer>,
     settings: ServerSettings,
     root: String,
     level: String,
@@ -156,7 +157,7 @@ impl DedicatedServer {
         let sim_cfg = SimConfig {
             root: root.clone(),
             level: level.clone(),
-            agents: options.sim.agents,
+            agents: options.sim.agents.checked_add(if options.travel_squad.is_empty(){0}else{32}).ok_or("too many agents")?,
             hz: settings.tick_rate,
             plan_budget: options.sim.plan_budget,
             plan_budget_us: options.sim.plan_budget_us,
@@ -190,6 +191,10 @@ impl DedicatedServer {
             sim.combat_enabled(),
             started.elapsed().as_secs_f64() * 1e3
         ));
+        if !options.travel_squad.is_empty() && options.load.is_none() {
+            sim.reserve_travel_slots(32)?;
+            sim.form_travel_party(&options.travel_squad)?;
+        }
         for _ in 0..options.sim.warmup {
             sim.tick();
         }
@@ -413,6 +418,7 @@ impl DedicatedServer {
             Instant::now(),
         );
         Ok(Self {
+            handoff: handoff::Offer::load(&root,&level,rotation.is_some())?,
             rotation,
             settings,
             root,
@@ -588,6 +594,13 @@ impl DedicatedServer {
             log::error!("dedicated: session fatal: {fatal}");
         }
         let poll_s = poll_started.elapsed().as_secs_f64() * 1e6;
+        if let Some(mut offer) = self.handoff.take() {
+            match offer.try_send(&mut self.session, &self.level, self.sim.tick) {
+                Ok(false) => self.handoff = Some(offer),
+                Ok(true) => emit("dedicated: single-player travel offered"),
+                Err(e) => emit(&format!("dedicated: single-player travel refused: {e}")),
+            }
+        }
         if let Some(mut rotation) = self.rotation.take() {
             match rotation.advance(self) {
                 Ok(true) => self.rotation = Some(rotation),
@@ -969,3 +982,6 @@ impl DedicatedServer {
 #[path = "rotation.rs"]
 mod rotation;
 use rotation::Rotation;
+
+#[path = "handoff.rs"]
+mod handoff;
