@@ -41,6 +41,7 @@ mod weapon_app;
 mod world_barrier;
 mod world_view;
 mod sim_owner;
+mod transition_probe;
 mod weather_app;
 #[cfg(test)]
 mod weather_app_tests;
@@ -151,6 +152,7 @@ struct Config {
     /// Number of simulated agents (`--sim-agents`, default 200).
     sim_agents: usize,
     /// Maximum number of simulated agents rendered as skinned NPCs (`--sim-render`, default 64).
+    transition_probe: bool,
     sim_render: usize,
     /// Culling distance of the simulated agents from the camera (`--sim-distance`, default 100 m).
     sim_distance: f32,
@@ -451,6 +453,7 @@ impl Default for Config {
             free_cam: false,
             sim: false,
             sim_agents: 200,
+            transition_probe: false,
             sim_render: 64,
             sim_distance: sim_view::DEFAULT_CULL_DISTANCE,
             sim_combat: false,
@@ -1255,6 +1258,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     .parse()
                     .map_err(|e| format!("bad --sim-agents: {e}"))?
             }
+            "--probe-transitions" => cfg.transition_probe = true,
             "--sim-render" => {
                 cfg.sim_render = next("--sim-render")?
                     .parse()
@@ -8294,6 +8298,17 @@ fn main() {
     let section = weapon.as_ref().map(|w| w.setup().section.clone());
     let model = weapon.as_ref().and_then(|w| w.viewmodel_model()).map(str::to_owned);
     let has_sim = sim.is_some();
+    if cfg.transition_probe {
+        if let (Some(a), Some(p)) = (assets.as_ref(), player_state.as_ref()) {
+            let pos = p.controller.player.position;
+            match transition_probe::check(&cfg.root, &a.level_name, [pos.x, pos.y, pos.z]) {
+                Ok((zones, hits)) => println!("transition-probe level={} zones={zones} hits={hits:?}", a.level_name),
+                Err(e) => log::warn!("transition-probe: {e}"),
+            }
+        } else {
+            log::warn!("transition-probe requires a level and a player");
+        }
+    }
     let has_player = player_state.is_some();
     let mut display = startup_step!(startup.run("models", move |cancel| {
         load_display(
