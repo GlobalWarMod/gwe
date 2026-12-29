@@ -1,4 +1,5 @@
 //! One-shot quests persisted alongside dialogue information flags.
+use super::legacy_quests::{Definition, Outcome};
 use super::*;
 use gwe_assets::{ltx::LtxDocument, AssetRoot};
 
@@ -58,7 +59,33 @@ impl SharedDialogs {
             let Some((_, record)) = inner.quest_timers.pending.pop_first() else {
                 break;
             };
-            if inner.facts.remove(&record) {
+            let Some(([id, ACTIVE, _, _, kind, _, _], _)) = fields(&record) else {
+                continue;
+            };
+            if !inner.facts.contains(&record) {
+                continue;
+            }
+            if kind == "catalog" {
+                catalog(&mut inner);
+                let effects = inner
+                    .quest_definitions
+                    .get(id)
+                    .map(|def| def.fail.clone())
+                    .unwrap_or_default();
+                if let Err(error) = inner.transact(None, &BTreeMap::new(), |host| {
+                    for effect in &effects {
+                        effect.apply(host)?;
+                    }
+                    host.facts.remove(&record);
+                    host.facts.insert(with_stage(&record, "expired"));
+                    Ok(())
+                }) {
+                    log::warn!("quest {id}: expiry effects refused: {error}");
+                    inner.facts.remove(&record);
+                    inner.facts.insert(with_stage(&record, "expired"));
+                }
+            } else {
+                inner.facts.remove(&record);
                 inner.facts.insert(with_stage(&record, "expired"));
             }
         }
@@ -90,11 +117,17 @@ fn duration(args: &[ScriptValue], index: usize) -> ScriptResult<Option<u128>> {
     }
 }
 
-fn accept(inner: &mut DialogInner, record: String, id: &str, duration: Option<u128>) -> bool {
+fn accept(
+    inner: &mut DialogInner,
+    record: String,
+    id: &str,
+    duration: Option<u128>,
+    definition: Option<&Definition>,
+) -> bool {
     if lookup(&inner.facts, id).is_some() || inner.facts.len() >= MAX_SAVE_DIALOG_LIST {
         return false;
     }
-    let record = if let Some(duration) = duration {
+    let deadline = if let Some(duration) = duration {
         let Some(deadline) = inner
             .quest_timers
             .now
@@ -102,16 +135,30 @@ fn accept(inner: &mut DialogInner, record: String, id: &str, duration: Option<u1
         else {
             return false;
         };
-        let record = format!("{record}|{deadline}");
-        inner
-            .quest_timers
-            .pending
-            .insert((deadline, record.clone()));
-        record
+        Some(deadline)
     } else {
-        record
+        None
     };
-    inner.facts.insert(record)
+    let record = match deadline {
+        Some(deadline) => format!("{record}|{deadline}"),
+        None => record,
+    };
+    let result = inner.transact(None, &BTreeMap::new(), |host| {
+        if let Some(definition) = definition {
+            for effect in &definition.init {
+                effect.apply(host)?;
+            }
+        }
+        host.facts.insert(record.clone());
+        Ok(())
+    });
+    if result.is_err() {
+        return false;
+    }
+    if let Some(deadline) = deadline {
+        inner.quest_timers.pending.insert((deadline, record));
+    }
+    true
 }
 
 pub(super) fn quest_accept(
@@ -134,6 +181,7 @@ pub(super) fn quest_accept(
         record,
         id,
         duration,
+        None,
     )))
 }
 
@@ -159,21 +207,59 @@ pub(super) fn quest_finish(
     shared: &SharedDialogs,
     args: &[ScriptValue],
 ) -> ScriptResult<ScriptValue> {
-    let id = key(args, 0)?;
+    let id_arg = key(args, 0)?;
     let mut inner = shared.lock();
-    let Some(record) = lookup(&inner.facts, id).cloned() else {
+    let canonical = id_arg.to_ascii_lowercase();
+    let Some(record) = lookup(&inner.facts, id_arg)
+        .or_else(|| {
+            lookup(&inner.facts, &canonical).filter(|record| {
+                fields(record).is_some_and(|([_, _, _, _, kind, _, _], _)| kind == "catalog")
+            })
+        })
+        .cloned()
+    else {
         return Ok(ScriptValue::Bool(false));
     };
-    let Some(([_, ACTIVE, _, _, kind, condition, reward], deadline)) = fields(&record) else {
+    let Some(([id, ACTIVE, _, _, kind, condition, reward], deadline)) = fields(&record) else {
         return Ok(ScriptValue::Bool(false));
     };
-    if deadline.is_some() && inner.quest_timers.now.is_none() {
+    if deadline.is_some_and(|due| inner.quest_timers.now.is_none_or(|now| now >= due)) {
         return Ok(ScriptValue::Bool(false));
     }
     let pay = matches!(args.get(1), Some(ScriptValue::Bool(true)));
+    let definition = if kind == "catalog" {
+        catalog(&mut inner);
+        let Some(definition) = inner.quest_definitions.get(id).cloned() else {
+            return Ok(ScriptValue::Bool(false));
+        };
+        Some(definition)
+    } else {
+        None
+    };
     let stage = if pay { "completed" } else { "cancelled" };
     let result = inner.transact(None, &BTreeMap::new(), |host| {
-        if pay {
+        let stage = if let Some(definition) = definition {
+            let (stage, effects) = if pay {
+                let (outcome, branch_effects) = definition
+                    .matching(host.infos, host.inventory)
+                    .ok_or("quest condition refused")?;
+                let (stage, effects) = match outcome {
+                    Outcome::Complete => ("completed", &definition.complete),
+                    Outcome::Fail => ("failed", &definition.fail),
+                    Outcome::Reverse => ("reversed", &definition.reverse),
+                };
+                for effect in branch_effects {
+                    effect.apply(host)?;
+                }
+                (stage, effects)
+            } else {
+                ("cancelled", &definition.cancel)
+            };
+            for effect in effects {
+                effect.apply(host)?;
+            }
+            stage
+        } else if pay {
             let ready = match kind {
                 "info" => host.infos.contains(condition),
                 "item" => host.take_item(condition, 1),
@@ -183,7 +269,10 @@ pub(super) fn quest_finish(
             if !ready || amount > i32::MAX as u32 || !host.add_money(amount.into()) {
                 return Err("quest condition or reward refused".into());
             }
-        }
+            stage
+        } else {
+            stage
+        };
         host.facts.remove(&record);
         host.facts.insert(with_stage(&record, stage));
         Ok(())
@@ -196,28 +285,44 @@ pub(super) fn quest_finish(
 
 pub(super) fn quest_journal(
     shared: &SharedDialogs,
-    _: &[ScriptValue],
+    args: &[ScriptValue],
 ) -> ScriptResult<ScriptValue> {
+    let level_filter = match args.first() {
+        Some(ScriptValue::Nil) | None => None,
+        Some(_) => Some(key(args, 0)?),
+    };
     let mut inner = shared.lock();
     catalog(&mut inner);
     let entries = records(&inner.facts)
         .filter_map(|record| {
             let ([id, stage, level, target, kind, condition, reward], deadline) = fields(record)?;
-            let active = stage == "active";
+            let active = stage == ACTIVE;
+            if level_filter.is_some_and(|filter| !active || filter != level) {
+                return None;
+            }
             let ready = active
                 && (deadline.is_none() || inner.quest_timers.now.is_some())
                 && match kind {
                     "info" => inner.infos.contains(condition),
                     "item" => inner.inventory.count(condition) > 0,
+                    "catalog" => inner
+                        .quest_definitions
+                        .get(id)
+                        .and_then(|def| def.matching(&inner.infos, &inner.inventory))
+                        .is_some_and(|(outcome, _)| outcome == Outcome::Complete),
                     _ => false,
                 };
             let definition = inner.quest_catalog.as_ref()?.section(id);
-            let title = definition
-                .and_then(|section| section.get("title"))
-                .map(|title| ScriptValue::Str(title.into()))
-                .unwrap_or(ScriptValue::Nil);
+            let text = |name| {
+                definition
+                    .and_then(|section| section.get(name))
+                    .map(|value| ScriptValue::Str(value.into()))
+                    .unwrap_or(ScriptValue::Nil)
+            };
             Some(table(vec![
-                ("title", title),
+                ("title", text("title")),
+                ("descr", text("descr")),
+                ("icon", text("icon")),
                 ("id", ScriptValue::Str(id.into())),
                 ("stage", ScriptValue::Str(stage.into())),
                 ("ready", ScriptValue::Bool(ready)),
@@ -251,30 +356,43 @@ pub(super) fn quest_journal(
 }
 
 fn catalog(inner: &mut DialogInner) -> &LtxDocument {
-    inner.quest_catalog.get_or_insert_with(|| {
-        let Some(root) = inner
-            .root
-            .as_ref()
-            .and_then(|path| AssetRoot::open(path).ok())
-        else {
-            return LtxDocument::default();
+    if inner.quest_catalog.is_none() {
+        let load = || {
+            let Some(root) = inner
+                .root
+                .as_ref()
+                .and_then(|path| AssetRoot::open(path).ok())
+            else {
+                return LtxDocument::default();
+            };
+            match LtxDocument::load(&root, "configs/misc/task_manager.ltx") {
+                Ok(document) => {
+                    for warning in document.warnings() {
+                        log::warn!("task_manager.ltx: {warning}");
+                    }
+                    for missing in document.missing_includes() {
+                        log::warn!("task_manager.ltx: missing include {missing}");
+                    }
+                    document
+                }
+                Err(error) => {
+                    log::debug!("task_manager.ltx unavailable: {error}");
+                    LtxDocument::default()
+                }
+            }
         };
-        match LtxDocument::load(&root, "configs/misc/task_manager.ltx") {
-            Ok(document) => {
-                for warning in document.warnings() {
-                    log::warn!("task_manager.ltx: {warning}");
-                }
-                for missing in document.missing_includes() {
-                    log::warn!("task_manager.ltx: missing include {missing}");
-                }
-                document
-            }
-            Err(error) => {
-                log::debug!("task_manager.ltx unavailable: {error}");
-                LtxDocument::default()
-            }
-        }
-    })
+        let document = load();
+        inner.quest_definitions = document
+            .sections()
+            .iter()
+            .filter_map(|section| Some((section.name.clone(), Definition::parse(section)?)))
+            .collect();
+        inner.quest_catalog = Some(document);
+    }
+    inner
+        .quest_catalog
+        .as_ref()
+        .expect("quest catalog initialized")
 }
 
 pub(super) fn quest_catalog(
@@ -282,7 +400,14 @@ pub(super) fn quest_catalog(
     _: &[ScriptValue],
 ) -> ScriptResult<ScriptValue> {
     let mut inner = shared.lock();
-    let mut sections: Vec<_> = catalog(&mut inner).sections().iter().collect();
+    catalog(&mut inner);
+    let mut sections: Vec<_> = inner
+        .quest_catalog
+        .as_ref()
+        .unwrap()
+        .sections()
+        .iter()
+        .collect();
     sections.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     Ok(array(
         sections
@@ -303,7 +428,7 @@ pub(super) fn quest_catalog(
                     ("target_functor", text("target_functor")),
                     (
                         "supported",
-                        ScriptValue::Bool(legacy_condition(section).is_some()),
+                        ScriptValue::Bool(inner.quest_definitions.contains_key(&section.name)),
                     ),
                 ])
             })
@@ -311,41 +436,11 @@ pub(super) fn quest_catalog(
     ))
 }
 
-fn valid_key(value: &str) -> bool {
+pub(super) fn valid_key(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && !value.contains('|')
         && !value.chars().any(char::is_control)
-}
-
-fn legacy_condition(section: &gwe_assets::ltx::LtxSection) -> Option<&str> {
-    if !valid_key(&section.name)
-        || section.items().iter().any(|(key, _)| {
-            !matches!(
-                key.to_ascii_lowercase().as_str(),
-                "title"
-                    | "descr"
-                    | "target"
-                    | "icon"
-                    | "prior"
-                    | "storyline"
-                    | "dont_send_update_news"
-                    | "condlist_0"
-            )
-        })
-    {
-        return None;
-    }
-    let (info, state) = section
-        .get("condlist_0")?
-        .strip_prefix("{+")?
-        .split_once('}')?;
-    (state.trim() == "complete"
-        && valid_key(info)
-        && info
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
-    .then_some(info)
 }
 
 pub(super) fn quest_accept_catalog(
@@ -354,12 +449,28 @@ pub(super) fn quest_accept_catalog(
 ) -> ScriptResult<ScriptValue> {
     let id = key(args, 0)?.to_ascii_lowercase();
     let level = key(args, 1)?;
-    let target = key(args, 2)?;
+    let target = match args.get(2) {
+        Some(ScriptValue::Nil) | None => None,
+        Some(_) => Some(key(args, 2)?),
+    };
     let duration = duration(args, 3)?;
     let mut inner = shared.lock();
-    let Some(condition) = catalog(&mut inner).section(&id).and_then(legacy_condition) else {
+    catalog(&mut inner);
+    let Some(definition) = inner.quest_definitions.get(&id).cloned() else {
         return Ok(ScriptValue::Bool(false));
     };
-    let record = format!("{PREFIX}{id}|active|{level}|{target}|info|{condition}|0");
-    Ok(ScriptValue::Bool(accept(&mut inner, record, &id, duration)))
+    let Some(target) = target
+        .or_else(|| inner.quest_catalog.as_ref()?.section(&id)?.get("target"))
+        .filter(|target| valid_key(target))
+    else {
+        return Ok(ScriptValue::Bool(false));
+    };
+    let record = format!("{PREFIX}{id}|active|{level}|{target}|catalog|-|0");
+    Ok(ScriptValue::Bool(accept(
+        &mut inner,
+        record,
+        &id,
+        duration,
+        Some(&definition),
+    )))
 }

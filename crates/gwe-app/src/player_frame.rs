@@ -53,6 +53,7 @@ impl WorldInput<'_> {
             let aim = self.player.as_deref().map(crate::weapon_app::aim_from_player);
             prop.before_tick(&mut world.physics, aim)?;
             prop.sync_passages(world);
+            prop.apply_blasts(world);
         }
         if let Some(host) = self.host.as_mut() {
             let picked = host.begin_world_tick(self.player.as_deref(), world);
