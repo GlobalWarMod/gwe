@@ -487,25 +487,29 @@ fn supplement(
 ) -> usize {
     let start = candidates.len();
     if let Some(graph) = nav {
-        for id in spread_nodes(graph.node_count() as usize) {
-            if spawns.len() >= requested {
-                break;
-            }
-            let pos = graph.node_position(id as NodeId);
-            if !(pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite()) {
-                continue;
-            }
-            // Probe from 1.2 m above the node (nodes sit at floor..floor+1 m):
-            // a floor far from the node height belongs to another storey.
-            let origin = Vec3::new(pos[0], pos[1] + 1.2, pos[2]);
-            if let Some(center) = probe_floor(physics, origin, 2.4) {
-                if (center.y - pos[1]).abs() <= 1.3
-                    && reserve.is_free(center, SPAWN_MIN_SEPARATION)
-                    && valid_spawn(physics, center)
-                {
-                    reserve.insert(center);
-                    candidates.push(center);
-                    spawns.push(center);
+        // Reserve room for the first stride before filling narrow gaps.
+        // Fall back to the original spacing to preserve dense-level capacity.
+        for separation in [1.4, SPAWN_MIN_SEPARATION] {
+            for id in spread_nodes(graph.node_count() as usize) {
+                if spawns.len() >= requested {
+                    break;
+                }
+                let pos = graph.node_position(id as NodeId);
+                if !(pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite()) {
+                    continue;
+                }
+                // Probe from 1.2 m above the node (nodes sit at floor..floor+1 m):
+                // a floor far from the node height belongs to another storey.
+                let origin = Vec3::new(pos[0], pos[1] + 1.2, pos[2]);
+                if let Some(center) = probe_floor(physics, origin, 2.4) {
+                    if (center.y - pos[1]).abs() <= 1.3
+                        && reserve.is_free(center, separation)
+                        && valid_spawn(physics, center)
+                    {
+                        reserve.insert(center);
+                        candidates.push(center);
+                        spawns.push(center);
+                    }
                 }
             }
         }

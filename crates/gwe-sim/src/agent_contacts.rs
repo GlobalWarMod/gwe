@@ -1081,6 +1081,55 @@ impl Pass<'_> {
                     );
                 }
             }
+            // If projections exhausted the budget against a neighbour, veto
+            // the horizontal step as a whole. Revert only a new penetration
+            // and keep the solved vertical state. A veto replaces all prior
+            // trials for this agent and consumes the entire remaining budget.
+            if capsule_distance(positions[ii], positions[jj]) < 2. * AGENT_RADIUS
+                && capsule_distance(agents[ii].old, agents[jj].old) >= 2. * AGENT_RADIUS
+            {
+                let retreat = |k: usize| {
+                    let mut target = agents[k].old;
+                    target.y = positions[k].y;
+                    // Preserve corrections that already pushed this agent
+                    // back past its starting point to resolve an older overlap.
+                    let d = positions[k] - target;
+                    let v = agents[k].proposed - target;
+                    (self.moved[k] && d.x * v.x + d.z * v.z > 0.
+                        && (target - agents[k].proposed).length() <= MAX_CORRECTION_M)
+                        .then_some(target)
+                };
+                let (a, b) = (retreat(ii), retreat(jj));
+                let diameter = 2. * AGENT_RADIUS;
+                // Two approaching movers can each block a unilateral retreat.
+                // Validate both destinations before publishing either one.
+                let mut targets = [(ii, a), (jj, b)];
+                if a.is_some_and(|p| capsule_distance(p, positions[jj]) >= diameter) {
+                    targets[1].1 = None;
+                } else if b.is_some_and(|p| capsule_distance(positions[ii], p) >= diameter) {
+                    targets[0].1 = None;
+                } else if !matches!((a,b), (Some(x),Some(y)) if capsule_distance(x,y) >= diameter) {
+                    continue;
+                }
+                // An unchanged unilateral retreat within the remaining budget
+                // already failed its static check above.
+                if targets.iter().any(|(_, p)| p.is_none())
+                    && targets.iter().any(|(k, p)| p.is_some_and(|v|
+                        (v - positions[*k]).length() <= self.budget[*k] + 1e-9))
+                {
+                    continue;
+                }
+                if targets.iter().all(|(_, p)| p.is_none_or(|v| self.check_shift(physics, v, report))) {
+                    for (k, target) in targets {
+                        if let Some(target) = target {
+                            positions[k] = target;
+                            self.budget[k] = 0.;
+                            self.record_correction(k, report);
+                            changed = true;
+                        }
+                    }
+                }
+            }
         }
         changed
     }
@@ -1517,6 +1566,27 @@ mod tests {
             old,
             proposed,
         }
+    }
+
+    #[test]
+    fn two_movers_can_cancel_a_joint_penetration_after_spending_their_budget() {
+        use gwe_physics::{BodyDesc, ColliderShape};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+        let mut world = RapierPhysicsWorld::new();
+        world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(2., 0.5, 2.))
+            .at(Vec3::new(0., -0.5, 0.))).unwrap();
+        world.step(1. / 60.);
+        let at = |x| Vec3::new(x, 0.92, 0.);
+        let agents = [agent(0, 0, at(-0.4), at(-0.2)), agent(1, 1, at(0.4), at(0.2))];
+        let mut positions = [at(-0.2), at(0.2)];
+        let mut report = ContactReport::default();
+        let mut pass = Pass {
+            watch: &[(0, 1)], moved: &[true, true],
+            disp: &[at(0.2) - at(0.), at(-0.2) - at(0.)],
+            budget: &mut [0., 0.], probes: None, writes: &mut [],
+        };
+        assert!(pass.project(&world, &agents, &mut positions, &mut report));
+        assert_eq!(positions, [at(-0.4), at(0.4)]);
     }
 
     #[test]
