@@ -3293,7 +3293,10 @@ impl NetSession {
     }
 
     fn action_ms(&self) -> u64 {
-        self.world_ms.unwrap_or_else(|| self.session_ms())
+        // Leave room for a shot just before a restart. The save format stores
+        // unsigned last-shot timestamps, so rebasing at zero would otherwise
+        // restart the entire cooldown. Only intent timestamps use this epoch.
+        intents::action_time(self.world_ms.unwrap_or_else(|| self.session_ms()))
     }
 
     /// After local movement and before the NPC world step. Keep the 60 Hz
