@@ -1647,6 +1647,21 @@ enum MotionWrite {
     Finished(Vec3),
 }
 
+// The common settled-crowd case needs a handful of recovery probes.
+// Stop recording on overflow and let the owner scan the original outcomes.
+const RESNAP_LIST_LIMIT: usize = 256;
+
+#[inline]
+fn record_move(pt: &mut PhysicsTick, pending: &mut Vec<usize>, i: usize, out: &CharacterMoveOutcome) -> bool {
+    if pt.record_grounded(out) {
+        return true;
+    }
+    if out.error.is_none() && pending.len() <= RESNAP_LIST_LIMIT {
+        pending.push(i);
+    }
+    false
+}
+
 // Despawning a traveller typically swaps just one ECS row with the
 // last one. Continue streaming matching slots and look up only exceptions.
 // Bound the scratch even when the entire archetype has been reordered.
@@ -1656,7 +1671,9 @@ fn store_grounded(
     outcomes: &[CharacterMoveOutcome],
     writes: &mut [MotionWrite],
     pt: &mut PhysicsTick,
+    pending: &mut Vec<usize>,
 ) {
+    pending.clear();
     debug_assert!(entities.len() >= outcomes.len());
     let mut dense = world.query::<(Entity, &mut Position, &mut Velocity)>();
     let mut exceptions = [0usize; 128];
@@ -1670,7 +1687,7 @@ fn store_grounded(
             }
             exceptions[count] = i;
             count += 1;
-        } else if pt.record_grounded(&outcomes[i]) {
+        } else if record_move(pt, pending, i, &outcomes[i]) {
             writes[i] = store_motion(Some(pos), Some(vel), &outcomes[i]);
         }
         suffix += 1;
@@ -1680,7 +1697,7 @@ fn store_grounded(
         let mut query = state.query_mut(world);
         for i in exceptions[..count].iter().copied().chain(suffix..outcomes.len()) {
             let out = &outcomes[i];
-            if pt.record_grounded(out) {
+            if record_move(pt, pending, i, out) {
                 let (pos, vel) = query.get_mut(entities[i]).unwrap_or_default();
                 writes[i] = store_motion(pos, vel, out);
             }
@@ -2009,6 +2026,7 @@ pub struct WorldSim {
     moved_this_tick: u64,
     // Tick-local results only, cleared after the ordered commit.
     motion_writes: Vec<MotionWrite>,
+    pending_resnap: Vec<usize>,
     /// Dedup stamps of the workload pass: `seen_stamp[id] == stamp` marks the
     /// `(id, generation)` identity as already counted this tick.
     seen_stamp: Vec<u64>,
@@ -2644,6 +2662,7 @@ impl WorldSim {
             unique_planned_ever: 0,
             moved_this_tick: 0,
             motion_writes: Vec::new(),
+            pending_resnap: Vec::new(),
             seen_stamp: vec![0u64; placed],
             seen_generation: vec![0u32; placed],
             spawn_checks: SpawnCheckpoints {
@@ -2676,6 +2695,14 @@ impl WorldSim {
 
     /// Capsule centres of the live (not removed) agents, read from the ECS.
     fn live_positions(&self) -> Vec<Vec3> {
+        if crowd_parallel(self.agents.len()) {
+            let world = &self.world;
+            return self.agents.par_iter().with_min_len(CROWD_CHUNK)
+                .filter(|a| !a.removed)
+                .filter_map(|a| world.get::<Position>(a.entity))
+                .map(|p| Vec3::new(p.0.x, p.0.y, p.0.z))
+                .collect();
+        }
         let mut out = Vec::with_capacity(self.agents.len());
         for agent in &self.agents {
             if agent.removed {
@@ -4543,6 +4570,7 @@ impl WorldSim {
                 self.motion_writes.resize(outcomes.len(), MotionWrite::Deferred);
                 store_grounded(
                     &mut self.world, &self.request_entities, outcomes, &mut self.motion_writes, &mut pt,
+                    &mut self.pending_resnap,
                 );
             } else {
                 for out in outcomes {
@@ -4922,7 +4950,18 @@ impl WorldSim {
         counters: &mut TickCounters,
     ) {
         let n = self.agents.len().min(outcomes.len());
-        for i in 0..n {
+        // The dense ECS stream and its keyed exceptions may have visited
+        // slots out of order. Restore the original serial recovery order.
+        let sparse = n != 0 && self.motion_writes.len() == n
+            && self.pending_resnap.len() <= RESNAP_LIST_LIMIT;
+        let count = if sparse {
+            self.pending_resnap.sort_unstable();
+            self.pending_resnap.len()
+        } else {
+            n
+        };
+        for slot in 0..count {
+            let i = if sparse { self.pending_resnap[slot] } else { slot };
             if self.motion_writes.get(i).is_some_and(|w| !matches!(w, MotionWrite::Deferred)) {
                 continue;
             }
@@ -9772,6 +9811,26 @@ return mod
     }
 
     #[test]
+    fn crowd_resnap_records_only_successful_airborne_moves_and_bounds_overflow() {
+        let mut pt = PhysicsTick::default();
+        let mut pending = Vec::new();
+        let mut out = CharacterMoveOutcome::failed(
+            CharacterId(0), Vec3::ZERO, gwe_physics::PhysicsError::InvalidArgument("test"),
+        );
+        assert!(!record_move(&mut pt, &mut pending, 0, &out));
+        out.error = None;
+        out.grounded = true;
+        assert!(record_move(&mut pt, &mut pending, 1, &out));
+        assert!(pending.is_empty());
+        out.grounded = false;
+        for i in 2..RESNAP_LIST_LIMIT + 10 {
+            assert!(!record_move(&mut pt, &mut pending, i, &out));
+        }
+        assert_eq!(pending.len(), RESNAP_LIST_LIMIT + 1);
+        assert_eq!(pending[0], 2);
+    }
+
+    #[test]
     fn grounded_stream_resumes_by_entity_after_a_reorder() {
         if !level_available() {
             return;
@@ -9799,7 +9858,9 @@ return mod
         let mut pt = PhysicsTick::default();
         sim.build_requests();
         assert!(sim.request_entities.iter().copied().eq(sim.agents.iter().map(|a| a.entity)));
-        store_grounded(&mut sim.world, &sim.request_entities, &outcomes, &mut writes, &mut pt);
+        let mut pending = Vec::new();
+        store_grounded(&mut sim.world, &sim.request_entities, &outcomes, &mut writes, &mut pt, &mut pending);
+        assert_eq!(pending, [2]);
         assert_eq!((pt.grounded, pt.collisions, pt.colliding), (4, 10, 5));
         for (i, a) in sim.agents.iter().enumerate() {
             let pos = sim.world.get::<Position>(a.entity).map(|p| p.0);

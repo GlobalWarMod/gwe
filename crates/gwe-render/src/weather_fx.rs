@@ -150,9 +150,8 @@ impl ThunderboltSettings {
             if let Some(rest) = line.strip_prefix('[') {
                 if let Some(name) = rest.strip_suffix(']') {
                     section = name.trim().to_ascii_lowercase();
-                    pending_collection = section
-                        .starts_with("thunderbolt_collection")
-                        .then(|| section.clone());
+                    pending_collection = (section.starts_with("thunderbolt_collection")
+                        || section.starts_with("collection_")).then(|| section.clone());
                 }
                 continue;
             }

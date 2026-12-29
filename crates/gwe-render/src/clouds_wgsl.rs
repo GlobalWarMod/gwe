@@ -399,7 +399,7 @@ mod tests {
             );
             assert!(p.layers.iter().all(|l| l.altitude >= 900.0), "{stem}: layer too low");
             assert!(
-                p.shadow_strength >= 0.0 && p.shadow_strength < 0.5,
+                p.shadow_strength >= 0.0 && p.shadow_strength <= if p.kind == CloudProfileKind::Clear { 0.8 } else { 0.5 },
                 "{stem}: shadow strength {} out of range",
                 p.shadow_strength
             );
@@ -416,6 +416,46 @@ mod tests {
         }
         assert!(checked >= 5, "expected the STALKER weathers, checked {checked}");
         eprintln!("checked {checked} weather files");
+    }
+
+    #[test]
+    fn fair_weather_reacts_to_moisture_and_heating_without_affecting_other_decks() {
+        use crate::clouds_profile::{pack_cloud_view, CloudConvection};
+        let profile = CloudProfiles::by_kind(CloudProfileKind::Clear);
+        let settings = CloudSettings::default();
+        let wind = CloudWeather::from_weather(20.0, 0.0);
+        let raw = pack_cloud_view(&settings, &profile, wind, 0.0, true, true);
+        let column = |humidity, updraft, energy| {
+            let mut u = raw;
+            CloudConvection { enabled: true, humidity, updraft }
+                .apply(&mut u, [0.0, 1.0, 0.0, energy]);
+            u
+        };
+        let moist = column(0.8, 1.0, 0.4);
+        let dry = column(0.35, 1.0, 0.4);
+        let dark = column(0.8, 1.0, 0.0);
+        let rising = column(0.8, 2.0, 0.4);
+        let base = |u: &[f32; CLOUD_UNIFORM_FLOATS]| u[20] + u[27] * 0.5;
+        assert!(base(&moist) < base(&dry) && moist[24] > dry[24]);
+        assert!(moist[25] > dry[25] && moist[25] > dark[25]);
+        assert!(rising[27] < moist[27] && moist[27] < dark[27]);
+        assert!((base(&rising) - base(&moist)).abs() < 0.01);
+        assert!(moist[16] > 0.0 && moist[16] < 1.0);
+        assert_eq!(&moist[17..20], &[0.0, 2.4, 0.0]);
+        assert_eq!(column(f32::NAN, f32::INFINITY, 0.4), column(0.6, 1.0, 0.4));
+        let mut disabled = raw;
+        CloudConvection { enabled: false, ..Default::default() }
+            .apply(&mut disabled, [0.0, 1.0, 0.0, 0.4]);
+        assert_eq!(&raw[20..], &disabled[20..]);
+        let storm = CloudProfiles::by_kind(CloudProfileKind::Storm);
+        let mut u = pack_cloud_view(&settings, &storm, wind, 0.0, true, true);
+        let before = u;
+        CloudConvection::default().apply(&mut u, [0.6, 0.8, 0.0, 0.6]);
+        assert_eq!(u[20..], before[20..]);
+        let mut legacy = pack_cloud_view(&settings, &profile, wind, 0.0, false, false);
+        let before = legacy;
+        CloudConvection::default().apply(&mut legacy, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(legacy, before);
     }
 
     #[test]
@@ -484,7 +524,7 @@ mod tests {
         assert!(nimbus <= storm + 1e-6, "nimbus {nimbus} <= storm {storm}");
         assert!(frac(CloudProfileKind::Altocumulus) > clear);
         assert!(frac(CloudProfileKind::Altocumulus) < stratus);
-        assert!(clear <= 0.15, "clear stays nearly empty");
+        assert!(clear <= 0.25, "fair weather leaves most of the sky open");
 
         // Sampling the CPU reference over a grid matches the ordering.
         let mean_cov = |k: CloudProfileKind| {
@@ -511,7 +551,7 @@ mod tests {
             m_nimbus > 0.8,
             "nimbus is a solid deck, mean density {m_nimbus}"
         );
-        assert!(m_clear < 0.15, "clear has almost no sampling: {m_clear}");
+        assert!(m_clear > 0.01 && m_clear < 0.22, "scattered sunny clouds: {m_clear}");
     }
 
     #[test]

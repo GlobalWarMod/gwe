@@ -914,6 +914,50 @@ mod d1_load_state {
     }
 
     #[test]
+    fn surge_effect_reuses_cubes_and_restores_weather_in_one_session() {
+        let Some(root) = real_root() else { return };
+        if !Path::new(&root).join("gamedata/configs/weathers/weather_surge.ltx").is_file() {
+            return;
+        }
+        let _gpu = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut renderer) = test_renderer() else { return };
+        let cfg = crate::Config {
+            root: root.clone(), weather: Some("weather_default_clear".into()),
+            weather_fx: WeatherFxMode::High, ..Default::default()
+        };
+        crate::apply_sky_options(&mut renderer, &cfg);
+        let base = renderer.sky();
+        let mut rt = WeatherRuntime::new(&cfg);
+        let cvars = cvars_app::new_registry();
+        let mut opts = cvars_app::weather_from_cvars(&cvars_app::lock(&cvars));
+        opts.weather_name = "weather_default_clear".into();
+        opts.effect = "weather_surge".into();
+        rt.frame(&mut renderer, &cvars, 120.0, DT, &opts, 1, 0);
+        assert!(rt.current_sample().unwrap().sky_texture.contains("13_vibros"));
+        assert_ne!(renderer.sky().sky_color, [0.0; 3]);
+        assert!(renderer.sky_cube_bound());
+        let first = rt.stats().texture_reloads;
+        rt.frame(&mut renderer, &cvars, 121.0, DT, &opts, 1, 0);
+        assert_eq!(rt.stats().texture_reloads, first);
+        rt.frame(&mut renderer, &cvars, 180.0, DT, &opts, 1, 0);
+        assert!(rt.current_sample().unwrap().sky_texture.contains("12_vibros"));
+        rt.frame(&mut renderer, &cvars, 301.0, DT, &opts, 1, 0);
+        assert_eq!(rt.stats().texture_reloads, first + 2);
+        assert_eq!(renderer.sky(), base);
+        assert!(renderer.sky_cube_bound());
+        assert!(renderer.weather_fx().thunderbolt_collection.is_empty());
+        // Starting from the console anchors the effect to the command time.
+        opts.effect = "off".into();
+        rt.frame(&mut renderer, &cvars, 600.0, DT, &opts, 2, 0);
+        opts.effect = "weather_surge".into();
+        rt.frame(&mut renderer, &cvars, 601.0, DT, &opts, 3, 0);
+        assert_eq!(rt.current_sample().unwrap().section, "v_01");
+        opts.effect = "off".into();
+        rt.frame(&mut renderer, &cvars, 602.0, DT, &opts, 4, 0);
+        assert_eq!(renderer.sky(), base);
+    }
+
+    #[test]
     fn d1_runtime_apply_fx_tracks_thunderbolt_collection() {
         let Some(root) = real_root() else {
             eprintln!("no game root with weather configs; skipping thunderbolt FX test");

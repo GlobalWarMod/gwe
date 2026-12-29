@@ -1811,7 +1811,20 @@ impl CrowdStep {
     const REUSED: u8 = 4;
     const WALK_REUSED: u8 = 8;
 
+    fn decision(row: &BatchMove) -> u8 {
+        let write = row.target.is_some();
+        let invalid = write && !row.position.is_finite();
+        (u8::from(write) * Self::WRITE)
+            | (u8::from(invalid) * Self::INVALID)
+            | (u8::from(row.reused) * Self::REUSED)
+            | (u8::from(row.walk_reused) * Self::WALK_REUSED)
+    }
+
     fn defer_dense(&mut self, first: CharacterId) {
+        self.defer_decisions(|offset| CharacterId(first.0 + offset));
+    }
+
+    fn defer_decisions(&mut self, character: impl Fn(u32) -> CharacterId) {
         let _bodies = gwe_profiler::zone!("phys/batch/apply_bodies");
         let mut reused = 0usize;
         let mut walks = 0usize;
@@ -1826,7 +1839,7 @@ impl CrowdStep {
             let mut writes = flags & u64::from_le_bytes([Self::WRITE; 8]);
             while writes != 0 {
                 let offset = i as u32 * 8 + writes.trailing_zeros() / 8;
-                self.targets.push(CharacterId(first.0 + offset));
+                self.targets.push(character(offset));
                 writes &= writes - 1;
             }
         }
@@ -2874,8 +2887,8 @@ impl RapierPhysicsWorld {
             );
     }
 
-    fn apply_batch_targets(&mut self, requests: &[CharacterMoveRequest]) {
-        let moves = &self.batch_computed[..requests.len()];
+    fn apply_batch_targets(&mut self, n: usize) {
+        let moves = &self.batch_computed[..n];
         let bodies = &mut self.bodies;
         let _bodies = gwe_profiler::zone!("phys/batch/apply_bodies");
         // Keep target order stable, including when a later world edit
@@ -2883,15 +2896,12 @@ impl RapierPhysicsWorld {
         let mut writes = 0usize;
         let mut reused = 0usize;
         let mut walks = 0usize;
-        for (i, computed) in moves.iter().enumerate() {
+        for computed in moves {
             let Some(computed) = computed else { continue };
             reused += usize::from(computed.reused);
             walks += usize::from(computed.walk_reused);
             if let Some(handle) = computed.target {
-                if self.crowd.pending {
-                    self.crowd.blocked |= !computed.position.is_finite();
-                    self.crowd.targets.push(requests[i].character);
-                } else if let Some(rb) = bodies.get_mut(handle) {
+                if let Some(rb) = bodies.get_mut(handle) {
                     CrowdStep::queue_translation(rb, computed.position);
                 }
                 writes += 1;
@@ -3733,15 +3743,24 @@ impl RapierPhysicsWorld {
         // A consecutive range proves uniqueness without an epoch table. Its
         // slots may include removed characters, which still fail individually.
         #[cfg(feature = "parallel")]
-        let dense = {
+        let dense_len = {
             let start = requests[0].character.0 as usize;
-            parallel_apply
-                && n <= self.characters.len().saturating_sub(start)
-                && requests
-                    .iter()
-                    .enumerate()
-                    .all(|(i, r)| r.character.0 as usize == start + i)
+            if parallel_apply && n <= self.characters.len().saturating_sub(start) {
+                let prefix = requests.iter().enumerate()
+                    .position(|(i, r)| r.character.0 as usize != start + i).unwrap_or(n);
+                // A traveller can replace one of the vacant final slots. Prove
+                // the small suffix is disjoint and unique before any writes.
+                if prefix == n || (prefix >= CROWD_STEP_MIN && n - prefix <= 64
+                    && requests[prefix..].iter().enumerate().all(|(i, r)| {
+                        let id = r.character.0 as usize;
+                        id >= start + prefix && id < self.characters.len()
+                            && !requests[prefix..prefix+i].iter().any(|q| q.character == r.character)
+                    }))
+                { prefix } else { 0 }
+            } else { 0 }
         };
+        #[cfg(feature = "parallel")]
+        let dense = dense_len != 0;
         #[cfg(not(feature = "parallel"))]
         let dense = false;
         if n > 1 && !dense {
@@ -3804,7 +3823,7 @@ impl RapierPhysicsWorld {
         let filter = (parallel_apply || self.crowd.pending) && self.filter_body_writes;
         #[cfg(feature = "parallel")]
         let committed_step = {
-            let range = (dense && self.crowd.pending).then_some((requests[0].character, n));
+            let range = (dense && self.crowd.pending).then_some((requests[0].character, dense_len));
             let consecutive = range.is_some() && self.crowd.dense_range == range;
             self.crowd.dense_range = range;
             // Fresh controllers have identical current and queued poses.
@@ -3860,7 +3879,8 @@ impl RapierPhysicsWorld {
                 // Recheck the target even on a cache hit.
                 #[cfg(feature = "parallel")]
                 let target = if filter
-                    && unchanged_batch_target(ctx.bodies, entry, result.position, committed_step)
+                    && unchanged_batch_target(ctx.bodies, entry, result.position,
+                        committed_step.filter(|_| (req.character.0 as usize) < requests[0].character.0 as usize + dense_len))
                 {
                     None
                 } else {
@@ -3897,10 +3917,10 @@ impl RapierPhysicsWorld {
                     // queries read the separate, immutable MoveCtx, including
                     // when the Full controller can see other capsules.
                     let start = requests[0].character.0 as usize;
-                    let resolved = computed
+                    let resolved = computed[..dense_len]
                         .par_iter_mut()
-                        .zip(requests.par_iter())
-                        .zip(self.characters[start..start + n].par_iter_mut())
+                        .zip(requests[..dense_len].par_iter())
+                        .zip(self.characters[start..start + dense_len].par_iter_mut())
                         .with_min_len(16)
                         // Leave more dense movement ranges available to steal
                         // when a worker is descheduled mid-batch.
@@ -3911,39 +3931,56 @@ impl RapierPhysicsWorld {
                                 let outcome = compute(slot, req, entry.as_ref());
                                 let decision = if let (Some(entry), Some(row)) = (entry, slot) {
                                     entry.apply(row);
-                                    let write = row.target.is_some();
-                                    let invalid = write && !row.position.is_finite();
-                                    (u8::from(write) * CrowdStep::WRITE)
-                                        | (u8::from(invalid) * CrowdStep::INVALID)
-                                        | (u8::from(row.reused) * CrowdStep::REUSED)
-                                        | (u8::from(row.walk_reused) * CrowdStep::WALK_REUSED)
+                                    CrowdStep::decision(row)
                                 } else {
                                     0
                                 };
                                 (outcome, decision)
                             },
                         );
+                    let mut outcomes = buffer;
                     if self.crowd.pending {
-                        // Indexed unzip clears both vectors before writing.
-                        // No previous decisions or collisions can survive.
-                        let mut outcomes = buffer;
                         resolved.unzip_into_vecs(&mut outcomes, &mut self.crowd.decisions);
-                        outcomes
                     } else {
-                        resolved.map(|(outcome, _)| outcome).collect()
+                        resolved.map(|(outcome, _)| outcome).collect_into_vec(&mut outcomes);
                     }
+                    for i in dense_len..n {
+                        let req = &requests[i];
+                        let entry = &mut self.characters[req.character.0 as usize];
+                        let slot = &mut computed[i];
+                        outcomes.push(compute(slot, req, entry.as_ref()));
+                        let mut decision = 0;
+                        if let (Some(entry), Some(row)) = (entry, slot) {
+                            entry.apply(row);
+                            decision = CrowdStep::decision(row);
+                        }
+                        if self.crowd.pending {
+                            self.crowd.decisions.push(decision);
+                        }
+                    }
+                    outcomes
                 } else {
-                    computed
+                    // An arrival may replace a single reserved slot with a
+                    // non-consecutive ID. Reuse the outcome storage and emit
+                    // compact flags here too. Apply entries only after the join.
+                    let resolved = computed
                         .par_iter_mut()
                         .zip(requests.par_iter())
                         .map_init(
                             || gwe_profiler::tracy_zone!(rayon, "worker/phys/compute"),
                             |_, (slot, req)| {
                                 let entry = self.characters.get(req.character.0 as usize);
-                                compute(slot, req, entry.and_then(Option::as_ref))
+                                let outcome = compute(slot, req, entry.and_then(Option::as_ref));
+                                (outcome, slot.as_ref().map_or(0, CrowdStep::decision))
                             },
-                        )
-                        .collect()
+                        );
+                    let mut outcomes = buffer;
+                    if self.crowd.pending {
+                        resolved.unzip_into_vecs(&mut outcomes, &mut self.crowd.decisions);
+                    } else {
+                        resolved.map(|(outcome, _)| outcome).collect_into_vec(&mut outcomes);
+                    }
+                    outcomes
                 }
             }
             #[cfg(not(feature = "parallel"))]
@@ -3966,12 +4003,14 @@ impl RapierPhysicsWorld {
             if !dense {
                 self.apply_scattered_entries(n);
             }
-            if dense && self.crowd.pending {
+            if dense_len != n && self.crowd.pending {
+                self.crowd.defer_decisions(|i| requests[i as usize].character);
+            } else if dense && self.crowd.pending {
                 // Consecutive IDs and indexed unzip preserve request order,
                 // including holes. No second read of all controller states.
                 self.crowd.defer_dense(requests[0].character);
             } else {
-                self.apply_batch_targets(requests);
+                self.apply_batch_targets(n);
             }
             return Ok(outcomes);
         }

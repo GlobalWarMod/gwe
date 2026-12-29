@@ -35,8 +35,17 @@ def sample(path):
     )
     if int(ticks) < 100:
         raise ValueError(f"{path}: too few destination ticks for p99")
-    key = src, dst, count, run["frame_count"], hz
-    return key, tuple(map(float, (total, install, second, median, p95, peak, avg, tail, worst)))
+    mode = re.search(r"^cvars: .*?\bworld_preload_neighbors=(\d+)", text, re.MULTILINE)
+    preload = mode[1] if mode else "default"
+    latency = re.findall(
+        r"travel route selection_to_submit_ms=([\d.]+) preselection_ms=([\d.]+) eligible_to_submit_ms=([\d.]+)",
+        text,
+    )
+    if len(latency) > 1:
+        raise ValueError(f"{path}: multiple route timers")
+    timings = latency[0] if latency else ("nan",) * 3
+    key = src, dst, count, run["frame_count"], hz, preload, bool(latency)
+    return key, tuple(map(float, (*timings, total, install, second, median, p95, peak, avg, tail, worst)))
 
 
 def main():
@@ -52,10 +61,10 @@ def main():
             groups[key].append(row)
 
     print("Medians in ms. Last column is the worst tick across all runs.")
-    print("route agents frames Hz runs total install second median30 p95_30 max30 avg_tick p99_tick max_tick worst")
-    for (src, dst, count, frames, hz), rows in sorted(groups.items()):
+    print("route agents frames Hz preload runs select_submit preselect eligible_submit total install second median30 p95_30 max30 avg_tick p99_tick max_tick worst")
+    for (src, dst, count, frames, hz, preload, _), rows in sorted(groups.items()):
         columns = list(zip(*rows))
-        print(f"{src}->{dst}", count, frames, hz, len(rows),
+        print(f"{src}->{dst}", count, frames, hz, preload, len(rows),
               *(f"{statistics.median(c):.3f}" for c in columns), max(columns[-1]))
 
 

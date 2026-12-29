@@ -107,6 +107,15 @@ const TRACKED_CVARS: &[&str] = &[
     "r_rt_gi_strength",
     "r_rt_reflection_strength",
     "r_cloud_brightness",
+    "r_sky_stars",
+    "r_sky_moon",
+    "r_moon_phase",
+    "r_sky_twilight",
+    "r_sky_palette",
+    "r_surge_light",
+    "r_cloud_physics",
+    "r_cloud_humidity",
+    "r_cloud_updraft",
     "r_rt_history_weight",
     "r_rt_target_fps",
     "r_deferred",
@@ -127,6 +136,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_rain",
     "r_weather",
     "r_weather_hour",
+    "r_weather_effect",
     "r_clouds",
     "r_clouds_mode",
     "r_cloud_density",
@@ -210,7 +220,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "r_cloud_density" | "r_cloud_opacity" | "r_cloud_shadow"
         | "r_cloud_shadow_strength" | "r_cloud_speed" | "r_cloud_scale"
         | "r_clouds_quality" | "r_weather_fx" | "r_lightning" | "r_flares" => ChangeKind::Weather,
-        "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
+        "r_weather_effect" | "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
         | "r_weather_fog_falloff" | "r_weather_fog_base" | "r_weather_fog_top"
         | "r_weather_wet" | "r_weather_rain_layers" | "r_weather_gust"
         | "r_weather_gust_period" => ChangeKind::WeatherVisual,
@@ -233,6 +243,8 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "ui_lua" | "ui_lua_screen" | "ui_lang" | "ui_hud" | "ui_hud_inventory" => {
             ChangeKind::Restart
         }
+        "r_sky_stars" | "r_sky_moon" | "r_moon_phase" | "r_sky_twilight" | "r_sky_palette"
+        | "r_surge_light" | "r_cloud_physics" | "r_cloud_humidity" | "r_cloud_updraft" => ChangeKind::VisualOptions,
         "r_rt_npc_detail" | "r_rt_gi_quality" | "r_rt_reflection_quality" | "r_rt_gi_strength" | "r_rt_reflection_strength" | "r_rt_history_weight" | "r_rt_target_fps" | "r_cloud_brightness" => ChangeKind::VisualOptions,
         _ if cvars_app::RAY_CONTROLS.iter().any(|v| v.0 == name) => ChangeKind::VisualOptions,
         _ if cvars_app::VISUAL_SWITCHES.iter().any(|v| v.0 == name) => ChangeKind::VisualOptions,
@@ -745,7 +757,7 @@ mod tests {
         let registry = cvars_app::new_registry();
         let mut runtime = RuntimeCvars::new(&registry);
         let mut cfg = Config::default();
-        let defaults = (1 << 0) | (1 << 6) | (1 << 8) | (1 << 11) | (1 << 12);
+        let defaults = (1 << 0) | (1 << 6) | (1 << 8) | (1 << 11) | (1 << 12) | (1 << 14) | (1 << 15);
         assert_eq!(cfg.visual_options.flags, defaults);
         for (bit, &(name, enabled, _)) in cvars_app::VISUAL_SWITCHES.iter().enumerate() {
             assert_eq!(classify_change(name), ChangeKind::VisualOptions);
@@ -813,6 +825,16 @@ mod tests {
             reg.set(key, max).unwrap();
         }
         assert_eq!(CvarValues::read(&reg).visual_options.strength, [80, 40]);
+        let air = CvarValues::read(&reg).visual_options.convection;
+        assert_eq!(air, gwe_render::clouds_profile::CloudConvection::default());
+        for (key, val) in [("r_cloud_physics", "0"), ("r_cloud_humidity", "0.8"), ("r_cloud_updraft", "2")] {
+            assert_eq!(classify_change(key), ChangeKind::VisualOptions);
+            reg.set(key, val).unwrap();
+        }
+        let air = CvarValues::read(&reg).visual_options.convection;
+        assert_eq!((air.enabled, air.humidity, air.updraft), (false, 0.8, 2.0));
+        assert!(reg.set("r_cloud_humidity", "0").is_err());
+        assert!(reg.set("r_cloud_updraft", "3.01").is_err());
         assert_eq!(classify_change("r_cloud_brightness"), ChangeKind::VisualOptions);
         assert_eq!(CvarValues::read(&reg).visual_options.cloud_brightness, 1.0);
         assert!(reg.set("r_cloud_brightness", "2.5").is_err());

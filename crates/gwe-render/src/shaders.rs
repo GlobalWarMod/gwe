@@ -215,10 +215,8 @@ pub fn sky_wgsl(hdr: bool) -> String {
 // Water (wave 20B): X-Ray `water_soft` surface (`effects\water` materials)
 // ---------------------------------------------------------------------------
 
-/// Size of the per-frame water uniform (`WaterUniform`): shared by the
-/// `xray` template (6 `vec4` used: `params`, `misc`, `zenith`, `horizon`,
-/// `ground`, `sky_color`) and the `high` template (8 `vec4`: `wave` +
-/// `extra` appended), 128 bytes ≤ 256 budget (defined in `crate::water`).
+/// Size of the per-frame `WaterUniform` shared by both water modes
+/// (8 `vec4`, 128 bytes ≤ 256 budget, defined in `crate::water`).
 pub use crate::water::WATER_UNIFORM_BYTES;
 
 /// Water shader (X-Ray `water_soft` port, see [`crate::water`]): base texture
@@ -228,8 +226,8 @@ pub use crate::water::WATER_UNIFORM_BYTES;
 /// rain ripples and fog.
 ///
 /// Bind groups: 0 = view (`view_proj`/`model`/`cam_pos` + environment),
-/// 1 = material (base texture + sampler), 2 = per-view shadow group (bound by
-/// the pass, unused by this shader), 3 = water group (`WaterUniform`, sky
+/// 1 = material (base texture + sampler), 2 = per-view shadow group (cloud
+/// uniform, noise and sampler), 3 = water group (`WaterUniform`, sky
 /// atlas + sampler, normal map + sampler).
 pub fn water_wgsl(hdr: bool) -> String {
     load_shader("water_xray.wgsl", hdr, VARS_NONE)
@@ -1055,7 +1053,7 @@ mod tests {
             "o.g0 = vec4<f32>(albedo, gloss / 256.0);",
             "o.g1 = vec4<f32>(safe_normalize(n), sun_factor);",
             "o.g2 = vec4<f32>(static_light, spec_factor);",
-            "static_light = 2.0 * (lm.rgb + env.ambient.rgb * (0.6 + 0.4 * hm.a));",
+            "static_light = 2.0 * (lm.rgb * (1.0 - env.lamp_count.y * hm.a) + env.ambient.rgb * (0.6 + 0.4 * hm.a));",
             "sun_factor = 2.0 * hm.g;",
             "spec_factor = spec_weight * hm.g;",
             "dpdx(in.world_pos)",
@@ -1162,7 +1160,8 @@ mod tests {
                 "if (sky.sky_params.y > 0.5) {",
                 "if (sky.sky_params.z > 0.0 && y > 0.0) {",
                 "textureSample(sky_tex, sky_sampler, sky_cube_uv(d))",
-                "color = cube * sky.sky_color.rgb;",
+                "color = sky_event_glow(cube * sky.sky_color.rgb, y, sky.ground_color.w);",
+                "if (mode >= 0.0) { return cube; }",
                 "pow(cloud_height(dir, rot), 25.0)",
                 "out[0] = p * 0.7 + d0 * time * 0.1;",
                 "out[1] = p * 2.8 + d1 * time * 0.05;",

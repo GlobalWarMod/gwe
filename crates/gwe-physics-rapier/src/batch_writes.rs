@@ -575,7 +575,7 @@ fn dense_targets_track_changes_in_range_and_request_order() {
             world
                 .add_body(&BodyDesc::static_body(ColliderShape::cuboid(600., 0.5, 600.)))
                 .unwrap();
-            let requests: Vec<_> = (0..=CROWD_STEP_MIN)
+            let requests: Vec<_> = (0..CROWD_STEP_MIN + 3)
                 .map(|i| {
                     let pos = Vec3::new(1. + (i % 128) as f32 * 3., 4., 1. + (i / 128) as f32 * 3.);
                     let mut desc = CharacterControllerDesc::human(pos);
@@ -605,9 +605,11 @@ fn dense_targets_track_changes_in_range_and_request_order() {
                 let storage = buffer.as_ptr();
                 buffer = world.resolve_batch(&batch, DT, buffer).unwrap();
                 assert!(world.crowd.pending);
-                if !reorder {
-                    assert_eq!(storage, buffer.as_ptr());
-                }
+                assert_eq!(storage, buffer.as_ptr());
+                let expected: Vec<_> = batch.iter().zip(&world.batch_computed)
+                    .filter(|(_, row)| row.as_ref().is_some_and(|r| r.target.is_some()))
+                    .map(|(req, _)| req.character).collect();
+                assert_eq!(world.crowd.targets, expected);
                 assert_eq!(buffer.len(), batch.len());
                 for (out, req) in buffer.iter().zip(&batch) {
                     assert_eq!(out.character, req.character);
@@ -627,6 +629,22 @@ fn dense_targets_track_changes_in_range_and_request_order() {
                 }
                 world.step(DT);
             }
+            let mut arrival = requests[..CROWD_STEP_MIN + 2].to_vec();
+            arrival[CROWD_STEP_MIN] = requests[CROWD_STEP_MIN + 2];
+            arrival[CROWD_STEP_MIN].desired_velocity = Vec3::X;
+            for _ in 0..2 {
+                buffer = world.resolve_batch(&arrival, DT, buffer).unwrap();
+                assert_eq!(world.crowd.dense_range, Some((arrival[0].character, CROWD_STEP_MIN)));
+                assert_eq!(buffer.len(), arrival.len());
+                for (out, req) in buffer.iter().zip(&arrival) {
+                    assert_eq!(out.character, req.character);
+                    assert_eq!(out.position, world.character_position(req.character).unwrap());
+                }
+                assert!(world.crowd.targets.contains(&arrival[CROWD_STEP_MIN].character));
+                world.step(DT);
+            }
+            arrival[CROWD_STEP_MIN + 1] = arrival[CROWD_STEP_MIN];
+            assert!(world.resolve_batch(&arrival, DT, buffer).is_err());
         });
 }
 
