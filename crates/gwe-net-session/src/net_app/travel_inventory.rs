@@ -232,11 +232,12 @@ fn recover(
     items: &mut server_save::SavedItems,
     seen: &mut std::collections::BTreeSet<Ticket>,
 ) -> Result<(), String> {
-    let mut balances = std::collections::HashMap::<(PeerId, String), i64>::new();
+    let mut balances = std::collections::BTreeMap::<(PeerId, String), i64>::new();
     if !root.is_absolute() {
         return Err("invalid inventory directory".into());
     }
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    items.inventories.sort_by_key(|row| row.0);
     for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
         let file = entry.map_err(|e| e.to_string())?.path();
         if file.extension().and_then(|v| v.to_str()) != Some("sender") {
@@ -407,6 +408,15 @@ fn travel_inventory_crash_replay() {
         &[&1u64.to_le_bytes()[..], b"a"].concat(),
     )
     .unwrap();
+    // Before redemption the persisted source still owns its inventory.
+    let mut stale = id;
+    stale[0] ^= 1;
+    let pending = publish(&dir, "b", stale, &entries).unwrap();
+    durable(
+        &pending.with_extension("sender"),
+        &[&1u64.to_le_bytes()[..], b"a"].concat(),
+    )
+    .unwrap();
     commit(&file, 2).unwrap();
     let mut source = server_save::SavedItems {
         items: vec![],
@@ -422,6 +432,9 @@ fn travel_inventory_crash_replay() {
         &mut Default::default(),
     )
     .unwrap();
+    assert!(!pending.exists());
+    assert!(redeem(&pending, peer, vec![]).is_err());
+    fs::remove_file(pending.with_extension("sender")).unwrap();
     assert!(source.inventories[0].1.is_empty());
     for _ in 0..2 {
         recover(&dir, "b", &[(2, peer)], &mut dest, &mut cursor).unwrap();
