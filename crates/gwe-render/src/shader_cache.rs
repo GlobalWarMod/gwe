@@ -1150,6 +1150,30 @@ mod tests {
         (dir, path)
     }
 
+    #[test]
+    fn cold_shader_then_hit_then_corruption_rebuild() {
+        let (dir, _) = temp_cache_path("cold-hit");
+        let src = "@compute @workgroup_size(1) fn main() {}";
+        let file = "cold_hit.wgsl";
+        let load = || load_or_compile_spirv_with_entry_points(&dir, file, false, &[], src, "test").unwrap();
+        let start = Instant::now();
+        let (words, _, hit) = load();
+        let cold = start.elapsed();
+        assert!(!hit);
+        let start = Instant::now();
+        let (cached, _, hit) = load();
+        eprintln!("shader probe: cold {cold:?}, warm {:?}", start.elapsed());
+        assert!(hit);
+        assert_eq!(cached, words);
+        let path = entry_path(&dir, file, &cache_key(file, false, &[], src, "test"));
+        std::fs::write(&path, b"truncated").unwrap();
+        let (rebuilt, _, hit) = load();
+        assert!(!hit);
+        assert_eq!(rebuilt, words);
+        assert!(load().2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn wait_until(mut cond: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {

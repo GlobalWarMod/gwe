@@ -922,6 +922,7 @@ impl Device for WgpuDevice {
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> Result<Buffer, RhiError> {
+        check_device(&self.lost)?;
         let _z = gwe_profiler::zone!("rhi/create_buffer");
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(desc.label.as_str()),
@@ -949,6 +950,7 @@ impl Device for WgpuDevice {
     }
 
     fn create_texture(&self, desc: &TextureDesc) -> Result<TextureResource, RhiError> {
+        check_device(&self.lost)?;
         self.make_texture(desc)
     }
 
@@ -957,6 +959,7 @@ impl Device for WgpuDevice {
         desc: &TextureDesc,
         data: &[u8],
     ) -> Result<TextureResource, RhiError> {
+        check_device(&self.lost)?;
         let expected = desc.format.level_size(desc.width, desc.height) as usize;
         if data.len() < expected {
             return Err(RhiError::Backend(format!(
@@ -979,6 +982,7 @@ impl Device for WgpuDevice {
         desc: &TextureDesc,
         mips: &[TextureMipData<'_>],
     ) -> Result<TextureResource, RhiError> {
+        check_device(&self.lost)?;
         self.create_texture_with_mips_paced(desc, mips, usize::MAX, &mut |_| Ok(()))
     }
 
@@ -989,6 +993,7 @@ impl Device for WgpuDevice {
         max_bytes: usize,
         charge: &mut dyn FnMut(usize) -> Result<(), RhiError>,
     ) -> Result<TextureResource, RhiError> {
+        check_device(&self.lost)?;
         let handle = self.make_texture(desc)?;
         let wt = handle
             .texture()
@@ -1079,6 +1084,7 @@ impl Device for WgpuDevice {
     }
 
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler, RhiError> {
+        check_device(&self.lost)?;
         // Anisotropy needs every filter linear; the backend clamps the
         // requested factor to what the hardware supports (1..=16 in wgpu).
         let requested = desc.anisotropy.unwrap_or(1).max(1);
@@ -1105,6 +1111,7 @@ impl Device for WgpuDevice {
     }
 
     fn create_shader(&self, desc: &ShaderDesc) -> Result<Shader, RhiError> {
+        check_device(&self.lost)?;
         let label = desc.label.as_str();
         match &desc.source {
             ShaderSource::Wgsl(code) => {
@@ -1179,6 +1186,7 @@ impl Device for WgpuDevice {
     }
 
     fn set_pipeline_cache(&self, blob: Option<&[u8]>) -> bool {
+        if self.lost.get().is_some() { return false; }
         if !self.pipeline_cache_supported {
             log::debug!("pipeline cache: adapter has no PIPELINE_CACHE feature");
             return false;
@@ -1198,17 +1206,21 @@ impl Device for WgpuDevice {
     }
 
     fn pipeline_cache_data(&self) -> Option<Vec<u8>> {
+        // Never replace a known-good disk cache from a lost device.
+        self.lost.get().is_none().then_some(())?;
         self.pipeline_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .and_then(|cache| cache.get_data())
+            .filter(|_| self.lost.get().is_none())
     }
 
     fn create_bind_group_layout(
         &self,
         desc: &BindGroupLayoutDesc,
     ) -> Result<BindGroupLayout, RhiError> {
+        check_device(&self.lost)?;
         let entries: Vec<wgpu::BindGroupLayoutEntry> = desc
             .entries
             .iter()
@@ -1274,6 +1286,7 @@ impl Device for WgpuDevice {
     }
 
     fn create_bind_group(&self, desc: &BindGroupDesc) -> Result<rhi::BindGroup, RhiError> {
+        check_device(&self.lost)?;
         let layout = desc
             .layout
             .backend::<WgpuBindGroupLayout>()
@@ -1342,6 +1355,7 @@ impl Device for WgpuDevice {
     }
 
     fn mip_view(&self, texture: &TextureResource, level: u32) -> Result<TextureView, RhiError> {
+        check_device(&self.lost)?;
         let t = texture.texture().backend::<WgpuTexture>()
             .ok_or_else(|| RhiError::Backend("texture from another adapter".into()))?;
         if level >= t.texture.mip_level_count() {
@@ -1362,6 +1376,7 @@ impl Device for WgpuDevice {
 
     fn create_compute_pipeline(&self, shader: &Shader, entry: &str,
                                layouts: &[BindGroupLayout]) -> Result<rhi::ComputePipeline, RhiError> {
+        check_device(&self.lost)?;
         let caps = self.capabilities();
         if !caps.compute_shaders || layouts.len() > caps.max_bind_groups as usize {
             return Err(RhiError::Unsupported("compute limits".into()));
@@ -1385,6 +1400,7 @@ impl Device for WgpuDevice {
     }
 
     fn create_pipeline(&self, desc: &PipelineDesc) -> Result<RenderPipeline, RhiError> {
+        check_device(&self.lost)?;
         let _z = gwe_profiler::zone!("rhi/create_pipeline");
         let layouts: Vec<Option<&wgpu::BindGroupLayout>> = desc
             .layout
