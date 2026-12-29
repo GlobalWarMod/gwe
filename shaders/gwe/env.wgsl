@@ -32,6 +32,7 @@ fn vertex_light(uv: vec2<f32>) -> vec4<f32> {
 }
 
 struct LampSample {
+    index: u32,
     total: vec3<f32>,
     direct: vec3<f32>,
     delta: vec3<f32>,
@@ -55,6 +56,7 @@ fn local_lamp_light(pos: vec3<f32>, normal: vec3<f32>, e: EnvironmentUniform) ->
             let power = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
             if (power > peak) {
                 peak = power;
+                result.index = i;
                 result.direct = rgb;
                 result.delta = delta;
             }

@@ -276,8 +276,8 @@ pub fn bullet_fx_wgsl() -> String {
 // ---------------------------------------------------------------------------
 
 /// Size in bytes of the per-view lighting uniform (`LightUniform`: two
-/// `mat4x4<f32>` + three `vec4<f32>`).
-pub const LIGHT_UNIFORM_BYTES: u64 = 176;
+/// matrices, three vectors and eight opaque triangles per indoor lamp).
+pub const LIGHT_UNIFORM_BYTES: u64 = 176 + 32 * 8 * 48;
 
 /// World geometry GBuffer shader (`deffer`): evaluates base texture, alpha
 /// test, detail and bump / normal map exactly like [`world_wgsl_for`] and
@@ -726,8 +726,8 @@ mod tests {
         // HDR: linear output (tone map in Composite); legacy: in-shader curve.
         assert!(hdr.contains("fn finish_color(c: vec3<f32>, env: EnvironmentUniform) -> vec3<f32> {\n    return c;\n}"));
         assert!(ldr.contains("return tonemap_color(c, env);"));
-        // LightUniform layout: 2 mat4x4 + 3 vec4 = 176 bytes.
-        assert_eq!(LIGHT_UNIFORM_BYTES, 2 * 64 + 3 * 16);
+        // LightUniform layout: 2 mat4x4 + 3 vec4 plus the static blocker table.
+        assert_eq!(LIGHT_UNIFORM_BYTES, 2 * 64 + 3 * 16 + 32 * 8 * 3 * 16);
     }
 
     #[test]
