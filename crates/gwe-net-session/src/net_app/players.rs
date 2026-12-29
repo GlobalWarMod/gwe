@@ -324,6 +324,12 @@ pub struct ServerPlayers {
 }
 
 impl ServerPlayers {
+    /// Set the arrival search center before registering the new peers.
+    pub fn set_travel_focus(&mut self, position: [f32;3]) {
+        self.focus.center = glam::Vec3::from(position);
+        self.focus.radius = 3.0;
+    }
+
     /// Loads the level physics (`level.cform`) under `root` and creates the empty peer set.
     pub fn load(
         root: &str,
