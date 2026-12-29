@@ -1747,6 +1747,10 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
 /// existing pool. Reuse this small pool across consecutive transitions.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_background(root: &str, level: &str, cancel: &crate::startup::Cancel) -> Result<LevelAssets, String> {
+    load_background_options(root,level,cancel,LoadOptions::default())
+}
+
+pub(crate) fn load_background_options(root: &str, level: &str, cancel: &crate::startup::Cancel, opts: LoadOptions) -> Result<LevelAssets, String> {
     static WORKERS: std::sync::OnceLock<Result<rayon::ThreadPool, String>> = std::sync::OnceLock::new();
     cancel.check()?;
     let pool = WORKERS.get_or_init(|| {
@@ -1756,7 +1760,7 @@ pub(crate) fn load_background(root: &str, level: &str, cancel: &crate::startup::
             .thread_name(|n| format!("gwe-preload-{n}"))
             .build().map_err(|e| format!("asset workers: {e}"))
     }).as_ref().map_err(Clone::clone)?;
-    pool.install(|| load_cancelable(root, Some(level), LoadOptions::default(), cancel))
+    pool.install(|| load_cancelable(root, Some(level), opts, cancel))
 }
 
 /// Loads a whole level, optionally without the spawn static objects
