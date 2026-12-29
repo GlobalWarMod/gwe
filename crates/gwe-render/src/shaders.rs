@@ -577,6 +577,33 @@ mod tests {
     }
 
     #[test]
+    fn local_shadow_controls_cover_raster_and_ray_paths() {
+        for ray in [false, true] {
+            let mut vars = VARS_SHADOW_1.to_vec();
+            if ray {
+                vars.push(("ray_query", "1"));
+            }
+            let src = load_shader("lighting.wgsl", false, &vars).replace("RT_RADIUS_METRES", "9.0");
+            assert!(src.contains("source * scale * (1.0 / blocker - 1.0 / c.w)"));
+            assert!(src.contains("!visual(1u) || scale == 0.0"));
+            for source in ["lamp_source", "source.xyz"] {
+                assert!(src.contains(&format!(
+                    "color -= g0.rgb * baked_lamp_share(world_pos, n, g2.rgb, {source})"
+                )));
+            }
+            assert!(src.contains("baked - env.ambient.rgb"));
+            assert!(src.contains("color *= 1.0 - shade;"));
+            assert_eq!(src.contains("scale != 1.0 || maps.controls.y > 0.5"), ray);
+            let caps = if ray {
+                naga::valid::Capabilities::RAY_QUERY
+            } else {
+                naga::valid::Capabilities::empty()
+            };
+            validate_with("local_shadow_controls", &src, caps);
+        }
+    }
+
+    #[test]
     fn ray_queries_are_isolated_to_opt_in_lighting() {
         for hdr in [false, true] {
             assert!(!lighting_wgsl(hdr).contains("rayQueryInitialize"));
