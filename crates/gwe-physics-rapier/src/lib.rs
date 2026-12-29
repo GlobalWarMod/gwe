@@ -2084,24 +2084,26 @@ const TERRAIN_PROBE_THRESHOLD: usize = 8192;
 // A world-only query against indexed terrain can see just one static
 // collider. Reuse its exact results across sweeps, workers and ticks, only
 // until invalidate_terrain. A busy slot is a miss, never a worker barrier.
-type ProbeSlots<T, const N: usize> =
-    std::sync::OnceLock<Box<[std::sync::Mutex<Option<([u32; N], T)>>]>>;
+type ProbeSlots<T, const N: usize, const WAYS: usize = 1> =
+    std::sync::OnceLock<Box<[std::sync::Mutex<[Option<([u32; N], T)>; WAYS]>]>>;
 
 #[derive(Default)]
 struct TerrainProbes {
-    capsules: ProbeSlots<bool, 5>,
+    // Repeated shifts in dense groups collide in the same slot. Retain
+    // two exact results for contact capsules and their support rays.
+    capsules: ProbeSlots<bool, 5, 2>,
     // A movement sweep would evict contact rows if the two shared slots.
     walk: ProbeSlots<bool, 5>,
     fans: ProbeSlots<FanHit, 15>,
-    rays: ProbeSlots<RaycastResult, 7>,
+    rays: ProbeSlots<RaycastResult, 7, 2>,
     ground: ProbeSlots<Option<(f32, Vector, ColliderHandle, bool)>, 7>,
 }
 
 // Fast movement tests sensors as well. Callers that need only solid
 // geometry must reject sensors before consulting this unfiltered cache.
-fn terrain_capsule(
+fn terrain_capsule<const WAYS: usize>(
     mesh: &rapier3d::parry::shape::TriMesh,
-    slots: Option<&ProbeSlots<bool, 5>>,
+    slots: Option<&ProbeSlots<bool, 5, WAYS>>,
     center: Vector,
     half_height: f32,
     radius: f32,
@@ -2130,8 +2132,8 @@ fn terrain_capsule(
     }
 }
 
-fn terrain_query<T: Copy, const N: usize>(
-    slots: &ProbeSlots<T, N>,
+fn terrain_query<T: Copy, const N: usize, const WAYS: usize>(
+    slots: &ProbeSlots<T, N, WAYS>,
     input: [f32; N],
     query: impl FnOnce() -> T,
 ) -> T {
@@ -2139,19 +2141,25 @@ fn terrain_query<T: Copy, const N: usize>(
     let hash = key.iter().fold(0u32, |h, v| h.rotate_left(9) ^ v);
     const BITS: u32 = 15;
     let slots = slots.get_or_init(|| {
-        (0..1 << BITS).map(|_| std::sync::Mutex::new(None)).collect()
+        (0..1 << BITS)
+            .map(|_| std::sync::Mutex::new([None; WAYS]))
+            .collect()
     });
     let index = (hash.wrapping_mul(0x9e37_79b9) >> (32 - BITS)) as usize;
     let Ok(mut entry) = slots[index].try_lock() else {
         return query();
     };
-    if let Some((old, result)) = *entry {
-        if old == key {
-            return result;
+    for i in 0..WAYS {
+        if let Some((old, result)) = entry[i] {
+            if old == key {
+                entry.swap(0, i);
+                return result;
+            }
         }
     }
     let result = query();
-    *entry = Some((key, result));
+    entry.rotate_right(1);
+    entry[0] = Some((key, result));
     result
 }
 
@@ -3701,6 +3709,21 @@ mod stage4_contacts {
         assert!(world.add_joint(&fixed(a, c)).is_err());
         assert_eq!(world.joint_count(), 0);
         assert!(world.joints.is_empty());
+    }
+
+    #[test]
+    fn contact_probes_keep_both_colliding_keys_and_refresh_the_recent_hit() {
+        let slots = ProbeSlots::<bool, 1, 2>::default();
+        // These distinct bit patterns all map to bucket zero.
+        let a = [0.0];
+        let b = [f32::from_bits(28_657)];
+        let c = [f32::from_bits(57_314)];
+        assert!(terrain_query(&slots, a, || true));
+        assert!(!terrain_query(&slots, b, || false));
+        assert!(terrain_query(&slots, a, || panic!("conflict lost the first key")));
+        assert!(!terrain_query(&slots, c, || false));
+        assert!(terrain_query(&slots, a, || panic!("recent hit was evicted")));
+        assert!(terrain_query(&slots, b, || true));
     }
 
     #[test]

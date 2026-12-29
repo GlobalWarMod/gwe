@@ -352,6 +352,24 @@ fn fixed_pairs<'a>(
     edges.iter().copied().filter(|&(i, j)| !(moved[i as usize] | moved[j as usize]))
 }
 
+fn proposals_clear(watch: &[(u32, u32)], positions: &[Vec3]) -> bool {
+    watch.iter().all(|&(i, j)| {
+        let a = positions[i as usize];
+        let b = positions[j as usize];
+        let dx = a.x - b.x;
+        let dz = a.z - b.z;
+        let h2 = dx * dx + dz * dz;
+        let limit = MIN_SEPARATION * MIN_SEPARATION;
+        if h2 >= limit {
+            return true;
+        }
+        let dy = ((a.y - b.y).abs() - 2.0 * AGENT_HALF_HEIGHT).max(0.0);
+        // Include both projection and residual rounding at the boundary.
+        (h2 + dy * dy).sqrt() >= MIN_SEPARATION
+            && (dy >= MIN_SEPARATION || h2.sqrt() >= (limit - dy * dy).sqrt())
+    })
+}
+
 pub(super) fn solve<P: PhysicsWorld + Sync>(
     solver: &mut AgentContacts,
     physics: &P,
@@ -371,6 +389,17 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
     let width = rayon::current_num_threads();
     if !scratch.mode.eligible(n, solver.watch.len(), width) {
         return false;
+    }
+    // The candidate pass already checked the same swept samples as
+    // crossing. Also test the actual proposals (old + disp may round
+    // differently). A clear first sweep never changes a later pair.
+    if report.colliding == 0
+        && report.invalid_inputs == 0
+        && proposals_clear(&solver.watch, positions)
+    {
+        report.iterations = 1;
+        solver.corrected.resize(n.div_ceil(64), 0);
+        return true;
     }
     let components = gwe_profiler::zone!("contacts/components");
     let count = scratch.distribute(&solver.moved, &solver.watch, width);
@@ -515,6 +544,18 @@ impl AgentContacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clear_sweep_checks_real_endpoints_and_preserves_residuals() {
+        let edges = [(0, 1), (0, 2)];
+        let mut positions = [Vec3::ZERO, Vec3::X * MIN_SEPARATION, Vec3::Y * 4.0];
+        assert!(proposals_clear(&edges, &positions));
+        positions[1].x = f32::from_bits(MIN_SEPARATION.to_bits() - 1);
+        assert!(!proposals_clear(&edges, &positions));
+        positions[1].x = 2.0;
+        positions[2].y = 2.0 * AGENT_HALF_HEIGHT;
+        assert!(!proposals_clear(&edges, &positions));
+    }
+
     #[test]
     fn auto_skips_small_inputs_serial_pools_and_oversized_scratch() {
         for n in [8191, 8192, 8193] {
