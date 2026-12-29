@@ -582,6 +582,7 @@ mod tests {
             let mut vars = VARS_SHADOW_1.to_vec();
             if ray {
                 vars.push(("ray_query", "1"));
+                vars.push(("rt_disk", "1"));
             }
             let src = load_shader("lighting.wgsl", false, &vars).replace("RT_RADIUS_METRES", "9.0");
             assert!(src.contains("source * scale * (1.0 / blocker - 1.0 / c.w)"));
@@ -658,6 +659,32 @@ mod tests {
     }
 
     #[test]
+    fn specialize_ray_queries_without_breaking_mixed_modes() {
+        let options = [
+            ("rt_gi_extra", "fn gi_second("),
+            ("rt_rough", "let spread = roughness"),
+            ("rt_disk", "let east = rt_hit("),
+            ("rt_motion_vectors", "fn rt_previous_joint("),
+            ("rt_skip_volume", "fn local_volume("),
+        ];
+        for bits in 0..(1 << options.len()) {
+            let mut vars = VARS_SHADOW_1.to_vec();
+            vars.extend([("ray_query", "1"), ("ray_temporal", "1"), ("local_bounce", "1")]);
+            for (i, &(key, _)) in options.iter().enumerate() {
+                if bits & (1 << i) != 0 { vars.push((key, "1")); }
+            }
+            if bits % 2 == 1 { vars.push(("reduced_gi", "1")); }
+            let src = load_shader("lighting.wgsl", bits % 3 == 0, &vars)
+                .replace("RT_RADIUS_METRES", "16.0");
+            for (i, &(key, marker)) in options.iter().enumerate() {
+                let enabled = bits & (1 << i) != 0;
+                assert_eq!(src.contains(marker), enabled != (key == "rt_skip_volume"), "{key} in {bits}");
+            }
+            validate_with("specialized_ray_query", &src, naga::valid::Capabilities::RAY_QUERY);
+        }
+    }
+
+    #[test]
     fn reflection_uses_one_primary_ray_and_only_static_primitive_radiance() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("ray_query", "1"));
@@ -695,6 +722,7 @@ mod tests {
     fn rough_reflections_filter_visible_materials_without_extra_rays() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("ray_query", "1"));
+        vars.push(("rt_rough", "1"));
         let src = load_shader("ray_reflections.wgsl", false, &vars);
         assert!(src.contains("gloss * 256.0"));
         assert!(src.contains("rt_roughness() * sqrt("));
@@ -709,12 +737,15 @@ mod tests {
     fn indirect_lighting_bounds_extra_rays_and_checks_visible_hit_material() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("ray_query", "1"));
+        vars.push(("rt_gi_extra", "1"));
         let src = load_shader("ray_indirect.wgsl", false, &vars);
         assert_eq!(src.matches("RayDesc(1u, 5u,").count(), 2);
         assert_eq!(src.matches("rt_hit(").count(), 1);
         assert!(src.contains("!sampled && remaining > 0.15"));
         assert!(src.contains("maps.effects.x > 0.5 || maps.effects.y > 1.5"));
         assert!(src.contains("maps.flash.xyz - at"));
+        assert_eq!(src.matches("gi_second(").count(), 2);
+        assert!(src.contains("gi_static_surface(material, incoming)"));
         assert!(src.contains("hit.instance_index != 0u"));
         let depth = src.find("reflection_depth_confidence(").unwrap();
         assert!(depth < src.find("textureLoad(g0_tex").unwrap());

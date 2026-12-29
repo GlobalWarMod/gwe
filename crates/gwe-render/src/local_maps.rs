@@ -189,7 +189,112 @@ impl Renderer {
                 });
             }
         }
+        // Preserve the > 0.5 depth-map test used by reflections and volume.
+        // 0/1 mean off/map, -1/2 enable object rays without/with that map.
+        if self.flashlight
+            && opt.dynamic_objects
+            && self.ray_budget > 0.0
+            && self.ray_lighting.is_some()
+            && !self.rt_object_triangles().1.is_empty()
+        {
+            data[32] = if data[32] > 0.5 { 2.0 } else { -1.0 };
+        }
         self.device
             .write_buffer(&maps.params, 0, bytemuck::cast_slice(&data));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{gpu_test_lock, render_bytes, test_world};
+    use super::*;
+    use gwe_rhi::{DeviceDesc, RhiInstance};
+    use gwe_rhi_wgpu::WgpuInstance;
+
+    #[test]
+    fn flashlight_object_shadow_moves_and_clears_without_depth_maps() {
+        let _gpu = gpu_test_lock();
+        let Ok(instance) = WgpuInstance::new() else {
+            return;
+        };
+        let Ok(raw) = instance.open_device(
+            None,
+            &DeviceDesc {
+                rt_profile: Some(3),
+                ..Default::default()
+            },
+        ) else {
+            return;
+        };
+        let device: Arc<dyn Device> = Arc::from(raw);
+        if !device.capabilities().rt || device.ray_triangle_limit() < 2 {
+            return;
+        }
+        let mut r = Renderer::new_primary(
+            device.clone(),
+            RendererConfig {
+                width: 128,
+                height: 72,
+                surface_format: None,
+                hdr: true,
+            },
+        )
+        .unwrap();
+        r.views_mut()[0].camera = crate::Camera::look_at(Vec3::new(0., 1., 2.), Vec3::Y, 60.);
+        r.set_environment(Environment {
+            sun_intensity: 0.,
+            ..Environment::default()
+        });
+        // The narrow blue door sits halfway to the red wall. The shoulder
+        // offset puts its shadow on visible wall pixels left of the door.
+        let (mut mesh, textures, batches) = test_world();
+        for (i, v) in mesh
+            .vertices
+            .chunks_exact_mut(WORLD_VERTEX_FLOATS)
+            .enumerate()
+        {
+            if i < 4 {
+                v[0] += 2.;
+            } else {
+                v[0] = (v[0] - 2.) * 0.04 - 0.16;
+                v[1] = (v[1] - 1.) * 0.22 + 1.;
+                v[2] = 1.;
+            }
+        }
+        r.set_next_dynamic_vertices(Some(4..8));
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.set_deferred(true).unwrap();
+        r.set_contact_shadows(false);
+        r.set_flashlight(true);
+        assert!(r.ray_lighting.is_some());
+        let enabled = RayOptions {
+            dynamic_objects: true,
+            ..Default::default()
+        };
+        let before = render_bytes(&mut r, &device, 2);
+        r.set_ray_options(enabled);
+        let left = render_bytes(&mut r, &device, 1);
+        let door = &mut mesh.vertices[4 * WORLD_VERTEX_FLOATS..];
+        for v in door.chunks_exact_mut(WORLD_VERTEX_FLOATS) {
+            v[0] += 0.43;
+        }
+        r.update_world_vertices(door, 4..8, 1..2).unwrap();
+        let right = render_bytes(&mut r, &device, 1);
+        r.set_ray_options(RayOptions::default());
+        let after = render_bytes(&mut r, &device, 1);
+
+        // Compare each pose with its own unshadowed reference so moving
+        // the raster mesh alone can never satisfy the test.
+        for (lit, shaded, on_right) in [(&before, &left, false), (&after, &right, true)] {
+            let mut changed = 0;
+            for (i, (a, b)) in lit.chunks_exact(4).zip(shaded.chunks_exact(4)).enumerate() {
+                if a != b {
+                    assert_eq!(i % 128 >= 64, on_right, "stale or displaced shadow");
+                    assert!(a[0] > b[0], "only darken the wall");
+                    changed += 1;
+                }
+            }
+            assert!(changed > 8, "expected a visible flashlight shadow");
+        }
     }
 }

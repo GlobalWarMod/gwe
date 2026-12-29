@@ -46,16 +46,21 @@ impl Objects {
             .is_some_and(|r| r.start <= range.start && range.end <= r.end)
     }
 
+    // A single movable vertex invalidates a triangle in any static shadow cache.
+    pub(super) fn moving_triangle(&self, tri: &[u32]) -> bool {
+        !self.ranges.is_empty()
+            && tri
+                .iter()
+                .any(|&v| self.contains(v as usize..v as usize + 1))
+    }
+
     pub fn split(&mut self, part: &[u32], fixed: &mut Vec<u32>) {
         if self.ranges.is_empty() {
             fixed.extend_from_slice(part);
             return;
         }
         for tri in part.chunks_exact(3) {
-            if !tri
-                .iter()
-                .any(|&v| self.contains(v as usize..v as usize + 1))
-            {
+            if !self.moving_triangle(tri) {
                 fixed.extend_from_slice(tri);
             } else if self.indices.len() < MAX_INDICES {
                 self.indices.extend_from_slice(tri);

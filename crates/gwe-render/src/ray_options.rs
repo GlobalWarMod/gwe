@@ -69,10 +69,11 @@ impl Renderer {
         }
         self.ray_options = next;
         self.ray_controller.set_light_limit(next.budget_ms);
-        if (old.geometry_debug == 0) != (next.geometry_debug == 0)
-            || old.resolution_scale != next.resolution_scale
-            || old.checkerboard != next.checkerboard
-            || old.denoiser != next.denoiser
+        let flags = self.visual_flags;
+        if old.variant(flags) != next.variant(flags)
+            || (flags & VISUAL_RT_GI != 0
+                && (old.resolution_scale != next.resolution_scale
+                    || old.checkerboard != next.checkerboard))
         {
             self.refresh_ray_lighting();
         } else if let Some(history) = &mut self.ray_history {
@@ -81,7 +82,53 @@ impl Renderer {
     }
 }
 
+/// Only structural changes should rebuild lighting. Uniform values such as
+/// the filter radius remain live while the same shader is in use.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Variant {
+    extra: bool,
+    rough: bool,
+    motion: bool,
+    disk: bool,
+    volume: bool,
+    debug: bool,
+    temporal: bool,
+    gather: bool,
+}
+
+impl Variant {
+    pub(super) fn add_defines(self, vars: &mut Vec<(&'static str, &'static str)>, history: bool) {
+        for (name, enabled) in [
+            ("rt_gi_extra", self.extra),
+            ("rt_rough", self.rough),
+            ("rt_motion_vectors", history && self.motion),
+            ("rt_disk", self.disk),
+            ("rt_skip_volume", !self.volume),
+            ("rt_geometry_debug", self.debug),
+        ] {
+            if enabled {
+                vars.push((name, "1"));
+            }
+        }
+    }
+}
+
 impl RayOptions {
+    pub(super) fn variant(self, flags: u32) -> Variant {
+        let gi = flags & VISUAL_RT_GI != 0;
+        let temporal = flags & VISUAL_RT_TEMPORAL != 0;
+        Variant {
+            extra: gi && (self.gi_dynamic || self.gi_bounces > 1),
+            rough: flags & VISUAL_RT_REFLECTIONS != 0 && self.roughness > 0.0,
+            motion: temporal && self.motion_vectors,
+            disk: self.shadow_radius != 1.0 || self.shadow_isolation,
+            volume: self.volume != 0,
+            debug: self.geometry_debug != 0,
+            temporal,
+            gather: gi && self.gather_enabled(),
+        }
+    }
+
     pub(super) fn gather_enabled(self) -> bool {
         self.resolution_scale < 1.0 || self.checkerboard || self.denoiser
     }
@@ -189,4 +236,36 @@ fn scaled_gather_covers_odd_rows_and_single_pixel_targets() {
     opt.checkerboard = true;
     assert_eq!(opt.extent(1921, 1081), (481, 541));
     assert_eq!(opt.extent(1, 1), (1, 1));
+}
+
+#[test]
+fn specialize_only_active_expensive_paths() {
+    let base = RayOptions::default();
+    let mut opt = RayOptions {
+        gi_bounces: 2,
+        roughness: 1.0,
+        motion_vectors: true,
+        ..base
+    };
+    assert_eq!(base.variant(0), opt.variant(0));
+    let flags = VISUAL_RT_GI | VISUAL_RT_TEMPORAL | VISUAL_RT_REFLECTIONS;
+    let active = opt.variant(flags);
+    assert!(active.extra && active.rough && active.motion);
+    let mut vars = Vec::new();
+    active.add_defines(&mut vars, false);
+    assert!(!vars.contains(&("rt_motion_vectors", "1")));
+    assert!(vars.contains(&("rt_skip_volume", "1")));
+    opt.roughness = 1.5;
+    opt.gi_dynamic = true;
+    opt.budget_ms = 1.0;
+    assert_eq!(active, opt.variant(flags));
+    opt.volume = 1;
+    assert_ne!(active, opt.variant(flags));
+    let volume = opt.variant(flags);
+    opt.volume = 2;
+    assert_eq!(volume, opt.variant(flags));
+    opt.shadow_radius = 2.0;
+    assert!(opt.variant(flags).disk);
+    opt.denoiser = true;
+    assert!(opt.variant(flags).gather);
 }

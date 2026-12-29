@@ -1,6 +1,16 @@
 use super::*;
 use wgpu::util::DeviceExt;
 
+// Static radiance is mandatory. The equal-sized material plane is
+// optional and must never be truncated in the middle of a triangle table.
+fn ray_table_bytes(triangles: usize, bytes: usize, limit: u64) -> Option<usize> {
+    let baked = triangles.checked_mul(4)?;
+    if baked as u64 > limit || (bytes != baked && bytes != baked.checked_mul(2)?) {
+        return None;
+    }
+    Some(if bytes as u64 <= limit { bytes } else { baked })
+}
+
 impl WgpuDevice {
     fn encode_blas(
         &self,
@@ -76,9 +86,12 @@ impl WgpuDevice {
             return Ok(None);
         }
         let limits = d.limits();
-        if energy.len() != indices.len() / 3
-            || energy.len() > limits.max_storage_buffer_binding_size as usize
-            || vertices.len() % 12 != 0
+        let limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size as u64);
+        let bytes = ray_table_bytes(indices.len() / 12, energy.len(), limit)
+            .ok_or_else(|| RhiError::Unsupported("invalid or oversized ray energy table".into()))?;
+        if vertices.len() % 12 != 0
             || indices.len() % 12 != 0
             || indices.len() / 12 > limits.max_blas_primitive_count as usize
             || vertices.len().max(indices.len()) as u64 > limits.max_buffer_size
@@ -87,6 +100,12 @@ impl WgpuDevice {
                 "ray scene exceeds geometry limits".into(),
             ));
         }
+        if bytes < energy.len() {
+            log::warn!(
+                "RT static materials exceed {limit} bytes, using screen data for the second bounce"
+            );
+        }
+        let energy = &energy[..bytes];
         let (layout, bg, actors) = guarded_validation(d, || {
             let mut encoder = d.create_command_encoder(&Default::default());
             let blas = self.encode_blas(&mut encoder, "rt-static", vertices, indices);
@@ -418,6 +437,18 @@ fn unit_box() -> (Vec<u8>, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_ray_table_preserves_baked_prefix_at_device_limit() {
+        assert_eq!(ray_table_bytes(3, 24, 24), Some(24));
+        assert_eq!(ray_table_bytes(3, 24, 23), Some(12));
+        assert_eq!(ray_table_bytes(3, 24, 12), Some(12));
+        assert_eq!(ray_table_bytes(3, 12, 12), Some(12));
+        assert_eq!(ray_table_bytes(3, 24, 11), None);
+        for malformed in [0, 8, 16, 20, 28] {
+            assert_eq!(ray_table_bytes(3, malformed, 128), None);
+        }
+    }
 
     #[test]
     fn bounded_affine_instances_can_be_cleared() {

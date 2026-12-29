@@ -1,3 +1,4 @@
+use super::rt_objects::Objects;
 use super::{MaterialBatch, Vec3, WorldBlendMode, WorldMesh, WORLD_VERTEX_FLOATS};
 
 #[derive(Default)]
@@ -8,7 +9,12 @@ pub(super) struct Blockers {
 }
 
 impl Blockers {
-    pub(super) fn build(mesh: &WorldMesh, batches: &[MaterialBatch], lamps: &[[f32; 8]]) -> Self {
+    pub(super) fn build(
+        mesh: &WorldMesh,
+        batches: &[MaterialBatch],
+        lamps: &[[f32; 8]],
+        dynamic: &Objects,
+    ) -> Self {
         if lamps.is_empty() {
             return Self::default();
         }
@@ -31,6 +37,11 @@ impl Blockers {
                 let normal = (b - a).cross(c - a);
                 let area = normal.length();
                 if !area.is_finite() || area < 0.5 {
+                    continue;
+                }
+                // This table never follows vertex updates. The local depth
+                // map and the optional RT layer carry the live silhouette.
+                if dynamic.moving_triangle(tri) {
                     continue;
                 }
                 let center = (a + b + c) / 3.0;
@@ -198,7 +209,7 @@ mod tests {
         }
         batches[0].index_count = mesh.indices.len() as u32;
         let lamps = [[0., 0., 0., 10., 1., 1., 1., 0.]];
-        let b = Blockers::build(&mesh, &batches[..1], &lamps);
+        let b = Blockers::build(&mesh, &batches[..1], &lamps, &Objects::default());
         for x in [-0.5, 0.5] {
             assert!(b.blocked(0, Vec3::new(x, 0., -5.)));
         }
@@ -213,16 +224,32 @@ mod tests {
         mesh.indices.extend([4, 5, 6]);
         batches[0].index_count = mesh.indices.len() as u32;
         let lamps = [[-2., 1., 2., 10., 1., 1., 1., 0.]];
-        let b = Blockers::build(&mesh, &batches[..1], &lamps);
+        let b = Blockers::build(&mesh, &batches[..1], &lamps, &Objects::default());
         assert!(b.blocked(0, Vec3::new(7., 0., -2.)));
         assert_eq!(b.triangles[0][2].0, 0.);
+    }
+
+    #[test]
+    fn movable_doors_do_not_leave_static_lamp_shadows() {
+        let (mesh, _, batches) = super::super::tests::test_world();
+        let lamps = [[0., 1., 2., 10., 1., 1., 1., 0.]];
+        let fixed = Blockers::build(&mesh, &batches, &lamps, &Objects::default());
+        // The two triangles on the right share vertex 4. Even a partial
+        // update to that corner must evict both from the static table.
+        let moving = Objects::new(vec![4..5]);
+        let live = Blockers::build(&mesh, &batches, &lamps, &moving);
+        for y in [0., 2.] {
+            assert!(fixed.blocked(0, Vec3::new(4., y, -2.)));
+            assert!(!live.blocked(0, Vec3::new(4., y, -2.)));
+            assert!(live.blocked(0, Vec3::new(-4., y, -2.)));
+        }
     }
 
     #[test]
     fn lamp_blockers_follow_opaque_world_and_reject_moved_lights() {
         let (mesh, _, mut batches) = super::super::tests::test_world();
         let mut lamps = [[0., 1., 2., 10., 1., 1., 1., 0.]];
-        let b = Blockers::build(&mesh, &batches, &lamps);
+        let b = Blockers::build(&mesh, &batches, &lamps, &Objects::default());
         let table = b.table(&lamps).unwrap();
         assert_eq!(table.len(), 384);
         assert!(table.iter().any(|&x| x != 0));
@@ -231,9 +258,11 @@ mod tests {
         for batch in &mut batches {
             batch.blend = WorldBlendMode::AlphaTest;
         }
-        assert!(Blockers::build(&mesh, &batches, &lamps)
-            .bytes
-            .iter()
-            .all(|&x| x == 0));
+        assert!(
+            Blockers::build(&mesh, &batches, &lamps, &Objects::default())
+                .bytes
+                .iter()
+                .all(|&x| x == 0)
+        );
     }
 }

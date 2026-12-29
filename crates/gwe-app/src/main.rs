@@ -4287,7 +4287,11 @@ fn run_headless(
                 Err(e) => log::warn!("sim npc update failed: {e}"),
             }
         } else if let Some(sys) = npcs.as_mut() {
-            match sys.update(dt, &mut renderer) {
+            // The decorative actors also need a deterministic pose sequence
+            // for fixed-clock headless captures. Retain motion across frames
+            // to exercise reprojection, just like the simulation above.
+            let pose_dt = if cfg.fixed_time.is_some() { fixed_dt } else { dt };
+            match sys.update(pose_dt, &mut renderer) {
                 Ok(st) => {
                     if verbose {
                         log::debug!(
