@@ -17237,6 +17237,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn water_rain_rings_need_rain_and_toggle_without_recreating_targets() {
+        let _gpu = gpu_test_lock();
+        let Some((fault, device, mut r)) = fault_test_renderer() else { return };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.set_water_mode(WaterMode::High).unwrap();
+        r.views_mut()[0].camera = crate::view::Camera::look_at(
+            Vec3::new(0.0, 1.45, 0.2),
+            Vec3::new(0.0, 1.0, 0.0),
+            60.0,
+        );
+        r.set_time(1.25);
+        let mut controls = r.sky_clock.controls;
+        let dry = render_scene_bytes(&mut r, &device, 2);
+        controls.water_rain_rings = 1.;
+        r.set_sky_controls(controls);
+        assert!(dry == render_scene_bytes(&mut r, &device, 2));
+        r.set_rain(RainSettings { enabled: true, density: 1., ..Default::default() });
+        let drops = render_scene_bytes(&mut r, &device, 2);
+        let resources = (fault.texture_calls(), fault.bind_group_calls());
+        controls.water_rain_rings = 0.;
+        r.set_sky_controls(controls);
+        let plain = render_scene_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&drops, &plain) > 8);
+        controls.water_rain_rings = 1.;
+        r.set_sky_controls(controls);
+        assert!(drops == render_scene_bytes(&mut r, &device, 2));
+        assert_eq!(resources, (fault.texture_calls(), fault.bind_group_calls()));
+    }
+
+    #[test]
     fn water_contacts_follow_motion_and_reset_on_rewind() {
         let _gpu = gpu_test_lock();
         let Some((_, _, mut r)) = fault_test_renderer() else { return };
