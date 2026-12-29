@@ -21,14 +21,14 @@ pub(crate) struct ShotDamageOutcome {
 
 #[derive(Clone, Copy)]
 pub(super) struct Flight {
-    bullet_id: u64,
-    shooter: u32,
-    seed: u32,
-    origin: Vec3,
-    direction: Vec3,
-    damage: f32,
-    range: f32,
-    traveled: f32,
+    pub(super) bullet_id: u64,
+    pub(super) shooter: u32,
+    pub(super) seed: u32,
+    pub(super) origin: Vec3,
+    pub(super) direction: Vec3,
+    pub(super) damage: f32,
+    pub(super) range: f32,
+    pub(super) traveled: f32,
 }
 
 impl WorldSim {

@@ -1148,3 +1148,22 @@ fn paired_contact_never_reuses_a_truncated_or_foreign_shot() {
     assert_eq!(paired_contact(Some(&impact), 20, 7, 43), None);
     assert_eq!(paired_contact(None, 20, 7, 42), None);
 }
+
+#[test]
+fn player_projectile_spends_once_and_delays_tracer() {
+    let Some(registry) = load_registry() else { return };
+    let mut app = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).unwrap();
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    assert!(app.set_projectile_speed(600));
+    for n in 0..8 {
+        app.update(1.0 / 60.0, WeaponInput { fire: n == 0, reload: false }, aim_down_range(), &physics, None, None, &mut fx, None);
+        assert_eq!(app.ammo(), (7, 24));
+        if n == 0 {
+            assert!(fx.tracers.is_empty());
+            assert!(!app.set_projectile_speed(0));
+        }
+    }
+    assert_eq!(fx.tracers.len(), 1);
+    assert_eq!(app.manager().stats.misses, 1);
+}
