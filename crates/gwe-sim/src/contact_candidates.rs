@@ -600,7 +600,7 @@ pub(super) fn update_pose(previous: &mut Vec3, unchanged: &mut bool, old: Vec3, 
 impl Workers {
     pub(super) fn prepare_rows(&mut self, n: usize) -> bool {
         // Keep space for arrivals without reallocating the entire row cache.
-        let capacity = n.saturating_add(128).min(MAX_AGENTS);
+        let capacity = if n > self.overflow.capacity() { n.saturating_add(128).min(MAX_AGENTS) } else { n };
         if self.fixed.try_reserve_exact(capacity.saturating_sub(self.fixed.len())).is_err()
             || self.unchanged.try_reserve_exact(capacity.saturating_sub(self.unchanged.len())).is_err()
             || self.rows.try_reserve_exact(capacity.saturating_sub(self.rows.len())).is_err()
