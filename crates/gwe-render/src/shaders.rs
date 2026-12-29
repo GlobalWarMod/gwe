@@ -806,6 +806,13 @@ mod tests {
         assert!(src.contains("maps.flash.xyz - at"));
         assert_eq!(src.matches("gi_second(").count(), 2);
         assert!(src.contains("gi_static_surface(material, incoming)"));
+        assert!(src.contains("gi_static_surface(material, dir)"));
+        let indoor = src.find("env.torch_dir.w > 0.0 || index >= offset").unwrap();
+        let sun = src.find("env.sun_dir.w").unwrap();
+        assert!(indoor < sun);
+        assert!(src.contains("cloud_shadow_factor(q, sun)"));
+        assert!(src.contains("shadow_visibility(q, source.normal"));
+        assert!(src.contains("bounce * maps.effects.z"));
         assert!(src.contains("hit.instance_index != 0u"));
         let depth = src.find("reflection_depth_confidence(").unwrap();
         assert!(depth < src.find("textureLoad(g0_tex").unwrap());
