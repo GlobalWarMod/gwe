@@ -4489,6 +4489,9 @@ fn run_headless(
         // at the player's feet, after the camera/player are final and before
         // `renderer.frame`; `None` (flag absent) = no HUD calls at all.
         if let Some(b) = body.as_mut() {
+            if let Some(ui) = ui_lua.as_ref() {
+                b.sync_outfit(&mut renderer, &cfg.root, ui.api().equipment());
+            }
             let input = player
                 .as_ref()
                 .map(|pl| body_app::BodyInput::from_player(pl, false));
@@ -5953,7 +5956,10 @@ fn run_windowed(
                                 lazy_actor.clone(),
                                 cvars_for_handler.clone(),
                             ) {
-                                Ok(app) => st.ui_lua = Some(app),
+                                Ok(mut app) => {
+                                    app.set_user_scale(cfg.lua_ui_scale);
+                                    st.ui_lua = Some(app);
+                                }
                                 Err(e) => log::warn!("console: UI pass not started: {e}"),
                             }
                         }
@@ -6264,7 +6270,10 @@ fn run_windowed(
                                     lazy_actor.clone(),
                                     cvars_for_handler.clone(),
                                 ) {
-                                    Ok(app) => st.ui_lua = Some(app),
+                                    Ok(mut app) => {
+                                        app.set_user_scale(cfg.lua_ui_scale);
+                                        st.ui_lua = Some(app);
+                                    }
                                     Err(e) => log::warn!("F3: UI pass not started: {e}"),
                                 }
                             }
@@ -7658,6 +7667,9 @@ fn run_windowed(
                     // are final and before `renderer.frame`. Disabled
                     // (`--body-rig` absent) = `None`, no HUD API calls at all.
                     if let Some(b) = st.body.as_mut() {
+                        if let Some(ui) = st.ui_lua.as_ref() {
+                            b.sync_outfit(&mut st.renderer, &cfg.root, ui.api().equipment());
+                        }
                         // Plan 75 M3: no crouch change behind an open host panel.
                         let crouch = !paused && !controls_blocked && st.input.held(ActionId::Crouch);
                         let input = st
@@ -8263,6 +8275,25 @@ fn main() {
         }
     };
     run_configured(cfg, std::env::args().skip(1).collect());
+}
+
+/// Run alone because logging and worker pools are process-global.
+#[test]
+#[ignore = "requires GWE_TEST_ROOT, GWE_TEST_SHADERS and Vulkan"]
+fn rendered_gameplay_equipment() {
+    let root = std::env::var("GWE_TEST_ROOT").unwrap();
+    let shaders = std::env::var("GWE_TEST_SHADERS").unwrap();
+    let args: Vec<String> = [
+        "--root", &root, "--headless", "--level", "factory",
+        "--shader-dir", &shaders, "--backend", "vulkan", "--play",
+        "--weapon", "wpn_m4_ru556", "--weapon-scope", "acog",
+        "--weapon-laser", "lsa_1", "--laser", "--deferred", "--viewmodel-aim",
+        "--clouds", "rts", "--sim", "--sim-agents", "5000",
+        "--sim-render", "32", "--frames", "180",
+    ].into_iter().map(str::to_owned).collect();
+    startup::mark("start");
+    let cfg = parse_args_from(args.iter().cloned(), None).unwrap();
+    run_configured(cfg, args);
 }
 
 // Run separately so global logging and worker pools belong to this scenario.
@@ -8877,7 +8908,8 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                     shared_actor,
                     cvars.clone(),
                 ) {
-                    Ok(app) => {
+                    Ok(mut app) => {
+                        app.set_user_scale(cfg.lua_ui_scale);
                         for line in app.load_report_lines() {
                             println!("  {line}");
                             log::info!("{line}");
@@ -9015,7 +9047,8 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                 shared_actor,
                 cvars.clone(),
             ) {
-                Ok(app) => {
+                Ok(mut app) => {
+                    app.set_user_scale(cfg.lua_ui_scale);
                     for line in app.load_report_lines() {
                         println!("  {line}");
                         log::info!("{line}");

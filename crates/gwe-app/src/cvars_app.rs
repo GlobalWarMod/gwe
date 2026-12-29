@@ -613,14 +613,22 @@ pub fn cloud_overrides_from_cvars(registry: &CVars) -> CloudOverrides {
     } else if !mode.eq_ignore_ascii_case("auto") {
         let _ = ov.set_mode(mode);
     }
-    ov.density_scale = Some(registry.get_f32("r_cloud_density").unwrap_or(1.0));
-    ov.opacity_scale = Some(registry.get_f32("r_cloud_opacity").unwrap_or(1.0));
-    let shadow = registry.get_bool("r_cloud_shadow").unwrap_or(true);
-    let strength = registry.get_f32("r_cloud_shadow_strength").unwrap_or(1.0);
-    ov.shadow_strength_scale = Some(if shadow { strength } else { 0.0 });
-    ov.speed_scale = Some(registry.get_f32("r_cloud_speed").unwrap_or(1.0));
-    ov.scale = Some(registry.get_f32("r_cloud_scale").unwrap_or(1.0));
-    ov.quality = CloudQuality::parse(registry.get_enum("r_clouds_quality").unwrap_or("high"));
+    // A neutral archived slider inherits the weather/preset. CLI values
+    // are explicit even when they happen to match the registry default.
+    let explicit = |key| registry.is_modified(key) || registry.is_cli_locked(key);
+    let scalar = |key| if explicit(key) { registry.get_f32(key) } else { None };
+    ov.density_scale = scalar("r_cloud_density");
+    ov.opacity_scale = scalar("r_cloud_opacity");
+    ov.shadow_strength_scale = match registry.get_bool("r_cloud_shadow") {
+        Some(false) => Some(0.0),
+        _ if registry.is_cli_locked("r_cloud_shadow") => registry.get_f32("r_cloud_shadow_strength"),
+        _ => scalar("r_cloud_shadow_strength"),
+    };
+    ov.speed_scale = scalar("r_cloud_speed");
+    ov.scale = scalar("r_cloud_scale");
+    if explicit("r_clouds_quality") {
+        ov.quality = registry.get_enum("r_clouds_quality").and_then(CloudQuality::parse);
+    }
     ov
 }
 
@@ -831,11 +839,18 @@ pub fn sync_first_frame(cfg: &mut Config, startup: CVars, registry: &CVars) {
 /// start-up configuration and the runtime apply agree. Returns the warnings.
 pub fn write_preset_to_cvars(cfg: &Config, registry: &mut CVars) -> Vec<String> {
     let mut warnings = Vec::new();
+    let temporary = registry.is_cli_locked("r_preset") || registry.is_cli_locked("r_rspec");
     let mut put = |registry: &mut CVars, name: &str, value: String| {
         if registry.is_cli_locked(name) {
             return;
         }
-        if let Err(error) = registry.set(name, &value) {
+        // Preserve the archived value when a one-off launch profile changes it.
+        let result = if temporary && registry.get(name) != Some(value.as_str()) {
+            registry.set_from_cli(name, &value)
+        } else {
+            registry.set(name, &value)
+        };
+        if let Err(error) = result {
             warnings.push(format!("preset {name}: {error}"));
         }
     };
@@ -1403,13 +1418,51 @@ mod tests {
     }
 
     #[test]
+    fn temporary_graphics_profile_does_not_replace_player_settings() {
+        let mut reg = CVars::new();
+        register_engine_cvars(&mut reg);
+        let previous = "[cvars]\nr_shadow_distance = 123\n";
+        assert!(reg.apply_archive(previous).is_empty());
+        reg.set_from_cli("r_rspec", "session.ltx").unwrap();
+        reg.set_from_cli("r_shadow_pcf", "1").unwrap();
+        let mut cfg = Config::default();
+        cfg.shadow_distance = 456.0;
+        assert!(write_preset_to_cvars(&cfg, &mut reg).is_empty());
+        assert_eq!(reg.get_f32("r_shadow_distance"), Some(456.0));
+        assert_eq!(reg.get("r_shadow_pcf"), Some("1"));
+        assert!(updated_archive_text(&reg, previous).is_none());
+        reg.set("r_exposure", "2").unwrap();
+        let saved = updated_archive_text(&reg, previous).unwrap();
+        assert!(saved.contains("r_shadow_distance = 123"));
+        assert!(saved.contains("r_exposure = 2"));
+        assert!(!saved.contains("session.ltx"));
+    }
+
+    #[test]
+    fn rts_cloud_defaults_survive_registry_sync_and_explicit_cli_wins() {
+        use gwe_render::{resolve_clouds, CloudPreset, CloudSettings};
+        let mut reg = CVars::new();
+        register_engine_cvars(&mut reg);
+        reg.set_from_cli("r_clouds_mode", "rts").unwrap();
+        let resolve = |reg: &CVars| resolve_clouds(&CloudSettings::default(),
+            &cloud_overrides_from_cvars(reg), &CloudOverrides::default(), None);
+        let actual = resolve(&reg);
+        let expected = CloudSettings::preset(CloudPreset::Rts);
+        assert_eq!(actual.shadow_strength_scale, 0.0);
+        assert_eq!(actual.density_scale, expected.density_scale);
+        assert_eq!(actual.quality, expected.quality);
+        reg.set_from_cli("r_cloud_shadow_strength", "1").unwrap();
+        assert_eq!(resolve(&reg).shadow_strength_scale, 1.0);
+    }
+
+    #[test]
     fn cloud_overrides_follow_cloud_cvars() {
         let mut reg = CVars::new();
         register_engine_cvars(&mut reg);
         let ov = cloud_overrides_from_cvars(&reg);
         assert!(ov.enabled.is_none(), "defaults leave the mode to the weather");
-        assert_eq!(ov.density_scale, Some(1.0));
-        assert_eq!(ov.shadow_strength_scale, Some(1.0));
+        assert_eq!(ov.density_scale, None);
+        assert_eq!(ov.shadow_strength_scale, None);
         reg.set("r_clouds", "0").unwrap();
         let ov = cloud_overrides_from_cvars(&reg);
         assert_eq!(ov.enabled, Some(false));

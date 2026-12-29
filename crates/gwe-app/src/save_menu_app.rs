@@ -113,6 +113,7 @@ pub struct SaveMenuApp {
     tree: UiTree,
     engine: LayoutEngine,
     layout: Option<UiLayout>,
+    user_scale: f32,
     viewport: [f32; 2],
     draw: UiDrawList,
     nodes: Option<SaveMenuNodes>,
@@ -155,6 +156,7 @@ impl SaveMenuApp {
             tree: UiTree::new(theme),
             engine: LayoutEngine::new(),
             layout: None,
+            user_scale: 1.0,
             viewport: [1280.0, 720.0],
             draw: UiDrawList::new(),
             nodes: None,
@@ -631,7 +633,10 @@ impl SaveMenuApp {
         } else if matches!(event, UiEvent::FocusLost) {
             self.pointer = None;
         }
-        self.viewport = [viewport[0].max(1.0), viewport[1].max(1.0)];
+        // Never consume a resize or activate a button from a stale layout.
+        if self.viewport != viewport && !matches!(event, UiEvent::FocusLost) {
+            return None;
+        }
         let Some(layout) = self.layout.clone() else {
             self.rebuild_pending = true;
             return None;
@@ -709,6 +714,21 @@ impl SaveMenuApp {
 
     // ---- update / draw ---------------------------------------------------
 
+    pub fn set_user_scale(&mut self, scale: f32) {
+        if self.user_scale != scale {
+            self.user_scale = scale;
+            self.redraw_pending = true;
+        }
+    }
+
+    fn panel_scale(&self) -> f32 {
+        crate::ui_lua_app::panel_scale(
+            self.viewport,
+            self.user_scale,
+            [gwe_ui::SAVE_PANEL_WIDTH, gwe_ui::SAVE_PANEL_HEIGHT],
+        )
+    }
+
     /// Per-frame update: rebuilds the retained UI when the state or viewport
     /// changed and clears the draw list while closed. `shaper` is the host's
     /// shared text shaper. Returns `true` when the draw list changed.
@@ -717,7 +737,7 @@ impl SaveMenuApp {
         let vh = viewport[1].max(1.0);
         if (vw - self.viewport[0]).abs() > 0.01 || (vh - self.viewport[1]).abs() > 0.01 {
             self.viewport = [vw, vh];
-            self.rebuild_pending = true;
+            self.redraw_pending = true;
         }
         if !self.open {
             if self.draw.vertices.is_empty() && self.nodes.is_none() {
@@ -760,9 +780,10 @@ impl SaveMenuApp {
         // A fresh tree shares revision 0 with the previous one: drop the
         // layout cache so the new tree is laid out for real.
         self.engine.invalidate();
+        let scale = self.panel_scale();
         let layout = self
             .engine
-            .layout(&self.tree, shaper, self.viewport, 1.0)
+            .layout(&self.tree, shaper, self.viewport, scale)
             .clone();
         self.draw.build_into(&self.tree, &layout, shaper);
         self.last_visual_rev = self.tree.visual_revision();
@@ -780,12 +801,12 @@ impl SaveMenuApp {
 
     fn redraw(&mut self, shaper: &mut TextShaper) {
         self.redraw_pending = false;
-        let Some(layout) = self.layout.clone() else {
-            self.rebuild(shaper);
-            return;
-        };
         let t = Instant::now();
-        self.draw.build_into(&self.tree, &layout, shaper);
+        // Keep focus and selection across physical viewport changes.
+        let scale = self.panel_scale();
+        let layout = self.engine.layout(&self.tree, shaper, self.viewport, scale);
+        self.draw.build_into(&self.tree, layout, shaper);
+        self.layout = Some(layout.clone());
         self.last_visual_rev = self.tree.visual_revision();
         self.revision += 1;
         self.stats.redraws += 1;
