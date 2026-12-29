@@ -12904,6 +12904,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn live_ray_options_rebuild_and_release_history_on_supported_devices() {
+        let _gpu = gpu_test_lock();
+        let Ok(instance) = WgpuInstance::new() else { return };
+        let Ok(raw) = instance.open_device(None, &DeviceDesc {
+            rt_profile: Some(3),
+            ..Default::default()
+        }) else { return };
+        let device: Arc<dyn Device> = Arc::from(raw);
+        let caps = device.capabilities();
+        if !caps.rt || !caps.fragment_history || caps.max_bind_groups < 4 { return; }
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
+        let (mesh, textures, batches) = test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.set_deferred(true).unwrap();
+        r.set_contact_shadows(true);
+        r.set_flashlight(true);
+        let baseline = render_bytes(&mut r, &device, 2);
+        for _ in 0..2 {
+            r.set_visual_options(511, 60);
+            assert!(r.ray_history.is_some() && r.ray_lighting.is_some());
+            assert!(r.local_bounce_active(PRIMARY_VIEW_INDEX));
+            render_bytes(&mut r, &device, 3);
+            r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
+            assert!(r.ray_history.is_none() && r.ray_lighting.is_some());
+            assert!(baseline == render_bytes(&mut r, &device, 2));
+        }
+    }
+
+    #[test]
     fn local_bounce_is_bounded_reversible_and_blocked_by_geometry() {
         let _gpu = gpu_test_lock();
         let Some(device) = test_device() else {

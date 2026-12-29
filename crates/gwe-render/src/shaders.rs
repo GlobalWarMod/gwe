@@ -589,6 +589,14 @@ mod tests {
                 assert!(src.contains("fn area_shadow("));
                 assert!(src.contains("let blocker = total / count;"));
                 validate_with("ray_query", &src, naga::valid::Capabilities::RAY_QUERY);
+                let mut temporal = vars.clone();
+                temporal.push(("ray_temporal", "1"));
+                let history = load_shader("lighting.wgsl", hdr, &temporal)
+                    .replace("RT_RADIUS_METRES", "16.0");
+                assert!(history.contains("fn rt_temporal("));
+                assert!(history.contains("fn rt_reflection("));
+                assert!(history.contains("fn extra_lamp_shadow("));
+                validate_with("temporal", &history, naga::valid::Capabilities::RAY_QUERY);
             }
         }
     }
