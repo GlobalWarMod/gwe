@@ -189,7 +189,11 @@ impl AimBlend {
         let target = if aiming { 1.0 } else { 0.0 };
         if self.aim_speed > 0.0 && dt.is_finite() && dt > 0.0 {
             let step = self.aim_speed * dt;
-            if self.weight < target {
+            // Repeated frame steps can leave a tiny positive residue at hip
+            // (e.g. 15 steps at 120 Hz), holding the ADS camera for another frame.
+            if (self.weight - target).abs() <= step + 4.0 * f32::EPSILON {
+                self.weight = target;
+            } else if self.weight < target {
                 self.weight = (self.weight + step).min(target);
             } else {
                 self.weight = (self.weight - step).max(target);
@@ -247,6 +251,23 @@ mod tests {
             offset: Vec3::new(0.1, 0.2, 0.3),
             status,
             ..AimOffset::ZERO
+        }
+    }
+
+    #[test]
+    fn ads_finishes_on_the_last_frame_of_each_direction() {
+        for fps in [24, 48, 72, 96, 120, 144, 240] {
+            let mut blend = AimBlend::new(AimBlend::DEFAULT_AIM_SPEED);
+            let dt = 1.0 / fps as f32;
+            for aiming in [true, false] {
+                for _ in 1..fps / 8 {
+                    blend.update(dt, aiming);
+                    assert!(blend.raw_weight() > 0.0 && blend.raw_weight() < 1.0);
+                }
+                blend.update(dt, aiming);
+                assert_eq!(blend.raw_weight(), if aiming { 1.0 } else { 0.0 });
+                assert_eq!(blend.is_active(), aiming, "fps={fps}");
+            }
         }
     }
 
