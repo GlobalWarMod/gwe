@@ -1128,16 +1128,18 @@ impl Pass<'_> {
                         && (target - agents[k].proposed).length() <= MAX_CORRECTION_M)
                         .then_some(target)
                 };
-                let (a, b) = (retreat(ii), retreat(jj));
-                // Two approaching movers can each block a unilateral retreat.
-                // Validate both destinations before publishing either one.
-                let mut targets = [(ii, a), (jj, b)];
-                if a.is_some_and(|p| capsule_distance(p, positions[jj]) >= diameter) {
-                    targets[1].1 = None;
-                } else if b.is_some_and(|p| capsule_distance(positions[ii], p) >= diameter) {
-                    targets[0].1 = None;
-                } else if !matches!((a,b), (Some(x),Some(y)) if capsule_distance(x,y) >= diameter) {
-                    continue;
+                // The first unilateral retreat takes priority. Probe the
+                // other floor only if the second mover might need to yield.
+                let a = retreat(ii);
+                let mut targets = [(ii, a), (jj, None)];
+                if !a.is_some_and(|p| capsule_distance(p, positions[jj]) >= diameter) {
+                    let Some(b) = retreat(jj) else { continue };
+                    targets[1].1 = Some(b);
+                    if capsule_distance(positions[ii], b) >= diameter {
+                        targets[0].1 = None;
+                    } else if !a.is_some_and(|p| capsule_distance(p, b) >= diameter) {
+                        continue;
+                    }
                 }
                 // A grazing edge can block the previous pose. In that case
                 // shorten a small, nearly level stride along its original path.

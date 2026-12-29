@@ -1427,6 +1427,7 @@ pub struct RapierPhysicsWorld {
     // characters. Full controllers, shots and player snapshots use the full BVH.
     guard_walk: bool,
     terrain: Option<Box<BroadPhaseBvh>>,
+    terrain_probes: TerrainProbes,
     narrow_phase: NarrowPhase,
     bodies: RigidBodySet,
     colliders: ColliderSet,
@@ -1808,6 +1809,7 @@ impl RapierPhysicsWorld {
         let Some(entry) = self.bodies_by_id.get(&body) else { return };
         let handle = entry.collider;
         let Some(mesh) = self.colliders[handle].shape().as_trimesh() else { return };
+        self.terrain_probes.rays.take();
         self.triangle_surfaces.remove(&handle);
         let mut classes = Vec::new();
         for (id, name) in names {
@@ -2045,6 +2047,45 @@ impl RapierPhysicsWorld {
     }
 }
 
+const TERRAIN_PROBE_THRESHOLD: usize = 8192;
+
+// A world-only query against indexed terrain can see just one static
+// collider. Reuse its exact results across sweeps, workers and ticks, only
+// until invalidate_terrain. A busy slot is a miss, never a worker barrier.
+type ProbeSlots<T, const N: usize> =
+    std::sync::OnceLock<Box<[std::sync::Mutex<Option<([u32; N], T)>>]>>;
+
+#[derive(Default)]
+struct TerrainProbes {
+    capsules: ProbeSlots<bool, 5>,
+    rays: ProbeSlots<RaycastResult, 7>,
+}
+
+fn terrain_query<T: Copy, const N: usize>(
+    slots: &ProbeSlots<T, N>,
+    input: [f32; N],
+    query: impl FnOnce() -> T,
+) -> T {
+    let key = input.map(f32::to_bits);
+    let hash = key.iter().fold(0u32, |h, v| h.rotate_left(9) ^ v);
+    const BITS: u32 = 15;
+    let slots = slots.get_or_init(|| {
+        (0..1 << BITS).map(|_| std::sync::Mutex::new(None)).collect()
+    });
+    let index = (hash.wrapping_mul(0x9e37_79b9) >> (32 - BITS)) as usize;
+    let Ok(mut entry) = slots[index].try_lock() else {
+        return query();
+    };
+    if let Some((old, result)) = *entry {
+        if old == key {
+            return result;
+        }
+    }
+    let result = query();
+    *entry = Some((key, result));
+    result
+}
+
 impl Default for RapierPhysicsWorld {
     fn default() -> Self {
         Self::new()
@@ -2068,6 +2109,7 @@ impl RapierPhysicsWorld {
             broad_phase: BroadPhaseBvh::new(),
             guard_walk: false,
             terrain: None,
+            terrain_probes: TerrainProbes::default(),
             narrow_phase: NarrowPhase::new(),
             bodies: RigidBodySet::new(),
             colliders: ColliderSet::new(),
@@ -2214,6 +2256,7 @@ impl RapierPhysicsWorld {
 
     fn invalidate_terrain(&mut self) {
         if self.terrain.take().is_some() {
+            self.terrain_probes = TerrainProbes::default();
             self.batch_computed.clear();
         }
     }
@@ -2455,10 +2498,21 @@ impl RapierPhysicsWorld {
                 use rapier3d::parry::shape::Shape;
                 // Same triangle-first GJK as Parry's composite dispatcher. The
                 // single identity terrain lets us traverse its BVH directly.
-                let bounds = shape.compute_aabb(&pose);
-                return !co.is_sensor() && mesh.bvh().intersect_aabb(&bounds).any(|id| {
-                    intersection_test_support_map_support_map(&pose, &mesh.triangle(id), &shape)
-                });
+                let query = || {
+                    let bounds = shape.compute_aabb(&pose);
+                    !co.is_sensor() && mesh.bvh().intersect_aabb(&bounds).any(|id| {
+                        intersection_test_support_map_support_map(&pose, &mesh.triangle(id), &shape)
+                    })
+                };
+                return if self.characters.len() >= TERRAIN_PROBE_THRESHOLD {
+                    terrain_query(
+                        &self.terrain_probes.capsules,
+                        [center.x, center.y, center.z, half_height, radius],
+                        query,
+                    )
+                } else {
+                    query()
+                };
             }
         }
         let world_only = |handle: ColliderHandle, collider: &Collider| {
@@ -3488,13 +3542,27 @@ impl PhysicsWorld for RapierPhysicsWorld {
         let characters = &self.collider_character;
         let skip_characters =
             |handle: ColliderHandle, _: &Collider| !characters.contains_key(&handle);
-        self.cast_ray_with_filter(
+        let query = || self.cast_ray_with_filter(
             self.terrain.as_deref().unwrap_or(&self.broad_phase),
             origin,
             direction,
             max_distance,
             QueryFilter::default().predicate(&skip_characters),
-        )
+        );
+        // Repeated support rays benefit from reuse. Leave arbitrary
+        // directions (in particular fire confirmation) on the direct path.
+        if self.terrain.is_some()
+            && self.characters.len() >= TERRAIN_PROBE_THRESHOLD
+            && direction == -Vec3::Y
+        {
+            terrain_query(
+                &self.terrain_probes.rays,
+                [origin.x, origin.y, origin.z, direction.x, direction.y, direction.z, max_distance],
+                query,
+            )
+        } else {
+            query()
+        }
     }
 
     fn capsule_blocked(&self, center: Vec3, half_height: f32, radius: f32) -> bool {
@@ -3573,6 +3641,42 @@ mod stage4_contacts {
         assert!(world.add_joint(&fixed(a, c)).is_err());
         assert_eq!(world.joint_count(), 0);
         assert!(world.joints.is_empty());
+    }
+
+    #[test]
+    fn terrain_probes_are_exact_and_expire_with_the_level() {
+        let mut world = RapierPhysicsWorld::new();
+        // Empty slots left by removals suffice to exercise the crowd path.
+        world.characters.resize_with(TERRAIN_PROBE_THRESHOLD, || None);
+        let mesh = ColliderShape::trimesh(
+            vec![Vec3::new(-2., 0., -2.), Vec3::new(0., 0., 2.), Vec3::new(2., 0., -2.)],
+            vec![[0, 1, 2]],
+        );
+        let body = world.add_body(&BodyDesc::static_body(mesh)).unwrap();
+        world.step(1. / 60.);
+        let p = Vec3::new(0., 0.875, 0.);
+        for _ in 0..2 {
+            assert!(world.capsule_blocked(p, 0.55, 0.35));
+            assert!(!world.capsule_blocked(p, 0.46, 0.35));
+            assert!(!world.capsule_blocked(p, 0.55, 0.30));
+            assert!(!world.capsule_blocked(p + Vec3::Y, 0.55, 0.35));
+            assert!(world.cast_ray_world(p, -Vec3::Y, 1.).hit);
+            assert!(!world.cast_ray_world(p, Vec3::Y, 1.).hit);
+            assert!(!world.cast_ray_world(p, -Vec3::Y, 0.8).hit);
+        }
+        assert!(world.terrain_probes.capsules.get().is_some());
+        assert!(world.terrain_probes.rays.get().is_some());
+        world.set_triangle_materials(body, [0].into_iter(), [(0, "glass")].into_iter());
+        assert_eq!(
+            world.cast_ray_world(p, -Vec3::Y, 1.).surface,
+            Some(gwe_physics::ImpactSurface::Glass),
+        );
+        world.remove_body(body).unwrap();
+        assert!(world.terrain_probes.capsules.get().is_none());
+        assert!(world.terrain_probes.rays.get().is_none());
+        world.step(1. / 60.);
+        assert!(!world.capsule_blocked(p, 0.55, 0.35));
+        assert!(!world.cast_ray_world(p, -Vec3::Y, 1.).hit);
     }
 
     #[test]
