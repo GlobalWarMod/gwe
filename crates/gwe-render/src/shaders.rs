@@ -602,6 +602,26 @@ mod tests {
     }
 
     #[test]
+    fn reflection_uses_one_primary_ray_and_only_static_primitive_radiance() {
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.push(("ray_query", "1"));
+        let src = load_shader("ray_reflections.wgsl", false, &vars);
+        // Keep all three budgets on the same pipeline and avoid tracing
+        // secondary rays from reflected surfaces.
+        assert!(src.contains("maps.options.w"));
+        assert_eq!(src.matches("rayQueryInitialize(").count(), 1);
+        assert!(!src.contains("rt_hit("));
+        assert!(!src.contains("area_shadow("));
+        let guard = src.find("if (hit.instance_index == 0u)").unwrap();
+        let fallback = src.find("rt_radiance(hit.primitive_index)").unwrap();
+        let projection = src.find("let q = (light.view").unwrap();
+        assert!(guard < fallback && fallback < projection);
+        assert!(src.contains("shadow_visibility("));
+        assert!(src.contains("local_lamp_light("));
+        assert!(!lighting_wgsl(false).contains("fn rt_reflection("));
+    }
+
+    #[test]
     fn ordinary_lighting_excludes_the_local_gather() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("local_bounce", "1"));
