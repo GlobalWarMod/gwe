@@ -3603,22 +3603,20 @@ impl WorldSim {
     /// Runs one fixed tick and returns its counters (also accumulated in
     /// [`WorldSim::counters`]).
     pub fn tick(&mut self) -> TickCounters {
-        // One synchronous handoff for a large native tick instead of entering
-        // and leaving the worker pool at each parallel phase. Lua stays on
-        // its owner and instrumented ticks keep their original dispatch.
-        if self.agents.len() >= 32_768 && self.lua.is_none() && !gwe_profiler::enabled()
-            && rayon::current_thread_index().is_none() && crowd_parallel(self.agents.len())
+        let _z = gwe_profiler::zone!("sim/tick");
+        let start = Instant::now();
+        // Keep native phases on one worker across joins, including when
+        // profiling. The owner still waits for the entire tick. Never move
+        // a Lua callback or resubmit work already running inside the pool.
+        if self.lua.is_none() && crowd_parallel(self.agents.len())
+            && rayon::current_thread_index().is_none()
         {
-            let start = Instant::now();
-            // Use the same handoff as smaller motion batches so per-tick
-            // contact samples follow the work even with the profiler off.
-            return dispatch::in_pool(|| self.tick_inner(start));
+            return dispatch::tick(|| self.tick_inner(start));
         }
-        self.tick_inner(Instant::now())
+        self.tick_inner(start)
     }
 
     fn tick_inner(&mut self, tick_t0: Instant) -> TickCounters {
-        let _z = gwe_profiler::zone!("sim/tick");
         self.contacts.reset_dispatch();
         self.steer_times = None;
         self.fire_times = None;
@@ -3746,8 +3744,13 @@ impl WorldSim {
         // A single owner-to-pool round trip for dense navigation crowds.
         // Outer handoffs remain in tick residual, outside the three phase clocks.
         let (mut outcomes, moves_ns, move_batch_ns) =
-            if fuse && rayon::current_thread_index().is_none() {
-                dispatch::motion(|| self.move_and_resolve(fuse, &mut counters, dt))
+            if fuse {
+                let _batch = gwe_profiler::zone!("sim/motion_batch");
+                if rayon::current_thread_index().is_some() {
+                    self.move_and_resolve(fuse, &mut counters, dt)
+                } else {
+                    dispatch::motion(|| self.move_and_resolve(fuse, &mut counters, dt))
+                }
             } else {
                 self.move_and_resolve(fuse, &mut counters, dt)
             };
