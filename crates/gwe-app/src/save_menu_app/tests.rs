@@ -661,3 +661,45 @@ fn localized_delete_modal_keeps_keyboard_cancel_across_rebuild() {
         assert!(app.is_open());
     }
 }
+
+#[test]
+fn localized_slot_prompt_keeps_cancel_focus_on_monitor_change() {
+    let mut table = gwe_ui_xray::StringTable::empty("deu");
+    for (key, label) in [
+        ("ui_mm_save_game", "Speichern"),
+        ("ui_mm_load_game", "Laden"),
+        ("ui_mm_load", "Fortsetzen"),
+        ("ui_mm_delete", "Löschen"),
+        ("ui_mm_delete_existing_file_q", "Datei löschen?"),
+        ("gw_evo_ui_confirm", "Bestätigen"),
+        ("ui_mm_cancel", "Abbrechen"),
+    ] {
+        table.insert(key, label);
+    }
+    let mut menu = app();
+    let mut shaper = test_shaper();
+    menu.strings = Some(std::sync::Arc::new(table));
+    menu.open_with(&[view("quick", true)], "ready");
+    let vp = [1920., 1080.];
+    menu.sync(vp, 0., &mut shaper);
+    let nodes = menu.nodes.clone().unwrap();
+    assert_eq!(menu.tree.node(nodes.load_button).text(), Some("Laden"));
+    assert!(menu.model.rows[0].detail.contains("Speichern"));
+    menu.request_delete();
+    menu.sync(vp, 0., &mut shaper);
+    menu.handle_key(UiKey::Tab, true, false);
+    let nodes = menu.nodes.clone().unwrap();
+    let builds = menu.stats().rebuilds;
+    for (viewport, dpi) in [(vp, 1.5), ([2880., 1620.], 1.5), (vp, 1.)] {
+        menu.set_user_scale(crate::ui_lua_app::monitor_scale(viewport, 1., dpi));
+        menu.sync(viewport, 0., &mut shaper);
+        assert_eq!(menu.stats().rebuilds, builds);
+        assert_eq!(menu.layout.as_ref().unwrap().scale.viewport, viewport);
+        assert_eq!(menu.tree.focused(), Some(nodes.close_button));
+        assert!(menu.tree.node(nodes.detail).text().unwrap().contains("Datei löschen?"));
+        assert_eq!(menu.tree.node(nodes.status).text(), Some("Bestätigen — quick"));
+    }
+    assert_eq!(menu.handle_key(UiKey::Enter, true, false), None);
+    assert_eq!(menu.model.status, "Löschen — Abbrechen");
+    assert!(menu.is_open());
+}
