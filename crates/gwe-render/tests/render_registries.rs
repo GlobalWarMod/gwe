@@ -39,7 +39,7 @@ fn bundle_and_each_registry_fit_the_hub_under_the_gwe_render_namespace() {
     let hub = RegistryHub::new();
     let handle = RenderRegistries::builtin().into_hub(&hub).unwrap();
     assert_eq!(handle.name(), "gwe-render.registries");
-    assert_eq!(handle.read().counts().total(), 42 + ShaderSourceRegistry::builtin().len());
+    assert_eq!(handle.read().counts().total(), 43 + ShaderSourceRegistry::builtin().len());
     assert!(hub.contains::<RenderRegistries>());
     // A second bundle of the same type is rejected by the hub.
     assert!(RenderRegistries::builtin().into_hub(&hub).is_err());

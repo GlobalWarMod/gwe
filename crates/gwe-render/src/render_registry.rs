@@ -12,7 +12,7 @@
 //! | `passes` | [`RenderPassRegistry`] | 11 pass stages of the frame graph |
 //! | `postfx` | [`PostFxRegistry`] | 3 built-in visual effects |
 //! | `weather` | [`WeatherProfileRegistry`] | 4 weather classes |
-//! | `clouds` | [`CloudLayerRegistry`] | 7 cloud profiles |
+//! | `clouds` | [`CloudLayerRegistry`] | 8 cloud profiles |
 //! | `water` | [`WaterPresetRegistry`] | 2 water modes |
 //! | `fx` | [`FxRegistry`] | 6 bullet / weather FX records |
 //! | `views` | [`RenderViewRegistry`] | 3 default render views |
@@ -339,11 +339,11 @@ mod tests {
         assert_eq!(counts.passes, 11);
         assert_eq!(counts.postfx, 3);
         assert_eq!(counts.weather_profiles, 4);
-        assert_eq!(counts.cloud_layers, 7);
+        assert_eq!(counts.cloud_layers, 8);
         assert_eq!(counts.water_presets, 2);
         assert_eq!(counts.fx, 6);
         assert_eq!(counts.views, 3);
-        assert_eq!(counts.total(), 42 + counts.shaders);
+        assert_eq!(counts.total(), 43 + counts.shaders);
         assert!(reg.validate().is_empty(), "{:?}", reg.validate());
         let empty = RenderRegistries::empty();
         assert_eq!(empty.counts(), RenderRegistryCounts::default());

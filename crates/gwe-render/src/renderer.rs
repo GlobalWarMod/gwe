@@ -35,7 +35,7 @@ use crate::scene::{
 use crate::environment::Environment;
 use crate::cutaway::{CutawaySettings, CutPoint, CUTAWAY_UNIFORM_BYTES};
 use crate::clouds::{
-    pack_cloud_uniform, CloudMode, CloudProfile, CloudSettings, CloudWeather, CLOUD_UNIFORM_BYTES,
+    CloudMode, CloudProfile, CloudSettings, CloudWeather, CLOUD_UNIFORM_BYTES,
 };
 use crate::shadow::{
     compute_shadow_cascades, pack_shadow_uniform, ShadowSettings, TonemapSettings,
@@ -818,8 +818,10 @@ const VISUAL_RT_TEMPORAL_REACTIVE: u32 = 1 << 9;
 const VISUAL_TERRAIN_DETAIL: u32 = 1 << 8;
 const VISUAL_TERRAIN_VARIATION: u32 = 1 << 10;
 const VISUAL_SKY_HORIZON: u32 = 1 << 11;
+const VISUAL_CLOUD_RELIEF: u32 = 1 << 12;
+const VISUAL_CLOUD_VOLUME: u32 = 1 << 13;
 const DEFAULT_VISUAL_FLAGS: u32 =
-    1 | VISUAL_RT_NPC | VISUAL_TERRAIN_DETAIL | VISUAL_SKY_HORIZON;
+    1 | VISUAL_RT_NPC | VISUAL_TERRAIN_DETAIL | VISUAL_SKY_HORIZON | VISUAL_CLOUD_RELIEF;
 
 // Only world shaders consume these values. Keep primary views above the
 // cutaway threshold (0.5) and terrain detail within [0, 1]. Quarter steps
@@ -1683,6 +1685,7 @@ pub struct Renderer {
     clouds: CloudSettings,
     /// Effective cloud profile uploaded per frame (empty = no clouds).
     cloud_profile: CloudProfile,
+    cloud_brightness: f32,
     /// `true` while the weather `clouds_texture` (`sky_oblaka`) is the bound
     /// cloud texture (`clouds.mode == Legacy`); otherwise the procedural noise
     /// tile is bound instead.
@@ -2191,6 +2194,7 @@ impl Renderer {
     /// lighting uniform still uses bits 9 and 10 for GI quality.
     /// Bit 10 controls terrain variation in the world uniform only.
     /// Bit 11 selects the legacy half-box projection for sky and water.
+    /// Bits 12 and 13 select cloud relief and optional volume sampling.
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
         self.ray_controller.set_target(target_fps, self.frame_index);
         let previous = self.visual_flags;
@@ -4826,6 +4830,7 @@ impl Renderer {
         },
         clouds: CloudSettings::default(),
         cloud_profile: CloudProfile::empty(),
+        cloud_brightness: 1.0,
         clouds_legacy: false,
         water_pipeline,
         water_layout,
@@ -7259,6 +7264,11 @@ impl Renderer {
                 log::warn!("set_clouds: sky bind group rebuild failed: {e}");
             }
         }
+    }
+
+    /// Change procedural cloud radiance without affecting opacity or shadows.
+    pub fn set_cloud_brightness(&mut self, scale: f32) {
+        self.cloud_brightness = if scale.is_finite() { scale.clamp(0.25, 2.0) } else { 1.0 };
     }
 
     /// Cloud settings currently applied (sanitized).
@@ -10741,12 +10751,17 @@ impl Renderer {
                 self.rain.wind_velocity,
                 self.rain.wind_direction,
             );
-            let packed = pack_cloud_uniform(
+            let mut packed = crate::clouds_profile::pack_cloud_view(
                 &self.clouds,
                 &self.cloud_profile,
                 weather,
                 self.anim_time,
+                self.visual_flags & VISUAL_CLOUD_RELIEF != 0,
+                self.visual_flags & VISUAL_CLOUD_VOLUME != 0,
             );
+            for channel in &mut packed[12..15] {
+                *channel *= self.cloud_brightness;
+            }
             self.device.write_buffer(buf, 0, &f32_bytes(&packed));
         }
         // --- rain: per-view `RainUniform` (view_proj + unused params) --------
@@ -16267,6 +16282,35 @@ pub(crate) mod tests {
         }
 
     }
+    #[test]
+    fn cloud_volume_switch_brightness_and_freeze_affect_the_rendered_sky() {
+        use crate::clouds::{CloudProfileKind, CloudProfiles};
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
+        let eye = Vec3::new(0.0, 100.0, 0.0);
+        r.views_mut()[0].camera = crate::Camera::look_at(eye, eye + Vec3::new(0.0, 0.6, 1.0), 16.);
+        r.set_sky(SkySettings::default());
+        let profile = CloudProfiles::by_kind(CloudProfileKind::Mixed);
+        let settings = CloudSettings { speed_scale: 0.0, ..CloudSettings::default() };
+        r.set_clouds(settings, profile.clone());
+        let relief = render_bytes(&mut r, &device, 2);
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS | VISUAL_CLOUD_VOLUME, 60);
+        let volume = render_bytes(&mut r, &device, 2);
+        assert!(relief != volume);
+        r.set_time(85.0);
+        assert!(volume == render_bytes(&mut r, &device, 2));
+        r.set_cloud_brightness(1.6);
+        assert!(mean_lum(&render_bytes(&mut r, &device, 2)) > mean_lum(&volume));
+        r.set_cloud_brightness(1.0);
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
+        assert!(relief == render_bytes(&mut r, &device, 2));
+        r.set_clouds(CloudSettings::default(), profile);
+        assert!(relief != render_bytes(&mut r, &device, 2));
+    }
+
     #[test]
     fn weather_sky_horizon_exposes_lower_side_texels_without_moving_the_zenith() {
         let _gpu = gpu_test_lock();

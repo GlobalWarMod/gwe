@@ -171,6 +171,16 @@ impl CloudProfiles {
                 storm: 0.0,
                 tint: [1.0, 1.0, 1.0],
             },
+            CloudProfileKind::Mixed => {
+                let mut deck = Self::by_kind(CloudProfileKind::Cumulus);
+                deck.kind = kind;
+                deck.name = kind.as_str();
+                let mut middle = Self::by_kind(CloudProfileKind::Altocumulus).layers[1];
+                middle.coverage = 0.32;
+                middle.opacity = 0.45;
+                deck.layers.insert(1, middle);
+                deck
+            }
             CloudProfileKind::Stratus => CloudProfile {
                 name: "stratus",
                 kind,
@@ -353,6 +363,10 @@ pub fn effective_profile(profile: &CloudProfile, settings: &CloudSettings) -> Cl
         true
     });
     p.layers.sort_by(|a, b| b.altitude.partial_cmp(&a.altitude).unwrap());
+    // Keep the low deck when the quality limit removes the middle one.
+    if p.kind == CloudProfileKind::Mixed && cap == 2 && p.layers.len() == 3 {
+        p.layers.remove(1);
+    }
     p.layers.truncate(cap);
     let visible: f32 = if p.layers.is_empty() { 0.0 } else { 1.0 };
     p.shadow_strength *= s.shadow_strength_scale.min(1.0) * visible * (1.0 - 0.75 * p.storm);
@@ -424,6 +438,17 @@ pub fn pack_cloud_uniform(
     weather: CloudWeather,
     time: f32,
 ) -> [f32; CLOUD_UNIFORM_FLOATS] {
+    pack_cloud_view(settings, profile, weather, time, false, false)
+}
+
+pub(crate) fn pack_cloud_view(
+    settings: &CloudSettings,
+    profile: &CloudProfile,
+    weather: CloudWeather,
+    time: f32,
+    relief: bool,
+    volume: bool,
+) -> [f32; CLOUD_UNIFORM_FLOATS] {
     let s = settings.sanitized();
     let mut out = [0.0f32; CLOUD_UNIFORM_FLOATS];
     let mode = if !s.enabled {
@@ -451,7 +476,10 @@ pub fn pack_cloud_uniform(
     out[4] = s.scale;
     out[5] = s.density_scale;
     out[6] = s.opacity_scale;
-    out[7] = 0.0;
+    // Spare component of shape. Keep the old 224-byte layout and path at 0.
+    if relief && count > 0 {
+        out[7] = if volume && s.quality == CloudQuality::High { 2.0 } else { 1.0 };
+    }
     out[8] = weather.wind_dir[0];
     out[9] = weather.wind_dir[1];
     out[10] = weather.wind_speed * s.speed_scale;
@@ -465,13 +493,35 @@ pub fn pack_cloud_uniform(
     out[17] = profile.shadow_lo;
     out[18] = profile.shadow_hi;
     out[19] = profile.shadow_soft;
-    let mut layers: Vec<CloudLayer> = profile.layers.iter().copied().collect();
-    layers.sort_by(|a, b| b.altitude.partial_cmp(&a.altitude).unwrap());
-    for (i, l) in layers.iter().take(count).enumerate() {
+    // Select the three highest decks without allocating a Vec per camera.
+    let mut layers: [Option<&CloudLayer>; CLOUD_LAYERS_MAX] = [None; CLOUD_LAYERS_MAX];
+    for layer in &profile.layers {
+        let mut candidate = layer;
+        for slot in &mut layers[..count] {
+            match slot {
+                None => {
+                    *slot = Some(candidate);
+                    break;
+                }
+                Some(prev) if candidate.altitude > prev.altitude => {
+                    std::mem::swap(prev, &mut candidate);
+                }
+                _ => {}
+            }
+        }
+    }
+    for (i, l) in layers.into_iter().flatten().enumerate() {
         let o = 20 + i * 12;
         out[o..o + 4].copy_from_slice(&[l.altitude, l.scale, l.stretch, l.speed]);
         out[o + 4..o + 8].copy_from_slice(&[l.coverage, l.opacity, l.sharpness, l.swirl]);
-        out[o + 8..o + 12].copy_from_slice(&[l.tint[0], l.tint[1], l.tint[2], l.channel]);
+        // The storm deck also uses Worley noise. Identify puffs by type,
+        // never by noise channel, tint or an assumed cloud altitude.
+        let channel = match (relief, l.kind) {
+            (true, CloudType::Cumulus) => 3.0,
+            (true, CloudType::Altocumulus) => 4.0,
+            _ => l.channel,
+        };
+        out[o + 8..o + 12].copy_from_slice(&[l.tint[0], l.tint[1], l.tint[2], channel]);
     }
     out
 }
@@ -488,45 +538,51 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn channel_of(v: [f32; 4], ch: f32) -> f32 {
-    if ch < 0.5 {
-        v[1]
-    } else if ch < 1.5 {
-        v[0]
+/// CPU mirror of wind, swirl and the macro density shared by sky and shadows.
+/// Fine silhouette erosion and volume integration only affect sky pixels.
+fn layer_field(l: &CloudLayer, s: &CloudSettings, w: CloudWeather, time: f32, pos: [f32; 2]) -> f32 {
+    let [wx, wz] = w.wind_dir;
+    let dist = w.wind_speed * s.speed_scale * time;
+    let sc = (l.scale * s.scale).max(1.0);
+    let mut x = pos[0];
+    let mut z = pos[1];
+    if l.swirl > 0.001 {
+        let centre = dist * 0.35;
+        let dx = x - centre * wx;
+        let dz = z - centre * wz;
+        let angle = l.swirl * 1.7 / (dx.hypot(dz) / sc + 0.35);
+        let (sin, cos) = angle.sin_cos();
+        x = centre * wx + dx * cos - dz * sin;
+        z = centre * wz + dx * sin + dz * cos;
+    }
+    let factor = match l.kind {
+        CloudType::Cumulus => 0.615,
+        CloudType::Altocumulus => 1.25,
+        _ => 1.0,
+    };
+    let u = (x * wx + z * wz - dist * l.speed) * factor / (sc * l.stretch.max(1.0));
+    let v = (z * wx - x * wz) * factor / sc;
+    // GPU linear repeat sampling addresses the first texel centre at 0.5/N.
+    let half = 0.5 / crate::clouds::CLOUD_NOISE_SIZE as f32;
+    let a = noise_sample([u - half, v - half]);
+    let b = if s.quality == CloudQuality::High {
+        noise_sample([
+            1.83 * u + 1.24 * v + (a[1] - 0.5) * 0.12 + 0.37 + dist * l.speed * 0.00007 - half,
+            1.83 * v - 1.24 * u + (a[2] - 0.5) * 0.12 + 0.61 - half,
+        ])
     } else {
-        v[3]
-    }
-}
-
-/// CPU mirror of the shader `cloud_layer_uv` (no swirl, no second octave).
-fn layer_uv(l: &CloudLayer, s: &CloudSettings, w: CloudWeather, t: f32, pos: [f32; 2]) -> [f32; 2] {
-    let wd = w.wind_dir;
-    let perp = [-wd[1], wd[0]];
-    let sc = (l.scale * s.scale.max(0.05)).max(1.0);
-    let dr = w.wind_speed * s.speed_scale * t * l.speed;
-    let q = [(pos[0] - wd[0] * dr) / sc, (pos[1] - wd[1] * dr) / sc];
-    let lx = q[0] * wd[0] + q[1] * wd[1];
-    let ly = q[0] * perp[0] + q[1] * perp[1];
-    [lx / l.stretch.max(1.0), ly]
-}
-
-fn layer_density_cpu(l: &CloudLayer, s: &CloudSettings, w: CloudWeather, t: f32, pos: [f32; 2]) -> f32 {
-    let uv = layer_uv(l, s, w, t, pos);
-    let v0 = noise_sample(uv);
-    let mut d = channel_of(v0, l.channel);
-    if s.quality == CloudQuality::High {
-        let perp = [-w.wind_dir[1], w.wind_dir[0]];
-        let evo = [
-            perp[0] * (t * 0.021) + 0.37,
-            perp[1] * (t * 0.021) + 0.61,
-        ];
-        let v1 = noise_sample([uv[0] * 2.17 + evo[0], uv[1] * 2.17 + evo[1]]);
-        d = d * 0.58 + channel_of(v1, l.channel) * 0.42;
-    }
+        a
+    };
     let cov = (l.coverage * s.density_scale).clamp(0.0, 1.0);
-    let thr = 1.0 - cov;
-    let sharp = l.sharpness.max(0.02);
-    smoothstep(thr - sharp, thr + sharp, d)
+    if matches!(l.kind, CloudType::Cumulus | CloudType::Altocumulus) {
+        let mass = 0.21 * a[0] + 0.39 * a[1] + 0.12 * a[2]
+            + 0.08 * b[0] + 0.13 * b[1] + 0.07 * b[2];
+        (mass - 0.48) * 1.65 + cov - 0.50
+    } else if l.channel > 1.5 {
+        0.42 * a[3] + 0.39 * a[1] + 0.17 * b[1] + 0.12 * b[2] + cov - 1.0
+    } else {
+        0.63 * a[1] + 0.19 * a[2] + 0.18 * b[1] + cov - 1.0
+    }
 }
 
 /// CPU reference of the cloud coverage at a world XZ position: the maximum
@@ -539,17 +595,23 @@ pub fn cloud_coverage(
     weather: CloudWeather,
 ) -> f32 {
     let s = settings.sanitized();
+    if !s.enabled || s.density_scale <= 0.0 || matches!(s.mode, CloudMode::Off | CloudMode::Legacy) {
+        return 0.0;
+    }
     profile
         .layers
         .iter()
         .take(CLOUD_LAYERS_MAX)
-        .map(|l| layer_density_cpu(l, &s, weather, time, xz))
+        .map(|l| {
+            let field = layer_field(l, &s, weather, time, xz);
+            let edge = l.sharpness.max(0.02);
+            smoothstep(-edge, edge, field)
+        })
         .fold(0.0f32, f32::max)
 }
 
-/// CPU reference of the ground cloud-shadow multiplier at `xz` (`1` = full
-/// sun, `< 1` = shaded): `0` when `sun_intensity == 0` or the shadow
-/// strength is `0`, weaker and softer for the rain / storm profiles.
+/// Direct sun transmission at ground level for a raw weather profile.
+/// Resolve quality, filters and shadow strength once, just as the renderer does.
 pub fn cloud_shadow_multiplier(
     xz: [f32; 2],
     time: f32,
@@ -560,35 +622,22 @@ pub fn cloud_shadow_multiplier(
     sun_intensity: f32,
 ) -> f32 {
     let s = settings.sanitized();
-    let sun_i = if sun_intensity.is_finite() {
-        sun_intensity.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let strength = profile.shadow_strength * s.shadow_strength_scale.min(1.0) * sun_i;
-    if strength <= 1e-4 || profile.layers.is_empty() {
+    let profile = effective_profile(profile, &s);
+    if profile.shadow_strength <= 0.0 || s.opacity_scale <= 0.0 || s.density_scale <= 0.0
+        || !sun_intensity.is_finite() || sun_intensity <= 0.0
+        || !sun_dir.iter().all(|v| v.is_finite()) || sun_dir[1] <= 0.0
+    {
         return 1.0;
     }
-    let Some(low) = profile
-        .layers
-        .iter()
-        .min_by(|a, b| a.altitude.partial_cmp(&b.altitude).unwrap())
-    else {
-        return 1.0;
-    };
-    let sun = if sun_dir[1].is_finite() {
-        sun_dir
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    let up = sun[1].max(0.12);
-    let t = ((low.altitude + 30.0).max(0.0)) / up;
-    let pos = [xz[0] + sun[0] * t, xz[1] + sun[2] * t];
-    let mut d = layer_density_cpu(low, &s, weather, time, pos);
-    if profile.shadow_soft > 0.5 {
-        let d2 = layer_density_cpu(low, &s, weather, time, [pos[0] + 1300.0, pos[1] + 700.0]);
-        d = 0.5 * (d + d2);
+    let mut transmission = 1.0;
+    for layer in &profile.layers {
+        let t = layer.altitude / sun_dir[1].max(0.055);
+        let pos = [xz[0] + sun_dir[0] * t, xz[1] + sun_dir[2] * t];
+        let field = layer_field(layer, &s, weather, time, pos);
+        let soft = layer.sharpness.max(0.14);
+        let opacity = (layer.opacity * s.opacity_scale).clamp(0.0, 1.0);
+        transmission *= 1.0 - opacity * smoothstep(-soft, soft * 1.35, field);
     }
-    let occ = smoothstep(profile.shadow_lo, profile.shadow_hi, d);
-    (1.0 - strength * occ).clamp(0.0, 1.0)
+    let daylight = smoothstep(0.0, 0.15, sun_intensity) * smoothstep(0.0, 0.15, sun_dir[1]);
+    1.0 - profile.shadow_strength.clamp(0.0, 1.0) * daylight * (1.0 - transmission)
 }

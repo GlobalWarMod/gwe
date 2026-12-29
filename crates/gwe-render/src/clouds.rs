@@ -1,11 +1,9 @@
 //! Engine cloud layer system (wave 21, `plans/38-clouds-and-weather.md` §1).
 //!
-//! Clouds are **2–3 virtual layer decks** evaluated analytically in the sky
-//! pass (`sky_wgsl` in `shaders.rs`) and the very same density function drives
-//! the ground / object cloud shadow (`lighting` deferred + `world` forward
-//! shaders). No particles, no 3D raymarch, no per-frame CPU work: one
-//! 256x256 tileable procedural noise texture (256 KB, generated once in Rust
-//! by [`cloud_noise_texture`]) and one 224-byte [`CloudUniform`] per view.
+//! Up to three altitude decks share a wind-driven density field with
+//! translucent ground shadows. Optional cumulus integration samples a
+//! height-dependent volume in sky pixels only. All modes reuse one
+//! 256x256 RGBA8 tile and a 224-byte uniform per view.
 //!
 //! * [`CloudSettings`] — engine settings / presets (`stalker`, `cinematic`,
 //!   `rts`, `clear-to-high`), see plan §1.9;
@@ -309,16 +307,19 @@ pub enum CloudProfileKind {
     Nimbus,
     /// Thunderstorm / cyclone: nimbus + swirl.
     Storm,
+    /// Three independent decks, from cirrus down to cumulus.
+    Mixed,
 }
 
 impl CloudProfileKind {
-    /// Parses `clear|cirrus|altocumulus|cumulus|stratus|nimbus|storm`.
+    /// Parses `clear|cirrus|altocumulus|cumulus|mixed|stratus|nimbus|storm`.
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
             "clear" => Some(CloudProfileKind::Clear),
             "cirrus" => Some(CloudProfileKind::Cirrus),
             "altocumulus" | "alto" => Some(CloudProfileKind::Altocumulus),
             "cumulus" => Some(CloudProfileKind::Cumulus),
+            "mixed" => Some(CloudProfileKind::Mixed),
             "stratus" => Some(CloudProfileKind::Stratus),
             "nimbus" | "rain" => Some(CloudProfileKind::Nimbus),
             "storm" | "cyclone" | "groza" => Some(CloudProfileKind::Storm),
@@ -333,6 +334,7 @@ impl CloudProfileKind {
             CloudProfileKind::Cirrus => "cirrus",
             CloudProfileKind::Altocumulus => "altocumulus",
             CloudProfileKind::Cumulus => "cumulus",
+            CloudProfileKind::Mixed => "mixed",
             CloudProfileKind::Stratus => "stratus",
             CloudProfileKind::Nimbus => "nimbus",
             CloudProfileKind::Storm => "storm",
@@ -616,7 +618,7 @@ impl CloudOverrides {
             other => {
                 let kind = CloudProfileKind::parse(other).ok_or_else(|| {
                     format!(
-                        "bad --clouds: {text} (expected auto|off|legacy|cirrus|altocumulus|cumulus|stratus|nimbus|storm|rts|cinematic)"
+                        "bad --clouds: {text} (expected auto|off|legacy|cirrus|altocumulus|cumulus|mixed|stratus|nimbus|storm|rts|cinematic)"
                     )
                 })?;
                 self.enabled = Some(true);

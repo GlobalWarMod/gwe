@@ -716,7 +716,7 @@ pub fn register_engine_cvars(cvars: &mut CVars) {
         ("r_shadow_distance", "120.0", Float { min: 1.0, max: 5000.0 }, "Furthest shadow distance (m)", arch),
         ("r_shadow_pcf", "1", Int { min: 0, max: 2 }, "Shadow PCF kernel radius (0 = 1x1, 1 = 3x3, 2 = 5x5)", arch),
         ("r_water_mode", "xray", Enum(&["xray", "high"]), "Water shader branch", arch),
-        ("r_clouds_mode", "auto", Enum(&["auto", "off", "legacy", "cirrus", "altocumulus", "cumulus", "stratus", "nimbus", "storm", "rts", "cinematic"]), "Cloud system mode", arch),
+        ("r_clouds_mode", "auto", Enum(&["auto", "off", "legacy", "cirrus", "altocumulus", "cumulus", "mixed", "stratus", "nimbus", "storm", "rts", "cinematic"]), "Cloud system mode", arch),
         ("r_cloud_speed", "1.0", Float { min: 0.0, max: 8.0 }, "Cloud drift / evolution speed multiplier", arch),
         ("r_cloud_scale", "1.0", Float { min: 0.05, max: 20.0 }, "Cloud form scale multiplier", arch),
         ("r_cloud_shadow_strength", "1.0", Float { min: 0.0, max: 1.0 }, "Ground cloud shadow strength", arch),
