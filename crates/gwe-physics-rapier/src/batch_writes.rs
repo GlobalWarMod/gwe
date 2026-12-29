@@ -605,9 +605,11 @@ fn dense_targets_track_changes_in_range_and_request_order() {
                 let storage = buffer.as_ptr();
                 buffer = world.resolve_batch(&batch, DT, buffer).unwrap();
                 assert!(world.crowd.pending);
-                if !reorder {
-                    assert_eq!(storage, buffer.as_ptr());
-                }
+                assert_eq!(storage, buffer.as_ptr());
+                let expected: Vec<_> = batch.iter().zip(&world.batch_computed)
+                    .filter(|(_, row)| row.as_ref().is_some_and(|r| r.target.is_some()))
+                    .map(|(req, _)| req.character).collect();
+                assert_eq!(world.crowd.targets, expected);
                 assert_eq!(buffer.len(), batch.len());
                 for (out, req) in buffer.iter().zip(&batch) {
                     assert_eq!(out.character, req.character);
