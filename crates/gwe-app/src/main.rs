@@ -316,9 +316,7 @@ struct Config {
     /// family coverage (no GPU) and exit.
     report_shaders: bool,
     /// External shader file options (`--shader-dir`, `--shader-cache`,
-    /// `--pipeline-cache`, `--shader-cache-clear`, `--sync-shaders*`), filled
-    /// once by the CLI parser (`--sync-shaders*` default off: no writes into
-    /// the game data tree unless explicitly requested).
+    /// `--pipeline-cache`, `--shader-cache-clear`), filled once by the CLI parser.
     shader_files: gwe_render::shader_files::ShaderFileOptions,
     /// CLI flags explicitly given (preset values do not override them).
     cli_shadows: bool,
@@ -736,8 +734,7 @@ fn print_help() {
     println!("  --shader-dir <dir>   extra WGSL shader directory (searched first; default <root>/gamedata/shaders/gwe/)");
     println!("  --shader-cache on|off  compilation cache in <root>/appdata/shaders_cache/gwe/ (default on); --shader-cache off also disables the PSO cache; --shader-cache-clear wipes it at start");
     println!("  --pipeline-cache on|off  disk Vulkan pipeline (PSO) cache pipeline_cache.bin (default: follows --shader-cache)");
-    println!("  --sync-shaders / --no-sync-shaders  copy missing canonical .wgsl into the game shader directory (default off: only an explicit flag writes)");
-    println!("  --sync-shaders-force  development: overwrite stale .wgsl copies in the game shader directory with the canonical files (default off)");
+    println!("  --sync-shaders / --no-sync-shaders / --sync-shaders-force  ignored for compatibility (game shaders are read-only)");
     println!("  --dump-bindings      print the input binding layout (controls.ltx format) and exit");
     println!("  --bind A=B           bind action A to B, e.g. jump=KeyJ, menu.ui_accept=F, jump=none (repeatable, saves appdata/controls.ltx)");
     println!("  --reset-bindings     restore the default binding layout and save appdata/controls.ltx");
@@ -1076,12 +1073,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 )?);
             }
             "--shader-cache-clear" => cfg.shader_files.cache_clear = true,
-            "--sync-shaders" => cfg.shader_files.sync = true,
-            "--no-sync-shaders" => cfg.shader_files.sync = false,
-            "--sync-shaders-force" | "--force-sync-shaders" => {
-                cfg.shader_files.sync = true;
-                cfg.shader_files.force_sync = true;
-            }
+            // Older launch scripts may request a sync. Game shaders are read-only.
+            "--sync-shaders" | "--no-sync-shaders" | "--sync-shaders-force"
+            | "--force-sync-shaders" => {}
             "--no-vsync" => cfg.vsync = false,
             "--fps-cap" => {
                 let value = next("--fps-cap")?;
@@ -7838,7 +7832,7 @@ fn exec_step(result: Result<console_host::ExecOutcome, String>) -> ExecStep {
 }
 
 /// Initializes the external shader files and the compilation cache for a
-/// rendering run (`--shader-dir`, `--shader-cache`, explicit `--sync-shaders`).
+/// rendering run (`--shader-dir`, `--shader-cache`).
 /// Report / inspection modes (`--report-shaders`, `--dump-bindings`) return
 /// before this is called; the guard here keeps them free of side effects.
 fn init_render_shader_files(cfg: &Config) -> Result<(), String> {
@@ -10778,40 +10772,34 @@ mod tests {
     }
 
     #[test]
-    fn sync_shaders_force_flag_is_accepted_without_a_value() {
-        for flag in ["--sync-shaders-force", "--force-sync-shaders"] {
-            let cfg = parse(&[flag, "--frames", "1"]).expect("force sync flag");
+    fn legacy_shader_sync_flags_leave_shader_options_unchanged() {
+        let plain = parse(&[]).expect("default shader options");
+        for flag in [
+            "--sync-shaders",
+            "--no-sync-shaders",
+            "--sync-shaders-force",
+            "--force-sync-shaders",
+        ] {
+            let cfg = parse(&[flag, "--frames", "1"]).expect("legacy sync flag");
             assert_eq!(cfg.frames, 1, "{flag}");
-            assert!(cfg.shader_files.sync, "{flag} enables sync explicitly");
-            assert!(cfg.shader_files.force_sync, "{flag}");
+            assert_eq!(cfg.shader_files, plain.shader_files, "{flag}");
             let normalized = normalize_args(vec![flag.to_string()]);
             let cli = cvars_app::cli_cvars_from_args(&normalized).expect("cli map");
             assert!(cli.is_empty(), "{flag}: no cvar mapping, got {cli:?}");
         }
-        let plain = parse(&[]).expect("default shader options");
-        assert!(!plain.shader_files.force_sync);
-        assert!(!plain.shader_files.sync, "sync is off unless requested");
     }
 
     #[test]
     fn shader_file_options_come_from_one_cli_parse() {
         let defaults = parse(&[]).expect("defaults");
-        assert!(!defaults.shader_files.sync, "no implicit sync");
         assert!(defaults.shader_files.cache);
         assert!(defaults.shader_files.dir.is_none());
-
-        let sync = parse(&["--sync-shaders"]).expect("sync flag");
-        assert!(sync.shader_files.sync);
-        let off = parse(&["--sync-shaders", "--no-sync-shaders"]).expect("last wins");
-        assert!(!off.shader_files.sync);
 
         // A flag-looking value of another option belongs to that option; it
         // must not be reinterpreted as `--sync-shaders`.
         let name = parse(&["--no-sync-shaders", "--name", "--sync-shaders"]).expect("name value");
         assert_eq!(name.net_name, "--sync-shaders");
-        assert!(!name.shader_files.sync, "the value of --name is not a flag");
         let control = parse(&["--no-sync-shaders", "--name", "tester"]).expect("control");
-        assert!(!control.shader_files.sync);
         assert_eq!(control.net_name, "tester");
 
         // A malformed value of another option is rejected before any effect.
@@ -10840,7 +10828,7 @@ mod tests {
         // `--cvar r_sync_shaders` goes through the cvar registry only and does
         // not enable the file sync.
         let cvar = parse(&["--cvar", "r_sync_shaders=1"]).expect("cvar");
-        assert!(!cvar.shader_files.sync);
+        assert_eq!(cvar.shader_files, defaults.shader_files);
     }
 
     #[test]
