@@ -3610,7 +3610,9 @@ impl WorldSim {
             && rayon::current_thread_index().is_none() && crowd_parallel(self.agents.len())
         {
             let start = Instant::now();
-            return rayon::scope(|_| self.tick_inner(start));
+            // Use the same handoff as smaller motion batches so per-tick
+            // contact samples follow the work even with the profiler off.
+            return dispatch::in_pool(|| self.tick_inner(start));
         }
         self.tick_inner(Instant::now())
     }
