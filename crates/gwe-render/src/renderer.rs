@@ -1436,6 +1436,9 @@ pub struct Renderer {
     quad_pipelines: HashMap<Format, Pipeline>,
     /// Shared environment uniform buffer (see [`Renderer::set_environment`]).
     env_buffer: Buffer,
+    underground: bool,
+    flashlight: bool,
+    indoor_lamps: Vec<[f32; 8]>,
     /// Cutaway occlusion (plan 39, `cutaway.rs`): CPU settings (default
     /// disabled), the cut spheres and the shared 544-byte `CutawayUniform`
     /// buffer bound as group 1 binding 8 of every world material.
@@ -1469,6 +1472,7 @@ pub struct Renderer {
     /// two independent slots drawn only in the Primary view. Empty slots cost
     /// nothing (no draw call, no uniform write, frame unchanged).
     hud_skinned: HudSkinnedGpu,
+    hud_fov: Option<f32>,
     /// Instanced detail objects (X-Ray `level.details`: grass / clutter):
     /// pipeline, atlas bind group and per-view instance buffers.
     details: crate::details_render::DetailsRender,
@@ -4529,6 +4533,9 @@ impl Renderer {
             world_lmap_sampler,
             quad_pipelines,
             env_buffer,
+            underground: false,
+            flashlight: false,
+            indoor_lamps: Vec::new(),
             cutaway: CutawaySettings::default(),
             cutaway_points: Vec::new(),
             cutaway_contacts: false,
@@ -4552,6 +4559,7 @@ impl Renderer {
             crowd_color_distance: f32::INFINITY,
             crowd_indices: Vec::new(),
             hud_skinned: HudSkinnedGpu::new(),
+            hud_fov: None,
             details: details_init,
             view_targets,
             view_objects,
@@ -5970,6 +5978,18 @@ impl Renderer {
             texture_width: s.texture_width,
             texture_height: s.texture_height,
         })
+    }
+
+    /// Vertical equipment FOV, independent of world and optical cameras.
+    pub fn set_hud_fov(&mut self, degrees: f32) {
+        self.hud_fov = degrees.is_finite().then(|| degrees.clamp(30.0, 110.0));
+    }
+
+    fn equipment_camera(&self, mut camera: crate::Camera) -> crate::Camera {
+        if let Some(fov) = self.hud_fov {
+            camera.fov_y_deg = fov;
+        }
+        camera
     }
 
     // --- HUD-skinned layers (plan 48, waves 2A / 2C-2; `hud_skinned.rs`) ------
@@ -7706,11 +7726,54 @@ impl Renderer {
         self.weather_visual
     }
 
-    /// Writes the shared environment uniform (`EnvironmentUniform`, 144
-    /// bytes): the historical lighting/fog prefix plus the weather visual v2
-    /// tail (wetness/time + height fog). Stack scratch only (no allocation).
+    /// Replace the current level's point lights. An empty slice disables local lighting.
+    pub fn set_indoor_lamps(&mut self, lamps: &[[f32; 8]]) {
+        self.indoor_lamps.clear();
+        let count = lamps.len().min(crate::weather_visual::MAX_INDOOR_LAMPS);
+        self.indoor_lamps.extend_from_slice(&lamps[..count]);
+    }
+
+    /// Writes weather and local lighting together so per-view updates preserve both.
+    pub fn set_underground(&mut self, enabled: bool) {
+        self.underground = enabled;
+        if !enabled {
+            self.indoor_lamps.clear();
+        }
+        self.env_visual_dirty = true;
+    }
+
+    pub fn flashlight(&self) -> bool {
+        self.flashlight
+    }
+
+    pub fn set_flashlight(&mut self, enabled: bool) {
+        self.flashlight = enabled;
+        self.env_visual_dirty = true;
+    }
+
+    fn background(&self) -> [f64; 4] {
+        if self.underground { [0., 0., 0., 1.] } else { CLEAR_BG }
+    }
+
     fn write_env_uniform(&self, env: &Environment) {
-        let packed = pack_env_uniform(env, &self.tonemap, &self.weather_visual, self.anim_time);
+        let mut packed = pack_env_uniform(env, &self.tonemap, &self.weather_visual, self.anim_time);
+        // Mask every weather update, including interpolated cycles and flashes.
+        if self.underground {
+            packed[3..11].fill(0.0);
+            packed[12..36].fill(0.0);
+            packed[43] = 1.0;
+        }
+        if self.flashlight {
+            let camera = &self.views[0].camera;
+            packed[36..39].copy_from_slice(&camera.position.to_array());
+            packed[39] = 1.0;
+            let dir = (camera.target - camera.position).normalize_or_zero();
+            packed[40..43].copy_from_slice(&dir.to_array());
+        }
+        packed[44] = self.indoor_lamps.len() as f32;
+        for (dst, lamp) in packed[48..].chunks_exact_mut(8).zip(&self.indoor_lamps) {
+            dst.copy_from_slice(lamp);
+        }
         let mut scratch = [0u8; ENV_UNIFORM_BYTES as usize];
         write_uniform_f32(&*self.device, &self.env_buffer, &packed, &mut scratch);
     }
@@ -7963,7 +8026,7 @@ impl Renderer {
     /// The first 6 `vec4` are also what the `xray` water shader reads.
     fn water_uniform_floats(&self) -> [f32; WATER_UNIFORM_FLOATS] {
         let s = self.sky.sanitized();
-        let rain = if self.rain.enabled {
+        let rain = if self.rain.enabled && !self.underground {
             self.rain.density.clamp(0.0, 1.0)
         } else {
             0.0
@@ -8010,7 +8073,7 @@ impl Renderer {
         // (wetness + height fog) is rewritten while active (wet surface
         // ripples follow the animation clock) or after `set_weather_visual`
         // changed the settings. Default settings write nothing here.
-        if self.weather_visual.affects_env() || self.env_visual_dirty {
+        if self.flashlight || self.weather_visual.affects_env() || self.env_visual_dirty {
             let env = self.environment;
             self.write_env_uniform(&env);
             self.env_visual_dirty = false;
@@ -8022,7 +8085,7 @@ impl Renderer {
             let mut scratch = [0u8; WATER_UNIFORM_BYTES as usize];
             write_uniform_f32(&*device, &self.water_uniform, &packed, &mut scratch);
         }
-        let base_quads = if self.rain.enabled {
+        let base_quads = if self.rain.enabled && !self.underground {
             rain_quad_count(self.rain.density)
         } else {
             0
@@ -8096,7 +8159,7 @@ impl Renderer {
     /// written to the shared environment uniform and restored when it fades).
     /// `low` mode only clears the per-view quad counts: the frame is identical.
     fn prepare_weather_fx(&mut self, frame_index: u64) {
-        let flash = if self.fx.lightning_enabled() {
+        let flash = if !self.underground && self.fx.lightning_enabled() {
             flash_at(
                 self.anim_time,
                 self.fx.bolt_period,
@@ -8111,7 +8174,7 @@ impl Renderer {
         for q in self.fx_gpu.view_quads.iter_mut() {
             *q = 0;
         }
-        if self.fx.active() {
+        if !self.underground && self.fx.active() {
             // The flare follows the weather sky sun (direction, colour and
             // the weather `sun_color` luminance scale). Both `SkySettings` and
             // the flare use the direction *towards* the sun (`y > 0` daytime);
@@ -9960,7 +10023,7 @@ impl Renderer {
         // --- sky pass: per-view inverse view-projection + camera position --
         // The wave 20B sky uniform also carries the cloud time, the sky /
         // clouds texture flags and the rotation / cloud tint of the weather.
-        if self.sky.enabled {
+        if self.sky.enabled && !self.underground {
             if let Some(buf) = self.sky_gpu.uniforms.get(view_index) {
                 let inv = view_proj.inverse().to_cols_array();
                 let mut packed = pack_sky_uniform_ex(
@@ -10035,7 +10098,7 @@ impl Renderer {
                 }
                 for k in 0..4 {
                     data[144 + k * 4..144 + k * 4 + 4]
-                        .copy_from_slice(&(CLEAR_BG[k] as f32).to_le_bytes());
+                        .copy_from_slice(&(self.background()[k] as f32).to_le_bytes());
                 }
                 data[160..164].copy_from_slice(&(w as f32).to_le_bytes());
                 data[164..168].copy_from_slice(&(h as f32).to_le_bytes());
@@ -10195,7 +10258,7 @@ impl Renderer {
                 name: format!("{}-lighting", view.name),
                 color: Some(PassAttachment {
                     resource: opaque,
-                    load: AttachmentLoad::ClearColor(CLEAR_BG),
+                    load: AttachmentLoad::ClearColor(self.background()),
                     store: PassStore::Store,
                 }),
                 extra_colors: Vec::new(),
@@ -10243,7 +10306,7 @@ impl Renderer {
                     writes.push(color);
                     extra_colors.push(PassAttachment {
                         resource: color,
-                        load: AttachmentLoad::ClearColor(CLEAR_BG),
+                        load: AttachmentLoad::ClearColor(self.background()),
                         store: PassStore::Store,
                     });
                     transparent_reads.extend([hdr, g1]);
@@ -10291,7 +10354,7 @@ impl Renderer {
                 name: format!("{}-scene", view.name),
                 color: Some(PassAttachment {
                     resource: color,
-                    load: AttachmentLoad::ClearColor(CLEAR_BG),
+                    load: AttachmentLoad::ClearColor(self.background()),
                     store: PassStore::Store,
                 }),
                 extra_colors: Vec::new(),
@@ -10490,8 +10553,9 @@ impl Renderer {
         // so only its scene uniform is refreshed — and only for slots that
         // have an uploaded instance (an empty layer writes nothing).
         if view_index == 0 && !self.optic_visible && self.hud_skinned.scene_draw_calls() > 0 {
+            let equipment = self.equipment_camera(view.camera).view_proj(aspect);
             self.hud_skinned
-                .write_primary_scene_uniform(&*self.device, &view_proj, cam_pos);
+                .write_primary_scene_uniform(&*self.device, &view_proj, &equipment, cam_pos);
         }
 
         // --- Record commands for this view ----------------------------------
@@ -10612,7 +10676,7 @@ impl Renderer {
                 n = n.saturating_add(ui.cmds.len() as u32);
             }
         }
-        if self.sky.enabled {
+        if self.sky.enabled && !self.underground {
             // Procedural sky triangle at the end of the Scene pass.
             n = n.saturating_add(1);
         }
@@ -11277,7 +11341,7 @@ impl Renderer {
         // Procedural sky last: z = 1.0 with a LessEqual depth test and no
         // depth write reaches only pixels that keep the cleared far depth, so
         // geometry always covers it and closed levels stay unaffected.
-        if self.sky.enabled {
+        if self.sky.enabled && !self.underground {
             if let Some(bg) = self.sky_gpu.bind_groups.get(view_index) {
                 pe.set_pipeline(&self.sky_pipeline);
                 pe.set_bind_group(0, bg, &[]);
@@ -11470,7 +11534,7 @@ impl Renderer {
         // Forward-shaded cutouts write depth before WaterDepth. Drawing
         // them before sky also works with the procedural sky disabled.
         self.details.record(pe, view_index, self.shadow_gpu.sample_bind_groups.get(self.shadow_source(view_index)));
-        if !self.sky.enabled {
+        if !self.sky.enabled || self.underground {
             return;
         }
         if let Some(bg) = self.sky_gpu.bind_groups.get(view_index) {
@@ -15621,6 +15685,42 @@ pub(crate) mod tests {
             r.set_time(2.7);
             let after = render_bytes(&mut r, &device, 2);
             assert!(changed_pixels(&before, &after) > 0, "wet film must animate (deferred={deferred})");
+        }
+    }
+
+    #[test]
+    fn underground_blocks_weather_and_flashlight_is_reversible() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 256,
+            height: 144,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        let (mesh, textures, batches) = test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let center = Vec3::new(-2., 1., 0.);
+        r.views_mut()[0].camera = crate::Camera::look_at(center + Vec3::Z, center, 60.);
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            r.set_underground(true);
+            let dark = render_bytes(&mut r, &device, 2);
+            r.set_environment(Environment {
+                ambient: [0.9; 3],
+                sun_intensity: 3.,
+                fog_density: 0.9,
+                ..Environment::default()
+            });
+            assert!(dark == render_bytes(&mut r, &device, 2), "weather leaked indoors");
+            r.set_flashlight(true);
+            let lit = render_bytes(&mut r, &device, 2);
+            let changed = changed_pixels(&dark, &lit);
+            assert!(changed > 500, "torch changed {changed} pixels, deferred={deferred}");
+            r.set_flashlight(false);
+            assert!(dark == render_bytes(&mut r, &device, 2));
+            r.set_underground(false);
+            assert!(changed_pixels(&dark, &render_bytes(&mut r, &device, 2)) > 500);
         }
     }
 

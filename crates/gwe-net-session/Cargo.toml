@@ -12,6 +12,7 @@ path = "src/lib.rs"
 getrandom = "0.4"
 gwe-core = { path = "../gwe-core" }
 gwe-world = { path = "../gwe-world" }
+gwe-nav = { path = "../gwe-nav" }
 gwe-net = { path = "../gwe-net" }
 gwe-net-udp = { path = "../gwe-net-udp" }
 gwe-lua-api = { path = "../gwe-lua-api" }

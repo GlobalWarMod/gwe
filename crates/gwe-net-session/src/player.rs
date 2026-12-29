@@ -2337,6 +2337,62 @@ pub fn synthetic_input(tick: u64, charged: bool) -> PlayerInput {
     }
 }
 
+/// Shared map layer used for player placement and daylight exclusion.
+pub fn underground_map(maps: &str, level: &str) -> bool {
+    let mut selected = false;
+    for line in maps.lines() {
+        let line = line.split(';').next().unwrap_or_default().trim();
+        if let Some(section) = line.strip_prefix('[') {
+            selected = section.split(']').next().unwrap_or_default().trim().eq_ignore_ascii_case(level);
+        } else if selected {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("pda_map_layer") {
+                    return value.trim().eq_ignore_ascii_case("underground");
+                }
+            }
+        }
+    }
+    false
+}
+
+// A downward ray from the visual bounds can land on the outside of a lab.
+// Prefer an open, central AI cell and let the usual capsule probes validate it.
+pub fn underground_focus(root_path: &str, level: &str) -> Option<ViewFocus> {
+    let root = AssetRoot::open(root_path).ok()?;
+    let maps = root.read("configs/game_maps_single.ltx").ok()?;
+    if !underground_map(&String::from_utf8_lossy(&maps), level) {
+        return None;
+    }
+    let bytes = root.read(&format!("levels/{level}/level.ai")).ok()?;
+    let graph = gwe_nav::NavGraph::parse_level_ai_lazy(&bytes).ok()?;
+    let count = graph.node_count() as u32;
+    if count == 0 {
+        return None;
+    }
+    let position = |id| Vec3::from_array(graph.node_position(id));
+    let mean = (0..count).map(position).sum::<Vec3>() / count as f32;
+    let center = (0..count)
+        .filter(|&id| graph.node_links(id).iter().all(|&link| link < count))
+        .map(position)
+        .filter(|p| p.is_finite())
+        .min_by(|a, b| a.distance_squared(mean).total_cmp(&b.distance_squared(mean)))?;
+    Some(ViewFocus { center, radius: 2.0 })
+}
+
+#[test]
+fn underground_focus_uses_walkable_graph_instead_of_roof() {
+    let maps = "[factory]\n[labx8]\npda_map_layer = underground ; lab\n[outdoor]";
+    assert!(underground_map(maps, "labx8"));
+    assert!(!underground_map(maps, "factory"));
+    assert!(!underground_map(maps, "outdoor"));
+    let root = "D:/Games/GlobalWarRust";
+    if std::path::Path::new(root).join("gamedata/levels/labx8/level.ai").exists() {
+        let focus = underground_focus(root, "labx8").expect("lab navigation");
+        assert!(focus.center.y < -7.0);
+        assert!(underground_focus(root, "factory").is_none());
+    }
+}
+
 impl PlayerSystem {
     /// Creates the player in a freshly built standalone level physics world
     /// (`level.cform`), spawning on the floor near `focus`.
@@ -2373,7 +2429,11 @@ impl PlayerSystem {
     ) -> Result<Self, String> {
         let cfg = cfg.validated(ProfileSource::Session)?;
         let (mut world, foliage) = level_physics(root_path, level, &cfg, prepared)?;
-        let mut sys = spawn_player(&mut world, &cfg, focus)?;
+        let mut sys = match underground_focus(root_path, level) {
+            Some(interior) => spawn_player(&mut world, &cfg, interior)
+                .or_else(|_| spawn_player(&mut world, &cfg, focus))?,
+            None => spawn_player(&mut world, &cfg, focus)?,
+        };
         sys.own_world = Some(world);
         sys.foliage = foliage;
         sys.water = water;

@@ -156,7 +156,7 @@ pub struct LaserHit {
 /// Casts `ray` against `world` (excluding the player's own character
 /// capsule). Returns `None` on a miss, a hit beyond `max_range`, or non-finite
 /// data — never panics.
-pub fn cast_laser_ray(world: &LaserWorld<'_>, ray: &LaserRay) -> Option<LaserHit> {
+pub fn cast_laser_ray(world: &LaserWorld<'_>, ray: &LaserRay) -> Option<(LaserHit, Vec3)> {
     let hit = world.world.cast_ray_excluding(
         PVec3::new(ray.origin.x, ray.origin.y, ray.origin.z),
         PVec3::new(ray.direction.x, ray.direction.y, ray.direction.z),
@@ -179,7 +179,7 @@ pub fn cast_laser_ray(world: &LaserWorld<'_>, ray: &LaserRay) -> Option<LaserHit
     if !distance.is_finite() || distance > ray.max_range {
         return None;
     }
-    Some(LaserHit { point, distance })
+    Some((LaserHit { point, distance }, Vec3::new(hit.normal.x, hit.normal.y, hit.normal.z)))
 }
 
 /// Builds the renderer [`LaserDot`] for `hit`: the position is the hit point
@@ -227,6 +227,8 @@ pub enum LaserSolve {
     Hit {
         /// Renderer dot (biased position, config colour/intensity/size).
         dot: LaserDot,
+        /// Surface plane for short-lived worker hit reprojection.
+        normal: Vec3,
         /// Raw world hit point (before the bias).
         point: Vec3,
         /// Distance from the camera to the hit, metres.
@@ -252,19 +254,49 @@ impl Request {
         Self { origin, dot, at: std::time::Instant::now() }
     }
 
-    pub(crate) fn accepts(self, previous: Self, result: LaserSolve) -> bool {
+    pub(crate) fn resolve(
+        self,
+        previous: Self,
+        result: LaserSolve,
+        config: &LaserConfig,
+    ) -> Option<LaserSolve> {
         if previous.at.elapsed() > std::time::Duration::from_millis(100)
             || self.origin.distance_squared(previous.origin) > 0.15 * 0.15
         {
-            return false;
+            return None;
         }
-        let LaserSolve::Hit { point, .. } = result else { return true };
-        let direction = (self.dot - self.origin).normalize_or_zero();
+        let LaserSolve::Hit { point, normal, .. } = result else { return Some(result) };
+        let ray = laser_ray(self.origin, self.dot, config.range)?;
         let to_hit = point - self.origin;
-        // Bound angular drift (~2 pixels at 720p), including parallax
-        // when strafing past a nearby door frame.
-        direction.dot(to_hit) > 0.0
-            && direction.cross(to_hit).length_squared() <= 0.004_f32.powi(2) * to_hit.length_squared()
+        if ray.direction.dot(to_hit) <= 0.0 {
+            return None;
+        }
+        if ray.direction.cross(to_hit).length_squared() <= 0.004_f32.powi(2) * to_hit.length_squared() {
+            return Some(result);
+        }
+        // A few millimetres of lateral motion can exceed the angular budget
+        // at arm's length. Intersect the live ray with the last hit plane.
+        // Bound extrapolation near edges and reject turns and grazing rays.
+        let old_dir = (previous.dot - previous.origin).normalize_or_zero();
+        let incidence = normal.dot(ray.direction);
+        if old_dir.dot(ray.direction) < 0.999 || incidence.abs() < 0.1 {
+            return None;
+        }
+        let distance = normal.dot(to_hit) / incidence;
+        if !(distance > HIT_BIAS_M && distance <= config.range) {
+            return None;
+        }
+        let projected = ray.at(distance);
+        if projected.distance_squared(point) > 0.15 * 0.15 {
+            return None;
+        }
+        let hit = LaserHit { point: projected, distance };
+        Some(LaserSolve::Hit {
+            point: projected,
+            distance,
+            normal,
+            dot: laser_dot_from_hit(self.origin, &hit, config),
+        })
     }
 }
 
@@ -293,7 +325,8 @@ pub fn solve_laser(
         return LaserSolve::Degenerate;
     };
     match cast_laser_ray(world, &ray) {
-        Some(hit) => LaserSolve::Hit {
+        Some((hit, normal)) => LaserSolve::Hit {
+            normal,
             dot: laser_dot_from_hit(camera_pos, &hit, config),
             point: hit.point,
             distance: hit.distance,
@@ -649,8 +682,10 @@ mod tests {
     fn worker_rejects_laser_drift_and_overdue_requests() {
         let request = Request::new((Vec3::ZERO, Vec3::NEG_Z));
         let old = Request { at: request.at - std::time::Duration::from_secs(1), ..request };
-        assert!(!request.accepts(old, LaserSolve::Miss));
+        let cfg = LaserConfig::default();
+        assert!(request.resolve(old, LaserSolve::Miss, &cfg).is_none());
         let result = LaserSolve::Hit {
+            normal: Vec3::Z,
             point: Vec3::NEG_Z * 0.3,
             distance: 0.3,
             dot: laser_dot_from_hit(Vec3::ZERO, &LaserHit {
@@ -658,11 +693,16 @@ mod tests {
                 distance: 0.3,
             }, &LaserConfig::default()),
         };
-        assert!(request.accepts(request, result));
+        assert_eq!(request.resolve(request, result, &cfg), Some(result));
         let moved = Request::new((Vec3::X * 0.01, Vec3::X * 0.01 - Vec3::Z));
-        assert!(!moved.accepts(request, result));
+        let Some(LaserSolve::Hit { point, dot, .. }) = moved.resolve(request, result, &cfg) else {
+            panic!("nearby wall should retain the dot while strafing");
+        };
+        assert!(point.distance(Vec3::new(0.01, 0.0, -0.3)) < 1e-6);
+        assert!(Vec3::from_array(dot.position).distance(point + Vec3::Z * HIT_BIAS_M) < 1e-6);
+        assert!(moved.resolve(old, result, &cfg).is_none());
         let turned = Request::new((Vec3::ZERO, Vec3::X));
-        assert!(!turned.accepts(request, result));
+        assert!(turned.resolve(request, result, &cfg).is_none());
     }
 
     #[test]

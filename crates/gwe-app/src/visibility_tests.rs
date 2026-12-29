@@ -67,6 +67,7 @@ fn room() -> LevelAssets {
     }
     let texture = WorldTexture::rgba8(1, 1, vec![220, 180, 90, 255]);
     LevelAssets {
+        indoor_lamps: Vec::new(),
         level_name: "testlevel".into(),
         batches: vec![MaterialBatch {
             index_count: mesh.indices.len() as u32,

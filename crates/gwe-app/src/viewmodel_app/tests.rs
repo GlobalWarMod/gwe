@@ -475,7 +475,7 @@ fn laser_ray_hits_the_wall_and_projects_onto_the_dot_bone() {
     // The dot bone sits off-centre in front of the camera (hip pose).
     let dot = cam + Vec3::new(0.9, -0.5, -0.6);
     let solve = solve_laser(cam, dot, &cfg, &lw);
-    let LaserSolve::Hit { dot: glow, point, distance } = solve else {
+    let LaserSolve::Hit { dot: glow, point, distance, .. } = solve else {
         panic!("expected a hit on the wall, got {solve:?}");
     };
     // The wall is at z = -10 (front face): distance along the ray to z = -10.
@@ -665,7 +665,7 @@ fn real_laser_model_with_dot_bone_aims_and_traces() {
     let lw = LaserWorld { world: &world, exclude_character: None };
     let cfg = LaserConfig::dot("test");
     let solve = solve_laser(cam.position, dot_world, &cfg, &lw);
-    let LaserSolve::Hit { dot: glow, point, distance } = solve else {
+    let LaserSolve::Hit { dot: glow, point, distance, .. } = solve else {
         panic!("expected a wall hit, got {solve:?}");
     };
     assert!((point.z + 20.0).abs() < 1e-2, "hit {point:?}");
@@ -1014,4 +1014,16 @@ fn hud_profiles_fall_back_safely_on_missing_sections_and_roots() {
     );
     assert!(right.anchors.iter().any(|a| a.bone == "lead_gun"));
     assert!(right.anchors.iter().any(|a| a.bone == "l_hand"));
+}
+
+#[test]
+fn depth_adjustment_tracks_the_camera_axis_for_both_slots() {
+    let hud = Framing { fov: 60.0, offset: -0.04 };
+    for rig in [hud_rig_local(), hud_rig_local_left()] {
+        let shifted = hud.place(rig);
+        let delta = shifted.transform_point3(Vec3::ZERO) - rig.transform_point3(Vec3::ZERO);
+        assert!((delta - Vec3::Z * 0.04).length() < 1e-6);
+        assert_eq!(shifted.transform_vector3(Vec3::Z), rig.transform_vector3(Vec3::Z));
+        assert_eq!(Framing { fov: 80.0, ..hud }.place(rig), shifted);
+    }
 }

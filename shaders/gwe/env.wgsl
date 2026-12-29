@@ -17,7 +17,37 @@ struct EnvironmentUniform {
     // `fog_phase`: x = Henyey-Greenstein anisotropy g, y = far plane (m,
     // 0 = no clamp).
     fog_phase: vec4<f32>,
+    torch_pos: vec4<f32>,
+    torch_dir: vec4<f32>,
+    lamp_count: vec4<f32>,
+    lamps: array<vec4<f32>, 64>,
 };
+
+// See decode_one_vertex_buffer. Alpha distinguishes a black bake from no bake.
+fn vertex_light(uv: vec2<f32>) -> vec4<f32> {
+    if (uv.y == -65536.0 && uv.x >= 0.0 && uv.x <= 16777215.0) {
+        return vec4<f32>(2.0 * unpack4x8unorm(u32(uv.x)).rgb, 1.0);
+    }
+    return vec4<f32>(0.0);
+}
+
+fn local_lamp_light(pos: vec3<f32>, normal: vec3<f32>, e: EnvironmentUniform) -> vec3<f32> {
+    if (e.lamp_count.x == 0.0) { return vec3<f32>(0.0); }
+    var lamps = e.lamps;
+    var light = vec3<f32>(0.0);
+    for (var i = 0u; i < u32(e.lamp_count.x); i++) {
+        let lamp = lamps[2u * i];
+        let delta = lamp.xyz - pos;
+        let d2 = dot(delta, delta);
+        let radius2 = lamp.w * lamp.w;
+        if (d2 < radius2) {
+            let diffuse = max(dot(normal, delta) * inverseSqrt(max(d2, 1e-6)), 0.0);
+            let fade = 1.0 - d2 / radius2;
+            light += lamps[2u * i + 1u].rgb * diffuse * fade * fade;
+        }
+    }
+    return light;
+}
 
 const HEIGHT_FOG_EPS: f32 = 1e-3;
 const HEIGHT_FOG_MAX_TAU: f32 = 80.0;
@@ -29,6 +59,18 @@ const WET_RIPPLE: f32 = 0.06;
 fn safe_normalize(v: vec3<f32>) -> vec3<f32> {
     let len = length(v);
     return select(vec3<f32>(0.0, 1.0, 0.0), v / max(len, 1e-6), len > 1e-6);
+}
+
+// Use the primary eye for every view so zoom never changes the beam.
+fn torch_light(pos: vec3<f32>, n: vec3<f32>, e: EnvironmentUniform) -> vec3<f32> {
+    if (e.torch_pos.w == 0.0) { return vec3<f32>(0.0); }
+    let ray = pos - e.torch_pos.xyz;
+    let d2 = max(dot(ray, ray), 0.0001);
+    let direction = ray * inverseSqrt(d2);
+    let angle = dot(direction, e.torch_dir.xyz);
+    let beam = smoothstep(0.88, 0.99, angle) + 1.4 * smoothstep(0.974, 0.999, angle);
+    let power = beam * max(dot(n, -direction), 0.0) / (1.0 + 0.055 * d2);
+    return vec3<f32>(1.0, 0.96, 0.86) * power * (1.0 - smoothstep(400.0, 900.0, d2));
 }
 
 // --- height fog (weather visual v2, `weather_visual.rs`) --------------------
@@ -186,7 +228,7 @@ fn shade_surface(
     let l = safe_normalize(env.sun_dir.xyz);
     let ndl = max(dot(n, l), 0.0);
     let light = env.ambient.rgb + env.sun_color.rgb * (env.sun_dir.w * ndl * shadow_vis);
-    let lit = albedo * light;
+    let lit = albedo * (light + torch_light(world_pos, n, env) + local_lamp_light(world_pos, n, env));
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * max(depth, 0.0)), 0.0, 1.0);
     var fogged = mix(lit, env.fog_color.rgb, fog);

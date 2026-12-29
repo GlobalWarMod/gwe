@@ -247,15 +247,14 @@ impl Renderer {
     }
 
     pub(super) fn set_lens_pose(&mut self, model: Option<Mat4>) {
+        let camera = self.equipment_camera(self.views[PRIMARY_VIEW_INDEX].camera);
         let Some(m) = &mut self.scope_materials else {
             return;
         };
         m.visible = false;
         let Some(model) = model else { return };
         let (w, h) = self.primary_size;
-        let vp = self.views[PRIMARY_VIEW_INDEX]
-            .camera
-            .view_proj(w as f32 / h as f32);
+        let vp = camera.view_proj(w as f32 / h as f32);
         let mvp = vp * model * m.local;
         if mvp.is_finite() {
             self.device

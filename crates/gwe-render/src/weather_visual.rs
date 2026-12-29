@@ -38,9 +38,10 @@ use crate::renderer::{
 use crate::shadow::TonemapSettings;
 
 /// Size of the shared environment uniform (`EnvironmentUniform` in WGSL):
-/// 9 `vec4` = 144 bytes. The first 64 bytes are the historical layout.
-pub const ENV_UNIFORM_BYTES: u64 = 144;
-/// Floats in the environment uniform (= 144 bytes).
+/// Weather prefix, torch pose, light count and two vec4 per point light.
+pub const ENV_UNIFORM_BYTES: u64 = (12 + 2 * MAX_INDOOR_LAMPS as u64) * 16;
+pub(crate) const MAX_INDOOR_LAMPS: usize = 32;
+/// Floats in the environment uniform.
 pub const ENV_UNIFORM_FLOATS: usize = ENV_UNIFORM_BYTES as usize / 4;
 
 /// Wet-surface albedo darkening at full wetness (WGSL `WET_ALBEDO_DARKEN`):
@@ -688,8 +689,7 @@ pub fn build_rain_vertices_visual(
 // Environment uniform packing
 // ---------------------------------------------------------------------------
 
-/// Packs the full environment uniform (`EnvironmentUniform`, 36 floats = 144
-/// bytes): the historical 16 floats from
+/// Packs the environment prefix (36 floats): the historical 16 floats from
 /// [`crate::shadow::pack_environment_with_tonemap`] followed by the weather
 /// visual fields:
 /// * `visual` = `(wetness, time, height_fog_enabled, 0)` — all zero when dry
@@ -767,7 +767,7 @@ mod tests {
         let env = Environment::default();
         let tm = TonemapSettings::default();
         let packed = pack_env_uniform(&env, &tm, &v, 12.0);
-        assert_eq!(packed.len(), 36);
+        assert_eq!(packed.len(), 48 + 32 * 8);
         assert_eq!(
             &packed[..16],
             &crate::shadow::pack_environment_with_tonemap(&env, &tm)[..],

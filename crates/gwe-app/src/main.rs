@@ -369,6 +369,7 @@ struct Config {
     /// Force aim mode of the viewmodel (`--viewmodel-aim`, deterministic
     /// screenshots; otherwise the `Aim` action / RMB drives it).
     viewmodel_aim: bool,
+    flashlight: bool,
     /// `--laser`: laser sight (ЛЦУ) on the HUD viewmodel — one physics ray from
     /// the camera through the `dot` bone of the current pose + the additive
     /// dot glow at the hit (`Renderer::set_laser_dot`). Requires `--viewmodel`;
@@ -539,6 +540,7 @@ impl Default for Config {
             save_menu: false,
             viewmodel: None,
             viewmodel_aim: false,
+            flashlight: false,
             laser: false,
             laser_color: None,
             laser_range: None,
@@ -616,11 +618,14 @@ fn print_help() {
     println!("  --weapon-scope <section>  mount a compatible sight or laser module (--laser) on the HUD weapon (--play --weapon)");
     println!("  --weapon-camera-ray  fire synthetic shots from the headless --camera override");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
+    println!("  --flashlight         start with the player flashlight on (L toggles during gameplay)");
     println!("  --laser              laser sight (ЛЦУ) on the HUD viewmodel: ray from the camera through the `dot` bone, additive dot glow at the physics hit; requires --viewmodel (off by default, zero cost)");
     println!("  --laser-color rrggbb dot tint in hex, e.g. ff2010 (default from LaserConfig: ff0000)");
     println!("  --laser-range M      effective laser range in metres, 0.1..=20000 (default 20000 from LaserConfig)");
     println!("  --viewmodel-left <ogf>  left hand / offhand HUD model OGF relative to gamedata/meshes, drawn in HudLayer::Offhand (no aim, no laser; may be used without --viewmodel; off by default, zero cost)");
     println!("  --hud-suit <section>    actor / outfit config section (alias --hud-profile) whose hands profile (player_hud_section / player_hud_section_left) is resolved from gwe-items::hud; needs a model or --hud-item flag; optional with --viewmodel (auto-attach from [actor] player_hud_section)");
+    println!("  --hud-fov <deg>      vertical equipment FOV (30..110, default 52)");
+    println!("  --hud-offset-z <m>   equipment depth (-0.15..0.30, default -0.09, positive forward)");
     println!("  --hud-item <section>    weapon / item config section of the right slot: hud = <section>, hud_item_measures (hands_attach/item_attach/_16x9), hud_fov, anchors; also resolves the right model when --viewmodel is absent");
     println!("  --hud-item-left <section> weapon / item config section of the left / offhand slot (resolves its model when --viewmodel-left is absent)");
     println!("  --body-rig           first-person body rig: visible legs / lower body of the worn suit in the Primary view (off by default, zero cost)");
@@ -1139,6 +1144,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 );
             }
             "--viewmodel-aim" => cfg.viewmodel_aim = true,
+            "--flashlight" => cfg.flashlight = true,
             "--laser" => cfg.laser = true,
             "--laser-color" => {
                 let value = next("--laser-color")?;
@@ -1167,6 +1173,14 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     viewmodel_app::validate_section_name(&value)
                         .map_err(|e| format!("bad --hud-suit: {e}"))?,
                 );
+            }
+            "--hud-fov" => {
+                let v = parse_flag_float("--hud-fov", &next("--hud-fov")?, 30.0, 110.0)?;
+                cfg.cvars.push(format!("hud_fov={v}"));
+            }
+            "--hud-offset-z" => {
+                let v = parse_flag_float("--hud-offset-z", &next("--hud-offset-z")?, -0.15, 0.30)?;
+                cfg.cvars.push(format!("hud_offset_z={v}"));
             }
             "--hud-item" => {
                 let value = next("--hud-item")?;
@@ -2526,6 +2540,7 @@ fn apply_cloud_options(renderer: &mut Renderer, cfg: &Config, weather: Option<&W
 /// tonemap are the renderer's own defaults (pixel-identical to a run without
 /// the flags); the sky is on by default.
 fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
+    renderer.set_flashlight(cfg.flashlight);
     renderer.set_shadows(shadow_settings(cfg));
     renderer.set_tonemap(tonemap_settings(cfg));
     // Wave 20B water shader branch (`--no-water` keeps the plain blend path).
@@ -3119,6 +3134,17 @@ fn upload_scene(
     cancel.check()?;
     let quota = startup::mib("GWE_UPLOAD_MIB", 64)?;
     let mut budget = startup::Upload::new(cancel, quota);
+    if let Some(level) = assets {
+        let catalogue = std::path::Path::new(&cfg.root).join("gamedata/configs/game_maps_single.ltx");
+        let underground = std::fs::read(catalogue)
+            .is_ok_and(|data| gwe_net_session::player::underground_map(&String::from_utf8_lossy(&data), &level.level_name));
+        renderer.set_underground(underground);
+        if underground {
+            renderer.set_indoor_lamps(&level.indoor_lamps);
+            renderer.set_floor_probes(cfg.deferred);
+            println!("underground lighting: {} local lamps, no daylight", level.indoor_lamps.len());
+        }
+    }
     let focus = assets.map(|a| upload_paced(renderer, a, &mut budget)).transpose()?;
     // Continue the last partial world round. No extra allowance for a
     // different material class or for each individual model.
@@ -4153,9 +4179,10 @@ fn run_headless(
         // flag `laser_enabled()` is false — no ray, no `set_laser_dot`.
         drop(hud_zone);
         let equip_zone = gwe_profiler::zone!("frame/equipment");
+        let framing = viewmodel_app::Framing::apply(&mut renderer, &cvars);
         if let Some(vm) = viewmodel.as_mut() {
             let world = laser_world(sim.as_ref(), player.as_ref());
-            vm.update(&mut renderer, fixed_dt);
+            vm.update(&mut renderer, fixed_dt, framing);
             if vm.laser_enabled() {
                 vm.update_laser(&mut renderer, world);
             }
@@ -4236,7 +4263,7 @@ fn run_headless(
                 viewmodel_app::OffhandPlacement::Independent,
                 viewmodel_app::ViewModelApp::offhand_placement,
             );
-            oh.update(&mut renderer, placement);
+            oh.update(&mut renderer, placement, framing);
         }
         // First-person body rig (plan 48, wave 2C): the legs of the worn suit
         // at the player's feet, after the camera/player are final and before
@@ -4789,6 +4816,13 @@ fn host_panels(st: &WindowedState) -> ui_router::HostPanels {
             .and_then(|ui| ui.dialog())
             .is_some_and(|dialog| dialog.is_open()),
     }
+}
+
+fn flashlight_pressed(input: &PlayInput, event: &InputEvent, blocked: bool) -> bool {
+    input.focused && input.captured && !input.paused && !blocked
+        && matches!(event, InputEvent::Key {
+            key: gwe_platform::Key::KeyL, pressed: true, repeat: false,
+        })
 }
 
 /// Feeds one gameplay input event into the action state unless an open host
@@ -6048,6 +6082,15 @@ fn run_windowed(
                             st.input.end_frame();
                             return Flow::Continue;
                         }
+                        if key == gwe_platform::Key::KeyL {
+                            let blocked = save_ui::menu_is_open(st)
+                                || st.ui_lua.as_ref().is_some_and(|ui| {
+                                    ui.has_open_modal() || ui.save_menu_open() || ui.editing_text()
+                                });
+                            if flashlight_pressed(&st.input, &event, blocked) {
+                                st.renderer.set_flashlight(!st.renderer.flashlight());
+                            }
+                        }
                         if !jump_before && st.input.just_pressed(ActionId::Jump) {
                             if let Some(at) = arrival {
                                 st.frame_stats.timeline.jump_pressed(at);
@@ -7105,8 +7148,9 @@ fn run_windowed(
                     // Laser sight (plan 48 §4.1, `--laser`): one ray from the
                     // camera through the `dot` bone + additive glow at the hit;
                     // without the flag `laser_enabled()` is false (zero work).
+                    let framing = viewmodel_app::Framing::apply(&mut st.renderer, &cvars_for_handler);
                     if let Some(vm) = st.viewmodel.as_mut() {
-                        vm.update(&mut st.renderer, if paused { 0.0 } else { dt });
+                        vm.update(&mut st.renderer, if paused { 0.0 } else { dt }, framing);
                         let world = laser_world(st.sim.as_ref(), st.player.as_ref());
                         if vm.laser_enabled() {
                             if st.threaded {
@@ -7115,15 +7159,9 @@ fn run_windowed(
                             }
                             if let Some(owner) = &st.owner {
                                 if let Some(current) = owner_input.ray {
-                                    if let Some((_, result)) = owner.frame.laser
-                                        .filter(|&(previous, result)| current.accepts(previous, result))
-                                    {
-                                        if owner.fresh {
-                                            vm.show_laser(&mut st.renderer, result);
-                                        }
-                                    } else {
-                                        st.renderer.clear_laser_dot();
-                                    }
+                                    vm.present_worker_laser(
+                                        &mut st.renderer, current, owner.frame.laser, owner.fresh,
+                                    );
                                 }
                             } else {
                                 vm.update_laser(&mut st.renderer, world);
@@ -7228,7 +7266,7 @@ fn run_windowed(
                             viewmodel_app::OffhandPlacement::Independent,
                             viewmodel_app::ViewModelApp::offhand_placement,
                         );
-                        oh.update(&mut st.renderer, placement);
+                        oh.update(&mut st.renderer, placement, framing);
                     }
                     // First-person body rig (plan 48, wave 2C): the legs of the
                     // worn suit at the player's feet, after the camera/player
@@ -8119,6 +8157,9 @@ fn main() {
                     let res = match sim.as_mut() {
                         // Share the sim physics world (one level trimesh).
                         Some(rt) => {
+                            // Use the same walkable indoor floor with and without NPC simulation.
+                            let focus = player::underground_focus(&cfg.root, &a.level_name)
+                                .unwrap_or(focus);
                             let foliage = rt.sim.foliage.clone();
                             player::PlayerSystem::new_shared(
                                 &mut rt.sim.physics,
@@ -9217,6 +9258,20 @@ fn report_metrics(metrics_out: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_framing_flags_and_console_ranges() {
+        let cfg = parse(&["--hud-fov", "57", "--hud-offset-z", "-0.07"]).unwrap();
+        assert!(cfg.cvars.contains(&"hud_fov=57".to_string()));
+        assert!(cfg.cvars.contains(&"hud_offset_z=-0.07".to_string()));
+        assert!(parse(&["--hud-fov", "NaN"]).is_err());
+        assert!(parse(&["--hud-offset-z", "-1"]).is_err());
+        let registry = cvars_app::new_registry();
+        let mut reg = cvars_app::lock(&registry);
+        assert_eq!(reg.get_f32("hud_fov"), Some(52.0));
+        assert!(reg.set("hud_offset_z", "0.12").is_ok());
+        assert!(reg.set("hud_fov", "111").is_err());
+    }
 
     fn parse(args: &[&str]) -> Result<Config, String> {
         parse_args_from(args.iter().map(|s| s.to_string()), None)
@@ -11398,6 +11453,22 @@ mod tests {
     }
 
     use gwe_platform::Key;
+
+    #[test]
+    fn flashlight_startup_and_gameplay_key() {
+        assert!(!parse(&[]).unwrap().flashlight);
+        assert!(parse(&["--flashlight"]).unwrap().flashlight);
+        let mut input = quick_input(gwe_input::BindingMap::defaults());
+        input.captured = true;
+        input.paused = false;
+        let press = quick_key(Key::KeyL, true, false);
+        assert!(flashlight_pressed(&input, &press, false));
+        assert!(!flashlight_pressed(&input, &press, true));
+        assert!(!flashlight_pressed(&input, &quick_key(Key::KeyL, true, true), false));
+        assert!(!flashlight_pressed(&input, &quick_key(Key::KeyL, false, false), false));
+        input.focused = false;
+        assert!(!flashlight_pressed(&input, &press, false));
+    }
 
     fn quick_key(key: Key, pressed: bool, repeat: bool) -> InputEvent {
 
