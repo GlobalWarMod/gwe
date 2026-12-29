@@ -1344,14 +1344,6 @@ impl SimNpcView {
         self.update_with_remote(dt, Some(sim), None, &[], cull, renderer)
     }
 
-    /// Like [`SimNpcView::update`] but also renders `remote` network player actors (wave 22B)
-    /// and accepts `sim = None` (a client that only displays remote players): remote actors are
-    /// appended after the simulation agents and share the same cull, animation state machine and
-    /// skinned batch.
-    /// `alpha` (`0..=1`, [`crate::sim_app::SimRuntime::alpha`]) interpolates
-    /// the two completed simulation snapshots of every agent (root position,
-    /// yaw by the short arc, clip phase across the cycle boundary; plan 57
-    /// T1). Remote players use the network representation time (`dt`).
     pub(crate) fn exchange_ground(&mut self, contacts: stance::Contacts) {
         self.stance.contacts = contacts;
         self.stance.pending = Default::default();
@@ -1361,6 +1353,14 @@ impl SimNpcView {
         self.stance.pending
     }
 
+    /// Like [`SimNpcView::update`] but also renders `remote` network player actors (wave 22B)
+    /// and accepts `sim = None` (a client that only displays remote players): remote actors are
+    /// appended after the simulation agents and share the same cull, animation state machine and
+    /// skinned batch.
+    /// `alpha` (`0..=1`, [`crate::sim_app::SimRuntime::alpha`]) interpolates
+    /// the two completed simulation snapshots of every agent (root position,
+    /// yaw by the short arc, clip phase across the cycle boundary; plan 57
+    /// T1). Remote players use the network representation time (`dt`).
     pub fn update_with_remote(
         &mut self,
         dt: f32,

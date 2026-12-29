@@ -374,5 +374,28 @@ fn real_stance_reduces_horizontal_slip() {
         before.elapsed().as_secs_f64() * 1000.
     );
     assert!((lift - 0.1).abs() < 0.015);
+    batch.contacts = batch.pending.resolve(&scene);
+    let probe = batch.pending.0[0].unwrap();
+    assert!(batch
+        .contacts
+        .lookup(Probe {
+            origin: probe.origin + Vec3::X,
+            ..probe
+        })
+        .is_none());
+    batch.apply(
+        Some(w),
+        None,
+        1005,
+        Vec3::ZERO,
+        &[0],
+        &[Mat4::IDENTITY],
+        &[view],
+        &skins,
+        sk,
+        lib,
+        mask,
+    );
+    assert!((ankle(batch.skin(0, &skins[0])).y - base.y - lift).abs() < 0.001);
     assert_eq!(ankle(&skins[0]), base);
 }
