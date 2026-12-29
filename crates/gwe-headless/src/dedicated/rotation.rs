@@ -149,6 +149,10 @@ impl Rotation {
         host.identity = p.map.identity().clone();
         host.level = self.cfg.level.clone();
         host.settings.level = host.level.clone();
+        if let Some(lan) = host.lan.as_mut() {
+            lan.beacon.level = host.level.clone();
+            lan.beacon.level_hash = p.map.network_identity().combined_hash();
+        }
         let old = std::mem::replace(&mut host.sim, p.sim);
         session.sync_world_clock(host.sim.tick, host.sim.hz);
         session.configure_items(&p.items);

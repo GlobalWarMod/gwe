@@ -309,6 +309,8 @@ fn usage() -> String {
         \x20 --save <slot>       Dedicated: write the server save slot at shutdown (<root>/appdata/saves/<slot>.gwesave)\n\
         \x20 --load <slot|path>  Dedicated: load a server save slot (or legacy GWESNAP path) before listening\n\
         \x20 --net-demo-item     Dedicated: add a synthetic medkit item near the player spawn\n\
+        \x20 --travel-route A,B  Dedicated diagnostic rotation (fresh matches only)\n\
+        \x20 --travel-wait-peers N  Wait for N clients before rotation (default 1)\n\
         \x20 --reconnect-grace-s N Dedicated: reconnect grace window in seconds, 0 = disabled (default 45; wave 23C)\n\
         \x20 --lan-beacon         Dedicated: advertise this server with GWE1 LAN beacons, 1 Hz (default off; wave 23C)\n\
         \x20 --no-lan-beacon      Dedicated: disable the LAN beacon (default)\n\
