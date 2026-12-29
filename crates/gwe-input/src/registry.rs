@@ -4,7 +4,7 @@
 //! are untouched. This module adds owner-tagged registries over the built-in
 //! tables so addons can add actions, contexts and control groups:
 //!
-//! * [`InputRegistries::builtin`] registers the **24** [`ActionId`] actions
+//! * [`InputRegistries::builtin`] registers the **25** [`ActionId`] actions
 //!   (including `quick_save` / `quick_load`) with their default context,
 //!   control group and default bindings taken from [`BindingMap::defaults`],
 //!   the two built-in contexts (`gameplay`, `menu`) and the five built-in
@@ -86,7 +86,7 @@ fn group_of(action: ActionId) -> &'static str {
         | ActionId::Sprint
         | ActionId::Crouch => "movement",
         ActionId::Interact | ActionId::Use => "interaction",
-        ActionId::Aim | ActionId::Fire | ActionId::Reload => "combat",
+        ActionId::Aim | ActionId::Fire | ActionId::Reload | ActionId::Flashlight => "combat",
         ActionId::Inventory
         | ActionId::UiAccept
         | ActionId::UiCancel
@@ -340,10 +340,10 @@ mod tests {
     }
 
     #[test]
-    fn builtins_cover_24_actions_two_contexts_and_five_groups() {
+    fn builtins_cover_25_actions_two_contexts_and_five_groups() {
         let reg = InputRegistries::builtin();
-        assert_eq!(ActionId::ALL.len(), 24);
-        assert_eq!(reg.len(), 24);
+        assert_eq!(ActionId::ALL.len(), 25);
+        assert_eq!(reg.len(), ActionId::ALL.len());
         assert_eq!(reg.context_count(), Context::ALL.len());
         assert_eq!(reg.context_count(), 2);
         assert_eq!(reg.group_count(), 5);
@@ -364,7 +364,7 @@ mod tests {
         );
         assert!(reg.actions().conflicts().is_empty());
         // Every built-in action sits in a registered group and a registered
-        // context; the group partition covers all 24 actions.
+        // context; the group partition covers all 25 actions.
         let mut per_group = 0usize;
         for action in ActionId::ALL {
             let def = reg.action(*action).expect("builtin action definition");
@@ -385,7 +385,7 @@ mod tests {
                 .map(|_| 1)
                 .unwrap_or(0);
         }
-        assert_eq!(per_group, 24);
+        assert_eq!(per_group, ActionId::ALL.len());
         let jump = reg.action(ActionId::Jump).unwrap();
         assert_eq!(jump.group, "movement");
         assert_eq!(jump.default_bindings, vec!["Space".to_string()]);
@@ -540,7 +540,7 @@ mod tests {
         let hub = RegistryHub::new();
         let handle = InputRegistries::builtin().into_hub(&hub).unwrap();
         assert_eq!(handle.name(), "gwe-input.actions");
-        assert_eq!(handle.read().len(), 24);
+        assert_eq!(handle.read().len(), ActionId::ALL.len());
         assert!(hub.contains::<InputRegistries>());
     }
 }

@@ -369,6 +369,7 @@ fn covered(points: &[CutPoint], hit: Vec3, wall: bool, distance: f32) -> bool {
 }
 
 /// Gives every target's line of sight a chance before checking ceilings.
+#[cfg(test)]
 fn cast_cuts<W: CutawayWorld + ?Sized>(
     world: &W,
     targets: &[Vec3],
@@ -377,6 +378,19 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
     out: &mut Vec<CutPoint>,
     walls_only: Option<u8>,
 ) -> u32 {
+    let mut rejected = f32::NEG_INFINITY;
+    cast_tracking_slabs(world, targets, camera_pos, settings, out, walls_only, &mut rejected)
+}
+
+fn cast_tracking_slabs<W: CutawayWorld + ?Sized>(
+    world: &W,
+    targets: &[Vec3],
+    camera_pos: Vec3,
+    settings: &CutawaySettings,
+    out: &mut Vec<CutPoint>,
+    walls_only: Option<u8>,
+    rejected: &mut f32,
+) -> u32 {
     if !settings.enabled {
         return 0;
     }
@@ -384,8 +398,19 @@ fn cast_cuts<W: CutawayWorld + ?Sized>(
     // Reject before consuming a point or merging contacts. A protected slab
     // must not spend the last slot of a different target's wall.
     let min_slab_y = camera_pos.y - EYE_HEIGHT + FLOOR_CLEARANCE;
-    let allowed = |index: usize, hit: Vec3, wall: bool| {
-        wall || walls_only.is_none_or(|mask| mask & (1 << index) == 0 && hit.y >= min_slab_y)
+    let mut allowed = |index: usize, hit: Vec3, wall: bool| {
+        let Some(mask) = walls_only else { return true };
+        if wall {
+            return true;
+        }
+        if mask & (1 << index) != 0 {
+            return false;
+        }
+        if hit.y < min_slab_y {
+            // On descent the highest excluded slab becomes eligible first.
+            *rejected = (*rejected).max(hit.y);
+        }
+        hit.y >= min_slab_y
     };
     let mut casts = 0;
     // Only blocked segments need a reverse query. Keep both ends bounded
@@ -914,6 +939,7 @@ pub struct CutawayApp {
     uploaded: Uploaded,
     options: CutawayOptions,
     last_key: Option<RecastKey>,
+    rejected_slab_y: f32,
     last_recast_ms: Option<f32>,
     computed_at_ms: f32,
     revision: u64,
@@ -936,6 +962,7 @@ impl CutawayApp {
             uploaded: Uploaded::default(),
             options: CutawayOptions::default(),
             last_key: None,
+            rejected_slab_y: f32::NEG_INFINITY,
             last_recast_ms: None,
             computed_at_ms: 0.0,
             revision: 0,
@@ -1149,7 +1176,8 @@ impl CutawayApp {
                 .as_ref()
                 .is_none_or(|last| last.changed_from(&key, eps))
                 || floor.is_some_and(|y| {
-                    self.points.iter().any(|p| !p.wall && p.center.y < y + FLOOR_CLEARANCE)
+                    self.rejected_slab_y >= y + FLOOR_CLEARANCE
+                        || self.points.iter().any(|p| !p.wall && p.center.y < y + FLOOR_CLEARANCE)
                 });
             let moved = targets_moved(&self.last_feet, &self.feet, eps);
             if recast_due(
@@ -1387,8 +1415,12 @@ impl CutawayApp {
         self.last_feet.extend_from_slice(&self.feet);
         self.points.clear();
         let cast_started = Instant::now();
+        self.rejected_slab_y = f32::NEG_INFINITY;
         let casts = world.map_or(0, |world| {
-            cast_cuts(world, &self.feet, camera_pos, &settings, &mut self.points, key.walls_only)
+            cast_tracking_slabs(
+                world, &self.feet, camera_pos, &settings, &mut self.points,
+                key.walls_only, &mut self.rejected_slab_y,
+            )
         }) as u64;
         let physics_us = cast_started.elapsed().as_secs_f64() as f32 * 1e6;
         self.stats.recasts += 1;
@@ -2463,6 +2495,9 @@ mod tests {
             assert_eq!(owner.stats.recasts, 2);
             assert_eq!(owner.stats.targets, 1);
             assert!(owner.points.is_empty());
+            owner.compute(input(0.0));
+            assert_eq!(owner.stats.recasts, 3, "descending restores the cut before the timer");
+            assert_eq!(owner.points.len(), 1);
         }
     }
 

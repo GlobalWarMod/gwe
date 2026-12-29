@@ -205,8 +205,8 @@ mod tests {
         assert_eq!(count("ui_screens"), 7);
         assert_eq!(count("ui.theme"), 1);
         assert!(count("ui_hud_widgets") >= 8, "hud widgets: {}", count("ui_hud_widgets"));
-        // gwe-input: 24 actions (`ActionId::ALL`), 2 contexts, 5 groups.
-        assert!(count("input_actions") >= 24, "actions: {}", count("input_actions"));
+        // gwe-input: 25 actions (`ActionId::ALL`), 2 contexts, 5 groups.
+        assert!(count("input_actions") >= gwe_input::ActionId::ALL.len(), "actions: {}", count("input_actions"));
         assert!(count("input_contexts") >= 2);
         assert!(count("input_groups") >= 5);
         // gwe-sound: 4 banks, 3 rules, 2 music states.

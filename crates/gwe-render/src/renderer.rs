@@ -8268,7 +8268,12 @@ impl Renderer {
         if !active {
             return;
         }
-        let wind = crate::bullet_fx::smoke_wind(self.rain.wind_velocity, self.rain.wind_direction);
+        let (wind, smoke_light) = crate::bullet_fx::smoke_weather(
+            &self.environment,
+            self.rain.wind_velocity,
+            self.rain.wind_direction,
+            self.underground,
+        );
         let mut staging = std::mem::take(&mut self.bullet_fx_gpu.staging);
         let mut bytes = std::mem::take(&mut self.bullet_fx_gpu.staging_bytes);
         let max_bytes = (BULLET_FX_MAX_QUADS + crate::bullet_fx::MARK_MAX) * 4 * BULLET_FX_VERTEX_STRIDE as usize;
@@ -8310,7 +8315,6 @@ impl Renderer {
             }
             data[64..68].copy_from_slice(&view.camera.near.to_le_bytes());
             data[68..72].copy_from_slice(&view.camera.far.to_le_bytes());
-            let smoke_light = crate::bullet_fx::smoke_light(&self.environment);
             data[72..76].copy_from_slice(&smoke_light.to_le_bytes());
             self.device
                 .write_buffer(&self.bullet_fx_gpu.uniforms[vi], 0, &data);

@@ -1046,9 +1046,22 @@ fn view_depth(delta: [f32; 3], forward: Option<[f32; 3]>) -> f32 {
     delta[0] * axis[0] + delta[1] * axis[1] + delta[2] * axis[2]
 }
 
+/// Keep outdoor illumination and drift in sync with the world weather mask.
+pub(crate) fn smoke_weather(
+    env: &crate::environment::Environment,
+    speed: f32,
+    degrees: f32,
+    underground: bool,
+) -> ([f32; 3], f32) {
+    if underground {
+        return ([0.0; 3], 0.0);
+    }
+    (smoke_wind(speed, degrees), smoke_light(env))
+}
+
 /// Match rain heading (+X towards +Z). Limit entrainment near the barrel
 /// so even storm winds displace a puff by at most 44 cm over its lifetime.
-pub(crate) fn smoke_wind(speed: f32, degrees: f32) -> [f32; 3] {
+fn smoke_wind(speed: f32, degrees: f32) -> [f32; 3] {
     if !speed.is_finite() || !degrees.is_finite() || speed <= 0.0 {
         return [0.0; 3];
     }
@@ -1067,7 +1080,7 @@ fn smoke_center(f: &MuzzleFlash, wind: [f32; 3]) -> [f32; 3] {
 }
 
 /// Diffuse illumination of powder smoke, normalized to the default environment.
-pub(crate) fn smoke_light(env: &crate::environment::Environment) -> f32 {
+fn smoke_light(env: &crate::environment::Environment) -> f32 {
     let light = env.pack();
     let luminance = |i: usize| {
         0.2126 * light[i] + 0.7152 * light[i + 1] + 0.0722 * light[i + 2]
@@ -1523,6 +1536,17 @@ mod tests {
             } else {
                 assert_eq!(a, b, "only the pulse envelope can change over time");
             }
+        }
+    }
+
+    #[test]
+    fn underground_smoke_ignores_outdoor_weather() {
+        let mut env = crate::environment::Environment::default();
+        for intensity in [0.0, 3.0] {
+            env.sun_intensity = intensity;
+            assert_eq!(smoke_weather(&env, 15.0, 90.0, true), ([0.0; 3], 0.0));
+            let (wind, light) = smoke_weather(&env, 15.0, 90.0, false);
+            assert!(wind[2] > 0.0 && light > 0.0);
         }
     }
 

@@ -618,7 +618,7 @@ fn print_help() {
     println!("  --weapon-scope <section>  mount a compatible sight or laser module (--laser) on the HUD weapon (--play --weapon)");
     println!("  --weapon-camera-ray  fire synthetic shots from the headless --camera override");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
-    println!("  --flashlight         start with the player flashlight on (L toggles during gameplay)");
+    println!("  --flashlight         start with the player flashlight on (action: flashlight)");
     println!("  --laser              laser sight (ЛЦУ) on the HUD viewmodel: ray from the camera through the `dot` bone, additive dot glow at the physics hit; requires --viewmodel (off by default, zero cost)");
     println!("  --laser-color rrggbb dot tint in hex, e.g. ff2010 (default from LaserConfig: ff0000)");
     println!("  --laser-range M      effective laser range in metres, 0.1..=20000 (default 20000 from LaserConfig)");
@@ -4828,11 +4828,9 @@ fn host_panels(st: &WindowedState) -> ui_router::HostPanels {
     }
 }
 
-fn flashlight_pressed(input: &PlayInput, event: &InputEvent, blocked: bool) -> bool {
+fn flashlight_pressed(input: &PlayInput, blocked: bool) -> bool {
     input.focused && input.captured && !input.paused && !blocked
-        && matches!(event, InputEvent::Key {
-            key: gwe_platform::Key::KeyL, pressed: true, repeat: false,
-        })
+        && input.just_pressed(ActionId::Flashlight)
 }
 
 /// Feeds one gameplay input event into the action state unless an open host
@@ -6092,15 +6090,6 @@ fn run_windowed(
                             st.input.end_frame();
                             return Flow::Continue;
                         }
-                        if key == gwe_platform::Key::KeyL {
-                            let blocked = save_ui::menu_is_open(st)
-                                || st.ui_lua.as_ref().is_some_and(|ui| {
-                                    ui.has_open_modal() || ui.save_menu_open() || ui.editing_text()
-                                });
-                            if flashlight_pressed(&st.input, &event, blocked) {
-                                st.renderer.set_flashlight(!st.renderer.flashlight());
-                            }
-                        }
                         if !jump_before && st.input.just_pressed(ActionId::Jump) {
                             if let Some(at) = arrival {
                                 st.frame_stats.timeline.jump_pressed(at);
@@ -6542,6 +6531,15 @@ fn run_windowed(
                     // before the queue refuses the dependent load instead of
                     // loading the previous slot file. Remapped keys use the
                     // same `ActionId` state.
+                    if st.input.just_pressed(ActionId::Flashlight) {
+                        let blocked = save_ui::menu_is_open(st)
+                            || st.ui_lua.as_ref().is_some_and(|ui| {
+                                ui.has_open_modal() || ui.save_menu_open() || ui.editing_text()
+                            });
+                        if flashlight_pressed(&st.input, blocked) {
+                            st.renderer.set_flashlight(!st.renderer.flashlight());
+                        }
+                    }
                     let quick = st.input.quick_actions();
                     // MT6 hands the sole world back at a tick boundary for live
                     // operations. Never run the same interval on both clocks.
@@ -11472,13 +11470,23 @@ mod tests {
         let mut input = quick_input(gwe_input::BindingMap::defaults());
         input.captured = true;
         input.paused = false;
-        let press = quick_key(Key::KeyL, true, false);
-        assert!(flashlight_pressed(&input, &press, false));
-        assert!(!flashlight_pressed(&input, &press, true));
-        assert!(!flashlight_pressed(&input, &quick_key(Key::KeyL, true, true), false));
-        assert!(!flashlight_pressed(&input, &quick_key(Key::KeyL, false, false), false));
+        input.feed(&quick_key(Key::KeyL, true, false));
+        assert!(flashlight_pressed(&input, false));
+        assert!(!flashlight_pressed(&input, true));
+        input.end_frame();
+        input.feed(&quick_key(Key::KeyL, true, true));
+        assert!(!flashlight_pressed(&input, false));
+        let mut map = gwe_input::BindingMap::defaults();
+        map.rebind(ActionId::Flashlight, 0, gwe_input::Binding::key(Key::KeyK), Context::Gameplay);
+        let mut input = quick_input(map);
+        input.captured = true;
+        input.paused = false;
+        input.feed(&quick_key(Key::KeyL, true, false));
+        assert!(!flashlight_pressed(&input, false));
+        input.feed(&quick_key(Key::KeyK, true, false));
+        assert!(flashlight_pressed(&input, false));
         input.focused = false;
-        assert!(!flashlight_pressed(&input, &press, false));
+        assert!(!flashlight_pressed(&input, false));
     }
 
     fn quick_key(key: Key, pressed: bool, repeat: bool) -> InputEvent {

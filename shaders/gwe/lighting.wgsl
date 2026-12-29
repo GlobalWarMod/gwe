@@ -367,7 +367,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 #endif
     color += g0.rgb * torch_light(world_pos, n, env);
     if (g0.a == 0.0 && env.torch_dir.w > 0.0) {
-        color += g0.rgb * local_lamp_light(world_pos, n, env);
+        // Trace only the strongest lamp and never shadow the other lights.
+        let lamps = local_lamp_light(world_pos, n, env);
+        color += g0.rgb * lamps.total;
+        if (light.params.w > 0.5 && solid && depth < 12.0 && dot(lamps.delta, lamps.delta) > 0.0) {
+            let face = contact_normal(coord, size, d, world_pos, n);
+            let dir = lamps.delta / max(length(lamps.delta), 0.32);
+            if (dot(face, dir) > 0.05) {
+                color -= g0.rgb * lamps.direct * sun_contact(world_pos, face, dir, depth, size);
+            }
+        }
     }
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * depth), 0.0, 1.0);
