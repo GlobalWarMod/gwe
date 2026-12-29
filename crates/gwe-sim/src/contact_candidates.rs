@@ -653,16 +653,27 @@ impl Workers {
                     entry.slot = [a, b, c];
                 }
             });
-        // A departure usually moves a single contiguous suffix. The source
-        // and destination overlap, so keep the copies in ascending order.
+        // Overflow storage is 432 bytes per source but only the live
+        // suffix of a long row is meaningful. A single departure near
+        // the front used to copy up to 42 MiB of mostly unused tails.
+        // Destinations precede sources, so walk forward before shifting
+        // the row lengths. Stale bytes are never read beyond row.len.
         let mut start = 0;
         for end in 0..=map.len() {
             if end < map.len() && map[end] != u32::MAX { continue; }
             if start < end && map[start] as usize != start {
                 let to = map[start] as usize;
+                for (offset, row) in self.rows[start..end].iter().enumerate() {
+                    let len = row.len as usize;
+                    if len > INLINE && row.len != INVALID {
+                        let from = start + offset;
+                        let (before, src) = self.overflow.split_at_mut(from);
+                        let used = len - INLINE;
+                        before[to + offset][..used].copy_from_slice(&src[0][..used]);
+                    }
+                }
                 self.fixed.copy_within(start..end, to);
                 self.rows.copy_within(start..end, to);
-                self.overflow.copy_within(start..end, to);
             }
             start = end + 1;
         }
@@ -786,6 +797,47 @@ mod tests {
         assert_eq!(cached.workers.overflow.as_ptr(), ptr);
         assert_eq!(expected, got);
         assert_eq!(reference.watch, cached.watch);
+    }
+
+    #[test]
+    fn departures_copy_only_live_overflow_and_remap_in_order() {
+        let n = NEIGHBOURS + 12;
+        let mut workers = Workers::default();
+        assert!(workers.prepare_rows(n));
+        let mut map: Vec<_> = (0..n as u32).collect();
+        let mut removed = 0;
+        for (i, dst) in map.iter_mut().enumerate() {
+            if matches!(i, 0 | 4 | 9) {
+                *dst = u32::MAX;
+                removed += 1;
+            } else {
+                *dst -= removed;
+            }
+        }
+        let sentinel = [0xff; 3];
+        workers.overflow[0].iter_mut().for_each(|entry| entry.slot = sentinel);
+        for (i, len) in [(1, INLINE + 1), (2, NEIGHBOURS), (3, INLINE), (5, INLINE + 4)] {
+            let row = &mut workers.rows[i];
+            row.len = len as u16;
+            for (k, entry) in row.neighbours.iter_mut()
+                .chain(&mut workers.overflow[i]).take(len).enumerate()
+            {
+                entry.slot = [(k + 10) as u8, 0, 0];
+            }
+        }
+        // Referencing a removed neighbour invalidates the entire row.
+        workers.overflow[5][2].slot = [9, 0, 0];
+        workers.compact_departures(&map, n - 3);
+        assert_eq!(workers.overflow[0][1].slot, sentinel);
+        assert_eq!(workers.rows[3].len, INVALID);
+        for (i, len) in [(0, INLINE + 1), (1, NEIGHBOURS), (2, INLINE)] {
+            assert_eq!(workers.rows[i].len as usize, len);
+            for (k, entry) in workers.rows[i].neighbours.iter()
+                .chain(&workers.overflow[i]).take(len).enumerate()
+            {
+                assert_eq!(entry.slot, [(k + 7) as u8, 0, 0]);
+            }
+        }
     }
 
     #[test]
