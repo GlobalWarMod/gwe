@@ -376,6 +376,15 @@ use gwe_net_session::net_app::players::{RemotePlayerView, EXTRAP_MAX_SPEED, MAX_
 
 // Drive direction and locomotion from the same interpolated displacement.
 // A newly visible peer or a network correction must not generate a stride.
+fn remote_contact(frame: u64, grounded: bool, alive: bool, extrapolated_ms: f32, feet: Vec3) -> Option<u64> {
+    (grounded && alive && feet.is_finite() && (0.0..MAX_EXTRAPOLATION_MS).contains(&extrapolated_ms))
+        .then_some(frame)
+}
+
+fn remote_continuous(previous: Option<u64>, current: Option<u64>) -> bool {
+    matches!((previous, current), (Some(a), Some(b)) if a.checked_add(1) == Some(b))
+}
+
 fn remote_step(from: Vec3, to: Vec3, dt: f32, ground_pair: bool) -> f32 {
     if !ground_pair || dt <= 0.0 || !dt.is_finite() {
         return 0.;
@@ -436,7 +445,7 @@ struct SimActor {
     /// World epoch and NPC ID/generation. Remote actors have no local source.
     source: Option<(u64, (u32, u32))>,
     remote_key: Option<(u16, u32)>,
-    remote_grounded: bool,
+    remote_ground_frame: Option<u64>,
     tint: [f32; 4],
     /// Layered animation player (plan 57 L3): base locomotion layer with its
     /// own phase plus the upper-body overlay (aim/fire/reload/hit); with
@@ -508,7 +517,7 @@ impl SimActor {
         Self {
             source: None,
             remote_key: None,
-            remote_grounded: false,
+            remote_ground_frame: None,
             tint,
             sm,
             direction: DirectionSelector::default(),
@@ -1508,8 +1517,14 @@ impl SimNpcView {
                     };
                     let yaw = if remote.yaw.is_finite() { remote.yaw } else { 0.0 };
                     actor.yaw = yaw;
-                    let step = remote_step(prev_feet, feet, dt, actor.remote_grounded && view.grounded);
-                    actor.remote_grounded = view.grounded;
+                    // A tiny correction after culling or stalled extrapolation
+                    // may pass the speed gate. Re-anchor before taking a step.
+                    let contact = remote_contact(
+                        self.updates, view.grounded, remote.alive, view.extrapolated_ms, remote.feet,
+                    );
+                    let continuous = remote_continuous(actor.remote_ground_frame, contact);
+                    let step = remote_step(prev_feet, feet, dt, continuous);
+                    actor.remote_ground_frame = contact;
                     actor.update_direction(lib, dt, step, prev_feet, feet);
                     let _ = actor.sm.update_with_step(lib, &sig, dt, step);
                     let after_transitions = actor.sm.transitions();
@@ -1759,6 +1774,20 @@ impl SimNpcView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_contact_requires_consecutive_fresh_frames() {
+        let fresh = |frame| remote_contact(frame, true, true, 0., Vec3::ZERO);
+        assert!(remote_continuous(fresh(1), fresh(2)));
+        assert!(!remote_continuous(fresh(1), fresh(3)));
+        assert!(!remote_continuous(None, fresh(2)));
+        assert!(!remote_continuous(None, None));
+        for age in [MAX_EXTRAPOLATION_MS, f32::NAN, -1.] {
+            assert_eq!(remote_contact(2, true, true, age, Vec3::ZERO), None);
+        }
+        assert_eq!(remote_contact(2, true, false, 0., Vec3::ZERO), None);
+        assert_eq!(remote_contact(2, true, true, 0., Vec3::NAN), None);
+    }
 
     #[test]
     fn remote_gait_tracks_ground_distance_not_air_or_corrections() {
