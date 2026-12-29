@@ -497,6 +497,8 @@ struct StaticModel {
     warnings: Vec<String>,
 }
 
+mod geometry_cache;
+
 fn collect_ogf_parts(
     node: &OgfFile,
     inherited: Option<&(String, WorldBlendMode)>,
@@ -1027,7 +1029,8 @@ fn append_spawn_statics(
     };
 
     // --- geometry / textures ---------------------------------------------
-    let mut models: HashMap<String, Result<StaticModel, String>> = HashMap::new();
+    let mut geometry_hits = 0;
+    let mut models: HashMap<String, Result<std::sync::Arc<StaticModel>, String>> = HashMap::new();
     let mut failed_logged = 0usize;
     let mut tc = TextureCache::new();
     tc.cancel = cancel.clone();
@@ -1074,12 +1077,7 @@ fn append_spawn_statics(
         };
         // Model cache: decode each OGF once.
         if !models.contains_key(&ogf_path) {
-            let res = match root.read(&ogf_path) {
-                Ok(bytes) => OgfFile::parse(&bytes)
-                    .map_err(|e| format!("parse: {e}"))
-                    .and_then(|ogf| decode_ogf_model(&ogf)),
-                Err(e) => Err(format!("read: {e}")),
-            };
+            let res = geometry_cache::load(root, &ogf_path, &mut geometry_hits);
             match &res {
                 Ok(m) => {
                     stats.models_resolved += 1;
@@ -1227,6 +1225,7 @@ fn append_spawn_statics(
         }
     }
 
+    geometry_cache::report(geometry_hits, models.len());
     stats.vertices = placed_vertices;
     stats.indices = placed_indices;
     stats.triangles = placed_indices / 3;
