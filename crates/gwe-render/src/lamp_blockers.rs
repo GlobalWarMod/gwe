@@ -4,6 +4,7 @@ use super::{MaterialBatch, Vec3, WorldBlendMode, WorldMesh, WORLD_VERTEX_FLOATS}
 pub(super) struct Blockers {
     lamps: Vec<[f32; 8]>,
     bytes: Vec<u8>,
+    triangles: Vec<[(f32, [Vec3; 3]); 8]>,
 }
 
 impl Blockers {
@@ -55,7 +56,7 @@ impl Blockers {
             }
         }
         let mut bytes = Vec::with_capacity(lamps.len() * 8 * 48);
-        for (score, tri) in best.into_iter().flatten() {
+        for (score, tri) in best.iter().flatten().copied() {
             for v in tri {
                 for f in v.extend(score).to_array() {
                     bytes.extend_from_slice(&f.to_le_bytes());
@@ -65,7 +66,33 @@ impl Blockers {
         Self {
             lamps: lamps.to_vec(),
             bytes,
+            triangles: best,
         }
+    }
+
+    // Match lamp_blocked in lighting.wgsl, including the 25 mm endpoint bias.
+    pub(super) fn blocked(&self, index: usize, pos: Vec3) -> bool {
+        let delta = Vec3::from_slice(&self.lamps[index]) - pos;
+        let bias = 0.025 / delta.length().max(0.001);
+        for &(score, [a, e1, e2]) in &self.triangles[index] {
+            if score == 0.0 {
+                break;
+            }
+            let h = delta.cross(e2);
+            let det = e1.dot(h);
+            if det.abs() < 1e-6 {
+                continue;
+            }
+            let s = pos - a;
+            let q = s.cross(e1);
+            let u = s.dot(h) / det;
+            let v = delta.dot(q) / det;
+            let t = e2.dot(q) / det;
+            if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > bias && t < 1.0 - bias {
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn table(&self, lamps: &[[f32; 8]]) -> Option<&[u8]> {
@@ -76,6 +103,21 @@ impl Blockers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smoke_segment_stops_at_wall_but_ignores_endpoints() {
+        let mut triangles = [(0., [Vec3::ZERO; 3]); 8];
+        triangles[0] = (1., [Vec3::new(-1., -1., 1.), Vec3::X * 3., Vec3::Y * 3.]);
+        let b = Blockers {
+            lamps: vec![[0., 0., 2., 4., 1., 1., 1., 0.]],
+            triangles: vec![triangles],
+            ..Default::default()
+        };
+        assert!(b.blocked(0, Vec3::ZERO));
+        assert!(!b.blocked(0, Vec3::Z * 0.99));
+        assert!(!b.blocked(0, Vec3::Z * 1.5));
+        assert!(!b.blocked(0, Vec3::X * 3.));
+    }
+
     #[test]
     fn lamp_blockers_follow_opaque_world_and_reject_moved_lights() {
         let (mesh, _, mut batches) = super::super::tests::test_world();
