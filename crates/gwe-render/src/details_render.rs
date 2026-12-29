@@ -583,6 +583,11 @@ impl DetailsRender {
 
     /// Drops the uploaded model set / atlas and the per-view draw lists. The
     /// pipeline, per-view uniforms and instance buffers stay allocated.
+    pub(crate) fn exchange_models(&mut self, other:&mut Self){
+        std::mem::swap(&mut self.gpu,&mut other.gpu);
+        for view in &mut self.views {view.draws.clear();}
+    }
+
     pub(crate) fn clear(&mut self) {
         self.gpu = None;
         for v in &mut self.views {

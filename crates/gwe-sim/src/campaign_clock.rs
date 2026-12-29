@@ -52,6 +52,22 @@ impl WorldSim {
         Ok(())
     }
 
+    /// Keep local tick deadlines intact on travel. Save epochs are whole
+    /// milliseconds, so round the elapsed offline interval up by less than 1 ms.
+    pub fn align_travel_clock(&mut self, source: &Self) -> Result<(), &'static str> {
+        if self.hz == 0 || self.hz != source.hz || self.campaign_scale != source.campaign_scale {
+            return Err("incompatible campaign clock");
+        }
+        self.campaign_epoch_ms = travel_origin(
+            source.campaign_epoch_ms,
+            source.tick,
+            self.tick,
+            self.hz,
+            self.campaign_scale,
+        )?;
+        Ok(())
+    }
+
     /// Interprets a saved simulation timestamp including the initial calendar offset.
     pub fn campaign_time(&self) -> Option<CampaignTime> {
         CampaignTime::at(
@@ -61,6 +77,30 @@ impl WorldSim {
             self.campaign_scale,
         )
     }
+}
+
+fn travel_origin(
+    epoch: u64,
+    source: u64,
+    target: u64,
+    hz: u32,
+    scale: u32,
+) -> Result<u64, &'static str> {
+    let hz = u128::from(hz);
+    let unit = 1000 * u128::from(scale);
+    let now = u128::from(epoch) * hz + u128::from(source) * unit;
+    let delta = now
+        .checked_sub(u128::from(target) * unit)
+        .ok_or("destination timeline is newer")?;
+    u64::try_from(delta.div_ceil(hz)).map_err(|_| "campaign clock overflow")
+}
+
+#[test]
+fn travel_origin_preserves_time_when_resuming_a_frozen_level() {
+    assert_eq!(travel_origin(0, 60, 30, 60, 5), Ok(2500));
+    assert_eq!(travel_origin(1000, 1, 0, 60, 1), Ok(1017));
+    assert!(travel_origin(0, 1, 2, 60, 1).is_err());
+    assert!(travel_origin(u64::MAX, 1, 0, 60, 1).is_err());
 }
 
 /// Called at the end of the zero-based tick. The first call binds online

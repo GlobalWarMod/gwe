@@ -56,7 +56,9 @@ fn rank(gates: &[Gate], at: Vec3, mode: u8) -> Vec<String> {
 }
 use super::journey::{Local, Scene};
 type Resident = std::sync::Mutex<HashMap<String, Scene>>;
+type Loading = Arc<std::sync::Mutex<Option<String>>>;
 struct Job {
+    loading: Loading,
     scenes: std::sync::Weak<Resident>,
     idle: Arc<std::sync::atomic::AtomicBool>,
     last: Vec3,
@@ -72,12 +74,14 @@ pub struct Neighbors {
     job: Option<Job>,
     opts: level::LoadOptions,
     config: Option<super::Config>,
+    frozen: Vec<String>,
     target: Option<String>,
 }
 impl Neighbors {
     pub fn new(cfg: &super::Config, assets: Option<&level::LevelAssets>) -> Self {
         Self {
             root: cfg.root.clone(),
+            frozen: Vec::new(),
             config: cfg.level_transitions.then(|| cfg.clone()),
             target: None,
             source: assets.map(|a| a.level_name.clone()),
@@ -100,6 +104,28 @@ impl Neighbors {
         }
         job.scenes.upgrade()?.try_lock().ok()?.remove(name)
     }
+    pub fn source_name(&self) -> Option<String> {
+        self.source.clone()
+    }
+    pub fn ready(&self, name: &str) -> bool {
+        self.job
+            .as_ref()
+            .and_then(|j| j.scenes.upgrade())
+            .is_some_and(|m| m.try_lock().is_ok_and(|r| r.contains_key(name)))
+    }
+    pub fn failed(&self, name: &str) -> bool {
+        self.target.as_deref() == Some(name)
+            && self.job.as_ref().is_some_and(|job| {
+                job.mode == 3
+                    && !job.cancel.cancelled()
+                    && (job.thread.is_finished()
+                        || job.idle.load(std::sync::atomic::Ordering::Acquire)
+                            && job
+                                .scenes
+                                .upgrade()
+                                .is_some_and(|m| m.lock().unwrap().is_empty()))
+            })
+    }
     fn invalidate(&mut self) {
         if let Some(job) = &self.job {
             job.cancel.cancel();
@@ -107,12 +133,21 @@ impl Neighbors {
         }
     }
     pub fn request(&mut self, target: Option<&str>) {
+        if let (Some(n), Some(job)) = (target, &self.job) {
+            if !job.cancel.cancelled()
+                && !job.thread.is_finished()
+                && job.loading.lock().unwrap().as_deref() == Some(n)
+            {
+                return;
+            }
+        }
         if self.target.as_deref() != target {
             self.invalidate();
             self.target = target.map(str::to_owned);
         }
     }
-    pub fn rebase(&mut self, name: &str) {
+    pub fn rebase(&mut self, name: &str, frozen: Vec<String>) {
+        self.frozen = frozen;
         self.invalidate();
         self.source = Some(name.to_owned());
     }
@@ -152,13 +187,18 @@ impl Neighbors {
         let scenes = Arc::downgrade(&resident);
         let idle = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let waiting = idle.clone();
+        let loading = Loading::default();
+        let active = loading.clone();
         let cfg = self.config.clone();
+        let frozen = self.frozen.clone();
         let target = self.target.clone();
         match std::thread::Builder::new()
             .name("gwe-neighbors".into())
             .spawn(move || {
                 if let Err(e) = run(
                     root, name, mode, pos, gpu, opts, &stop, rx, resident, waiting, cfg, target,
+                    frozen,
+                    active,
                 ) {
                     if !stop.cancelled() {
                         log::warn!("neighbors: {e}")
@@ -168,6 +208,7 @@ impl Neighbors {
             Ok(thread) => {
                 self.job = Some(Job {
                     scenes,
+                    loading,
                     idle,
                     last: pos,
                     cancel,
@@ -203,6 +244,8 @@ fn run(
     idle: Arc<std::sync::atomic::AtomicBool>,
     cfg: Option<super::Config>,
     target: Option<String>,
+    frozen: Vec<String>,
+    loading: Loading,
 ) -> Result<(), String> {
     let mut gates = exits(&root, &name)?;
     if let Some(n) = target {
@@ -231,6 +274,7 @@ fn run(
             .into_iter()
             .find(|k| !ready.contains_key(k) && !failed.contains(k))
         else {
+            *loading.lock().unwrap() = None;
             idle.store(true, std::sync::atomic::Ordering::Release);
             while let Ok(p) = rx.recv() {
                 stop.check()?;
@@ -242,6 +286,7 @@ fn run(
             }
             continue;
         };
+        *loading.lock().unwrap() = Some(n.clone());
         let start = std::time::Instant::now();
         let result = (|| -> Result<_, String> {
             let mut data = level::load_background_options(&root, &n, stop, opts)?;
@@ -302,9 +347,20 @@ fn run(
             stop.check()?;
             let local = cfg
                 .as_ref()
+                .filter(|_| !frozen.contains(&n))
                 .map(|cfg| Local::prepare(cfg, &mut data, &renderer))
                 .transpose()?;
-            Ok((Scene { renderer, local }, bytes))
+            let details = cfg
+                .as_ref()
+                .and_then(|cfg| super::attach_details(&mut renderer, cfg, Some(&data), stop));
+            Ok((
+                Scene {
+                    renderer,
+                    local,
+                    details,
+                },
+                bytes,
+            ))
         })();
         match result {
             Ok(scene) => {
@@ -349,6 +405,7 @@ fn neighbor_handoff() {
         job: None,
         opts: level::LoadOptions::default(),
         config: None,
+        frozen: Vec::new(),
         target: None,
     };
     let pos = Vec3::ZERO;

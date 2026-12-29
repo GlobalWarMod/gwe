@@ -2112,9 +2112,10 @@ fn parse_args_from<I: Iterator<Item = String>>(
         gwe_input::parse_bind_spec(spec).map_err(|error| format!("bad --bind '{spec}': {error}"))?;
     }
     if cfg.level_transitions && (!cfg.play || cfg.net_host || cfg.net_connect.is_some()
-        || cfg.moving_prop.is_some() || cfg.free_cam || cfg.stress_platform || cfg.npcs != 0) {
-        return Err("level transitions require offline --play without free camera, demo NPCs or moving props".into());
+        || cfg.moving_prop.is_some() || cfg.free_cam || cfg.stress_platform) {
+        return Err("level transitions require offline --play without free camera or moving props".into());
     }
+    if cfg.level_transitions { cfg.npcs = 0; } // Demo actors have no level ownership.
     if !cfg.travel_route.is_empty() && !cfg.headless {
         return Err("--travel-route requires --headless".into());
     }
@@ -3716,6 +3717,7 @@ fn final_run_outcome(
 /// window handler (plan 90 L1/L2).
 #[derive(Clone, Debug, Default)]
 struct RunStatus {
+    travel_level: Option<String>,
     /// Presented frames of this run.
     frames_presented: u64,
     /// The player mode was active.
@@ -3871,7 +3873,9 @@ fn run_headless(
     let mut neighbors = neighbors::Neighbors::new(cfg, assets.as_deref());
     let mut items=items;
     let mut journey=journey::Journey::default();
-    let mut route=cfg.travel_route.iter();
+    let mut route=cfg.travel_route.iter().peekable();
+    let mut switched_count=0;
+    let mut first_after_travel=None;
     let travel_world=cfg.level_transitions.then(journey::Mount::new);
     let mut route_frame=0;
     let mut prop = assets.as_ref().and_then(|a| a.moving_prop.clone());
@@ -3907,6 +3911,7 @@ fn run_headless(
     loop {
         let frame_started = Instant::now();
         if cfg.frames > 0 && frames_done >= cfg.frames {
+            if switched_count<cfg.travel_route.len(){return Err(format!("only {switched_count} of {} transitions committed",cfg.travel_route.len()))}
             break;
         }
         let services = gwe_profiler::zone!("frame/services");
@@ -3942,7 +3947,8 @@ fn run_headless(
         }
         drop(services);
         if let Some(world)=travel_world.as_ref() {
-            if frames_done>=route_frame && !journey.busy() {
+            let warm = cvars_app::world_preload_neighbors(&cvars_app::lock(&cvars))==2;
+            if frames_done>=route_frame && !journey.busy() && (!warm || route.peek().is_some_and(|n|neighbors.ready(n)) || frames_done-route_frame>12000) {
                 if let Some(n)=route.next() {
                     let t=transitions.as_mut().ok_or("missing transition graph")?;
                     t.select_link(n)?;
@@ -3950,12 +3956,14 @@ fn run_headless(
             }
             if let Some(epoch)=journey.poll(&mut neighbors,journey::Active{
                 player:&mut player,sim:&mut sim,items:&mut items,cull:&mut cull,focus:&mut focus,
-                tracker:&mut transitions,renderer:&mut renderer,store:save_store,world:world.0,
+                tracker:&mut transitions,renderer:&mut renderer,store:save_store,world:world.0,details:&mut details,
             }){
                 route_frame=frames_done+30;
                 motion=Default::default();
                 actor_views.begin_epoch(epoch);
-                details=None;
+                status.borrow_mut().travel_level=save_store.level().map(str::to_owned);
+                switched_count+=1;
+                first_after_travel=Some(frame_started);
                 let tick=sim.as_ref().map_or(0,|rt|rt.ticks());
                 autosave_timer.reset_world(tick);
                 if let Some(w)=weapon.as_mut(){w.begin_world(tick,sim.as_ref().map_or(0.,|rt|rt.accumulator()))?;}
@@ -4396,6 +4404,9 @@ fn run_headless(
                 &report,
                 start,
             )?;
+        }
+        if let Some(start)=first_after_travel.take(){
+            log::info!("travel first frame submitted_ms={:.3}",start.elapsed().as_secs_f64()*1000.);
         }
         frames_done += 1;
         status.borrow_mut().frames_presented = frames_done;
@@ -6725,10 +6736,10 @@ fn run_windowed(
                     if cfg.level_transitions && st.owner.is_none() && st.net.is_none() {
                         if let Some(epoch)=journey.poll(&mut neighbors,journey::Active{
                             player:&mut st.player,sim:&mut st.sim,items:&mut st.items,cull:&mut st.cull,focus:&mut st.focus,
-                            tracker:&mut transitions,renderer:&mut st.renderer,store:&mut save_store_for_handler.borrow_mut(),world:st.world,
+                            tracker:&mut transitions,renderer:&mut st.renderer,store:&mut save_store_for_handler.borrow_mut(),world:st.world,details:&mut st.details,
                         }){
                             st.world_generation=epoch;
-                            st.details=None;
+                            status.borrow_mut().travel_level=neighbors.source_name();
                         }
                     }
                     let ui_epoch = st
@@ -9055,7 +9066,7 @@ fn main() {
         );
         emit_run_outcome(
             &requirements,
-            actual_level.as_deref(),
+            final_status.travel_level.as_deref().or(actual_level.as_deref()),
             fallback_reason.as_deref(),
             &final_status,
             outcome_kind,
@@ -9500,6 +9511,17 @@ mod tests {
 
     fn parse_env(args: &[&str], env: Option<&str>) -> Result<Config, String> {
         parse_args_from(args.iter().map(|s| s.to_string()), env.map(str::to_string))
+    }
+
+    #[test]
+    fn travel_is_local_and_routes_require_headless() {
+        assert!(parse(&["--level-transitions"]).is_err());
+        assert!(parse(&["--play","--level-transitions","--net-host"]).is_err());
+        assert!(parse(&["--play","--travel-route","labx8"]).is_err());
+        let cfg=parse(&["--play","--headless","--travel-route","labx8,pripyat"]).unwrap();
+        assert_eq!(cfg.travel_route,["labx8","pripyat"]);
+        assert!(cfg.level_transitions);
+        assert_eq!(cfg.npcs,0);
     }
 
     #[test]
@@ -12563,6 +12585,7 @@ mod tests {
         let cfg = parse(&["--level", "labx8", "--play", "--sim"]).expect("args");
         let req = RunRequirements::from_config(&cfg);
         let status = RunStatus {
+            travel_level: None,
             frames_presented: 55,
             player: true,
             sim: true,

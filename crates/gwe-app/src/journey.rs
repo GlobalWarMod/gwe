@@ -15,6 +15,7 @@ use std::time::Instant;
 
 pub struct Scene {
     pub renderer: Renderer,
+    pub details: Option<super::details::DetailsSystem>,
     pub local: Option<Box<Local>>,
 }
 pub struct Local {
@@ -98,11 +99,13 @@ pub struct Active<'a> {
     pub renderer: &'a mut Renderer,
     pub store: &'a mut SaveStore,
     pub world: WorldId,
+    pub details: &'a mut Option<super::details::DetailsSystem>,
 }
 #[derive(Default)]
 pub struct Journey {
     frozen: HashMap<String, Box<Local>>,
     pending: Option<(Destination, Instant, u64)>,
+    installed: Option<u64>,
 }
 pub struct Mount(pub WorldId);
 impl Mount {
@@ -125,14 +128,34 @@ impl Journey {
         mut a: Active<'_>,
     ) -> Option<u64> {
         let epoch = super::world_barrier::world_epoch(a.world)?;
+        // A save restore replaces the timeline. Never resurrect its old neighbors.
+        if self
+            .installed
+            .replace(epoch)
+            .is_some_and(|old| old != epoch)
+        {
+            self.pending = None;
+            loader.request(None);
+            if let Some(level) = a.store.level() {
+                loader.rebase(level, Vec::new());
+            }
+            let retired = std::mem::take(&mut self.frozen);
+            let _ = std::thread::Builder::new()
+                .name("gwe-retire".into())
+                .spawn(move || drop(retired));
+            return None;
+        }
         if let Some(dest) = a.tracker.as_mut()?.take_destination() {
             if self.pending.is_none() {
                 self.pending = Some((dest, Instant::now(), epoch));
             }
         }
         let (dest, started, generation) = self.pending.as_ref()?;
-        if *generation != epoch || started.elapsed().as_secs() > 60 {
-            log::warn!("travel cancelled: expired request to {}", dest.level);
+        if *generation != epoch || started.elapsed().as_secs() > 60 || loader.failed(&dest.level) {
+            log::warn!(
+                "travel cancelled: stale or unavailable destination {}",
+                dest.level
+            );
             self.pending = None;
             loader.request(None);
             return None;
@@ -142,12 +165,13 @@ impl Journey {
             return None;
         };
         loader.request(None);
-        let (dest, started, _) = self.pending.take()?;
+        let (dest, started, generation) = self.pending.take()?;
         let source = a.store.level()?.to_owned();
         let install = Instant::now();
-        let result = self.install(&source, &dest, &mut scene, &mut a);
+        let result = self.install(&source, &dest, &mut scene, &mut a, generation);
         if let Ok(e) = result {
-            loader.rebase(&dest.level);
+            self.installed = Some(e);
+            loader.rebase(&dest.level, self.frozen.keys().cloned().collect());
             log::info!(
                 "travel committed {} -> {} epoch={} install_ms={:.3} total_ms={:.3}",
                 source,
@@ -171,6 +195,7 @@ impl Journey {
         d: &Destination,
         scene: &mut Scene,
         a: &mut Active<'_>,
+        generation: u64,
     ) -> Result<u64, String> {
         if self.frozen.len() >= 4 && !self.frozen.contains_key(&d.level) {
             return Err("offline level capacity exhausted".into());
@@ -183,8 +208,9 @@ impl Journey {
         guard.drain().map_err(|e| e.to_string())?;
         let epoch = guard.to_epoch();
         guard
-            .verify(guard.from_epoch(), epoch, epoch)
+            .verify(generation, generation, guard.from_epoch())
             .map_err(|e| e.to_string())?;
+        let returning = self.frozen.contains_key(&d.level);
         let mut next = self
             .frozen
             .remove(&d.level)
@@ -193,6 +219,9 @@ impl Journey {
         let result = guard.commit(|| -> Result<(), String> {
             if next.sim.is_some() != a.sim.is_some() {
                 return Err("incompatible simulation".into());
+            }
+            if let (Some(source), Some(target)) = (a.sim.as_ref(), next.sim.as_mut()) {
+                target.sim.align_travel_clock(&source.sim)?;
             }
             next.player.arrive(
                 next.sim.as_mut().map(|rt| &mut rt.sim.physics),
@@ -204,6 +233,7 @@ impl Journey {
             a.renderer
                 .exchange_level(&mut scene.renderer)
                 .map_err(|e| e.to_string())?;
+            std::mem::swap(a.details, &mut scene.details);
             std::mem::swap(player, &mut next.player);
             std::mem::swap(a.sim, &mut next.sim);
             if let Some(rt) = a.sim.as_mut() {
@@ -224,7 +254,11 @@ impl Journey {
                 Ok(e)
             }
             Err(e) => {
-                self.frozen.insert(d.level.clone(), next);
+                if returning {
+                    self.frozen.insert(d.level.clone(), next);
+                } else {
+                    scene.local = Some(next);
+                }
                 Err(format!("{e:?}"))
             }
         }

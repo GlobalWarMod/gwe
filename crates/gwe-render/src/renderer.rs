@@ -5866,7 +5866,7 @@ impl Renderer {
         std::mem::swap(&mut self.ray_lighting, &mut staged.ray_lighting);
         self.ray_history = None;
         self.set_indoor_lamps(&staged.indoor_lamps);
-        self.clear_details();
+        self.details.exchange_models(&mut staged.details);
         self.clear_bullet_fx();
         self.clear_laser_dot();
         Ok(())
