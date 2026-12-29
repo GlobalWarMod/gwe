@@ -7084,6 +7084,10 @@ impl WorldSim {
                             if !valid {
                                 continue;
                             }
+                            #[cfg(test)]
+                            if let Some(metrics) = &mut self.combat.tactics_metrics {
+                                metrics.nav_wait.push(tick.saturating_sub(a.nav_queued_tick));
+                            }
                             counters.nav_solved += 1;
                             counters.nav_path_nodes += path.nodes.len() as u64;
                             counters.nav_path_len_m += path.length as f64;

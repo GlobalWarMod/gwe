@@ -1018,15 +1018,109 @@ fn quest_catalog_imports_real_global_war_tasks_when_installed() {
         .into_iter().find(|root| root.join("gamedata/configs/misc/task_manager.ltx").is_file());
     let Some(root) = root else { return };
     let api = LuaApi::open(root, LuaApiConfig::default()).unwrap();
-    api.eval(r#"
+    let coverage = eval_str(&api, r#"
         local entries = gwe.quests.catalog()
         assert(#entries >= 100)
-        local found = false
+        local found, supported = false, 0
         for _, task in ipairs(entries) do
+            if task.supported then supported = supported + 1 end
             if task.id == "warlab_kill_crazy_entity" then
                 found = task.title == "warlab_kill_crazy_entity_title" and task.supported
             end
         end
-        assert(found)
+        assert(found and supported >= 5 and supported < #entries)
+        return ("%d/%d"):format(supported, #entries)
+    "#);
+    eprintln!("Global War LTX quest support: {coverage}");
+}
+
+
+#[test]
+fn catalog_conditions_and_effects_are_transactional_and_project_active_markers() {
+    let (api, root) = api_with_branch("quest_catalog_effects");
+    let config = root.join("gamedata/configs/misc");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("task_manager.ltx"), r#"
+[effects]
+title = effects_title
+descr = effects_descr
+icon = effects_icon
+target = exit
+on_init = %+started%
+condlist_0 = {+started -blocked =actor_has_item_count(bread:2)} complete %+branch%, {+failed} fail
+on_complete = %+done =reward_money(30) =remove_item(bread:3)%
+on_fail = %-started +failure%
+reward_money = 5
+reward_item = medkit
+
+[cancel_task]
+target = store
+condlist_0 = {+done} complete
+on_cancel = %+cancelled%
+
+[timed_task]
+target = exit
+condlist_0 = {+done} complete
+on_fail = %+expired%
+"#).unwrap();
+    api.dialogs().advance_quest_clock(Some(20_000));
+    api.inventory().add("bread", 2);
+    api.eval(r#"
+        local q, d = gwe.quests, gwe.dialogs
+        assert(q.accept_catalog("effects", "factory"))
+        assert(q.accept_catalog("cancel_task", "another_level"))
+        assert(q.accept_catalog("timed_task", "factory", nil, 100))
+        assert(d.has_info("started") and #q.markers("unknown") == 0)
+        local m = q.markers("factory")
+        assert(#m == 2 and m[1].target == "exit" and m[1].icon == "effects_icon")
+        assert(m[1].descr == "effects_descr" and m[1].ready)
+        assert(not q.turn_in("effects"))
+        assert(not d.has_info("done") and not d.has_info("branch"))
+        assert(q.cancel("cancel_task") and d.has_info("cancelled"))
     "#).unwrap();
+    assert_eq!(api.inventory().money(), 0);
+    assert_eq!(api.inventory().count("bread"), 2);
+    api.inventory().add("bread", 1);
+    api.dialogs().advance_quest_clock(Some(20_100));
+    api.eval(r#"
+        local q, d = gwe.quests, gwe.dialogs
+        assert(not q.turn_in("timed_task") and d.has_info("expired"))
+        assert(q.turn_in("EFFECTS") and not q.turn_in("effects"))
+        assert(d.has_info("branch") and d.has_info("done"))
+        assert(#q.markers("factory") == 0)
+    "#).unwrap();
+    assert_eq!(api.inventory().money(), 35);
+    assert_eq!(api.inventory().count("bread"), 0);
+    assert_eq!(api.inventory().count("medkit"), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn script_text_resolves_lua_replies_and_keeps_fallback_on_error() {
+    let root = temp_root("script_text");
+    write_dialogs(&root, r#"<game_dialogs>
+      <dialog id="dynamic_text"><phrase_list>
+        <phrase id="0"><text>start</text><next>1</next><next>2</next></phrase>
+        <phrase id="1"><text>fallback</text><script_text>task.text</script_text></phrase>
+        <phrase id="2"><text>fallback_error</text><script_text>task.error</script_text></phrase>
+      </phrase_list></dialog>
+    </game_dialogs>"#);
+    let api = LuaApi::open(&root, LuaApiConfig::default()).unwrap();
+    api.eval(r#"
+        local d = gwe.dialogs
+        assert(d.register_text("task.text", function(ctx)
+            assert(ctx.dialog == "dynamic_text" and ctx.phrase == "1")
+            assert(not d.set_info("text_side_effect", true))
+            return "task_text_id"
+        end))
+        assert(d.register_text("task.error", function() error("text callback error") end))
+        local view = assert(d.open("dynamic_text"))
+        assert(view.replies[1].text == "task_text_id")
+        assert(view.replies[2].text == "fallback_error")
+        assert(not d.has_info("text_side_effect"))
+        assert(d.current().replies[1].text == "task_text_id")
+        local step = assert(d.select(view.replies[1].index, view.revision))
+        assert(step.text == "task_text_id")
+    "#).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }

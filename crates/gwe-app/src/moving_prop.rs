@@ -5,6 +5,9 @@ use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_render::WORLD_VERTEX_FLOATS as STRIDE;
 use std::ops::Range;
 
+mod grenades;
+use grenades::Grenades;
+
 const MAX_INTERACTIVE_PROPS: usize = 256;
 
 /// One opt-in spawn body in the local gameplay world.
@@ -47,6 +50,7 @@ pub(crate) fn priority(section: &str, name: &str, class: Option<&str>) -> Option
 pub(crate) struct Props {
     bodies: Vec<Prop>,
     held: Option<Grab>,
+    grenades: Option<Grenades>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -131,11 +135,33 @@ impl Props {
             bodies.len(),
             bodies.len() - doors
         );
-        Some(Self { bodies, held: None })
+        Some(Self {
+            bodies,
+            held: None,
+            grenades: (selector == "interactive").then(Grenades::default),
+        })
     }
 
     pub fn release(&mut self) {
         self.held = None;
+    }
+
+    pub fn queue_grenade(&mut self, actor: gwe_lua_api::SharedActor) {
+        if let Some(grenades) = &mut self.grenades {
+            grenades.queue(actor);
+        }
+    }
+
+    pub fn clear_grenades(&mut self, world: &mut RapierPhysicsWorld) {
+        if let Some(grenades) = &mut self.grenades {
+            grenades.clear(world);
+        }
+    }
+
+    pub fn apply_blasts(&mut self, world: &mut gwe_headless::sim::WorldSim) {
+        if let Some(grenades) = &mut self.grenades {
+            grenades.apply_blasts(world);
+        }
     }
 
     pub fn interact(&mut self, world: &dyn PhysicsWorld, aim: WeaponAim) -> bool {
@@ -262,6 +288,9 @@ impl Props {
         for p in &mut self.bodies {
             p.before_tick(world)?;
         }
+        if let Some(grenades) = &mut self.grenades {
+            grenades.tick(world, aim);
+        }
         Ok(())
     }
 
@@ -296,6 +325,9 @@ impl Props {
             self.advance_local(world, steps, aim)?;
             world
         };
+        if let Some(grenades) = &mut self.grenades {
+            grenades.render(renderer);
+        }
         let single = self.bodies.len() == 1;
         for body in &mut self.bodies {
             body.sync(renderer, world, single)?;
@@ -570,6 +602,7 @@ mod tests {
         let mut props = Props {
             bodies: vec![door],
             held: None,
+            grenades: None,
         };
         let aim = |z| crate::weapon_app::WeaponAim {
             origin: [1.5, 0., z],
@@ -616,6 +649,7 @@ mod tests {
         let mut props = Props {
             bodies: vec![door],
             held: None,
+            grenades: None,
         };
         props.advance_local(&mut world, 60, None).unwrap();
         let block = world
@@ -645,6 +679,7 @@ mod tests {
         let mut props = Props {
             bodies: vec![body],
             held: None,
+            grenades: None,
         };
         props.advance_local(&mut world, 2, None).unwrap();
         let id = props.bodies[0].body.unwrap();
@@ -676,6 +711,7 @@ mod tests {
         let mut props = Props {
             bodies: vec![body],
             held: None,
+            grenades: None,
         };
         props.advance_local(&mut world, 2, None).unwrap();
         let id = props.bodies[0].body.unwrap();
@@ -712,6 +748,7 @@ mod tests {
         let mut group = Props {
             bodies: vec![p.clone(), other],
             held: None,
+            grenades: None,
         };
         group.advance_local(&mut world, 1, None).unwrap();
         assert_eq!(world.body_count(), 2);

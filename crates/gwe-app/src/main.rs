@@ -658,7 +658,7 @@ fn print_help() {
     println!("  --projectile-speed N  player and NPC projectile speed in m/s (1..5000, default hitscan)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
-    println!("  --moving-prop interactive  Interact within 2 m to swing a door or grab a small physics prop. Interact again to drop it");
+    println!("  --moving-prop interactive  Interact within 2 m to swing a door or grab a small physics prop. Interact again to drop it. G throws a grenade from inventory");
     println!("  --moving-prop all     all physics props and doors, or inventory boxes on maps without either");
     println!("  --moving-prop boxes   test paper boxes at every inventory box spawn");
     println!("  --moving-prop auto|door|body|ID|box@ID|all|boxes  drive spawn bodies in offline --play or --sim (120-tick cycle)");
@@ -4842,7 +4842,7 @@ impl PlayInput {
         for i in 0..self.input.pressed_now().len() {
             let action = self.input.pressed_now()[i];
             match action {
-                ActionId::Interact | ActionId::Fire | ActionId::Reload => {
+                ActionId::Interact | ActionId::Fire | ActionId::Reload | ActionId::ThrowGrenade => {
                     if self.commands.len() < 32 {
                         self.commands.push_back(action);
                     } else {
@@ -4909,7 +4909,7 @@ impl PlayInput {
 
     /// `true` when `action` was pressed this frame.
     fn just_pressed(&self, action: ActionId) -> bool {
-        if matches!(action, ActionId::Interact | ActionId::Fire | ActionId::Reload) {
+        if matches!(action, ActionId::Interact | ActionId::Fire | ActionId::Reload | ActionId::ThrowGrenade) {
             self.commands.front() == Some(&action)
         } else {
             self.input.just_pressed(action)
@@ -7147,6 +7147,10 @@ fn run_windowed(
                         early_input.clear();
                         if let Some(props) = st.prop.as_mut() {
                             props.release();
+                            let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
+                            if let Some(world) = st.player.as_mut().and_then(|pl| pl.physics_world_mut(shared)) {
+                                props.clear_grenades(world);
+                            }
                         }
                         st.owner_tail = None;
                         st.motion = Default::default();
@@ -7225,6 +7229,13 @@ fn run_windowed(
                     if !props_available {
                         if let Some(props) = st.prop.as_mut() {
                             props.release();
+                        }
+                    }
+                    if !paused && playing && !controls_blocked && props_available
+                        && st.input.just_pressed(ActionId::ThrowGrenade)
+                    {
+                        if let (Some(props), Some(items)) = (&mut st.prop, &st.items) {
+                            props.queue_grenade(items.shared_actor());
                         }
                     }
                     // 1b) pickup (`Interact` / E): nearest world item within

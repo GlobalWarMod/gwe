@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::*;
 
 pub(super) const ARRIVAL_RADIUS: f32 = 0.30;
-const LOCAL_REACH: f32 = 6.0;
+const MANEUVER_REACH: f32 = 18.0;
+const MAX_TURNS: usize = 6;
+const MANEUVER_DEADLINE_FACTOR: u64 = 6;
+const SUPPRESSION_RADIUS: f32 = 1.0;
 const MAX_MANEUVER_ATTEMPTS: usize = 8;
 const MAX_MANEUVER_RESERVATIONS: usize = 16;
 
@@ -14,15 +17,97 @@ pub(super) struct Maneuver {
     pub(super) threat: u32,
     pub(super) support: Option<u32>,
     node: NodeId,
+    turns: [Vec3; MAX_TURNS],
+    turns_left: u8,
+}
+
+impl Maneuver {
+    pub(super) fn next_position(self) -> Vec3 {
+        if self.turns_left == 0 {
+            self.destination
+        } else {
+            self.turns[self.turns_left as usize - 1]
+        }
+    }
 }
 
 impl WorldSim {
     pub(super) fn combat_apply_position_fire(&mut self, shooter: usize, target: usize, tick: u64) {
+        self.combat_mark_covering_fire(shooter, tick);
+        self.combat_suppress(target, shooter, tick);
+    }
+
+    pub(super) fn combat_mark_covering_fire(&mut self, shooter: usize, tick: u64) {
+        self.agents[shooter].combat.supporting_until =
+            tick.saturating_add(self.combat.timing.cover_ticks);
+    }
+
+    fn combat_suppress(&mut self, target: usize, shooter: usize, tick: u64) {
         let hold = self.combat.timing.cover_ticks;
-        self.agents[shooter].combat.supporting_until = tick.saturating_add(hold);
         let defender = &mut self.agents[target].combat;
         defender.suppressed_until = tick.saturating_add((hold / 3).max(1));
         defender.pressure_source = Some(shooter as u32);
+    }
+
+    pub(in crate::sim) fn combat_near_miss(
+        &mut self,
+        shooter: usize,
+        from: Vec3,
+        to: Vec3,
+        excluded: Option<usize>,
+        tick: u64,
+        counters: &mut TickCounters,
+    ) {
+        if !self.combat.enabled || self.agents.get(shooter).is_none_or(|a| a.removed) {
+            return;
+        }
+        let delta = to - from;
+        let length_sq = delta.length_squared();
+        if !length_sq.is_finite() || length_sq < 1e-6 {
+            return;
+        }
+        let radius = Vec3::splat(SUPPRESSION_RADIUS);
+        let mut nearest = [(f32::INFINITY, usize::MAX); 4];
+        let eye = Vec3::Y * COMBAT_EYE_HEIGHT;
+        let positions = &self.combat.pos;
+        let live = &self.combat.scan_alive;
+        let agents = &self.agents;
+        self.combat.search.visit_box(
+            positions,
+            live,
+            from.min(to) - radius,
+            from.max(to) + radius,
+            |i| {
+                if Some(i) == excluded
+                    || !agents[i].combat.alive
+                    || agents[i].removed
+                    || !Self::agents_hostile(agents, i, shooter)
+                {
+                    return;
+                }
+                let target = positions[i] + eye;
+                let along = (target - from).dot(delta) / length_sq;
+                if !(0.0..=1.0).contains(&along) {
+                    return;
+                }
+                let offset = target - (from + delta * along);
+                let dist = offset.dot(offset);
+                if dist <= SUPPRESSION_RADIUS * SUPPRESSION_RADIUS && (dist, i) < nearest[3] {
+                    nearest[3] = (dist, i);
+                    nearest.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                }
+            },
+        );
+        for (_, i) in nearest.into_iter().take_while(|&(_, i)| i != usize::MAX) {
+            let target = self.combat.pos[i] + eye;
+            let along = (target - from).dot(delta) / length_sq;
+            if record_los(
+                los_ray_blocked(&self.physics, from + delta * along, target),
+                counters,
+            ) {
+                self.combat_suppress(i, shooter, tick);
+            }
+        }
     }
 
     pub(in crate::sim) fn combat_tactics(&mut self, tick: u64, counters: &mut TickCounters) {
@@ -63,7 +148,8 @@ impl WorldSim {
             let held_until = state.cover_until_tick;
             let holding = held_until != 0;
             let group = self.agents[i].squad.map(|squad| (squad, maneuver.threat));
-            let arrived = horizontal_distance(own, maneuver.destination) <= ARRIVAL_RADIUS
+            let arrived = maneuver.turns_left == 0
+                && horizontal_distance(own, maneuver.destination) <= ARRIVAL_RADIUS
                 && (own.y - maneuver.destination.y).abs() <= NAV_ARRIVAL_HEIGHT;
             let eligible = self.combat_maneuver_valid(i, maneuver, tick)
                 && maneuver.support.is_none_or(|support| {
@@ -88,6 +174,10 @@ impl WorldSim {
             }
             if arrived {
                 if maneuver.support.is_some() {
+                    #[cfg(test)]
+                    if let Some(metrics) = &mut self.combat.tactics_metrics {
+                        metrics.completed += 1;
+                    }
                     self.combat_clear_maneuver(i);
                     continue;
                 }
@@ -99,10 +189,24 @@ impl WorldSim {
                     self.agents[i].combat.cover_until_tick =
                         tick.saturating_add(self.combat.timing.cover_ticks);
                     self.combat.covers += 1;
+                    #[cfg(test)]
+                    if let Some(metrics) = &mut self.combat.tactics_metrics {
+                        metrics.completed += 1;
+                    }
                 }
-            } else if !self.combat_clear_leg(own, maneuver.destination, counters) {
-                self.combat_clear_maneuver(i);
-                continue;
+            } else {
+                let mut maneuver = maneuver;
+                while maneuver.turns_left != 0
+                    && horizontal_distance(own, maneuver.next_position()) <= ARRIVAL_RADIUS
+                    && (own.y - maneuver.next_position().y).abs() <= NAV_ARRIVAL_HEIGHT
+                {
+                    maneuver.turns_left -= 1;
+                }
+                if !self.combat_clear_leg(own, maneuver.next_position(), counters) {
+                    self.combat_clear_maneuver(i);
+                    continue;
+                }
+                self.agents[i].combat.maneuver = Some(maneuver);
             }
             reserved.insert(maneuver.node);
             if let Some(key) = group.filter(|_| maneuver.support.is_some()) {
@@ -159,7 +263,12 @@ impl WorldSim {
                 Some(supporter)
             };
             attempts += 1;
-            let deadline = tick.saturating_add(self.combat.timing.cover_ticks.saturating_mul(3));
+            let deadline = tick.saturating_add(
+                self.combat
+                    .timing
+                    .cover_ticks
+                    .saturating_mul(MANEUVER_DEADLINE_FACTOR),
+            );
             let Some(maneuver) =
                 self.combat_pick_maneuver(i, threat, covering_fire, deadline, &reserved, counters)
             else {
@@ -167,6 +276,10 @@ impl WorldSim {
             };
             self.agents[i].combat.cover_until_tick = 0;
             self.agents[i].combat.maneuver = Some(maneuver);
+            #[cfg(test)]
+            if let Some(metrics) = &mut self.combat.tactics_metrics {
+                metrics.assigned += 1;
+            }
             reserved.insert(maneuver.node);
             if let Some(key) = group.filter(|_| covering_fire.is_some()) {
                 flanks.insert(key);
@@ -250,8 +363,8 @@ impl WorldSim {
             return None;
         }
         let lateral = Vec3::new(-line.z, 0.0, line.x).normalize_or_zero();
-        for side in [1.0, -1.0] {
-            for distance in [2.0, 4.0] {
+        for distance in [2.0, 4.0, 8.0, 12.0] {
+            for side in [1.0, -1.0] {
                 let point = own + lateral * (side * distance);
                 let Some(node) =
                     graph.nearest_node_filtered([point.x, floor, point.z], 0.75, &filter)
@@ -263,28 +376,22 @@ impl WorldSim {
                 {
                     continue;
                 }
-                let limits = PathLimits::default().max_expansions(64).max_path_nodes(24);
+                let limits = PathLimits::default().max_expansions(128).max_path_nodes(64);
                 let PathResult::Found(path) =
                     graph.find_path_with_options(start, node, limits, &self.nav_options)
                 else {
                     continue;
                 };
                 let [x, y, z] = graph.node_position(node);
-                if path.cost > LOCAL_REACH {
-                    continue;
-                }
-                let destination = Vec3::new(x, y + self.nav_y_offset, z);
-                if graph
-                    .nearest_node_filtered(
-                        [(own.x + x) * 0.5, (floor + y) * 0.5, (own.z + z) * 0.5],
-                        0.75,
-                        &filter,
-                    )
-                    .is_none()
-                    || !self.combat_clear_leg(own, destination, counters)
+                if path.cost > MANEUVER_REACH
+                    || path
+                        .nodes
+                        .iter()
+                        .any(|&step| !graph.node_matches(step, &filter))
                 {
                     continue;
                 }
+                let destination = Vec3::new(x, y + self.nav_y_offset, z);
                 let valid = if let Some(support) = support {
                     let gunner = self.combat_ecs_pos(support as usize);
                     let movement = destination - own;
@@ -294,7 +401,7 @@ impl WorldSim {
                         (bearing.x * final_bearing.z - bearing.z * final_bearing.x).abs();
                     let cross_start = bearing.x * (own.z - enemy.z) - bearing.z * (own.x - enemy.x);
                     let cross_end = bearing.x * final_bearing.z - bearing.z * final_bearing.x;
-                    movement.length() <= LOCAL_REACH
+                    movement.length() <= MANEUVER_REACH
                         && cross_start * cross_end >= 0.0
                         && lateral_change >= horizontal_distance(gunner, enemy) * 1.5
                         && horizontal_distance(destination, enemy) <= self.combat.weapons[i].range
@@ -303,12 +410,57 @@ impl WorldSim {
                     self.combat_protected(enemy, destination, counters)
                 };
                 if valid {
+                    let mut turns = [Vec3::ZERO; MAX_TURNS];
+                    let mut turns_left = 0;
+                    let mut from = own;
+                    let mut remaining = path.nodes.as_slice();
+                    while !remaining.is_empty() {
+                        let next = remaining
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find_map(|(index, &step)| {
+                                let [x, y, z] = graph.node_position(step);
+                                let point = Vec3::new(x, y + self.nav_y_offset, z);
+                                let middle = (from + point) * 0.5;
+                                (point.distance(from) <= 4.0
+                                    && graph.node_matches(step, &filter)
+                                    && graph
+                                        .nearest_node_filtered(
+                                            [middle.x, middle.y - self.nav_y_offset, middle.z],
+                                            0.75,
+                                            &filter,
+                                        )
+                                        .is_some()
+                                    && self.combat_clear_leg(from, point, counters))
+                                .then_some((index, point))
+                            });
+                        let Some((index, point)) = next else { break };
+                        remaining = &remaining[index + 1..];
+                        if remaining.is_empty() {
+                            break;
+                        }
+                        if turns_left == MAX_TURNS {
+                            break;
+                        }
+                        turns[turns_left] = point;
+                        turns_left += 1;
+                        from = point;
+                    }
+                    if !remaining.is_empty() {
+                        continue;
+                    }
+                    // Store remaining turns in reverse so a single count
+                    // is sufficient to move to the next leg and save it.
+                    turns[..turns_left].reverse();
                     return Some(Maneuver {
                         destination,
                         deadline,
                         threat,
                         support,
                         node,
+                        turns,
+                        turns_left: turns_left as u8,
                     });
                 }
             }
@@ -355,6 +507,12 @@ pub(super) fn encode(w: &mut Writer, combat: &AgentCombat) {
         w.u64(m.deadline);
         w.u32(m.threat);
         w.u32(m.support.unwrap_or(u32::MAX));
+        w.u8(m.turns_left);
+        for point in &m.turns[..m.turns_left as usize] {
+            w.f32(point.x);
+            w.f32(point.y);
+            w.f32(point.z);
+        }
     }
 }
 
@@ -365,6 +523,7 @@ pub(super) fn decode(
     hold: u64,
     graph: Option<&NavGraph>,
     nav_y_offset: f32,
+    version: u32,
 ) -> Result<(Option<Maneuver>, u64, u64, Option<u32>), String> {
     let bad = || "invalid combat maneuver snapshot".to_owned();
     let err = |e: SnapshotError| e.to_string();
@@ -392,7 +551,7 @@ pub(super) fn decode(
         let graph = graph.ok_or_else(bad)?;
         if node as usize >= graph.node_count()
             || !destination.length().is_finite()
-            || deadline > tick.saturating_add(hold.saturating_mul(3))
+            || deadline > tick.saturating_add(hold.saturating_mul(MANEUVER_DEADLINE_FACTOR))
             || threat as usize >= n
             || support.is_some_and(|id| id as usize >= n || id == threat)
         {
@@ -402,12 +561,33 @@ pub(super) fn decode(
         if destination != Vec3::new(x, y + nav_y_offset, z) {
             return Err(bad());
         }
+        let mut turns = [Vec3::ZERO; MAX_TURNS];
+        let turns_left = if version >= 5 {
+            r.u8().map_err(err)?
+        } else {
+            0
+        };
+        if turns_left as usize > MAX_TURNS {
+            return Err(bad());
+        }
+        for point in &mut turns[..turns_left as usize] {
+            *point = Vec3::new(
+                r.f32().map_err(err)?,
+                r.f32().map_err(err)?,
+                r.f32().map_err(err)?,
+            );
+            if !point.is_finite() || point.distance(destination) > MANEUVER_REACH {
+                return Err(bad());
+            }
+        }
         Some(Maneuver {
             destination,
             deadline,
             threat,
             support,
             node,
+            turns,
+            turns_left,
         })
     } else {
         None

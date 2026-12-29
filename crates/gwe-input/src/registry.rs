@@ -4,7 +4,7 @@
 //! are untouched. This module adds owner-tagged registries over the built-in
 //! tables so addons can add actions, contexts and control groups:
 //!
-//! * [`InputRegistries::builtin`] registers the **25** [`ActionId`] actions
+//! * [`InputRegistries::builtin`] registers the **26** [`ActionId`] actions
 //!   (including `quick_save` / `quick_load`) with their default context,
 //!   control group and default bindings taken from [`BindingMap::defaults`],
 //!   the two built-in contexts (`gameplay`, `menu`) and the five built-in
@@ -86,7 +86,11 @@ fn group_of(action: ActionId) -> &'static str {
         | ActionId::Sprint
         | ActionId::Crouch => "movement",
         ActionId::Interact | ActionId::Use => "interaction",
-        ActionId::Aim | ActionId::Fire | ActionId::Reload | ActionId::Flashlight => "combat",
+        ActionId::Aim
+        | ActionId::Fire
+        | ActionId::Reload
+        | ActionId::Flashlight
+        | ActionId::ThrowGrenade => "combat",
         ActionId::Inventory
         | ActionId::UiAccept
         | ActionId::UiCancel
@@ -340,9 +344,9 @@ mod tests {
     }
 
     #[test]
-    fn builtins_cover_25_actions_two_contexts_and_five_groups() {
+    fn builtins_cover_26_actions_two_contexts_and_five_groups() {
         let reg = InputRegistries::builtin();
-        assert_eq!(ActionId::ALL.len(), 25);
+        assert_eq!(ActionId::ALL.len(), 26);
         assert_eq!(reg.len(), ActionId::ALL.len());
         assert_eq!(reg.context_count(), Context::ALL.len());
         assert_eq!(reg.context_count(), 2);
@@ -364,7 +368,7 @@ mod tests {
         );
         assert!(reg.actions().conflicts().is_empty());
         // Every built-in action sits in a registered group and a registered
-        // context; the group partition covers all 25 actions.
+        // context; the group partition covers all 26 actions.
         let mut per_group = 0usize;
         for action in ActionId::ALL {
             let def = reg.action(*action).expect("builtin action definition");
