@@ -592,7 +592,9 @@ impl WgpuInstance {
             parallel_encoding: parallel,
             multi_view: true,
             rt,
-            fragment_history: downlevel.contains(wgpu::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE)
+            fragment_history: downlevel.contains(
+                wgpu::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE | wgpu::DownlevelFlags::FRAGMENT_STORAGE,
+            )
                 && device_limits.max_storage_buffers_per_shader_stage >= 2,
             mesh_shaders: features.contains(wgpu::Features::EXPERIMENTAL_MESH_SHADER),
             bindless: features.contains(wgpu::Features::BUFFER_BINDING_ARRAY)

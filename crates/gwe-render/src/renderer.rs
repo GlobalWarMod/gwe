@@ -4795,7 +4795,7 @@ impl Renderer {
         texture: &WorldTexture,
     ) -> Result<WorldStats, RhiError> {
         if mesh.is_empty() || mesh.indices.len() < 3 {
-            self.world = None;
+            self.clear_world();
             return Ok(WorldStats::default());
         }
         let batches = [MaterialBatch {
@@ -4916,7 +4916,7 @@ impl Renderer {
     ) -> Result<WorldStats, RhiError> {
         let _z = gwe_profiler::zone!("render/world_upload");
         if mesh.is_empty() || batches.is_empty() {
-            self.world = None;
+            self.clear_world();
             return Ok(WorldStats::default());
         }
         if mesh.vertices.len() % WORLD_VERTEX_FLOATS != 0 {
@@ -4944,7 +4944,7 @@ impl Renderer {
         let vertex_count = mesh.vertex_count();
         let index_count = mesh.indices.len();
         if vertex_count == 0 || index_count < 3 {
-            self.world = None;
+            self.clear_world();
             return Ok(WorldStats::default());
         }
         // Validate the batches, then order the draws by base texture
@@ -5706,6 +5706,8 @@ impl Renderer {
 
     /// Drops the uploaded world mesh (back to the procedural test scene only).
     pub fn clear_world(&mut self) {
+        self.ray_history = None;
+        self.ray_lighting = None;
         self.world = None;
     }
 
@@ -8742,6 +8744,8 @@ impl Renderer {
         if !enabled {
             self.deferred = false;
             self.gbuffer_pipelines = None;
+            self.ray_history = None;
+            self.ray_lighting = None;
             self.crowd_hiz.get_mut().unwrap().clear();
             self.gbuffer.clear();
             // `high` water: the depth copy pass must sample the (transient)
