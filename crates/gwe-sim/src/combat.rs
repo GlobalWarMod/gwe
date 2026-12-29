@@ -188,7 +188,7 @@ pub(crate) const SECTION_COMBAT: u32 = 6;
 /// [`validate_combat_states`]: the reader enforces it on load, the writer gate
 /// ([`WorldSim::validate_combat_save_state`]) before a snapshot is encoded, so
 /// a payload the reader would reject is never written (plan 72 S1, 70 B2).
-const COMBAT_SECTION_VERSION: u32 = 4;
+const COMBAT_SECTION_VERSION: u32 = 5;
 /// Sentinel of `AgentCombat::timed_action` (no timed action tracked).
 pub(crate) const NO_ACTION: u32 = u32::MAX;
 
@@ -462,6 +462,8 @@ pub(crate) struct CombatCtx {
     // caused by this tick's confirmed fire and projectiles.
     pub(super) steering_alive: Vec<u8>,
     search: spatial::Search,
+    #[cfg(test)]
+    pub(super) tactics_metrics: Option<TacticsMetrics>,
     /// Alive agents per team.
     pub alive_counts: [u32; 2],
     /// Tick constants.
@@ -555,6 +557,16 @@ pub struct CombatSummary {
     pub replan_goal_not_reached: u64,
     /// Combat-caused replans for target/range/contact changes.
     pub replan_other: u64,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct TacticsMetrics {
+    pub(super) nav_wait: Vec<u64>,
+    acquire_wait: Vec<u64>,
+    fire_wait: Vec<u64>,
+    assigned: u64,
+    completed: u64,
 }
 
 /// SplitMix64 finalizer.
@@ -687,6 +699,8 @@ impl CombatCtx {
             scan_alive: vec![0u8; n],
             steering_alive: vec![0u8; n],
             search: spatial::Search::default(),
+            #[cfg(test)]
+            tactics_metrics: None,
             alive_counts: [(n + 1) as u32 / 2, (n / 2) as u32],
             timing,
             sensors_ns_sum: 0,
@@ -1277,7 +1291,7 @@ impl WorldSim {
             return Vec3::new(side, 0.0, 0.0);
         }
         if let Some(maneuver) = c.maneuver.filter(|m| tick < m.deadline || tick < c.cover_until_tick) {
-            let delta = maneuver.destination - position(i);
+            let delta = maneuver.next_position() - position(i);
             let planar = Vec3::new(delta.x, 0.0, delta.z);
             return if planar.length() <= tactics::ARRIVAL_RADIUS {
                 Vec3::ZERO
@@ -1371,6 +1385,7 @@ impl WorldSim {
     /// No other slot observes these brain writes until the entire scan joins.
     fn gather_perception<const SYNC_FACTS: bool>(&mut self) {
         let _z = gwe_profiler::zone!("combat/scan_facts");
+        self.combat.search.invalidate_grid();
         let threshold = self.combat.heal_threshold;
         let n = self.agents.len();
         let (agents, world) = (&self.agents, &self.world);
@@ -1822,6 +1837,10 @@ impl WorldSim {
             for (out, req) in hits.iter_mut().zip(granted) {
                 cast(out, req);
             }
+        }
+        #[cfg(test)]
+        if let Some(metrics) = &mut self.combat.tactics_metrics {
+            metrics.acquire_wait.extend(granted.iter().map(|&(since, _)| tick.saturating_sub(since)));
         }
         for (&(_, i), (t, hit)) in granted.iter().zip(hits) {
             let i = i as usize;
@@ -2276,7 +2295,6 @@ impl WorldSim {
             return false;
         }
         self.agents[i].combat.last_shot_tick = tick;
-        self.combat_apply_position_fire(i, t, tick);
         let ammo = self.agents[i].combat.ammo.saturating_sub(1);
         self.agents[i].combat.ammo = ammo;
         counters.shots += 1;
@@ -2312,7 +2330,10 @@ impl WorldSim {
         // sequence is unchanged.
         let seed =
             ((rng_before ^ (rng_before >> 32)) as u32) ^ (tick as u32).wrapping_mul(0x9E37_79B9);
-        if !self.defer_combat_shot(tick, i as u32, origin, dir, seed, ammo, wpn.range, wpn.damage, hit) {
+        if self.defer_combat_shot(tick, i as u32, origin, dir, seed, ammo, wpn.range, wpn.damage, hit) {
+            self.combat_mark_covering_fire(i, tick);
+        } else {
+            self.combat_apply_position_fire(i, t, tick);
             let (kind, end, target) = if hit {
                 (
                     BulletKind::ActorHit,
@@ -2330,6 +2351,11 @@ impl WorldSim {
                     None,
                 )
             };
+            // The legacy shot confirms LOS up to the aimed position. Use
+            // that prefix for nearby actors, regardless of the hit roll.
+            self.combat_near_miss(
+                i, Vec3::from_array(origin), to + Vec3::Y * COMBAT_EYE_HEIGHT, Some(t), tick, counters,
+            );
             let hp_before = if hit { self.combat_hp(t) } else { 0.0 };
             let hp_after = (hp_before - wpn.damage).max(0.0);
             // Record actual HP loss, including overkill, as for world hitscan.
@@ -2382,6 +2408,10 @@ impl WorldSim {
         }
         // Plan 58 C2: time from weapon readiness to the actual attempt.
         let wait = tick.saturating_sub(ready_tick);
+        #[cfg(test)]
+        if let Some(metrics) = &mut self.combat.tactics_metrics {
+            metrics.fire_wait.push(wait);
+        }
         self.combat.fire_ready_wait_sum += wait;
         if wait > self.combat.fire_ready_wait_max {
             self.combat.fire_ready_wait_max = wait;
@@ -2935,7 +2965,7 @@ impl WorldSim {
         let mut r = Reader::new(data);
         let err = |e: SnapshotError| format!("cannot restore combat state: {e}");
         let version = r.u32().map_err(err)?;
-        if version != 3 && version != COMBAT_SECTION_VERSION {
+        if !(3..=COMBAT_SECTION_VERSION).contains(&version) {
             return Err(format!(
                 "cannot restore combat state: unsupported Combat section version {version} (expected {COMBAT_SECTION_VERSION})"
             ));
@@ -3007,7 +3037,7 @@ impl WorldSim {
             let candidate_since_tick = r.u64().map_err(err)?;
             let contact_checked_tick = r.u64().map_err(err)?;
             let (maneuver, suppressed_until, supporting_until, pressure_source) = if version >= 4 {
-                tactics::decode(&mut r, n, tick, cover_ticks, self.nav.as_ref(), self.nav_y_offset)?
+                tactics::decode(&mut r, n, tick, cover_ticks, self.nav.as_ref(), self.nav_y_offset, version)?
             } else {
                 (None, 0, 0, None)
             };
@@ -3992,6 +4022,150 @@ mod tests {
         sim.forget_combat_agent(2);
         assert!(sim.agents[0].combat.maneuver.is_none());
         assert!(sim.agents[1].combat.pressure_source.is_none());
+    }
+
+    #[test]
+    fn tactical_long_route_restores_and_stops_at_new_obstacle() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = tactical_test_world(2, false);
+        let y = sim.nav_y_offset;
+        let nodes: Vec<_> = (0..=8).map(|i| gwe_nav::NodeDef {
+            position: [0.0, 0.0, i as f32],
+            links: [
+                if i > 0 { i - 1 } else { gwe_nav::INVALID_NODE },
+                if i < 8 { i + 1 } else { gwe_nav::INVALID_NODE },
+                gwe_nav::INVALID_NODE,
+                gwe_nav::INVALID_NODE,
+            ],
+        }).collect();
+        sim.nav = sim_snapshot::WorldNav::new(Some(NavGraph::from_nodes(
+            1.0, 2.0, [-2.0, -1.0, -2.0], [8.0, 3.0, 10.0], &nodes,
+        ).unwrap()));
+        sim.physics.add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(0.25, 2.0, 0.35))
+                .at(Vec3::new(4.0, y, 4.0)),
+        ).unwrap();
+        sim.physics.step(sim.dt);
+        sim.agents[0].combat.last_attacker = Some(1);
+        sim.agents[0].combat.retreating = true;
+        let mut counts = TickCounters::default();
+        sim.combat_tactics(0, &mut counts);
+        let maneuver = sim.agents[0].combat.maneuver.expect("reserve distant cover");
+        assert_eq!(maneuver.destination.z, 8.0);
+        let turn = maneuver.next_position();
+        assert_eq!(turn.z, 4.0);
+        let bytes = sim.encode_combat_section().unwrap();
+        let snapshot = sim.decode_combat_section(Some(&bytes), 0).unwrap().unwrap();
+        assert_eq!(snapshot.states[0].maneuver.unwrap().next_position(), turn);
+
+        place_agent(&mut sim, 0, turn.x, turn.y, turn.z);
+        assert!(sim.set_door_passage(1, [-0.5, 0.0, 5.0], [0.5, 2.0, 6.0], false));
+        sim.combat_tactics(1, &mut counts);
+        assert!(sim.agents[0].combat.maneuver.is_none());
+        assert_eq!(sim.combat.covers, 0);
+    }
+
+    #[test]
+    fn tactical_near_miss_is_clipped_and_checks_cover_and_hostility() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = tactical_test_world(7, false);
+        let y = sim.nav_y_offset;
+        place_agent(&mut sim, 0, 0.0, y, 0.0);
+        place_agent(&mut sim, 1, 2.0, y, 0.75);
+        place_agent(&mut sim, 2, 2.0, y, 0.25);
+        place_agent(&mut sim, 3, 5.0, y, 0.75);
+        place_agent(&mut sim, 5, 2.0, y, -0.75);
+        place_agent(&mut sim, 6, 2.0, y + 3.0, 0.5);
+        sim.agents[6].combat.team = sim.agents[1].combat.team;
+        sim.physics.add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(0.25, 2.0, 0.08))
+                .at(Vec3::new(2.0, y, -0.4)),
+        ).unwrap();
+        sim.physics.step(sim.dt);
+        begin_combat_tick(&mut sim, 10);
+        let from = Vec3::new(0.0, y + COMBAT_EYE_HEIGHT, 0.0);
+        sim.combat_near_miss(0, from, from + Vec3::X * 4.0, None, 10, &mut TickCounters::default());
+        assert_eq!(sim.agents[1].combat.pressure_source, Some(0));
+        assert!(sim.agents[1].combat.suppressed_until > 10);
+        for slot in [2, 3, 5, 6] {
+            assert_eq!(sim.agents[slot].combat.pressure_source, None, "slot {slot}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GWE_ROOT and the real Factory level"]
+    fn real_factory_mass_combat_tactics() {
+        fn p95(values: &mut [u64]) -> u64 {
+            values.sort_unstable();
+            values[(values.len() * 95).div_ceil(100) - 1]
+        }
+
+        let root = std::env::var("GWE_ROOT").expect("real Factory game root");
+        for agents in [1_000, 5_000, 10_000] {
+            let mut sim = WorldSim::new(&SimConfig {
+                root: root.clone(),
+                level: "factory".into(),
+                agents,
+                combat: true,
+                hz: 60,
+                nav_budget_us: 0,
+                plan_budget_us: 0,
+                ..SimConfig::default()
+            }).expect("Factory simulation");
+            assert!(sim.nav_available());
+            assert_eq!(sim.agents.len(), agents);
+            for _ in 0..30 {
+                sim.tick();
+            }
+            sim.combat.tactics_metrics = Some(TacticsMetrics::default());
+            let mut tick_time = Vec::new();
+            let mut peak_routes = 0;
+            let mut shots = 0;
+            let mut door = None;
+            let mut closed_at = None;
+            for step in 0..600 {
+                if step >= 80 && closed_at.is_none() {
+                    let graph = sim.nav.as_ref().unwrap();
+                    let edge = sim.agents.iter().find_map(|agent| {
+                        if !agent.moving || agent.dest_node.is_none() {
+                            return None;
+                        }
+                        let edge = agent.path.windows(2).nth(agent.path_cursor.saturating_sub(1))?;
+                        Some((graph.node_position(edge[0]), graph.node_position(edge[1])))
+                    });
+                    if let Some((a, b)) = edge {
+                        let mid: [f32; 3] = std::array::from_fn(|i| (a[i] + b[i]) * 0.5);
+                        let min = [mid[0] - 0.15, mid[1], mid[2] - 0.15];
+                        let max = [mid[0] + 0.15, mid[1] + 2.0, mid[2] + 0.15];
+                        assert!(sim.set_door_passage(1, min, max, false));
+                        closed_at = Some(step);
+                        door = Some((min, max));
+                    }
+                }
+                if closed_at.is_some_and(|closed| step == closed + 60) {
+                    let (min, max) = door.take().unwrap();
+                    assert!(sim.set_door_passage(1, min, max, true));
+                }
+                let started = std::time::Instant::now();
+                shots += sim.tick().shots;
+                tick_time.push(started.elapsed().as_micros() as u64);
+                peak_routes = peak_routes.max(sim.workload().nav_waiting);
+            }
+            let mut m = sim.combat.tactics_metrics.take().unwrap();
+            assert!(closed_at.is_some() && door.is_none());
+            assert!(shots > 0 && sim.combat.squad_alerts > 0);
+            assert!(!m.nav_wait.is_empty() && !m.acquire_wait.is_empty() && !m.fire_wait.is_empty());
+            println!(
+                "Factory {agents}: p95_tick_us={} p95_nav_wait_ticks={} p95_acquire_los_wait_ticks={} p95_fire_wait_ticks={} peak_route_queue={peak_routes} shots={shots} alerts={} maneuvers_assigned={} maneuvers_completed={} maneuver_completion_percent={:.2}",
+                p95(&mut tick_time), p95(&mut m.nav_wait), p95(&mut m.acquire_wait),
+                p95(&mut m.fire_wait), sim.combat.squad_alerts, m.assigned, m.completed,
+                100.0 * m.completed as f64 / m.assigned.max(1) as f64,
+            );
+        }
     }
 
     #[test]

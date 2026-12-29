@@ -333,19 +333,20 @@ impl WorldSim {
         let exclude = shooter_actor
             .filter(|&a| a < self.agents.len())
             .map(|a| self.agents[a].character);
-        let hit = self
-            .physics
-            .cast_ray_excluding(origin + direction * traveled, direction, step, None, exclude);
+        let from = origin + direction * traveled;
+        let hit = self.physics.cast_ray_excluding(from, direction, step, None, exclude);
+        let target_agent = hit.character.and_then(|ch| self.agents.iter().position(|a| a.character == ch));
+        if let Some(shooter) = shooter_actor {
+            let end = if hit.hit { hit.point } else { from + direction * step };
+            self.combat_near_miss(shooter, from, end, target_agent, tick, counters);
+        }
         if !hit.hit && step < remaining && traveled + step > traveled && traveled + step < range {
             f.traveled += step;
             return true;
         }
         let (kind, end, target_agent) = if hit.hit {
-            match hit.character {
-                Some(ch) => match self.agents.iter().position(|a| a.character == ch) {
-                    Some(t) => (BulletKind::ActorHit, hit.point, Some(t)),
-                    None => (BulletKind::LevelImpact, hit.point, None),
-                },
+            match target_agent {
+                Some(t) => (BulletKind::ActorHit, hit.point, Some(t)),
                 None => (BulletKind::LevelImpact, hit.point, None),
             }
         } else {
