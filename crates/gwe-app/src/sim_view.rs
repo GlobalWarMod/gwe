@@ -430,6 +430,37 @@ impl SimNpcFrameStats {
 /// mutable player so two completed ticks can be interpolated at render time.
 type SimPose = LayeredPoseView;
 
+// Preserve batch parallelism while skipping identical leading/trailing palettes.
+// Local skin matrices depend on pose and layer mask, not the actor's root.
+fn cache_pose<T: PartialEq>(poses: &mut Vec<T>, index: usize, pose: T, dirty: &mut std::ops::Range<usize>) {
+    if poses.get(index) == Some(&pose) {
+        return;
+    }
+    if index == poses.len() {
+        poses.push(pose);
+    } else {
+        poses[index] = pose;
+    }
+    dirty.start = dirty.start.min(index);
+    dirty.end = index + 1;
+}
+
+#[test]
+fn pose_cache_skips_unchanged_slots_and_resamples_after_eviction() {
+    let mut poses = vec![1, 2, 3];
+    let mut dirty = 3..3;
+    for (i, p) in [1, 2, 3].into_iter().enumerate() {
+        cache_pose(&mut poses, i, p, &mut dirty);
+    }
+    assert!(dirty.is_empty());
+    cache_pose(&mut poses, 1, 4, &mut dirty);
+    assert_eq!(dirty, 1..2);
+    poses.clear();
+    let mut dirty = 1..1;
+    cache_pose(&mut poses, 0, 1, &mut dirty);
+    assert_eq!(dirty, 0..1);
+}
+
 /// Rendered state of one actor at one completed simulation snapshot: feet
 /// position (model origin), facing yaw and animation pose.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1113,6 +1144,7 @@ impl SimNpcView {
         }
         self.inputs.version = None; // Rebuilt actors need fresh combat mirrors.
         self.layer_profile = profile;
+        self.render_poses.clear();
         self.layer_mask = layer_mask_for(&mut self.mask_cache, &self.model, profile);
         // Plan 63/W8: drop the superseded mask versions once no actor holds
         // them (the actors are rebuilt below with the shared new mask).
@@ -1585,9 +1617,10 @@ impl SimNpcView {
         // --- rendered frames of the selected actors (plan 57 T1) -----------
         let lib = &self.model.library;
         self.models.clear();
-        self.render_poses.clear();
+        self.render_poses.truncate(count);
         self.models.reserve(count);
-        self.render_poses.reserve(count);
+        self.render_poses.reserve(count - self.render_poses.len());
+        let mut dirty = count..count;
         {
             let states = &self.states;
             let selected = &self.selected;
@@ -1608,7 +1641,7 @@ impl SimNpcView {
                 models.push(
                     Mat4::from_translation(frame.feet) * Mat4::from_rotation_y(frame.yaw),
                 );
-                render_poses.push(frame.pose);
+                cache_pose(render_poses, models.len() - 1, frame.pose, &mut dirty);
             }
         }
 
@@ -1622,7 +1655,7 @@ impl SimNpcView {
                 p.resize(bone_count, Mat4::IDENTITY);
             }
         }
-        {
+        if !dirty.is_empty() {
             let _zs = gwe_profiler::zone!("sim/npc_sample_batch");
             let lib = &self.model.library;
             let skeleton = &self.model.skeleton;
@@ -1630,8 +1663,8 @@ impl SimNpcView {
                 lib,
                 skeleton,
                 self.layer_mask.weights(),
-                &self.render_poses[..count],
-                &mut self.palettes[..count],
+                &self.render_poses[dirty.clone()],
+                &mut self.palettes[dirty],
             );
         }
         self.last_sample_ms = t_sample.elapsed().as_secs_f64() * 1000.0;
