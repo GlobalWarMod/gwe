@@ -304,6 +304,8 @@ struct Config {
     /// every view after the orbit / player camera; `None` keeps the normal
     /// camera logic.
     camera: Option<[f32; 5]>,
+    /// Deterministic motion for headless temporal comparisons.
+    camera_sweep: Option<CameraSweep>,
     /// Rain streaks from `rain_density` (`--no-rain` = A/B).
     rain: bool,
     /// Cutaway targets (`--cutaway-entity`, repeatable / comma list):
@@ -539,6 +541,7 @@ impl Default for Config {
             water_ssr: false,
             water_mode: WaterMode::Xray,
             camera: None,
+            camera_sweep: None,
             rain: true,
             cutaway_entities: Vec::new(),
             dump_bindings: false,
@@ -691,6 +694,7 @@ fn print_help() {
     println!("  --cull-stats         per-view visible visuals/batches/ranges + frustum/far cull split");
     println!("  --view-far M         override the camera far plane of every view in meters (play default 700 m)");
     println!("  --fixed-time S       freeze the animation clock (orbit + play, weather/water/rain) at S seconds");
+    println!("  --camera-sweep FIRST,LAST,X,Y,Z,YAW,PITCH  interpolate --camera between 1-based headless frames");
     println!("  --camera X,Y,Z,YAW,PITCH  free camera override in meters / degrees (all views, after orbit/player camera)");
     println!("  --cull-budget N      draw-range budget factor of the culler (default 2, 0 = exact runs)");
     println!("  --no-portal-cull     legacy flag, ignored (world culling already uses frustum + far)");
@@ -813,6 +817,36 @@ fn parse_log_level(text: &str) -> Option<String> {
     match level.as_str() {
         "error" | "warn" | "info" | "debug" | "trace" => Some(level),
         _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CameraSweep {
+    first: u64,
+    last: u64,
+    end: [f32; 5],
+}
+
+impl CameraSweep {
+    fn parse(value: &str) -> Result<Self, String> {
+        let mut fields = value.splitn(3, ',');
+        let mut frame = || {
+            fields.next().and_then(|v| v.trim().parse::<u64>().ok())
+                .ok_or("bad --camera-sweep frame")
+        };
+        let (first, last) = (frame()?, frame()?);
+        if first == 0 || last <= first {
+            return Err("--camera-sweep requires 1 <= FIRST < LAST".into());
+        }
+        let end = parse_camera(fields.next().ok_or("missing --camera-sweep pose")?)?;
+        Ok(Self { first, last, end })
+    }
+
+    fn sample(self, start: [f32; 5], frame: u64) -> [f32; 5] {
+        if frame <= self.first { return start; }
+        if frame >= self.last { return self.end; }
+        let k = (frame - self.first) as f32 / (self.last - self.first) as f32;
+        std::array::from_fn(|i| start[i] * (1. - k) + self.end[i] * k)
     }
 }
 
@@ -1833,6 +1867,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     }
                 }
             }
+            "--camera-sweep" => {
+                cfg.camera_sweep = Some(CameraSweep::parse(&next("--camera-sweep")?)?);
+            }
             "--camera" => {
                 let value = next("--camera")?;
                 cfg.camera = Some(parse_camera(&value)?);
@@ -2054,6 +2091,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
         && cfg.weapon.is_none()
     {
         return Err("--viewmodel-aim requires --viewmodel".to_string());
+    }
+    if cfg.camera_sweep.is_some() && (!cfg.headless || cfg.camera.is_none()) {
+        return Err("--camera-sweep requires --headless and --camera".into());
     }
     if cfg.laser && cfg.viewmodel.is_none() && cfg.hud_item.is_none() && cfg.weapon.is_none() {
         return Err("--laser requires --viewmodel".to_string());
@@ -4237,7 +4277,11 @@ fn run_headless(
             let sample = player.as_ref().map(|p| local_motion_sample(p, sim.as_ref()));
             motion.apply(renderer.views_mut(), sample, 0, fixed_dt, cfg.viewmodel_aim, strength);
         }
-        apply_camera_override(renderer.views_mut(), cfg.camera);
+        let pose = match (cfg.camera, cfg.camera_sweep) {
+            (Some(start), Some(sweep)) => Some(sweep.sample(start, frames_done + 1)),
+            (start, _) => start,
+        };
+        apply_camera_override(renderer.views_mut(), pose);
         if let Some(vm) = viewmodel.as_mut() {
             let pip = optic_runtime.as_mut().is_some_and(|rt| {
                 rt.apply(&cvars, &mut renderer, details.as_mut(), cfg);
@@ -11097,6 +11141,24 @@ mod tests {
             .expect("combined flags");
         assert!(cfg.deferred && !cfg.hdr && !cfg.sky && cfg.shadows);
     }
+    #[test]
+    fn cloud_camera_sweep_is_frame_based_and_stops() {
+        let end = "10,18,8,2,6,90,20";
+        let cfg = parse(&["--headless", "--camera", "0,2,2,70,0", "--camera-sweep", end]).unwrap();
+        let pan = cfg.camera_sweep.unwrap();
+        let start = cfg.camera.unwrap();
+        assert_eq!(pan.sample(start, 1), start);
+        assert_eq!(pan.sample(start, 10), start);
+        assert_eq!(pan.sample(start, 14), [4., 2., 4., 80., 10.]);
+        assert_eq!(pan.sample(start, 18), pan.end);
+        assert_eq!(pan.sample(start, 25), pan.end);
+        assert!(parse(&["--headless", "--camera-sweep", end]).is_err());
+        assert!(parse(&["--camera", "0,2,2,70,0", "--camera-sweep", end]).is_err());
+        for bad in ["0,1,1,1,1,1,1", "3,3,1,1,1,1,1", "1,4,0,1,nan,0,4", "1,2"] {
+            assert!(CameraSweep::parse(bad).is_err());
+        }
+    }
+
     #[test]
     fn wave22_water_mode_and_camera_flags_parse() {
         // Defaults: xray water mode (parity with the Wave 20B port), no camera override.
