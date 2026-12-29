@@ -387,7 +387,10 @@ fn crowd_hiz_conservative_rect() {
 #[test]
 fn crowd_hiz_perspective_keeps_depth_correlation() {
     use glam::*;
-    let projection = Mat4::perspective_rh(1.1, 16. / 9., 0.1, 200.);
+    let projection = Mat4::from_cols(
+        vec4(0.92, 0., 0., 0.), vec4(0., 1.63, 0., 0.),
+        vec4(0., 0., -200. / 199.9, -1.), vec4(0., 0., -20. / 199.9, 0.),
+    );
     let size = vec2(1280., 720.);
     for yaw in [0., 0.3, -0.8] {
         let view = Mat4::from_rotation_y(yaw);

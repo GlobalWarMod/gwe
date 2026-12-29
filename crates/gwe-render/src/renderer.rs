@@ -9144,7 +9144,7 @@ impl Renderer {
                     BindGroupEntry { binding: 6, resource: BindingResource::Texture(local.depth[0].clone()) },
                     BindGroupEntry { binding: 7, resource: BindingResource::Texture(local.depth[1].clone()) },
                     BindGroupEntry { binding: 8, resource: BindingResource::UniformBuffer {
-                        buffer: local.params.clone(), offset: 0, size: 144,
+                        buffer: local.params.clone(), offset: 0, size: 160,
                     }},
                 ],
             })?;

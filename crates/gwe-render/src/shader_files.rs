@@ -476,6 +476,7 @@ impl Preprocessor<'_> {
                             "!hdr" => !self.hdr,
                             "optic" => self.vars.contains(&("optic", "1")),
                             "gtao" => self.vars.contains(&("gtao", "1")),
+                            "ray_temporal" => self.vars.contains(&("ray_temporal", "1")),
                             "ray_query" => self.vars.contains(&("ray_query", "1")),
                             "local_bounce" => self.vars.contains(&("local_bounce", "1")),
                             "water_ssr" => self.vars.contains(&("water_ssr", "1")),

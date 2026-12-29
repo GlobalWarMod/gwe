@@ -67,8 +67,8 @@ impl Maps {
                 });
             }
         }
-        let params = buf(144)?;
-        d.write_buffer(&params, 0, &[0; 144]);
+        let params = buf(160)?;
+        d.write_buffer(&params, 0, &[0; 160]);
         Ok(Self {
             depth,
             params,
