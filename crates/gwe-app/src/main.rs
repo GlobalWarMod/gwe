@@ -5370,7 +5370,7 @@ impl WindowedState {
     // preparation before recreating the surface and publishing a new renderer.
     #[inline(never)]
     fn recover_gpu(&mut self, w: &WindowRef, cfg: &Config, neighbors: &mut neighbors::Neighbors,
-                   vars: &gwe_core::SharedCVars) -> Result<(), String> {
+                   vars: &gwe_core::SharedCVars, journey: &mut journey::Journey) -> Result<(), String> {
         let start = Instant::now();
         let mut load = cfg.clone();
         cvars_app::sync_cfg_from_cvars(&mut load, &cvars_app::lock(vars));
@@ -5378,7 +5378,7 @@ impl WindowedState {
         load.width = width;
         load.height = height;
         load.level = neighbors.source_name();
-        neighbors.invalidate();
+        journey.device_lost(&mut self.sim, self.net.as_mut(), neighbors)?;
         self.surface = None;
         let cancel = startup::Cancel::default();
         let mut assets = if let Some(name) = load.level.as_deref() {
@@ -6802,11 +6802,21 @@ fn run_windowed(
                         if let Some(session) = st.net.as_mut() { session.poll_for_world(); }
                         // Pump the surface without sampling input or mutating either world.
                         if let Some(surface) = st.surface.as_ref() {
-                            if let Ok(frame) = st.device.acquire_frame(surface) {
-                                if let Err(e) = st.renderer.frame(Some(frame)) {
+                            let result = match st.device.acquire_frame(surface) {
+                                Ok(frame) => st.renderer.frame(Some(frame)).map(|_| ()),
+                                Err(e @ RhiError::Backend(_)) => Err(e),
+                                Err(_) => Ok(()), // transient window state, retry on redraw
+                            };
+                            if let Err(e) = result {
+                                if st.gpu_retry.device_loss(&e) {
+                                    match st.recover_gpu(wref, &cfg, &mut neighbors, &cvars_for_handler, &mut journey) {
+                                        Ok(()) => return Flow::Continue,
+                                        Err(reason) => record_first_error(&error, reason),
+                                    }
+                                } else {
                                     record_first_error(&error, e.to_string());
-                                    return finish(&mut state, wref, ExitReason::Fatal);
                                 }
+                                return finish(&mut state, wref, ExitReason::Fatal);
                             }
                         }
                         st.last_frame = Instant::now();
@@ -6863,6 +6873,9 @@ fn run_windowed(
                     let background_tape = cfg.net_auto_move && cfg.frames > 0
                         && st.threaded && !st.input.focused && st.surface.is_some()
                         && st.cursor_capture_wanted && !st.input_layer_open();
+                    #[cfg(test)]
+                    let background_tape = background_tape || GPU_TRAVEL.load(std::sync::atomic::Ordering::Relaxed)
+                        || GPU_RESTAGED.load(std::sync::atomic::Ordering::Relaxed);
                     let paused = (playing || menu_open)
                         && (!cfg.net_auto_move || (st.input.blocked && !background_tape))
                         && st.net.is_none() && (st.input.paused || !st.input.captured);
@@ -7027,6 +7040,10 @@ fn run_windowed(
                     // new epoch. A rejected load does not bump the generation
                     // and never re-runs executed commands.
                     if cfg.level_transitions && st.owner.is_none() {
+                        #[cfg(test)]
+                        if st.frames_done == 10 && GPU_TRAVEL.load(std::sync::atomic::Ordering::Relaxed) {
+                            transitions.as_mut().unwrap().select_link("l02_garbage").unwrap();
+                        }
                         if let Some(epoch) = journey.poll(
                             &mut neighbors,
                             journey::Active {
@@ -7045,12 +7062,27 @@ fn run_windowed(
                         ) {
                             st.world_generation = epoch;
                             status.borrow_mut().travel_level = neighbors.source_name();
+                            #[cfg(test)]
+                            if GPU_RESTAGED.load(std::sync::atomic::Ordering::Relaxed) {
+                                assert_eq!(neighbors.source_name().as_deref(), Some("l02_garbage"));
+                                assert!(st.sim.is_some());
+                                GPU_PRESENTED.store(false, std::sync::atomic::Ordering::Relaxed);
+                                GPU_COMMITTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     }
                     if journey.packing() {
                         let tick = attempt.attempt.tick_start;
                         let _ = attempt.finish(&mut st.frame_stats, Some(frame_pace::SkipReason::Aborted),
                                     Some(true), tick, None, 0.0, 0.0);
+                        #[cfg(test)]
+                        if GPU_TRAVEL.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                            let e = RhiError::Backend("GPU device lost: travel probe".into());
+                            assert!(st.gpu_retry.device_loss(&e));
+                            st.recover_gpu(wref, &cfg, &mut neighbors, &cvars_for_handler, &mut journey).unwrap();
+                            assert!(st.sim.is_some() && journey.busy() && !journey.packing());
+                            GPU_RESTAGED.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         wref.request_redraw();
                         return Flow::Continue;
                     }
@@ -7971,7 +8003,7 @@ fn run_windowed(
                                     0.0,
                                 );
                                 if st.gpu_retry.device_loss(&e) {
-                                    match st.recover_gpu(wref, &cfg, &mut neighbors, &cvars_for_handler) {
+                                    match st.recover_gpu(wref, &cfg, &mut neighbors, &cvars_for_handler, &mut journey) {
                                         Ok(()) => return Flow::Continue,
                                         Err(reason) => record_first_error(&error, format!("{e}, GPU recovery failed: {reason}")),
                                     }
@@ -7997,7 +8029,9 @@ fn run_windowed(
                             st.presented_since_attach = true;
                             st.surface_retry.presented();
                             #[cfg(test)]
-                            if st.gpu_retry.used { GPU_PRESENTED.store(true, std::sync::atomic::Ordering::Relaxed); }
+                            if st.gpu_retry.used || GPU_COMMITTED.load(std::sync::atomic::Ordering::Relaxed) {
+                                GPU_PRESENTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                             st.gpu_retry.presented();
                             if st.frames_done == 1 {
                                 startup::mark("first-present");
@@ -8114,7 +8148,14 @@ fn run_windowed(
                                 st.frame_stats.timeline.statistics(ms);
                             }
                             gwe_profiler::frame_mark!();
-                            if cfg.frames > 0 && st.frames_done >= cfg.frames {
+                            #[cfg(test)]
+                            let probe_done = GPU_COMMITTED.load(std::sync::atomic::Ordering::Relaxed)
+                                && st.sim.as_ref().is_some_and(|rt| rt.ticks() >= 10);
+                            #[cfg(test)]
+                            if probe_done { GPU_PLAYED.store(true, std::sync::atomic::Ordering::Relaxed); }
+                            #[cfg(not(test))]
+                            let probe_done = false;
+                            if probe_done || (cfg.frames > 0 && st.frames_done >= cfg.frames) {
                                 // Exit right after present: complete the
                                 // attempt (limiter skipped) before leaving.
                                 if let Some(dist) = attempt.finish(
@@ -8149,7 +8190,7 @@ fn run_windowed(
                                 0.0,
                             );
                             if st.gpu_retry.device_loss(&e) {
-                                match st.recover_gpu(wref, &cfg, &mut neighbors, &cvars_for_handler) {
+                                match st.recover_gpu(wref, &cfg, &mut neighbors, &cvars_for_handler, &mut journey) {
                                     Ok(()) => return Flow::Continue,
                                     Err(reason) => record_first_error(&error, format!("{e}, GPU recovery failed: {reason}")),
                                 }
@@ -13231,5 +13272,36 @@ fn window_gpu_recovery_factory() {
     let cfg = parse_args_from(args.iter().cloned(), None).unwrap();
     GPU_PROBE.store(true, std::sync::atomic::Ordering::Relaxed);
     run_configured(cfg, args);
+    assert!(GPU_PRESENTED.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[cfg(test)]
+static GPU_TRAVEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static GPU_RESTAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static GPU_PLAYED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static GPU_COMMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+#[test]
+#[ignore = "run alone with gwe-platform-winit/lifecycle-probe, Vulkan and game data"]
+fn window_gpu_recovery_during_travel() {
+    let root = std::env::var("GWE_TEST_ROOT").unwrap();
+    let shaders = std::env::var("GWE_TEST_SHADERS").unwrap();
+    let args: Vec<String> = [
+        "--root", &root, "--windowed", "--level", "l01_escape",
+        "--shader-dir", &shaders, "--backend", "vulkan", "--play",
+        "--sim", "--sim-agents", "1000", "--sim-render", "32",
+        "--level-transitions", "--net-auto-move", "--details", "off",
+        "--cvar", "world_preload_neighbors=0", "--frames", "30000",
+    ].into_iter().map(str::to_owned).collect();
+    startup::mark("start");
+    let cfg = parse_args_from(args.iter().cloned(), None).unwrap();
+    GPU_TRAVEL.store(true, std::sync::atomic::Ordering::Relaxed);
+    run_configured(cfg, args);
+    assert!(GPU_COMMITTED.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(GPU_PLAYED.load(std::sync::atomic::Ordering::Relaxed));
     assert!(GPU_PRESENTED.load(std::sync::atomic::Ordering::Relaxed));
 }

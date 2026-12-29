@@ -58,6 +58,24 @@ impl StringTable {
     /// fallback languages for untranslated strings).
     pub fn load_with_fallback(root: &Path, lang: &str, fallback_lang: &str) -> Self {
         let mut table = Self::load(root, lang);
+        // The small German and Polish game packs omit native menu actions.
+        // Installed translations always win over the bundled supplement.
+        if fallback_lang == "eng" && matches!(lang, "ger" | "pol") {
+            for (id, ger, pol) in [
+                ("ui_mm_save_game", "Spiel speichern", "Zapisz grę"),
+                ("ui_mm_load_game", "Spiel laden", "Wczytaj grę"),
+                ("ui_mm_save", "Speichern", "Zapisz"),
+                ("ui_mm_delete", "Löschen", "Usuń"),
+                ("ui_mm_cancel", "Abbrechen", "Anuluj"),
+                ("gw_evo_ui_close", "Schließen", "Zamknij"),
+                ("gw_evo_ui_confirm", "Bestätigen", "Potwierdź"),
+                ("ui_mm_delete_existing_file_q", "Datei wirklich löschen?", "Czy na pewno usunąć plik?"),
+            ] {
+                if table.resolve(id).is_none() {
+                    table.insert(id, if lang == "ger" { ger } else { pol });
+                }
+            }
+        }
         let fallback = Self::load(root, fallback_lang);
         let mut added = 0usize;
         for (id, value) in fallback.entries {

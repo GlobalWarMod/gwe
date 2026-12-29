@@ -1091,33 +1091,27 @@ impl ServerAuthority {
                     format!("agent {agent} is not alive"),
                 ));
             }
-            let observed = replication.observed_position(peer, intent.tick, intent.target)
-                .filter(|pos| sim.agent_position(agent).is_some_and(|live| {
-                    // Large discontinuities invalidate historic poses.
-                    (pos[0] - live.x).powi(2) + (pos[1] - live.y).powi(2)
-                        + (pos[2] - live.z).powi(2) <= 16.0
-                }));
-            let distance = if let Some(pos) = observed {
-                ((pos[0] - from[0]).powi(2) + (pos[1] + 0.6 - from[1]).powi(2)
-                    + (pos[2] - from[2]).powi(2)).sqrt()
-            } else {
-                sim.net_agent_distance(from, agent).ok_or_else(|| {
-                    IntentRejection::new(
-                        IntentRejectCode::UnknownTarget,
-                        format!("invalid agent index {agent}"),
-                    )
-                })?
-            };
+            let live = sim.agent_position(agent).ok_or_else(|| {
+                IntentRejection::new(IntentRejectCode::UnknownTarget, "missing target pose")
+            })?;
+            let live = [live.x, live.y, live.z];
+            let (origin, target) = replication.observed_shot(peer, intent.tick, intent.target)
+                .filter(|(old, pos)| shot_pose_near(*old, shooter_pos) && shot_pose_near(*pos, live))
+                .map(|(old, pos)| ([old[0], old[1] + CHEST_HEIGHT, old[2]], pos))
+                .unwrap_or((from, live));
+            let goal = [target[0], target[1] + TARGET_CHEST_HEIGHT, target[2]];
+            let distance = ((goal[0] - origin[0]).powi(2) + (goal[1] - origin[1]).powi(2)
+                + (goal[2] - origin[2]).powi(2)).sqrt();
             if distance > MAX_FIRE_RANGE {
                 return Err(IntentRejection::new(
                     IntentRejectCode::OutOfRange,
                     format!("target is {distance:.1} m away (max {MAX_FIRE_RANGE:.0} m)"),
                 ));
             }
-            let visible = match observed {
-                Some(pos) => sim.net_observed_los(from, pos),
-                None => sim.net_line_of_sight(from, agent),
-            };
+            // The NPC sim and server player physics own separate obstacles.
+            // Test the same historical segment in both current collision worlds.
+            let visible = sim.net_observed_los(origin, target)
+                && players.is_some_and(|p| pickup_line_clear(p.world(), origin, goal, None));
             if !visible {
                 return Err(IntentRejection::new(
                     IntentRejectCode::Blocked,
@@ -1404,6 +1398,12 @@ fn pickup_line_clear(
         return true;
     }
     hit.distance >= dist - PICKUP_LOS_ENDPOINT_TOLERANCE
+}
+
+// Do not combine a pre-teleport origin with a post-teleport target.
+fn shot_pose_near(old: [f32; 3], live: [f32; 3]) -> bool {
+    (old[0] - live[0]).powi(2) + (old[1] - live[1]).powi(2)
+        + (old[2] - live[2]).powi(2) <= 16.0
 }
 
 /// Distance from the peer feet position to the target object (NPC chest or item position).
@@ -2703,6 +2703,13 @@ mod tests {
         // Open door (removed body, same world layout without it) allows the pick.
         let accepted = run(&[]).unwrap();
         assert_eq!(accepted.kind, IntentKind::Pickup);
+    }
+
+    #[test]
+    fn shot_pose_rejects_teleport_and_nonfinite_positions() {
+        assert!(shot_pose_near([4., 0., 0.], [0.; 3]));
+        assert!(!shot_pose_near([3., 3., 0.], [0.; 3]));
+        assert!(!shot_pose_near([f32::NAN, 0., 0.], [0.; 3]));
     }
 
     #[test]

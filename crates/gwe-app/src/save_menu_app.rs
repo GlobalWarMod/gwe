@@ -34,6 +34,7 @@ use gwe_ui::{
     UiLayout, UiTree,
 };
 
+mod locale;
 use crate::save_app::{slot_detail_text, slot_row_label, SlotView, AUTOSAVE_SLOT, QUICK_SLOT};
 
 /// Panel title of the save menu.
@@ -239,7 +240,7 @@ impl SaveMenuApp {
         self.open = true;
         self.model.confirm_delete = None;
         self.pending_delete = None;
-        self.model.status = status.into();
+        self.model.status = locale::status(self.strings.as_deref(), status.into());
         self.model.selected = 0;
         self.apply_views(views, true);
         self.pointer = None;
@@ -282,19 +283,19 @@ impl SaveMenuApp {
                 if self.first_scan {
                     self.apply_views(&views, true);
                     self.mark_dirty();
-                    self.set_status(format!("{} slot(s) in {}", views.len(), store.slot_manager().dir().display()));
+                    self.set_status(format!("{} ({}) — {}", locale::text(self.strings.as_deref(), "Slots"), views.len(), store.slot_manager().dir().display()));
                     self.first_scan = false;
                 } else {
                     self.refresh(&views);
                 }
             }
-            Err(error) => self.set_status(format!("saves: {error}")),
+            Err(error) => self.set_status(format!("{} — {error}", locale::text(self.strings.as_deref(), "Error"))),
         }
     }
 
     /// Sets the status line under the list.
     pub fn set_status(&mut self, status: impl Into<String>) {
-        let status = status.into();
+        let status = locale::status(self.strings.as_deref(), status.into());
         if self.model.status != status {
             self.model.status = status;
             self.redraw_pending = true;
@@ -337,9 +338,10 @@ impl SaveMenuApp {
         for view in views {
             let slot = view.info.slot.clone();
             row_sources.push(view.info.source);
+            let (label, detail) = locale::row(self.strings.as_deref(), view);
             rows.push(SaveSlotRow {
-                label: slot_row_label(view),
-                detail: slot_detail_text(view),
+                label,
+                detail,
                 // A slot with an accepted, not yet finished write cannot be
                 // loaded from the menu (its file is not the accepted version).
                 valid: view.can_load(),
@@ -414,6 +416,10 @@ impl SaveMenuApp {
         if row.valid {
             self.request_load()
         } else {
+            if self.strings.is_some() {
+                self.set_status(row.detail);
+                return None;
+            }
             self.set_status(format!(
                 "Slot '{}' is invalid (see preview); Delete removes the file",
                 row.slot
@@ -451,6 +457,11 @@ impl SaveMenuApp {
         }
         let row = self.model.selected_row()?.clone();
         if !row.can_load() {
+            if self.strings.is_some() {
+                let key = if row.existing { "Invalid save" } else { "Create a save first" };
+                self.set_status(format!("{} — {}", row.slot, locale::text(self.strings.as_deref(), key)));
+                return None;
+            }
             self.set_status(if row.existing {
                 format!("Slot '{}' is invalid and cannot be loaded", row.slot)
             } else {
@@ -497,6 +508,10 @@ impl SaveMenuApp {
         }
         let row = self.model.selected_row()?.clone();
         if !row.can_delete() {
+            if self.strings.is_some() {
+                self.set_status(locale::text(self.strings.as_deref(), "Create a save first"));
+                return None;
+            }
             self.set_status(format!(
                 "Slot '{}' has no file to delete (press Save to create it)",
                 row.slot
