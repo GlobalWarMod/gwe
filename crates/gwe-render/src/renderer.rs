@@ -14875,6 +14875,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn crowd_hiz_matches_direct_mixed_depth_and_first_instance() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else { return };
+        if !device.indirect_first_instance() || !device.capabilities().supports_depth_cull() {
+            return;
+        }
+        let (ground, textures, materials) = flat_world_quad(0., 0, WorldBlendMode::Opaque);
+        r.set_world_batches(&ground, &textures, &materials).unwrap();
+        for (i, view) in r.views_mut().iter_mut().enumerate() {
+            view.camera = crate::Camera::look_at(
+                Vec3::new(i as f32 - 1., 5., 5.), Vec3::ZERO, 48.,
+            );
+        }
+        r.set_deferred(true).unwrap();
+        r.crowd_hiz_enabled = false;
+        let (mesh, texture, actors) = skinned_test_quad();
+        r.set_skinned_mesh(&mesh, &texture).unwrap();
+        let empty = read_view_bytes(&mut r, &device, 0, 3);
+        let mut pair = [actors[0]; 2];
+        for (actor, y) in pair.iter_mut().zip([-0.5, 0.5]) {
+            actor.model = Mat4::from_translation(Vec3::Y * y)
+                * Mat4::from_scale(Vec3::splat(0.25));
+        }
+        r.set_skinned_population(&pair, &[(1, 1), (2, 1)]).unwrap();
+        let direct = [0, 1, 2].map(|i| read_view_bytes(&mut r, &device, i, 3));
+        assert!(direct[0] != empty, "fixture must show the second actor");
+        r.crowd_hiz_enabled = true;
+        for (i, reference) in direct.iter().enumerate() {
+            let actual = read_view_bytes(&mut r, &device, i, 3);
+            assert!(&actual == reference, "indirect changed view {i}");
+        }
+        assert_eq!(r.crowd_hiz.lock().unwrap().len(), 3);
+    }
+
+    #[test]
     fn crowd_batches_partition_poses_and_survive_budget_errors() {
         let _gpu = gpu_test_lock();
         let Some((_device, mut r)) = test_renderer() else {
