@@ -14881,9 +14881,12 @@ pub(crate) mod tests {
         if !device.indirect_first_instance() || !device.capabilities().supports_depth_cull() {
             return;
         }
-        let (ground, textures, materials) = flat_world_quad(0., 0, WorldBlendMode::Opaque);
+        let (ground, mut textures, materials) = flat_world_quad(0., 0, WorldBlendMode::Opaque);
+        // Both fixture meshes otherwise use the same grey and upward normal.
+        textures[0] = solid_texture([16, 24, 160, 255]);
         r.set_world_batches(&ground, &textures, &materials).unwrap();
         for (i, view) in r.views_mut().iter_mut().enumerate() {
+            view.frame_interval = 1;
             view.camera = crate::Camera::look_at(
                 Vec3::new(i as f32 - 1., 5., 5.), Vec3::ZERO, 48.,
             );
@@ -14898,6 +14901,7 @@ pub(crate) mod tests {
             actor.model = Mat4::from_translation(Vec3::Y * y)
                 * Mat4::from_scale(Vec3::splat(0.25));
         }
+        pair[1].tint = [1., 0.1, 0.1, 1.];
         r.set_skinned_population(&pair, &[(1, 1), (2, 1)]).unwrap();
         let direct = [0, 1, 2].map(|i| read_view_bytes(&mut r, &device, i, 3));
         assert!(direct[0] != empty, "fixture must show the second actor");
