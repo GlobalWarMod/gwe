@@ -197,6 +197,10 @@ fn bounce_visible(coord: vec2<i32>, offset: vec2<i32>, d: f32, end_d: f32, bias:
 fn local_bounce(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>,
                 d: f32, depth: f32) -> vec3<f32> {
     let pixel = 2.0 * depth * length(light.inv_view_proj[0].xyz) / size.x;
+    // Underground ambient is zero. Limit reflected energy independently,
+    // without injecting any light into unlit surfaces.
+    let indoor = env.torch_dir.w > 0.0;
+    let limit = select(env.ambient.rgb, vec3<f32>(0.12), indoor);
     let radius = min(96.0, 0.5 / max(pixel, 0.0001));
     let bias = (0.008 + pixel) / max(abs(light.inv_view_proj[2].w) * depth * depth, 1e-6);
     var axis = vec2<f32>(1.0, 0.0);
@@ -248,9 +252,12 @@ fn local_bounce(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>,
                     * (incidence * visibility * emitter.w * env.sun_dir.w);
             }
         }
-        sum += min(diffuse, 2.0 * env.ambient.rgb) * weight;
+        if (indoor && env.torch_pos.w > 0.0) {
+            diffuse += source.rgb * torch_light(other, normal, env);
+        }
+        sum += min(diffuse, 2.0 * limit) * weight;
     }
-    return min(sum * (1.5 / 8.0), env.ambient.rgb * 0.33) * (1.0 - smoothstep(10.0, 16.0, depth));
+    return min(sum * (1.5 / 8.0), limit * 0.33) * (1.0 - smoothstep(10.0, 16.0, depth));
 }
 
 #endif

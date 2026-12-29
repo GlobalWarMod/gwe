@@ -12465,6 +12465,22 @@ pub(crate) mod tests {
         });
         r.set_local_bounce(true);
         r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
+        // An unlit underground wall contributes nothing. Its baked light
+        // must still reach a nearby character with zero weather ambient.
+        r.set_underground(true);
+        let dark = render_bytes(&mut r, &device, 2);
+        r.set_local_bounce(false);
+        assert!(render_bytes(&mut r, &device, 2) == dark);
+        batches[0].lightmap = 2;
+        r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
+        let direct = render_bytes(&mut r, &device, 2);
+        r.set_local_bounce(true);
+        let reflected = render_bytes(&mut r, &device, 2);
+        assert!(direct.chunks_exact(4).zip(reflected.chunks_exact(4))
+            .enumerate().any(|(i, (a, b))| i % 128 < 64 && b[0] > a[0]));
+        r.set_underground(false);
+        batches[0].lightmap = 3;
+        r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
         let sheltered = render_bytes(&mut r, &device, 2);
         batches[0].hemi = 4;
         r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
