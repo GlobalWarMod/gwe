@@ -8757,6 +8757,7 @@ impl Renderer {
         out[40] = controls.water_refraction.clamp(0., 1.);
         out[41] = controls.water_shallow.clamp(0., 1.);
         out[42] = u8::from(self.water_ssr) as f32;
+        out[43] = controls.water_reflection_fade.clamp(0., 1.);
         out[44] = controls.water_swell.clamp(0., 1.);
         out[45] = controls.water_impacts.clamp(0., 1.);
         for (dst, src) in out[48..].chunks_exact_mut(4).zip(self.water_contacts) {
@@ -17136,6 +17137,14 @@ pub(crate) mod tests {
         r.set_world_batches(&mesh, &textures, &batches).unwrap();
         let reflection = render_scene_bytes(&mut r, &device, 2);
         let stable = (fault.texture_calls(), fault.bind_group_calls());
+        assert!(reflection == render_scene_bytes(&mut r, &device, 2));
+        controls.water_reflection_fade = 1.;
+        r.set_sky_controls(controls);
+        let hybrid = render_scene_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&reflection, &hybrid) > 0);
+        assert_eq!(hybrid[..30 * 128 * 4], reflection[..30 * 128 * 4]);
+        controls.water_reflection_fade = 0.;
+        r.set_sky_controls(controls);
         assert!(reflection == render_scene_bytes(&mut r, &device, 2));
         assert_eq!(stable, (fault.texture_calls(), fault.bind_group_calls()));
         r.set_water_ssr(false);
