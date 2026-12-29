@@ -15,12 +15,36 @@ const METRICS: usize = 8;
 pub(crate) type Times = Option<[u64; METRICS]>;
 
 /// One synchronous handoff per crowd, with nested joins local to the pool.
-pub(crate) fn in_pool(op: impl FnOnce() + Send) {
+pub(crate) fn in_pool<T: Send>(op: impl FnOnce() -> T + Send) -> T {
     #[cfg(test)]
     if factory::active() {
         return factory::capture_in_pool(op);
     }
-    rayon::scope(|_| op());
+    rayon::scope(|_| op())
+}
+
+/// Keep steering, capsule proposals and contacts on one worker between joins.
+/// Measure the outer handoffs separately from steering's nested chunk timings.
+pub(crate) fn motion<T: Send>(op: impl FnOnce() -> T + Send) -> T {
+    let _batch = gwe_profiler::zone!("sim/motion_batch");
+    let clock = Dispatch::begin();
+    let (result, start, end) = in_pool(|| {
+        let start = clock.now();
+        let _worker = gwe_profiler::tracy_zone!(rayon, "worker/sim/motion");
+        let result = op();
+        (result, start, clock.now())
+    });
+    let joined = clock.now();
+    if gwe_profiler::enabled() {
+        for (name, value) in [
+            ("mt/motion/first_start_ms", start),
+            ("mt/motion/join_tail_ms", joined.saturating_sub(end)),
+        ] {
+            gwe_profiler::record_ns(name, value);
+            gwe_profiler::plot(name, value as f64 * 1e-6);
+        }
+    }
+    result
 }
 
 impl Dispatch {
@@ -175,13 +199,15 @@ mod factory {
 
     // The test enables capture on the owner. Move only that tick's samples
     // across the join and restore the worker's previous thread-local state.
-    pub(super) fn capture_in_pool(op: impl FnOnce() + Send) {
+    pub(super) fn capture_in_pool<T: Send>(op: impl FnOnce() -> T + Send) -> T {
         let samples = CAPTURE.take();
-        CAPTURE.set(rayon::scope(|_| {
+        let (result, samples) = rayon::scope(|_| {
             let previous = CAPTURE.replace(samples);
-            op();
-            CAPTURE.replace(previous)
-        }));
+            let result = op();
+            (result, CAPTURE.replace(previous))
+        });
+        CAPTURE.set(samples);
+        result
     }
 
     pub(super) fn active() -> bool {

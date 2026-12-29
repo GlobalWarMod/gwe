@@ -3711,39 +3711,14 @@ impl WorldSim {
             }
             nav_follow_ns = t.elapsed().as_nanos() as u64;
         }
-        let t = Instant::now();
-        {
-            let _z = gwe_profiler::zone!("sim/moves");
-            if fuse {
-                // In the fused path moves_ms includes following. Do not
-                // count the worker spans again as separate wall time.
-                let _z = gwe_profiler::zone!("sim/moves/with_nav");
-                self.build_requests_parallel(Some(&mut counters));
+        // A single owner-to-pool round trip for dense navigation crowds.
+        // Outer handoffs remain in tick residual, outside the three phase clocks.
+        let (mut outcomes, moves_ns, move_batch_ns) =
+            if fuse && rayon::current_thread_index().is_none() {
+                dispatch::motion(|| self.move_and_resolve(fuse, &mut counters, dt))
             } else {
-                self.build_requests();
-            }
-        }
-        let moves_ns = t.elapsed().as_nanos() as u64;
-
-        // d) character batch --------------------------------------------------------------
-        let t = Instant::now();
-        let mut outcomes: Vec<CharacterMoveOutcome> = {
-            let _z = gwe_profiler::zone!("sim/move_batch");
-            let buffer = std::mem::take(&mut self.batch_outcomes);
-            match gwe_physics_rapier::move_sim_batch(&mut self.physics, &self.requests, dt, buffer) {
-                Ok(outcomes) => outcomes,
-                Err(_) => {
-                    counters.move_errors += 1;
-                    Vec::new()
-                }
-            }
-        };
-        let move_batch_ns = t.elapsed().as_nanos() as u64;
-        // Plan 55 N3: the Fast proposals were computed against the frozen world, so
-        // two capsules walking into each other both succeeded. Resolve the
-        // inter-character contacts now, before the proposals are applied to the
-        // physics world (the corrected positions replace the proposals below).
-        self.resolve_agent_contacts(&mut outcomes, dt);
+                self.move_and_resolve(fuse, &mut counters, dt)
+            };
         let (world_step_ns, overlap) = self.step_physics(&outcomes, &mut counters);
 
         // f) commit -----------------------------------------------------------------------
@@ -3915,6 +3890,48 @@ impl WorldSim {
                 }
             }
         }
+    }
+
+    fn move_and_resolve(
+        &mut self,
+        fuse: bool,
+        counters: &mut TickCounters,
+        dt: f32,
+    ) -> (Vec<CharacterMoveOutcome>, u64, u64) {
+        let t = Instant::now();
+        {
+            let _z = gwe_profiler::zone!("sim/moves");
+            if fuse {
+                // In the fused path moves_ms includes following. Do not
+                // count the worker spans again as separate wall time.
+                let _z = gwe_profiler::zone!("sim/moves/with_nav");
+                self.build_requests_parallel(Some(counters));
+            } else {
+                self.build_requests();
+            }
+        }
+        let moves_ns = t.elapsed().as_nanos() as u64;
+
+        // d) character batch --------------------------------------------------------------
+        let t = Instant::now();
+        let mut outcomes: Vec<CharacterMoveOutcome> = {
+            let _z = gwe_profiler::zone!("sim/move_batch");
+            let buffer = std::mem::take(&mut self.batch_outcomes);
+            match gwe_physics_rapier::move_sim_batch(&mut self.physics, &self.requests, dt, buffer) {
+                Ok(outcomes) => outcomes,
+                Err(_) => {
+                    counters.move_errors += 1;
+                    Vec::new()
+                }
+            }
+        };
+        let move_batch_ns = t.elapsed().as_nanos() as u64;
+        // Plan 55 N3: the Fast proposals were computed against the frozen world, so
+        // two capsules walking into each other both succeeded. Resolve the
+        // inter-character contacts now, before the proposals are applied to the
+        // physics world (the corrected positions replace the proposals below).
+        self.resolve_agent_contacts(&mut outcomes, dt);
+        (outcomes, moves_ns, move_batch_ns)
     }
 
     /// Sensors: distance to the destination for every agent plus a staggered slice of
