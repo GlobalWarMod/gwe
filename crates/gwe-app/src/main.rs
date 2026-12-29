@@ -7514,6 +7514,7 @@ fn run_windowed(
                             match sv.update_with_remote(
                                 sdt,
                                 Some(view),
+                                st.sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
                                 &remote_actors,
                                 cull,
                                 &mut st.renderer,
@@ -7536,6 +7537,7 @@ fn run_windowed(
                             let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
                             match sv.update_with_remote(
                                 sdt,
+                                None,
                                 None,
                                 &remote_actors,
                                 cull,

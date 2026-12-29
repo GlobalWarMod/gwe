@@ -1,4 +1,4 @@
-//! Horizontal stance correction for marked, nearby local locomotion clips.
+//! Terrain-aware stance correction for marked, nearby local locomotion clips.
 //! Work on separate skinning matrices so cached poses are never contaminated.
 use super::{SimPose, WorldView};
 use glam::{Mat4, Vec3};
@@ -7,6 +7,23 @@ use gwe_anim::{
     pose::{compute_global_matrices, compute_skin_matrices, LocalPose},
     AnimLibrary, Skeleton,
 };
+
+// Preserve the authored sole clearance relative to the actor's support plane.
+// Reject walls, other storeys and invalid contacts instead of stretching a leg.
+fn support(dy: f32, normal: Vec3) -> Option<(f32, Vec3)> {
+    let n = normal.try_normalize()?;
+    (dy.abs() <= 0.24 && n.y >= 0.7).then_some((dy, n))
+}
+
+#[test]
+fn stance_filters_floors_and_slopes() {
+    assert!(support(-0.2, Vec3::Y).is_some());
+    assert!(support(0.18, Vec3::new(0.3, 1., 0.)).is_some());
+    assert!(support(0.26, Vec3::Y).is_none());
+    assert!(support(f32::NAN, Vec3::Y).is_none());
+    assert!(support(0., Vec3::X).is_none());
+    assert!(support(0., Vec3::ZERO).is_none());
+}
 
 const LIMIT: usize = 8;
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -55,6 +72,7 @@ impl Batch {
     pub(super) fn apply(
         &mut self,
         world: Option<&WorldView>,
+        ground: Option<&dyn gwe_physics::PhysicsWorld>,
         frame: u64,
         eye: Vec3,
         ids: &[usize],
@@ -134,13 +152,32 @@ impl Batch {
                 point,
             );
             self.locks[i] = Some(lock);
-            let delta = (lock.point - point) * Vec3::new(1., 0., 1.);
-            if delta.length_squared() < 1e-6 {
+            let floor = model.w_axis.y;
+            let (rise, normal) = ground
+                .and_then(|physics| {
+                    use gwe_physics::Vec3 as V;
+                    let hit = physics.cast_ray_world(
+                        V::new(lock.point.x, floor + 0.27, lock.point.z),
+                        V::new(0., -1., 0.),
+                        0.54,
+                    );
+                    if !hit.hit {
+                        return None;
+                    }
+                    let n = hit.normal;
+                    support(hit.point.y - floor, Vec3::new(n.x, n.y, n.z))
+                })
+                .unwrap_or((0., Vec3::Y));
+            let delta = Vec3::Y * rise + (lock.point - point) * Vec3::new(1., 0., 1.);
+            if delta.length_squared() < 1e-6 && normal.y > 0.9999 {
                 continue;
             }
             let weight =
                 ((end - time).min(time - start) * 20.).clamp(0., 1.) * ((12. - dist) / 4.).min(1.);
-            let target = local + model.inverse().transform_vector3(delta);
+            // Share a limited part of the step with the pelvis to preserve knee reach.
+            let pelvis = Vec3::Y * (rise * 0.35).clamp(-0.06, 0.06);
+            let inv = model.inverse();
+            let target = local + inv.transform_vector3(delta - pelvis);
             self.globals.resize(skeleton.bone_count(), Mat4::IDENTITY);
             sample_view_pose_into(lib, skeleton, view, mask, &mut self.scratch, &mut self.pose);
             compute_global_matrices(skeleton, &self.pose, &mut self.globals);
@@ -156,8 +193,24 @@ impl Batch {
                 weight,
                 &mut self.globals,
             ) {
+                if normal.y < 0.9999 {
+                    compute_global_matrices(skeleton, &self.pose, &mut self.globals);
+                    let parent = glam::Quat::from_mat4(&self.globals[knee]).normalize();
+                    let slope = glam::Quat::from_rotation_arc(
+                        Vec3::Y,
+                        inv.transform_vector3(normal).normalize(),
+                    );
+                    let tilt = glam::Quat::IDENTITY.slerp(slope, weight);
+                    self.pose.bones[foot].rotation =
+                        parent.inverse() * tilt * parent * self.pose.bones[foot].rotation;
+                }
                 self.corrected[i].resize(skeleton.bone_count(), Mat4::IDENTITY);
                 compute_skin_matrices(skeleton, &self.pose, &mut self.corrected[i]);
+                if rise != 0. {
+                    for bone in &mut self.corrected[i] {
+                        bone.w_axis += (pelvis * weight).extend(0.);
+                    }
+                }
             }
         }
     }
@@ -229,6 +282,7 @@ fn real_stance_reduces_horizontal_slip() {
         let shift = if i == 4 { Vec3::X * 0.04 } else { Vec3::ZERO };
         batch.apply(
             Some(w),
+            None,
             i,
             Vec3::ZERO,
             &[0],
@@ -243,5 +297,44 @@ fn real_stance_reduces_horizontal_slip() {
     }
     eprintln!("stance drift: 40 -> {:.2} mm", error * 1000.);
     assert!(error < 0.04);
+    use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as V};
+    let mut scene = gwe_physics_rapier::RapierPhysicsWorld::new();
+    scene
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(2., 0.05, 2.)).at(V::new(0., 0.05, 0.)),
+        )
+        .unwrap();
+    scene.step(1. / 60.);
+    let w = world.publish(5, 0., 1, |_| {
+        Some(AgentView {
+            alive: true,
+            grounded: true,
+            ..Default::default()
+        })
+    });
+    let before = std::time::Instant::now();
+    for frame in 5..1005 {
+        batch.apply(
+            Some(w),
+            Some(&scene),
+            frame,
+            Vec3::ZERO,
+            &[0],
+            &[Mat4::IDENTITY],
+            &[view],
+            &skins,
+            sk,
+            lib,
+            mask,
+        );
+        std::hint::black_box(batch.skin(0, &skins[0]));
+    }
+    let lift = ankle(batch.skin(0, &skins[0])).y - base.y;
+    eprintln!(
+        "stance step: {:.2} mm, {:.3} us/actor",
+        lift * 1000.,
+        before.elapsed().as_secs_f64() * 1000.
+    );
+    assert!((lift - 0.1).abs() < 0.015);
     assert_eq!(ankle(&skins[0]), base);
 }

@@ -1341,7 +1341,7 @@ impl SimNpcView {
         cull: SimCull,
         renderer: &mut Renderer,
     ) -> Result<SimNpcFrameStats, String> {
-        self.update_with_remote(dt, Some(sim), &[], cull, renderer)
+        self.update_with_remote(dt, Some(sim), None, &[], cull, renderer)
     }
 
     /// Like [`SimNpcView::update`] but also renders `remote` network player actors (wave 22B)
@@ -1356,6 +1356,7 @@ impl SimNpcView {
         &mut self,
         dt: f32,
         sim: Option<&WorldView>,
+        ground: Option<&dyn gwe_physics::PhysicsWorld>,
         remote: &[RemotePlayerView],
         cull: SimCull,
         renderer: &mut Renderer,
@@ -1705,7 +1706,7 @@ impl SimNpcView {
                 |views, out| sample_layered_skinning_batch(lib, skeleton, self.layer_mask.weights(), views, out));
         }
         self.stance.apply(
-            sim, self.updates, cull.eye, &self.selected, &self.models, &self.render_poses,
+            sim, ground, self.updates, cull.eye, &self.selected, &self.models, &self.render_poses,
             &self.palettes, &self.model.skeleton, &self.model.library, self.layer_mask.weights(),
         );
         self.last_sample_ms = t_sample.elapsed().as_secs_f64() * 1000.0;
