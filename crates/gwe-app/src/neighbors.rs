@@ -264,7 +264,7 @@ fn run(
     frozen: super::journey::Archive,
     loading: Loading,
 ) -> Result<(), String> {
-    let (mut gates, mut trackers) = exits(&root, &name, cfg.is_some(), target.as_deref())?;
+    let (mut gates, trackers) = exits(&root, &name, cfg.is_some(), target.as_deref())?;
     if let Some(n) = target {
         gates.retain(|(k, _)| *k == n);
     }
@@ -321,7 +321,7 @@ fn run(
                 let worker = if let Some(cfg) = &cfg {
                     let registry = data.registry.take();
                     let spawn = data.spawn.take();
-                    let tracker = trackers.remove(&n).ok_or("missing transition graph")??;
+                    let tracker = trackers.get(&n).cloned().ok_or("missing transition graph")??;
                     let archive = frozen.get(&n).map(|b| b.as_slice());
                     let assets = &data;
                     Some(
