@@ -1,4 +1,4 @@
-//! `gwe-rhi-wgpu` â€” RHI adapter built on `wgpu` 31.
+//! `gwe-rhi-wgpu` — RHI adapter built on `wgpu` 31.
 //!
 //! Implements the `gwe-rhi` contract (instance/device/encoder/resources/
 //! surface/readback). All `wgpu` types are private to this crate and stored
@@ -592,7 +592,13 @@ impl RhiInstance for WgpuInstance {
             driver: info.driver.clone(),
             driver_info: info.driver_info.clone(),
         };
+        let lost = Arc::new(std::sync::OnceLock::new());
+        let signal = Arc::clone(&lost);
+        device.set_device_lost_callback(move |reason, message| {
+            let _ = signal.set(format!("{reason:?}: {message}"));
+        });
         Ok(Box::new(WgpuDevice {
+            lost,
             device,
             queue,
             adapter,
@@ -610,7 +616,15 @@ impl RhiInstance for WgpuInstance {
 // Device
 // ---------------------------------------------------------------------------
 
+fn check_device(lost: &std::sync::OnceLock<String>) -> Result<(), RhiError> {
+    match lost.get() {
+        Some(reason) => Err(RhiError::Backend(format!("GPU device lost: {reason}"))),
+        None => Ok(()),
+    }
+}
+
 struct WgpuDevice {
+    lost: Arc<std::sync::OnceLock<String>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter: wgpu::Adapter,
@@ -1545,6 +1559,7 @@ impl Device for WgpuDevice {
     }
 
     fn begin_encoder(&self, label: &str) -> Result<Box<dyn CommandEncoder>, RhiError> {
+        check_device(&self.lost)?;
         let encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
@@ -1556,6 +1571,7 @@ impl Device for WgpuDevice {
     }
 
     fn submit(&self, commands: Vec<FinishedCommands>) -> Result<(), RhiError> {
+        check_device(&self.lost)?;
         let _z = gwe_profiler::zone!("rhi/submit");
         #[cfg(feature = "tracy")]
         let mut bounds = tracy_gpu::Bounds::default();
@@ -1602,6 +1618,7 @@ impl Device for WgpuDevice {
     }
 
     fn read_texture(&self, texture: &Texture) -> Result<TextureData, RhiError> {
+        check_device(&self.lost)?;
         let _z = gwe_profiler::zone!("rhi/readback");
         let wt = texture
             .backend::<WgpuTexture>()
@@ -1682,9 +1699,17 @@ impl Device for WgpuDevice {
         staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        poll_device(&self.device, true);
+        // A failed poll may never dispatch the map callback. Do not block
+        // the render owner indefinitely when capturing a diagnostic image.
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(30)),
+            })
+            .map_err(|e| err("readback poll", e))?;
+        check_device(&self.lost)?;
         let map_result = rx
-            .recv()
+            .recv_timeout(std::time::Duration::from_secs(1))
             .map_err(|e| RhiError::Backend(format!("readback channel: {e}")))?;
         map_result.map_err(|e| err("map_async", e))?;
 
@@ -1740,6 +1765,7 @@ impl Device for WgpuDevice {
     }
 
     fn acquire_frame(&self, surface: &Surface) -> Result<SurfaceFrame, RhiError> {
+        check_device(&self.lost)?;
         let _z = gwe_profiler::zone!("rhi/acquire");
         let wsurf = surface
             .backend::<WgpuSurface>()
@@ -2334,6 +2360,23 @@ impl RenderPassEncoder for WgpuRenderPass<'_> {
 mod tests {
     use super::*;
     use gwe_rhi as rhi;
+
+    #[test]
+    fn device_loss_is_sticky_and_local_to_the_device() {
+        let signal = std::sync::OnceLock::new();
+        check_device(&signal).unwrap();
+        signal.set("removed".to_owned()).unwrap();
+        assert!(signal.set("second".to_owned()).is_err());
+        for _ in 0..2 {
+            assert!(
+                check_device(&signal)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("removed")
+            );
+        }
+        check_device(&std::sync::OnceLock::new()).unwrap();
+    }
 
     const SAMPLE_WGSL: &str = r#"
 struct VsOut {
