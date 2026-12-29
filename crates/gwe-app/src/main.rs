@@ -179,6 +179,7 @@ struct Config {
     /// Localization language of the UI screen (`--ui-lang`, default `rus`).
     ui_lang: String,
     lua_ui_scale: f32,
+    lua_ui_dpi: bool,
     /// Lua UI module to load (`--ui-lua <module>`):
     /// `<root>/gamedata/scripts/<module>/main.lua`.
     ui_lua: Option<String>,
@@ -487,6 +488,7 @@ impl Default for Config {
             ui: None,
             ui_lang: "rus".to_string(),
             lua_ui_scale: 1.0,
+            lua_ui_dpi: false,
             ui_lua: None,
             ui_screen: None,
             no_cull: false,
@@ -678,6 +680,7 @@ fn print_help() {
     println!("  --ui <screen>        GlobalWar UI screen to overlay (e.g. gw_main_tiles, maingame_16, ui_mm_opt)");
     println!("  --ui-lang rus|eng    UI localization language (default rus)");
     println!("  --ui-lua <module>    Lua UI module (scripts/<module>/main.lua) drawn through the UI pass");
+    println!("  --lua-ui-dpi          Use monitor DPI as the minimum base UI scale");
     println!("  --lua-ui-scale N      Lua screen and HUD accessibility multiplier, 0.75..2 (default 1)");
     println!("  --ui-screen <name>   Lua UI screen to present (default: the module name)");
     println!("  --ui-hud            attach the Rust HUD + inventory overlay (with --ui-lua)");
@@ -1362,6 +1365,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.ui_lang = lang;
             }
             "--ui-lua" => cfg.ui_lua = Some(next("--ui-lua")?),
+            "--lua-ui-dpi" => cfg.lua_ui_dpi = true,
             "--lua-ui-scale" => cfg.lua_ui_scale = ui_lua_app::parse_scale(&next("--lua-ui-scale")?)?,
             "--ui-screen" => cfg.ui_screen = Some(next("--ui-screen")?),
             "--ui-hud" => cfg.ui_hud = true,
@@ -5530,6 +5534,7 @@ fn run_windowed(
     // commands `registry_list` / `registry_owner`, never by the frame path.
     let registry_for_handler = Rc::new(registries);
     let mut state: Option<Box<WindowedState>> = None;
+    let mut monitor_dpi = 1.0;
     let mut first_control = false;
     let mut autosave_timer = save_app::AutosaveTimer::new();
     // Exit-save policy of this run (plan 90 L1): decided once per run.
@@ -5537,6 +5542,12 @@ fn run_windowed(
 
     let handler = Box::new(
         move |wref: &WindowRef, event: PlatformEvent| -> Flow {
+            if let PlatformEvent::Input(InputEvent::ScaleFactorChanged { scale_factor }) = &event {
+                if cfg.lua_ui_dpi && scale_factor.is_finite() && *scale_factor > 0.0 {
+                    monitor_dpi = *scale_factor;
+                    wref.request_redraw();
+                }
+            }
             let _event = match &event {
                 PlatformEvent::Input(_) => gwe_profiler::tracy_zone!("platform/input"),
                 PlatformEvent::Resumed(_) => gwe_profiler::tracy_zone!("platform/resume"),
@@ -7528,6 +7539,13 @@ fn run_windowed(
                         } = st;
                         if let Some(lua_ui) = lua_slot.as_mut() {
                             lua_ui.push_sim_tick(tick);
+                            // Apply at the frame boundary so hit testing continues to use the
+                            // presented geometry until the new physical viewport is ready.
+                            if cfg.lua_ui_dpi {
+                                lua_ui.set_user_scale(ui_lua_app::monitor_scale(
+                                    viewport, cfg.lua_ui_scale, monitor_dpi,
+                                ));
+                            }
                             lua_ui.sync_panels(Some(console), viewport);
                             if let Err(e) = lua_ui.frame(dt, renderer) {
                                 log::warn!("ui_lua frame failed: {e}");
