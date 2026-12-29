@@ -1257,6 +1257,12 @@ fn advance(
                 1.0
             };
             if let (Some(pu), Some(pv)) = (graph.vertex(u), graph.vertex(v)) {
+                // Local coordinate systems are unrelated. Stay at the exit
+                // until the duration of this edge has elapsed.
+                if pu.level_id != pv.level_id {
+                    squad.position = pu.level_point;
+                    return;
+                }
                 squad.position = [
                     pu.level_point[0] + (pv.level_point[0] - pu.level_point[0]) * frac,
                     pu.level_point[1] + (pv.level_point[1] - pu.level_point[1]) * frac,

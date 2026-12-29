@@ -100,6 +100,8 @@ pub struct LevelDataset {
     pub level: String,
     /// Routing graph of the level (real sub-graph or local synthetic kNN).
     pub graph: GameGraph,
+    // Strictly increasing global vertex ids, empty for synthetic graphs.
+    global_ids: Vec<u32>,
     /// Where [`LevelDataset::graph`] came from.
     pub graph_source: GraphSource,
     /// Full global game graph (all levels) from `all.spawn` chunk 4.
@@ -154,8 +156,8 @@ impl LevelDataset {
         let t = Instant::now();
         let spawn_path = root.find(ALL_SPAWN_PATH)?;
         let (global_game_graph, graph_load_info) = GameGraph::load_from_spawn_file(&spawn_path)?;
-        let (graph, graph_source) = if let Some(lvl) = global_game_graph.level_by_name(level) {
-            let (sub, _global_ids) = global_game_graph.level_subgraph(lvl.id).ok_or_else(|| {
+        let (graph, global_ids, graph_source) = if let Some(lvl) = global_game_graph.level_by_name(level) {
+            let (sub, global_ids) = global_game_graph.level_subgraph(lvl.id).ok_or_else(|| {
                 AlifeError::invalid(
                     "game graph",
                     format!("level '{level}' has a header entry but no vertices"),
@@ -163,6 +165,7 @@ impl LevelDataset {
             })?;
             (
                 sub,
+                global_ids,
                 GraphSource::GlobalLevel {
                     level_id: lvl.id,
                     global_vertices: global_game_graph.vertex_count(),
@@ -190,6 +193,7 @@ impl LevelDataset {
             let graph = GameGraph::from_level_points(&points, LOCAL_GRAPH_NEIGHBORS)?;
             (
                 graph,
+                Vec::new(),
                 GraphSource::LocalGraphPoints {
                     points: points.len(),
                     neighbors: LOCAL_GRAPH_NEIGHBORS,
@@ -206,6 +210,7 @@ impl LevelDataset {
             level: level.to_string(),
             graph,
             graph_source,
+            global_ids,
             global_game_graph,
             graph_load_info,
             patrol_paths,
@@ -215,6 +220,27 @@ impl LevelDataset {
             squad_defs,
         };
         Ok((dataset, timings))
+    }
+
+    /// Resolve a routing vertex without guessing ids for synthetic levels.
+    pub fn global_vertex_id(&self, local: u32) -> Option<u32> {
+        self.global_ids.get(local as usize).copied()
+    }
+
+    /// Reject foreign vertices, including ids that happen to fit the local graph.
+    pub fn local_vertex_id(&self, global: u32) -> Option<u32> {
+        self.global_ids.binary_search(&global).ok().map(|i| i as u32)
+    }
+
+    /// Directed exits from a routing vertex. Targets are global vertex ids.
+    /// Graph connectivity alone does not grant permission to enter a level.
+    pub fn exits(&self, local: u32) -> impl Iterator<Item = &crate::game_graph::GraphEdge> {
+        let graph = &self.global_game_graph;
+        let level = self.routing_level_id();
+        self.global_vertex_id(local)
+            .into_iter()
+            .flat_map(move |id| graph.neighbors(id))
+            .filter(move |edge| graph.vertex(edge.to).is_some_and(|v| v.level_id != level))
     }
 
     /// Level id used to look up vertices of the routing graph.
