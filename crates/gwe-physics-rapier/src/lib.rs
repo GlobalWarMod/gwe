@@ -3757,6 +3757,9 @@ impl RapierPhysicsWorld {
                         .zip(requests.par_iter())
                         .zip(self.characters[start..start + n].par_iter_mut())
                         .with_min_len(16)
+                        // Leave more dense movement ranges available to steal
+                        // when a worker is descheduled mid-batch.
+                        .with_max_len(128)
                         .map_init(
                             || gwe_profiler::tracy_zone!(rayon, "worker/phys/compute_dense"),
                             |_, ((slot, req), entry)| {
