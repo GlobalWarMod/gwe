@@ -574,6 +574,15 @@ impl AgentContacts {
     }
 
     fn collect_pairs(&mut self, agents: &[ContactAgent], positions: &[Vec3]) -> ContactReport {
+        self.collect_or_prime(agents, positions, false)
+    }
+
+    pub(crate) fn prime(&mut self, agents: &[ContactAgent], positions: &[Vec3]) {
+        self.collect_or_prime(agents, positions, true);
+        self.reset_dispatch();
+    }
+
+    fn collect_or_prime(&mut self, agents: &[ContactAgent], positions: &[Vec3], prime: bool) -> ContactReport {
         let n = agents.len().min(positions.len());
         self.corrected.clear();
         let mut report = ContactReport::default();
@@ -592,7 +601,7 @@ impl AgentContacts {
             self.serial_motion(&agents[..n], positions, &mut report);
         }
         // An idle tick has nothing to resolve: no sort, no grid, no queries (~zero cost).
-        if report.moved == 0 {
+        if report.moved == 0 && !prime {
             self.watch.clear();
             self.watch_extra.clear();
             self.rectangles.clear();

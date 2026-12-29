@@ -546,6 +546,7 @@ fn npc_travel_spawn_reserve_matches_full_physics_step() {
         assert!(reference.remove_agent(index));
     }
     staged.reserve_travel_slots(32).unwrap();
+    staged.warm_travel_contacts();
     for step in 1..=3 {
         let start = std::time::Instant::now();
         reference.tick();

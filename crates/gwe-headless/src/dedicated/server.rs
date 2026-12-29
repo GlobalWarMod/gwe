@@ -594,7 +594,7 @@ impl DedicatedServer {
             log::error!("dedicated: session fatal: {fatal}");
         }
         let poll_s = poll_started.elapsed().as_secs_f64() * 1e6;
-        if let Some(offer) = self.handoff.take() {
+        if let Some(mut offer) = self.handoff.take() {
             match offer.try_send(&mut self.session, &self.level, self.sim.tick) {
                 Ok(false) => self.handoff = Some(offer),
                 Ok(true) => emit("dedicated: single-player travel offered"),

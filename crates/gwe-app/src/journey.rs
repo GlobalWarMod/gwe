@@ -140,6 +140,7 @@ impl Local {
                     .reserve_travel_slots(super::transit::RESERVE.min(rt.sim.agent_count()))?;
             }
             rt.sim.warm_travel_graph();
+            rt.sim.warm_travel_contacts();
             Some(rt)
         } else {
             None

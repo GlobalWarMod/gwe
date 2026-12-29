@@ -66,6 +66,15 @@ impl NetSession {
         if matching.next().is_some() {
             return Err("ambiguous travel player".into());
         }
+        self.offer_peer(peer,level,gate)?;
+        Ok(true)
+    }
+    /// Offer a validated edge to one joined peer, leaving other streams intact.
+    pub fn offer_peer(&mut self, peer: PeerId, level: &str, gate:u32) -> Result<(),String> {
+        if self.role!=NetRole::Host || self.travel.pending.is_some() || !valid(level)
+            || !self.clients.iter().any(|c| c.peer==peer) {
+            return Err("unavailable travel peer".into());
+        }
         self.travel.serial = self
             .travel
             .serial
@@ -73,8 +82,7 @@ impl NetSession {
             .ok_or("travel counter overflow")?;
         let mut data = gate.to_le_bytes().to_vec();
         data.extend(level.as_bytes());
-        self.control(peer, 5, &data)?;
-        Ok(true)
+        self.control(peer, 5, &data)
     }
 
     pub fn travel_peer_count(&self) -> usize {

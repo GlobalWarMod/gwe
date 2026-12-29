@@ -19,3 +19,5 @@ pub use gwe_sim::sim;
 /// Plan 72/S1 + 70/B2: NPC attitude towards the player and the hostility
 /// predicate, re-exported for the application (plan 72B weapon hookup).
 pub use gwe_sim::attitude;
+
+pub mod travel_volume;
