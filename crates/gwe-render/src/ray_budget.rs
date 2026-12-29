@@ -1,0 +1,124 @@
+use crate::gpu_marks::HarvestOutcome;
+
+pub(super) struct Controller {
+    fps: u32,
+    average_ms: Option<f64>,
+    slow: u8,
+    fast: u8,
+}
+
+impl Controller {
+    pub(super) fn new(target: Option<&str>) -> Self {
+        let fps = target
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|fps| (60..=1000).contains(fps))
+            .unwrap_or(60);
+        Self {
+            fps,
+            average_ms: None,
+            slow: 0,
+            fast: 0,
+        }
+    }
+
+    /// Keep sampling in raster mode so spare GPU time can restore ray queries.
+    pub(super) fn observe(&mut self, frame: &HarvestOutcome, budget: &mut f32) {
+        let ms = frame.measured_ms;
+        if frame.frame_index.is_none() || frame.missing_slots != 0 || !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        let avg = self.average_ms.get_or_insert(ms);
+        *avg += (ms - *avg) / 8.0;
+        // At 60 fps, cut back above 18 ms and recover below 14 ms.
+        let target = 1000.0 / f64::from(self.fps);
+        self.slow = if *avg > target * 1.08 {
+            self.slow + 1
+        } else {
+            0
+        };
+        self.fast = if *avg < target * 0.84 {
+            self.fast + 1
+        } else {
+            0
+        };
+        let old = *budget;
+        if self.slow >= 8 {
+            self.slow = 0;
+            *budget = (old - 0.25).max(0.0);
+        } else if self.fast >= 60 {
+            self.fast = 0;
+            *budget = (old + 0.25).min(1.0);
+        }
+        if old != *budget {
+            eprintln!(
+                "RT budget {old:.2} -> {budget:.2}, GPU EMA {avg:.2} ms, target {} fps",
+                self.fps
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(ms: f64) -> HarvestOutcome {
+        HarvestOutcome {
+            frame_index: Some(1),
+            measured_ms: ms,
+            missing_slots: 0,
+            late: false,
+        }
+    }
+
+    #[test]
+    fn overload_disables_rays_and_sustained_headroom_recovers() {
+        let mut controller = Controller::new(None);
+        let mut budget = 1.0;
+        for i in 1..=40 {
+            controller.observe(&sample(25.0), &mut budget);
+            assert_eq!(budget, (1.0 - (i / 8) as f32 * 0.25).max(0.0));
+        }
+        for _ in 0..59 {
+            controller.observe(&sample(8.0), &mut budget);
+        }
+        assert_eq!(budget, 0.0);
+        for _ in 0..240 {
+            controller.observe(&sample(8.0), &mut budget);
+        }
+        assert_eq!(budget, 1.0);
+    }
+
+    #[test]
+    fn partial_frames_spikes_and_dead_band_do_not_change_quality() {
+        let mut controller = Controller::new(Some("invalid"));
+        let mut budget = 0.5;
+        controller.observe(&sample(16.0), &mut budget);
+        controller.observe(&sample(36.0), &mut budget);
+        for _ in 0..128 {
+            controller.observe(&sample(16.0), &mut budget);
+            controller.observe(&sample(f64::NAN), &mut budget);
+            controller.observe(
+                &HarvestOutcome {
+                    missing_slots: 1,
+                    ..sample(1.0)
+                },
+                &mut budget,
+            );
+        }
+        assert_eq!(budget, 0.5);
+        assert!(controller.average_ms.unwrap() > 15.99);
+    }
+
+    #[test]
+    fn thresholds_scale_with_requested_fps() {
+        let mut controller = Controller::new(Some("120"));
+        let mut budget = 1.0;
+        for _ in 0..8 {
+            controller.observe(&sample(10.0), &mut budget);
+        }
+        assert_eq!(budget, 0.75);
+        assert_eq!(Controller::new(Some("1000")).fps, 1000);
+        assert_eq!(Controller::new(Some("1001")).fps, 60);
+    }
+}

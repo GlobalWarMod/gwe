@@ -632,7 +632,7 @@ fn print_help() {
     println!("  --projectile-speed N  player and NPC projectile speed in m/s (1..5000, default hitscan)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
-    println!("  --moving-prop auto|ID  animate a spawn mesh for rendering checks (visual only, --fixed-time 0/1 for rest/moved)");
+    println!("  --moving-prop auto|door|body|ID|box@ID  drive a spawn body in offline --play or --sim (120-tick cycle)");
     println!("  --laser              laser sight (ЛЦУ) on the HUD viewmodel: ray from the camera through the `dot` bone, additive dot glow at the physics hit; requires --viewmodel (off by default, zero cost)");
     println!("  --laser-color rrggbb dot tint in hex, e.g. ff2010 (default from LaserConfig: ff0000)");
     println!("  --laser-range M      effective laser range in metres, 0.1..=20000 (default 20000 from LaserConfig)");
@@ -2085,6 +2085,10 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     stress::validate_config(&cfg)?;
     stress_platform::validate(&cfg)?;
+    if cfg.moving_prop.is_some() && ((!cfg.play && !cfg.sim) || cfg.net_host || cfg.net_connect.is_some()
+        || cfg.stress_platform || cfg.no_statics || cfg.test_scene) {
+        return Err("--moving-prop requires offline --play or --sim with level statics and no stress platform".into());
+    }
     for spec in &cfg.binds {
         gwe_input::parse_bind_spec(spec).map_err(|error| format!("bad --bind '{spec}': {error}"))?;
     }
@@ -3921,6 +3925,7 @@ fn run_headless(
         } else {
             player::PlayerInput::default()
         };
+        let mut prop_steps = 0;
         let automatic = (cfg.net_auto_move && stress.is_none()).then_some(cfg.charged_jump);
         let predicted = net.as_ref().is_some_and(|s| s.role() == net_app::NetRole::Client);
         if let Some(pl) = player.as_mut().filter(|_| sim.is_none() || predicted) {
@@ -3931,6 +3936,7 @@ fn run_headless(
                 deck.frame(pl, &mut renderer, frames_done, fixed_dt)?;
             }
             let result = player_frame::advance(pl, net.as_mut(), &pl_input, fixed_dt, false, shared);
+            prop_steps = result.as_ref().copied().unwrap_or(0);
             if let Err(e) = result {
                 if stress.is_some() {
                     return Err(format!("stress player move failed: {e}"));
@@ -3945,6 +3951,7 @@ fn run_headless(
             renderer.advance_bullet_fx(fixed_dt);
             let mut fx = weapon_app::RendererFx::new(&mut renderer);
             let input = player_frame::WorldInput {
+                prop: prop.as_mut(),
                 player: player.as_mut().filter(|_| !predicted),
                 host: net.as_mut().filter(|_| !predicted),
                 cull: cull.as_mut(),
@@ -4027,7 +4034,7 @@ fn run_headless(
         // Wave 20B animation clock: cloud scroll, water scroll, rain phase.
         renderer.set_time(t);
         if let Some(p) = &mut prop {
-            p.update(&mut renderer, t).map_err(|e| format!("moving prop: {e}"))?;
+            p.update(&mut renderer, player.as_mut(), sim.as_mut(), prop_steps).map_err(|e| format!("moving prop: {e}"))?;
         }
         {
             // Deterministic headless stepping: fixed 1/60 s per frame (the
@@ -5818,7 +5825,7 @@ fn run_windowed(
                         Ok(WindowedState {
                             prop,
                             // The network session still owns its synchronous tick loop.
-                            threaded: sim.is_some() && net.is_none(),
+                            threaded: sim.is_some() && net.is_none() && cfg.moving_prop.is_none(),
                             owner: None,
                             owner_tail: None,
                             world: world_id,
@@ -6830,6 +6837,7 @@ fn run_windowed(
                             }
                             let mut fx = weapon_app::RendererFx::new(&mut st.renderer);
                             let input = player_frame::WorldInput {
+                                prop: st.prop.as_mut(),
                                 player: st.player.as_mut().filter(|_| !predicted),
                                 host: net.as_mut().filter(|_| !predicted),
                                 cull: st.cull.as_mut(),
@@ -6903,9 +6911,9 @@ fn run_windowed(
                         .unwrap_or_else(|| st.start.elapsed().as_secs_f32());
                     st.renderer.set_time(t);
                     if let Some(p) = &mut st.prop {
-                        if let Err(e) = p.update(&mut st.renderer, t) {
-                            log::error!("moving prop: {e}");
-                            st.prop = None;
+                        if let Err(e) = p.update(&mut st.renderer, st.player.as_mut(), st.sim.as_mut(), moved.unwrap_or(0)) {
+                            record_first_error(&error, format!("moving prop: {e}"));
+                            return finish(&mut state, wref, ExitReason::Fatal);
                         }
                     }
                     {
@@ -8162,6 +8170,9 @@ fn main() {
                     draw_colliders: load.draw_colliders,
                     pbr: load.pbr,
                     strict_geometry: load.strict_geom,
+                    prop_doors: load.moving_prop.is_some(),
+                    probe_box: load.moving_prop.as_deref().and_then(|s| s.strip_prefix("box@"))
+                        .and_then(|id| id.parse().ok()),
                 },
                 &cancel,
             )

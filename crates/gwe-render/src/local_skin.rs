@@ -69,3 +69,61 @@ impl Renderer {
         }
     }
 }
+
+#[derive(Default)]
+pub(super) struct RayActors {
+    candidates: Vec<(f32, usize)>,
+    models: Vec<[f32; 16]>,
+}
+
+impl RayActors {
+    pub(super) fn select(&mut self, actors: &[Actor], eye: glam::Vec3, range: f32) -> &[[f32; 16]] {
+        // A receiver and a ray can each reach one radius from the camera.
+        // Include off-screen casters, but never sort the entire simulated crowd.
+        let limit = (2.0 * range + 2.0).powi(2);
+        self.candidates.clear();
+        self.models.clear();
+        for (i, actor) in actors.iter().enumerate() {
+            let d = actor.model.w_axis.truncate().distance_squared(eye);
+            if actor.mask != 0 && d <= limit && actor.model.is_finite() {
+                self.candidates.push((d, i));
+            }
+        }
+        let order = |a: &(f32, usize), b: &(f32, usize)| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| actors[a.1].id.cmp(&actors[b.1].id))
+        };
+        if self.candidates.len() > 128 {
+            self.candidates.select_nth_unstable_by(128, order);
+            self.candidates.truncate(128);
+        }
+        self.candidates.sort_unstable_by(order);
+        self.models.extend(
+            self.candidates
+                .iter()
+                .map(|&(_, i)| actors[i].model.to_cols_array()),
+        );
+        &self.models
+    }
+}
+
+#[test]
+fn ray_instances_prioritize_nearby_visible_bodies_and_clear() {
+    use glam::{Mat4, Vec3};
+    let mut list = RayActors::default();
+    let mut actors: Vec<_> = (0..160)
+        .rev()
+        .map(|i| Actor {
+            model: Mat4::from_translation(Vec3::Z * (i as f32 / 10.)),
+            mask: 1,
+            id: i,
+        })
+        .collect();
+    actors[159].mask = 0;
+    actors[158].model.w_axis.x = f32::NAN;
+    let selected = list.select(&actors, Vec3::ZERO, 9.);
+    assert_eq!(selected.len(), 128);
+    assert_eq!(selected[0][14], 0.2);
+    assert_eq!(list.select(&actors, Vec3::ZERO, 1.).len(), 39);
+    assert!(list.select(&[], Vec3::ZERO, 9.).is_empty());
+}

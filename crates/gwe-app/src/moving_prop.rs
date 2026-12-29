@@ -1,9 +1,10 @@
-use crate::{level::LevelAssets, Renderer, RhiError};
+use crate::{level::LevelAssets, Renderer};
 use glam::{Quat, Vec3};
+use gwe_physics::{BodyDesc, BodyId, ColliderShape, PhysicsWorld, Transform, Vec3 as V};
 use gwe_render::WORLD_VERTEX_FLOATS as STRIDE;
 use std::ops::Range;
 
-/// Opt-in render probe. The spawn mesh moves, its collision stays unchanged.
+/// One opt-in spawn body in the local gameplay world.
 #[derive(Clone, Debug)]
 pub(crate) struct Prop {
     pub(crate) vertices: Range<usize>,
@@ -12,6 +13,11 @@ pub(crate) struct Prop {
     frame: Vec<f32>,
     pivot: Vec3,
     door: bool,
+    center: Vec3,
+    half: Vec3,
+    body: Option<BodyId>,
+    tick: u64,
+    previous: Option<Transform>,
 }
 
 // Prefer actual doors and physics classes. Factory only has inventory
@@ -33,17 +39,22 @@ fn priority(section: &str, name: &str, class: Option<&str>) -> Option<u8> {
 impl Prop {
     pub fn prepare(level: &mut LevelAssets, selector: &str) -> Option<Self> {
         let configs = level.registry.as_ref().and_then(|r| r.configs());
-        let target = selector.parse::<u32>().ok();
+        let probe = selector.strip_prefix("box@");
+        let target = probe.unwrap_or(selector).parse::<u32>().ok();
         let (rank, obj) = level
             .spawn
             .as_ref()?
             .objects
             .iter()
             .filter_map(|o| {
-                let rank = if selector == "auto" {
+                let rank = if matches!(selector, "auto" | "door" | "body") {
                     let class = configs.and_then(|db| db.value(&o.section, "class"));
-                    priority(&o.section, &o.name, class)?
-                } else if target == Some(o.spawn_id) {
+                    let rank = priority(&o.section, &o.name, class)?;
+                    if (selector == "door" && rank != 0) || (selector == "body" && rank == 0) {
+                        return None;
+                    }
+                    rank
+                } else if target == Some(o.spawn_id) && (probe.is_none() || o.section == "inventory_box") {
                     0
                 } else {
                     return None;
@@ -99,7 +110,19 @@ impl Prop {
             "moving-prop: spawn={} name={} pivot={pivot:?} door={door}",
             obj.spawn_id, obj.name
         );
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = -lo;
+        for v in rest.chunks_exact(STRIDE) {
+            let p = Vec3::from_slice(v);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
         Some(Self {
+            center: (lo + hi) * 0.5,
+            half: ((hi - lo) * 0.5).max(Vec3::splat(0.01)),
+            tick: 0,
+            previous: None,
+            body: None,
             vertices,
             batches,
             frame: rest.clone(),
@@ -109,28 +132,98 @@ impl Prop {
         })
     }
 
-    fn pose(&mut self, time: f32) {
-        let phase = 0.5 - 0.5 * (time * std::f32::consts::PI).cos();
-        let rotation = Quat::from_rotation_y(phase * std::f32::consts::FRAC_PI_2);
-        let lift = if self.door {
-            Vec3::ZERO
-        } else {
-            Vec3::Y * phase
+    pub fn before_tick(&mut self, world: &mut dyn PhysicsWorld) -> Result<(), String> {
+        let id = match self.body {
+            Some(id) => id,
+            None => {
+                let shape = ColliderShape::box_shape(V::from_array(self.half.to_array()));
+                let desc = if self.door {
+                    BodyDesc::kinematic(shape)
+                } else {
+                    BodyDesc::dynamic(shape)
+                        .with_mass(1.)
+                        .with_ccd()
+                        .with_damping(0.3, 1.)
+                };
+                let id = world
+                    .add_body(&desc.at(V::from_array(self.center.to_array())))
+                    .map_err(|e| e.to_string())?;
+                self.body = Some(id);
+                id
+            }
         };
+        if self.door {
+            // One full hinge cycle per 120 simulation ticks.
+            let phase = 0.5 - 0.5 * (self.tick as f32 * std::f32::consts::TAU / 120.).cos();
+            let q = Quat::from_rotation_y(phase * std::f32::consts::FRAC_PI_2);
+            let center = self.pivot + q * (self.center - self.pivot);
+            world
+                .set_body_next_kinematic_transform(
+                    id,
+                    Transform::new(
+                        V::from_array(center.to_array()),
+                        gwe_physics::Quat::from_array(q.to_array()),
+                    ),
+                )
+                .map_err(|e| e.to_string())?;
+        } else if self.tick == 1 {
+            world
+                .apply_impulse(id, V::Y * 4.)
+                .map_err(|e| e.to_string())?;
+        }
+        self.tick = (self.tick + 1) % 120;
+        Ok(())
+    }
+
+    fn pose(&mut self, transform: Transform) {
+        let rotation = Quat::from_array(transform.rotation.to_array());
+        let center = Vec3::from_array(transform.position.to_array());
         for (src, dst) in self
             .rest
             .chunks_exact(STRIDE)
             .zip(self.frame.chunks_exact_mut(STRIDE))
         {
-            let p = self.pivot + rotation * (Vec3::from_slice(src) - self.pivot) + lift;
+            let p = center + rotation * (Vec3::from_slice(src) - self.center);
             dst[..3].copy_from_slice(&p.to_array());
             dst[5..8].copy_from_slice(&(rotation * Vec3::from_slice(&src[5..])).to_array());
         }
     }
 
-    pub fn update(&mut self, renderer: &mut Renderer, time: f32) -> Result<(), RhiError> {
-        self.pose(time);
-        renderer.update_world_vertices(&self.frame, self.vertices.clone(), self.batches.clone())
+    pub fn update(
+        &mut self,
+        renderer: &mut Renderer,
+        player: Option<&mut crate::player::PlayerSystem>,
+        sim: Option<&mut crate::sim_app::SimRuntime>,
+        steps: usize,
+    ) -> Result<(), String> {
+        let world = if let Some(rt) = sim {
+            &mut rt.sim.physics
+        } else {
+            let world = player
+                .and_then(|pl| pl.physics_world_mut(None))
+                .ok_or("missing physics world")?;
+            // Standalone player movement does not advance rigid bodies.
+            for _ in 0..steps {
+                self.before_tick(world)?;
+                world.step(1. / 60.);
+            }
+            world
+        };
+        let Some(id) = self.body else {
+            return Ok(());
+        };
+        let pose = world.body_transform(id).ok_or("missing prop body")?;
+        if matches!(self.tick, 1 | 23 | 61) {
+            println!("moving-prop: tick={} position={:?} rotation={:?}", self.tick, pose.position, pose.rotation);
+        }
+        if self.previous.is_some_and(|p| p.position == pose.position && p.rotation == pose.rotation) {
+            return Ok(());
+        }
+        self.previous = Some(pose);
+        self.pose(pose);
+        renderer
+            .update_world_vertices(&self.frame, self.vertices.clone(), self.batches.clone())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -159,15 +252,40 @@ mod tests {
             rest,
             pivot: Vec3::X,
             door: true,
+            body: None,
+            center: Vec3::new(1.5, 0., 0.),
+            half: Vec3::new(0.5, 0.2, 0.05),
+            tick: 0,
+            previous: None,
         };
-        p.pose(1.);
+        let mut world = gwe_physics_rapier::RapierPhysicsWorld::new();
+        for _ in 0..61 {
+            p.before_tick(&mut world).unwrap();
+            world.step(1. / 60.);
+        }
+        p.pose(world.body_transform(p.body.unwrap()).unwrap());
         assert!(Vec3::from_slice(&p.frame).abs_diff_eq(Vec3::X - Vec3::Z, 1e-5));
         assert!(Vec3::from_slice(&p.frame[5..]).abs_diff_eq(Vec3::NEG_Z, 1e-5));
         assert_eq!(p.frame[3..5], p.rest[3..5]);
-        p.door = false;
-        p.pose(1.);
-        assert_eq!(p.frame[1], 1.);
-        p.pose(0.);
+        let ray = |w: &dyn PhysicsWorld| w.cast_ray_world(V::new(1.5, 0., -1.), V::Z, 2.).body;
+        assert_eq!(ray(&world), None);
+        for _ in 0..60 {
+            p.before_tick(&mut world).unwrap();
+            world.step(1. / 60.);
+        }
+        p.pose(world.body_transform(p.body.unwrap()).unwrap());
         assert_eq!(p.frame, p.rest);
+        assert_eq!(ray(&world), p.body);
+        world.remove_body(p.body.take().unwrap()).unwrap();
+        p.door = false;
+        p.tick = 0;
+        for _ in 0..2 {
+            p.before_tick(&mut world).unwrap();
+            world.step(1. / 60.);
+        }
+        let pose = world.body_transform(p.body.unwrap()).unwrap();
+        p.pose(pose);
+        assert!(p.frame[1] > 0.);
+        assert_eq!(p.frame[1], pose.position.y);
     }
 }

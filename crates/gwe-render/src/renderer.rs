@@ -765,6 +765,8 @@ mod local_maps;
 mod local_projection;
 #[path = "local_skin.rs"]
 mod local_skin;
+#[path = "ray_budget.rs"]
+mod ray_budget;
 
 
 #[path = "lamp_blockers.rs"]
@@ -1494,12 +1496,15 @@ pub struct Renderer {
     /// Optional static world geometry (real level) drawn in every view.
     next_dynamic: Option<std::ops::Range<usize>>,
     ray_lighting: Option<LightingPipelines>,
+    ray_budget: f32,
+    ray_controller: ray_budget::Controller,
     world: Option<WorldGpu>,
     /// Optional skinned mesh + instances drawn in the scene pass of every view.
     skinned: Option<SkinnedGpu>,
     skin_parts: Vec<SkinnedGpu>,
     crowd_options: crate::CrowdOptions,
     crowd_stats: crate::CrowdStats,
+    ray_actors: local_skin::RayActors,
     crowd_actors: Vec<crate::crowd::Actor>,
     crowd_color_distance: f32,
     crowd_indices: Vec<u32>,
@@ -1741,8 +1746,7 @@ pub struct Renderer {
     encode_pool: Option<rayon::ThreadPool>,
 
     // --- profiling (GPU timestamps + zone names) ---------------------------
-    /// GPU timestamp timers; `None` when the profiler is off, the mode has no
-    /// metrics, or the device lacks timestamp support.
+    /// GPU timestamps for profiling or adaptive RT, when supported.
     gpu_timers: Option<GpuTimers>,
     /// Deferred mark accounting: slot layout, lag queue (originating frame
     /// index + active-view mask per pending frame), per-pass samples and
@@ -4464,7 +4468,8 @@ impl Renderer {
         let max_marks = present_mark_base + GPU_PRESENT_SLOTS;
         // A live Tracy session also needs timestamps in Tracy-only mode.
         let profile = gwe_profiler::mode();
-        let gpu_timers = if profile.collects_metrics()
+        let gpu_timers = if device.capabilities().rt
+            || profile.collects_metrics()
             || (profile.emits_tracy() && gwe_profiler::tracy_running())
         {
             match device.create_gpu_timers(max_marks) {
@@ -4583,6 +4588,10 @@ impl Renderer {
             ui: UiGpu::new(),
             next_dynamic: None,
             ray_lighting: None,
+            ray_budget: 1.0,
+            ray_controller: ray_budget::Controller::new(
+                std::env::var("GWE_RT_TARGET_FPS").ok().as_deref(),
+            ),
             world: None,
             skinned: None,
             skin_parts: Vec::new(),
@@ -4595,6 +4604,7 @@ impl Renderer {
             crowd_hiz_enabled: matches!(std::env::var("GWE_CROWD_HIZ").as_deref(), Ok("1" | "auto" | "force")) && device.indirect_first_instance() && device.capabilities().supports_depth_cull(),
             crowd_hiz_forced: std::env::var("GWE_CROWD_HIZ").as_deref() == Ok("force"),
             crowd_hiz: Default::default(),
+            ray_actors: local_skin::RayActors::default(),
             crowd_actors: Vec::new(),
             crowd_color_distance: f32::INFINITY,
             crowd_indices: Vec::new(),
@@ -9844,6 +9854,16 @@ impl Renderer {
                 self.rebuild_gpu_slots();
             }
         }
+        if self.ray_budget > 0.0 && self.ray_lighting.is_some() && self.deferred {
+            if let Some((_, scene, range)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) {
+                let actors = if self.skinned.as_ref().is_some_and(|s| s.batch_instances_count > 0) {
+                    self.crowd_actors.as_slice()
+                } else { &[] };
+                let models = self.ray_actors.select(actors, self.views[PRIMARY_VIEW_INDEX].camera.position,
+                    *range as f32 * self.ray_budget);
+                self.device.update_ray_actors(scene, models);
+            }
+        }
         self.prepare_crowd(&active);
         self.prepare_bullet_fx(&active);
 
@@ -10083,6 +10103,9 @@ impl Renderer {
             }
             let marks = self.device.poll_gpu_frame(&timers);
             let outcome = self.gpu_marks.harvest(frame_index, &marks.marks_ms);
+            if self.ray_lighting.is_some() && self.world.as_ref().is_some_and(|w| w.rays.is_some()) {
+                self.ray_controller.observe(&outcome, &mut self.ray_budget);
+            }
             if let Some(stamp) = &mut self.submit_stamp {
                 stamp.2 = outcome.frame_index;
             }
@@ -11873,7 +11896,8 @@ impl Renderer {
             return;
         };
         let rays = self.world.as_ref().and_then(|w| w.rays.as_ref())
-            .zip(self.ray_lighting.as_ref()).filter(|_| view_index == PRIMARY_VIEW_INDEX);
+            .zip(self.ray_lighting.as_ref())
+            .filter(|_| view_index == PRIMARY_VIEW_INDEX && self.ray_budget > 0.0);
         let pipes = if let Some((_, pipeline)) = rays { pipeline }
         else if view_index == PRIMARY_VIEW_INDEX && self.gtao {
             pipes.gtao.as_ref().unwrap_or(&pipes.ordinary)

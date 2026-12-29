@@ -1678,6 +1678,8 @@ fn parse_dds_biased(bytes: &[u8], bias: u32) -> Result<ParsedTexture, String> {
 pub struct LoadOptions {
     /// Load the `level.spawn` static objects (`--no-statics` turns them off).
     pub statics: bool,
+    pub prop_doors: bool,
+    pub probe_box: Option<u32>,
     /// Append the `level.cform` debug overlay (`--draw-colliders`).
     pub draw_colliders: bool,
     /// Convert THM bump maps and specular weights of the materials
@@ -1696,6 +1698,8 @@ impl Default for LoadOptions {
     fn default() -> Self {
         Self {
             statics: true,
+            prop_doors: false,
+            probe_box: None,
             draw_colliders: false,
             pbr: true,
             strict_geometry: false,
@@ -2926,6 +2930,8 @@ fn load_inner(
         &level_name,
         crate::statics::StaticOptions {
             statics: opts.statics,
+            prop_doors: opts.prop_doors,
+            probe_box: opts.probe_box,
             draw_colliders: opts.draw_colliders,
             pbr: opts.pbr,
         },

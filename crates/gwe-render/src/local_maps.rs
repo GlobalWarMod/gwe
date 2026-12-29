@@ -83,7 +83,13 @@ impl Renderer {
         let maps = &self.gbuffer[PRIMARY_VIEW_INDEX].local;
         let cam = &self.views[PRIMARY_VIEW_INDEX].camera;
         let mut data = [0f32; 36];
-        data[35] = u8::from(maps.hard_edges) as f32;
+        // Preserve the original full-budget flags (0 soft, 1 hard).
+        let reduction = 1.0 - self.ray_budget;
+        data[35] = if maps.hard_edges {
+            1.0 + reduction
+        } else {
+            -reduction
+        };
         if self.contact_shadows && (self.flashlight || self.underground) {
             let lamps = if self.underground {
                 self.indoor_lamps.as_slice()

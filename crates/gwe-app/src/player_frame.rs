@@ -26,6 +26,7 @@ pub(crate) fn advance(
 /// Borrowed only for one schedule. Zero-step frames retain edges. Catch-up
 /// frames consume them once, with a different pose for each world step.
 pub(crate) struct WorldInput<'a> {
+    pub prop: Option<&'a mut crate::moving_prop::Prop>,
     pub player: Option<&'a mut PlayerSystem>,
     pub host: Option<&'a mut NetSession>,
     pub cull: Option<&'a mut crate::cull::CullContext>,
@@ -41,6 +42,9 @@ impl WorldInput<'_> {
     }
 
     pub fn before(&mut self, world: &mut gwe_headless::sim::WorldSim, tick: u64) -> Result<(), String> {
+        if let Some(prop) = &mut self.prop {
+            prop.before_tick(&mut world.physics)?;
+        }
         if let Some(pl) = self.player.as_mut() {
             let _zone = gwe_profiler::zone!("player/fixed_step");
             let input = self.auto.map_or(self.input, |charged| crate::net_auto_input(tick, charged));

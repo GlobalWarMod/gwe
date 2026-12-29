@@ -1335,6 +1335,10 @@ pub trait Device: Send + Sync {
     fn ray_scene(&self, _positions: &[u8], _indices: &[u8])
         -> Result<Option<(BindGroupLayout, BindGroup, u32)>, RhiError> { Ok(None) }
 
+    /// Replace the scene's actor proxies before rendering. Column-major affine
+    /// transforms in priority order, Y up, origin at feet. Empty clears all actors.
+    fn update_ray_actors(&self, _scene: &BindGroup, _models: &[[f32; 16]]) {}
+
     /// Non-zero first_instance in indexed indirect draws.
     fn indirect_first_instance(&self) -> bool { false }
     fn adapter_info(&self) -> AdapterInfo;
