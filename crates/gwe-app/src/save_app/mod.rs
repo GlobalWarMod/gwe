@@ -128,6 +128,7 @@ pub const SECTION_WORLD: &str = "World/Sim";
 pub const VERSION_WORLD: u32 = 1;
 /// Player controller / physics state section.
 pub const SECTION_PLAYER: &str = "Player";
+const SECTION_MOTION: &str = "PlayerMotion";
 /// Section payload version of [`SECTION_PLAYER`].
 pub const VERSION_PLAYER: u32 = 2;
 /// Actor vitals section.
@@ -373,6 +374,10 @@ pub fn build_save_file(
         player_section.flags |= SECTION_FLAG_REQUIRED;
     }
     put_section(&mut file, player_section)?;
+    if let Some(player) = inputs.player {
+        let motion = gameplay::encode_motion(player.controller.motion_resume())?;
+        put_section(&mut file, Section::new(SECTION_MOTION, 1, motion))?;
+    }
 
     // ---- Shared gameplay handles -----------------------------------------
     let lua = inputs.ui_lua.map(|ui| ui.api());

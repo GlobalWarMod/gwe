@@ -333,11 +333,7 @@ fn restore_items_snapshot(items: &mut ItemsApp, snapshot: &[u8]) {
 /// late handles and the world — so a rejected load can put the player back
 /// exactly as it was instead of leaving a partially applied section behind.
 struct PlayerRollback {
-    cfg: crate::player::PlayerConfig,
-    player: crate::player::Player,
-    prev_position: glam::Vec3,
-    jump_buffer: f32,
-    edge_grace: f32,
+    controller: gwe_net_session::player::PlayerController,
     pending_jump: bool,
     alpha: f32,
     clock_acc: f64,
@@ -356,11 +352,7 @@ impl PlayerRollback {
             .physics_world(shared)
             .and_then(|world| world.character_resume_state(player.character));
         Self {
-            cfg: player.controller.cfg.clone(),
-            player: player.controller.player,
-            prev_position: player.controller.prev_position,
-            jump_buffer: player.controller.jump_buffer(),
-            edge_grace: player.controller.edge_grace(),
+            controller: player.controller.clone(),
             pending_jump: player.pending_jump(),
             alpha: player.alpha(),
             clock_acc: player.player_clock().accumulator(),
@@ -376,11 +368,7 @@ impl PlayerRollback {
         player: &mut crate::player::PlayerSystem,
         shared: Option<&mut gwe_physics_rapier::RapierPhysicsWorld>,
     ) {
-        player.controller.cfg = self.cfg.clone();
-        player.controller.player = self.player;
-        player.controller.prev_position = self.prev_position;
-        player.controller.set_jump_buffer(self.jump_buffer);
-        player.controller.set_edge_grace(self.edge_grace);
+        player.controller = self.controller.clone();
         player.set_pending_jump(self.pending_jump);
         player.set_alpha(self.alpha);
         player
@@ -900,6 +888,12 @@ fn apply_slot(
         let section = find_sec!(SECTION_PLAYER).expect("required section checked above");
         decode_player(&section.bytes).map_err(|e| format!("save '{slot}': {e}"))?
     };
+    let motion = find_sec!(super::SECTION_MOTION)
+        .map(|section| super::gameplay::decode_motion(&section.bytes))
+        .transpose()?;
+    if motion.is_some() && player_data.is_none() {
+        return Err("PlayerMotion without player".into());
+    }
     if player_data.is_some() && targets.player.is_none() {
         return Err(format!(
             "save '{slot}' contains first-person player state but this run has no player (start with --play)"
@@ -1122,7 +1116,12 @@ fn apply_slot(
             targets.sim.as_deref().map(|rt| &rt.sim.physics),
         );
         let shared = targets.sim.as_deref_mut().map(|rt| &mut rt.sim.physics);
-        if let Err(e) = apply_player(player, data, shared) {
+        if let Err(e) = apply_player(player, data, shared).and_then(|()| {
+            if let Some(state) = motion {
+                player.controller.restore_motion(state)?;
+            }
+            Ok(())
+        }) {
             saved.restore(
                 player,
                 targets.sim.as_deref_mut().map(|rt| &mut rt.sim.physics),

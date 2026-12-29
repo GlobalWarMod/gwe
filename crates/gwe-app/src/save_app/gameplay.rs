@@ -632,3 +632,53 @@ mod t3_player_tests {
         );
     }
 }
+
+// Optional, separately versioned to preserve Player v2 payloads.
+use gwe_net_session::player::MotionResume;
+
+pub(super) fn encode_motion(data: MotionResume) -> Result<Vec<u8>, String> {
+    if !data.valid() {
+        return Err("PlayerMotion: invalid state".into());
+    }
+    let mut w = Writer::new();
+    w.f64(data.gait[0]);
+    w.f64(data.gait[1]);
+    w.bool(data.charged);
+    w.bool(data.in_flight);
+    w.u8(data.recovery);
+    Ok(w.into_vec())
+}
+
+pub(super) fn decode_motion(bytes: &[u8]) -> Result<MotionResume, String> {
+    let mut r = Reader::new(bytes);
+    let data = MotionResume {
+        gait: [r.f64().map_err(|e| e.to_string())?, r.f64().map_err(|e| e.to_string())?],
+        charged: r.bool().map_err(|e| e.to_string())?,
+        in_flight: r.bool().map_err(|e| e.to_string())?,
+        recovery: r.u8().map_err(|e| e.to_string())?,
+    };
+    if !r.is_empty() || !data.valid() {
+        return Err("PlayerMotion: invalid state".into());
+    }
+    Ok(data)
+}
+
+#[test]
+fn motion_resume_preserves_recovery_and_gait_without_replaying_input() {
+    let data = MotionResume {
+        gait: [8.44, 8.52], charged: true, in_flight: false, recovery: 11,
+    };
+    let mut bytes = encode_motion(data).unwrap();
+    let mut ctrl = gwe_net_session::player::PlayerController::new(
+        glam::Vec3::ZERO, PlayerConfig::default(),
+    );
+    ctrl.restore_motion(decode_motion(&bytes).unwrap()).unwrap();
+    assert_eq!(ctrl.motion_resume(), data);
+    assert_eq!(ctrl.jump_preparation(), 0.);
+    assert!(decode_motion(&bytes[..18]).is_err());
+    bytes[18] = 19;
+    assert!(decode_motion(&bytes).is_err());
+    bytes[18] = 0;
+    bytes[..8].copy_from_slice(&f64::NAN.to_le_bytes());
+    assert!(decode_motion(&bytes).is_err());
+}
