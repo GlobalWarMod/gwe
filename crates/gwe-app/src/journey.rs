@@ -65,7 +65,9 @@ fn pack(
     header.u32(0);
     let start = header.len();
     let mut bytes = match sim {
-        Some(rt) => rt.sim.append_travel_snapshot(check, header.into_vec(), 4 + loot.len())?,
+        Some(rt) => rt
+            .sim
+            .append_travel_snapshot(check, header.into_vec(), 4 + loot.len())?,
         None => header.into_vec(),
     };
     if bytes.len() + 4 + loot.len() + name.len() + 8 > gwe_save::MAX_SECTION_BYTES {
@@ -86,6 +88,8 @@ pub struct Scene {
     pub local: Option<Box<Local>>,
 }
 pub struct Local {
+    net_map: Option<crate::net_app::SessionMap>,
+    server: Option<crate::net_app::players::ServerPlayers>,
     pub(super) identity: Option<(String, super::save_app::SaveIdentity)>,
     sim: Option<SimRuntime>,
     player: PlayerSystem,
@@ -171,7 +175,28 @@ impl Local {
             );
         }
 
+        let net_map = if cfg.net_host || cfg.net_connect.is_some() {
+            Some(crate::net_app::session_map(
+                root,
+                &crate::net_app::WorldMap::ready(name),
+            )?)
+        } else {
+            None
+        };
+        let server = if cfg.net_host {
+            Some(crate::net_app::players::ServerPlayers::load(
+                root,
+                name,
+                super::player::PlayerConfig::from_root(root),
+                focus,
+                a.water.clone(),
+            )?)
+        } else {
+            None
+        };
         Ok(Box::new(Self {
+            net_map,
+            server,
             identity: None,
             sim,
             player,
@@ -184,6 +209,7 @@ impl Local {
     }
 }
 pub struct Active<'a> {
+    pub net: Option<&'a mut crate::net_app::NetSession>,
     pub player: &'a mut Option<PlayerSystem>,
     pub sim: &'a mut Option<SimRuntime>,
     pub items: &'a mut Option<ItemsApp>,
@@ -197,6 +223,8 @@ pub struct Active<'a> {
 }
 #[derive(Default)]
 pub struct Journey {
+    waiting: Option<Scene>,
+    networked: bool,
     route_check: Option<std::thread::JoinHandle<Option<gwe_headless::sim::RouteFileCheck>>>,
     catchup: Option<std::thread::JoinHandle<Result<Scene, String>>>,
     pub(super) traffic: Traffic,
@@ -224,7 +252,26 @@ impl Journey {
         mut a: Active<'_>,
     ) -> Option<u64> {
         let epoch = super::world_barrier::world_epoch(a.world)?;
+        let client = a
+            .net
+            .as_ref()
+            .is_some_and(|s| s.role() == crate::net_app::NetRole::Client);
+        if self.pending.is_some()
+            && (self.networked != a.net.is_some()
+                || a.net.as_ref().is_some_and(|s| s.travel_target().is_none()))
+        {
+            self.pending = None;
+            self.catchup = None;
+            self.waiting = None;
+            loader.request(None);
+        }
         if self.installed != Some(epoch) {
+            if self.pending.is_some() {
+                if let Some(net) = a.net.as_mut() {
+                    net.travel_abort()
+                }
+            }
+            self.waiting = None;
             self.pending = None;
             self.catchup = None;
             loader.request(None);
@@ -242,8 +289,41 @@ impl Journey {
                 self.pending.as_ref().map(|(d, _, _)| d.level.as_str()),
             );
         }
-        if let Some(dest) = a.tracker.as_mut()?.take_destination() {
+        let tracker = a.tracker.as_mut()?;
+        let local = tracker.take_gate();
+        let request = if client {
+            if let Some((name, id)) = a.net.as_ref()?.travel_target() {
+                let Some(dest) = tracker.remote_gate(id, name) else {
+                    a.net.as_mut()?.travel_abort();
+                    return None;
+                };
+                Some((id, dest))
+            } else {
+                None
+            }
+        } else {
+            local
+        };
+        if let Some((gate, dest)) = request {
             if self.pending.is_none() {
+                if !client
+                    && !self.traffic.gate.permits(
+                        a.store.level()?,
+                        &dest.level,
+                        "player",
+                        a.sim.as_ref().map_or(0, |rt| rt.ticks()),
+                    )
+                {
+                    log::info!("travel denied {}", dest.level);
+                    return None;
+                }
+                self.networked = a.net.is_some();
+                if let Some(net) = a.net.as_mut().filter(|_| !client) {
+                    if let Err(e) = net.travel_begin(&dest.level, gate) {
+                        log::warn!("travel start: {e}");
+                        return None;
+                    }
+                }
                 self.pending = Some((dest, Instant::now(), epoch));
                 // Only immutable file data may overlap live play. Actor state is
                 // still taken at the world barrier after the final source tick.
@@ -262,18 +342,30 @@ impl Journey {
         let (dest, started, generation) = self.pending.as_ref()?;
         if *generation != epoch
             || started.elapsed().as_secs() > 60
-            || (self.catchup.is_none() && loader.failed(&dest.level))
+            || (self.waiting.is_none() && self.catchup.is_none() && loader.failed(&dest.level))
         {
             log::warn!(
                 "travel cancelled: stale or unavailable destination {}",
                 dest.level
             );
+            if self.pending.is_some() {
+                if let Some(net) = a.net.as_mut() {
+                    net.travel_abort()
+                }
+            }
+            self.waiting = None;
             self.pending = None;
             self.catchup = None;
             loader.request(None);
             return None;
         }
-        let mut scene = if let Some(worker) = &self.catchup {
+        let already_ready = self.waiting.is_some();
+        let mut scene = if already_ready {
+            if !a.net.as_ref()?.travel_committed() {
+                return None;
+            }
+            self.waiting.take()?
+        } else if let Some(worker) = &self.catchup {
             if !worker.is_finished() {
                 return None;
             }
@@ -285,6 +377,9 @@ impl Journey {
             {
                 Ok(scene) => scene,
                 Err(err) => {
+                    if let Some(net) = a.net.as_mut() {
+                        net.travel_abort()
+                    }
                     log::warn!("travel offline rejected {err}");
                     self.pending = None;
                     return None;
@@ -331,6 +426,9 @@ impl Journey {
                         Ok(handle) => self.catchup = Some(handle),
                         Err(err) => {
                             self.pending = None;
+                            if let Some(net) = a.net.as_mut() {
+                                net.travel_abort()
+                            }
                             log::warn!("offline worker: {err}");
                         }
                     }
@@ -339,11 +437,69 @@ impl Journey {
             }
             scene
         };
+        if !client
+            && !self.traffic.gate.permits(
+                a.store.level()?,
+                &dest.level,
+                "player",
+                a.sim.as_ref().map_or(0, |rt| rt.ticks()),
+            )
+        {
+            if let Some(net) = a.net.as_mut() {
+                net.travel_abort()
+            }
+            self.pending = None;
+            log::info!("travel denied before installation");
+            return None;
+        }
+        if let Some(net) = a.net.as_mut().filter(|_| !already_ready) {
+            let prepare = (|| -> Result<(), String> {
+                let local = scene.local.as_mut().ok_or("missing staged world")?;
+                let map = local
+                    .net_map
+                    .take()
+                    .ok_or("missing staged network profile")?;
+                local.player.arrive(
+                    local.sim.as_mut().map(|rt| &mut rt.sim.physics),
+                    dest.position,
+                    dest.angle,
+                )?;
+                if !client {
+                    let server = local.server.as_mut().ok_or("missing authoritative world")?;
+                    server.set_travel_focus(dest.position);
+                    for peer in net.joined_peers() {
+                        server.add_peer(peer)?;
+                    }
+                }
+                net.travel_ready(map)
+            })();
+            if let Err(e) = prepare {
+                log::warn!("network travel preparation: {e}");
+                net.travel_abort();
+                self.pending = None;
+                return None;
+            }
+            if !net.travel_committed() {
+                self.waiting = Some(scene);
+                return None;
+            }
+        }
         let (dest, started, generation) = self.pending.take()?;
         let source = a.store.level()?.to_owned();
         let install = Instant::now();
+        let server = scene.local.as_mut().and_then(|l| l.server.take());
         let result = self.install(&source, &dest, &mut scene, &mut a, generation);
         if let Ok(e) = result {
+            if let Some(net) = a.net.as_mut() {
+                if let Err(e) = net.travel_finish(server) {
+                    log::error!("network travel finish: {e}");
+                    net.travel_abort();
+                } else if !client {
+                    if let Some(items) = a.items.as_ref() {
+                        net.configure_items(items);
+                    }
+                }
+            }
             self.installed = Some(e);
             loader.rebase(&dest.level, a.store.atlas().clone());
             self.traffic.reset_scene();
@@ -356,6 +512,9 @@ impl Journey {
                 started.elapsed().as_secs_f64() * 1000.
             );
         } else {
+            if let Some(net) = a.net.as_mut() {
+                net.travel_abort()
+            }
             log::warn!("travel refused {} -> {}: {:?}", source, dest.level, result);
         }
         // Retiring a whole level can involve thousands of native handles.
@@ -404,11 +563,13 @@ impl Journey {
             if let (Some(source), Some(target)) = (a.sim.as_ref(), next.sim.as_mut()) {
                 target.sim.align_travel_clock(&source.sim)?;
             }
-            next.player.arrive(
-                next.sim.as_mut().map(|rt| &mut rt.sim.physics),
-                d.position,
-                d.angle,
-            )?;
+            if a.net.is_none() {
+                next.player.arrive(
+                    next.sim.as_mut().map(|rt| &mut rt.sim.physics),
+                    d.position,
+                    d.angle,
+                )?;
+            }
             let pos = next.player.controller.player.position;
             next.tracker.sample([pos.x, pos.y, pos.z]);
             a.renderer

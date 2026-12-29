@@ -93,7 +93,7 @@ impl NetSession {
     }
     pub fn travel_abort(&mut self) {
         if let Some(p) = self.travel.pending.take() {
-            if p.committed {
+            if p.committed && self.role == NetRole::Client {
                 self.fail("travel failed after commit".into());
                 return;
             }
@@ -141,13 +141,9 @@ impl NetSession {
         if p.votes.values().any(Option::is_none) {
             return;
         }
+        // A unanimous vote authorizes installation on the host. Clients
+        // stay staged until the host actually exchanges its live scene.
         self.travel.pending.as_mut().unwrap().committed = true;
-        for peer in self.joined_peers() {
-            if let Err(e) = self.control(peer, 3, &hash.to_le_bytes()) {
-                self.fail(e);
-                return;
-            }
-        }
     }
     pub fn travel_finish(
         &mut self,
@@ -166,6 +162,15 @@ impl NetSession {
             rep.client_joined(*peer);
         }
         let map = self.travel.pending.take().unwrap().map.unwrap();
+        if self.role == NetRole::Host {
+            let hash = map.network_identity().combined_hash();
+            for &peer in &peers {
+                if let Err(e) = self.control(peer, 3, &hash.to_le_bytes()) {
+                    self.fail(e.clone());
+                    return Err(e);
+                }
+            }
+        }
         self.travel.epochs.clear();
         if self.role == NetRole::Host {
             for peer in peers {
@@ -182,7 +187,11 @@ impl NetSession {
         self.client_rep = replication::ClientReplication::new();
         self.remote_players = players::RemotePlayers::new();
         self.predictor = (self.role == NetRole::Client).then(players::ClientPredictor::new);
-        self.server_players = players;
+        if let Some(old) = std::mem::replace(&mut self.server_players, players) {
+            let _ = std::thread::Builder::new()
+                .name("gwe-net-retire".into())
+                .spawn(move || drop(old));
+        }
         self.player_accum = 0.;
         self.last_player_poll = Instant::now();
         self.player_ticks_since_broadcast = 0;
@@ -247,7 +256,8 @@ impl NetSession {
                 return None;
             }
             match (self.role, b[12]) {
-                (_, 4) => self.travel_abort(),
+                (NetRole::Host, 4) if p.votes.contains_key(&peer) => self.travel_abort(),
+                (NetRole::Client, 4) => self.travel_abort(),
                 (NetRole::Host, 2) => {
                     *p.votes.get_mut(&peer)? = Some(u64::from_le_bytes(body.try_into().ok()?));
                 }

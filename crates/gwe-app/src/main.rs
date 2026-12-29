@@ -46,6 +46,7 @@ mod transition_probe;
 mod neighbors;
 mod journey;
 mod transit;
+mod travel_policy;
 mod diplomacy;
 mod territory;
 mod offline_routes;
@@ -164,6 +165,7 @@ struct Config {
     transition_probe: bool,
     travel_alife: bool,
     level_transitions: bool,
+    travel_wait_peers: usize,
     travel_route: Vec<String>,
     npc_travel: Option<(Vec<usize>, String)>,
     sim_render: usize,
@@ -476,6 +478,7 @@ impl Default for Config {
             transition_probe: false,
             travel_alife: false,
             level_transitions: false,
+            travel_wait_peers: 0,
             travel_route: Vec::new(),
             npc_travel:None,
             sim_render: 64,
@@ -735,9 +738,10 @@ fn print_help() {
     println!("  --campaign-scale N   new world clock multiplier (1..60, default 1), including offline ALife and dynamic weather");
     println!("  --campaign-epoch-ms N  initial campaign timestamp in milliseconds (default 0, restored from saves)");
     println!("  --npc-travel I[,J]:LEVEL  send an NPC or party through a linked exit (--headless --sim --play)");
+    println!("  --travel-wait-peers N   wait for N joined clients before starting a host route");
     println!("  --travel-route A,B   exercise linked destinations in headless --play");
     println!("  --travel-alife       enable local ALife squads with level transitions (--play)");
-    println!("  --level-transitions  experimental offline travel via level changers (--play)");
+    println!("  --level-transitions  host-led or offline travel via level changers (--play)");
     println!("  --probe-transitions  report level changer volumes and player crossings without teleporting (--play)");
     println!("  --weather-dynamic [seed]  dynamic weather transitions: hold 240 s / blend 10 s between clear|pasmurno|rain|groza (deterministic seed, default 1; default off)");
     println!("  --no-weather-dynamic      disable dynamic weather (same as `--weather-dynamic off` / `r_weather_dynamic 0`)");
@@ -1320,6 +1324,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 if indices.is_empty() || indices.len()>16 { return Err("invalid travel party size".into()); }
                 cfg.npc_travel = Some((indices,level.into()));
                 cfg.level_transitions=true;
+            }
+            "--travel-wait-peers" => {
+                cfg.travel_wait_peers=next("--travel-wait-peers")?.parse().map_err(|_|"invalid peer count")?;
             }
             "--travel-route" => {
                 cfg.travel_route = next("--travel-route")?.split(',').map(str::to_owned).collect();
@@ -2136,19 +2143,23 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.level_transitions
         && (!cfg.play
-            || cfg.net_host
-            || cfg.net_connect.is_some()
             || cfg.moving_prop.is_some()
             || cfg.free_cam
             || cfg.stress_platform)
     {
-        return Err("level transitions require offline --play without free camera or moving props".into());
+        return Err("level transitions require --play without free camera or moving props".into());
+    }
+    if cfg.level_transitions && cfg.net_connect.is_some() && (!cfg.travel_route.is_empty() || cfg.npc_travel.is_some() || cfg.travel_alife) {
+        return Err("only a host can control network travel or ALife".into());
     }
     if cfg.level_transitions {
         cfg.npcs = 0;
     } // Demo actors have no level ownership.
     if cfg.npc_travel.is_some() && (!cfg.headless || !cfg.sim) {
         return Err("--npc-travel requires --headless --sim".into());
+    }
+    if cfg.travel_wait_peers>0 && (!cfg.net_host || cfg.travel_route.is_empty() || cfg.travel_wait_peers>cfg.net_max_clients as usize){
+        return Err("--travel-wait-peers requires a host route and enough slots".into());
     }
     if !cfg.travel_route.is_empty() && !cfg.headless {
         return Err("--travel-route requires --headless".into());
@@ -3956,6 +3967,7 @@ fn run_headless(
         // status; a fatal error (handshake rejected, host lost) stops the run.
         if let Some(session) = net.as_mut() {
             if sim.is_some() { session.poll_for_world(); } else { session.poll(); }
+            if !cfg.level_transitions && session.travel_target().is_some(){session.travel_abort();}
             if let Some(err) = session.take_fatal() {
                 session.shutdown();
                 // Accepted background writes still finish with the bounded
@@ -3987,6 +3999,7 @@ fn run_headless(
             let warm = cvars_app::world_preload_neighbors(&cvars_app::lock(&cvars)) == 2;
             if frames_done >= route_frame
                 && !journey.busy()
+                && net.as_ref().is_none_or(|s|s.role()!=net_app::NetRole::Host || s.travel_peer_count()>=cfg.travel_wait_peers)
                 && (!warm || route.peek().is_some_and(|n| neighbors.ready(n)) || frames_done - route_frame > 12000)
             {
                 if let Some(n) = route.next() {
@@ -3997,6 +4010,7 @@ fn run_headless(
             if let Some(epoch) = journey.poll(
                 &mut neighbors,
                 journey::Active {
+                    net: net.as_mut(),
                     player: &mut player,
                     sim: &mut sim,
                     items: &mut items,
@@ -6656,6 +6670,7 @@ fn run_windowed(
                     // app handshake / ping-pong / status; a fatal error ends the run.
                     if let Some(session) = st.net.as_mut() {
                         if st.sim.is_some() { session.poll_for_world(); } else { session.poll(); }
+                        if !cfg.level_transitions && session.travel_target().is_some(){session.travel_abort();}
                         if let Some(err) = session.take_fatal() {
                             log::error!("{err}");
                             record_first_error(&error, err);
@@ -6802,10 +6817,11 @@ fn run_windowed(
                     // the world views, timeline and autosave countdown from the
                     // new epoch. A rejected load does not bump the generation
                     // and never re-runs executed commands.
-                    if cfg.level_transitions && st.owner.is_none() && st.net.is_none() {
+                    if cfg.level_transitions && st.owner.is_none() {
                         if let Some(epoch) = journey.poll(
                             &mut neighbors,
                             journey::Active {
+                                net: st.net.as_mut(),
                                 player: &mut st.player,
                                 sim: &mut st.sim,
                                 items: &mut st.items,
@@ -8156,6 +8172,10 @@ fn main() {
     let mut cfg = cfg;
     cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
     // The CVAR specifies live actors. Add arrival slots only after applying it.
+    if cfg.level_transitions && cfg.net_connect.is_some(){
+        // Networked NPCs are replicated from the host, never simulated twice.
+        cfg.sim=false;
+    }
     if cfg.level_transitions {
         if let Err(e) = transit::configure(&mut cfg) {
             eprintln!("travel startup: {e}");
@@ -9613,9 +9633,10 @@ mod tests {
     }
 
     #[test]
-    fn travel_is_local_and_routes_require_headless() {
+    fn travel_is_host_led_and_routes_require_headless() {
         assert!(parse(&["--level-transitions"]).is_err());
-        assert!(parse(&["--play", "--level-transitions", "--net-host"]).is_err());
+        assert!(parse(&["--play", "--level-transitions", "--host"]).is_ok());
+        assert!(parse(&["--play","--headless","--connect","127.0.0.1:29934","--travel-route","labx8"]).is_err());
         assert!(parse(&["--play", "--travel-route", "labx8"]).is_err());
         let cfg = parse(&["--play", "--headless", "--travel-route", "labx8,pripyat"]).unwrap();
         assert_eq!(cfg.travel_route, ["labx8", "pripyat"]);

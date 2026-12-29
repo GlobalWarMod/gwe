@@ -90,10 +90,13 @@ impl Ticket {
         front: &Front,
         active: &str,
         time: u64,
+        gate: &crate::travel_policy::Gate,
+        tick: u64,
     ) -> bool {
         let lead = &self.identities[0];
         let seed = ((lead.1 as u64) << 32) ^ lead.2 as u64 ^ self.next_ms;
         self.next_ms = time.saturating_add(DWELL_MS);
+        let mut planned = None;
         let next = if self.packets.len() > 1 || !self.faction.is_empty() {
             routes
                 .strategic(
@@ -111,7 +114,7 @@ impl Ticket {
                     self.goal.as_deref(),
                 )
                 .map(|(dst, feet, goal)| {
-                    self.goal = Some(goal);
+                    planned = Some(goal);
                     (dst, feet)
                 })
         } else {
@@ -120,6 +123,12 @@ impl Ticket {
         let Some((dst, feet)) = next else {
             return false;
         };
+        if !gate.permits(&self.dst, &dst, "npc", tick) {
+            return false;
+        }
+        if planned.is_some() {
+            self.goal = planned;
+        }
         log::info!(
             "NPC offline {:?} {} -> {} goal={:?}",
             self.identities,
@@ -209,6 +218,7 @@ impl Traffic {
         locked: Option<&str>,
         front: &Front,
         views: &BTreeMap<String, Front>,
+        tick: u64,
     ) -> bool {
         let mut dirty = false;
         for (name, d) in &mut self.dormant {
@@ -250,6 +260,8 @@ impl Traffic {
                 views.get(&msg.faction).unwrap_or(front),
                 "",
                 time,
+                &self.gate,
+                tick,
             ) {
                 d.parties.push_back(msg.packets);
                 continue;

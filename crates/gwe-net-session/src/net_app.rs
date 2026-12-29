@@ -4466,9 +4466,19 @@ mod tests {
         host.travel_ready(map.clone()).unwrap();
         assert!(!host.travel_committed());
         assert!(pump(&mut host,&mut client,|_,c|c.travel_target()==Some(("map1",9))));
-        client.travel_ready(map).unwrap();
-        assert!(pump(&mut host,&mut client,|h,c|h.travel_committed() && c.travel_committed()));
+        client.travel_ready(map.clone()).unwrap();
+        assert!(pump(&mut host,&mut client,|h,_|h.travel_committed()));
+        assert!(!client.travel_committed());
+        // A failed host installation still leaves both worlds intact.
+        host.travel_abort();
+        assert!(pump(&mut host,&mut client,|_,c|c.travel_target().is_none()));
+        host.travel_begin("map1",10).unwrap();
+        assert!(pump(&mut host,&mut client,|_,c|c.travel_target()==Some(("map1",10))));
+        client.travel_ready(map.clone()).unwrap();
+        host.travel_ready(map).unwrap();
+        assert!(pump(&mut host,&mut client,|h,_|h.travel_committed()));
         host.travel_finish(None).unwrap();
+        assert!(pump(&mut host,&mut client,|_,c|c.travel_committed()));
         client.travel_finish(None).unwrap();
         let peer=host.joined_peers()[0];
         let wire=host.travel_bytes(peer,vec![1,2]);

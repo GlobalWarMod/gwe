@@ -182,6 +182,20 @@ impl Tracker {
         Ok(())
     }
 
+    pub(super) fn take_gate(&mut self) -> Option<(u32, Destination)> {
+        let z = self.0.get(self.2.take()?)?;
+        Some((z.id, z.destination.clone()?))
+    }
+    pub(super) fn remote_gate(&self, id: u32, name: &str) -> Option<Destination> {
+        self.0
+            .iter()
+            .find(|z| z.id == id)?
+            .destination
+            .as_ref()
+            .filter(|d| d.level == name)
+            .cloned()
+    }
+    #[cfg(test)]
     pub(super) fn take_destination(&mut self) -> Option<Destination> {
         self.0.get(self.2.take()?)?.destination.clone()
     }

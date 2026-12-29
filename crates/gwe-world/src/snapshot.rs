@@ -795,7 +795,7 @@ mod tests {
         w.u32(0);
         w.u32(5);
         w.u32(0);
-        let crc = crc32(&w.buf[start..]);
+        let crc = crc32(&w.buf);
         w.u32(crc);
         let dup = w.finish();
         assert_eq!(parse_container(&dup), Err(SnapshotError::DuplicateSection(5)));

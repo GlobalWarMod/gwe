@@ -2,7 +2,7 @@
 //! Example: local from, to, kind, tick = ...; return to ~= "labx8" or tick >= 600
 //! Evaluate only on an actual crossing, on the world authority. The caller must
 //! reject errors before exporting an actor or publishing a replacement world.
-use mlua::{ChunkMode, HookTriggers, Lua, LuaOptions, StdLib, Value};
+use mlua::{chunk::ChunkMode, HookTriggers, Lua, LuaOptions, StdLib, Value};
 use std::{io::Read, path::Path, sync::Arc};
 
 const BYTES: usize = 64 * 1024;
@@ -26,7 +26,7 @@ impl Policy {
         Self::parse(&source)
     }
 
-    fn parse(source: &str) -> Result<Self, String> {
+    pub(crate) fn parse(source: &str) -> Result<Self, String> {
         if source.len() > BYTES {
             return Err(format!("{NAME}: exceeds {BYTES} bytes"));
         }
@@ -108,6 +108,45 @@ mod tests {
                 .unwrap()
                 .check("a", "b", "npc", 0)
                 .is_err());
+        }
+    }
+}
+
+/// A broken policy blocks crossings until the next campaign load.
+#[derive(Default)]
+pub(crate) struct Gate {
+    policy: Policy,
+    invalid: bool,
+    reported: std::cell::Cell<bool>,
+}
+impl Gate {
+    pub fn load(root: &str) -> Self {
+        match Policy::load(root) {
+            Ok(policy) => Self {
+                policy,
+                ..Default::default()
+            },
+            Err(e) => {
+                log::error!("travel disabled: {e}");
+                Self {
+                    invalid: true,
+                    ..Default::default()
+                }
+            }
+        }
+    }
+    pub fn permits(&self, source: &str, dst: &str, kind: &str, tick: u64) -> bool {
+        if self.invalid {
+            return false;
+        }
+        match self.policy.check(source, dst, kind, tick) {
+            Ok(ok) => ok,
+            Err(e) => {
+                if !self.reported.replace(true) {
+                    log::error!("travel predicate failed: {e}");
+                }
+                false
+            }
         }
     }
 }

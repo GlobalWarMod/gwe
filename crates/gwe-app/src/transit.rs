@@ -99,6 +99,7 @@ struct Ticket {
 }
 #[derive(Default)]
 pub struct Traffic {
+    pub gate: crate::travel_policy::Gate,
     politics: politics::Politics,
     dormant: BTreeMap<String, residents::Dormant>,
     aliases: BTreeMap<Actor, Actor>,
@@ -115,6 +116,7 @@ impl Traffic {
             .get(KEY)
             .map(|data| Self::decode(data).expect("validated NPC archive"))
             .unwrap_or_default();
+        result.gate = crate::travel_policy::Gate::load(store.root());
         result.politics.relations =
             crate::diplomacy::Diplomacy::load(store.root()).unwrap_or_else(|e| {
                 log::warn!("faction config unavailable: {e}");
@@ -328,6 +330,9 @@ impl Traffic {
         d: &Destination,
         sites: &crate::territory::Sites,
     ) -> Result<(), String> {
+        if !self.gate.permits(&rt.level, &d.level, "npc", rt.ticks()) {
+            return Err("NPC transition denied".into());
+        }
         let size = rt.sim.party_size(i)?;
         if size > 16 || size == 0 || self.aliases.len() + self.pending + size > LIMIT {
             return Err("NPC queue full".into());
@@ -399,7 +404,7 @@ impl Traffic {
                         .strategic_front(&self.waiting, &t.4, t.3.level_names(), &f)
                 });
             }
-            dirty |= self.release(t, time, locked, &front, &views);
+            dirty |= self.release(t, time, locked, &front, &views, tick);
             let mut attempts = 0;
             // Rotate the prefix so occupied markers cannot starve the rest.
             for _ in 0..self.waiting.len().min(512) {
@@ -446,6 +451,8 @@ impl Traffic {
                         views.get(&msg.faction).unwrap_or(&front),
                         &rt.level,
                         time,
+                        &self.gate,
+                        tick,
                     ) {
                         self.politics.assign(&mut msg, &t.4);
                     }
