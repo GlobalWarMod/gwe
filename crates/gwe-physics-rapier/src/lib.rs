@@ -2776,6 +2776,61 @@ impl RapierPhysicsWorld {
         let (handle, hit) = queries.cast_shape(&pose, to_vec(motion), &shape, options)?;
         Some(contact(handle, hit.time_of_impact))
     }
+    /// Checks a prop's oriented box against solid geometry and character capsules,
+    /// excluding the prop's own body. Motion is a displacement over one tick.
+    pub fn prop_box_blocked(
+        &self,
+        id: BodyId,
+        pose: Transform,
+        half: Vec3,
+        motion: Vec3,
+    ) -> bool {
+        let Some(entry) = self.bodies_by_id.get(&id) else {
+            return true;
+        };
+        let Ok(pose) = checked_pose(pose) else {
+            return true;
+        };
+        if !half.is_finite() || half.x <= 0. || half.y <= 0. || half.z <= 0. || !motion.is_finite() {
+            return true;
+        }
+        let shape = rapier3d::parry::shape::Cuboid::new(to_vec(half));
+        // Character moves queue the new capsule pose for the upcoming step.
+        // Include that pose before the broad phase commits it.
+        let moved_character_blocks = self.characters.iter().flatten().any(|character| {
+            let committed = self.colliders[character.collider].translation();
+            if committed == character.position {
+                return false;
+            }
+            let capsule = Pose::from_translation(character.position);
+            let relative = pose.inv_mul(&capsule);
+            rapier3d::parry::query::details::intersection_test_support_map_support_map(
+                &relative,
+                &shape,
+                &character.shape,
+            )
+        });
+        if moved_character_blocks {
+            return true;
+        }
+        let solid = |_: ColliderHandle, collider: &Collider| !collider.is_sensor();
+        let queries = self.query_pipeline(
+            QueryFilter::default()
+                .exclude_rigid_body(entry.handle)
+                .predicate(&solid),
+        );
+        if motion.length_squared() <= 1.0e-12 {
+            return queries.intersect_shape(pose, &shape).next().is_some();
+        }
+        let options = ShapeCastOptions {
+            max_time_of_impact: 1.0,
+            target_distance: 0.0,
+            stop_at_penetration: true,
+            compute_impact_geometry_on_penetration: false,
+        };
+        queries.cast_shape(&pose, to_vec(motion), &shape, options).is_some()
+    }
+
     /// True when an upright capsule (`half_height`, `radius`, centred at `center`)
     /// overlaps world rigid geometry (static, kinematic and dynamic bodies) —
     /// every character capsule and every sensor collider is ignored.
