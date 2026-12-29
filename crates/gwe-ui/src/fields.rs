@@ -66,6 +66,20 @@ pub struct EditBoxData {
     pub blink_t: f32,
 }
 
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+
+fn snap_grapheme(text: &str, mut at: usize, forward: bool) -> usize {
+    if at == 0 || at == text.len() { return at; }
+    while !text.is_char_boundary(at) { at -= 1; }
+    let mut cursor = GraphemeCursor::new(at, text.len(), true);
+    if cursor.is_boundary(text, 0).unwrap_or(false) { return at; }
+    if forward {
+        cursor.next_boundary(text, 0).ok().flatten().unwrap_or(text.len())
+    } else {
+        cursor.prev_boundary(text, 0).ok().flatten().unwrap_or(0)
+    }
+}
+
 impl EditBoxData {
     /// Empty box with the caret at the start and a 1 s blink period.
     pub fn new(text: impl Into<String>) -> Self {
@@ -93,7 +107,7 @@ impl EditBoxData {
         self.max_chars = n;
         if n != 0 {
             if let Some((at, _)) = self.text.char_indices().nth(n) {
-                self.text.truncate(at);
+                self.text.truncate(snap_grapheme(&self.text, at, false));
                 self.cursor = self.clamped_cursor();
             }
         }
@@ -143,20 +157,16 @@ impl EditBoxData {
         (self.blink_t.rem_euclid(p)) < p * 0.5
     }
 
-    /// `cursor` clamped into `text` and snapped to a char boundary.
+    /// `cursor` clamped into `text` and snapped to a grapheme boundary.
     pub fn clamped_cursor(&self) -> usize {
-        let mut at = self.cursor.min(self.text.len());
-        while at > 0 && !self.text.is_char_boundary(at) {
-            at -= 1;
-        }
-        at
+        snap_grapheme(&self.text, self.cursor.min(self.text.len()), false)
     }
 
     /// Replace the text programmatically: truncated to `max_chars`, caret
     /// kept inside the new text. Returns `true` when the text changed.
     pub fn set_text(&mut self, text: &str) -> bool {
         let new_text = if self.max_chars > 0 {
-            text.char_indices().nth(self.max_chars).map_or(text, |(at, _)| &text[..at])
+            text.char_indices().nth(self.max_chars).map_or(text, |(at, _)| &text[..snap_grapheme(text, at, false)])
         } else {
             text
         };
@@ -179,7 +189,7 @@ impl EditBoxData {
         }
         let at = self.clamped_cursor();
         self.text.insert(at, ch);
-        self.cursor = at + ch.len_utf8();
+        self.cursor = snap_grapheme(&self.text, at + ch.len_utf8(), true);
         true
     }
 
@@ -187,18 +197,24 @@ impl EditBoxData {
     /// [`EditBoxData::accepts`] and `max_chars`. Returns `true` when anything
     /// was inserted.
     pub fn insert_str(&mut self, text: &str) -> bool {
-        let remaining = if self.max_chars == 0 {
+        let mut remaining = if self.max_chars == 0 {
             usize::MAX
         } else {
             self.max_chars.saturating_sub(self.char_count())
         };
-        let filtered: String = text.chars().filter(|&ch| self.accepts(ch)).take(remaining).collect();
+        let mut filtered = String::new();
+        for cluster in text.graphemes(true) {
+            let count = cluster.chars().filter(|&ch| self.accepts(ch)).count();
+            if count > remaining { break; }
+            filtered.extend(cluster.chars().filter(|&ch| self.accepts(ch)));
+            remaining -= count;
+        }
         if filtered.is_empty() {
             return false;
         }
         let at = self.clamped_cursor();
         self.text.insert_str(at, &filtered);
-        self.cursor = at + filtered.len();
+        self.cursor = snap_grapheme(&self.text, at + filtered.len(), true);
         true
     }
 
@@ -210,9 +226,9 @@ impl EditBoxData {
             return false;
         }
         let prev = self.text[..at]
-            .chars()
+            .graphemes(true)
             .next_back()
-            .map(|c| at - c.len_utf8())
+            .map(|c| at - c.len())
             .unwrap_or(0);
         self.text.replace_range(prev..at, "");
         self.cursor = prev;
@@ -222,11 +238,11 @@ impl EditBoxData {
     /// Delete the character at the caret.
     pub fn delete(&mut self) -> bool {
         let at = self.clamped_cursor();
-        let Some(ch) = self.text[at..].chars().next() else {
+        let Some(ch) = self.text[at..].graphemes(true).next() else {
             self.cursor = at;
             return false;
         };
-        let next = at + ch.len_utf8();
+        let next = at + ch.len();
         self.text.replace_range(at..next, "");
         self.cursor = at;
         true
@@ -236,9 +252,9 @@ impl EditBoxData {
     pub fn move_left(&mut self) -> bool {
         let at = self.clamped_cursor();
         let prev = self.text[..at]
-            .chars()
+            .graphemes(true)
             .next_back()
-            .map(|c| at - c.len_utf8())
+            .map(|c| at - c.len())
             .unwrap_or(0);
         if prev == at {
             return false;
@@ -251,9 +267,9 @@ impl EditBoxData {
     pub fn move_right(&mut self) -> bool {
         let at = self.clamped_cursor();
         let next = self.text[at..]
-            .chars()
+            .graphemes(true)
             .next()
-            .map(|c| at + c.len_utf8())
+            .map(|c| at + c.len())
             .unwrap_or(at);
         if next == at {
             return false;
@@ -641,4 +657,22 @@ impl UiWidgetEvent {
             | UiWidgetEvent::ComboOpen { node, .. } => *node,
         }
     }
+}
+
+#[test]
+fn edit_box_preserves_grapheme_clusters() {
+    let mut edit = EditBoxData::new("");
+    assert!(edit.insert_str("й👩‍🔬🇷🇺"));
+    assert!(edit.move_left());
+    assert!(edit.backspace());
+    assert_eq!(edit.text, "й🇷🇺");
+    assert!(edit.delete());
+    assert_eq!(edit.text, "й");
+    edit.cursor = 2;
+    assert_eq!(edit.clamped_cursor(), 0);
+    assert!(edit.move_right());
+    assert_eq!(edit.cursor, edit.text.len());
+    let mut limited = EditBoxData::new("").max_chars(2);
+    assert!(limited.insert_str("а👩‍🔬"));
+    assert_eq!(limited.text, "а");
 }
