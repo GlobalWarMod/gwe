@@ -2151,6 +2151,7 @@ impl Renderer {
         let detail = detail.min(2);
         if self.ray_npc_detail != detail {
             self.ray_npc_detail = detail;
+            self.ray_controller.reset_guard(self.frame_index);
             if let Some(history) = &mut self.ray_history {
                 history.reset();
             }
@@ -2162,6 +2163,7 @@ impl Renderer {
         let values = [values[0].min(80), values[1].min(40)];
         if values != self.ray_strength {
             self.ray_strength = values;
+            self.ray_controller.reset_guard(self.frame_index);
             if let Some(history) = &mut self.ray_history {
                 history.reset();
             }
@@ -2174,6 +2176,7 @@ impl Renderer {
         if self.indirect_quality != quality || self.history_weight != weight {
             self.indirect_quality = quality;
             self.history_weight = weight;
+            self.ray_controller.reset_guard(self.frame_index);
             if let Some(history) = &mut self.ray_history {
                 history.reset();
             }
@@ -2186,13 +2189,14 @@ impl Renderer {
     /// lighting uniform still uses bits 9 and 10 for GI quality.
     /// Bit 10 controls terrain variation in the world uniform only.
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
-        self.ray_controller.set_target(target_fps);
+        self.ray_controller.set_target(target_fps, self.frame_index);
         let previous = self.visual_flags;
         let changed = previous ^ flags;
         if changed == 0 {
             return;
         }
         self.visual_flags = flags;
+        self.ray_controller.reset_guard(self.frame_index);
         if changed & VISUAL_RT_NPC != 0 && flags & VISUAL_RT_NPC == 0 {
             if let Some((_, scene, _)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) {
                 let objects = if self.ray_options.dynamic_objects {
@@ -10450,7 +10454,9 @@ impl Renderer {
                 let lighting = self.gpu_marks.last_measured()
                     .find(|&(view, pass, _)| view == "Primary" && pass == "Lighting")
                     .map(|(_, _, ms)| ms);
-                self.ray_controller.observe_lighting(&outcome, &mut self.ray_budget, lighting);
+                self.ray_controller.observe_lighting(
+                    &outcome, &mut self.ray_budget, lighting, self.frame_index,
+                );
             }
             if let Some(stamp) = &mut self.submit_stamp {
                 stamp.2 = outcome.frame_index;
