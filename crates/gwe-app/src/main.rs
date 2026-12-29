@@ -7062,6 +7062,7 @@ fn run_windowed(
                             if GPU_RESTAGED.load(std::sync::atomic::Ordering::Relaxed) {
                                 assert_eq!(neighbors.source_name().as_deref(), Some("l02_garbage"));
                                 assert!(st.sim.is_some());
+                                GPU_PRESENTED.store(false, std::sync::atomic::Ordering::Relaxed);
                                 GPU_COMMITTED.store(true, std::sync::atomic::Ordering::Relaxed);
                             }
                         }
@@ -8021,7 +8022,9 @@ fn run_windowed(
                             st.presented_since_attach = true;
                             st.surface_retry.presented();
                             #[cfg(test)]
-                            if st.gpu_retry.used || GPU_COMMITTED.load(std::sync::atomic::Ordering::Relaxed) { GPU_PRESENTED.store(true, std::sync::atomic::Ordering::Relaxed); }
+                            if st.gpu_retry.used || GPU_COMMITTED.load(std::sync::atomic::Ordering::Relaxed) {
+                                GPU_PRESENTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                             st.gpu_retry.presented();
                             if st.frames_done == 1 {
                                 startup::mark("first-present");
