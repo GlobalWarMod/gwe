@@ -3260,6 +3260,16 @@ fn attach_sim_view(
 /// Uploads the HUD weapon viewmodel mesh + texture into `HudLayer::Weapon`
 /// (plan 48, wave 2B); disables the viewmodel (keeping the rest intact) when
 /// the upload fails. No-op without `--viewmodel`.
+fn local_motion_sample(
+    p: &player::PlayerSystem,
+    sim: Option<&sim_app::SimRuntime>,
+) -> (gwe_sound::PlayerState, f64, camera_motion::MotionSample) {
+    let motion = camera_motion::motion_sample(p);
+    let sample = p.physics_world(sim.map(|rt| &rt.sim.physics))
+        .map_or(motion, |world| motion.checked(p, world));
+    (audio_app::player_state(p), p.controller.gait_cycles_at(p.alpha()), sample)
+}
+
 /// Physics world for the laser sight ray (`--laser`, plan 48 §4.1): the shared
 /// `--sim` world when present, else the player's own level world; the local
 /// player's capsule is excluded so the ray never hits the shooter. `None`
@@ -4016,7 +4026,7 @@ fn run_headless(
             audio.frame(false, player.as_ref().map(audio_app::player_state), gait, materials, None);
         }
         if let Some(strength) = cfg.camera_motion.filter(|_| cfg.camera.is_none()) {
-            let sample = player.as_ref().map(|p| (audio_app::player_state(p), p.controller.gait_cycles_at(p.alpha()), camera_motion::motion_sample(p)));
+            let sample = player.as_ref().map(|p| local_motion_sample(p, sim.as_ref()));
             motion.apply(renderer.views_mut(), sample, 0, fixed_dt, cfg.viewmodel_aim, strength);
         }
         apply_camera_override(renderer.views_mut(), cfg.camera);
@@ -6649,6 +6659,7 @@ fn run_windowed(
                     let controls_blocked = switched || controls_blocked;
                     let mut owner_input = sim_owner::Input::default();
                     owner_input.tape = cfg.net_auto_move;
+                    owner_input.camera_motion = cfg.camera_motion.is_some() && st.camera_override.is_none();
                     let player_zone = gwe_profiler::zone!("frame/player");
                     let predicted = st.net.as_ref().is_some_and(|s| s.role() == net_app::NetRole::Client);
                     let scheduled = st.sim.is_some() && !predicted;
@@ -6892,7 +6903,7 @@ fn run_windowed(
                         }
                         if let Some(strength) = cfg.camera_motion.filter(|_| st.camera_override.is_none()) {
                             let sample = st.player.as_ref()
-                                .map(|p| (audio_app::player_state(p), p.controller.gait_cycles_at(p.alpha()), camera_motion::motion_sample(p)))
+                                .map(|p| local_motion_sample(p, st.sim.as_ref()))
                                 .or_else(|| {
                                     let frame = &st.owner.as_ref()?.frame;
                                     Some((frame.listener?, frame.body?.gait_cycles, frame.motion_sample))

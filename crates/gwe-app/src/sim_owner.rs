@@ -481,7 +481,10 @@ impl World {
                         (request, laser::solve_laser(request.origin, request.dot, config, &w))
                     });
                 let wall = input.wall_ray.map(|ray| ray.sample(&self.rt.sim.physics));
-                let frame = self.frame(laser, wall, cuts);
+                let mut frame = self.frame(laser, wall, cuts);
+                if let Some(pl) = self.player.as_ref().filter(|_| input.camera_motion) {
+                    frame.motion_sample = frame.motion_sample.checked(pl, &self.rt.sim.physics);
+                }
                 let shots = self
                     .shots
                     .as_mut()

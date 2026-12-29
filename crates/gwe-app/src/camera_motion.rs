@@ -7,6 +7,7 @@ pub(crate) struct MotionSample {
     run: f32,
     sprint: f32,
     preparation: f32,
+    blocked: bool,
 }
 
 pub(crate) fn motion_sample(p: &player::PlayerSystem) -> MotionSample {
@@ -15,6 +16,7 @@ pub(crate) fn motion_sample(p: &player::PlayerSystem) -> MotionSample {
         run: cfg.run_speed,
         sprint: cfg.sprint_speed,
         preparation: p.controller.jump_preparation(),
+        blocked: false,
     }
 }
 
@@ -23,6 +25,36 @@ pub(crate) struct Strength {
     pub bob: f32,
     pub roll: f32,
     pub landing: f32,
+}
+
+// Enclose every interpolated eye position and all allowed camera offsets.
+// One static-world query per motion sample, independent of view count.
+fn obstructed(world: &dyn gwe_physics::PhysicsWorld, start: Vec3, end: Vec3) -> bool {
+    let center = start.lerp(end, 0.5);
+    let half_step = start.distance(end) * 0.5;
+    !center.is_finite()
+        || half_step > 0.75
+        || world.capsule_blocked(
+            gwe_physics::Vec3::new(center.x, center.y, center.z),
+            0.001,
+            half_step + 0.09, // 50 mm dip + 18 mm surge + 8 mm strafe + skin
+        )
+}
+
+impl MotionSample {
+    pub(crate) fn checked(
+        mut self,
+        p: &player::PlayerSystem,
+        world: &dyn gwe_physics::PhysicsWorld,
+    ) -> Self {
+        let offset = p.view_offset();
+        self.blocked = obstructed(
+            world,
+            p.controller.interpolated_eye(0.) + offset,
+            p.controller.eye() + offset,
+        );
+        self
+    }
 }
 
 impl Strength {
@@ -60,6 +92,7 @@ impl Motion {
             run,
             sprint,
             preparation,
+            ..
         }: MotionSample,
         epoch: u64,
         dt: f32,
@@ -174,7 +207,11 @@ impl Motion {
             if axis == Vec3::ZERO {
                 continue;
             }
-            let offset = side + axis * self.surge_m - down;
+            let offset = if speeds.blocked {
+                Vec3::ZERO
+            } else {
+                side + axis * self.surge_m - down
+            };
             cam.position += offset;
             cam.target += offset;
             cam.up = Quat::from_axis_angle(axis, self.roll.clamp(-0.8, 0.8).to_radians()) * cam.up;
@@ -189,7 +226,23 @@ mod tests {
         run: 7.2,
         sprint: 8.5,
         preparation: 0.,
+        blocked: false,
     };
+    #[test]
+    fn clearance_covers_interpolated_eye_and_ignores_distant_walls() {
+        use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld};
+        let mut world = gwe_physics_rapier::RapierPhysicsWorld::new();
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(0.01, 1., 1.))
+                    .at(gwe_physics::Vec3::new(0.08, 0., 0.)),
+            )
+            .unwrap();
+        world.step(1. / 60.);
+        assert!(obstructed(&world, Vec3::ZERO, -Vec3::X * 0.15));
+        assert!(!obstructed(&world, -Vec3::X, -Vec3::X * 0.9));
+    }
+
     #[test]
     fn preparation_scales_with_hold_and_decays_across_frame_rates() {
         let p = PlayerState {
@@ -248,6 +301,23 @@ mod tests {
         );
         assert_eq!(views[0].camera.position, base.position);
         assert_eq!(views[0].camera.up, base.up);
+        m.apply(
+            &mut views,
+            Some((
+                p,
+                0.,
+                MotionSample {
+                    blocked: true,
+                    ..SPEEDS
+                },
+            )),
+            1,
+            0.,
+            false,
+            Strength::FULL,
+        );
+        assert_eq!(views[0].camera.position, base.position);
+        assert_eq!(views[0].camera.target, base.target);
         m.apply(
             &mut views,
             Some((p, 0., SPEEDS)),
@@ -338,7 +408,7 @@ mod tests {
                 MotionSample {
                     run: 3.,
                     sprint: 5.,
-                    preparation: 0.,
+                    ..SPEEDS
                 },
                 1,
                 dt,
@@ -355,7 +425,7 @@ mod tests {
                     MotionSample {
                         run: 3.,
                         sprint: 5.,
-                        preparation: 0.,
+                        ..SPEEDS
                     },
                     1,
                     dt,
@@ -387,7 +457,7 @@ mod tests {
             let speeds = MotionSample {
                 run: 3.,
                 sprint: 5.,
-                preparation: 0.,
+                ..SPEEDS
             };
             m.advance(p, 0., speeds, 1, dt, Strength::FULL);
             for _ in 0..2 {

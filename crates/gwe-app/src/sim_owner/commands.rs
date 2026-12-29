@@ -38,6 +38,7 @@ pub(crate) struct Input {
     pub movement: player::PlayerInput,
     /// Deterministic tape is sampled at the world boundary, even during catch-up.
     pub tape: bool,
+    pub camera_motion: bool,
     pub auto: Option<bool>,
     pub weapon: WeaponInput,
     pub camera: Vec3,
@@ -111,6 +112,7 @@ impl Input {
             muzzle: later.muzzle,
             ray: later.ray,
             wall_ray: later.wall_ray,
+            camera_motion: later.camera_motion,
             foot_probes: later.foot_probes,
             cuts: later.cuts,
             rendered: later.rendered,

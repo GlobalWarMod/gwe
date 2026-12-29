@@ -16,6 +16,7 @@ pub(super) struct Pose {
     pub aim: weapon_app::WeaponAim,
     pub body: body_app::BodyInput,
     listener: gwe_sound::PlayerState,
+    motion: crate::camera_motion::MotionSample,
     step_materials: [Option<u16>; 2],
     prev: Vec3,
     previous_gait_cycles: f64,
@@ -38,6 +39,7 @@ impl Pose {
                 ..body_app::BodyInput::from_player(p, false)
             },
             listener: audio_app::player_state(p),
+            motion: crate::camera_motion::motion_sample(p),
             step_materials: p.step_materials(),
             prev: p.controller.prev_position,
             previous_gait_cycles: p.controller.gait_cycles_at(0.0),
@@ -67,6 +69,7 @@ impl Pose {
         frame.body = Some(body_app::BodyInput { feet, gait_cycles, ..self.body });
         frame.eye = Some(self.eye + (feet - self.body.feet));
         frame.listener = Some(self.listener);
+        frame.motion_sample = self.motion;
         frame.step_materials = self.step_materials;
         gwe_profiler::plot("mt6/player_age_ms", age * 1000.);
     }
@@ -280,6 +283,9 @@ fn run(
             .map(|(id, at)| (id, at, initial.tick + steps + 1, Instant::now()));
         steps += count as u64;
         let mut pose = Pose::new(&p, state, initial.tick + steps, time);
+        if input.camera_motion {
+            pose.motion = pose.motion.checked(&p, physics);
+        }
         if let Some(probes) = input.foot_probes {
             foot_cache.sample(physics, probes, &mut pose.body, raw);
         }
