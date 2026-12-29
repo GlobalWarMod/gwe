@@ -749,6 +749,8 @@ pub struct Capabilities {
     pub multi_view: bool,
     /// Hardware ray tracing pipelines are available.
     pub rt: bool,
+    /// Fragment shaders can access a pair of writable/read-only storage buffers.
+    pub fragment_history: bool,
     /// Mesh shader pipelines are available.
     pub mesh_shaders: bool,
     /// Bindless-style resource arrays are available.

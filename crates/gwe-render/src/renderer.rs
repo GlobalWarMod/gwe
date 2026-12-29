@@ -767,6 +767,8 @@ mod local_projection;
 mod local_skin;
 #[path = "ray_budget.rs"]
 mod ray_budget;
+#[path = "ray_history.rs"]
+mod ray_history;
 
 
 #[path = "lamp_blockers.rs"]
@@ -1496,6 +1498,7 @@ pub struct Renderer {
     /// Optional static world geometry (real level) drawn in every view.
     next_dynamic: Option<std::ops::Range<usize>>,
     ray_lighting: Option<LightingPipelines>,
+    ray_history: Option<ray_history::History>,
     ray_budget: f32,
     ray_controller: ray_budget::Controller,
     world: Option<WorldGpu>,
@@ -4588,6 +4591,7 @@ impl Renderer {
             ui: UiGpu::new(),
             next_dynamic: None,
             ray_lighting: None,
+            ray_history: None,
             ray_budget: 1.0,
             ray_controller: ray_budget::Controller::new(
                 std::env::var("GWE_RT_TARGET_FPS").ok().as_deref(),
@@ -8609,9 +8613,22 @@ impl Renderer {
 
     fn refresh_ray_lighting(&mut self) {
         self.ray_lighting = None;
+        self.ray_history = None;
         let Some((layout, _, range)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) else { return };
         let Some(pipes) = &self.gbuffer_pipelines else { return };
-        match self.lighting_variant(&pipes.light_layout, self.gtao, Some((layout, *range))) {
+        if std::env::var("GWE_RT_TEMPORAL").as_deref() == Ok("1") {
+            match ray_history::History::new(self) {
+                Ok(history) => self.ray_history = Some(history),
+                Err(e) => eprintln!("RT temporal disabled: {e}"),
+            }
+        }
+        let build = |r: &Self| r.lighting_variant(&pipes.light_layout, r.gtao, Some((layout, *range)));
+        let mut result = build(self);
+        if result.is_err() && self.ray_history.take().is_some() {
+            eprintln!("RT temporal pipeline failed, retrying without history");
+            result = build(self);
+        }
+        match result {
             Ok(pipeline) => {
                 eprintln!("RT local shadows active, range {range} m");
                 self.ray_lighting = Some(pipeline);
@@ -8639,6 +8656,10 @@ impl Renderer {
         if let Some((layout, _)) = rays {
             layouts.push(layout.clone());
             vars.push(("ray_query", "1"));
+            if let Some(history) = &self.ray_history {
+                layouts.push(history.layout.clone());
+                vars.push(("ray_temporal", "1"));
+            }
         }
         let source_for = |vars: &[(&str, &str)]| -> Result<rhi::ShaderSource, RhiError> {
             if let Some((_, range)) = rays {
@@ -9843,6 +9864,20 @@ impl Renderer {
         let mut active = std::mem::take(&mut self.scratch_active);
         active.clear();
         active.extend((0..self.views.len()).filter(|&i| self.view_active_at(i, frame_index)));
+        if let Some(history) = &mut self.ray_history {
+            let t = &self.view_targets[PRIMARY_VIEW_INDEX];
+            let budget = if active.contains(&PRIMARY_VIEW_INDEX) && self.ray_lighting.is_some() {
+                self.ray_budget
+            } else {
+                0.0
+            };
+            history.prepare(
+                self.device.as_ref(),
+                self.views[PRIMARY_VIEW_INDEX].camera,
+                t.width as f32 / t.height.max(1) as f32,
+                budget,
+            );
+        }
         if let Some(world) = &mut self.world {
             world.refresh_views.fill(false);
         }
@@ -11911,7 +11946,12 @@ impl Renderer {
         };
         pe.set_pipeline(pipeline);
         pe.set_bind_group(0, &gb.light_bind_group, &[]);
-        if let Some(((_, bg, _), _)) = rays { pe.set_bind_group(2, bg, &[]); }
+        if let Some(((_, bg, _), _)) = rays {
+            pe.set_bind_group(2, bg, &[]);
+            if let Some(history) = &self.ray_history {
+                pe.set_bind_group(3, history.group(), &[]);
+            }
+        }
         if let Some(sbg) = self.shadow_gpu.sample_bind_groups.get(self.shadow_source(view_index)) {
             pe.set_bind_group(1, sbg, &[]);
         }
