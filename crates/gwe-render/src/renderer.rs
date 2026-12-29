@@ -4339,7 +4339,9 @@ impl Renderer {
                 &world_lmap_sampler,
                 &world_sampler,
                 &sky_fallback,
-                &sky_fallback,
+                // The initial mode is procedural. This must also work
+                // without ever loading a weather cube or legacy texture.
+                &clouds_noise,
                 &clouds_uniforms[vi],
             )?;
             sky_uniforms.push(uniform);

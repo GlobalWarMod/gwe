@@ -451,7 +451,7 @@ mod tests {
         low.layers.drain(..2);
         for i in 0..256 {
             let at = [(i % 16) as f32 * 250.0, (i / 16) as f32 * 250.0];
-            let shadow = |p, s, t| cloud_shadow_multiplier(at, t, p, s, w, [0.0, 1.0, 0.0], 1.0);
+            let shadow = |p: &CloudProfile, s: &CloudSettings, t| cloud_shadow_multiplier(at, t, p, s, w, [0.0, 1.0, 0.0], 1.0);
             let start = shadow(&p, &s, 0.0);
             assert!((0.55..=1.0).contains(&start));
             if (start - shadow(&p, &s, 60.0)).abs() > 0.05 { moved += 1; }
