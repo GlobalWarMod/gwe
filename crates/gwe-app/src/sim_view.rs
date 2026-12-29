@@ -77,7 +77,9 @@ const CHEST_HEIGHT: f32 = 1.1;
 /// A few dot products per NPC are cheaper than dispatching a Rayon job for
 /// ordinary rooms. Keep coarse batches for large populations.
 const PARALLEL_THRESHOLD: usize = 2048;
-const CLASSIFY_MIN_BATCH: usize = 512;
+// At 50k this issues seven chunks per camera in a single pool dispatch.
+// Keep the render thread from flooding the simulation pool with small jobs.
+const CLASSIFY_BATCH: usize = 8192;
 /// Up to this many instances the anim/instance views live on the stack.
 const STACK_INSTANCES: usize = 256;
 
@@ -202,84 +204,99 @@ pub struct SelectStats {
     pub culled_frustum: usize,
 }
 
-/// Culls `positions` (agent id + feet position) and selects the nearest
-/// `limit` visible agents. `classified` and `candidates` are reused scratch
-/// buffers (no allocation once warm). Positions above [`PARALLEL_THRESHOLD`]
-/// are classified with `rayon`.
-fn select_agents(
+// Keep only agents that survive the broad cull. Each part belongs to
+// one camera and a disjoint range of the immutable position buffer.
+#[derive(Default)]
+struct CameraPart {
+    inside: Vec<(f32, usize)>,
+    fringe: Vec<(f32, usize)>,
+    stats: SelectStats,
+}
+
+impl CameraPart {
+    fn classify(&mut self, positions: &[(usize, Vec3)], cull: &SimCull) {
+        self.inside.clear();
+        self.fringe.clear();
+        self.stats = SelectStats { total: positions.len(), ..Default::default() };
+        for &(agent, feet) in positions {
+            let center = feet + Vec3::Y * CHEST_HEIGHT;
+            match cull.classify(center) {
+                CullClass::Distance => self.stats.culled_distance += 1,
+                CullClass::Frustum => self.stats.culled_frustum += 1,
+                CullClass::Visible => {
+                    self.stats.in_cone += 1;
+                    // A sphere touching a plane must not displace a centre
+                    // that is actually inside the camera.
+                    let d = center - cull.eye;
+                    let d2 = d.length_squared();
+                    let z = d.dot(cull.forward);
+                    let fringe = z < cull.near || z > cull.far
+                        || d.dot(cull.right).abs() > cull.tan_half_h * z
+                        || d.dot(cull.up).abs() > cull.tan_half_v * z
+                        || d2 > cull.max_distance * cull.max_distance;
+                    if fringe {
+                        self.fringe.push((d2, agent));
+                    } else {
+                        self.inside.push((d2, agent));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One handoff for all active cameras. Reuse high-water capacity when
+// the scope opens and closes. Only return parts written this frame.
+fn classify_views<'a>(
     positions: &[(usize, Vec3)],
-    cull: &SimCull,
+    volumes: &[SimCull],
+    scratch: &'a mut Vec<CameraPart>,
+) -> impl Iterator<Item = &'a [CameraPart]> {
+    let n = positions.len();
+    let per_view = n.div_ceil(CLASSIFY_BATCH).max(1);
+    let used = volumes.len() * per_view;
+    if scratch.len() < used {
+        scratch.resize_with(used, CameraPart::default);
+    }
+    let parts = &mut scratch[..used];
+    let classify = |(i, part): (usize, &mut CameraPart)| {
+        let start = (i % per_view) * CLASSIFY_BATCH;
+        part.classify(&positions[start..(start + CLASSIFY_BATCH).min(n)], &volumes[i / per_view]);
+    };
+    if used > 1 && n > PARALLEL_THRESHOLD && rayon::current_num_threads() > 1 {
+        let _z = gwe_profiler::zone!("npc/classify_parallel");
+        parts.par_iter_mut().enumerate().for_each(|entry| {
+            let _z = gwe_profiler::tracy_zone!(rayon, "worker/npc/classify");
+            classify(entry);
+        });
+    } else {
+        parts.iter_mut().enumerate().for_each(classify);
+    }
+    parts.chunks_exact(per_view)
+}
+
+fn select_camera(
+    parts: &[CameraPart],
     limit: usize,
-    classified: &mut Vec<(f32, usize, u8)>,
     candidates: &mut Vec<(f32, usize)>,
 ) -> SelectStats {
-    classified.clear();
-    let classify = |&(agent, feet): &(usize, Vec3)| -> (f32, usize, u8) {
-        let center = feet + Vec3::Y * CHEST_HEIGHT;
-        let d2 = center.distance_squared(cull.eye);
-        let mut class = cull.classify(center) as u8;
-        if class == 0 {
-            // When K is tight, an inflated envelope touching a plane must
-            // not displace a centre that is actually in the camera.
-            let d = center - cull.eye;
-            let z = d.dot(cull.forward);
-            if z < cull.near || z > cull.far
-                || d.dot(cull.right).abs() > cull.tan_half_h * z
-                || d.dot(cull.up).abs() > cull.tan_half_v * z
-                || d2 > cull.max_distance * cull.max_distance
-            {
-                class = 3;
-            }
-        }
-        (d2, agent, class)
-    };
-    let mut stats = SelectStats {
-        total: positions.len(),
-        ..Default::default()
-    };
+    let mut stats = SelectStats::default();
     candidates.clear();
-    let mut collect = |(d2, agent, class)| match class {
-        0 => {
-            stats.in_cone += 1;
-            candidates.push((d2, agent));
-        }
-        3 => stats.in_cone += 1,
-        1 => stats.culled_distance += 1,
-        _ => stats.culled_frustum += 1,
-    };
-    let parallel = positions.len() > PARALLEL_THRESHOLD && rayon::current_num_threads() > 1;
-    if parallel {
-        let _z = gwe_profiler::zone!("npc/classify_parallel");
-        positions
-            .par_iter()
-            .with_min_len(CLASSIFY_MIN_BATCH)
-            .map_init(
-                || gwe_profiler::tracy_zone!(rayon, "worker/npc/classify"),
-                |_, pos| classify(pos),
-            )
-            .collect_into_vec(&mut *classified);
-        classified.iter().copied().for_each(collect);
-    } else {
-        // Keep only the fringe for the second priority class.
-        for pos in positions {
-            let item = classify(pos);
-            collect(item);
-            if item.2 == 3 {
-                classified.push(item);
-            }
-        }
+    for part in parts {
+        stats.total += part.stats.total;
+        stats.in_cone += part.stats.in_cone;
+        stats.culled_distance += part.stats.culled_distance;
+        stats.culled_frustum += part.stats.culled_frustum;
+        candidates.extend_from_slice(&part.inside);
     }
     nearest(candidates, limit);
     if candidates.len() < limit && stats.in_cone > candidates.len() {
         let start = candidates.len();
-        candidates.extend(classified.iter().filter_map(|&(d2, id, class)| {
-            (class == 3).then_some((d2, id))
-        }));
+        for part in parts {
+            candidates.extend_from_slice(&part.fringe);
+        }
         nearest_prefix(&mut candidates[start..], limit - start);
         candidates.truncate(limit);
-    }
-    if !parallel {
-        classified.clear();
     }
     stats.visible = candidates.len();
     stats
@@ -1063,8 +1080,9 @@ pub struct SimNpcView {
     /// Per-agent animation state (grows with the simulation agent count).
     states: Vec<Option<Box<SimActor>>>,
     inputs: NpcInputs,
-    /// Reused scratch: `(distance_sq, agent, class)` of the last cull pass.
-    classified: Vec<(f32, usize, u8)>,
+    /// Active camera volumes and per-camera batches of visible candidates.
+    volumes: Vec<SimCull>,
+    classified: Vec<CameraPart>,
     /// Reused scratch: nearest visible `(distance_sq, agent)` pairs.
     candidates: PoseQueues,
     /// Agents selected for rendering this frame (nearest first).
@@ -1142,6 +1160,7 @@ impl SimNpcView {
             max_instances,
             states: Vec::new(),
             inputs: NpcInputs::default(),
+            volumes: Vec::new(),
             classified: Vec::new(),
             candidates: PoseQueues::default(),
             selected: Vec::new(),
@@ -1390,6 +1409,8 @@ impl SimNpcView {
         self.candidates.used = 0;
         let settings = renderer.shadows();
         let primary_size = renderer.primary_size();
+        self.volumes.clear();
+        let mut primary = None;
         // Cameras first for very small K. Primary statistics still refer
         // solely to the Primary cone, while selected counts distinct poses.
         for (i, view) in renderer.views().iter().enumerate() {
@@ -1400,11 +1421,15 @@ impl SimNpcView {
             let volume = SimCull::from_view(
                 &view.camera, w as f32 / h as f32, cull.max_distance, cull.radius,
             );
-            let stats = select_agents(
-                &self.inputs.positions, &volume, self.max_instances,
-                &mut self.classified, self.candidates.next(),
-            );
             if view.id == ViewId::PRIMARY {
+                primary = Some(self.volumes.len());
+            }
+            self.volumes.push(volume);
+        }
+        let views = classify_views(&self.inputs.positions, &self.volumes, &mut self.classified);
+        for (i, parts) in views.enumerate() {
+            let stats = select_camera(parts, self.max_instances, self.candidates.next());
+            if primary == Some(i) {
                 select = stats;
             }
         }
@@ -1888,6 +1913,17 @@ mod tests {
         assert_eq!(remote_step(Vec3::ZERO, Vec3::X * 5., dt, true), 0.);
     }
 
+    fn select_agents(
+        positions: &[(usize, Vec3)],
+        cull: &SimCull,
+        limit: usize,
+        scratch: &mut Vec<CameraPart>,
+        selected: &mut Vec<(f32, usize)>,
+    ) -> SelectStats {
+        let parts = classify_views(positions, std::slice::from_ref(cull), scratch).next().unwrap();
+        select_camera(parts, limit, selected)
+    }
+
     fn test_cull() -> SimCull {
         // Camera at origin looking down -Z, 60 deg vertical FOV, 16:9 aspect.
         let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), 60.0);
@@ -2139,13 +2175,57 @@ mod tests {
     }
 
     #[test]
+    fn multi_view_selection_reuses_only_active_parts_and_keeps_centre_priority() {
+        let front = test_cull();
+        let back = SimCull { forward: -front.forward, ..front };
+        let empty = SimCull { max_distance: 0., radius: 0., ..front };
+        let views = [front, back, empty];
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let mut scratch = Vec::new();
+        let mut selected = Vec::new();
+        let positions: Vec<_> = (0..(2 * CLASSIFY_BATCH + 1)).rev().map(|id| {
+            let p = match id % 4 {
+                // A close point just outside the image but inside the sphere slack.
+                0 => Vec3::new(front.tan_half_h * 5. + 0.1, -CHEST_HEIGHT, -5.),
+                1 => Vec3::new(0., -CHEST_HEIGHT, -20.),
+                2 => Vec3::new(0., -CHEST_HEIGHT, 10.),
+                _ => Vec3::Z * -400.,
+            };
+            (id, p)
+        }).collect();
+
+        for count in [3, 0, 1, 2, 3] {
+            let mut observed = Vec::new();
+            pool.install(|| {
+                for parts in classify_views(&positions, &views[..count], &mut scratch) {
+                    let stats = select_camera(parts, 3, &mut selected);
+                    observed.push((stats, selected.iter().map(|&(_, id)| id).collect::<Vec<_>>()));
+                }
+            });
+            assert_eq!(observed.len(), count);
+            for (i, (stats, ids)) in observed.iter().enumerate() {
+                assert_eq!(stats.total, positions.len());
+                assert_eq!(stats.total, stats.culled_distance + stats.culled_frustum + stats.in_cone);
+                match i {
+                    0 => assert_eq!(ids, &[1, 5, 9]),
+                    1 => assert_eq!(ids, &[2, 6, 10]),
+                    _ => assert!(ids.is_empty()),
+                }
+            }
+        }
+        let mixed = [(0, positions.last().unwrap().1), (1, Vec3::new(0., -CHEST_HEIGHT, -20.))];
+        select_agents(&mixed, &front, 2, &mut scratch, &mut selected);
+        assert_eq!(selected.iter().map(|&(_, id)| id).collect::<Vec<_>>(), [1, 0]);
+    }
+
+    #[test]
     fn selection_matches_full_sort_across_dispatch_and_tied_cutoffs() {
         let cull = test_cull();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let mut scratch = Vec::new();
         let mut selected = Vec::new();
         // Alternate large and small frames to catch stale scratch entries.
-        for n in [PARALLEL_THRESHOLD + 1, 0, 256, 10_000, PARALLEL_THRESHOLD, 1] {
+        for n in [PARALLEL_THRESHOLD + 1, 0, 256, 10_000, PARALLEL_THRESHOLD, 1, 50_000] {
             let positions: Vec<_> = (0..n).rev().map(|id| {
                 let z = match id % 7 {
                     0 => 20.0,
@@ -2173,7 +2253,9 @@ mod tests {
                 });
                 assert_eq!(actual, expected);
                 assert_eq!(selected, &reference[..expected.visible]);
-                assert_eq!(scratch.len(), if n > PARALLEL_THRESHOLD { n } else { 0 });
+                let parts = &scratch[..n.div_ceil(CLASSIFY_BATCH).max(1)];
+                assert_eq!(parts.iter().map(|p| p.stats.total).sum::<usize>(), n);
+                assert_eq!(parts.iter().map(|p| p.inside.len() + p.fringe.len()).sum::<usize>(), expected.in_cone);
             }
         }
     }
