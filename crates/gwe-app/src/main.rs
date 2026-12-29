@@ -44,6 +44,7 @@ mod world_view;
 mod sim_owner;
 mod transition_probe;
 mod neighbors;
+mod journey;
 mod weather_app;
 #[cfg(test)]
 mod weather_app_tests;
@@ -157,6 +158,8 @@ struct Config {
     campaign_epoch_ms: u64,
     /// Maximum number of simulated agents rendered as skinned NPCs (`--sim-render`, default 64).
     transition_probe: bool,
+    level_transitions: bool,
+    travel_route: Vec<String>,
     sim_render: usize,
     /// Culling distance of the simulated agents from the camera (`--sim-distance`, default 100 m).
     sim_distance: f32,
@@ -465,6 +468,8 @@ impl Default for Config {
             campaign_scale: 1,
             campaign_epoch_ms: 0,
             transition_probe: false,
+            level_transitions: false,
+            travel_route: Vec::new(),
             sim_render: 64,
             sim_distance: sim_view::DEFAULT_CULL_DISTANCE,
             sim_combat: false,
@@ -721,6 +726,8 @@ fn print_help() {
     println!("  --weather-gust-period S   wind gust period seconds 0.5..=60 (default 4)");
     println!("  --campaign-scale N   new world clock multiplier (1..60, default 1), including offline ALife and dynamic weather");
     println!("  --campaign-epoch-ms N  initial campaign timestamp in milliseconds (default 0, restored from saves)");
+    println!("  --travel-route A,B   exercise linked destinations in headless --play");
+    println!("  --level-transitions  experimental offline travel via level changers (--play)");
     println!("  --probe-transitions  report level changer volumes and player crossings without teleporting (--play)");
     println!("  --weather-dynamic [seed]  dynamic weather transitions: hold 240 s / blend 10 s between clear|pasmurno|rain|groza (deterministic seed, default 1; default off)");
     println!("  --no-weather-dynamic      disable dynamic weather (same as `--weather-dynamic off` / `r_weather_dynamic 0`)");
@@ -1296,6 +1303,11 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     .parse()
                     .map_err(|e| format!("bad --sim-agents: {e}"))?
             }
+            "--travel-route" => {
+                cfg.travel_route = next("--travel-route")?.split(',').map(str::to_owned).collect();
+                cfg.level_transitions = true;
+            }
+            "--level-transitions" => cfg.level_transitions = true,
             "--probe-transitions" => cfg.transition_probe = true,
             "--sim-render" => {
                 cfg.sim_render = next("--sim-render")?
@@ -2098,6 +2110,13 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     for spec in &cfg.binds {
         gwe_input::parse_bind_spec(spec).map_err(|error| format!("bad --bind '{spec}': {error}"))?;
+    }
+    if cfg.level_transitions && (!cfg.play || cfg.net_host || cfg.net_connect.is_some()
+        || cfg.moving_prop.is_some() || cfg.free_cam || cfg.stress_platform || cfg.npcs != 0) {
+        return Err("level transitions require offline --play without free camera, demo NPCs or moving props".into());
+    }
+    if !cfg.travel_route.is_empty() && !cfg.headless {
+        return Err("--travel-route requires --headless".into());
     }
     Ok(cfg)
 }
@@ -3843,13 +3862,18 @@ fn run_headless(
     let weather_generation = 0u64;
     print_render_options(cfg);
 
-    let focus = upload_scene(
+    let mut focus = upload_scene(
         &mut renderer, cfg, assets.as_deref(), &mut display, &startup::Cancel::default(),
     )?;
     let DisplayAssets {
         mut npcs, mut sim_view, mut viewmodel, mut offhand, mut body, mut ui, mut details,
     } = *display;
     let mut neighbors = neighbors::Neighbors::new(cfg, assets.as_deref());
+    let mut items=items;
+    let mut journey=journey::Journey::default();
+    let mut route=cfg.travel_route.iter();
+    let travel_world=cfg.level_transitions.then(journey::Mount::new);
+    let mut route_frame=0;
     let mut prop = assets.as_ref().and_then(|a| a.moving_prop.clone());
     let mut cull = cull::CullContext::from_scene(
         assets.as_deref(), renderer.views(), items.as_ref(), cfg,
@@ -3917,6 +3941,26 @@ fn run_headless(
             lua_ui.pump_net();
         }
         drop(services);
+        if let Some(world)=travel_world.as_ref() {
+            if frames_done>=route_frame && !journey.busy() {
+                if let Some(n)=route.next() {
+                    let t=transitions.as_mut().ok_or("missing transition graph")?;
+                    t.select_link(n)?;
+                }
+            }
+            if let Some(epoch)=journey.poll(&mut neighbors,journey::Active{
+                player:&mut player,sim:&mut sim,items:&mut items,cull:&mut cull,focus:&mut focus,
+                tracker:&mut transitions,renderer:&mut renderer,store:save_store,world:world.0,
+            }){
+                route_frame=frames_done+30;
+                motion=Default::default();
+                actor_views.begin_epoch(epoch);
+                details=None;
+                let tick=sim.as_ref().map_or(0,|rt|rt.ticks());
+                autosave_timer.reset_world(tick);
+                if let Some(w)=weapon.as_mut(){w.begin_world(tick,sim.as_ref().map_or(0.,|rt|rt.accumulator()))?;}
+            }
+        }
         let _zframe = gwe_profiler::zone!("frame");
         // 1) World schedule (plan 62 §4 T1): the world clock is the single owner
         // of the fixed-step decision, exactly as in the windowed loop. The
@@ -5282,6 +5326,7 @@ fn run_windowed(
     let window_resumed_for_handler = window_resumed.clone();
     // Level CPU data is handed over to the renderer on window resume, then
     // released.
+    let mut journey=journey::Journey::default();
     let mut neighbors = neighbors::Neighbors::new(&cfg, assets.as_deref());
     let level_slot: Rc<RefCell<Option<Arc<level::LevelAssets>>>> = Rc::new(RefCell::new(assets));
     let level_for_handler = level_slot.clone();
@@ -5837,7 +5882,7 @@ fn run_windowed(
                         Ok(WindowedState {
                             prop,
                             // The network session still owns its synchronous tick loop.
-                            threaded: sim.is_some() && net.is_none() && cfg.moving_prop.is_none(),
+                            threaded: !cfg.level_transitions && sim.is_some() && net.is_none() && cfg.moving_prop.is_none(),
                             owner: None,
                             owner_tail: None,
                             world: world_id,
@@ -6677,6 +6722,15 @@ fn run_windowed(
                     // the world views, timeline and autosave countdown from the
                     // new epoch. A rejected load does not bump the generation
                     // and never re-runs executed commands.
+                    if cfg.level_transitions && st.owner.is_none() && st.net.is_none() {
+                        if let Some(epoch)=journey.poll(&mut neighbors,journey::Active{
+                            player:&mut st.player,sim:&mut st.sim,items:&mut st.items,cull:&mut st.cull,focus:&mut st.focus,
+                            tracker:&mut transitions,renderer:&mut st.renderer,store:&mut save_store_for_handler.borrow_mut(),world:st.world,
+                        }){
+                            st.world_generation=epoch;
+                            st.details=None;
+                        }
+                    }
                     let ui_epoch = st
                         .sim
                         .as_ref()
@@ -8442,7 +8496,7 @@ fn main() {
     let model = weapon.as_ref().and_then(|w| w.viewmodel_model()).map(str::to_owned);
     let has_sim = sim.is_some();
     let mut transitions = None;
-    if cfg.transition_probe {
+    if cfg.transition_probe || cfg.level_transitions {
         if let (Some(a), Some(p)) = (assets.as_ref(), player_state.as_ref()) {
             let pos = p.controller.player.position;
             match transition_probe::Tracker::new(&cfg.root, &a.level_name) {

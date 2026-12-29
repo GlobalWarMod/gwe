@@ -54,7 +54,8 @@ fn rank(gates: &[Gate], at: Vec3, mode: u8) -> Vec<String> {
         .map(|(n, _)| n.to_owned())
         .collect()
 }
-type Resident = std::sync::Mutex<HashMap<String, Renderer>>;
+use super::journey::{Local, Scene};
+type Resident = std::sync::Mutex<HashMap<String, Scene>>;
 struct Job {
     scenes: std::sync::Weak<Resident>,
     idle: Arc<std::sync::atomic::AtomicBool>,
@@ -70,11 +71,15 @@ pub struct Neighbors {
     source: Option<String>,
     job: Option<Job>,
     opts: level::LoadOptions,
+    config: Option<super::Config>,
+    target: Option<String>,
 }
 impl Neighbors {
     pub fn new(cfg: &super::Config, assets: Option<&level::LevelAssets>) -> Self {
         Self {
             root: cfg.root.clone(),
+            config: cfg.level_transitions.then(|| cfg.clone()),
+            target: None,
             source: assets.map(|a| a.level_name.clone()),
             job: None,
             opts: level::LoadOptions {
@@ -88,14 +93,31 @@ impl Neighbors {
     }
     /// Hand off ownership only when a transition is authorized by gameplay.
     #[allow(dead_code)]
-    pub fn take_staged(&self, name: &str) -> Option<Renderer> {
+    pub fn take_staged(&self, name: &str) -> Option<Scene> {
         let job = self.job.as_ref()?;
         if job.cancel.cancelled() {
             return None;
         }
         job.scenes.upgrade()?.try_lock().ok()?.remove(name)
     }
+    fn invalidate(&mut self) {
+        if let Some(job) = &self.job {
+            job.cancel.cancel();
+            let _ = job.tx.try_send(Vec3::ZERO);
+        }
+    }
+    pub fn request(&mut self, target: Option<&str>) {
+        if self.target.as_deref() != target {
+            self.invalidate();
+            self.target = target.map(str::to_owned);
+        }
+    }
+    pub fn rebase(&mut self, name: &str) {
+        self.invalidate();
+        self.source = Some(name.to_owned());
+    }
     pub fn frame(&mut self, mode: u8, pos: Vec3, device: &Arc<dyn Device>) {
+        let mode = if self.target.is_some() { 3 } else { mode };
         let Some(source) = self.source.as_ref() else {
             return;
         };
@@ -130,11 +152,13 @@ impl Neighbors {
         let scenes = Arc::downgrade(&resident);
         let idle = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let waiting = idle.clone();
+        let cfg = self.config.clone();
+        let target = self.target.clone();
         match std::thread::Builder::new()
             .name("gwe-neighbors".into())
             .spawn(move || {
                 if let Err(e) = run(
-                    root, name, mode, pos, gpu, opts, &stop, rx, resident, waiting,
+                    root, name, mode, pos, gpu, opts, &stop, rx, resident, waiting, cfg, target,
                 ) {
                     if !stop.cancelled() {
                         log::warn!("neighbors: {e}")
@@ -177,8 +201,13 @@ fn run(
     rx: Receiver<Vec3>,
     resident: Arc<Resident>,
     idle: Arc<std::sync::atomic::AtomicBool>,
+    cfg: Option<super::Config>,
+    target: Option<String>,
 ) -> Result<(), String> {
-    let gates = exits(&root, &name)?;
+    let mut gates = exits(&root, &name)?;
+    if let Some(n) = target {
+        gates.retain(|(k, _)| *k == n);
+    }
     let budget = super::startup::mib("GWE_NEIGHBOR_MIB", if mode == 2 { 4096 } else { 1536 })?;
     let quota = super::startup::mib("GWE_ATLAS_UPLOAD_MIB", 2)?.clamp(1 << 20, 64 << 20);
     let mut ready = HashMap::<String, usize>::new();
@@ -215,7 +244,7 @@ fn run(
         };
         let start = std::time::Instant::now();
         let result = (|| -> Result<_, String> {
-            let data = level::load_background_options(&root, &n, stop, opts)?;
+            let mut data = level::load_background_options(&root, &n, stop, opts)?;
             if data.level_name != n || data.batches.is_empty() {
                 return Err("unexpected or empty scene".into());
             }
@@ -241,7 +270,7 @@ fn run(
                     &data.mesh,
                     &data.textures,
                     &data.batches,
-                    None,
+                    data.rain_cover.as_ref(),
                     quota,
                     |dev, size| {
                         if used == 0 || size > quota.saturating_sub(used) {
@@ -269,7 +298,13 @@ fn run(
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
-            Ok((renderer, bytes))
+            renderer.set_indoor_lamps(&data.indoor_lamps);
+            stop.check()?;
+            let local = cfg
+                .as_ref()
+                .map(|cfg| Local::prepare(cfg, &mut data, &renderer))
+                .transpose()?;
+            Ok((Scene { renderer, local }, bytes))
         })();
         match result {
             Ok(scene) => {
@@ -313,6 +348,8 @@ fn neighbor_handoff() {
         source: Some("l02_garbage".into()),
         job: None,
         opts: level::LoadOptions::default(),
+        config: None,
+        target: None,
     };
     let pos = Vec3::ZERO;
     let goals = rank(&exits(&loader.root, "l02_garbage").unwrap(), pos, 2);
@@ -338,7 +375,7 @@ fn neighbor_handoff() {
         gpu.allocator_report().map(|a| a.allocated_bytes >> 20)
     );
     let time = std::time::Instant::now();
-    let mut next = loader.take_staged(&goals[0]).unwrap();
+    let mut next = loader.take_staged(&goals[0]).unwrap().renderer;
     assert!(loader.take_staged(&goals[0]).is_none());
     assert!(next.frame(None).unwrap().views[0].rendered);
     gpu.poll(true);

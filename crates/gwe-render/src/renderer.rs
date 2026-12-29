@@ -5844,6 +5844,21 @@ impl Renderer {
         self.world = None;
     }
 
+    /// Transfer only level-owned resources. Keep the active surface, camera and HUD.
+    pub fn exchange_level(&mut self, staged: &mut Self) -> Result<(), RhiError> {
+        if !Arc::ptr_eq(&self.device, &staged.device) || staged.world.is_none() {
+            return Err(RhiError::Backend("incompatible staged world".into()));
+        }
+        std::mem::swap(&mut self.world, &mut staged.world);
+        std::mem::swap(&mut self.ray_lighting, &mut staged.ray_lighting);
+        self.ray_history = None;
+        self.set_indoor_lamps(&staged.indoor_lamps);
+        self.clear_details();
+        self.clear_bullet_fx();
+        self.clear_laser_dot();
+        Ok(())
+    }
+
     /// Summary of the currently uploaded world mesh, if any.
     pub fn world_stats(&self) -> Option<WorldStats> {
         self.world.as_ref().map(|w| WorldStats {
