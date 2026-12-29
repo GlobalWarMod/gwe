@@ -971,6 +971,53 @@ impl TradeMarket {
         Ok((unit, total))
     }
 
+    /// Price one specific copy without changing stock, money or ownership.
+    /// The transaction still checks wallet, capacity and availability at commit.
+    pub fn quote_instance(
+        &self,
+        inventory: &Inventory,
+        registry: &ItemRegistry,
+        trader_id: &str,
+        id: u64,
+        side: TradeSide,
+    ) -> Result<(String, i64), TradeError> {
+        let key = trader_id.trim().to_ascii_lowercase();
+        let trader = self.db.traders.get(&key)
+            .ok_or_else(|| TradeError::UnknownTrader(key.clone()))?;
+        let item = match side {
+            TradeSide::Buy => self.buyback.get(&id)
+                .filter(|(owner, _, _)| owner == &key)
+                .map(|(_, _, v)| v)
+                .ok_or_else(|| TradeError::InvalidState("unknown buyback item".into()))?,
+            TradeSide::Sell => inventory.instances.get(&id)
+                .filter(|v| v.slot.is_none())
+                .ok_or_else(|| TradeError::InvalidState("item not in bag".into()))?,
+        };
+        let section = &item.section;
+        let condition = f32::from(item.condition) / 10000.0;
+        let (factor, discount) = match side {
+            TradeSide::Buy => (
+                *trader.sell_whitelist.get(section).ok_or_else(|| TradeError::NotSoldByTrader {
+                    trader: key, item: section.clone(),
+                })?,
+                trader.discount_buy,
+            ),
+            TradeSide::Sell => {
+                let factor = *trader.buy_whitelist.get(section)
+                    .ok_or_else(|| TradeError::NotBoughtByTrader {
+                        trader: key, item: section.clone(),
+                    })?;
+                if condition < trader.condition_factor {
+                    return Err(TradeError::RefusedCondition {
+                        condition, min_condition: trader.condition_factor,
+                    });
+                }
+                (factor, trader.discount_sell)
+            }
+        };
+        Ok((section.clone(), unit_price(item.cost(registry)?, factor, discount, condition)))
+    }
+
     /// Actor buys `count` items of `section` from `trader_id`.
     ///
     /// Checks (in this order): trader, count, item definition, sell

@@ -8,6 +8,7 @@
 //! | `gwe.trade.trader(id)` | trader table (`id`, `goods`, `stock`, `sell`, `buy`, discounts, `condition_factor`, ...) or `nil` |
 //! | `gwe.trade.price(trader, item[, count[, side]])` | `{ unit, total, count, side }` or `nil, err` (`side` = `"buy"` default / `"sell"`) |
 //! | `gwe.trade.buy(trader, item, count)` | receipt `{ ok, trader, item, count, unit_price, total, money, stock, weight }` or `nil, err` |
+//! | gwe.trade.price_instance(trader, id, side) | exact copy quote without a transaction |
 //! | gwe.trade.instances([trader]) | bag copies or trader buybacks with opaque decimal string IDs |
 //! | gwe.trade.sell_instance(trader, id) / buy_instance(trader, id) | exact copy receipt or nil, err |
 //! | `gwe.trade.sell(trader, item, count)` | same receipt (the actor sells to the trader) or `nil, err` |
@@ -1188,6 +1189,38 @@ pub(crate) fn register_natives(
             Ok(array(rows))
         }))?;
     }
+    {
+        let shared = shared.clone();
+        let inventory = inventory.clone();
+        host.register_fn("gwe.trade._price_instance", native(move |args| {
+            let trader = str_arg(args, 0, "trader")?;
+            let id = str_arg(args, 1, "id")?.parse::<u64>()
+                .map_err(|_| ScriptError::native("invalid instance ID"))?;
+            let name = str_arg(args, 2, "side")?;
+            let side = match name {
+                "buy" => TradeSide::Buy,
+                "sell" => TradeSide::Sell,
+                _ => return Err(ScriptError::native("invalid trade side")),
+            };
+            let inner = shared.lock_loaded();
+            let quote = inventory.with_lock(|inv| {
+                inner.market.quote_instance(inv, inner.items.registry(), trader, id, side)
+            });
+            Ok(match quote {
+                Ok((section, price)) => table(vec![
+                    ("ok", ScriptValue::Bool(true)),
+                    ("id", ScriptValue::Str(id.to_string())),
+                    ("trader", ScriptValue::Str(trader.trim().to_ascii_lowercase())),
+                    ("item", ScriptValue::Str(section)),
+                    ("count", ScriptValue::Int(1)),
+                    ("unit", ScriptValue::Int(price)),
+                    ("total", ScriptValue::Int(price)),
+                    ("side", ScriptValue::Str(name.to_owned())),
+                ]),
+                Err(err) => fail_table(err.to_string()),
+            })
+        }))?;
+    }
     for (name, buying) in [("gwe.trade._buy_instance", true), ("gwe.trade._sell_instance", false)] {
         let shared = shared.clone();
         let inventory = inventory.clone();
@@ -1305,6 +1338,10 @@ local function instance_transaction(fn, trader_id, id)
     res.id = id
     dispatch_money(res)
     return res
+end
+
+function trade.price_instance(trader_id, id, side)
+    return trade_result(trade._price_instance(trader_id, id, side), "gwe.trade.price_instance")
 end
 
 function trade.buy_instance(trader_id, id)
