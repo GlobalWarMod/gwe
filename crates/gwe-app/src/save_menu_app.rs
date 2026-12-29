@@ -349,6 +349,12 @@ impl SaveMenuApp {
                 slot,
             });
         }
+        if let Some(strings) = &self.strings {
+            if let Some(save) = strings.resolve("ui_mm_save_game").filter(|s| !s.trim().is_empty()) {
+                rows[0].label = format!("{save} (+) {}", self.new_slot);
+                rows[0].detail = format!("{save} [Enter]\nappdata/saves/{}.gwesave", self.new_slot);
+            }
+        }
         self.model.rows = rows;
         self.row_sources = row_sources;
         self.model.selected = if keep_first {
@@ -510,11 +516,20 @@ impl SaveMenuApp {
         None
     }
 
+    fn delete_cancelled_status(&mut self) {
+        let status = self.strings.as_ref().and_then(|strings| {
+            let delete = strings.resolve("ui_mm_delete")?;
+            let cancel = strings.resolve("ui_mm_cancel")?;
+            Some(format!("{delete} — {cancel}"))
+        });
+        self.set_status(status.unwrap_or_else(|| "Delete cancelled".to_owned()));
+    }
+
     fn request_close(&mut self) -> Option<SaveMenuAction> {
         if self.model.confirm_delete.take().is_some() {
             self.pending_delete = None;
             self.stats.cancelled += 1;
-            self.set_status("Delete cancelled");
+            self.delete_cancelled_status();
         } else {
             self.close();
         }
@@ -676,7 +691,7 @@ impl SaveMenuApp {
                 if self.tree.hit_test(&layout, p).is_none() {
                     if self.model.confirm_delete.is_some() {
                         self.cancel_confirm();
-                        self.set_status("Delete cancelled");
+                        self.delete_cancelled_status();
                     } else {
                         self.close();
                     }
@@ -793,9 +808,25 @@ impl SaveMenuApp {
         let nodes = build_save_menu(&mut tree, root, &self.model);
         if let Some(strings) = &self.strings {
             let confirming = self.model.confirm_delete.is_some();
+            let text = |key: &str| strings.resolve(key).filter(|s| !s.trim().is_empty());
+            if let (Some(save), Some(load)) = (text("ui_mm_save_game"), text("ui_mm_load_game")) {
+                let count = self.model.rows.iter().filter(|row| row.existing).count();
+                tree.set_text(nodes.title, format!("{save} / {load} ({count})"));
+            }
+            if let Some(slot) = &self.model.confirm_delete {
+                if let (Some(question), Some(confirm), Some(cancel)) = (
+                    text("ui_mm_delete_existing_file_q"), text("gw_evo_ui_confirm"), text("ui_mm_cancel"),
+                ) {
+                    tree.set_text(nodes.detail, format!("{question}\n{slot}\n[Tab] {confirm} / {cancel}    [Esc] {cancel}"));
+                    tree.set_text(nodes.status, format!("{confirm} — {slot}"));
+                    for (id, hint) in nodes.hint_nodes.iter().zip(["[← / →]", "[Enter]", "[Tab]", "[Esc]"]) {
+                        tree.set_text(*id, hint);
+                    }
+                }
+            }
             for (id, key) in [
                 (nodes.save_button, "ui_mm_save"),
-                (nodes.load_button, "ui_mm_load"),
+                (nodes.load_button, if text("ui_mm_load_game").is_some() { "ui_mm_load_game" } else { "ui_mm_load" }),
                 (nodes.delete_button, if confirming { "gw_evo_ui_confirm" } else { "ui_mm_delete" }),
                 (nodes.close_button, if confirming { "ui_mm_cancel" } else { "gw_evo_ui_close" }),
             ] {
