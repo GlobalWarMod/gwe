@@ -1461,6 +1461,7 @@ pub struct Renderer {
     gtao: bool,
     local_bounce: bool,
     indirect_quality: [u32; 2],
+    ray_strength: [u32; 2],
     history_weight: f32,
     visual_flags: u32,
     floor_probes: bool,
@@ -2123,6 +2124,17 @@ impl Renderer {
         let detail = detail.min(2);
         if self.ray_npc_detail != detail {
             self.ray_npc_detail = detail;
+            if let Some(history) = &mut self.ray_history {
+                history.reset();
+            }
+        }
+    }
+
+    /// Strength in twentieths, packed with the visual flags for live updates.
+    pub fn set_ray_strength(&mut self, values: [u32; 2]) {
+        let values = [values[0].min(80), values[1].min(40)];
+        if values != self.ray_strength {
+            self.ray_strength = values;
             if let Some(history) = &mut self.ray_history {
                 history.reset();
             }
@@ -4754,6 +4766,7 @@ impl Renderer {
             contact_shadows: false,
             local_bounce: false,
             indirect_quality: [1, 1],
+            ray_strength: [20, 20],
             history_weight: 0.65,
             visual_flags: DEFAULT_VISUAL_FLAGS,
             floor_probes: false,
@@ -10068,7 +10081,7 @@ impl Renderer {
                     *range as f32 * self.ray_budget);
                 let palettes = self.skinned.as_ref()
                     .map_or(&[][..], |s| s.batch_palettes_staging.as_slice());
-                let boxes = self.ray_actors.animate(palettes, actors, self.ray_npc_detail, *range);
+                let boxes = self.ray_actors.animate(palettes, actors, self.ray_npc_detail, *range, self.ray_budget);
                 self.device.update_ray_actors(scene, boxes);
             }
         }

@@ -83,7 +83,9 @@ impl Renderer {
         let maps = &self.gbuffer[PRIMARY_VIEW_INDEX].local;
         let cam = &self.views[PRIMARY_VIEW_INDEX].camera;
         let mut data = [0f32; 40];
-        data[36] = (self.visual_flags | (self.indirect_quality[0] << 9)) as f32;
+        // 9 flags + 2 quality + 7 GI + 6 reflection bits fit exactly in f32.
+        data[36] = ((self.visual_flags & 511) | (self.indirect_quality[0] << 9)
+            | (self.ray_strength[0] << 11) | (self.ray_strength[1] << 18)) as f32;
         data[38] = self.history_weight;
         data[39] = self.indirect_quality[1] as f32;
         data[37] = u8::from(self.local_bounce) as f32;

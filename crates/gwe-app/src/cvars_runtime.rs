@@ -104,6 +104,8 @@ const TRACKED_CVARS: &[&str] = &[
     "r_rt_npc_detail",
     "r_rt_gi_quality",
     "r_rt_reflection_quality",
+    "r_rt_gi_strength",
+    "r_rt_reflection_strength",
     "r_rt_history_weight",
     "r_rt_target_fps",
     "r_deferred",
@@ -230,7 +232,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "ui_lua" | "ui_lua_screen" | "ui_lang" | "ui_hud" | "ui_hud_inventory" => {
             ChangeKind::Restart
         }
-        "r_rt_npc_detail" | "r_rt_gi_quality" | "r_rt_reflection_quality" | "r_rt_history_weight" | "r_rt_target_fps" => ChangeKind::VisualOptions,
+        "r_rt_npc_detail" | "r_rt_gi_quality" | "r_rt_reflection_quality" | "r_rt_gi_strength" | "r_rt_reflection_strength" | "r_rt_history_weight" | "r_rt_target_fps" => ChangeKind::VisualOptions,
         _ if cvars_app::VISUAL_SWITCHES.iter().any(|v| v.0 == name) => ChangeKind::VisualOptions,
         _ => ChangeKind::Ignored,
     }
@@ -773,6 +775,13 @@ mod tests {
             assert!(reg.set(key, "3").is_err());
             reg.set(key, "2").unwrap();
         }
+        for (key, max) in [("r_rt_gi_strength", "4"), ("r_rt_reflection_strength", "2")] {
+            assert_eq!(classify_change(key), ChangeKind::VisualOptions);
+            assert!(reg.set(key, "-1").is_err());
+            assert!(reg.set(key, "5").is_err());
+            reg.set(key, max).unwrap();
+        }
+        assert_eq!(CvarValues::read(&reg).visual_options.strength, [80, 40]);
         assert!(reg.set("r_rt_history_weight", "1").is_err());
         reg.set("r_rt_history_weight", "0.4").unwrap();
         let visual = CvarValues::read(&reg).visual_options;
