@@ -815,7 +815,13 @@ mod tests {
         vars.push(("ray_query", "1"));
         let src = load_shader("ray_reflections.wgsl", false, &vars);
         let disabled = src.find("if (strength <= 0.0)").unwrap();
-        assert!(disabled < src.find("rayQueryInitialize(").unwrap());
+        // The trace helper is declared first. The call site must remain
+        // behind the strength guard for both screen and hardware queries.
+        let trace = src.find("let hit = reflection_trace(").unwrap();
+        assert!(disabled < trace);
+        assert_eq!(src.matches("reflection_trace(").count(), 2);
+        let helper = src.split_once("fn reflection_trace(").unwrap().1;
+        assert!(helper.split_once("fn rt_reflection(").unwrap().0.contains("rayQueryInitialize("));
         assert!(src.contains("let weight = strength *"));
         assert!(src.contains("if (detailed && match_weight < 1.0)"));
         assert!(src.contains("proximity * reflection_depth_confidence(tap"));

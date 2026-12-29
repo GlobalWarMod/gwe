@@ -12991,6 +12991,10 @@ pub(crate) mod tests {
             v[3] = v[0];
             v[4] = v[1];
         }
+        // Keep the receiver inside the tonemapper's range. A saturated
+        // primary colour clips highlights and conceals changes in grain.
+        textures[0] = solid_texture([105, 95, 85, 255]);
+        textures[1] = textures[0].clone();
         textures.push(solid_texture([64, 64, 64, 255]));
         let pattern = [80, 176, 176, 80].into_iter().flat_map(|x| [x, x, x, 255]).collect();
         textures.push(WorldTexture::rgba8(2, 2, pattern));
@@ -13014,7 +13018,8 @@ pub(crate) mod tests {
                     changed += 1;
                 }
             }
-            assert!(changed > 32, "terrain variation missing, deferred={deferred}");
+            assert!(changed > 32, "terrain variation missing, deferred={deferred}, changed {changed}, luminance {} -> {}",
+                mean_lum(&base), mean_lum(&varied));
             r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
             assert!(base == render_bytes(&mut r, &device, 1));
         }
@@ -16754,10 +16759,12 @@ pub(crate) mod tests {
     #[test]
     fn material_pbr_changes_flashlight_response_and_restores_both_raster_variants() {
         let _gpu = gpu_test_lock();
-        let Some((device, mut r)) = test_renderer() else {
-            return;
-        };
-        let (mesh, textures, mut batches) = test_world();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 256, height: 144, surface_format: None, hdr: true,
+        }).unwrap();
+        let (mesh, mut textures, mut batches) = test_world();
+        textures[0] = solid_texture([105, 95, 85, 255]);
         let center = Vec3::new(-2., 1., 0.);
         r.views_mut()[0].camera = crate::Camera::look_at(center + Vec3::Z, center, 60.);
         r.set_underground(true);
@@ -16776,7 +16783,9 @@ pub(crate) mod tests {
             let baseline = render_bytes(&mut r, &device, 2);
             r.set_ray_options(enabled);
             let lit = render_bytes(&mut r, &device, 2);
-            assert!(changed_pixels(&baseline, &lit) > 100, "gloss {gloss}");
+            let changed = changed_pixels(&baseline, &lit);
+            assert!(changed > 100, "gloss {gloss}, changed {changed}, luminance {} -> {}",
+                mean_lum(&baseline), mean_lum(&lit));
             assert_eq!(r.gbuffer_bytes(), bytes);
             r.set_ray_options(RayOptions::default());
             assert!(render_bytes(&mut r, &device, 2) == baseline);
