@@ -632,7 +632,7 @@ fn print_help() {
     println!("  --projectile-speed N  player projectile speed in m/s (1..5000, default hitscan)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
-    println!("  --moving-prop auto|door|body|ID  drive a spawn body in offline --play or --sim (120-tick cycle)");
+    println!("  --moving-prop auto|door|body|ID|box@ID  drive a spawn body in offline --play or --sim (120-tick cycle)");
     println!("  --laser              laser sight (ЛЦУ) on the HUD viewmodel: ray from the camera through the `dot` bone, additive dot glow at the physics hit; requires --viewmodel (off by default, zero cost)");
     println!("  --laser-color rrggbb dot tint in hex, e.g. ff2010 (default from LaserConfig: ff0000)");
     println!("  --laser-range M      effective laser range in metres, 0.1..=20000 (default 20000 from LaserConfig)");
@@ -8171,6 +8171,8 @@ fn main() {
                     pbr: load.pbr,
                     strict_geometry: load.strict_geom,
                     prop_doors: load.moving_prop.is_some(),
+                    probe_box: load.moving_prop.as_deref().and_then(|s| s.strip_prefix("box@"))
+                        .and_then(|id| id.parse().ok()),
                 },
                 &cancel,
             )

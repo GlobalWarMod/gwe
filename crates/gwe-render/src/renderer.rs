@@ -1504,6 +1504,7 @@ pub struct Renderer {
     skin_parts: Vec<SkinnedGpu>,
     crowd_options: crate::CrowdOptions,
     crowd_stats: crate::CrowdStats,
+    ray_actors: local_skin::RayActors,
     crowd_actors: Vec<crate::crowd::Actor>,
     crowd_color_distance: f32,
     crowd_indices: Vec<u32>,
@@ -4603,6 +4604,7 @@ impl Renderer {
             crowd_hiz_enabled: matches!(std::env::var("GWE_CROWD_HIZ").as_deref(), Ok("1" | "auto" | "force")) && device.indirect_first_instance() && device.capabilities().supports_depth_cull(),
             crowd_hiz_forced: std::env::var("GWE_CROWD_HIZ").as_deref() == Ok("force"),
             crowd_hiz: Default::default(),
+            ray_actors: local_skin::RayActors::default(),
             crowd_actors: Vec::new(),
             crowd_color_distance: f32::INFINITY,
             crowd_indices: Vec::new(),
@@ -9850,6 +9852,16 @@ impl Renderer {
             if self.shared_scope_csm != shared {
                 self.shared_scope_csm = shared;
                 self.rebuild_gpu_slots();
+            }
+        }
+        if self.ray_budget > 0.0 && self.ray_lighting.is_some() && self.deferred {
+            if let Some((_, scene, range)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) {
+                let actors = if self.skinned.as_ref().is_some_and(|s| s.batch_instances_count > 0) {
+                    self.crowd_actors.as_slice()
+                } else { &[] };
+                let models = self.ray_actors.select(actors, self.views[PRIMARY_VIEW_INDEX].camera.position,
+                    *range as f32 * self.ray_budget);
+                self.device.update_ray_actors(scene, models);
             }
         }
         self.prepare_crowd(&active);

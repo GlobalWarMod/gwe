@@ -17,6 +17,7 @@ pub(crate) struct Prop {
     half: Vec3,
     body: Option<BodyId>,
     tick: u64,
+    previous: Option<Transform>,
 }
 
 // Prefer actual doors and physics classes. Factory only has inventory
@@ -38,7 +39,8 @@ fn priority(section: &str, name: &str, class: Option<&str>) -> Option<u8> {
 impl Prop {
     pub fn prepare(level: &mut LevelAssets, selector: &str) -> Option<Self> {
         let configs = level.registry.as_ref().and_then(|r| r.configs());
-        let target = selector.parse::<u32>().ok();
+        let probe = selector.strip_prefix("box@");
+        let target = probe.unwrap_or(selector).parse::<u32>().ok();
         let (rank, obj) = level
             .spawn
             .as_ref()?
@@ -52,7 +54,7 @@ impl Prop {
                         return None;
                     }
                     rank
-                } else if target == Some(o.spawn_id) {
+                } else if target == Some(o.spawn_id) && (probe.is_none() || o.section == "inventory_box") {
                     0
                 } else {
                     return None;
@@ -119,6 +121,7 @@ impl Prop {
             center: (lo + hi) * 0.5,
             half: ((hi - lo) * 0.5).max(Vec3::splat(0.01)),
             tick: 0,
+            previous: None,
             body: None,
             vertices,
             batches,
@@ -209,7 +212,15 @@ impl Prop {
         let Some(id) = self.body else {
             return Ok(());
         };
-        self.pose(world.body_transform(id).ok_or("missing prop body")?);
+        let pose = world.body_transform(id).ok_or("missing prop body")?;
+        if matches!(self.tick, 1 | 23 | 61) {
+            println!("moving-prop: tick={} position={:?} rotation={:?}", self.tick, pose.position, pose.rotation);
+        }
+        if self.previous.is_some_and(|p| p.position == pose.position && p.rotation == pose.rotation) {
+            return Ok(());
+        }
+        self.previous = Some(pose);
+        self.pose(pose);
         renderer
             .update_world_vertices(&self.frame, self.vertices.clone(), self.batches.clone())
             .map_err(|e| e.to_string())
@@ -245,6 +256,7 @@ mod tests {
             center: Vec3::new(1.5, 0., 0.),
             half: Vec3::new(0.5, 0.2, 0.05),
             tick: 0,
+            previous: None,
         };
         let mut world = gwe_physics_rapier::RapierPhysicsWorld::new();
         for _ in 0..61 {

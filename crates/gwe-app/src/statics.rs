@@ -71,6 +71,7 @@ pub struct StaticOptions {
     /// Load and draw the spawn objects (`--no-statics` turns it off).
     pub statics: bool,
     pub prop_doors: bool,
+    pub probe_box: Option<u32>,
     /// Append the `level.cform` debug overlay (`--draw-colliders`).
     pub draw_colliders: bool,
     /// PBR-lite THM bump / specular conversion of the static materials
@@ -83,6 +84,7 @@ impl Default for StaticOptions {
         Self {
             statics: true,
             prop_doors: false,
+            probe_box: None,
             draw_colliders: false,
             pbr: true,
         }
@@ -927,6 +929,28 @@ fn push_visual(
     true
 }
 
+fn prop_visual(packet: &[u8]) -> Option<String> {
+    for prefix in [br"dynamics\door\".as_slice(), br"dynamics\equipment_cache\".as_slice()] {
+        if let Some(start) = packet.windows(prefix.len()).position(|v| v == prefix) {
+            let tail = &packet[start + prefix.len()..];
+            let end = tail.iter().position(|&b| b == 0)?;
+            if (1..=128).contains(&end) && tail[..end].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+                return Some(String::from_utf8_lossy(&packet[start..start + prefix.len() + end]).replace('\\', "/"));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn prop_visual_prefers_named_assets_without_traversal() {
+    assert_eq!(prop_visual(b"\0dynamics\\equipment_cache\\equipment_box_02_case\0").as_deref(),
+        Some("dynamics/equipment_cache/equipment_box_02_case"));
+    assert_eq!(prop_visual(b"dynamics\\door\\left_1\0").as_deref(), Some("dynamics/door/left_1"));
+    assert_eq!(prop_visual(b"dynamics\\door\\..\\bad\0"), None);
+    assert_eq!(prop_visual(b"dynamics\\door\\truncated"), None);
+}
+
 /// Appends the spawn static objects of `level_name` to the level buffers.
 #[allow(clippy::too_many_arguments)]
 fn append_spawn_statics(
@@ -943,6 +967,7 @@ fn append_spawn_statics(
     cull_map: bool,
     pbr: bool,
     prop_doors: bool,
+    probe_box: Option<u32>,
     stats: &mut StaticStats,
     report: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -958,22 +983,15 @@ fn append_spawn_statics(
     };
     let spawn = SpawnFile::parse_level_spawn(&spawn_bytes)
         .map_err(|e| format!("{spawn_path}: {e}"))?;
-    // Generic physics sections store the instance model in the spawn
-    // packet. Only accept simple door asset names in this opt-in path.
-    let mut doors = HashMap::new();
+    // A section can point to an invisible interaction box. Prefer the
+    // individual spawn visual for the movable model and its collider.
+    let mut prop_models = HashMap::new();
     if prop_doors {
         let chunks = gwe_assets_xray::chunk::read_chunks_bounded(&spawn_bytes, 1_000_000)
             .map_err(|e| e.to_string())?;
         for ch in chunks.into_iter().filter(|ch| !ch.compressed) {
-            let packet = &spawn_bytes[ch.offset..ch.end()];
-            let prefix = br"dynamics\door\";
-            if let Some(offset) = packet.windows(prefix.len()).position(|v| v == prefix) {
-                let name = &packet[offset + prefix.len()..];
-                if let Some(end) = name.iter().position(|&b| b == 0) {
-                    if end > 0 && name[..end].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') {
-                        doors.insert(ch.id, format!("dynamics/door/{}", String::from_utf8_lossy(&name[..end])));
-                    }
-                }
+            if let Some(model) = prop_visual(&spawn_bytes[ch.offset..ch.end()]) {
+                prop_models.insert(ch.id, model);
             }
         }
     }
@@ -1022,7 +1040,15 @@ fn append_spawn_statics(
             break;
         }
         let section = obj.section.to_ascii_lowercase();
-        let Some(visual) = index.visuals.get(&section).or_else(|| doors.get(&obj.spawn_id)) else {
+        // Some levels bake the visible chest into the level and only
+        // supply a transparent interaction volume in the spawn packet.
+        let probe = probe_box == Some(obj.spawn_id) && section == "inventory_box";
+        let visual = if probe {
+            Some("dynamics/box/box_paper")
+        } else {
+            prop_models.get(&obj.spawn_id).or_else(|| index.visuals.get(&section)).map(String::as_str)
+        };
+        let Some(visual) = visual else {
             stats.objects_skipped += 1;
             continue;
         };
@@ -1070,7 +1096,9 @@ fn append_spawn_statics(
             stats.objects_skipped += 1;
             continue;
         };
-        let mat = hpb_matrix(obj.position, obj.angle);
+        let mut position = obj.position;
+        if probe { position[1] += 0.65; }
+        let mat = hpb_matrix(position, obj.angle);
         let aabb = transform_aabb(&mat, lo, hi);
         let mut any_part = false;
         for part in &model.parts {
@@ -1448,7 +1476,7 @@ pub(crate) fn append_to_level(
     let cull_map = !draws.is_empty() && !bounds.visuals.is_empty();
     if opts.statics {
         if let Err(e) = append_spawn_statics(
-            root, registry, cancel, bias, level_name, mesh, textures, batches, bounds, draws, cull_map, opts.pbr, opts.prop_doors, &mut stats,
+            root, registry, cancel, bias, level_name, mesh, textures, batches, bounds, draws, cull_map, opts.pbr, opts.prop_doors, opts.probe_box, &mut stats,
             report,
         ) {
             log::warn!("statics: {e}");
