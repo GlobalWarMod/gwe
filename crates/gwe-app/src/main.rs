@@ -7373,7 +7373,7 @@ fn run_windowed(
                         }
                         match acquired {
                             Ok(f) => f,
-                            Err(RhiError::SurfaceUnavailable) => {
+                            Err(e @ (RhiError::SurfaceUnavailable | RhiError::SurfaceTimeout | RhiError::SurfaceOccluded)) => {
                                 // Window occluded/minimized: skip frame and retry
                                 // (the skipped attempt is completed and counted).
                                 let tick_end =
@@ -7390,7 +7390,8 @@ fn run_windowed(
                                     let line = dist.line(0.0, 0, 1.0);
                                     log::info!("{line}");
                                 }
-                                wref.request_redraw();
+                                let ms = if matches!(e, RhiError::SurfaceTimeout) { 16 } else { 250 };
+                                wref.request_redraw_after(std::time::Duration::from_millis(ms));
                                 return Flow::Continue;
                             }
                             Err(RhiError::SurfaceOutdated) => {

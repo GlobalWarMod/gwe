@@ -462,6 +462,7 @@ struct WinitWindow {
     /// Latest hidden state from [`WindowState`] (occluded, minimized or
     /// zero-sized client area); exposed through `Window::is_occluded`.
     hidden: AtomicBool,
+    retry_at: Mutex<Option<std::time::Instant>>,
     /// Events emitted from `&self` methods (`set_cursor_capture`) that must be
     /// delivered to the app handler on the next event-loop iteration.
     pending_events: Mutex<Vec<InputEvent>>,
@@ -562,6 +563,13 @@ impl Window for WinitWindow {
 
     fn request_redraw(&self) {
         self.window.request_redraw();
+    }
+
+    fn request_redraw_after(&self, delay: std::time::Duration) {
+        let now = std::time::Instant::now();
+        let at = now.checked_add(delay).unwrap_or(now);
+        let mut next = self.retry_at.lock().unwrap();
+        *next = Some(next.map_or(at, |old| old.min(at)));
     }
 
     fn request_close(&self) {
@@ -875,6 +883,7 @@ impl ApplicationHandler for WinitApp {
                         #[cfg(windows)]
                         cursor_clip: windows_cursor::CursorClip::default(),
                         hidden: AtomicBool::new(!self.desc.visible),
+                        retry_at: Mutex::new(None),
                         pending_events: Mutex::new(Vec::new()),
                     });
                     let wref: WindowRef = win.clone();
@@ -1090,6 +1099,19 @@ impl ApplicationHandler for WinitApp {
         }
         self.flush_window_state(event_loop);
         self.drain_pending(event_loop);
+        if let Some((win, _)) = &self.window {
+            let mut next = win.retry_at.lock().unwrap();
+            if let Some(at) = *next {
+                if at <= std::time::Instant::now() {
+                    *next = None;
+                    drop(next);
+                    event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+                    win.window.request_redraw();
+                } else {
+                    event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(at));
+                }
+            }
+        }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
