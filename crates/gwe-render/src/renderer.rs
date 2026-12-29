@@ -16809,6 +16809,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sun_volume_stops_under_a_roof_and_underground() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        r.set_deferred(true).unwrap();
+        r.views_mut()[0].camera = crate::Camera::look_at(Vec3::new(0., 1., 6.), Vec3::Y, 60.);
+        r.set_environment(Environment {
+            sun_dir: Vec3::Y.to_array(),
+            sun_intensity: 1.0,
+            ..Default::default()
+        });
+        // Vertical wall facing the camera. The roof shields the left half
+        // of the camera frustum from the overhead sun.
+        let (mut mesh, textures, batches) = test_world();
+        let points = [
+            [-6., -3., 0.], [6., -3., 0.], [6., 5., 0.], [-6., 5., 0.],
+            [-7., 5., -2.], [0., 5., -2.], [0., 5., 8.], [-7., 5., 8.],
+        ];
+        for (v, p) in mesh.vertices.chunks_exact_mut(WORLD_VERTEX_FLOATS).zip(points) {
+            v[..3].copy_from_slice(&p);
+        }
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let capture = |r: &mut Renderer, volume, density| {
+            r.set_ray_options(RayOptions { volume, density, ..Default::default() });
+            render_bytes(r, &device, 2)
+        };
+        let no_maps = capture(&mut r, 2, 1.);
+        assert!(no_maps == capture(&mut r, 3, 1.));
+        r.set_shadows(ShadowSettings {
+            enabled: true, resolution: 512, cascades: 2, max_distance: 16.,
+            ..Default::default()
+        });
+        let base = capture(&mut r, 2, 1.);
+        assert!(base == capture(&mut r, 3, 0.));
+        let shafts = capture(&mut r, 3, 1.);
+        let gain = |x: usize| {
+            let i = (36 * 128 + x) * 4;
+            i32::from(shafts[i + 1]) - i32::from(base[i + 1])
+        };
+        assert!(gain(96) > 1 && gain(32) < gain(96) / 2,
+            "sun volume under roof / in opening: {} / {}", gain(32), gain(96));
+        r.set_underground(true);
+        assert!(capture(&mut r, 2, 1.) == capture(&mut r, 3, 1.));
+    }
+
+    #[test]
     fn underground_blocks_weather_and_flashlight_is_reversible() {
         let _gpu = gpu_test_lock();
         let Some(device) = test_device() else { return };
