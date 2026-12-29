@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
-pub const RESERVE: usize = 8;
+pub const RESERVE: usize = 32;
 pub const KEY: &str = "__transit";
 const LIMIT: usize = 65536;
 
@@ -73,16 +73,28 @@ impl Actor {
         Ok(a)
     }
 }
+// Ten game minutes between logical hops. Never request a scene for an offline trip.
+const DWELL_MS: u64 = 600_000;
+fn now(rt: &SimRuntime) -> u64 {
+    rt.sim.campaign_time().map_or(0, |t| {
+        t.day
+            .saturating_mul(86400000)
+            .saturating_add(t.day_ms as u64)
+    })
+}
 struct Ticket {
-    identity: Actor,
+    identities: Vec<Actor>,
+    previous: String,
+    next_ms: u64,
     dst: String,
     feet: [f32; 3],
-    packet: Vec<u8>,
+    packets: Vec<Vec<u8>>,
 }
 #[derive(Default)]
 pub struct Traffic {
     aliases: BTreeMap<Actor, Actor>,
     waiting: VecDeque<Ticket>,
+    pending: usize,
     previous: Vec<Option<(u32, Vec3, u64)>>,
     cursor: usize,
     last: Option<u64>,
@@ -97,7 +109,7 @@ impl Traffic {
         log::info!(
             "atlas loaded entries={} npc_pending={} migrated={}",
             store.atlas().len(),
-            result.waiting.len(),
+            result.pending,
             result.aliases.len()
         );
         result
@@ -114,7 +126,7 @@ impl Traffic {
     }
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.raw(b"NPC1");
+        w.raw(b"NPC2");
         w.u32(self.aliases.len() as u32);
         for (a, id) in &self.aliases {
             a.write(&mut w);
@@ -122,18 +134,27 @@ impl Traffic {
         }
         w.u32(self.waiting.len() as u32);
         for t in &self.waiting {
-            t.identity.write(&mut w);
+            w.u32(t.identities.len() as u32);
+            w.str(&t.previous);
+            w.u64(t.next_ms);
+            for id in &t.identities {
+                id.write(&mut w);
+            }
             w.str(&t.dst);
             for v in t.feet {
                 w.f32(v)
             }
-            w.bytes(&t.packet);
+            for packet in &t.packets {
+                w.bytes(packet);
+            }
         }
         w.into_vec()
     }
     pub fn decode(data: &[u8]) -> Result<Self, String> {
         let mut r = Reader::new(data);
-        if r.read_exact(4, "NPC version").map_err(|e| e.to_string())? != b"NPC1" {
+        let version = r.read_exact(4, "NPC version").map_err(|e| e.to_string())?;
+        let legacy = version == b"NPC1";
+        if !legacy && version != b"NPC2" {
             return Err("bad NPC archive".into());
         }
         let mut out = Self::default();
@@ -154,10 +175,29 @@ impl Traffic {
             return Err("NPC queue limit".into());
         }
         for _ in 0..queued {
-            let identity = Actor::read(&mut r)?;
-            if !unique.insert(identity.clone()) {
-                return Err("duplicate in-transit actor".into());
+            let size = if legacy {
+                1
+            } else {
+                r.u32().map_err(|e| e.to_string())? as usize
+            };
+            if !(1..=16).contains(&size) || out.pending + size > LIMIT - count {
+                return Err("invalid party size".into());
             }
+            let previous = if legacy { None } else { Some(level(&mut r)?) };
+            let next_ms = if legacy {
+                0
+            } else {
+                r.u64().map_err(|e| e.to_string())?
+            };
+            let mut identities = Vec::with_capacity(size);
+            for _ in 0..size {
+                let identity = Actor::read(&mut r)?;
+                if !unique.insert(identity.clone()) {
+                    return Err("duplicate in-transit actor".into());
+                }
+                identities.push(identity);
+            }
+            let previous = previous.unwrap_or_else(|| identities[0].0.clone());
             let dst = level(&mut r)?;
             let mut feet = [0.; 3];
             for v in &mut feet {
@@ -166,16 +206,27 @@ impl Traffic {
                     return Err("invalid NPC marker".into());
                 }
             }
-            let packet = r
-                .bytes_limited(48, "NPC")
-                .map_err(|e| e.to_string())?
-                .to_vec();
-            WorldSim::validate_npc_packet(&packet)?;
+            let mut packets = Vec::with_capacity(size);
+            let mut ids = BTreeSet::new();
+            for _ in 0..size {
+                let packet = r
+                    .bytes_limited(48, "NPC")
+                    .map_err(|e| e.to_string())?
+                    .to_vec();
+                let (id, _) = WorldSim::npc_packet_identity(&packet)?;
+                if !ids.insert(id) {
+                    return Err("duplicate party packet".into());
+                }
+                packets.push(packet);
+            }
+            out.pending += size;
             out.waiting.push_back(Ticket {
-                identity,
+                identities,
+                previous,
+                next_ms,
                 dst,
                 feet,
-                packet,
+                packets,
             });
         }
         if !r.is_empty() {
@@ -184,22 +235,26 @@ impl Traffic {
         Ok(out)
     }
     fn depart(&mut self, rt: &mut SimRuntime, i: usize, d: &Destination) -> Result<(), String> {
-        let packet = rt.sim.export_npc(i)?;
-        let (id, generation) = WorldSim::npc_packet_identity(&packet)?;
-        let slot = Actor(rt.level.clone(), id, generation);
-        if !self.aliases.contains_key(&slot) && self.aliases.len() + self.waiting.len() >= LIMIT {
+        let size = rt.sim.party_size(i)?;
+        if size > 16 || size == 0 || self.aliases.len() + self.pending + size > LIMIT {
             return Err("NPC queue full".into());
         }
-        if !rt.sim.remove_agent(i) {
-            return Err("NPC already removed".into());
+        let packets = rt.sim.export_party(i)?;
+        let mut identities = Vec::with_capacity(packets.len());
+        for packet in &packets {
+            let (id, generation) = WorldSim::npc_packet_identity(packet).expect("fresh export");
+            let slot = Actor(rt.level.clone(), id, generation);
+            identities.push(self.aliases.remove(&slot).unwrap_or(slot));
         }
-        let identity = self.aliases.remove(&slot).unwrap_or(slot);
-        log::info!("NPC departed {:?} {} -> {}", identity, rt.level, d.level);
+        self.pending += identities.len();
+        log::info!("NPC departed {:?} {} -> {}", identities, rt.level, d.level);
         self.waiting.push_back(Ticket {
-            identity,
+            identities,
+            previous: rt.level.clone(),
+            next_ms: now(rt).saturating_add(DWELL_MS),
             dst: d.level.clone(),
             feet: d.position,
-            packet,
+            packets,
         });
         Ok(())
     }
@@ -226,25 +281,52 @@ impl Traffic {
         let count = rt.sim.agent_count();
         self.previous.resize(count, None);
         if retry && !self.waiting.is_empty() {
+            let time = now(rt);
             let mut attempts = 0;
-            for _ in 0..self.waiting.len() {
-                let msg = self.waiting.pop_front().unwrap();
-                if msg.dst == rt.level && attempts < 8 {
+            // Rotate the prefix so occupied markers cannot starve the rest.
+            for _ in 0..self.waiting.len().min(512) {
+                let mut msg = self.waiting.pop_front().unwrap();
+                if msg.dst == rt.level {
+                    if attempts == 8 {
+                        self.waiting.push_front(msg);
+                        break;
+                    }
                     attempts += 1;
-                    if let Ok(i) = rt.sim.import_npc(&msg.packet, msg.feet) {
-                        let (id, generation) = rt.sim.agent_identity(i).unwrap();
-                        log::info!(
-                            "NPC arrived {:?} -> {} slot={id} generation={generation}",
-                            msg.identity,
-                            rt.level
-                        );
-                        self.aliases
-                            .insert(Actor(rt.level.clone(), id, generation), msg.identity);
-                        // Suppress the reverse trigger near the arrival marker for three seconds.
-                        self.previous[i] = Some((generation, Vec3::ZERO, tick.saturating_add(180)));
+                    if let Ok(slots) = rt.sim.import_party(&msg.packets, msg.feet) {
+                        self.pending -= msg.identities.len();
+                        for (i, identity) in slots.into_iter().zip(msg.identities) {
+                            let (id, generation) = rt.sim.agent_identity(i).unwrap();
+                            log::info!(
+                                "NPC arrived {:?} -> {} slot={id} generation={generation}",
+                                identity,
+                                rt.level
+                            );
+                            self.aliases
+                                .insert(Actor(rt.level.clone(), id, generation), identity);
+                            self.previous[i] =
+                                Some((generation, Vec3::ZERO, tick.saturating_add(180)));
+                        }
                         dirty = true;
                         continue;
                     }
+                    // An occupied target must not redirect a waiting party.
+                    if msg.next_ms != 0 {
+                        msg.next_ms = 0;
+                        dirty = true;
+                    }
+                } else if msg.next_ms == 0 {
+                    msg.next_ms = time.saturating_add(DWELL_MS);
+                    dirty = true;
+                } else if time >= msg.next_ms {
+                    let lead = &msg.identities[0];
+                    let seed = ((lead.1 as u64) << 32) ^ lead.2 as u64 ^ msg.next_ms;
+                    if let Some((dst, feet)) = t.3.next(&msg.dst, &msg.previous, &rt.level, seed) {
+                        log::info!("NPC offline {:?} {} -> {}", msg.identities, msg.dst, dst);
+                        msg.previous = std::mem::replace(&mut msg.dst, dst);
+                        msg.feet = feet;
+                    }
+                    msg.next_ms = time.saturating_add(DWELL_MS);
+                    dirty = true;
                 }
                 self.waiting.push_back(msg);
             }
@@ -300,5 +382,35 @@ mod tests {
         assert!(Traffic::decode(&bytes).is_err());
         traffic.aliases.insert(Actor("other".into(), 5, 1), id);
         assert!(Traffic::decode(&traffic.encode()).is_err());
+    }
+
+    #[test]
+    fn legacy_ticket_upgrades_and_duplicate_members_fail() {
+        let mut packet = [0u8; 48];
+        packet[..4].copy_from_slice(b"NPC1");
+        packet[8..12].copy_from_slice(&1u32.to_le_bytes());
+        packet[12..16].copy_from_slice(&90f32.to_le_bytes());
+        let mut w = Writer::new();
+        w.raw(b"NPC1");
+        w.u32(0);
+        w.u32(1);
+        Actor("a".into(), 0, 1).write(&mut w);
+        w.str("b");
+        for _ in 0..3 {
+            w.f32(0.);
+        }
+        w.bytes(&packet);
+        let mut t = Traffic::decode(&w.into_vec()).unwrap();
+        assert_eq!(t.pending, 1);
+        let msg = &mut t.waiting[0];
+        msg.next_ms = 123;
+        msg.identities.push(Actor("a".into(), 2, 1));
+        msg.packets.push(packet.to_vec());
+        assert!(Traffic::decode(&t.encode()).is_err());
+        t.waiting[0].packets[1][4] = 2;
+        let t = Traffic::decode(&t.encode()).unwrap();
+        assert_eq!(t.pending, 2);
+        assert_eq!(t.waiting[0].next_ms, 123);
+        assert_eq!(t.waiting[0].previous, "a");
     }
 }
