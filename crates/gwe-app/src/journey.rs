@@ -1,4 +1,5 @@
 //! Offline level travel. Only a fully prepared world can replace the active scene.
+use super::transit::Traffic;
 use super::{
     cull::CullContext,
     items_app::ItemsApp,
@@ -10,7 +11,63 @@ use super::{
     world_barrier::{WorldId, WorldSwitch},
     Config, Renderer, ViewFocus,
 };
-use std::collections::HashMap;
+use gwe_save::{Reader, Writer};
+use std::{collections::BTreeMap, sync::Arc};
+pub type Archive = BTreeMap<String, Arc<Vec<u8>>>;
+const MAGIC: u32 = u32::from_le_bytes(*b"LVL1");
+fn parts<'a>(name: &str, data: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), String> {
+    let mut r = Reader::new(data);
+    if r.u32().map_err(|e| e.to_string())? != MAGIC
+        || r.str_limited(128, "name").map_err(|e| e.to_string())? != name
+    {
+        return Err("archive identity mismatch".into());
+    }
+    let sim = r.bytes().map_err(|e| e.to_string())?;
+    let items = r.bytes().map_err(|e| e.to_string())?;
+    if !r.is_empty() {
+        return Err("trailing level archive data".into());
+    }
+    Ok((sim, items))
+}
+pub(crate) fn validate_archive(name: &str, data: &[u8]) -> Result<(), String> {
+    if name == super::transit::KEY {
+        return Traffic::decode(data).map(drop);
+    }
+    let (sim, items) = parts(name, data)?;
+    if !sim.is_empty() {
+        let parsed = gwe_world::snapshot::parse_container(sim).map_err(|e| e.to_string())?;
+        if parsed.header.level != name
+            || parsed.header.hz != 60
+            || parsed.header.agents as usize > gwe_headless::sim::MAX_SIM_AGENTS
+        {
+            return Err("invalid offline snapshot".into());
+        }
+    }
+    let mut r = Reader::new(items);
+    ItemsApp::parse_world(&mut r)?;
+    if !r.is_empty() {
+        return Err("trailing loot".into());
+    }
+    Ok(())
+}
+fn pack(name: &str, sim: Option<&SimRuntime>, items: &ItemsApp) -> Result<Arc<Vec<u8>>, String> {
+    let world = sim
+        .map(|rt| rt.sim.save_snapshot())
+        .transpose()?
+        .unwrap_or_default();
+    let mut loot = Writer::new();
+    items.encode_state(&mut loot);
+    let mut w = Writer::new();
+    w.u32(MAGIC);
+    w.str(name);
+    w.bytes(&world);
+    w.bytes(loot.as_slice());
+    if w.len() + name.len() + 8 > gwe_save::MAX_SECTION_BYTES {
+        return Err("level exceeds archive record limit".into());
+    }
+    Ok(Arc::new(w.into_vec()))
+}
+
 use std::time::Instant;
 
 pub struct Scene {
@@ -28,10 +85,19 @@ pub struct Local {
     bytes: usize,
 }
 impl Local {
-    pub fn prepare(cfg: &Config, a: &mut LevelAssets, r: &Renderer) -> Result<Box<Self>, String> {
+    pub fn prepare(
+        cfg: &Config,
+        a: &mut LevelAssets,
+        r: &Renderer,
+        archive: Option<&[u8]>,
+    ) -> Result<Box<Self>, String> {
         let name = &a.level_name;
         let root = &cfg.root;
         let bytes = a.payload_bytes();
+        let saved = archive.map(|data| parts(name, data)).transpose()?;
+        if saved.is_some_and(|(sim, _)| sim.is_empty() == cfg.sim) {
+            return Err("level simulation mode mismatch".into());
+        }
         let mut sim = if cfg.sim {
             let mut rt = SimRuntime::new_with_cform(
                 root,
@@ -45,6 +111,13 @@ impl Local {
                 .map_err(|e| format!("{e:?}"))?;
             if cfg.projectile_speed != 0 && !rt.sim.set_shot_speed(cfg.projectile_speed) {
                 return Err("invalid projectile speed".into());
+            }
+            if let Some((world, _)) = saved {
+                rt.sim.load_snapshot(world)?;
+                rt.restore_clock_state(rt.sim.tick, 0.);
+            } else {
+                rt.sim
+                    .reserve_travel_slots(super::transit::RESERVE.min(rt.sim.agent_count()))?;
             }
             Some(rt)
         } else {
@@ -70,13 +143,21 @@ impl Local {
             )?,
         };
         let tracker = Tracker::new(root, name).map_err(|e| e.to_string())?;
-        let items = ItemsApp::install(
+        let mut items = ItemsApp::install(
             root,
             Some(name),
             &a.static_visuals,
             a.registry.take(),
             a.spawn.take(),
         );
+        if let Some((_, loot)) = saved {
+            items.decode_state(&mut Reader::new(loot))?;
+            log::info!(
+                "atlas restored {name} taken={} sim={}",
+                items.taken(),
+                sim.is_some()
+            );
+        }
         let cull = CullContext::from_scene(Some(a), r.views(), Some(&items), cfg);
         Ok(Box::new(Self {
             sim,
@@ -103,7 +184,8 @@ pub struct Active<'a> {
 }
 #[derive(Default)]
 pub struct Journey {
-    frozen: HashMap<String, Box<Local>>,
+    catchup: Option<std::thread::JoinHandle<Result<Scene, String>>>,
+    pub(super) traffic: Traffic,
     pending: Option<(Destination, Instant, u64)>,
     installed: Option<u64>,
 }
@@ -128,22 +210,18 @@ impl Journey {
         mut a: Active<'_>,
     ) -> Option<u64> {
         let epoch = super::world_barrier::world_epoch(a.world)?;
-        // A save restore replaces the timeline. Never resurrect its old neighbors.
-        if self
-            .installed
-            .replace(epoch)
-            .is_some_and(|old| old != epoch)
-        {
+        if self.installed != Some(epoch) {
             self.pending = None;
+            self.catchup = None;
             loader.request(None);
             if let Some(level) = a.store.level() {
-                loader.rebase(level, Vec::new());
+                loader.rebase(level, a.store.atlas().clone());
             }
-            let retired = std::mem::take(&mut self.frozen);
-            let _ = std::thread::Builder::new()
-                .name("gwe-retire".into())
-                .spawn(move || drop(retired));
-            return None;
+            self.installed = Some(epoch);
+            self.traffic = Traffic::load(a.store);
+        }
+        if let (Some(rt), Some(t)) = (a.sim.as_mut(), a.tracker.as_ref()) {
+            self.traffic.step(rt, t, a.store);
         }
         if let Some(dest) = a.tracker.as_mut()?.take_destination() {
             if self.pending.is_none() {
@@ -151,27 +229,84 @@ impl Journey {
             }
         }
         let (dest, started, generation) = self.pending.as_ref()?;
-        if *generation != epoch || started.elapsed().as_secs() > 60 || loader.failed(&dest.level) {
+        if *generation != epoch
+            || started.elapsed().as_secs() > 60
+            || (self.catchup.is_none() && loader.failed(&dest.level))
+        {
             log::warn!(
                 "travel cancelled: stale or unavailable destination {}",
                 dest.level
             );
             self.pending = None;
+            self.catchup = None;
             loader.request(None);
             return None;
         }
-        let Some(mut scene) = loader.take_staged(&dest.level) else {
-            loader.request(Some(&dest.level));
-            return None;
+        let mut scene = if let Some(worker) = &self.catchup {
+            if !worker.is_finished() {
+                return None;
+            }
+            match self
+                .catchup
+                .take()?
+                .join()
+                .unwrap_or_else(|_| Err("offline worker stopped".into()))
+            {
+                Ok(scene) => scene,
+                Err(err) => {
+                    log::warn!("travel offline rejected {err}");
+                    self.pending = None;
+                    return None;
+                }
+            }
+        } else {
+            let Some(mut scene) = loader.take_staged(&dest.level) else {
+                loader.request(Some(&dest.level));
+                return None;
+            };
+            loader.request(None);
+            if a.store.atlas().contains_key(&dest.level) {
+                if let Some(target) = a.sim.as_ref().and_then(|rt| rt.sim.campaign_time()) {
+                    let work = std::thread::Builder::new()
+                        .name("gwe-offline".into())
+                        .spawn(move || {
+                            let rt = scene
+                                .local
+                                .as_mut()
+                                .and_then(|l| l.sim.as_mut())
+                                .ok_or("missing offline sim")?;
+                            let debt = rt.sim.offline_ticks_until(target)?;
+                            let timer = Instant::now();
+                            rt.sim.advance_offline(debt)?;
+                            rt.restore_clock_state(rt.sim.tick, 0.);
+                            log::info!(
+                                "atlas offline {} elapsed_ticks={} work_ms={:.3}",
+                                rt.level,
+                                debt,
+                                timer.elapsed().as_secs_f64() * 1000.
+                            );
+                            Ok(scene)
+                        });
+                    match work {
+                        Ok(handle) => self.catchup = Some(handle),
+                        Err(err) => {
+                            self.pending = None;
+                            log::warn!("offline worker: {err}");
+                        }
+                    }
+                    return None;
+                }
+            }
+            scene
         };
-        loader.request(None);
         let (dest, started, generation) = self.pending.take()?;
         let source = a.store.level()?.to_owned();
         let install = Instant::now();
         let result = self.install(&source, &dest, &mut scene, &mut a, generation);
         if let Ok(e) = result {
             self.installed = Some(e);
-            loader.rebase(&dest.level, self.frozen.keys().cloned().collect());
+            loader.rebase(&dest.level, a.store.atlas().clone());
+            self.traffic.reset_scene();
             log::info!(
                 "travel committed {} -> {} epoch={} install_ms={:.3} total_ms={:.3}",
                 source,
@@ -197,9 +332,6 @@ impl Journey {
         a: &mut Active<'_>,
         generation: u64,
     ) -> Result<u64, String> {
-        if self.frozen.len() >= 4 && !self.frozen.contains_key(&d.level) {
-            return Err("offline level capacity exhausted".into());
-        }
         let player = a.player.as_mut().ok_or("no local player")?;
         let items = a.items.as_mut().ok_or("no local inventory")?;
         let tracker = a.tracker.as_mut().ok_or("no active tracker")?;
@@ -210,12 +342,8 @@ impl Journey {
         guard
             .verify(generation, generation, guard.from_epoch())
             .map_err(|e| e.to_string())?;
-        let returning = self.frozen.contains_key(&d.level);
-        let mut next = self
-            .frozen
-            .remove(&d.level)
-            .or_else(|| scene.local.take())
-            .ok_or("missing staged world")?;
+        let snapshot = pack(source, a.sim.as_ref(), items)?;
+        let mut next = scene.local.take().ok_or("missing staged world")?;
         let result = guard.commit(|| -> Result<(), String> {
             if next.sim.is_some() != a.sim.is_some() {
                 return Err("incompatible simulation".into());
@@ -244,23 +372,13 @@ impl Journey {
             std::mem::swap(focus, &mut next.focus);
             items.swap_level(&mut next.items);
             std::mem::swap(&mut a.store.scene_bytes, &mut next.bytes);
+            a.store.atlas_mut().remove(&d.level);
+            a.store.atlas_mut().insert(source.to_owned(), snapshot);
             a.store.set_level(Some(&d.level));
             a.store.world_installed();
             Ok(())
         });
-        match result {
-            Ok(e) => {
-                self.frozen.insert(source.to_owned(), next);
-                Ok(e)
-            }
-            Err(e) => {
-                if returning {
-                    self.frozen.insert(d.level.clone(), next);
-                } else {
-                    scene.local = Some(next);
-                }
-                Err(format!("{e:?}"))
-            }
-        }
+        scene.local = Some(next); // retire the previous physics world off the main thread
+        result.map_err(|e| format!("{e:?}"))
     }
 }

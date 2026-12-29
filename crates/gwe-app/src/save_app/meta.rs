@@ -146,6 +146,7 @@ pub struct SaveStore {
     saves_root: Option<String>,
     level: Option<String>,
     identity: Option<SaveIdentity>,
+    atlas: super::atlas::Archive,
     unknown: Vec<Section>,
     /// Background IO writer, created lazily on the first background save.
     io: Option<Arc<SlotIo>>,
@@ -188,6 +189,7 @@ impl SaveStore {
             saves_root: None,
             level: level.map(str::to_owned),
             identity: None,
+            atlas: Default::default(),
             unknown: Vec::new(),
             io: None,
             scene_bytes: 0,
@@ -286,6 +288,10 @@ impl SaveStore {
         self.identity = Some(save_identity.clone());
         Ok(save_identity)
     }
+
+    pub(crate) fn atlas(&self) -> &super::atlas::Archive { &self.atlas }
+
+    pub(crate) fn atlas_mut(&mut self) -> &mut super::atlas::Archive { &mut self.atlas }
 
     /// Unknown sections preserved from the last loaded save.
     pub fn unknown_sections(&self) -> &[Section] {
