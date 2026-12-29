@@ -2,6 +2,7 @@
 //! input / presentation messages cross the window boundary. No graphics,
 //! Lua, save store, audio device or window handles enter the simulation.
 mod commands;
+mod deadline;
 mod diagnostics;
 mod movement;
 
@@ -435,6 +436,7 @@ impl World {
         commands: &Mutex<Commands>,
         output: &Mutex<Output>,
         movement: Option<movement::Port>,
+        wake: &deadline::Deadline,
     ) -> Result<(), String> {
         #[cfg(feature = "tracy")]
         if let Some(c) = gwe_profiler::tracy_client::Client::running() {
@@ -470,7 +472,15 @@ impl World {
             let now = Instant::now();
             if now < due {
                 let _wait = gwe_profiler::tracy_zone!("mt6/deadline_wait");
-                thread::park_timeout(due - now);
+                wake.wait(due);
+                let woke = Instant::now();
+                if woke >= due {
+                    // A missed sleep deadline is distinct from a tick which
+                    // was already late when the previous work completed.
+                    let lag = (woke - due).as_nanos() as u64;
+                    gwe_profiler::record_ns("mt6/wake_late_ms", lag);
+                    gwe_profiler::plot("mt6/wake_late_ms", lag as f64 * 1e-6);
+                }
                 continue;
             }
             let _cycle = gwe_profiler::zone!("mt6/owner");
@@ -620,6 +630,7 @@ pub(super) struct Owner {
     commands: Arc<Mutex<Commands>>,
     output: Arc<Mutex<Output>>,
     worker: Option<Worker>,
+    deadline: Arc<deadline::Deadline>,
     movement: Option<movement::Driver>,
     pub frame: Frame,
     pub look: Option<player::PlayerController>,
@@ -661,12 +672,14 @@ impl Owner {
         let output = Arc::new(Mutex::new(Output::default()));
         let inq = commands.clone();
         let out = output.clone();
+        let deadline = Arc::new(deadline::Deadline::new());
+        let wake = Arc::clone(&deadline);
         let worker = thread::Builder::new()
             .name("gwe-sim-owner".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let mut world = world;
-                let result = world.run(&inq, &out, port);
+                let result = world.run(&inq, &out, port, &wake);
                 gwe_profiler::flush_thread();
                 result.map(|_| world)
             })
@@ -680,6 +693,7 @@ impl Owner {
             commands,
             output,
             worker: Some(worker),
+            deadline,
             movement,
             frame,
             look,
@@ -797,7 +811,7 @@ impl Owner {
         if let Some(m) = &self.movement {
             m.stop();
         }
-        handle.thread().unpark();
+        self.deadline.stop(handle.thread());
         let result = handle.join().map_err(|_| {
             format!(
                 "MT6 owner panic after published tick {}",
