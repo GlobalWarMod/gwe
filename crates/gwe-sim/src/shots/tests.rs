@@ -757,6 +757,7 @@ fn combat_shot_emits_shot_fired_and_bullet_impact_pair() {
         BulletKind::ActorHit,
         end,
         Some(4),
+        3.5,
     ));
     let ev = m.events().to_vec();
     assert_eq!(ev.len(), 2, "one fact pair per shot: {ev:?}");
@@ -791,6 +792,7 @@ fn combat_shot_emits_shot_fired_and_bullet_impact_pair() {
     assert_eq!(rec.id, 1);
     assert_eq!(rec.tick, 11);
     assert_eq!(rec.seed, 0xABCD);
+    assert_eq!(rec.damage, 3.5);
     assert_eq!(rec.kind, BulletKind::ActorHit);
     assert_eq!(rec.target, Some(4));
     // Only the event queue, the pool and the id counter moved.
@@ -809,6 +811,7 @@ fn combat_shot_emits_shot_fired_and_bullet_impact_pair() {
         BulletKind::Miss,
         end,
         None,
+        0.0,
     ));
     assert_eq!(m.events().len(), 4);
     assert!(matches!(
@@ -851,6 +854,7 @@ fn event_queue_refuses_explicitly_and_drains_once() {
         BulletKind::Miss,
         [0.0, 0.0, -1.0],
         None,
+        0.0,
     ));
     assert_eq!(m.stats.events_dropped, 3);
     assert_eq!(m.bullet_count(), 0);
