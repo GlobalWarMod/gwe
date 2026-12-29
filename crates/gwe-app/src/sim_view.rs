@@ -77,9 +77,14 @@ const CHEST_HEIGHT: f32 = 1.1;
 /// A few dot products per NPC are cheaper than dispatching a Rayon job for
 /// ordinary rooms. Keep coarse batches for large populations.
 const PARALLEL_THRESHOLD: usize = 2048;
-// At 50k this issues seven chunks per camera in a single pool dispatch.
-// Keep the render thread from flooding the simulation pool with small jobs.
+// Use up to six balanced jobs per view before increasing the job count
+// for large crowds. Avoid a single 8k job and a tiny tail for 10k agents.
 const CLASSIFY_BATCH: usize = 8192;
+
+fn camera_batch_size(n: usize) -> usize {
+    let jobs = n.div_ceil(PARALLEL_THRESHOLD).clamp(1, 6);
+    n.div_ceil(jobs).clamp(1, CLASSIFY_BATCH)
+}
 /// Up to this many instances the anim/instance views live on the stack.
 const STACK_INSTANCES: usize = 256;
 
@@ -253,15 +258,16 @@ fn classify_views<'a>(
     scratch: &'a mut Vec<CameraPart>,
 ) -> impl Iterator<Item = &'a [CameraPart]> {
     let n = positions.len();
-    let per_view = n.div_ceil(CLASSIFY_BATCH).max(1);
+    let batch = camera_batch_size(n);
+    let per_view = n.div_ceil(batch).max(1);
     let used = volumes.len() * per_view;
     if scratch.len() < used {
         scratch.resize_with(used, CameraPart::default);
     }
     let parts = &mut scratch[..used];
     let classify = |(i, part): (usize, &mut CameraPart)| {
-        let start = (i % per_view) * CLASSIFY_BATCH;
-        part.classify(&positions[start..(start + CLASSIFY_BATCH).min(n)], &volumes[i / per_view]);
+        let start = (i % per_view) * batch;
+        part.classify(&positions[start..(start + batch).min(n)], &volumes[i / per_view]);
     };
     if used > 1 && n > PARALLEL_THRESHOLD && rayon::current_num_threads() > 1 {
         let _z = gwe_profiler::zone!("npc/classify_parallel");
@@ -2235,7 +2241,7 @@ mod tests {
         let mut scratch = Vec::new();
         let mut selected = Vec::new();
         // Alternate large and small frames to catch stale scratch entries.
-        for n in [PARALLEL_THRESHOLD + 1, 0, 256, 10_000, PARALLEL_THRESHOLD, 1, 50_000] {
+        for n in [PARALLEL_THRESHOLD + 1, 0, 256, 10_000, PARALLEL_THRESHOLD, 1, 13_001, 50_000] {
             let positions: Vec<_> = (0..n).rev().map(|id| {
                 let z = match id % 7 {
                     0 => 20.0,
@@ -2263,7 +2269,7 @@ mod tests {
                 });
                 assert_eq!(actual, expected);
                 assert_eq!(selected, &reference[..expected.visible]);
-                let parts = &scratch[..n.div_ceil(CLASSIFY_BATCH).max(1)];
+                let parts = &scratch[..n.div_ceil(camera_batch_size(n)).max(1)];
                 assert_eq!(parts.iter().map(|p| p.stats.total).sum::<usize>(), n);
                 assert_eq!(parts.iter().map(|p| p.inside.len() + p.fringe.len()).sum::<usize>(), expected.in_cone);
             }
