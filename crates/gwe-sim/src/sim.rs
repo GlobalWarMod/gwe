@@ -3083,6 +3083,10 @@ impl WorldSim {
     /// next `generation`. Returns `false` for an invalid index or an already
     /// removed slot.
     pub fn remove_agent(&mut self, index: usize) -> bool {
+        self.remove_agent_inner(index, false)
+    }
+
+    fn remove_agent_inner(&mut self, index: usize, reserve: bool) -> bool {
         if self.agents.get(index).map_or(true, |a| a.removed) {
             return false;
         }
@@ -3142,7 +3146,11 @@ impl WorldSim {
         }
         let _ = self.brains.set_tier(index, Tier::Offline);
         let _ = self.world.despawn(entity);
-        let _ = self.physics.remove_character(character);
+        if reserve {
+            let _ = self.physics.reserve_spawn_slot(character);
+        } else {
+            let _ = self.physics.remove_character(character);
+        }
         self.nav_tickets.retain(|&(_, slot)| slot != index);
         self.forget_combat_agent(index);
         self.forget_shot_agent(index);
