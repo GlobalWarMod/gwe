@@ -297,7 +297,7 @@ impl CloudQuality {
 /// Weather / profile kind (`clear`, `cirrus`, ... `storm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub enum CloudProfileKind {
-    /// Almost clear: a few thin high cirrus.
+    /// Sunny gaps between small fair-weather cumulus cells.
     #[default]
     Clear,
     Cirrus,

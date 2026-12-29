@@ -1691,6 +1691,7 @@ pub struct Renderer {
     /// Effective cloud profile uploaded per frame (empty = no clouds).
     cloud_profile: CloudProfile,
     cloud_brightness: f32,
+    cloud_convection: crate::clouds_profile::CloudConvection,
     /// `true` while the weather `clouds_texture` (`sky_oblaka`) is the bound
     /// cloud texture (`clouds.mode == Legacy`); otherwise the procedural noise
     /// tile is bound instead.
@@ -4839,6 +4840,7 @@ impl Renderer {
         clouds: CloudSettings::default(),
         cloud_profile: CloudProfile::empty(),
         cloud_brightness: 1.0,
+        cloud_convection: Default::default(),
         clouds_legacy: false,
         water_pipeline,
         water_layout,
@@ -7289,6 +7291,11 @@ impl Renderer {
     /// Change procedural cloud radiance without affecting opacity or shadows.
     pub fn set_cloud_brightness(&mut self, scale: f32) {
         self.cloud_brightness = if scale.is_finite() { scale.clamp(0.25, 2.0) } else { 1.0 };
+    }
+
+    /// Update the local air mass without rebuilding the weather profile.
+    pub fn set_cloud_convection(&mut self, value: crate::clouds_profile::CloudConvection) {
+        self.cloud_convection = value;
     }
 
     /// Cloud settings currently applied (sanitized).
@@ -10746,6 +10753,7 @@ impl Renderer {
         // --- sky pass: per-view inverse view-projection + camera position --
         // The wave 20B sky uniform also carries the cloud time, the sky /
         // clouds texture flags and the rotation / cloud tint of the weather.
+        let mut sky_sun = None;
         if self.sky.enabled && !self.underground {
             if let Some(buf) = self.sky_gpu.uniforms.get(view_index) {
                 let inv = view_proj.inverse().to_cols_array();
@@ -10760,6 +10768,7 @@ impl Renderer {
                 );
                 // Lightning flash: brighten the sky / sun / clouds briefly.
                 self.apply_sky_flash(&mut packed);
+                sky_sun = Some([packed[20], packed[21], packed[22], packed[23]]);
                 packed[39] = u8::from(self.clear_weather_sky()) as f32;
                 packed[51] = self.sky_horizon_mode();
                 self.device.write_buffer(buf, 0, &f32_bytes(&packed));
@@ -10781,6 +10790,13 @@ impl Renderer {
                 self.visual_flags & VISUAL_CLOUD_RELIEF != 0,
                 self.visual_flags & VISUAL_CLOUD_VOLUME != 0,
             );
+            if let Some(sun) = sky_sun {
+                self.cloud_convection.apply(&mut packed, sun);
+            } else {
+                // A hidden sky must not leave moving cloud shadows or water reflections.
+                packed[2] = 0.0;
+                packed[16] = 0.0;
+            }
             for channel in &mut packed[12..15] {
                 *channel *= self.cloud_brightness;
             }

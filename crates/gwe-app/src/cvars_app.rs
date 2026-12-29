@@ -94,6 +94,7 @@ pub(super) struct VisualOptions {
     pub strength: [u32; 2],
     pub history_bits: u32,
     pub cloud_brightness: f32,
+    pub convection: gwe_render::clouds_profile::CloudConvection,
 }
 
 impl VisualOptions {
@@ -134,6 +135,11 @@ impl VisualOptions {
                 volume: reg.get_i32("r_volumetric_lights").unwrap_or(0) as u32,
                 density: reg.get_f32("r_volumetric_density").unwrap_or(1.0),
             },
+            convection: gwe_render::clouds_profile::CloudConvection {
+                enabled: reg.get_bool("r_cloud_physics").unwrap_or(true),
+                humidity: reg.get_f32("r_cloud_humidity").unwrap_or(0.6),
+                updraft: reg.get_f32("r_cloud_updraft").unwrap_or(1.0),
+            },
             cloud_brightness: reg.get_f32("r_cloud_brightness").unwrap_or(1.0),
             history_bits: reg.get_f32("r_rt_history_weight").unwrap_or(0.65).to_bits(),
             target_fps: reg.get_i32("r_rt_target_fps").unwrap_or(60) as u32,
@@ -143,6 +149,7 @@ impl VisualOptions {
     pub fn apply(self, renderer: &mut gwe_render::Renderer) {
         renderer.set_visual_options(self.flags, self.target_fps);
         renderer.set_cloud_brightness(self.cloud_brightness);
+        renderer.set_cloud_convection(self.convection);
         renderer.set_ray_options(self.advanced);
         renderer.set_ray_strength(self.strength);
         renderer.set_ray_npc_detail(self.detail[0]);
@@ -169,6 +176,12 @@ fn register_visual_cvars(reg: &mut CVars) {
     ] {
         reg.register(CVarDef::new(name, "1", CVarKind::Float { min: 0.0, max }, help).flags(archive));
     }
+    reg.register(CVarDef::new("r_cloud_physics", "1", CVarKind::Bool,
+        "Derive convective cloud base, thickness and evolution from humidity and solar heating").flags(archive));
+    reg.register(CVarDef::new("r_cloud_humidity", "0.6",
+        CVarKind::Float { min: 0.05, max: 1.0 }, "Relative humidity of the cloud-forming air mass").flags(archive));
+    reg.register(CVarDef::new("r_cloud_updraft", "1",
+        CVarKind::Float { min: 0.0, max: 3.0 }, "Cloud updraft multiplier in daytime heating").flags(archive));
     reg.register(CVarDef::new("r_cloud_brightness", "1",
         CVarKind::Float { min: 0.25, max: 2.0 }, "Procedural cloud radiance, independent of opacity").flags(archive));
     reg.register(CVarDef::new("r_rt_history_weight", "0.65",

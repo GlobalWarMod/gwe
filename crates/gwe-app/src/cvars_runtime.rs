@@ -107,6 +107,9 @@ const TRACKED_CVARS: &[&str] = &[
     "r_rt_gi_strength",
     "r_rt_reflection_strength",
     "r_cloud_brightness",
+    "r_cloud_physics",
+    "r_cloud_humidity",
+    "r_cloud_updraft",
     "r_rt_history_weight",
     "r_rt_target_fps",
     "r_deferred",
@@ -233,6 +236,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "ui_lua" | "ui_lua_screen" | "ui_lang" | "ui_hud" | "ui_hud_inventory" => {
             ChangeKind::Restart
         }
+        "r_cloud_physics" | "r_cloud_humidity" | "r_cloud_updraft" => ChangeKind::VisualOptions,
         "r_rt_npc_detail" | "r_rt_gi_quality" | "r_rt_reflection_quality" | "r_rt_gi_strength" | "r_rt_reflection_strength" | "r_rt_history_weight" | "r_rt_target_fps" | "r_cloud_brightness" => ChangeKind::VisualOptions,
         _ if cvars_app::RAY_CONTROLS.iter().any(|v| v.0 == name) => ChangeKind::VisualOptions,
         _ if cvars_app::VISUAL_SWITCHES.iter().any(|v| v.0 == name) => ChangeKind::VisualOptions,
@@ -813,6 +817,16 @@ mod tests {
             reg.set(key, max).unwrap();
         }
         assert_eq!(CvarValues::read(&reg).visual_options.strength, [80, 40]);
+        let air = CvarValues::read(&reg).visual_options.convection;
+        assert_eq!(air, gwe_render::clouds_profile::CloudConvection::default());
+        for (key, val) in [("r_cloud_physics", "0"), ("r_cloud_humidity", "0.8"), ("r_cloud_updraft", "2")] {
+            assert_eq!(classify_change(key), ChangeKind::VisualOptions);
+            reg.set(key, val).unwrap();
+        }
+        let air = CvarValues::read(&reg).visual_options.convection;
+        assert_eq!((air.enabled, air.humidity, air.updraft), (false, 0.8, 2.0));
+        assert!(reg.set("r_cloud_humidity", "0").is_err());
+        assert!(reg.set("r_cloud_updraft", "3.01").is_err());
         assert_eq!(classify_change("r_cloud_brightness"), ChangeKind::VisualOptions);
         assert_eq!(CvarValues::read(&reg).visual_options.cloud_brightness, 1.0);
         assert!(reg.set("r_cloud_brightness", "2.5").is_err());
