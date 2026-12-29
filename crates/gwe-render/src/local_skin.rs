@@ -73,9 +73,19 @@ impl Renderer {
 #[derive(Default)]
 pub(super) struct RayActors {
     candidates: Vec<(f32, usize)>,
-    stride: usize,
-    parts: Vec<(usize, glam::Mat4)>,
-    boxes: Vec<[f32; 16]>,
+    pub(super) stride: usize,
+    pub(super) parts: Vec<(usize, glam::Mat4)>,
+    pub(super) boxes: Vec<[f32; 16]>,
+    meshes: Vec<(u64, Vec<Influences>, Vec<u32>)>,
+    mesh_bytes: usize,
+    positions: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+}
+
+struct Influences {
+    position: glam::Vec3,
+    bones: [u16; 4],
+    weights: [f32; 4],
 }
 
 impl RayActors {
@@ -195,6 +205,9 @@ impl RayActors {
     /// both adjacent limbs; rank by volume to omit fingers and small details.
     pub(super) fn fit(&mut self, mesh: &crate::SkinnedMesh) {
         use glam::Vec3;
+        self.meshes.clear();
+        self.mesh_bytes = 0;
+        self.add_mesh(1, mesh);
         self.stride = mesh.bone_count as usize;
         self.parts.clear();
         let mut bounds = vec![Vec::new(); self.stride];
@@ -220,6 +233,120 @@ impl RayActors {
         self.parts
             .sort_by(|a, b| b.1.determinant().total_cmp(&a.1.determinant()));
         self.parts.truncate(16);
+    }
+
+    pub(super) fn add_mesh(&mut self, bit: u64, mesh: &crate::SkinnedMesh) {
+        let bytes =
+            mesh.vertices.len() * std::mem::size_of::<Influences>() + mesh.indices.len() * 4;
+        if self.mesh_bytes + bytes > 16 * 1024 * 1024
+            || mesh.indices.is_empty()
+            || mesh.indices.len() > 65536 * 3
+        {
+            return;
+        }
+        self.mesh_bytes += bytes;
+        let vertices = mesh
+            .vertices
+            .iter()
+            .map(|v| {
+                let sum: f32 = v.weights.iter().sum();
+                let weights = if sum > 1e-6 {
+                    v.weights.map(|w| w / sum)
+                } else {
+                    [1., 0., 0., 0.]
+                };
+                Influences {
+                    position: glam::Vec3::from_array(v.position),
+                    bones: v.bones,
+                    weights,
+                }
+            })
+            .collect();
+        self.meshes.push((bit, vertices, mesh.indices.clone()));
+    }
+
+    pub(super) fn triangles(&self) -> (&[[f32; 3]], &[u32]) {
+        (&self.positions, &self.indices)
+    }
+
+    // Consume nearest candidates before the box pass. Never publish only
+    // part of an actor when its equipment would exceed the remaining budget.
+    pub(super) fn skin(
+        &mut self,
+        palettes: &[f32],
+        actors: &[Actor],
+        distance: f32,
+        limit: usize,
+        detail: u32,
+        budget: f32,
+    ) {
+        use glam::{Mat4, Vec3};
+        self.positions.clear();
+        self.indices.clear();
+        let tier = detail.min(2) as usize;
+        let max_indices = (([16384., 32768., 65536.][tier] * budget) as usize).min(limit) * 3;
+        let mut slots = ([1., 2., 4.][tier] * budget).ceil() as usize;
+        let radius = distance.max(0.) * budget;
+        if max_indices == 0 || radius == 0. || self.stride == 0 {
+            return;
+        }
+        let mut matrices = [Mat4::IDENTITY; 256];
+        if self.stride > matrices.len() {
+            return;
+        }
+        self.candidates.retain(|&(d2, i)| {
+            if slots == 0 || d2 > radius * radius {
+                return true;
+            }
+            let actor = &actors[i];
+            let parts = self
+                .meshes
+                .iter()
+                .filter(|(bit, _, _)| actor.mask & *bit != 0);
+            let mut covered = 0;
+            let mut nv = self.positions.len();
+            let mut ni = self.indices.len();
+            for (bit, vertices, indices) in parts.clone() {
+                covered |= *bit;
+                nv += vertices.len();
+                ni += indices.len();
+            }
+            if covered != actor.mask || nv > max_indices || ni > max_indices {
+                return true;
+            }
+            let start = i * self.stride * 16;
+            let Some(pose) = palettes.get(start..start + self.stride * 16) else {
+                return true;
+            };
+            for (m, values) in matrices.iter_mut().zip(pose.chunks_exact(16)) {
+                *m = Mat4::from_cols_slice(values);
+            }
+            let before = (self.positions.len(), self.indices.len());
+            for (_, vertices, indices) in parts {
+                let base = self.positions.len() as u32;
+                for vertex in vertices {
+                    let mut p = Vec3::ZERO;
+                    for k in 0..4 {
+                        let w = vertex.weights[k];
+                        if w != 0. {
+                            let bone = matrices[vertex.bones[k] as usize];
+                            p += bone.transform_point3(vertex.position) * w;
+                        }
+                    }
+                    let world = actor.model.transform_point3(p);
+                    if !world.is_finite() {
+                        self.positions.truncate(before.0);
+                        self.indices.truncate(before.1);
+                        return true;
+                    }
+                    self.positions.push(world.to_array());
+                }
+                self.indices
+                    .extend(indices.iter().map(|&index| base + index));
+            }
+            slots -= 1;
+            false
+        });
     }
 
     pub(super) fn animate(
@@ -424,4 +551,50 @@ fn flat_rotated_part_fits_without_diagonal_inflation() {
     for p in points {
         assert!(fit.inverse().transform_point3(p).abs().max_element() < 0.501);
     }
+}
+
+#[test]
+fn skin_uses_pose_and_mask_and_preserves_overflow_proxies() {
+    use glam::{Mat4, Vec3};
+    let mut list = RayActors::default();
+    let mesh = crate::SkinnedMesh {
+        vertices: [Vec3::ZERO, Vec3::X, Vec3::Y]
+            .map(|p| crate::SkinnedVertex {
+                position: p.to_array(),
+                bones: [0, 1, 0, 0],
+                weights: [2., 2., 0., 0.],
+                ..Default::default()
+            })
+            .to_vec(),
+        indices: vec![0, 1, 2],
+        bone_count: 2,
+    };
+    list.fit(&mesh);
+    list.add_mesh(2, &mesh);
+    let actors = [
+        Actor {
+            model: Mat4::from_translation(Vec3::Z * 2.),
+            mask: 1,
+            id: 1,
+        },
+        Actor {
+            model: Mat4::from_translation(Vec3::Z),
+            mask: 3,
+            id: 2,
+        },
+    ];
+    let mut pose = [Mat4::IDENTITY.to_cols_array(); 4];
+    pose[3] = Mat4::from_translation(Vec3::X * 4.).to_cols_array();
+    list.select(&actors, Vec3::ZERO, 9.);
+    list.skin(pose.as_flattened(), &actors, 5., 2, 2, 1.);
+    assert_eq!(list.positions[0], [2., 0., 1.]);
+    assert_eq!(list.indices, [0, 1, 2, 3, 4, 5]);
+    assert_eq!(
+        list.animate(pose.as_flattened(), &actors, 2, 9, 1.).len(),
+        1
+    );
+    list.select(&actors, Vec3::ZERO, 9.);
+    list.skin(pose.as_flattened(), &actors, 5., 1, 2, 0.25);
+    assert!(list.indices.is_empty());
+    assert_eq!(list.candidates.len(), 2);
 }

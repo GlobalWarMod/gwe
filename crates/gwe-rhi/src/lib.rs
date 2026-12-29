@@ -1333,6 +1333,9 @@ pub struct MemoryReport {
     pub budget_bytes: Option<u64>,
 }
 
+/// Indexed opaque triangles in world space. Empty slices clear a dynamic layer.
+pub type RayTriangles<'a> = (&'a [[f32; 3]], &'a [u32]);
+
 /// The GPU device / queue pair. `Send + Sync`: resources may be created from
 /// any thread and buffer uploads (`write_buffer`) are thread-safe.
 pub trait Device: Send + Sync {
@@ -1345,6 +1348,15 @@ pub trait Device: Send + Sync {
     /// transforms of centred unit boxes, up to 16 per actor, nearest actors first.
     /// Empty clears all actors.
     fn update_ray_actors(&self, _scene: &BindGroup, _models: &[[f32; 16]]) {}
+
+    /// Maximum primitives per dynamic layer (NPCs and moving objects).
+    fn ray_triangle_limit(&self) -> usize { 0 }
+
+    /// Publish all dynamic layers together, preserving the static level.
+    fn update_ray_geometry(&self, scene: &BindGroup, models: &[[f32; 16]],
+        _npc: RayTriangles<'_>, _objects: RayTriangles<'_>) {
+        self.update_ray_actors(scene, models);
+    }
 
     /// Non-zero first_instance in indexed indirect draws.
     fn indirect_first_instance(&self) -> bool { false }
