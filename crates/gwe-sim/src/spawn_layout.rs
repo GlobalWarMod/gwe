@@ -278,28 +278,71 @@ pub fn sample_walkable(
     raw_verts: &[[f32; 3]],
     spec: &SampleSpec,
 ) -> Sampled {
+    let pool = probe_pool(spec.want_points);
+    sample_with_pool(physics, raw_verts, spec, pool.as_ref())
+}
+
+// Don't consume the live simulation's Rayon pool on a cold transition.
+fn probe_pool(count: usize) -> Option<rayon::ThreadPool> {
+    if count < 8192 {
+        return None;
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| (n.get() / 4).clamp(1, 3));
+    if workers < 2 {
+        return None;
+    }
+    rayon::ThreadPoolBuilder::new().num_threads(workers).build().ok()
+}
+
+fn sample_with_pool(
+    physics: &RapierPhysicsWorld,
+    raw_verts: &[[f32; 3]],
+    spec: &SampleSpec,
+    pool: Option<&rayon::ThreadPool>,
+) -> Sampled {
+    use rayon::prelude::*;
     let total_verts = raw_verts.len();
-    let mut candidates: Vec<Vec3> = Vec::with_capacity(spec.want_points);
+    let mut candidates = Vec::with_capacity(spec.want_points);
     let mut rng = spec.seed;
     if total_verts == 0 {
         return Sampled { candidates, rng };
     }
     let mut grid = SepGrid::new(spec.separation);
-    let mut probes = 0usize;
-    while candidates.len() < spec.want_points && probes < spec.max_probes {
-        probes += 1;
-        let vi = (next_u64(&mut rng) % total_verts as u64) as usize;
-        let v = raw_verts[vi];
-        if !(v[0].is_finite() && v[1].is_finite() && v[2].is_finite()) {
-            continue;
-        }
-        let origin = Vec3::new(v[0], v[1] + 2.0, v[2]);
-        let Some(center) = probe_floor(physics, origin, 30.0) else {
-            continue;
+    let mut remaining = spec.max_probes;
+    let mut inputs = Vec::new();
+    let mut results = Vec::new();
+    while candidates.len() < spec.want_points && remaining > 0 {
+        // Never draw past the serial stopping point, even when every probe
+        // succeeds. The next RNG word is used by the placement shuffle.
+        let n = remaining.min(spec.want_points - candidates.len()).min(1024);
+        let probe = |v: &[f32; 3]| {
+            if !v.iter().all(|x| x.is_finite()) {
+                return None;
+            }
+            let center = probe_floor(physics, Vec3::new(v[0], v[1] + 2.0, v[2]), 30.0)?;
+            (grid.is_free(center.x, center.z, spec.separation) && capsule_fits(physics, center))
+                .then_some(center)
         };
-        if grid.is_free(center.x, center.z, spec.separation) && capsule_fits(physics, center) {
-            grid.insert(center.x, center.z);
-            candidates.push(center);
+        let mut next = || raw_verts[(next_u64(&mut rng) % total_verts as u64) as usize];
+        if let Some(pool) = pool.filter(|_| n >= 128) {
+            inputs.clear();
+            inputs.extend((0..n).map(|_| next()));
+            pool.install(|| inputs.par_iter().map(probe).collect_into_vec(&mut results));
+            // Earlier winners can only reduce the remaining free space.
+            for &center in results.iter().flatten() {
+                if grid.is_free(center.x, center.z, spec.separation) {
+                    grid.insert(center.x, center.z);
+                    candidates.push(center);
+                }
+            }
+            remaining -= n;
+        } else {
+            if let Some(center) = probe(&next()) {
+                grid.insert(center.x, center.z);
+                candidates.push(center);
+            }
+            remaining -= 1;
         }
     }
     Sampled { candidates, rng }
@@ -379,13 +422,17 @@ pub fn place_spawns(
     }
     // Final validation of the placed batch (support, slope, free capsule).
     let before = spawns.len();
-    let mut valid: Vec<Vec3> = Vec::with_capacity(before);
-    for p in spawns.drain(..) {
-        if valid_spawn(physics, p) {
-            valid.push(p);
-        }
+    let pool = probe_pool(requested);
+    if let Some(pool) = pool.as_ref().filter(|_| before >= 128) {
+        use rayon::prelude::*;
+        let keep: Vec<_> = pool.install(|| {
+            spawns.par_iter().map(|&p| valid_spawn(physics, p)).collect()
+        });
+        let mut keep = keep.into_iter();
+        spawns.retain(|_| keep.next().unwrap());
+    } else {
+        spawns.retain(|&p| valid_spawn(physics, p));
     }
-    spawns = valid;
     // Rebuild the reservation index from the validated batch: a dropped
     // candidate must not block the supplementation.
     reserve = ReserveGrid::new();
@@ -398,7 +445,7 @@ pub fn place_spawns(
     // above and each supplement is checked before insertion. Repeating every
     // capsule and support query here cannot invalidate another point.
     let supplemented = if spawns.len() < requested {
-        supplement(physics, candidates, nav, &mut reserve, &mut spawns, requested)
+        supplement(physics, candidates, nav, &mut reserve, &mut spawns, requested, pool.as_ref())
     } else {
         0
     };
@@ -541,20 +588,14 @@ fn supplement(
     reserve: &mut ReserveGrid,
     spawns: &mut Vec<Vec3>,
     requested: usize,
+    pool: Option<&rayon::ThreadPool>,
 ) -> usize {
     let start = candidates.len();
     if let Some(graph) = nav {
-        // Keep large cold loads off the live simulation's Rayon pool. Bound
-        // concurrency and speculative work even on machines with many cores.
-        let workers = std::thread::available_parallelism()
-            .map_or(1, |n| (n.get() / 4).clamp(1, 3));
-        let pool = (workers > 1 && requested.saturating_sub(spawns.len()) >= 8192)
-            .then(|| rayon::ThreadPoolBuilder::new().num_threads(workers).build().ok())
-            .flatten();
         for separation in [1.4, SPAWN_MIN_SEPARATION] {
             let nodes = spread_nodes(graph.node_count() as usize)
                 .map(|id| graph.node_position(id as NodeId));
-            place_nodes(physics, nodes, pool.as_ref(), reserve, candidates, spawns, requested, separation);
+            place_nodes(physics, nodes, pool, reserve, candidates, spawns, requested, separation);
         }
     }
     if spawns.len() < requested && !candidates.is_empty() {
@@ -815,6 +856,25 @@ mod tests {
         assert_eq!(placed.spawns.len(), 1, "second floor 1.2 m above conflicts: {:?} supp={}", placed.spawns, placed.supplemented);
         let diag = diagnose(&physics, &placed.spawns);
         assert_eq!(diag.overlapping_pairs, 0);
+    }
+
+    #[test]
+    fn travel_walkable_batches_preserve_candidates_and_rng() {
+        let mut physics = RapierPhysicsWorld::new();
+        floor(&mut physics, -100.0, 100.0, -100.0, 100.0, 0.0);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let mut verts: Vec<_> = (0..4096)
+            .map(|i| [(i % 64) as f32 * 0.8, 0.0, (i / 64) as f32 * 0.8])
+            .collect();
+        verts[1][0] = f32::NAN;
+        for (want_points, max_probes) in [(1500, 1517), (600, 5000)] {
+            let spec = SampleSpec { want_points, max_probes, seed: 33, separation: 1.0 };
+            let serial = sample_with_pool(&physics, &verts, &spec, None);
+            let staged = sample_with_pool(&physics, &verts, &spec, Some(&pool));
+            assert_eq!(serial.candidates.len() == want_points, want_points == 600);
+            assert_eq!(serial.candidates, staged.candidates);
+            assert_eq!(serial.rng, staged.rng);
+        }
     }
 
     #[test]
