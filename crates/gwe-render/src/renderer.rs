@@ -1673,6 +1673,7 @@ pub struct Renderer {
     /// `true` while a weather sky cube atlas is bound (`sky_params.y`); the
     /// sky shader then samples the cube instead of the procedural gradient.
     sky_cube_bound: bool,
+    authored_sky: bool,
     /// `true` while a weather clouds texture is bound (`sky_params.z`).
     clouds_bound: bool,
     /// Last time a pipeline cache snapshot was taken (`pipeline_cache.bin`
@@ -4833,6 +4834,7 @@ impl Renderer {
             gbuffer: Vec::new(),
             pool: TransientPool::new(),
         sky_cube_bound: false,
+        authored_sky: false,
         clouds_bound: false,
         last_pipeline_cache_save: std::time::Instant::now(),
         pipeline_cache_writer,
@@ -7188,8 +7190,15 @@ impl Renderer {
         u8::from(self.visual_flags & VISUAL_SKY_HORIZON != 0) as f32
     }
 
+    /// An authored weather event owns the sky and its reflection until it ends.
+    /// Leave the normal procedural fallback in place when its DDS is missing.
+    pub fn set_authored_sky(&mut self, authored: bool) {
+        self.authored_sky = authored;
+    }
+
     fn clear_weather_sky(&self) -> bool {
-        self.sky_cube_bound && !self.clouds_legacy && self.visual_flags & VISUAL_SKY_CLEAR != 0
+        self.sky_cube_bound && !self.authored_sky && !self.clouds_legacy
+            && self.visual_flags & VISUAL_SKY_CLEAR != 0
     }
 
     fn sky_for_background(&self) -> SkySettings {
@@ -10770,7 +10779,7 @@ impl Renderer {
                     view.camera.position.to_array(),
                     self.anim_time,
                     self.sky_cube_bound,
-                    self.clouds_bound && self.clouds_legacy,
+                    self.clouds_bound && self.clouds_legacy && !self.authored_sky,
                 );
                 // Lightning flash: brighten the sky / sun / clouds briefly.
                 self.apply_sky_flash(&mut packed);
@@ -10797,6 +10806,10 @@ impl Renderer {
                 self.visual_flags & VISUAL_CLOUD_VOLUME != 0,
             );
             if let Some(sun) = sky_sun {
+                if self.authored_sky && self.sky_cube_bound {
+                    packed[2] = 0.0;
+                    packed[16] = 0.0;
+                }
                 self.cloud_convection.apply(&mut packed, sun);
             } else {
                 // A hidden sky must not leave moving cloud shadows or water reflections.

@@ -2534,6 +2534,7 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
         }
     }
     renderer.set_sky(sky);
+    renderer.set_authored_sky(weather.as_ref().is_some_and(weather_app::authored_sky));
     renderer.set_rain(rain);
     // Weather effects v2 (`--weather-fx low|high`): the `thunderbolt.ltx`
     // parameters + the weather `bolt_period` / `bolt_duration` / `flares`
@@ -2542,9 +2543,12 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
         .join("gamedata")
         .join("configs")
         .join("weathers");
-    let thunderbolt = std::fs::read_to_string(fx_dir.join("thunderbolt.ltx"))
-        .map(|t| ThunderboltSettings::parse_ltx(&t))
-        .unwrap_or_default();
+    let mut bolt_text = std::fs::read_to_string(fx_dir.join("thunderbolt.ltx")).unwrap_or_default();
+    if let Ok(collections) = std::fs::read(fx_dir.with_file_name("environment").join("thunderbolt_collections.ltx")) {
+        bolt_text.push('\n');
+        bolt_text.push_str(&String::from_utf8_lossy(&collections));
+    }
+    let thunderbolt = ThunderboltSettings::parse_ltx(&bolt_text);
     let flares_ltx = std::fs::read_to_string(fx_dir.join("flares.ltx")).ok();
     let fx = WeatherFxSettings {
         mode: cfg.weather_fx,

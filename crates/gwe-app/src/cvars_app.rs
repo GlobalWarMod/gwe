@@ -266,6 +266,9 @@ pub fn register_save_cvars(registry: &mut CVars) {
 /// so a default run is bit-identical to one without the integration.
 pub fn register_weather_cvars(registry: &mut CVars) {
     use gwe_core::{CVarDef, CVarFlags, CVarKind};
+    // A one-shot event is never persisted in the settings archive.
+    registry.register(CVarDef::new("r_weather_effect", "off", CVarKind::Str { max_len: 96 },
+        "Play a weather effect by LTX stem, optionally followed by :section, or off to restore weather"));
     let arch = || CVarFlags::new().archive();
     let mut def = |name: &'static str,
                    default: &'static str,

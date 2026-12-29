@@ -130,6 +130,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_rain",
     "r_weather",
     "r_weather_hour",
+    "r_weather_effect",
     "r_clouds",
     "r_clouds_mode",
     "r_cloud_density",
@@ -213,7 +214,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "r_cloud_density" | "r_cloud_opacity" | "r_cloud_shadow"
         | "r_cloud_shadow_strength" | "r_cloud_speed" | "r_cloud_scale"
         | "r_clouds_quality" | "r_weather_fx" | "r_lightning" | "r_flares" => ChangeKind::Weather,
-        "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
+        "r_weather_effect" | "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
         | "r_weather_fog_falloff" | "r_weather_fog_base" | "r_weather_fog_top"
         | "r_weather_wet" | "r_weather_rain_layers" | "r_weather_gust"
         | "r_weather_gust_period" => ChangeKind::WeatherVisual,
