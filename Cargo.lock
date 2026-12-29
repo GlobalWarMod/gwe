@@ -1335,6 +1335,7 @@ dependencies = [
  "gwe-assets-xray",
  "gwe-audio",
  "gwe-audio-cpal",
+ "gwe-configs",
  "gwe-core",
  "gwe-headless",
  "gwe-input",

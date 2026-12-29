@@ -15,6 +15,7 @@ alloc-report = []
 tracy = ["gwe-physics-rapier/tracy", "gwe-profiler/tracy", "gwe-rhi-wgpu/tracy"]
 
 [dependencies]
+gwe-configs = { path = "../gwe-configs" }
 gwe-core = { path = "../gwe-core" }
 gwe-platform = { path = "../gwe-platform" }
 gwe-input = { path = "../gwe-input" }
