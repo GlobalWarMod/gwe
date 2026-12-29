@@ -59,6 +59,7 @@ fn cold_warm_and_corrupt_cache_on_forced_backends() {
             };
         let root = temp_root(backend.as_str());
         let options = shader_files::ShaderFileOptions {
+            dir: Some(shader_files::canonical_shader_dir()),
             cache: true,
             sync: false,
             ..Default::default()

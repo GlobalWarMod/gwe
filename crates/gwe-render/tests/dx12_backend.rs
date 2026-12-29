@@ -20,6 +20,7 @@ fn dx12_uses_wgsl_with_the_shader_cache_enabled() {
     // No files should be written for the DX12 adapter.
     let root = std::env::temp_dir().join(format!("gwe-dx12-{}", std::process::id()));
     let options = shader_files::ShaderFileOptions {
+        dir: Some(shader_files::canonical_shader_dir()),
         cache: true,
         sync: false,
         ..Default::default()

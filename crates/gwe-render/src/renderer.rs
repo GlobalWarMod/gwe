@@ -13886,7 +13886,7 @@ pub(crate) mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let opts = crate::shader_files::ShaderFileOptions {
-            dir: None,
+            dir: Some(crate::shader_files::canonical_shader_dir()),
             cache: true,
             pipeline_cache: None,
             cache_clear: false,
@@ -13920,11 +13920,8 @@ pub(crate) mod tests {
             "cold run must compile the startup shaders, got {misses_cold}"
         );
         assert!(bytes_cold > 0);
-        // The canonical files were synced into the game root.
-        let game_dir = root.join(crate::shader_files::SHADER_SUBDIR);
-        assert!(game_dir.join("world.wgsl").is_file());
-        assert!(game_dir.join("tonemap_finish.wgsl").is_file());
-        // The SPIR-V entries are on disk.
+        // A cache root must never acquire copies of installed sources.
+        assert!(!root.join(crate::shader_files::SHADER_SUBDIR).exists());
         let cache_dir = root.join(crate::shader_files::CACHE_SUBDIR);
         let cache_files = std::fs::read_dir(&cache_dir)
             .unwrap()
@@ -14163,6 +14160,7 @@ pub(crate) mod tests {
             return;
         };
         let off = crate::shader_files::ShaderFileOptions {
+            dir: Some(crate::shader_files::canonical_shader_dir()),
             cache: false,
             ..Default::default()
         };
@@ -14184,6 +14182,7 @@ pub(crate) mod tests {
 
         // Explicit PSO cache re-enable (SPIR-V cache stays off).
         let pso_only = crate::shader_files::ShaderFileOptions {
+            dir: Some(crate::shader_files::canonical_shader_dir()),
             cache: false,
             pipeline_cache: Some(true),
             ..Default::default()
@@ -14225,7 +14224,10 @@ pub(crate) mod tests {
         };
         crate::shader_files::init_shader_files(
             Some(&root),
-            &crate::shader_files::ShaderFileOptions::default(),
+            &crate::shader_files::ShaderFileOptions {
+                dir: Some(crate::shader_files::canonical_shader_dir()),
+                ..Default::default()
+            },
         )
         .unwrap();
         let mut r = Renderer::new(

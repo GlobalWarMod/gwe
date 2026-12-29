@@ -883,8 +883,6 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
                     set("r_shader_cache", canonical);
                 }
             }
-            "--sync-shaders" => set("r_sync_shaders", "1".into()),
-            "--no-sync-shaders" => set("r_sync_shaders", "0".into()),
             "--profile" => {
                 let v = take(&mut i, arg)?;
                 set("r_profile", v.trim().to_ascii_lowercase());
@@ -962,7 +960,7 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
             // Value-less action flags (no cvar).
             "--headless" | "--free-cam" | "--dump-bindings" | "--reset-bindings"
             | "--items-selftest" | "--report-shaders" | "--shader-cache-clear" | "--sync-shaders-force"
-            | "--force-sync-shaders" | "--help" | "-h" | "--host" | "--save-menu"
+            | "--sync-shaders" | "--no-sync-shaders" | "--force-sync-shaders" | "--help" | "-h" | "--host" | "--save-menu"
             | "--allow-fallback" => {}
             _ => {}
         }
@@ -1223,8 +1221,6 @@ mod tests {
             ("--cull-stats", "r_cull_stats", "1"),
             ("--no-statics", "r_statics", "0"),
             ("--draw-colliders", "r_draw_colliders", "1"),
-            ("--sync-shaders", "r_sync_shaders", "1"),
-            ("--no-sync-shaders", "r_sync_shaders", "0"),
             ("--play", "g_play", "1"),
             ("--sim", "g_sim", "1"),
             ("--combat", "g_sim_combat", "1"),
