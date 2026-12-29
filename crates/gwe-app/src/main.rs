@@ -7839,7 +7839,15 @@ fn run_windowed(
                         }
                         let acq_t0 = if tele_metrics { Some(Instant::now()) } else { None };
                         let _zpresent = gwe_profiler::zone!("present");
-                        let acquired = st.device.acquire_frame(st.surface.as_ref().expect("attached window"));
+                        #[cfg(test)]
+                        let inject = st.frames_done == 4 && GPU_PROBE.swap(false, std::sync::atomic::Ordering::Relaxed);
+                        #[cfg(not(test))]
+                        let inject = false;
+                        let acquired = if inject {
+                            Err(RhiError::Backend("GPU device lost: lifecycle probe".into()))
+                        } else {
+                            st.device.acquire_frame(st.surface.as_ref().expect("attached window"))
+                        };
                         if let Some(t) = acq_t0 {
                             acquire_ms = t.elapsed().as_secs_f64() * 1000.0;
                             attempt.phases.pre_acquire_ms = pre_acquire_ms;
@@ -7984,6 +7992,8 @@ fn run_windowed(
                             st.frames_done += 1;
                             st.presented_since_attach = true;
                             st.surface_retry.presented();
+                            #[cfg(test)]
+                            if st.gpu_retry.used { GPU_PRESENTED.store(true, std::sync::atomic::Ordering::Relaxed); }
                             st.gpu_retry.presented();
                             if st.frames_done == 1 {
                                 startup::mark("first-present");
@@ -13192,4 +13202,30 @@ fn gpu_recovery_is_bounded_and_excludes_validation_errors() {
     assert!(!retry.device_loss(&loss));
     retry.presented();
     assert!(retry.device_loss(&loss));
+}
+
+#[cfg(test)]
+static GPU_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static GPU_PRESENTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+#[test]
+#[ignore = "run alone with gwe-platform-winit/lifecycle-probe, Vulkan and game data"]
+fn window_gpu_recovery_factory() {
+    let root = std::env::var("GWE_TEST_ROOT").unwrap();
+    let shaders = std::env::var("GWE_TEST_SHADERS").unwrap();
+    let args: Vec<String> = [
+        "--root", &root, "--windowed", "--level", "factory",
+        "--shader-dir", &shaders, "--backend", "vulkan", "--play",
+        "--weapon", "wpn_m4_ru556", "--weapon-scope", "acog",
+        "--weapon-laser", "lsa_1", "--laser", "--deferred", "--viewmodel-aim",
+        "--clouds", "rts", "--sim", "--sim-agents", "1000",
+        "--sim-render", "32", "--frames", "24",
+    ].into_iter().map(str::to_owned).collect();
+    startup::mark("start");
+    let cfg = parse_args_from(args.iter().cloned(), None).unwrap();
+    GPU_PROBE.store(true, std::sync::atomic::Ordering::Relaxed);
+    run_configured(cfg, args);
+    assert!(GPU_PRESENTED.load(std::sync::atomic::Ordering::Relaxed));
 }
