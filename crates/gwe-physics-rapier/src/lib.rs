@@ -1526,6 +1526,11 @@ struct CrowdStep {
     // Valid for reuse only if the previous batch reached step_crowd.
     #[cfg(feature = "parallel")]
     dense_range: Option<(CharacterId, usize)>,
+    // Only the first spawn wave after indexing an empty level can use
+    // collision-only registration. Later topology edits use the full pipeline.
+    spawning: bool,
+    // Keep pre-spawn query visibility until the real step publishes the tree.
+    prepared: Option<Box<BroadPhaseBvh>>,
     // At most one batch may be deferred between two steps.
     pending: bool,
     // A scheduled player uses Rapier's kinematic friction on the next tick.
@@ -1873,6 +1878,22 @@ impl RapierPhysicsWorld {
         self.crowd.blocked = true;
     }
 
+    // In a fresh static level the only new colliders are kinematic
+    // capsules. Build their query index without integrating any body.
+    fn register_crowd(&mut self, tree: &mut BroadPhaseBvh) {
+        let _z = gwe_profiler::zone!("phys/rapier/register_crowd");
+        rapier3d::pipeline::CollisionPipeline::new().step(
+            self.integration_parameters.prediction_distance(),
+            &mut self.islands,
+            tree,
+            &mut self.narrow_phase,
+            &mut self.bodies,
+            &mut self.colliders,
+            &(),
+            &(),
+        );
+    }
+
     fn step_crowd(&mut self, single_move: bool) {
         let _z = gwe_profiler::zone!("phys/rapier/query_step");
         let crowd = &mut self.crowd;
@@ -1886,7 +1907,7 @@ impl RapierPhysicsWorld {
         let poses = gwe_profiler::zone!("phys/rapier/query_publish");
         let chars = &self.characters;
         let steps = self.steps;
-        // Creation or removal blocks this path until a full step. Edits
+        // Outside initial registration, topology edits require a full step. Edits
         // precede batch targets, and each modified slot occurs exactly once.
         let entry = |id: &CharacterId| chars[id.0 as usize].as_ref().unwrap();
         let targets = crowd
@@ -2218,6 +2239,7 @@ impl RapierPhysicsWorld {
             entry.collider,
             collider.compute_aabb(),
         );
+        self.crowd.spawning = self.steps == 0 && self.characters.is_empty() && self.guard_walk;
         self.terrain = Some(terrain);
     }
 
@@ -2804,8 +2826,18 @@ impl PhysicsWorld for RapierPhysicsWorld {
         let query_only = self.crowd.pending && !self.crowd.blocked && self.terrain.is_some();
         gwe_profiler::plot("phys/rapier/query_only", f64::from(query_only));
         let single_move = std::mem::take(&mut self.crowd.single_move);
+        let spawning = std::mem::take(&mut self.crowd.spawning);
+        if let Some(mut tree) = self.crowd.prepared.take() {
+            if query_only {
+                // Register any tail and the player. Otherwise the full
+                // pipeline will handle those and any changes to the level.
+                self.register_crowd(&mut tree);
+            }
+            self.broad_phase = *tree;
+            self.crowd.was_query_only = true;
+        }
         if query_only {
-            self.step_crowd(single_move);
+            self.step_crowd(single_move || spawning);
             self.steps += 1;
             return;
         }
@@ -2820,8 +2852,11 @@ impl PhysicsWorld for RapierPhysicsWorld {
             for ch in self.characters.iter().flatten() {
                 // Also restore movers outside the latest batch and
                 // characters without another queued target.
-                if self.bodies[ch.body].body_type() == RigidBodyType::KinematicVelocityBased {
-                    self.bodies[ch.body].set_body_type(RigidBodyType::KinematicPositionBased, false);
+                // Mutable indexing also queues never-integrated characters
+                // for island registration on this first full step.
+                let body = &mut self.bodies[ch.body];
+                if body.body_type() == RigidBodyType::KinematicVelocityBased {
+                    body.set_body_type(RigidBodyType::KinematicPositionBased, false);
                 }
                 self.islands.wake_up(&mut self.bodies, ch.body, true);
             }
@@ -2893,7 +2928,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
 
         let id = CharacterId(self.next_character_id);
         self.next_character_id += 1;
-        self.crowd.blocked = true;
+        self.crowd.blocked |= !self.crowd.spawning || self.crowd.pending;
         self.put_character(
             id,
             CharacterEntry {
@@ -2913,6 +2948,19 @@ impl PhysicsWorld for RapierPhysicsWorld {
             },
         );
         self.collider_character.insert(collider, id);
+        // Chunk initial spawns only. A removal, a second obstacle or any
+        // motion ends preparation. Existing queries still use the old BVH.
+        if self.crowd.spawning
+            && !self.crowd.blocked
+            && self.terrain.is_some()
+            && self.crowd.edits.is_empty()
+            && self.collider_character.len() % CROWD_STEP_MIN == 0
+        {
+            let mut tree = self.crowd.prepared.take()
+                .unwrap_or_else(|| Box::new(self.broad_phase.clone()));
+            self.register_crowd(&mut tree);
+            self.crowd.prepared = Some(tree);
+        }
         Ok(id)
     }
 
@@ -3097,7 +3145,10 @@ impl PhysicsWorld for RapierPhysicsWorld {
         // Scheduled players move before NPCs. Keep Rapier's current pose
         // intact for a possible full step (e.g. a dynamic body is added).
         // If a crowd batch follows, its edit prefix commits this target.
-        self.crowd.blocked |= !ch.position.is_finite();
+        // An early move before the first block was prepared must keep the
+        // full-step path even if more characters are created afterwards.
+        self.crowd.blocked |= !ch.position.is_finite()
+            || (self.crowd.spawning && self.crowd.prepared.is_none());
         if !self.crowd.blocked
             && self.terrain.is_some()
             && self.collider_character.len() >= CROWD_STEP_MIN
@@ -3186,6 +3237,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         // a queued move that returns to the current position.
         self.flush_crowd_targets();
         if self.crowd.blocked
+            || (self.crowd.spawning && self.crowd.prepared.is_none())
             || n < CROWD_STEP_MIN
             || self.collider_character.len() < CROWD_STEP_MIN
             || self.terrain.is_none()

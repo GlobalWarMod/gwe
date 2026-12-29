@@ -550,7 +550,7 @@ fn check_filter_order(n: usize) {
 
 #[test]
 fn crowd_queries_match_full_steps_and_resume_dynamics() {
-    compare_crowd_with_full_steps(false);
+    compare_crowd_with_full_steps(false, false);
 }
 
 #[test]
@@ -559,7 +559,7 @@ fn dense_targets_match_full_steps_with_holes_edits_and_repeated_batches() {
         .num_threads(4)
         .build()
         .unwrap()
-        .install(|| compare_crowd_with_full_steps(true));
+        .install(|| compare_crowd_with_full_steps(true, false));
 }
 
 #[test]
@@ -618,9 +618,45 @@ fn dense_targets_track_changes_in_range_and_request_order() {
         });
 }
 
-fn compare_crowd_with_full_steps(dense: bool) {
+#[test]
+fn prepared_crowd_handles_removal_and_dynamic_body_before_publication() {
     const DT: f32 = 1.0 / 60.0;
-    let make = || {
+    let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
+    world.guard_npc_walks(true);
+    world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(600., 0.5, 600.))
+        .at(Vec3::new(0., -0.5, 0.))).unwrap();
+    world.step(DT);
+    let mut ids = Vec::new();
+    for i in 0..CROWD_STEP_MIN {
+        let at = Vec3::new((i % 128) as f32 * 4., 1., (i / 128) as f32 * 4.);
+        ids.push(world.create_character(&CharacterControllerDesc::human(at)).unwrap());
+    }
+    assert!(world.crowd.prepared.is_some());
+    let ray = |world: &RapierPhysicsWorld, x| {
+        world.cast_ray(Vec3::new(x, 4., 0.), -Vec3::Y, 8.)
+    };
+    world.step(f32::NAN);
+    assert_eq!(world.stats().steps, 1);
+    assert_eq!(ray(&world, 4.).character, None);
+    world.remove_character(ids[0]).unwrap();
+    let ball = world.add_body(&BodyDesc::dynamic(ColliderShape::sphere(0.25))
+        .at(Vec3::new(0., 1., 0.))).unwrap();
+    world.step(DT);
+    assert_eq!(world.stats().steps, 2);
+    assert!(!world.crowd.was_query_only);
+    assert!(world.crowd.prepared.is_none());
+    assert_eq!(ray(&world, 0.).body, Some(ball));
+    assert_eq!(ray(&world, 4.).character, Some(ids[1]));
+}
+
+#[test]
+fn first_crowd_registration_preserves_velocity_queries_and_full_rejoin() {
+    compare_crowd_with_full_steps(true, true);
+}
+
+fn compare_crowd_with_full_steps(dense: bool, spawning: bool) {
+    const DT: f32 = 1.0 / 60.0;
+    let make = |prepare: bool| {
         let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
         world
             .add_body(
@@ -628,6 +664,11 @@ fn compare_crowd_with_full_steps(dense: bool) {
                     .at(Vec3::new(0., -0.5, 0.)),
             )
             .unwrap();
+        if spawning {
+            world.guard_npc_walks(true);
+            world.step(DT);
+            world.crowd.spawning = prepare;
+        }
         let mut requests = Vec::new();
         for i in 0..CROWD_STEP_MIN {
             let at = Vec3::new((i % 128) as f32 * 4., 1., (i / 128) as f32 * 4.);
@@ -639,11 +680,18 @@ fn compare_crowd_with_full_steps(dense: bool) {
         let outside = world
             .create_character(&CharacterControllerDesc::human(Vec3::new(-16., 1., 0.)))
             .unwrap();
-        world.step(DT);
+        if !spawning {
+            world.step(DT);
+        } else {
+            assert_eq!(world.crowd.prepared.is_some(), prepare);
+            assert_eq!(world.stats().steps, 1);
+            let origin = Vec3::new(0., 4., 0.);
+            assert_eq!(world.cast_ray(origin, -Vec3::Y, 8.).character, None);
+        }
         (world, requests, outside)
     };
-    let (mut reference, mut requests, outside) = make();
-    let (mut actual, _, _) = make();
+    let (mut reference, mut requests, outside) = make(false);
+    let (mut actual, _, _) = make(true);
     actual.filter_body_writes = true;
     let first = requests[0].character;
     let last = requests[CROWD_STEP_MIN - 1].character;
