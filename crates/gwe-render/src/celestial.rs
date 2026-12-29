@@ -6,6 +6,8 @@ use std::f32::consts::{PI, TAU};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkyControls {
     pub stars: f32,
+    pub milky: f32,
+    pub twinkle: f32,
     pub moon: f32,
     pub phase: f32,
     /// January 1 = 0. Negative keeps the authored sun and manual moon phase.
@@ -19,6 +21,8 @@ impl Default for SkyControls {
     fn default() -> Self {
         Self {
             stars: 1.,
+            milky: 0.6,
+            twinkle: 0.25,
             moon: 1.,
             phase: 0.5,
             day: -1.,
@@ -263,6 +267,17 @@ mod tests {
         clock.controls.day = day;
         clock.set_hour(hour);
         clock
+    }
+
+    #[test]
+    fn star_effects_are_independent_of_orbital_time() {
+        let mut clock = calendar(170., 1.);
+        let sample = clock.sample().unwrap();
+        assert_eq!((clock.controls.milky, clock.controls.twinkle), (0.6, 0.25));
+        clock.controls.milky = 0.;
+        clock.controls.twinkle = 0.;
+        assert_eq!(clock.sample().unwrap().sidereal, sample.sidereal);
+        assert_eq!(clock.sample().unwrap().moon, sample.moon);
     }
 
     #[test]

@@ -10840,18 +10840,20 @@ impl Renderer {
                 sky_sun = Some([packed[20], packed[21], packed[22], packed[23]]);
                 let clear = self.clear_weather_sky();
                 packed[39] = self.sky_background_mode(clear);
+                packed[51] = self.sky_horizon_mode();
                 if let Some(sample) = self.sky_clock.sample().filter(|_| clear) {
                     let controls = self.sky_clock.controls;
                     // Reuse inactive legacy texture parameters in gradient mode.
                     packed[19] = sample.hour + 1.;
                     packed[27] = controls.stars;
                     packed[40] = sample.sidereal;
+                    packed[41] = controls.milky;
                     packed[44] = controls.moon;
                     packed[45] = sample.phase;
                     packed[46] = self.sky_clock.palette(1. - self.sky_open(), self.rain.density);
                     packed[47] = sample.twilight(controls.twilight);
+                    packed[51] = controls.twinkle;
                 }
-                packed[51] = self.sky_horizon_mode();
                 self.device.write_buffer(buf, 0, &f32_bytes(&packed));
             }
         }
