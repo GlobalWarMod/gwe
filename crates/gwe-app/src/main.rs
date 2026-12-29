@@ -658,7 +658,7 @@ fn print_help() {
     println!("  --projectile-speed N  player and NPC projectile speed in m/s (1..5000, default hitscan)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
-    println!("  --moving-prop interactive  Interact within 2 m to swing a door or push a physics prop");
+    println!("  --moving-prop interactive  Interact within 2 m to swing a door or grab a small physics prop. Interact again to drop it");
     println!("  --moving-prop all     all physics props and doors, or inventory boxes on maps without either");
     println!("  --moving-prop boxes   test paper boxes at every inventory box spawn");
     println!("  --moving-prop auto|door|body|ID|box@ID|all|boxes  drive spawn bodies in offline --play or --sim (120-tick cycle)");
@@ -4244,7 +4244,11 @@ fn run_headless(
         {
             // Deterministic headless stepping: fixed 1/60 s per frame (the
             // `--fixed-time` clock only freezes renderer animation visuals).
-            let dt_weather = weather_cursor.advance(sim.as_ref().map(campaign_stamp), fixed_dt);
+            let stamp = sim.as_ref().map(campaign_stamp);
+            if let Some(ui) = ui_lua.as_ref() {
+                ui.lua_dialogs().advance_quest_clock(stamp.map(|(_, ms)| ms));
+            }
+            let dt_weather = weather_cursor.advance(stamp, fixed_dt);
             weather_rt.frame(
                 &mut renderer,
                 &cvars,
@@ -7141,6 +7145,9 @@ fn run_windowed(
                         // the restored state before advancing either clock.
                         st.input.clear();
                         early_input.clear();
+                        if let Some(props) = st.prop.as_mut() {
+                            props.release();
+                        }
                         st.owner_tail = None;
                         st.motion = Default::default();
                         st.sim_shots = st.sim_shots.take().map(|_| Default::default());
@@ -7213,6 +7220,13 @@ fn run_windowed(
                             owner_input.jump_mark = st.frame_stats.timeline.owner_input(input.jump);
                         }
                     }
+                    let props_available = st.prop.is_some()
+                        && st.items.as_ref().is_none_or(|app| app.actor().snapshot().hp > 0.);
+                    if !props_available {
+                        if let Some(props) = st.prop.as_mut() {
+                            props.release();
+                        }
+                    }
                     // 1b) pickup (`Interact` / E): nearest world item within
                     // reach in front of the player; hides its static visuals
                     // in the culler and dispatches `item_picked` to Lua.
@@ -7222,7 +7236,7 @@ fn run_windowed(
                         // item rejects the pick; characters are ignored.
                         let shared = st.sim.as_ref().map(|rt| &rt.sim.physics);
                         let used_prop = match (st.player.as_ref(), st.prop.as_mut()) {
-                            (Some(pl), Some(props)) => pl.physics_world(shared).is_some_and(|world| {
+                            (Some(pl), Some(props)) if props_available => pl.physics_world(shared).is_some_and(|world| {
                                 props.interact(world, weapon_app::aim_from_player(pl))
                             }),
                             _ => false,
@@ -7397,6 +7411,9 @@ fn run_windowed(
                         // only freezes the renderer animation clock.
                         let stamp = st.owner.as_ref().map(|o| o.frame.campaign_stamp)
                             .or_else(|| st.sim.as_ref().map(campaign_stamp));
+                        if let Some(ui) = st.ui_lua.as_ref() {
+                            ui.lua_dialogs().advance_quest_clock(stamp.map(|(_, ms)| ms));
+                        }
                         let dt_weather = st.weather_cursor.advance(stamp, dt);
                         let WindowedState {
                             renderer,
@@ -7555,9 +7572,11 @@ fn run_windowed(
                             .unwrap_or_default();
                         if let (Some(sv), Some(view)) = (st.sim_view.as_mut(), frame_world.as_deref()) {
                             let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
+                            sv.exchange_ground(st.owner.as_ref().map(|o| o.frame.npc_ground).unwrap_or_default());
                             match sv.update_with_remote(
                                 sdt,
                                 Some(view),
+                                st.sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
                                 &remote_actors,
                                 cull,
                                 &mut st.renderer,
@@ -7580,6 +7599,7 @@ fn run_windowed(
                             let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
                             match sv.update_with_remote(
                                 sdt,
+                                None,
                                 None,
                                 &remote_actors,
                                 cull,
@@ -7913,6 +7933,7 @@ fn run_windowed(
                             );
                         }
                         if st.threaded && !barrier {
+                            owner_input.npc_ground = st.sim_view.as_ref().map(|v| v.ground_requests()).unwrap_or_default();
                             owner_input.weapon = weapon_input;
                             owner_input.muzzle = st.viewmodel.as_ref().and_then(weapon_app::muzzle_from_viewmodel);
                             if let Err(e) = st.start_owner(owner_input) {

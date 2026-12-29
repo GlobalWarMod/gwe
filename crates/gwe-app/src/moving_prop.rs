@@ -1,8 +1,11 @@
-use crate::{level::LevelAssets, Renderer};
+use crate::{level::LevelAssets, weapon_app::WeaponAim, Renderer};
 use glam::{Quat, Vec3};
 use gwe_physics::{BodyDesc, BodyId, ColliderShape, PhysicsWorld, Transform, Vec3 as V};
+use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_render::WORLD_VERTEX_FLOATS as STRIDE;
 use std::ops::Range;
+
+const MAX_INTERACTIVE_PROPS: usize = 256;
 
 /// One opt-in spawn body in the local gameplay world.
 #[derive(Clone, Debug)]
@@ -17,7 +20,6 @@ pub(crate) struct Prop {
     spawn: u64,
     opened: bool,
     passage: Option<bool>,
-    push: Option<V>,
     center: Vec3,
     half: Vec3,
     body: Option<BodyId>,
@@ -44,6 +46,14 @@ pub(crate) fn priority(section: &str, name: &str, class: Option<&str>) -> Option
 #[derive(Clone, Debug)]
 pub(crate) struct Props {
     bodies: Vec<Prop>,
+    held: Option<Grab>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Grab {
+    id: BodyId,
+    local_contact: Vec3,
+    distance: f32,
 }
 
 impl Props {
@@ -81,7 +91,15 @@ impl Props {
         selected.sort_by_key(|v| v.0);
         let first = selected.first()?.0;
         match selector {
-            "interactive" => {}
+            "interactive" => {
+                if selected.len() > MAX_INTERACTIVE_PROPS {
+                    log::warn!(
+                        "moving-prop: truncating {} candidates to {MAX_INTERACTIVE_PROPS}",
+                        selected.len()
+                    );
+                    selected.truncate(MAX_INTERACTIVE_PROPS);
+                }
+            }
             "all" if first < 2 => selected.retain(|v| v.0 < 2),
             "all" | "boxes" => {
                 println!("moving-prop: using inventory_box as a visual test fallback")
@@ -113,32 +131,108 @@ impl Props {
             bodies.len(),
             bodies.len() - doors
         );
-        Some(Self { bodies })
+        Some(Self { bodies, held: None })
     }
 
-    pub fn interact(
-        &mut self,
-        world: &dyn PhysicsWorld,
-        aim: crate::weapon_app::WeaponAim,
-    ) -> bool {
-        if !self.bodies.first().is_some_and(|p| p.interactive) {
-            return false;
+    pub fn release(&mut self) {
+        self.held = None;
+    }
+
+    pub fn interact(&mut self, world: &dyn PhysicsWorld, aim: WeaponAim) -> bool {
+        if self.held.take().is_some() {
+            return true;
         }
-        let dir = V::from_array(aim.direction);
-        let hit = world.cast_ray_world(V::from_array(aim.origin), dir, 2.);
+        let origin = V::from_array(aim.origin);
+        let direction = V::from_array(aim.direction);
+        let hit = world.cast_ray_world(origin, direction, 2.);
         let Some(id) = hit.body.filter(|_| hit.hit) else {
             return false;
         };
-        let Some(p) = self.bodies.iter_mut().find(|p| p.body == Some(id)) else {
+        let Some(prop) = self
+            .bodies
+            .iter_mut()
+            .find(|p| p.interactive && p.body == Some(id))
+        else {
             return false;
         };
-        if p.door {
-            p.opened = !p.opened;
-        } else {
-            // Consume once on the next physics step, even at high frame rates.
-            p.push = Some(dir * 2.5);
+        if prop.door {
+            prop.opened = !prop.opened;
+            return true;
         }
+        // Large geometry remains an obstacle instead of becoming a carryable crate.
+        if prop.half.max_element() > 0.65 {
+            return false;
+        }
+        let Some(pose) = world.body_transform(id) else {
+            return false;
+        };
+        let local_contact = Quat::from_array(pose.rotation.to_array()).inverse()
+            * Vec3::from_array((hit.point - pose.position).to_array());
+        self.held = Some(Grab {
+            id,
+            local_contact,
+            distance: hit.distance.clamp(1.05, 1.6),
+        });
         true
+    }
+
+    fn carry(
+        &mut self,
+        world: &mut RapierPhysicsWorld,
+        aim: Option<WeaponAim>,
+    ) -> Result<(), String> {
+        let Some(grab) = self.held.take() else {
+            return Ok(());
+        };
+        let Some(aim) = aim else {
+            return Ok(());
+        };
+        let origin = Vec3::from_array(aim.origin);
+        let dir = Vec3::from_array(aim.direction);
+        let Some(pose) = world.body_transform(grab.id) else {
+            return Ok(());
+        };
+        let Some(velocity) = world.body_velocity(grab.id) else {
+            return Ok(());
+        };
+        let Some(prop) = self.bodies.iter().find(|p| p.body == Some(grab.id)) else {
+            return Ok(());
+        };
+        let offset = Quat::from_array(pose.rotation.to_array()) * grab.local_contact;
+        let center = Vec3::from_array(pose.position.to_array());
+        let delta = center - origin;
+        let distance = delta.length();
+        if !(0.25..=2.75).contains(&distance) {
+            return Ok(());
+        }
+        let ray = world.cast_ray_world(
+            V::from_array(origin.to_array()),
+            V::from_array((delta / distance).to_array()),
+            distance,
+        );
+        if ray.hit && ray.body != Some(grab.id) {
+            return Ok(());
+        }
+        let target = origin + dir * grab.distance - offset;
+        let current = Vec3::from_array(velocity.linear.to_array());
+        // All interactive crates currently have a mass of one kilogram.
+        let wanted = ((target - center) * 8. + Vec3::Y * 0.2).clamp_length_max(3.);
+        let impulse = (wanted - current).clamp_length_max(0.65);
+        let next = (current + impulse) / 60.;
+        let half = (prop.half - Vec3::splat(0.015)).max(Vec3::splat(0.005));
+        if world.prop_box_blocked(
+            grab.id,
+            pose,
+            V::from_array(half.to_array()),
+            V::from_array(next.to_array()),
+        ) {
+            return Ok(());
+        }
+        world
+            .apply_impulse(grab.id, V::from_array(impulse.to_array()))
+            .map_err(|e| e.to_string())?;
+        self.held = Some(grab);
+        Ok(())
     }
 
     pub fn sync_passages(&mut self, world: &mut gwe_headless::sim::WorldSim) {
@@ -159,16 +253,26 @@ impl Props {
         }
     }
 
-    pub fn before_tick(&mut self, world: &mut dyn PhysicsWorld) -> Result<(), String> {
+    pub fn before_tick(
+        &mut self,
+        world: &mut RapierPhysicsWorld,
+        aim: Option<WeaponAim>,
+    ) -> Result<(), String> {
+        self.carry(world, aim)?;
         for p in &mut self.bodies {
             p.before_tick(world)?;
         }
         Ok(())
     }
 
-    fn advance_local(&mut self, world: &mut dyn PhysicsWorld, steps: usize) -> Result<(), String> {
+    fn advance_local(
+        &mut self,
+        world: &mut RapierPhysicsWorld,
+        steps: usize,
+        aim: Option<WeaponAim>,
+    ) -> Result<(), String> {
         for _ in 0..steps {
-            self.before_tick(world)?;
+            self.before_tick(world, aim)?;
             world.step(1. / 60.);
         }
         Ok(())
@@ -184,11 +288,12 @@ impl Props {
         let world = if let Some(rt) = sim {
             &mut rt.sim.physics
         } else {
+            let aim = player.as_deref().map(crate::weapon_app::aim_from_player);
             let world = player
                 .and_then(|pl| pl.physics_world_mut(None))
                 .ok_or("missing physics world")?;
             // Standalone player movement does not advance rigid bodies.
-            self.advance_local(world, steps)?;
+            self.advance_local(world, steps, aim)?;
             world
         };
         let single = self.bodies.len() == 1;
@@ -263,7 +368,6 @@ impl Prop {
             spawn: obj.spawn_id as u64,
             opened: false,
             passage: None,
-            push: None,
             center: (lo + hi) * 0.5,
             half: ((hi - lo) * 0.5).max(Vec3::splat(0.01)),
             tick: 0,
@@ -295,7 +399,37 @@ impl Prop {
                 })
     }
 
-    pub fn before_tick(&mut self, world: &mut dyn PhysicsWorld) -> Result<(), String> {
+    fn hinge_pose(&self, tick: f32) -> Transform {
+        let phase = 0.5 - 0.5 * (tick * std::f32::consts::TAU / 120.).cos();
+        let rotation = Quat::from_rotation_y(phase * std::f32::consts::FRAC_PI_2);
+        let center = self.pivot + rotation * (self.center - self.pivot);
+        Transform::new(
+            V::from_array(center.to_array()),
+            gwe_physics::Quat::from_array(rotation.to_array()),
+        )
+    }
+
+    fn swing_blocked(&self, world: &RapierPhysicsWorld, id: BodyId, target: u64) -> bool {
+        // Sample the arc in bounded subdivisions. The horizontal padding covers
+        // motion between samples, and the inset allows shallow frame and floor contact.
+        const SAMPLES: usize = 8;
+        let radius = (self.half + (self.center - self.pivot).abs()).length();
+        let padding = radius * std::f32::consts::PI.powi(2) / (480. * SAMPLES as f32);
+        let half = (self.half - Vec3::splat(0.015)).max(Vec3::splat(0.005))
+            + Vec3::new(padding, 0., padding);
+        (1..=SAMPLES).any(|sample| {
+            let time = self.tick as f32
+                + (target as f32 - self.tick as f32) * sample as f32 / SAMPLES as f32;
+            world.prop_box_blocked(
+                id,
+                self.hinge_pose(time),
+                V::from_array(half.to_array()),
+                V::ZERO,
+            )
+        })
+    }
+
+    pub fn before_tick(&mut self, world: &mut RapierPhysicsWorld) -> Result<(), String> {
         let id = match self.body {
             Some(id) => id,
             None => {
@@ -316,31 +450,21 @@ impl Prop {
             }
         };
         if self.door {
-            if self.interactive {
-                self.tick = if self.opened {
-                    (self.tick + 1).min(60)
-                } else {
-                    self.tick.saturating_sub(1)
-                };
+            let target = if !self.interactive {
+                self.tick
+            } else if self.opened {
+                (self.tick + 1).min(60)
+            } else {
+                self.tick.saturating_sub(1)
+            };
+            if !self.interactive || (target != self.tick && !self.swing_blocked(world, id, target))
+            {
+                world
+                    .set_body_next_kinematic_transform(id, self.hinge_pose(target as f32))
+                    .map_err(|e| e.to_string())?;
+                self.tick = target;
             }
-            // One full hinge cycle per 120 simulation ticks in demo mode.
-            let phase = 0.5 - 0.5 * (self.tick as f32 * std::f32::consts::TAU / 120.).cos();
-            let q = Quat::from_rotation_y(phase * std::f32::consts::FRAC_PI_2);
-            let center = self.pivot + q * (self.center - self.pivot);
-            world
-                .set_body_next_kinematic_transform(
-                    id,
-                    Transform::new(
-                        V::from_array(center.to_array()),
-                        gwe_physics::Quat::from_array(q.to_array()),
-                    ),
-                )
-                .map_err(|e| e.to_string())?;
-        } else if self.interactive {
-            if let Some(push) = self.push.take() {
-                world.apply_impulse(id, push).map_err(|e| e.to_string())?;
-            }
-        } else if self.tick == 1 {
+        } else if !self.interactive && self.tick == 1 {
             world
                 .apply_impulse(id, V::Y * 4.)
                 .map_err(|e| e.to_string())?;
@@ -430,7 +554,6 @@ mod tests {
             spawn: 42,
             opened: false,
             passage: None,
-            push: None,
             body: None,
             center: Vec3::new(1.5, 0., 0.),
             half: Vec3::new(0.5, 0.2, 0.05),
@@ -444,12 +567,15 @@ mod tests {
         let mut world = gwe_physics_rapier::RapierPhysicsWorld::new();
         let mut door = sample_door();
         door.interactive = true;
-        let mut props = Props { bodies: vec![door] };
+        let mut props = Props {
+            bodies: vec![door],
+            held: None,
+        };
         let aim = |z| crate::weapon_app::WeaponAim {
             origin: [1.5, 0., z],
             direction: [0., 0., 1.],
         };
-        props.advance_local(&mut world, 90).unwrap();
+        props.advance_local(&mut world, 90, None).unwrap();
         assert!(!props.interact(&world, aim(-3.)));
         let wall = world
             .add_body(
@@ -463,7 +589,7 @@ mod tests {
         world.step(1. / 60.);
         assert!(props.interact(&world, aim(-1.)));
         assert!(!props.bodies[0].passage_clear(&world));
-        props.advance_local(&mut world, 60).unwrap();
+        props.advance_local(&mut world, 60, None).unwrap();
         assert!(props.bodies[0].passage_clear(&world));
         assert!(!world.cast_ray_world(V::new(1.5, 0., -1.), V::Z, 2.).hit);
         assert!(props.interact(
@@ -474,7 +600,7 @@ mod tests {
             }
         ));
         assert!(!props.bodies[0].passage_clear(&world));
-        props.advance_local(&mut world, 60).unwrap();
+        props.advance_local(&mut world, 60, None).unwrap();
         assert_eq!(
             world.cast_ray_world(V::new(1.5, 0., -1.), V::Z, 2.).body,
             props.bodies[0].body
@@ -482,25 +608,98 @@ mod tests {
     }
 
     #[test]
-    fn push_is_consumed_once_and_has_no_demo_launch() {
-        let mut world = gwe_physics_rapier::RapierPhysicsWorld::new();
+    fn closing_door_stops_for_an_obstacle_and_resumes_after_clearance() {
+        let mut world = RapierPhysicsWorld::new();
+        let mut door = sample_door();
+        door.interactive = true;
+        door.opened = true;
+        let mut props = Props {
+            bodies: vec![door],
+            held: None,
+        };
+        props.advance_local(&mut world, 60, None).unwrap();
+        let block = world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(0.1, 0.2, 0.1))
+                    .at(V::new(1.4, 0., -0.4)),
+            )
+            .unwrap();
+        world.step(1. / 60.);
+        props.bodies[0].opened = false;
+        props.advance_local(&mut world, 60, None).unwrap();
+        let stalled = props.bodies[0].tick;
+        assert!(stalled > 0 && stalled < 60);
+        props.advance_local(&mut world, 10, None).unwrap();
+        assert_eq!(props.bodies[0].tick, stalled);
+        world.remove_body(block).unwrap();
+        props.advance_local(&mut world, 60, None).unwrap();
+        assert_eq!(props.bodies[0].tick, 0);
+    }
+
+    #[test]
+    fn grab_moves_one_body_and_releases_without_recreating_it() {
+        let mut world = RapierPhysicsWorld::with_gravity(V::ZERO);
         let mut body = sample_door();
         body.door = false;
         body.interactive = true;
-        let mut props = Props { bodies: vec![body] };
-        props.advance_local(&mut world, 2).unwrap();
+        let mut props = Props {
+            bodies: vec![body],
+            held: None,
+        };
+        props.advance_local(&mut world, 2, None).unwrap();
         let id = props.bodies[0].body.unwrap();
-        assert!(world.body_transform(id).unwrap().position.y <= 0.);
-        assert!(props.interact(
-            &world,
-            crate::weapon_app::WeaponAim {
-                origin: [1.5, 0., -1.],
-                direction: [0., 0., 1.],
-            }
-        ));
-        props.advance_local(&mut world, 1).unwrap();
-        assert!(props.bodies[0].push.is_none());
-        assert!(world.body_transform(id).unwrap().position.z > 0.);
+        let aim = WeaponAim {
+            origin: [1.5, 0., -1.],
+            direction: [0., 0., 1.],
+        };
+        assert!(props.interact(&world, aim));
+        assert_eq!(props.held.unwrap().id, id);
+        let moved_aim = WeaponAim {
+            origin: [1.8, 0., -1.],
+            ..aim
+        };
+        props
+            .advance_local(&mut world, 15, Some(moved_aim))
+            .unwrap();
+        assert!(world.body_transform(id).unwrap().position.x > 1.6);
+        assert!(props.interact(&world, moved_aim));
+        assert!(props.held.is_none());
+        assert_eq!(world.body_count(), 1);
+    }
+
+    #[test]
+    fn occlusion_and_end_of_control_release_the_grab() {
+        let mut world = RapierPhysicsWorld::with_gravity(V::ZERO);
+        let mut body = sample_door();
+        body.door = false;
+        body.interactive = true;
+        let mut props = Props {
+            bodies: vec![body],
+            held: None,
+        };
+        props.advance_local(&mut world, 2, None).unwrap();
+        let id = props.bodies[0].body.unwrap();
+        let aim = WeaponAim {
+            origin: [1.5, 0., -1.],
+            direction: [0., 0., 1.],
+        };
+        assert!(props.interact(&world, aim));
+        let wall = world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(0.5, 0.5, 0.05))
+                    .at(V::new(1.5, 0., -0.5)),
+            )
+            .unwrap();
+        world.step(1. / 60.);
+        props.advance_local(&mut world, 1, Some(aim)).unwrap();
+        assert!(props.held.is_none());
+        assert_eq!(world.body_velocity(id).unwrap().linear, V::ZERO);
+        world.remove_body(wall).unwrap();
+        world.step(1. / 60.);
+        assert!(props.interact(&world, aim));
+        props.advance_local(&mut world, 1, None).unwrap();
+        assert!(props.held.is_none());
+        assert_eq!(world.body_count(), 1);
     }
 
     #[test]
@@ -512,11 +711,12 @@ mod tests {
         other.pivot += Vec3::X * 5.;
         let mut group = Props {
             bodies: vec![p.clone(), other],
+            held: None,
         };
-        group.advance_local(&mut world, 1).unwrap();
+        group.advance_local(&mut world, 1, None).unwrap();
         assert_eq!(world.body_count(), 2);
         assert_ne!(group.bodies[0].body, group.bodies[1].body);
-        group.advance_local(&mut world, 60).unwrap();
+        group.advance_local(&mut world, 60, None).unwrap();
         for body in &group.bodies {
             assert_eq!(body.tick, 61);
             let transform = world.body_transform(body.body.unwrap()).unwrap();
@@ -557,15 +757,28 @@ mod tests {
 #[test]
 #[ignore = "requires installed levels and spawn meshes"]
 fn real_interactive_door_spawns() {
-    let root=std::env::var("GWE_TEST_ROOT").unwrap();
-    for level in ["labx8","l01_escape","l02_garbage"] {
-        let mut scene=crate::level::load_cancelable(&root,Some(level),
-            crate::level::LoadOptions{statics:true,prop_doors:true,..Default::default()},
-            &crate::startup::Cancel::default()).unwrap();
-        if let Some(props)=Props::prepare(&mut scene,"interactive") {
-            let count=props.bodies.iter().filter(|b|b.door).count();
-            eprintln!("{level}: {count} interactive doors of {} bodies",props.bodies.len());
-            if count>0 {return;}
+    let root = std::env::var("GWE_TEST_ROOT").unwrap();
+    for level in ["labx8", "l01_escape", "l02_garbage"] {
+        let mut scene = crate::level::load_cancelable(
+            &root,
+            Some(level),
+            crate::level::LoadOptions {
+                statics: true,
+                prop_doors: true,
+                ..Default::default()
+            },
+            &crate::startup::Cancel::default(),
+        )
+        .unwrap();
+        if let Some(props) = Props::prepare(&mut scene, "interactive") {
+            let count = props.bodies.iter().filter(|b| b.door).count();
+            eprintln!(
+                "{level}: {count} interactive doors of {} bodies",
+                props.bodies.len()
+            );
+            if count > 0 {
+                return;
+            }
         }
     }
     panic!("no real interactive door");
