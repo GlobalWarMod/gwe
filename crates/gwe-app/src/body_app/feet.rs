@@ -24,6 +24,7 @@ struct Platform {
     position: Vec3,
     rotation: Quat,
     point: Vec3,
+    plane_normal: Vec3,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -115,6 +116,7 @@ impl ProbeCache {
                         position,
                         rotation,
                         point,
+                        plane_normal: n,
                     })
                 }
                 // Inclined terrain has a fixed world frame, including mesh
@@ -126,6 +128,7 @@ impl ProbeCache {
                         position: Vec3::ZERO,
                         rotation: Quat::IDENTITY,
                         point,
+                        plane_normal: n,
                     })
                 }
                 _ => None,
@@ -153,6 +156,7 @@ impl ProbeCache {
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Lock {
     id: Option<BodyId>,
+    local_contact: Vec3,
     local_ankle: Vec3,
     local_rotation: Quat,
     ankle: Vec3,
@@ -175,9 +179,14 @@ impl Lock {
             let world = platform.position + platform.rotation * lock.local_ankle;
             let correction = world.distance(reference);
             let rotation = (to_model * lock.local_rotation).normalize();
+            // Adjacent ledges can share a body (or the static world). Test
+            // the planted point against the raw plane before limiting boot tilt.
+            let planted = platform.position + platform.rotation * lock.local_contact;
+            let gap = (planted - platform.point).dot(platform.plane_normal).abs();
             // Replant instead of stretching the leg across a teleport,
             // twisting the boot >45 degrees or exceeding the sole tilt limit.
-            if correction <= 0.18
+            if gap <= 0.025
+                && correction <= 0.18
                 && rotation.dot(flat).abs() >= 0.924
                 && (rotation * Vec3::Y).y >= 0.906
             {
@@ -188,6 +197,7 @@ impl Lock {
         }
         let lock = Self {
             id: platform.id,
+            local_contact: platform.rotation.inverse() * (platform.point - platform.position),
             local_ankle: platform.rotation.inverse() * (reference - platform.position),
             local_rotation: to_model.inverse() * flat,
             ankle: model.inverse() * (reference - input.feet),
@@ -628,6 +638,26 @@ mod tests {
             assert!(world_ankle.distance(lock.local_ankle) < 1e-5);
             previous = Some(lock);
         }
+    }
+
+    #[test]
+    fn stance_replants_across_a_ledge_but_tracks_a_continuous_steep_plane() {
+        let input = idle_input();
+        let mut frame = Platform {
+            id: None,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            point: input.feet,
+            plane_normal: Vec3::new(0.6, 0.8, 0.0),
+        };
+        let normal = Vec3::new(1.0, 2.15, 0.0).normalize();
+        let (first, _, _) = Lock::track(None, frame, &input, normal, 0.12);
+        frame.point += Vec3::new(0.12, -0.09, 0.0);
+        let (held, _, acquired) = Lock::track(Some(first), frame, &input, normal, 0.12);
+        assert!(!acquired);
+        frame.point.y += 0.08;
+        let (_, _, acquired) = Lock::track(Some(held), frame, &input, normal, 0.12);
+        assert!(acquired);
     }
 
     fn deck() -> BodyDesc {
