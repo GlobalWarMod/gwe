@@ -808,6 +808,7 @@ mod ray_budget;
 #[path = "ray_history.rs"]
 mod ray_history;
 
+const VISUAL_RT_SOFT: u32 = 1 << 1;
 const VISUAL_SSGI: u32 = 1 << 2;
 const VISUAL_RT_GI: u32 = 1 << 3;
 const VISUAL_RT_REFLECTIONS: u32 = 1 << 4;

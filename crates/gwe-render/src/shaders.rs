@@ -606,11 +606,19 @@ mod tests {
 
     #[test]
     fn flashlight_penumbra_respects_the_ray_budget() {
-        for (disk, taps) in [(false, 3), (true, 4)] {
+        for (disk, filter, taps) in [
+            (false, false, 3),
+            (true, false, 4),
+            (false, true, 4),
+            (true, true, 4),
+        ] {
             let mut vars = VARS_SHADOW_1.to_vec();
             vars.push(("ray_query", "1"));
             if disk {
                 vars.push(("rt_disk", "1"));
+            }
+            if filter {
+                vars.push(("rt_shadow_filter", "1"));
             }
             let src = load_shader("lighting.wgsl", false, &vars).replace("RT_RADIUS_METRES", "16.0");
             let beam = src.split_once("fn beam_occlusion(").unwrap().1;
@@ -619,6 +627,10 @@ mod tests {
             assert!(fallback.contains("!refine || !visual(2u) || scale == 0.0"));
             assert_eq!(fallback.matches("rt_hit(").count(), 1);
             assert_eq!(disk.matches("rt_hit(").count(), taps);
+            assert_eq!(disk.contains("ring < 3u"), filter);
+            if filter {
+                assert!(disk.contains("ring == 0u && (hits == 0.0 || hits == 4.0)"));
+            }
             let call = src.split_once("let occ = beam_occlusion(").unwrap().1;
             let args = call.split_once(");").unwrap().0;
             assert!(args.contains("beam_mask"));
