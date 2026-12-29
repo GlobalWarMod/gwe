@@ -1216,7 +1216,7 @@ struct WaterGeneration {
     deferred: bool,
     /// Optional primary-view HDR snapshot and SSR pipeline pair.
     ssr: bool,
-    /// Shared binding counter (`set_sky_textures` / `set_water_normal`).
+    /// Shared binding counter (sky, water normal and G-buffer depth).
     bindings: u64,
 }
 
@@ -1242,6 +1242,8 @@ struct WaterSsrGpu {
 /// the frame boundary after next so in-flight GPU work never references freed
 /// objects.
 struct WaterHighGpu {
+    /// A set replaced before its first submission has no in-flight readers.
+    submitted_once: bool,
     ssr: Option<WaterSsrGpu>,
     /// Water surface pipeline (`fs_main` of `water_high_wgsl`): group 0 =
     /// world view + environment, 1 = level material, 2 = shadow group
@@ -7089,7 +7091,7 @@ impl Renderer {
     fn water_high_fail(&mut self, generation: &WaterGeneration, reason: String) {
         self.water_preparing = None;
         if let Some(old) = self.water_high.take() {
-            self.water_high_retired.push((self.frame_index, old));
+            self.retire_water_high(old);
         }
         let was_high = self.water_mode.is_high();
         self.water_mode = WaterMode::Xray;
@@ -7108,7 +7110,7 @@ impl Renderer {
         let bytes = set.bytes();
         let views = set.generation.sizes.len();
         if let Some(old) = self.water_high.replace(set) {
-            self.water_high_retired.push((self.frame_index, old));
+            self.retire_water_high(old);
         }
         self.water_mode = WaterMode::High;
         self.water_preparing = None;
@@ -7122,6 +7124,12 @@ impl Renderer {
             self.water_high.as_ref().is_some_and(|water| water.ssr.is_some())
         );
         self.publish_status();
+    }
+
+    fn retire_water_high(&mut self, old: WaterHighGpu) {
+        if old.submitted_once {
+            self.water_high_retired.push((self.frame_index, old));
+        }
     }
 
     /// Releases `high` sets retired at an earlier frame boundary: a replaced
@@ -7491,6 +7499,7 @@ impl Renderer {
                 .ok()
         });
         Ok(WaterHighGpu {
+            submitted_once: false,
             ssr,
             pipeline,
             depth_copy_pipeline,
@@ -7582,7 +7591,7 @@ impl Renderer {
             self.water_high_error = None;
             self.water_high_failed_gen = None;
             if let Some(old) = self.water_high.take() {
-                self.water_high_retired.push((self.frame_index, old));
+                self.retire_water_high(old);
             }
             self.water_mode = WaterMode::Xray;
             if was_high {
@@ -8888,6 +8897,10 @@ impl Renderer {
         });
         self.set_gtao(self.gtao);
         self.gbuffer = gbuffer;
+        // A deferred → forward → deferred roundtrip can finish between
+        // frames. Dimensions and flags match, but the sampled depth view
+        // now refers to a different allocation. Advance only after commit.
+        self.water_bindings_gen = self.water_bindings_gen.wrapping_add(1);
         // `high` water: the generation (deferred flag / G-buffer depth source)
         // changed; the frame-boundary step rebuilds the complete set.
         self.rebuild_gpu_slots();
@@ -9772,6 +9785,9 @@ impl Renderer {
         {
             let _zsubmit = gwe_profiler::zone!("render/submit");
             self.device.submit(commands)?;
+            if let Some(set) = &mut self.water_high {
+                set.submitted_once = true;
+            }
             self.submitted = submitted;
         }
         let submit_ms = submit_start.elapsed().as_secs_f64() * 1000.0;
@@ -18923,6 +18939,38 @@ pub(crate) mod tests {
     /// at the frame boundary; a failed forward-depth allocation falls back to
     /// xray with the reason instead of failing the frame, and repeating the
     /// command restores high.
+    #[test]
+    fn w1_high_rebinds_recreated_depth_and_skips_unsubmitted_retirements() {
+        let _gpu = gpu_test_lock();
+        let Some((_fault, device, mut r)) = fault_test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.set_water(true);
+        r.set_deferred(true).unwrap();
+        r.set_water_mode(WaterMode::High).unwrap();
+        let _ = render_bytes(&mut r, &device, 2);
+        let old = r.water_generation();
+        r.set_deferred(true).unwrap();
+        assert!(r.water_generation_matches(&old));
+        r.set_deferred(false).unwrap();
+        r.set_deferred(true).unwrap();
+        assert!(!r.water_generation_matches(&old));
+        assert!(r.water_status().is_preparing());
+        let _ = render_bytes(&mut r, &device, 1);
+        assert!(r.water_high_active());
+        assert!(!r.water_status().is_preparing());
+        r.set_water_mode(WaterMode::Xray).unwrap();
+        let retained = r.water_high_retired.len();
+        assert!(retained > 0);
+        for _ in 0..3 {
+            r.set_water_mode(WaterMode::High).unwrap();
+            r.set_water_mode(WaterMode::Xray).unwrap();
+        }
+        assert_eq!(r.water_high_retired.len(), retained);
+    }
+
     #[test]
     fn w1_high_deferred_switch_rebuilds_and_failure_falls_back() {
         let _gpu = gpu_test_lock();
