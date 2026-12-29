@@ -131,6 +131,14 @@ impl Props {
         for body in &mut self.bodies {
             body.sync(renderer, world, single)?;
         }
+        renderer.set_rain_colliders(self.bodies.iter().filter_map(|body| {
+            let pose = body.previous?;
+            Some((
+                Vec3::from_array(pose.position.to_array()),
+                body.half,
+                Quat::from_array(pose.rotation.to_array()),
+            ))
+        }));
         Ok(())
     }
 }
