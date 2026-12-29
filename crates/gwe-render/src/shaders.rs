@@ -586,6 +586,8 @@ mod tests {
                 vars.extend(extra);
                 let src = load_shader("lighting.wgsl", hdr, &vars).replace("RT_RADIUS_METRES", "9.0");
                 assert!(src.contains("rayQueryInitialize"));
+                assert!(src.contains("fn area_shadow("));
+                assert!(src.contains("let blocker = total / count;"));
                 validate_with("ray_query", &src, naga::valid::Capabilities::RAY_QUERY);
             }
         }
