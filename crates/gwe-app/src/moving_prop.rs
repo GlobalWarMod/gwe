@@ -14,21 +14,50 @@ pub(crate) struct Prop {
     door: bool,
 }
 
+// Prefer actual doors and physics classes. Factory only has inventory
+// boxes with usable spawn meshes, so allow that specific test fallback.
+fn priority(section: &str, name: &str, class: Option<&str>) -> Option<u8> {
+    if name.contains("door") || section.contains("door") {
+        Some(0)
+    } else if matches!(class, Some("O_PHYS_S" | "O_DSTR_S"))
+        || matches!(section, "physic_object" | "physic_destroyable_object")
+    {
+        Some(1)
+    } else if section == "inventory_box" {
+        Some(2)
+    } else {
+        None
+    }
+}
+
 impl Prop {
     pub fn prepare(level: &mut LevelAssets, selector: &str) -> Option<Self> {
-        let obj = level
+        let configs = level.registry.as_ref().and_then(|r| r.configs());
+        let target = selector.parse::<u32>().ok();
+        let (rank, obj) = level
             .spawn
             .as_ref()?
             .objects
             .iter()
-            .filter(|o| {
-                if selector == "auto" {
-                    o.section.contains("physic") || o.name.contains("door")
+            .filter_map(|o| {
+                let rank = if selector == "auto" {
+                    let class = configs.and_then(|db| db.value(&o.section, "class"));
+                    priority(&o.section, &o.name, class)?
+                } else if target == Some(o.spawn_id) {
+                    0
                 } else {
-                    selector.parse::<u32>() == Ok(o.spawn_id)
-                }
+                    return None;
+                };
+                level
+                    .static_visuals
+                    .iter()
+                    .any(|&(id, _)| id == o.spawn_id)
+                    .then_some((rank, o))
             })
-            .find(|o| level.static_visuals.iter().any(|&(id, _)| id == o.spawn_id))?;
+            .min_by_key(|&(rank, _)| rank)?;
+        if rank == 2 {
+            println!("moving-prop: using inventory_box as a visual test fallback");
+        }
         let pivot = Vec3::from_array(obj.position);
         let door = obj.name.contains("door") || obj.section.contains("door");
         let mut vertices = usize::MAX..0;
@@ -108,6 +137,18 @@ impl Prop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_prefers_inherited_physics_classes_to_the_test_fallback() {
+        assert_eq!(
+            priority("inventory_box", "cache", Some("S_INVBOX")),
+            Some(2)
+        );
+        assert_eq!(priority("box_paper", "box", Some("O_DSTR_S")), Some(1));
+        assert_eq!(priority("physic_object", "lab_door", None), Some(0));
+        assert_eq!(priority("campfire", "fire", None), None);
+    }
+
     #[test]
     fn swing_rotates_normals_preserves_uv_and_rewinds_without_drift() {
         let rest = vec![2., 0., 0., 0.3, 0.7, 1., 0., 0., 0., 0.];
