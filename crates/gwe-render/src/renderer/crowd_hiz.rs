@@ -147,6 +147,13 @@ impl Renderer {
         if rows.is_empty() {
             return Ok(None);
         }
+        static FIRST_DISPATCH: std::sync::Once = std::sync::Once::new();
+        FIRST_DISPATCH.call_once(|| {
+            log::info!(
+                "crowd Hi-Z active: view={vi} size={w}x{h} indirect_draws={}",
+                rows.len()
+            )
+        });
         self.device
             .write_buffer(&cache.args, 0, bytemuck::cast_slice(rows));
         cache.pyramid.record(encoder)?;
@@ -217,4 +224,38 @@ fn crowd_hiz_conservative_rect() {
     .unwrap();
     assert_eq!(r[4], 0.2f32.to_bits());
     assert!(r[0] <= 4 && r[2] >= 4 && r[1] <= 2 && r[3] >= 2);
+}
+
+#[test]
+fn crowd_hiz_gpu_kernel() -> Result<(), RhiError> {
+    let Ok(instance) = gwe_rhi_wgpu::WgpuInstance::new() else {
+        return Ok(());
+    };
+    let Ok(device) = instance.open_device(None, &DeviceDesc::default()) else {
+        return Ok(());
+    };
+    if !device.capabilities().supports_depth_cull() || !device.indirect_first_instance() {
+        return Ok(());
+    }
+    let depth = device.create_texture_with_data(
+        &TextureDesc::new(
+            "crowd depth test",
+            17,
+            17,
+            Format::R32Float,
+            TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+        ),
+        bytemuck::cast_slice(&[0.4f32; 17 * 17]),
+    )?;
+    let cache = Cache::new(device.as_ref(), &depth)?;
+    let args = [3u32, 1, 0, 0, 5, 0, 0, 2, 2, 0.6f32.to_bits()];
+    device.write_buffer(&cache.args, 0, bytemuck::cast_slice(&args));
+    let mut encoder = device.begin_encoder("crowd Hi-Z kernel")?;
+    cache.pyramid.record(encoder.as_mut())?;
+    encoder.dispatch(
+        &cache.pipeline,
+        std::slice::from_ref(&cache.group),
+        [1, 1, 1],
+    )?;
+    device.submit(vec![encoder.finish()?])
 }
