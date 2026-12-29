@@ -574,7 +574,15 @@ fn npc_travel_spawn_reserve_matches_full_physics_step() {
         assert!(reference.remove_agent(index));
     }
     staged.reserve_travel_slots(32).unwrap();
+    let mirror = staged.pos_buf.clone();
+    let validity = staged.pos_valid.clone();
     staged.warm_travel_contacts();
+    assert_eq!(staged.pos_buf, mirror);
+    assert_eq!(staged.pos_valid, validity);
+    assert!(staged.requests.is_empty() && staged.motion_writes.is_empty());
+    assert!(staged.requests.capacity() >= staged.agents.len());
+    assert!(staged.request_entities.capacity() >= staged.agents.len());
+    assert!(staged.motion_writes.capacity() >= staged.agents.len());
     for step in 1..=3 {
         let start = std::time::Instant::now();
         reference.tick();
