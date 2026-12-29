@@ -11585,11 +11585,6 @@ impl Renderer {
         let enc_start = Instant::now();
         let _zencode = gwe_profiler::zone!(self.view_encode_zones[view_index]);
         let mut encoder = self.device.begin_encoder(&view.name)?;
-        if view_index == PRIMARY_VIEW_INDEX {
-            if let Some(history) = &self.cloud_history {
-                history.record(&mut *encoder, &self.sky_gpu.bind_groups[view_index]);
-            }
-        }
         if self.deferred && view_index == PRIMARY_VIEW_INDEX {
             self.record_local_maps(&mut *encoder);
         }
@@ -11953,6 +11948,15 @@ impl Renderer {
         let mut transients: HashMap<u32, TextureResource> = HashMap::new();
         for (order_idx, &pass_idx) in sched.order.iter().enumerate() {
             let pass = &fg.passes()[pass_idx];
+            // Charge the volume prepass and its composite to the same GPU
+            // interval, including when opaque work uses a separate encoder.
+            if matches!(pass.payload, ViewPass::Scene { view_index: PRIMARY_VIEW_INDEX }
+                | ViewPass::Sky { view_index: PRIMARY_VIEW_INDEX })
+            {
+                if let Some(history) = &self.cloud_history {
+                    history.record(encoder, &self.sky_gpu.bind_groups[PRIMARY_VIEW_INDEX]);
+                }
+            }
             let dust_view = match pass.payload {
                 ViewPass::Scene { view_index } | ViewPass::Transparent { view_index }
                     if self.bullet_fx_gpu.dust_quads[view_index] > 0 => Some(view_index),
