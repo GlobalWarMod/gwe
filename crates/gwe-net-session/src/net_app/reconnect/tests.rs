@@ -2640,3 +2640,29 @@ fn one_peer_cannot_occupy_the_entire_intent_queue() {
     assert_eq!(host.wave22c.pending_intents.len(), 33);
     assert_eq!(host.wave22c.pending_intents.last().unwrap().0, second.assigned_peer().unwrap());
 }
+
+#[test]
+fn automatic_return_keeps_fire_sequence_for_scripted_reload_after_replay() {
+    let (mut host, identity) = connect_host(Duration::from_secs(5));
+    let addr = loopback_addr(&host);
+    let mut client = NetSession::prepare_resumable_client(&addr, "Alice", identity).unwrap();
+    client.enable_auto_return();
+    assert!(pump_host_client(&mut host, &mut client, |_, c| c.is_connected() && c.session_token().is_some()));
+    let first = client.assigned_peer().unwrap();
+    for seq in [30, 5] {
+        client.send_intent(Intent::fire(seq, Tick::new(1), 0, 0.0, 0.0)).unwrap();
+    }
+    assert!(pump_host_client(&mut host, &mut client, |h, _| h.wave22c.pending_intents.len() == 2));
+    host.service_world(None);
+    assert_eq!(host.authority().peer_ammo(first), Some(29));
+    client.transport.close();
+    client.poll();
+    assert!(pump_host_client(&mut host, &mut client, |_, c| c.resumed_from_peer() == Some(first)));
+    let resumed = client.assigned_peer().unwrap();
+    client.set_intent_script("reload").unwrap();
+    assert!(pump_host_client(&mut host, &mut client, |h, _| !h.wave22c.pending_intents.is_empty()));
+    host.service_world(None);
+    assert_eq!(host.authority().peer_intent_boundary(resumed), Some(31));
+    assert_eq!(host.authority().stats().reload, 1);
+    assert_eq!(host.authority().peer_ammo(resumed), Some(29));
+}
