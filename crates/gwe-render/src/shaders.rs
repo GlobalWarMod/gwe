@@ -937,6 +937,31 @@ mod tests {
     }
 
     #[test]
+    fn material_pbr_specializes_both_world_and_deferred_lighting() {
+        let pbr = ("material_pbr", "1");
+        assert!(!load_shader("world_gbuffer.wgsl", false, VARS_NONE).contains("metal_class"));
+        let world = load_shader("world_gbuffer.wgsl", false, &[pbr]);
+        assert!(world.contains("material.params2.z == 32.0"));
+        assert!(world.contains("-1.0 - spec_factor"));
+        naga_validate("world_material_pbr", &world);
+
+        for hdr in [false, true] {
+            assert!(!lighting_wgsl(hdr).contains("fn material_brdf("));
+            let mut vars = VARS_SHADOW_1.to_vec();
+            vars.push(pbr);
+            let src = load_shader("lighting.wgsl", hdr, &vars);
+            assert!(src.contains("g2.a = -1.0 - g2.a"));
+            assert!(src.contains("sun_response = material_brdf("));
+            assert!(src.contains("torch_response = material_brdf("));
+            assert!(!src.contains("pow(ndh, gloss)"));
+            naga_validate("lighting_material_pbr", &src);
+            vars.extend([("gtao", "1"), ("local_bounce", "1"), ("ray_query", "1")]);
+            let rt = load_shader("lighting.wgsl", hdr, &vars).replace("RT_RADIUS_METRES", "16.0");
+            validate_with("ray_material_pbr", &rt, naga::valid::Capabilities::RAY_QUERY);
+        }
+    }
+
+    #[test]
     fn gtao_replaces_the_spiral_only_in_opt_in_variants() {
         for hdr in [false, true] {
             for bounce in [false, true] {

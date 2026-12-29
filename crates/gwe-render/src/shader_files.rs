@@ -311,6 +311,8 @@ impl ShaderResolver {
             | "shadow_skinned_batch.wgsl"
             | "shadow_alpha_skinned_batch.wgsl"
             | "skinned_batch_gbuffer.wgsl" => ("visible_instances", true),
+            "world_gbuffer.wgsl" if vars.contains(&("material_pbr", "1")) => ("let metal_class =", true),
+            "lighting.wgsl" if vars.contains(&("material_pbr", "1")) => ("fn material_brdf(", true),
             "world.wgsl" | "world_gbuffer.wgsl" => ("rain_exposure(", false),
             "rain.wgsl" => ("rain_roof_height(in.world_pos)", false),
             "lighting.wgsl" if vars.contains(&("gtao", "1")) => ("fn gtao(", true),
@@ -475,10 +477,11 @@ impl Preprocessor<'_> {
                             "hdr" => self.hdr,
                             "!hdr" => !self.hdr,
                             "optic" => self.vars.contains(&("optic", "1")),
-                            "gtao" => self.vars.contains(&("gtao", "1")),
-                            "rt_gi_extra" | "rt_disk" | "rt_motion_vectors" | "rt_rough" | "rt_temporal_reactive" | "rt_geometry_debug" | "rt_shadow_filter" | "rt_hybrid" => self.vars.contains(&(rest, "1")),
+                            "gtao" | "material_pbr" | "rt_gi_extra" | "rt_disk"
+                            | "rt_motion_vectors" | "rt_rough" | "rt_temporal_reactive"
+                            | "rt_geometry_debug" | "rt_shadow_filter" | "rt_hybrid"
+                            | "rt_gi_surface" => self.vars.contains(&(rest, "1")),
                             "!rt_skip_volume" => !self.vars.contains(&("rt_skip_volume", "1")),
-                            "rt_gi_surface" => self.vars.contains(&(rest, "1")),
                             "reduced_gi" => self.vars.contains(&("reduced_gi", "1")),
                             "ray_temporal" => self.vars.contains(&("ray_temporal", "1")),
                             "ray_query" => self.vars.contains(&("ray_query", "1")),
@@ -486,7 +489,7 @@ impl Preprocessor<'_> {
                             "water_ssr" => self.vars.contains(&("water_ssr", "1")),
                             other => {
                                 return Err(format!(
-                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr`, `optic`, `gtao`, `ray_query`, `ray_temporal`, `reduced_gi`, `rt_geometry_debug`, `rt_gi_extra`, `rt_gi_surface`, `rt_disk`, `rt_motion_vectors`, `rt_rough`, `!rt_skip_volume`, `local_bounce`, `water_ssr`, `rt_temporal_reactive`, `rt_shadow_filter`, `rt_hybrid`)"
+                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr`, `optic`, `gtao`, `ray_query`, `ray_temporal`, `reduced_gi`, `rt_geometry_debug`, `rt_gi_extra`, `rt_gi_surface`, `rt_disk`, `rt_motion_vectors`, `rt_rough`, `!rt_skip_volume`, `local_bounce`, `water_ssr`, `rt_temporal_reactive`, `rt_shadow_filter`, `rt_hybrid`, `material_pbr`)"
                                 ))
                             }
                         };

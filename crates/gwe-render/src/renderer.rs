@@ -8886,6 +8886,9 @@ impl Renderer {
         if gtao {
             vars.push(("gtao", "1"));
         }
+        if self.ray_options.material_pbr {
+            vars.push(("material_pbr", "1"));
+        }
         let mut layouts = vec![light_layout.clone(), self.shadow_sample_layout.clone()];
         if let Some((layout, _)) = rays {
             layouts.push(layout.clone());
@@ -8967,6 +8970,101 @@ impl Renderer {
         Ok(LightingPipelines { lighting, lighting_bounce, gather })
     }
 
+    fn gb_targets() -> Vec<ColorTargetState> {
+        vec![
+            ColorTargetState {
+                format: GBUFFER_G0_FORMAT,
+                blend: BlendMode::Replace,
+            },
+            ColorTargetState {
+                format: GBUFFER_G1_FORMAT,
+                blend: BlendMode::Replace,
+            },
+            ColorTargetState {
+                format: GBUFFER_G2_FORMAT,
+                blend: BlendMode::Replace,
+            },
+        ]
+    }
+
+    fn build_world_gbuffer(&self) -> Result<Pipeline, RhiError> {
+        let device = &self.device;
+        let vars = if self.ray_options.material_pbr {
+            &[("material_pbr", "1")][..]
+        } else {
+            VARS_NONE
+        };
+        let world_shader = device.create_shader(&ShaderDesc {
+            label: "world_gbuffer.wgsl".to_string(),
+            source: shader_source(device.as_ref(), "world_gbuffer.wgsl", false, vars)?,
+        })?;
+        device.create_pipeline(&PipelineDesc {
+            label: "world-gbuffer-pipeline".to_string(),
+            layout: vec![self.world_layout.clone(), self.world_texture_layout.clone()],
+            vertex: VertexState {
+                shader: world_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: WORLD_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 12,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 2,
+                            offset: 20,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 3,
+                            offset: 32,
+                            format: VertexFormat::Float32x2,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: world_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: Self::gb_targets(),
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })
+    }
+
+    // The world pass and lighting share a signed material channel. Build
+    // both sides before swapping them, keeping the previous pair on error.
+    fn refresh_material_pipelines(&mut self) -> Result<(), RhiError> {
+        let Some(pipes) = &self.gbuffer_pipelines else {
+            return Ok(());
+        };
+        let world = self.build_world_gbuffer()?;
+        let ordinary = self.build_lighting(&pipes.light_layout, false)?;
+        let gtao = self.gtao.then(|| self.build_lighting(&pipes.light_layout, true)).transpose()?;
+        let pipes = self.gbuffer_pipelines.as_mut().unwrap();
+        pipes.world = world;
+        pipes.ordinary = ordinary;
+        pipes.gtao = gtao;
+        Ok(())
+    }
+
     /// Enables or disables the deferred-lite pipeline (`--deferred`).
     ///
     /// `false` (the default) keeps the forward Scene pass untouched. `true`
@@ -8999,10 +9097,6 @@ impl Renderer {
         }
         let device = self.device.clone();
         // --- shaders -------------------------------------------------------
-        let world_shader = device.create_shader(&ShaderDesc {
-            label: "world_gbuffer.wgsl".to_string(),
-            source: shader_source(device.as_ref(), "world_gbuffer.wgsl", false, VARS_NONE)?,
-        })?;
         let scene_shader = device.create_shader(&ShaderDesc {
             label: "scene_gbuffer.wgsl".to_string(),
             source: shader_source(device.as_ref(), "scene_gbuffer.wgsl", false, VARS_NONE)?,
@@ -9056,71 +9150,7 @@ impl Renderer {
             ],
         })?;
         // --- GBuffer MRT targets + lighting pass pipeline --------------------
-        let gb_targets = || {
-            vec![
-                ColorTargetState {
-                    format: GBUFFER_G0_FORMAT,
-                    blend: BlendMode::Replace,
-                },
-                ColorTargetState {
-                    format: GBUFFER_G1_FORMAT,
-                    blend: BlendMode::Replace,
-                },
-                ColorTargetState {
-                    format: GBUFFER_G2_FORMAT,
-                    blend: BlendMode::Replace,
-                },
-            ]
-        };
-        let world_pipeline = device.create_pipeline(&PipelineDesc {
-            label: "world-gbuffer-pipeline".to_string(),
-            layout: vec![self.world_layout.clone(), self.world_texture_layout.clone()],
-            vertex: VertexState {
-                shader: world_shader.clone(),
-                entry_point: "vs_main".to_string(),
-                buffers: vec![VertexBufferLayout {
-                    stride: WORLD_VERTEX_STRIDE,
-                    step_mode: VertexStepMode::Vertex,
-                    attributes: vec![
-                        VertexAttribute {
-                            location: 0,
-                            offset: 0,
-                            format: VertexFormat::Float32x3,
-                        },
-                        VertexAttribute {
-                            location: 1,
-                            offset: 12,
-                            format: VertexFormat::Float32x2,
-                        },
-                        VertexAttribute {
-                            location: 2,
-                            offset: 20,
-                            format: VertexFormat::Float32x3,
-                        },
-                        VertexAttribute {
-                            location: 3,
-                            offset: 32,
-                            format: VertexFormat::Float32x2,
-                        },
-                    ],
-                }],
-            },
-            fragment: Some(FragmentState {
-                shader: world_shader.clone(),
-                entry_point: "fs_main".to_string(),
-                targets: gb_targets(),
-            }),
-            primitive: PrimitiveDesc {
-                topology: rhi::PrimitiveTopology::TriangleList,
-                cull: CullMode::None,
-                front_face: rhi::FrontFace::Ccw,
-            },
-            depth: Some(DepthStencilDesc {
-                format: DEPTH_FORMAT,
-                depth_write: true,
-                depth_compare: CompareFunction::Less,
-            }),
-        })?;
+        let world_pipeline = self.build_world_gbuffer()?;
         let scene_pipeline = device.create_pipeline(&PipelineDesc {
             label: "scene-gbuffer-pipeline".to_string(),
             layout: vec![self.scene_layout.clone()],
@@ -9152,7 +9182,7 @@ impl Renderer {
             fragment: Some(FragmentState {
                 shader: scene_shader.clone(),
                 entry_point: "fs_main".to_string(),
-                targets: gb_targets(),
+                targets: Self::gb_targets(),
             }),
             primitive: PrimitiveDesc {
                 topology: rhi::PrimitiveTopology::TriangleList,
@@ -9209,7 +9239,7 @@ impl Renderer {
             fragment: Some(FragmentState {
                 shader: skin_shader.clone(),
                 entry_point: "fs_main".to_string(),
-                targets: gb_targets(),
+                targets: Self::gb_targets(),
             }),
             primitive: PrimitiveDesc {
                 topology: rhi::PrimitiveTopology::TriangleList,
@@ -9236,7 +9266,7 @@ impl Renderer {
             fragment: Some(FragmentState {
                 shader: skin_batch_shader.clone(),
                 entry_point: "fs_main".to_string(),
-                targets: gb_targets(),
+                targets: Self::gb_targets(),
             }),
             primitive: PrimitiveDesc {
                 topology: rhi::PrimitiveTopology::TriangleList,
@@ -16713,6 +16743,38 @@ pub(crate) mod tests {
         );
         assert!(mean_par < 2.5, "deferred fog must match forward (mean {mean_par:.3} LSB)");
         assert!(gt8_par < 1.0, "at most 1% of pixels may differ by more than 8 LSB ({gt8_par:.3}%)");
+    }
+
+    #[test]
+    fn material_pbr_changes_flashlight_response_and_restores_both_raster_variants() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, mut batches) = test_world();
+        let center = Vec3::new(-2., 1., 0.);
+        r.views_mut()[0].camera = crate::Camera::look_at(center + Vec3::Z, center, 60.);
+        r.set_underground(true);
+        r.set_flashlight(true);
+        r.set_deferred(true).unwrap();
+        let bytes = r.gbuffer_bytes();
+        let enabled = RayOptions {
+            material_pbr: true,
+            ..Default::default()
+        };
+        for (gtao, gloss, specular) in [(false, 8.0, 0.5), (true, 32.0, 0.8)] {
+            batches[0].gloss = gloss;
+            batches[0].specular = specular;
+            r.set_world_batches(&mesh, &textures, &batches).unwrap();
+            r.set_gtao(gtao);
+            let baseline = render_bytes(&mut r, &device, 2);
+            r.set_ray_options(enabled);
+            let lit = render_bytes(&mut r, &device, 2);
+            assert!(changed_pixels(&baseline, &lit) > 100, "gloss {gloss}");
+            assert_eq!(r.gbuffer_bytes(), bytes);
+            r.set_ray_options(RayOptions::default());
+            assert!(render_bytes(&mut r, &device, 2) == baseline);
+        }
     }
 
     #[test]
