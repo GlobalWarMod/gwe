@@ -15478,6 +15478,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn crowd_hiz_parallel_prefix_matches_serial() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        if !device.indirect_first_instance() || !device.capabilities().supports_depth_cull()
+            || !device.capabilities().parallel_encoding { return; }
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
+        let (ground, textures, materials) = flat_world_quad(0., 0, WorldBlendMode::Opaque);
+        r.set_world_batches(&ground, &textures, &materials).unwrap();
+        r.views_mut()[0].camera = crate::Camera::look_at(Vec3::new(0., 5., 5.), Vec3::ZERO, 48.);
+        r.set_deferred(true).unwrap();
+        let (mesh, texture, actors) = skinned_test_quad();
+        r.set_skinned_mesh(&mesh, &texture).unwrap();
+        r.set_skinned_population(&actors[..1], &[(1, 1)]).unwrap();
+        r.crowd_hiz_enabled = true;
+        r.crowd_hiz_forced = true;
+        r.parallel_encode = false;
+        let reference = read_view_bytes(&mut r, &device, 0, 2);
+        r.encode_pool = Some(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
+        r.parallel_encode = true;
+        r.last_draw_hint = 256;
+        assert!(r.encode_view(0).unwrap().shadow_prefix.is_some());
+        assert_eq!(read_view_bytes(&mut r, &device, 0, 1), reference);
+    }
+
+    #[test]
     fn crowd_batches_partition_poses_and_survive_budget_errors() {
         let _gpu = gpu_test_lock();
         let Some((_device, mut r)) = test_renderer() else {
