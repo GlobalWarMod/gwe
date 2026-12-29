@@ -391,9 +391,20 @@ impl FloorProbes {
 
     // Skin shaders ignore alpha. Transport RGB8 as an exact negative integer
     // in the existing instance record, identical for both submission paths.
-    pub(super) fn tint(&self, pos: Vec3, mut tint: [f32; 4], env: &crate::Environment) -> [f32; 4] {
-        let incidence = Vec3::from_array(env.sun_dir).normalize_or_zero().y.max(0.);
-        let sunlight = Vec3::from_array(env.sun_color) * (env.sun_intensity.max(0.) * incidence);
+    pub(super) fn tint(
+        &self,
+        pos: Vec3,
+        mut tint: [f32; 4],
+        env: &crate::Environment,
+        underground: bool,
+    ) -> [f32; 4] {
+        // Match write_env_uniform without suppressing baked floor lighting.
+        let sunlight = if underground {
+            Vec3::ZERO
+        } else {
+            let incidence = Vec3::from_array(env.sun_dir).normalize_or_zero().y.max(0.);
+            Vec3::from_array(env.sun_color) * (env.sun_intensity.max(0.) * incidence)
+        };
         let [r, g, b] = self
             .sample(pos, sunlight)
             .to_array()
@@ -584,8 +595,9 @@ mod tests {
             ..Default::default()
         };
         let open = sample(2);
-        let tint = |env| open.tint(Vec3::ZERO, [1.; 4], &env)[3];
+        let tint = |env| open.tint(Vec3::ZERO, [1.; 4], &env, false)[3];
         assert_eq!(tint(sun), -128.);
+        assert_eq!(open.tint(Vec3::ZERO, [1.; 4], &sun, true)[3], 0.);
         assert_eq!(
             tint(crate::Environment {
                 sun_intensity: 0.,
@@ -656,7 +668,7 @@ mod tests {
         assert!((probes.sample(Vec3::ZERO, Vec3::ONE).x - 2. / 3.).abs() < 1e-5);
         assert_eq!(probes.sample(Vec3::Y, Vec3::ONE), Vec3::ZERO);
         assert_eq!(
-            probes.tint(Vec3::NEG_Y * 0.5, [1.; 4], &crate::Environment::default()),
+            probes.tint(Vec3::NEG_Y * 0.5, [1.; 4], &crate::Environment::default(), true),
             [1., 1., 1., -255.]
         );
     }

@@ -91,9 +91,14 @@ mod floor_probes;
 mod scope_material;
 use floor_probes::FloorProbes;
 
-fn skin_tint(world: Option<&WorldGpu>, env: &Environment, inst: &SkinnedInstance<'_>) -> [f32; 4] {
+fn skin_tint(
+    world: Option<&WorldGpu>,
+    env: &Environment,
+    inst: &SkinnedInstance<'_>,
+    underground: bool,
+) -> [f32; 4] {
     if let Some(probes) = world.and_then(|w| w.floor_probes.as_ref()) {
-        return probes.tint(inst.model.w_axis.truncate(), inst.tint, env);
+        return probes.tint(inst.model.w_axis.truncate(), inst.tint, env, underground);
     }
     let mut tint = inst.tint;
     tint[3] = tint[3].max(0.0);
@@ -5940,7 +5945,7 @@ impl Renderer {
             for c in 0..16 {
                 uniform[c * 4..c * 4 + 4].copy_from_slice(&model[c].to_le_bytes());
             }
-            let tint = skin_tint(self.world.as_ref(), &self.environment, inst);
+            let tint = skin_tint(self.world.as_ref(), &self.environment, inst, self.underground);
             for c in 0..4 {
                 uniform[64 + c * 4..64 + c * 4 + 4].copy_from_slice(&tint[c].to_le_bytes());
             }
@@ -6552,7 +6557,12 @@ impl Renderer {
             for inst in instances {
                 let model: &[f32; 16] = inst.model.as_ref();
                 inst_stage.extend_from_slice(model);
-                inst_stage.extend_from_slice(&skin_tint(self.world.as_ref(), &self.environment, inst));
+                inst_stage.extend_from_slice(&skin_tint(
+                    self.world.as_ref(),
+                    &self.environment,
+                    inst,
+                    self.underground,
+                ));
                 let skin = inst.skin;
                 let have = skin.len().min(bones);
                 if have > 0 {
