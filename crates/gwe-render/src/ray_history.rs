@@ -82,6 +82,7 @@ impl Motion {
         }
         let mut count = 0;
         let mut bodies = 0;
+        let mut has_transform = false;
         for (distance, index) in nearest {
             if !distance.is_finite() {
                 break;
@@ -106,25 +107,30 @@ impl Motion {
                     continue;
                 }
                 bones[j] = world;
-                let Some(last) = old else {
+                if self.previous.is_empty() {
                     continue;
-                };
-                let previous = last.bones[j];
+                }
+                // A new or teleported joint must still compete for its pixels.
+                // Otherwise a nearby limb (or a different actor) claims them.
+                let base = JOINT_START + count * JOINT_FLOATS;
+                data[base..base + 3].copy_from_slice(&center.to_array());
+                low = low.min(center);
+                high = high.max(center);
+                count += 1;
+                let previous = old.map_or(Mat4::ZERO, |last| last.bones[j]);
                 let origin = previous.w_axis.truncate();
                 if previous == Mat4::ZERO || origin.distance_squared(center) > 0.75 * 0.75 {
+                    data[base + 3] = -1.;
                     continue;
                 }
                 // Transform only the local offset in the shader. Using the
                 // centres as origins avoids subtracting two large translations.
                 let mut relative = previous * world.inverse();
                 relative.w_axis = previous.w_axis;
-                let base = JOINT_START + count * JOINT_FLOATS;
-                data[base..base + 3].copy_from_slice(&center.to_array());
+                has_transform = true;
+                data[base + 3] = 0.;
                 data[base + 4..base + 16]
                     .copy_from_slice(&relative.transpose().to_cols_array()[..12]);
-                low = low.min(center);
-                high = high.max(center);
-                count += 1;
             }
             if count > first {
                 let base = ACTOR_START + bodies * 8;
@@ -137,8 +143,11 @@ impl Motion {
                 bones,
             });
         }
-        data[17] = bodies as f32;
         std::mem::swap(&mut self.previous, &mut self.current);
+        if !has_transform {
+            return 0;
+        }
+        data[17] = bodies as f32;
         count
     }
 }
@@ -403,7 +412,9 @@ mod tests {
             1,
             &parts,
         );
-        assert_eq!(data[17], 1.); // A teleported actor has no usable velocity.
+        assert_eq!(data[17], 2.);
+        // The second actor teleported. Its nearest joint vetoes history.
+        assert_eq!(data[JOINT_START + JOINT_FLOATS + 3], -1.);
         assert_eq!(
             &data[ACTOR_START..ACTOR_START + 8],
             &[1.5, 1., 0.25, 0., 1.5, 1., 0.25, 1.]
@@ -416,6 +427,50 @@ mod tests {
         motion.capture(&mut data, Vec3::ZERO, &[], &[], 1, &parts);
         assert!(motion.previous.is_empty());
         assert_eq!(data[17], 0.);
+    }
+
+    #[test]
+    fn new_actor_blocks_neighbour_history_for_one_frame() {
+        let actors = [(1, 0.), (2, 0.2)].map(|(id, x)| crate::crowd::Actor {
+            id,
+            mask: 1,
+            model: Mat4::from_translation(Vec3::X * x),
+        });
+        let poses = [Mat4::IDENTITY.to_cols_array(); 2];
+        let mut motion = Motion::default();
+        let mut data = [0.; PARAM_FLOATS];
+        let mut frame = |n, data: &mut [f32; PARAM_FLOATS]| {
+            motion.capture(
+                data,
+                Vec3::ZERO,
+                &actors[..n],
+                bytemuck::cast_slice(&poses),
+                1,
+                &[(0, Mat4::IDENTITY)],
+            )
+        };
+        assert_eq!(frame(1, &mut data), 0);
+        assert_eq!(frame(2, &mut data), 2);
+        assert_eq!(data[17], 2.);
+        assert_eq!(data[JOINT_START + 3], 0.);
+        let second = JOINT_START + JOINT_FLOATS;
+        assert_eq!(&data[second..second + 4], &[0.2, 0., 0., -1.]);
+        assert_eq!(frame(2, &mut data), 2);
+        assert_eq!(data[second + 3], 0.);
+    }
+
+    #[test]
+    fn motion_guards_use_one_history_fetch_and_compile_out_for_camera_only() {
+        let shader = |vars| crate::shader_files::load_shader("ray_temporal.wgsl", false, vars);
+        let camera = shader(&[]);
+        let motion = shader(&[("rt_motion_vectors", "1")]);
+        for src in [&camera, &motion] {
+            assert_eq!(src.matches("rt_prior[").count(), 1);
+        }
+        for guard in ["bone.center.w < 0.0", "let tap_error ="] {
+            assert!(motion.contains(guard));
+            assert!(!camera.contains(guard));
+        }
     }
 
     #[test]
