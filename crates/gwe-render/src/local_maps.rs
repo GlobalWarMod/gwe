@@ -67,8 +67,8 @@ impl Maps {
                 });
             }
         }
-        let params = buf(144)?;
-        d.write_buffer(&params, 0, &[0; 144]);
+        let params = buf(160)?;
+        d.write_buffer(&params, 0, &[0; 160]);
         Ok(Self {
             depth,
             params,
@@ -82,7 +82,9 @@ impl Renderer {
     pub(super) fn record_local_maps(&self, encoder: &mut dyn CommandEncoder) {
         let maps = &self.gbuffer[PRIMARY_VIEW_INDEX].local;
         let cam = &self.views[PRIMARY_VIEW_INDEX].camera;
-        let mut data = [0f32; 36];
+        let mut data = [0f32; 40];
+        data[36] = self.visual_flags as f32;
+        data[37] = u8::from(self.local_bounce) as f32;
         // Preserve the original full-budget flags (0 soft, 1 hard).
         let reduction = 1.0 - self.ray_budget;
         data[35] = if maps.hard_edges {

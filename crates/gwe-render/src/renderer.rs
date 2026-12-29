@@ -9085,7 +9085,7 @@ impl Renderer {
                     BindGroupEntry { binding: 6, resource: BindingResource::Texture(local.depth[0].clone()) },
                     BindGroupEntry { binding: 7, resource: BindingResource::Texture(local.depth[1].clone()) },
                     BindGroupEntry { binding: 8, resource: BindingResource::UniformBuffer {
-                        buffer: local.params.clone(), offset: 0, size: 144,
+                        buffer: local.params.clone(), offset: 0, size: 160,
                     }},
                 ],
             })?;
@@ -10857,9 +10857,14 @@ impl Renderer {
                     data[128 + k * 4..128 + k * 4 + 4].copy_from_slice(&cam[k].to_le_bytes());
                 }
                 // World-only cam_pos.w gates the shared Primary cut points.
-                if self.views[view_index].id == ViewId::PRIMARY {
-                    data[140..144].copy_from_slice(&1.0f32.to_le_bytes());
-                }
+                let primary = self.views[view_index].id == ViewId::PRIMARY;
+                // Keep the cutaway threshold at 0.5. Values outside [0,1]
+                // bypass the second terrain frequency and micro-normal.
+                let mode: f32 = match (primary, self.visual_flags & 256 != 0) {
+                    (true, true) => 1., (true, false) => 2.,
+                    (false, true) => 0., (false, false) => -1.,
+                };
+                data[140..144].copy_from_slice(&mode.to_le_bytes());
                 self.device.write_buffer(uniform, 0, &data);
             }
         }
