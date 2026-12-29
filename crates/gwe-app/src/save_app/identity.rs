@@ -37,6 +37,23 @@ fn prepare<T>(store: &mut SaveStore, enabled: bool, build: impl FnOnce() -> T) -
     })
 }
 
+/// Keep the worker scoped to one neighbor. Even cancellation and early
+/// returns from the loader join it before another destination can start.
+pub(crate) fn stage_neighbor<T>(
+    root: &str,
+    name: &str,
+    enabled: bool,
+    build: impl FnOnce() -> T,
+) -> (T, Option<(String, super::SaveIdentity)>) {
+    if !enabled || std::env::var("GWE_MT_SAVE_IDENTITY").as_deref() == Ok("lazy") {
+        return (build(), None);
+    }
+    let mut scratch = SaveStore::new(root, Some(name));
+    let scene = prepare(&mut scratch, true, build);
+    let cached = scratch.take_cached_identity().map(|id| (root.to_owned(), id));
+    (scene, cached)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,6 +81,17 @@ mod tests {
         fs::write(level.join("level.ltx"), b"level").unwrap();
         fs::write(data.join("configs/system.ltx"), b"system").unwrap();
         let original = retry.identity().unwrap();
+        let (_, cached) = stage_neighbor(root.to_str().unwrap(), "factory", true, || ());
+        let (source, id) = cached.unwrap();
+        let mut destination = make();
+        destination.install_travel_identity("wrong_root", id.clone());
+        assert!(destination.take_cached_identity().is_none());
+        destination.set_level(Some("other"));
+        destination.install_travel_identity(&source, id.clone());
+        assert!(destination.take_cached_identity().is_none());
+        destination.set_level(Some("factory"));
+        destination.install_travel_identity(&source, id);
+        assert_eq!(destination.take_cached_identity(), Some(original.clone()));
         let mut warm = make();
         let mut lazy = make();
         prepare(&mut warm, true, || ());

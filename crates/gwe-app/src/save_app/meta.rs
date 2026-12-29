@@ -317,6 +317,18 @@ impl SaveStore {
         }
     }
 
+    /// Consume only the prepared fingerprint. Never adopt the worker's save
+    /// queue, atlas, or slot state. Called after the world generation check.
+    pub(super) fn take_cached_identity(&mut self) -> Option<SaveIdentity> {
+        self.identity.take()
+    }
+
+    pub(crate) fn install_travel_identity(&mut self, root: &str, identity: SaveIdentity) {
+        if self.root == root && self.level.as_deref() == Some(identity.level.as_str()) {
+            self.identity = Some(identity);
+        }
+    }
+
     /// Drops the cached level identity (`level.geom` / `level.cform` /
     /// `level.ltx` / `system.ltx` changed): the next save or load recomputes
     /// the fingerprint from the files.
