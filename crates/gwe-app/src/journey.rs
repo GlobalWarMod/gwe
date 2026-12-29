@@ -109,6 +109,7 @@ impl Local {
         spawn: Option<gwe_alife::SpawnFile>,
         tracker: Tracker,
         archive: Option<&[u8]>,
+        preparation: Option<&rayon::ThreadPool>,
     ) -> Result<Box<Self>, String> {
         let name = &a.level_name;
         let root = &cfg.root;
@@ -118,14 +119,20 @@ impl Local {
             return Err("level simulation mode mismatch".into());
         }
         let mut sim = if cfg.sim {
-            let mut rt = SimRuntime::new_with_cform(
+            let build = || SimRuntime::new_with_cform(
                 root,
                 name,
                 cfg.sim_agents,
                 cfg.sim_combat,
                 cfg.travel_alife,
                 a.collision.as_ref().map(|(m, b)| (m, *b)),
-            )?;
+            );
+            // Only construction uses the speculative pool. Prime contacts on
+            // the live pool: its width determines row and scratch capacity.
+            let mut rt = match preparation {
+                Some(pool) => pool.install(build),
+                None => build(),
+            }?;
             rt.sim
                 .configure_campaign_clock(cfg.campaign_epoch_ms, cfg.campaign_scale)
                 .map_err(|e| format!("{e:?}"))?;

@@ -270,6 +270,17 @@ fn run(
     }
     let budget = super::startup::mib("GWE_NEIGHBOR_MIB", if mode == 2 { 4096 } else { 1536 })?;
     let quota = super::startup::mib("GWE_ATLAS_UPLOAD_MIB", 2)?.clamp(1 << 20, 64 << 20);
+    // A speculative world must not flood the active simulation's Rayon queue.
+    // Reuse a small pool for all neighbours. Explicit requests retain the
+    // normal throughput path. Pool creation failure keeps loading functional.
+    let preparation = if mode == 2 && cfg.as_ref().is_some_and(|c| c.sim && c.sim_agents >= 32_768) {
+        let width = std::thread::available_parallelism()
+            .map_or(1, |n| (n.get() / 6).clamp(1, 4));
+        rayon::ThreadPoolBuilder::new().num_threads(width)
+            .thread_name(|i| format!("gwe-neighbor-{i}")).build().ok()
+    } else {
+        None
+    };
     let mut ready = HashMap::<String, usize>::new();
     let mut failed = std::collections::HashSet::new();
     log::info!(
@@ -324,13 +335,15 @@ fn run(
                     let tracker = trackers.get(&n).cloned().ok_or("missing transition graph")??;
                     let archive = frozen.get(&n).map(|b| b.as_slice());
                     let assets = &data;
+                    let preparation = preparation.as_ref();
                     Some(
                         std::thread::Builder::new()
                             .name("gwe-local-prepare".into())
                             .spawn_scoped(scope, move || {
                                 let started = std::time::Instant::now();
-                                let result =
-                                    Local::prepare(cfg, assets, registry, spawn, tracker, archive);
+                                let result = Local::prepare(
+                                    cfg, assets, registry, spawn, tracker, archive, preparation,
+                                );
                                 log::info!(
                                     "neighbors: local {} ms={:.1}",
                                     assets.level_name,
