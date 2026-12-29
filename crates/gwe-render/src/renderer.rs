@@ -5543,9 +5543,9 @@ impl Renderer {
                 .unwrap_or_else(|e| { eprintln!("RT scene disabled: {e}"); None })
         } else { None };
         self.world = Some(WorldGpu {
+            blockers: lamp_blockers::Blockers::build(mesh, batches, &self.indoor_lamps, &dynamic),
             dynamic,
             rays,
-            blockers: lamp_blockers::Blockers::build(mesh, batches, &self.indoor_lamps),
             floor_probes: if self.floor_probes {
                 FloorProbes::build(mesh, textures, batches)
             } else {
@@ -13959,7 +13959,7 @@ pub(crate) mod tests {
         assert_eq!(render_bytes(&mut r, &device, 2), base);
     }
 
-    fn render_bytes(r: &mut Renderer, device: &Arc<dyn Device>, warm: u32) -> Vec<u8> {
+    pub(super) fn render_bytes(r: &mut Renderer, device: &Arc<dyn Device>, warm: u32) -> Vec<u8> {
         for _ in 0..warm {
             r.frame(None).expect("frame");
             device.poll(false);
