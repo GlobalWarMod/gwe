@@ -64,7 +64,7 @@ impl WgpuDevice {
         indices: &[u8],
     ) -> Result<Option<(BindGroupLayout, rhi::BindGroup, u32)>, RhiError> {
         use ray_query::Profile;
-        let (range, budget) = match Profile::requested() {
+        let (range, budget) = match self.rt_profile {
             Profile::Off => return Ok(None),
             Profile::Performance => (4, 32),
             Profile::Quality => (9, 64),

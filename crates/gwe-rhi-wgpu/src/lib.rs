@@ -29,6 +29,11 @@ mod indirect_test;
 mod surface_recovery;
 pub use backend::RenderBackend;
 
+/// Default for r_rt_profile before applying archive and command-line overrides.
+pub fn default_rt_profile() -> u32 {
+    ray_query::Profile::requested() as u32
+}
+
 use deferred_writes::DeferredWrites;
 use surface_recovery::{
     AcquireOutcome, ConfigurePlan, Fault, Recovery, SurfaceRecovery,
@@ -480,7 +485,8 @@ impl RhiInstance for WgpuInstance {
         surface: Option<&Surface>,
         desc: &DeviceDesc,
     ) -> Result<Box<dyn Device>, RhiError> {
-        ray_query::Profile::requested().open(|profile| self.open_with_profile(surface, desc, profile))
+        ray_query::Profile::resolve(desc.rt_profile, ray_query::Profile::requested)
+            .open(|profile| self.open_with_profile(surface, desc, profile))
     }
 }
 
@@ -632,6 +638,7 @@ impl WgpuInstance {
             let _ = signal.set(format!("{reason:?}: {message}"));
         });
         Ok(Box::new(WgpuDevice {
+            rt_profile: if rt { profile } else { ray_query::Profile::Off },
             lost,
             device,
             queue,
@@ -658,6 +665,7 @@ fn check_device(lost: &std::sync::OnceLock<String>) -> Result<(), RhiError> {
 }
 
 struct WgpuDevice {
+    rt_profile: ray_query::Profile,
     lost: Arc<std::sync::OnceLock<String>>,
     device: wgpu::Device,
     queue: wgpu::Queue,

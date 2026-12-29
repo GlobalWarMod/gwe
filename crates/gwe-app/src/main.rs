@@ -3812,7 +3812,7 @@ fn run_headless(
     let instance = WgpuInstance::with_backend(cfg.backend).map_err(rerr)?;
     let device: Arc<dyn Device> = Arc::from(
         instance
-            .open_device(None, &DeviceDesc::default())
+            .open_device(None, &DeviceDesc { rt_profile: Some(cfg.rt_profile), ..Default::default() })
             .map_err(rerr)?,
     );
     log_device(&*device);
@@ -5163,7 +5163,7 @@ fn prepare_gpu(
 ) -> Result<Box<GpuStartup>, String> {
     let device: Arc<dyn Device> = Arc::from(
         instance
-            .open_device(Some(&surface), &DeviceDesc::default())
+            .open_device(Some(&surface), &DeviceDesc { rt_profile: Some(cfg.rt_profile), ..Default::default() })
             .map_err(rerr)?,
     );
     log_device(&*device);
