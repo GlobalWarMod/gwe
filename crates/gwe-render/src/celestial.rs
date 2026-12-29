@@ -1,12 +1,17 @@
 //! Outdoor celestial lighting. The clock comes from the same weather
 //! sample as the sky colours. Never overwrite the original level environment.
 use crate::{CloudProfile, CloudSettings, Environment, SkySettings};
+use std::f32::consts::{PI, TAU};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkyControls {
     pub stars: f32,
+    pub milky: f32,
+    pub twinkle: f32,
     pub moon: f32,
     pub phase: f32,
+    /// January 1 = 0. Negative keeps the authored sun and manual moon phase.
+    pub day: f32,
     pub twilight: f32,
     pub palette: f32,
     pub surge: f32,
@@ -31,8 +36,11 @@ impl Default for SkyControls {
     fn default() -> Self {
         Self {
             stars: 1.,
+            milky: 0.6,
+            twinkle: 0.25,
             moon: 1.,
             phase: 0.5,
+            day: -1.,
             twilight: 1.,
             palette: -1.,
             surge: 1.,
@@ -93,11 +101,108 @@ pub(crate) fn transmission(profile: &CloudProfile, settings: CloudSettings) -> f
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SkyClock {
     pub hour: Option<f32>,
+    elapsed_days: f32,
     pub controls: SkyControls,
     pub effect: Option<f32>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SkySample {
+    /// Time on the existing dawn / dusk curves shared with sky and water.
+    pub hour: f32,
+    pub night: f32,
+    pub phase: f32,
+    /// Local sidereal angle in radians, in the star catalogue's frame.
+    pub sidereal: f32,
+    pub sun: Option<[f32; 3]>,
+    pub moon: [f32; 3],
+}
+
+impl SkySample {
+    pub fn twilight(self, strength: f32) -> f32 {
+        // The single directional light switches to the moon at half night.
+        // Fade the solar aureole before that switch.
+        if self.sun.is_some() {
+            strength * (1. - smooth(0.20, 0.50, self.night))
+        } else {
+            strength
+        }
+    }
+
+    fn moonlight(self, strength: f32) -> f32 {
+        let visible = if self.sun.is_some() { smooth(0., 0.10, self.moon[1]) } else { 1. };
+        (PI * self.phase).sin().powi(2) * strength * visible
+    }
+
+    fn direction(self, authored: [f32; 3]) -> [f32; 3] {
+        if self.night > 0.5 { self.moon } else { self.sun.unwrap_or(authored) }
+    }
+}
+
+// Circular orbits in the ecliptic. Use local solar hours and the same
+// latitude and handedness as sky_stars.wgsl (north +Z, up +Y, east -X).
+fn equatorial(longitude: f32) -> [f32; 3] {
+    let (sin, cos) = longitude.sin_cos();
+    let (tilt_sin, tilt_cos) = 23.44_f32.to_radians().sin_cos();
+    [cos, sin * tilt_cos, sin * tilt_sin]
+}
+
+fn horizontal([x, y, pole]: [f32; 3], sidereal: f32) -> [f32; 3] {
+    let (sin, cos) = sidereal.sin_cos();
+    let (lat_sin, lat_cos) = 51.3_f32.to_radians().sin_cos();
+    let meridian = x * cos + y * sin;
+    [
+        x * sin - y * cos,
+        meridian * lat_cos + pole * lat_sin,
+        pole * lat_cos - meridian * lat_sin,
+    ]
+}
+
 impl SkyClock {
+    /// The weather cycle supplies unwrapped hours. Derive days from the
+    /// absolute clock so seeking, pausing and replaying never double-count.
+    pub fn set_hour(&mut self, hour: f32) -> bool {
+        let hour = if hour.is_finite() { hour } else { 12. };
+        let days = (hour / 24.).floor();
+        let local = hour.rem_euclid(24.);
+        let dirty = self.hour != Some(local) || self.elapsed_days != days;
+        self.hour = Some(local);
+        self.elapsed_days = days;
+        dirty
+    }
+
+    pub fn sample(self) -> Option<SkySample> {
+        let local = self.hour?;
+        if !self.controls.day.is_finite() || self.controls.day < 0. {
+            return Some(SkySample {
+                hour: local,
+                night: night(local),
+                phase: self.controls.phase,
+                sidereal: (local / 24. + 335. / 1440.) * TAU,
+                sun: None,
+                moon: moon_direction(local),
+            });
+        }
+        // Epoch at midnight on January 1. Only the solar orbit wraps at
+        // New Year; the lunar cycle continues across the year boundary.
+        let day = self.controls.day.min(364.) + self.elapsed_days + local / 24.;
+        let longitude = (day.rem_euclid(365.) - 79.) * (TAU / 365.);
+        let solar = equatorial(longitude);
+        let sidereal = solar[1].atan2(solar[0]) + (local - 12.) * (TAU / 24.);
+        let sun = horizontal(solar, sidereal);
+        let phase = (self.controls.phase + day / 29.53059).rem_euclid(1.);
+        let moon = horizontal(equatorial(longitude + phase * TAU), sidereal);
+        // Match the endpoints of the authored night curves at the horizon.
+        // About 11 degrees below the horizon gives full darkness. The
+        // midday and midnight plateaus hide the two changes of branch.
+        let hour = if local < 12. {
+            (5.55 + 10. * sun[1]).clamp(0., 12.)
+        } else {
+            (20.9 - 10. * sun[1]).clamp(12., 24.)
+        };
+        Some(SkySample { hour, night: night(hour), phase, sidereal, sun: Some(sun), moon })
+    }
+
     pub fn palette(self, cover: f32, rain: f32) -> f32 {
         if self.controls.palette >= 0. {
             return self.controls.palette;
@@ -107,18 +212,22 @@ impl SkyClock {
     }
 
     pub fn surge_light(self) -> f32 {
-        let night = self.hour.map(night).unwrap_or_default();
-        self.controls.surge * self.effect.unwrap_or_default() * (1.0 - 0.45 * night)
+        let Some(effect) = self.effect else { return 0. };
+        let night = self.sample().map(|s| s.night).unwrap_or_default();
+        self.controls.surge * effect * (1.0 - 0.45 * night)
     }
 
     pub fn sky(self, mut s: SkySettings, open: f32) -> SkySettings {
-        let Some(hour) = self.hour else { return s };
-        let n = night(hour);
+        let Some(sample) = self.sample() else { return s };
+        let n = sample.night;
+        s.sun_dir = sample.direction(s.sun_dir);
         if n <= 0.0 {
             return s;
         }
-        if n > 0.5 {
-            s.sun_dir = moon_direction(hour);
+        if sample.sun.is_some() {
+            for channel in &mut s.sky_color {
+                *channel *= sample.twilight(1.);
+            }
         }
         let light = 0.16 + 0.84 * open;
         for i in 0..3 {
@@ -128,28 +237,32 @@ impl SkyClock {
             s.ground_color[i] = blend(s.ground_color[i], [0.012, 0.022, 0.042][i] * light);
             s.sun_color[i] = blend(s.sun_color[i], [0.29, 0.40, 0.62][i]);
         }
-        let lunar = (self.controls.phase * std::f32::consts::PI).sin().powi(2) * self.controls.moon;
-        s.sun_intensity = s.sun_intensity * (1. - n) + (0.055 * lunar).min(0.055) * n;
+        let lunar = sample.moonlight(self.controls.moon);
+        let lunar_weight = if sample.sun.is_some() { smooth(0.50, 0.85, n) } else { n };
+        s.sun_intensity = s.sun_intensity * (1. - n) * sample.twilight(1.)
+            + (0.055 * lunar).min(0.055) * lunar_weight;
         s
     }
 
     pub fn environment(self, mut e: Environment, open: f32, rain: f32) -> (Environment, f32) {
-        let Some(hour) = self.hour else {
+        let Some(sample) = self.sample() else {
             return (e, 0.);
         };
-        let night = night(hour);
+        let SkySample { hour, night, .. } = sample;
         let sun = smooth(4.0, 7.5, hour) * (1. - smooth(18.5, 22.3, hour));
         let dusk = (1. - sun) * (1. - night);
         let palette = self.palette(1. - open, rain);
-        let moon = self.controls.moon * (std::f32::consts::PI * self.controls.phase).sin().powi(2);
+        let moon = sample.moonlight(self.controls.moon);
         let lit = moon * open * open;
-        if night > 0.5 {
-            e.sun_dir = moon_direction(hour);
-        }
+        e.sun_dir = sample.direction(e.sun_dir);
         let glow = self.surge_light();
         // Only one directional shadow map is needed. Cross zero before
         // changing its direction, so the shadow cannot snap at twilight.
-        let solar = 1. - smooth(0.20, 0.50, night);
+        let solar = if let Some(dir) = sample.sun {
+            smooth(0., 0.04, dir[1])
+        } else {
+            1. - smooth(0.20, 0.50, night)
+        };
         let lunar_direct = smooth(0.50, 0.85, night) * 0.22 * lit;
         e.sun_intensity = e.sun_intensity * (sun + dusk * 0.29) * solar + lunar_direct;
         for i in 0..3 {
@@ -178,6 +291,98 @@ impl SkyClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn calendar(day: f32, hour: f32) -> SkyClock {
+        let mut clock = SkyClock::default();
+        clock.controls.day = day;
+        clock.set_hour(hour);
+        clock
+    }
+
+    #[test]
+    fn star_effects_are_independent_of_orbital_time() {
+        let mut clock = calendar(170., 1.);
+        let sample = clock.sample().unwrap();
+        assert_eq!((clock.controls.milky, clock.controls.twinkle), (0.6, 0.25));
+        clock.controls.milky = 0.;
+        clock.controls.twinkle = 0.;
+        assert_eq!(clock.sample().unwrap().sidereal, sample.sidereal);
+        assert_eq!(clock.sample().unwrap().moon, sample.moon);
+    }
+
+    #[test]
+    fn default_clock_keeps_the_authored_day_and_repeating_star_map() {
+        let mut clock = SkyClock::default();
+        assert!(clock.sample().is_none());
+        clock.controls.phase = 0.27;
+        clock.set_hour(2.);
+        let a = clock.sample().unwrap();
+        assert_eq!(a.sun, None);
+        assert_eq!(a.phase, 0.27);
+        assert_eq!(a.moon, moon_direction(2.));
+        assert_eq!(a.night, night(2.));
+        clock.set_hour(26.);
+        assert_eq!(clock.sample().unwrap().sidereal, a.sidereal);
+        clock.set_hour(f32::NAN);
+        assert_eq!(clock.sample().unwrap().hour, 12.);
+    }
+
+    #[test]
+    fn solar_arc_and_star_map_share_the_seasons() {
+        let sample = |d, h| calendar(d, h).sample().unwrap();
+        let sun = |d, h| sample(d, h).sun.unwrap();
+        // Equinox sunrise in the east (-X), noon in the south (-Z).
+        assert!(sun(79., 6.)[0] < -0.999 && sun(79., 6.)[1].abs() < 0.01);
+        assert!(sun(79., 12.)[2] < -0.77);
+        assert!(sun(79., 18.)[0] > 0.999);
+        let (summer, winter) = (171., 354.);
+        assert!(sun(summer, 12.)[1] > 0.88 && sun(winter, 12.)[1] < 0.27);
+        for hour in [5., 19.] {
+            assert!(sun(summer, hour)[1] > 0. && sun(winter, hour)[1] < 0.);
+            assert_eq!(sample(summer, hour).night, 0.);
+            assert_eq!(sample(winter, hour).night, 1.);
+        }
+        let separation = sample(summer, 0.).sidereal - sample(winter, 0.).sidereal;
+        assert!(separation.cos() < -0.999);
+    }
+
+    #[test]
+    fn weather_cycle_is_seekable_and_keeps_lunar_phase_across_new_year() {
+        let mut clock = calendar(364., 23.999);
+        let before = clock.sample().unwrap();
+        assert!(clock.set_hour(24.));
+        assert!(!clock.set_hour(24.));
+        let after = clock.sample().unwrap();
+        let first = calendar(0., 0.).sample().unwrap();
+        assert_eq!(after.sun, first.sun);
+        assert!((before.phase - after.phase).abs() < 0.00001);
+        assert!((before.sidereal - after.sidereal).cos() > 0.99999);
+        assert!((after.phase - first.phase).abs() > 0.3);
+        clock.set_hour(23.999);
+        assert_eq!(clock.sample().unwrap().phase, before.phase);
+        let next = calendar(0., 24.).sample().unwrap();
+        assert!((next.phase - first.phase - 1. / 29.53059).abs() < 1e-6);
+        assert!((next.sidereal - first.sidereal).abs() > 0.015);
+    }
+
+    #[test]
+    fn calendar_lights_follow_the_visible_body_and_fade_below_the_horizon() {
+        let mut clock = calendar(0., 0.);
+        let env = |c: SkyClock| c.environment(Environment::default(), 1., 0.).0;
+        let sky = |c: SkyClock| c.sky(SkySettings::default(), 1.);
+        let full = clock.sample().unwrap();
+        assert!(full.moon[1] > 0.87 && env(clock).sun_intensity > 0.2);
+        assert_eq!(sky(clock).sun_dir, env(clock).sun_dir);
+        clock.controls.phase = 0.1;
+        assert!(clock.sample().unwrap().moon[1] < 0.);
+        assert_eq!(env(clock).sun_intensity, 0.);
+        assert_eq!(sky(clock).sun_intensity, 0.);
+        clock.set_hour(12.);
+        assert_eq!(sky(clock).sun_dir, clock.sample().unwrap().sun.unwrap());
+        assert_eq!(sky(clock).sun_dir, env(clock).sun_dir);
+        assert!(env(clock).sun_intensity > 0.);
+    }
+
     #[test]
     fn changing_shadow_direction_fades_the_light_and_night_surge_is_weaker() {
         let mut clock = SkyClock {
