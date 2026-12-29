@@ -86,6 +86,21 @@ pub struct ItemsApp {
 }
 
 impl ItemsApp {
+    /// Exchange level-local loot and visual mappings without invalidating
+    /// existing actor, inventory or registry handles held by Lua and the HUD.
+    pub(crate) fn swap_level(&mut self, other: &mut Self) {
+        use std::mem::swap;
+        swap(&mut self.world, &mut other.world);
+        swap(&mut self.visuals_by_spawn, &mut other.visuals_by_spawn);
+        swap(&mut self.hidden_spawns, &mut other.hidden_spawns);
+        swap(&mut self.hidden_visuals, &mut other.hidden_visuals);
+        swap(&mut self.taken, &mut other.taken);
+        swap(&mut self.level, &mut other.level);
+        swap(&mut self.spawn_items, &mut other.spawn_items);
+        swap(&mut self.spawn_with_visuals, &mut other.spawn_with_visuals);
+        swap(&mut self.spawn_warning, &mut other.spawn_warning);
+    }
+
     fn base(registry: ItemRegistry, registry_ms: f64) -> Self {
         let items = SharedItems::new(registry);
         let inventory = SharedInventory::empty();
@@ -779,6 +794,41 @@ mod tests {
 
     fn has_configs() -> bool {
         Path::new(ROOT).join("gamedata/configs").is_dir()
+    }
+
+    #[test]
+    fn swap_level_keeps_global_handles_and_round_trips_loot() {
+        fn assert_send<T: Send>() {}
+        assert_send::<ItemsApp>();
+        let mut a = ItemsApp::from_parts(
+            ItemRegistry::default(), vec![world_item(7, "bread", [0.; 3])], &[(7, 42)],
+        );
+        let mut b = ItemsApp::from_parts(
+            ItemRegistry::default(), vec![world_item(7, "medkit", [0.; 3])], &[(7, 53)],
+        );
+        a.level = Some("old".into());
+        a.world[0].taken = true;
+        a.taken = 1;
+        a.hidden_spawns.insert(7);
+        a.hidden_visuals.insert(42);
+        let registry = a.shared_items();
+        let inventory = a.shared_inventory();
+        let actor = a.shared_actor();
+        a.swap_level(&mut b);
+        actor.set_hp(37.);
+        inventory.add("bread", 2);
+        assert!(std::ptr::eq(a.items().registry(), registry.registry()));
+        assert_eq!(a.actor().snapshot().hp, 37.);
+        assert_eq!(a.inventory().count("bread"), 2);
+        assert_eq!(a.world()[0].section, "medkit");
+        assert_eq!(a.visuals_for_spawn(7), &[53]);
+        assert!(a.hidden_visuals().is_empty() && a.hidden_spawns().is_empty());
+        assert_eq!(a.taken(), 0);
+        a.swap_level(&mut b);
+        assert_eq!(a.level.as_deref(), Some("old"));
+        assert!(a.world()[0].taken && a.hidden_spawns().contains(&7));
+        assert!(a.hidden_visuals().contains(&42));
+        assert_eq!(a.taken(), 1);
     }
 
     fn world_item(spawn_id: u32, section: &str, pos: [f32; 3]) -> WorldItem {

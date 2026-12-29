@@ -511,7 +511,7 @@ impl SaveStore {
         }
     }
 
-    pub(super) fn world_installed(&mut self) {
+    pub(crate) fn world_installed(&mut self) {
         self.installations = self.installations.wrapping_add(1);
         if let Some(io) = &self.io {
             let stats = io.stats();
