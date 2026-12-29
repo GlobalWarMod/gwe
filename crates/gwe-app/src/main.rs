@@ -8419,6 +8419,11 @@ fn main() {
                                 prepared.as_ref().map(|(mesh, bytes)| (mesh, *bytes)),
                             )
                         });
+                        if load.level_transitions {
+                            if let Ok(rt) = &result {
+                                rt.sim.warm_travel_graph();
+                            }
+                        }
                         (result, save_store, prepared)
                     }));
                     save_store = store;

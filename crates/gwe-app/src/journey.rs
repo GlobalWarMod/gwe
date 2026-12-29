@@ -50,9 +50,17 @@ pub(crate) fn validate_archive(name: &str, data: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
-fn pack(name: &str, sim: Option<&SimRuntime>, items: &ItemsApp) -> Result<Arc<Vec<u8>>, String> {
+fn pack(
+    name: &str,
+    sim: Option<&SimRuntime>,
+    items: &ItemsApp,
+    check: Option<gwe_headless::sim::RouteFileCheck>,
+) -> Result<Arc<Vec<u8>>, String> {
     let world = sim
-        .map(|rt| rt.sim.save_snapshot())
+        .map(|rt| match check {
+            Some(check) => rt.sim.travel_snapshot(check),
+            None => rt.sim.save_snapshot(),
+        })
         .transpose()?
         .unwrap_or_default();
     let mut loot = Writer::new();
@@ -127,6 +135,7 @@ impl Local {
                 rt.sim
                     .reserve_travel_slots(super::transit::RESERVE.min(rt.sim.agent_count()))?;
             }
+            rt.sim.warm_travel_graph();
             Some(rt)
         } else {
             None
@@ -186,6 +195,7 @@ pub struct Active<'a> {
 }
 #[derive(Default)]
 pub struct Journey {
+    route_check: Option<std::thread::JoinHandle<Option<gwe_headless::sim::RouteFileCheck>>>,
     catchup: Option<std::thread::JoinHandle<Result<Scene, String>>>,
     pub(super) traffic: Traffic,
     pending: Option<(Destination, Instant, u64)>,
@@ -233,6 +243,18 @@ impl Journey {
         if let Some(dest) = a.tracker.as_mut()?.take_destination() {
             if self.pending.is_none() {
                 self.pending = Some((dest, Instant::now(), epoch));
+                // Only immutable file data may overlap live play. Actor state is
+                // still taken at the world barrier after the final source tick.
+                self.route_check = a.sim.as_ref().and_then(|rt| {
+                    let root = a.store.root().to_owned();
+                    let level = rt.level.clone();
+                    std::thread::Builder::new()
+                        .name("gwe-travel-profile".into())
+                        .spawn(move || {
+                            gwe_headless::sim::RouteFileCheck::read(&root, &level, || false).ok()
+                        })
+                        .ok()
+                });
             }
         }
         let (dest, started, generation) = self.pending.as_ref()?;
@@ -358,7 +380,20 @@ impl Journey {
         guard
             .verify(generation, generation, guard.from_epoch())
             .map_err(|e| e.to_string())?;
-        let snapshot = pack(source, a.sim.as_ref(), items)?;
+        let check = self
+            .route_check
+            .take()
+            .filter(|w| w.is_finished())
+            .and_then(|w| w.join().ok().flatten());
+        let pack_start = Instant::now();
+        let prefetched = check.is_some();
+        let snapshot = pack(source, a.sim.as_ref(), items, check)?;
+        log::info!(
+            "travel archive {} prefetched={} pack_ms={:.3}",
+            source,
+            prefetched,
+            pack_start.elapsed().as_secs_f64() * 1000.
+        );
         let mut next = scene.local.take().ok_or("missing staged world")?;
         let result = guard.commit(|| -> Result<(), String> {
             if next.sim.is_some() != a.sim.is_some() {
