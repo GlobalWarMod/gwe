@@ -636,6 +636,20 @@ mod tests {
     }
 
     #[test]
+    fn rough_reflections_filter_visible_materials_without_extra_rays() {
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.push(("ray_query", "1"));
+        let src = load_shader("ray_reflections.wgsl", false, &vars);
+        assert!(src.contains("gloss * 256.0"));
+        assert!(src.contains("rt_roughness() * sqrt("));
+        assert!(src.contains("quality > 0u && roughness > 0.0"));
+        assert!(src.contains("spread * reflection_depth_confidence(tap"));
+        assert!(src.contains("(neighbor.a == 0.0) != (base.a == 0.0)"));
+        assert!(src.contains("rgb = sum / total"));
+        assert_eq!(src.matches("rayQueryInitialize(").count(), 1);
+    }
+
+    #[test]
     fn ordinary_lighting_excludes_the_local_gather() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("local_bounce", "1"));
