@@ -443,6 +443,14 @@ mod tests {
         let rt = load_shader("water_high.wgsl", true, VARS_WATER_RT);
         assert!(!ssr.contains("rayQueryInitialize"));
         assert_eq!(rt.matches("rayQueryInitialize").count(), 1);
+        assert!(!ssr.contains("fn pond_resolve("));
+        let resolve = rt.split_once("fn pond_resolve(").unwrap().1.split_once("fn pond_ray(").unwrap().0;
+        let fetch = resolve.find("textureLoad(opaque_hdr").unwrap();
+        for guard in ["clip.w <=", "min(margin.x", "error >= width", "facing <="] {
+            assert!(resolve.find(guard).unwrap() < fetch, "{guard}");
+        }
+        assert!(rt.contains("eye_distance < reach"));
+        assert!(rt.contains("hit.a < confidence_limit"));
         assert_eq!(ssr.matches("texture_2d<").count(), rt.matches("texture_2d<").count());
         let module = naga::front::wgsl::parse_str(&rt)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&rt)));
