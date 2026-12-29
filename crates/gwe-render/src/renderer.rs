@@ -17310,6 +17310,7 @@ pub(crate) mod tests {
         let Some((fault, device, mut r)) = fault_test_renderer() else { return };
         let (mesh, textures, batches) = water_test_world();
         r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.set_water(true);
         r.set_water_mode(WaterMode::High).unwrap();
         r.views_mut()[0].camera = crate::view::Camera::look_at(
             Vec3::new(0.0, 1.45, 0.2),
