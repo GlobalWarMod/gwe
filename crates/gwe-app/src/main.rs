@@ -3920,7 +3920,7 @@ fn run_headless(
     let mut journey = journey::Journey::default();
     let mut route = cfg.travel_route.iter().peekable();
     let mut switched_count = 0;
-    let mut first_after_travel = None;
+    let mut travel_samples = 0u8;
     let travel_world = cfg.level_transitions.then(journey::Mount::new);
     let mut route_frame = 0;
     let mut npc_trip=cfg.npc_travel.clone();
@@ -4028,7 +4028,7 @@ fn run_headless(
                 actor_views.begin_epoch(epoch);
                 status.borrow_mut().travel_level = save_store.level().map(str::to_owned);
                 switched_count += 1;
-                first_after_travel = Some(frame_started);
+                travel_samples = 3;
                 let tick = sim.as_ref().map_or(0, |rt| rt.ticks());
                 autosave_timer.reset_world(tick);
                 if let Some(w) = weapon.as_mut() {
@@ -4049,7 +4049,12 @@ fn run_headless(
         // deterministic fixed frame delta goes in; the exact step count and tick
         // numbers come out. The phases run in the same order as the window:
         // player/actions first, then the world physics, then the publication.
-        let plan = sim.as_mut().map(|rt| rt.schedule_frame(fixed_dt, false));
+        // Match windowed epoch changes: show the arrival before advancing
+        // either clock. Never charge old-world time to the new simulation.
+        let phase = || (travel_samples != 0).then(Instant::now);
+        let installed = phase();
+        let world_dt = if travel_samples == 3 { 0.0 } else { fixed_dt };
+        let plan = sim.as_mut().map(|rt| rt.schedule_frame(world_dt, false));
         // 2) player physics step (headless has no keyboard: default input; the
         // `--net-auto-move` automation drives a synthetic walk/jump through the
         // network player path).
@@ -4070,7 +4075,7 @@ fn run_headless(
             if let Some(deck) = &platform {
                 deck.frame(pl, &mut renderer, frames_done, fixed_dt)?;
             }
-            let result = player_frame::advance(pl, net.as_mut(), &pl_input, fixed_dt, false, shared);
+            let result = player_frame::advance(pl, net.as_mut(), &pl_input, world_dt, false, shared);
             prop_steps = result.as_ref().copied().unwrap_or(0);
             if let Err(e) = result {
                 if stress.is_some() {
@@ -4099,6 +4104,7 @@ fn run_headless(
                 replay.after_tick(rt.ticks(), ran as u64)?;
             }
         }
+        let simulated = phase();
         // Autosave (44D): due on the simulation tick interval (`save_autosave`
         // cvar; 0 = off). Saving is a pure I/O side effect — the simulation
         // continuation stays bit-identical (see `save_app::autosave`).
@@ -4234,12 +4240,14 @@ fn run_headless(
             }
         }
         drop(camera_zone);
+        let before_publish = phase();
         let published = sim.as_ref().map(|rt| {
             if actor_views.epoch() != rt.world_epoch() {
                 actor_views.begin_epoch(rt.world_epoch());
             }
             actor_views.publish_world(&rt.sim, 1.0)
         });
+        let after_publish = phase();
         // 3b) per-view world culling (frustum + far distance).
         if let Some(c) = cull.as_mut() {
             c.update(&mut renderer);
@@ -4472,7 +4480,9 @@ fn run_headless(
             b.update(&mut renderer, input.as_ref(), fixed_dt, world.map(|w| w as &dyn gwe_physics::PhysicsWorld));
         }
         drop(equip_zone);
+        let prepared = phase();
         let report = renderer.frame(None).map_err(rerr)?;
+        let submitted = phase();
         if let Some(replay) = stress.as_mut() {
             replay.record(
                 sim.as_ref().ok_or("stress run missing simulation")?,
@@ -4483,11 +4493,16 @@ fn run_headless(
                 start,
             )?;
         }
-        if let Some(start) = first_after_travel.take() {
+        if let (Some(i), Some(s), Some(b), Some(a), Some(p), Some(end)) =
+            (installed, simulated, before_publish, after_publish, prepared, submitted)
+        {
+            let ms = |start: Instant, stop: Instant| stop.duration_since(start).as_secs_f64() * 1000.;
             log::info!(
-                "travel first frame submitted_ms={:.3}",
-                start.elapsed().as_secs_f64() * 1000.
+                "travel {} frame submitted_ms={:.3} start_to_install_ms={:.3} sim_ms={:.3} camera_services_ms={:.3} publish_ms={:.3} prepare_ms={:.3} render_ms={:.3}",
+                match travel_samples { 3 => "first", 2 => "second", _ => "third" },
+                ms(frame_started,end), ms(frame_started,i), ms(i,s), ms(s,b), ms(b,a), ms(a,p), ms(p,end)
             );
+            travel_samples -= 1;
         }
         frames_done += 1;
         status.borrow_mut().frames_presented = frames_done;
