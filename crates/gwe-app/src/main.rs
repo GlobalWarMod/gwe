@@ -8528,7 +8528,7 @@ fn main() {
                         // Explicit CLI persistence needs the same fingerprint as F5/F9.
                         // Leave plain headless benchmarks free of unrelated disk reads.
                         let prefetch = !load.headless || load.load.is_some() || load.save.is_some();
-                        let result = save_app::identity::build_sim(&mut save_store, prefetch, || {
+                        let mut result = save_app::identity::build_sim(&mut save_store, prefetch, || {
                             sim_app::SimRuntime::new_with_cform(
                                 &load.root,
                                 &sim_level,
@@ -8538,9 +8538,14 @@ fn main() {
                                 prepared.as_ref().map(|(mesh, bytes)| (mesh, *bytes)),
                             )
                         });
-                        if load.level_transitions {
-                            if let Ok(rt) = &result {
+                        if let Ok(rt) = &mut result {
+                            if load.level_transitions {
                                 rt.sim.warm_travel_graph();
+                            } else if load.load.is_none() {
+                                // Seed stationary pairs before MT6 starts. Restoring a save
+                                // or reserving travel slots would change this roster.
+                                let _zone = gwe_profiler::zone!("startup/contacts");
+                                rt.sim.warm_travel_contacts();
                             }
                         }
                         (result, save_store, prepared)
