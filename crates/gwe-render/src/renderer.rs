@@ -770,6 +770,12 @@ mod ray_budget;
 #[path = "ray_history.rs"]
 mod ray_history;
 
+const VISUAL_SSGI: u32 = 1 << 2;
+const VISUAL_RT_GI: u32 = 1 << 3;
+const VISUAL_RT_NPC: u32 = 1 << 6;
+const VISUAL_RT_TEMPORAL: u32 = 1 << 7;
+const DEFAULT_VISUAL_FLAGS: u32 = 1 | VISUAL_RT_NPC | (1 << 8);
+
 
 #[path = "lamp_blockers.rs"]
 mod lamp_blockers;
@@ -1421,6 +1427,7 @@ pub struct Renderer {
     contact_ao: bool,
     gtao: bool,
     local_bounce: bool,
+    visual_flags: u32,
     floor_probes: bool,
     device: Arc<dyn Device>,
     views: Vec<RenderView>,
@@ -2065,6 +2072,27 @@ impl Renderer {
                     }
                 }
             }
+        }
+    }
+
+    /// Apply live visual cvars. Bits 0..8 select PCSS, soft RT, SSGI, RT GI,
+    /// reflections, extra lamps, NPC proxies, temporal filtering and terrain.
+    pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
+        self.ray_controller.set_target(target_fps);
+        let changed = self.visual_flags ^ flags;
+        if changed == 0 {
+            return;
+        }
+        self.visual_flags = flags;
+        if changed & VISUAL_RT_NPC != 0 && flags & VISUAL_RT_NPC == 0 {
+            if let Some((_, scene, _)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) {
+                self.device.update_ray_actors(scene, &[]);
+            }
+        }
+        if changed & VISUAL_RT_TEMPORAL != 0 {
+            self.refresh_ray_lighting();
+        } else if let Some(history) = &mut self.ray_history {
+            history.reset();
         }
     }
 
@@ -4593,9 +4621,7 @@ impl Renderer {
             ray_lighting: None,
             ray_history: None,
             ray_budget: 1.0,
-            ray_controller: ray_budget::Controller::new(
-                std::env::var("GWE_RT_TARGET_FPS").ok().as_deref(),
-            ),
+            ray_controller: ray_budget::Controller::new(60),
             world: None,
             skinned: None,
             skin_parts: Vec::new(),
@@ -4655,6 +4681,7 @@ impl Renderer {
             startup_writes: StartupWrites::default(),
             contact_shadows: false,
             local_bounce: false,
+            visual_flags: DEFAULT_VISUAL_FLAGS,
             floor_probes: false,
             deferred: false,
             gbuffer_pipelines: None,
@@ -8618,7 +8645,7 @@ impl Renderer {
         self.ray_history = None;
         let Some((layout, _, range)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) else { return };
         let Some(pipes) = &self.gbuffer_pipelines else { return };
-        if std::env::var("GWE_RT_TEMPORAL").as_deref() == Ok("1") {
+        if self.visual_flags & VISUAL_RT_TEMPORAL != 0 {
             match ray_history::History::new(self) {
                 Ok(history) => self.ray_history = Some(history),
                 Err(e) => eprintln!("RT temporal disabled: {e}"),
@@ -9893,7 +9920,11 @@ impl Renderer {
                 self.rebuild_gpu_slots();
             }
         }
-        if self.ray_budget > 0.0 && self.ray_lighting.is_some() && self.deferred {
+        if self.visual_flags & VISUAL_RT_NPC != 0
+            && self.ray_budget > 0.0
+            && self.ray_lighting.is_some()
+            && self.deferred
+        {
             if let Some((_, scene, range)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) {
                 let actors = if self.skinned.as_ref().is_some_and(|s| s.batch_instances_count > 0) {
                     self.crowd_actors.as_slice()
@@ -11909,10 +11940,15 @@ impl Renderer {
         }
     }
 
-    // Keep the exact default shader for static views, even when enabled.
-    // Instance lists and visible batch ranges are already available here.
     fn local_bounce_active(&self, view_index: usize) -> bool {
-        if view_index != PRIMARY_VIEW_INDEX || !self.local_bounce {
+        if view_index != PRIMARY_VIEW_INDEX {
+            return false;
+        }
+        if self.visual_flags & (VISUAL_SSGI | VISUAL_RT_GI) != 0 {
+            return true;
+        }
+        // Legacy local bounce only affects visible skinned receivers.
+        if !self.local_bounce {
             return false;
         }
         let batched = self.skinned.as_ref().is_some_and(|s| s.batch_instances_count > 0);
@@ -12832,6 +12868,28 @@ pub(crate) mod tests {
             }
             assert!(off == draw(false));
         }
+    }
+
+    #[test]
+    fn live_gi_flags_select_primary_bounce_without_overwriting_legacy_option() {
+        let _gpu = gpu_test_lock();
+        let Some((_, mut r)) = test_renderer() else {
+            return;
+        };
+        assert_eq!(r.visual_flags, 321);
+        assert!(!r.local_bounce_active(0));
+        for bit in [VISUAL_SSGI, VISUAL_RT_GI] {
+            r.set_visual_options(321 | bit, 60);
+            assert!(r.local_bounce_active(0));
+            assert!(!r.local_bounce_active(1));
+            r.set_visual_options(321, 60);
+            assert!(!r.local_bounce_active(0));
+        }
+        r.set_local_bounce(true);
+        r.set_visual_options(VISUAL_RT_TEMPORAL, 120);
+        r.set_visual_options(321, 60);
+        assert!(r.local_bounce);
+        assert!(r.ray_history.is_none());
     }
 
     #[test]

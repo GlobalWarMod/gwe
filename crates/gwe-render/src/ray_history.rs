@@ -86,6 +86,10 @@ impl History {
             slot: 0,
         })
     }
+    pub fn reset(&mut self) {
+        self.previous = None;
+    }
+
     pub fn group(&self) -> &BindGroup {
         &self.groups[self.slot]
     }
