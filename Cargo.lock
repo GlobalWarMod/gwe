@@ -1769,6 +1769,7 @@ dependencies = [
  "parley",
  "swash",
  "taffy",
+ "unicode-segmentation",
 ]
 
 [[package]]
