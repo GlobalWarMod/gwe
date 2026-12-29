@@ -8,7 +8,7 @@
 // Group 0: per-view `BulletFxUniform` (`view_proj` + near/far planes and smoke light, 80 B).
 // Vertex layout (44 B): `pos.xyz` (world), `uv.xy` (tracer ribbon: `x` across
 // `-1..1`, `y` `0` tail .. `1` head; billboards: both `-1..1`), `color.rgba`
-// (`rgb` tint, smoke: `r` radius in metres, `g` local light, `a` = extinction; laser dot: `a` = emissive intensity),
+// (`rgb` tint, smoke: `r` radius in metres, `g` red light, `b` packed green/blue, `a` = extinction; laser dot: `a` = emissive intensity),
 // `misc.xy` (`x` = kind `0` tracer / `1` muzzle flash / `2` impact / `3`
 // laser dot / `4` muzzle smoke, `y` = tracer variant `0` ribbon / `1` head,
 // signed flash shape, impact variant `0` dust puff / `1` sparks or smoke phase).
@@ -30,6 +30,7 @@ struct BulletFxOut {
     @location(1) color: vec4<f32>,
     @location(2) misc: vec2<f32>,
     @location(3) world: vec3<f32>,
+    @location(4) @interpolate(flat) smoke_blue: f32,
 };
 
 @vertex
@@ -38,6 +39,12 @@ fn vs_main(in: BulletFxIn) -> BulletFxOut {
     out.clip = fx.view_proj * vec4<f32>(in.pos, 1.0);
     out.uv = in.uv;
     out.color = in.color;
+    out.smoke_blue = 0.0;
+    if (in.misc.x == 4.0) {
+        let gb = u32(in.color.b);
+        out.color.b = f32(gb & 4095u) / 2047.5;
+        out.smoke_blue = f32(gb >> 12u) / 2047.5;
+    }
     out.misc = in.misc;
     out.world = in.pos;
     return out;
@@ -98,7 +105,7 @@ fn smoke_chord(p: vec2<f32>, radius: f32, limit: f32) -> f32 {
     return span * span * (h - span / 3.0) / (radius * radius);
 }
 
-fn muzzle_smoke(uv: vec2<f32>, phase: f32, limit: f32, extinction: f32, local_light: f32) -> vec2<f32> {
+fn muzzle_smoke(uv: vec2<f32>, phase: f32, limit: f32, extinction: f32) -> vec2<f32> {
     let spread = 0.45 + 0.55 * phase;
     let curl = phase * (1.0 - phase);
     let p = uv + curl * vec2<f32>(uv.y * uv.y - 0.2, -uv.x * uv.y);
@@ -109,7 +116,7 @@ fn muzzle_smoke(uv: vec2<f32>, phase: f32, limit: f32, extinction: f32, local_li
     let thickness = 0.22 * veil + 0.88 * (front + back + base);
     // Straight-alpha blending multiplies transmittances across overlapping puffs.
     let density = 1.0 - exp(-extinction * thickness);
-    let light = (fx.params.z + local_light) * (1.18 + 0.25 * front - 0.18 * base - 1.9 * density);
+    let light = (1.18 + 0.25 * front - 0.18 * base - 1.9 * density);
     return vec2<f32>(density, light);
 }
 
@@ -232,8 +239,9 @@ fn fs_dust(in: BulletFxOut) -> @location(0) vec4<f32> {
     let fade = select(smoothstep(0.0, 0.04, gap), 1.0, z >= 1.0);
     if (in.misc.x > 3.5) {
         let limit = select(gap / max(in.color.r, 0.0001), 1.0, z >= 1.0);
-        let plume = muzzle_smoke(in.uv, in.misc.y, limit, in.color.a, in.color.g);
-        return vec4<f32>(vec3<f32>(0.16, 0.17, 0.18) * plume.y, plume.x);
+        let plume = muzzle_smoke(in.uv, in.misc.y, limit, in.color.a);
+        let illumination = vec3<f32>(in.color.gb, in.smoke_blue) + vec3<f32>(fx.params.z);
+        return vec4<f32>(vec3<f32>(0.16, 0.17, 0.18) * illumination * plume.y, plume.x);
     }
     let cloud = dust_cloud(in.uv, in.color.rgb, in.color.a);
     return vec4<f32>(cloud.rgb, cloud.a * fade);

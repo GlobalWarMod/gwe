@@ -1076,9 +1076,14 @@ pub(crate) fn light_smoke(
             let power = beam * (1.0 - smooth(400.0, 900.0, d2)) / (1.0 + 0.055 * d2);
             rgb += Vec3::new(1.0, 0.96, 0.86) * power;
         }
-        let light = rgb.dot(Vec3::new(0.2126, 0.7152, 0.0722)).clamp(0.0, 2.0);
+        // Preserve hue at the previous peak intensity. Two 12-bit channels
+        // fit exactly in a float integer. The vertex shader unpacks before interpolation.
+        rgb = rgb.max(Vec3::ZERO);
+        rgb *= 2.0 / rgb.max_element().max(2.0);
+        let gb = (rgb.y * 2047.5).round() + 4096.0 * (rgb.z * 2047.5).round();
         for vertex in quad.chunks_exact_mut(N) {
-            vertex[6] = light;
+            vertex[6] = rgb.x;
+            vertex[7] = gb;
         }
     }
 }
@@ -1599,6 +1604,31 @@ mod tests {
         light_smoke(&mut quad, &[distant], Some((Vec3::ZERO, Vec3::X)));
         assert_eq!(quad[6], 0.);
         assert_eq!((quad[5], quad[8]), (0.5, 0.4));
+    }
+
+    #[test]
+    fn smoke_preserves_lamp_and_torch_colors_at_saturation() {
+        use glam::Vec3;
+        let mut quad = Vec::new();
+        push_billboard(
+            &mut quad, [0., 0., 2.], ([1., 0., 0.], [0., 1., 0.]),
+            0.5, [0.5, 0., 0., 0.4], [KIND_SMOKE, 0.1],
+        );
+        let decode = |v: &[f32]| {
+            let gb = v[7] as u32;
+            Vec3::new(v[6], (gb & 4095) as f32 / 2047.5, (gb >> 12) as f32 / 2047.5)
+        };
+        let lamp = [0., 0., 2., 1., 1., 2., 4., 0.];
+        light_smoke(&mut quad, &[lamp], None);
+        for v in quad.chunks_exact(BULLET_FX_VERTEX_FLOATS) {
+            assert!(decode(v).distance(Vec3::new(0.5, 1., 2.)) < 0.001);
+            assert_eq!((v[5], v[8]), (0.5, 0.4));
+        }
+        light_smoke(&mut quad, &[], Some((Vec3::ZERO, Vec3::Z)));
+        let beam = decode(&quad);
+        assert!(beam.x > beam.y && beam.y > beam.z);
+        light_smoke(&mut quad, &[], None);
+        assert_eq!(decode(&quad), Vec3::ZERO);
     }
 
     #[test]
