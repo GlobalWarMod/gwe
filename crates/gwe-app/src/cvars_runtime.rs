@@ -791,6 +791,9 @@ mod tests {
             assert_ne!(CvarValues::read(&reg).visual_options.advanced, defaults, "{name}");
             reg.set(name, default).unwrap();
         }
+        assert!(reg.set("r_volumetric_lights", "4").is_err());
+        reg.set("r_volumetric_lights", "3").unwrap();
+        assert_eq!(CvarValues::read(&reg).visual_options.advanced.volume, 3);
         assert_eq!(classify_change("r_rt_target_fps"), ChangeKind::VisualOptions);
         assert_eq!(CvarValues::read(&reg).visual_options.target_fps, 60);
         assert!(reg.set_from_cli("r_rt_profile", "4").is_err());

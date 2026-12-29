@@ -634,6 +634,9 @@ mod tests {
             assert_eq!(src.matches("fn local_volume(").count(), 1);
             assert!(src.contains("volume_visibility(beam_depth,"));
             assert!(src.contains("volume_visibility(lamp_depth,"));
+            assert!(src.contains("fn volume_sun_visible("));
+            assert!(src.contains("fogged += sun_volume("));
+            assert!(!src.contains("rayQueryInitialize("));
             assert!(!src.contains("#include"));
             let fog = src.rfind("fogged = height_fog_mix(").unwrap();
             let volume = src.rfind("local_volume(world_pos,").unwrap();
@@ -703,6 +706,7 @@ mod tests {
                 let enabled = bits & (1 << i) != 0;
                 assert_eq!(src.contains(marker), enabled != (key == "rt_skip_volume"), "{key} in {bits}");
             }
+            assert_eq!(src.contains("fn sun_volume("), src.contains("fn local_volume("));
             validate_with("specialized_ray_query", &src, naga::valid::Capabilities::RAY_QUERY);
         }
     }

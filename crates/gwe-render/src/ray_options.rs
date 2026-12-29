@@ -33,9 +33,9 @@ pub struct RayOptions {
     pub denoiser: bool,
     /// Primary Lighting GPU budget in ms, zero disables this limit.
     pub budget_ms: f32,
-    /// Volumetric lights: off, low or high.
+    /// Volumetric lights: off, low, high, or high with shadowed sunlight.
     pub volume: u32,
-    /// Local scattering density multiplier.
+    /// Volumetric scattering density multiplier.
     pub density: f32,
 }
 
@@ -273,8 +273,10 @@ fn specialize_only_active_expensive_paths() {
     opt.volume = 1;
     assert_ne!(active, opt.variant(flags));
     let volume = opt.variant(flags);
-    opt.volume = 2;
-    assert_eq!(volume, opt.variant(flags));
+    for level in [2, 3] {
+        opt.volume = level;
+        assert_eq!(volume, opt.variant(flags));
+    }
     opt.shadow_radius = 2.0;
     assert!(opt.variant(flags).disk);
     opt.denoiser = true;

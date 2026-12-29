@@ -70,8 +70,8 @@ pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
     ("r_rt_checkerboard", "0", CVarKind::Bool, "Interleave diffuse ray samples across alternate rows"),
     ("r_rt_denoiser", "0", CVarKind::Bool, "Depth-guided reconstruction of diffuse rays"),
     ("r_rt_budget_ms", "0", CVarKind::Float { min: 0.0, max: 16.0 }, "Primary Lighting GPU budget in ms, zero disables this limit"),
-    ("r_volumetric_lights", "0", CVarKind::Int { min: 0, max: 2 }, "Volumetric lights: off, low or high"),
-    ("r_volumetric_density", "1", CVarKind::Float { min: 0.0, max: 2.0 }, "Local scattering density multiplier"),
+    ("r_volumetric_lights", "0", CVarKind::Int { min: 0, max: 3 }, "Volumetric lights: off, low, high or high with shadowed sunlight"),
+    ("r_volumetric_density", "1", CVarKind::Float { min: 0.0, max: 2.0 }, "Volumetric scattering density multiplier"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
