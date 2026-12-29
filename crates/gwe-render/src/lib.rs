@@ -2,6 +2,7 @@
 //!
 //! Depends only on the `gwe-rhi` contract; no backend types leak in.
 
+mod atmosphere;
 pub mod environment;
 pub mod bullet_fx;
 pub mod celestial;

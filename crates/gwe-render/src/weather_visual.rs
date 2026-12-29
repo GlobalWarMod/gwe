@@ -39,7 +39,9 @@ use crate::shadow::TonemapSettings;
 
 /// Size of the shared environment uniform (`EnvironmentUniform` in WGSL):
 /// Weather prefix, torch pose, light count and two vec4 per point light.
-pub const ENV_UNIFORM_BYTES: u64 = (12 + 2 * MAX_INDOOR_LAMPS as u64) * 16;
+/// Surface parameters follow the lamps, then three vec4 per sky LUT row.
+pub const ENV_UNIFORM_BYTES: u64 = (ATMOSPHERE_START + crate::atmosphere::FLOATS) as u64 * 4;
+pub(crate) const ATMOSPHERE_START: usize = 48 + 8 * MAX_INDOOR_LAMPS + 4;
 pub(crate) const MAX_INDOOR_LAMPS: usize = 32;
 /// Floats in the environment uniform.
 pub const ENV_UNIFORM_FLOATS: usize = ENV_UNIFORM_BYTES as usize / 4;
@@ -767,7 +769,7 @@ mod tests {
         let env = Environment::default();
         let tm = TonemapSettings::default();
         let packed = pack_env_uniform(&env, &tm, &v, 12.0);
-        assert_eq!(packed.len(), 48 + 32 * 8);
+        assert_eq!(packed.len(), 48 + 32 * 8 + 4 + 72 * 4);
         assert_eq!(
             &packed[..16],
             &crate::shadow::pack_environment_with_tonemap(&env, &tm)[..],

@@ -8406,6 +8406,19 @@ impl Renderer {
         let (lit, baked_dim) = self.celestial_light(*env);
         let mut packed = pack_env_uniform(&lit, &self.tonemap, &self.weather_visual, self.anim_time);
         packed[45] = baked_dim;
+        let controls = self.sky_clock.controls;
+        if !self.underground && self.clear_weather_sky() && controls.sky_lut > 0. {
+            let sky = self.sky_for_background().sanitized();
+            let sun = Vec3::from_array(sky.sun_dir).normalize_or_zero();
+            let elevation = if sun == Vec3::ZERO { packed[1] } else { sun.y };
+            packed[46] = controls.sky_lut.min(1.);
+            packed[47] = controls.sky_multiscatter.max(0.).min(1.);
+            crate::atmosphere::pack(
+                &mut packed[crate::weather_visual::ATMOSPHERE_START..],
+                elevation,
+                sky.haze * controls.haze,
+            );
+        }
         // Mask every weather update, including interpolated cycles and flashes.
         if self.underground {
             packed[3..11].fill(0.0);
