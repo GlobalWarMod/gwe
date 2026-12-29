@@ -770,7 +770,7 @@ fn atlas_handoff(live: bool) {
                             Ok(())
                         },
                     ).unwrap();
-                    assert_eq!(stats.indices, data.mesh.indices.len());
+                    assert_eq!(stats.indices as usize, data.mesh.indices.len());
                     assert!(rounds > 1);
                     progress.store(4, Ordering::Release);
                     gpu.submit(Vec::new()).unwrap();
