@@ -107,6 +107,24 @@ const TRACKED_CVARS: &[&str] = &[
     "r_rt_gi_strength",
     "r_rt_reflection_strength",
     "r_cloud_brightness",
+    "r_sky_day",
+    "r_sky_milky_way",
+    "r_sky_twinkle",
+    "r_sky_scattering",
+    "r_sky_haze",
+    "r_water_moon_path",
+    "r_water_stars",
+    "r_surge_front",
+    "r_surge_arcs",
+    "r_surge_blend",
+    "r_cloud_cell_scale",
+    "r_cloud_shadow_edge",
+    "r_cloud_shadow_debug",
+    "r_cloud_moon_shadow",
+    "r_cloud_front",
+    "r_cloud_front_width",
+    "r_cloud_front_speed",
+    "r_cloud_front_offset",
     "r_sky_stars",
     "r_sky_moon",
     "r_moon_phase",
@@ -243,7 +261,13 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "ui_lua" | "ui_lua_screen" | "ui_lang" | "ui_hud" | "ui_hud_inventory" => {
             ChangeKind::Restart
         }
-        "r_sky_stars" | "r_sky_moon" | "r_moon_phase" | "r_sky_twilight" | "r_sky_palette"
+        "r_sky_day" | "r_sky_milky_way" | "r_sky_twinkle"
+        | "r_sky_scattering" | "r_sky_haze" | "r_water_moon_path"
+        | "r_water_stars" | "r_surge_front" | "r_surge_arcs"
+        | "r_surge_blend" | "r_cloud_cell_scale" | "r_cloud_shadow_edge"
+        | "r_cloud_shadow_debug" | "r_cloud_moon_shadow" | "r_cloud_front"
+        | "r_cloud_front_width" | "r_cloud_front_speed" | "r_cloud_front_offset"
+        | "r_sky_stars" | "r_sky_moon" | "r_moon_phase" | "r_sky_twilight" | "r_sky_palette"
         | "r_surge_light" | "r_cloud_physics" | "r_cloud_humidity" | "r_cloud_updraft" => ChangeKind::VisualOptions,
         "r_rt_npc_detail" | "r_rt_gi_quality" | "r_rt_reflection_quality" | "r_rt_gi_strength" | "r_rt_reflection_strength" | "r_rt_history_weight" | "r_rt_target_fps" | "r_cloud_brightness" => ChangeKind::VisualOptions,
         _ if cvars_app::RAY_CONTROLS.iter().any(|v| v.0 == name) => ChangeKind::VisualOptions,
@@ -771,6 +795,45 @@ mod tests {
             assert_eq!(change.values.visual_options, cfg.visual_options);
             assert_eq!(cfg.visual_options.flags, defaults ^ (1 << bit));
             cvars_app::lock(&registry).set(name, if enabled { "1" } else { "0" }).unwrap();
+        }
+    }
+
+    #[test]
+    fn sky_controls_match_startup_and_live_changes() {
+        let registry = cvars_app::new_registry();
+        let mut runtime = RuntimeCvars::new(&registry);
+        let mut cfg = Config::default();
+        let initial = CvarValues::read(&cvars_app::lock(&registry)).visual_options.sky;
+        assert_eq!(initial, Default::default());
+        for name in [
+            "r_sky_day",
+            "r_sky_milky_way",
+            "r_sky_twinkle",
+            "r_sky_scattering",
+            "r_sky_haze",
+            "r_water_moon_path",
+            "r_water_stars",
+            "r_surge_front",
+            "r_surge_arcs",
+            "r_surge_blend",
+            "r_cloud_cell_scale",
+            "r_cloud_shadow_edge",
+            "r_cloud_shadow_debug",
+            "r_cloud_moon_shadow",
+            "r_cloud_front",
+            "r_cloud_front_width",
+            "r_cloud_front_speed",
+            "r_cloud_front_offset",
+        ] {
+            assert_eq!(classify_change(name), ChangeKind::VisualOptions);
+            {
+                let mut reg = cvars_app::lock(&registry);
+                reg.set(name, if name == "r_cloud_front_width" { "880" } else { "0.37" }).unwrap();
+                cvars_app::sync_cfg_from_cvars(&mut cfg, &reg);
+            }
+            let change = runtime.poll_changes(&registry).unwrap();
+            assert!(change.changed.iter().any(|v| v.0 == name), "{name}");
+            assert_eq!(change.values.visual_options.sky, cfg.visual_options.sky);
         }
     }
 

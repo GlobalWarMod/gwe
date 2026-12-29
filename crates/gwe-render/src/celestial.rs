@@ -10,6 +10,21 @@ pub struct SkyControls {
     pub twilight: f32,
     pub palette: f32,
     pub surge: f32,
+    pub scattering: f32,
+    pub haze: f32,
+    pub moon_path: f32,
+    pub water_stars: f32,
+    pub surge_front: f32,
+    pub surge_arcs: f32,
+    pub surge_blend: f32,
+    pub cell_scale: f32,
+    pub shadow_edge: f32,
+    pub shadow_debug: f32,
+    pub moon_shadow: f32,
+    pub front: f32,
+    pub front_width: f32,
+    pub front_speed: f32,
+    pub front_offset: f32,
 }
 
 impl Default for SkyControls {
@@ -21,6 +36,21 @@ impl Default for SkyControls {
             twilight: 1.,
             palette: -1.,
             surge: 1.,
+            scattering: 1.0,
+            haze: 1.0,
+            moon_path: 1.0,
+            water_stars: 1.0,
+            surge_front: 1.0,
+            surge_arcs: 1.0,
+            surge_blend: 1.0,
+            cell_scale: 0.62,
+            shadow_edge: 0.58,
+            shadow_debug: 0.0,
+            moon_shadow: 1.0,
+            front: 0.0,
+            front_width: 1500.0,
+            front_speed: 1.0,
+            front_offset: 0.0,
         }
     }
 }
