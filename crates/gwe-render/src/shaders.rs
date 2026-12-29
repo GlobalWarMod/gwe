@@ -605,6 +605,29 @@ mod tests {
     }
 
     #[test]
+    fn flashlight_penumbra_respects_the_ray_budget() {
+        for (disk, taps) in [(false, 3), (true, 4)] {
+            let mut vars = VARS_SHADOW_1.to_vec();
+            vars.push(("ray_query", "1"));
+            if disk {
+                vars.push(("rt_disk", "1"));
+            }
+            let src = load_shader("lighting.wgsl", false, &vars).replace("RT_RADIUS_METRES", "16.0");
+            let beam = src.split_once("fn beam_occlusion(").unwrap().1;
+            let body = beam.split_once("\n}").unwrap().0;
+            let (fallback, disk) = body.split_once("let phase =").unwrap();
+            assert!(fallback.contains("!refine || !visual(2u) || scale == 0.0"));
+            assert_eq!(fallback.matches("rt_hit(").count(), 1);
+            assert_eq!(disk.matches("rt_hit(").count(), taps);
+            let call = src.split_once("let occ = beam_occlusion(").unwrap().1;
+            let args = call.split_once(");").unwrap().0;
+            assert!(args.contains("beam_mask"));
+            assert!(args.contains("rt_range > 12.0 && dist < 5.0"));
+            validate_with("beam_occlusion", &src, naga::valid::Capabilities::RAY_QUERY);
+        }
+    }
+
+    #[test]
     fn local_volume_resolves_both_shadow_maps_without_ray_queries() {
         for hdr in [false, true] {
             let src = lighting_wgsl(hdr);
@@ -727,10 +750,47 @@ mod tests {
         assert!(src.contains("gloss * 256.0"));
         assert!(src.contains("rt_roughness() * sqrt("));
         assert!(src.contains("quality > 0u && roughness > 0.0"));
-        assert!(src.contains("spread * reflection_depth_confidence(tap"));
+        // The recovered texel supplies lighting, never the filter origin.
+        // The regular budget permits four samples including the centre.
+        assert!(src.contains("let center = pixel - vec2<f32>(0.5)"));
+        assert!(src.contains("select(0.5, 1.0, detailed)"));
+        assert!(src.contains("area * reflection_depth_confidence(tap"));
         assert!(src.contains("(neighbor.a == 0.0) != (base.a == 0.0)"));
+        assert!(src.contains("(dot(adjacent, adjacent) >= 2.0) != cutout"));
+        assert!(src.contains("dot(normal, safe_normalize(adjacent))"));
         assert!(src.contains("rgb = sum / total"));
+        assert!(src.contains("min(match_weight, total / max(coverage,"));
         assert_eq!(src.matches("rayQueryInitialize(").count(), 1);
+        assert!(!src.contains("rt_hit("));
+    }
+
+    #[test]
+    fn reflection_ambient_fallback_requires_a_static_outdoor_material() {
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.push(("ray_query", "1"));
+        let mirror = load_shader("ray_reflections.wgsl", false, &vars);
+        assert!(!mirror.contains("rt_energy["));
+        assert!(!mirror.contains("textureLoad(g1_tex, tap"));
+
+        vars.push(("rt_rough", "1"));
+        let src = load_shader("ray_reflections.wgsl", false, &vars);
+        let mut tail = src.as_str();
+        for marker in [
+            "if (hit.instance_index == 0u)",
+            "if (any(baked >",
+            "else if (detailed && env.torch_dir.w <= 0.0)",
+            "if (hit.primitive_index < plane)",
+            "rt_energy[plane + hit.primitive_index]",
+            "(material & 0x80000000u) != 0u",
+            "env.ambient.rgb",
+            "fallback = vec4<f32>(ambient, weight)",
+            "let q = (light.view",
+        ] {
+            tail = tail
+                .split_once(marker)
+                .unwrap_or_else(|| panic!("missing or misplaced reflection step: {marker}"))
+                .1;
+        }
     }
 
     #[test]
@@ -746,6 +806,13 @@ mod tests {
         assert!(src.contains("maps.flash.xyz - at"));
         assert_eq!(src.matches("gi_second(").count(), 2);
         assert!(src.contains("gi_static_surface(material, incoming)"));
+        assert!(src.contains("gi_static_surface(material, dir)"));
+        let indoor = src.find("env.torch_dir.w > 0.0 || index >= offset").unwrap();
+        let sun = src.find("env.sun_dir.w").unwrap();
+        assert!(indoor < sun);
+        assert!(src.contains("cloud_shadow_factor(q, sun)"));
+        assert!(src.contains("shadow_visibility(q, source.normal"));
+        assert!(src.contains("bounce * maps.effects.z"));
         assert!(src.contains("hit.instance_index != 0u"));
         let depth = src.find("reflection_depth_confidence(").unwrap();
         assert!(depth < src.find("textureLoad(g0_tex").unwrap());

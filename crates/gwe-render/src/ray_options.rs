@@ -15,6 +15,8 @@ pub struct RayOptions {
     pub gi_dynamic: bool,
     /// Maximum diffuse ray bounces.
     pub gi_bounces: u32,
+    /// Relative gain of the second diffuse segment. Zero skips the ray.
+    pub gi_second_strength: f32,
     /// Local emitter radius multiplier.
     pub shadow_radius: f32,
     /// Limit occlusion to the shadowed lamp contribution.
@@ -46,6 +48,7 @@ impl Default for RayOptions {
             geometry_debug: 0,
             gi_dynamic: false,
             gi_bounces: 1,
+            gi_second_strength: 1.0,
             shadow_radius: 1.0,
             shadow_isolation: false,
             roughness: 0.0,
@@ -114,11 +117,19 @@ impl Variant {
 }
 
 impl RayOptions {
+    pub(super) fn bounce_limit(self) -> u32 {
+        if self.gi_second_strength > 0.0 {
+            self.gi_bounces
+        } else {
+            self.gi_bounces.min(1)
+        }
+    }
+
     pub(super) fn variant(self, flags: u32) -> Variant {
         let gi = flags & VISUAL_RT_GI != 0;
         let temporal = flags & VISUAL_RT_TEMPORAL != 0;
         Variant {
-            extra: gi && (self.gi_dynamic || self.gi_bounces > 1),
+            extra: gi && (self.gi_dynamic || self.bounce_limit() > 1),
             rough: flags & VISUAL_RT_REFLECTIONS != 0 && self.roughness > 0.0,
             motion: temporal && self.motion_vectors,
             disk: self.shadow_radius != 1.0 || self.shadow_isolation,
@@ -268,4 +279,28 @@ fn specialize_only_active_expensive_paths() {
     assert!(opt.variant(flags).disk);
     opt.denoiser = true;
     assert!(opt.variant(flags).gather);
+}
+
+#[test]
+fn second_bounce_gain_only_changes_the_secondary_path() {
+    let mut opt = RayOptions {
+        gi_bounces: 2,
+        gi_second_strength: 0.0,
+        ..Default::default()
+    };
+    assert_eq!(opt.bounce_limit(), 1);
+    assert!(!opt.variant(VISUAL_RT_GI).extra);
+    opt.gi_dynamic = true;
+    assert!(opt.variant(VISUAL_RT_GI).extra);
+    opt.gi_dynamic = false;
+    opt.gi_second_strength = 0.5;
+    let active = opt.variant(VISUAL_RT_GI);
+    assert!(active.extra);
+    opt.gi_second_strength = 2.0;
+    assert_eq!(active, opt.variant(VISUAL_RT_GI));
+    for n in 0..=1 {
+        opt.gi_bounces = n;
+        assert_eq!(opt.bounce_limit(), n);
+        assert!(!opt.variant(VISUAL_RT_GI).extra);
+    }
 }
