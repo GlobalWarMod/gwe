@@ -200,13 +200,14 @@ impl WeaponFxSink for RendererFx<'_> {
     }
 }
 
-/// Latest `ShotFired` paired with the following `BulletImpact` of the same
-/// bullet (muzzle start point, direction for the impact normal, FX seed).
-#[derive(Clone, Copy, Debug)]
-struct PendingShot {
-    muzzle: [f32; 3],
-    direction: [f32; 3],
-    seed: u32,
+// Standalone hitscan emits adjacent events in one drain. Do not retain
+// muzzle data across drains or borrow another shooter's hit on overflow.
+fn paired_contact(next: Option<&ShotEvent>, tick: u64, shooter: u32) -> Option<(u64, [f32; 3])> {
+    match next {
+        Some(ShotEvent::BulletImpact { tick: t, shooter: s, bullet, point, .. })
+            if (*t, *s) == (tick, shooter) => Some((*bullet, *point)),
+        _ => None,
+    }
 }
 
 /// Latest confirmed local weapon actions for presentation.
@@ -261,7 +262,6 @@ pub struct WeaponApp {
     clock: FixedClock,
     auto_every: u64,
     events: Vec<ShotEvent>,
-    pending_shot: Option<PendingShot>,
     visual_epoch: u64,
     visual_shot_tick: Option<u64>,
     visual_reload: Option<VisualReload>,
@@ -310,7 +310,6 @@ impl WeaponApp {
         self.manager = manager;
         self.shooter = shooter;
         self.events.clear();
-        self.pending_shot = None;
         self.visual_epoch = self.visual_epoch.wrapping_add(1);
         self.visual_shot_tick = None;
         self.visual_reload = None;
@@ -382,7 +381,6 @@ impl WeaponApp {
             clock: FixedClock::new(WEAPON_HZ, MAX_TICKS_PER_FRAME),
             auto_every,
             events: Vec::with_capacity(16),
-            pending_shot: None,
             visual_epoch: 0,
             visual_shot_tick: None,
             visual_reload: None,
@@ -848,11 +846,8 @@ impl WeaponApp {
             } => {
                 // Standalone hitscan emits the contact immediately after the
                 // shot. Never use another tick's impact if the queue was cut.
-                let contact = match self.events.get(index + 1) {
-                    Some(ShotEvent::BulletImpact { tick: t, shooter: s, point, .. })
-                        if (*t, *s) == (tick, shooter) => Some(*point),
-                    _ => None,
-                };
+                let pair = paired_contact(self.events.get(index + 1), tick, shooter);
+                let contact = pair.map(|(_, point)| point);
                 let muzzle_pos = muzzle::clip_to_cover(
                     physics,
                     origin,
@@ -872,11 +867,14 @@ impl WeaponApp {
                 } else if !fx.defer_shot(tick, muzzle_pos) {
                     self.fx_refused += 1;
                 }
-                self.pending_shot = Some(PendingShot {
-                    muzzle: muzzle_pos,
-                    direction,
-                    seed,
-                });
+                if let Some((bullet, point)) = pair {
+                    if fx.tracer(tick, Tracer::new(muzzle_pos, point)) {
+                        self.tracers_spawned += 1;
+                    } else {
+                        self.fx_refused += 1;
+                    }
+                    log::trace!("weapon: tracer bullet {bullet} seed {seed:#010x}");
+                }
                 self.shots_fired += 1;
                 log::info!(
                     "weapon: shot #{} tick {} shooter {} seed {:#010x} ammo {} | muzzle ({:.2}, {:.2}, {:.2})",
@@ -893,29 +891,18 @@ impl WeaponApp {
             ShotEvent::BulletImpact {
                 tick,
                 bullet,
+                shooter,
                 kind,
                 point,
                 normal: contact_normal,
                 surface,
                 ..
             } => {
-                let pending = self.pending_shot.take();
-                let (start, normal) = match pending {
-                    Some(p) => (
-                        p.muzzle,
-                        [-p.direction[0], -p.direction[1], -p.direction[2]],
-                    ),
-                    // No paired ShotFired (should not happen): start at the
-                    // hit and use the up normal.
-                    None => (point, [0.0, 1.0, 0.0]),
+                let normal = match index.checked_sub(1).and_then(|i| self.events.get(i)) {
+                    Some(ShotEvent::ShotFired { direction, tick: t, shooter: s, .. })
+                        if (*t, *s) == (tick, shooter) => [-direction[0], -direction[1], -direction[2]],
+                    _ => [0.0, 1.0, 0.0],
                 };
-                let tracer = Tracer::new(start, point);
-                let tracer_ok = fx.tracer(tick, tracer);
-                if tracer_ok {
-                    self.tracers_spawned += 1;
-                } else {
-                    self.fx_refused += 1;
-                }
                 let mut impact_ok = false;
                 if kind != BulletKind::Miss {
                     let impact = contact_fx(point, normal, contact_normal, surface, kind);
@@ -927,14 +914,13 @@ impl WeaponApp {
                     }
                 }
                 log::info!(
-                    "weapon: impact bullet {} tick {} {:?} at ({:.2}, {:.2}, {:.2}) | material {surface:?} | tracer {} | impact {}",
+                    "weapon: impact bullet {} tick {} {:?} at ({:.2}, {:.2}, {:.2}) | material {surface:?} | impact {}",
                     bullet,
                     tick,
                     kind,
                     point[0],
                     point[1],
                     point[2],
-                    if tracer_ok { "on" } else { "off" },
                     if kind == BulletKind::Miss {
                         "none (miss)"
                     } else if impact_ok {
@@ -1038,11 +1024,7 @@ impl WeaponApp {
                 log::debug!("weapon: damage event (target {target}, amount {amount:.2})");
             }
         }
-        // Keep the pending field read so a compiler warning cannot hide a
-        // missing pairing in the shot/impact path.
-        if let Some(p) = self.pending_shot {
-            log::trace!("weapon: pending tracer seed {:#010x}", p.seed);
-        }
+
     }
 
     /// Plays a bank role for a click/reload event when loaded; otherwise
