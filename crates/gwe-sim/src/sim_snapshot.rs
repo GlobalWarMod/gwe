@@ -531,16 +531,17 @@ fn read_order_intent(
 impl AgentSim {
     /// Builds the serialisable record of one agent (plan 58, R3: the encoder
     /// and the validation tests share this structure).
-    fn snapshot_record(
+    fn write_snapshot_record(
         &self,
+        out: &mut Writer,
         ecs: (CVec3, CVec3, CVec3, u64, f32, f32, AgentState),
         char_state: CharacterResumeState,
         brain: &AgentBrain,
         tier: Tier,
         attitude: crate::attitude::AttitudeState,
-    ) -> AgentRecord {
+    ) {
         let (position, velocity, goal, agent_id, hp, max_hp, agent_state) = ecs;
-        AgentRecord {
+        let rec = AgentRecord {
             position,
             velocity,
             goal,
@@ -561,7 +562,7 @@ impl AgentSim {
             idle_ticks: self.idle_ticks,
             rng: self.rng,
             goals_reached: self.goals_reached,
-            path: self.path.clone(),
+            path: Vec::new(),
             path_cursor: self.path_cursor,
             dest_node: self.dest_node,
             nav_pending: self.nav_pending,
@@ -573,7 +574,7 @@ impl AgentSim {
             speed: self.speed,
             cur_steps: self.cur_steps,
             brain_goal: brain.goal,
-            brain_plan: brain.plan.clone(),
+            brain_plan: Vec::new(),
             brain_step: brain.step,
             brain_dirty: brain.dirty,
             brain_facts: *brain.ws.fact_words(),
@@ -588,12 +589,21 @@ impl AgentSim {
             nav_exec_failures: self.nav_exec_failures,
             nav_progress_tick: self.nav_progress_tick,
             attitude,
-        }
+        };
+        // Borrow variable-length data directly instead of cloning two vectors per NPC.
+        write_agent_fields(out, &rec, &self.path, &brain.plan);
+        out.bool(rec.removed);
+        out.f32(rec.yaw);
     }
 }
 
 /// Writes one decoded [`AgentRecord`] back into the `Sim` section layout.
+#[cfg(test)]
 fn write_agent_record(w: &mut Writer, rec: &AgentRecord) {
+    write_agent_fields(w, rec, &rec.path, &rec.brain_plan);
+}
+
+fn write_agent_fields(w: &mut Writer, rec: &AgentRecord, path: &[NodeId], plan: &[ActionId]) {
     w.f32(rec.position.x);
     w.f32(rec.position.y);
     w.f32(rec.position.z);
@@ -633,8 +643,8 @@ fn write_agent_record(w: &mut Writer, rec: &AgentRecord) {
     w.u32(rec.idle_ticks);
     w.u64(rec.rng);
     w.u32(rec.goals_reached);
-    w.u32(rec.path.len() as u32);
-    for node in &rec.path {
+    w.u32(path.len() as u32);
+    for node in path {
         w.u32(*node);
     }
     w.u32(rec.path_cursor as u32);
@@ -675,8 +685,8 @@ fn write_agent_record(w: &mut Writer, rec: &AgentRecord) {
             w.u32(0);
         }
     }
-    w.u32(rec.brain_plan.len() as u32);
-    for action in &rec.brain_plan {
+    w.u32(plan.len() as u32);
+    for action in plan {
         w.u32(*action);
     }
     w.u32(rec.brain_step as u32);
@@ -715,19 +725,22 @@ fn write_agent_record(w: &mut Writer, rec: &AgentRecord) {
     w.u32((rec.attitude.score() - crate::attitude::ATTITUDE_MIN) as u32);
 }
 
-/// Encodes a decoded [`SimSection`] (used by the save path and by tests that
-/// build semantically corrupted payloads in a valid container).
-fn encode_sim_section_bytes(sec: &SimSection) -> Vec<u8> {
-    let mut w = Writer::with_capacity(96 + sec.agents.len() * 320);
+fn write_sim_header(w: &mut Writer, sec: &SimSection, count: usize) {
     w.u32(SIM_SECTION_VERSION);
     w.u64(sec.tick);
-    w.u64(sec.agents.len() as u64);
+    w.u64(count as u64);
     w.u32(sec.hz);
     w.f32(sec.dt);
     w.u64(sec.budget_max);
     w.u64(sec.budget_time_us);
     w.u64(sec.budget_chunk);
     w.u32(sec.requested as u32);
+}
+
+#[cfg(test)]
+fn encode_sim_section_bytes(sec: &SimSection) -> Vec<u8> {
+    let mut w = Writer::with_capacity(96 + sec.agents.len() * 512);
+    write_sim_header(&mut w, sec, sec.agents.len());
     for rec in &sec.agents {
         write_agent_record(&mut w, rec);
         w.bool(rec.removed);
@@ -1737,7 +1750,7 @@ impl WorldSim {
     /// allocation-free.
     pub fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         let _z = gwe_profiler::zone!("save/world_snapshot");
-        self.encode_snapshot(true, true, None)
+        self.encode_snapshot(true, true, None, Vec::new(), 0)
     }
 
     /// Warm only the immutable graph digest on the level construction worker.
@@ -1750,9 +1763,19 @@ impl WorldSim {
     /// The caller prepares bindings for this transition while streaming the
     /// destination. A stale or foreign check falls back to fresh reads.
     pub fn travel_snapshot(&self, check: RouteFileCheck) -> Result<Vec<u8>, String> {
+        self.append_travel_snapshot(Some(check), Vec::new(), 0)
+    }
+
+    /// Build a level archive in one allocation without copying the final world.
+    pub fn append_travel_snapshot(
+        &self,
+        check: Option<RouteFileCheck>,
+        prefix: Vec<u8>,
+        trailer_capacity: usize,
+    ) -> Result<Vec<u8>, String> {
         let _z = gwe_profiler::zone!("save/world_snapshot");
-        let bindings = check.finish(&self.config_root, &self.config_level).ok();
-        self.encode_snapshot(true, true, bindings)
+        let bindings = check.and_then(|c| c.finish(&self.config_root, &self.config_level).ok());
+        self.encode_snapshot(true, true, bindings, prefix, trailer_capacity)
     }
 
     /// Plan 72 S4 test helper: encodes a snapshot without the `Shots`
@@ -1760,7 +1783,7 @@ impl WorldSim {
     /// itself refuses (the reader must still reject them).
     #[cfg(test)]
     fn save_snapshot_without_shot_invariants(&self) -> Result<Vec<u8>, String> {
-        self.encode_snapshot(false, true, None)
+        self.encode_snapshot(false, true, None, Vec::new(), 0)
     }
 
     /// Plan 72 S1 test helper: encodes a snapshot without the `Combat`
@@ -1768,13 +1791,13 @@ impl WorldSim {
     /// (the reader must still reject every crafted combat payload).
     #[cfg(test)]
     fn save_snapshot_without_combat_invariants(&self) -> Result<Vec<u8>, String> {
-        self.encode_snapshot(true, false, None)
+        self.encode_snapshot(true, false, None, Vec::new(), 0)
     }
 
     /// Shared encoder behind [`Self::save_snapshot`]; `validate_shots` and
     /// `validate_combat` are only honoured in test builds (production always
     /// validates).
-    fn encode_snapshot(&self, validate_shots: bool, validate_combat: bool, bindings: Option<FileBindings>) -> Result<Vec<u8>, String> {
+    fn encode_snapshot(&self, validate_shots: bool, validate_combat: bool, bindings: Option<FileBindings>, prefix: Vec<u8>, trailer_capacity: usize) -> Result<Vec<u8>, String> {
         // Plan 67 W1: refuse to encode (and therefore publish) a snapshot of
         // a route state the snapshot reader would reject: the shared
         // invariant runs on every agent before anything is serialised. The
@@ -1885,7 +1908,7 @@ impl WorldSim {
         if let Some(ref data) = facts {
             sections.push((SECTION_FACTS, data));
         }
-        container::encode_container(&header, &sections)
+        container::append_container(&header, &sections, prefix, trailer_capacity)
             .map_err(|e| format!("cannot encode snapshot container: {e}"))
     }
 
@@ -1988,7 +2011,17 @@ impl WorldSim {
         self.validate_slot_bindings().map_err(SnapshotError::InvalidData)?;
         let n = self.agents.len();
         let budget = self.brains.plan_budget();
-        let mut agents = Vec::with_capacity(n);
+        let mut w = Writer::with_capacity(96 + n * 512);
+        write_sim_header(&mut w, &SimSection {
+            requested: self.build.spawn_requested,
+            tick: self.tick,
+            hz: self.hz,
+            dt: self.dt,
+            budget_max: budget.max_plans_per_tick as u64,
+            budget_time_us: budget.time_budget_us,
+            budget_chunk: budget.chunk as u64,
+            agents: Vec::new(),
+        }, n);
         for i in 0..n {
             let agent = &self.agents[i];
             let brain = self.brains.brain(i)
@@ -2000,7 +2033,7 @@ impl WorldSim {
                 let ecs = (CVEC_ZERO, CVEC_ZERO, CVEC_ZERO, u64::from(agent.id),
                            0.0, 100.0, AgentState::Idle);
                 let state = CharacterResumeState::new(Vec3::ZERO, 0.0, false, None);
-                agents.push(agent.snapshot_record(ecs, state, brain, tier, agent.attitude));
+                agent.write_snapshot_record(&mut w, ecs, state, brain, tier, agent.attitude);
                 continue;
             }
             let missing = |what: &str| {
@@ -2034,7 +2067,8 @@ impl WorldSim {
                         agent.character.0
                     ))
                 })?;
-            agents.push(agent.snapshot_record(
+            agent.write_snapshot_record(
+                &mut w,
                 (
                     pos,
                     vel,
@@ -2048,18 +2082,9 @@ impl WorldSim {
                 brain,
                 tier,
                 agent.attitude,
-            ));
+            );
         }
-        Ok(encode_sim_section_bytes(&SimSection {
-            requested: self.build.spawn_requested,
-            tick: self.tick,
-            hz: self.hz,
-            dt: self.dt,
-            budget_max: budget.max_plans_per_tick as u64,
-            budget_time_us: budget.time_budget_us,
-            budget_chunk: budget.chunk as u64,
-            agents,
-        }))
+        Ok(w.finish())
     }
 
     fn encode_nav_section(&self) -> Vec<u8> {
@@ -4893,6 +4918,13 @@ return mod
         let foreign = RouteFileCheck::read(&cfg.root, "absent", || false).unwrap();
         sim.tick();
         let live = sim.save_snapshot().unwrap();
+        let framed = sim.append_travel_snapshot(None, vec![1, 2, 3], 512).unwrap();
+        assert_eq!(framed[..3], [1, 2, 3]);
+        assert_eq!(framed[3..], live);
+        assert!(framed.capacity() >= framed.len() + 512);
+        let streamed = sim.encode_sim_section().unwrap();
+        let decoded = sim.decode_sim_section(&streamed).unwrap();
+        assert_eq!(streamed, encode_sim_section_bytes(&decoded));
         assert_eq!(live, sim.travel_snapshot(same).unwrap());
         assert_eq!(live, sim.travel_snapshot(foreign).unwrap());
     }
