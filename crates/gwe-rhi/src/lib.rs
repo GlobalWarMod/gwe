@@ -955,6 +955,9 @@ pub enum PowerPreference {
 pub struct DeviceDesc {
     pub label: String,
     pub power_preference: PowerPreference,
+    /// Startup ray profile (0 off, 1 performance, 2 quality, 3 experimental).
+    /// None delegates to the backend default, including legacy environment settings.
+    pub rt_profile: Option<u32>,
 }
 
 impl Default for DeviceDesc {
@@ -962,6 +965,7 @@ impl Default for DeviceDesc {
         Self {
             label: "gwe-device".to_string(),
             power_preference: PowerPreference::HighPerformance,
+            rt_profile: None,
         }
     }
 }
