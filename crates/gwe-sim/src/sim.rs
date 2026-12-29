@@ -8052,6 +8052,9 @@ pub use shots::{
     SHOT_RECOIL_STEP_DEG, SHOT_RELOAD_END_SECS, SHOT_RELOAD_MID_SECS, SHOT_RELOAD_SECS,
     SHOT_RELOAD_START_SECS, SHOT_RESERVE, SHOT_SPREAD_DEG, SHOT_INTERVAL_SECS,
 };
+#[path = "npc_travel.rs"]
+mod npc_travel;
+
 #[path = "sim_snapshot.rs"]
 mod sim_snapshot;
 #[doc(hidden)]
