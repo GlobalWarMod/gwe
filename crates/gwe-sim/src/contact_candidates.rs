@@ -42,11 +42,20 @@ impl Default for Mode {
 const NEIGHBOURS: usize = 128;
 const INVALID: u16 = u16::MAX;
 
+// A lookup reads the length, a slot and often the previous result. Keep
+// the common short prefix together instead of touching three cache lines.
+// The slot is always in memory only. Native bytes avoid a padding byte.
 #[derive(Clone, Copy)]
+struct Neighbour {
+    slot: [u8; 2],
+    result: PairResult,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
 struct Row {
-    slots: [u16; NEIGHBOURS],
-    results: [PairResult; NEIGHBOURS],
     len: u16,
+    neighbours: [Neighbour; NEIGHBOURS],
 }
 
 const _: () = assert!(
@@ -55,8 +64,7 @@ const _: () = assert!(
 
 impl Row {
     const EMPTY: Self = Self {
-        slots: [0; NEIGHBOURS],
-        results: [PairResult::Clear; NEIGHBOURS],
+        neighbours: [Neighbour { slot: [0; 2], result: PairResult::Clear }; NEIGHBOURS],
         len: INVALID,
     };
 }
@@ -157,13 +165,14 @@ impl Block {
             let mut row = rows.get_mut(local);
             if let Some(cached) = row.as_deref_mut().filter(|r| r.len != INVALID) {
                 let fixed = grid.unchanged[idx];
-                for (at, &j) in cached.slots[..cached.len as usize].iter().enumerate() {
+                for neighbour in &mut cached.neighbours[..cached.len as usize] {
+                    let j = u16::from_ne_bytes(neighbour.slot);
                     if self.watch.len() == limit || self.extra.len() == limit {
                         return false;
                     }
                     self.stamps[j as usize] = stamp;
                     if fixed && grid.unchanged[j as usize] {
-                        match cached.results[at] {
+                        match neighbour.result {
                             PairResult::Clear => {
                                 reused += 1;
                                 continue;
@@ -181,7 +190,7 @@ impl Block {
                             PairResult::Overlap => {}
                         }
                     }
-                    cached.results[at] = evaluate_pair(
+                    neighbour.result = evaluate_pair(
                         i,
                         j as u32,
                         grid.agents,
@@ -245,8 +254,10 @@ impl Block {
                         if let Some(row) = &mut row {
                             let at = (self.report.candidates - before - 1) as usize;
                             if at < NEIGHBOURS {
-                                row.slots[at] = j as u16;
-                                row.results[at] = result;
+                                row.neighbours[at] = Neighbour {
+                                    slot: (j as u16).to_ne_bytes(),
+                                    result,
+                                };
                             }
                         }
                     }
