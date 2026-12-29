@@ -39,6 +39,8 @@ struct Lock {
     key: Key,
     frame: u64,
     point: Vec3,
+    height: f32,
+    normal: Vec3,
 }
 fn anchor(old: Option<Lock>, key: Key, frame: u64, point: Vec3) -> Lock {
     let keep = old.filter(|x| {
@@ -49,6 +51,8 @@ fn anchor(old: Option<Lock>, key: Key, frame: u64, point: Vec3) -> Lock {
     Lock {
         key,
         frame,
+        height: keep.map_or(0., |x| x.height),
+        normal: keep.map_or(Vec3::Y, |x| x.normal),
         point: keep.map_or(point, |x| x.point),
     }
 }
@@ -116,6 +120,7 @@ impl Batch {
         world: Option<&WorldView>,
         ground: Option<&dyn gwe_physics::PhysicsWorld>,
         frame: u64,
+        dt: f32,
         eye: Vec3,
         ids: &[usize],
         models: &[Mat4],
@@ -135,6 +140,8 @@ impl Batch {
             ["l_foot", "r_foot"]
                 .map(|tag| skeleton.bones().iter().position(|b| b.name.contains(tag)))
         });
+        let mut used = 0;
+        let blend = 1. - (-35. * dt.clamp(0., 0.1)).exp();
         for (i, &id) in ids.iter().take(LIMIT).enumerate() {
             let model = models[i];
             let dist = eye.distance(model.w_axis.truncate());
@@ -154,99 +161,133 @@ impl Batch {
             }
             let clip = layer_clip(lib, &view.base);
             let time = view.base.time;
-            let Some((foot, start, end)) = clip.events.iter().find_map(|event| {
-                let side = if event.name.eq_ignore_ascii_case("left foot") {
-                    0
-                } else if event.name.eq_ignore_ascii_case("right foot") {
-                    1
-                } else {
-                    return None;
-                };
-                let foot = feet[side]?;
-                let &(a, b) = event
-                    .intervals
-                    .iter()
-                    .find(|&&(a, b)| a <= time && time < b)?;
-                Some((foot, a, b))
-            }) else {
-                continue;
-            };
-            let Some(knee) = skeleton.bones()[foot].parent else {
-                continue;
-            };
-            let Some(hip) = skeleton.bones()[knee].parent else {
-                continue;
-            };
-            let key = Key {
-                identity: actor.identity,
-                epoch: actor.pair.epoch,
-                foot,
-                clip: clip as *const _ as usize,
-                start,
-            };
-            let local = (skins[i][foot] * skeleton.bind_global(foot))
-                .w_axis
-                .truncate();
-            let point = model.transform_point3(local);
-            let lock = anchor(
-                previous.iter().flatten().find(|x| x.key == key).copied(),
-                key,
-                frame,
-                point,
-            );
-            self.locks[i] = Some(lock);
-            let floor = model.w_axis.y;
-            let probe = Probe {
-                key,
-                origin: Vec3::new(lock.point.x, floor, lock.point.z),
-            };
-            self.pending.0[i] = Some(probe);
-            let contact = match ground {
-                Some(scene) => probe.cast(scene),
-                None => self.contacts.lookup(probe),
-            };
-            let (rise, normal) = contact.unwrap_or((0., Vec3::Y));
-            let delta = Vec3::Y * rise + (lock.point - point) * Vec3::new(1., 0., 1.);
-            if delta.length_squared() < 1e-6 && normal.y > 0.9999 {
+            // Reserve a whole stance before spending probes. Never leave one
+            // leg uncorrected only because the other took the final slot.
+            let mut intervals = [None; 2];
+            if view.base.clip == gwe_anim::AnimState::Idle {
+                intervals = [Some((-1., f32::INFINITY)); 2];
+            } else {
+                for event in &clip.events {
+                    let side = if event.name.eq_ignore_ascii_case("left foot") {
+                        0
+                    } else if event.name.eq_ignore_ascii_case("right foot") {
+                        1
+                    } else {
+                        continue;
+                    };
+                    if let Some(&span) = event
+                        .intervals
+                        .iter()
+                        .find(|&&(a, b)| a <= time && time < b)
+                    {
+                        intervals[side] = Some(span);
+                    }
+                }
+            }
+            if used + intervals.iter().flatten().count() > LIMIT {
                 continue;
             }
-            let weight =
-                ((end - time).min(time - start) * 20.).clamp(0., 1.) * ((12. - dist) / 4.).min(1.);
-            // Share a limited part of the step with the pelvis to preserve knee reach.
-            let pelvis = Vec3::Y * (rise * 0.35).clamp(-0.06, 0.06);
+            let mut legs = [None; 2];
+            let mut pelvis_y = 0.;
+            let mut total = 0.;
+            for side in 0..2 {
+                let Some((foot, (start, end))) = feet[side].zip(intervals[side]) else {
+                    continue;
+                };
+                let Some(knee) = skeleton.bones()[foot].parent else {
+                    continue;
+                };
+                let Some(hip) = skeleton.bones()[knee].parent else {
+                    continue;
+                };
+                let key = Key {
+                    identity: actor.identity,
+                    epoch: actor.pair.epoch,
+                    foot,
+                    clip: clip as *const _ as usize,
+                    start,
+                };
+                let local = (skins[i][foot] * skeleton.bind_global(foot))
+                    .w_axis
+                    .truncate();
+                let point = model.transform_point3(local);
+                let mut lock = anchor(
+                    previous.iter().flatten().find(|x| x.key == key).copied(),
+                    key,
+                    frame,
+                    point,
+                );
+
+                let floor = model.w_axis.y;
+                let probe = Probe {
+                    key,
+                    origin: Vec3::new(lock.point.x, floor, lock.point.z),
+                };
+                self.pending.0[used] = Some(probe);
+                let contact = match ground {
+                    Some(scene) => probe.cast(scene),
+                    None => self.contacts.lookup(probe),
+                };
+                let (rise, normal) = contact.unwrap_or((0., Vec3::Y));
+                lock.height += (rise - lock.height) * blend;
+                lock.normal = lock.normal.lerp(normal, blend).normalize();
+                self.locks[used] = Some(lock);
+                used += 1;
+                let delta = Vec3::Y * lock.height + (lock.point - point) * Vec3::new(1., 0., 1.);
+                let weight = ((end - time).min(time - start) * 20.).clamp(0., 1.)
+                    * ((12. - dist) / 4.).min(1.);
+                pelvis_y += lock.height * weight;
+                total += weight;
+                legs[side] = Some((hip, knee, foot, local, delta, lock.normal, weight));
+            }
+            if !legs.iter().flatten().any(|&(_, _, _, _, delta, n, w)| {
+                w > 0. && (delta.length_squared() >= 1e-6 || n.y < 0.9999)
+            }) {
+                continue;
+            }
+            let pelvis = Vec3::Y * (0.35 * pelvis_y / total.max(1.)).clamp(-0.06, 0.06);
             let inv = model.inverse();
-            let target = local + inv.transform_vector3(delta - pelvis);
             self.globals.resize(skeleton.bone_count(), Mat4::IDENTITY);
             sample_view_pose_into(lib, skeleton, view, mask, &mut self.scratch, &mut self.pose);
             compute_global_matrices(skeleton, &self.pose, &mut self.globals);
-            let pole = self.globals[knee].w_axis.truncate();
-            if gwe_anim::solve_two_bone_ik_with(
-                skeleton,
-                &mut self.pose,
-                hip,
-                knee,
-                foot,
-                target,
-                pole,
-                weight,
-                &mut self.globals,
-            ) {
-                if normal.y < 0.9999 {
-                    compute_global_matrices(skeleton, &self.pose, &mut self.globals);
-                    let parent = glam::Quat::from_mat4(&self.globals[knee]).normalize();
-                    let slope = glam::Quat::from_rotation_arc(
-                        Vec3::Y,
-                        inv.transform_vector3(normal).normalize(),
-                    );
-                    let tilt = glam::Quat::IDENTITY.slerp(slope, weight);
-                    self.pose.bones[foot].rotation =
-                        parent.inverse() * tilt * parent * self.pose.bones[foot].rotation;
+            let mut solved = false;
+            for (hip, knee, foot, local, delta, normal, weight) in legs.into_iter().flatten() {
+                if weight <= 0. {
+                    continue;
                 }
+                let target = local + inv.transform_vector3(delta - pelvis);
+                let pole = self.globals[knee].w_axis.truncate();
+                if gwe_anim::solve_two_bone_ik_with(
+                    skeleton,
+                    &mut self.pose,
+                    hip,
+                    knee,
+                    foot,
+                    target,
+                    pole,
+                    weight,
+                    &mut self.globals,
+                ) {
+                    if normal.y < 0.9999 {
+                        compute_global_matrices(skeleton, &self.pose, &mut self.globals);
+                        let parent = glam::Quat::from_mat4(&self.globals[knee]).normalize();
+                        let slope = glam::Quat::from_rotation_arc(
+                            Vec3::Y,
+                            inv.transform_vector3(normal).normalize(),
+                        );
+                        let tilt = glam::Quat::IDENTITY.slerp(slope, weight);
+                        self.pose.bones[foot].rotation =
+                            parent.inverse() * tilt * parent * self.pose.bones[foot].rotation;
+                    }
+                    solved = true;
+                }
+            }
+            if solved {
                 self.corrected[i].resize(skeleton.bone_count(), Mat4::IDENTITY);
                 compute_skin_matrices(skeleton, &self.pose, &mut self.corrected[i]);
-                if rise != 0. {
+                if pelvis.y != 0. {
                     for bone in &mut self.corrected[i] {
-                        bone.w_axis += (pelvis * weight).extend(0.);
+                        bone.w_axis += pelvis.extend(0.);
                     }
                 }
             }
@@ -322,6 +363,7 @@ fn real_stance_reduces_horizontal_slip() {
             Some(w),
             None,
             i,
+            1. / 60.,
             Vec3::ZERO,
             &[0],
             &[Mat4::from_translation(shift)],
@@ -356,6 +398,7 @@ fn real_stance_reduces_horizontal_slip() {
             Some(w),
             Some(&scene),
             frame,
+            1. / 60.,
             Vec3::ZERO,
             &[0],
             &[Mat4::IDENTITY],
@@ -387,6 +430,7 @@ fn real_stance_reduces_horizontal_slip() {
         Some(w),
         None,
         1005,
+        1. / 60.,
         Vec3::ZERO,
         &[0],
         &[Mat4::IDENTITY],
@@ -398,4 +442,74 @@ fn real_stance_reduces_horizontal_slip() {
     );
     assert!((ankle(batch.skin(0, &skins[0])).y - base.y - lift).abs() < 0.001);
     assert_eq!(ankle(&skins[0]), base);
+    view.base.clip = gwe_anim::AnimState::Idle;
+    view.base.time = 0.;
+    LayeredScratch::default().sample_view_skinning(lib, sk, &view, mask, &mut skins[0]);
+    let before = std::time::Instant::now();
+    for frame in 1006..2006 {
+        batch.apply(
+            Some(w),
+            Some(&scene),
+            frame,
+            1. / 60.,
+            Vec3::ZERO,
+            &[0],
+            &[Mat4::IDENTITY],
+            &[view],
+            &skins,
+            sk,
+            lib,
+            mask,
+        );
+        if frame == 1006 {
+            assert!((0.0..0.09).contains(&(ankle(batch.skin(0, &skins[0])).y - ankle(&skins[0]).y)));
+        }
+    }
+    assert_eq!(batch.pending.0.iter().flatten().count(), 2);
+    eprintln!(
+        "dual stance {:.3} us/actor",
+        before.elapsed().as_secs_f64() * 1000.
+    );
+    for bone in ["bip01_l_foot", "bip01_r_foot"] {
+        let f = sk.find_bone(bone).unwrap();
+        let height = |skin: &[Mat4]| (skin[f] * sk.bind_global(f)).w_axis.y;
+        let lift = height(batch.skin(0, &skins[0])) - height(&skins[0]);
+        eprintln!("{bone} lift {:.2} mm", 1000. * lift);
+        assert!((lift - 0.1).abs() < 0.015);
+    }
+
+    // Only the left ankle moves onto a higher tread. The right must not
+    // inherit the full pelvis offset, even with delayed owner probes.
+    let at = ankle(&skins[0]);
+    scene
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(0.035, 0.04, 0.035))
+                .at(V::new(at.x, 0.14, at.z)),
+        )
+        .unwrap();
+    scene.step(1. / 60.);
+    for frame in 2006..2036 {
+        batch.contacts = batch.pending.resolve(&scene);
+        batch.apply(
+            Some(w),
+            None,
+            frame,
+            1. / 60.,
+            Vec3::ZERO,
+            &[0],
+            &[Mat4::IDENTITY],
+            &[view],
+            &skins,
+            sk,
+            lib,
+            mask,
+        );
+    }
+    for (bone, expected) in [("bip01_l_foot", 0.18), ("bip01_r_foot", 0.1)] {
+        let f = sk.find_bone(bone).unwrap();
+        let height = |skin: &[Mat4]| (skin[f] * sk.bind_global(f)).w_axis.y;
+        let lift = height(batch.skin(0, &skins[0])) - height(&skins[0]);
+        eprintln!("split {bone} lift {:.2} mm", 1000. * lift);
+        assert!((lift - expected).abs() < 0.015);
+    }
 }
