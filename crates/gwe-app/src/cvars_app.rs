@@ -1137,6 +1137,25 @@ mod tests {
     use gwe_core::CVarFlags;
 
     #[test]
+    fn cvar_reference_covers_each_registered_setting_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cvars.md");
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut documented = Vec::new();
+        for row in text.lines().filter(|s| s.trim_start().starts_with("| `")) {
+            let columns: Vec<_> = row.trim().trim_matches('|').split('|').map(str::trim).collect();
+            assert_eq!(columns.len(), 4, "{row}");
+            assert!(columns.iter().all(|cell| !cell.is_empty()), "{row}");
+            documented.push(columns[0].trim_matches('`'));
+        }
+        let shared = new_registry();
+        let registry = lock(&shared);
+        let mut registered = registry.names();
+        registered.sort_unstable();
+        documented.sort_unstable();
+        assert_eq!(documented, registered, "update docs/cvars.md with the CVar registry");
+    }
+
+    #[test]
     fn world_preload_neighbors_validates_and_round_trips() {
         let shared = new_registry();
         let mut reg = lock(&shared);
