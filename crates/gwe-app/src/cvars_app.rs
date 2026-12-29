@@ -55,6 +55,8 @@ pub(super) const VISUAL_SWITCHES: &[(&str, bool, &str)] = &[
     ("r_rt_temporal_reactive", false, "Filter moving RT history by subpixel position, depth and color"),
     ("r_terrain_variation", false, "Vary terrain grain across distances and sharpen near ground"),
     ("r_sky_horizon", true, "Project X-Ray weather cube side faces above the horizon"),
+    ("r_cloud_relief", true, "Wind-driven cloud relief and translucent shadows from all decks"),
+    ("r_cloud_volume", false, "Integrate cumulus depth along the sky ray at high cloud quality"),
 ];
 
 pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
@@ -90,6 +92,7 @@ pub(super) struct VisualOptions {
     pub detail: [u32; 3],
     pub strength: [u32; 2],
     pub history_bits: u32,
+    pub cloud_brightness: f32,
 }
 
 impl VisualOptions {
@@ -130,6 +133,7 @@ impl VisualOptions {
                 volume: reg.get_i32("r_volumetric_lights").unwrap_or(0) as u32,
                 density: reg.get_f32("r_volumetric_density").unwrap_or(1.0),
             },
+            cloud_brightness: reg.get_f32("r_cloud_brightness").unwrap_or(1.0),
             history_bits: reg.get_f32("r_rt_history_weight").unwrap_or(0.65).to_bits(),
             target_fps: reg.get_i32("r_rt_target_fps").unwrap_or(60) as u32,
         }
@@ -137,6 +141,7 @@ impl VisualOptions {
 
     pub fn apply(self, renderer: &mut gwe_render::Renderer) {
         renderer.set_visual_options(self.flags, self.target_fps);
+        renderer.set_cloud_brightness(self.cloud_brightness);
         renderer.set_ray_options(self.advanced);
         renderer.set_ray_strength(self.strength);
         renderer.set_ray_npc_detail(self.detail[0]);
@@ -163,6 +168,8 @@ fn register_visual_cvars(reg: &mut CVars) {
     ] {
         reg.register(CVarDef::new(name, "1", CVarKind::Float { min: 0.0, max }, help).flags(archive));
     }
+    reg.register(CVarDef::new("r_cloud_brightness", "1",
+        CVarKind::Float { min: 0.25, max: 2.0 }, "Procedural cloud radiance, independent of opacity").flags(archive));
     reg.register(CVarDef::new("r_rt_history_weight", "0.65",
         CVarKind::Float { min: 0.0, max: 0.9 }, "Maximum temporal history weight").flags(archive));
     for &(name, enabled, help) in VISUAL_SWITCHES {

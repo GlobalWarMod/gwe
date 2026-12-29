@@ -479,7 +479,7 @@ impl AppConsoleHost<'_> {
             "mode" => {
                 let Some(mode) = args.get(1) else {
                     return Err(
-                        "usage: clouds mode <auto|off|legacy|cirrus|altocumulus|cumulus|stratus|nimbus|storm|rts|cinematic>"
+                        "usage: clouds mode <auto|off|legacy|cirrus|altocumulus|cumulus|mixed|stratus|nimbus|storm|rts|cinematic>"
                             .to_owned(),
                     );
                 };

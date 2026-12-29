@@ -5,9 +5,9 @@
 //! (`clouds_profile::CloudProfile`). This module mirrors those profiles into
 //! an owner-tagged [`Registry`]:
 //!
-//! * [`CloudLayerRegistry::builtin`] registers the **7** built-in cloud
+//! * [`CloudLayerRegistry::builtin`] registers the **8** built-in cloud
 //!   profiles exactly as `CloudProfiles::by_kind` builds them: `clear`,
-//!   `cirrus`, `altocumulus`, `cumulus`, `stratus`, `nimbus`, `storm`
+//!   `cirrus`, `altocumulus`, `cumulus`, `stratus`, `nimbus`, `storm`, `mixed`
 //!   (keys = `CloudProfileKind::as_str`).
 //! * [`cloud_layer_value`] projects a deck to a patchable [`Value`] map
 //!   (each layer of the stack is a nested map).
@@ -37,6 +37,7 @@ const BUILTIN_CLOUD_KINDS: &[CloudProfileKind] = &[
     CloudProfileKind::Stratus,
     CloudProfileKind::Nimbus,
     CloudProfileKind::Storm,
+    CloudProfileKind::Mixed,
 ];
 
 /// One cloud layer deck (plan 45 section 4.8): the ordered [`CloudLayer`]
@@ -290,9 +291,9 @@ mod tests {
     }
 
     #[test]
-    fn builtins_cover_the_seven_cloud_profiles() {
+    fn builtins_cover_the_eight_cloud_profiles() {
         let reg = CloudLayerRegistry::builtin();
-        assert_eq!(reg.len(), 7);
+        assert_eq!(reg.len(), 8);
         assert_eq!(
             reg.names(),
             vec![
@@ -302,7 +303,8 @@ mod tests {
                 "cumulus",
                 "stratus",
                 "nimbus",
-                "storm"
+                "storm",
+                "mixed"
             ]
         );
         let clear = reg.lookup("clear").unwrap();
@@ -359,10 +361,10 @@ mod tests {
             reg.register(extra, &mut ctx).unwrap(),
             RegisterOutcome::Inserted
         );
-        assert_eq!(reg.len(), 8);
+        assert_eq!(reg.len(), 9);
         let scope = Scope::new(Owner::addon(addon()));
         assert_eq!(reg.remove_owner(scope.owner()), 2);
-        assert_eq!(reg.len(), 6);
+        assert_eq!(reg.len(), 7);
         // The overridden builtin deck went to the addon owner and is removed
         // with the scope; untouched builtins stay.
         assert!(reg.lookup("cumulus").is_none());

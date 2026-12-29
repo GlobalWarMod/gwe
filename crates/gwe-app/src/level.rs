@@ -1737,6 +1737,66 @@ struct MaterialPhases {
     batch_copy_bytes: u64,
 }
 
+/// Count material keys separately from files. Different lightmaps can share
+/// one failed base DDS, and a failed optional dependency is not a lost base.
+fn failed_base_keys(
+    resolved: &[Option<ResolvedMaterial>],
+    unique_pos: &HashMap<String, usize>,
+    unique_texture: &[Option<u32>],
+) -> usize {
+    resolved
+        .iter()
+        .flatten()
+        .filter_map(|r| r.texture_path.as_deref())
+        .filter_map(|path| unique_pos.get(&path.to_ascii_lowercase()))
+        .filter(|&&pos| unique_texture[pos].is_none())
+        .count()
+}
+
+/// Keep the warning short. Include the most affected geometry first and
+/// retain a longer, bounded inventory in the load report for asset repair.
+fn missing_material_report(missing: Vec<(String, usize)>) -> Vec<String> {
+    const WARN_NAMES: usize = 12;
+    const REPORT_NAMES: usize = 64;
+    let keys = missing.len();
+    let mut total_triangles = 0;
+    let mut usage = HashMap::<String, (usize, usize)>::new();
+    for (name, triangles) in missing {
+        total_triangles += triangles;
+        let entry = usage.entry(name).or_default();
+        entry.0 += 1;
+        entry.1 += triangles;
+    }
+    let mut ranked: Vec<_> = usage.into_iter().collect();
+    ranked.sort_unstable_by(|(a, (_, na)), (b, (_, nb))| nb.cmp(na).then_with(|| a.cmp(b)));
+    let names = ranked.len();
+    let mut summary = ranked
+        .iter()
+        .take(WARN_NAMES)
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names > WARN_NAMES {
+        summary.push_str(&format!(" (+{} more)", names - WARN_NAMES));
+    }
+    let mut lines = vec![format!(
+        "missing material textures: {keys} material keys / {names} base names not in gamedata: {summary} — {total_triangles} triangles drawn with the shared stub texture, material lightmap/blend kept"
+    )];
+    ranked.truncate(REPORT_NAMES);
+    for group in ranked.chunks(8) {
+        let detail = group
+            .iter()
+            .map(|(name, (keys, triangles))| format!("{name} [{keys}/{triangles}]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("missing base DDS [keys/triangles]: {detail}"));
+    }
+    if names > REPORT_NAMES {
+        lines.push(format!("missing base DDS: {} more omitted", names - REPORT_NAMES));
+    }
+    lines
+}
+
 /// Loads a whole level (geometry, material textures + batches, camera focus)
 /// from an asset root.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1970,9 +2030,8 @@ fn load_inner(
             ));
         }
         let mut stub: Option<u32> = None;
-        // Base names of the material keys whose texture is not installed
-        // (logged as a bounded list below).
-        let mut missing_bases: Vec<String> = Vec::new();
+        // One entry per missing base key, with the emitted triangle count.
+        let mut missing_bases = Vec::new();
         // Deterministic material order (the hash map iteration is not).
         let mut keys: Vec<&String> = material_indices
             .iter()
@@ -2007,10 +2066,8 @@ fn load_inner(
         let mut decoded_bytes: u64 = 0;
         let mut compressed_files = 0u32;
         let mut total_mips = 0u32;
-        let mut found = 0u32;
-        let mut missing = 0u32;
         let mut decode_failed = 0u32;
-        let mut no_material = 0u32;
+        let mut no_material = 0usize;
         let mut formats: HashMap<String, u32> = HashMap::new();
         // BC1..BC5 files that stored only their base level: how many, how
         // many mip levels were generated, their payload (VRAM) and CPU time.
@@ -2061,16 +2118,13 @@ fn load_inner(
         for (ki, key) in keys.iter().enumerate() {
             let spec = material_specs.get(key.as_str()).cloned().unwrap_or_default();
             let mut identity = String::new();
-            let mut missing_here = false;
             if key.is_empty() {
                 no_material += 1;
-                missing_here = true;
             } else if let Some(path) = resolved[ki]
                 .as_ref()
                 .filter(|r| r.exists)
                 .and_then(|r| r.texture_path.as_deref())
             {
-                found += 1;
                 let base = register_path(path);
                             // THM detail parameters of the base texture
                             // (`detail_name` + `detail_scale`; THM chunk 0x0815).
@@ -2255,7 +2309,6 @@ fn load_inner(
                 // Base texture not installed: draw the shared stub texture
                 // but keep the spec's lightmap / hemi / blend / water, under
                 // its own identity (`<base>|stub|lm=...|bl=...`).
-                missing_here = true;
                 let mut lightmap = String::new();
                 let mut hemi = String::new();
                 if !spec.lightmap.is_empty() {
@@ -2280,7 +2333,7 @@ fn load_inner(
                 }
                 identity.push_str(&spec.base);
                 identity.push_str(&stub_identity_suffix(&spec, &lightmap, &hemi));
-                missing_bases.push(spec.base.clone());
+                missing_bases.push((spec.base, material_indices[key.as_str()].len() / 3));
                 identity_material
                     .entry(identity.clone())
                     .or_insert_with(|| BatchMaterial {
@@ -2301,37 +2354,14 @@ fn load_inner(
                         water: spec.water,
                     });
             }
-            if missing_here {
-                missing += 1;
-            }
             key_identity.push(identity);
         }
         phases.table_ms = t_table.elapsed().as_secs_f64() * 1000.0;
-        // Missing base textures: a bounded list of the missing base names
-        // (the full counters follow below).
+        let missing = missing_bases.len();
         if missing > 0 {
-            const MAX_MISSING_NAMES: usize = 12;
-            let mut seen: HashSet<&str> = HashSet::new();
-            let names: Vec<&str> = missing_bases
-                .iter()
-                .map(|s| s.as_str())
-                .filter(|s| seen.insert(*s))
-                .collect();
-            let shown: Vec<&str> = names.iter().copied().take(MAX_MISSING_NAMES).collect();
-            let more = names.len().saturating_sub(shown.len());
-            let msg = format!(
-                "missing material textures: {} material keys / {} base names not in gamedata: {}{} — drawn with the shared stub texture, material lightmap/blend kept",
-                missing,
-                names.len(),
-                shown.join(", "),
-                if more > 0 {
-                    format!(" (+{more} more)")
-                } else {
-                    String::new()
-                }
-            );
-            log::warn!("level '{level_name}': {msg}");
-            report.push(format!("  {msg}"));
+            let lines = missing_material_report(missing_bases);
+            log::warn!("level '{level_name}': {}", lines[0]);
+            report.extend(lines.into_iter().map(|line| format!("  {line}")));
         }
 
         // --- load the unique DDS files in parallel: BC files are copied as
@@ -2424,6 +2454,19 @@ fn load_inner(
                 }
             }
         }
+        let failed_keys = if decode_failed == 0 {
+            0
+        } else {
+            let failed = failed_base_keys(&resolved, &unique_pos, &unique_texture);
+            let msg = format!(
+                "{decode_failed} DDS files failed to decode (including dependencies), {failed} material keys lost their base texture"
+            );
+            log::warn!("level '{level_name}': {msg}");
+            report.push(format!("  {msg}"));
+            failed
+        };
+        let unresolved = missing + failed_keys + no_material;
+        let found = keys.len() - unresolved;
         // Plan 64 M1: grouping of the index buckets per material identity.
         let t_group = Instant::now();
         // Offset of each key's indices inside its material identity group.
@@ -2714,7 +2757,7 @@ fn load_inner(
             keys.len(),
             found,
             missing,
-            decode_failed,
+            failed_keys,
             no_material,
             fmt_list.join(", "),
             resolve_ms,
@@ -2766,7 +2809,6 @@ fn load_inner(
             resolve_ms,
             parallel_ms
         );
-        let unresolved = missing + decode_failed + no_material;
         if unresolved > 0 {
             log::warn!(
                 "level '{level_name}': {} of {} material textures unresolved ({} found/decoded, {} missing, {} decode failed, {} without shader) — missing-base materials draw the shared stub with their lightmap/blend kept, shader-less ones the plain stub",
@@ -2774,7 +2816,7 @@ fn load_inner(
                 keys.len(),
                 found,
                 missing,
-                decode_failed,
+                failed_keys,
                 no_material
             );
         }
@@ -4344,6 +4386,58 @@ mod tests {
         let mut s2 = None;
         let k = stub_texture_index(&mut t2, &mut s2, None);
         assert_eq!((t2[k as usize].width, t2[k as usize].height), (8, 8));
+    }
+
+    #[test]
+    fn missing_material_report_groups_keys_and_ranks_emitted_triangles() {
+        let report = missing_material_report(vec![
+            ("roof".into(), 5),
+            ("wall".into(), 3),
+            ("floor".into(), 5),
+            ("wall".into(), 4),
+        ]);
+        assert!(report[0].contains(
+            "4 material keys / 3 base names not in gamedata: wall, floor, roof — 17 triangles"
+        ));
+        assert_eq!(
+            report[1],
+            "missing base DDS [keys/triangles]: wall [2/7], floor [1/5], roof [1/5]"
+        );
+    }
+
+    #[test]
+    fn missing_material_report_bounds_warning_and_inventory_separately() {
+        let report = missing_material_report((1..=65).map(|i| (format!("base{i}"), i)).collect());
+        assert!(report[0].contains("base54 (+53 more)"));
+        assert!(report.iter().any(|line| line.contains("base2 [1/2]")));
+        assert!(!report.iter().any(|line| line.contains("base1 [")));
+        assert!(report.last().unwrap().ends_with("1 more omitted"));
+    }
+
+    #[test]
+    fn missing_material_decode_counts_keys_without_dependencies_or_shaderless_entries() {
+        let base = |path: &str| {
+            Some(ResolvedMaterial {
+                texture_path: Some(path.into()),
+                exists: true,
+                ..Default::default()
+            })
+        };
+        let resolved = [
+            base("Wall.dds"),
+            base("wall.dds"),
+            base("tile.dds"),
+            Some(ResolvedMaterial::default()),
+            None,
+        ];
+        let positions = HashMap::from([
+            ("wall.dds".into(), 0),
+            ("tile.dds".into(), 1),
+            ("bump.dds".into(), 2),
+        ]);
+        let textures = [None, Some(0), None];
+        assert_eq!(failed_base_keys(&resolved, &positions, &textures), 2);
+        assert_eq!(failed_base_keys(&resolved[2..], &positions, &textures), 0);
     }
 
     /// Real-level check of the missing-base materials: the report lists the

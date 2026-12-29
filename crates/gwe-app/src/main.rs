@@ -750,7 +750,7 @@ fn print_help() {
     println!("  --weather-dynamic-blend S dynamic weather blend duration seconds, 0.5..=120 (default 10)");
     println!("  --no-clouds          no cloud layer at all (same as `--clouds off`; default on)");
     println!("  --clouds <mode>      cloud system: auto = follow the weather profile (default), off = no clouds (zero cost),");
-    println!("                       legacy = the previous `sky_oblaka` two-layer look, cirrus|altocumulus|cumulus|stratus|nimbus|storm =");
+    println!("                       legacy = the previous `sky_oblaka` two-layer look, cirrus|altocumulus|cumulus|mixed|stratus|nimbus|storm =");
     println!("                       a fixed profile, rts = sparse high cirrus without ground shadows, cinematic = maximal layers");
     println!("  --cloud-density F    cloud coverage multiplier (0 = empty, 1 = profile, default 1)");
     println!("  --cloud-opacity F    cloud opacity multiplier (0.3-0.5 = translucent, default 1)");
@@ -10949,6 +10949,7 @@ mod tests {
             ("cirrus", CloudMode::Profile(CloudProfileKind::Cirrus)),
             ("altocumulus", CloudMode::Profile(CloudProfileKind::Altocumulus)),
             ("cumulus", CloudMode::Profile(CloudProfileKind::Cumulus)),
+            ("mixed", CloudMode::Profile(CloudProfileKind::Mixed)),
             ("stratus", CloudMode::Profile(CloudProfileKind::Stratus)),
             ("nimbus", CloudMode::Profile(CloudProfileKind::Nimbus)),
             ("storm", CloudMode::Profile(CloudProfileKind::Storm)),

@@ -69,7 +69,10 @@
 | `r_water` | 1 | bool | `--water` / `--no-water` | рантайм: `set_water` |
 | `r_water_mode` | xray | enum xray\|high | `--water <xray\|high>`, `--water-quality` | рантайм: `set_water_mode` |
 | `r_clouds` | 1 | bool | `--clouds` / `--no-clouds` | рантайм |
-| `r_clouds_mode` | auto | enum auto\|off\|legacy\|cirrus\|altocumulus\|cumulus\|stratus\|nimbus\|storm\|rts\|cinematic | `--clouds <mode>` | рантайм |
+| `r_clouds_mode` | auto | enum auto\|off\|legacy\|cirrus\|altocumulus\|cumulus\|mixed\|stratus\|nimbus\|storm\|rts\|cinematic | `--clouds <mode>` | рантайм |
+| `r_cloud_relief` | 1 | bool | `--cvar r_cloud_relief=1` | Рельеф и тени всех слоёв, во время игры |
+| `r_cloud_volume` | 0 | bool | `--cvar r_cloud_volume=1` | Интегрирование по высоте при включённом рельефе и качестве `high`, во время игры |
+| `r_cloud_brightness` | 1 | float 0.25..2 | `--cvar r_cloud_brightness=1.5` | Яркость облаков, во время игры |
 | `r_cloud_density` | 1 | float 0..4 | `--cloud-density` | рантайм |
 | `r_cloud_opacity` | 1 | float 0..1 | `--cloud-opacity` | рантайм |
 | `r_cloud_shadow` | 1 | bool | `--cloud-shadow 0` → 0 | рантайм (сила тени ниже) |

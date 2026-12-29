@@ -2,7 +2,7 @@
 //! the shared `CloudUniform` layout + density math (`clouds_common.wgsl`),
 //! the sky-pass compositing [`cloud_sky_wgsl`] (`cloud_sky.wgsl`) and the
 //! ground shadow [`cloud_shadow_wgsl`] (`cloud_shadow.wgsl`) appended to the
-//! shared shadow block. All of it lives in `gwe/shaders/gwe/*.wgsl` and is
+//! shared shadow block. All of it lives in `gamedata/shaders/gwe/*.wgsl` and is
 //! loaded through [`crate::shader_files`].
 
 use std::sync::LazyLock;
@@ -416,6 +416,54 @@ mod tests {
         }
         assert!(checked >= 5, "expected the STALKER weathers, checked {checked}");
         eprintln!("checked {checked} weather files");
+    }
+
+    #[test]
+    fn mixed_cloud_layers_preserve_altitude_wind_and_quality_limits() {
+        use crate::clouds_profile::pack_cloud_view;
+        let s = CloudSettings::default();
+        let p = CloudProfiles::by_kind(CloudProfileKind::Mixed);
+        let w = CloudWeather::from_weather(20.0, 0.0);
+        let u = pack_cloud_view(&s, &p, w, 120.0, true, true);
+        assert_eq!([u[2], u[7], u[10]], [3.0, 2.0, 7.0]);
+        assert_eq!([u[20], u[32], u[44]], [8800.0, 4200.0, 1500.0]);
+        assert_eq!([u[23], u[35], u[47]], [0.45, 0.7, 1.0]);
+        assert_eq!([u[31], u[43], u[55]], [2.0, 4.0, 3.0]);
+        let old = pack_cloud_view(&s, &p, w, 120.0, false, true);
+        assert_eq!(old, pack_cloud_uniform(&s, &p, w, 120.0));
+        assert_eq!([old[7], old[43], old[55]], [0.0, 1.0, 1.0]);
+        let low = CloudSettings { quality: CloudQuality::Low, ..s };
+        let filtered = effective_profile(&p, &low);
+        let u = pack_cloud_view(&low, &filtered, w, 0.0, true, true);
+        assert_eq!([u[2], u[7], u[20], u[32]], [2.0, 1.0, 8800.0, 1500.0]);
+        let storm = CloudProfiles::by_kind(CloudProfileKind::Storm);
+        assert_eq!(pack_cloud_view(&s, &storm, w, 0.0, true, true)[43], 1.0);
+    }
+
+    #[test]
+    fn cloud_shadow_moves_with_the_deck_and_stays_translucent() {
+        let p = CloudProfiles::by_kind(CloudProfileKind::Mixed);
+        let w = CloudWeather::from_weather(20.0, 0.0);
+        let s = CloudSettings::default();
+        let mut moved = 0;
+        let mut upper = 0;
+        let mut low = p.clone();
+        low.layers.drain(..2);
+        for i in 0..256 {
+            let at = [(i % 16) as f32 * 250.0, (i / 16) as f32 * 250.0];
+            let shadow = |p: &CloudProfile, s: &CloudSettings, t| cloud_shadow_multiplier(at, t, p, s, w, [0.0, 1.0, 0.0], 1.0);
+            let start = shadow(&p, &s, 0.0);
+            assert!((0.55..=1.0).contains(&start));
+            if (start - shadow(&p, &s, 60.0)).abs() > 0.05 { moved += 1; }
+            if shadow(&low, &s, 0.0) - start > 0.01 { upper += 1; }
+            let frozen = CloudSettings { speed_scale: 0.0, ..s };
+            assert_eq!(shadow(&p, &frozen, 60.0), start);
+            assert_eq!(shadow(&p, &CloudSettings { opacity_scale: 0.0, ..s }, 0.0), 1.0);
+            assert_eq!(shadow(&p, &CloudSettings { density_scale: 0.0, ..s }, 0.0), 1.0);
+            let half = CloudSettings { shadow_strength_scale: 0.5, ..s };
+            assert!((shadow(&p, &half, 0.0) - (1.0 + start) * 0.5).abs() < 1e-6);
+        }
+        assert!(moved > 30 && upper > 10, "moving {moved}, upper {upper}");
     }
 
     #[test]
