@@ -1648,7 +1648,8 @@ impl Device for WgpuDevice {
     }
 
     fn poll(&self, wait: bool) {
-        poll_device(&self.device, wait);
+        // Pump callbacks on shutdown, but never await an already lost queue.
+        poll_device(&self.device, wait && self.lost.get().is_none());
     }
 
     fn allocator_report(&self) -> Option<rhi::MemoryReport> {
@@ -1791,6 +1792,8 @@ impl Device for WgpuDevice {
         height: u32,
         vsync: bool,
     ) -> Result<rhi::Format, RhiError> {
+        // Surface recreation cannot revive a lost device.
+        check_device(&self.lost)?;
         let wsurf = surface
             .backend::<WgpuSurface>()
             .ok_or_else(|| RhiError::Backend("surface from another adapter".into()))?;
@@ -1963,6 +1966,8 @@ impl Device for WgpuDevice {
 
 
     fn present(&self, frame: SurfaceFrame) -> Result<(), RhiError> {
+        // Loss can be reported asynchronously between submit and present.
+        check_device(&self.lost)?;
         let payload = frame
             .backend::<WgpuSurfaceFrame>()
             .ok_or_else(|| RhiError::Backend("frame from another adapter".into()))?;
@@ -1973,7 +1978,7 @@ impl Device for WgpuDevice {
             .take()
             .ok_or_else(|| RhiError::Backend("frame already presented".into()))?;
         self.queue.present(st);
-        Ok(())
+        check_device(&self.lost)
     }
 
     // --- GPU timers ---------------------------------------------------------
