@@ -47,6 +47,7 @@ pub struct VisibilityProbe {
     pipeline: Pipeline,
     /// (index start, exclusive end, visual ID) sorted by index start.
     spans: Vec<(u32, u32, u32)>,
+    pyramids: Vec<crate::depth_pyramid::DepthPyramid>,
     targets: Vec<(TextureResource, TextureResource)>,
 }
 
@@ -142,7 +143,14 @@ impl VisibilityProbe {
                 make("visual-depth", DEPTH_FORMAT)?,
             ));
         }
+        let mut pyramids = Vec::new();
+        if device.capabilities().supports_depth_cull() {
+            for (_,depth) in &targets {
+                pyramids.push(crate::depth_pyramid::DepthPyramid::build(device.as_ref(),depth,TextureUsage::COPY_SRC)?);
+            }
+        }
         Ok(Self {
+            pyramids,
             pipeline,
             spans,
             targets,
@@ -196,6 +204,9 @@ impl VisibilityProbe {
                 }
             });
         }
+        for pyramid in &self.pyramids {
+            pyramid.record(encoder.as_mut())?;
+        }
         device.submit(vec![encoder.finish()?])?;
         let read = |t: &TextureResource| device.read_texture(t.texture()).map(|v| v.data);
         let mut views = Vec::new();
@@ -207,7 +218,7 @@ impl VisibilityProbe {
             let pixels = read(depth)?;
             let mut occluded_actors = Vec::new();
             if device.capabilities().supports_depth_cull() {
-                hiz_probe::compare(device.as_ref(), depth, &pixels)?;
+                hiz_probe::compare(device.as_ref(), depth, &pixels, &self.pyramids[vi])?;
                 if !renderer.crowd_actors.is_empty() {
                     let (w, h) = (depth.width(), depth.height());
                     let vp = renderer.views[vi].camera.view_proj(w as f32 / h as f32);
