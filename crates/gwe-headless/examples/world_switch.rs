@@ -1,7 +1,10 @@
 //! Plan 5W.2: measure cold construction and hand-off of two CPU scenes.
 //! No player transfer, streaming renderer, server or save protocol.
+#[path = "../src/process_memory.rs"]
+mod process_memory;
 use gwe_alife::game_graph::GameGraph;
 use gwe_headless::sim::{SimConfig, WorldSim};
+use process_memory::process_rss_kb;
 use std::{
     path::Path,
     sync::mpsc::{sync_channel, Receiver, SyncSender},
@@ -61,6 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("missing graph link".into());
             }
         }
+        let before = process_rss_kb();
         std::thread::scope(|scope| -> Result<(), String> {
             let make = |name: &'static str| {
                 let (start, rx) = sync_channel(0);
@@ -71,6 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let active = make(a);
             let cold_a = active.1.recv().map_err(|e| e.to_string())??;
+            let single = process_rss_kb();
             let pending = make(b);
             let mut ticks = 0;
             let mut max_ms = 0_f64;
@@ -86,6 +91,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_ms = max_ms.max(active.1.recv().map_err(|e| e.to_string())??);
                 ticks += 1;
             };
+            let both = process_rss_kb();
+            println!("{a} -> {b} rss_kib before={before:?} single={single:?} both={both:?}");
             let mut times = Vec::new();
             for _ in 0..100 {
                 for (go, done) in [&pending, &active] {
@@ -100,6 +107,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{a} -> {b}: cold_a_ms={cold_a:.2} cold_b_ms={cold_b:.2} concurrent_ticks={ticks} concurrent_max_ms={max_ms:.3} first_ms={first:.3} handoff_tick_p95_ms={:.3} max_ms={:.3}",times[189],times[199]);
             Ok(())
         })?;
+        println!("{a} -> {b} released_rss_kib={:?}", process_rss_kb());
     }
     Ok(())
 }
