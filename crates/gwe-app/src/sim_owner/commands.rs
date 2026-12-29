@@ -45,6 +45,7 @@ pub(crate) struct Input {
     pub muzzle: Option<[f32; 3]>,
     pub ray: Option<crate::viewmodel_app::laser::Request>,
     /// Model-specific boot offsets, absent when the body rig is disabled.
+    pub npc_ground: crate::sim_view::stance::Requests,
     pub foot_probes: Option<crate::body_app::FootProbes>,
     /// Near-wall ray of the camera for the cutaway path (added on master).
     pub wall_ray: Option<crate::viewmodel_app::near_wall::Ray>,
@@ -113,6 +114,7 @@ impl Input {
             ray: later.ray,
             wall_ray: later.wall_ray,
             camera_motion: later.camera_motion,
+            npc_ground: later.npc_ground,
             foot_probes: later.foot_probes,
             cuts: later.cuts,
             rendered: later.rendered,

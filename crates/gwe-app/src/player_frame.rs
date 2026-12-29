@@ -42,16 +42,17 @@ impl WorldInput<'_> {
     }
 
     pub fn before(&mut self, world: &mut gwe_headless::sim::WorldSim, tick: u64) -> Result<(), String> {
-        if let Some(prop) = &mut self.prop {
-            prop.before_tick(&mut world.physics)?;
-            prop.sync_passages(world);
-        }
         if let Some(pl) = self.player.as_mut() {
             let _zone = gwe_profiler::zone!("player/fixed_step");
             let input = self.auto.map_or(self.input, |charged| crate::net_auto_input(tick, charged));
             pl.step_world_input(input, &mut world.physics)?;
             self.input.jump = false;
             self.input.jump_release = false;
+        }
+        if let Some(prop) = &mut self.prop {
+            let aim = self.player.as_deref().map(crate::weapon_app::aim_from_player);
+            prop.before_tick(&mut world.physics, aim)?;
+            prop.sync_passages(world);
         }
         if let Some(host) = self.host.as_mut() {
             let picked = host.begin_world_tick(self.player.as_deref(), world);

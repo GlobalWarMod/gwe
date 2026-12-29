@@ -446,7 +446,7 @@ impl SimNpcFrameStats {
 /// L3) captured from the actor's [`LayeredAnimator`], independent from the
 /// mutable player so two completed ticks can be interpolated at render time.
 type SimPose = LayeredPoseView;
-mod stance;
+pub(crate) mod stance;
 
 // Preserve batch parallelism while skipping identical palettes throughout the batch.
 // Local skin matrices depend on pose and layer mask, not the actor's root.
@@ -1360,7 +1360,16 @@ impl SimNpcView {
         cull: SimCull,
         renderer: &mut Renderer,
     ) -> Result<SimNpcFrameStats, String> {
-        self.update_with_remote(dt, Some(sim), &[], cull, renderer)
+        self.update_with_remote(dt, Some(sim), None, &[], cull, renderer)
+    }
+
+    pub(crate) fn exchange_ground(&mut self, contacts: stance::Contacts) {
+        self.stance.contacts = contacts;
+        self.stance.pending = Default::default();
+    }
+
+    pub(crate) fn ground_requests(&self) -> stance::Requests {
+        self.stance.pending
     }
 
     /// Like [`SimNpcView::update`] but also renders `remote` network player actors (wave 22B)
@@ -1375,6 +1384,7 @@ impl SimNpcView {
         &mut self,
         dt: f32,
         sim: Option<&WorldView>,
+        ground: Option<&dyn gwe_physics::PhysicsWorld>,
         remote: &[RemotePlayerView],
         cull: SimCull,
         renderer: &mut Renderer,
@@ -1730,7 +1740,7 @@ impl SimNpcView {
                 |views, out| sample_layered_skinning_batch(lib, skeleton, self.layer_mask.weights(), views, out));
         }
         self.stance.apply(
-            sim, self.updates, cull.eye, &self.selected, &self.models, &self.render_poses,
+            sim, ground, self.updates, cull.eye, &self.selected, &self.models, &self.render_poses,
             &self.palettes, &self.model.skeleton, &self.model.library, self.layer_mask.weights(),
         );
         self.last_sample_ms = t_sample.elapsed().as_secs_f64() * 1000.0;
