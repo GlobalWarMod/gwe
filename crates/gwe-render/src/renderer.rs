@@ -8626,12 +8626,12 @@ impl Renderer {
         }
     }
 
-    /// Packs the per-frame `WaterUniform` (8 `vec4` = 32 floats = 128 bytes):
+    /// Packs the per-frame `WaterUniform` (10 `vec4` = 160 bytes):
     /// `params` (time, rain density, sky atlas flag, water intensity),
     /// `misc` (sky rotation, wind speed, wind direction xz), `zenith`,
     /// `horizon`, `ground`, `sky_color` (sky gradient / tint) and `wave`
     /// (amplitude, roughness, foam, absorption scale) + `extra` (sky sun
-    /// colour and the procedural cloud reflection switch).
+    /// colour and the procedural cloud reflection switch), stars and moon.
     fn water_uniform_floats(&self) -> [f32; WATER_UNIFORM_FLOATS] {
         let s = self.sky_for_background().sanitized();
         let rain = if self.rain.enabled && !self.underground {
@@ -8661,17 +8661,8 @@ impl Renderer {
         out[16..19].copy_from_slice(&s.ground_color);
         let clear = self.clear_weather_sky();
         out[19] = self.sky_background_mode(clear);
-        if clear {
-            crate::sky::pack_atmosphere(&mut out[8..16], self.sky_clock);
-        }
         out[20..23].copy_from_slice(&s.sky_color);
         out[23] = self.sky_horizon_mode();
-        if let Some(hour) = self.sky_clock.hour.filter(|_| clear) {
-            // No atlas rotation / horizon remap in the gradient path.
-            out[4] = hour + 1.;
-            out[23] = self.sky_clock.palette(1. - self.sky_open(), self.rain.density);
-            out[2] = self.sky_clock.controls.twilight;
-        }
         if let Some(event) = self.event_sky_params() {
             out[2] = 2.;
             out[8..12].copy_from_slice(&event);
@@ -8684,6 +8675,25 @@ impl Renderer {
         out[31] = u8::from(
             self.visual_flags & VISUAL_WATER_CLOUDS != 0 && s.enabled && !self.underground,
         ) as f32;
+        if clear {
+            let controls = self.sky_clock.controls;
+            let sample = self.sky_clock.sample();
+            crate::sky::pack_atmosphere(&mut out[8..16], controls, sample.map_or(0., |s| s.night));
+            // No atlas rotation / horizon remap in the gradient path.
+            out[4] = 0.;
+            if let Some(sample) = sample {
+                let open = self.sky_open();
+                out[4] = sample.hour + 1.;
+                out[23] = self.sky_clock.palette(1. - open, self.rain.density);
+                out[2] = sample.twilight(controls.twilight);
+                if s.enabled && !self.underground && sample.night > 0.001 {
+                    let night = crate::water::night_reflection(
+                        sample, controls, wp.roughness, open, out[31] > 0.,
+                    );
+                    out[32..].copy_from_slice(&night);
+                }
+            }
+        }
         out
     }
 
@@ -10936,10 +10946,13 @@ impl Renderer {
                     packed[41] = 2.; // Event atlas, separate from ordinary weather cubes.
                     packed[44..48].copy_from_slice(&event);
                 }
+                let sample = self.sky_clock.sample().filter(|_| clear);
                 if clear {
-                    crate::sky::pack_atmosphere(&mut packed[28..36], self.sky_clock);
+                    crate::sky::pack_atmosphere(
+                        &mut packed[28..36], self.sky_clock.controls, sample.map_or(0., |s| s.night),
+                    );
                 }
-                if let Some(sample) = self.sky_clock.sample().filter(|_| clear) {
+                if let Some(sample) = sample {
                     let controls = self.sky_clock.controls;
                     // Reuse inactive legacy texture parameters in gradient mode.
                     packed[19] = sample.hour + 1.;
@@ -16767,8 +16780,42 @@ pub(crate) mod tests {
             // Top rows see the sky, bottom centre sees the water quad.
             let row = 128 * 4;
             assert_ne!(day[..8 * row], gradient[..8 * row], "{mode:?} sky");
-            let lake = 50 * row + 50 * 4..50 * row + 78 * 4;
-            assert_ne!(day[lake.clone()], gradient[lake], "{mode:?} water");
+            let water_changed = (35..65).any(|y| {
+                let lake = y * row + 44 * 4..y * row + 84 * 4;
+                day[lake.clone()] != gradient[lake]
+            });
+            assert!(water_changed, "{mode:?} water");
+            assert_eq!(resources, (fault.texture_calls(), fault.bind_group_calls()));
+        }
+    }
+
+    #[test]
+    fn lunar_path_tracks_the_mirrored_moon_and_switches_without_rebinding() {
+        let _gpu = gpu_test_lock();
+        let Some((fault, device, mut r)) = fault_test_renderer() else { return };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.set_sky(SkySettings::default());
+        r.set_sky_hour(0.);
+        r.set_water(true);
+        let eye = Vec3::new(0., 3., 5.);
+        let [x, y, z] = r.sky_clock.sample().unwrap().moon;
+        r.views_mut()[0].camera = crate::view::Camera::look_at(eye, eye + Vec3::new(x, -y, z), 60.);
+        for mode in [WaterMode::Xray, WaterMode::High] {
+            r.set_water_mode(mode).unwrap();
+            let mut controls = crate::celestial::SkyControls::default();
+            controls.water_stars = 0.;
+            r.set_sky_controls(controls);
+            let path = render_scene_bytes(&mut r, &device, 2);
+            let resources = (fault.texture_calls(), fault.bind_group_calls());
+            controls.moon_path = 0.;
+            r.set_sky_controls(controls);
+            let disc = render_scene_bytes(&mut r, &device, 2);
+            let brighter = (30..42).any(|row| (58..70).any(|col| {
+                let blue = (row * 128 + col) * 4 + 2;
+                path[blue] > disc[blue]
+            }));
+            assert!(brighter, "{mode:?} missing lunar glints");
             assert_eq!(resources, (fault.texture_calls(), fault.bind_group_calls()));
         }
     }

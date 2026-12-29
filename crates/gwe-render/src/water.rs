@@ -130,8 +130,8 @@ pub fn clear_water_status() {
     LAST_WATER_STATUS.with(|cell| *cell.borrow_mut() = None);
 }
 
-/// Floats of the per-frame `WaterUniform` (8 `vec4` = 128 bytes ≤ 256 budget).
-pub const WATER_UNIFORM_FLOATS: usize = 32;
+/// Floats of the per-frame `WaterUniform` (10 `vec4` = 160 bytes ≤ 256 budget).
+pub const WATER_UNIFORM_FLOATS: usize = 40;
 /// Size in bytes of the per-frame `WaterUniform`.
 pub const WATER_UNIFORM_BYTES: u64 = (WATER_UNIFORM_FLOATS * 4) as u64;
 /// Size of the per-view depth-copy uniform (`view_proj` + `inv_view_proj`).
@@ -167,6 +167,35 @@ fn finite_or(v: f32, fallback: f32) -> f32 {
     } else {
         fallback
     }
+}
+
+/// Compute the angular and photometric terms once per frame. Cloud layers
+/// occlude the night sky in the shader. Without reflected layers use the
+/// profile's mean transmission so a storm cannot reveal a clear star field.
+pub(crate) fn night_reflection(
+    sample: crate::celestial::SkySample,
+    controls: crate::celestial::SkyControls,
+    roughness: f32,
+    open: f32,
+    reflect_clouds: bool,
+) -> [f32; 8] {
+    let transmission = if reflect_clouds { 1. } else { open };
+    let sharp = (1. - roughness * roughness).max(0.);
+    let stars = controls.water_stars * controls.stars * sample.night * transmission * sharp * sharp;
+    let mut disc = 0.;
+    let mut path = 0.;
+    if sample.night > 0.5 && sample.phase > 0. && sample.phase < 1. && sample.moon[1] > -0.014 {
+        let t = ((sample.night - 0.5) / 0.45).min(1.);
+        // Same fade and illuminated fraction as sky_moon. The glints
+        // integrate the visible phase, the resolved disc shades each pixel.
+        disc = controls.moon * transmission * t * t * (3. - 2. * t);
+        let fraction = (std::f32::consts::PI * sample.phase).sin().powi(2);
+        path = disc * fraction * controls.moon_path * sharp;
+    }
+    [
+        stars, sample.sidereal, controls.milky, controls.twinkle,
+        disc, sample.phase, path, sample.night,
+    ]
 }
 
 /// Derives the `high` water surface parameters from the weather inputs.
@@ -287,10 +316,43 @@ mod tests {
 
     #[test]
     fn water_uniform_fits_the_budget() {
-        assert_eq!(WATER_UNIFORM_FLOATS, 32);
-        assert_eq!(WATER_UNIFORM_BYTES, 128);
+        assert_eq!(WATER_UNIFORM_FLOATS, 40);
+        assert_eq!(WATER_UNIFORM_BYTES, 160);
         assert!(WATER_UNIFORM_BYTES <= 256, "uniform budget is 256 bytes");
         assert_eq!(WATER_DEPTH_UNIFORM_BYTES, 128);
+        let module = naga::front::wgsl::parse_str(&water_high_wgsl(true)).unwrap();
+        let (_, water) = module.types.iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some("WaterUniform")).unwrap();
+        let naga::TypeInner::Struct { members, span } = &water.inner else { panic!() };
+        assert_eq!(u64::from(*span), WATER_UNIFORM_BYTES);
+        assert_eq!(members[8].name.as_deref(), Some("stars"));
+        assert_eq!(members[9].name.as_deref(), Some("moon"));
+    }
+
+    #[test]
+    fn reflected_sky_tracks_phase_clouds_and_independent_switches() {
+        let mut clock = crate::celestial::SkyClock::default();
+        clock.set_hour(0.);
+        let midnight = clock.sample().unwrap();
+        let mut controls = clock.controls;
+        let night = |sample, controls| night_reflection(sample, controls, 0., 1., true);
+        let full = night(midnight, controls);
+        assert_eq!(full, [1., midnight.sidereal, controls.milky, controls.twinkle, 1., 0.5, 1., 1.]);
+        let blocked = night_reflection(midnight, controls, 0., 0., false);
+        assert_eq!((blocked[0], blocked[4], blocked[6]), (0., 0., 0.));
+        let storm = night_reflection(midnight, controls, 1., 1., true);
+        assert_eq!((storm[0], storm[6]), (0., 0.));
+        let mut new_moon = midnight;
+        new_moon.phase = 0.;
+        let dark = night(new_moon, controls);
+        assert_eq!((dark[0], dark[4], dark[6]), (1., 0., 0.));
+        controls.water_stars = 0.;
+        controls.moon_path = 0.;
+        let disc = night(midnight, controls);
+        assert_eq!((disc[0], disc[4], disc[6]), (0., 1., 0.));
+        clock.set_hour(12.);
+        let noon = night(clock.sample().unwrap(), clock.controls);
+        assert_eq!((noon[0], noon[4], noon[6]), (0., 0., 0.));
     }
 
     #[test]
@@ -362,7 +424,7 @@ mod tests {
                 "let fresnel = 0.02 + 0.98 * pow(1.0 - cos_v, 5.0);",
                 "let atlas_weight = clamp(fresnel * (1.0 - 0.85 * roughness) * 0.16, 0.0, 0.20);",
                 "let refl_weight = select(atlas_weight, min(scene_weight, 0.32), clean);",
-                "let refl = water_sky(rs, reflected, in.world_pos) * (select(0.72, 1.0, clean) * (1.0 - env.torch_dir.w));",
+                "let refl = water_sky(rs, reflected, in.world_pos, view_dir, n)",
                 "let shininess = mix(1400.0, 70.0, roughness);",
                 "let sun_spec = env.sun_color.rgb",
                 "let depth_t = clamp(1.0 - exp(-thickness * 1.15 * absorb_scale), 0.0, 1.0);",
