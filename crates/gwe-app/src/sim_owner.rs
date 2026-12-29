@@ -216,6 +216,7 @@ impl WeaponFxSink for Effects {
 }
 
 pub(super) struct Frame {
+    pub campaign_stamp: (u64, u128),
     pub view: Arc<world_view::WorldView>,
     pub body: Option<body_app::BodyInput>,
     pub weapon_visual: Option<weapon_app::WeaponVisualFrame>,
@@ -359,6 +360,7 @@ impl World {
     ) -> Frame {
         let pl = self.player.as_ref();
         Frame {
+            campaign_stamp: crate::campaign_stamp(&self.rt),
             view: self
                 .views
                 .reader()
