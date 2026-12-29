@@ -3920,6 +3920,8 @@ fn run_headless(
     let mut journey = journey::Journey::default();
     let mut route = cfg.travel_route.iter().peekable();
     let mut switched_count = 0;
+    let mut route_selected = None;
+    let mut route_eligible = None;
     const TRAVEL_WINDOW: usize = 30;
     let mut travel_frames = [0.0f64; TRAVEL_WINDOW];
     let mut travel_samples = 0usize;
@@ -3999,6 +4001,9 @@ fn run_headless(
         drop(services);
         if let Some(world) = travel_world.as_ref() {
             let warm = cvars_app::world_preload_neighbors(&cvars_app::lock(&cvars)) == 2;
+            if frames_done >= route_frame && route.peek().is_some() && !journey.busy() {
+                route_eligible.get_or_insert(frame_started);
+            }
             if frames_done >= route_frame
                 && !journey.busy()
                 && net.as_ref().is_none_or(|s|s.role()!=net_app::NetRole::Host || s.travel_peer_count()>=cfg.travel_wait_peers)
@@ -4006,6 +4011,7 @@ fn run_headless(
             {
                 if let Some(n) = route.next() {
                     let t = transitions.as_mut().ok_or("missing transition graph")?;
+                    route_selected = Some(Instant::now());
                     t.select_link(n)?;
                 }
             }
@@ -4506,6 +4512,13 @@ fn run_headless(
             let ms = |start: Instant, stop: Instant| stop.duration_since(start).as_secs_f64() * 1000.;
             let index = TRAVEL_WINDOW - travel_samples;
             travel_frames[index] = ms(frame_started,end);
+            if index == 0 {
+                if let Some(selected) = route_selected.take() {
+                    let eligible = route_eligible.take().unwrap_or(selected);
+                    log::info!("travel route selection_to_submit_ms={:.3} preselection_ms={:.3} eligible_to_submit_ms={:.3}",
+                        ms(selected, end), ms(eligible, selected), ms(eligible, end));
+                }
+            }
             if index < 3 {
             log::info!(
                 "travel {} frame submitted_ms={:.3} start_to_install_ms={:.3} sim_ms={:.3} camera_services_ms={:.3} publish_ms={:.3} prepare_ms={:.3} render_ms={:.3}",
@@ -8244,6 +8257,30 @@ fn main() {
             std::process::exit(2);
         }
     };
+    run_configured(cfg, std::env::args().skip(1).collect());
+}
+
+// Run separately so global logging and worker pools belong to this scenario.
+#[test]
+#[ignore = "requires GWE_TEST_ROOT, GWE_TEST_SHADERS and Vulkan"]
+fn rendered_travel_100k() {
+    let root = std::env::var("GWE_TEST_ROOT").unwrap();
+    let shaders = std::env::var("GWE_TEST_SHADERS").unwrap();
+    let preload = std::env::var("GWE_TEST_PRELOAD").unwrap_or_else(|_| "0".into());
+    assert!(matches!(preload.as_str(), "0" | "1" | "2"));
+    let args: Vec<String> = [
+        "--root", &root, "--headless", "--level", "l01_escape",
+        "--shader-dir", &shaders, "--backend", "vulkan", "--play",
+        "--level-transitions", "--travel-route", "l02_garbage", "--sim",
+        "--sim-agents", "100000", "--sim-render", "32", "--details", "off",
+        "--cvar", &format!("world_preload_neighbors={preload}"), "--frames", "850",
+    ].into_iter().map(str::to_owned).collect();
+    startup::mark("start");
+    let cfg = parse_args_from(args.iter().cloned(), None).unwrap();
+    run_configured(cfg, args);
+}
+
+fn run_configured(cfg: Config, raw_args: Vec<String>) {
     // Capture migration warnings from archived settings and legacy switches.
     init_logging(cfg.log_level.as_deref());
     // ---- CVars (plan 40 §1): one shared registry, archive < CLI ----------
@@ -8255,7 +8292,6 @@ fn main() {
     {
         let mut reg = cvars_app::lock(&cvars);
         cvar_warnings = cvars_app::load_archive(&mut reg, &cfg.root);
-        let raw_args: Vec<String> = std::env::args().skip(1).collect();
         let normalized = normalize_args(raw_args);
         let cli_cvars = match cvars_app::cli_cvars_from_args(&normalized) {
             Ok(list) => list,
