@@ -14,6 +14,7 @@ pub(super) struct Travel {
     staged: Option<Box<NetSession>>,
     staging: bool,
     exports: Vec<inventory::Outgoing>,
+    receipts: std::collections::BTreeSet<inventory::Ticket>,
     ticket: Option<inventory::Ticket>,
     requested: bool,
     received: Option<bool>,

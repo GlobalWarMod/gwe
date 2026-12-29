@@ -679,6 +679,9 @@ pub(super) fn capture_save(
         file.set_section(Section::new(name, version, bytes).required())
             .map_err(|e| format!("section '{name}': {e}"))?;
     }
+    if let Some(cursor)=session.inventory_cursor()? {
+        file.set_section(Section::new("TravelInventory",1,cursor)).map_err(|e|e.to_string())?;
+    }
     let mut written_unknown = Vec::new();
     for section in unknown {
         if file.section(&section.name).is_some() {
