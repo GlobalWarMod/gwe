@@ -755,6 +755,9 @@ struct WorldBatchGpu {
     source_batch: u32,
 }
 
+#[path = "local_casters.rs"]
+mod local_casters;
+
 #[path = "lamp_blockers.rs"]
 mod lamp_blockers;
 
@@ -1454,6 +1457,7 @@ pub struct Renderer {
     underground: bool,
     flashlight: bool,
     indoor_lamps: Vec<[f32; 8]>,
+    local_casters: Vec<[f32; 4]>,
     /// Cutaway occlusion (plan 39, `cutaway.rs`): CPU settings (default
     /// disabled), the cut spheres and the shared 544-byte `CutawayUniform`
     /// buffer bound as group 1 binding 8 of every world material.
@@ -4550,6 +4554,7 @@ impl Renderer {
             underground: false,
             flashlight: false,
             indoor_lamps: Vec::new(),
+            local_casters: Vec::new(),
             cutaway: CutawaySettings::default(),
             cutaway_points: Vec::new(),
             cutaway_contacts: false,
@@ -5605,6 +5610,7 @@ impl Renderer {
         self.skin_parts.clear();
         self.crowd_actors.clear();
         self.crowd_stats = Default::default();
+        self.local_casters.clear();
         self.skinned = Some(gpu);
         Ok(stats)
     }
@@ -5991,6 +5997,7 @@ impl Renderer {
 
     /// Drops the skinned mesh and all its instances.
     pub fn clear_skinned(&mut self) {
+        self.local_casters.clear();
         self.skinned = None;
         self.skin_parts.clear();
         self.crowd_actors.clear();
@@ -6451,6 +6458,7 @@ impl Renderer {
         let n = instances.len();
         if n == 0 {
             skinned.batch_instances_count = 0;
+            self.local_casters.clear();
             return Ok(());
         }
         let bones = skinned.bones as usize;
@@ -6610,6 +6618,12 @@ impl Renderer {
         }
         self.crowd_color_distance = color_distance.max(0.);
         skinned.batch_instances_count = n as u32;
+        if self.contact_shadows && self.deferred && (self.flashlight || self.underground) {
+            local_casters::update(&mut self.local_casters, self.views[0].camera.position,
+                instances.iter().map(|inst| inst.model.w_axis.truncate()));
+        } else {
+            self.local_casters.clear();
+        }
         Ok(())
     }
 
@@ -10230,6 +10244,23 @@ impl Renderer {
                 }
                 if view_index == PRIMARY_VIEW_INDEX && self.contact_shadows {
                     data[172..176].copy_from_slice(&1.0_f32.to_le_bytes());
+                    // Reuse the last static lamp slot only when unoccupied.
+                    // Preserve the deployed uniform layout for other clients.
+                    const START: usize = 176 + 31 * 8 * 48;
+                    let blockers = self.world.as_ref().map(|w| &w.blockers);
+                    if !self.local_casters.is_empty() && (self.flashlight || self.underground)
+                        && blockers.is_none_or(|b| b.upload_bytes().len() <= START - 176)
+                    {
+                        let valid = blockers.filter(|b| b.table(&self.indoor_lamps).is_some());
+                        let mut pairs = [[0.0f32; 4]; 24];
+                        for (i, &feet) in self.local_casters.iter().enumerate() {
+                            pairs[2*i] = feet;
+                            pairs[2*i+1] = local_casters::source(feet, &self.indoor_lamps, valid);
+                        }
+                        let n = self.local_casters.len();
+                        data[140..144].copy_from_slice(&(n as f32).to_le_bytes());
+                        self.device.write_buffer(&gb.light_uniform, START as u64, bytemuck::cast_slice(&pairs[..2*n]));
+                    }
                     if self.underground && self.world.as_ref().is_some_and(|world| {
                         world.blockers.table(&self.indoor_lamps).is_some()
                     }) {
@@ -15983,11 +16014,56 @@ pub(crate) mod tests {
             let lit = render_bytes(&mut r, &device, 2);
             let changed = changed_pixels(&dark, &lit);
             assert!(changed > 500, "torch changed {changed} pixels, deferred={deferred}");
+            if deferred {
+                r.set_contact_shadows(true);
+                r.local_casters.push([-2., 0., 0.5, 0.26]);
+                let shadow = render_bytes(&mut r, &device, 2);
+                assert!(changed_pixels(&lit, &shadow) > 100);
+                // A body at the shoulder cannot eclipse the whole flashlight.
+                r.local_casters[0] = [-1.76, 0., 1., 0.26];
+                assert!(render_bytes(&mut r, &device, 2) == lit);
+                r.local_casters[0][0] += 4.;
+                assert!(render_bytes(&mut r, &device, 2) == lit);
+                r.local_casters.clear();
+                r.set_contact_shadows(false);
+            }
             r.set_flashlight(false);
             assert!(dark == render_bytes(&mut r, &device, 2));
             r.set_underground(false);
             assert!(changed_pixels(&dark, &render_bytes(&mut r, &device, 2)) > 500);
         }
+    }
+
+    #[test]
+    fn indoor_lamp_shadow_moves_across_baked_wall_and_clears() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        let (mesh, mut textures, mut batches) = test_world();
+        textures.push(solid_texture([96, 96, 96, 255]));
+        batches[0].lightmap = 2;
+        batches[0].hemi = 2;
+        r.set_underground(true);
+        r.set_indoor_lamps(&[[-2., 1., 2., 6., 1., 1., 1., 0.]]);
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let center = Vec3::new(-2., 1., 0.);
+        r.views_mut()[0].camera = crate::Camera::look_at(center + Vec3::Z, center, 60.);
+        r.set_deferred(true).unwrap();
+        r.set_contact_shadows(true);
+        let empty = render_bytes(&mut r, &device, 2);
+        r.local_casters.push([-2.3, 0., 0.5, 0.26]);
+        let left = render_bytes(&mut r, &device, 2);
+        r.local_casters[0][0] = -1.7;
+        let right = render_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&left, &right) > 100);
+        assert!(changed_pixels(&empty, &left) > 100);
+        r.local_casters.clear();
+        assert!(render_bytes(&mut r, &device, 2) == empty);
     }
 
     #[test]

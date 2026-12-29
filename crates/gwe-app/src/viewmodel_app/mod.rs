@@ -671,12 +671,13 @@ impl ViewModelApp {
         &mut self,
         views: &[RenderView],
         aiming: bool,
+        reloading: bool,
         dt: f32,
         wall_source: near_wall::Source<'_>,
     ) -> Option<near_wall::Ray> {
         let cam = primary_camera(views).filter(|_| self.visible)?;
         let ray = self.near_wall.as_mut().and_then(|pose| pose.probe(&cam, wall_source, dt));
-        let blocked = self.near_wall.as_ref().is_some_and(near_wall::Pose::blocks_aim);
+        let blocked = reloading || self.near_wall.as_ref().is_some_and(near_wall::Pose::blocks_aim);
         // Forced screenshots start fully aimed in open space. At a wall
         // both forced and interactive aim release and return smoothly.
         let step = if self.forced_aim && self.frames == 0 {
