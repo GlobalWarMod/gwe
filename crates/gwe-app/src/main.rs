@@ -667,7 +667,7 @@ fn print_help() {
     println!("  --deferred           deferred-lite: GBuffer (G0/G1/G2 + depth) -> full-screen lighting -> sky -> transparent forward");
     println!("  --contact-ao / --no-contact-ao   short-range AO (primary deferred view, default off)");
     println!("  --gtao / --no-gtao   horizon AO replaces --contact-ao (primary deferred view, default off)");
-    println!("  --contact-shadows / --no-contact-shadows   sun contact shadows (primary deferred view, default off)");
+    println!("  --contact-shadows / --no-contact-shadows   sun contacts and NPC shadows from lamps and flashlight (primary deferred view, default off)");
     println!("  --local-bounce / --no-local-bounce   indirect light on nearby characters (primary deferred view, default off)");
     println!("  --no-deferred        forward scene pass (default)");
     println!("  --floor-probes / --no-floor-probes   baked floor bounce on characters (deferred, default off)");

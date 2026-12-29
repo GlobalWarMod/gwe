@@ -3,8 +3,8 @@ use glam::Vec3;
 const LIMIT: usize = 12;
 const RADIUS: f32 = 0.26;
 
-pub(super) fn select(eye: Vec3, feet: impl Iterator<Item = Vec3>) -> Vec<[f32; 4]> {
-    // Keep a sorted prefix on the stack. Only the returned Vec allocates.
+pub(super) fn update(out: &mut Vec<[f32; 4]>, eye: Vec3, feet: impl Iterator<Item = Vec3>) {
+    // Sort on the stack and reuse the renderer staging allocation.
     let mut nearest = [(0.0_f32, Vec3::ZERO); LIMIT];
     let mut len = 0;
     for p in feet {
@@ -31,10 +31,41 @@ pub(super) fn select(eye: Vec3, feet: impl Iterator<Item = Vec3>) -> Vec<[f32; 4
             nearest[index] = (dist, p);
         }
     }
-    nearest[..len]
-        .iter()
-        .map(|&(_, p)| p.extend(RADIUS).to_array())
-        .collect()
+    out.clear();
+    out.extend(
+        nearest[..len]
+            .iter()
+            .map(|&(_, p)| p.extend(RADIUS).to_array()),
+    );
+}
+
+pub(super) fn source(
+    feet: [f32; 4],
+    lamps: &[[f32; 8]],
+    blockers: Option<&super::lamp_blockers::Blockers>,
+) -> [f32; 4] {
+    let center = Vec3::from_slice(&feet) + Vec3::Y;
+    let mut best = [0.; 4];
+    for (i, lamp) in lamps.iter().enumerate() {
+        let d2 = center.distance_squared(Vec3::from_slice(lamp));
+        if d2 >= lamp[3] * lamp[3] {
+            continue;
+        }
+        let fade = 1. - d2 / (lamp[3] * lamp[3]);
+        let power =
+            fade * fade * Vec3::from_slice(&lamp[4..]).dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        if power > best[3] && !blockers.is_some_and(|b| b.blocked(i, center)) {
+            best = [lamp[0], lamp[1], lamp[2], power];
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+fn select(eye: Vec3, feet: impl Iterator<Item = Vec3>) -> Vec<[f32; 4]> {
+    let mut out = Vec::new();
+    update(&mut out, eye, feet);
+    out
 }
 
 #[cfg(test)]
