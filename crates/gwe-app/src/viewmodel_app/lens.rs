@@ -30,9 +30,12 @@ impl Surface {
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = -lo;
         let mut area = Vec3::ZERO;
+        if self.indices.len() % 3 != 0 {
+            return None;
+        }
+        let point = |i: u32| self.vertices.get(i as usize).copied().map(Vec3::from_array);
         for tri in self.indices.chunks_exact(3) {
-            let [a, b, c] =
-                [tri[0], tri[1], tri[2]].map(|i| Vec3::from_array(self.vertices[i as usize]));
+            let [a, b, c] = [point(tri[0])?, point(tri[1])?, point(tri[2])?];
             lo = lo.min(a).min(b).min(c);
             hi = hi.max(a).max(b).max(c);
             area += (b - a).cross(c - a);
@@ -201,6 +204,26 @@ pub(super) fn detect(root: &str, model: &mut ViewModelModel) -> Option<Lens> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_disc_indices_fall_back_without_panicking() {
+        let mut disc = Surface {
+            vertices: (0..16)
+                .map(|i| {
+                    let (y, x) = (i as f32 * std::f32::consts::TAU / 16.0).sin_cos();
+                    [x * 0.01, -y * 0.01, 0.0]
+                })
+                .collect(),
+            indices: (1..15).flat_map(|i| [0, i, i + 1]).collect(),
+            uvs: vec![[0.0; 2]; 16],
+            texture: String::new(),
+        };
+        assert!(disc.aperture().is_some());
+        disc.indices.push(0);
+        assert!(disc.aperture().is_none());
+        disc.indices.extend([1, 16]);
+        assert!(disc.aperture().is_none());
+    }
 
     #[test]
     fn real_lens_materials_preserve_uvs_and_only_remove_the_two_discs() {

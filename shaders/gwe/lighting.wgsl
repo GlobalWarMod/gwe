@@ -4,6 +4,7 @@ struct LightUniform {
     cam_pos: vec4<f32>, // xyz: camera
     clear: vec4<f32>,
     params: vec4<f32>,
+    blockers: array<vec4<f32>, 768>,
 };
 @group(0) @binding(0) var<uniform> light: LightUniform;
 @group(0) @binding(1) var<uniform> env: EnvironmentUniform;
@@ -261,6 +262,30 @@ fn local_bounce(coord: vec2<i32>, size: vec2<f32>, pos: vec3<f32>, n: vec3<f32>,
 }
 
 #endif
+// Two-sided segment test against static geometry, including off-screen walls.
+fn lamp_blocked(pos: vec3<f32>, delta: vec3<f32>, index: u32) -> bool {
+    let bias = 0.025 / max(length(delta), 0.001);
+    for (var j = 0u; j < 8u; j++) {
+        let k = index * 24u + 3u * j;
+        let a = light.blockers[k];
+        if (a.w == 0.0) { break; }
+        let e1 = light.blockers[k + 1u].xyz;
+        let e2 = light.blockers[k + 2u].xyz;
+        let h = cross(delta, e2);
+        let det = dot(e1, h);
+        if (abs(det) < 1e-6) { continue; }
+        let s = pos - a.xyz;
+        let q = cross(s, e1);
+        let u = dot(s, h) / det;
+        let v = dot(delta, q) / det;
+        let t = dot(e2, q) / det;
+        if (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > bias && t < 1.0 - bias) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Six 5 cm steps toward the sun. For the perspective game camera the
 // inverse VP basis lengths give the horizontal and vertical FOV tangents.
 fn sun_contact(pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, depth: f32, size: vec2<f32>, lamp: bool) -> f32 {
@@ -391,7 +416,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let face = contact_normal(coord, size, d, world_pos, n);
             let dir = lamps.delta / max(length(lamps.delta), 0.32);
             if (dot(face, dir) > 0.05) {
-                color -= g0.rgb * lamps.direct * sun_contact(world_pos, face, lamps.delta, depth, size, true);
+                var shade = 0.0;
+                if (light.params.w > 1.5 && lamp_blocked(world_pos, lamps.delta, lamps.index)) {
+                    shade = 0.95 * (1.0 - smoothstep(6.0, 12.0, depth));
+                } else {
+                    shade = sun_contact(world_pos, face, lamps.delta, depth, size, true);
+                }
+                color -= g0.rgb * lamps.direct * shade;
             }
         }
     }

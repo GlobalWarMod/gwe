@@ -750,9 +750,13 @@ struct WorldBatchGpu {
     source_batch: u32,
 }
 
+#[path = "lamp_blockers.rs"]
+mod lamp_blockers;
+
 /// GPU side of the world mesh (static level geometry) uploaded via
 /// [`Renderer::set_world`] / [`Renderer::set_world_batches`].
 struct WorldGpu {
+    blockers: lamp_blockers::Blockers,
     floor_probes: Option<FloorProbes>,
     vb: Buffer,
     ib: Buffer,
@@ -5227,6 +5231,7 @@ impl Renderer {
             .collect();
         let resolver = RangeResolver::new(generation, index_count, batch_entries, material_flags);
         self.world = Some(WorldGpu {
+            blockers: lamp_blockers::Blockers::build(mesh, batches, &self.indoor_lamps),
             floor_probes: if self.floor_probes {
                 FloorProbes::build(mesh, textures, batches)
             } else {
@@ -10101,7 +10106,7 @@ impl Renderer {
                 )
                 .to_cols_array();
                 let cam = view.camera.position.to_array();
-                let mut data = [0u8; LIGHT_UNIFORM_BYTES as usize];
+                let mut data = [0u8; 176];
                 for i in 0..16 {
                     data[i * 4..i * 4 + 4].copy_from_slice(&inv[i].to_le_bytes());
                     data[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&view_mat[i].to_le_bytes());
@@ -10120,6 +10125,12 @@ impl Renderer {
                 }
                 if view_index == PRIMARY_VIEW_INDEX && self.contact_shadows {
                     data[172..176].copy_from_slice(&1.0_f32.to_le_bytes());
+                    if self.underground {
+                        if let Some(table) = self.world.as_ref().and_then(|w| w.blockers.table(&self.indoor_lamps)) {
+                            data[172..176].copy_from_slice(&2.0_f32.to_le_bytes());
+                            self.device.write_buffer(&gb.light_uniform, 176, table);
+                        }
+                    }
                 }
                 self.device.write_buffer(&gb.light_uniform, 0, &data);
             }
@@ -12113,7 +12124,7 @@ pub(crate) mod tests {
     /// Two quads in front of the default cameras, one material batch each:
     /// quad A (`indices 0..6`, red, texture 0) and quad B (`indices 6..12`,
     /// blue, texture 1).
-    fn test_world() -> (WorldMesh, Vec<WorldTexture>, Vec<MaterialBatch>) {
+    pub(super) fn test_world() -> (WorldMesh, Vec<WorldTexture>, Vec<MaterialBatch>) {
         // pos(3) uv(2) normal(3) lm_uv(2) = 10 floats per vertex.
         let mut vertices: Vec<f32> = Vec::new();
         for (x0, x1) in [(-3.0f32, -1.0f32), (1.0, 3.0)] {
@@ -12498,6 +12509,17 @@ pub(crate) mod tests {
             .enumerate().any(|(i, (a, b))| i % 128 < 64 && b[0] < a[0]));
         r.set_contact_shadows(false);
         assert!(render_bytes(&mut r, &device, 2) == exposed);
+        // Upload with the lamp present, then cull the wall from camera depth.
+        // Only the world-space segment test can still see this blocker.
+        r.set_world_batches(&mesh, &textures, &batches[..1]).unwrap();
+        r.set_world_view_ranges(0, &[]).unwrap();
+        let hidden = render_bytes(&mut r, &device, 2);
+        r.set_contact_shadows(true);
+        let occluded = render_bytes(&mut r, &device, 2);
+        assert!(hidden.chunks_exact(4).zip(occluded.chunks_exact(4))
+            .enumerate().any(|(i, (a, b))| i % 128 < 64 && b[0] < a[0]));
+        r.set_contact_shadows(false);
+        r.clear_world_view_ranges(0);
         r.set_local_bounce(true);
         r.set_underground(false);
         batches[0].lightmap = 3;
