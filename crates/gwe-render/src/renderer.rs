@@ -1515,6 +1515,7 @@ pub struct Renderer {
     crowd_options: crate::CrowdOptions,
     crowd_stats: crate::CrowdStats,
     ray_actors: local_skin::RayActors,
+    ray_npc_detail: u32,
     crowd_actors: Vec<crate::crowd::Actor>,
     crowd_color_distance: f32,
     crowd_indices: Vec<u32>,
@@ -2071,6 +2072,17 @@ impl Renderer {
                         log::warn!("GTAO setup failed, keeping ordinary lighting: {e}");
                     }
                 }
+            }
+        }
+    }
+
+    /// Choose the near distance for articulated NPC ray geometry.
+    pub fn set_ray_npc_detail(&mut self, detail: u32) {
+        let detail = detail.min(2);
+        if self.ray_npc_detail != detail {
+            self.ray_npc_detail = detail;
+            if let Some(history) = &mut self.ray_history {
+                history.reset();
             }
         }
     }
@@ -4635,6 +4647,7 @@ impl Renderer {
             crowd_hiz_forced: std::env::var("GWE_CROWD_HIZ").as_deref() == Ok("force"),
             crowd_hiz: Default::default(),
             ray_actors: local_skin::RayActors::default(),
+            ray_npc_detail: 1,
             crowd_actors: Vec::new(),
             crowd_color_distance: f32::INFINITY,
             crowd_indices: Vec::new(),
@@ -9936,7 +9949,7 @@ impl Renderer {
                     *range as f32 * self.ray_budget);
                 let palettes = self.skinned.as_ref()
                     .map_or(&[][..], |s| s.batch_palettes_staging.as_slice());
-                let boxes = self.ray_actors.animate(palettes, actors);
+                let boxes = self.ray_actors.animate(palettes, actors, self.ray_npc_detail, *range);
                 self.device.update_ray_actors(scene, boxes);
             }
         }
