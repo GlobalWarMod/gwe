@@ -655,7 +655,7 @@ fn print_help() {
     println!("  --ui <screen>        GlobalWar UI screen to overlay (e.g. gw_main_tiles, maingame_16, ui_mm_opt)");
     println!("  --ui-lang rus|eng    UI localization language (default rus)");
     println!("  --ui-lua <module>    Lua UI module (scripts/<module>/main.lua) drawn through the UI pass");
-    println!("  --lua-ui-scale N      Lua screen accessibility multiplier, 0.75..2 (default 1)");
+    println!("  --lua-ui-scale N      Lua screen and HUD accessibility multiplier, 0.75..2 (default 1)");
     println!("  --ui-screen <name>   Lua UI screen to present (default: the module name)");
     println!("  --ui-hud            attach the Rust HUD + inventory overlay (with --ui-lua)");
     println!("  --hud-inventory     start with the HUD inventory panel open");
