@@ -190,3 +190,49 @@ fn npc_travel_rejects_bad_packets() {
     b[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(WorldSim::validate_npc_packet(&b).is_err());
 }
+#[test]
+fn npc_travel_roundtrip_with_vacant_slots() {
+    let root = std::env::var("GWE_TEST_ROOT").unwrap_or_else(|_| r"D:\Games\GlobalWarRust".into());
+    if !std::path::Path::new(&root)
+        .join("gamedata/levels/labx8/level.cform")
+        .is_file()
+    {
+        return;
+    }
+    let config = SimConfig {
+        root,
+        level: "labx8".into(),
+        agents: 6,
+        ..SimConfig::default()
+    };
+    let mut source = WorldSim::new(&config).unwrap();
+    let mut target = WorldSim::new(&config).unwrap();
+    let pos = target.agent_position(4).unwrap();
+    let feet = [pos.x, pos.y - spawn_layout::CAPSULE_CENTER, pos.z];
+    source.reserve_travel_slots(2).unwrap();
+    target.reserve_travel_slots(2).unwrap();
+    let slot = source.agents[0].entity;
+    source.world.get_mut::<Agent>(slot).unwrap().hp = 73.;
+    source.agents[0].combat.ammo = 11;
+    source.agents[0].attitude = AttitudeState::from_score(-40);
+    let bytes = source.export_npc(0).unwrap();
+    assert!(source.remove_agent(0));
+    assert!(source.export_npc(0).is_err());
+    let before = target.save_snapshot().unwrap();
+    assert!(target.import_npc(&bytes, [f32::NAN; 3]).is_err());
+    assert_eq!(before, target.save_snapshot().unwrap());
+    let dest = target.import_npc(&bytes, feet).unwrap();
+    assert_eq!(dest, 4);
+    assert_eq!(target.agent_identity(dest), Some((4, 2)));
+    assert!(target.import_npc(&bytes, feet).is_err());
+    let restored = WorldSim::from_snapshot(&config, &target.save_snapshot().unwrap()).unwrap();
+    assert_eq!(restored.agent_hp(dest), 73.);
+    assert_eq!(restored.agent_ammo(dest), 11);
+    assert_eq!(restored.agent_attitude_score(dest), Some(-40));
+    assert!(restored.agent_removed(5));
+    assert!(
+        WorldSim::from_snapshot(&config, &source.save_snapshot().unwrap())
+            .unwrap()
+            .agent_removed(0)
+    );
+}
