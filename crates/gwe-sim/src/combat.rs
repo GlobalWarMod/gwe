@@ -2710,7 +2710,12 @@ impl WorldSim {
                         let i = start + offset;
                         if agents[i].combat.target.is_none() && combat.scan_alive[i] != 0 {
                             let bit = 1 << (offset % 64);
-                            mask[offset / 64] |= bit;
+                            // A panic cannot expire during this volley. It
+                            // suppresses squad alerts but not hearing.
+                            let c = &agents[i].combat;
+                            if !(c.panic && now < c.panic_until_tick) {
+                                mask[offset / 64] |= bit;
+                            }
                             if agents[i].combat.los_candidate.is_none() {
                                 hear[offset / 64] |= bit;
                             }
@@ -2720,6 +2725,18 @@ impl WorldSim {
                         else {
                             continue;
                         };
+                        // Waiting heals have no HP write or retreat refresh.
+                        // Their old HP is safe for the prepared shooter facts.
+                        if step.action == npc::ACT_HEAL {
+                            let c = &agents[i].combat;
+                            if c.timed_action == npc::ACT_HEAL
+                                && !c.retreating
+                                && tick.saturating_sub(c.last_damaged_tick) < combat.timing.heal_safe_ticks
+                            {
+                                mask[offset / 64] &= !(1 << (offset % 64));
+                                continue;
+                            }
+                        }
                         // Only the shooter owns these two facts. Leave action
                         // entry, failed checks and replanning to the owner.
                         if let Some(t) = step.ongoing_shot(agents, combat, tick) {
@@ -2730,12 +2747,8 @@ impl WorldSim {
                         out.push(step);
                     }
                 });
-            // Dense listener sets benefit from the existing contiguous scan.
-            if slots.iter().map(|w| w.count_ones() as usize).sum::<usize>() > n / 16 {
-                slots.clear();
-            }
-            self.combat.dense_hearing = slots.is_empty()
-                && hearing.iter().map(|w| w.count_ones() as usize).sum::<usize>() > n / 16;
+            self.combat.dense_hearing =
+                hearing.iter().map(|w| w.count_ones() as usize).sum::<usize>() > n / 16;
             self.combat.listener_slots = slots;
             self.combat.hearing_slots = hearing;
             let _apply = gwe_profiler::zone!("combat/apply_prepared");
@@ -2754,6 +2767,17 @@ impl WorldSim {
                     self.combat.heal_steps[step.slot] = true;
                 }
                 self.apply_timed_step(step, tick, counters, &mut fire_reqs);
+                // Only an unfinished heal excludes the slot. Neither damage
+                // nor a squad alert interrupts healing during confirmation.
+                // Keep the independent hearing mask and the target-loss path.
+                if step.action == npc::ACT_HEAL && self.combat_is_healing(step.slot) {
+                    self.combat.listener_slots[step.slot / 64] &= !(1 << (step.slot % 64));
+                }
+            }
+            // Choose the contiguous scan after action entry and healing.
+            let slots = &mut self.combat.listener_slots;
+            if slots.iter().map(|w| w.count_ones() as usize).sum::<usize>() > n / 16 {
+                slots.clear();
             }
             self.combat.timed_steps = chunks;
         } else {
@@ -3821,6 +3845,50 @@ mod tests {
         brain.ws.set_num(npc::N_AMMO, ammo as f32);
         brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
         brain.apply_plan(npc::GOAL_COMBAT, TEST_FIRE_PLAN.to_vec());
+    }
+
+    #[test]
+    fn healing_and_panicking_allies_hear_fire_without_taking_a_squad_target() {
+        if !combat_assets_available() {
+            return;
+        }
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| {
+                let mut sim = combat_test_world(CROWD_MIN + 1);
+                // Keep the eligible set sparse. Only these five slots have
+                // positions in range of the volley.
+                for i in 8..sim.agents.len() {
+                    sim.agents[i].combat.target = Some(1 - (i as u32 & 1));
+                }
+                place_pair(&mut sim, 0, 1, 0.);
+                for i in [3, 5, 7] {
+                    place_agent(&mut sim, i, 10., TEST_Y, i as f32);
+                    sim.agents[i].combat.target = None;
+                }
+                sim.combat_set_hp(3, 20.);
+                let brain = sim.brains.brain_mut(3).unwrap();
+                brain.ws.set_fact(npc::F_LOW_HP);
+                brain.ws.set_num(npc::N_HP, 20.);
+                brain.apply_plan(npc::GOAL_HEAL, vec![npc::ACT_HEAL]);
+                let healer = &mut sim.agents[3].combat;
+                healer.timed_action = npc::ACT_HEAL;
+                healer.last_damaged_tick = 119;
+                sim.agents[5].combat.panic = true;
+                sim.agents[5].combat.panic_until_tick = 150;
+                arm_fire_step(&mut sim, 0, 1, 30, test_weapon(45., 1., 1., 1));
+                begin_combat_tick(&mut sim, 120);
+                let mut counters = TickCounters::default();
+                sim.combat_fire(120, &mut counters);
+                assert_eq!(counters.shots, 1);
+                assert_eq!(sim.combat_hp(3), 20.);
+                for i in [3, 5] {
+                    assert_eq!(sim.agents[i].combat.target, None);
+                    assert_eq!(sim.agents[i].combat.los_candidate, Some(0));
+                }
+                assert_eq!(sim.agents[7].combat.target, Some(0));
+            });
+        }
     }
 
     #[test]
