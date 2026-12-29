@@ -294,6 +294,8 @@ struct NavSection {
 
 /// Decoded `Alife` section.
 struct AlifeSection {
+    campaign_epoch_ms: u64,
+    campaign_scale: u32,
     enabled: bool,
     steps: u64,
     step_ms_sum: f64,
@@ -1717,6 +1719,13 @@ fn encode_alife_section_bytes(sec: &AlifeSection) -> Vec<u8> {
         w.u32(id);
         w.u32(gen);
     }
+    // Preserve legacy bytes for the default clock. Older readers reject the
+    // extension as trailing data rather than silently changing the time base.
+    if sec.campaign_epoch_ms != 0 || sec.campaign_scale != 1 {
+        w.u32(u32::from_le_bytes(*b"CLK1"));
+        w.u64(sec.campaign_epoch_ms);
+        w.u32(sec.campaign_scale);
+    }
     w.finish()
 }
 
@@ -2281,6 +2290,8 @@ impl WorldSim {
             orders_skipped: bridge.map_or(0, |a| a.orders_skipped),
             alife_rate: self.alife_rate,
             world: bridge.map(|b| b.world.export_state()),
+            campaign_epoch_ms: self.campaign_epoch_ms,
+            campaign_scale: self.campaign_scale,
             order_cursor: self.alife_order_cursor.min(u32::MAX as usize) as u32,
             member_slots: self.alife_member_slot.clone(),
             member_generations: self.alife_member_generation.clone(),
@@ -2892,6 +2903,19 @@ impl WorldSim {
             let gen = r.u32()?;
             squad_last_leader.push((id, gen));
         }
+        let (campaign_epoch_ms, campaign_scale) = if r.remaining() == 16 {
+            if r.u32()? != u32::from_le_bytes(*b"CLK1") {
+                return Err(SnapshotError::InvalidData("unknown campaign clock".into()));
+            }
+            let epoch = r.u64()?;
+            let scale = r.u32()?;
+            if !(1..=60).contains(&scale) {
+                return Err(SnapshotError::InvalidData("invalid campaign scale".into()));
+            }
+            (epoch, scale)
+        } else {
+            (0, 1)
+        };
         if !r.is_empty() {
             return Err(SnapshotError::InvalidData(format!(
                 "Alife section has {} trailing bytes",
@@ -2922,6 +2946,8 @@ impl WorldSim {
             orders_skipped,
             alife_rate,
             world,
+            campaign_epoch_ms,
+            campaign_scale,
             order_cursor,
             member_slots,
             member_generations,
@@ -4023,6 +4049,8 @@ impl WorldSim {
             bridge.reset_review_counters();
         }
         // Plan 58 A1/A2: restore the member bindings and the squad order keys.
+        self.campaign_epoch_ms = d.alife.campaign_epoch_ms;
+        self.campaign_scale = d.alife.campaign_scale;
         self.alife_order_cursor = d.alife.order_cursor as usize;
         self.alife_member_slot = d.alife.member_slots.clone();
         self.alife_member_generation = d.alife.member_generations.clone();
@@ -4691,6 +4719,22 @@ return mod
             "reopened Lua module keeps running after load"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn campaign_clock_migrates_default_and_roundtrips_custom_epoch() {
+        if !level_available() { return; }
+        let config = SimConfig { root: ROOT.into(), level: "labx8".into(), agents: 16, hz: 60, ..Default::default() };
+        let mut a = WorldSim::new(&config).unwrap();
+        let old = a.save_snapshot().unwrap();
+        let legacy = WorldSim::from_snapshot(&config, &old).unwrap();
+        assert_eq!(legacy.campaign_time(), a.campaign_time());
+        a.configure_campaign_clock(86_399_999, 7).unwrap();
+        a.tick();
+        assert!(a.configure_campaign_clock(0, 1).is_err());
+        let b = WorldSim::from_snapshot(&config, &a.save_snapshot().unwrap()).unwrap();
+        assert_eq!(b.campaign_time(), a.campaign_time());
+        assert_eq!(b.campaign_time().unwrap().day, 1);
     }
 
     #[test]
