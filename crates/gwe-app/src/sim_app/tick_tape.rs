@@ -32,6 +32,7 @@ fn replay(root: &str, fps: u32, perturb: bool) -> Vec<Commit> {
         assert!(frames < 700);
         let plan = rt.schedule_paced(1.0 / fps as f32, false, fps);
         let inputs = WorldInput {
+            prop: None,
             player: Some(&mut pl),
             host: None,
             cull: None,

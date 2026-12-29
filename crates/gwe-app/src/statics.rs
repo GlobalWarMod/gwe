@@ -70,6 +70,7 @@ pub const MAX_STATIC_OBJECTS: usize = 50_000;
 pub struct StaticOptions {
     /// Load and draw the spawn objects (`--no-statics` turns it off).
     pub statics: bool,
+    pub prop_doors: bool,
     /// Append the `level.cform` debug overlay (`--draw-colliders`).
     pub draw_colliders: bool,
     /// PBR-lite THM bump / specular conversion of the static materials
@@ -81,6 +82,7 @@ impl Default for StaticOptions {
     fn default() -> Self {
         Self {
             statics: true,
+            prop_doors: false,
             draw_colliders: false,
             pbr: true,
         }
@@ -940,6 +942,7 @@ fn append_spawn_statics(
     draws: &mut Vec<VisualDrawRef>,
     cull_map: bool,
     pbr: bool,
+    prop_doors: bool,
     stats: &mut StaticStats,
     report: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -955,6 +958,25 @@ fn append_spawn_statics(
     };
     let spawn = SpawnFile::parse_level_spawn(&spawn_bytes)
         .map_err(|e| format!("{spawn_path}: {e}"))?;
+    // Generic physics sections store the instance model in the spawn
+    // packet. Only accept simple door asset names in this opt-in path.
+    let mut doors = HashMap::new();
+    if prop_doors {
+        let chunks = gwe_assets_xray::chunk::read_chunks_bounded(&spawn_bytes, 1_000_000)
+            .map_err(|e| e.to_string())?;
+        for ch in chunks.into_iter().filter(|ch| !ch.compressed) {
+            let packet = &spawn_bytes[ch.offset..ch.end()];
+            let prefix = br"dynamics\door\";
+            if let Some(offset) = packet.windows(prefix.len()).position(|v| v == prefix) {
+                let name = &packet[offset + prefix.len()..];
+                if let Some(end) = name.iter().position(|&b| b == 0) {
+                    if end > 0 && name[..end].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+                        doors.insert(ch.id, format!("dynamics/door/{}", String::from_utf8_lossy(&name[..end])));
+                    }
+                }
+            }
+        }
+    }
     drop(spawn_bytes);
     let spawn = stats.spawn.insert(spawn);
     stats.spawn_objects = spawn.objects.len();
@@ -1000,7 +1022,7 @@ fn append_spawn_statics(
             break;
         }
         let section = obj.section.to_ascii_lowercase();
-        let Some(visual) = index.visuals.get(&section) else {
+        let Some(visual) = index.visuals.get(&section).or_else(|| doors.get(&obj.spawn_id)) else {
             stats.objects_skipped += 1;
             continue;
         };
@@ -1426,7 +1448,7 @@ pub(crate) fn append_to_level(
     let cull_map = !draws.is_empty() && !bounds.visuals.is_empty();
     if opts.statics {
         if let Err(e) = append_spawn_statics(
-            root, registry, cancel, bias, level_name, mesh, textures, batches, bounds, draws, cull_map, opts.pbr, &mut stats,
+            root, registry, cancel, bias, level_name, mesh, textures, batches, bounds, draws, cull_map, opts.pbr, opts.prop_doors, &mut stats,
             report,
         ) {
             log::warn!("statics: {e}");
