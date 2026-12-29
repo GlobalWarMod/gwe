@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 pub(super) struct Routes(BTreeMap<String, BTreeMap<String, Vec<[f32; 3]>>>);
 
 impl Routes {
+    pub(crate) fn level_names(&self) -> impl Iterator<Item = String> + '_ {
+        self.0.keys().cloned()
+    }
     pub(super) fn from_spawn(graph: &GameGraph, spawn: &SpawnFile) -> Self {
         let mut routes = Self::default();
         for edge in &spawn.transitions {

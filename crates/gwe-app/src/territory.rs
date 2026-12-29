@@ -114,7 +114,8 @@ impl Territory {
                 } else if d.relation(faction, &c.owner) < 0 {
                     0
                 } else {
-                    1
+                    // Neutral property cannot be seized. Prefer a friendly garrison.
+                    3
                 }
             })
             .map(|(_, p)| *p)

@@ -14,6 +14,7 @@ use std::{
 };
 pub const RESERVE: usize = 32;
 pub const KEY: &str = "__transit";
+mod politics;
 mod residents;
 const LIMIT: usize = 65536;
 
@@ -86,6 +87,8 @@ fn now(rt: &SimRuntime) -> u64 {
     })
 }
 struct Ticket {
+    faction: String,
+    objective: Option<[f32; 3]>,
     goal: Option<String>,
     identities: Vec<Actor>,
     previous: String,
@@ -96,6 +99,7 @@ struct Ticket {
 }
 #[derive(Default)]
 pub struct Traffic {
+    politics: politics::Politics,
     dormant: BTreeMap<String, residents::Dormant>,
     aliases: BTreeMap<Actor, Actor>,
     waiting: VecDeque<Ticket>,
@@ -106,11 +110,16 @@ pub struct Traffic {
 }
 impl Traffic {
     pub fn load(store: &SaveStore) -> Self {
-        let result = store
+        let mut result = store
             .atlas()
             .get(KEY)
             .map(|data| Self::decode(data).expect("validated NPC archive"))
             .unwrap_or_default();
+        result.politics.relations =
+            crate::diplomacy::Diplomacy::load(store.root()).unwrap_or_else(|e| {
+                log::warn!("faction config unavailable: {e}");
+                Default::default()
+            });
         log::info!(
             "atlas loaded entries={} npc_pending={} migrated={}",
             store.atlas().len(),
@@ -131,7 +140,7 @@ impl Traffic {
     }
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.raw(b"NPC3");
+        w.raw(b"NPC4");
         w.u32(self.aliases.len() as u32);
         for (a, id) in &self.aliases {
             a.write(&mut w);
@@ -141,6 +150,13 @@ impl Traffic {
         for t in &self.waiting {
             w.u32(t.identities.len() as u32);
             w.str(&t.previous);
+            w.str(&t.faction);
+            w.u32(t.objective.is_some() as u32);
+            if let Some(pos) = t.objective {
+                for v in pos {
+                    w.f32(v)
+                }
+            }
             w.u32(t.goal.is_some() as u32);
             if let Some(goal) = &t.goal {
                 w.str(goal);
@@ -162,13 +178,15 @@ impl Traffic {
             w.str(name);
             d.write(&mut w);
         }
+        self.politics.write(&mut w);
         w.into_vec()
     }
     pub fn decode(data: &[u8]) -> Result<Self, String> {
         let mut r = Reader::new(data);
         let version = r.read_exact(4, "NPC version").map_err(|e| e.to_string())?;
         let legacy = version == b"NPC1";
-        let v3 = version == b"NPC3";
+        let v4 = version == b"NPC4";
+        let v3 = v4 || version == b"NPC3";
         if !legacy && !v3 && version != b"NPC2" {
             return Err("bad NPC archive".into());
         }
@@ -199,6 +217,29 @@ impl Traffic {
                 return Err("invalid party size".into());
             }
             let previous = if legacy { None } else { Some(level(&mut r)?) };
+            let faction = if v4 {
+                politics::faction(&mut r)?
+            } else {
+                String::new()
+            };
+            let objective = if v4 {
+                match r.u32().map_err(|e| e.to_string())? {
+                    0 => None,
+                    1 => {
+                        let mut p = [0.; 3];
+                        for v in &mut p {
+                            *v = r.f32().map_err(|e| e.to_string())?;
+                        }
+                        if !p.iter().all(|v| v.is_finite()) || faction.is_empty() {
+                            return Err("invalid smart position".into());
+                        }
+                        Some(p)
+                    }
+                    _ => return Err("invalid target".into()),
+                }
+            } else {
+                None
+            };
             let goal = if v3 {
                 match r.u32().map_err(|e| e.to_string())? {
                     0 => None,
@@ -245,6 +286,8 @@ impl Traffic {
             }
             out.pending += size;
             out.waiting.push_back(Ticket {
+                faction,
+                objective,
                 goal,
                 identities,
                 previous,
@@ -270,26 +313,39 @@ impl Traffic {
                 }
             }
         }
+        if v4 {
+            out.politics = politics::Politics::read(&mut r)?;
+        }
         if !r.is_empty() {
             return Err("trailing NPC archive bytes".into());
         }
         Ok(out)
     }
-    fn depart(&mut self, rt: &mut SimRuntime, i: usize, d: &Destination) -> Result<(), String> {
+    fn depart(
+        &mut self,
+        rt: &mut SimRuntime,
+        i: usize,
+        d: &Destination,
+        sites: &crate::territory::Sites,
+    ) -> Result<(), String> {
         let size = rt.sim.party_size(i)?;
         if size > 16 || size == 0 || self.aliases.len() + self.pending + size > LIMIT {
             return Err("NPC queue full".into());
         }
+        let faction = self.politics.local(rt, i);
         let packets = rt.sim.export_party(i)?;
         let mut identities = Vec::with_capacity(packets.len());
         for packet in &packets {
             let (id, generation) = WorldSim::npc_packet_identity(packet).expect("fresh export");
             let slot = Actor(rt.level.clone(), id, generation);
+            self.politics.remove(&slot);
             identities.push(self.aliases.remove(&slot).unwrap_or(slot));
         }
         self.pending += identities.len();
         log::info!("NPC departed {:?} {} -> {}", identities, rt.level, d.level);
-        self.waiting.push_back(Ticket {
+        let mut msg = Ticket {
+            faction,
+            objective: None,
             goal: None,
             identities,
             previous: rt.level.clone(),
@@ -297,7 +353,9 @@ impl Traffic {
             dst: d.level.clone(),
             feet: d.position,
             packets,
-        });
+        };
+        self.politics.assign(&mut msg, sites);
+        self.waiting.push_back(msg);
         Ok(())
     }
     pub fn send(
@@ -308,7 +366,7 @@ impl Traffic {
         dst: &str,
         store: &mut SaveStore,
     ) -> Result<(), String> {
-        self.depart(rt, i, t.link(dst).ok_or("no linked NPC destination")?)?;
+        self.depart(rt, i, t.link(dst).ok_or("no linked NPC destination")?, &t.4)?;
         self.publish(store);
         Ok(())
     }
@@ -328,10 +386,20 @@ impl Traffic {
         let mut dirty = false;
         let count = rt.sim.agent_count();
         self.previous.resize(count, None);
+        if retry {
+            dirty |= self.politics.update(rt, &t.4, &self.waiting, now(rt));
+        }
         if retry && (!self.waiting.is_empty() || !self.dormant.is_empty()) {
             let time = now(rt);
             let front = self.front(time);
-            dirty |= self.release(&t.3, time, locked, &front);
+            let mut views = BTreeMap::new();
+            for f in self.due_factions(time) {
+                views.entry(f.clone()).or_insert_with(|| {
+                    self.politics
+                        .strategic_front(&self.waiting, &t.4, t.3.level_names(), &f)
+                });
+            }
+            dirty |= self.release(t, time, locked, &front, &views);
             let mut attempts = 0;
             // Rotate the prefix so occupied markers cannot starve the rest.
             for _ in 0..self.waiting.len().min(512) {
@@ -351,6 +419,11 @@ impl Traffic {
                                 identity,
                                 rt.level
                             );
+                            self.politics.bind(
+                                Actor(rt.level.clone(), id, generation),
+                                &msg.faction,
+                                msg.feet,
+                            );
                             self.aliases
                                 .insert(Actor(rt.level.clone(), id, generation), identity);
                             self.previous[i] =
@@ -368,7 +441,14 @@ impl Traffic {
                     msg.next_ms = time.saturating_add(DWELL_MS);
                     dirty = true;
                 } else if time >= msg.next_ms {
-                    msg.advance(&t.3, &front, &rt.level, time);
+                    if msg.advance(
+                        &t.3,
+                        views.get(&msg.faction).unwrap_or(&front),
+                        &rt.level,
+                        time,
+                    ) {
+                        self.politics.assign(&mut msg, &t.4);
+                    }
                     dirty = true;
                 }
                 self.waiting.push_back(msg);
@@ -395,7 +475,7 @@ impl Traffic {
             if let Some((old, from, _)) = prior {
                 if old == generation && from != pos {
                     if let Some(d) = t.npc_crossing(from, pos) {
-                        if self.depart(rt, i, d).is_ok() {
+                        if self.depart(rt, i, d, &t.4).is_ok() {
                             dirty = true;
                             self.previous[i] = None;
                         }

@@ -46,6 +46,8 @@ mod transition_probe;
 mod neighbors;
 mod journey;
 mod transit;
+mod diplomacy;
+mod territory;
 mod offline_routes;
 mod weather_app;
 #[cfg(test)]
