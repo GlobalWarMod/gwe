@@ -746,6 +746,7 @@ struct WorldMaterialGpu {
 }
 /// One drawable material range of the world mesh (full material batch).
 struct WorldBatchGpu {
+    vertex_span: [u32; 2],
     bounds: [f32; 4],
     index_start: u32,
     index_count: u32,
@@ -798,6 +799,7 @@ struct WorldGpu {
     has_water: bool,
     /// Material batches in draw order (grouped by base texture).
     batches: Vec<WorldBatchGpu>,
+    draw_by_source: Vec<u32>,
     /// Indices of `batches` sorted by `index_start` (legacy range -> batch
     /// lookup; batches cover the index buffer with disjoint ranges).
     batches_by_start: Vec<u32>,
@@ -4811,6 +4813,70 @@ impl Renderer {
         self.upload_world_paced(mesh, textures, batches, rain_cover, 16 << 20, |_, _| Ok(()))
     }
 
+    /// Replace one rigid object's complete interleaved vertex slice in the
+    /// buffer shared by color and depth passes. Ranges count vertices and
+    /// original (pre-sort) batches. Include all affected batches or use
+    /// 0..0 to scan the entire world. Topology stays unchanged.
+    pub fn update_world_vertices(
+        &mut self,
+        data: &[f32],
+        vertices: std::ops::Range<usize>,
+        batches: std::ops::Range<usize>,
+    ) -> Result<(), RhiError> {
+        let world = self.world.as_mut().ok_or_else(|| {
+            RhiError::Backend("update_world_vertices: no world uploaded".into())
+        })?;
+        if vertices.is_empty()
+            || vertices.end > world.vertex_count as usize
+            || vertices.len().checked_mul(WORLD_VERTEX_FLOATS) != Some(data.len())
+            || (batches.is_empty() && batches != (0..0))
+            || batches.end > world.draw_by_source.len()
+            || !data.iter().all(|v| v.is_finite())
+        {
+            return Err(RhiError::Backend("invalid world vertex update".into()));
+        }
+        let mut min = Vec3::splat(f32::MAX);
+        let mut max = -min;
+        for vertex in data.chunks_exact(WORLD_VERTEX_FLOATS) {
+            let p = Vec3::from_slice(vertex);
+            min = min.min(p);
+            max = max.max(p);
+        }
+        let sphere = ((min + max) * 0.5).extend(min.distance(max) * 0.5);
+        if !sphere.is_finite() {
+            return Err(RhiError::Backend("invalid world object bounds".into()));
+        }
+        let offset = vertices.start as u64 * WORLD_VERTEX_FLOATS as u64 * 4;
+        #[cfg(target_endian = "little")]
+        let bytes = bytemuck::cast_slice(data);
+        #[cfg(target_endian = "big")]
+        let staging: Vec<_> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        #[cfg(target_endian = "big")]
+        let bytes = staging.as_slice();
+        self.device.write_buffer(&world.vb, offset, bytes);
+        let candidates = if batches.is_empty() {
+            0..world.draw_by_source.len()
+        } else {
+            batches
+        };
+        for &draw in &world.draw_by_source[candidates] {
+            let batch = &mut world.batches[draw as usize];
+            let [lo, hi] = batch.vertex_span.map(|v| v as usize);
+            if hi < vertices.start || lo >= vertices.end {
+                continue;
+            }
+            if vertices.contains(&lo) && vertices.contains(&hi) {
+                batch.bounds = sphere.to_array();
+            } else {
+                // Shared material batches must still enclose stationary objects.
+                let center = Vec3::from_slice(&batch.bounds);
+                let radius = center.distance(sphere.truncate()) + sphere.w;
+                batch.bounds[3] = batch.bounds[3].max(radius);
+            }
+        }
+        Ok(())
+    }
+
     /// The caller can flush queued writes and wait for its next upload
     /// allowance before each chunk. An error drops the private candidate.
     pub fn upload_world_paced(
@@ -4977,6 +5043,7 @@ impl Renderer {
         let mut bump_encodings = [0u32; 3];
         let mut spec_materials = 0u32;
         let mut materials: Vec<WorldMaterialGpu> = Vec::new();
+        let mut draw_by_source = vec![0; batches.len()];
         let mut drawable: Vec<WorldBatchGpu> = Vec::with_capacity(ordered.len());
         // Batch table indexed by the caller's batch numbers (original order).
         let mut batch_entries: Vec<BatchEntry> = vec![BatchEntry::default(); batches.len()];
@@ -5145,8 +5212,11 @@ impl Renderer {
                     m
                 }
             };
+            draw_by_source[*source] = drawable.len() as u32;
+            let (bounds, vertex_span) = local_maps::bounds(mesh, b.index_start, b.index_count);
             drawable.push(WorldBatchGpu {
-                bounds: local_maps::bounds(mesh, b.index_start, b.index_count),
+                bounds,
+                vertex_span,
                 index_start: b.index_start,
                 index_count: b.index_count,
                 material,
@@ -5281,6 +5351,7 @@ impl Renderer {
                 .any(|m| m.water && matches!(m.blend, WorldBlendMode::AlphaBlend)),
             materials,
             batches: drawable,
+            draw_by_source,
             batches_by_start,
             resolver,
             legacy_scratch: Vec::new(),
@@ -12364,6 +12435,34 @@ pub(crate) mod tests {
         )
         .ok()?;
         Some((device, renderer))
+    }
+
+    #[test]
+    fn rigid_vertex_update_moves_only_the_selected_shadow_caster() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, mut batches) = test_world();
+        batches.reverse();
+        r.views_mut()[0].camera.position = Vec3::new(0.0, 1.0, 5.0);
+        r.views_mut()[0].camera.target = Vec3::Y;
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let before = render_bytes(&mut r, &device, 4);
+        let original = &mesh.vertices[4 * WORLD_VERTEX_FLOATS..];
+        let mut moved = original.to_vec();
+        for v in moved.chunks_exact_mut(WORLD_VERTEX_FLOATS) {
+            v[0] += 20.0;
+        }
+        assert!(r.update_world_vertices(&moved, 4..9, 0..1).is_err());
+        assert!(r.update_world_vertices(&moved, 4..8, 2..3).is_err());
+        r.update_world_vertices(&moved, 4..8, 0..1).unwrap();
+        let draws = &r.world.as_ref().unwrap().batches;
+        assert_eq!(draws[0].bounds[0], -2.0);
+        assert_eq!(draws[1].bounds[0], 22.0);
+        assert_ne!(before, render_bytes(&mut r, &device, 4));
+        r.update_world_vertices(original, 4..8, 0..0).unwrap();
+        assert_eq!(before, render_bytes(&mut r, &device, 4));
     }
 
     #[test]
