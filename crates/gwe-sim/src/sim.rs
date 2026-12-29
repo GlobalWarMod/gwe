@@ -3602,12 +3602,15 @@ impl WorldSim {
         }
 
         // a) sensors ---------------------------------------------------------------------
-        let t = Instant::now();
-        {
+        // Combat reads distance together with the live position and HP below.
+        let sensors_ns = if self.combat.enabled {
+            0
+        } else {
+            let t = Instant::now();
             let _z = gwe_profiler::zone!("sim/sensors");
             self.sensors(tick, &mut counters);
-        }
-        let sensors_ns = t.elapsed().as_nanos() as u64;
+            t.elapsed().as_nanos() as u64
+        };
 
         // a2) real combat phases (`--combat` only; near-zero cost when disabled) ------------
         let mut combat_sensors_ns = 0u64;
@@ -3922,12 +3925,6 @@ impl WorldSim {
     /// order and the results are identical to the sequential loop.
     fn sensors(&mut self, tick: u64, counters: &mut TickCounters) {
         // Positions come from the dense mirror kept in sync by the commit phase.
-        if self.combat.enabled {
-            // Real combat replaces the synthetic perception/wound slice.
-            let _z = gwe_profiler::zone!("sim/sensors/combat_distance");
-            self.combat_sensors_distance();
-            return;
-        }
         let slot = (tick as usize) % SENSOR_STRIDE;
         let n = self.agents.len();
         if n == 0 {
