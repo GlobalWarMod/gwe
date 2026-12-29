@@ -1342,6 +1342,7 @@ struct WaterPipelines {
 }
 
 struct WaterSsrGpu {
+    clouds: BindGroup,
     opaque: TextureResource,
     pipelines: WaterPipelines,
     depth_group: BindGroup,
@@ -7705,7 +7706,8 @@ impl Renderer {
         self.water_high_retired.retain(|(marker, _)| !marker.ready(now));
     }
 
-    fn build_water_pipelines(&self, ssr: bool) -> Result<WaterPipelines, RhiError> {
+    fn build_water_pipelines(&self, cloud_layout: Option<&BindGroupLayout>) -> Result<WaterPipelines, RhiError> {
+        let ssr = cloud_layout.is_some();
         let device = self.device.clone();
         let vars = if ssr { crate::water::VARS_WATER_SSR } else { VARS_NONE };
         let scene_color_format = if self.hdr {
@@ -7804,7 +7806,7 @@ impl Renderer {
             layout: vec![
                 self.world_layout.clone(),
                 self.world_texture_layout.clone(),
-                self.shadow_sample_layout.clone(),
+                cloud_layout.unwrap_or(&self.shadow_sample_layout).clone(),
                 layout.clone(),
             ],
             vertex: VertexState {
@@ -7893,7 +7895,45 @@ impl Renderer {
         if !self.water_budget_allows(need) {
             return Err(RhiError::Backend("water SSR exceeds the GPU memory budget".into()));
         }
-        let pipelines = self.build_water_pipelines(true)?;
+        // The extra weather atlas would put the SSR pipeline above the
+        // portable limit of 16 sampled textures if it inherited the whole
+        // shadow group. SSR only reads the primary cloud deck in group 2.
+        let entry = |binding, ty| BindGroupLayoutEntry {
+            binding,
+            visibility: ShaderStages::FRAGMENT,
+            ty,
+        };
+        let layout = self.device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "water-ssr-clouds".into(),
+            entries: vec![
+                entry(5, BindingType::UniformBuffer),
+                entry(6, BindingType::Texture2D),
+                entry(7, BindingType::SamplerFiltering),
+            ],
+        })?;
+        let pipelines = self.build_water_pipelines(Some(&layout))?;
+        let clouds = self.device.create_bind_group(&BindGroupDesc {
+            label: "water-ssr-clouds".into(),
+            layout,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 5,
+                    resource: BindingResource::UniformBuffer {
+                        buffer: self.clouds_gpu.uniforms[PRIMARY_VIEW_INDEX].clone(),
+                        offset: 0,
+                        size: CLOUD_UNIFORM_BYTES,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 6,
+                    resource: BindingResource::Texture(self.clouds_gpu.noise.clone()),
+                },
+                BindGroupEntry {
+                    binding: 7,
+                    resource: BindingResource::Sampler(self.world_sampler.clone()),
+                },
+            ],
+        })?;
         let opaque = self.device.create_texture(&TextureDesc::new(
             "water-ssr-opaque",
             target.width,
@@ -7917,6 +7957,7 @@ impl Renderer {
             texture(7, &self.gbuffer[PRIMARY_VIEW_INDEX].g1),
         ]);
         Ok(WaterSsrGpu {
+            clouds,
             opaque,
             pipelines,
             depth_group: self.device.create_bind_group(&copy)?,
@@ -7928,7 +7969,7 @@ impl Renderer {
     fn build_water_high(&self, generation: &WaterGeneration) -> Result<WaterHighGpu, RhiError> {
         let device = self.device.clone();
         let WaterPipelines { pipeline, depth_copy_pipeline, layout, depth_copy_layout } =
-            self.build_water_pipelines(false)?;
+            self.build_water_pipelines(None)?;
         let mut ssr_inputs = None;
         let views = generation.sizes.len();
         let mut depth_copies = Vec::with_capacity(views);
@@ -12193,6 +12234,11 @@ impl Renderer {
                 _ => &self.world_additive_pipeline,
             };
             pe.set_pipeline(pipeline);
+            if *bound_pipeline == 4 && self.water_ssr_for_view(view_index).is_some() {
+                if let Some(bg) = self.shadow_gpu.sample_bind_groups.get(self.shadow_source(view_index)) {
+                    pe.set_bind_group(2, bg, &[]);
+                }
+            }
             if code == 3 {
                 // Water group: uniform + sky atlas + `water_normal`.
                 pe.set_bind_group(3, &self.water_bind_group, &[]);
@@ -12204,7 +12250,10 @@ impl Renderer {
                     .and_then(|wh| wh.water_bind_groups.get(view_index))
                 {
                     Some(bg) => {
-                        let group = self.water_ssr_for_view(view_index).map_or(bg, |ssr| &ssr.water_group);
+                        let group = if let Some(ssr) = self.water_ssr_for_view(view_index) {
+                            pe.set_bind_group(2, &ssr.clouds, &[]);
+                            &ssr.water_group
+                        } else { bg };
                         pe.set_bind_group(3, group, &[]);
                     }
                     None => return,
@@ -16694,7 +16743,14 @@ pub(crate) mod tests {
             bolt_duration: 0.25,
             ..Default::default()
         });
-        r.set_time(180.033);
+        // Use the peak of an actual deterministic flash with the test
+        // period, independent of the timings in a particular game track.
+        let peak = (0..3000).map(|ms| ms as f32 * 0.001)
+            .filter_map(|t| flash_at(t, 3., 0.25, 0.).map(|f| (t, f.intensity)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("first storm cycle includes a flash").0;
+        assert!(r.fx.lightning_enabled());
+        r.set_time(peak);
         let arcs = render_bytes(&mut r, &device, 2);
         assert!(r.water_uniform_floats()[11] > 0.5);
         r.sky_clock.controls.surge_arcs = 0.;
