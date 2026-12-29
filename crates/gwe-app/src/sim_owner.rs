@@ -331,6 +331,45 @@ struct World {
     time: Instant,
 }
 
+/// The platform may stop redraws completely while hidden. Retire a local
+/// owner once, then rebase both clocks on the first *actual* redraw.
+/// Focus, visibility and zero-size notifications need not arrive together.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) enum LocalPresentation {
+    #[default]
+    Active,
+    Hidden,
+    Waking,
+}
+
+impl LocalPresentation {
+    /// Returns true only for the edge that needs to drain the owner.
+    pub fn visibility(&mut self, threaded: bool, hidden: bool) -> bool {
+        if !threaded {
+            return false;
+        }
+        if hidden {
+            return std::mem::replace(self, Self::Hidden) != Self::Hidden;
+        }
+        if *self == Self::Hidden {
+            *self = Self::Waking;
+        }
+        false
+    }
+
+    pub fn hidden(&self) -> bool {
+        *self == Self::Hidden
+    }
+
+    pub fn begin_frame(&mut self) -> bool {
+        if *self != Self::Waking {
+            return false;
+        }
+        *self = Self::Active;
+        true
+    }
+}
+
 // Window initialization and the first redraw can be separated by shader
 // compilation or an OS stall. Start local player and world clocks together
 // at redraw. Subsequent stalls must still reach the fixed clock unchanged.
@@ -884,6 +923,37 @@ mod tests {
     use super::*;
     use gwe_core::fixed_clock::{FixedClock, PausePolicy};
 
+
+    #[test]
+    fn local_visibility_drains_once_and_rebases_only_the_first_visible_frame() {
+        let mut state = LocalPresentation::default();
+        assert!(!state.visibility(true, false));
+        assert!(!state.begin_frame());
+        for _ in 0..2 {
+            assert!(state.visibility(true, true));
+            assert!(!state.visibility(true, true));
+            assert!(state.hidden());
+            assert!(!state.begin_frame());
+            assert!(!state.visibility(true, false));
+            assert!(!state.visibility(true, false));
+            assert!(!state.hidden());
+            // A second minimize can interrupt the wake before any redraw.
+            assert!(state.visibility(true, true));
+            assert!(!state.visibility(true, false));
+            assert!(state.begin_frame());
+            assert!(!state.begin_frame());
+        }
+    }
+
+    #[test]
+    fn visibility_does_not_suspend_network_or_synchronous_worlds() {
+        let mut state = LocalPresentation::default();
+        for hidden in [true, true, false] {
+            assert!(!state.visibility(false, hidden));
+            assert!(!state.hidden());
+            assert!(!state.begin_frame());
+        }
+    }
 
     #[test]
     fn first_local_redraw_excludes_setup_but_preserves_runtime_stalls() {

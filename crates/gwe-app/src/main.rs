@@ -4920,6 +4920,7 @@ struct WindowedState {
     /// World simulation (`--sim`): fixed 60 Hz steps from the frame time.
     sim: Option<sim_app::SimRuntime>,
     threaded: bool,
+    presentation: sim_owner::LocalPresentation,
     owner: Option<sim_owner::Owner>,
     owner_tail: Option<(u64, sim_owner::Output)>,
     /// World identity of this window in the process registry (plan 62 §4 T3):
@@ -5101,6 +5102,7 @@ impl WindowedState {
             return Ok(());
         }
         self.recreate_surface(window, cfg)?;
+        self.presentation.visibility(self.threaded, false);
         self.surface_retry = SurfaceRetry::default();
         self.input.focused = true;
         self.reconcile_input(window, true)?;
@@ -5751,6 +5753,32 @@ fn run_windowed(
                     _ => return Flow::Continue,
                 }
             }
+            // No redraw means no consumer for MT6's bounded FX queues.
+            // Use the normal input barrier and keep the final same-epoch
+            // effects for exactly one delivery on the first visible frame.
+            if let Some(st) = state.as_deref_mut() {
+                let hidden = match &event {
+                    PlatformEvent::Input(InputEvent::Occluded(value)) => Some(*value),
+                    PlatformEvent::Input(InputEvent::Resized { width, height }) => {
+                        Some(*width == 0 || *height == 0)
+                    }
+                    PlatformEvent::Input(InputEvent::PresentReset) => Some(false),
+                    PlatformEvent::RedrawRequested if st.presentation.hidden() => {
+                        return Flow::Continue;
+                    }
+                    _ => None,
+                };
+                if let Some(hidden) = hidden {
+                    if st.presentation.visibility(st.threaded, hidden) {
+                        if let Err(e) = st.revoke_owner_input("hidden") {
+                            record_first_error(&error, e);
+                            return finish(&mut state, wref, ExitReason::Fatal);
+                        }
+                        st.cancel_local_input();
+                        log::info!("mt6 hidden: tick={}", st.visible_tick());
+                    }
+                }
+            }
             // ---- in-game console input routing (plan 40 §2) -----------------
             // While open the console consumes every input event (typing, wheel
             // scroll, clicks) so the game / Lua UI / HUD never see it; while
@@ -5976,6 +6004,7 @@ fn run_windowed(
                             // The network session still owns its synchronous tick loop.
                             threaded: !cfg.level_transitions && sim.is_some() && net.is_none() && cfg.moving_prop.is_none(),
                             owner: None,
+                            presentation: Default::default(),
                             owner_tail: None,
                             world: world_id,
                             world_generation: epoch,
@@ -6632,7 +6661,14 @@ fn run_windowed(
                     // Real frame delta, clamped so hitches do not jump the clips.
                     let now = Instant::now();
                     let elapsed = (now - st.last_frame).as_secs_f32();
-                    let dt_raw = sim_owner::gameplay_delta(st.threaded, attempt_no, elapsed);
+                    let dt_raw = if st.presentation.begin_frame() {
+                        st.frame_pacer = frame_pace::FramePacer::new();
+                        st.motion = Default::default();
+                        log::info!("mt6 visible: tick={tick_start} elapsed={elapsed:.3}");
+                        0.
+                    } else {
+                        sim_owner::gameplay_delta(st.threaded, attempt_no, elapsed)
+                    };
                     let dt = dt_raw.clamp(1.0e-4, 0.25);
                     // Keep the real delay visible in frame telemetry.
                     let frame_ms = if elapsed.is_finite() {
