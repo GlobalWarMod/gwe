@@ -429,6 +429,7 @@ impl SimNpcFrameStats {
 /// L3) captured from the actor's [`LayeredAnimator`], independent from the
 /// mutable player so two completed ticks can be interpolated at render time.
 type SimPose = LayeredPoseView;
+mod stance;
 
 // Preserve batch parallelism while skipping identical palettes throughout the batch.
 // Local skin matrices depend on pose and layer mask, not the actor's root.
@@ -1070,6 +1071,7 @@ pub struct SimNpcView {
     selected: Vec<usize>,
     /// Skinning palettes, one reusable `Vec<Mat4>` per render slot.
     palettes: Vec<Vec<Mat4>>,
+    stance: stance::Batch,
     /// Reusable model matrices of the selected agents.
     models: Vec<Mat4>,
     /// Last selection / cull result.
@@ -1144,6 +1146,7 @@ impl SimNpcView {
             candidates: PoseQueues::default(),
             selected: Vec::new(),
             palettes: Vec::new(),
+            stance: Default::default(),
             models: Vec::new(),
             last_select: SelectStats::default(),
             last_distance: DEFAULT_CULL_DISTANCE,
@@ -1521,7 +1524,7 @@ impl SimNpcView {
                     );
                     let sig = AnimSignals {
                         speed: finite_nonneg(pair.actual_speed),
-                        grounded: true,
+                        grounded: view.grounded,
                         aiming,
                         firing: pulse.fire > 0.0,
                         reloading,
@@ -1701,6 +1704,10 @@ impl SimNpcView {
             with_changed_slots(&self.dirty_slots, &mut self.render_poses, &mut self.palettes,
                 |views, out| sample_layered_skinning_batch(lib, skeleton, self.layer_mask.weights(), views, out));
         }
+        self.stance.apply(
+            sim, self.updates, cull.eye, &self.selected, &self.models, &self.render_poses,
+            &self.palettes, &self.model.skeleton, &self.model.library, self.layer_mask.weights(),
+        );
         self.last_sample_ms = t_sample.elapsed().as_secs_f64() * 1000.0;
 
         // Upload poses once, regardless of the number of views or mesh variants.
@@ -1727,7 +1734,7 @@ impl SimNpcView {
                     instances[i] = SkinnedInstance {
                         model: models[i],
                         tint: a.tint,
-                        skin: palettes[i].as_slice(),
+                        skin: self.stance.skin(i, &palettes[i]),
                     };
                 }
                 renderer
@@ -1740,7 +1747,7 @@ impl SimNpcView {
                     instances.push(SkinnedInstance {
                         model: models[i],
                         tint: a.tint,
-                        skin: palettes[i].as_slice(),
+                        skin: self.stance.skin(i, &palettes[i]),
                     });
                 }
                 renderer
