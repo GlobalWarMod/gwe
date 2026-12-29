@@ -636,6 +636,13 @@ mod tests {
                 temporal.push(("ray_temporal", "1"));
                 let history = load_shader("lighting.wgsl", hdr, &temporal)
                     .replace("RT_RADIUS_METRES", "16.0");
+                let mut reduced = temporal.clone();
+                reduced.push(("reduced_gi", "1"));
+                let gather = load_shader("lighting.wgsl", hdr, &reduced)
+                    .replace("RT_RADIUS_METRES", "16.0");
+                assert!(gather.contains("fn fs_gather("));
+                assert!(!history.contains("fn fs_gather("));
+                validate_with("reduced_gi", &gather, naga::valid::Capabilities::RAY_QUERY);
                 assert!(history.contains("fn rt_temporal("));
                 assert!(history.contains("fn rt_reflection("));
                 assert!(history.contains("fn extra_lamp_shadow("));

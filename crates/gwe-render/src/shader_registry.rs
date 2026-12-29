@@ -51,10 +51,13 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("lightning", false),
     ("models_lense_scope", true),
     ("models_scope_glass", true),
+    ("local_volume", false),
     ("multi_lamps", false),
     ("quad", false),
     ("rain", false),
     ("rain_cover", false),
+    ("ray_gather", false),
+    ("ray_indirect", false),
     ("ray_reflections", false),
     ("ray_temporal", false),
     ("scene", true),
@@ -136,7 +139,7 @@ impl ShaderSourceRegistry {
         for (stem, hdr) in BUILTIN_SHADERS {
             // Keep the original override ranks. New sources share the
             // preceding rank, with registration sequence as the tie-break.
-            if !matches!(*stem, "multi_lamps" | "ray_temporal" | "ray_reflections" | "rain_cover" | "models_lense_scope" | "models_scope_glass" | "scope_material") {
+            if !matches!(*stem, "local_volume" | "ray_gather" | "ray_indirect" | "multi_lamps" | "ray_temporal" | "ray_reflections" | "rain_cover" | "models_lense_scope" | "models_scope_glass" | "scope_material") {
                 priority += 1;
             }
             let def = ShaderSourceDef {

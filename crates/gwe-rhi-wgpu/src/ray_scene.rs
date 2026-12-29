@@ -159,6 +159,7 @@ impl WgpuDevice {
                     previous: Vec::new(),
                     pending: Vec::new(),
                     logged: false,
+                    seen_layers: [false; 2],
                     layers: [None, None],
                 }))
             });
@@ -180,6 +181,7 @@ pub(super) struct Actors {
     previous: Vec<[f32; 12]>,
     pending: Vec<[f32; 12]>,
     logged: bool,
+    seen_layers: [bool; 2],
     layers: [Option<Dynamic>; 2],
 }
 
@@ -321,6 +323,11 @@ impl Actors {
                 .is_some_and(|old| old.positions.len() == v.len() && old.indices.len() == i.len())
             {
                 *layer = Some(Dynamic::new(&device.device, v.len(), i.len()));
+            }
+            if !self.seen_layers[k] {
+                eprintln!("RT dynamic BLAS {}: {} vertices, {} triangles",
+                    ["NPC", "objects"][k], v.len(), i.len() / 3);
+                self.seen_layers[k] = true;
             }
             let mesh = layer.as_mut().unwrap();
             mesh.build(

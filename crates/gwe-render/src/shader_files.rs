@@ -476,13 +476,14 @@ impl Preprocessor<'_> {
                             "!hdr" => !self.hdr,
                             "optic" => self.vars.contains(&("optic", "1")),
                             "gtao" => self.vars.contains(&("gtao", "1")),
+                            "reduced_gi" => self.vars.contains(&("reduced_gi", "1")),
                             "ray_temporal" => self.vars.contains(&("ray_temporal", "1")),
                             "ray_query" => self.vars.contains(&("ray_query", "1")),
                             "local_bounce" => self.vars.contains(&("local_bounce", "1")),
                             "water_ssr" => self.vars.contains(&("water_ssr", "1")),
                             other => {
                                 return Err(format!(
-                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr`, `optic`, `gtao`, `local_bounce` or `water_ssr`)"
+                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr`, `optic`, `gtao`, `ray_query`, `ray_temporal`, `reduced_gi`, `local_bounce` or `water_ssr`)"
                                 ))
                             }
                         };

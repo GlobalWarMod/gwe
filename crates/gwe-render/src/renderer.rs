@@ -1233,6 +1233,7 @@ struct LightingPipelines {
     lighting: Pipeline,
     /// Optional for older loose shaders that only export fs_main.
     lighting_bounce: Option<Pipeline>,
+    gather: Option<ray_options::Gather>,
 }
 
 /// Per-view G-buffer targets + the lighting pass group 0 resources. Allocated
@@ -1257,6 +1258,7 @@ struct GbTargetGpu {
     light_uniform: Buffer,
     /// Lighting pass group 0: uniform + environment + G0/G1/G2 + depth.
     light_bind_group: BindGroup,
+    light_desc: BindGroupDesc,
 }
 
 impl GbTargetGpu {
@@ -2169,7 +2171,7 @@ impl Renderer {
                 self.device.update_ray_geometry(scene, &[], (&[], &[]), objects);
             }
         }
-        if changed & VISUAL_RT_TEMPORAL != 0 {
+        if changed & VISUAL_RT_TEMPORAL != 0 || (changed & VISUAL_RT_GI != 0 && self.ray_options.gather_enabled()) {
             self.refresh_ray_lighting();
         } else if let Some(history) = &mut self.ray_history {
             history.reset();
@@ -5887,6 +5889,7 @@ impl Renderer {
         self.crowd_hiz.get_mut().unwrap().clear();
         if self.device.capabilities().rt {
             self.ray_actors.fit(mesh);
+            if let Some(history) = &mut self.ray_history { history.reset(); }
         }
         self.skinned = Some(gpu);
         Ok(stats)
@@ -6274,6 +6277,8 @@ impl Renderer {
 
     /// Drops the skinned mesh and all its instances.
     pub fn clear_skinned(&mut self) {
+        self.ray_actors = Default::default();
+        if let Some(history) = &mut self.ray_history { history.reset(); }
         self.local_casters.clear();
         self.crowd_hiz.get_mut().unwrap().clear();
         self.skinned = None;
@@ -8824,6 +8829,9 @@ impl Renderer {
                 vars.push(("ray_temporal", "1"));
             }
         }
+        let gather = rays.is_some() && self.visual_flags & VISUAL_RT_GI != 0
+            && self.ray_options.gather_enabled();
+        if gather { vars.push(("reduced_gi", "1")); }
         let source_for = |vars: &[(&str, &str)]| -> Result<rhi::ShaderSource, RhiError> {
             if let Some((_, range)) = rays {
                 let src = crate::shader_files::active_resolver().load("lighting.wgsl", self.hdr, vars)
@@ -8841,7 +8849,7 @@ impl Renderer {
         } else {
             OFFSCREEN_COLOR_FORMAT
         };
-        let build_light = |shader: &Shader, label: &str, fragment: &str| device.create_pipeline(&PipelineDesc {
+        let build_light = |shader: &Shader, label: &str, fragment: &str, format: Format| device.create_pipeline(&PipelineDesc {
             label: label.to_string(),
             layout: layouts.clone(),
             vertex: VertexState {
@@ -8853,7 +8861,7 @@ impl Renderer {
                 shader: shader.clone(),
                 entry_point: fragment.to_string(),
                 targets: vec![ColorTargetState {
-                    format: scene_color_format,
+                    format,
                     blend: BlendMode::Replace,
                 }],
             }),
@@ -8864,7 +8872,11 @@ impl Renderer {
             },
             depth: None,
         });
-        let lighting = build_light(&lighting_shader, "lighting-pipeline", "fs_main")?;
+        let lighting = build_light(&lighting_shader, "lighting-pipeline", "fs_main", scene_color_format)?;
+        let gather = if gather {
+            let pipeline = build_light(&lighting_shader, "rt-gather", "fs_gather", Format::Rgba16Float)?;
+            Some(ray_options::Gather::new(self, pipeline)?)
+        } else { None };
         // Drivers can retain register pressure from a second entry point
         // in the same module. Compile the gather only in the opt-in variant.
         vars.push(("local_bounce", "1"));
@@ -8880,11 +8892,11 @@ impl Renderer {
                 label: "lighting-bounce.wgsl".to_string(),
                 source,
             })?;
-            Some(build_light(&shader, "lighting-bounce", "fs_bounce")?)
+            Some(build_light(&shader, "lighting-bounce", "fs_bounce", scene_color_format)?)
         } else {
             None
         };
-        Ok(LightingPipelines { lighting, lighting_bounce })
+        Ok(LightingPipelines { lighting, lighting_bounce, gather })
     }
 
     /// Enables or disables the deferred-lite pipeline (`--deferred`).
@@ -8972,6 +8984,7 @@ impl Renderer {
                 BindGroupLayoutEntry { binding: 6, visibility: ShaderStages::FRAGMENT, ty: BindingType::Texture2DDepth },
                 BindGroupLayoutEntry { binding: 7, visibility: ShaderStages::FRAGMENT, ty: BindingType::Texture2DDepth },
                 BindGroupLayoutEntry { binding: 8, visibility: ShaderStages::FRAGMENT, ty: BindingType::UniformBuffer },
+                BindGroupLayoutEntry { binding: 9, visibility: ShaderStages::FRAGMENT, ty: BindingType::Texture2D },
             ],
         })?;
         // --- GBuffer MRT targets + lighting pass pipeline --------------------
@@ -9232,7 +9245,7 @@ impl Renderer {
             ))?;
             device.write_buffer(&light_uniform, 0, &[0u8; LIGHT_UNIFORM_BYTES as usize]);
             let local = local_maps::Maps::new(self, vi == PRIMARY_VIEW_INDEX)?;
-            let light_bind_group = device.create_bind_group(&BindGroupDesc {
+            let light_desc = BindGroupDesc {
                 label: format!("gbuffer-light-bg-{vi}"),
                 layout: light_layout.clone(),
                 entries: vec![
@@ -9273,8 +9286,11 @@ impl Renderer {
                     BindGroupEntry { binding: 8, resource: BindingResource::UniformBuffer {
                         buffer: local.params.clone(), offset: 0, size: local_maps::PARAM_BYTES,
                     }},
+                    // The gather pass must never sample its own render target.
+                    BindGroupEntry { binding: 9, resource: BindingResource::Texture(g0.clone()) },
                 ],
-            })?;
+            };
+            let light_bind_group = device.create_bind_group(&light_desc)?;
             let entry = GbTargetGpu {
                 width: w,
                 height: h,
@@ -9284,6 +9300,7 @@ impl Renderer {
                 depth,
                 light_uniform,
                 light_bind_group,
+                light_desc,
                 local,
             };
             total_bytes += entry.bytes();
@@ -11574,6 +11591,9 @@ impl Renderer {
                 });
             }
 
+            if matches!(&pass.payload, ViewPass::Lighting { view_index } if *view_index == PRIMARY_VIEW_INDEX) {
+                self.record_ray_gather(encoder);
+            }
             let mut begin = |record: &mut dyn FnMut(&mut dyn RenderPassEncoder)| {
                 if measure {
                     let mut stats = PassGeometry::new(&pass.payload);
@@ -12149,7 +12169,8 @@ impl Renderer {
             &pipes.lighting
         };
         pe.set_pipeline(pipeline);
-        pe.set_bind_group(0, &gb.light_bind_group, &[]);
+        let lighting_inputs = pipes.gather.as_ref().map_or(&gb.light_bind_group, |g| &g.inputs);
+        pe.set_bind_group(0, lighting_inputs, &[]);
         if let Some(((_, bg, _), _)) = rays {
             pe.set_bind_group(2, bg, &[]);
             if let Some(history) = &self.ray_history {
@@ -13080,6 +13101,15 @@ pub(crate) mod tests {
             r.set_visual_options(511, 60);
             assert!(r.ray_history.is_some() && r.ray_lighting.is_some());
             assert!(r.local_bounce_active(PRIMARY_VIEW_INDEX));
+            r.set_ray_options(RayOptions {
+                resolution_scale: 0.5, denoiser: true, checkerboard: true,
+                motion_vectors: true, volume: 1, gi_dynamic: true, gi_bounces: 2,
+                ..Default::default()
+            });
+            assert!(r.ray_lighting.as_ref().unwrap().gather.is_some());
+            render_bytes(&mut r, &device, 3);
+            r.set_ray_options(RayOptions::default());
+            assert!(r.ray_lighting.as_ref().unwrap().gather.is_none());
             render_bytes(&mut r, &device, 3);
             r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
             assert!(r.ray_history.is_none() && r.ray_lighting.is_some());
