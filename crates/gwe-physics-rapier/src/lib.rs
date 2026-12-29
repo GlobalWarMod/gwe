@@ -3365,6 +3365,138 @@ impl PhysicsWorld for RapierPhysicsWorld {
         requests: &[CharacterMoveRequest],
         dt: f32,
     ) -> Result<Vec<CharacterMoveOutcome>, PhysicsError> {
+        self.resolve_batch(requests, dt, Vec::new())
+    }
+
+    fn jump_character(&mut self, id: CharacterId) -> Result<bool, PhysicsError> {
+        let ch = self
+            .character_mut(id)
+            .ok_or(PhysicsError::InvalidCharacter(id))?;
+        if !ch.grounded {
+            return Ok(false);
+        }
+        ch.vertical_velocity = ch.desc.jump_speed;
+        ch.grounded = false;
+        Ok(true)
+    }
+
+    fn cast_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> RaycastResult {
+        self.cast_ray_with_filter(
+            &self.broad_phase,
+            origin,
+            direction,
+            max_distance,
+            QueryFilter::default(),
+        )
+    }
+
+    fn cast_ray_excluding(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        exclude_body: Option<BodyId>,
+        exclude_character: Option<CharacterId>,
+    ) -> RaycastResult {
+        let mut filter = QueryFilter::default();
+        if let Some(body_id) = exclude_body {
+            if let Some(entry) = self.bodies_by_id.get(&body_id) {
+                filter = filter.exclude_rigid_body(entry.handle);
+            }
+        }
+        if let Some(char_id) = exclude_character {
+            if let Some(ch) = self.character(char_id) {
+                filter = filter.exclude_rigid_body(ch.body);
+            }
+        }
+        self.cast_ray_with_filter(&self.broad_phase, origin, direction, max_distance, filter)
+    }
+
+    fn cast_ray_world(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> RaycastResult {
+        let characters = &self.collider_character;
+        let skip_characters =
+            |handle: ColliderHandle, _: &Collider| !characters.contains_key(&handle);
+        let query = || self.cast_ray_with_filter(
+            self.terrain.as_deref().unwrap_or(&self.broad_phase),
+            origin,
+            direction,
+            max_distance,
+            QueryFilter::default().predicate(&skip_characters),
+        );
+        // Repeated support rays benefit from reuse. Leave arbitrary
+        // directions (in particular fire confirmation) on the direct path.
+        if self.terrain.is_some()
+            && self.characters.len() >= TERRAIN_PROBE_THRESHOLD
+            && direction == -Vec3::Y
+        {
+            terrain_query(
+                &self.terrain_probes.rays,
+                [origin.x, origin.y, origin.z, direction.x, direction.y, direction.z, max_distance],
+                query,
+            )
+        } else {
+            query()
+        }
+    }
+
+    fn capsule_blocked(&self, center: Vec3, half_height: f32, radius: f32) -> bool {
+        // The inherent helper holds the implementation (plan 55 N3).
+        RapierPhysicsWorld::capsule_blocked(self, center, half_height, radius)
+    }
+
+    fn overlap_sphere(&self, center: Vec3, radius: f32) -> Vec<BodyId> {
+        if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
+            return Vec::new();
+        }
+        let _zone = gwe_profiler::zone!("phys/overlap");
+        let shape = Ball::new(radius);
+        let pos = Pose::from_translation(to_vec(center));
+        let queries = self.query_pipeline(QueryFilter::default());
+        let mut out = Vec::new();
+        for (handle, _collider) in queries.intersect_shape(pos, &shape) {
+            if let Some(id) = self.collider_body.get(&handle) {
+                out.push(*id);
+            }
+        }
+        out
+    }
+
+    fn body_count(&self) -> usize {
+        self.bodies_by_id.len()
+    }
+
+    fn stats(&self) -> WorldStats {
+        WorldStats {
+            bodies: self.bodies_by_id.len() as u32,
+            colliders: self.colliders.len() as u32,
+            characters: self.characters.iter().flatten().count() as u32,
+            steps: self.steps,
+        }
+    }
+}
+
+// Private workspace handoff for WorldSim. Keep the public PhysicsWorld
+// contract and the standalone Rapier backend independent of sim scratch.
+#[cfg(feature = "sim-internal")]
+#[doc(hidden)]
+pub fn move_sim_batch(
+    world: &mut RapierPhysicsWorld,
+    requests: &[CharacterMoveRequest],
+    dt: f32,
+    buffer: Vec<CharacterMoveOutcome>,
+) -> Result<Vec<CharacterMoveOutcome>, PhysicsError> {
+    world.resolve_batch(requests, dt, buffer)
+}
+
+impl RapierPhysicsWorld {
+    fn resolve_batch(
+        &mut self,
+        requests: &[CharacterMoveRequest],
+        dt: f32,
+        buffer: Vec<CharacterMoveOutcome>,
+    ) -> Result<Vec<CharacterMoveOutcome>, PhysicsError> {
+        #[cfg(not(feature = "parallel"))]
+        drop(buffer);
         if !dt.is_finite() || dt <= 0.0 {
             return Err(PhysicsError::InvalidArgument("dt must be finite and > 0"));
         }
@@ -3573,7 +3705,9 @@ impl PhysicsWorld for RapierPhysicsWorld {
                             },
                         );
                     if self.crowd.pending {
-                        let mut outcomes = Vec::new();
+                        // Indexed unzip clears both vectors before writing.
+                        // No previous decisions or collisions can survive.
+                        let mut outcomes = buffer;
                         resolved.unzip_into_vecs(&mut outcomes, &mut self.crowd.decisions);
                         outcomes
                     } else {
@@ -3639,112 +3773,6 @@ impl PhysicsWorld for RapierPhysicsWorld {
             }
         }
         Ok(outcomes)
-    }
-
-    fn jump_character(&mut self, id: CharacterId) -> Result<bool, PhysicsError> {
-        let ch = self
-            .character_mut(id)
-            .ok_or(PhysicsError::InvalidCharacter(id))?;
-        if !ch.grounded {
-            return Ok(false);
-        }
-        ch.vertical_velocity = ch.desc.jump_speed;
-        ch.grounded = false;
-        Ok(true)
-    }
-
-    fn cast_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> RaycastResult {
-        self.cast_ray_with_filter(
-            &self.broad_phase,
-            origin,
-            direction,
-            max_distance,
-            QueryFilter::default(),
-        )
-    }
-
-    fn cast_ray_excluding(
-        &self,
-        origin: Vec3,
-        direction: Vec3,
-        max_distance: f32,
-        exclude_body: Option<BodyId>,
-        exclude_character: Option<CharacterId>,
-    ) -> RaycastResult {
-        let mut filter = QueryFilter::default();
-        if let Some(body_id) = exclude_body {
-            if let Some(entry) = self.bodies_by_id.get(&body_id) {
-                filter = filter.exclude_rigid_body(entry.handle);
-            }
-        }
-        if let Some(char_id) = exclude_character {
-            if let Some(ch) = self.character(char_id) {
-                filter = filter.exclude_rigid_body(ch.body);
-            }
-        }
-        self.cast_ray_with_filter(&self.broad_phase, origin, direction, max_distance, filter)
-    }
-
-    fn cast_ray_world(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> RaycastResult {
-        let characters = &self.collider_character;
-        let skip_characters =
-            |handle: ColliderHandle, _: &Collider| !characters.contains_key(&handle);
-        let query = || self.cast_ray_with_filter(
-            self.terrain.as_deref().unwrap_or(&self.broad_phase),
-            origin,
-            direction,
-            max_distance,
-            QueryFilter::default().predicate(&skip_characters),
-        );
-        // Repeated support rays benefit from reuse. Leave arbitrary
-        // directions (in particular fire confirmation) on the direct path.
-        if self.terrain.is_some()
-            && self.characters.len() >= TERRAIN_PROBE_THRESHOLD
-            && direction == -Vec3::Y
-        {
-            terrain_query(
-                &self.terrain_probes.rays,
-                [origin.x, origin.y, origin.z, direction.x, direction.y, direction.z, max_distance],
-                query,
-            )
-        } else {
-            query()
-        }
-    }
-
-    fn capsule_blocked(&self, center: Vec3, half_height: f32, radius: f32) -> bool {
-        // The inherent helper holds the implementation (plan 55 N3).
-        RapierPhysicsWorld::capsule_blocked(self, center, half_height, radius)
-    }
-
-    fn overlap_sphere(&self, center: Vec3, radius: f32) -> Vec<BodyId> {
-        if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
-            return Vec::new();
-        }
-        let _zone = gwe_profiler::zone!("phys/overlap");
-        let shape = Ball::new(radius);
-        let pos = Pose::from_translation(to_vec(center));
-        let queries = self.query_pipeline(QueryFilter::default());
-        let mut out = Vec::new();
-        for (handle, _collider) in queries.intersect_shape(pos, &shape) {
-            if let Some(id) = self.collider_body.get(&handle) {
-                out.push(*id);
-            }
-        }
-        out
-    }
-
-    fn body_count(&self) -> usize {
-        self.bodies_by_id.len()
-    }
-
-    fn stats(&self) -> WorldStats {
-        WorldStats {
-            bodies: self.bodies_by_id.len() as u32,
-            colliders: self.colliders.len() as u32,
-            characters: self.characters.iter().flatten().count() as u32,
-            steps: self.steps,
-        }
     }
 }
 
