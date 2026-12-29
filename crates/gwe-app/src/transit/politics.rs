@@ -6,6 +6,32 @@ use crate::{
     territory::{Presence, Sites, Territory},
 };
 
+pub(super) struct FrozenMembership {
+    slots: Vec<Option<(u32, u32, Option<[f32; 3]>)>>,
+    squads: BTreeMap<Actor, (String, [f32; 3])>,
+}
+
+impl FrozenMembership {
+    pub(super) fn capture(rt: &SimRuntime) -> Self {
+        let sim = &rt.sim;
+        let mut squads = BTreeMap::new();
+        let slots = (0..sim.agent_count())
+            .map(|i| {
+                if sim.agent_removed(i) || !sim.agent_alive(i) {
+                    return None;
+                }
+                let (id, generation) = sim.agent_identity(i)?;
+                let pos = sim.agent_position(i).map(|p| [p.x, p.y, p.z]);
+                if let (Some(faction), Some(p)) = (sim.travel_faction(i), pos) {
+                    squads.insert(Actor(rt.level.clone(), id, generation), (faction, p));
+                }
+                Some((id, generation, pos))
+            })
+            .collect();
+        Self { slots, squads }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Politics {
     pub relations: Diplomacy,
@@ -80,28 +106,24 @@ impl Politics {
                 })
         })
     }
-    pub fn freeze(&mut self, rt: &SimRuntime) {
-        self.members.retain(|a, _| {
-            a.0 != rt.level
-                || (rt.sim.agent_identity(a.1 as usize) == Some((a.1, a.2))
-                    && rt.sim.agent_alive(a.1 as usize)
-                    && !rt.sim.agent_removed(a.1 as usize))
+    pub(super) fn freeze(&mut self, level: &str, membership: FrozenMembership) {
+        // Keep imported affiliations when the current local squad has none.
+        self.members.retain(|a, (_, pos)| {
+            if a.0 != level {
+                return true;
+            }
+            let Some(Some((id, generation, location))) = membership.slots.get(a.1 as usize) else {
+                return false;
+            };
+            if (*id, *generation) != (a.1, a.2) {
+                return false;
+            }
+            if let Some(location) = location {
+                *pos = *location;
+            }
+            true
         });
-        if rt.sim.alife().is_none() && self.members.is_empty() {
-            return;
-        }
-        for i in 0..rt.sim.agent_count() {
-            if rt.sim.agent_removed(i) || !rt.sim.agent_alive(i) {
-                continue;
-            }
-            let f = self.local(rt, i);
-            if f.is_empty() {
-                continue;
-            }
-            if let (Some((id, g)), Some(p)) = (rt.sim.agent_identity(i), rt.sim.agent_position(i)) {
-                self.bind(Actor(rt.level.clone(), id, g), &f, [p.x, p.y, p.z]);
-            }
-        }
+        self.members.extend(membership.squads);
     }
     pub fn update(
         &mut self,
@@ -174,4 +196,26 @@ impl Politics {
         }
         result
     }
+}
+
+#[test]
+fn travel_freeze_keeps_imports_and_rejects_reused_slots() {
+    let mut politics = Politics::default();
+    let actor = |id| Actor("source".into(), id, 1);
+    let other = Actor("other".into(), 1, 1);
+    for a in [actor(0), actor(1), other.clone()] {
+        politics.bind(a, "old", [0.; 3]);
+    }
+    let fresh = Actor("source".into(), 1, 2);
+    politics.freeze(
+        "source",
+        FrozenMembership {
+            slots: vec![Some((0, 1, Some([1.; 3]))), Some((1, 2, Some([2.; 3])))],
+            squads: BTreeMap::from([(fresh.clone(), ("new".into(), [2.; 3]))]),
+        },
+    );
+    assert_eq!(politics.members[&actor(0)], ("old".to_owned(), [1.; 3]));
+    assert_eq!(politics.name(&actor(1)), "");
+    assert_eq!(politics.name(&fresh), "new");
+    assert_eq!(politics.members[&other].1, [0.; 3]);
 }

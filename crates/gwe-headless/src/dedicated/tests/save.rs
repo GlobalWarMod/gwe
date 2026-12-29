@@ -831,6 +831,8 @@ fn dedicated_refused_save_is_reported_and_leaves_previous_slot_intact() {
             ..dedicated_options("factory").sim
         },
         demo_item: false,
+        travel_route: Vec::new(),
+        travel_wait_peers: 1,
         ..dedicated_options("factory")
     };
 

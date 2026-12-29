@@ -53,6 +53,7 @@ struct DedicatedLan {
 
 /// The dedicated server: authoritative [`WorldSim`] + host [`NetSession`] stepped at 60 Hz.
 pub struct DedicatedServer {
+    rotation: Option<Rotation>,
     settings: ServerSettings,
     root: String,
     level: String,
@@ -394,6 +395,10 @@ impl DedicatedServer {
             let manager = SlotManager::for_appdata_kind(&root, gwe_save::slot::SlotKind::Server);
             SlotIo::with_limits(manager, 1, gwe_save::DEFAULT_MAX_PENDING_BYTES)
         });
+        let rotation = Rotation::new(options, sim_cfg, &settings)?;
+        if rotation.is_some() && (options.save.is_some() || options.load.is_some()) {
+            sim.warm_travel_graph();
+        }
         emit(&format!(
             "dedicated: protocol v{} | ready for {} client(s) | tick={} startup_ms={:.2}",
             gwe_net::PROTOCOL_VERSION,
@@ -408,6 +413,7 @@ impl DedicatedServer {
             Instant::now(),
         );
         Ok(Self {
+            rotation,
             settings,
             root,
             level,
@@ -582,6 +588,16 @@ impl DedicatedServer {
             log::error!("dedicated: session fatal: {fatal}");
         }
         let poll_s = poll_started.elapsed().as_secs_f64() * 1e6;
+        if let Some(mut rotation) = self.rotation.take() {
+            match rotation.advance(self) {
+                Ok(true) => self.rotation = Some(rotation),
+                Ok(false) => emit("dedicated: route complete"),
+                Err(error) => {
+                    self.session.travel_abort();
+                    emit(&format!("dedicated: route aborted: {error}"));
+                }
+            }
+        }
         self.place_pending_demo_item();
         let _ = self.session.begin_world_tick(None, &mut self.sim);
         if let Some(shared) = self.lua_net.as_ref() {
@@ -949,3 +965,7 @@ impl DedicatedServer {
         }
     }
 }
+
+#[path = "rotation.rs"]
+mod rotation;
+use rotation::Rotation;

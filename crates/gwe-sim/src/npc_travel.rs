@@ -67,7 +67,7 @@ impl WorldSim {
             return Err("travel reserve already assigned".into());
         }
         for i in start..self.agents.len() {
-            self.remove_agent(i);
+            self.remove_agent_inner(i, true);
         }
         Ok(())
     }
@@ -143,7 +143,7 @@ impl WorldSim {
             return Vec::new();
         }
         let mut squads = std::collections::BTreeMap::<u32, Vec<usize>>::new();
-        let mut singles = Vec::new();
+        let mut singles = Vec::with_capacity(n.min(limit));
         // Rotate the scan so repeated visits do not always pick slot zero.
         let first = (self.tick % n as u64) as usize;
         for offset in 0..n {
@@ -164,19 +164,29 @@ impl WorldSim {
                 singles.push(i);
             }
         }
-        squads
-            .into_values()
-            .filter(|v| v.len() <= 16)
-            .chain(singles.into_iter().map(|i| vec![i]))
-            .filter_map(|indices| {
-                indices
-                    .into_iter()
-                    .map(|i| self.member_packet(i))
-                    .collect::<Result<Vec<_>, _>>()
-                    .ok()
-            })
-            .take(limit)
-            .collect()
+        let mut parties = Vec::with_capacity(limit.min(squads.len() + singles.len()));
+        for indices in squads.into_values().filter(|v| v.len() <= 16) {
+            let party = indices
+                .into_iter()
+                .map(|i| self.member_packet(i))
+                .collect::<Result<Vec<_>, _>>();
+            if let Ok(party) = party {
+                parties.push(party);
+                if parties.len() == limit {
+                    return parties;
+                }
+            }
+        }
+        // Singletons need no temporary index vector or fallible party collection.
+        for i in singles {
+            if let Ok(packet) = self.member_packet(i) {
+                parties.push(vec![packet]);
+                if parties.len() == limit {
+                    break;
+                }
+            }
+        }
+        parties
     }
 
     /// Validate every tombstone before touching physics or ALife bindings.
@@ -512,4 +522,32 @@ fn npc_travel_residents_are_atomic_and_generation_checked() {
     sim.advance_offline(600).unwrap();
     let warm = WorldSim::from_snapshot(&cfg, &sim.save_snapshot().unwrap()).unwrap();
     assert!(warm.agent_removed(0) && warm.agent_removed(4));
+}
+
+#[test]
+#[ignore = "large travel regression with GWE_TEST_ROOT"]
+fn npc_travel_spawn_reserve_matches_full_physics_step() {
+    let cfg = SimConfig {
+        root: std::env::var("GWE_TEST_ROOT").unwrap(),
+        level: "l02_garbage".into(),
+        agents: 10_032,
+        ..SimConfig::default()
+    };
+    let mut reference = WorldSim::new(&cfg).unwrap();
+    let mut staged = WorldSim::new(&cfg).unwrap();
+    for index in 10_000..10_032 {
+        assert!(reference.remove_agent(index));
+    }
+    staged.reserve_travel_slots(32).unwrap();
+    for step in 1..=3 {
+        let start = std::time::Instant::now();
+        reference.tick();
+        let full = start.elapsed();
+        let start = std::time::Instant::now();
+        staged.tick();
+        eprintln!("travel reserve step={step} reference={full:?} staged={:?}", start.elapsed());
+        let a = reference.save_snapshot().unwrap();
+        let b = staged.save_snapshot().unwrap();
+        assert!(a == b, "different snapshot on step {step}");
+    }
 }

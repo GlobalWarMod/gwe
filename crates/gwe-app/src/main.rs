@@ -3920,7 +3920,7 @@ fn run_headless(
     let mut journey = journey::Journey::default();
     let mut route = cfg.travel_route.iter().peekable();
     let mut switched_count = 0;
-    let mut first_after_travel = None;
+    let mut travel_samples = 0u8;
     let travel_world = cfg.level_transitions.then(journey::Mount::new);
     let mut route_frame = 0;
     let mut npc_trip=cfg.npc_travel.clone();
@@ -3966,7 +3966,7 @@ fn run_headless(
         // Network session poll (wave 21C): non-blocking handshake / ping-pong /
         // status; a fatal error (handshake rejected, host lost) stops the run.
         if let Some(session) = net.as_mut() {
-            if sim.is_some() { session.poll_for_world(); } else { session.poll(); }
+            if sim.is_some() || journey.packing() { session.poll_for_world(); } else { session.poll(); }
             if !cfg.level_transitions && session.travel_target().is_some(){session.travel_abort();}
             if let Some(err) = session.take_fatal() {
                 session.shutdown();
@@ -3984,7 +3984,7 @@ fn run_headless(
                 return Err(err);
             }
         }
-        if let Some(session) = net.as_mut().filter(|_| sim.is_none()) {
+        if let Some(session) = net.as_mut().filter(|_| sim.is_none() && !journey.packing()) {
             let picked = session.service_world(None);
             cull::CullContext::picked(cull.as_mut(), &picked);
         }
@@ -4028,13 +4028,18 @@ fn run_headless(
                 actor_views.begin_epoch(epoch);
                 status.borrow_mut().travel_level = save_store.level().map(str::to_owned);
                 switched_count += 1;
-                first_after_travel = Some(frame_started);
+                travel_samples = 3;
                 let tick = sim.as_ref().map_or(0, |rt| rt.ticks());
                 autosave_timer.reset_world(tick);
                 if let Some(w) = weapon.as_mut() {
                     w.begin_world(tick, sim.as_ref().map_or(0., |rt| rt.accumulator()))?;
                 }
             }
+        }
+        if journey.packing() {
+            // Keep submitting the last published scene while the immutable source tick is owned by the packer.
+            renderer.frame(None).map_err(rerr)?;
+            continue;
         }
         if let Some((indices,dest))=npc_trip.take(){
             let index = indices[0];
@@ -4049,7 +4054,12 @@ fn run_headless(
         // deterministic fixed frame delta goes in; the exact step count and tick
         // numbers come out. The phases run in the same order as the window:
         // player/actions first, then the world physics, then the publication.
-        let plan = sim.as_mut().map(|rt| rt.schedule_frame(fixed_dt, false));
+        // Match windowed epoch changes: show the arrival before advancing
+        // either clock. Never charge old-world time to the new simulation.
+        let phase = || (travel_samples != 0).then(Instant::now);
+        let installed = phase();
+        let world_dt = if travel_samples == 3 { 0.0 } else { fixed_dt };
+        let plan = sim.as_mut().map(|rt| rt.schedule_frame(world_dt, false));
         // 2) player physics step (headless has no keyboard: default input; the
         // `--net-auto-move` automation drives a synthetic walk/jump through the
         // network player path).
@@ -4070,7 +4080,7 @@ fn run_headless(
             if let Some(deck) = &platform {
                 deck.frame(pl, &mut renderer, frames_done, fixed_dt)?;
             }
-            let result = player_frame::advance(pl, net.as_mut(), &pl_input, fixed_dt, false, shared);
+            let result = player_frame::advance(pl, net.as_mut(), &pl_input, world_dt, false, shared);
             prop_steps = result.as_ref().copied().unwrap_or(0);
             if let Err(e) = result {
                 if stress.is_some() {
@@ -4099,6 +4109,7 @@ fn run_headless(
                 replay.after_tick(rt.ticks(), ran as u64)?;
             }
         }
+        let simulated = phase();
         // Autosave (44D): due on the simulation tick interval (`save_autosave`
         // cvar; 0 = off). Saving is a pure I/O side effect — the simulation
         // continuation stays bit-identical (see `save_app::autosave`).
@@ -4234,12 +4245,14 @@ fn run_headless(
             }
         }
         drop(camera_zone);
+        let before_publish = phase();
         let published = sim.as_ref().map(|rt| {
             if actor_views.epoch() != rt.world_epoch() {
                 actor_views.begin_epoch(rt.world_epoch());
             }
             actor_views.publish_world(&rt.sim, 1.0)
         });
+        let after_publish = phase();
         // 3b) per-view world culling (frustum + far distance).
         if let Some(c) = cull.as_mut() {
             c.update(&mut renderer);
@@ -4472,7 +4485,9 @@ fn run_headless(
             b.update(&mut renderer, input.as_ref(), fixed_dt, world.map(|w| w as &dyn gwe_physics::PhysicsWorld));
         }
         drop(equip_zone);
+        let prepared = phase();
         let report = renderer.frame(None).map_err(rerr)?;
+        let submitted = phase();
         if let Some(replay) = stress.as_mut() {
             replay.record(
                 sim.as_ref().ok_or("stress run missing simulation")?,
@@ -4483,11 +4498,16 @@ fn run_headless(
                 start,
             )?;
         }
-        if let Some(start) = first_after_travel.take() {
+        if let (Some(i), Some(s), Some(b), Some(a), Some(p), Some(end)) =
+            (installed, simulated, before_publish, after_publish, prepared, submitted)
+        {
+            let ms = |start: Instant, stop: Instant| stop.duration_since(start).as_secs_f64() * 1000.;
             log::info!(
-                "travel first frame submitted_ms={:.3}",
-                start.elapsed().as_secs_f64() * 1000.
+                "travel {} frame submitted_ms={:.3} start_to_install_ms={:.3} sim_ms={:.3} camera_services_ms={:.3} publish_ms={:.3} prepare_ms={:.3} render_ms={:.3}",
+                match travel_samples { 3 => "first", 2 => "second", _ => "third" },
+                ms(frame_started,end), ms(frame_started,i), ms(i,s), ms(s,b), ms(b,a), ms(a,p), ms(p,end)
             );
+            travel_samples -= 1;
         }
         frames_done += 1;
         status.borrow_mut().frames_presented = frames_done;
@@ -6640,6 +6660,21 @@ fn run_windowed(
                     let Some(st) = state.as_deref_mut() else {
                         return Flow::Continue;
                     };
+                    if journey.working() {
+                        if let Some(session) = st.net.as_mut() { session.poll_for_world(); }
+                        // Pump the surface without sampling input or mutating either world.
+                        if let Some(surface) = st.surface.as_ref() {
+                            if let Ok(frame) = st.device.acquire_frame(surface) {
+                                if let Err(e) = st.renderer.frame(Some(frame)) {
+                                    record_first_error(&error, e.to_string());
+                                    return finish(&mut state, wref, ExitReason::Fatal);
+                                }
+                            }
+                        }
+                        st.last_frame = Instant::now();
+                        wref.request_redraw();
+                        return Flow::Continue;
+                    }
                     // A menu read or suspended input batch resumes before new world
                     // work. Poll redraws never advance either simulation clock.
                     if st.pending_load.is_some()
@@ -6705,7 +6740,7 @@ fn run_windowed(
                     // Network session poll (wave 21C): non-blocking socket drain +
                     // app handshake / ping-pong / status; a fatal error ends the run.
                     if let Some(session) = st.net.as_mut() {
-                        if st.sim.is_some() { session.poll_for_world(); } else { session.poll(); }
+                        if st.sim.is_some() || journey.packing() { session.poll_for_world(); } else { session.poll(); }
                         if !cfg.level_transitions && session.travel_target().is_some(){session.travel_abort();}
                         if let Some(err) = session.take_fatal() {
                             log::error!("{err}");
@@ -6725,7 +6760,7 @@ fn run_windowed(
                     }
                     // Wave 22C: apply queued client intents to the authoritative world and
                     // broadcast the resulting gameplay events; hide picked item visuals.
-                    if let Some(session) = st.net.as_mut().filter(|_| st.sim.is_none()) {
+                    if let Some(session) = st.net.as_mut().filter(|_| st.sim.is_none() && !journey.packing()) {
                         let picked = session.service_world(None);
                         cull::CullContext::picked(st.cull.as_mut(), &picked);
                     }
@@ -6820,7 +6855,7 @@ fn run_windowed(
                         }
                         0.
                     } else { dt_raw };
-                    if !quick.is_empty() {
+                    if !journey.packing() && !quick.is_empty() {
                         let modal = st.ui_lua.as_ref().map_or(false, |ui| {
                             ui.has_open_modal()
                                 || ui.save_menu_open()
@@ -6873,6 +6908,13 @@ fn run_windowed(
                             st.world_generation = epoch;
                             status.borrow_mut().travel_level = neighbors.source_name();
                         }
+                    }
+                    if journey.packing() {
+                        let tick = attempt.attempt.tick_start;
+                        let _ = attempt.finish(&mut st.frame_stats, Some(frame_pace::SkipReason::Aborted),
+                                    Some(true), tick, None, 0.0, 0.0);
+                        wref.request_redraw();
+                        return Flow::Continue;
                     }
                     let ui_epoch = st
                         .sim
