@@ -1,4 +1,4 @@
-//! `gwe-rhi-wgpu` — RHI adapter built on `wgpu` 31.
+//! `gwe-rhi-wgpu` â€” RHI adapter built on `wgpu` 31.
 //!
 //! Implements the `gwe-rhi` contract (instance/device/encoder/resources/
 //! surface/readback). All `wgpu` types are private to this crate and stored
