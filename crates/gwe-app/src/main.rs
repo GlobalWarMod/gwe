@@ -150,6 +150,8 @@ struct Config {
     sim: bool,
     /// Number of simulated agents (`--sim-agents`, default 200).
     sim_agents: usize,
+    campaign_scale: u32,
+    campaign_epoch_ms: u64,
     /// Maximum number of simulated agents rendered as skinned NPCs (`--sim-render`, default 64).
     sim_render: usize,
     /// Culling distance of the simulated agents from the camera (`--sim-distance`, default 100 m).
@@ -451,6 +453,8 @@ impl Default for Config {
             free_cam: false,
             sim: false,
             sim_agents: 200,
+            campaign_scale: 1,
+            campaign_epoch_ms: 0,
             sim_render: 64,
             sim_distance: sim_view::DEFAULT_CULL_DISTANCE,
             sim_combat: false,
@@ -1250,6 +1254,14 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.audio_volume = volume;
             }
             "--bind" => cfg.binds.push(next("--bind")?),
+            "--campaign-scale" => {
+                cfg.campaign_scale = next("--campaign-scale")?.parse::<u32>().ok()
+                    .filter(|s| (1..=60).contains(s)).ok_or("expected --campaign-scale 1..60")?;
+            }
+            "--campaign-epoch-ms" => {
+                cfg.campaign_epoch_ms = next("--campaign-epoch-ms")?.parse()
+                    .map_err(|_| "invalid --campaign-epoch-ms")?;
+            }
             "--sim-agents" => {
                 cfg.sim_agents = next("--sim-agents")?
                     .parse()
@@ -3783,6 +3795,7 @@ fn run_headless(
     // disabled + default tonemap leaves the frame unchanged.
     apply_render_options(&mut renderer, cfg);
     let mut optic_runtime = cfg.optic_targets.then(|| cvars_runtime::RuntimeCvars::new(&cvars));
+    let mut weather_cursor = CampaignWeather::default();
     let mut weather_rt = weather_app::WeatherRuntime::new(cfg);
     let weather_opts = cvars_app::weather_from_cvars(&cvars_app::lock(&cvars));
     let weather_opts_rev = 1u64;
@@ -3986,7 +3999,7 @@ fn run_headless(
         {
             // Deterministic headless stepping: fixed 1/60 s per frame (the
             // `--fixed-time` clock only freezes renderer animation visuals).
-            let dt_weather = fixed_dt;
+            let dt_weather = weather_cursor.advance(sim.as_ref().map(campaign_stamp), fixed_dt);
             weather_rt.frame(
                 &mut renderer,
                 &cvars,
@@ -4792,6 +4805,7 @@ struct WindowedState {
     pending_load: Option<save_ui::PendingLoad>,
     /// Weather integration runtime (plan 38 §2 remaining phase): dynamic
     /// transitions, weather visuals and hourly-cycle texture/cloud reloads.
+    weather_cursor: CampaignWeather,
     weather: weather_app::WeatherRuntime,
 }
 
@@ -5805,6 +5819,7 @@ fn run_windowed(
                             cutaway: cutaway_app::CutawayApp::new(cfg.cutaway_entities.clone()),
                             save_menu_was_open: false,
                             pending_load: None,
+                            weather_cursor: CampaignWeather::default(),
                             weather: weather_app::WeatherRuntime::new(&cfg),
                         })
                     });
@@ -6836,7 +6851,9 @@ fn run_windowed(
                     {
                         // Dynamic weather runs on frame/sim time; `--fixed-time`
                         // only freezes the renderer animation clock.
-                        let dt_weather = dt;
+                        let stamp = st.owner.as_ref().map(|o| o.frame.campaign_stamp)
+                            .or_else(|| st.sim.as_ref().map(campaign_stamp));
+                        let dt_weather = st.weather_cursor.advance(stamp, dt);
                         let WindowedState {
                             renderer,
                             runtime,
@@ -8134,7 +8151,9 @@ fn main() {
                     save_store = store;
                     collision = source;
                     match sim_built {
-                        Ok(rt) => {
+                        Ok(mut rt) => {
+                            rt.sim.configure_campaign_clock(cfg.campaign_epoch_ms, cfg.campaign_scale)
+                                .expect("validated campaign settings on a fresh world");
                             for line in rt.build_lines() {
                                 println!("{line}");
                                 log::info!("{line}");
@@ -12416,4 +12435,36 @@ mod tests {
         assert!(fallback_line.contains("\"frame_count\":2"), "{fallback_line}");
         assert!(fallback_line.contains("\"outcome\":\"fallback\""), "{fallback_line}");
     }
+}
+
+
+// Publish the saved clock alongside the owner frame. Never sample wall time
+// while an authoritative world is paused or has no new presentation.
+fn campaign_stamp(rt: &sim_app::SimRuntime) -> (u64, u128) {
+    let time = rt.sim.campaign_time().expect("nonzero simulation frequency");
+    (rt.world_epoch(), u128::from(time.day) * 86_400_000 + u128::from(time.day_ms))
+}
+
+#[derive(Default)]
+struct CampaignWeather(Option<(u64, u128)>);
+
+impl CampaignWeather {
+    fn advance(&mut self, now: Option<(u64, u128)>, fallback: f32) -> f32 {
+        let old = std::mem::replace(&mut self.0, now);
+        match (old, now) {
+            (_, None) => fallback,
+            (Some((a, start)), Some((b, end))) if a == b => end.saturating_sub(start) as f32 / 1000.,
+            _ => 0.,
+        }
+    }
+}
+
+#[test]
+fn campaign_weather_follows_publication_and_rebases_on_load() {
+    let mut w = CampaignWeather::default();
+    assert_eq!(w.advance(None, 0.1), 0.1);
+    assert_eq!(w.advance(Some((1, 86_399_500)), 0.1), 0.);
+    assert_eq!(w.advance(Some((1, 86_400_500)), 0.1), 1.);
+    assert_eq!(w.advance(Some((1, 86_400_500)), 0.1), 0.);
+    assert_eq!(w.advance(Some((2, 200_000_000)), 0.1), 0.);
 }
