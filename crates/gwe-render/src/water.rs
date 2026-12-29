@@ -323,6 +323,18 @@ mod tests {
     }
 
     #[test]
+    fn water_ssr_checks_foliage_and_back_faces_across_the_hdr_footprint() {
+        let src = load_shader("water_high.wgsl", true, VARS_WATER_SSR);
+        let before_sample = src.split_once("textureSampleLevel(opaque_hdr").unwrap().0;
+        assert!(before_sample.contains("for (var k = 0; k < 4; k++)"));
+        assert!(before_sample.contains("let tap = base + vec2<i32>(k % 2, k / 2)"));
+        assert!(before_sample.contains("let neighbour = textureLoad(scene_normal, tap, 0).xyz"));
+        assert!(
+            before_sample.contains("dot(neighbour, neighbour) > 2.0 || dot(neighbour, dir) >= 0.0")
+        );
+    }
+
+    #[test]
     fn water_high_shader_has_the_documented_features() {
         for src in [water_high_wgsl(true), water_high_wgsl(false)] {
             for needle in [
