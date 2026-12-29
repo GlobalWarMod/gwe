@@ -81,6 +81,7 @@ fn room() -> LevelAssets {
         collision: None,
         registry: None,
         spawn: None,
+        moving_prop: None,
         static_visuals: vec![(7, 1), (7, 2)],
         water: Default::default(),
         rain_cover: None,

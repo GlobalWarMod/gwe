@@ -56,6 +56,7 @@ pub struct LevelAssets {
     /// World-space bounds of the `level` visual table (index ==
     /// visual id).
     pub bounds: LevelBounds,
+    pub(crate) moving_prop: Option<crate::moving_prop::Prop>,
     /// `(spawn_id, visual id)` of every placeable spawn object that got static
     /// geometry records (statics pass): lets gameplay hide picked-up items by
     /// visual id.
@@ -2956,6 +2957,7 @@ fn load_inner(
         batches,
         visuals: visual_draws,
         bounds,
+        moving_prop: None,
         static_visuals: statics_stats.spawn_visuals,
         water,
         rain_cover,

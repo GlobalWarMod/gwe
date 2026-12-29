@@ -32,6 +32,7 @@ mod shader_report;
 mod sim_app;
 mod sim_view;
 mod statics;
+mod moving_prop;
 mod trample;
 mod ui_app;
 mod ui_lua_app;
@@ -187,6 +188,7 @@ struct Config {
     /// Disable per-view world frustum/far culling (`--no-cull`): every view
     /// draws all allowed geometry, respecting item state.
     no_cull: bool,
+    moving_prop: Option<String>,
     /// Detailed cull stats (`--cull-stats`): split frustum vs far rejections
     /// (second companion cull pass per view) and log the per-view report.
     cull_stats: bool,
@@ -466,6 +468,7 @@ impl Default for Config {
             ui_lua: None,
             ui_screen: None,
             no_cull: false,
+            moving_prop: None,
             cull_stats: false,
             ui_hud: false,
             hud_inventory: false,
@@ -624,6 +627,7 @@ fn print_help() {
     println!("  --weapon-camera-ray  fire synthetic shots from the headless --camera override");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
+    println!("  --moving-prop auto|ID  animate a spawn mesh for rendering checks (visual only, --fixed-time 0/1 for rest/moved)");
     println!("  --laser              laser sight (ЛЦУ) on the HUD viewmodel: ray from the camera through the `dot` bone, additive dot glow at the physics hit; requires --viewmodel (off by default, zero cost)");
     println!("  --laser-color rrggbb dot tint in hex, e.g. ff2010 (default from LaserConfig: ff0000)");
     println!("  --laser-range M      effective laser range in metres, 0.1..=20000 (default 20000 from LaserConfig)");
@@ -1148,6 +1152,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--viewmodel-aim" => cfg.viewmodel_aim = true,
             "--flashlight" => cfg.flashlight = true,
+            "--moving-prop" => cfg.moving_prop = Some(next("--moving-prop")?),
             "--laser" => cfg.laser = true,
             "--laser-color" => {
                 let value = next("--laser-color")?;
@@ -3812,6 +3817,7 @@ fn run_headless(
     let DisplayAssets {
         mut npcs, mut sim_view, mut viewmodel, mut offhand, mut body, mut ui, mut details,
     } = *display;
+    let mut prop = assets.as_ref().and_then(|a| a.moving_prop.clone());
     let mut cull = cull::CullContext::from_scene(
         assets.as_deref(), renderer.views(), items.as_ref(), cfg,
     );
@@ -4000,6 +4006,9 @@ fn run_headless(
         let t = cfg.fixed_time.unwrap_or_else(|| start.elapsed().as_secs_f32());
         // Wave 20B animation clock: cloud scroll, water scroll, rain phase.
         renderer.set_time(t);
+        if let Some(p) = &mut prop {
+            p.update(&mut renderer, t).map_err(|e| format!("moving prop: {e}"))?;
+        }
         {
             // Deterministic headless stepping: fixed 1/60 s per frame (the
             // `--fixed-time` clock only freezes renderer animation visuals).
@@ -4763,6 +4772,7 @@ struct WindowedState {
     /// Per-view world visibility context (`None` = full batches:
     /// no level or the VB/IB pairing fallback).
     cull: Option<cull::CullContext>,
+    prop: Option<moving_prop::Prop>,
     /// Items gameplay state (registry, inventory, spawn items, hidden
     /// visuals for picked-up items); `None` when the root is missing.
     items: Option<items_app::ItemsApp>,
@@ -5724,6 +5734,7 @@ fn run_windowed(
                         print_cull_mode(&cull, &cfg);
                         save_store_for_handler.borrow_mut().scene_bytes = level_assets.as_deref()
                             .filter(|_| cull.is_some()).map_or(0, level::LevelAssets::cull_bytes);
+                        let prop = level_assets.as_ref().and_then(|a| a.moving_prop.clone());
                         drop(level_assets);
                         if let Some(pl) = player.as_ref() {
                             pl.apply_views(renderer.views_mut(), focus.unwrap_or_default());
@@ -5769,6 +5780,7 @@ fn run_windowed(
                         frame_stats.timeline = mt_timeline::Timeline::from_env();
                         frame_stats.timeline.reset_world(epoch);
                         Ok(WindowedState {
+                            prop,
                             // The network session still owns its synchronous tick loop.
                             threaded: sim.is_some() && net.is_none(),
                             owner: None,
@@ -6853,6 +6865,12 @@ fn run_windowed(
                         .or(cfg.fixed_time)
                         .unwrap_or_else(|| st.start.elapsed().as_secs_f32());
                     st.renderer.set_time(t);
+                    if let Some(p) = &mut st.prop {
+                        if let Err(e) = p.update(&mut st.renderer, t) {
+                            log::error!("moving prop: {e}");
+                            st.prop = None;
+                        }
+                    }
                     {
                         // Dynamic weather runs on frame/sim time; `--fixed-time`
                         // only freezes the renderer animation clock.
@@ -8092,6 +8110,13 @@ fn main() {
             Ok(mut loaded) => {
                 collision = loaded.collision.take();
                 prepared_items = loaded.registry.take();
+                if let Some(selector) = &cfg.moving_prop {
+                    loaded.moving_prop = moving_prop::Prop::prepare(&mut loaded, selector);
+                    if loaded.moving_prop.is_none() {
+                        eprintln!("--moving-prop {selector}: no matching spawn mesh");
+                        std::process::exit(2);
+                    }
+                }
                 prepared_spawn = loaded.spawn.take();
                 for line in &loaded.report {
                     println!("  {line}");
