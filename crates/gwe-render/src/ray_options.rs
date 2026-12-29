@@ -3,6 +3,8 @@ use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayOptions {
+    /// Deferred GGX sun and flashlight response, including raster-only views.
+    pub material_pbr: bool,
     /// Skin nearby opaque NPC triangles for ray tracing.
     pub npc_geometry: bool,
     /// Maximum distance for skinned ray geometry in metres.
@@ -42,6 +44,7 @@ pub struct RayOptions {
 impl Default for RayOptions {
     fn default() -> Self {
         Self {
+            material_pbr: false,
             npc_geometry: false,
             npc_distance: 6.0,
             dynamic_objects: false,
@@ -71,9 +74,16 @@ impl Renderer {
             return;
         }
         self.ray_options = next;
+        if old.material_pbr != next.material_pbr {
+            if let Err(e) = self.refresh_material_pipelines() {
+                self.ray_options.material_pbr = old.material_pbr;
+                log::warn!("Keeping previous deferred material pipelines: {e}");
+            }
+        }
         self.ray_controller.set_light_limit(next.budget_ms);
         let flags = self.visual_flags;
-        if old.variant(flags) != next.variant(flags)
+        if old.material_pbr != self.ray_options.material_pbr
+            || old.variant(flags) != next.variant(flags)
             || (flags & VISUAL_RT_GI != 0
                 && (old.resolution_scale != next.resolution_scale
                     || old.checkerboard != next.checkerboard))
