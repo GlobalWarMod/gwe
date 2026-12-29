@@ -12,7 +12,10 @@ impl Blockers {
         if lamps.is_empty() {
             return Self::default();
         }
-        let mut best = vec![[(0.0f32, [Vec3::ZERO; 3]); 8]; lamps.len()];
+        // Keep candidates by dominant face axis, oriented toward the lamp so
+        // opposite walls are distinct even when winding is inconsistent.
+        let empty = [(0.0f32, [Vec3::ZERO; 3]); 8];
+        let mut candidates = vec![[empty; 6]; lamps.len()];
         for batch in batches
             .iter()
             .filter(|b| b.blend == WorldBlendMode::Opaque && !b.water)
@@ -33,19 +36,31 @@ impl Blockers {
                 let center = (a + b + c) / 3.0;
                 let lo = a.min(b).min(c);
                 let hi = a.max(b).max(c);
-                for (lamp, list) in lamps.iter().zip(&mut best) {
+                let n = normal.abs();
+                let axis = if n.x >= n.y && n.x >= n.z {
+                    0
+                } else if n.y >= n.z {
+                    1
+                } else {
+                    2
+                };
+                for (lamp, groups) in lamps.iter().zip(&mut candidates) {
                     let p = Vec3::from_slice(lamp);
                     if p.distance_squared(p.clamp(lo, hi)) >= lamp[3] * lamp[3] {
                         continue;
                     }
                     // Rank by approximate projected solid angle. Ignore the fixture itself.
                     let d = p - center;
-                    let projection = normal.dot(d).abs();
+                    let facing = normal.dot(d);
+                    let projection = facing.abs();
                     if projection < 0.08 * area {
                         continue;
                     }
                     let d2 = d.length_squared().max(0.25);
                     let score = projection / (d2 * d2.sqrt());
+                    let side =
+                        usize::from(facing.is_sign_negative() != normal[axis].is_sign_negative());
+                    let list = &mut groups[axis * 2 + side];
                     if score <= list[7].0 {
                         continue;
                     }
@@ -65,6 +80,29 @@ impl Blockers {
                     list[i] = (score, [a, b, c]);
                 }
             }
+        }
+        // Give each direction a chance to cover a two-triangle quad before
+        // filling spare slots by score. Keep the packed table dense.
+        let mut best = Vec::with_capacity(lamps.len());
+        for groups in candidates {
+            let mut selected = empty;
+            let mut count = 0;
+            for range in [0..2, 2..8] {
+                let mut pool = groups
+                    .iter()
+                    .flat_map(|group| &group[range.clone()])
+                    .filter(|entry| entry.0 > 0.0)
+                    .collect::<Vec<_>>();
+                pool.sort_by(|a, b| b.0.total_cmp(&a.0));
+                for entry in pool.into_iter().take(8 - count) {
+                    selected[count] = *entry;
+                    count += 1;
+                }
+                if count == 8 {
+                    break;
+                }
+            }
+            best.push(selected);
         }
         let mut bytes = Vec::with_capacity(lamps.len() * 8 * 48);
         // Keep exact positions until selection ends, then pack edges for both ray tests.
@@ -130,6 +168,35 @@ mod tests {
         assert!(!b.blocked(0, Vec3::Z * 0.99));
         assert!(!b.blocked(0, Vec3::Z * 1.5));
         assert!(!b.blocked(0, Vec3::X * 3.));
+    }
+
+    #[test]
+    fn tessellated_near_wall_leaves_both_halves_of_opposite_wall() {
+        let (mut mesh, _, mut batches) = super::super::tests::test_world();
+        mesh.vertices.clear();
+        mesh.indices.clear();
+        for (x, y, z, size) in [
+            (-1., -1., 1., 1.),
+            (0., -1., 1., 1.),
+            (-1., 0., 1., 1.),
+            (0., 0., 1., 1.),
+            (-1., -1., -4., 2.),
+        ] {
+            let base = mesh.vertex_count() as u32;
+            for (dx, dy) in [(0., 0.), (size, 0.), (size, size), (0., size)] {
+                let mut vertex = [0.; WORLD_VERTEX_FLOATS];
+                vertex[..3].copy_from_slice(&[x + dx, y + dy, z]);
+                mesh.vertices.extend(vertex);
+            }
+            mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+        }
+        batches[0].index_count = mesh.indices.len() as u32;
+        let lamps = [[0., 0., 0., 10., 1., 1., 1., 0.]];
+        let b = Blockers::build(&mesh, &batches[..1], &lamps);
+        for x in [-0.5, 0.5] {
+            assert!(b.blocked(0, Vec3::new(x, 0., -5.)));
+        }
+        assert!(b.triangles[0][7].0 > 0.);
     }
 
     #[test]
