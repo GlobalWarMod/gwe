@@ -240,6 +240,8 @@ struct Config {
     contact_ao: bool,
     gtao: bool,
     local_bounce: bool,
+    visual_options: cvars_app::VisualOptions,
+    rt_profile: u32,
     floor_probes: bool,
     /// Detail objects (X-Ray `level.details`: grass / clutter; `--details
     /// on|off` / `--no-details`): on by default when the level ships the file.
@@ -497,6 +499,8 @@ impl Default for Config {
             contact_ao: false,
             gtao: false,
             local_bounce: false,
+            visual_options: cvars_app::VisualOptions::read(&gwe_core::CVars::new()),
+            rt_profile: 0,
             floor_probes: false,
             details: true,
             detail_radius: details::DEFAULT_RADIUS,
@@ -2598,6 +2602,7 @@ fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
     // Deferred-lite (`--deferred`): allocates the per-view G-buffers and the
     // GBuffer / lighting pipelines once; the default stays the forward pass.
     renderer.set_local_bounce(cfg.local_bounce);
+    cfg.visual_options.apply(renderer);
     renderer.set_floor_probes(cfg.deferred && cfg.floor_probes);
     renderer.set_contact_ao(cfg.contact_ao);
     renderer.set_gtao(cfg.gtao);
