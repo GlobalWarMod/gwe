@@ -18,6 +18,7 @@ pub(super) struct Pose {
     listener: gwe_sound::PlayerState,
     motion: crate::camera_motion::MotionSample,
     step_materials: [Option<u16>; 2],
+    water_contact: Option<[f32; 3]>,
     prev: Vec3,
     previous_gait_cycles: f64,
     eye: Vec3,
@@ -41,6 +42,7 @@ impl Pose {
             listener: audio_app::player_state(p),
             motion: crate::camera_motion::motion_sample(p),
             step_materials: p.step_materials(),
+            water_contact: p.water_contact(),
             prev: p.controller.prev_position,
             previous_gait_cycles: p.controller.gait_cycles_at(0.0),
             eye: p.controller.eye() + p.view_offset(),
@@ -71,6 +73,7 @@ impl Pose {
         frame.listener = Some(self.listener);
         frame.motion_sample = self.motion;
         frame.step_materials = self.step_materials;
+        frame.water_contact = self.water_contact;
         gwe_profiler::plot("mt6/player_age_ms", age * 1000.);
     }
 }
