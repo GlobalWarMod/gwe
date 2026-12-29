@@ -86,7 +86,7 @@ fn group_of(action: ActionId) -> &'static str {
         | ActionId::Sprint
         | ActionId::Crouch => "movement",
         ActionId::Interact | ActionId::Use => "interaction",
-        ActionId::Aim | ActionId::Fire | ActionId::Reload => "combat",
+        ActionId::Aim | ActionId::Fire | ActionId::Reload | ActionId::Flashlight => "combat",
         ActionId::Inventory
         | ActionId::UiAccept
         | ActionId::UiCancel

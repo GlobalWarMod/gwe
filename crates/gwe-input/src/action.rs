@@ -37,6 +37,7 @@ pub enum ActionId {
     QuickSave,
     /// F9 (plan 44D): restore the world save from the quick slot.
     QuickLoad,
+    Flashlight,
 }
 
 impl ActionId {
@@ -67,6 +68,7 @@ impl ActionId {
         ActionId::UiBackTab,
         ActionId::QuickSave,
         ActionId::QuickLoad,
+        ActionId::Flashlight,
     ];
 
     /// Stable snake_case name (`move_forward`, `ui_accept`, ...) used by the
@@ -97,6 +99,7 @@ impl ActionId {
             ActionId::UiBackTab => "ui_back_tab",
             ActionId::QuickSave => "quick_save",
             ActionId::QuickLoad => "quick_load",
+            ActionId::Flashlight => "flashlight",
         }
     }
 
