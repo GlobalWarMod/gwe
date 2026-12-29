@@ -171,6 +171,8 @@ pub struct ShotManager {
     bullet_len: usize,
     /// Next bullet id.
     next_bullet_id: u64,
+    flight_speed: u32,
+    flights: Vec<world::Flight>,
     /// Shooters with a reload in progress (keeps `active` O(1)).
     reloading: usize,
     /// Default weapon config of new shooters.
@@ -194,6 +196,8 @@ impl ShotManager {
             bullet_head: 0,
             bullet_len: 0,
             next_bullet_id: 1,
+            flight_speed: 0,
+            flights: Vec::new(),
             reloading: 0,
             default_config: ShotWeaponConfig::new(hz),
             stats: ShotStats::default(),
@@ -204,7 +208,7 @@ impl ShotManager {
     /// Whether the tick phase has work to do (queued commands or reloads).
     #[inline]
     pub fn active(&self) -> bool {
-        !self.commands.is_empty() || self.reloading > 0
+        !self.commands.is_empty() || self.reloading > 0 || !self.flights.is_empty()
     }
 
     /// Whether the manager was used at least once (snapshot section gate).

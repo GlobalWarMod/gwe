@@ -881,3 +881,31 @@ fn event_queue_refuses_explicitly_and_drains_once() {
     }
     assert!(m.events().is_empty());
 }
+
+#[test]
+fn flight_restores_between_fire_and_impact_without_double_spending() {
+    if !level_available() { return; }
+    let mut sim = WorldSim::new(&shots_config(16)).unwrap();
+    sim.tick();
+    let target = 3;
+    let (origin, dir) = find_clear_shot(&sim, target).unwrap();
+    let slot = sim.add_shooter_with(100, 0, None, 7, no_spread_config());
+    assert!(sim.set_shot_speed(sim.hz));
+    let before = sim.shots().shooters[slot as usize].magazine;
+    assert!(sim.queue_fire(slot, origin, dir));
+    sim.tick();
+    assert_eq!(sim.agent_hp(target), 100.);
+    assert!(!sim.set_shot_speed(0));
+    let snapshot = sim.encode_shots_section().unwrap().unwrap();
+    let mut broken = snapshot.clone();
+    let end = broken.len();
+    broken[end-4..].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(sim.restore_shots_section(Some(&broken)).is_err());
+    sim.restore_shots_section(Some(&snapshot)).unwrap();
+    sim.tick();
+    assert_eq!(sim.agent_hp(target), 100. - SHOT_DAMAGE);
+    assert_eq!(sim.shots().shooters[slot as usize].magazine, before - 1);
+    assert!(sim.set_shot_speed(0));
+    sim.tick();
+    assert_eq!(sim.agent_hp(target), 100. - SHOT_DAMAGE);
+}
