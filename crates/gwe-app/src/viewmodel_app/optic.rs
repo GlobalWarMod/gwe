@@ -393,6 +393,9 @@ impl ViewModelApp {
         self.optic = registry
             .configs()
             .and_then(|db| Optic::resolve(root, |key| db.value(section, key)));
+        // The previous ADS transform belongs to the old sight. Do not
+        // expose its muzzle to shot FX before the next HUD update.
+        self.last_applied = None;
         self.laser_generation = super::laser::next_generation();
         self.laser_mount = None;
         if requested.is_none() && requested_laser.is_none() {
@@ -440,6 +443,10 @@ impl ViewModelApp {
         visual: Option<WeaponVisualFrame>,
     ) -> bool {
         let Some(optic) = self.optic.as_mut() else {
+            // The renderer survives equipment changes, including switching
+            // from a magnified sight to iron sights while holding ADS.
+            renderer.show_optic(false);
+            renderer.set_optic_views(false, false);
             return false;
         };
         let active = engaged(
@@ -623,6 +630,39 @@ mod tests {
         }
         for fov in ["", "NaN", "inf", "0", "-5", "150"] {
             assert!(parse("1", "wpn_crosshair", fov).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GWE_TEST_ROOT with the RU556 and ACOG assets"]
+    fn real_m4_optic_swap_preserves_aim_axis_at_pitch_limits() {
+        use crate::viewmodel_app::near_wall::Source;
+        let root = std::env::var("GWE_TEST_ROOT").unwrap();
+        let registry = gwe_items::ItemRegistry::load(std::path::Path::new(&root));
+        let path = "dynamics/weapons/wpn_bas/wpn_ru556/wpn_ru556_hud.ogf";
+        let mut app = ViewModelApp::load(&root, path, true).unwrap();
+        for size in [(1280, 720), (2560, 1080), (720, 1280)] {
+            let mut views = gwe_render::default_views(size);
+            app.configure_optic(&root, &registry, "wpn_m4_ru556", Some("acog"), None);
+            assert!(app.init_pip());
+            let fov = app.optic.as_ref().unwrap().fov;
+            for pitch in [-85_f32, 0., 85.] {
+                let (y, z) = pitch.to_radians().sin_cos();
+                let axis = Vec3::new(0., y, -z);
+                let eye = Vec3::new(12., 1.6, -8.);
+                views[0].camera = gwe_render::Camera::look_at(eye, eye + axis, 68.);
+                app.prepare_aim(&views, true, false, 1. / 60., Source::Local(None));
+                assert!(engaged(true, &app.aim_blend, false));
+                let scope = optical_camera(views[0].camera, fov, false, size);
+                assert_eq!(scope.position, eye);
+                assert!(((scope.target - eye).normalize() - axis).length() < 1e-5);
+                assert!(scope.fov_y_deg > 0. && scope.fov_y_deg < 68.);
+            }
+            app.last_applied = Some(Mat4::IDENTITY);
+            app.configure_optic(&root, &registry, "wpn_m4_ru556", None, None);
+            assert!(app.optic.is_none());
+            assert!(app.last_applied.is_none());
+            assert!(!app.init_pip());
         }
     }
 
