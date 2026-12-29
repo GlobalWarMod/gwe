@@ -577,6 +577,22 @@ mod tests {
     }
 
     #[test]
+    fn local_volume_resolves_both_shadow_maps_without_ray_queries() {
+        for hdr in [false, true] {
+            let src = lighting_wgsl(hdr);
+            assert_eq!(src.matches("fn local_volume(").count(), 1);
+            assert!(src.contains("volume_visibility(beam_depth,"));
+            assert!(src.contains("volume_visibility(lamp_depth,"));
+            assert!(!src.contains("#include"));
+            let fog = src.rfind("fogged = height_fog_mix(").unwrap();
+            let volume = src.rfind("local_volume(world_pos,").unwrap();
+            let finish = src.rfind("finish_color(fogged,").unwrap();
+            assert!(fog < volume && volume < finish);
+            naga_validate("local_volume", &src);
+        }
+    }
+
+    #[test]
     fn ray_queries_are_isolated_to_opt_in_lighting() {
         for hdr in [false, true] {
             assert!(!lighting_wgsl(hdr).contains("rayQueryInitialize"));
