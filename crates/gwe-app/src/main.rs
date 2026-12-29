@@ -4196,6 +4196,7 @@ fn run_headless(
         let t = cfg.fixed_time.unwrap_or_else(|| start.elapsed().as_secs_f32());
         // Wave 20B animation clock: cloud scroll, water scroll, rain phase.
         renderer.set_time(t);
+        renderer.set_water_contact(player.as_ref().and_then(player::PlayerSystem::water_contact));
         if let Some(p) = &mut prop {
             p.update(&mut renderer, player.as_mut(), sim.as_mut(), prop_steps).map_err(|e| format!("moving prop: {e}"))?;
         }
@@ -7221,6 +7222,9 @@ fn run_windowed(
                         .or(cfg.fixed_time)
                         .unwrap_or_else(|| st.start.elapsed().as_secs_f32());
                     st.renderer.set_time(t);
+                    let contact = st.player.as_ref().and_then(player::PlayerSystem::water_contact)
+                        .or_else(|| st.owner.as_ref()?.frame.water_contact);
+                    st.renderer.set_water_contact(contact);
                     if let Some(p) = &mut st.prop {
                         if let Err(e) = p.update(&mut st.renderer, st.player.as_mut(), st.sim.as_mut(), moved.unwrap_or(0)) {
                             record_first_error(&error, format!("moving prop: {e}"));

@@ -2669,6 +2669,19 @@ impl PlayerSystem {
         self.apply_single(input, dt, shared, true)
     }
 
+    /// Contact point for visual wakes. Read only the existing water grid,
+    /// never move the controller or generate simulation events from rendering.
+    pub fn water_contact(&self) -> Option<[f32; 3]> {
+        let p = &self.controller.player;
+        if self.water.is_empty() || p.horizontal_velocity.length_squared() < 0.04 {
+            return None;
+        }
+        let Vec3 { x, y, z } = p.position;
+        let level = self.water.surface_y(x, z)?;
+        (level > y && level - y < self.controller.cfg.eye_height + 0.3)
+            .then_some([x, level, z])
+    }
+
     /// The material on each side of the player's interpolated step clock.
     pub fn step_materials(&self) -> [Option<u16>; 2] {
         self.step_materials
@@ -6310,6 +6323,20 @@ jump_speed = 1\n";
                 [20.0, y, -20.0],
             ])
         };
+
+        // A stationary player, a dry bank and a submerged player produce
+        // no walking wake. The ring must sit at the surface, not the feet.
+        let mut scene = test_world();
+        let mut walker = spawn_player(&mut scene, &cfg, focus).unwrap();
+        walker.controller.player.position = Vec3::ZERO;
+        walker.water = flat(0.4);
+        assert!(walker.water_contact().is_none());
+        walker.controller.player.horizontal_velocity = Vec3::X;
+        assert_eq!(walker.water_contact(), Some([0., 0.4, 0.]));
+        walker.controller.player.position.y = 0.5;
+        assert!(walker.water_contact().is_none());
+        walker.controller.player.position.y = -4.;
+        assert!(walker.water_contact().is_none());
 
         // (1) Dry and ankle-deep (<= 0.12 m) water: walk speed unchanged.
         for (label, field) in [
