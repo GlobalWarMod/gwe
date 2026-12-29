@@ -1111,15 +1111,17 @@ impl Pass<'_> {
                 } else if !matches!((a,b), (Some(x),Some(y)) if capsule_distance(x,y) >= diameter) {
                     continue;
                 }
-                // An unchanged unilateral retreat within the remaining budget
-                // already failed its static check above.
-                if targets.iter().any(|(_, p)| p.is_none())
-                    && targets.iter().any(|(k, p)| p.is_some_and(|v|
-                        (v - positions[*k]).length() <= self.budget[*k] + 1e-9))
-                {
-                    continue;
-                }
-                if targets.iter().all(|(_, p)| p.is_none_or(|v| self.check_shift(physics, v, report))) {
+                // Only cancelling a step back to its exact starting XZ
+                // may use Fast's stair clearance. Ordinary displacements
+                // still require the complete capsule to fit.
+                if targets.iter().all(|(k, p)| p.is_none_or(|v| {
+                    // On a slope even a single stride can exceed the skin.
+                    // Keep the torso inside the previous vertical envelope.
+                    let torso = AGENT_HALF_HEIGHT.min(0.46);
+                    (v.y - agents[*k].old.y).abs() <= AGENT_HALF_HEIGHT - torso
+                        && has_support(physics, v)
+                        && !physics.capsule_blocked(v, torso, AGENT_RADIUS)
+                })) {
                     for (k, target) in targets {
                         if let Some(target) = target {
                             positions[k] = target;
@@ -1587,6 +1589,20 @@ mod tests {
         };
         assert!(pass.project(&world, &agents, &mut positions, &mut report));
         assert_eq!(positions, [at(-0.4), at(0.4)]);
+
+        // Factory 6222 descends 33 mm per stride. The 20 mm skin must
+        // not veto a return to the previous XZ at the solved height.
+        let mut descending = agents;
+        descending[0].old.y += 0.033;
+        positions = [at(-0.2), at(0.2)];
+        assert!(pass.project(&world, &descending, &mut positions, &mut report));
+        assert_eq!(positions, [at(-0.4), at(0.4)]);
+
+        // Never reinterpret a fall outside the torso envelope as a step.
+        descending[0].old.y += 0.25;
+        positions = [at(-0.2), at(0.2)];
+        assert!(!pass.project(&world, &descending, &mut positions, &mut report));
+        assert_eq!(positions, [at(-0.2), at(0.2)]);
     }
 
     #[test]
