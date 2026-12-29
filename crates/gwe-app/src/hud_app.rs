@@ -267,6 +267,7 @@ pub struct HudApp {
     tree: UiTree,
     engine: LayoutEngine,
     layout: Option<UiLayout>,
+    user_scale: f32,
     viewport: [f32; 2],
     draw: UiDrawList,
     hud_nodes: Option<HudNodes>,
@@ -322,6 +323,7 @@ impl HudApp {
             tree: UiTree::new(Theme::default()),
             engine: LayoutEngine::new(),
             layout: None,
+            user_scale: 1.0,
             viewport: [1280.0, 720.0],
             draw: UiDrawList::new(),
             hud_nodes: None,
@@ -603,6 +605,15 @@ impl HudApp {
     }
 
 
+    pub fn set_user_scale(&mut self, scale: f32) {
+        if self.user_scale != scale {
+            self.user_scale = scale;
+            // Do not route a click through the previous frame's geometry.
+            self.layout = None;
+            self.mark_dirty();
+        }
+    }
+
     fn mark_dirty(&mut self) {
         self.rebuild_pending = true;
     }
@@ -754,7 +765,7 @@ impl HudApp {
         self.engine.invalidate();
         let layout = self
             .engine
-            .layout(&self.tree, shaper, self.viewport, 1.0)
+            .layout(&self.tree, shaper, self.viewport, self.user_scale)
             .clone();
         self.draw.build_into(&self.tree, &layout, shaper);
         self.last_visual_rev = self.tree.visual_revision();
@@ -1190,6 +1201,22 @@ mod tests {
                 button: PointerButton::Left
             }
         ));
+    }
+
+    #[test]
+    fn hud_scale_relayouts_inventory_without_closing_it() {
+        let mut hud = synthetic_hud();
+        let mut shaper = test_shaper();
+        let vp = [1920.0, 1080.0];
+        hud.set_inventory_open(true);
+        hud.sync(vp, 0.0, &mut shaper);
+        hud.set_user_scale(1.5);
+        assert!(hud.layout.is_none());
+        assert!(hud.sync(vp, 0.0, &mut shaper));
+        assert_eq!(hud.layout.as_ref().unwrap().scale.scale, 1.5);
+        assert!(hud.inventory_open);
+        hud.set_user_scale(1.5);
+        assert!(hud.layout.is_some());
     }
 
     #[test]

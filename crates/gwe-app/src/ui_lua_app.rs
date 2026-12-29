@@ -172,6 +172,9 @@ impl LuaUiApp {
     pub fn set_user_scale(&mut self, scale: f32) {
         if self.user_scale != scale {
             self.user_scale = scale;
+            if let Some(hud) = &mut self.hud {
+                hud.set_user_scale(scale);
+            }
             self.key = None;
         }
     }
@@ -395,7 +398,7 @@ impl LuaUiApp {
         if self.hud.is_some() {
             return true;
         }
-        let hud = crate::hud_app::HudApp::load(
+        let mut hud = crate::hud_app::HudApp::load(
             self.api.items().clone(),
             self.api.inventory().clone(),
             self.api.actor().clone(),
@@ -404,6 +407,7 @@ impl LuaUiApp {
         // item names come from the same shared state the Lua API uses.
         .with_equipment(self.api.equipment().clone())
         .with_strings(self.api.strings());
+        hud.set_user_scale(self.user_scale);
         self.hud = Some(hud);
         self.report
             .push("ui_lua: HUD overlay attached (--ui-hud)".to_owned());
