@@ -449,6 +449,9 @@ pub(crate) struct CombatCtx {
     dense_hearing: bool,
     /// `1` for alive agents of the current tick (scan buffer, reused).
     pub scan_alive: Vec<u8>,
+    // Perception stays frozen during a volley. Steering observes deaths
+    // caused by this tick's confirmed fire and projectiles.
+    pub(super) steering_alive: Vec<u8>,
     search: spatial::Search,
     /// Alive agents per team.
     pub alive_counts: [u32; 2],
@@ -673,6 +676,7 @@ impl CombatCtx {
             hearing_slots: Vec::new(),
             dense_hearing: false,
             scan_alive: vec![0u8; n],
+            steering_alive: vec![0u8; n],
             search: spatial::Search::default(),
             alive_counts: [(n + 1) as u32 / 2, (n / 2) as u32],
             timing,
@@ -1249,23 +1253,27 @@ impl WorldSim {
         if !self.combat.enabled {
             return current;
         }
-        Self::combat_velocity_for(
-            &self.world, &self.agents, self.brains.brain(i), self.tick, i, current,
+        let agents = &self.agents;
+        Self::steer_combat(
+            &agents[i].combat, self.brains.brain(i), self.tick, i, current, agents.len(),
+            |slot| Self::combat_position(&self.world, agents[slot].entity),
+            |slot| agents.get(slot).is_some_and(|a| a.combat.alive),
         )
     }
 
-    /// The batch only borrows immutable inputs. Steering writes neither combat
-    /// facts nor ECS components, so one request never observes another request.
-    pub(super) fn combat_velocity_for(
-        world: &World,
-        agents: &[AgentSim],
+    /// The scalar path reads live ECS data. Workers use the equivalent
+    /// per-tick scan so that no other agent's mutable slot is borrowed.
+    #[inline]
+    pub(super) fn steer_combat(
+        c: &AgentCombat,
         brain: Option<&AgentBrain>,
         tick: u64,
         i: usize,
         current: Vec3,
+        n: usize,
+        position: impl Fn(usize) -> Vec3,
+        alive: impl Fn(usize) -> bool,
     ) -> Vec3 {
-        let position = |slot: usize| Self::combat_position(world, agents[slot].entity);
-        let c = &agents[i].combat;
         if !c.alive {
             return Vec3::ZERO;
         }
@@ -1273,7 +1281,7 @@ impl WorldSim {
         if c.panic && tick < c.panic_until_tick {
             if let Some(att) = c.last_attacker {
                 let a = att as usize;
-                if a < agents.len() && agents[a].combat.alive {
+                if alive(a) {
                     let own = position(i);
                     let ap = position(a);
                     let dx = own.x - ap.x;
@@ -1291,7 +1299,7 @@ impl WorldSim {
         if c.retreating {
             if let Some(att) = c.last_attacker {
                 let a = att as usize;
-                if a < agents.len() && agents[a].combat.alive {
+                if alive(a) {
                     let own = position(i);
                     let ap = position(a);
                     let dx = own.x - ap.x;
@@ -1317,7 +1325,7 @@ impl WorldSim {
         }
         if let Some(t32) = c.target {
             let t = t32 as usize;
-            if t < agents.len() {
+            if t < n {
                 if let Some(brain) = brain {
                     if !brain.dirty && brain.current_action() == Some(npc::ACT_CLOSE_DISTANCE) {
                         let own = position(i);
@@ -1354,7 +1362,7 @@ impl WorldSim {
     // ---- perception (`sim/combat_sensors`) ----------------------------------
 
     /// Fills the reused position/alive scan buffers for the current tick.
-    fn combat_prepare_scan(&mut self) {
+    pub(super) fn combat_prepare_scan(&mut self) {
         let _z = gwe_profiler::zone!("combat/prepare_scan");
         let n = self.agents.len();
         let (agents, world) = (&self.agents, &self.world);
@@ -1393,6 +1401,7 @@ impl WorldSim {
             self.combat.listener_blocks.clear();
             gather(0, positions, alive);
         }
+        self.combat.steering_alive[..n].copy_from_slice(alive);
     }
 
     /// Slot references are valid only during the referenced life. Retire
@@ -2014,6 +2023,7 @@ impl WorldSim {
         {
             let a = &mut self.agents[victim].combat;
             a.alive = false;
+            self.combat.steering_alive[victim] = 0;
             a.death_tick = self.tick;
             let team = a.team as usize;
             if team < 2 {
