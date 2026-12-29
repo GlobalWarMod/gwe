@@ -5,18 +5,38 @@ const MAX: usize = 4096;
 const KERNEL: &str = r#"
 @group(0) @binding(0) var z: texture_2d<f32>;
 @group(0) @binding(1) var<storage,read_write> args: array<u32>;
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id:vec3<u32>){
- let i=id.x*10u;
- if(i>=arrayLength(&args)){return;}
+@group(0) @binding(2) var<storage,read_write> ids: array<u32>;
+var<workgroup> keep: array<u32,64>;
+fn visible(i:u32) -> bool {
  let nearest=bitcast<f32>(args[i+9u]);
- if(!(nearest>0.0)){return;}
+ if(!(nearest>0.0)){return true;}
  for(var y=args[i+6u];y<=args[i+8u];y++){
  for(var x=args[i+5u];x<=args[i+7u];x++){
  let d=textureLoad(z,vec2<i32>(i32(x),i32(y)),0).x;
- if(!(nearest>d+0.0001)){return;}
+ if(!(nearest>d+0.0001)){return true;}
  }}
- args[i+1u]=0u;
+ return false;
+}
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation_index) lane:u32){
+ let head=ids[4096u+group.x];
+ let start=head*10u;
+ let count=args[start+1u];
+ if(lane<count){
+    let i=start+lane*10u;
+    keep[lane]=select(0u,args[i+3u]+1u,visible(i));
+ }
+ workgroupBarrier();
+ storageBarrier();
+ // Stable order also preserves depth ties between overlapping actors.
+ if(lane==0u){
+    var n=0u;
+    for(var j=0u;j<count;j++){
+        if(keep[j]!=0u){ids[head+n]=keep[j]-1u;n++;}
+    }
+    args[start+1u]=n;
+    args[start+3u]=0u;
+ }
 }
 "#;
 
@@ -25,12 +45,15 @@ pub(super) struct Cache {
     group: BindGroup,
     pipeline: ComputePipeline,
     args: Buffer,
+    ids: Buffer,
+    skin: Option<BindGroup>,
+    heads: Vec<u32>,
     scratch: Vec<[u32; 10]>,
 }
 
 impl Cache {
     fn new(device: &dyn Device, depth: &TextureResource) -> Result<Self, RhiError> {
-        let pyramid = DepthPyramid::new(device, depth)?;
+        let pyramid = DepthPyramid::limited(device, depth, TextureUsage::NONE, 3)?;
         let z = pyramid
             .levels()
             .get(2)
@@ -39,6 +62,11 @@ impl Cache {
             "crowd indirect",
             (40 * MAX) as u64,
             BufferUsage::STORAGE | BufferUsage::INDIRECT | BufferUsage::COPY_DST,
+        ))?;
+        let ids = device.create_buffer(&BufferDesc::new(
+            "stable crowd IDs and group starts",
+            (8 * MAX) as u64,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST,
         ))?;
         let layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "crowd cull".into(),
@@ -50,6 +78,11 @@ impl Cache {
                 },
                 BindGroupLayoutEntry {
                     binding: 1,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::StorageBufferReadWrite,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
                     visibility: ShaderStages::COMPUTE,
                     ty: BindingType::StorageBufferReadWrite,
                 },
@@ -77,6 +110,14 @@ impl Cache {
                         size: (MAX * 40) as u64,
                     },
                 },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::StorageBuffer {
+                        buffer: ids.clone(),
+                        offset: 0,
+                        size: (8 * MAX) as u64,
+                    },
+                },
             ],
         })?;
         Ok(Self {
@@ -84,17 +125,53 @@ impl Cache {
             group,
             pipeline,
             args,
+            ids,
+            skin: None,
+            heads: Vec::new(),
             scratch: Vec::new(),
         })
     }
 }
 
 impl Renderer {
+    // Decide before splitting GBuffer: below the break-even workload even
+    // building a pyramid costs more than the direct instanced path.
+    pub(super) fn use_crowd_hiz(&self, vi: usize) -> bool {
+        if self.crowd_actors.is_empty()
+            || self
+                .skinned
+                .as_ref()
+                .is_none_or(|s| s.batch_instances_count == 0 || s.batch_bind_group.is_none())
+        {
+            return false;
+        }
+        let depth = &self.gbuffer[vi].depth;
+        if depth.width().min(depth.height()) < 8 {
+            return false;
+        }
+        let mut instances = 0usize;
+        let mut indices = 0u64;
+        for part in self.skinned.iter().chain(&self.skin_parts) {
+            if part.batch_view_bind_groups.get(vi).is_none() {
+                continue;
+            }
+            for d in part.geometry.draws(vi, 0) {
+                instances += d.instances.len();
+                if instances > MAX {
+                    return false;
+                }
+                indices += d.instances.len() as u64 * d.indices.len() as u64;
+            }
+        }
+        let pixels = u64::from(depth.width()) * u64::from(depth.height());
+        instances > 0 && (self.crowd_hiz_forced || indices >= 4_000_000.max(2 * pixels))
+    }
+
     pub(super) fn crowd_indirect(
         &self,
         vi: usize,
         encoder: &mut dyn CommandEncoder,
-    ) -> Result<Option<Buffer>, RhiError> {
+    ) -> Result<Option<(Buffer, BindGroup)>, RhiError> {
         if !self.crowd_hiz_enabled
             || self.crowd_actors.is_empty()
             || self
@@ -117,10 +194,43 @@ impl Renderer {
                 e.insert(Cache::new(self.device.as_ref(), depth)?)
             }
         };
+        if cache.skin.is_none() {
+            let skin = self.skinned.as_ref().unwrap();
+            let bindings = [
+                (
+                    skin.batch_instances.as_ref().unwrap(),
+                    skin.batch_instances_cap,
+                ),
+                (
+                    skin.batch_palettes.as_ref().unwrap(),
+                    skin.batch_palettes_cap,
+                ),
+                (&cache.ids, (4 * MAX) as u64),
+            ];
+            cache.skin = Some(
+                self.device.create_bind_group(&BindGroupDesc {
+                    label: "compact skin instances".into(),
+                    layout: self.skin_batch_storage_layout.clone(),
+                    entries: bindings
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (buf, size))| BindGroupEntry {
+                            binding: i as u32,
+                            resource: BindingResource::StorageBuffer {
+                                buffer: (*buf).clone(),
+                                offset: 0,
+                                size: *size,
+                            },
+                        })
+                        .collect(),
+                })?,
+            );
+        }
         let vp = self.views[vi].camera.view_proj(w as f32 / h as f32);
         let size = glam::vec2(w as f32, h as f32);
         let rows = &mut cache.scratch;
         rows.clear();
+        cache.heads.clear();
         for part in self.skinned.iter().chain(&self.skin_parts) {
             if part.batch_view_bind_groups.get(vi).is_none() {
                 continue;
@@ -133,8 +243,19 @@ impl Renderer {
                     let Some(&idx) = self.crowd_indices.get(j as usize) else {
                         return Ok(None);
                     };
+                    let head = rows.len() as u32;
+                    let count = (d.instances.end - j).min(64);
+                    if (j - d.instances.start) % 64 == 0 {
+                        cache.heads.push(head);
+                    }
                     let mut row = [0; 10];
-                    row[..5].copy_from_slice(&[d.indices.len() as u32, 1, d.indices.start, 0, j]);
+                    row[..5].copy_from_slice(&[
+                        d.indices.len() as u32,
+                        count,
+                        d.indices.start,
+                        idx,
+                        head,
+                    ]);
                     if let Some((lo, hi)) = part.geometry.probe_bounds(idx as usize) {
                         if let Some(r) = rect(vp, size, lo, hi) {
                             row[5..].copy_from_slice(&r);
@@ -151,18 +272,23 @@ impl Renderer {
         FIRST_DISPATCH.call_once(|| {
             log::info!(
                 "crowd Hi-Z active: view={vi} size={w}x{h} indirect_draws={}",
-                rows.len()
+                cache.heads.len()
             )
         });
         self.device
             .write_buffer(&cache.args, 0, bytemuck::cast_slice(rows));
+        self.device.write_buffer(
+            &cache.ids,
+            (MAX * 4) as u64,
+            bytemuck::cast_slice(&cache.heads),
+        );
         cache.pyramid.record(encoder)?;
         encoder.dispatch(
             &cache.pipeline,
             std::slice::from_ref(&cache.group),
-            [rows.len().div_ceil(64) as u32, 1, 1],
+            [cache.heads.len() as u32, 1, 1],
         )?;
-        Ok(Some(cache.args.clone()))
+        Ok(Some((cache.args.clone(), cache.skin.clone().unwrap())))
     }
 }
 
@@ -170,29 +296,26 @@ fn rect(vp: glam::Mat4, size: glam::Vec2, lo: glam::Vec3, hi: glam::Vec3) -> Opt
     if !lo.cmple(hi).all() {
         return None;
     }
-    let mut min = size;
-    let mut max = glam::Vec2::ZERO;
-    let mut nearest = 1f32;
-    for x in [lo.x, hi.x] {
-        for y in [lo.y, hi.y] {
-            for z in [lo.z, hi.z] {
-                let p = vp * glam::vec4(x, y, z, 1.);
-                if !p.is_finite()
-                    || p.w <= 1e-5
-                    || p.z <= 0.
-                    || p.z >= p.w
-                    || p.x.abs() >= p.w
-                    || p.y.abs() >= p.w
-                {
-                    return None;
-                }
-                nearest = nearest.min(p.z / p.w);
-                let uv = glam::vec2(p.x, -p.y) * (0.5 / p.w) + glam::Vec2::splat(0.5);
-                min = min.min(uv * size);
-                max = max.max(uv * size);
-            }
-        }
+    // Bound all eight corners in homogeneous space with an interval.
+    // Dividing independently widens the rectangle; it cannot shrink it.
+    let center = vp * ((lo + hi) * 0.5).extend(1.);
+    let half = (hi - lo) * 0.5;
+    let extent = vp.x_axis.abs() * half.x + vp.y_axis.abs() * half.y + vp.z_axis.abs() * half.z;
+    let low = center - extent;
+    let high = center + extent;
+    if !low.is_finite() || !high.is_finite() || low.w <= 1e-5 || low.z <= 0. || high.z >= low.w {
+        return None;
     }
+    let lower = glam::vec2(low.x, -high.y);
+    let upper = glam::vec2(high.x, -low.y);
+    let a_ndc = (lower / low.w).min(lower / high.w);
+    let b_ndc = (upper / low.w).max(upper / high.w);
+    if a_ndc.min_element() <= -1. || b_ndc.max_element() >= 1. {
+        return None;
+    }
+    let min = (a_ndc * 0.5 + glam::Vec2::splat(0.5)) * size;
+    let max = (b_ndc * 0.5 + glam::Vec2::splat(0.5)) * size;
+    let nearest = (low.z / high.w - 0.000001).max(0.0);
     let a = (min.floor() - glam::Vec2::ONE)
         .max(glam::Vec2::ZERO)
         .as_uvec2();
@@ -213,8 +336,13 @@ fn rect(vp: glam::Mat4, size: glam::Vec2, lo: glam::Vec3, hi: glam::Vec3) -> Opt
 fn crowd_hiz_conservative_rect() {
     use glam::*;
     let size = vec2(65., 35.);
-    assert!(rect(Mat4::IDENTITY, vec2(3840., 2160.),
-        vec3(-0.9, -0.9, 0.1), Vec3::splat(0.9)).is_none());
+    assert!(rect(
+        Mat4::IDENTITY,
+        vec2(3840., 2160.),
+        vec3(-0.9, -0.9, 0.1),
+        Vec3::splat(0.9)
+    )
+    .is_none());
     assert!(rect(
         Mat4::IDENTITY,
         size,
@@ -230,7 +358,7 @@ fn crowd_hiz_conservative_rect() {
         Vec3::splat(0.4),
     )
     .unwrap();
-    assert_eq!(r[4], 0.2f32.to_bits());
+    assert!((0.19999..=0.2).contains(&f32::from_bits(r[4])));
     assert!(r[0] <= 4 && r[2] >= 4 && r[1] <= 2 && r[3] >= 2);
 }
 
@@ -256,7 +384,8 @@ fn crowd_hiz_gpu_kernel() -> Result<(), RhiError> {
         bytemuck::cast_slice(&[0.4f32; 17 * 17]),
     )?;
     let cache = Cache::new(device.as_ref(), &depth)?;
-    let args = [3u32, 1, 0, 0, 5, 0, 0, 2, 2, 0.6f32.to_bits()];
+    device.write_buffer(&cache.ids, (MAX * 4) as u64, bytemuck::bytes_of(&0u32));
+    let args = [3u32, 1, 0, 5, 0, 0, 0, 2, 2, 0.6f32.to_bits()];
     device.write_buffer(&cache.args, 0, bytemuck::cast_slice(&args));
     let mut encoder = device.begin_encoder("crowd Hi-Z kernel")?;
     cache.pyramid.record(encoder.as_mut())?;

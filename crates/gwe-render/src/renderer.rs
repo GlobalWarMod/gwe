@@ -1397,6 +1397,7 @@ impl StartupWrites {
 #[allow(dead_code)]
 pub struct Renderer {
     crowd_hiz_enabled: bool,
+    crowd_hiz_forced: bool,
     crowd_hiz: std::sync::Mutex<HashMap<usize, crowd_hiz::Cache>>,
     startup_writes: StartupWrites,
     contact_shadows: bool,
@@ -4574,7 +4575,8 @@ impl Renderer {
                 ..Default::default()
             },
             crowd_stats: Default::default(),
-            crowd_hiz_enabled: std::env::var("GWE_CROWD_HIZ").as_deref()==Ok("1") && device.indirect_first_instance() && device.capabilities().supports_depth_cull(),
+            crowd_hiz_enabled: matches!(std::env::var("GWE_CROWD_HIZ").as_deref(), Ok("1" | "auto" | "force")) && device.indirect_first_instance() && device.capabilities().supports_depth_cull(),
+            crowd_hiz_forced: std::env::var("GWE_CROWD_HIZ").as_deref() == Ok("force"),
             crowd_hiz: Default::default(),
             crowd_actors: Vec::new(),
             crowd_color_distance: f32::INFINITY,
@@ -5611,6 +5613,7 @@ impl Renderer {
         self.crowd_actors.clear();
         self.crowd_stats = Default::default();
         self.local_casters.clear();
+        self.crowd_hiz.get_mut().unwrap().clear();
         self.skinned = Some(gpu);
         Ok(stats)
     }
@@ -5998,6 +6001,7 @@ impl Renderer {
     /// Drops the skinned mesh and all its instances.
     pub fn clear_skinned(&mut self) {
         self.local_casters.clear();
+        self.crowd_hiz.get_mut().unwrap().clear();
         self.skinned = None;
         self.skin_parts.clear();
         self.crowd_actors.clear();
@@ -6556,6 +6560,7 @@ impl Renderer {
                 skinned.batch_palettes_cap,
                 skinned.visibility_cap,
             ] = sizes;
+            self.crowd_hiz.get_mut().unwrap().clear();
             skinned.batch_bind_group = Some(group);
         }
         self.crowd_actors.clear();
@@ -11174,7 +11179,7 @@ impl Renderer {
                 ViewPass::GBuffer { view_index: vi } => {
                     let _z = gwe_profiler::tracy_zone!("render/pass/gbuffer");
                     let vi = *vi;
-                    let split = self.crowd_hiz_enabled && !self.crowd_actors.is_empty();
+                    let split = self.crowd_hiz_enabled && self.use_crowd_hiz(vi);
                     begin(&mut |pe| {
                         self.record_gbuffer(pe, vi);
                         if !split { self.record_crowd_gbuffer(pe, vi, None); }
@@ -11561,7 +11566,7 @@ impl Renderer {
         self.record_world_pass_gbuffer(pe, view_index);
     }
 
-    fn record_crowd_gbuffer(&self, pe: &mut dyn RenderPassEncoder, view_index: usize, args: Option<&Buffer>) {
+    fn record_crowd_gbuffer(&self, pe: &mut dyn RenderPassEncoder, view_index: usize, args: Option<&(Buffer, BindGroup)>) {
         let Some(pipes) = &self.gbuffer_pipelines else { return; };
         let mut offset = 0;
         // Skinned instances, same draw order as the forward scene pass.
@@ -11595,14 +11600,18 @@ impl Renderer {
                     pe.set_vertex_buffer(0, &skin.vb, 0);
                     pe.set_index_buffer(&skin.ib, IndexFormat::Uint32, 0);
                     pe.set_bind_group(0, bg0, &[]);
-                    pe.set_bind_group(1, bg1, &[]);
+                    let compact = args.map_or(bg1, |(_, group)| group);
+                    pe.set_bind_group(1, compact, &[]);
                     for d in draws {
-                        if let Some(args) = args {
-                            for index in d.instances.clone() {
+                        if let Some((args, _)) = args {
+                            for index in d.instances.clone().step_by(64) {
+                                let count = (d.instances.end - index).min(64);
                                 if pe.draw_indexed_indirect(args, offset).is_err() {
-                                    pe.draw_indexed(d.indices.clone(), 0, index..index+1);
+                                    pe.set_bind_group(1, bg1, &[]);
+                                    pe.draw_indexed(d.indices.clone(), 0, index..index+count);
+                                    pe.set_bind_group(1, compact, &[]);
                                 }
-                                offset += 40;
+                                offset += 40 * u64::from(count);
                             }
                         } else {
                             pe.draw_indexed(d.indices.clone(), 0, d.instances.clone());
@@ -14936,12 +14945,24 @@ pub(crate) mod tests {
         r.set_skinned_population(&pair, &[(1, 1), (2, 1)]).unwrap();
         let direct = [0, 1, 2].map(|i| read_view_bytes(&mut r, &device, i, 3));
         assert!(direct[0] != empty, "fixture must show the second actor");
+        r.crowd_hiz_forced = false;
+        assert!(!r.use_crowd_hiz(0));
+        r.crowd_hiz_forced = true;
         r.crowd_hiz_enabled = true;
         for (i, reference) in direct.iter().enumerate() {
             let actual = read_view_bytes(&mut r, &device, i, 3);
             assert!(&actual == reference, "indirect changed view {i}");
         }
         assert_eq!(r.crowd_hiz.lock().unwrap().len(), 3);
+        // Reallocate skin buffers and span multiple workgroups, including a short tail.
+        let mut many = vec![pair[0]; 130];
+        many[129] = pair[1];
+        let keys: Vec<_> = (1..=130).map(|id| (id, 1)).collect();
+        r.set_skinned_population(&many, &keys).unwrap();
+        r.crowd_hiz_enabled = false;
+        let reference = read_view_bytes(&mut r, &device, 0, 3);
+        r.crowd_hiz_enabled = true;
+        assert_eq!(read_view_bytes(&mut r, &device, 0, 3), reference);
     }
 
     #[test]
