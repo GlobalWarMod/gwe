@@ -13,6 +13,8 @@ pub struct RayOptions {
     pub geometry_debug: u32,
     /// Evaluate local light at indirect hits.
     pub gi_dynamic: bool,
+    /// Match indirect hits with depth-tested visible material texels.
+    pub gi_surface: bool,
     /// Maximum diffuse ray bounces.
     pub gi_bounces: u32,
     /// Relative gain of the second diffuse segment. Zero skips the ray.
@@ -47,6 +49,7 @@ impl Default for RayOptions {
             dynamic_objects: false,
             geometry_debug: 0,
             gi_dynamic: false,
+            gi_surface: false,
             gi_bounces: 1,
             gi_second_strength: 1.0,
             shadow_radius: 1.0,
@@ -90,6 +93,7 @@ impl Renderer {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Variant {
     extra: bool,
+    surface: bool,
     rough: bool,
     motion: bool,
     disk: bool,
@@ -103,6 +107,7 @@ impl Variant {
     pub(super) fn add_defines(self, vars: &mut Vec<(&'static str, &'static str)>, history: bool) {
         for (name, enabled) in [
             ("rt_gi_extra", self.extra),
+            ("rt_gi_surface", self.surface),
             ("rt_rough", self.rough),
             ("rt_motion_vectors", history && self.motion),
             ("rt_disk", self.disk),
@@ -129,7 +134,8 @@ impl RayOptions {
         let gi = flags & VISUAL_RT_GI != 0;
         let temporal = flags & VISUAL_RT_TEMPORAL != 0;
         Variant {
-            extra: gi && (self.gi_dynamic || self.bounce_limit() > 1),
+            extra: gi && (self.gi_dynamic || self.bounce_limit() > 1 || self.gi_surface && self.gi_bounces > 0),
+            surface: gi && self.gi_surface && self.gi_bounces > 0,
             rough: flags & VISUAL_RT_REFLECTIONS != 0 && self.roughness > 0.0,
             motion: temporal && self.motion_vectors,
             disk: self.shadow_radius != 1.0 || self.shadow_isolation,
@@ -303,4 +309,17 @@ fn second_bounce_gain_only_changes_the_secondary_path() {
         assert_eq!(opt.bounce_limit(), n);
         assert!(!opt.variant(VISUAL_RT_GI).extra);
     }
+}
+
+#[test]
+fn gi_surface_requires_primary_rays_and_keeps_the_extra_segment_optional() {
+    let mut opt = RayOptions::default();
+    let base = opt.variant(0);
+    opt.gi_surface = true;
+    assert_eq!(base, opt.variant(0));
+    let active = opt.variant(VISUAL_RT_GI);
+    assert!(active.extra && active.surface);
+    assert_eq!(opt.bounce_limit(), 1);
+    opt.gi_bounces = 0;
+    assert!(!opt.variant(VISUAL_RT_GI).surface);
 }

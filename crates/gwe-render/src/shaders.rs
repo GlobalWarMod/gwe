@@ -794,6 +794,26 @@ mod tests {
     }
 
     #[test]
+    fn indirect_surface_reuses_one_projection_and_bounds_ray_cost() {
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.extend([("ray_query", "1"), ("rt_gi_extra", "1")]);
+        let base = load_shader("ray_indirect.wgsl", false, &vars);
+        assert!(!base.contains("textureLoad(g2_tex"));
+        vars.push(("rt_gi_surface", "1"));
+        let src = load_shader("ray_indirect.wgsl", false, &vars);
+        assert_eq!(src.matches("gi_visible_surface(").count(), 2);
+        assert!(src.contains("mix(surface.rgb, visible.rgb"));
+        assert!(src.contains("mix(baked, visible.radiance"));
+        assert_eq!(src.matches("rayQueryInitialize(").count(), base.matches("rayQueryInitialize(").count());
+        for reduced in [false, true] {
+            if reduced { vars.push(("reduced_gi", "1")); }
+            let shader = load_shader("lighting.wgsl", true, &vars)
+                .replace("RT_RADIUS_METRES", "16.0");
+            validate_with("gi_surface", &shader, naga::valid::Capabilities::RAY_QUERY);
+        }
+    }
+
+    #[test]
     fn indirect_lighting_bounds_extra_rays_and_checks_visible_hit_material() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("ray_query", "1"));
