@@ -1135,3 +1135,15 @@ fn equipped_shot_tick_spends_only_confirmed_rounds_from_the_worn_copy() {
         assert_eq!(bag.instances().find(|v| v.id == a).unwrap().magazine.as_ref().unwrap().1,4);
     });
 }
+
+#[test]
+fn paired_contact_never_reuses_a_truncated_or_foreign_shot() {
+    let impact = ShotEvent::BulletImpact {
+        tick: 20, shooter: 7, bullet: 42, normal: None, surface: None,
+        kind: BulletKind::Miss, point: [1., 2., 3.], target: None,
+    };
+    assert_eq!(paired_contact(Some(&impact), 20, 7), Some((42, [1., 2., 3.])));
+    assert_eq!(paired_contact(Some(&impact), 21, 7), None);
+    assert_eq!(paired_contact(Some(&impact), 20, 8), None);
+    assert_eq!(paired_contact(None, 20, 7), None);
+}
