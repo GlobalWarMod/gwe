@@ -2244,7 +2244,7 @@ mod tests {
         fs::write(tex_dir.join("ok.png"), png_with_ihdr(1, 1)).expect("write ok png");
         let tex = decode_png_texture(&gamedata, "ok").expect("decode ok png");
         assert_eq!((tex.width, tex.height), (1, 1));
-        assert_eq!(tex.data, vec![10, 20, 30, 255]);
+        assert_eq!(*tex.data, vec![10, 20, 30, 255]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

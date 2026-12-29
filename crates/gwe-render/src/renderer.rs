@@ -17589,13 +17589,13 @@ pub(crate) mod tests {
         for y in 0..128 {
             for x in 0..128 {
                 if !(4..124).contains(&x) || !(4..124).contains(&y) {
-                    mask.data[(y * 128 + x) * 4 + 3] = 0;
+                    std::sync::Arc::make_mut(&mut mask.data)[(y * 128 + x) * 4 + 3] = 0;
                 }
             }
         }
         assert_eq!(optic_scale(&mask), Some(scale));
         for x in 0..65 {
-            mask.data[(64 * 128 + x) * 4 + 3] = 0;
+            std::sync::Arc::make_mut(&mut mask.data)[(64 * 128 + x) * 4 + 3] = 0;
         }
         assert_eq!(optic_scale(&mask), None);
     }
@@ -17606,10 +17606,10 @@ pub(crate) mod tests {
         let scale = optic_scale(&mask).unwrap();
         assert!((scale[0] / scale[1] - 30. / 48.).abs() < 0.01);
         for alpha in [0, 255] {
-            mask.data.fill(alpha);
+            std::sync::Arc::make_mut(&mut mask.data).fill(alpha);
             assert!(optic_scale(&mask).is_none());
         }
-        mask.data.truncate(3);
+        std::sync::Arc::make_mut(&mut mask.data).truncate(3);
         assert!(optic_scale(&mask).is_none());
     }
 
