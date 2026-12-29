@@ -110,6 +110,10 @@ pub trait Window: HasWindowHandle + HasDisplayHandle + Send + Sync {
         false
     }
     fn request_redraw(&self);
+    /// Schedule a retry from the event thread without sleeping in the callback.
+    fn request_redraw_after(&self, _delay: std::time::Duration) {
+        self.request_redraw();
+    }
     /// Requests window closure (delivered as `InputEvent::CloseRequested` or
     /// reported by [`Window::is_close_requested`] on the next event-loop poll).
     fn request_close(&self);
@@ -178,6 +182,10 @@ impl SharedWindow {
 
     pub fn request_redraw(&self) {
         self.0.request_redraw();
+    }
+
+    pub fn request_redraw_after(&self, delay: std::time::Duration) {
+        self.0.request_redraw_after(delay);
     }
 
     pub fn is_occluded(&self) -> bool {
