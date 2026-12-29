@@ -126,6 +126,24 @@ const TRACKED_CVARS: &[&str] = &[
     "r_cloud_front_width",
     "r_cloud_front_speed",
     "r_cloud_front_offset",
+    "r_water_refraction",
+    "r_water_shallow",
+    "r_water_swell",
+    "r_water_impacts",
+    "r_water_reflection_fade",
+    "r_cloud_structure",
+    "r_cloud_scatter",
+    "r_cloud_temporal",
+    "r_sky_lut",
+    "r_sky_multiscatter",
+    "r_aerial_perspective",
+    "r_fog_volume",
+    "r_terrain_stochastic",
+    "r_terrain_relief",
+    "r_wet_patches",
+    "r_rain_splashes",
+    "r_rain_slant",
+    "r_wet_drying",
     "r_sky_stars",
     "r_sky_moon",
     "r_moon_phase",
@@ -268,6 +286,12 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "r_surge_blend" | "r_cloud_cell_scale" | "r_cloud_shadow_edge"
         | "r_cloud_shadow_debug" | "r_cloud_moon_shadow" | "r_cloud_front"
         | "r_cloud_front_width" | "r_cloud_front_speed" | "r_cloud_front_offset"
+        | "r_water_refraction" | "r_water_shallow" | "r_water_swell"
+        | "r_water_impacts" | "r_water_reflection_fade" | "r_cloud_structure"
+        | "r_cloud_scatter" | "r_cloud_temporal" | "r_sky_lut"
+        | "r_sky_multiscatter" | "r_aerial_perspective" | "r_fog_volume"
+        | "r_terrain_stochastic" | "r_terrain_relief" | "r_wet_patches"
+        | "r_rain_splashes" | "r_rain_slant" | "r_wet_drying"
         | "r_sky_stars" | "r_sky_moon" | "r_moon_phase" | "r_sky_twilight" | "r_sky_palette"
         | "r_surge_light" | "r_cloud_physics" | "r_cloud_humidity" | "r_cloud_updraft" => ChangeKind::VisualOptions,
         "r_rt_npc_detail" | "r_rt_gi_quality" | "r_rt_reflection_quality" | "r_rt_gi_strength" | "r_rt_reflection_strength" | "r_rt_history_weight" | "r_rt_target_fps" | "r_cloud_brightness" => ChangeKind::VisualOptions,
@@ -827,6 +851,24 @@ mod tests {
             "r_cloud_front_width",
             "r_cloud_front_speed",
             "r_cloud_front_offset",
+            "r_water_refraction",
+            "r_water_shallow",
+            "r_water_swell",
+            "r_water_impacts",
+            "r_water_reflection_fade",
+            "r_cloud_structure",
+            "r_cloud_scatter",
+            "r_cloud_temporal",
+            "r_sky_lut",
+            "r_sky_multiscatter",
+            "r_aerial_perspective",
+            "r_fog_volume",
+            "r_terrain_stochastic",
+            "r_terrain_relief",
+            "r_wet_patches",
+            "r_rain_splashes",
+            "r_rain_slant",
+            "r_wet_drying",
         ] {
             assert_eq!(classify_change(name), ChangeKind::VisualOptions);
             {
