@@ -142,13 +142,16 @@ impl SkySettings {
 /// In the clear-sky path the two gradient vectors carry scattering strength
 /// and weather haze. Fade solar scattering before the light switches to the
 /// moon. The horizon mist is independent and can stay visible at night.
-pub(crate) fn pack_atmosphere(gradient: &mut [f32], clock: crate::celestial::SkyClock) {
+pub(crate) fn pack_atmosphere(
+    gradient: &mut [f32],
+    controls: crate::celestial::SkyControls,
+    night: f32,
+) {
     debug_assert_eq!(gradient.len(), 8);
     let scale = |v: f32| if v.is_finite() { v.clamp(0., 2.) } else { 1. };
-    let night = clock.hour.map_or(0., crate::celestial::night);
     let day = (1. - night * 2.).clamp(0., 1.);
-    gradient[3] = scale(clock.controls.scattering) * day * day * (3. - 2. * day);
-    gradient[7] *= scale(clock.controls.haze);
+    gradient[3] = scale(controls.scattering) * day * day * (3. - 2. * day);
+    gradient[7] *= scale(controls.haze);
 }
 
 /// Packs the sky uniform (`SkyUniform` in WGSL): `inv_view_proj` (16),
@@ -791,9 +794,9 @@ rain_density = 3.0
     #[test]
     fn atmosphere_fades_before_the_moon_and_keeps_the_weather_palette() {
         let mut clock = crate::celestial::SkyClock::default();
-        let pack = |clock| {
+        let pack = |clock: crate::celestial::SkyClock| {
             let mut gradient = [0.1, 0.2, 0.3, 0.55, 0.4, 0.5, 0.6, 0.35];
-            pack_atmosphere(&mut gradient, clock);
+            pack_atmosphere(&mut gradient, clock.controls, clock.sample().map_or(0., |s| s.night));
             gradient
         };
         assert_eq!(pack(clock), [0.1, 0.2, 0.3, 1., 0.4, 0.5, 0.6, 0.35]);
