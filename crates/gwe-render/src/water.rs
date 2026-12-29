@@ -131,6 +131,21 @@ pub fn clear_water_status() {
     LAST_WATER_STATUS.with(|cell| *cell.borrow_mut() = None);
 }
 
+// Keep WaterUniform within 256 bytes. Sign carries the SSR flag, while
+// three UNORM8 controls fit exactly in the 24 significant bits of an f32.
+// With no tuning the original 0/1 values stay bit-identical.
+pub(crate) fn pack_optics(ssr: bool, controls: &crate::celestial::SkyControls) -> f32 {
+    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+    let bits = byte(controls.water_displacement)
+        | (byte(controls.water_rain_rings) << 8)
+        | (byte(controls.water_rt_resolve) << 16);
+    if ssr {
+        (bits + 1) as f32
+    } else {
+        -(bits as f32) + 0.0
+    }
+}
+
 /// Floats of the per-frame `WaterUniform` (16 `vec4` = 256 bytes ≤ 256 budget).
 pub const WATER_UNIFORM_FLOATS: usize = 64;
 /// Size in bytes of the per-frame `WaterUniform`.
@@ -316,6 +331,25 @@ mod tests {
     }
 
     #[test]
+    fn water_optics_tuning_preserves_ssr_and_all_three_channels() {
+        let mut c = crate::celestial::SkyControls::default();
+        for ssr in [false, true] {
+            for [waves, rings, rays] in [[0, 0, 0], [1, 128, 254], [255, 255, 255]] {
+                c.water_displacement = waves as f32 / 255.;
+                c.water_rain_rings = rings as f32 / 255.;
+                c.water_rt_resolve = rays as f32 / 255.;
+                let value = pack_optics(ssr, &c);
+                assert_eq!(value > 0.5, ssr);
+                let code = value.abs() as u32 - u32::from(ssr);
+                assert_eq!([code & 255, (code >> 8) & 255, code >> 16], [waves, rings, rays]);
+                if code == 0 {
+                    assert_eq!(value.to_bits(), (u8::from(ssr) as f32).to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn water_uniform_fits_the_budget() {
         assert_eq!(WATER_UNIFORM_FLOATS, 64);
         assert_eq!(WATER_UNIFORM_BYTES, 256);
@@ -409,6 +443,14 @@ mod tests {
         let rt = load_shader("water_high.wgsl", true, VARS_WATER_RT);
         assert!(!ssr.contains("rayQueryInitialize"));
         assert_eq!(rt.matches("rayQueryInitialize").count(), 1);
+        assert!(!ssr.contains("fn pond_resolve("));
+        let resolve = rt.split_once("fn pond_resolve(").unwrap().1.split_once("fn pond_ray(").unwrap().0;
+        let fetch = resolve.find("textureLoad(opaque_hdr").unwrap();
+        for guard in ["clip.w <=", "min(margin.x", "error >= width", "facing <="] {
+            assert!(resolve.find(guard).unwrap() < fetch, "{guard}");
+        }
+        assert!(rt.contains("eye_distance < reach"));
+        assert!(rt.contains("hit.a < confidence_limit"));
         assert_eq!(ssr.matches("texture_2d<").count(), rt.matches("texture_2d<").count());
         let module = naga::front::wgsl::parse_str(&rt)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&rt)));
@@ -455,12 +497,21 @@ mod tests {
                 "let trans = exp(-thickness * absorb);",
                 "let murk = surf_light * vec3<f32>(0.11, 0.135, 0.085) * (0.35 + 0.65 * depth_t);",
                 "let shore = smoothstep(0.0, 0.08, thickness);",
-                "let crest_foam = smoothstep(0.78, 0.97, foam_noise) * (0.45 + 0.55 * foam_detail);",
+                "out.depth = out.clip.w;",
+                "let foam_mask = wind_break * breaking * fragments * 0.35;",
+                "fn rain_packet(",
+                "let rim = ring_slope(front / width);",
+                "let delta = n - undisturbed;",
                 "let body_opacity = clamp((0.80 + 0.20 * depth_t) * (0.84 + 0.16 * clamp(base.a, 0.0, 1.0)), 0.0, 1.0);",
                 "return vec4<f32>(finish_color(color, env), clamp(alpha * clear * clear, 0.0, 1.0));",
             ] {
                 assert!(src.contains(needle), "water high shader missing {needle}");
             }
+        }
+        for hdr in [false, true] {
+            let src = water_high_wgsl(hdr);
+            assert!(!src.contains("rain_foam") && !src.contains("foam_noise"));
+            assert!(!src.contains("max(out.clip.w,"));
         }
         // No thin bright shoreline foam band (`shore_foam`) — it read as a
         // line artifact along the bank while wading.

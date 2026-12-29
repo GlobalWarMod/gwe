@@ -14,6 +14,14 @@ struct Frame {
 }
 
 impl Frame {
+    fn has_motion(&self, old: &Self) -> bool {
+        self.camera.position != old.camera.position
+            || self.camera.target != old.camera.target
+            || self.camera.up != old.camera.up
+            || self.camera.fov_y_deg != old.camera.fov_y_deg
+            || (self.time != old.time && self.settings.speed_scale > 0.)
+    }
+
     fn follows(&self, old: &Self) -> bool {
         let forward = |c: crate::Camera| (c.target - c.position).normalize_or_zero();
         self.index == old.index + 1
@@ -67,13 +75,16 @@ impl History {
         fs.entry_point = "fs_cloud_history".into();
         fs.targets[0].format = Format::Rgba16Float;
         let march = device.create_pipeline(&desc)?;
+        let usage = TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING;
+        #[cfg(test)]
+        let usage = usage | TextureUsage::COPY_SRC;
         let target = || {
             device.create_texture(&TextureDesc::new(
                 "cloud-history",
                 size.0.div_ceil(2),
                 size.1.div_ceil(2),
                 Format::Rgba16Float,
-                TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING,
+                usage,
             ))
         };
         let targets = [target()?, target()?];
@@ -202,6 +213,11 @@ impl Renderer {
             data[..16].copy_from_slice(&prev.camera.view_proj(aspect).to_cols_array());
             data[16] = 0.84 * controls.cloud_temporal.clamp(0., 1.);
             data[17] = now.time - prev.time;
+            // A frozen view must keep accumulating across all eight march
+            // phases, even if inverse projection has a small round-off error.
+            if now.has_motion(prev) {
+                data[21] = controls.cloud_rejection.clamp(0., 1.);
+            }
         }
         data[18] = deck.altitude;
         data[19] = deck.speed;
@@ -240,5 +256,117 @@ mod tests {
         next.time = 1.;
         next.controls[0] = 1.;
         assert!(!next.follows(&old));
+
+        let mut next = frame(4);
+        assert!(!next.has_motion(&old));
+        next.time += 0.125;
+        assert!(next.follows(&old) && next.has_motion(&old));
+        next.wind[1] = 90.;
+        assert!(!next.follows(&old));
+        let mut frozen = frame(3);
+        frozen.settings.speed_scale = 0.;
+        let mut next = frame(4);
+        next.settings = frozen.settings;
+        next.time += 0.125;
+        assert!(next.follows(&frozen) && !next.has_motion(&frozen));
+        next.camera.position.x = 2.;
+        next.camera.target.x = 2.;
+        assert!(next.follows(&frozen) && next.has_motion(&frozen));
+        next.camera.position.x = 24.;
+        next.camera.target.x = 24.;
+        assert!(!next.follows(&frozen));
+    }
+
+    #[test]
+    fn cloud_history_rejects_trails_in_camera_and_wind_motion() {
+        use crate::clouds::{CloudProfileKind, CloudProfiles};
+        use crate::renderer::tests::{decode_f16_rgba_to_u8, gpu_test_lock, test_device};
+
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(
+            device.clone(),
+            RendererConfig {
+                width: 257,
+                height: 145,
+                surface_format: None,
+                hdr: true,
+            },
+        )
+        .unwrap();
+        r.set_sky(SkySettings::default());
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS | VISUAL_CLOUD_VOLUME, 60);
+        r.set_rain(RainSettings {
+            wind_velocity: 20.,
+            ..Default::default()
+        });
+        r.set_clouds(
+            CloudSettings {
+                speed_scale: 20.,
+                quality: CloudQuality::High,
+                ..Default::default()
+            },
+            CloudProfiles::by_kind(CloudProfileKind::Mixed),
+        );
+        let camera = |x, yaw| {
+            let eye = Vec3::new(x, 100., 0.);
+            crate::Camera::look_at(eye, eye + Vec3::new(yaw, 0.6, 1.), 16.)
+        };
+        let mut sample = |pose, time, rejection: Option<f32>, altitude| {
+            let mut controls = r.sky_clock.controls;
+            controls.cloud_structure = 1.;
+            controls.cloud_scatter = 1.;
+            controls.cloud_temporal = 1.;
+            controls.cloud_rejection = rejection.unwrap_or_default();
+            r.set_sky_controls(controls);
+            r.cloud_profile.layers.last_mut().unwrap().altitude = 1500.;
+            r.views_mut()[0].camera = camera(0., 0.);
+            r.set_time(1.);
+            if let Some(h) = &mut r.cloud_history {
+                h.last = None;
+            }
+            // Repeat exactly eight frames per trial to match the jitter cycle.
+            for _ in 0..7 {
+                r.frame(None).unwrap();
+                device.poll(false);
+            }
+            r.views_mut()[0].camera = pose;
+            r.set_time(time);
+            r.cloud_profile.layers.last_mut().unwrap().altitude = altitude;
+            if rejection.is_none() {
+                // Reference the same half-resolution march with no prior sample.
+                r.cloud_history.as_mut().unwrap().last = None;
+            }
+            r.frame(None).unwrap();
+            device.poll(true);
+            let h = r.cloud_history.as_ref().unwrap();
+            let data = device.read_texture(h.targets[h.write].texture()).unwrap();
+            decode_f16_rgba_to_u8(&data.data, h.size.0.div_ceil(2), h.size.1.div_ceil(2))
+        };
+        let fixed = camera(0., 0.);
+        assert!(sample(fixed, 1., Some(0.), 1500.) == sample(fixed, 1., Some(1.), 1500.));
+        let difference = |a: &[u8], b: &[u8]| -> u64 {
+            a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as u64).sum()
+        };
+        for (case, pose, time) in [
+            ("pan", camera(0., 0.035), 1.),
+            ("strafe", camera(16., 0.), 1.),
+            ("wind", fixed, 1.2),
+        ] {
+            let fresh = sample(pose, time, None, 1500.);
+            let legacy = sample(pose, time, Some(0.), 1500.);
+            let corrected = sample(pose, time, Some(1.), 1500.);
+            let before = difference(&legacy, &fresh);
+            let after = difference(&corrected, &fresh);
+            eprintln!("cloud history {case} residual {before} -> {after}");
+            assert!(after > 0 && after < before, "{case} residual {before} -> {after}");
+            if case == "strafe" {
+                // Convection replaces the authored altitude before marching.
+                // Changing only that obsolete plane must no longer move samples.
+                let old_delta = difference(&legacy, &sample(pose, time, Some(0.), 750.));
+                let new_delta = difference(&corrected, &sample(pose, time, Some(1.), 750.));
+                assert!(old_delta > 0 && new_delta * 100 < old_delta);
+            }
+        }
     }
 }

@@ -1,6 +1,66 @@
-//! Static vertical precipitation cover baked from the level collision mesh.
+//! Static level cover and a bounded snapshot of nearby moving rain blockers.
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
+
+const MAX_BOXES: usize = 8;
+pub(crate) const DYNAMIC_FLOATS: usize = 4 + 16 * MAX_BOXES;
+
+#[derive(Default)]
+pub(crate) struct DynamicCover {
+    boxes: [(Vec3, Vec3, Quat); MAX_BOXES],
+    count: usize,
+}
+
+impl DynamicCover {
+    // Replace the entire list, including sleeping bodies. Rank by distance to
+    // the actual box so a wide canopy above the viewer beats a distant prop.
+    pub fn replace(&mut self, eye: Vec3, boxes: impl Iterator<Item = (Vec3, Vec3, Quat)>) {
+        self.count = 0;
+        let mut distances = [32.0f32.powi(2); MAX_BOXES];
+        for (center, half, rotation) in boxes {
+            if !center.is_finite()
+                || !half.is_finite()
+                || half.min_element() <= 0.
+                || !rotation.is_normalized()
+            {
+                continue;
+            }
+            let local = rotation.conjugate() * (eye - center);
+            let d2 = (local.abs() - half).max(Vec3::ZERO).length_squared();
+            let slot = distances.partition_point(|d| *d <= d2);
+            if slot < MAX_BOXES {
+                distances.copy_within(slot..MAX_BOXES - 1, slot + 1);
+                self.boxes.copy_within(slot..MAX_BOXES - 1, slot + 1);
+                distances[slot] = d2;
+                self.boxes[slot] = (center, half, rotation);
+                self.count = (self.count + 1).min(MAX_BOXES);
+            }
+        }
+    }
+
+    // Each row maps world offsets into the unit box. All fragments cast
+    // parallel rays, so their reciprocal local directions can be shared.
+    pub fn pack(&self, out: &mut [f32], upwind: Vec3, gain: f32) {
+        out.fill(0.);
+        if gain <= 0. || !gain.is_finite() || !upwind.is_finite() {
+            return;
+        }
+        out[0] = self.count as f32;
+        out[1] = gain.min(1.);
+        let slots = out[4..].chunks_exact_mut(16);
+        for (&(center, half, q), dst) in self.boxes[..self.count].iter().zip(slots) {
+            dst[..4].copy_from_slice(&center.extend(half.length()).to_array());
+            for ((axis, h), row) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter()
+                .zip(half.to_array()).zip(dst[4..].chunks_exact_mut(4))
+            {
+                let basis = (q * axis) / h;
+                let slope = upwind.dot(basis);
+                let inv = slope.abs().max(1e-8).recip().copysign(slope);
+                row.copy_from_slice(&basis.extend(inv).to_array());
+            }
+        }
+    }
+}
 
 const MIN_CELL_METRES: f32 = 0.5;
 const MAX_EDGE: u32 = 1024;
@@ -125,6 +185,39 @@ impl RainCover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_rain_cover_caps_nearest_and_replaces_the_snapshot() {
+        assert_eq!(crate::weather_visual::DYNAMIC_COVER_START, 596);
+        let mut cover = DynamicCover::default();
+        let mut data = [0.; DYNAMIC_FLOATS];
+        let body = |x: f32| (Vec3::X * x, Vec3::ONE, Quat::IDENTITY);
+        cover.replace(Vec3::ZERO, (1..=48).rev().map(|x| body(x as f32)));
+        cover.pack(&mut data, Vec3::Y, 0.5);
+        assert_eq!(&data[..2], &[8., 0.5]);
+        for (i, slot) in data[4..].chunks_exact(16).enumerate() {
+            assert_eq!(slot[0], (i + 1) as f32);
+        }
+
+        let door = (
+            Vec3::new(0., 2., 1.),
+            Vec3::new(1., 2., 0.05),
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+        );
+        cover.replace(Vec3::ZERO, [body(35.), body(f32::NAN), door].into_iter());
+        cover.pack(&mut data, Vec3::new(-0.1, 1., 0.), 1.);
+        assert_eq!(data[0], 1.);
+        assert!(data.iter().all(|v| v.is_finite()));
+        assert!(data[20..].iter().all(|&v| v == 0.));
+        // The narrow axis turned toward +X. Its normalized slope is -2.
+        assert!((data[16] - 20.).abs() < 1e-4);
+        assert!((data[19] + 0.5).abs() < 1e-5);
+
+        cover.replace(Vec3::ZERO, std::iter::empty());
+        cover.pack(&mut data, Vec3::Y, 1.);
+        assert_eq!(data[0], 0.);
+        assert!(data[4..].iter().all(|&v| v == 0.));
+    }
 
     #[test]
     fn height_field_interpolates_slopes_and_preserves_a_hole_between_roofs() {

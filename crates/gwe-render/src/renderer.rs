@@ -3,6 +3,7 @@
 
 mod cloud_history;
 mod submission;
+mod water_mesh;
 pub use submission::{PassGeometry, ResidentGeometry, SubmittedGeometry};
 
 use std::collections::HashMap;
@@ -861,6 +862,7 @@ struct WorldGpu {
     // Keep the RHI buffer alive so its staged initialization reaches the GPU.
     _rain_cover_grid: Buffer,
     rain_cover_group: BindGroup,
+    dynamic_cover: crate::rain_cover::DynamicCover,
     vertex_count: u32,
     index_count: u32,
     /// Size of the largest uploaded material texture (the "primary" one).
@@ -878,6 +880,7 @@ struct WorldGpu {
     materials: Vec<WorldMaterialGpu>,
     /// Unculled fallback for the water SSR visibility check.
     has_water: bool,
+    water_mesh: water_mesh::Surface,
     /// Material batches in draw order (grouped by base texture).
     batches: Vec<WorldBatchGpu>,
     draw_by_source: Vec<u32>,
@@ -5103,6 +5106,10 @@ impl Renderer {
             if hi < vertices.start || lo >= vertices.end {
                 continue;
             }
+            if world.materials[batch.material as usize].water {
+                // This optional refinement is for static surfaces only.
+                world.water_mesh = water_mesh::Surface::Off;
+            }
             if vertices.contains(&lo) && vertices.contains(&hi) {
                 batch.bounds = sphere.to_array();
             } else {
@@ -5619,7 +5626,9 @@ impl Renderer {
             self.water_bindings_gen = self.water_bindings_gen.wrapping_add(1);
         }
         self.water_contacts.fill([0., 0., 0., -10.]);
+        self.env_visual_dirty = true;
         self.world = Some(WorldGpu {
+            dynamic_cover: Default::default(),
             blockers: lamp_blockers::Blockers::build(mesh, batches, &self.indoor_lamps, &dynamic),
             dynamic,
             rays,
@@ -5640,6 +5649,7 @@ impl Renderer {
             texture_mips: stats.texture_mips,
             compressed_textures: stats.compressed_textures,
             textures: tex_gpus,
+            water_mesh: water_mesh::Surface::capture(mesh, batches),
             has_water: materials
                 .iter()
                 .any(|m| m.water && matches!(m.blend, WorldBlendMode::AlphaBlend)),
@@ -5954,6 +5964,7 @@ impl Renderer {
         self.ray_lighting = None;
         self.water_contacts.fill([0., 0., 0., -10.]);
         self.world = None;
+        self.env_visual_dirty = true;
     }
 
     /// Transfer only level-owned resources. Keep the active surface, camera and HUD.
@@ -5962,6 +5973,7 @@ impl Renderer {
             return Err(RhiError::Backend("incompatible staged world".into()));
         }
         std::mem::swap(&mut self.world, &mut staged.world);
+        staged.env_visual_dirty = true;
         std::mem::swap(&mut self.ray_lighting, &mut staged.ray_lighting);
         self.ray_history = None;
         self.set_indoor_lamps(&staged.indoor_lamps);
@@ -7825,7 +7837,7 @@ impl Renderer {
                 },
                 BindGroupLayoutEntry {
                     binding: 5,
-                    visibility: ShaderStages::FRAGMENT,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
                     ty: BindingType::Texture2DUnfilterable,
                 },
                 BindGroupLayoutEntry {
@@ -8287,6 +8299,11 @@ impl Renderer {
         if self.water_retry_pending() {
             let _ = self.prepare_water_high();
         }
+        if self.water_high_active() && self.sky_clock.controls.water_displacement > 0. {
+            if let Some(world) = &mut self.world {
+                world.water_mesh.prepare(&*self.device);
+            }
+        }
     }
 
     /// Selects the water shader (`--water xray|high`).
@@ -8378,7 +8395,21 @@ impl Renderer {
     /// With `enabled == false` or `density <= 0` no rain vertices are built
     /// and the frame stays identical to a dry weather.
     pub fn set_rain(&mut self, settings: RainSettings) {
+        if self.rain != settings && self.sky_clock.controls.rain_dynamic_cover > 0. {
+            self.env_visual_dirty = true;
+        }
         self.rain = settings;
+    }
+
+    /// Replace all moving rain blockers with current world-space collider
+    /// centers, half extents and rotations, independently of hardware RT.
+    pub fn set_rain_colliders(&mut self, boxes: impl Iterator<Item = (Vec3, Vec3, glam::Quat)>) {
+        if let Some(world) = &mut self.world {
+            world.dynamic_cover.replace(self.views[0].camera.position, boxes);
+            if self.sky_clock.controls.rain_dynamic_cover > 0. {
+                self.env_visual_dirty = true;
+            }
+        }
     }
 
     /// Rain parameters currently applied.
@@ -8534,13 +8565,23 @@ impl Renderer {
                 }
             }
         }
+        if !self.underground && controls.rain_dynamic_cover > 0. {
+            if let Some(world) = &self.world {
+                let upwind = Vec3::new(-packed[19], 1., -packed[27]);
+                world.dynamic_cover.pack(
+                    &mut packed[crate::weather_visual::DYNAMIC_COVER_START..],
+                    upwind,
+                    controls.rain_dynamic_cover,
+                );
+            }
+        }
         if !self.underground && self.clear_weather_sky() && controls.sky_lut > 0. {
             let sky = self.sky_for_background().sanitized();
             let sun = Vec3::from_array(sky.sun_dir).normalize_or_zero();
             let elevation = if sun == Vec3::ZERO { packed[1] } else { sun.y };
             packed[46] = controls.sky_lut.min(1.);
             packed[47] = controls.sky_multiscatter.max(0.).min(1.);
-            packed[crate::weather_visual::ATMOSPHERE_START..]
+            packed[crate::weather_visual::ATMOSPHERE_START..crate::weather_visual::DYNAMIC_COVER_START]
                 .copy_from_slice(self.sky_lut.get(elevation, sky.haze * controls.haze));
         }
         if !self.underground && (controls.aerial_perspective > 0. || controls.fog_volume > 0.) {
@@ -8862,7 +8903,7 @@ impl Renderer {
         let controls = self.sky_clock.controls;
         out[40] = controls.water_refraction.clamp(0., 1.);
         out[41] = controls.water_shallow.clamp(0., 1.);
-        out[42] = u8::from(self.water_ssr) as f32;
+        out[42] = crate::water::pack_optics(self.water_ssr, &controls);
         out[43] = controls.water_reflection_fade.clamp(0., 1.);
         out[44] = controls.water_swell.clamp(0., 1.);
         out[45] = controls.water_impacts.clamp(0., 1.);
@@ -12449,7 +12490,11 @@ impl Renderer {
             pe.set_bind_group(1, &m.bind_group, &[]);
             *bound_material = material;
         }
-        pe.draw_indexed(index_start..index_start + index_count, 0, 0..1);
+        if code == 4 {
+            self.draw_water_range(pe, world, index_start, index_count);
+        } else {
+            pe.draw_indexed(index_start..index_start + index_count, 0, 0..1);
+        }
     }
 
     /// Records one world pass of the scene for `view_index`: opaque
@@ -12874,6 +12919,29 @@ impl Renderer {
         pe.draw(0..3, 0..1);
     }
 
+    fn draw_water_range(
+        &self,
+        pe: &mut dyn RenderPassEncoder,
+        world: &WorldGpu,
+        start: u32,
+        count: u32,
+    ) {
+        if self.sky_clock.controls.water_displacement > 0. {
+            if let Some(surface) = world.water_mesh.gpu() {
+                if let Some(range) = surface.range(start, count) {
+                    pe.set_vertex_buffer(0, &surface.vb, 0);
+                    pe.set_index_buffer(&surface.ib, IndexFormat::Uint32, 0);
+                    // Instance 1 identifies the refined vertex payload in vs_main.
+                    pe.draw_indexed(range, 0, 1..2);
+                    pe.set_vertex_buffer(0, &world.vb, 0);
+                    pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
+                    return;
+                }
+            }
+        }
+        pe.draw_indexed(start..start + count, 0, 0..1);
+    }
+
     /// Records the forward `high` water pass: only the flagged water
     /// materials (`effects\water`), alpha blended over the finished scene
     /// with the `high` water pipeline (depth test against the scene depth,
@@ -12908,7 +12976,7 @@ impl Renderer {
                     pe.set_bind_group(1, &m.bind_group, &[]);
                     bound_material = r.material;
                 }
-                pe.draw_indexed(r.index_start..r.index_start + r.index_count, 0, 0..1);
+                self.draw_water_range(pe, world, r.index_start, r.index_count);
             }
         } else {
             for b in &world.batches {
@@ -12922,7 +12990,7 @@ impl Renderer {
                     pe.set_bind_group(1, &m.bind_group, &[]);
                     bound_material = b.material;
                 }
-                pe.draw_indexed(b.index_start..b.index_start + b.index_count, 0, 0..1);
+                self.draw_water_range(pe, world, b.index_start, b.index_count);
             }
         }
     }
@@ -13378,7 +13446,7 @@ pub(crate) mod tests {
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn test_device() -> Option<Arc<dyn Device>> {
+    pub(super) fn test_device() -> Option<Arc<dyn Device>> {
         let inst = WgpuInstance::new().ok()?;
         let dev = inst.open_device(None, &DeviceDesc::default()).ok()?;
         Some(Arc::from(dev))
@@ -17237,6 +17305,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn water_rain_rings_need_rain_and_toggle_without_recreating_targets() {
+        let _gpu = gpu_test_lock();
+        let Some((fault, device, mut r)) = fault_test_renderer() else { return };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.set_water(true);
+        r.set_water_mode(WaterMode::High).unwrap();
+        r.views_mut()[0].camera = crate::view::Camera::look_at(
+            Vec3::new(0.0, 1.45, 0.2),
+            Vec3::new(0.0, 1.0, 0.0),
+            60.0,
+        );
+        r.set_time(1.25);
+        let mut controls = r.sky_clock.controls;
+        let dry = render_scene_bytes(&mut r, &device, 2);
+        controls.water_rain_rings = 1.;
+        r.set_sky_controls(controls);
+        assert!(dry == render_scene_bytes(&mut r, &device, 2));
+        r.set_rain(RainSettings { enabled: true, density: 1., ..Default::default() });
+        let drops = render_scene_bytes(&mut r, &device, 2);
+        let resources = (fault.texture_calls(), fault.bind_group_calls());
+        controls.water_rain_rings = 0.;
+        r.set_sky_controls(controls);
+        let plain = render_scene_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&drops, &plain) > 8);
+        controls.water_rain_rings = 1.;
+        r.set_sky_controls(controls);
+        assert!(drops == render_scene_bytes(&mut r, &device, 2));
+        // Compare the ring contribution at two times, cancelling rain streaks
+        // and wind motion by subtracting a matching no-ring frame each time.
+        r.set_time(1.37);
+        let later = render_scene_bytes(&mut r, &device, 2);
+        controls.water_rain_rings = 0.;
+        r.set_sky_controls(controls);
+        let background = render_scene_bytes(&mut r, &device, 2);
+        let moving = drops.iter().zip(&plain).zip(later.iter().zip(&background))
+            .filter(|&((&a, &b), (&c, &d))| i16::from(a) - i16::from(b) != i16::from(c) - i16::from(d))
+            .count();
+        assert!(moving > 8, "stationary rain profile");
+        assert_eq!(resources, (fault.texture_calls(), fault.bind_group_calls()));
+    }
+
+    #[test]
     fn water_contacts_follow_motion_and_reset_on_rewind() {
         let _gpu = gpu_test_lock();
         let Some((_, _, mut r)) = fault_test_renderer() else { return };
@@ -17378,6 +17489,38 @@ pub(crate) mod tests {
         assert!(base == render_scene_bytes(&mut r, &device, 2));
         assert!(r.water_high_active() && r.water_ssr_for_view(0).is_none());
         assert_eq!(r.water_high_bytes(), bytes);
+    }
+
+    #[test]
+    fn water_displacement_refines_sparse_surfaces_and_restores_original_draws() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else { return };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.views_mut()[0].camera = crate::view::Camera::look_at(
+            Vec3::new(0.0, 2.0, 5.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            60.0,
+        );
+        r.set_water(true);
+        r.set_water_mode(WaterMode::High).unwrap();
+        let mut controls = r.sky_clock.controls;
+        let initial = r.resident_geometry()[0];
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            let flat = render_bytes(&mut r, &device, 2);
+            if !deferred {
+                assert_eq!(r.resident_geometry()[0], initial);
+            }
+            controls.water_displacement = 1.;
+            r.set_sky_controls(controls);
+            let displaced = render_bytes(&mut r, &device, 2);
+            assert!(r.resident_geometry()[0].indices > initial.indices);
+            assert!(changed_pixels(&flat, &displaced) > 10);
+            controls.water_displacement = 0.;
+            r.set_sky_controls(controls);
+            assert!(render_bytes(&mut r, &device, 2) == flat);
+        }
     }
 
     #[test]
@@ -18106,6 +18249,63 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn moving_rain_cover_follows_pose_and_clears_in_both_paths() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = test_world();
+        let center = Vec3::new(0., 4., 0.);
+        let half = Vec3::new(4., 0.1, 0.5);
+        let controls = crate::celestial::SkyControls {
+            rain_dynamic_cover: 1.,
+            ..Default::default()
+        };
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            r.set_world_batches(&mesh, &textures, &batches).unwrap();
+            r.set_weather_visual(Default::default());
+            let dry = render_bytes(&mut r, &device, 2);
+            r.set_weather_visual(WeatherVisualSettings { wetness: 1., ..Default::default() });
+            let wet = render_bytes(&mut r, &device, 2);
+            assert!(changed_pixels(&dry, &wet) > 500);
+
+            // The test panels straddle X=0. A quarter turn uncovers both.
+            let roof = (center, half, glam::Quat::IDENTITY);
+            r.set_rain_colliders(std::iter::once(roof));
+            assert!(render_bytes(&mut r, &device, 2) == wet);
+            r.set_sky_controls(controls);
+            assert!(render_bytes(&mut r, &device, 2) == dry);
+            let turned = glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+            r.set_rain_colliders(std::iter::once((center, half, turned)));
+            assert!(render_bytes(&mut r, &device, 2) == wet);
+            r.set_rain_colliders(std::iter::once(roof));
+            assert!(render_bytes(&mut r, &device, 2) == dry);
+            r.set_rain_colliders(std::iter::empty());
+            assert!(render_bytes(&mut r, &device, 2) == wet);
+
+            // The roof no longer overlaps either panel in XZ. Rain from
+            // +Z at ten degrees reaches it between z=0.88 and z=1.24.
+            let shifted = (Vec3::new(0., 7., 1.), half, glam::Quat::IDENTITY);
+            r.set_rain_colliders(std::iter::once(shifted));
+            assert!(render_bytes(&mut r, &device, 2) == wet);
+            r.set_sky_controls(crate::celestial::SkyControls { rain_slant: 1., ..controls });
+            r.set_rain(RainSettings {
+                enabled: true,
+                density: 1.,
+                wind_direction: 270.,
+                wind_velocity: 20.,
+                ..Default::default()
+            });
+            let slanted = render_bytes(&mut r, &device, 2);
+            r.set_weather_visual(Default::default());
+            assert!(render_bytes(&mut r, &device, 2) == slanted);
+            r.set_rain(Default::default());
+            r.set_sky_controls(Default::default());
+        }
+    }
+
+    #[test]
     fn rain_streaks_do_not_penetrate_static_cover() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
@@ -18125,6 +18325,17 @@ pub(crate) mod tests {
         r.set_rain(RainSettings { enabled: true, density: 1.0, ..Default::default() });
         let open = render_bytes(&mut r, &device, 2);
         assert!(changed_pixels(&dry, &open) > 100, "rain must be visible in the open");
+        r.set_sky_controls(crate::celestial::SkyControls {
+            rain_dynamic_cover: 1.,
+            ..Default::default()
+        });
+        // Enclose the rain emitter in a moving blocker, then replace the world.
+        r.set_rain_colliders(std::iter::once((
+            Vec3::Y * 60., Vec3::new(100., 45., 100.), glam::Quat::IDENTITY,
+        )));
+        assert!(render_bytes(&mut r, &device, 2) == dry);
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        assert!(render_bytes(&mut r, &device, 2) == open);
         r.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&roof))
             .expect("world with cover");
         assert_eq!(render_bytes(&mut r, &device, 2), dry, "no rain pixels below the roof");
@@ -18262,7 +18473,7 @@ pub(crate) mod tests {
 
     /// Decodes raw `Rgba16Float` texels (`w x h`, 8 bytes per pixel) into
     /// RGBA8 (`0..=255`, clamped) so tests can compare pixels uniformly.
-    fn decode_f16_rgba_to_u8(data: &[u8], w: u32, h: u32) -> Vec<u8> {
+    pub(super) fn decode_f16_rgba_to_u8(data: &[u8], w: u32, h: u32) -> Vec<u8> {
         fn half_to_f32(bits: u16) -> f32 {
             let sign = (bits >> 15) as u32;
             let exp = ((bits >> 10) & 0x1F) as i32;

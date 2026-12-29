@@ -50,6 +50,12 @@ impl Renderer {
                     + w.index_count as u64 * 4,
                 texture_bytes: w.texture_bytes,
             };
+            if let Some(surface) = w.water_mesh.gpu() {
+                out[0].vertices += surface.vertices as u64;
+                out[0].indices += surface.indices as u64;
+                out[0].geometry_bytes += surface.vertices as u64 * WORLD_VERTEX_STRIDE as u64
+                    + surface.indices as u64 * 4;
+            }
         }
         for (i, s) in self.skinned.iter().chain(&self.skin_parts).enumerate() {
             let item = &mut out[if i == 0 { 1 } else { 2 }];
@@ -89,7 +95,10 @@ impl PassGeometry {
         if renderer
             .world
             .as_ref()
-            .is_some_and(|w| std::ptr::eq(&w.ib, buffer))
+            .is_some_and(|w| {
+                std::ptr::eq(&w.ib, buffer)
+                    || w.water_mesh.gpu().is_some_and(|s| std::ptr::eq(&s.ib, buffer))
+            })
         {
             0
         } else if renderer
