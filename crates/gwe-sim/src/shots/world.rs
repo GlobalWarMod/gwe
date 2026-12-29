@@ -361,13 +361,17 @@ impl WorldSim {
                         self.apply_shot_damage(shooter_actor, t, damage, tick, counters)
                     {
                         outcome = Some((t, out));
-                        self.shots.stats.hits += 1;
-                        self.shots.stats.damage_total += f64::from(out.hp_before - out.hp_after);
-                        if out.killed {
-                            self.shots.stats.kills += 1;
-                        }
-                        if let Some(s) = self.shots.shooters.get_mut(shooter as usize).filter(|_| !npc) {
-                            s.hits = s.hits.saturating_add(1);
+                        if npc {
+                            self.combat_projectile_event(shooter, t, out.hp_before - out.hp_after);
+                        } else {
+                            self.shots.stats.hits += 1;
+                            self.shots.stats.damage_total += f64::from(out.hp_before - out.hp_after);
+                            if out.killed {
+                                self.shots.stats.kills += 1;
+                            }
+                            if let Some(s) = self.shots.shooters.get_mut(shooter as usize) {
+                                s.hits = s.hits.saturating_add(1);
+                            }
                         }
                     }
                 } else {
@@ -375,9 +379,9 @@ impl WorldSim {
                     target = Some(t as u32);
                 }
             }
-        } else if kind == BulletKind::LevelImpact {
+        } else if !npc && kind == BulletKind::LevelImpact {
             self.shots.stats.level_impacts += 1;
-        } else {
+        } else if !npc {
             self.shots.stats.misses += 1;
         }
         let applied = outcome.map_or(0.0, |(_, out)| out.hp_before - out.hp_after);

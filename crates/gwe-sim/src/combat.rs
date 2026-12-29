@@ -1186,6 +1186,13 @@ impl WorldSim {
 
     /// Queues one named gameplay event to Lua (`gwe.events.on(name, fn)`);
     /// no-op without `--lua`.
+    pub(crate) fn combat_projectile_event(&mut self, shooter:u32, target:usize, damage:f32) {
+        self.combat.events.push((target as u64, f64::from(damage)));
+        self.combat_emit_named(SimNamedEvent::Hit {
+            attacker: shooter, victim: target as u32, damage,
+        });
+    }
+
     fn combat_emit_named(&mut self, event: SimNamedEvent) {
         if let Some(lua) = self.lua.as_mut() {
             lua.queue_named(event);
@@ -4759,8 +4766,19 @@ mod tests {
         assert_eq!(sim.combat_hp(1),hp);
         assert!(matches!(sim.shot_events(),[ShotEvent::ShotFired{shooter:0,..}]));
         assert!(sim.shots().active());
+        let bytes = sim.encode_shots_section().unwrap().unwrap();
+        let saved = sim.decode_shots_section(Some(&bytes), 8).unwrap();
         sim.forget_shot_agent(0);
         assert!(!sim.shots().active());
+        sim.shots = saved;
+        for tick in 8..=3000 {
+            sim.shots_phase(tick, &mut c);
+            if !sim.shots().active() {break;}
+        }
+        assert!(!sim.shots().active());
+        assert_eq!(sim.agents[0].combat.ammo, 2);
+        assert_eq!(sim.shots().bullet_count(), 1);
+        assert!(sim.encode_shots_section().is_ok());
     }
 
     #[test]
