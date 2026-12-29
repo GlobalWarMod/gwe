@@ -112,32 +112,95 @@ fn reserve<T>(
     Ok(())
 }
 
+// Keep radiance contiguous for the primary GI and reflection rays.
+// The optional second plane can be dropped as a whole on small devices.
+#[derive(Default)]
+pub(super) struct RayEnergy {
+    baked: Vec<u32>,
+    surfaces: Vec<u32>,
+}
+
+impl RayEnergy {
+    pub(super) fn into_words(mut self) -> Vec<u32> {
+        debug_assert_eq!(self.baked.len(), self.surfaces.len());
+        self.baked.extend(self.surfaces);
+        self.baked
+    }
+}
+
+// Matches gi_static_surface in ray_indirect.wgsl. The top bit distinguishes
+// material records from RGB radiance, whose upper byte is always zero.
+fn pack_surface(n: Vec3, albedo: Vec3) -> u32 {
+    let l1 = n.abs().element_sum();
+    if !l1.is_finite() || l1 == 0.0 {
+        return 0;
+    }
+    let mut oct = n.truncate() / l1;
+    if n.z < 0.0 {
+        let fold = Vec2::ONE - Vec2::new(oct.y.abs(), oct.x.abs());
+        oct = fold
+            * Vec2::new(
+                if oct.x < 0.0 { -1.0 } else { 1.0 },
+                if oct.y < 0.0 { -1.0 } else { 1.0 },
+            );
+    }
+    let [x, y] = (oct * 127.0)
+        .round()
+        .to_array()
+        .map(|v| v as i8 as u8 as u32);
+    let [r, g, b] = (albedo.clamp(Vec3::ZERO, Vec3::ONE) * 31.0)
+        .round()
+        .to_array()
+        .map(|v| v as u32);
+    0x8000_0000 | x | (y << 8) | (r << 16) | (g << 21) | (b << 26)
+}
+
 // Primitive IDs follow the filtered opaque index stream, including unlit faces.
-pub(super) fn append_energy(mesh: &WorldMesh, textures: &[WorldTexture], b: &MaterialBatch,
-    indices: &[u32], out: &mut Vec<u32>) {
-    let Some(lm) = textures.get(b.lightmap as usize) else {
-        out.resize(out.len() + indices.len() / 3, 0);
-        return;
-    };
+pub(super) fn append_energy(
+    mesh: &WorldMesh,
+    textures: &[WorldTexture],
+    b: &MaterialBatch,
+    indices: &[u32],
+    out: &mut RayEnergy,
+) {
+    let lm = textures.get(b.lightmap as usize);
     let base = &textures[b.texture as usize];
     for tri in indices.chunks_exact(3) {
+        let vertices = [0, 1, 2].map(|i| &mesh.vertices[tri[i] as usize * WORLD_VERTEX_FLOATS..]);
+        let [a, c, d] = vertices.map(Vec3::from_slice);
+        let mut normal = (c - a).cross(d - a);
+        // Keep the offset on the geometric surface's front side even if
+        // the exported index winding differs from the shading normals.
+        let [na, nc, nd] = vertices.map(|v| Vec3::from_slice(&v[5..]));
+        if normal.dot(na + nc + nd) < 0.0 {
+            normal = -normal;
+        }
+
         // Three interior barycentric samples (2/3, 1/6, 1/6). Average
         // reflected energy so unlit texels cannot tint neighbouring light.
-        let coords = [0, 1, 2].map(|i| {
-            let v = &mesh.vertices[tri[i] as usize * WORLD_VERTEX_FLOATS..];
-            (Vec2::from_slice(&v[3..]), Vec2::from_slice(&v[8..]))
-        });
+        let coords = vertices.map(|v| (Vec2::from_slice(&v[3..]), Vec2::from_slice(&v[8..])));
         let uv_bias = (coords[0].0 + coords[1].0 + coords[2].0) / 6.0;
         let atlas_bias = (coords[0].1 + coords[1].1 + coords[2].1) / 6.0;
         let mut reflected = Vec3::ZERO;
+        let mut albedo = Vec3::ZERO;
         for (uv, atlas) in coords {
             let uv = uv_bias + uv * 0.5;
             let uv = uv - uv.floor();
-            let atlas = if b.lightmap_base_uv { uv } else { atlas_bias + atlas * 0.5 };
-            reflected += rgb(base, uv) * rgb(lm, atlas);
+            let colour = rgb(base, uv);
+            albedo += colour;
+            if let Some(lm) = lm {
+                let atlas = if b.lightmap_base_uv {
+                    uv
+                } else {
+                    atlas_bias + atlas * 0.5
+                };
+                reflected += colour * rgb(lm, atlas);
+            }
         }
         let [r, g, b] = (reflected * 85.0).round().to_array();
-        out.push(u32::from_le_bytes([r as u8, g as u8, b as u8, 0]));
+        out.baked
+            .push(u32::from_le_bytes([r as u8, g as u8, b as u8, 0]));
+        out.surfaces.push(pack_surface(normal, albedo / 3.0));
     }
 }
 
@@ -458,11 +521,67 @@ mod tests {
             WorldTexture::rgba8(2, 1, vec![0, 0, 0, 255, 255, 255, 255, 255]),
         ];
         let batch = MaterialBatch { texture: 0, lightmap: 1, ..Default::default() };
-        let mut energy = Vec::new();
+        let mut energy = RayEnergy::default();
         append_energy(&mesh, &textures, &batch, &[0, 1, 2], &mut energy);
         textures[1] = WorldTexture::rgba8(1, 1, vec![0, 0, 0, 255]);
         append_energy(&mesh, &textures, &batch, &[0, 1, 2], &mut energy);
-        assert_eq!(energy, [85 << 8, 0]);
+        assert_eq!(energy.baked, [85 << 8, 0]);
+    }
+
+    #[test]
+    fn rt_materials_follow_primitive_ids_even_without_a_lightmap() {
+        let mut mesh = WorldMesh::default();
+        for [x, y, z] in [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]] {
+            mesh.vertices
+                .extend_from_slice(&[x, y, z, 0., 0., 0., 0., -1., 0., 0.]);
+        }
+        let textures = [
+            WorldTexture::rgba8(1, 1, vec![255, 0, 0, 255]),
+            WorldTexture::rgba8(1, 1, vec![0, 255, 0, 255]),
+            WorldTexture::rgba8(1, 1, vec![255; 4]),
+        ];
+        let unlit = MaterialBatch {
+            texture: 0,
+            ..Default::default()
+        };
+        let lit = MaterialBatch {
+            texture: 1,
+            lightmap: 2,
+            ..Default::default()
+        };
+        let mut energy = RayEnergy::default();
+        append_energy(&mesh, &textures, &unlit, &[0, 1, 2, 0, 0, 0], &mut energy);
+        append_energy(&mesh, &textures, &lit, &[2, 1, 0], &mut energy);
+        // Both windings face -Z (octahedral corner). A degenerate face
+        // retains its slot but cannot launch a secondary ray.
+        assert_eq!(
+            energy.into_words(),
+            [0, 0, 0xff00, 0x801f_7f7f, 0, 0x83e0_7f7f]
+        );
+    }
+
+    #[test]
+    fn rt_surface_oct_normals_cover_both_hemispheres() {
+        for x in -3..=3 {
+            for y in -3..=3 {
+                for z in -3..=3 {
+                    let n = Vec3::new(x as f32, y as f32, z as f32);
+                    let word = pack_surface(n, Vec3::ONE);
+                    if n == Vec3::ZERO {
+                        assert_eq!(word, 0);
+                        continue;
+                    }
+                    assert_eq!(word >> 16, 0xffff);
+                    let [u, v, _, _] = word.to_le_bytes().map(|b| b as i8 as f32 / 127.);
+                    let mut decoded = Vec3::new(u, v, 1. - u.abs() - v.abs());
+                    let fold = (-decoded.z).max(0.);
+                    decoded.x -= fold * u.signum();
+                    decoded.y -= fold * v.signum();
+                    assert!(decoded.normalize().dot(n.normalize()) > 0.9998);
+                }
+            }
+        }
+        assert_eq!(pack_surface(Vec3::NAN, Vec3::ONE), 0);
     }
 
     #[test]
@@ -692,10 +811,10 @@ mod tests {
             },
         ];
         let mut bytes = 0;
-        let mut energy = Vec::new();
+        let mut energy = RayEnergy::default();
         append_energy(&mesh, &textures, &batches[1], &mesh.indices[3..], &mut energy);
         append_energy(&mesh, &textures, &batches[0], &mesh.indices[..3], &mut energy);
-        assert_eq!(energy, [0, 255]);
+        assert_eq!(energy.baked, [0, 255]);
         let complete =
             FloorProbes::try_build(&mesh, &textures, &batches, BUDGET, &mut bytes).unwrap();
         assert_eq!(complete.faces.len(), 2);

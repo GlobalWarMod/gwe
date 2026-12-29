@@ -5525,7 +5525,7 @@ impl Renderer {
             let positions: Vec<[f32;3]> = mesh.vertices.chunks_exact(WORLD_VERTEX_FLOATS)
                 .map(|v| [v[0], v[1], v[2]]).collect();
             let mut indices = Vec::new();
-            let mut energy = Vec::new();
+            let mut energy = floor_probes::RayEnergy::default();
             let start_energy = std::time::Instant::now();
             for batch in &drawable {
                 let first = indices.len();
@@ -5537,6 +5537,7 @@ impl Renderer {
                         &indices[first..], &mut energy);
                 }
             }
+            let energy = energy.into_words();
             log::info!(target: "gwe_render::renderer::floor_probes", "RT static energy {} bytes, indices and lighting {:?}", energy.len() * 4, start_energy.elapsed());
             dynamic.finish(&positions);
             self.device.ray_scene(bytemuck::cast_slice(&positions), bytemuck::cast_slice(&indices), bytemuck::cast_slice(&energy))
