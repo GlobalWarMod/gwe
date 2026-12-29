@@ -74,6 +74,9 @@ impl Renderer {
 pub(super) struct RayActors {
     candidates: Vec<(f32, usize)>,
     models: Vec<[f32; 16]>,
+    stride: usize,
+    parts: Vec<(usize, glam::Mat4)>,
+    boxes: Vec<[f32; 16]>,
 }
 
 impl RayActors {
@@ -126,4 +129,96 @@ fn ray_instances_prioritize_nearby_visible_bodies_and_clear() {
     assert_eq!(selected[0][14], 0.2);
     assert_eq!(list.select(&actors, Vec3::ZERO, 1.).len(), 39);
     assert!(list.select(&[], Vec3::ZERO, 9.).is_empty());
+}
+
+impl RayActors {
+    /// Fit bind-space boxes once. Dominant weights keep joints from expanding
+    /// both adjacent limbs; rank by volume to omit fingers and small details.
+    pub(super) fn fit(&mut self, mesh: &crate::SkinnedMesh) {
+        use glam::{Mat4, Vec3};
+        self.stride = mesh.bone_count as usize;
+        self.parts.clear();
+        let mut bounds =
+            vec![(Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)); self.stride];
+        for v in &mesh.vertices {
+            let k = (0..4)
+                .max_by(|&a, &b| v.weights[a].total_cmp(&v.weights[b]))
+                .unwrap();
+            let bone = if v.weights[k] > 0. {
+                v.bones[k] as usize
+            } else {
+                0
+            };
+            let pos = Vec3::from_array(v.position);
+            if let Some((lo, hi)) = bounds.get_mut(bone) {
+                *lo = lo.min(pos);
+                *hi = hi.max(pos);
+            }
+        }
+        for (bone, (lo, hi)) in bounds.into_iter().enumerate() {
+            if !lo.is_finite() || !hi.is_finite() {
+                continue;
+            }
+            let size = (hi - lo).max(Vec3::splat(0.035));
+            self.parts.push((
+                bone,
+                Mat4::from_translation((lo + hi) * 0.5) * Mat4::from_scale(size),
+            ));
+        }
+        self.parts
+            .sort_by(|a, b| b.1.determinant().total_cmp(&a.1.determinant()));
+        self.parts.truncate(16);
+    }
+
+    pub(super) fn animate(&mut self, palettes: &[f32], actors: &[Actor]) -> &[[f32; 16]] {
+        self.boxes.clear();
+        for &(_, i) in &self.candidates {
+            for &(bone, bind) in &self.parts {
+                let start = (i * self.stride + bone) * 16;
+                if let Some(cols) = palettes.get(start..start + 16) {
+                    let skin = glam::Mat4::from_cols_slice(cols);
+                    self.boxes
+                        .push((actors[i].model * skin * bind).to_cols_array());
+                }
+            }
+        }
+        &self.boxes
+    }
+}
+
+#[test]
+fn nearest_actor_uses_original_palette_slot_and_dominant_bone() {
+    use glam::{Mat4, Vec3};
+    let mut list = RayActors::default();
+    let mut mesh = crate::SkinnedMesh::default();
+    mesh.bone_count = 2;
+    for x in [-0.5, 0.5] {
+        mesh.vertices.push(crate::SkinnedVertex {
+            position: [x, 1., 0.],
+            weights: [0.2, 0.8, 0., 0.],
+            bones: [0, 1, 0, 0],
+            ..Default::default()
+        });
+    }
+    list.fit(&mesh);
+    let actors = [
+        Actor {
+            model: Mat4::from_translation(Vec3::Z * 5.),
+            mask: 1,
+            id: 1,
+        },
+        Actor {
+            model: Mat4::from_translation(Vec3::Z),
+            mask: 1,
+            id: 2,
+        },
+    ];
+    list.select(&actors, Vec3::ZERO, 9.);
+    let mut palette = [Mat4::IDENTITY.to_cols_array(); 4];
+    palette[3] = Mat4::from_translation(Vec3::X * 2.).to_cols_array();
+    let boxes = list.animate(palette.as_flattened(), &actors);
+    assert_eq!(boxes.len(), 2);
+    assert_eq!(&boxes[0][12..15], &[2., 1., 1.]);
+    assert_eq!(&boxes[1][12..15], &[0., 1., 5.]);
+    assert!(list.animate(&[], &actors).is_empty());
 }
