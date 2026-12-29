@@ -92,6 +92,7 @@ pub(super) struct Variant {
     extra: bool,
     rough: bool,
     motion: bool,
+    reactive: bool,
     disk: bool,
     volume: bool,
     debug: bool,
@@ -105,6 +106,7 @@ impl Variant {
             ("rt_gi_extra", self.extra),
             ("rt_rough", self.rough),
             ("rt_motion_vectors", history && self.motion),
+            ("rt_temporal_reactive", history && self.reactive),
             ("rt_disk", self.disk),
             ("rt_skip_volume", !self.volume),
             ("rt_geometry_debug", self.debug),
@@ -132,6 +134,7 @@ impl RayOptions {
             extra: gi && (self.gi_dynamic || self.bounce_limit() > 1),
             rough: flags & VISUAL_RT_REFLECTIONS != 0 && self.roughness > 0.0,
             motion: temporal && self.motion_vectors,
+            reactive: temporal && flags & VISUAL_RT_TEMPORAL_REACTIVE != 0,
             disk: self.shadow_radius != 1.0 || self.shadow_isolation,
             volume: self.volume != 0,
             debug: self.geometry_debug != 0,
@@ -279,6 +282,26 @@ fn specialize_only_active_expensive_paths() {
     assert!(opt.variant(flags).disk);
     opt.denoiser = true;
     assert!(opt.variant(flags).gather);
+}
+
+#[test]
+fn reactive_filter_needs_history_but_not_object_motion() {
+    let opts = RayOptions::default();
+    let reactive = VISUAL_RT_TEMPORAL_REACTIVE;
+    assert_eq!(opts.variant(0), opts.variant(reactive));
+    let temporal = opts.variant(VISUAL_RT_TEMPORAL);
+    let filtered = opts.variant(VISUAL_RT_TEMPORAL | reactive);
+    assert_ne!(temporal, filtered);
+    for (variant, history, enabled) in [
+        (temporal, true, false),
+        (filtered, false, false),
+        (filtered, true, true),
+    ] {
+        let mut vars = Vec::new();
+        variant.add_defines(&mut vars, history);
+        assert_eq!(vars.contains(&("rt_temporal_reactive", "1")), enabled);
+        assert!(!vars.contains(&("rt_motion_vectors", "1")));
+    }
 }
 
 #[test]

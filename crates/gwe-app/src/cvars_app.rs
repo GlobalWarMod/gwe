@@ -52,6 +52,7 @@ pub(super) const VISUAL_SWITCHES: &[(&str, bool, &str)] = &[
     ("r_rt_npc", true, "Include NPCs in ray tracing"),
     ("r_rt_temporal", false, "Temporal filtering for ray tracing"),
     ("r_terrain_detail", true, "Enhanced terrain detail"),
+    ("r_rt_temporal_reactive", false, "Filter moving RT history by subpixel position, depth and color"),
 ];
 
 pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[

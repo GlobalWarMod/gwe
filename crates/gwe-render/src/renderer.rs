@@ -813,6 +813,7 @@ const VISUAL_RT_GI: u32 = 1 << 3;
 const VISUAL_RT_REFLECTIONS: u32 = 1 << 4;
 const VISUAL_RT_NPC: u32 = 1 << 6;
 const VISUAL_RT_TEMPORAL: u32 = 1 << 7;
+const VISUAL_RT_TEMPORAL_REACTIVE: u32 = 1 << 9;
 const DEFAULT_VISUAL_FLAGS: u32 = 1 | VISUAL_RT_NPC | (1 << 8);
 
 
@@ -2164,6 +2165,8 @@ impl Renderer {
 
     /// Apply live visual cvars. Bits 0..8 select PCSS, soft RT, SSGI, RT GI,
     /// reflections, extra lamps, NPC proxies, temporal filtering and terrain.
+    /// Bit 9 specializes temporal reprojection on the CPU only. The packed
+    /// lighting uniform still uses bits 9 and 10 for GI quality.
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
         self.ray_controller.set_target(target_fps);
         let previous = self.visual_flags;
