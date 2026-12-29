@@ -2,6 +2,7 @@
 //! input / presentation messages cross the window boundary. No graphics,
 //! Lua, save store, audio device or window handles enter the simulation.
 mod commands;
+mod deadline;
 mod diagnostics;
 mod movement;
 
@@ -19,12 +20,16 @@ use weapon_app::WeaponFxSink;
 
 pub(super) use commands::{Commands, Input};
 
-/// Capacity of the visual FX queue of the owner -> window channel.
+/// Per-tick admission limit. A slow window can receive several such ticks.
 const MAX_EFFECTS: usize = 512;
 /// Separate capacity reserve of the deferred sound queue, so a full audio
 /// queue never drops visual FX (plan 98 A/1).
 const MAX_SOUND_EFFECTS: usize = 512;
-const MAX_SHOTS: usize = 4096;
+// The consumer may miss several redraws. Keep a complete catch-up batch
+// without making any tick's producer queue larger. Storage grows on demand.
+const PENDING_VISUALS: usize = MAX_EFFECTS * sim_app::MAX_STEPS_PER_FRAME;
+const PENDING_SOUNDS: usize = MAX_SOUND_EFFECTS * sim_app::MAX_STEPS_PER_FRAME;
+const PENDING_SHOTS: usize = gwe_headless::sim::SHOT_EVENT_CAP * sim_app::MAX_STEPS_PER_FRAME;
 
 #[derive(Clone, Copy)]
 enum Effect {
@@ -77,14 +82,6 @@ impl Effects {
         self.dropped_visual + self.dropped_sound
     }
 
-    /// Moves the refusal counters out (they are accumulated by the caller).
-    fn take_dropped(&mut self) -> u64 {
-        let total = self.dropped();
-        self.dropped_visual = 0;
-        self.dropped_sound = 0;
-        total
-    }
-
     fn push_visual(&mut self, tick: u64, item: Effect) -> bool {
         if self.visuals.len() >= MAX_EFFECTS {
             self.dropped_visual += 1;
@@ -111,24 +108,18 @@ impl Effects {
     /// tick and ID. Overflow of either queue is refused and counted; the
     /// refusal counters already recorded by `from` are carried over.
     fn absorb(&mut self, from: &mut Effects) {
-        for e in from.visuals.drain(..) {
-            if self.visuals.len() < MAX_EFFECTS {
-                self.visuals.push(e);
-            } else {
-                self.dropped_visual += 1;
-            }
+        fn append(dst: &mut Vec<FxEvent>, src: &mut Vec<FxEvent>, limit: usize) -> u64 {
+            let take = src.len().min(limit - dst.len());
+            dst.extend_from_slice(&src[..take]);
+            let refused = src.len() - take;
+            src.clear();
+            refused as u64
         }
-        for e in from.sounds.drain(..) {
-            if self.sounds.len() < MAX_SOUND_EFFECTS {
-                self.sounds.push(e);
-            } else {
-                self.dropped_sound += 1;
-            }
-        }
-        self.dropped_visual += from.dropped_visual;
-        self.dropped_sound += from.dropped_sound;
-        from.dropped_visual = 0;
-        from.dropped_sound = 0;
+
+        self.dropped_visual += std::mem::take(&mut from.dropped_visual)
+            + append(&mut self.visuals, &mut from.visuals, PENDING_VISUALS);
+        self.dropped_sound += std::mem::take(&mut from.dropped_sound)
+            + append(&mut self.sounds, &mut from.sounds, PENDING_SOUNDS);
         self.next_id = self.next_id.max(from.next_id);
         self.audio |= from.audio;
     }
@@ -239,7 +230,10 @@ pub(super) struct Output {
     effects: Effects,
     shots: Vec<gwe_sound::PositionalShot>,
     sound: Option<gwe_sound::SimSnapshot>,
-    dropped: u64,
+    dropped_shots: u64,
+    peak_visuals: usize,
+    peak_sounds: usize,
+    peak_shots: usize,
     replaced: u64,
 }
 
@@ -260,11 +254,21 @@ impl Output {
         self.effects.account(weapon);
     }
 
-    /// Absorbs the worker's queued FX requests (tick and ID preserved) and
-    /// accounts every refused insertion of either queue in `self.dropped`.
+    fn dropped(&self) -> u64 {
+        self.effects.dropped() + self.dropped_shots
+    }
+
     fn absorb_effects(&mut self, effects: &mut Effects) {
         self.effects.absorb(effects);
-        self.dropped += self.effects.take_dropped();
+        self.peak_visuals = self.peak_visuals.max(self.effects.visuals.len());
+        self.peak_sounds = self.peak_sounds.max(self.effects.sounds.len());
+    }
+
+    fn append_shots(&mut self, events: &[gwe_sound::PositionalShot]) {
+        let take = events.len().min(PENDING_SHOTS - self.shots.len());
+        self.shots.extend_from_slice(&events[..take]);
+        self.dropped_shots += (events.len() - take) as u64;
+        self.peak_shots = self.peak_shots.max(self.shots.len());
     }
 
     fn merge(
@@ -289,9 +293,7 @@ impl Output {
         self.absorb_effects(effects);
         if let Some((snap, events)) = shots {
             self.sound = Some(snap);
-            let take = events.len().min(MAX_SHOTS - self.shots.len());
-            self.shots.extend_from_slice(&events[..take]);
-            self.dropped += (events.len() - take) as u64;
+            self.append_shots(events);
         }
     }
 }
@@ -435,6 +437,7 @@ impl World {
         commands: &Mutex<Commands>,
         output: &Mutex<Output>,
         movement: Option<movement::Port>,
+        wake: &deadline::Deadline,
     ) -> Result<(), String> {
         #[cfg(feature = "tracy")]
         if let Some(c) = gwe_profiler::tracy_client::Client::running() {
@@ -470,7 +473,15 @@ impl World {
             let now = Instant::now();
             if now < due {
                 let _wait = gwe_profiler::tracy_zone!("mt6/deadline_wait");
-                thread::park_timeout(due - now);
+                wake.wait(due);
+                let woke = Instant::now();
+                if woke >= due {
+                    // A missed sleep deadline is distinct from a tick which
+                    // was already late when the previous work completed.
+                    let lag = (woke - due).as_nanos() as u64;
+                    gwe_profiler::record_ns("mt6/wake_late_ms", lag);
+                    gwe_profiler::plot("mt6/wake_late_ms", lag as f64 * 1e-6);
+                }
                 continue;
             }
             let _cycle = gwe_profiler::zone!("mt6/owner");
@@ -610,7 +621,14 @@ impl World {
             );
         }
         let out = output.lock().unwrap();
-        println!("mt6 owner: ticks={steps} elapsed_s={elapsed:.4} hz={:.3} dropped_steps={lost} clipped_ms={:.3} max_late_ms={late_ms:.3} skipped_views={} replaced_views={} dropped_effects={}",steps as f64/elapsed.max(1e-9),clips*1000.,self.views.skipped(),out.replaced,out.dropped);
+        println!("mt6 owner: ticks={steps} elapsed_s={elapsed:.4} hz={:.3} dropped_steps={lost} clipped_ms={:.3} max_late_ms={late_ms:.3} skipped_views={} replaced_views={} dropped_effects={}",steps as f64/elapsed.max(1e-9),clips*1000.,self.views.skipped(),out.replaced,out.dropped());
+        if metrics {
+            println!(
+                "mt6 fx: peak_visuals={} peak_sounds={} peak_shots={} lost_visuals={} lost_sounds={} lost_shots={}",
+                out.peak_visuals, out.peak_sounds, out.peak_shots,
+                out.effects.dropped_visual, out.effects.dropped_sound, out.dropped_shots
+            );
+        }
         Ok(())
     }
 }
@@ -620,6 +638,7 @@ pub(super) struct Owner {
     commands: Arc<Mutex<Commands>>,
     output: Arc<Mutex<Output>>,
     worker: Option<Worker>,
+    deadline: Arc<deadline::Deadline>,
     movement: Option<movement::Driver>,
     pub frame: Frame,
     pub look: Option<player::PlayerController>,
@@ -661,12 +680,14 @@ impl Owner {
         let output = Arc::new(Mutex::new(Output::default()));
         let inq = commands.clone();
         let out = output.clone();
+        let deadline = Arc::new(deadline::Deadline::new());
+        let wake = Arc::clone(&deadline);
         let worker = thread::Builder::new()
             .name("gwe-sim-owner".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let mut world = world;
-                let result = world.run(&inq, &out, port);
+                let result = world.run(&inq, &out, port, &wake);
                 gwe_profiler::flush_thread();
                 result.map(|_| world)
             })
@@ -680,6 +701,7 @@ impl Owner {
             commands,
             output,
             worker: Some(worker),
+            deadline,
             movement,
             frame,
             look,
@@ -797,7 +819,7 @@ impl Owner {
         if let Some(m) = &self.movement {
             m.stop();
         }
-        handle.thread().unpark();
+        self.deadline.stop(handle.thread());
         let result = handle.join().map_err(|_| {
             format!(
                 "MT6 owner panic after published tick {}",
@@ -1070,7 +1092,7 @@ mod tests {
             assert_eq!(out.replaced, ticks - 1);
             assert_eq!(out.latest.as_ref().unwrap().view.header().tick, ticks);
             assert_eq!(out.clock.unwrap().steps as u64, ticks);
-            assert_eq!(out.dropped, 0);
+            assert_eq!(out.dropped(), 0);
             let snapshot = world.rt.sim.save_snapshot().unwrap();
             drop(out);
             drop(owner);
@@ -1210,11 +1232,8 @@ mod tests {
         assert_eq!(seen.len(), MAX_EFFECTS + MAX_SOUND_EFFECTS);
     }
 
-    /// Plan 98 A/1: merging three worker snapshots preserves insertion order,
-    /// tick and ID of every accepted request, keeps the 512-slot bound and
-    /// counts every overflow in `Output::dropped`.
     #[test]
-    fn fx_merge_of_three_snapshots_counts_every_loss() {
+    fn fx_merge_keeps_three_snapshots_in_order() {
         let mut out = Output::default();
         // One worker channel produces three snapshots before one playback, so
         // the IDs stay monotonic across the merged snapshots.
@@ -1229,13 +1248,9 @@ mod tests {
             out.absorb_effects(&mut worker);
             assert!(worker.visuals.is_empty() && worker.sounds.is_empty());
         }
-        assert_eq!(out.effects.visuals.len(), MAX_EFFECTS);
+        assert_eq!(out.effects.visuals.len(), 600);
         assert_eq!(out.effects.sounds.len(), 3);
-        // 600 visual requests - 512 kept = 88 refusals, all accounted.
-        assert_eq!(out.dropped, 88);
-        assert_eq!(out.effects.dropped(), 0);
-        // Order, ticks and IDs of the retained windows are the first 512 in
-        // insertion order.
+        assert_eq!(out.dropped(), 0);
         let mut seen = std::collections::HashSet::new();
         let mut prev_id: Option<u64> = None;
         for (i, ev) in out.effects.visuals.iter().enumerate() {
@@ -1251,11 +1266,109 @@ mod tests {
             assert_eq!(ev.tick, i as u64 * 10_000);
             assert!(seen.insert(ev.id), "merged channel ids are unique");
         }
-        // A fourth merge pushes into the full queue and is still counted.
-        assert!(worker.muzzle_flash(99_999, flash_at([0.0; 3])));
+    }
+
+    #[test]
+    fn fx_backlog_counts_producer_and_window_overflows_once() {
+        let mut out = Output::default();
+        let mut worker = Effects { audio: true, ..Default::default() };
+        let shot = gwe_sound::PositionalShot { position: [1.0; 3], volume: 1.0 };
+        let shots = vec![shot; gwe_headless::sim::SHOT_EVENT_CAP];
+        for tick in 0..sim_app::MAX_STEPS_PER_FRAME as u64 {
+            for _ in 0..MAX_EFFECTS {
+                assert!(worker.muzzle_flash(tick, flash_at([0.0; 3])));
+            }
+            for _ in 0..MAX_SOUND_EFFECTS {
+                assert!(worker.defer_shot(tick, [0.0; 3]));
+            }
+            out.absorb_effects(&mut worker);
+            out.append_shots(&shots);
+        }
+        assert_eq!(out.dropped(), 0);
+        for _ in 0..MAX_EFFECTS {
+            assert!(worker.muzzle_flash(99, flash_at([0.0; 3])));
+        }
+        assert!(!worker.muzzle_flash(99, flash_at([0.0; 3])));
+        assert!(worker.defer_shot(99, [0.0; 3]));
         out.absorb_effects(&mut worker);
-        assert_eq!(out.dropped, 89);
-        assert_eq!(out.effects.visuals.len(), MAX_EFFECTS);
+        out.append_shots(&[shot]);
+        out.absorb_effects(&mut worker);
+        assert_eq!(worker.dropped(), 0);
+        assert_eq!(out.effects.visuals.len(), PENDING_VISUALS);
+        assert_eq!(out.effects.sounds.len(), PENDING_SOUNDS);
+        assert_eq!(out.shots.len(), PENDING_SHOTS);
+        assert_eq!(out.effects.dropped_visual, MAX_EFFECTS as u64 + 1);
+        assert_eq!(out.effects.dropped_sound, 1);
+        assert_eq!(out.dropped_shots, 1);
+        assert_eq!(out.dropped(), MAX_EFFECTS as u64 + 3);
+    }
+
+    #[test]
+    fn fx_backlog_survives_seven_combat_ticks_and_drains_once() {
+        let mut worker = Effects::default();
+        let mut out = Output::default();
+        for tick in 1..=7 {
+            for _ in 0..64 {
+                assert!(worker.muzzle_flash(tick, flash_at([0.0; 3])));
+            }
+            for _ in 0..16 {
+                assert!(worker.tracer(tick, Tracer::new([0.0; 3], [0.0, 0.0, 1.0])));
+                assert!(worker.impact(tick, ImpactFx::default()));
+            }
+            out.absorb_effects(&mut worker);
+        }
+        let mut consumer = Effects::default();
+        std::mem::swap(&mut consumer.visuals, &mut out.effects.visuals);
+        assert_eq!(consumer.visuals.len(), 672);
+        for (i, event) in consumer.visuals.iter().enumerate() {
+            assert_eq!((event.id, event.tick), (i as u64, 1 + i as u64 / 96));
+        }
+        assert!(worker.impact(8, ImpactFx::default()));
+        out.absorb_effects(&mut worker);
+        assert_eq!(out.effects.visuals.len(), 1);
+        assert_eq!(out.effects.visuals[0].id, 672);
+        assert_eq!(out.peak_visuals, 672);
+        assert_eq!(out.dropped(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires Factory assets in GWE_ROOT"]
+    fn factory_fx_bursts() {
+        let root = std::env::var("GWE_ROOT").unwrap();
+        for (n, ticks) in [(10_000, 720), (50_000, 1206)] {
+            let mut rt = sim_app::SimRuntime::new_with_combat(&root, "factory", n, true).unwrap();
+            let mut shots = sim_app::ShotFrame::default();
+            let mut fx = Effects::default();
+            let mut out = Output::default();
+            let mut old_loss = 0;
+            let mut old_shots = 0;
+            let mut received = 0;
+            for i in 1..=ticks {
+                let plan = rt.schedule_frame(1.0 / 60.0, false);
+                assert_eq!(plan.steps, 1);
+                rt.run_ticks(&plan, None, Some(&mut shots), Some(&mut fx)).unwrap();
+                out.absorb_effects(&mut fx);
+                if let Some((_, events)) = shots.take(rt.world_epoch()) {
+                    out.append_shots(events);
+                }
+                // A window that consumes only every 150 ms.
+                if i % 9 == 0 {
+                    old_loss += out.effects.visuals.len().saturating_sub(MAX_EFFECTS);
+                    old_shots += out.shots.len().saturating_sub(gwe_headless::sim::SHOT_EVENT_CAP);
+                    for event in out.effects.visuals.drain(..) {
+                        assert_eq!(event.id, received);
+                        received += 1;
+                    }
+                    out.shots.clear();
+                }
+            }
+            println!(
+                "FX {n} ticks={ticks} received={received} peaks={}/{} old_loss={old_loss}/{old_shots} lost={}",
+                out.peak_visuals, out.peak_shots, out.dropped()
+            );
+            assert!(received > 0);
+            assert_eq!(out.dropped(), 0);
+        }
     }
 
     /// Plan 98 A/1: playback advances the visual clock once and plays the
