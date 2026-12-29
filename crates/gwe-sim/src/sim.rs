@@ -479,6 +479,9 @@ const ORDER_MIN_SPEED: f32 = 0.2;
 const ORDER_MAX_SPEED: f32 = 20.0;
 /// Maximum ALife movement orders issued per ALife step.
 const MAX_ALIFE_ORDERS_PER_STEP: usize = 64;
+// Repeated orders and unbound squads cost a leader lookup even when no
+// projection runs. Bound those visits independently of the 64-order quota.
+const MAX_ALIFE_VISITS_PER_STEP: usize = MAX_ALIFE_ORDERS_PER_STEP * 4;
 /// Separate per-step ALife order quotas (plan 58, A2): candidates attempted,
 /// source targets projected on the graph and orders actually applied.
 const MAX_ALIFE_PROJECTIONS_PER_STEP: usize = MAX_ALIFE_ORDERS_PER_STEP;
@@ -5834,7 +5837,7 @@ impl WorldSim {
         if online > 0 {
             let mut cursor = alife_resume_index(&self.alife_online, self.alife_order_cursor);
             let mut visited = 0usize;
-            while visited < online {
+            while visited < online.min(MAX_ALIFE_VISITS_PER_STEP) {
                 let squad = self.alife_online[cursor];
                 let sid = squad.id as usize;
                 visited += 1;
@@ -8024,6 +8027,24 @@ fn alife_resume_index(online: &[OnlineSquad], saved: usize) -> usize {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn alife_order_cursor_visits_the_tail_after_suppressed_orders() {
+        let n = 3 * MAX_ALIFE_VISITS_PER_STEP + 17;
+        let squads: Vec<_> = (0..n).map(|id| OnlineSquad {
+            id: id as _, members: 4, position: [0.; 3], occupying: false,
+        }).collect();
+        let mut saved = 0;
+        let mut visits = vec![0; n];
+        for _ in 0..n.div_ceil(MAX_ALIFE_VISITS_PER_STEP) {
+            let start = alife_resume_index(&squads, saved);
+            for j in 0..MAX_ALIFE_VISITS_PER_STEP {
+                visits[(start + j) % n] += 1;
+            }
+            saved = ALIFE_CURSOR_ID | squads[(start + MAX_ALIFE_VISITS_PER_STEP) % n].id as usize;
+        }
+        assert!(visits.iter().all(|&count| count >= 1 && count <= 2));
+    }
 
     #[test]
     fn alife_order_cursor_survives_membership_changes() {
