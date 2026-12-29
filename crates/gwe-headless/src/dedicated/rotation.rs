@@ -15,6 +15,7 @@ struct Prepared {
 }
 
 pub(super) struct Rotation {
+    policy: crate::travel_policy::Policy,
     cfg: SimConfig,
     route: std::vec::IntoIter<String>,
     peers: usize,
@@ -113,17 +114,12 @@ impl Rotation {
         if cfg.lua_module.is_some() || o.demo_item {
             return Err("campaign travel excludes Lua modules and demo items".into());
         }
-        if Path::new(&cfg.root)
-            .join("gamedata/scripts/gwe_travel.lua")
-            .try_exists()
-            .map_err(|e| e.to_string())?
-        {
-            return Err("diagnostic rotation cannot override scripted travel conditions".into());
-        }
+        let policy = crate::travel_policy::Policy::load(&cfg.root)?;
         if !(1..=s.max_clients).contains(&o.travel_wait_peers) {
             return Err("invalid travel peer count".into());
         }
         Ok(Some(Self {
+            policy,
             cfg,
             route: o.travel_route.clone().into_iter(),
             peers: o.travel_wait_peers,
@@ -142,6 +138,8 @@ impl Rotation {
             }
             if self.job.is_none() {
                 self.cfg.level = self.route.next().ok_or("missing route")?;
+                self.policy
+                    .require_player(&host.level, &self.cfg.level, host.sim.tick)?;
                 self.started = Instant::now();
                 let cfg = self.cfg.clone();
                 let source = host.level.clone();
@@ -182,6 +180,9 @@ impl Rotation {
         if !session.travel_committed() {
             return Ok(true);
         }
+        // A time-dependent rule may change while clients prepare the map.
+        self.policy
+            .require_player(&host.level, &self.cfg.level, host.sim.tick)?;
         let now = Instant::now();
         let mut p = self.ready.take().unwrap();
         let campaign = if self.campaign {

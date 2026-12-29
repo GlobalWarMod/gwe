@@ -46,7 +46,7 @@ mod transition_probe;
 mod neighbors;
 mod journey;
 mod transit;
-mod travel_policy;
+use gwe_headless::travel_policy;
 mod diplomacy;
 mod territory;
 mod offline_routes;

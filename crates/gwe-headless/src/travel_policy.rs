@@ -9,10 +9,10 @@ const BYTES: usize = 64 * 1024;
 const NAME: &str = "scripts/gwe_travel.lua";
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct Policy(Option<Arc<str>>);
+pub struct Policy(Option<Arc<str>>);
 
 impl Policy {
-    pub(super) fn load(root: &str) -> Result<Self, String> {
+    pub fn load(root: &str) -> Result<Self, String> {
         let path = gwe_assets::resolve_gamedata_path(Path::new(root)).join(NAME);
         let file = match std::fs::File::open(&path) {
             Ok(f) => f,
@@ -40,7 +40,17 @@ impl Policy {
         Ok(Self(Some(Arc::from(text))))
     }
 
-    pub(super) fn check(
+    pub fn require_player(&self, source: &str, destination: &str, tick: u64) -> Result<(), String> {
+        if self.check(source, destination, "player", tick)? {
+            Ok(())
+        } else {
+            Err(format!(
+                "{NAME}: denied {source} -> {destination} at tick {tick}"
+            ))
+        }
+    }
+
+    pub fn check(
         &self,
         source: &str,
         destination: &str,
@@ -94,6 +104,17 @@ mod tests {
         assert!(Policy::default().check("a", "b", "player", 0).unwrap());
     }
     #[test]
+    fn travel_policy_rechecks_authoritative_tick_before_commit() {
+        let p = Policy::parse("local a,b,k,t=...; return k=='npc' or t<12").unwrap();
+        p.require_player("a", "b", 11).unwrap();
+        assert!(p.require_player("a", "b", 12).is_err());
+        assert!(p.check("a", "b", "npc", 12).unwrap());
+        assert!(Policy::parse("return 1")
+            .unwrap()
+            .require_player("a", "b", 1)
+            .is_err());
+    }
+    #[test]
     fn travel_policy_rejects_bad_code_and_budget_overruns() {
         assert!(Policy::parse("return (").is_err());
         assert!(Policy::parse(&" ".repeat(BYTES + 1)).is_err());
@@ -114,7 +135,7 @@ mod tests {
 
 /// A broken policy blocks crossings until the next campaign load.
 #[derive(Default)]
-pub(crate) struct Gate {
+pub struct Gate {
     policy: Policy,
     invalid: bool,
     reported: std::cell::Cell<bool>,

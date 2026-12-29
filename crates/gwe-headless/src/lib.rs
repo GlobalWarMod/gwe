@@ -8,6 +8,7 @@
 
 /// Wave 23A: dedicated (rendering-free) network server reusing the shared host session.
 pub mod dedicated;
+pub mod travel_policy;
 /// Plan 45 (API-2b): domain registry sets of the headless crates collected in
 /// one `RegistryHub` with the diagnostic view used by `registry_list` /
 /// `registry_owner`.
