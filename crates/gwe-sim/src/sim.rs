@@ -6402,6 +6402,8 @@ impl WorldSim {
             usize::MAX
         };
         let mut prepared = 0usize;
+        let mut oldest_deferred = 0;
+        let mut oldest_retry = 0;
         let mut live = 0;
         for read in 0..self.nav_tickets.len() {
             let (ticket, i) = self.nav_tickets[read];
@@ -6415,6 +6417,7 @@ impl WorldSim {
             live += 1;
             if tick < self.agents[i].nav_retry_tick {
                 counters.nav_retry_wait += 1;
+                oldest_retry = oldest_retry.max(tick.saturating_sub(a.nav_queued_tick));
                 continue;
             }
             let Some(to) = self.agents[i].dest_node else {
@@ -6428,6 +6431,7 @@ impl WorldSim {
             }
             if prepared >= prep_quota {
                 counters.nav_prep_deferred += 1;
+                oldest_deferred = oldest_deferred.max(tick.saturating_sub(a.nav_queued_tick));
                 continue;
             }
             prepared += 1;
@@ -6510,6 +6514,10 @@ impl WorldSim {
                 graph_revision: graph_rev,
             });
         }
+        // Age since first sampled pending, grouped by the current reason.
+        // New requests with the MAX sentinel have age zero.
+        gwe_profiler::plot("nav/deferred_age_ticks", oldest_deferred as f64);
+        gwe_profiler::plot("nav/retry_age_ticks", oldest_retry as f64);
         self.nav_tickets.truncate(live);
         for k in 0..self.nav_fastfail.len() {
             let (agent, reason) = self.nav_fastfail[k];
@@ -6525,6 +6533,7 @@ impl WorldSim {
     /// `(id, generation, order revision, graph revision, start)` key before and
     /// after the batch.
     fn solve_nav_queries(&mut self, tick: u64, counters: &mut TickCounters) {
+        let mut peak = 0u64;
         let total = self.nav_queries.len();
         let mut processed = 0usize;
         let mut tick_expansions = 0u64;
@@ -6611,6 +6620,7 @@ impl WorldSim {
                         PathResult::Found(path) => {
                             let expansions = path.expansions as u64;
                             tick_expansions += expansions;
+                            peak = peak.max(expansions);
                             // Re-validate the key after the batch.
                             let a = &self.agents[query.agent];
                             let valid = a.nav_pending
@@ -6643,6 +6653,7 @@ impl WorldSim {
                         PathResult::LimitReached { expansions, .. } => {
                             let expansions = expansions as u64;
                             tick_expansions += expansions;
+                            peak = peak.max(expansions);
                             counters.nav_failed += 1;
                             counters.nav_expansions += expansions;
                             self.nav_request_failed(
@@ -6675,6 +6686,15 @@ impl WorldSim {
                 processed += take;
             }
         }
+        // A retry is parked. Only a deferred preparation was eligible
+        // and waiting for quota. Expansions are reported by found and
+        // limit-reached results, not by unreachable/invalid endpoints.
+        gwe_profiler::plot("nav/admitted", total as f64);
+        gwe_profiler::plot("nav/queries", counters.nav_queries as f64);
+        gwe_profiler::plot("nav/prep_deferred", counters.nav_prep_deferred as f64);
+        gwe_profiler::plot("nav/retry_wait", counters.nav_retry_wait as f64);
+        gwe_profiler::plot("nav/expansions", tick_expansions as f64);
+        gwe_profiler::plot("nav/max_expansions", peak as f64);
         counters.nav_queries_max = counters.nav_queries;
     }
 

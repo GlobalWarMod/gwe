@@ -13,6 +13,9 @@ const PHASES: [&str; 10] = [
 struct Totals {
     phases: [f64; PHASES.len()],
     queries: u64,
+    expansions: u64,
+    deferred: u64,
+    retry_wait: u64,
     corrections: u64,
     checks: u64,
 }
@@ -37,6 +40,9 @@ impl Totals {
                 d.residual_ms * ticks,
             ],
             queries: sim.counters.nav_queries,
+            expansions: sim.counters.nav_expansions,
+            deferred: sim.counters.nav_prep_deferred,
+            retry_wait: sim.counters.nav_retry_wait,
             corrections: c.corrections,
             checks: c.wall_checks,
         }
@@ -51,6 +57,9 @@ struct Row {
     p95: f64,
     phases: [f64; PHASES.len()],
     queries: u64,
+    expansions: u64,
+    deferred: u64,
+    retry_wait: u64,
     corrections: u64,
     checks: u64,
     alive: u64,
@@ -80,6 +89,14 @@ impl Row {
             " queries={} corrections={} checks={} alive={} pending={} age={} inactive={} unticketed={}",
             self.queries, self.corrections, self.checks, self.alive, self.pending, self.age,
             self.inactive, self.unticketed
+        )
+        .unwrap();
+        // These are sums over the segment. An agent waiting for
+        // multiple ticks contributes once per tick, unlike pending.
+        write!(
+            line,
+            " expansions={} deferred={} retry_wait={}",
+            self.expansions, self.deferred, self.retry_wait
         )
         .unwrap();
         line
@@ -152,6 +169,9 @@ impl PhaseWindows {
             p95,
             phases: std::array::from_fn(|i| (end.phases[i] - base.phases[i]) / n),
             queries: end.queries.saturating_sub(base.queries),
+            expansions: end.expansions.saturating_sub(base.expansions),
+            deferred: end.deferred.saturating_sub(base.deferred),
+            retry_wait: end.retry_wait.saturating_sub(base.retry_wait),
             corrections: end.corrections.saturating_sub(base.corrections),
             checks: end.checks.saturating_sub(base.checks),
             alive: w.agents_alive as u64,
@@ -220,6 +240,18 @@ mod tests {
             assert_eq!(
                 phases.rows.iter().map(|r| r.queries).sum::<u64>(),
                 rt.sim.counters.nav_queries
+            );
+            assert_eq!(
+                phases.rows.iter().map(|r| r.expansions).sum::<u64>(),
+                rt.sim.counters.nav_expansions
+            );
+            assert_eq!(
+                phases.rows.iter().map(|r| r.deferred).sum::<u64>(),
+                rt.sim.counters.nav_prep_deferred
+            );
+            assert_eq!(
+                phases.rows.iter().map(|r| r.retry_wait).sum::<u64>(),
+                rt.sim.counters.nav_retry_wait
             );
         }
         assert_eq!(phases.rows.len(), ticks / 300);

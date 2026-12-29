@@ -1272,7 +1272,10 @@ impl NavGraph {
             .par_iter()
             .map_init(
                 || gwe_profiler::tracy_zone!(rayon, "worker/nav/nodes_options"),
-                |_, &(from, to)| self.find_path_with_options(from, to, limits, opts),
+                |_, &(from, to)| {
+                    let _z = gwe_profiler::tracy_zone!("worker/nav/query");
+                    self.find_path_with_options(from, to, limits, opts)
+                },
             )
             .collect()
     }
