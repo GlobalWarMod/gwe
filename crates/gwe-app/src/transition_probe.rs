@@ -66,6 +66,7 @@ pub(super) struct Destination {
     pub angle: [f32; 3],
 }
 
+#[derive(Clone)]
 struct Zone {
     destination: Option<Destination>,
     id: u32,
@@ -75,6 +76,7 @@ struct Zone {
     inside: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct Tracker(
     Vec<Zone>,
     Option<Vec3>,
