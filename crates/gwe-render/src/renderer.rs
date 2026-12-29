@@ -813,7 +813,23 @@ const VISUAL_RT_GI: u32 = 1 << 3;
 const VISUAL_RT_REFLECTIONS: u32 = 1 << 4;
 const VISUAL_RT_NPC: u32 = 1 << 6;
 const VISUAL_RT_TEMPORAL: u32 = 1 << 7;
-const DEFAULT_VISUAL_FLAGS: u32 = 1 | VISUAL_RT_NPC | (1 << 8);
+const VISUAL_TERRAIN_DETAIL: u32 = 1 << 8;
+const VISUAL_TERRAIN_VARIATION: u32 = 1 << 10;
+const DEFAULT_VISUAL_FLAGS: u32 = 1 | VISUAL_RT_NPC | VISUAL_TERRAIN_DETAIL;
+
+// Only world shaders consume these values. Keep primary views above the
+// cutaway threshold (0.5) and terrain detail within [0, 1]. Quarter steps
+// distinguish the optional variation without changing existing encodings.
+fn world_camera_mode(primary: bool, flags: u32) -> f32 {
+    let magnitude = if flags & VISUAL_TERRAIN_DETAIL == 0 {
+        1.5
+    } else if flags & VISUAL_TERRAIN_VARIATION != 0 {
+        0.25
+    } else {
+        0.5
+    };
+    if primary { 0.5 + magnitude } else { 0.5 - magnitude }
+}
 
 
 #[path = "lamp_blockers.rs"]
@@ -2164,6 +2180,7 @@ impl Renderer {
 
     /// Apply live visual cvars. Bits 0..8 select PCSS, soft RT, SSGI, RT GI,
     /// reflections, extra lamps, NPC proxies, temporal filtering and terrain.
+    /// Bit 10 controls terrain variation in the world uniform only.
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
         self.ray_controller.set_target(target_fps);
         let previous = self.visual_flags;
@@ -11153,12 +11170,7 @@ impl Renderer {
                 }
                 // World-only cam_pos.w gates the shared Primary cut points.
                 let primary = self.views[view_index].id == ViewId::PRIMARY;
-                // Keep the cutaway threshold at 0.5. Values outside [0,1]
-                // bypass the second terrain frequency and micro-normal.
-                let mode: f32 = match (primary, self.visual_flags & 256 != 0) {
-                    (true, true) => 1., (true, false) => 2.,
-                    (false, true) => 0., (false, false) => -1.,
-                };
+                let mode = world_camera_mode(primary, self.visual_flags);
                 data[140..144].copy_from_slice(&mode.to_le_bytes());
                 self.device.write_buffer(uniform, 0, &data);
             }
@@ -12900,6 +12912,72 @@ pub(crate) mod tests {
         )
         .ok()?;
         Some((device, renderer))
+    }
+
+    #[test]
+    fn terrain_modes_preserve_primary_cutaway_and_legacy_detail() {
+        let detail = VISUAL_TERRAIN_DETAIL;
+        let variation = VISUAL_TERRAIN_VARIATION;
+        for (flags, primary, auxiliary) in [
+            (0, 2.0, -1.0),
+            (variation, 2.0, -1.0),
+            (detail, 1.0, 0.0),
+            (detail | variation, 0.75, 0.25),
+        ] {
+            assert_eq!(world_camera_mode(true, flags), primary);
+            assert_eq!(world_camera_mode(false, flags), auxiliary);
+        }
+    }
+
+    #[test]
+    fn terrain_variation_only_changes_terrain_in_both_world_passes() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        let mut r = Renderer::new_primary(
+            device.clone(),
+            RendererConfig {
+                width: 128,
+                height: 72,
+                surface_format: None,
+                hdr: true,
+            },
+        )
+        .unwrap();
+        r.views_mut()[0].camera = crate::Camera::look_at(Vec3::new(0., 1., 4.), Vec3::Y, 60.);
+        let (mut mesh, mut textures, mut batches) = test_world();
+        for v in mesh.vertices.chunks_exact_mut(WORLD_VERTEX_FLOATS) {
+            v[3] = v[0];
+            v[4] = v[1];
+        }
+        textures.push(solid_texture([64, 64, 64, 255]));
+        let pattern = [80, 176, 176, 80].into_iter().flat_map(|x| [x, x, x, 255]).collect();
+        textures.push(WorldTexture::rgba8(2, 2, pattern));
+        for batch in &mut batches {
+            batch.lightmap = 2;
+            batch.detail = 3;
+        }
+        // Only the left quad shares its lightmap UV with the base map.
+        batches[0].lightmap_base_uv = true;
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            let base = render_bytes(&mut r, &device, 2);
+            r.set_visual_options(DEFAULT_VISUAL_FLAGS | VISUAL_TERRAIN_VARIATION, 60);
+            let varied = render_bytes(&mut r, &device, 1);
+            assert!(varied == render_bytes(&mut r, &device, 1), "unstable terrain");
+            let mut changed = 0;
+            for (i, (a, b)) in base.chunks_exact(4).zip(varied.chunks_exact(4)).enumerate() {
+                if a != b {
+                    assert!(i % 128 < 64, "ordinary detail material changed");
+                    changed += 1;
+                }
+            }
+            assert!(changed > 32, "terrain variation missing, deferred={deferred}");
+            r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
+            assert!(base == render_bytes(&mut r, &device, 1));
+        }
     }
 
     #[test]

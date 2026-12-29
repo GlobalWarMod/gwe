@@ -77,6 +77,7 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("skinned_gbuffer", false),
     ("sky", true),
     ("sky_sampling", false),
+    ("terrain_detail", false),
     ("tonemap_finish", false),
     ("tonemap_quad", false),
     ("ui", false),
@@ -139,7 +140,7 @@ impl ShaderSourceRegistry {
         for (stem, hdr) in BUILTIN_SHADERS {
             // Keep the original override ranks. New sources share the
             // preceding rank, with registration sequence as the tie-break.
-            if !matches!(*stem, "local_volume" | "ray_gather" | "ray_indirect" | "multi_lamps" | "ray_temporal" | "ray_reflections" | "rain_cover" | "models_lense_scope" | "models_scope_glass" | "scope_material") {
+            if !matches!(*stem, "local_volume" | "ray_gather" | "ray_indirect" | "multi_lamps" | "ray_temporal" | "ray_reflections" | "rain_cover" | "models_lense_scope" | "models_scope_glass" | "scope_material" | "terrain_detail") {
                 priority += 1;
             }
             let def = ShaderSourceDef {
@@ -327,6 +328,7 @@ mod tests {
         assert!(!reg.lookup("rain_cover").unwrap().hdr);
         let priority = |name| reg.registry().get_entry(&canonical_shader_name(name)).unwrap().order.order;
         assert_eq!(priority("rain_cover"), priority("rain"));
+        assert_eq!(priority("terrain_detail"), priority("sky_sampling"));
         assert_eq!(priority("scene"), 12);
         assert_eq!(priority("world_gbuffer"), 35);
         assert!(names.windows(2).all(|w| w[0] < w[1]), "sorted by key");
