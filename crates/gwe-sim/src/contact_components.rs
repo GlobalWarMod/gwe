@@ -440,7 +440,7 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
         g.timing = timer.end(start);
     });
     drop(solve);
-    timer.finish(
+    solver.solve_times = timer.finish(
         groups.iter().map(|g| g.timing),
         dispatch::batch_names!("mt/solve_groups"),
     );

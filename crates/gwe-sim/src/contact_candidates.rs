@@ -482,7 +482,7 @@ pub(super) fn parallel_grid(
     }
     // A failed range can cancel siblings, leaving stale samples in those slots.
     if ok {
-        timer.finish(
+        solver.grid_times = timer.finish(
             blocks.iter().map(|b| b.timing),
             dispatch::batch_names!("mt/grid"),
         );
