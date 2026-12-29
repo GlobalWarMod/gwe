@@ -454,7 +454,7 @@ pub struct BulletFx {
     tracers: Vec<Tracer>,
     flashes: Vec<MuzzleFlash>,
     impacts: Vec<ImpactFx>,
-    marks: Vec<marks::Mark>,
+    marks: std::collections::VecDeque<marks::Mark>,
     tracer_sequence: u64,
     flash_sequence: u64,
     impact_sequence: u64,
@@ -473,7 +473,7 @@ impl BulletFx {
             tracers: Vec::with_capacity(TRACER_MAX),
             flashes: Vec::with_capacity(FLASH_MAX),
             impacts: Vec::with_capacity(IMPACT_MAX),
-            marks: Vec::with_capacity(MARK_MAX),
+            marks: std::collections::VecDeque::with_capacity(MARK_MAX),
             tracer_sequence: 0,
             flash_sequence: 0,
             impact_sequence: 0,
@@ -496,7 +496,7 @@ impl BulletFx {
         trim_oldest(&mut self.tracers, mt);
         trim_oldest(&mut self.flashes, mf);
         trim_oldest(&mut self.impacts, mi);
-        trim_oldest(&mut self.marks, mi.min(MARK_MAX));
+        self.trim_marks(mi.min(MARK_MAX));
     }
 
     // Disabling tracers cannot change the flare or sparks of the same shot.
