@@ -19,6 +19,8 @@ pub struct RayOptions {
     pub gi_second_strength: f32,
     /// Local emitter radius multiplier.
     pub shadow_radius: f32,
+    /// Refine partial ray visibility across the flashlight lens.
+    pub shadow_filter: bool,
     /// Limit occlusion to the shadowed lamp contribution.
     pub shadow_isolation: bool,
     /// Gloss-dependent reflection filtering.
@@ -50,6 +52,7 @@ impl Default for RayOptions {
             gi_bounces: 1,
             gi_second_strength: 1.0,
             shadow_radius: 1.0,
+            shadow_filter: false,
             shadow_isolation: false,
             roughness: 0.0,
             motion_vectors: false,
@@ -93,6 +96,7 @@ pub(super) struct Variant {
     rough: bool,
     motion: bool,
     disk: bool,
+    shadow_filter: bool,
     volume: bool,
     debug: bool,
     temporal: bool,
@@ -106,6 +110,7 @@ impl Variant {
             ("rt_rough", self.rough),
             ("rt_motion_vectors", history && self.motion),
             ("rt_disk", self.disk),
+            ("rt_shadow_filter", self.shadow_filter),
             ("rt_skip_volume", !self.volume),
             ("rt_geometry_debug", self.debug),
         ] {
@@ -133,6 +138,9 @@ impl RayOptions {
             rough: flags & VISUAL_RT_REFLECTIONS != 0 && self.roughness > 0.0,
             motion: temporal && self.motion_vectors,
             disk: self.shadow_radius != 1.0 || self.shadow_isolation,
+            shadow_filter: flags & VISUAL_RT_SOFT != 0
+                && self.shadow_filter
+                && self.shadow_radius > 0.0,
             volume: self.volume != 0,
             debug: self.geometry_debug != 0,
             temporal,
@@ -279,6 +287,25 @@ fn specialize_only_active_expensive_paths() {
     assert!(opt.variant(flags).disk);
     opt.denoiser = true;
     assert!(opt.variant(flags).gather);
+}
+
+#[test]
+fn specialize_lens_filter_only_for_soft_shadows_with_nonzero_radius() {
+    let base = RayOptions::default();
+    let mut opt = RayOptions {
+        shadow_filter: true,
+        ..base
+    };
+    assert_eq!(base.variant(0), opt.variant(0));
+    assert!(!base.variant(VISUAL_RT_SOFT).shadow_filter);
+    for radius in [1.0, 3.0] {
+        opt.shadow_radius = radius;
+        let mut vars = Vec::new();
+        opt.variant(VISUAL_RT_SOFT).add_defines(&mut vars, false);
+        assert!(vars.contains(&("rt_shadow_filter", "1")));
+    }
+    opt.shadow_radius = 0.0;
+    assert!(!opt.variant(VISUAL_RT_SOFT).shadow_filter);
 }
 
 #[test]
