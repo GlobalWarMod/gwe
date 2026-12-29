@@ -626,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn wall_interrupts_forced_and_held_aim_before_zoom_and_allows_a_smooth_return() {
+    fn reload_and_wall_interrupt_forced_and_held_aim_before_zoom_and_allows_a_smooth_return() {
         use crate::viewmodel_app::near_wall::Source;
         use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as PhysicsVec3};
         use gwe_physics_rapier::RapierPhysicsWorld;
@@ -653,11 +653,22 @@ mod tests {
             app.optic = Some(Optic::removable(&root, "wpn_m4_ru556", "acog", &app.model).unwrap());
             let dt = 1.0 / 144.0;
             let tick = |app: &mut ViewModelApp, source| {
-                app.prepare_aim(&views, !forced, dt, source);
+                app.prepare_aim(&views, !forced, false, dt, source);
                 app.frames += 1;
                 engaged(true, &app.aim_blend, false)
             };
             assert_eq!(tick(&mut app, Source::Local(None)), forced);
+            for _ in 0..20 {
+                tick(&mut app, Source::Local(None));
+            }
+            assert!(tick(&mut app, Source::Local(None)));
+            for _ in 0..60 {
+                app.prepare_aim(&views, !forced, true, dt, Source::Local(None));
+                assert!(!app.aim_blend.is_aiming());
+            }
+            assert!(!app.aim_active());
+            assert!(!tick(&mut app, Source::Local(None)));
+            assert!(app.aim_blend.weight() > 0.0 && app.aim_blend.weight() < 1.0);
             for _ in 0..20 {
                 tick(&mut app, Source::Local(None));
             }

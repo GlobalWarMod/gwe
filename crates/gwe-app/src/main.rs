@@ -4021,13 +4021,14 @@ fn run_headless(
                 rt.scopes_3d
             });
             let world = laser_world(sim.as_ref(), player.as_ref());
+            let aim_visual = weapon.as_ref().map(weapon_app::WeaponApp::visual_frame);
             vm.prepare_aim(
-                renderer.views(), false, fixed_dt,
+                renderer.views(), false, aim_visual.is_some_and(|v| v.reload.is_some()), fixed_dt,
                 viewmodel_app::near_wall::Source::Local(world.as_ref().map(|world| world.world)),
             );
             let optic_visible = vm.prepare_optic(
                 &mut renderer, pip, player.is_some(),
-                weapon.as_ref().map(weapon_app::WeaponApp::visual_frame),
+                aim_visual,
             );
             if let Some(hud) = ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
                 hud.set_optic_visible(optic_visible);
@@ -6911,14 +6912,16 @@ fn run_windowed(
                         } else {
                             viewmodel_app::near_wall::Source::Local(world.as_ref().map(|world| world.world))
                         };
+                        let aim_visual = st.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame)
+                                .or_else(|| st.owner.as_ref().and_then(|o| o.frame.weapon_visual));
                         owner_input.wall_ray = vm.prepare_aim(
-                            st.renderer.views(), aiming, if paused { 0.0 } else { dt }, wall_source,
+                            st.renderer.views(), aiming, aim_visual.is_some_and(|v| v.reload.is_some()),
+                            if paused { 0.0 } else { dt }, wall_source,
                         );
                         let optic_visible = vm.prepare_optic(
                             &mut st.renderer, st.runtime.scopes_3d,
                             player_view && st.free_cam.is_none() && !paused && !controls_blocked,
-                            st.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame)
-                                .or_else(|| st.owner.as_ref().and_then(|o| o.frame.weapon_visual)),
+                            aim_visual,
                         );
                         if let Some(hud) = st.ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
                             hud.set_optic_visible(optic_visible);
