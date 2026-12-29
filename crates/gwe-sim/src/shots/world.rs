@@ -797,7 +797,7 @@ impl WorldSim {
                 let range = r.f32().map_err(err)?;
                 let traveled = r.f32().map_err(err)?;
                 if bullet_id <= last || bullet_id >= next_bullet_id || shooter as usize >= shooters.len()
-                    || !origin.is_finite() || !direction.is_normalized()
+                    || !origin.is_finite() || !direction.is_finite() || (direction.length_squared() - 1.).abs() > 0.0001
                     || !damage.is_finite() || damage <= 0. || !range.is_finite()
                     || !(0. < traveled && traveled < range) {
                     return Err("invalid in-flight projectile".into());
