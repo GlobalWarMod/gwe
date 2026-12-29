@@ -101,6 +101,13 @@ impl super::AgentContacts {
     ) -> Option<u64> {
         use rayon::prelude::*;
         let n = agents.len();
+        let old = self.rectangles.len();
+        if (32_768..=MAX_CACHED).contains(&n) && n < old && old - n <= ARRIVAL_SLOTS
+            && self.previous_agents.len() == old && self.workers.motion_poses(old).is_some()
+            && self.workers.allows_parallel_motion() && rayon::current_num_threads() >= 4
+        {
+            self.compact_departures(agents);
+        }
         // A newly arrived party adds a small tail to the compact list after
         // travel priming. Empty rectangles own no cells. The ordinary patch
         // inserts them and invalidates earlier neighbours. Shifted inputs
@@ -137,22 +144,25 @@ impl super::AgentContacts {
             return None;
         };
         let _zone = gwe_profiler::zone!("contacts/prepare_motion");
+        self.previous_agents.resize(n, 0);
         self.next_rectangles.resize(n, [0; 4]);
         let key = |a: &super::ContactAgent| (a.id, a.generation, a.agent);
         const CHUNK: usize = 1024;
         let count = self
             .next_rectangles
             .par_chunks_mut(CHUNK)
+            .zip(self.previous_agents.par_chunks_mut(CHUNK))
             .zip(self.disp.par_chunks_mut(CHUNK))
             .zip(self.moved.par_chunks_mut(CHUNK))
             .zip(fixed.par_chunks_mut(CHUNK).zip(unchanged.par_chunks_mut(CHUNK)))
             .enumerate()
-            .map(|(chunk, (((rects, disp), moved), (poses, flags)))| {
+            .map(|(chunk, ((((rects, ids), disp), moved), (poses, flags)))| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/prepare_motion");
                 let mut count = 0u64;
                 for (offset, rect) in rects.iter_mut().enumerate() {
                     let i = chunk * CHUNK + offset;
                     let a = &agents[i];
+                    ids[offset] = a.agent;
                     let pos = positions[i];
                     if !super::coord_ok(a.old)
                         || !super::coord_ok(pos)
@@ -186,6 +196,49 @@ impl super::AgentContacts {
         self.allowance.fill(0.);
         self.budget.fill(0.);
         Some(count)
+    }
+
+    // A compacted roster is a monotone subsequence. Apply the same deletion
+    // to the cell lists and cached neighbour indices, preserving encounter
+    // order. Motion, rank and rectangle validation still run afterwards.
+    fn compact_departures(&mut self, agents: &[super::ContactAgent]) {
+        let n = agents.len();
+        let mut map = Vec::with_capacity(self.previous_agents.len());
+        let mut next = 0;
+        for &id in &self.previous_agents {
+            if agents.get(next).is_some_and(|a| a.agent == id) {
+                map.push(next as u32);
+                next += 1;
+            } else {
+                map.push(u32::MAX);
+            }
+        }
+        if next != n { return; }
+        let _zone = gwe_profiler::zone!("contacts/compact_departures");
+        for bucket in self.cells.direct.iter_mut().flatten().map(|(_, b)| b)
+            .chain(self.cells.sparse.values_mut())
+        {
+            bucket.retain_mut(|i| {
+                *i = map[*i as usize];
+                *i != u32::MAX
+            });
+        }
+        for (i, &to) in map.iter().enumerate() {
+            if to != u32::MAX {
+                self.rectangles[to as usize] = self.rectangles[i];
+            }
+        }
+        self.workers.compact_departures(&map, n);
+        self.rectangles.truncate(n);
+        self.order.truncate(n);
+        self.rank.truncate(n);
+        self.valid.truncate(n);
+        self.in_long.truncate(n);
+        self.moved.truncate(n);
+        self.disp.truncate(n);
+        self.allowance.truncate(n);
+        self.budget.truncate(n);
+        self.in_pair.truncate(n);
     }
 
     // All keys touched on a failed attempt are in used_cells. The ordinary
