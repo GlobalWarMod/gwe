@@ -1620,9 +1620,8 @@ pub struct Renderer {
     water_preparing: Option<WaterMode>,
     /// `high` water GPU set (`Some` only while `water_mode == High`).
     water_high: Option<WaterHighGpu>,
-    /// Replaced `high` sets retired at an earlier boundary: kept alive until
-    /// the frame boundary after next so in-flight GPU work never references
-    /// freed objects (`(retired_at_frame_index, set)`).
+    /// Keep submitted sets until queue completion. Backends without a
+    /// completion signal fall back to a two-frame grace period.
     water_high_retired: Vec<(WaterRetirement, WaterHighGpu)>,
     /// Reason of the last failed `high` preparation (`None` after success /
     /// `xray`); the effective mode is the working fallback meanwhile.
