@@ -8439,6 +8439,11 @@ impl Renderer {
         let mut packed = pack_env_uniform(&lit, &self.tonemap, &self.weather_visual, self.anim_time);
         packed[45] = baked_dim;
         let controls = self.sky_clock.controls;
+        let surface = crate::weather_visual::ATMOSPHERE_START - 4;
+        if !self.underground {
+            packed[surface] = controls.terrain_stochastic.clamp(0., 1.);
+            packed[surface + 1] = controls.terrain_relief.clamp(0., 1.);
+        }
         if !self.underground && self.clear_weather_sky() && controls.sky_lut > 0. {
             let sky = self.sky_for_background().sanitized();
             let sun = Vec3::from_array(sky.sun_dir).normalize_or_zero();
@@ -13406,6 +13411,18 @@ pub(crate) mod tests {
                     changed += 1;
                 }
             }
+            for (stochastic, relief) in [(1., 0.), (0., 1.), (1., 1.)] {
+                r.set_sky_controls(crate::celestial::SkyControls {
+                    terrain_stochastic: stochastic, terrain_relief: relief, ..Default::default()
+                });
+                let detail = render_bytes(&mut r, &device, 1);
+                assert!(detail == render_bytes(&mut r, &device, 1), "unstable patch blend");
+                let diffs = detail.chunks_exact(4).zip(varied.chunks_exact(4))
+                    .enumerate().filter(|(_, (a, b))| a != b);
+                assert!(diffs.clone().all(|(i, _)| i % 128 < 64));
+                assert!(diffs.count() > 32, "missing detail {stochastic}/{relief}");
+            }
+            r.set_sky_controls(Default::default());
             assert!(changed > 32, "terrain variation missing, deferred={deferred}, changed {changed}, luminance {} -> {}",
                 mean_lum(&base), mean_lum(&varied));
             r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
