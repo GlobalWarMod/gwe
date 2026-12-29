@@ -157,7 +157,7 @@ impl DedicatedServer {
         let sim_cfg = SimConfig {
             root: root.clone(),
             level: level.clone(),
-            agents: options.sim.agents,
+            agents: options.sim.agents.checked_add(if options.travel_squad.is_empty(){0}else{32}).ok_or("too many agents")?,
             hz: settings.tick_rate,
             plan_budget: options.sim.plan_budget,
             plan_budget_us: options.sim.plan_budget_us,
@@ -191,6 +191,10 @@ impl DedicatedServer {
             sim.combat_enabled(),
             started.elapsed().as_secs_f64() * 1e3
         ));
+        if !options.travel_squad.is_empty() && options.load.is_none() {
+            sim.reserve_travel_slots(32)?;
+            sim.form_travel_party(&options.travel_squad)?;
+        }
         for _ in 0..options.sim.warmup {
             sim.tick();
         }

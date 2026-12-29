@@ -193,6 +193,7 @@ struct Config {
     net_demo_item: bool,
     travel_route: Vec<String>,
     travel_wait_peers: Option<usize>,
+        travel_squad: Vec<usize>,
     /// `--headless`: accepted for CLI compatibility (the dedicated server never renders).
     headless: bool,
 }
@@ -251,6 +252,7 @@ impl Default for Config {
             net_demo_item: false,
             travel_route: Vec::new(),
             travel_wait_peers: None,
+        travel_squad: Vec::new(),
             headless: false,
         }
     }
@@ -566,6 +568,15 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
                 }
                 config.reconnect_grace_s = Some(value);
             }
+            "--travel-squad" => {
+                config.travel_squad = next_value(args, &mut index, "--travel-squad")?
+                    .split(',').map(|x| x.parse::<usize>().map_err(|_| "invalid squad slot"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let group = &config.travel_squad;
+                if !(2..=16).contains(&group.len()) || group.iter().enumerate().any(|(i,x)|group[..i].contains(x)) {
+                    return Err("squad requires 2..16 distinct slots".into());
+                }
+            }
             "--travel-route" => {
                 let route = next_value(args, &mut index, "--travel-route")?;
                 config.travel_route = route.split(',').map(str::to_owned).collect();
@@ -644,6 +655,9 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
     }
     if !config.travel_route.is_empty() && !config.dedicated {
         return Err("--travel-route requires --dedicated".into());
+    }
+    if !config.travel_squad.is_empty() && (config.travel_route.is_empty() || (config.save.is_none() && config.load.is_none())) {
+        return Err("--travel-squad requires campaign travel".into());
     }
     if config.travel_wait_peers.is_some() && config.travel_route.is_empty() {
         return Err("--travel-wait-peers requires --travel-route".into());
@@ -1928,6 +1942,7 @@ fn run_dedicated(config: &Config) -> ExitCode {
         demo_item: config.net_demo_item,
         travel_route: config.travel_route.clone(),
         travel_wait_peers: config.travel_wait_peers.unwrap_or(1),
+        travel_squad: config.travel_squad.clone(),
     };
     match gwe_headless::dedicated::run_cli(&options) {
         Ok(_summary) => ExitCode::SUCCESS,
@@ -2191,6 +2206,7 @@ mod tests {
                 net_demo_item: false,
             travel_route: Vec::new(),
             travel_wait_peers: None,
+        travel_squad: Vec::new(),
                 headless: false,
             }
         );
