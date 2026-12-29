@@ -4316,6 +4316,17 @@ impl WorldSim {
                 agent:i, id:a.id, generation:a.generation, character:a.character, old:pos, proposed:pos,
             });
         }
+        let ids: Vec<_> = self.agents.iter().map(|a| a.character).collect();
+        self.physics.warm_spawn_moves(&ids, self.dt);
+        // Touch the large inline outcome buffer on the loading worker. The
+        // live batch overwrites every row and never sees these sentinels.
+        if ids.len() >= 32_768 && self.batch_outcomes.capacity() < ids.len() {
+            self.batch_outcomes.extend(ids.iter().map(|&id| CharacterMoveOutcome::failed(
+                id, Vec3::ZERO, gwe_physics::PhysicsError::InvalidCharacter(id),
+            )));
+            std::hint::black_box(&self.batch_outcomes);
+            self.batch_outcomes.clear();
+        }
         self.contacts.prime(&self.contact_agents, &self.contact_positions);
     }
 

@@ -229,6 +229,34 @@ impl WorldSim {
         Ok(())
     }
 
+    /// Reserve one vacant slot of each parity for a travelling pair.
+    pub fn has_party_capacity(&self) -> bool {
+        let mut parity = 0u8;
+        self.agents.iter().any(|a| {
+            if a.removed && a.generation < u32::MAX {
+                parity |= 1 << (a.id % 2);
+            }
+            parity == 3
+        })
+    }
+
+    /// Scan a bounded slice of live slots and sample one whole squad.
+    pub fn next_migrant_party(&self, cursor: &mut usize) -> Option<Vec<Vec<u8>>> {
+        let n = self.agents.len();
+        for _ in 0..n.min(1024) {
+            let i = *cursor % n;
+            *cursor = i + 1;
+            if self.agent_squad(i).is_some() && self.alife_slot_live(i) {
+                let slots = self.party_indices(i).ok()?;
+                if slots.len() >= 2 {
+                    return slots.into_iter().map(|j| self.member_packet(j).ok()).collect();
+                }
+                break;
+            }
+        }
+        None
+    }
+
     pub fn party_size(&self, index: usize) -> Result<usize, String> {
         self.party_indices(index).map(|v| v.len())
     }

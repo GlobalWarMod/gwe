@@ -53,6 +53,7 @@ struct DedicatedLan {
 
 /// The dedicated server: authoritative [`WorldSim`] + host [`NetSession`] stepped at 60 Hz.
 pub struct DedicatedServer {
+    migration: Option<migration::Link>,
     rotation: Option<Rotation>,
     handoff: Option<handoff::Offer>,
     settings: ServerSettings,
@@ -154,10 +155,12 @@ impl DedicatedServer {
             options.demo_item
         ));
         // ---- simulation world ----
+        let migration = migration::Link::open(&root, &level,
+            !options.travel_route.is_empty() || !options.travel_squad.is_empty())?;
         let sim_cfg = SimConfig {
             root: root.clone(),
             level: level.clone(),
-            agents: options.sim.agents.checked_add(if options.travel_squad.is_empty(){0}else{32}).ok_or("too many agents")?,
+            agents: options.sim.agents.checked_add(if options.travel_squad.is_empty() && migration.is_none(){0}else{32}).ok_or("too many agents")?,
             hz: settings.tick_rate,
             plan_budget: options.sim.plan_budget,
             plan_budget_us: options.sim.plan_budget_us,
@@ -194,6 +197,9 @@ impl DedicatedServer {
         if !options.travel_squad.is_empty() && options.load.is_none() {
             sim.reserve_travel_slots(32)?;
             sim.form_travel_party(&options.travel_squad)?;
+        }
+        if let Some(link) = migration.as_ref().filter(|_| options.load.is_none()) {
+            link.seed(&mut sim)?;
         }
         for _ in 0..options.sim.warmup {
             sim.tick();
@@ -419,6 +425,7 @@ impl DedicatedServer {
         );
         Ok(Self {
             handoff: handoff::Offer::load(&root,&level,rotation.is_some())?,
+            migration,
             rotation,
             settings,
             root,
@@ -599,6 +606,12 @@ impl DedicatedServer {
                 Ok(false) => self.handoff = Some(offer),
                 Ok(true) => emit("dedicated: single-player travel offered"),
                 Err(e) => emit(&format!("dedicated: single-player travel refused: {e}")),
+            }
+        }
+        if let Some(mut link) = self.migration.take() {
+            match link.poll(&mut self.sim) {
+                Ok(()) => self.migration = Some(link),
+                Err(e) => emit(&format!("dedicated: migration suspended: {e}")),
             }
         }
         if let Some(mut rotation) = self.rotation.take() {
@@ -985,3 +998,6 @@ use rotation::Rotation;
 
 #[path = "handoff.rs"]
 mod handoff;
+
+#[path = "migration.rs"]
+mod migration;

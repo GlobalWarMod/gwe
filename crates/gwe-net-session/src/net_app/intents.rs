@@ -316,6 +316,9 @@ impl ServerItems {
         self.items.iter().find(|item| item.key == key)
     }
 
+    pub(super) fn install_inventory(&mut self,peer:PeerId,entries:Vec<(String,u32)>){
+        if entries.is_empty(){self.inventories.remove(&peer);}else{self.inventories.insert(peer,entries);}
+    }
     /// Items picked up by `peer`.
     pub fn peer_inventory(&self, peer: PeerId) -> &[(String, u32)] {
         self.inventories
