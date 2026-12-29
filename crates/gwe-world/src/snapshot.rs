@@ -419,6 +419,17 @@ pub fn encode_container(
     header: &SnapshotHeader,
     sections: &[(u32, &[u8])],
 ) -> Result<Vec<u8>, SnapshotError> {
+    append_container(header, sections, Vec::new(), 0)
+}
+
+/// Append the unchanged snapshot format to an archive prefix and reserve
+/// room for the caller's trailer. Neither is included in the world checksum.
+pub fn append_container(
+    header: &SnapshotHeader,
+    sections: &[(u32, &[u8])],
+    prefix: Vec<u8>,
+    trailer_capacity: usize,
+) -> Result<Vec<u8>, SnapshotError> {
     if header.flags & !KNOWN_FLAGS != 0 {
         return Err(SnapshotError::UnknownFlags(header.flags & !KNOWN_FLAGS));
     }
@@ -445,15 +456,18 @@ pub fn encode_container(
         }
     }
     let payload_len: usize = sections.iter().map(|(_, data)| 8 + data.len()).sum();
-    let mut w = Writer::with_capacity(
+    let start = prefix.len();
+    let mut w = Writer { buf: prefix };
+    w.buf.try_reserve_exact(
         FIXED_PREFIX_BYTES
             + 8
             + header.level.len()
             + header.root.len()
             + 4
             + payload_len
-            + CHECKSUM_BYTES,
-    );
+            + CHECKSUM_BYTES
+            + trailer_capacity.min(isize::MAX as usize),
+    ).map_err(|_| SnapshotError::InvalidData("cannot reserve world archive".into()))?;
     w.u8(MAGIC[0]);
     w.u8(MAGIC[1]);
     w.u8(MAGIC[2]);
@@ -476,7 +490,7 @@ pub fn encode_container(
         w.u32(data.len() as u32);
         w.buf.extend_from_slice(data);
     }
-    let crc = crc32(&w.buf);
+    let crc = crc32(&w.buf[start..]);
     w.u32(crc);
     Ok(w.finish())
 }
@@ -781,7 +795,7 @@ mod tests {
         w.u32(0);
         w.u32(5);
         w.u32(0);
-        let crc = crc32(&w.buf);
+        let crc = crc32(&w.buf[start..]);
         w.u32(crc);
         let dup = w.finish();
         assert_eq!(parse_container(&dup), Err(SnapshotError::DuplicateSection(5)));

@@ -56,24 +56,26 @@ fn pack(
     items: &ItemsApp,
     check: Option<gwe_headless::sim::RouteFileCheck>,
 ) -> Result<Arc<Vec<u8>>, String> {
-    let world = sim
-        .map(|rt| match check {
-            Some(check) => rt.sim.travel_snapshot(check),
-            None => rt.sim.save_snapshot(),
-        })
-        .transpose()?
-        .unwrap_or_default();
     let mut loot = Writer::new();
     items.encode_state(&mut loot);
-    let mut w = Writer::new();
-    w.u32(MAGIC);
-    w.str(name);
-    w.bytes(&world);
-    w.bytes(loot.as_slice());
-    if w.len() + name.len() + 8 > gwe_save::MAX_SECTION_BYTES {
+    let mut header = Writer::new();
+    header.u32(MAGIC);
+    header.str(name);
+    let size_at = header.len();
+    header.u32(0);
+    let start = header.len();
+    let mut bytes = match sim {
+        Some(rt) => rt.sim.append_travel_snapshot(check, header.into_vec(), 4 + loot.len())?,
+        None => header.into_vec(),
+    };
+    if bytes.len() + 4 + loot.len() + name.len() + 8 > gwe_save::MAX_SECTION_BYTES {
         return Err("level exceeds archive record limit".into());
     }
-    Ok(Arc::new(w.into_vec()))
+    let size = (bytes.len() - start) as u32;
+    bytes[size_at..start].copy_from_slice(&size.to_le_bytes());
+    bytes.extend_from_slice(&(loot.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(loot.as_slice());
+    Ok(Arc::new(bytes))
 }
 
 use std::time::Instant;
