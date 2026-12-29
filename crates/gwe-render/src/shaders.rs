@@ -708,6 +708,29 @@ mod tests {
     }
 
     #[test]
+    fn reactive_history_preserves_the_single_tap_variant() {
+        for motion in [false, true] {
+            let mut vars = VARS_SHADOW_1.to_vec();
+            vars.extend([("ray_query", "1"), ("ray_temporal", "1")]);
+            if motion {
+                vars.push(("rt_motion_vectors", "1"));
+            }
+            let plain = load_shader("lighting.wgsl", motion, &vars);
+            assert!(!plain.contains("rt_reactive_tap("));
+            assert_eq!(plain.matches("rt_prior[").count(), 1);
+            vars.push(("rt_temporal_reactive", "1"));
+            let src = load_shader("lighting.wgsl", motion, &vars)
+                .replace("RT_RADIUS_METRES", "16.0");
+            assert!(src.contains("fn rt_reactive_tap("));
+            assert_eq!(
+                src.matches("rayQueryInitialize(").count(),
+                plain.matches("rayQueryInitialize(").count()
+            );
+            validate_with("reactive_history", &src, naga::valid::Capabilities::RAY_QUERY);
+        }
+    }
+
+    #[test]
     fn reflection_uses_one_primary_ray_and_only_static_primitive_radiance() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("ray_query", "1"));
