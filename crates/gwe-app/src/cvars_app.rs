@@ -57,6 +57,7 @@ pub(super) const VISUAL_SWITCHES: &[(&str, bool, &str)] = &[
     ("r_sky_horizon", true, "Project X-Ray weather cube side faces above the horizon"),
     ("r_cloud_relief", true, "Wind-driven cloud relief and translucent shadows from all decks"),
     ("r_cloud_volume", false, "Integrate cumulus depth along the sky ray at high cloud quality"),
+    ("r_sky_clear", true, "Replace painted weather clouds with a clear sky outside legacy mode"),
 ];
 
 pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[

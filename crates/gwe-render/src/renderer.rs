@@ -820,8 +820,13 @@ const VISUAL_TERRAIN_VARIATION: u32 = 1 << 10;
 const VISUAL_SKY_HORIZON: u32 = 1 << 11;
 const VISUAL_CLOUD_RELIEF: u32 = 1 << 12;
 const VISUAL_CLOUD_VOLUME: u32 = 1 << 13;
-const DEFAULT_VISUAL_FLAGS: u32 =
-    1 | VISUAL_RT_NPC | VISUAL_TERRAIN_DETAIL | VISUAL_SKY_HORIZON | VISUAL_CLOUD_RELIEF;
+const VISUAL_SKY_CLEAR: u32 = 1 << 14;
+const DEFAULT_VISUAL_FLAGS: u32 = 1
+    | VISUAL_RT_NPC
+    | VISUAL_TERRAIN_DETAIL
+    | VISUAL_SKY_HORIZON
+    | VISUAL_CLOUD_RELIEF
+    | VISUAL_SKY_CLEAR;
 
 // Only world shaders consume these values. Keep primary views above the
 // cutaway threshold (0.5) and terrain detail within [0, 1]. Quarter steps
@@ -2195,6 +2200,7 @@ impl Renderer {
     /// Bit 10 controls terrain variation in the world uniform only.
     /// Bit 11 selects the legacy half-box projection for sky and water.
     /// Bits 12 and 13 select cloud relief and optional volume sampling.
+    /// Bit 14 removes painted clouds from the weather sky and water reflections.
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
         self.ray_controller.set_target(target_fps, self.frame_index);
         let previous = self.visual_flags;
@@ -7177,6 +7183,10 @@ impl Renderer {
         u8::from(self.visual_flags & VISUAL_SKY_HORIZON != 0) as f32
     }
 
+    fn clear_weather_sky(&self) -> bool {
+        self.sky_cube_bound && !self.clouds_legacy && self.visual_flags & VISUAL_SKY_CLEAR != 0
+    }
+
     /// Binds the weather sky textures (wave 20B): the `sky_texture` cube map
     /// packed as a 3x2 atlas and the `clouds_texture` 2D layer. `None` (the
     /// default) keeps the procedural gradient and disables the cloud layer.
@@ -8497,6 +8507,7 @@ impl Renderer {
         out[12..15].copy_from_slice(&s.horizon_color);
         out[15] = s.haze;
         out[16..19].copy_from_slice(&s.ground_color);
+        out[19] = u8::from(self.clear_weather_sky()) as f32;
         out[20..23].copy_from_slice(&s.sky_color);
         out[23] = self.sky_horizon_mode();
         out[24] = wp.amplitude;
@@ -10741,6 +10752,7 @@ impl Renderer {
                 );
                 // Lightning flash: brighten the sky / sun / clouds briefly.
                 self.apply_sky_flash(&mut packed);
+                packed[39] = u8::from(self.clear_weather_sky()) as f32;
                 packed[51] = self.sky_horizon_mode();
                 self.device.write_buffer(buf, 0, &f32_bytes(&packed));
             }
