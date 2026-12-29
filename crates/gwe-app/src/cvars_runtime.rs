@@ -114,6 +114,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_sky_haze",
     "r_water_moon_path",
     "r_water_stars",
+    "r_water_ripples",
     "r_surge_front",
     "r_surge_arcs",
     "r_surge_blend",
@@ -263,7 +264,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         }
         "r_sky_day" | "r_sky_milky_way" | "r_sky_twinkle"
         | "r_sky_scattering" | "r_sky_haze" | "r_water_moon_path"
-        | "r_water_stars" | "r_surge_front" | "r_surge_arcs"
+        | "r_water_stars" | "r_water_ripples" | "r_surge_front" | "r_surge_arcs"
         | "r_surge_blend" | "r_cloud_cell_scale" | "r_cloud_shadow_edge"
         | "r_cloud_shadow_debug" | "r_cloud_moon_shadow" | "r_cloud_front"
         | "r_cloud_front_width" | "r_cloud_front_speed" | "r_cloud_front_offset"
@@ -813,6 +814,7 @@ mod tests {
             "r_sky_haze",
             "r_water_moon_path",
             "r_water_stars",
+            "r_water_ripples",
             "r_surge_front",
             "r_surge_arcs",
             "r_surge_blend",

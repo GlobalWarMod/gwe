@@ -18,7 +18,7 @@
 pub const CLOUD_NOISE_SIZE: u32 = 256;
 /// Maximum layer decks evaluated per pixel.
 pub const CLOUD_LAYERS_MAX: usize = 3;
-/// Floats of the per-view `CloudUniform` (14 `vec4`).
+/// Floats of the per-view `CloudUniform` (16 `vec4`).
 pub const CLOUD_UNIFORM_FLOATS: usize = 64;
 /// Size in bytes of the per-view `CloudUniform` (256-byte budget).
 pub const CLOUD_UNIFORM_BYTES: u64 = (CLOUD_UNIFORM_FLOATS * 4) as u64;
