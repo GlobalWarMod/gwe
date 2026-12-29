@@ -609,3 +609,26 @@ fn pending_slot_scan_blocks_file_actions_but_allows_close() {
     menu.request_close();
     assert!(!menu.is_open());
 }
+
+#[test]
+fn resize_before_redraw_retains_focus_and_updates_hit_layout() {
+    let mut menu = app();
+    let mut shaper = test_shaper();
+    menu.open_with(&[view("quick", true)], "ready");
+    menu.sync([1920., 1080.], 0.0, &mut shaper);
+    let close = menu.nodes.clone().unwrap().close_button;
+    focus_button(&mut menu, close);
+    let builds = menu.stats().rebuilds;
+    let vp = [1280., 720.];
+    menu.send_event(vp, UiEvent::PointerMove { x: 1., y: 1. });
+    assert!(menu.sync(vp, 0.0, &mut shaper));
+    assert_eq!(menu.layout.as_ref().unwrap().scale.viewport, vp);
+    menu.set_user_scale(1.25);
+    assert!(menu.sync(vp, 0.0, &mut shaper));
+    assert_eq!(menu.layout.as_ref().unwrap().scale.user_scale, 1.25);
+    assert_eq!(menu.stats().rebuilds, builds);
+    assert_eq!(menu.tree.focused(), Some(close));
+    assert!(!menu.sync(vp, 0.0, &mut shaper));
+    menu.handle_key(UiKey::Enter, true, false);
+    assert!(!menu.is_open());
+}

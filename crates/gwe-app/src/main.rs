@@ -5953,7 +5953,10 @@ fn run_windowed(
                                 lazy_actor.clone(),
                                 cvars_for_handler.clone(),
                             ) {
-                                Ok(app) => st.ui_lua = Some(app),
+                                Ok(mut app) => {
+                                    app.set_user_scale(cfg.lua_ui_scale);
+                                    st.ui_lua = Some(app);
+                                }
                                 Err(e) => log::warn!("console: UI pass not started: {e}"),
                             }
                         }
@@ -6264,7 +6267,10 @@ fn run_windowed(
                                     lazy_actor.clone(),
                                     cvars_for_handler.clone(),
                                 ) {
-                                    Ok(app) => st.ui_lua = Some(app),
+                                    Ok(mut app) => {
+                                        app.set_user_scale(cfg.lua_ui_scale);
+                                        st.ui_lua = Some(app);
+                                    }
                                     Err(e) => log::warn!("F3: UI pass not started: {e}"),
                                 }
                             }
@@ -8877,7 +8883,8 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                     shared_actor,
                     cvars.clone(),
                 ) {
-                    Ok(app) => {
+                    Ok(mut app) => {
+                        app.set_user_scale(cfg.lua_ui_scale);
                         for line in app.load_report_lines() {
                             println!("  {line}");
                             log::info!("{line}");
@@ -9015,7 +9022,8 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                 shared_actor,
                 cvars.clone(),
             ) {
-                Ok(app) => {
+                Ok(mut app) => {
+                    app.set_user_scale(cfg.lua_ui_scale);
                     for line in app.load_report_lines() {
                         println!("  {line}");
                         log::info!("{line}");

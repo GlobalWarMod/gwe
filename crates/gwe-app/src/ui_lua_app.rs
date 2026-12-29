@@ -172,6 +172,12 @@ impl LuaUiApp {
     pub fn set_user_scale(&mut self, scale: f32) {
         if self.user_scale != scale {
             self.user_scale = scale;
+            if let Some(dialog) = &mut self.dialog {
+                dialog.set_user_scale(scale);
+            }
+            if let Some(menu) = &mut self.save_menu {
+                menu.set_user_scale(scale);
+            }
             if let Some(hud) = &mut self.hud {
                 hud.set_user_scale(scale);
             }
@@ -494,7 +500,8 @@ impl LuaUiApp {
         if self.dialog.is_some() {
             return true;
         }
-        let dialog = crate::dialog_app::DialogApp::new(dialogs, self.api.strings());
+        let mut dialog = crate::dialog_app::DialogApp::new(dialogs, self.api.strings());
+        dialog.set_user_scale(self.user_scale);
         self.dialog = Some(dialog);
         self.report
             .push("ui_lua: dialogue panel attached (--dialog)".to_owned());
@@ -539,7 +546,9 @@ impl LuaUiApp {
     /// Creates the save menu panel (closed) if it does not exist yet.
     pub fn enable_save_menu(&mut self) -> &mut crate::save_menu_app::SaveMenuApp {
         if self.save_menu.is_none() {
-            self.save_menu = Some(crate::save_menu_app::SaveMenuApp::new());
+            let mut menu = crate::save_menu_app::SaveMenuApp::new();
+            menu.set_user_scale(self.user_scale);
+            self.save_menu = Some(menu);
         }
         self.save_menu.as_mut().expect("save menu created above")
     }
@@ -2260,4 +2269,22 @@ fn lua_scale_rejects_nonfinite_and_out_of_bounds() {
         assert!(parse_scale(s).is_err());
     }
     for n in [0.75, 1.0, 1.5, 2.0] { assert_eq!(parse_scale(&n.to_string()), Ok(n)); }
+}
+
+// Fixed-size modal panels must retain reachable action buttons at 200%.
+pub(crate) fn panel_scale(viewport: [f32; 2], user: f32, size: [f32; 2]) -> f32 {
+    let adaptive = gwe_ui::UiScale::from_viewport(viewport, 1.0).scale;
+    let fit = (viewport[0] / size[0]).min(viewport[1] / size[1]);
+    user.min(fit / adaptive)
+}
+
+#[test]
+fn native_panel_scale_fits_at_max_zoom() {
+    let size = [gwe_ui::SAVE_PANEL_WIDTH, gwe_ui::SAVE_PANEL_HEIGHT];
+    for vp in [[1920., 1080.], [1024., 768.], [3440., 1440.]] {
+        assert_eq!(panel_scale(vp, 1.25, size), 1.25);
+        let scale = gwe_ui::UiScale::from_viewport(vp, panel_scale(vp, 2., size)).scale;
+        assert!(scale * size[0] <= vp[0] + 0.01);
+        assert!(scale * size[1] <= vp[1] + 0.01);
+    }
 }
