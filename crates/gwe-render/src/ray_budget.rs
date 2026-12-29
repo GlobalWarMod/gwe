@@ -8,16 +8,25 @@ pub(super) struct Controller {
 }
 
 impl Controller {
-    pub(super) fn new(target: Option<&str>) -> Self {
-        let fps = target
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .filter(|fps| (60..=1000).contains(fps))
-            .unwrap_or(60);
+    pub(super) fn new(target: u32) -> Self {
+        let fps = if (60..=1000).contains(&target) {
+            target
+        } else {
+            60
+        };
         Self {
             fps,
             average_ms: None,
             slow: 0,
             fast: 0,
+        }
+    }
+
+    /// Identical per-frame settings must preserve the hysteresis counters.
+    pub(super) fn set_target(&mut self, target: u32) {
+        let next = Self::new(target);
+        if self.fps != next.fps {
+            *self = next;
         }
     }
 
@@ -73,7 +82,7 @@ mod tests {
 
     #[test]
     fn overload_disables_rays_and_sustained_headroom_recovers() {
-        let mut controller = Controller::new(None);
+        let mut controller = Controller::new(60);
         let mut budget = 1.0;
         for i in 1..=40 {
             controller.observe(&sample(25.0), &mut budget);
@@ -91,7 +100,7 @@ mod tests {
 
     #[test]
     fn partial_frames_spikes_and_dead_band_do_not_change_quality() {
-        let mut controller = Controller::new(Some("invalid"));
+        let mut controller = Controller::new(0);
         let mut budget = 0.5;
         controller.observe(&sample(16.0), &mut budget);
         controller.observe(&sample(36.0), &mut budget);
@@ -111,14 +120,31 @@ mod tests {
     }
 
     #[test]
+    fn retarget_only_resets_counters_on_change() {
+        let mut controller = Controller::new(60);
+        let mut budget = 1.0;
+        for _ in 0..7 {
+            controller.observe(&sample(20.0), &mut budget);
+        }
+        controller.set_target(120);
+        for _ in 0..7 {
+            controller.set_target(120);
+            controller.observe(&sample(10.0), &mut budget);
+        }
+        assert_eq!(budget, 1.0);
+        controller.observe(&sample(10.0), &mut budget);
+        assert_eq!(budget, 0.75);
+    }
+
+    #[test]
     fn thresholds_scale_with_requested_fps() {
-        let mut controller = Controller::new(Some("120"));
+        let mut controller = Controller::new(120);
         let mut budget = 1.0;
         for _ in 0..8 {
             controller.observe(&sample(10.0), &mut budget);
         }
         assert_eq!(budget, 0.75);
-        assert_eq!(Controller::new(Some("1000")).fps, 1000);
-        assert_eq!(Controller::new(Some("1001")).fps, 60);
+        assert_eq!(Controller::new(1000).fps, 1000);
+        assert_eq!(Controller::new(1001).fps, 60);
     }
 }

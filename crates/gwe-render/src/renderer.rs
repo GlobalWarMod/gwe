@@ -767,6 +767,14 @@ mod local_projection;
 mod local_skin;
 #[path = "ray_budget.rs"]
 mod ray_budget;
+#[path = "ray_history.rs"]
+mod ray_history;
+
+const VISUAL_SSGI: u32 = 1 << 2;
+const VISUAL_RT_GI: u32 = 1 << 3;
+const VISUAL_RT_NPC: u32 = 1 << 6;
+const VISUAL_RT_TEMPORAL: u32 = 1 << 7;
+const DEFAULT_VISUAL_FLAGS: u32 = 1 | VISUAL_RT_NPC | (1 << 8);
 
 
 #[path = "lamp_blockers.rs"]
@@ -1419,6 +1427,7 @@ pub struct Renderer {
     contact_ao: bool,
     gtao: bool,
     local_bounce: bool,
+    visual_flags: u32,
     floor_probes: bool,
     device: Arc<dyn Device>,
     views: Vec<RenderView>,
@@ -1496,6 +1505,7 @@ pub struct Renderer {
     /// Optional static world geometry (real level) drawn in every view.
     next_dynamic: Option<std::ops::Range<usize>>,
     ray_lighting: Option<LightingPipelines>,
+    ray_history: Option<ray_history::History>,
     ray_budget: f32,
     ray_controller: ray_budget::Controller,
     world: Option<WorldGpu>,
@@ -2062,6 +2072,27 @@ impl Renderer {
                     }
                 }
             }
+        }
+    }
+
+    /// Apply live visual cvars. Bits 0..8 select PCSS, soft RT, SSGI, RT GI,
+    /// reflections, extra lamps, NPC proxies, temporal filtering and terrain.
+    pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
+        self.ray_controller.set_target(target_fps);
+        let changed = self.visual_flags ^ flags;
+        if changed == 0 {
+            return;
+        }
+        self.visual_flags = flags;
+        if changed & VISUAL_RT_NPC != 0 && flags & VISUAL_RT_NPC == 0 {
+            if let Some((_, scene, _)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) {
+                self.device.update_ray_actors(scene, &[]);
+            }
+        }
+        if changed & VISUAL_RT_TEMPORAL != 0 {
+            self.refresh_ray_lighting();
+        } else if let Some(history) = &mut self.ray_history {
+            history.reset();
         }
     }
 
@@ -4588,10 +4619,9 @@ impl Renderer {
             ui: UiGpu::new(),
             next_dynamic: None,
             ray_lighting: None,
+            ray_history: None,
             ray_budget: 1.0,
-            ray_controller: ray_budget::Controller::new(
-                std::env::var("GWE_RT_TARGET_FPS").ok().as_deref(),
-            ),
+            ray_controller: ray_budget::Controller::new(60),
             world: None,
             skinned: None,
             skin_parts: Vec::new(),
@@ -4651,6 +4681,7 @@ impl Renderer {
             startup_writes: StartupWrites::default(),
             contact_shadows: false,
             local_bounce: false,
+            visual_flags: DEFAULT_VISUAL_FLAGS,
             floor_probes: false,
             deferred: false,
             gbuffer_pipelines: None,
@@ -4791,7 +4822,7 @@ impl Renderer {
         texture: &WorldTexture,
     ) -> Result<WorldStats, RhiError> {
         if mesh.is_empty() || mesh.indices.len() < 3 {
-            self.world = None;
+            self.clear_world();
             return Ok(WorldStats::default());
         }
         let batches = [MaterialBatch {
@@ -4912,7 +4943,7 @@ impl Renderer {
     ) -> Result<WorldStats, RhiError> {
         let _z = gwe_profiler::zone!("render/world_upload");
         if mesh.is_empty() || batches.is_empty() {
-            self.world = None;
+            self.clear_world();
             return Ok(WorldStats::default());
         }
         if mesh.vertices.len() % WORLD_VERTEX_FLOATS != 0 {
@@ -4940,7 +4971,7 @@ impl Renderer {
         let vertex_count = mesh.vertex_count();
         let index_count = mesh.indices.len();
         if vertex_count == 0 || index_count < 3 {
-            self.world = None;
+            self.clear_world();
             return Ok(WorldStats::default());
         }
         // Validate the batches, then order the draws by base texture
@@ -5702,6 +5733,8 @@ impl Renderer {
 
     /// Drops the uploaded world mesh (back to the procedural test scene only).
     pub fn clear_world(&mut self) {
+        self.ray_history = None;
+        self.ray_lighting = None;
         self.world = None;
     }
 
@@ -8609,9 +8642,22 @@ impl Renderer {
 
     fn refresh_ray_lighting(&mut self) {
         self.ray_lighting = None;
+        self.ray_history = None;
         let Some((layout, _, range)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) else { return };
         let Some(pipes) = &self.gbuffer_pipelines else { return };
-        match self.lighting_variant(&pipes.light_layout, self.gtao, Some((layout, *range))) {
+        if self.visual_flags & VISUAL_RT_TEMPORAL != 0 {
+            match ray_history::History::new(self) {
+                Ok(history) => self.ray_history = Some(history),
+                Err(e) => eprintln!("RT temporal disabled: {e}"),
+            }
+        }
+        let build = |r: &Self| r.lighting_variant(&pipes.light_layout, r.gtao, Some((layout, *range)));
+        let mut result = build(self);
+        if result.is_err() && self.ray_history.take().is_some() {
+            eprintln!("RT temporal pipeline failed, retrying without history");
+            result = build(self);
+        }
+        match result {
             Ok(pipeline) => {
                 eprintln!("RT local shadows active, range {range} m");
                 self.ray_lighting = Some(pipeline);
@@ -8639,6 +8685,10 @@ impl Renderer {
         if let Some((layout, _)) = rays {
             layouts.push(layout.clone());
             vars.push(("ray_query", "1"));
+            if let Some(history) = &self.ray_history {
+                layouts.push(history.layout.clone());
+                vars.push(("ray_temporal", "1"));
+            }
         }
         let source_for = |vars: &[(&str, &str)]| -> Result<rhi::ShaderSource, RhiError> {
             if let Some((_, range)) = rays {
@@ -8721,6 +8771,8 @@ impl Renderer {
         if !enabled {
             self.deferred = false;
             self.gbuffer_pipelines = None;
+            self.ray_history = None;
+            self.ray_lighting = None;
             self.crowd_hiz.get_mut().unwrap().clear();
             self.gbuffer.clear();
             // `high` water: the depth copy pass must sample the (transient)
@@ -9843,6 +9895,20 @@ impl Renderer {
         let mut active = std::mem::take(&mut self.scratch_active);
         active.clear();
         active.extend((0..self.views.len()).filter(|&i| self.view_active_at(i, frame_index)));
+        if let Some(history) = &mut self.ray_history {
+            let t = &self.view_targets[PRIMARY_VIEW_INDEX];
+            let budget = if active.contains(&PRIMARY_VIEW_INDEX) && self.ray_lighting.is_some() {
+                self.ray_budget
+            } else {
+                0.0
+            };
+            history.prepare(
+                self.device.as_ref(),
+                self.views[PRIMARY_VIEW_INDEX].camera,
+                t.width as f32 / t.height.max(1) as f32,
+                budget,
+            );
+        }
         if let Some(world) = &mut self.world {
             world.refresh_views.fill(false);
         }
@@ -9854,7 +9920,11 @@ impl Renderer {
                 self.rebuild_gpu_slots();
             }
         }
-        if self.ray_budget > 0.0 && self.ray_lighting.is_some() && self.deferred {
+        if self.visual_flags & VISUAL_RT_NPC != 0
+            && self.ray_budget > 0.0
+            && self.ray_lighting.is_some()
+            && self.deferred
+        {
             if let Some((_, scene, range)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) {
                 let actors = if self.skinned.as_ref().is_some_and(|s| s.batch_instances_count > 0) {
                     self.crowd_actors.as_slice()
@@ -11875,10 +11945,15 @@ impl Renderer {
         }
     }
 
-    // Keep the exact default shader for static views, even when enabled.
-    // Instance lists and visible batch ranges are already available here.
     fn local_bounce_active(&self, view_index: usize) -> bool {
-        if view_index != PRIMARY_VIEW_INDEX || !self.local_bounce {
+        if view_index != PRIMARY_VIEW_INDEX {
+            return false;
+        }
+        if self.visual_flags & (VISUAL_SSGI | VISUAL_RT_GI) != 0 {
+            return true;
+        }
+        // Legacy local bounce only affects visible skinned receivers.
+        if !self.local_bounce {
             return false;
         }
         let batched = self.skinned.as_ref().is_some_and(|s| s.batch_instances_count > 0);
@@ -11916,7 +11991,12 @@ impl Renderer {
         };
         pe.set_pipeline(pipeline);
         pe.set_bind_group(0, &gb.light_bind_group, &[]);
-        if let Some(((_, bg, _), _)) = rays { pe.set_bind_group(2, bg, &[]); }
+        if let Some(((_, bg, _), _)) = rays {
+            pe.set_bind_group(2, bg, &[]);
+            if let Some(history) = &self.ray_history {
+                pe.set_bind_group(3, history.group(), &[]);
+            }
+        }
         if let Some(sbg) = self.shadow_gpu.sample_bind_groups.get(self.shadow_source(view_index)) {
             pe.set_bind_group(1, sbg, &[]);
         }
@@ -12793,6 +12873,28 @@ pub(crate) mod tests {
             }
             assert!(off == draw(false));
         }
+    }
+
+    #[test]
+    fn live_gi_flags_select_primary_bounce_without_overwriting_legacy_option() {
+        let _gpu = gpu_test_lock();
+        let Some((_, mut r)) = test_renderer() else {
+            return;
+        };
+        assert_eq!(r.visual_flags, 321);
+        assert!(!r.local_bounce_active(0));
+        for bit in [VISUAL_SSGI, VISUAL_RT_GI] {
+            r.set_visual_options(321 | bit, 60);
+            assert!(r.local_bounce_active(0));
+            assert!(!r.local_bounce_active(1));
+            r.set_visual_options(321, 60);
+            assert!(!r.local_bounce_active(0));
+        }
+        r.set_local_bounce(true);
+        r.set_visual_options(VISUAL_RT_TEMPORAL, 120);
+        r.set_visual_options(321, 60);
+        assert!(r.local_bounce);
+        assert!(r.ray_history.is_none());
     }
 
     #[test]
