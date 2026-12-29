@@ -12,7 +12,14 @@ use std::{
 };
 
 type Gate = (String, Vec3);
-fn exits(root: &str, name: &str) -> Result<Vec<Gate>, String> {
+use super::transition_probe::Tracker;
+type Destinations = HashMap<String, Result<Tracker, String>>;
+fn exits(
+    root: &str,
+    name: &str,
+    prepare: bool,
+    target: Option<&str>,
+) -> Result<(Vec<Gate>, Destinations), String> {
     let path = std::path::Path::new(root).join("gamedata/spawns/all.spawn");
     let (graph, _) = GameGraph::load_from_spawn_file(&path).map_err(|e| e.to_string())?;
     let id = graph.level_by_name(name).ok_or("unknown level")?.id;
@@ -23,18 +30,29 @@ fn exits(root: &str, name: &str) -> Result<Vec<Gate>, String> {
         .map(|o| (o.spawn_id, Vec3::from(o.position)))
         .collect();
     let mut out = vec![];
-    for t in spawn.transitions {
+    for t in &spawn.transitions {
         if let Ok((src, dst)) = t.validate_graph(&graph) {
             if src == id && src != dst {
                 if let Some(&v) = positions.get(&t.spawn_id) {
                     if v.is_finite() {
-                        out.push((t.level, v));
+                        out.push((t.level.clone(), v));
                     }
                 }
             }
         }
     }
-    Ok(out)
+    // Retain compact trigger data, never the full spawn, while waiting for upload credits.
+    let mut trackers = Destinations::new();
+    if prepare {
+        for (level, _) in &out {
+            if target.is_none_or(|n| n == level) {
+                trackers.entry(level.clone()).or_insert_with(|| {
+                    Tracker::from_spawn(&graph, &spawn, level).map_err(|e| e.to_string())
+                });
+            }
+        }
+    }
+    Ok((out, trackers))
 }
 fn rank(gates: &[Gate], at: Vec3, mode: u8) -> Vec<String> {
     let mut dist = HashMap::<&str, f32>::new();
@@ -246,7 +264,7 @@ fn run(
     frozen: super::journey::Archive,
     loading: Loading,
 ) -> Result<(), String> {
-    let mut gates = exits(&root, &name)?;
+    let (mut gates, mut trackers) = exits(&root, &name, cfg.is_some(), target.as_deref())?;
     if let Some(n) = target {
         gates.retain(|(k, _)| *k == n);
     }
@@ -298,63 +316,97 @@ fn run(
                 return Err("resident payload budget exceeded".into());
             }
             stop.check()?;
-            let mut renderer = Renderer::new(
-                gpu.clone(),
-                RendererConfig {
-                    width: 1280,
-                    height: 720,
-                    surface_format: None,
-                    hdr: true,
-                },
-            )
-            .map_err(|e| e.to_string())?;
-            let mut used = 0;
-            renderer
-                .upload_world_paced(
-                    &data.mesh,
-                    &data.textures,
-                    &data.batches,
-                    data.rain_cover.as_ref(),
-                    quota,
-                    |dev, size| {
-                        if used == 0 || size > quota.saturating_sub(used) {
-                            if used > 0 {
-                                dev.submit(Vec::new())?;
-                            }
-                            at = rx.recv().map_err(|_| RhiError::Backend("stopped".into()))?;
-                            stop.check().map_err(RhiError::Backend)?;
-                            used = 0;
-                        }
-                        used += size;
-                        Ok(())
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-            gpu.submit(Vec::new()).map_err(|e| e.to_string())?;
-            if let Some(done) = gpu.submitted_work_done() {
-                let wait = std::time::Instant::now();
-                while !done.load(std::sync::atomic::Ordering::Acquire) {
-                    stop.check()?;
-                    if wait.elapsed().as_secs() >= 30 {
-                        return Err("GPU completion timeout".into());
-                    }
-                    gpu.poll(false);
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            }
-            renderer.set_indoor_lamps(&data.indoor_lamps);
-            stop.check()?;
-            let local = cfg
-                .as_ref()
-                .map(|cfg| {
-                    Local::prepare(
-                        cfg,
-                        &mut data,
-                        &renderer,
-                        frozen.get(&n).map(|b| b.as_slice()),
+            let (mut renderer, local) = std::thread::scope(|scope| -> Result<_, String> {
+                // One CPU job per staged scene. Join it even on upload cancellation.
+                let worker = if let Some(cfg) = &cfg {
+                    let registry = data.registry.take();
+                    let spawn = data.spawn.take();
+                    let tracker = trackers.remove(&n).ok_or("missing transition graph")??;
+                    let archive = frozen.get(&n).map(|b| b.as_slice());
+                    let assets = &data;
+                    Some(
+                        std::thread::Builder::new()
+                            .name("gwe-local-prepare".into())
+                            .spawn_scoped(scope, move || {
+                                let started = std::time::Instant::now();
+                                let result =
+                                    Local::prepare(cfg, assets, registry, spawn, tracker, archive);
+                                log::info!(
+                                    "neighbors: local {} ms={:.1}",
+                                    assets.level_name,
+                                    started.elapsed().as_secs_f64() * 1000.
+                                );
+                                result
+                            })
+                            .map_err(|e| e.to_string())?,
                     )
-                })
-                .transpose()?;
+                } else {
+                    None
+                };
+                let upload = (|| -> Result<_, String> {
+                    let mut renderer = Renderer::new(
+                        gpu.clone(),
+                        RendererConfig {
+                            width: 1280,
+                            height: 720,
+                            surface_format: None,
+                            hdr: true,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let mut used = 0;
+                    renderer
+                        .upload_world_paced(
+                            &data.mesh,
+                            &data.textures,
+                            &data.batches,
+                            data.rain_cover.as_ref(),
+                            quota,
+                            |dev, size| {
+                                if used == 0 || size > quota.saturating_sub(used) {
+                                    if used > 0 {
+                                        dev.submit(Vec::new())?;
+                                    }
+                                    at = rx
+                                        .recv()
+                                        .map_err(|_| RhiError::Backend("stopped".into()))?;
+                                    stop.check().map_err(RhiError::Backend)?;
+                                    used = 0;
+                                }
+                                used += size;
+                                Ok(())
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    gpu.submit(Vec::new()).map_err(|e| e.to_string())?;
+                    if let Some(done) = gpu.submitted_work_done() {
+                        let wait = std::time::Instant::now();
+                        while !done.load(std::sync::atomic::Ordering::Acquire) {
+                            stop.check()?;
+                            if wait.elapsed().as_secs() >= 30 {
+                                return Err("GPU completion timeout".into());
+                            }
+                            gpu.poll(false);
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                    }
+                    renderer.set_indoor_lamps(&data.indoor_lamps);
+                    stop.check()?;
+                    Ok(renderer)
+                })();
+                let mut local = worker
+                    .map(|job| {
+                        job.join()
+                            .map_err(|_| "scene preparation failed".to_string())?
+                    })
+                    .transpose()?;
+                let renderer = upload?;
+                stop.check()?;
+                if let (Some(local), Some(cfg)) = (&mut local, &cfg) {
+                    local.finish_upload(cfg, &data, &renderer);
+                }
+                Ok((renderer, local))
+            })?;
             let details = cfg
                 .as_ref()
                 .and_then(|cfg| super::attach_details(&mut renderer, cfg, Some(&data), stop));
@@ -419,7 +471,11 @@ fn neighbor_handoff() {
         target: None,
     };
     let pos = Vec3::ZERO;
-    let goals = rank(&exits(&loader.root, "l02_garbage").unwrap(), pos, 2);
+    let goals = rank(
+        &exits(&loader.root, "l02_garbage", false, None).unwrap().0,
+        pos,
+        2,
+    );
     assert!(goals.len() > 1);
     let start = std::time::Instant::now();
     loop {

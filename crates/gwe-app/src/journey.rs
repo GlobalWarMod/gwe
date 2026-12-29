@@ -86,10 +86,16 @@ pub struct Local {
     bytes: usize,
 }
 impl Local {
+    pub fn finish_upload(&mut self, cfg: &Config, a: &LevelAssets, renderer: &Renderer) {
+        self.cull = CullContext::from_scene(Some(a), renderer.views(), Some(&self.items), cfg);
+    }
+
     pub fn prepare(
         cfg: &Config,
-        a: &mut LevelAssets,
-        r: &Renderer,
+        a: &LevelAssets,
+        registry: Option<gwe_items::ItemRegistry>,
+        spawn: Option<gwe_alife::SpawnFile>,
+        tracker: Tracker,
         archive: Option<&[u8]>,
     ) -> Result<Box<Self>, String> {
         let name = &a.level_name;
@@ -143,14 +149,7 @@ impl Local {
                 a.collision.as_ref().map(|(m, _)| m),
             )?,
         };
-        let tracker = Tracker::new(root, name).map_err(|e| e.to_string())?;
-        let mut items = ItemsApp::install(
-            root,
-            Some(name),
-            &a.static_visuals,
-            a.registry.take(),
-            a.spawn.take(),
-        );
+        let mut items = ItemsApp::install(root, Some(name), &a.static_visuals, registry, spawn);
         if let Some((_, loot)) = saved {
             items.decode_state(&mut Reader::new(loot))?;
             log::info!(
@@ -159,14 +158,14 @@ impl Local {
                 sim.is_some()
             );
         }
-        let cull = CullContext::from_scene(Some(a), r.views(), Some(&items), cfg);
+
         Ok(Box::new(Self {
             identity: None,
             sim,
             player,
             tracker,
             items,
-            cull,
+            cull: None,
             focus: a.focus,
             bytes,
         }))
