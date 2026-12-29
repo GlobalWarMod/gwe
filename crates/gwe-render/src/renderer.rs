@@ -7187,6 +7187,14 @@ impl Renderer {
         self.sky_cube_bound && !self.clouds_legacy && self.visual_flags & VISUAL_SKY_CLEAR != 0
     }
 
+    fn sky_for_background(&self) -> SkySettings {
+        if self.clear_weather_sky() {
+            self.sky.clear_background()
+        } else {
+            self.sky
+        }
+    }
+
     /// Binds the weather sky textures (wave 20B): the `sky_texture` cube map
     /// packed as a 3x2 atlas and the `clouds_texture` 2D layer. `None` (the
     /// default) keeps the procedural gradient and disables the cloud layer.
@@ -8481,7 +8489,7 @@ impl Renderer {
     /// (amplitude, roughness, foam, absorption scale) + reserved `extra`.
     /// The first 6 `vec4` are also what the `xray` water shader reads.
     fn water_uniform_floats(&self) -> [f32; WATER_UNIFORM_FLOATS] {
-        let s = self.sky.sanitized();
+        let s = self.sky_for_background().sanitized();
         let rain = if self.rain.enabled && !self.underground {
             self.rain.density.clamp(0.0, 1.0)
         } else {
@@ -10742,7 +10750,7 @@ impl Renderer {
             if let Some(buf) = self.sky_gpu.uniforms.get(view_index) {
                 let inv = view_proj.inverse().to_cols_array();
                 let mut packed = pack_sky_uniform_ex(
-                    &self.sky,
+                    &self.sky_for_background(),
                     &self.environment,
                     &inv,
                     view.camera.position.to_array(),
@@ -16347,13 +16355,31 @@ pub(crate) mod tests {
         r.set_sky(SkySettings { sun_intensity: 0.0, haze: 0.0, ..Default::default() });
         let eye = Vec3::new(0.0, 100.0, 0.0);
         r.views_mut()[0].camera = crate::Camera::look_at(eye, eye + Vec3::new(0.0, 0.2, 1.0), 16.);
+        // The clear background must not follow the painted patch on +Z.
+        let clear = render_bytes(&mut r, &device, 2);
+        assert_eq!(r.water_uniform_floats()[19], 1.0);
+        let mut settings = r.sky();
+        settings.sky_rotation = std::f32::consts::PI;
+        r.set_sky(settings);
+        assert!(render_bytes(&mut r, &device, 2) == clear);
+        settings.sky_rotation = 0.0;
+        r.set_sky(settings);
+        let cube_flags = DEFAULT_VISUAL_FLAGS & !VISUAL_SKY_CLEAR;
+        r.set_visual_options(cube_flags, 60);
         let corrected = render_bytes(&mut r, &device, 2);
+        assert!(corrected != clear);
+        assert_eq!(r.water_uniform_floats()[19], 0.0);
         assert_eq!(r.water_uniform_floats()[23], 1.0);
-        r.set_visual_options(DEFAULT_VISUAL_FLAGS & !VISUAL_SKY_HORIZON, 60);
+        r.set_visual_options(cube_flags & !VISUAL_SKY_HORIZON, 60);
         let ordinary = render_bytes(&mut r, &device, 2);
         assert_eq!(r.water_uniform_floats()[23], 0.0);
         assert!(mean_lum(&corrected) > mean_lum(&ordinary) + 10.0);
+        r.set_visual_options(cube_flags, 60);
+        assert!(render_bytes(&mut r, &device, 2) == corrected);
+        // Legacy always keeps the original weather cube.
+        r.set_clouds(CloudSettings { mode: CloudMode::Legacy, ..Default::default() }, CloudProfile::empty());
         r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
+        assert_eq!(r.water_uniform_floats()[19], 0.0);
         assert!(render_bytes(&mut r, &device, 2) == corrected);
         r.views_mut()[0].camera = crate::Camera::look_at(eye, eye + Vec3::new(0.0, 1.0, 0.1), 16.);
         let roof = render_bytes(&mut r, &device, 2);
