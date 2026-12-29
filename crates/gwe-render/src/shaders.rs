@@ -1367,6 +1367,10 @@ mod tests {
             "fog_color_h: vec4<f32>,",
             "fog_sun: vec4<f32>,",
             "fog_phase: vec4<f32>,",
+            "atmosphere: array<vec4<f32>, 72>,",
+            "fn aerial_fog(",
+            "fn mist_wave(",
+            "let gain = e.fog_phase.zw;",
             "const HEIGHT_FOG_EPS: f32 = 1e-3;",
             "const HEIGHT_FOG_MAX_TAU: f32 = 80.0;",
             "const WET_ALBEDO_DARKEN: f32 = 0.15;",
@@ -1413,6 +1417,7 @@ mod tests {
             for needle in [
                 "if (env.visual.z > 0.5) {",
                 "fogged = height_fog_mix(color, env,",
+                "fogged = aerial_fog(fogged, env,",
                 "var fogged = mix(color, env.fog_color.rgb, fog);",
             ] {
                 assert!(src.contains(needle), "{name}: missing height fog branch {needle}");
@@ -1425,6 +1430,7 @@ mod tests {
             "if (env.visual.z > 0.5) {",
             "let far = select(1000.0, env.fog_phase.y, env.fog_phase.y > 0.0);",
             "color = height_fog_mix(color, env, sky.cam_pos.xyz, dir, far);",
+            "let mist = aerial_fog(color, env, sky.cam_pos.xyz, dir * reach);",
         ] {
             assert!(sky.contains(needle), "sky shader missing {needle}");
         }

@@ -61,6 +61,17 @@ pub(crate) fn pack(dst: &mut [f32], sun_y: f32, haze: f32) {
     }
 }
 
+// Spare alpha lanes are independent of sky LUT generation and contain
+// horizon colour even when the sky uses an authored weather texture.
+pub(crate) fn pack_mist(dst: &mut [f32], aerial: f32, volume: f32, horizon: [f32; 3]) {
+    let gain = |x: f32| if x.is_finite() { x.clamp(0., 1.) } else { 0. };
+    dst[34] = gain(aerial);
+    dst[35] = gain(volume);
+    for (i, value) in horizon.into_iter().enumerate() {
+        dst[crate::weather_visual::ATMOSPHERE_START + 4 * i + 3] = value;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +91,23 @@ mod tests {
         let [dusk, _, rim] = integrate(0., 0., 0.024);
         assert!(day.z > day.x && dusk.x > dusk.z);
         assert!(rim.cmplt(top).all() && top.x > top.z);
+    }
+
+    #[test]
+    fn mist_preserves_surface_lamps_and_lut() {
+        let mut data = [0.25; crate::weather_visual::ENV_UNIFORM_FLOATS];
+        pack_mist(&mut data, f32::NAN, 1.5, [0.4, 0.5, 0.6]);
+        for (i, x) in data.into_iter().enumerate() {
+            let expected = match i {
+                34 => 0.,
+                35 => 1.,
+                311 => 0.4,
+                315 => 0.5,
+                319 => 0.6,
+                _ => 0.25,
+            };
+            assert_eq!(x, expected, "index {i}");
+        }
     }
 
     #[test]

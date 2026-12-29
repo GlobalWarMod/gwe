@@ -8419,6 +8419,14 @@ impl Renderer {
                 sky.haze * controls.haze,
             );
         }
+        if !self.underground && (controls.aerial_perspective > 0. || controls.fog_volume > 0.) {
+            crate::atmosphere::pack_mist(
+                &mut packed,
+                controls.aerial_perspective,
+                controls.fog_volume,
+                self.sky_for_background().sanitized().horizon_color,
+            );
+        }
         // Mask every weather update, including interpolated cycles and flashes.
         if self.underground {
             packed[3..11].fill(0.0);
