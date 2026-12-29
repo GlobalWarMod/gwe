@@ -861,6 +861,7 @@ struct WorldGpu {
     // Keep the RHI buffer alive so its staged initialization reaches the GPU.
     _rain_cover_grid: Buffer,
     rain_cover_group: BindGroup,
+    dynamic_cover: crate::rain_cover::DynamicCover,
     vertex_count: u32,
     index_count: u32,
     /// Size of the largest uploaded material texture (the "primary" one).
@@ -5619,7 +5620,9 @@ impl Renderer {
             self.water_bindings_gen = self.water_bindings_gen.wrapping_add(1);
         }
         self.water_contacts.fill([0., 0., 0., -10.]);
+        self.env_visual_dirty = true;
         self.world = Some(WorldGpu {
+            dynamic_cover: Default::default(),
             blockers: lamp_blockers::Blockers::build(mesh, batches, &self.indoor_lamps, &dynamic),
             dynamic,
             rays,
@@ -5954,6 +5957,7 @@ impl Renderer {
         self.ray_lighting = None;
         self.water_contacts.fill([0., 0., 0., -10.]);
         self.world = None;
+        self.env_visual_dirty = true;
     }
 
     /// Transfer only level-owned resources. Keep the active surface, camera and HUD.
@@ -5962,6 +5966,7 @@ impl Renderer {
             return Err(RhiError::Backend("incompatible staged world".into()));
         }
         std::mem::swap(&mut self.world, &mut staged.world);
+        staged.env_visual_dirty = true;
         std::mem::swap(&mut self.ray_lighting, &mut staged.ray_lighting);
         self.ray_history = None;
         self.set_indoor_lamps(&staged.indoor_lamps);
@@ -8378,7 +8383,21 @@ impl Renderer {
     /// With `enabled == false` or `density <= 0` no rain vertices are built
     /// and the frame stays identical to a dry weather.
     pub fn set_rain(&mut self, settings: RainSettings) {
+        if self.rain != settings && self.sky_clock.controls.rain_dynamic_cover > 0. {
+            self.env_visual_dirty = true;
+        }
         self.rain = settings;
+    }
+
+    /// Replace all moving rain blockers with current world-space collider
+    /// centers, half extents and rotations, independently of hardware RT.
+    pub fn set_rain_colliders(&mut self, boxes: impl Iterator<Item = (Vec3, Vec3, glam::Quat)>) {
+        if let Some(world) = &mut self.world {
+            world.dynamic_cover.replace(self.views[0].camera.position, boxes);
+            if self.sky_clock.controls.rain_dynamic_cover > 0. {
+                self.env_visual_dirty = true;
+            }
+        }
     }
 
     /// Rain parameters currently applied.
@@ -8534,13 +8553,23 @@ impl Renderer {
                 }
             }
         }
+        if !self.underground && controls.rain_dynamic_cover > 0. {
+            if let Some(world) = &self.world {
+                let upwind = Vec3::new(-packed[19], 1., -packed[27]);
+                world.dynamic_cover.pack(
+                    &mut packed[crate::weather_visual::DYNAMIC_COVER_START..],
+                    upwind,
+                    controls.rain_dynamic_cover,
+                );
+            }
+        }
         if !self.underground && self.clear_weather_sky() && controls.sky_lut > 0. {
             let sky = self.sky_for_background().sanitized();
             let sun = Vec3::from_array(sky.sun_dir).normalize_or_zero();
             let elevation = if sun == Vec3::ZERO { packed[1] } else { sun.y };
             packed[46] = controls.sky_lut.min(1.);
             packed[47] = controls.sky_multiscatter.max(0.).min(1.);
-            packed[crate::weather_visual::ATMOSPHERE_START..]
+            packed[crate::weather_visual::ATMOSPHERE_START..crate::weather_visual::DYNAMIC_COVER_START]
                 .copy_from_slice(self.sky_lut.get(elevation, sky.haze * controls.haze));
         }
         if !self.underground && (controls.aerial_perspective > 0. || controls.fog_volume > 0.) {
@@ -18106,6 +18135,63 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn moving_rain_cover_follows_pose_and_clears_in_both_paths() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = test_world();
+        let center = Vec3::new(0., 4., 0.);
+        let half = Vec3::new(4., 0.1, 0.5);
+        let controls = crate::celestial::SkyControls {
+            rain_dynamic_cover: 1.,
+            ..Default::default()
+        };
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            r.set_world_batches(&mesh, &textures, &batches).unwrap();
+            r.set_weather_visual(Default::default());
+            let dry = render_bytes(&mut r, &device, 2);
+            r.set_weather_visual(WeatherVisualSettings { wetness: 1., ..Default::default() });
+            let wet = render_bytes(&mut r, &device, 2);
+            assert!(changed_pixels(&dry, &wet) > 500);
+
+            // The test panels straddle X=0. A quarter turn uncovers both.
+            let roof = (center, half, glam::Quat::IDENTITY);
+            r.set_rain_colliders(std::iter::once(roof));
+            assert!(render_bytes(&mut r, &device, 2) == wet);
+            r.set_sky_controls(controls);
+            assert!(render_bytes(&mut r, &device, 2) == dry);
+            let turned = glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+            r.set_rain_colliders(std::iter::once((center, half, turned)));
+            assert!(render_bytes(&mut r, &device, 2) == wet);
+            r.set_rain_colliders(std::iter::once(roof));
+            assert!(render_bytes(&mut r, &device, 2) == dry);
+            r.set_rain_colliders(std::iter::empty());
+            assert!(render_bytes(&mut r, &device, 2) == wet);
+
+            // The roof no longer overlaps either panel in XZ. Rain from
+            // +Z at ten degrees reaches it between z=0.88 and z=1.24.
+            let shifted = (Vec3::new(0., 7., 1.), half, glam::Quat::IDENTITY);
+            r.set_rain_colliders(std::iter::once(shifted));
+            assert!(render_bytes(&mut r, &device, 2) == wet);
+            r.set_sky_controls(crate::celestial::SkyControls { rain_slant: 1., ..controls });
+            r.set_rain(RainSettings {
+                enabled: true,
+                density: 1.,
+                wind_direction: 270.,
+                wind_velocity: 20.,
+                ..Default::default()
+            });
+            let slanted = render_bytes(&mut r, &device, 2);
+            r.set_weather_visual(Default::default());
+            assert!(render_bytes(&mut r, &device, 2) == slanted);
+            r.set_rain(Default::default());
+            r.set_sky_controls(Default::default());
+        }
+    }
+
+    #[test]
     fn rain_streaks_do_not_penetrate_static_cover() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
@@ -18125,6 +18211,17 @@ pub(crate) mod tests {
         r.set_rain(RainSettings { enabled: true, density: 1.0, ..Default::default() });
         let open = render_bytes(&mut r, &device, 2);
         assert!(changed_pixels(&dry, &open) > 100, "rain must be visible in the open");
+        r.set_sky_controls(crate::celestial::SkyControls {
+            rain_dynamic_cover: 1.,
+            ..Default::default()
+        });
+        // Enclose the rain emitter in a moving blocker, then replace the world.
+        r.set_rain_colliders(std::iter::once((
+            Vec3::Y * 60., Vec3::new(100., 45., 100.), glam::Quat::IDENTITY,
+        )));
+        assert!(render_bytes(&mut r, &device, 2) == dry);
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        assert!(render_bytes(&mut r, &device, 2) == open);
         r.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&roof))
             .expect("world with cover");
         assert_eq!(render_bytes(&mut r, &device, 2), dry, "no rain pixels below the roof");

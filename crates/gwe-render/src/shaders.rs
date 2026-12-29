@@ -1207,7 +1207,8 @@ mod tests {
             "out.clip = rain.view_proj * vec4<f32>(in.pos, 1.0);",
             "let t = textureSample(rain_tex, rain_sampler, in.uv);",
             "let rgb = mix(t.rgb * in.color.rgb, env.fog_color.rgb, fog);",
-            "return vec4<f32>(rgb, clamp(t.a * in.color.a, 0.0, 1.0));",
+            "let exposure = moving_rain_exposure(in.world_pos, false);",
+            "return vec4<f32>(rgb, clamp(t.a * in.color.a, 0.0, 1.0) * exposure);",
         ] {
             assert!(src.contains(needle), "rain shader missing {needle}");
         }
@@ -1399,6 +1400,7 @@ mod tests {
             for needle in [
                 "var wetness = clamp(env.visual.x, 0.0, 1.0);",
                 "let exposure = rain_exposure(in.world_pos, surface_normal.y);",
+                "return exposure * moving_rain_exposure(world_pos, true);",
                 "wetness = rain_pool(in.world_pos, surface_normal, grain, wetness, env.surface.z);",
                 "wetness *= exposure * slanted_rain(in.world_pos, surface_normal, wind);",
                 "albedo = wet_albedo(albedo, wetness);",
