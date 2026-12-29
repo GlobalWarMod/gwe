@@ -233,6 +233,7 @@ pub struct DedicatedOptions {
     pub demo_item: bool,
     pub travel_route: Vec<String>,
     pub travel_wait_peers: usize,
+        pub travel_squad: Vec<usize>,
 }
 
 impl Default for DedicatedOptions {
@@ -247,6 +248,7 @@ impl Default for DedicatedOptions {
             demo_item: false,
         travel_route: Vec::new(),
         travel_wait_peers: 1,
+        travel_squad: Vec::new(),
         }
     }
 }
