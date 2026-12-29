@@ -632,3 +632,32 @@ fn resize_before_redraw_retains_focus_and_updates_hit_layout() {
     menu.handle_key(UiKey::Enter, true, false);
     assert!(!menu.is_open());
 }
+
+#[test]
+fn localized_delete_modal_keeps_keyboard_cancel_across_rebuild() {
+    let mut shaper = test_shaper();
+    for (lang, cancel) in [
+        ("eng", "Cancel"), ("rus", "Отмена"), ("deu", "Abbrechen"), ("fra", "Annuler"),
+    ] {
+        let mut table = gwe_ui_xray::StringTable::empty(lang);
+        table.insert("ui_mm_cancel", cancel);
+        let mut app = app();
+        app.strings = Some(std::sync::Arc::new(table));
+        app.open_with(&[view("quick", true)], "ready");
+        let vp = [1280., 720.];
+        app.sync(vp, 0., &mut shaper);
+        assert_eq!(app.request_delete(), None);
+        app.handle_key(UiKey::BackTab, true, false);
+        app.sync(vp, 0., &mut shaper);
+        let nodes = app.nodes.clone().unwrap();
+        assert_eq!(app.tree.node(nodes.close_button).text(), Some(cancel));
+        assert_eq!(app.tree.node(nodes.delete_button).text(), Some("Confirm"));
+        assert_eq!(app.tree.focused(), Some(nodes.close_button));
+        app.handle_key(UiKey::Right, true, false);
+        assert_eq!(app.tree.focused(), Some(nodes.delete_button));
+        app.handle_key(UiKey::Tab, true, false);
+        assert_eq!(app.handle_key(UiKey::Enter, true, false), None);
+        assert!(app.model().confirm_delete.is_none());
+        assert!(app.is_open());
+    }
+}

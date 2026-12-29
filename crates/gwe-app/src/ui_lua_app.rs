@@ -547,6 +547,7 @@ impl LuaUiApp {
     pub fn enable_save_menu(&mut self) -> &mut crate::save_menu_app::SaveMenuApp {
         if self.save_menu.is_none() {
             let mut menu = crate::save_menu_app::SaveMenuApp::new();
+            menu.strings = Some(self.api.strings());
             menu.set_user_scale(self.user_scale);
             self.save_menu = Some(menu);
         }
