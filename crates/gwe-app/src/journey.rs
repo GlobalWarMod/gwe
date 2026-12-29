@@ -256,6 +256,34 @@ impl Drop for Mount {
     }
 }
 impl Journey {
+    /// No Scene may cross device generations, including one held alongside
+    /// the packing worker. Packing only reads the simulation and owns it
+    /// exclusively. Reclaim it before resuming the source world.
+    pub(super) fn device_lost(
+        &mut self,
+        sim: &mut Option<SimRuntime>,
+        net: Option<&mut crate::net_app::NetSession>,
+        loader: &mut super::neighbors::Neighbors,
+    ) -> Result<(), String> {
+        loader.invalidate();
+        self.waiting = None;
+        self.catchup = None;
+        if let Some((worker, scene)) = self.packing.take() {
+            drop(scene);
+            let (live, _) = worker.join().map_err(|_| "travel packing worker failed")?;
+            *sim = Some(live);
+        }
+        // A ready vote refers to the discarded scene. Let the server
+        // coordinate cancellation. Local travel can re-stage the same link.
+        if self.pending.is_some() && self.networked {
+            if let Some(session) = net { session.travel_abort(); }
+            self.pending = None;
+            self.route_check = None;
+        }
+        loader.request(self.pending.as_ref().map(|(dest, _, _)| dest.level.as_str()));
+        Ok(())
+    }
+
     pub fn packing(&self) -> bool {
         self.packing.is_some()
     }
