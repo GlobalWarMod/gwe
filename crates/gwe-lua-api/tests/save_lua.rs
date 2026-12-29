@@ -1182,3 +1182,46 @@ fn strict_rollback_restores_private_function_environment_and_binding() {
     assert!(api.save().collect_save_sections_strict().is_err());
     assert_eq!(eval_i64(&api, "return private_read()"), 7);
 }
+
+#[test]
+fn strict_hooks_cannot_consume_suspended_threads_or_external_facts() {
+    let root = TempRoot::new("strict_external_state");
+    let api = root.open();
+    api.eval(r#"
+        local resume, clock, time, date, getenv =
+            coroutine.resume, os.clock, os.time, os.date, os.getenv
+        local function sequence()
+            coroutine.yield(7, nil, 9)
+            return 11
+        end
+        local co = coroutine.create(sequence)
+        local next_item = coroutine.wrap(sequence)
+        local function probe()
+            assert(not pcall(resume, co))
+            assert(not pcall(next_item))
+            assert(not pcall(clock))
+            assert(not pcall(time))
+            assert(not pcall(date))
+            assert(not pcall(getenv, "PATH"))
+        end
+        gwe.save.on_save(function(w)
+            probe()
+            w:u32(17)
+        end)
+        gwe.save.on_load(function(r)
+            assert(r:u32() == 17)
+            probe()
+        end)
+        function check_threads()
+            local ok, a, b, c = resume(co)
+            assert(ok and a == 7 and b == nil and c == 9)
+            local x, y, z = next_item()
+            assert(x == 7 and y == nil and z == 9)
+            assert(next_item() == 11)
+            assert(type(time()) == "number")
+        end
+    "#).unwrap();
+    let section = api.save().collect_save_sections_strict().unwrap().section;
+    api.save().invoke_load_hooks_strict(&section).unwrap();
+    api.eval("check_threads()").unwrap();
+}

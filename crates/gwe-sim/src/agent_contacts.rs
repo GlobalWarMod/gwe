@@ -1088,22 +1088,43 @@ impl Pass<'_> {
             if distance < 2. * AGENT_RADIUS {
                 let diameter = capsule_distance(agents[ii].old, agents[jj].old)
                     .min(2. * AGENT_RADIUS);
-                if distance + PENETRATION_EPS >= diameter {
+                if distance >= diameter {
                     continue;
                 }
                 let retreat = |k: usize| {
                     let mut target = agents[k].old;
-                    // A step-up can move farther than the requested stride.
-                    // Cancel its rise as well if a neighbour owns the landing.
+                    // On steps the solved height belongs to the new XZ.
+                    // Keeping it at the old XZ can sink the feet into the
+                    // slope or shorten the vertical separation to a neighbour.
                     let rise = positions[k].y - target.y;
-                    if !(0.09..=0.35).contains(&rise) {
-                        target.y = positions[k].y;
+                    if !self.moved[k] || rise.abs() > 0.35 || positions[k] == target {
+                        return None;
                     }
-                    // Preserve corrections that already pushed this agent
-                    // back past its starting point to resolve an older overlap.
+                    // A correction can spend the stride plus the collision
+                    // skin even for an initially clear pair. Anything beyond
+                    // that also paid down a pre-existing physical overlap.
+                    // Do not undo such a push past the starting point.
                     let d = positions[k] - target;
                     let v = agents[k].proposed - target;
-                    (self.moved[k] && d.x * v.x + d.z * v.z > 0.
+                    if d.x * v.x + d.z * v.z <= 0.
+                        && (positions[k] - agents[k].proposed).length()
+                            > v.length() + AGENT_OFFSET + BUDGET_EPS
+                    {
+                        return None;
+                    }
+                    if !has_support(physics, target) {
+                        if rise == 0. || rise.abs() > 0.09 {
+                            return None;
+                        }
+                        target.y = positions[k].y;
+                        if !has_support(physics, target) {
+                            return None;
+                        }
+                    }
+                    // A correction by an earlier pair can push a mover
+                    // backwards into a third capsule. The old position
+                    // remains a candidate even past the original stride.
+                    (positions[k] != target
                         && (target - agents[k].proposed).length() <= MAX_CORRECTION_M)
                         .then_some(target)
                 };
@@ -1118,17 +1139,39 @@ impl Pass<'_> {
                 } else if !matches!((a,b), (Some(x),Some(y)) if capsule_distance(x,y) >= diameter) {
                     continue;
                 }
-                // Only cancelling a step back to its exact starting XZ
-                // may use Fast's stair clearance. Ordinary displacements
-                // still require the complete capsule to fit.
-                if targets.iter().all(|(k, p)| p.is_none_or(|v| {
-                    // On a slope even a single stride can exceed the skin.
-                    // Keep the torso inside the previous vertical envelope.
-                    let torso = AGENT_HALF_HEIGHT.min(0.46);
-                    (v.y - agents[*k].old.y).abs() <= AGENT_HALF_HEIGHT - torso
-                        && has_support(physics, v)
-                        && !physics.capsule_blocked(v, torso, AGENT_RADIUS)
-                })) {
+                // A grazing edge can block the previous pose. In that case
+                // shorten a small, nearly level stride along its original path.
+                // Recheck the pair after both independently validated trials.
+                let torso = AGENT_HALF_HEIGHT.min(0.46);
+                let mut valid = true;
+                for (k, target) in &mut targets {
+                    let Some(v) = *target else { continue };
+                    let start = agents[*k].old;
+                    if (v.y - start.y).abs() > AGENT_HALF_HEIGHT - torso {
+                        valid = false;
+                        break;
+                    }
+                    if !physics.capsule_blocked(v, torso, AGENT_RADIUS) {
+                        continue;
+                    }
+                    let step = agents[*k].proposed - start;
+                    if step.length() > 0.1 || step.y.abs() > AGENT_OFFSET {
+                        valid = false;
+                        break;
+                    }
+                    *target = [0.125, 0.25, 0.5, 0.75].into_iter()
+                        .map(|t| start + step * t)
+                        .find(|&p| has_support(physics, p)
+                            && !physics.capsule_blocked(p, torso, AGENT_RADIUS));
+                    if target.is_none() {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid && capsule_distance(
+                    targets[0].1.unwrap_or(positions[ii]),
+                    targets[1].1.unwrap_or(positions[jj]),
+                ) >= diameter {
                     for (k, target) in targets {
                         if let Some(target) = target {
                             positions[k] = target;
@@ -1597,6 +1640,22 @@ mod tests {
         assert!(pass.project(&world, &agents, &mut positions, &mut report));
         assert_eq!(positions, [at(-0.4), at(0.4)]);
 
+        // A preceding pair pushed the mover back into its neighbour.
+        let mut pushed = agents;
+        pushed[0].proposed = at(-0.45);
+        positions = [at(-0.385), at(0.31)];
+        pushed[1].old = at(0.31);
+        pushed[1].proposed = at(0.31);
+        assert!(pass.project(&world, &pushed, &mut positions, &mut report));
+        assert_eq!(positions, [at(-0.4), at(0.31)]);
+
+        // A descent onto an occupied step must restore the previous support.
+        let mut down = agents;
+        down[0].proposed.y -= 0.125;
+        positions = [down[0].proposed, down[1].proposed];
+        assert!(pass.project(&world, &down, &mut positions, &mut report));
+        assert_eq!(positions, [at(-0.4), at(0.4)]);
+
         // An existing 10 mm overlap must not grow to 300 mm.
         let mut touching = agents;
         touching[0].old = at(-0.345);
@@ -1612,19 +1671,33 @@ mod tests {
         assert!(pass.project(&world, &ascending, &mut positions, &mut report));
         assert_eq!(positions, [at(-0.4), at(0.4)]);
 
-        // Factory 6222 descends 33 mm per stride. The 20 mm skin must
-        // not veto a return to the previous XZ at the solved height.
+        // Factory 6222 descends 33 mm per stride. Return to the supported
+        // original position even when the height change exceeds the skin.
         let mut descending = agents;
         descending[0].old.y += 0.033;
         positions = [at(-0.2), at(0.2)];
         assert!(pass.project(&world, &descending, &mut positions, &mut report));
-        assert_eq!(positions, [at(-0.4), at(0.4)]);
+        assert_eq!(positions, [descending[0].old, at(0.4)]);
 
         // Never reinterpret a fall outside the torso envelope as a step.
         descending[0].old.y += 0.25;
         positions = [at(-0.2), at(0.2)];
         assert!(!pass.project(&world, &descending, &mut positions, &mut report));
         assert_eq!(positions, [at(-0.2), at(0.2)]);
+
+        // The old position grazes a wall and the full stride hits the
+        // stationary neighbour. Only the shortened stride clears both.
+        world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(0.1, 1., 1.))
+            .at(Vec3::new(-0.84, 0.9, 0.))).unwrap();
+        world.step(1. / 60.);
+        let corner = [agent(0, 0, at(-0.4), at(-0.34)), agent(1, 1, at(0.33), at(0.33))];
+        positions = [at(-0.34), at(0.33)];
+        pass.moved = &[true, false];
+        assert!(world.capsule_blocked(at(-0.4), 0.46, AGENT_RADIUS));
+        assert!(pass.project(&world, &corner, &mut positions, &mut report));
+        assert!(!world.capsule_blocked(positions[0], 0.46, AGENT_RADIUS));
+        assert!(capsule_distance(positions[0], positions[1]) >= 2. * AGENT_RADIUS);
+        assert_eq!(positions[1], at(0.33));
     }
 
     #[test]

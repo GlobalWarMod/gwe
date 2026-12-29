@@ -477,3 +477,50 @@ fn empty_database_and_missing_root_do_not_panic() {
     assert!(missing.outfits().is_empty());
     assert!(missing.upgrades().is_empty());
 }
+
+#[test]
+fn upgrade_instance_isolates_bag_copy_from_worn_and_rejects_stale_ids() {
+    if !have_root() {
+        return;
+    }
+    let db = EquipmentDb::load(Path::new(ROOT));
+    let mut inv = Inventory::new();
+    let mut state = EquipmentState::new();
+    let section = "stalker_outfit";
+    inv.add(section, 3);
+    inv.set_money(1_000_000);
+    let worn = inv.identify(section).unwrap();
+    let spare = inv.identify(section).unwrap();
+    let chosen = inv.identify(section).unwrap();
+    state.equip_instance(&mut inv, &db, worn).unwrap();
+    let node = state.available_upgrades(&db, section)[0].section.clone();
+    let before = state.stats(&db, None).upgrades_applied;
+    let receipt = state.apply_upgrade_instance(&mut inv, &db, chosen, &node).unwrap();
+    assert_eq!(receipt.stats.upgrades_applied, before);
+    assert!(!state.is_upgraded(section, &node));
+    for v in inv.instances() {
+        assert_eq!(v.upgrades.contains(&node), v.id == chosen);
+        assert_eq!(v.upgrade_cost, if v.id == chosen { receipt.cost } else { 0 });
+    }
+    let paid = inv.money();
+    assert_eq!(paid, 1_000_000 - receipt.cost);
+    assert!(matches!(
+        state.apply_upgrade_instance(&mut inv, &db, chosen, &node),
+        Err(EquipError::AlreadyApplied { .. })
+    ));
+    assert!(matches!(
+        state.apply_upgrade_instance(&mut inv, &db, u64::MAX, &node),
+        Err(EquipError::NotOwned(_))
+    ));
+    assert_eq!(inv.money(), paid);
+    state.equip_instance(&mut inv, &db, chosen).unwrap();
+    assert!(state.is_upgraded(section, &node));
+    state.equip_instance(&mut inv, &db, spare).unwrap();
+    assert!(!state.is_upgraded(section, &node));
+    // Same path as gwe.actor.apply_upgrade, with an older ID in the bag.
+    state.apply_upgrade(&mut inv, &db, section, &node).unwrap();
+    for v in inv.instances() {
+        assert_eq!(v.upgrades.contains(&node), v.id != worn);
+    }
+    assert_eq!(inv.money(), paid - receipt.cost);
+}

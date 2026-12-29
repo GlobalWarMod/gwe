@@ -50,7 +50,7 @@ pub(crate) fn create_lua(config: &VmConfig, loader: Option<&ScriptLoader>) -> Sc
     if !matches!(config.sandbox, SandboxLevel::Trusted) {
         harden(&lua).map_err(|error| map_lua_error("sandbox", error))?;
     }
-    guard_random_state(&lua).map_err(|error| map_lua_error("math", error))?;
+    guard_external_state(&lua).map_err(|error| map_lua_error("external state", error))?;
     lua.load(PRELUDE)
         .set_name("prelude")
         .exec()
@@ -64,21 +64,36 @@ pub(crate) fn create_lua(config: &VmConfig, loader: Option<&ScriptLoader>) -> Sc
     Ok(lua)
 }
 
-// LuaJIT keeps the RNG state inside native closures, outside the table
-// journal. Gate both functions before any script can cache a reference.
-// Forward all arguments and results unchanged, including randomseed's
-// empty return list. Ordinary draws still use the original LuaJIT stream.
-fn guard_random_state(lua: &Lua) -> mlua::Result<()> {
-    let math: mlua::Table = lua.globals().get("math")?;
-    for name in ["random", "randomseed"] {
-        let original: mlua::Function = math.get(name)?;
-        let guarded = lua.create_function(move |lua, args: mlua::MultiValue| {
-            crate::vm::check_hook_access(lua)?;
-            original.call::<mlua::MultiValue>(args)
-        })?;
-        math.set(name, guarded)?;
-    }
-    Ok(())
+// Install before scripts can cache references. A table journal cannot
+// rewind a suspended coroutine, the native RNG, or the system clock.
+// Keep Lua tail calls so wrapped coroutines retain varargs and yields.
+fn guard_external_state(lua: &Lua) -> mlua::Result<()> {
+    let check = lua.create_function(|lua, ()| crate::vm::check_hook_access(lua))?;
+    lua.load(r#"
+        local check = ...
+        local function guard(f)
+            return function(...)
+                check()
+                return f(...)
+            end
+        end
+        math.random = guard(math.random)
+        math.randomseed = guard(math.randomseed)
+        if os then
+            for _, k in ipairs({"time", "clock", "date", "getenv", "execute",
+                                "remove", "rename", "tmpname", "exit", "setlocale"}) do
+                if os[k] then os[k] = guard(os[k]) end
+            end
+        end
+        if coroutine then
+            local wrap = coroutine.wrap
+            coroutine.resume = guard(coroutine.resume)
+            -- Checking wrap alone misses a thread created before the hook.
+            coroutine.wrap = function(f) return guard(wrap(f)) end
+        end
+    "#)
+    .set_name("strict-hook-guards")
+    .call::<()>(check)
 }
 
 /// Removes remaining file-system / process escape hatches for restricted sandboxes.

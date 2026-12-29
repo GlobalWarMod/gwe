@@ -118,6 +118,11 @@ pub fn seq_next(last: u32) -> u32 {
 // Conversion helpers
 // ---------------------------------------------------------------------------------------------
 
+// Game-defined button bits. Both fit in the first varint byte. Held is
+// continuous like an axis, release is an edge like the existing jump press.
+const JUMP_HELD: u32 = 1 << 5;
+const JUMP_RELEASE: u32 = 1 << 6;
+
 /// Converts a wire [`InputCommand`] into the controller [`PlayerInput`] (axes clamped to
 /// `-1..=1`, `NaN` to `0`).
 pub fn input_from_command(command: &InputCommand) -> PlayerInput {
@@ -127,12 +132,11 @@ pub fn input_from_command(command: &InputCommand) -> PlayerInput {
         strafe: clamp(command.axes[1]),
         run: command.run,
         sprint: command.sprint,
-        // Plan 96b §3 (M1): the network command still carries one jump press
-        // bit; the press is held for its tick and the hold/release protocol
-        // is plan 96b §5 (wave 96bM3).
         jump: command.jump,
-        jump_held: command.jump,
-        jump_release: false,
+        // Existing senders provide only a press, held for that tick.
+        jump_held: command.buttons & JUMP_HELD != 0
+            || (command.jump && command.buttons & JUMP_RELEASE == 0),
+        jump_release: command.buttons & JUMP_RELEASE != 0,
     }
 }
 
@@ -156,7 +160,8 @@ pub fn input_from_command(command: &InputCommand) -> PlayerInput {
             axes: [axis(input.forward), axis(input.strafe)],
             yaw: dequantize_angle_u16(quantize_angle_u16(yaw)),
             pitch: dequantize_angle_u16(quantize_angle_u16(pitch)),
-            buttons: 0,
+            buttons: u32::from(input.jump_held) * JUMP_HELD
+                | u32::from(input.jump_release) * JUMP_RELEASE,
             jump: input.jump,
             run: input.run,
             sprint: input.sprint,
@@ -510,10 +515,10 @@ impl ServerPlayers {
                     if dropped.jump {
                         peer_state.carry_jump = true;
                     }
-                    if dropped.buttons != 0 {
-                        peer_state.carry_buttons |= dropped.buttons;
+                    if dropped.buttons & !JUMP_HELD != 0 {
+                        peer_state.carry_buttons |= dropped.buttons & !JUMP_HELD;
                     }
-                    if dropped.jump || dropped.buttons != 0 {
+                    if is_action_command(&dropped) {
                         self.stats.actions_carried += 1;
                     }
                     peer_state.last_dropped_seq = Some(dropped.seq);
@@ -814,6 +819,7 @@ fn clear_control(state: &mut ServerPeer) -> InputBoundary {
     state.queue.clear();
     state.queue_ticks.clear();
     state.held_input = PlayerInput::default();
+    state.system.controller.reset_jump_hold();
     state.carry_jump = false;
     state.carry_buttons = 0;
     // The hold window is finished: held axes must never resume after a return.
@@ -845,8 +851,8 @@ fn collapse_queue(state: &mut ServerPeer, now_tick: u64, stats: &mut ServerPlaye
     while let Some(old) = state.queue.pop_front() {
         state.queue_ticks.pop_front();
         carry_jump |= old.jump;
-        carry_buttons |= old.buttons;
-        if old.jump || old.buttons != 0 {
+        carry_buttons |= old.buttons & !JUMP_HELD;
+        if is_action_command(&old) {
             stats.actions_carried += 1;
         }
         state.last_dropped_seq = Some(old.seq);
@@ -896,7 +902,7 @@ fn next_peer_input(
             run: input.run,
             sprint: input.sprint,
             jump: false,
-            jump_held: false,
+            jump_held: command.buttons & JUMP_HELD != 0,
             jump_release: false,
         };
         state.held_yaw = command.yaw;
@@ -918,6 +924,7 @@ fn next_peer_input(
         || state.held_input.run
         || state.held_input.sprint;
     let needs_step = (state.gap_ticks < INPUT_HOLD_TICKS && hold_axes)
+        || state.held_input.jump_held
         || !state.last_state.grounded
         || horizontal_speed_sq > 1.0e-4
         || state.carry_jump
@@ -930,7 +937,12 @@ fn next_peer_input(
     } else {
         PlayerInput::default()
     };
+    // Emit one neutral tick when a hold expires, even for an idle player.
+    if state.gap_ticks >= INPUT_HOLD_TICKS {
+        state.held_input.jump_held = false;
+    }
     input.jump = state.carry_jump;
+    input.jump_release = state.carry_buttons & JUMP_RELEASE != 0;
     state.carry_jump = false;
     state.carry_buttons = 0;
     state.system.controller.player.yaw = state.held_yaw;
@@ -1045,6 +1057,7 @@ pub struct ClientPredictor {
     history: VecDeque<PredictedSample>,
     clock: FixedClock,
     pending_jump: bool,
+    pending_release: bool,
     synced: bool,
     /// Latest authoritative state of the local peer (consumed in the next step).
     auth: Option<PlayerState>,
@@ -1079,6 +1092,7 @@ impl ClientPredictor {
             history: VecDeque::new(),
             clock: FixedClock::new(),
             pending_jump: false,
+            pending_release: false,
             synced: false,
             auth: None,
             auth_tick: 0,
@@ -1258,8 +1272,10 @@ impl ClientPredictor {
         }
         if paused {
             self.pending_jump = false;
-        } else if input.jump {
-            self.pending_jump = true;
+            self.pending_release = false;
+        } else {
+            self.pending_jump |= input.jump;
+            self.pending_release |= input.jump_release;
         }
         let raw_yaw = player.controller.player.yaw;
         let raw_pitch = player.controller.player.pitch;
@@ -1290,10 +1306,8 @@ impl ClientPredictor {
                 self.resync(player, shared.as_deref_mut())?;
             }
             let mut step_input = *input;
-            step_input.jump = index == 0 && self.pending_jump;
-            if index == 0 {
-                self.pending_jump = false;
-            }
+            step_input.jump = index == 0 && std::mem::take(&mut self.pending_jump);
+            step_input.jump_release = index == 0 && std::mem::take(&mut self.pending_release);
             let seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1).max(1);
             self.tick = self.tick.wrapping_add(1);
@@ -1688,10 +1702,10 @@ impl Default for ClientPredictor {
     }
 }
 
-/// `true` for a command that carries a one-shot action (`jump` or any `buttons` bit) which must
+/// `true` for a command that carries a one-shot action (`jump` or a non-hold `buttons` bit) which must
 /// be re-sent eagerly instead of waiting for the plain newest-command window.
 fn is_action_command(command: &InputCommand) -> bool {
-    command.jump || command.buttons != 0
+    command.jump || command.buttons & !JUMP_HELD != 0
 }
 
 /// Plan 69 I1: queue indices of one `InputPacket`, in queue order.
@@ -2178,6 +2192,79 @@ mod tests {
             run: false,
             sprint: false,
         }
+    }
+
+    #[test]
+    fn jump_phases_latch_edges_once_across_empty_and_multi_tick_frames() {
+        let mut world = flat_world();
+        let mut player = client_system(&mut world);
+        let mut predictor = ClientPredictor::new();
+        predictor.synced = true;
+        let tap = PlayerInput { jump: true, jump_release: true, ..Default::default() };
+        assert_eq!(predictor.step_frame(&tap, 0., false, &mut player, Some(&mut world)).unwrap(), 0);
+        let steps = predictor.step_frame(
+            &PlayerInput::default(), 2. * PLAYER_DT, false, &mut player, Some(&mut world),
+        ).unwrap();
+        assert_eq!(steps, 2);
+        let first = input_from_command(&predictor.pending[0]);
+        let second = input_from_command(&predictor.pending[1]);
+        assert!(first.jump && first.jump_release && !first.jump_held);
+        assert!(!second.jump && !second.jump_release && !second.jump_held);
+    }
+
+    #[test]
+    fn jump_phases_preserve_edge_order_and_expire_on_packet_loss() {
+        for (press, held, release) in [
+            (true, true, false), (false, true, false), (false, false, true),
+            (true, false, true), (true, true, true),
+        ] {
+            let input = PlayerInput {
+                jump: press, jump_held: held, jump_release: release,
+                ..PlayerInput::default()
+            };
+            let command = command_from_input(&input, 0., 0., 1, Tick::new(1));
+            let bytes = NetMessage::Input(InputPacket::new(vec![command])).encode_envelope();
+            let NetMessage::Input(packet) = NetMessage::decode_envelope(&bytes).unwrap() else {
+                panic!("expected input packet");
+            };
+            let command = packet.commands[0];
+            let back = input_from_command(&command);
+            assert_eq!((back.jump, back.jump_held, back.jump_release), (press, held, release));
+            assert_eq!(is_action_command(&command), press || release);
+        }
+        let mut server = server_players();
+        let peer = PeerId::new(1);
+        server.add_peer(peer).unwrap();
+        let mut press = wire_cmd(1, 0., 0., true);
+        press.buttons = JUMP_HELD;
+        server.handle_input(peer, &InputPacket::new(vec![press]));
+        let state = server.peers.get_mut(&peer).unwrap();
+        let mut take = |tick| next_peer_input(state, tick, &server.config, &mut server.stats).unwrap().0;
+        assert!(take(0).jump);
+        for _ in 0..INPUT_HOLD_TICKS {
+            let gap = take(1);
+            assert!(gap.jump_held && !gap.jump && !gap.jump_release);
+        }
+        assert!(!take(2).jump_held);
+        assert!(!state.held_input.jump_held);
+    }
+
+    #[test]
+    fn jump_phases_coalesce_edges_but_not_stale_held_state() {
+        let mut server = server_players();
+        let peer = PeerId::new(1);
+        server.add_peer(peer).unwrap();
+        let mut press = wire_cmd(1, 0., 0., true);
+        press.buttons = JUMP_HELD;
+        let mut release = wire_cmd(2, 0., 0., false);
+        release.buttons = JUMP_RELEASE | 3;
+        server.handle_input(peer, &InputPacket::new(vec![press, release]));
+        let state = server.peers.get_mut(&peer).unwrap();
+        collapse_queue(state, 100, &mut server.stats);
+        let cmd = state.queue.front().unwrap();
+        assert_eq!(cmd.buttons, JUMP_RELEASE | 3);
+        let tap = input_from_command(cmd);
+        assert!(tap.jump && tap.jump_release && !tap.jump_held);
     }
 
     #[test]

@@ -842,6 +842,43 @@ impl EquipmentState {
         item: &str,
         upgrade: &str,
     ) -> Result<UpgradeReceipt, EquipError> {
+        // The script entry point passes a section. Resolve the equipped copy
+        // while the caller still owns both locks. Legacy saves may lack IDs.
+        if let Some(slot) = self.item_slot(item) {
+            let id = inventory.instances().find(|v| v.slot == Some(slot)).map(|v| v.id);
+            if let Some(id) = id {
+                return self.apply_upgrade_instance(inventory, db, id, upgrade);
+            }
+        }
+        self.upgrade_selected(inventory, db, item, upgrade, None)
+    }
+
+    /// Upgrade exactly one owned copy, even when another copy is worn.
+    /// A stale ID must never fall back to the first copy of that section.
+    pub fn apply_upgrade_instance(
+        &mut self,
+        inventory: &mut Inventory,
+        db: &EquipmentDb,
+        id: u64,
+        upgrade: &str,
+    ) -> Result<UpgradeReceipt, EquipError> {
+        let copy = inventory
+            .instances
+            .get(&id)
+            .filter(|v| v.slot.is_none() || v.slot == self.item_slot(&v.section))
+            .ok_or_else(|| EquipError::NotOwned(id.to_string()))?;
+        let section = copy.section.clone();
+        self.upgrade_selected(inventory, db, &section, upgrade, Some(id))
+    }
+
+    fn upgrade_selected(
+        &mut self,
+        inventory: &mut Inventory,
+        db: &EquipmentDb,
+        item: &str,
+        upgrade: &str,
+        requested: Option<u64>,
+    ) -> Result<UpgradeReceipt, EquipError> {
         let item_key = item.trim().to_ascii_lowercase();
         let up_key = upgrade.trim().to_ascii_lowercase();
         let owned = self.is_equipped(&item_key) || inventory.count(&item_key) > 0;
@@ -860,9 +897,11 @@ impl EquipmentState {
             });
         }
         let mut prepared = self.clone();
-        if !self.is_equipped(&item_key) {
+        let selected = requested.and_then(|id| inventory.instances.get(&id));
+        let other_worn = selected.is_some_and(|v| v.slot.is_none()) && self.is_equipped(&item_key);
+        if other_worn || !self.is_equipped(&item_key) {
             prepared.upgrades.remove(&item_key);
-            if let Some(v) = inventory.instances().find(|v| v.in_bag(&item_key)) {
+            if let Some(v) = selected.or_else(|| inventory.instances().find(|v| v.in_bag(&item_key))) {
                 prepared.upgrades.insert(item_key.clone(), v.upgrades.clone());
             }
         }
@@ -906,10 +945,12 @@ impl EquipmentState {
             .or_default()
             .push(up_key.clone());
         let slot = self.item_slot(&item_key);
-        let existing = next_inv
-            .instances()
-            .find(|v| v.section == item_key && v.slot == slot)
-            .map(|v| v.id);
+        let existing = requested.or_else(|| {
+            next_inv
+                .instances()
+                .find(|v| v.section == item_key && v.slot == slot)
+                .map(|v| v.id)
+        });
         if let Some(id) = existing.or_else(|| {
             if slot.is_none() {
                 next_inv.identify(&item_key)
@@ -923,9 +964,13 @@ impl EquipmentState {
         } else if slot.is_none() {
             return Err(EquipError::NotOwned(item_key));
         }
-        let stats = next_state.stats(db, None);
+        // The section cache describes the currently worn copy. The bag
+        // copy's upgrades become active only when it takes the slot.
+        if !other_worn {
+            *self = next_state;
+        }
+        let stats = self.stats(db, None);
         let money = next_inv.money();
-        *self = next_state;
         *inventory = next_inv;
         Ok(UpgradeReceipt {
             item: item_key,
