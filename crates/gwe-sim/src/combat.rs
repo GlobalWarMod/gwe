@@ -80,6 +80,10 @@ use crate::attitude;
 
 use super::*;
 
+#[path = "combat/tactics.rs"]
+mod tactics;
+use tactics::Maneuver;
+
 // These queues have one entry per slot. The full (tick, slot) key is
 // unique, so selecting the oldest prefix gives the exact same service
 // order as sorting everything. Only counts are read from the remainder.
@@ -184,7 +188,7 @@ pub(crate) const SECTION_COMBAT: u32 = 6;
 /// [`validate_combat_states`]: the reader enforces it on load, the writer gate
 /// ([`WorldSim::validate_combat_save_state`]) before a snapshot is encoded, so
 /// a payload the reader would reject is never written (plan 72 S1, 70 B2).
-const COMBAT_SECTION_VERSION: u32 = 3;
+const COMBAT_SECTION_VERSION: u32 = 4;
 /// Sentinel of `AgentCombat::timed_action` (no timed action tracked).
 pub(crate) const NO_ACTION: u32 = u32::MAX;
 
@@ -249,10 +253,8 @@ pub(crate) const COMBAT_PANIC_HP: f32 = 20.0;
 pub(crate) const COMBAT_PANIC_HIT_DAMAGE: f32 = 18.0;
 /// Seconds a panic episode lasts before the agent may fight again.
 pub(crate) const COMBAT_PANIC_HOLD_SECS: f32 = 3.0;
-/// Seconds a retreating agent sidesteps towards cover before running away.
+/// Seconds an agent holds a verified protected position.
 pub(crate) const COMBAT_COVER_HOLD_SECS: f32 = 1.5;
-/// Lateral probe distance (m) used to look for blocking geometry (cover).
-pub(crate) const COMBAT_COVER_PROBE: f32 = 6.0;
 /// Squad alerts processed per tick (budget).
 pub(crate) const COMBAT_ALERT_BUDGET: usize = 8;
 /// Noise (`hear`) events processed per tick (budget).
@@ -305,10 +307,9 @@ pub(crate) struct AgentCombat {
     pub panic: bool,
     /// Tick until which the panic episode lasts.
     pub panic_until_tick: u64,
-    /// Cover sidestep direction of a retreating agent (`-1`, `0` = no cover,
-    /// `+1`) and the tick until which the sidestep runs (wave 18C).
+    /// Legacy cover side preserved for decoding Combat section version 3.
     pub cover_side: i8,
-    /// Tick until which the cover sidestep runs.
+    /// Tick until which an agent holds its verified cover.
     pub cover_until_tick: u64,
     /// Tick when the pending LOS candidate was first seen (plan 58, C2: age
     /// priority of the target-search queue; serialized since Combat section
@@ -318,6 +319,10 @@ pub(crate) struct AgentCombat {
     /// (plan 58, C2: age priority of the stale-contact queue; serialized
     /// since Combat section version 3, plan 67 W2).
     pub contact_checked_tick: u64,
+    maneuver: Option<Maneuver>,
+    suppressed_until: u64,
+    pressure_source: Option<u32>,
+    supporting_until: u64,
 }
 
 impl AgentCombat {
@@ -342,6 +347,10 @@ impl AgentCombat {
             cover_until_tick: 0,
             candidate_since_tick: 0,
             contact_checked_tick: 0,
+            maneuver: None,
+            suppressed_until: 0,
+            pressure_source: None,
+            supporting_until: 0,
         }
     }
 }
@@ -473,7 +482,7 @@ pub(crate) struct CombatCtx {
     pub hear: u64,
     /// Panic starts (low hp / heavy hit, wave 18C).
     pub panics: u64,
-    /// Cover seeks started by retreating agents (wave 18C).
+    /// Cover positions successfully reached and verified.
     pub covers: u64,
 }
 
@@ -508,7 +517,7 @@ pub struct CombatSummary {
     pub avg_accuracy: f32,
     /// Agents currently panicking (wave 18C).
     pub panicking: usize,
-    /// Agents currently sidestepping to cover while retreating (wave 18C).
+    /// Agents currently holding verified cover.
     pub covering: usize,
     /// Squad alerts emitted (`squad_alert`).
     pub squad_alerts: u64,
@@ -516,7 +525,7 @@ pub struct CombatSummary {
     pub hear: u64,
     /// Panic starts.
     pub panics: u64,
-    /// Cover seeks started.
+    /// Cover positions successfully reached and verified.
     pub covers: u64,
     /// Target-search LOS rays requested / granted / rejected (plan 58, C2).
     pub los_requests_acquire: u64,
@@ -1021,7 +1030,7 @@ impl WorldSim {
             if c.panic && self.tick < c.panic_until_tick {
                 s.panicking += 1;
             }
-            if c.retreating && c.cover_side != 0 && self.tick < c.cover_until_tick {
+            if c.maneuver.is_some_and(|m| m.support.is_none()) && self.tick < c.cover_until_tick {
                 s.covering += 1;
             }
             if let Some(brain) = self.brains.brain(i) {
@@ -1267,6 +1276,15 @@ impl WorldSim {
             let side = if (i & 1) == 0 { WALK_SPEED } else { -WALK_SPEED };
             return Vec3::new(side, 0.0, 0.0);
         }
+        if let Some(maneuver) = c.maneuver.filter(|m| tick < m.deadline || tick < c.cover_until_tick) {
+            let delta = maneuver.destination - position(i);
+            let planar = Vec3::new(delta.x, 0.0, delta.z);
+            return if planar.length() <= tactics::ARRIVAL_RADIUS {
+                Vec3::ZERO
+            } else {
+                planar.normalize_or_zero() * WALK_SPEED
+            };
+        }
         if c.retreating {
             if let Some(att) = c.last_attacker {
                 let a = att as usize;
@@ -1277,14 +1295,6 @@ impl WorldSim {
                     let dz = own.z - ap.z;
                     let d = (dx * dx + dz * dz).sqrt();
                     if d > 1e-3 {
-                        // Wave 18C: sidestep towards the cover side while the
-                        // cover timer runs, then run straight away.
-                        if c.cover_side != 0 && tick < c.cover_until_tick {
-                            let px = dz / d;
-                            let pz = -dx / d;
-                            let k = if c.cover_side > 0 { 1.0 } else { -1.0 };
-                            return Vec3::new(px * k * WALK_SPEED, 0.0, pz * k * WALK_SPEED);
-                        }
                         let s = WALK_SPEED / d;
                         return Vec3::new(dx * s, 0.0, dz * s);
                     }
@@ -1432,9 +1442,17 @@ impl WorldSim {
                 state.timed_action = NO_ACTION;
             }
             let state = &mut self.agents[i].combat;
+            if state.maneuver.is_some_and(|m| m.threat == id || m.support == Some(id)) {
+                state.maneuver = None;
+                state.cover_until_tick = 0;
+            }
             if state.los_candidate == Some(id) {
                 state.los_candidate = None;
                 state.candidate_since_tick = 0;
+            }
+            if state.pressure_source == Some(id) {
+                state.pressure_source = None;
+                state.suppressed_until = 0;
             }
             if state.last_attacker == Some(id) {
                 state.last_attacker = None;
@@ -1447,7 +1465,12 @@ impl WorldSim {
     }
 
     fn clear_combat_target(&mut self, i: usize) {
-        self.agents[i].combat.target = None;
+        let state = &mut self.agents[i].combat;
+        state.target = None;
+        state.supporting_until = 0;
+        if state.maneuver.is_some_and(|m| m.support.is_some()) {
+            state.maneuver = None;
+        }
         if let Some(word) = self.combat.listener_slots.get_mut(i / 64) {
             *word |= 1 << (i % 64);
         }
@@ -1491,6 +1514,8 @@ impl WorldSim {
         {
             let c = &mut self.agents[victim].combat;
             c.panic = true;
+            c.maneuver = None;
+            c.cover_until_tick = 0;
             c.panic_until_tick = tick.saturating_add(hold);
         }
         self.combat.panics += 1;
@@ -1534,7 +1559,7 @@ impl WorldSim {
                 }
                 let ally = match squad {
                     Some(s) => self.agents[j].squad == Some(s),
-                    None => cj.team == team,
+                    None => self.agents[j].squad.is_none() && cj.team == team,
                 };
                 if !ally {
                     continue;
@@ -1612,49 +1637,6 @@ impl WorldSim {
             y: pos.y,
             z: pos.z,
         });
-    }
-
-    /// Picks the lateral cover side (`+1` / `-1`) of a retreating agent: both
-    /// sides perpendicular to the attacker line are probed for blocking
-    /// geometry within [`COMBAT_COVER_PROBE`] metres; without a wall the side
-    /// alternates by agent parity. Returns `0` when there is no live attacker.
-    fn combat_choose_cover_side(&self, i: usize) -> i8 {
-        let Some(att) = self.agents[i].combat.last_attacker else {
-            return 0;
-        };
-        let a = att as usize;
-        if a >= self.agents.len() || !self.agents[a].combat.alive {
-            return 0;
-        }
-        let own = self.combat_ecs_pos(i);
-        let ap = self.combat_ecs_pos(a);
-        let dx = own.x - ap.x;
-        let dz = own.z - ap.z;
-        let d = (dx * dx + dz * dz).sqrt();
-        if d < 1e-3 {
-            return 0;
-        }
-        // Unit vector away from the attacker; perpendicular = cover direction.
-        let px = dz / d;
-        let pz = -dx / d;
-        let probe = |sx: f32, sz: f32| -> bool {
-            let origin = Vec3::new(own.x, own.y + 0.6, own.z);
-            let hit = self.physics.cast_ray_world(
-                origin,
-                Vec3::new(sx, 0.0, sz),
-                COMBAT_COVER_PROBE,
-            );
-            hit.hit && hit.distance <= COMBAT_COVER_PROBE
-        };
-        if probe(px, pz) {
-            1
-        } else if probe(-px, -pz) {
-            -1
-        } else if (i & 1) == 0 {
-            1
-        } else {
-            -1
-        }
     }
 
     /// Sets `target` of `i` to `t`, syncs the GOAP facts and schedules a replan.
@@ -2012,6 +1994,11 @@ impl WorldSim {
             a.timed_action = NO_ACTION;
             a.panic = false;
             a.cover_side = 0;
+            a.maneuver = None;
+            a.cover_until_tick = 0;
+            a.supporting_until = 0;
+            a.suppressed_until = 0;
+            a.pressure_source = None;
         }
         // Plan 72/S1: a dead agent is no longer hostile to the player and the
         // next life (respawn) starts `Neutral`.
@@ -2180,6 +2167,10 @@ impl WorldSim {
             self.step_brain(i, counters);
             return;
         }
+        let combat = &self.agents[i].combat;
+        if combat.maneuver.is_some() {
+            return;
+        }
         let ready_tick = step.ready_tick;
         if tick < ready_tick {
             return;
@@ -2285,6 +2276,7 @@ impl WorldSim {
             return false;
         }
         self.agents[i].combat.last_shot_tick = tick;
+        self.combat_apply_position_fire(i, t, tick);
         let ammo = self.agents[i].combat.ammo.saturating_sub(1);
         self.agents[i].combat.ammo = ammo;
         counters.shots += 1;
@@ -2575,13 +2567,6 @@ impl WorldSim {
         self.agents[i].combat.retreating = flee;
         if flee {
             counters.retreats += 1;
-            // Wave 18C: sidestep towards cover first (perpendicular to the line
-            // of fire), then run straight away.
-            let side = self.combat_choose_cover_side(i);
-            self.agents[i].combat.cover_side = side;
-            let until = self.tick.saturating_add(self.combat.timing.cover_ticks);
-            self.agents[i].combat.cover_until_tick = until;
-            self.combat.covers += 1;
         }
     }
 
@@ -2904,6 +2889,7 @@ impl WorldSim {
             // bounded combat queues.
             w.u64(c.candidate_since_tick);
             w.u64(c.contact_checked_tick);
+            tactics::encode(&mut w, c);
         }
         w.u64(self.counters.shots);
         w.u64(self.counters.hits);
@@ -2949,7 +2935,7 @@ impl WorldSim {
         let mut r = Reader::new(data);
         let err = |e: SnapshotError| format!("cannot restore combat state: {e}");
         let version = r.u32().map_err(err)?;
-        if version != COMBAT_SECTION_VERSION {
+        if version != 3 && version != COMBAT_SECTION_VERSION {
             return Err(format!(
                 "cannot restore combat state: unsupported Combat section version {version} (expected {COMBAT_SECTION_VERSION})"
             ));
@@ -3020,6 +3006,11 @@ impl WorldSim {
             // bounded target-search and stale-contact queues.
             let candidate_since_tick = r.u64().map_err(err)?;
             let contact_checked_tick = r.u64().map_err(err)?;
+            let (maneuver, suppressed_until, supporting_until, pressure_source) = if version >= 4 {
+                tactics::decode(&mut r, n, tick, cover_ticks, self.nav.as_ref())?
+            } else {
+                (None, 0, 0, None)
+            };
             states.push(AgentCombat {
                 alive,
                 death_tick: u64::MAX,
@@ -3039,6 +3030,10 @@ impl WorldSim {
                 cover_until_tick,
                 candidate_since_tick,
                 contact_checked_tick,
+                maneuver,
+                suppressed_until,
+                pressure_source,
+                supporting_until,
             });
         }
         // Plan 67 T3 + plan 72 S1 (owner decision 2026-12-27): the single
@@ -3891,6 +3886,90 @@ mod tests {
         sim.tick = tick;
         sim.combat.los_budget = COMBAT_LOS_BUDGET;
         sim.combat_prepare_scan();
+    }
+
+    fn tactical_test_world(agents: usize, wall: bool) -> WorldSim {
+        let mut sim = combat_test_world(agents);
+        let y = sim.nav_y_offset;
+        let nodes = [
+            gwe_nav::NodeDef { position: [0.0, 0.0, 0.0], links: [1, gwe_nav::INVALID_NODE, gwe_nav::INVALID_NODE, gwe_nav::INVALID_NODE] },
+            gwe_nav::NodeDef { position: [0.0, 0.0, 1.0], links: [0, 2, gwe_nav::INVALID_NODE, gwe_nav::INVALID_NODE] },
+            gwe_nav::NodeDef { position: [0.0, 0.0, 2.0], links: [1, gwe_nav::INVALID_NODE, gwe_nav::INVALID_NODE, gwe_nav::INVALID_NODE] },
+        ];
+        sim.nav = sim_snapshot::WorldNav::new(Some(NavGraph::from_nodes(
+            1.0, 2.0, [-2.0, -1.0, -2.0], [8.0, 3.0, 4.0], &nodes,
+        ).unwrap()));
+        sim.physics = RapierPhysicsWorld::new();
+        if wall {
+            sim.physics.add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(0.25, 2.0, 0.35))
+                    .at(Vec3::new(4.0, y, 1.0)),
+            ).unwrap();
+        }
+        sim.physics.step(sim.dt);
+        place_agent(&mut sim, 0, 0.0, y, 0.0);
+        place_agent(&mut sim, 1, 8.0, y, 0.0);
+        if agents > 2 {
+            place_agent(&mut sim, 2, 0.0, y, 0.0);
+        }
+        sim
+    }
+
+    #[test]
+    fn tactical_cover_is_reserved_and_only_counted_after_arrival() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = tactical_test_world(3, true);
+        let mut counts = TickCounters::default();
+        for slot in [0, 2] {
+            sim.agents[slot].combat.last_attacker = Some(1);
+            sim.agents[slot].combat.retreating = true;
+        }
+        sim.combat_tactics(0, &mut counts);
+        sim.combat_tactics(2, &mut counts);
+        let assignment = sim.agents[0].combat.maneuver.expect("reserve protected position");
+        assert!(sim.agents[2].combat.maneuver.is_none());
+        assert_eq!(sim.agents[0].combat.cover_until_tick, 0);
+        assert_eq!(sim.combat.covers, 0);
+        assert!(sim.combat_velocity(0, Vec3::ZERO).z > 0.0);
+
+        let p = assignment.destination;
+        place_agent(&mut sim, 0, p.x, p.y, p.z);
+        sim.tick = 3;
+        sim.combat_tactics(3, &mut counts);
+        assert_eq!(sim.agents[0].combat.cover_until_tick, 3 + sim.combat.timing.cover_ticks);
+        assert_eq!(sim.combat.covers, 1);
+        assert_eq!(sim.combat_velocity(0, Vec3::ZERO), Vec3::ZERO);
+        let bytes = sim.encode_combat_section().unwrap();
+        let snapshot = sim.decode_combat_section(Some(&bytes), 3).unwrap().unwrap();
+        assert_eq!(snapshot.states[0].maneuver.unwrap().destination, p);
+        assert_eq!(snapshot.states[0].cover_until_tick, 3 + sim.combat.timing.cover_ticks);
+    }
+
+    #[test]
+    fn tactical_flank_requires_confirmed_covering_fire_and_loses_it_on_removal() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = tactical_test_world(3, false);
+        let mut counts = TickCounters::default();
+        for slot in [0, 2] {
+            sim.agents[slot].squad = Some(0);
+            sim.agents[slot].combat.target = Some(1);
+        }
+        sim.combat_tactics(0, &mut counts);
+        assert!(sim.agents[0].combat.maneuver.is_none());
+
+        sim.combat_apply_position_fire(2, 1, 9);
+        sim.tick = 10;
+        sim.combat_tactics(10, &mut counts);
+        assert_eq!(sim.agents[0].combat.maneuver.unwrap().support, Some(2));
+        assert_eq!(sim.agents[1].combat.pressure_source, Some(2));
+        assert!(sim.agents[1].combat.suppressed_until > 10);
+        sim.forget_combat_agent(2);
+        assert!(sim.agents[0].combat.maneuver.is_none());
+        assert!(sim.agents[1].combat.pressure_source.is_none());
     }
 
     #[test]
