@@ -100,7 +100,7 @@ use sections::encode_world;
 /// deterministic `WorldSim` snapshot).
 #[allow(unused_imports)]
 pub use autosave::{
-    autosave_if_due, autosave_interval_secs, interval_ms, interval_ticks, AutosaveClock,
+    autosave_if_due, autosave_with_sync, autosave_interval_secs, interval_ms, interval_ticks, AutosaveClock,
     AutosaveOutcome, AutosaveTimer, AUTOSAVE_SLOT, MAX_AUTOSAVE_SECS,
 };
 #[allow(unused_imports)]

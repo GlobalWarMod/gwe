@@ -470,14 +470,16 @@ fn autosave_timer_queues_the_autosave_slot_and_skips_busy_or_level_less() {
     assert_eq!(timer.clock(), Some(AutosaveClock::Monotonic));
     timer.set_now_ms(Some(1_999));
     assert!(matches!(
-        autosave_if_due(&mut store, &mut timer, 1.0, 4_000, false, &inputs),
+        autosave_with_sync(&mut store, &mut timer, 1.0, 4_000, false, &inputs, || panic!("idle sync")),
         AutosaveOutcome::Idle
     ));
     timer.set_now_ms(Some(2_000));
-    let job = match autosave_if_due(&mut store, &mut timer, 1.0, 9_000, false, &inputs) {
+    let mut synced = false;
+    let job = match autosave_with_sync(&mut store, &mut timer, 1.0, 9_000, false, &inputs, || synced = true) {
         AutosaveOutcome::Queued(job) => job,
         other => panic!("expected Queued, got {other:?}"),
     };
+    assert!(synced);
     assert_eq!(job.slot, AUTOSAVE_SLOT);
     assert_eq!(job.slot, "autosave");
     assert_eq!(job.kind, gwe_save::SaveKind::Autosave);

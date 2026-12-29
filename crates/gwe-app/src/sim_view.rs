@@ -372,10 +372,21 @@ impl PoseQueues {
     }
 }
 
-/// Remote network player rendered as a skinned actor (wave 22B, produced from
-/// `gwe_net_session::net_app::players::RemotePlayerView`; the type itself moved to the
-/// shared session crate in wave 23A and is re-exported here for the renderer).
-pub use gwe_net_session::net_app::players::RemoteActorView;
+use gwe_net_session::net_app::players::{RemotePlayerView, EXTRAP_MAX_SPEED, MAX_EXTRAPOLATION_MS};
+
+// Drive direction and locomotion from the same interpolated displacement.
+// A newly visible peer or a network correction must not generate a stride.
+fn remote_step(from: Vec3, to: Vec3, dt: f32, ground_pair: bool) -> f32 {
+    if !ground_pair || dt <= 0.0 || !dt.is_finite() {
+        return 0.;
+    }
+    let distance = Vec3::new(to.x - from.x, 0., to.z - from.z).length();
+    if distance <= EXTRAP_MAX_SPEED * dt.min(0.25) + 0.001 {
+        distance
+    } else {
+        0.
+    }
+}
 
 /// Per-frame CPU timing of the sim-driven NPC renderer.
 #[derive(Clone, Copy, Debug, Default)]
@@ -424,6 +435,8 @@ struct SimActorFrame {
 struct SimActor {
     /// World epoch and NPC ID/generation. Remote actors have no local source.
     source: Option<(u64, (u32, u32))>,
+    remote_key: Option<(u16, u32)>,
+    remote_grounded: bool,
     tint: [f32; 4],
     /// Layered animation player (plan 57 L3): base locomotion layer with its
     /// own phase plus the upper-body overlay (aim/fire/reload/hit); with
@@ -494,6 +507,8 @@ impl SimActor {
         sm.seek(lib, 0.37 * fi);
         Self {
             source: None,
+            remote_key: None,
+            remote_grounded: false,
             tint,
             sm,
             direction: DirectionSelector::default(),
@@ -1226,7 +1241,7 @@ impl SimNpcView {
         &mut self,
         dt: f32,
         sim: Option<&WorldView>,
-        remote: &[RemoteActorView],
+        remote: &[RemotePlayerView],
         cull: SimCull,
         renderer: &mut Renderer,
     ) -> Result<SimNpcFrameStats, String> {
@@ -1247,8 +1262,9 @@ impl SimNpcView {
         self.inputs.refresh(sim);
         for (k, actor) in remote.iter().enumerate() {
             let index = n + k;
-            if actor.feet.is_finite() {
-                self.inputs.positions.push((index, actor.feet));
+            let feet = Vec3::from_array(actor.position);
+            if feet.is_finite() {
+                self.inputs.positions.push((index, feet));
             }
         }
 
@@ -1351,15 +1367,20 @@ impl SimNpcView {
                 // Selection only visits entries with finite feet positions.
                 let local = sim.filter(|_| agent < n);
                 let key = local.map(|s| (s.header().epoch, self.inputs.pulses[agent].key.unwrap()));
+                let remote_key = agent.checked_sub(n).map(|k| {
+                    let view = &remote[k];
+                    (view.peer.raw(), view.flags >> 2)
+                });
                 let slot = &mut states[agent];
                 let build = || {
                     let mut a = SimActor::with_mask(
                         agent, self.own_texture, lib, self.layer_profile, Arc::clone(&self.layer_mask),
                     );
                     a.source = key;
+                    a.remote_key = remote_key;
                     a
                 };
-                if slot.as_ref().is_some_and(|s| s.source != key) {
+                if slot.as_ref().is_some_and(|s| s.source != key || s.remote_key != remote_key) {
                     *slot.as_deref_mut().unwrap() = build();
                 }
                 let actor = slot.get_or_insert_with(|| Box::new(build()));
@@ -1413,9 +1434,10 @@ impl SimNpcView {
                     // Remote network player actor (wave 22B): the interpolated
                     // view already carries the model yaw, speed and alive flag;
                     // its representation time is the network frame delta.
-                    let remote = &remote[agent - n];
-                    let r_speed = if remote.speed.is_finite() {
-                        remote.speed.max(0.0)
+                    let view = &remote[agent - n];
+                    let remote = view.actor_view();
+                    let r_speed = if remote.speed.is_finite() && view.extrapolated_ms < MAX_EXTRAPOLATION_MS {
+                        remote.speed.clamp(0., EXTRAP_MAX_SPEED)
                     } else {
                         0.0
                     };
@@ -1425,7 +1447,7 @@ impl SimNpcView {
                     );
                     let sig = AnimSignals {
                         speed: r_speed,
-                        grounded: true,
+                        grounded: view.grounded,
                         aiming: false,
                         firing: false,
                         reloading: false,
@@ -1456,8 +1478,10 @@ impl SimNpcView {
                     };
                     let yaw = if remote.yaw.is_finite() { remote.yaw } else { 0.0 };
                     actor.yaw = yaw;
-                    actor.update_direction(lib, dt, r_speed * dt, prev_feet, feet);
-                    let _ = actor.sm.update_with_step(lib, &sig, dt, r_speed * dt);
+                    let step = remote_step(prev_feet, feet, dt, actor.remote_grounded && view.grounded);
+                    actor.remote_grounded = view.grounded;
+                    actor.update_direction(lib, dt, step, prev_feet, feet);
+                    let _ = actor.sm.update_with_step(lib, &sig, dt, step);
                     let after_transitions = actor.sm.transitions();
                     if after_transitions > before_transitions {
                         transitions[actor.sm.state().index()] +=
@@ -1705,6 +1729,22 @@ impl SimNpcView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_gait_tracks_ground_distance_not_air_or_corrections() {
+        for fps in [30, 60, 120, 240] {
+            let at = |i| Vec3::X * (i as f32 * 3. / fps as f32);
+            let d: f32 = (0..fps)
+                .map(|i| remote_step(at(i), at(i+1), 1. / fps as f32, true))
+                .sum();
+            assert!((d - 3.).abs() < 0.0001);
+        }
+        let dt = 1. / 60.;
+        assert_eq!(remote_step(Vec3::ZERO, Vec3::X * 0.1, dt, false), 0.);
+        assert_eq!(remote_step(Vec3::ZERO, Vec3::Y, dt, true), 0.);
+        assert_eq!(remote_step(Vec3::ZERO, Vec3::ZERO, dt, true), 0.);
+        assert_eq!(remote_step(Vec3::ZERO, Vec3::X * 5., dt, true), 0.);
+    }
 
     fn test_cull() -> SimCull {
         // Camera at origin looking down -Z, 60 deg vertical FOV, 16:9 aspect.

@@ -720,8 +720,16 @@ pub(crate) fn poll_autosave(
         || st.ui_lua.as_ref().is_some_and(|ui| {
             ui.has_open_modal() || ui.dialog().is_some_and(|dialog| dialog.is_open())
         });
-    let inputs = save_inputs(st, cvars);
-    let _ = save_app::autosave_if_due(store, timer, secs, tick, busy, &inputs);
+    let inputs = SaveInputs {
+        sim: st.sim.as_ref(),
+        player: st.player.as_ref(),
+        items: st.items.as_ref(),
+        ui_lua: st.ui_lua.as_ref(),
+        cvars,
+    };
+    let _ = save_app::autosave_with_sync(store, timer, secs, tick, busy, &inputs, || {
+        st.weather.sync_state(cvars);
+    });
 }
 #[cfg(test)]
 mod tests {

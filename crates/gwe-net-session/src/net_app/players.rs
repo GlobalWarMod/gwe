@@ -2020,9 +2020,9 @@ impl RemotePlayers {
         }
         // Interpolate between the bracketing pair.
         let mut pair: Option<(&RemoteSample, &RemoteSample)> = None;
-        for window in samples.iter().collect::<Vec<_>>().windows(2) {
-            if window[0].at_ms as f64 <= target && target <= window[1].at_ms as f64 {
-                pair = Some((window[0], window[1]));
+        for (a, b) in samples.iter().zip(samples.iter().skip(1)) {
+            if a.at_ms as f64 <= target && target <= b.at_ms as f64 {
+                pair = Some((a, b));
                 break;
             }
         }

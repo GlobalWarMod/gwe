@@ -4495,6 +4495,18 @@ mod tests {
             plan67_seed_candidates(&mut a, tick, 48);
             a.tick();
         }
+        // A quota of 32 can consume all three older cohorts out of 40.
+        // Set distinct ages on the actual pending queue at the save boundary.
+        for (rank, c) in a
+            .agents
+            .iter_mut()
+            .step_by(2)
+            .map(|agent| &mut agent.combat)
+            .filter(|c| c.los_candidate.is_some())
+            .enumerate()
+        {
+            c.candidate_since_tick = 29 - (rank % 4) as u64;
+        }
         let pending: Vec<(usize, u64)> = (0..48)
             .map(|k| 2 * k)
             .filter(|&i| a.agents[i].combat.los_candidate.is_some())

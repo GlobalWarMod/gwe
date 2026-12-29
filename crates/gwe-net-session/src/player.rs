@@ -1934,7 +1934,8 @@ fn level_physics(
         .ok()
         .and_then(|b| parse_gamemtl_lenient(&b));
     let veg = classify_cform(mesh, materials.as_ref());
-    let trimesh = build_cform_trimesh(mesh, &veg.solid_faces);
+    let mut trimesh = build_cform_trimesh(mesh, &veg.solid_faces);
+    gwe_sim::spawn_collision::append(&root, level, &mut trimesh);
     let (solid_verts, indices) = (trimesh.vertices, trimesh.indices);
     if indices.is_empty() {
         return Err(format!("cform '{vpath}': no valid triangles"));
@@ -4817,6 +4818,16 @@ mod tests {
             "player did not walk on {level} (best {moved_max} m in 1 s)"
         );
         println!("{level}: spawn_feet={start:?} best_1s_walk={moved_max:.2} m");
+    }
+
+    #[test]
+    fn labx8_spawn_barrel_blocks_player_world_queries() {
+        let Ok(root) = std::env::var("GWE_ROOT") else { return };
+        let world = load_level_physics(&root, "labx8", &PlayerConfig::default()).unwrap();
+        let pos = PVec3::new(-49.34256, -19.83903, 79.03638);
+        let hit = world.cast_ray_world(pos, PVec3::new(1., 0., 0.), 1.2);
+        assert!(hit.hit && (hit.distance - 0.247).abs() < 0.03, "{hit:?}");
+        assert!(world.capsule_blocked(pos, 0.55, 0.35));
     }
 
     #[test]

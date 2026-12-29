@@ -3090,8 +3090,11 @@ impl PhysicsWorld for RapierPhysicsWorld {
             .get_mut(id.0 as usize)
             .and_then(|slot| slot.as_mut())
             .ok_or(PhysicsError::InvalidCharacter(id))?;
-        // Keep the movement state of the last move: the capsule stays grounded and
-        // keeps its accumulated vertical speed and support height (plan 55 N4).
+        // A cancelled step must not retain the rejected upper support.
+        // Horizontal contact projections preserve the support cache (N4).
+        if ch.position.y != position.y {
+            ch.support_y = None;
+        }
         ch.position = to_vec(position);
         ch.velocity = Vector::ZERO;
         self.sync_character_pose(id);

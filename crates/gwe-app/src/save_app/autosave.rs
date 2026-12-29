@@ -502,6 +502,20 @@ pub fn autosave_if_due(
     busy: bool,
     inputs: &SaveInputs<'_>,
 ) -> AutosaveOutcome {
+    autosave_with_sync(store, timer, interval_secs, tick, busy, inputs, || {})
+}
+
+/// Synchronize runtime-owned state only after the actual timer decision.
+/// A separate preflight can miss a monotonic deadline between clock reads.
+pub fn autosave_with_sync(
+    store: &mut SaveStore,
+    timer: &mut AutosaveTimer,
+    interval_secs: f32,
+    tick: u64,
+    busy: bool,
+    inputs: &SaveInputs<'_>,
+    sync: impl FnOnce(),
+) -> AutosaveOutcome {
     timer.set_interval(interval_secs);
     timer.observe_store(store, tick);
     let due = if inputs.sim.is_some() {
@@ -524,6 +538,7 @@ pub fn autosave_if_due(
         timer.schedule_retry(tick);
         return AutosaveOutcome::Skipped("no loaded level");
     }
+    sync();
     match submit_save(store, AUTOSAVE_SLOT, inputs, SaveKind::Autosave) {
         Ok(job) => {
             timer.saves += 1;
