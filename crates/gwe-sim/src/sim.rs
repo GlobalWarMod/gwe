@@ -24,6 +24,8 @@
 //! only owns the capsule controllers and the static level trimesh.
 
 use std::collections::HashMap;
+#[path = "mt_overlap.rs"]
+mod mt_overlap;
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -3501,6 +3503,7 @@ impl WorldSim {
     pub fn tick(&mut self) -> TickCounters {
         let _z = gwe_profiler::zone!("sim/tick");
         let tick_t0 = Instant::now();
+        self.contacts.reset_dispatch();
         let tick = self.tick;
         let dt = self.dt;
         let mut counters = TickCounters::default();
@@ -3644,7 +3647,7 @@ impl WorldSim {
         // inter-character contacts now, before the proposals are applied to the
         // physics world (the corrected positions replace the proposals below).
         self.resolve_agent_contacts(&mut outcomes, dt);
-        let world_step_ns = self.step_physics(&outcomes, &mut counters);
+        let (world_step_ns, overlap) = self.step_physics(&outcomes, &mut counters);
 
         // f) commit -----------------------------------------------------------------------
         let t = Instant::now();
@@ -3754,6 +3757,28 @@ impl WorldSim {
             + publish_ns;
         detail.residual_ms = tick_ns.saturating_sub(accounted_ns) as f64 / 1e6;
         self.phase_detail.add(&detail);
+        // Keep conditional distributions for the same over-budget ticks.
+        // The first step includes initial BVH construction, tracked separately.
+        let slow = tick != 0 && tick_ns > 1_000_000_000 / u64::from(self.hz.max(1));
+        if let Some(sample) = overlap {
+            sample.publish(slow);
+        }
+        if slow && gwe_profiler::enabled() {
+            self.contacts.record_slow_dispatch();
+            for (name, value) in [
+                ("mt/slow/tick", tick_ns),
+                ("mt/slow/moves", move_batch_ns),
+                ("mt/slow/contacts", contact_ns[0]),
+                ("mt/slow/world_step", world_step_ns),
+                ("mt/slow/nav", nav_request_ns + nav_paths_ns + nav_follow_ns),
+                ("mt/slow/combat", combat_fire_ns + combat_sensors_ns + shots_ns),
+                ("mt/slow/commit", commit_ns),
+                ("mt/slow/publish", publish_ns),
+                ("mt/slow/residual", tick_ns.saturating_sub(accounted_ns)),
+            ] {
+                gwe_profiler::record_ns(name, value);
+            }
+        }
         counters
     }
     /// Pulls the ECS `Position` of every agent into the reused dense buffer.
@@ -4256,7 +4281,7 @@ impl WorldSim {
         &mut self,
         outcomes: &[CharacterMoveOutcome],
         counters: &mut TickCounters,
-    ) -> u64 {
+    ) -> (u64, Option<mt_overlap::Overlap>) {
         let dt = self.dt;
         let overlap = crowd_parallel(outcomes.len());
         let physics = &mut self.physics;
@@ -4328,6 +4353,10 @@ impl WorldSim {
         }
         let start = Instant::now();
         let _zone = gwe_profiler::zone!("sim/world_step");
+        if overlap && gwe_profiler::enabled() {
+            let sample = mt_overlap::Overlap::measure(start, || physics.step(dt), collect);
+            return (start.elapsed().as_nanos() as u64, Some(sample));
+        }
         if overlap {
             rayon::in_place_scope(|scope| {
                 scope.spawn(|_| {
@@ -4340,7 +4369,7 @@ impl WorldSim {
         } else {
             physics.step(dt);
         }
-        start.elapsed().as_nanos() as u64
+        (start.elapsed().as_nanos() as u64, None)
     }
 
     /// Writes physics outcomes into the ECS world and runs the native plan-step executor.

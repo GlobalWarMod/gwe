@@ -12,6 +12,7 @@ pub(super) struct Sample {
 pub(super) struct Dispatch(Option<Instant>);
 
 const METRICS: usize = 8;
+pub(super) type Times = Option<[u64; METRICS]>;
 
 impl Dispatch {
     pub(super) fn begin() -> Self {
@@ -38,20 +39,17 @@ impl Dispatch {
         self,
         samples: impl Iterator<Item = Sample>,
         names: [&'static str; METRICS],
-    ) {
-        if self.0.is_none() {
-            return;
-        }
+    ) -> Times {
+        self.0?;
         let joined = self.now();
-        let Some(values) = summarize(samples, joined) else {
-            return;
-        };
+        let values = summarize(samples, joined)?;
         #[cfg(test)]
         factory::record(names[0], values);
         for (name, value) in names.into_iter().zip(values) {
             gwe_profiler::record_ns(name, value);
             gwe_profiler::plot(name, value as f64 * 1e-6);
         }
+        Some(values)
     }
 }
 
@@ -146,7 +144,7 @@ mod tests {
         assert_eq!(summarize(std::iter::empty(), 40), None);
         let off = Dispatch(None);
         assert_eq!(off.now(), 0);
-        off.finish(
+        let _ = off.finish(
             std::iter::once_with(|| panic!("disabled batch read a sample")),
             ["unused"; METRICS],
         );

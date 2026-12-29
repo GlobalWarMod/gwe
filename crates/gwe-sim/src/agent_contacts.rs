@@ -296,6 +296,8 @@ pub struct ContactScratchStats {
 /// once warm).
 #[derive(Default)]
 pub struct AgentContacts {
+    grid_times: dispatch::Times,
+    solve_times: dispatch::Times,
     /// Final position changes by contact slot, valid only after group
     /// scatter with finite inputs. Empty selects the full comparison.
     corrected: Vec<u64>,
@@ -389,6 +391,24 @@ impl AgentContacts {
             self.serial_passes(physics, agents, positions, &mut report);
         }
         report
+    }
+
+    pub(crate) fn reset_dispatch(&mut self) {
+        self.grid_times = None;
+        self.solve_times = None;
+    }
+
+    pub(crate) fn record_slow_dispatch(&self) {
+        for (sample, names) in [
+            (self.grid_times, dispatch::batch_names!("mt/slow/grid")),
+            (self.solve_times, dispatch::batch_names!("mt/slow/solve_groups")),
+        ] {
+            if let Some(values) = sample {
+                for (name, value) in names.into_iter().zip(values) {
+                    gwe_profiler::record_ns(name, value);
+                }
+            }
+        }
     }
 
     pub(crate) fn corrected_slots(&self) -> &[u64] {

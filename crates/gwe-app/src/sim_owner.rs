@@ -2,6 +2,7 @@
 //! input / presentation messages cross the window boundary. No graphics,
 //! Lua, save store, audio device or window handles enter the simulation.
 mod commands;
+mod diagnostics;
 mod movement;
 
 use crate::{
@@ -404,7 +405,9 @@ impl World {
         let mut peak_carry = Duration::ZERO;
         // Hold the first ten observations until shutdown. Logging between
         // steps would add its own latency to the cold-start backlog.
-        let trace_start = starting && gwe_profiler::mode().collects_metrics();
+        let metrics = gwe_profiler::mode().collects_metrics();
+        let mut history = diagnostics::History::default();
+        let trace_start = starting && metrics;
         let mut cold = Vec::with_capacity(if trace_start { 10 } else { 0 });
         loop {
             let due = self.time
@@ -438,6 +441,7 @@ impl World {
             gwe_profiler::plot("mt6/late_ms", late);
             for tick in batch.ticks() {
                 let _step = gwe_profiler::zone!("mt6/step");
+                let warm = (metrics && !(trace_start && steps < 10)).then(diagnostics::History::begin);
                 let measure = (trace_start && steps < 10)
                     .then(|| (Instant::now(), self.rt.sim.times.world_step_ms));
                 let plan = single_step(batch, tick);
@@ -453,7 +457,9 @@ impl World {
                     host: None,
                     cull: None,
                 });
+                let run_start = warm.map(|_| Instant::now());
                 self.rt.run_ticks(&plan, local, self.shots.as_mut(), Some(&mut effects))?;
+                let run_end = warm.map(|_| Instant::now());
                 let pose = if let Some(pl) = self.player.as_ref() {
                     use gwe_physics::PhysicsWorld;
                     let state = self.rt.sim.physics.character_resume_state(pl.character)
@@ -525,6 +531,9 @@ impl World {
                     let mut out = output.lock().unwrap();
                     out.merge(plan, frame, &mut effects, shots);
                 }
+                if let (Some(start), Some(a), Some(b)) = (warm, run_start, run_end) {
+                    history.finish(tick, self.rt.hz, start, a, b);
+                }
                 if let Some((start, before)) = measure {
                     cold.push((
                         tick,
@@ -545,6 +554,7 @@ impl World {
             "mt6 startup: peak_carry_ms={:.3}",
             peak_carry.as_secs_f64() * 1000.
         );
+        history.report();
         for (tick, start, step, physics, backlog, dropped) in cold {
             println!(
                 "mt6 cold: tick={tick} start_ms={start:.3} step_ms={step:.3} world_step_ms={physics:.3} batch_carry_ms={backlog:.3} dropped={dropped}"
