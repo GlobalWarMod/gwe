@@ -86,10 +86,16 @@ pub struct Local {
     bytes: usize,
 }
 impl Local {
+    pub fn finish_upload(&mut self, cfg: &Config, a: &LevelAssets, renderer: &Renderer) {
+        self.cull = CullContext::from_scene(Some(a), renderer.views(), Some(&self.items), cfg);
+    }
+
     pub fn prepare(
         cfg: &Config,
-        a: &mut LevelAssets,
-        r: &Renderer,
+        a: &LevelAssets,
+        registry: Option<gwe_items::ItemRegistry>,
+        spawn: Option<gwe_alife::SpawnFile>,
+        tracker: Tracker,
         archive: Option<&[u8]>,
     ) -> Result<Box<Self>, String> {
         let name = &a.level_name;
@@ -105,6 +111,7 @@ impl Local {
                 name,
                 cfg.sim_agents,
                 cfg.sim_combat,
+                cfg.travel_alife,
                 a.collision.as_ref().map(|(m, b)| (m, *b)),
             )?;
             rt.sim
@@ -143,14 +150,7 @@ impl Local {
                 a.collision.as_ref().map(|(m, _)| m),
             )?,
         };
-        let tracker = Tracker::new(root, name).map_err(|e| e.to_string())?;
-        let mut items = ItemsApp::install(
-            root,
-            Some(name),
-            &a.static_visuals,
-            a.registry.take(),
-            a.spawn.take(),
-        );
+        let mut items = ItemsApp::install(root, Some(name), &a.static_visuals, registry, spawn);
         if let Some((_, loot)) = saved {
             items.decode_state(&mut Reader::new(loot))?;
             log::info!(
@@ -159,14 +159,14 @@ impl Local {
                 sim.is_some()
             );
         }
-        let cull = CullContext::from_scene(Some(a), r.views(), Some(&items), cfg);
+
         Ok(Box::new(Self {
             identity: None,
             sim,
             player,
             tracker,
             items,
-            cull,
+            cull: None,
             focus: a.focus,
             bytes,
         }))
@@ -223,7 +223,12 @@ impl Journey {
             self.traffic = Traffic::load(a.store);
         }
         if let (Some(rt), Some(t)) = (a.sim.as_mut(), a.tracker.as_ref()) {
-            self.traffic.step(rt, t, a.store);
+            self.traffic.step(
+                rt,
+                t,
+                a.store,
+                self.pending.as_ref().map(|(d, _, _)| d.level.as_str()),
+            );
         }
         if let Some(dest) = a.tracker.as_mut()?.take_destination() {
             if self.pending.is_none() {
@@ -269,6 +274,7 @@ impl Journey {
             loader.request(None);
             if a.store.atlas().contains_key(&dest.level) {
                 if let Some(target) = a.sim.as_ref().and_then(|rt| rt.sim.campaign_time()) {
+                    let gone = self.traffic.departures(&dest.level);
                     let work = std::thread::Builder::new()
                         .name("gwe-offline".into())
                         .spawn(move || {
@@ -277,6 +283,14 @@ impl Journey {
                                 .as_mut()
                                 .and_then(|l| l.sim.as_mut())
                                 .ok_or("missing offline sim")?;
+                            rt.sim.remove_departed(&gone)?;
+                            if !gone.is_empty() {
+                                log::info!(
+                                    "NPC removed before catchup {} count={}",
+                                    rt.level,
+                                    gone.len()
+                                );
+                            }
                             let debt = rt.sim.offline_ticks_until(target)?;
                             let timer = Instant::now();
                             rt.sim.advance_offline(debt)?;
@@ -381,6 +395,9 @@ impl Journey {
             // and cancelled generations never publish it.
             if let Some((root, identity)) = next.identity.take() {
                 a.store.install_travel_identity(&root, identity);
+            }
+            if let Some(old) = next.sim.as_ref() {
+                self.traffic.exchanged(old, &d.level, a.store);
             }
             a.store.world_installed();
             Ok(())

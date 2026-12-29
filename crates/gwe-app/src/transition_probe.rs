@@ -66,6 +66,7 @@ pub(super) struct Destination {
     pub angle: [f32; 3],
 }
 
+#[derive(Clone)]
 struct Zone {
     destination: Option<Destination>,
     id: u32,
@@ -75,6 +76,7 @@ struct Zone {
     inside: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct Tracker(
     Vec<Zone>,
     Option<Vec3>,
@@ -86,12 +88,20 @@ impl Tracker {
     pub(super) fn new(root: &str, level: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let path = std::path::Path::new(root).join("gamedata/spawns/all.spawn");
         let (graph, _) = GameGraph::load_from_spawn_file(&path)?;
-        let source = graph.level_by_name(level).ok_or("unknown level")?.id;
         let spawn = SpawnFile::load_all_spawn_file(&path)?;
+        Self::from_spawn(&graph, &spawn, level)
+    }
+
+    pub(super) fn from_spawn(
+        graph: &GameGraph,
+        spawn: &SpawnFile,
+        level: &str,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let source = graph.level_by_name(level).ok_or("unknown level")?.id;
         let objects: HashMap<_, _> = spawn.objects.iter().map(|o| (o.spawn_id, o)).collect();
         let mut zones = Vec::new();
         for t in &spawn.transitions {
-            let Ok((from, to)) = t.validate_graph(&graph) else {
+            let Ok((from, to)) = t.validate_graph(graph) else {
                 log::warn!("transition-probe invalid edge spawn={}", t.spawn_id);
                 continue;
             };
@@ -127,7 +137,7 @@ impl Tracker {
             zones,
             None,
             None,
-            super::offline_routes::Routes::from_spawn(&graph, &spawn),
+            super::offline_routes::Routes::from_spawn(graph, spawn),
         ))
     }
     pub(super) fn len(&self) -> usize {

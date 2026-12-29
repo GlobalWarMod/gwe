@@ -18,7 +18,7 @@ fn valid(level: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
-pub(crate) fn startup_level(root: &str, slot: &str) -> Result<(String, Option<usize>), String> {
+pub(crate) fn startup_level(root: &str, slot: &str) -> Result<(String, Option<(usize, bool)>), String> {
     let file = SaveStore::new(root, None)
         .slot_manager()
         .load(slot)
@@ -33,7 +33,7 @@ pub(crate) fn startup_level(root: &str, slot: &str) -> Result<(String, Option<us
             if world.level != *level || world.agents as usize > s.bytes.len() {
                 return Err("invalid world metadata or agent count".into());
             }
-            Some(world.agents as usize)
+            Some((world.agents as usize, world.snapshot.header.flags & gwe_world::snapshot::FLAG_ALIFE != 0))
         }
         Some(_) => return Err("unsupported World/Sim version".into()),
         None => None,

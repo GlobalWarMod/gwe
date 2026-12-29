@@ -162,7 +162,7 @@ impl SimRuntime {
         agents: usize,
         combat: bool,
     ) -> Result<Self, String> {
-        Self::new_with_cform(root, level, agents, combat, None)
+        Self::new_with_cform(root, level, agents, combat, false, None)
     }
 
     pub fn new_with_cform(
@@ -170,6 +170,7 @@ impl SimRuntime {
         level: &str,
         agents: usize,
         combat: bool,
+        alife: bool,
         prepared: Option<(&gwe_assets_xray::CformMesh, usize)>,
     ) -> Result<Self, String> {
         let _z = gwe_profiler::zone!("sim/build");
@@ -178,6 +179,7 @@ impl SimRuntime {
             level: level.to_owned(),
             agents,
             hz: 60,
+            alife,
             combat,
             // Plan 44A: deterministic stepping — the per-tick plan/nav counts
             // (`plan_budget` / `nav_budget`, default 32) still bound the work,

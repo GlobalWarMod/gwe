@@ -83,6 +83,93 @@ impl Routes {
     }
 }
 
+/// Per-decision census, keyed by the two combat teams used by travel packets.
+/// A single census can be shared by all parties in a mailbox pass.
+#[derive(Default, Debug)]
+pub(super) struct Front(BTreeMap<String, [usize; 2]>);
+impl Front {
+    pub(super) fn add(&mut self, level: &str, team: usize, count: usize) {
+        let row = match self.0.get_mut(level) {
+            Some(row) => row,
+            None => self.0.entry(level.to_owned()).or_default(),
+        };
+        row[team & 1] = row[team & 1].saturating_add(count);
+    }
+    fn strength(&self, level: &str, team: usize) -> (usize, usize) {
+        let row = self.0.get(level).copied().unwrap_or_default();
+        (row[team & 1], row[(team & 1) ^ 1])
+    }
+}
+impl Routes {
+    /// Directed breadth-first search over levels only. Keep the first gate on each
+    /// shortest path so intermediate levels do not require loading any scenes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn strategic(
+        &self,
+        front: &Front,
+        current: &str,
+        previous: &str,
+        active: &str,
+        team: usize,
+        size: usize,
+        seed: u64,
+        goal: Option<&str>,
+    ) -> Option<(String, [f32; 3], String)> {
+        use std::collections::{BTreeSet, VecDeque};
+        if current == active || size == 0 {
+            return None;
+        }
+        let (ours, enemies) = front.strength(current, team);
+        let remaining = ours.saturating_sub(size);
+        // Keep defenders on contested ground, and garrison newly secured objectives.
+        if (enemies > 0 && remaining <= enemies) || (goal == Some(current) && remaining == 0) {
+            return None;
+        }
+        let mut visited = BTreeSet::from([current]);
+        let mut queue = VecDeque::from([(current, current, 0usize)]);
+        let mut best = None;
+        while let Some((at, first, hops)) = queue.pop_front() {
+            let Some(edges) = self.0.get(at) else {
+                continue;
+            };
+            for dst in edges.keys().map(String::as_str) {
+                if dst == active || (hops == 0 && dst == previous) || !visited.insert(dst) {
+                    continue;
+                }
+                let (friends, foes) = front.strength(dst, team);
+                // No suicide attacks, including on intermediate legs.
+                if foes > friends.saturating_add(size) {
+                    continue;
+                }
+                let gate = if hops == 0 { dst } else { first };
+                queue.push_back((dst, gate, hops + 1));
+                // Reinforce threatened allies before attacking isolated enemies.
+                // Secure neutral territory only if no higher priority order exists.
+                let priority = match (friends, foes) {
+                    (0, 0) => 1,
+                    (0, _) => 2,
+                    (a, b) if b >= a => 3,
+                    _ => continue,
+                };
+                let tie = dst
+                    .bytes()
+                    .fold(seed, |h, b| (h ^ u64::from(b)).wrapping_mul(1099511628211));
+                let score = (priority, Some(dst) == goal, std::cmp::Reverse(hops), tie);
+                if best.as_ref().is_none_or(|(old, _, _)| score > *old) {
+                    best = Some((score, gate, dst));
+                }
+            }
+        }
+        let (_, gate, target) = best?;
+        let markers = self.0.get(current)?.get(gate)?;
+        Some((
+            gate.into(),
+            markers[seed as usize % markers.len()],
+            target.into(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +222,56 @@ mod tests {
             && e.position == feet
             && e.validate_graph(&graph)
                 .is_ok_and(|(src, _)| graph.level(src).unwrap().name == "l02_garbage")));
+    }
+
+    #[test]
+    fn offline_routes_reinforce_then_hold_the_objective() {
+        let mut r = Routes::default();
+        for (a, b) in [
+            ("home", "neutral"),
+            ("home", "via"),
+            ("via", "fort"),
+            ("fort", "neutral"),
+            ("via", "home"),
+        ] {
+            r.insert(a, b, [2.; 3]);
+        }
+        let mut front = Front::default();
+        front.add("home", 0, 3);
+        front.add("fort", 0, 1);
+        front.add("fort", 1, 3);
+        let next = r
+            .strategic(&front, "home", "", "live", 0, 3, 7, None)
+            .unwrap();
+        assert_eq!(next, ("via".into(), [2.; 3], "fort".into()));
+        assert_eq!(
+            r.strategic(&front, "via", "home", "live", 0, 3, 7, Some(&next.2))
+                .unwrap()
+                .0,
+            "fort"
+        );
+        front.add("fort", 0, 3);
+        assert!(r
+            .strategic(&front, "fort", "via", "live", 0, 3, 7, Some("fort"))
+            .is_none());
+    }
+    #[test]
+    fn offline_routes_replan_if_cut_off_or_outnumbered() {
+        let mut r = Routes::default();
+        for dst in ["fallback", "objective", "return"] {
+            r.insert("start", dst, [0.; 3]);
+        }
+        let mut f = Front::default();
+        let route = |f: &Front, active: &str| {
+            r.strategic(f, "start", "return", active, 1, 2, 2, Some("objective"))
+                .unwrap()
+                .0
+        };
+        assert_eq!(route(&f, "live"), "objective");
+        assert_eq!(route(&f, "objective"), "fallback");
+        f.add("objective", 0, 3);
+        assert_eq!(route(&f, "live"), "fallback");
+        f.add("objective", 1, 1);
+        assert_eq!(route(&f, "live"), "objective");
     }
 }

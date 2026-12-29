@@ -14,6 +14,7 @@ use std::{
 };
 pub const RESERVE: usize = 32;
 pub const KEY: &str = "__transit";
+mod residents;
 const LIMIT: usize = 65536;
 
 pub fn configure(cfg: &mut Config) -> Result<(), String> {
@@ -23,13 +24,15 @@ pub fn configure(cfg: &mut Config) -> Result<(), String> {
             return Err("saved level differs from requested level".into());
         }
         cfg.level = Some(level);
-        if let Some(n) = count {
+        if let Some((n, alife)) = count {
+            cfg.travel_alife = alife;
             cfg.sim = true;
             cfg.sim_agents = n;
         } else if cfg.sim {
             return Err("save has no simulation".into());
         }
-    } else if cfg.sim {
+    } else if cfg.sim || cfg.travel_alife {
+        cfg.sim = true;
         cfg.sim_agents = cfg
             .sim_agents
             .checked_add(RESERVE)
@@ -83,6 +86,7 @@ fn now(rt: &SimRuntime) -> u64 {
     })
 }
 struct Ticket {
+    goal: Option<String>,
     identities: Vec<Actor>,
     previous: String,
     next_ms: u64,
@@ -92,6 +96,7 @@ struct Ticket {
 }
 #[derive(Default)]
 pub struct Traffic {
+    dormant: BTreeMap<String, residents::Dormant>,
     aliases: BTreeMap<Actor, Actor>,
     waiting: VecDeque<Ticket>,
     pending: usize,
@@ -126,7 +131,7 @@ impl Traffic {
     }
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.raw(b"NPC2");
+        w.raw(b"NPC3");
         w.u32(self.aliases.len() as u32);
         for (a, id) in &self.aliases {
             a.write(&mut w);
@@ -136,6 +141,10 @@ impl Traffic {
         for t in &self.waiting {
             w.u32(t.identities.len() as u32);
             w.str(&t.previous);
+            w.u32(t.goal.is_some() as u32);
+            if let Some(goal) = &t.goal {
+                w.str(goal);
+            }
             w.u64(t.next_ms);
             for id in &t.identities {
                 id.write(&mut w);
@@ -148,13 +157,19 @@ impl Traffic {
                 w.bytes(packet);
             }
         }
+        w.u32(self.dormant.len() as u32);
+        for (name, d) in &self.dormant {
+            w.str(name);
+            d.write(&mut w);
+        }
         w.into_vec()
     }
     pub fn decode(data: &[u8]) -> Result<Self, String> {
         let mut r = Reader::new(data);
         let version = r.read_exact(4, "NPC version").map_err(|e| e.to_string())?;
         let legacy = version == b"NPC1";
-        if !legacy && version != b"NPC2" {
+        let v3 = version == b"NPC3";
+        if !legacy && !v3 && version != b"NPC2" {
             return Err("bad NPC archive".into());
         }
         let mut out = Self::default();
@@ -184,6 +199,15 @@ impl Traffic {
                 return Err("invalid party size".into());
             }
             let previous = if legacy { None } else { Some(level(&mut r)?) };
+            let goal = if v3 {
+                match r.u32().map_err(|e| e.to_string())? {
+                    0 => None,
+                    1 => Some(level(&mut r)?),
+                    _ => return Err("invalid order".into()),
+                }
+            } else {
+                None
+            };
             let next_ms = if legacy {
                 0
             } else {
@@ -221,6 +245,7 @@ impl Traffic {
             }
             out.pending += size;
             out.waiting.push_back(Ticket {
+                goal,
                 identities,
                 previous,
                 next_ms,
@@ -228,6 +253,22 @@ impl Traffic {
                 feet,
                 packets,
             });
+        }
+        if v3 {
+            let n = r.u32().map_err(|e| e.to_string())?;
+            if n > 256 {
+                return Err("too many dormant levels".into());
+            }
+            for _ in 0..n {
+                let name = level(&mut r)?;
+                if out
+                    .dormant
+                    .insert(name, residents::Dormant::read(&mut r)?)
+                    .is_some()
+                {
+                    return Err("duplicate dormant level".into());
+                }
+            }
         }
         if !r.is_empty() {
             return Err("trailing NPC archive bytes".into());
@@ -249,6 +290,7 @@ impl Traffic {
         self.pending += identities.len();
         log::info!("NPC departed {:?} {} -> {}", identities, rt.level, d.level);
         self.waiting.push_back(Ticket {
+            goal: None,
             identities,
             previous: rt.level.clone(),
             next_ms: now(rt).saturating_add(DWELL_MS),
@@ -270,7 +312,13 @@ impl Traffic {
         self.publish(store);
         Ok(())
     }
-    pub fn step(&mut self, rt: &mut SimRuntime, t: &Tracker, store: &mut SaveStore) {
+    pub fn step(
+        &mut self,
+        rt: &mut SimRuntime,
+        t: &Tracker,
+        store: &mut SaveStore,
+        locked: Option<&str>,
+    ) {
         let tick = rt.ticks();
         if self.last == Some(tick) {
             return;
@@ -280,8 +328,10 @@ impl Traffic {
         let mut dirty = false;
         let count = rt.sim.agent_count();
         self.previous.resize(count, None);
-        if retry && !self.waiting.is_empty() {
+        if retry && (!self.waiting.is_empty() || !self.dormant.is_empty()) {
             let time = now(rt);
+            let front = self.front(time);
+            dirty |= self.release(&t.3, time, locked, &front);
             let mut attempts = 0;
             // Rotate the prefix so occupied markers cannot starve the rest.
             for _ in 0..self.waiting.len().min(512) {
@@ -318,14 +368,7 @@ impl Traffic {
                     msg.next_ms = time.saturating_add(DWELL_MS);
                     dirty = true;
                 } else if time >= msg.next_ms {
-                    let lead = &msg.identities[0];
-                    let seed = ((lead.1 as u64) << 32) ^ lead.2 as u64 ^ msg.next_ms;
-                    if let Some((dst, feet)) = t.3.next(&msg.dst, &msg.previous, &rt.level, seed) {
-                        log::info!("NPC offline {:?} {} -> {}", msg.identities, msg.dst, dst);
-                        msg.previous = std::mem::replace(&mut msg.dst, dst);
-                        msg.feet = feet;
-                    }
-                    msg.next_ms = time.saturating_add(DWELL_MS);
+                    msg.advance(&t.3, &front, &rt.level, time);
                     dirty = true;
                 }
                 self.waiting.push_back(msg);
