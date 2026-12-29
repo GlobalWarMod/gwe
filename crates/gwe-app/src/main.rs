@@ -4204,7 +4204,11 @@ fn run_headless(
         {
             // Deterministic headless stepping: fixed 1/60 s per frame (the
             // `--fixed-time` clock only freezes renderer animation visuals).
-            let dt_weather = weather_cursor.advance(sim.as_ref().map(campaign_stamp), fixed_dt);
+            let stamp = sim.as_ref().map(campaign_stamp);
+            if let Some(ui) = ui_lua.as_ref() {
+                ui.lua_dialogs().advance_quest_clock(stamp.map(|(_, ms)| ms));
+            }
+            let dt_weather = weather_cursor.advance(stamp, fixed_dt);
             weather_rt.frame(
                 &mut renderer,
                 &cvars,
@@ -7363,6 +7367,9 @@ fn run_windowed(
                         // only freezes the renderer animation clock.
                         let stamp = st.owner.as_ref().map(|o| o.frame.campaign_stamp)
                             .or_else(|| st.sim.as_ref().map(campaign_stamp));
+                        if let Some(ui) = st.ui_lua.as_ref() {
+                            ui.lua_dialogs().advance_quest_clock(stamp.map(|(_, ms)| ms));
+                        }
                         let dt_weather = st.weather_cursor.advance(stamp, dt);
                         let WindowedState {
                             renderer,

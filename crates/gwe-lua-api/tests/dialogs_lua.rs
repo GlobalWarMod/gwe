@@ -935,3 +935,98 @@ fn quest_journal_survives_reload_and_turn_in_commits_once() {
     assert_eq!(api.inventory().money(), 43);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn quest_deadline_restores_and_wins_over_ready_turn_in() {
+    let (api, root) = api_with_branch("quest_deadline");
+    let dialogs = api.dialogs();
+    api.inventory().set_money(0);
+    api.eval(r#"
+        assert(not gwe.quests.accept("timed", "a", "marker", "info", "done", 10, 1000))
+    "#).unwrap();
+    dialogs.advance_quest_clock(Some(20_000));
+    api.eval(r#"
+        local q = gwe.quests
+        assert(q.accept("timed", "a", "marker", "info", "done", 10, 1000))
+        assert(q.accept("advance", "b", "marker", "info", "done", 20, 2000))
+        gwe.dialogs.set_info("done", true)
+    "#).unwrap();
+    let mut writer = gwe_save::Writer::new();
+    dialogs.encode_state(&mut writer);
+    dialogs.reset_state();
+    dialogs.decode_state(&mut gwe_save::Reader::new(&writer.into_vec())).unwrap();
+    api.eval(r#"assert(not gwe.quests.turn_in("timed"))"#).unwrap();
+
+    dialogs.advance_quest_clock(Some(20_999));
+    api.eval(r#"
+        local j = gwe.quests.journal()
+        assert(j[2].id == "timed" and j[2].ready and j[2].deadline_ms == "21000")
+    "#).unwrap();
+    dialogs.advance_quest_clock(Some(21_000));
+    api.eval(r#"
+        local q = gwe.quests
+        local task = q.journal()[2]
+        assert(task.stage == "expired" and task.target == nil and not task.ready)
+        assert(not q.turn_in("timed") and not q.cancel("timed"))
+        assert(q.turn_in("advance") and not q.turn_in("advance"))
+    "#).unwrap();
+    dialogs.advance_quest_clock(Some(30_000));
+    assert_eq!(api.inventory().money(), 20);
+    assert_eq!(eval_str(&api, "return gwe.quests.journal()[1].stage"), "completed");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn quest_catalog_imports_ltx_includes_and_refuses_unsupported_behaviors() {
+    let (api, root) = api_with_branch("quest_catalog");
+    let config = root.join("gamedata/configs/misc");
+    std::fs::create_dir_all(config.join("tasks")).unwrap();
+    std::fs::write(config.join("task_manager.ltx"), "#include \"tasks\\sample.ltx\"\n").unwrap();
+    std::fs::write(config.join("tasks/sample.ltx"), r#"
+[visit]
+title = visit_title
+target = exit
+condlist_0 = {+visited} complete
+
+[dynamic]
+title_functor = legacy_title
+target_functor = legacy_target
+condlist_0 = {=predicate()} complete
+on_complete = %=legacy_reward%
+"#).unwrap();
+    api.eval(r#"
+        local q = gwe.quests
+        local entries = q.catalog()
+        assert(#entries == 2)
+        assert(entries[1].id == "dynamic" and not entries[1].supported)
+        assert(entries[1].target_functor == "legacy_target")
+        assert(entries[2].id == "visit" and entries[2].supported)
+        assert(not q.accept_catalog("dynamic", "factory", "exit"))
+        assert(q.accept_catalog("VISIT", "factory", entries[2].target))
+        assert(q.journal()[1].title == "visit_title")
+        assert(not q.turn_in("visit"))
+        gwe.dialogs.set_info("visited", true)
+        assert(q.turn_in("visit"))
+        assert(not q.turn_in("visit"))
+    "#).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn quest_catalog_imports_real_global_war_tasks_when_installed() {
+    let root = [Path::new(REAL_GAME), Path::new(r"C:\Games\stalker\GW\GlobalWar")]
+        .into_iter().find(|root| root.join("gamedata/configs/misc/task_manager.ltx").is_file());
+    let Some(root) = root else { return };
+    let api = LuaApi::open(root, LuaApiConfig::default()).unwrap();
+    api.eval(r#"
+        local entries = gwe.quests.catalog()
+        assert(#entries >= 100)
+        local found = false
+        for _, task in ipairs(entries) do
+            if task.id == "warlab_kill_crazy_entity" then
+                found = task.title == "warlab_kill_crazy_entity_title" and task.supported
+            end
+        end
+        assert(found)
+    "#).unwrap();
+}
