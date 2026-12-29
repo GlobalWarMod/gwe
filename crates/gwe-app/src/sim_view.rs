@@ -429,7 +429,7 @@ impl SimNpcFrameStats {
 /// L3) captured from the actor's [`LayeredAnimator`], independent from the
 /// mutable player so two completed ticks can be interpolated at render time.
 type SimPose = LayeredPoseView;
-mod stance;
+pub(crate) mod stance;
 
 // Preserve batch parallelism while skipping identical palettes throughout the batch.
 // Local skin matrices depend on pose and layer mask, not the actor's root.
@@ -1352,6 +1352,15 @@ impl SimNpcView {
     /// the two completed simulation snapshots of every agent (root position,
     /// yaw by the short arc, clip phase across the cycle boundary; plan 57
     /// T1). Remote players use the network representation time (`dt`).
+    pub(crate) fn exchange_ground(&mut self, contacts: stance::Contacts) {
+        self.stance.contacts = contacts;
+        self.stance.pending = Default::default();
+    }
+
+    pub(crate) fn ground_requests(&self) -> stance::Requests {
+        self.stance.pending
+    }
+
     pub fn update_with_remote(
         &mut self,
         dt: f32,

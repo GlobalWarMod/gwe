@@ -7511,6 +7511,7 @@ fn run_windowed(
                             .unwrap_or_default();
                         if let (Some(sv), Some(view)) = (st.sim_view.as_mut(), frame_world.as_deref()) {
                             let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
+                            sv.exchange_ground(st.owner.as_ref().map(|o| o.frame.npc_ground).unwrap_or_default());
                             match sv.update_with_remote(
                                 sdt,
                                 Some(view),
@@ -7871,6 +7872,7 @@ fn run_windowed(
                             );
                         }
                         if st.threaded && !barrier {
+                            owner_input.npc_ground = st.sim_view.as_ref().map(|v| v.ground_requests()).unwrap_or_default();
                             owner_input.weapon = weapon_input;
                             owner_input.muzzle = st.viewmodel.as_ref().and_then(weapon_app::muzzle_from_viewmodel);
                             if let Err(e) = st.start_owner(owner_input) {

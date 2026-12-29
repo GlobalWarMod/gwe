@@ -207,6 +207,7 @@ impl WeaponFxSink for Effects {
 }
 
 pub(super) struct Frame {
+    pub npc_ground: crate::sim_view::stance::Contacts,
     pub campaign_stamp: (u64, u128),
     pub view: Arc<world_view::WorldView>,
     pub body: Option<body_app::BodyInput>,
@@ -409,6 +410,7 @@ impl World {
     ) -> Frame {
         let pl = self.player.as_ref();
         Frame {
+            npc_ground: Default::default(),
             campaign_stamp: crate::campaign_stamp(&self.rt),
             view: self
                 .views
@@ -582,6 +584,7 @@ impl World {
                     });
                 let wall = input.wall_ray.map(|ray| ray.sample(&self.rt.sim.physics));
                 let mut frame = self.frame(laser, wall, cuts);
+                frame.npc_ground = input.npc_ground.resolve(&self.rt.sim.physics);
                 if let Some(pl) = self.player.as_ref().filter(|_| input.camera_motion) {
                     frame.motion_sample = frame.motion_sample.checked(pl, &self.rt.sim.physics);
                 }

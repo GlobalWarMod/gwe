@@ -52,8 +52,50 @@ fn anchor(old: Option<Lock>, key: Key, frame: u64, point: Vec3) -> Lock {
         point: keep.map_or(point, |x| x.point),
     }
 }
+#[derive(Clone, Copy)]
+struct Probe {
+    key: Key,
+    origin: Vec3,
+}
+impl Probe {
+    fn cast(self, scene: &dyn gwe_physics::PhysicsWorld) -> Option<(f32, Vec3)> {
+        use gwe_physics::Vec3 as V;
+        let p = self.origin;
+        let hit = scene.cast_ray_world(V::new(p.x, p.y + 0.27, p.z), V::new(0., -1., 0.), 0.54);
+        if !hit.hit {
+            return None;
+        }
+        let n = hit.normal;
+        support(hit.point.y - p.y, Vec3::new(n.x, n.y, n.z))
+    }
+}
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Requests([Option<Probe>; LIMIT]);
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Contacts([Option<(Probe, f32, Vec3)>; LIMIT]);
+impl Requests {
+    pub(crate) fn resolve(self, scene: &dyn gwe_physics::PhysicsWorld) -> Contacts {
+        Contacts(self.0.map(|q| {
+            let p = q?;
+            let (dy, n) = p.cast(scene)?;
+            Some((p, dy + p.origin.y, n))
+        }))
+    }
+}
+impl Contacts {
+    fn lookup(&self, current: Probe) -> Option<(f32, Vec3)> {
+        self.0.iter().flatten().find_map(|&(p, y, n)| {
+            if current.key != p.key || p.origin.distance_squared(current.origin) > 0.05 * 0.05 {
+                return None;
+            }
+            support(y - current.origin.y, n)
+        })
+    }
+}
 #[derive(Default)]
 pub(super) struct Batch {
+    pub(super) pending: Requests,
+    pub(super) contacts: Contacts,
     locks: [Option<Lock>; LIMIT],
     corrected: [Vec<Mat4>; LIMIT],
     scratch: LayeredScratch,
@@ -83,6 +125,7 @@ impl Batch {
         lib: &AnimLibrary,
         mask: &[f32],
     ) {
+        self.pending = Requests::default();
         let previous = std::mem::take(&mut self.locks);
         for skin in &mut self.corrected {
             skin.clear();
@@ -153,21 +196,16 @@ impl Batch {
             );
             self.locks[i] = Some(lock);
             let floor = model.w_axis.y;
-            let (rise, normal) = ground
-                .and_then(|physics| {
-                    use gwe_physics::Vec3 as V;
-                    let hit = physics.cast_ray_world(
-                        V::new(lock.point.x, floor + 0.27, lock.point.z),
-                        V::new(0., -1., 0.),
-                        0.54,
-                    );
-                    if !hit.hit {
-                        return None;
-                    }
-                    let n = hit.normal;
-                    support(hit.point.y - floor, Vec3::new(n.x, n.y, n.z))
-                })
-                .unwrap_or((0., Vec3::Y));
+            let probe = Probe {
+                key,
+                origin: Vec3::new(lock.point.x, floor, lock.point.z),
+            };
+            self.pending.0[i] = Some(probe);
+            let contact = match ground {
+                Some(scene) => probe.cast(scene),
+                None => self.contacts.lookup(probe),
+            };
+            let (rise, normal) = contact.unwrap_or((0., Vec3::Y));
             let delta = Vec3::Y * rise + (lock.point - point) * Vec3::new(1., 0., 1.);
             if delta.length_squared() < 1e-6 && normal.y > 0.9999 {
                 continue;
