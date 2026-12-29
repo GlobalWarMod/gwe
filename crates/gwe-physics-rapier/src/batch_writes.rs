@@ -765,6 +765,7 @@ fn first_crowd_bounds_cover_motion_without_enlarging_ray_hits() {
     world.move_characters_batch(&requests, DT).unwrap();
     world.step(DT);
     assert!(world.crowd.was_query_only);
+    assert!(!world.broad_phase.adaptive_change_detection_margin);
     #[cfg(feature = "parallel")]
     if rayon::current_num_threads() > 1 {
         assert!(world.crowd.modified.len() < requests.len() / 2);
@@ -775,6 +776,13 @@ fn first_crowd_bounds_cover_motion_without_enlarging_ray_hits() {
         assert_eq!(world.colliders[ch.collider].translation(), ch.position);
         if i + 1 == CROWD_STEP_MIN {
             assert!(world.crowd.modified.contains(&ch.collider));
+            // The replacement leaf has room for another 5 cm, beyond
+            // Rapier's default 4 cm. The actual ray below still misses
+            // only 1 cm outside the unmodified capsule.
+            let pipeline = world.query_pipeline(QueryFilter::default());
+            let leaf = pipeline.bvh.leaf_node(ch.collider.into_raw_parts().0).unwrap();
+            let next = ch.position + Vector::X * 0.05;
+            assert!(leaf.contains_aabb(&ch.shape.aabb(&Pose::from_translation(next))));
         }
         let pos = world.character_position(id).unwrap();
         let dx = pos.x - (i % 128) as f32 * 4.;
