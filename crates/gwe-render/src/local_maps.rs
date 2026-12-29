@@ -1,6 +1,8 @@
 use super::*;
 use glam::Vec3;
 
+pub(super) const PARAM_BYTES: u64 = 56 * 4;
+
 pub(super) fn bounds(mesh: &WorldMesh, start: u32, count: u32) -> ([f32; 4], [u32; 2]) {
     let mut span = [u32::MAX, 0];
     let mut min = Vec3::splat(f32::MAX);
@@ -67,8 +69,8 @@ impl Maps {
                 });
             }
         }
-        let params = buf(160)?;
-        d.write_buffer(&params, 0, &[0; 160]);
+        let params = buf(PARAM_BYTES)?;
+        d.write_buffer(&params, 0, &[0; PARAM_BYTES as usize]);
         Ok(Self {
             depth,
             params,
@@ -82,13 +84,30 @@ impl Renderer {
     pub(super) fn record_local_maps(&self, encoder: &mut dyn CommandEncoder) {
         let maps = &self.gbuffer[PRIMARY_VIEW_INDEX].local;
         let cam = &self.views[PRIMARY_VIEW_INDEX].camera;
-        let mut data = [0f32; 40];
+        let mut data = [0f32; PARAM_BYTES as usize / 4];
         // 9 flags + 2 quality + 7 GI + 6 reflection bits fit exactly in f32.
         data[36] = ((self.visual_flags & 511) | (self.indirect_quality[0] << 9)
             | (self.ray_strength[0] << 11) | (self.ray_strength[1] << 18)) as f32;
         data[38] = self.history_weight;
         data[39] = self.indirect_quality[1] as f32;
         data[37] = u8::from(self.local_bounce) as f32;
+        let opt = self.ray_options;
+        let flag = |value| if value { 1.0 } else { 0.0 };
+        data[40..44].copy_from_slice(&[flag(opt.gi_dynamic), opt.gi_bounces as f32,
+            flag(opt.motion_vectors), opt.volume as f32]);
+        data[44..48].copy_from_slice(&[opt.shadow_radius, flag(opt.shadow_isolation),
+            opt.roughness, opt.density]);
+        if opt.gi_dynamic && self.bullet_fx.settings().enabled && self.visual_flags & VISUAL_RT_GI != 0 {
+            let distance = |pos| cam.position.distance_squared(Vec3::from_array(pos));
+            if let Some(f) = self.bullet_fx.flashes().iter()
+                .filter(|f| f.age < f.life && distance(f.pos) < 400.0)
+                .min_by(|a, b| distance(a.pos).total_cmp(&distance(b.pos))) {
+                data[48..51].copy_from_slice(&f.pos);
+                data[51] = crate::bullet_fx::flash_alpha(f.age, f.life);
+            }
+        }
+        data[52..56].copy_from_slice(&[opt.resolution_scale, flag(opt.checkerboard),
+            flag(opt.denoiser), flag(opt.dynamic_objects)]);
         // Preserve the original full-budget flags (0 soft, 1 hard).
         let reduction = 1.0 - self.ray_budget;
         data[35] = if maps.hard_edges {

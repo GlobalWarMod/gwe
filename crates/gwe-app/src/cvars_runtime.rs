@@ -233,6 +233,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
             ChangeKind::Restart
         }
         "r_rt_npc_detail" | "r_rt_gi_quality" | "r_rt_reflection_quality" | "r_rt_gi_strength" | "r_rt_reflection_strength" | "r_rt_history_weight" | "r_rt_target_fps" => ChangeKind::VisualOptions,
+        _ if cvars_app::RAY_CONTROLS.iter().any(|v| v.0 == name) => ChangeKind::VisualOptions,
         _ if cvars_app::VISUAL_SWITCHES.iter().any(|v| v.0 == name) => ChangeKind::VisualOptions,
         _ => ChangeKind::Ignored,
     }
@@ -672,6 +673,7 @@ fn read_seen(reg: &gwe_core::CVars) -> Vec<(&'static str, String)> {
     TRACKED_CVARS
         .iter()
         .copied()
+        .chain(cvars_app::RAY_CONTROLS.iter().map(|v| v.0))
         .chain(cvars_app::VISUAL_SWITCHES.iter().map(|v| v.0))
         .map(|name| (name, reg.get(name).unwrap_or("").to_owned()))
         .collect()
@@ -764,6 +766,18 @@ mod tests {
         let registry = cvars_app::new_registry();
         let mut reg = cvars_app::lock(&registry);
         assert_eq!(classify_change("r_rt_profile"), ChangeKind::Restart);
+        let defaults = CvarValues::read(&reg).visual_options.advanced;
+        assert_eq!(defaults, Default::default());
+        for &(name, default, _, _) in cvars_app::RAY_CONTROLS {
+            assert_eq!(classify_change(name), ChangeKind::VisualOptions);
+            assert!(read_seen(&reg).iter().any(|v| v.0 == name));
+            assert!(reg.set(name, "9999").is_err(), "{name}");
+            let other = if name == "r_rt_resolution_scale" { "0.5" }
+                else if default == "1" { "0" } else { "1" };
+            reg.set(name, other).unwrap();
+            assert_ne!(CvarValues::read(&reg).visual_options.advanced, defaults, "{name}");
+            reg.set(name, default).unwrap();
+        }
         assert_eq!(classify_change("r_rt_target_fps"), ChangeKind::VisualOptions);
         assert_eq!(CvarValues::read(&reg).visual_options.target_fps, 60);
         assert!(reg.set_from_cli("r_rt_profile", "4").is_err());

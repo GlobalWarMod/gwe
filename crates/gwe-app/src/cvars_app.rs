@@ -54,8 +54,27 @@ pub(super) const VISUAL_SWITCHES: &[(&str, bool, &str)] = &[
     ("r_terrain_detail", true, "Enhanced terrain detail"),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
+    ("r_rt_npc_geometry", "0", CVarKind::Bool, "Skin nearby opaque NPC triangles for ray tracing"),
+    ("r_rt_npc_distance", "6", CVarKind::Float { min: 1.0, max: 24.0 }, "Maximum distance for skinned ray geometry in metres"),
+    ("r_rt_dynamic_objects", "0", CVarKind::Bool, "Trace moving doors and physics meshes"),
+    ("r_rt_gi_dynamic", "0", CVarKind::Bool, "Evaluate local light at indirect hits"),
+    ("r_rt_gi_bounces", "1", CVarKind::Int { min: 0, max: 2 }, "Maximum diffuse ray bounces"),
+    ("r_shadow_radius", "1", CVarKind::Float { min: 0.0, max: 4.0 }, "Local emitter radius multiplier"),
+    ("r_shadow_isolation", "0", CVarKind::Bool, "Limit occlusion to the shadowed lamp contribution"),
+    ("r_rt_reflection_roughness", "0", CVarKind::Float { min: 0.0, max: 2.0 }, "Gloss-dependent reflection filtering"),
+    ("r_rt_motion_vectors", "0", CVarKind::Bool, "Reproject nearby skinned receivers using bone motion"),
+    ("r_rt_resolution_scale", "1", CVarKind::Float { min: 0.5, max: 1.0 }, "Diffuse ray buffer linear resolution"),
+    ("r_rt_checkerboard", "0", CVarKind::Bool, "Interleave diffuse ray samples across alternate rows"),
+    ("r_rt_denoiser", "0", CVarKind::Bool, "Depth-guided reconstruction of diffuse rays"),
+    ("r_rt_budget_ms", "0", CVarKind::Float { min: 0.0, max: 16.0 }, "Primary Lighting GPU budget in ms, zero disables this limit"),
+    ("r_volumetric_lights", "0", CVarKind::Int { min: 0, max: 2 }, "Volumetric lights: off, low or high"),
+    ("r_volumetric_density", "1", CVarKind::Float { min: 0.0, max: 2.0 }, "Local scattering density multiplier"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct VisualOptions {
+    pub advanced: gwe_render::renderer::RayOptions,
     pub flags: u32,
     pub target_fps: u32,
     pub detail: [u32; 3],
@@ -77,6 +96,23 @@ impl VisualOptions {
                 .map(|name| reg.get_i32(name).unwrap_or(1) as u32),
             strength: ["r_rt_gi_strength", "r_rt_reflection_strength"]
                 .map(|name| (reg.get_f32(name).unwrap_or(1.0) * 20.0).round() as u32),
+            advanced: gwe_render::renderer::RayOptions {
+                npc_geometry: reg.get_bool("r_rt_npc_geometry").unwrap_or(false),
+                npc_distance: reg.get_f32("r_rt_npc_distance").unwrap_or(6.0),
+                dynamic_objects: reg.get_bool("r_rt_dynamic_objects").unwrap_or(false),
+                gi_dynamic: reg.get_bool("r_rt_gi_dynamic").unwrap_or(false),
+                gi_bounces: reg.get_i32("r_rt_gi_bounces").unwrap_or(1) as u32,
+                shadow_radius: reg.get_f32("r_shadow_radius").unwrap_or(1.0),
+                shadow_isolation: reg.get_bool("r_shadow_isolation").unwrap_or(false),
+                roughness: reg.get_f32("r_rt_reflection_roughness").unwrap_or(0.0),
+                motion_vectors: reg.get_bool("r_rt_motion_vectors").unwrap_or(false),
+                resolution_scale: reg.get_f32("r_rt_resolution_scale").unwrap_or(1.0),
+                checkerboard: reg.get_bool("r_rt_checkerboard").unwrap_or(false),
+                denoiser: reg.get_bool("r_rt_denoiser").unwrap_or(false),
+                budget_ms: reg.get_f32("r_rt_budget_ms").unwrap_or(0.0),
+                volume: reg.get_i32("r_volumetric_lights").unwrap_or(0) as u32,
+                density: reg.get_f32("r_volumetric_density").unwrap_or(1.0),
+            },
             history_bits: reg.get_f32("r_rt_history_weight").unwrap_or(0.65).to_bits(),
             target_fps: reg.get_i32("r_rt_target_fps").unwrap_or(60) as u32,
         }
@@ -84,6 +120,7 @@ impl VisualOptions {
 
     pub fn apply(self, renderer: &mut gwe_render::Renderer) {
         renderer.set_visual_options(self.flags, self.target_fps);
+        renderer.set_ray_options(self.advanced);
         renderer.set_ray_strength(self.strength);
         renderer.set_ray_npc_detail(self.detail[0]);
         renderer.set_indirect_options([self.detail[1], self.detail[2]], f32::from_bits(self.history_bits));
@@ -93,6 +130,9 @@ impl VisualOptions {
 fn register_visual_cvars(reg: &mut CVars) {
     use gwe_core::{CVarDef, CVarFlags};
     let archive = CVarFlags::new().archive();
+    for &(name, default, kind, help) in RAY_CONTROLS {
+        reg.register(CVarDef::new(name, default, kind, help).flags(archive));
+    }
     for (name, help) in [
         ("r_rt_npc_detail", "Detailed NPC ray proxies within 3, 6 or 12 metres"),
         ("r_rt_gi_quality", "Static indirect light rays per pixel: 0, 1 or 3"),

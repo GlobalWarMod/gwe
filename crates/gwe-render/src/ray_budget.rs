@@ -2,6 +2,7 @@ use crate::gpu_marks::HarvestOutcome;
 
 pub(super) struct Controller {
     fps: u32,
+    light_limit: f64,
     average_ms: Option<f64>,
     slow: u8,
     fast: u8,
@@ -16,6 +17,7 @@ impl Controller {
         };
         Self {
             fps,
+            light_limit: 0.0,
             average_ms: None,
             slow: 0,
             fast: 0,
@@ -26,20 +28,49 @@ impl Controller {
     pub(super) fn set_target(&mut self, target: u32) {
         let next = Self::new(target);
         if self.fps != next.fps {
-            *self = next;
+            *self = Self {
+                light_limit: self.light_limit,
+                ..next
+            };
         }
     }
 
+    pub(super) fn set_light_limit(&mut self, ms: f32) {
+        if self.light_limit != f64::from(ms) {
+            *self = Self {
+                light_limit: f64::from(ms),
+                ..Self::new(self.fps)
+            };
+        }
+    }
+
+    #[cfg(test)]
+    fn observe(&mut self, frame: &HarvestOutcome, budget: &mut f32) {
+        self.observe_lighting(frame, budget, None);
+    }
+
     /// Keep sampling in raster mode so spare GPU time can restore ray queries.
-    pub(super) fn observe(&mut self, frame: &HarvestOutcome, budget: &mut f32) {
-        let ms = frame.measured_ms;
+    pub(super) fn observe_lighting(
+        &mut self,
+        frame: &HarvestOutcome,
+        budget: &mut f32,
+        lighting: Option<f64>,
+    ) {
+        let target = 1000.0 / f64::from(self.fps);
+        let mut ms = frame.measured_ms;
         if frame.frame_index.is_none() || frame.missing_slots != 0 || !ms.is_finite() || ms <= 0.0 {
             return;
+        }
+        // Normalize the pass limit to the frame target so both limits share
+        // the same smoothed hysteresis, including recovery in raster mode.
+        if self.light_limit > 0.0 {
+            if let Some(light) = lighting.filter(|x| x.is_finite() && *x > 0.0) {
+                ms = ms.max(light * target / self.light_limit);
+            }
         }
         let avg = self.average_ms.get_or_insert(ms);
         *avg += (ms - *avg) / 8.0;
         // At 60 fps, cut back above 18 ms and recover below 14 ms.
-        let target = 1000.0 / f64::from(self.fps);
         self.slow = if *avg > target * 1.08 {
             self.slow + 1
         } else {
@@ -60,8 +91,8 @@ impl Controller {
         }
         if old != *budget {
             eprintln!(
-                "RT budget {old:.2} -> {budget:.2}, GPU EMA {avg:.2} ms, target {} fps",
-                self.fps
+                "RT budget {old:.2} -> {budget:.2}, normalized load {:.2}, target {} fps, lighting limit {:.2} ms",
+                *avg / target, self.fps, self.light_limit
             );
         }
     }
@@ -78,6 +109,23 @@ mod tests {
             missing_slots: 0,
             late: false,
         }
+    }
+
+    #[test]
+    fn lighting_limit_operates_independently_of_frame_target() {
+        let mut c = Controller::new(60);
+        let mut budget = 1.0;
+        c.set_light_limit(1.0);
+        c.set_target(120);
+        for _ in 0..8 {
+            c.observe_lighting(&sample(4.0), &mut budget, Some(1.5));
+        }
+        assert_eq!(budget, 0.75);
+        c.set_light_limit(0.0);
+        for _ in 0..60 {
+            c.observe_lighting(&sample(4.0), &mut budget, Some(1.5));
+        }
+        assert_eq!(budget, 1.0);
     }
 
     #[test]

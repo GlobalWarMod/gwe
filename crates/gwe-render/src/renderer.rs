@@ -798,6 +798,9 @@ mod local_maps;
 mod local_projection;
 #[path = "local_skin.rs"]
 mod local_skin;
+#[path = "ray_options.rs"]
+mod ray_options;
+pub use ray_options::RayOptions;
 #[path = "ray_budget.rs"]
 mod ray_budget;
 #[path = "ray_history.rs"]
@@ -1543,6 +1546,7 @@ pub struct Renderer {
     ray_lighting: Option<LightingPipelines>,
     ray_history: Option<ray_history::History>,
     ray_budget: f32,
+    ray_options: RayOptions,
     ray_controller: ray_budget::Controller,
     world: Option<WorldGpu>,
     /// Optional skinned mesh + instances drawn in the scene pass of every view.
@@ -4692,6 +4696,7 @@ impl Renderer {
             ray_lighting: None,
             ray_history: None,
             ray_budget: 1.0,
+            ray_options: RayOptions::default(),
             ray_controller: ray_budget::Controller::new(60),
             world: None,
             skinned: None,
@@ -9252,7 +9257,7 @@ impl Renderer {
                     BindGroupEntry { binding: 6, resource: BindingResource::Texture(local.depth[0].clone()) },
                     BindGroupEntry { binding: 7, resource: BindingResource::Texture(local.depth[1].clone()) },
                     BindGroupEntry { binding: 8, resource: BindingResource::UniformBuffer {
-                        buffer: local.params.clone(), offset: 0, size: 160,
+                        buffer: local.params.clone(), offset: 0, size: local_maps::PARAM_BYTES,
                     }},
                 ],
             })?;
@@ -10298,7 +10303,10 @@ impl Renderer {
             let marks = self.device.poll_gpu_frame(&timers);
             let outcome = self.gpu_marks.harvest(frame_index, &marks.marks_ms);
             if self.ray_lighting.is_some() && self.world.as_ref().is_some_and(|w| w.rays.is_some()) {
-                self.ray_controller.observe(&outcome, &mut self.ray_budget);
+                let lighting = self.gpu_marks.last_measured()
+                    .find(|&(view, pass, _)| view == "Primary" && pass == "Lighting")
+                    .map(|(_, _, ms)| ms);
+                self.ray_controller.observe_lighting(&outcome, &mut self.ray_budget, lighting);
             }
             if let Some(stamp) = &mut self.submit_stamp {
                 stamp.2 = outcome.frame_index;
