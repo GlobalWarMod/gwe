@@ -274,6 +274,44 @@ mod tests {
         let before = render_bytes(&mut r, &device, 2);
         r.set_ray_options(enabled);
         let left = render_bytes(&mut r, &device, 1);
+
+        // A wide lens must shade both sides of the original silhouette,
+        // including the lit wall outside it. A zero radius stays point-like.
+        let flags = r.visual_flags;
+        r.set_visual_options(flags | (1 << 1), 60);
+        r.set_ray_options(RayOptions {
+            shadow_radius: 0.0,
+            ..enabled
+        });
+        assert!(render_bytes(&mut r, &device, 1) == left, "zero lens radius");
+        r.set_ray_options(RayOptions {
+            shadow_radius: 3.0,
+            ..enabled
+        });
+        let soft = render_bytes(&mut r, &device, 1);
+        assert!(render_bytes(&mut r, &device, 1) == soft, "unstable penumbra");
+        let mut inside = 0;
+        let mut outside = 0;
+        for ((lit, hard), wide) in before
+            .chunks_exact(4)
+            .zip(left.chunks_exact(4))
+            .zip(soft.chunks_exact(4))
+        {
+            assert!(wide[0] <= lit[0]);
+            if wide[0] < lit[0] && wide[0] > hard[0] {
+                inside += 1;
+            }
+            if wide[0] < lit[0] && hard == lit {
+                outside += 1;
+            }
+        }
+        assert!(
+            inside > 0 && outside > 0,
+            "missing penumbra {inside}/{outside}"
+        );
+        r.set_visual_options(flags, 60);
+        r.set_ray_options(enabled);
+
         let door = &mut mesh.vertices[4 * WORLD_VERTEX_FLOATS..];
         for v in door.chunks_exact_mut(WORLD_VERTEX_FLOATS) {
             v[0] += 0.43;
