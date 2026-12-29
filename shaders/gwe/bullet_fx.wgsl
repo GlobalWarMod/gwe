@@ -98,26 +98,44 @@ fn dust_cloud(uv: vec2<f32>, tint: vec3<f32>, opacity: f32) -> vec4<f32> {
 
 // Integrate a parabolic density along a view ray through a sphere.
 // The opaque surface truncates the chord, even if it hides the centre.
-fn smoke_chord(p: vec2<f32>, radius: f32, limit: f32) -> f32 {
-    let h2 = max(radius * radius - dot(p, p), 0.0);
+fn smoke_chord(radial2: f32, radius: f32, limit: f32) -> f32 {
+    let h2 = max(radius * radius - radial2, 0.0);
     let h = sqrt(h2);
     let span = clamp(limit + h, 0.0, 2.0 * h);
     return span * span * (h - span / 3.0) / (radius * radius);
 }
 
-fn muzzle_smoke(uv: vec2<f32>, phase: f32, limit: f32, extinction: f32) -> vec2<f32> {
+// Integrate from the sky to a representative point inside the visible puff.
+// Project onto the plane perpendicular to world up. The depth component
+// cancels for a sample at the billboard plane.
+fn sky_chord(offset: vec2<f32>, up: vec2<f32>, radius: f32) -> f32 {
+    let height = dot(offset, up);
+    let radial2 = max(dot(offset, offset) - height * height, 0.0);
+    return smoke_chord(radial2, radius, -height);
+}
+
+fn muzzle_smoke(uv: vec2<f32>, phase: f32, limit: f32, extinction: f32, up: vec2<f32>) -> vec3<f32> {
     let spread = 0.45 + 0.55 * phase;
     let curl = phase * (1.0 - phase);
     let p = uv + curl * vec2<f32>(uv.y * uv.y - 0.2, -uv.x * uv.y);
-    let veil = smoke_chord(uv, 0.94, limit);
-    let front = smoke_chord(p - spread * vec2<f32>(0.38, 0.22), 0.53, limit + 0.22);
-    let back = smoke_chord(p - spread * vec2<f32>(-0.42, 0.30), 0.48, limit - 0.24);
-    let base = smoke_chord(p - spread * vec2<f32>(-0.18, -0.44), 0.46, limit);
+    let veil = smoke_chord(dot(uv, uv), 0.94, limit);
+    let front_offset = p - spread * vec2<f32>(0.38, 0.22);
+    let front = smoke_chord(dot(front_offset, front_offset), 0.53, limit + 0.22);
+    let back_offset = p - spread * vec2<f32>(-0.42, 0.30);
+    let back = smoke_chord(dot(back_offset, back_offset), 0.48, limit - 0.24);
+    let base_offset = p - spread * vec2<f32>(-0.18, -0.44);
+    let base = smoke_chord(dot(base_offset, base_offset), 0.46, limit);
     let thickness = 0.22 * veil + 0.88 * (front + back + base);
     // Straight-alpha blending multiplies transmittances across overlapping puffs.
     let density = 1.0 - exp(-extinction * thickness);
-    let light = (1.18 + 0.25 * front - 0.18 * base - 1.9 * density);
-    return vec2<f32>(density, light);
+    // Four closed-form chords, independent of puff size and lamp count.
+    let overhead = 0.22 * sky_chord(uv, up, 0.94) + 0.88 * (
+        sky_chord(front_offset, up, 0.53) + sky_chord(back_offset, up, 0.48)
+        + sky_chord(base_offset, up, 0.46));
+    let sky = exp(-extinction * overhead);
+    // Approximate nearby lights by a camera-facing source at half optical depth.
+    let local = sqrt(max(1.0 - density, 0.0));
+    return vec3<f32>(density, sky, local);
 }
 
 // One moving, tapered ember. The axes below are unit vectors in the
@@ -239,9 +257,18 @@ fn fs_dust(in: BulletFxOut) -> @location(0) vec4<f32> {
     let fade = select(smoothstep(0.0, 0.04, gap), 1.0, z >= 1.0);
     if (in.misc.x > 3.5) {
         let limit = select(gap / max(in.color.r, 0.0001), 1.0, z >= 1.0);
-        let plume = muzzle_smoke(in.uv, in.misc.y, limit, in.color.a);
-        let illumination = vec3<f32>(in.color.gb, in.smoke_blue) + vec3<f32>(fx.params.z);
-        return vec4<f32>(vec3<f32>(0.16, 0.17, 0.18) * illumination * plume.y, plume.x);
+        // Recover the world-height gradient in billboard coordinates so
+        // rotating the puff never rotates the incident sky light.
+        let dx = dpdxFine(in.uv);
+        let dy = dpdyFine(in.uv);
+        let det = dx.x * dy.y - dx.y * dy.x;
+        let grad = dpdxFine(in.world.y) * vec2<f32>(dy.y, -dy.x)
+            + dpdyFine(in.world.y) * vec2<f32>(-dx.y, dx.x);
+        let up = grad * sign(det) / max(abs(det) * in.color.r, 1e-12);
+        let plume = muzzle_smoke(in.uv, in.misc.y, limit, in.color.a, up);
+        let illumination = vec3<f32>(in.color.gb, in.smoke_blue) * plume.z
+            + vec3<f32>(fx.params.z * plume.y);
+        return vec4<f32>(vec3<f32>(0.16, 0.17, 0.18) * illumination, plume.x);
     }
     let cloud = dust_cloud(in.uv, in.color.rgb, in.color.a);
     return vec4<f32>(cloud.rgb, cloud.a * fade);
