@@ -53,6 +53,39 @@ pub(super) fn clip_to_cover(
     }
 }
 
+/// A low wall just beyond the barrel can block the cosmetic segment
+/// even though the authoritative eye ray passed above it. In that case
+/// start the tracer on the confirmed path at the barrel's forward depth.
+/// Keep the flash and sound on the gun. Only query confirmed tracers.
+pub(super) fn tracer_start(
+    physics: &dyn PhysicsWorld,
+    origin: [f32; 3],
+    muzzle: [f32; 3],
+    contact: [f32; 3],
+) -> [f32; 3] {
+    let eye = Vec3::from_array(origin);
+    let barrel = Vec3::from_array(muzzle);
+    let end = Vec3::from_array(contact);
+    let axis = (end - eye).normalize_or_zero();
+    let depth = (barrel - eye).dot(axis);
+    if depth <= 0.0 {
+        return origin;
+    }
+    let aligned = eye + axis * depth;
+    let segment = end - barrel;
+    let length = segment.length();
+    // Exclude the intended impact and avoid a second query on-axis.
+    if length <= 0.001 || aligned.distance_squared(barrel) <= 1e-8 {
+        return muzzle;
+    }
+    let hit = physics.cast_ray_world(
+        PVec3::from_array(muzzle),
+        PVec3::from_array((segment / length).to_array()),
+        length - 0.001,
+    );
+    if hit.hit { aligned.to_array() } else { muzzle }
+}
+
 /// World-space muzzle position from the HUD viewmodel's current-pose bone
 /// (first matching name in [`MUZZLE_BONES`]); `None` when the model is not
 /// drawn / has no muzzle bone / the point is not finite.

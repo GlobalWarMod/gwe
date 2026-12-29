@@ -874,7 +874,8 @@ impl WeaponApp {
                     self.fx_refused += 1;
                 }
                 if let Some((bullet, point)) = pair {
-                    if fx.tracer(tick, Tracer::new(muzzle_pos, point)) {
+                    let start = muzzle::tracer_start(physics, origin, muzzle_pos, point);
+                    if fx.tracer(tick, Tracer::new(start, point)) {
                         self.tracers_spawned += 1;
                     } else {
                         self.fx_refused += 1;
