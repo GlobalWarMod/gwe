@@ -41,12 +41,74 @@ pub fn history_path(root: &str) -> PathBuf {
     PathBuf::from(root).join(HISTORY_FILE)
 }
 
+// The index of each switch is its bit in Renderer::set_visual_options.
+pub(super) const VISUAL_SWITCHES: &[(&str, bool, &str)] = &[
+    ("r_pcss", true, "Contact-hardening shadow filtering"),
+    ("r_rt_soft", false, "Ray-traced soft shadows"),
+    ("r_ssgi", false, "Screen-space indirect lighting"),
+    ("r_rt_gi", false, "Ray-traced indirect lighting"),
+    ("r_rt_reflections", false, "Ray-traced reflections"),
+    ("r_rt_lamps", false, "Trace additional local lights"),
+    ("r_rt_npc", true, "Include NPCs in ray tracing"),
+    ("r_rt_temporal", false, "Temporal filtering for ray tracing"),
+    ("r_terrain_detail", true, "Enhanced terrain detail"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VisualOptions {
+    pub flags: u32,
+    pub target_fps: u32,
+}
+
+impl VisualOptions {
+    pub fn read(reg: &CVars) -> Self {
+        let mut flags = 0;
+        for (bit, &(name, default, _)) in VISUAL_SWITCHES.iter().enumerate() {
+            if reg.get_bool(name).unwrap_or(default) {
+                flags |= 1 << bit;
+            }
+        }
+        Self {
+            flags,
+            target_fps: reg.get_i32("r_rt_target_fps").unwrap_or(60) as u32,
+        }
+    }
+
+    pub fn apply(self, renderer: &mut gwe_render::Renderer) {
+        renderer.set_visual_options(self.flags, self.target_fps);
+    }
+}
+
+fn register_visual_cvars(reg: &mut CVars) {
+    use gwe_core::{CVarDef, CVarFlags};
+    let archive = CVarFlags::new().archive();
+    for &(name, enabled, help) in VISUAL_SWITCHES {
+        let default = if enabled { "1" } else { "0" };
+        reg.register(CVarDef::new(name, default, CVarKind::Bool, help).flags(archive));
+    }
+    reg.register(CVarDef::new(
+        "r_rt_target_fps", "60", CVarKind::Int { min: 60, max: 1000 },
+        "Frame rate target for the ray tracing budget",
+    ).flags(archive));
+    let profile = match gwe_rhi_wgpu::default_rt_profile() {
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        _ => "0",
+    };
+    reg.register(CVarDef::new(
+        "r_rt_profile", profile, CVarKind::Int { min: 0, max: 3 },
+        "Ray tracing profile (0 off, 1 performance, 2 quality, 3 experimental, restart required)",
+    ).flags(archive.no_runtime()));
+}
+
 /// Fresh shared registry with the built-in engine cvars (`register_engine_cvars`)
 /// plus the app-level save cvars (`save_autosave`) and the weather
 /// integration cvars (`r_weather_visual*`, `r_weather_dynamic*`).
 pub fn new_registry() -> SharedCVars {
     let mut registry = CVars::new();
     register_engine_cvars(&mut registry);
+    register_visual_cvars(&mut registry);
     register_save_cvars(&mut registry);
     registry.register(
         gwe_core::CVarDef::new(
@@ -478,6 +540,8 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
         .expect("r_backend is a validated engine enum");
     cfg.vsync = b("r_vsync");
     cfg.local_bounce = b("r_local_bounce");
+    cfg.visual_options = VisualOptions::read(registry);
+    cfg.rt_profile = i("r_rt_profile") as u32;
     cfg.optic_views = b("g_3d_scopes");
     cfg.contact_ao = b("r_contact_ao");
     cfg.gtao = b("r_gtao");

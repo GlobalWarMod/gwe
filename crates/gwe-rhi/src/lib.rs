@@ -749,6 +749,8 @@ pub struct Capabilities {
     pub multi_view: bool,
     /// Hardware ray tracing pipelines are available.
     pub rt: bool,
+    /// Fragment shaders can access a pair of writable/read-only storage buffers.
+    pub fragment_history: bool,
     /// Mesh shader pipelines are available.
     pub mesh_shaders: bool,
     /// Bindless-style resource arrays are available.
@@ -955,6 +957,9 @@ pub enum PowerPreference {
 pub struct DeviceDesc {
     pub label: String,
     pub power_preference: PowerPreference,
+    /// Startup ray profile (0 off, 1 performance, 2 quality, 3 experimental).
+    /// None delegates to the backend default, including legacy environment settings.
+    pub rt_profile: Option<u32>,
 }
 
 impl Default for DeviceDesc {
@@ -962,6 +967,7 @@ impl Default for DeviceDesc {
         Self {
             label: "gwe-device".to_string(),
             power_preference: PowerPreference::HighPerformance,
+            rt_profile: None,
         }
     }
 }
@@ -1336,7 +1342,8 @@ pub trait Device: Send + Sync {
         -> Result<Option<(BindGroupLayout, BindGroup, u32)>, RhiError> { Ok(None) }
 
     /// Replace the scene's actor proxies before rendering. Column-major affine
-    /// transforms in priority order, Y up, origin at feet. Empty clears all actors.
+    /// transforms of centred unit boxes, up to 16 per actor, nearest actors first.
+    /// Empty clears all actors.
     fn update_ray_actors(&self, _scene: &BindGroup, _models: &[[f32; 16]]) {}
 
     /// Non-zero first_instance in indexed indirect draws.

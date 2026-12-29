@@ -47,6 +47,8 @@ pub enum ChangeKind {
     Shadows,
     /// Deferred-lite pipeline (`r_deferred`).
     Deferred,
+    /// Live lighting, ray tracing and terrain options.
+    VisualOptions,
     /// Sky / rain / weather / clouds (`r_sky`, `r_rain`, `r_weather*`, `r_cloud*`).
     Weather,
     /// Weather visual v2 settings (`r_weather_visual`, `r_weather_fog*`,
@@ -76,10 +78,10 @@ pub enum ChangeKind {
     Ignored,
 }
 
-/// Every cvar name [`classify_change`] knows, plus `save_autosave` (app-level
+/// Names tracked alongside [`cvars_app::VISUAL_SWITCHES`], including `save_autosave` (app-level
 /// value copied into [`RuntimeCvars::autosave_secs`]).
 ///
-/// These are the only cvars the runtime layer reads: on a revision change
+/// On a revision change
 /// their raw text is diffed against the last-seen values (borrowed `&str`
 /// compares, only changed names allocate) and the typed values needed to apply
 /// the change are copied once by [`CvarValues::read`]. Any other cvar
@@ -99,6 +101,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_gtao",
     "r_contact_shadows",
     "r_local_bounce",
+    "r_rt_target_fps",
     "r_deferred",
     "r_water",
     "r_water_ssr",
@@ -152,6 +155,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_showfps",
     // Restart-only
     "r_backend",
+    "r_rt_profile",
     "r_vsync",
     "r_hdr",
     "r_pbr",
@@ -214,7 +218,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "r_detail_height" => ChangeKind::Details,
         "r_profile" => ChangeKind::Profile,
         "con_open" | "con_height" | "con_font_scale" | "r_showfps" => ChangeKind::Console,
-        "r_backend" | "r_vsync" | "r_hdr" | "r_pbr" | "r_statics" | "r_cull" | "r_cull_stats"
+        "r_rt_profile" | "r_backend" | "r_vsync" | "r_hdr" | "r_pbr" | "r_statics" | "r_cull" | "r_cull_stats"
         | "r_cull_budget" | "r_draw_colliders" | "r_shader_cache" | "r_shader_dir"
         | "r_sync_shaders" | "r_preset" | "r_rspec" | "in_sensitivity" | "snd_enabled"
         | "snd_volume" | "g_play" | "g_sim" | "g_sim_agents" | "g_sim_render"
@@ -222,6 +226,8 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "ui_lua" | "ui_lua_screen" | "ui_lang" | "ui_hud" | "ui_hud_inventory" => {
             ChangeKind::Restart
         }
+        "r_rt_target_fps" => ChangeKind::VisualOptions,
+        _ if cvars_app::VISUAL_SWITCHES.iter().any(|v| v.0 == name) => ChangeKind::VisualOptions,
         _ => ChangeKind::Ignored,
     }
 }
@@ -248,6 +254,7 @@ struct CvarValues {
     contact_ao: bool,
     gtao: bool,
     local_bounce: bool,
+    visual_options: cvars_app::VisualOptions,
     water: bool,
     water_ssr: bool,
     water_mode: WaterMode,
@@ -293,6 +300,7 @@ impl CvarValues {
             gtao: b("r_gtao", false),
             contact_shadows: b("r_contact_shadows", false),
             local_bounce: b("r_local_bounce", false),
+            visual_options: cvars_app::VisualOptions::read(reg),
             deferred: b("r_deferred", false),
             water: b("r_water", true),
             water_ssr: b("r_water_ssr", false),
@@ -466,6 +474,7 @@ impl RuntimeCvars {
         let mut tonemap = false;
         let mut shadows = false;
         let mut deferred = false;
+        let mut visual_options = false;
         let mut weather = false;
         let mut weather_visual = false;
         let mut weather_dynamic = false;
@@ -478,6 +487,7 @@ impl RuntimeCvars {
                 ChangeKind::Tonemap => tonemap = true,
                 ChangeKind::Shadows => shadows = true,
                 ChangeKind::Deferred => deferred = true,
+                ChangeKind::VisualOptions => visual_options = true,
                 ChangeKind::Weather => weather = true,
                 ChangeKind::WeatherVisual => weather_visual = true,
                 ChangeKind::WeatherDynamic => weather_dynamic = true,
@@ -622,6 +632,9 @@ impl RuntimeCvars {
                 clouds_mode
             );
         }
+        if visual_options {
+            values.visual_options.apply(renderer);
+        }
         if deferred {
             renderer.set_contact_shadows(values.contact_shadows);
             renderer.set_contact_ao(values.contact_ao);
@@ -648,11 +661,13 @@ impl RuntimeCvars {
     }
 }
 
-/// Raw text of every [`TRACKED_CVARS`] entry as initially applied.
+/// Raw text of the tracked cvars and the renderer feature switches.
 fn read_seen(reg: &gwe_core::CVars) -> Vec<(&'static str, String)> {
     TRACKED_CVARS
         .iter()
-        .map(|&name| (name, reg.get(name).unwrap_or("").to_owned()))
+        .copied()
+        .chain(cvars_app::VISUAL_SWITCHES.iter().map(|v| v.0))
+        .map(|name| (name, reg.get(name).unwrap_or("").to_owned()))
         .collect()
 }
 
@@ -714,6 +729,49 @@ mod tests {
         reg.set("r_gtao", "0").unwrap();
         let values = CvarValues::read(&reg);
         assert!(!values.gtao && values.contact_ao);
+    }
+
+    #[test]
+    fn visual_switches_match_startup_and_runtime_bits() {
+        let registry = cvars_app::new_registry();
+        let mut runtime = RuntimeCvars::new(&registry);
+        let mut cfg = Config::default();
+        let defaults = (1 << 0) | (1 << 6) | (1 << 8);
+        assert_eq!(cfg.visual_options.flags, defaults);
+        for (bit, &(name, enabled, _)) in cvars_app::VISUAL_SWITCHES.iter().enumerate() {
+            assert_eq!(classify_change(name), ChangeKind::VisualOptions);
+            {
+                let mut reg = cvars_app::lock(&registry);
+                reg.set(name, if enabled { "0" } else { "1" }).unwrap();
+                cvars_app::sync_cfg_from_cvars(&mut cfg, &reg);
+            }
+            let change = runtime.poll_changes(&registry).unwrap();
+            assert!(change.changed.iter().any(|v| v.0 == name));
+            assert_eq!(change.values.visual_options, cfg.visual_options);
+            assert_eq!(cfg.visual_options.flags, defaults ^ (1 << bit));
+            cvars_app::lock(&registry).set(name, if enabled { "1" } else { "0" }).unwrap();
+        }
+    }
+
+    #[test]
+    fn rt_profile_and_budget_are_bounded_and_independent_of_bounce() {
+        let registry = cvars_app::new_registry();
+        let mut reg = cvars_app::lock(&registry);
+        assert_eq!(classify_change("r_rt_profile"), ChangeKind::Restart);
+        assert_eq!(classify_change("r_rt_target_fps"), ChangeKind::VisualOptions);
+        assert_eq!(CvarValues::read(&reg).visual_options.target_fps, 60);
+        assert!(reg.set_from_cli("r_rt_profile", "4").is_err());
+        assert!(reg.set("r_rt_target_fps", "59").is_err());
+        assert!(reg.set("r_rt_target_fps", "1001").is_err());
+        reg.set_from_cli("r_rt_profile", "2").unwrap();
+        reg.set("r_rt_target_fps", "1000").unwrap();
+        reg.set("r_local_bounce", "1").unwrap();
+        let mut cfg = Config::default();
+        cvars_app::sync_cfg_from_cvars(&mut cfg, &reg);
+        assert_eq!(cfg.rt_profile, 2);
+        assert_eq!(cfg.visual_options.target_fps, 1000);
+        assert!(cfg.local_bounce);
+        assert_eq!(cfg.visual_options.flags & (1 << 2), 0);
     }
 
     #[test]

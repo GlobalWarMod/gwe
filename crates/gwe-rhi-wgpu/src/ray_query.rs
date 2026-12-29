@@ -1,15 +1,26 @@
 use wgpu::{Backend, Features, Limits};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
 pub(super) enum Profile {
     #[default]
-    Off,
-    Performance,
-    Quality,
-    Experimental,
+    Off = 0,
+    Performance = 1,
+    Quality = 2,
+    Experimental = 3,
 }
 
 impl Profile {
+    pub(super) fn resolve(value: Option<u32>, fallback: impl FnOnce() -> Self) -> Self {
+        match value {
+            None => fallback(),
+            Some(1) => Self::Performance,
+            Some(2) => Self::Quality,
+            Some(3) => Self::Experimental,
+            Some(_) => Self::Off,
+        }
+    }
+
     fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => Some(Self::Off),
@@ -73,6 +84,26 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_profile_including_off_overrides_environment() {
+        for p in [
+            Profile::Off,
+            Profile::Performance,
+            Profile::Quality,
+            Profile::Experimental,
+        ] {
+            assert_eq!(
+                Profile::resolve(Some(p as u32), || panic!("unexpected env read")),
+                p
+            );
+        }
+        assert_eq!(
+            Profile::resolve(None, || Profile::Quality),
+            Profile::Quality
+        );
+        assert_eq!(Profile::resolve(Some(4), || Profile::Quality), Profile::Off);
+    }
 
     #[test]
     fn profiles_require_vulkan_queries_and_limits() {

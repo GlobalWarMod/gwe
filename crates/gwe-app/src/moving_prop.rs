@@ -22,7 +22,7 @@ pub(crate) struct Prop {
 
 // Prefer actual doors and physics classes. Factory only has inventory
 // boxes with usable spawn meshes, so allow that specific test fallback.
-fn priority(section: &str, name: &str, class: Option<&str>) -> Option<u8> {
+pub(crate) fn priority(section: &str, name: &str, class: Option<&str>) -> Option<u8> {
     if name.contains("door") || section.contains("door") {
         Some(0)
     } else if matches!(class, Some("O_PHYS_S" | "O_DSTR_S"))
@@ -36,39 +36,106 @@ fn priority(section: &str, name: &str, class: Option<&str>) -> Option<u8> {
     }
 }
 
-impl Prop {
+#[derive(Clone, Debug)]
+pub(crate) struct Props {
+    pub(crate) vertices: Range<usize>,
+    bodies: Vec<Prop>,
+}
+
+impl Props {
     pub fn prepare(level: &mut LevelAssets, selector: &str) -> Option<Self> {
         let configs = level.registry.as_ref().and_then(|r| r.configs());
         let probe = selector.strip_prefix("box@");
         let target = probe.unwrap_or(selector).parse::<u32>().ok();
-        let (rank, obj) = level
-            .spawn
-            .as_ref()?
-            .objects
-            .iter()
-            .filter_map(|o| {
-                let rank = if matches!(selector, "auto" | "door" | "body") {
-                    let class = configs.and_then(|db| db.value(&o.section, "class"));
-                    let rank = priority(&o.section, &o.name, class)?;
-                    if (selector == "door" && rank != 0) || (selector == "body" && rank == 0) {
-                        return None;
-                    }
-                    rank
-                } else if target == Some(o.spawn_id) && (probe.is_none() || o.section == "inventory_box") {
-                    0
-                } else {
-                    return None;
-                };
-                level
-                    .static_visuals
-                    .iter()
-                    .any(|&(id, _)| id == o.spawn_id)
-                    .then_some((rank, o))
-            })
-            .min_by_key(|&(rank, _)| rank)?;
-        if rank == 2 {
-            println!("moving-prop: using inventory_box as a visual test fallback");
+        let visible: std::collections::HashSet<_> =
+            level.static_visuals.iter().map(|p| p.0).collect();
+        let mut selected = Vec::new();
+        for (index, o) in level.spawn.as_ref()?.objects.iter().enumerate() {
+            if !visible.contains(&o.spawn_id) {
+                continue;
+            }
+            let class = configs.and_then(|db| db.value(&o.section, "class"));
+            let rank = priority(&o.section, &o.name, class);
+            let accepted = match selector {
+                "auto" | "all" => rank.is_some(),
+                "door" => rank == Some(0),
+                "body" => matches!(rank, Some(1 | 2)),
+                "boxes" => o.section == "inventory_box",
+                _ => {
+                    target == Some(o.spawn_id) && (probe.is_none() || o.section == "inventory_box")
+                }
+            };
+            if accepted {
+                selected.push((rank.unwrap_or(3), index));
+            }
         }
+        selected.sort_by_key(|v| v.0);
+        let first = selected.first()?.0;
+        match selector {
+            "all" if first < 2 => selected.retain(|v| v.0 < 2),
+            "all" | "boxes" => {
+                println!("moving-prop: using inventory_box as a visual test fallback")
+            }
+            _ => selected.truncate(1),
+        }
+        let mut bodies = Vec::with_capacity(selected.len());
+        for (_, index) in selected {
+            bodies.push(Prop::prepare(level, index)?);
+        }
+        bodies.sort_by_key(|p| p.vertices.start);
+        let vertices = bodies.first()?.vertices.start..bodies.last()?.vertices.end;
+        let doors = bodies.iter().filter(|p| p.door).count();
+        println!(
+            "moving-prop: bodies={} doors={doors} dynamic={}",
+            bodies.len(),
+            bodies.len() - doors
+        );
+        Some(Self { vertices, bodies })
+    }
+
+    pub fn before_tick(&mut self, world: &mut dyn PhysicsWorld) -> Result<(), String> {
+        for p in &mut self.bodies {
+            p.before_tick(world)?;
+        }
+        Ok(())
+    }
+
+    fn advance_local(&mut self, world: &mut dyn PhysicsWorld, steps: usize) -> Result<(), String> {
+        for _ in 0..steps {
+            self.before_tick(world)?;
+            world.step(1. / 60.);
+        }
+        Ok(())
+    }
+
+    pub fn update(
+        &mut self,
+        renderer: &mut Renderer,
+        player: Option<&mut crate::player::PlayerSystem>,
+        sim: Option<&mut crate::sim_app::SimRuntime>,
+        steps: usize,
+    ) -> Result<(), String> {
+        let world = if let Some(rt) = sim {
+            &mut rt.sim.physics
+        } else {
+            let world = player
+                .and_then(|pl| pl.physics_world_mut(None))
+                .ok_or("missing physics world")?;
+            // Standalone player movement does not advance rigid bodies.
+            self.advance_local(world, steps)?;
+            world
+        };
+        let single = self.bodies.len() == 1;
+        for body in &mut self.bodies {
+            body.sync(renderer, world, single)?;
+        }
+        Ok(())
+    }
+}
+
+impl Prop {
+    fn prepare(level: &mut LevelAssets, index: usize) -> Option<Self> {
+        let obj = level.spawn.as_ref()?.objects.get(index)?;
         let pivot = Vec3::from_array(obj.position);
         let door = obj.name.contains("door") || obj.section.contains("door");
         let mut vertices = usize::MAX..0;
@@ -189,34 +256,26 @@ impl Prop {
         }
     }
 
-    pub fn update(
+    fn sync(
         &mut self,
         renderer: &mut Renderer,
-        player: Option<&mut crate::player::PlayerSystem>,
-        sim: Option<&mut crate::sim_app::SimRuntime>,
-        steps: usize,
+        world: &dyn PhysicsWorld,
+        single: bool,
     ) -> Result<(), String> {
-        let world = if let Some(rt) = sim {
-            &mut rt.sim.physics
-        } else {
-            let world = player
-                .and_then(|pl| pl.physics_world_mut(None))
-                .ok_or("missing physics world")?;
-            // Standalone player movement does not advance rigid bodies.
-            for _ in 0..steps {
-                self.before_tick(world)?;
-                world.step(1. / 60.);
-            }
-            world
-        };
         let Some(id) = self.body else {
             return Ok(());
         };
         let pose = world.body_transform(id).ok_or("missing prop body")?;
-        if matches!(self.tick, 1 | 23 | 61) {
-            println!("moving-prop: tick={} position={:?} rotation={:?}", self.tick, pose.position, pose.rotation);
+        if single && matches!(self.tick, 1 | 23 | 61) {
+            println!(
+                "moving-prop: tick={} position={:?} rotation={:?}",
+                self.tick, pose.position, pose.rotation
+            );
         }
-        if self.previous.is_some_and(|p| p.position == pose.position && p.rotation == pose.rotation) {
+        if self
+            .previous
+            .is_some_and(|p| p.position == pose.position && p.rotation == pose.rotation)
+        {
             return Ok(());
         }
         self.previous = Some(pose);
@@ -258,6 +317,23 @@ mod tests {
             tick: 0,
             previous: None,
         };
+        let mut world = gwe_physics_rapier::RapierPhysicsWorld::new();
+        let mut other = p.clone();
+        other.center += Vec3::X * 5.;
+        other.pivot += Vec3::X * 5.;
+        let mut group = Props {
+            vertices: 3..5,
+            bodies: vec![p.clone(), other],
+        };
+        group.advance_local(&mut world, 1).unwrap();
+        assert_eq!(world.body_count(), 2);
+        assert_ne!(group.bodies[0].body, group.bodies[1].body);
+        group.advance_local(&mut world, 60).unwrap();
+        for body in &group.bodies {
+            assert_eq!(body.tick, 61);
+            let transform = world.body_transform(body.body.unwrap()).unwrap();
+            assert!((transform.position.z + 0.5).abs() < 1e-5);
+        }
         let mut world = gwe_physics_rapier::RapierPhysicsWorld::new();
         for _ in 0..61 {
             p.before_tick(&mut world).unwrap();

@@ -241,6 +241,8 @@ struct Config {
     contact_ao: bool,
     gtao: bool,
     local_bounce: bool,
+    visual_options: cvars_app::VisualOptions,
+    rt_profile: u32,
     floor_probes: bool,
     /// Detail objects (X-Ray `level.details`: grass / clutter; `--details
     /// on|off` / `--no-details`): on by default when the level ships the file.
@@ -498,6 +500,8 @@ impl Default for Config {
             contact_ao: false,
             gtao: false,
             local_bounce: false,
+            visual_options: cvars_app::VisualOptions::read(&gwe_core::CVars::new()),
+            rt_profile: 0,
             floor_probes: false,
             details: true,
             detail_radius: details::DEFAULT_RADIUS,
@@ -633,7 +637,9 @@ fn print_help() {
     println!("  --projectile-speed N  player and NPC projectile speed in m/s (1..5000, default hitscan)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
-    println!("  --moving-prop auto|door|body|ID|box@ID  drive a spawn body in offline --play or --sim (120-tick cycle)");
+    println!("  --moving-prop all     all physics props and doors, or inventory boxes on maps without either");
+    println!("  --moving-prop boxes   test paper boxes at every inventory box spawn");
+    println!("  --moving-prop auto|door|body|ID|box@ID|all|boxes  drive spawn bodies in offline --play or --sim (120-tick cycle)");
     println!("  --laser              laser sight (ЛЦУ) on the HUD viewmodel: ray from the camera through the `dot` bone, additive dot glow at the physics hit; requires --viewmodel (off by default, zero cost)");
     println!("  --laser-color rrggbb dot tint in hex, e.g. ff2010 (default from LaserConfig: ff0000)");
     println!("  --laser-range M      effective laser range in metres, 0.1..=20000 (default 20000 from LaserConfig)");
@@ -2597,6 +2603,7 @@ fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
     // Deferred-lite (`--deferred`): allocates the per-view G-buffers and the
     // GBuffer / lighting pipelines once; the default stays the forward pass.
     renderer.set_local_bounce(cfg.local_bounce);
+    cfg.visual_options.apply(renderer);
     renderer.set_floor_probes(cfg.deferred && cfg.floor_probes);
     renderer.set_contact_ao(cfg.contact_ao);
     renderer.set_gtao(cfg.gtao);
@@ -3806,7 +3813,7 @@ fn run_headless(
     let instance = WgpuInstance::with_backend(cfg.backend).map_err(rerr)?;
     let device: Arc<dyn Device> = Arc::from(
         instance
-            .open_device(None, &DeviceDesc::default())
+            .open_device(None, &DeviceDesc { rt_profile: Some(cfg.rt_profile), ..Default::default() })
             .map_err(rerr)?,
     );
     log_device(&*device);
@@ -4808,7 +4815,7 @@ struct WindowedState {
     /// Per-view world visibility context (`None` = full batches:
     /// no level or the VB/IB pairing fallback).
     cull: Option<cull::CullContext>,
-    prop: Option<moving_prop::Prop>,
+    prop: Option<moving_prop::Props>,
     /// Items gameplay state (registry, inventory, spawn items, hidden
     /// visuals for picked-up items); `None` when the root is missing.
     items: Option<items_app::ItemsApp>,
@@ -5160,7 +5167,7 @@ fn prepare_gpu(
 ) -> Result<Box<GpuStartup>, String> {
     let device: Arc<dyn Device> = Arc::from(
         instance
-            .open_device(Some(&surface), &DeviceDesc::default())
+            .open_device(Some(&surface), &DeviceDesc { rt_profile: Some(cfg.rt_profile), ..Default::default() })
             .map_err(rerr)?,
     );
     log_device(&*device);
@@ -8181,6 +8188,7 @@ fn main() {
                     pbr: load.pbr,
                     strict_geometry: load.strict_geom,
                     prop_doors: load.moving_prop.is_some(),
+                    probe_boxes: load.moving_prop.as_deref() == Some("boxes"),
                     probe_box: load.moving_prop.as_deref().and_then(|s| s.strip_prefix("box@"))
                         .and_then(|id| id.parse().ok()),
                 },
@@ -8191,7 +8199,7 @@ fn main() {
             Ok(mut loaded) => {
                 collision = loaded.collision.take();
                 if let Some(selector) = &cfg.moving_prop {
-                    loaded.moving_prop = moving_prop::Prop::prepare(&mut loaded, selector);
+                    loaded.moving_prop = moving_prop::Props::prepare(&mut loaded, selector);
                     if loaded.moving_prop.is_none() {
                         eprintln!("--moving-prop {selector}: no matching spawn mesh");
                         std::process::exit(2);

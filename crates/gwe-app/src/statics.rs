@@ -72,6 +72,7 @@ pub struct StaticOptions {
     pub statics: bool,
     pub prop_doors: bool,
     pub probe_box: Option<u32>,
+    pub probe_boxes: bool,
     /// Append the `level.cform` debug overlay (`--draw-colliders`).
     pub draw_colliders: bool,
     /// PBR-lite THM bump / specular conversion of the static materials
@@ -85,6 +86,7 @@ impl Default for StaticOptions {
             statics: true,
             prop_doors: false,
             probe_box: None,
+            probe_boxes: false,
             draw_colliders: false,
             pbr: true,
         }
@@ -968,6 +970,7 @@ fn append_spawn_statics(
     pbr: bool,
     prop_doors: bool,
     probe_box: Option<u32>,
+    probe_boxes: bool,
     stats: &mut StaticStats,
     report: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -1034,7 +1037,19 @@ fn append_spawn_statics(
     let mut placed_vertices = 0usize;
     let mut placed_indices = 0usize;
 
-    for obj in &spawn.objects {
+    // A single contiguous dynamic vertex span keeps unrelated static
+    // triangles in the ray tracing acceleration structure.
+    let mut ordered = Vec::new();
+    if prop_doors {
+        ordered.extend(spawn.objects.iter());
+        let configs = registry.configs();
+        ordered.sort_by_cached_key(|o| {
+            let class = configs.and_then(|db| db.value(&o.section, "class"));
+            crate::moving_prop::priority(&o.section, &o.name, class).unwrap_or(3)
+        });
+    }
+    for (i, original) in spawn.objects.iter().enumerate() {
+        let obj = ordered.get(i).copied().unwrap_or(original);
         cancel.check()?;
         if stats.objects_placed >= MAX_STATIC_OBJECTS {
             break;
@@ -1042,7 +1057,7 @@ fn append_spawn_statics(
         let section = obj.section.to_ascii_lowercase();
         // Some levels bake the visible chest into the level and only
         // supply a transparent interaction volume in the spawn packet.
-        let probe = probe_box == Some(obj.spawn_id) && section == "inventory_box";
+        let probe = (probe_boxes || probe_box == Some(obj.spawn_id)) && section == "inventory_box";
         let visual = if probe {
             Some("dynamics/box/box_paper")
         } else {
@@ -1476,7 +1491,7 @@ pub(crate) fn append_to_level(
     let cull_map = !draws.is_empty() && !bounds.visuals.is_empty();
     if opts.statics {
         if let Err(e) = append_spawn_statics(
-            root, registry, cancel, bias, level_name, mesh, textures, batches, bounds, draws, cull_map, opts.pbr, opts.prop_doors, opts.probe_box, &mut stats,
+            root, registry, cancel, bias, level_name, mesh, textures, batches, bounds, draws, cull_map, opts.pbr, opts.prop_doors, opts.probe_box, opts.probe_boxes, &mut stats,
             report,
         ) {
             log::warn!("statics: {e}");

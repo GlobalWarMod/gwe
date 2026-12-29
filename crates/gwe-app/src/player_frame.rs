@@ -26,7 +26,7 @@ pub(crate) fn advance(
 /// Borrowed only for one schedule. Zero-step frames retain edges. Catch-up
 /// frames consume them once, with a different pose for each world step.
 pub(crate) struct WorldInput<'a> {
-    pub prop: Option<&'a mut crate::moving_prop::Prop>,
+    pub prop: Option<&'a mut crate::moving_prop::Props>,
     pub player: Option<&'a mut PlayerSystem>,
     pub host: Option<&'a mut NetSession>,
     pub cull: Option<&'a mut crate::cull::CullContext>,

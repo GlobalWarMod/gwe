@@ -64,7 +64,7 @@ impl WgpuDevice {
         indices: &[u8],
     ) -> Result<Option<(BindGroupLayout, rhi::BindGroup, u32)>, RhiError> {
         use ray_query::Profile;
-        let (range, budget) = match Profile::requested() {
+        let (range, budget) = match self.rt_profile {
             Profile::Off => return Ok(None),
             Profile::Performance => (4, 32),
             Profile::Quality => (9, 64),
@@ -87,9 +87,9 @@ impl WgpuDevice {
         let (layout, bg, actors) = guarded_validation(d, || {
             let mut encoder = d.create_command_encoder(&Default::default());
             let blas = self.encode_blas(&mut encoder, "rt-static", vertices, indices);
-            let capacity = budget.min(limits.max_tlas_instance_count - 1);
-            let proxy = if capacity > 0 && limits.max_blas_primitive_count >= 72 {
-                let (v, i) = silhouette();
+            let capacity = (budget * 16u32).min(limits.max_tlas_instance_count - 1);
+            let proxy = if capacity > 0 && limits.max_blas_primitive_count >= 12 {
+                let (v, i) = unit_box();
                 Some(self.encode_blas(&mut encoder, "rt-actor", &v, &i))
             } else {
                 None
@@ -174,7 +174,7 @@ impl Actors {
         device.queue.submit([encoder.finish()]);
         if !self.logged && !self.pending.is_empty() {
             eprintln!(
-                "RT TLAS: {} NPC instances (capacity {})",
+                "RT TLAS: {} NPC bone boxes (capacity {})",
                 self.pending.len(),
                 self.capacity
             );
@@ -207,35 +207,24 @@ fn collect_models(out: &mut Vec<[f32; 12]>, models: &[[f32; 16]], capacity: usiz
     );
 }
 
-// Six closed boxes in metres, centred over the actor's feet.
-fn silhouette() -> (Vec<u8>, Vec<u8>) {
+// One centred unit cube BLAS shared by every animated bone.
+fn unit_box() -> (Vec<u8>, Vec<u8>) {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    let parts: [[f32; 5]; 6] = [
-        [0., 1.53, 1.80, 0.11, 0.12],
-        [0., 0.82, 1.53, 0.20, 0.14],
-        [-0.27, 0.85, 1.48, 0.07, 0.08],
-        [0.27, 0.85, 1.48, 0.07, 0.08],
-        [-0.11, 0., 0.82, 0.09, 0.11],
-        [0.11, 0., 0.82, 0.09, 0.11],
-    ];
-    for [x, bottom, top, w, d] in parts {
-        let base = (vertices.len() / 12) as u32;
-        for z in [-d, d] {
-            for y in [bottom, top] {
-                for px in [x - w, x + w] {
-                    for v in [px, y, z] {
-                        vertices.extend(v.to_le_bytes());
-                    }
+    for z in [-0.5f32, 0.5] {
+        for y in [-0.5, 0.5] {
+            for x in [-0.5, 0.5] {
+                for v in [x, y, z] {
+                    vertices.extend(v.to_le_bytes());
                 }
             }
         }
-        for i in [
-            0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5, 0, 1, 4, 1, 5,
-            4, 2, 6, 3, 3, 6, 7,
-        ] {
-            indices.extend((base + i).to_le_bytes());
-        }
+    }
+    for i in [
+        0u32, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5, 0, 1, 4, 1, 5,
+        4, 2, 6, 3, 3, 6, 7,
+    ] {
+        indices.extend(i.to_le_bytes());
     }
     (vertices, indices)
 }
@@ -262,11 +251,11 @@ mod tests {
 
     #[test]
     fn proxy_indices_are_in_bounds() {
-        let (v, i) = silhouette();
-        assert_eq!((v.len(), i.len()), (48 * 12, 72 * 12));
+        let (v, i) = unit_box();
+        assert_eq!((v.len(), i.len()), (8 * 12, 12 * 12));
         assert!(
             i.chunks_exact(4)
-                .all(|b| u32::from_le_bytes(b.try_into().unwrap()) < 48)
+                .all(|b| u32::from_le_bytes(b.try_into().unwrap()) < 8)
         );
     }
 }
