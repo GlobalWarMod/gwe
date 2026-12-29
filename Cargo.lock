@@ -1359,6 +1359,7 @@ dependencies = [
  "gwe-viewmodel",
  "gwe-world",
  "log",
+ "mlua",
  "png",
  "rayon",
  "windows-sys 0.59.0",
