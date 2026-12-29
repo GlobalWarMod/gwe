@@ -727,10 +727,47 @@ mod tests {
         assert!(src.contains("gloss * 256.0"));
         assert!(src.contains("rt_roughness() * sqrt("));
         assert!(src.contains("quality > 0u && roughness > 0.0"));
-        assert!(src.contains("spread * reflection_depth_confidence(tap"));
+        // The recovered texel supplies lighting, never the filter origin.
+        // The regular budget permits four samples including the centre.
+        assert!(src.contains("let center = pixel - vec2<f32>(0.5)"));
+        assert!(src.contains("select(0.5, 1.0, detailed)"));
+        assert!(src.contains("area * reflection_depth_confidence(tap"));
         assert!(src.contains("(neighbor.a == 0.0) != (base.a == 0.0)"));
+        assert!(src.contains("(dot(adjacent, adjacent) >= 2.0) != cutout"));
+        assert!(src.contains("dot(normal, safe_normalize(adjacent))"));
         assert!(src.contains("rgb = sum / total"));
+        assert!(src.contains("min(match_weight, total / max(coverage,"));
         assert_eq!(src.matches("rayQueryInitialize(").count(), 1);
+        assert!(!src.contains("rt_hit("));
+    }
+
+    #[test]
+    fn reflection_ambient_fallback_requires_a_static_outdoor_material() {
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.push(("ray_query", "1"));
+        let mirror = load_shader("ray_reflections.wgsl", false, &vars);
+        assert!(!mirror.contains("rt_energy["));
+        assert!(!mirror.contains("textureLoad(g1_tex, tap"));
+
+        vars.push(("rt_rough", "1"));
+        let src = load_shader("ray_reflections.wgsl", false, &vars);
+        let mut tail = src.as_str();
+        for marker in [
+            "if (hit.instance_index == 0u)",
+            "if (any(baked >",
+            "else if (detailed && env.torch_dir.w <= 0.0)",
+            "if (hit.primitive_index < plane)",
+            "rt_energy[plane + hit.primitive_index]",
+            "(material & 0x80000000u) != 0u",
+            "env.ambient.rgb",
+            "fallback = vec4<f32>(ambient, weight)",
+            "let q = (light.view",
+        ] {
+            tail = tail
+                .split_once(marker)
+                .unwrap_or_else(|| panic!("missing or misplaced reflection step: {marker}"))
+                .1;
+        }
     }
 
     #[test]
