@@ -1581,6 +1581,9 @@ struct CrowdStep {
     blocked: bool,
     // The full pipeline must resume activation bookkeeping on transition.
     was_query_only: bool,
+    // Departures between ticks. Rapier retains its own removal journal for
+    // rejoin. BVH removal is idempotent and precedes any slot reuse.
+    departed: Vec<ColliderHandle>,
 }
 
 impl CrowdStep {
@@ -2052,7 +2055,7 @@ impl RapierPhysicsWorld {
                     if overlap {
                         let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_collision");
                         self.broad_phase.update(
-                            &params, colliders, &empty, modified, &[], &mut crowd.events,
+                            &params, colliders, &empty, modified, &crowd.departed, &mut crowd.events,
                         );
                     }
                     moved
@@ -2089,11 +2092,12 @@ impl RapierPhysicsWorld {
                 &self.colliders,
                 &self.bodies,
                 &crowd.modified,
-                &[],
+                &crowd.departed,
                 &mut crowd.events,
             );
         }
         // Default collision types exclude kinematic/kinematic and kinematic/fixed.
+        crowd.departed.clear();
         debug_assert!(crowd.events.is_empty());
     }
 }
@@ -3025,6 +3029,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         }
         self.flush_crowd_targets();
         self.crowd.edits.clear();
+        self.crowd.departed.clear();
         self.crowd.velocity_masks.clear();
         self.crowd.blocked = false;
         if std::mem::take(&mut self.crowd.was_query_only) {
@@ -3184,6 +3189,17 @@ impl PhysicsWorld for RapierPhysicsWorld {
     }
 
     fn remove_character(&mut self, id: CharacterId) -> Result<(), PhysicsError> {
+        // A departure from a pure kinematic crowd has no solver contacts.
+        // Keep insertions, mixed worlds and edits during a batch on rejoin.
+        if self.crowd.was_query_only && !self.crowd.blocked && !self.crowd.pending
+            && self.crowd.edits.is_empty() && !self.crowd.single_move
+            && self.terrain.is_some() && self.collider_character.len() > CROWD_STEP_MIN
+            && self.character(id).is_some_and(|ch| matches!(ch.desc.mode, ControllerMode::Fast))
+        {
+            let removed = self.remove_character_internal(id)?;
+            self.crowd.departed.push(removed.collider);
+            return Ok(());
+        }
         self.crowd.blocked = true;
         self.remove_character_internal(id).map(|_| ())
     }
@@ -3919,6 +3935,48 @@ mod stage4_contacts {
         }
         assert!(terrain_query(&slots, [0.0], || panic!("busy lookup replaced entry")));
         assert!(!terrain_query(&slots, [-0.0], || false));
+    }
+
+    #[test]
+    fn crowd_departure_keeps_queries_and_rejoins_on_reuse() {
+        let mut world = RapierPhysicsWorld::new();
+        world.guard_npc_walks(true);
+        let dt = 1. / 60.;
+        let mesh = ColliderShape::trimesh(
+            vec![Vec3::new(-200., 0., -200.), Vec3::new(0., 0., 200.), Vec3::new(200., 0., -200.)],
+            vec![[0, 1, 2]],
+        );
+        world.add_body(&BodyDesc::static_body(mesh)).unwrap();
+        world.step(dt);
+        let mut requests = Vec::new();
+        let mut desc = CharacterControllerDesc::human(Vec3::ZERO);
+        desc.mode = ControllerMode::Fast;
+        for i in 0..CROWD_STEP_MIN + 2 {
+            desc.position = Vec3::new((i % 96) as f32 - 48., 0.92, (i / 96) as f32 - 48.);
+            let id = world.create_character(&desc).unwrap();
+            requests.push(CharacterMoveRequest::new(id, Vec3::ZERO));
+        }
+        let tick = |world: &mut RapierPhysicsWorld, batch: &[CharacterMoveRequest]| {
+            world.resolve_batch(batch, dt, Vec::new()).unwrap();
+            world.step(dt);
+        };
+        tick(&mut world, &requests);
+        assert!(world.crowd.was_query_only);
+        let gone = requests.remove(20).character;
+        let old = world.character(gone).unwrap().collider;
+        world.remove_character(gone).unwrap();
+        assert_eq!(world.crowd.departed, [old]);
+        tick(&mut world, &requests);
+        assert!(world.crowd.was_query_only && world.crowd.departed.is_empty());
+        assert!(world.character_position(gone).is_none());
+        assert!(!world.cast_ray(Vec3::new(-28., 3., -48.), -Vec3::Y, 2.5).hit);
+        desc.position = Vec3::new(-28., 0.92, -48.);
+        let added = world.create_character(&desc).unwrap();
+        requests.push(CharacterMoveRequest::new(added, Vec3::ZERO));
+        tick(&mut world, &requests);
+        assert!(!world.crowd.was_query_only);
+        assert!(world.character_position(added).is_some());
+        assert!(world.cast_ray(Vec3::new(-28., 3., -48.), -Vec3::Y, 2.5).hit);
     }
 
     #[test]
