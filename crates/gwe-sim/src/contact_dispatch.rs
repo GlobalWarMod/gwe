@@ -1,21 +1,21 @@
-//! Owner-relative wall times of complete parallel contact batches. Never
+//! Owner-relative wall times of complete parallel simulation batches. Never
 //! subtract from unrelated clocks or interpret dispatch time as CPU-idle time.
 use std::time::Instant;
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Sample {
+pub(crate) struct Sample {
     pub(super) start: u64,
     pub(super) end: u64,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Dispatch(Option<Instant>);
+pub(crate) struct Dispatch(Option<Instant>);
 
 const METRICS: usize = 8;
-pub(super) type Times = Option<[u64; METRICS]>;
+pub(crate) type Times = Option<[u64; METRICS]>;
 
 impl Dispatch {
-    pub(super) fn begin() -> Self {
+    pub(crate) fn begin() -> Self {
         let enabled = gwe_profiler::enabled();
         #[cfg(test)]
         let enabled = enabled || factory::active();
@@ -23,19 +23,19 @@ impl Dispatch {
     }
 
     #[inline]
-    pub(super) fn now(self) -> u64 {
+    pub(crate) fn now(self) -> u64 {
         self.0.map_or(0, |t| t.elapsed().as_nanos() as u64)
     }
 
     #[inline]
-    pub(super) fn end(self, start: u64) -> Sample {
+    pub(crate) fn end(self, start: u64) -> Sample {
         Sample {
             start,
             end: self.now(),
         }
     }
 
-    pub(super) fn finish(
+    pub(crate) fn finish(
         self,
         samples: impl Iterator<Item = Sample>,
         names: [&'static str; METRICS],
@@ -102,7 +102,7 @@ macro_rules! batch_names {
         ]
     };
 }
-pub(super) use batch_names;
+pub(crate) use batch_names;
 
 #[cfg(test)]
 mod tests {

@@ -47,7 +47,7 @@ use gwe_physics::{
 };
 use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_world::{Agent, Goal, Position, Velocity};
-use crate::agent_contacts;
+use crate::agent_contacts::{self, dispatch};
 use crate::alife_bridge::{AlifeBridge, OnlineSquad};
 use crate::lua_bridge::{CommandKind, LuaBridge, SimNamedEvent};
 use crate::spawn_layout;
@@ -1988,6 +1988,10 @@ pub struct WorldSim {
     /// tick and residual.
     phase_detail: PhaseDetail,
     slow_ticks: mt_overlap::History,
+    // These batches never overlap. Reuse the same timing slots for both.
+    dispatch_samples: Vec<dispatch::Sample>,
+    steer_times: dispatch::Times,
+    fire_times: dispatch::Times,
     /// Contact resolution external frame of the current tick in nanoseconds:
     /// `[total, collect, resolve, apply]`.
     contact_frame_ns: [u64; 4],
@@ -2625,6 +2629,9 @@ impl WorldSim {
             plan_tick: PlanTick::default(),
             phase_detail: PhaseDetail::default(),
             slow_ticks: mt_overlap::History::from_env(),
+            dispatch_samples: Vec::new(),
+            steer_times: None,
+            fire_times: None,
             contact_frame_ns: [0; 4],
             unique_planned_ever: 0,
             moved_this_tick: 0,
@@ -3569,6 +3576,8 @@ impl WorldSim {
         let _z = gwe_profiler::zone!("sim/tick");
         let tick_t0 = Instant::now();
         self.contacts.reset_dispatch();
+        self.steer_times = None;
+        self.fire_times = None;
         let tick = self.tick;
         let dt = self.dt;
         let mut counters = TickCounters::default();
@@ -3855,6 +3864,10 @@ impl WorldSim {
                     moves_ns,
                 ],
                 contacts: self.contacts.slow_contacts(),
+                steer: self.steer_times,
+                fire: self.fire_times,
+                nav_paths: nav_paths_ns,
+                combat_sensors: combat_sensors_ns,
                 world: overlap,
             });
         }
@@ -4072,13 +4085,20 @@ impl WorldSim {
         let requests: &mut [CharacterMoveRequest] = &mut self.requests;
         self.request_entities.resize(n, Entity::PLACEHOLDER);
         let _z = gwe_profiler::zone!("sim/moves/parallel");
+        let chunks = n.div_ceil(STEER_CHUNK);
+        if self.dispatch_samples.len() < chunks {
+            self.dispatch_samples.resize(chunks, Default::default());
+        }
+        let clock = dispatch::Dispatch::begin();
         let paths = agents
             .par_chunks_mut(STEER_CHUNK)
             .zip(brains.par_chunks_mut(STEER_CHUNK))
             .zip(requests.par_chunks_mut(STEER_CHUNK))
             .zip(self.request_entities.par_chunks_mut(STEER_CHUNK))
+            .zip(self.dispatch_samples[..chunks].par_iter_mut())
             .enumerate()
-            .map(|(c, (((ag_chunk, br_chunk), rq_chunk), ids))| {
+            .map(|(c, ((((ag_chunk, br_chunk), rq_chunk), ids), sample))| {
+                let start = clock.now();
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/moves");
                 let base = c * STEER_CHUNK;
                 let local = graph.map_or_else(Default::default, |graph| {
@@ -4168,9 +4188,14 @@ impl WorldSim {
                     ids[k] = ag.entity;
                     rq_chunk[k] = CharacterMoveRequest::new(ag.character, velocity);
                 }
+                *sample = clock.end(start);
                 local
             })
             .reduce(Default::default, Self::join_paths);
+        self.steer_times = clock.finish(
+            self.dispatch_samples[..chunks].iter().copied(),
+            dispatch::batch_names!("mt/steering"),
+        );
         if let Some(counters) = follow {
             self.finish_paths(counters, paths);
         }
