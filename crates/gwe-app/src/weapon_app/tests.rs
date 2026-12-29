@@ -544,6 +544,25 @@ fn muzzle_effects_respect_low_cover_and_the_confirmed_shot_range() {
 }
 
 #[test]
+fn tracer_clears_cover_beyond_the_barrel_without_moving_the_flash() {
+    let mut physics = RapierPhysicsWorld::new();
+    let eye = [0.0, 1.6, 0.0];
+    let barrel = [0.12, 1.48, -0.45];
+    let target = [0.0, 1.6, -10.0];
+    assert_eq!(muzzle::tracer_start(&physics, eye, barrel, target), barrel);
+    physics
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(0.5, 0.1, 0.05))
+                .at(PVec3::new(0.0, 1.46, -0.75)),
+        )
+        .unwrap();
+    physics.step(1.0 / 60.0);
+    assert_eq!(muzzle::clip_to_cover(&physics, eye, barrel, Some(target)), barrel);
+    assert_eq!(muzzle::tracer_start(&physics, eye, barrel, target), [0.0, 1.6, -0.45]);
+    assert_eq!(muzzle::tracer_start(&physics, eye, [0.0, 1.6, 0.1], target), eye);
+}
+
+#[test]
 fn close_wall_limits_flash_and_tracer_without_changing_the_bullet() {
     let Some(registry) = load_registry() else {
         return;
