@@ -160,6 +160,7 @@ struct Config {
     campaign_epoch_ms: u64,
     /// Maximum number of simulated agents rendered as skinned NPCs (`--sim-render`, default 64).
     transition_probe: bool,
+    travel_alife: bool,
     level_transitions: bool,
     travel_route: Vec<String>,
     npc_travel: Option<(Vec<usize>, String)>,
@@ -471,6 +472,7 @@ impl Default for Config {
             campaign_scale: 1,
             campaign_epoch_ms: 0,
             transition_probe: false,
+            travel_alife: false,
             level_transitions: false,
             travel_route: Vec::new(),
             npc_travel:None,
@@ -732,6 +734,7 @@ fn print_help() {
     println!("  --campaign-epoch-ms N  initial campaign timestamp in milliseconds (default 0, restored from saves)");
     println!("  --npc-travel I[,J]:LEVEL  send an NPC or party through a linked exit (--headless --sim --play)");
     println!("  --travel-route A,B   exercise linked destinations in headless --play");
+    println!("  --travel-alife       enable local ALife squads with level transitions (--play)");
     println!("  --level-transitions  experimental offline travel via level changers (--play)");
     println!("  --probe-transitions  report level changer volumes and player crossings without teleporting (--play)");
     println!("  --weather-dynamic [seed]  dynamic weather transitions: hold 240 s / blend 10 s between clear|pasmurno|rain|groza (deterministic seed, default 1; default off)");
@@ -1318,6 +1321,11 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--travel-route" => {
                 cfg.travel_route = next("--travel-route")?.split(',').map(str::to_owned).collect();
+                cfg.level_transitions = true;
+            }
+            "--travel-alife" => {
+                cfg.sim = true;
+                cfg.travel_alife = true;
                 cfg.level_transitions = true;
             }
             "--level-transitions" => cfg.level_transitions = true,
@@ -8403,6 +8411,7 @@ fn main() {
                                 &sim_level,
                                 load.sim_agents,
                                 load.sim_combat,
+                                load.travel_alife,
                                 prepared.as_ref().map(|(mesh, bytes)| (mesh, *bytes)),
                             )
                         });

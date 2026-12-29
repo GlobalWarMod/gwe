@@ -111,6 +111,7 @@ impl Local {
                 name,
                 cfg.sim_agents,
                 cfg.sim_combat,
+                cfg.travel_alife,
                 a.collision.as_ref().map(|(m, b)| (m, *b)),
             )?;
             rt.sim
@@ -222,7 +223,12 @@ impl Journey {
             self.traffic = Traffic::load(a.store);
         }
         if let (Some(rt), Some(t)) = (a.sim.as_mut(), a.tracker.as_ref()) {
-            self.traffic.step(rt, t, a.store);
+            self.traffic.step(
+                rt,
+                t,
+                a.store,
+                self.pending.as_ref().map(|(d, _, _)| d.level.as_str()),
+            );
         }
         if let Some(dest) = a.tracker.as_mut()?.take_destination() {
             if self.pending.is_none() {
@@ -268,6 +274,7 @@ impl Journey {
             loader.request(None);
             if a.store.atlas().contains_key(&dest.level) {
                 if let Some(target) = a.sim.as_ref().and_then(|rt| rt.sim.campaign_time()) {
+                    let gone = self.traffic.departures(&dest.level);
                     let work = std::thread::Builder::new()
                         .name("gwe-offline".into())
                         .spawn(move || {
@@ -276,6 +283,14 @@ impl Journey {
                                 .as_mut()
                                 .and_then(|l| l.sim.as_mut())
                                 .ok_or("missing offline sim")?;
+                            rt.sim.remove_departed(&gone)?;
+                            if !gone.is_empty() {
+                                log::info!(
+                                    "NPC removed before catchup {} count={}",
+                                    rt.level,
+                                    gone.len()
+                                );
+                            }
                             let debt = rt.sim.offline_ticks_until(target)?;
                             let timer = Instant::now();
                             rt.sim.advance_offline(debt)?;
@@ -380,6 +395,9 @@ impl Journey {
             // and cancelled generations never publish it.
             if let Some((root, identity)) = next.identity.take() {
                 a.store.install_travel_identity(&root, identity);
+            }
+            if let Some(old) = next.sim.as_ref() {
+                self.traffic.exchanged(old, &d.level, a.store);
             }
             a.store.world_installed();
             Ok(())

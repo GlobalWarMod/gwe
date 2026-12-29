@@ -89,7 +89,10 @@ impl Routes {
 pub(super) struct Front(BTreeMap<String, [usize; 2]>);
 impl Front {
     pub(super) fn add(&mut self, level: &str, team: usize, count: usize) {
-        let row = self.0.entry(level.to_owned()).or_default();
+        let row = match self.0.get_mut(level) {
+            Some(row) => row,
+            None => self.0.entry(level.to_owned()).or_default(),
+        };
         row[team & 1] = row[team & 1].saturating_add(count);
     }
     fn strength(&self, level: &str, team: usize) -> (usize, usize) {
