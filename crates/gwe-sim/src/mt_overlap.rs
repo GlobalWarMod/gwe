@@ -65,9 +65,152 @@ impl Overlap {
     }
 }
 
+// Match the simulation tick to the owner's cycle counter, even when
+// the slowest group was not the last one to finish. Keep I/O out of the
+// tick loop, including while the owner is catching up after a stall.
+const PHASES: [&str; 11] = [
+    "mt/slow/moves",
+    "mt/slow/contacts",
+    "mt/slow/world_step",
+    "mt/slow/commit",
+    "mt/slow/nav",
+    "mt/slow/combat",
+    "mt/slow/publish",
+    "mt/slow/residual",
+    "mt/slow/planning",
+    "mt/slow/workload",
+    "mt/slow/prepare_moves",
+];
+
+#[derive(Default)]
+pub(super) struct SlowTick {
+    pub tick: u64,
+    pub total: u64,
+    pub phases: [u64; PHASES.len()],
+    pub contacts: crate::agent_contacts::SlowContacts,
+    pub world: Option<Overlap>,
+}
+
+impl std::fmt::Display for SlowTick {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ms = |ns: u64| ns as f64 * 1e-6;
+        let c = &self.contacts;
+        write!(f, "tick={} sim_ms={:.3}", self.tick, ms(self.total))?;
+        for (name, ns) in PHASES.into_iter().zip(self.phases) {
+            let label = name.trim_start_matches("mt/slow/");
+            write!(f, " {label}_ms={:.3}", ms(ns))?;
+        }
+        // Record missing batches explicitly. Zero latency is a valid sample.
+        for (name, batch) in [("grid", c.grid), ("solve", c.solve)] {
+            let [first, _, done, longest, join, _, _, solo] = batch.unwrap_or_default();
+            write!(f, " {name}={} {name}_start_ms={:.3} {name}_done_ms={:.3} {name}_max_ms={:.3} {name}_join_ms={:.3} {name}_solo_ms={:.3}",
+                u8::from(batch.is_some()), ms(first), ms(done), ms(longest), ms(join), ms(solo))?;
+        }
+        write!(
+            f,
+            " group_start_ms={:.3} edges={} probes={} groups={} started_later={}",
+            ms(c.group_start),
+            c.group_edges,
+            c.group_probes,
+            c.groups,
+            c.started_later
+        )?;
+        let w = self.world.as_ref();
+        write!(f, " parallel={} world_start_ms={:.3} physics_ms={:.3} owner_done_ms={:.3} world_join_ms={:.3}",
+            u8::from(w.is_some()), ms(w.map_or(0, |v| v.first)), ms(w.map_or(0, |v| v.physics)),
+            ms(w.map_or(0, |v| v.collect)), ms(w.map_or(0, |v| v.tail)))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    rows: Vec<SlowTick>,
+}
+
+impl History {
+    pub(super) fn from_env() -> Self {
+        let enabled = std::env::var("GWE_MT_PHASE_TICKS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|v| (1..=4096).contains(&v));
+        Self {
+            rows: Vec::with_capacity(if enabled { 24 } else { 0 }),
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.rows.clear();
+    }
+
+    pub(super) fn record(&mut self, row: SlowTick) {
+        gwe_profiler::record_ns("mt/slow/tick", row.total);
+        for (name, value) in PHASES.into_iter().zip(row.phases) {
+            gwe_profiler::record_ns(name, value);
+        }
+        gwe_profiler::tracy_message!("MT slow {}", row);
+        if row.tick <= 10 || !gwe_profiler::mode().collects_metrics() {
+            return;
+        }
+        self.insert(row);
+    }
+
+    fn insert(&mut self, row: SlowTick) {
+        let index = self.rows.partition_point(|prev| prev.total >= row.total);
+        if index < self.rows.capacity() {
+            if self.rows.len() == self.rows.capacity() {
+                self.rows.pop();
+            }
+            self.rows.insert(index, row);
+        }
+    }
+}
+
+impl Drop for History {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if !self.rows.is_empty() && !std::thread::panicking() {
+            let mut out = std::io::stdout().lock();
+            for row in &self.rows {
+                let _ = writeln!(out, "sim slow: {row}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_ticks_are_bounded_and_keep_the_same_batch_data() {
+        let mut history = History {
+            rows: Vec::with_capacity(2),
+        };
+        let mut off = History::default();
+        for (tick, total) in [(12, 3), (13, 6), (14, 6), (15, 2)] {
+            let row = || SlowTick {
+                tick,
+                total,
+                contacts: crate::agent_contacts::SlowContacts {
+                    grid: Some([tick * 1_000_000, 0, 0, 0, 0, 0, 0, 0]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            history.insert(row());
+            off.insert(row());
+        }
+        assert!(off.rows.is_empty());
+        assert_eq!(history.rows.len(), 2);
+        assert_eq!(history.rows[0].tick, 13);
+        assert_eq!(history.rows[1].tick, 14);
+        let line = history.rows[1].to_string();
+        assert!(line.contains("grid=1 grid_start_ms=14.000"));
+        assert!(line.contains("solve=0"));
+        history.clear();
+        assert!(history.rows.is_empty());
+    }
+
     #[test]
     fn world_tail_begins_after_both_branches() {
         let physics_last = Overlap::from_offsets(3, 10, 6, 12);

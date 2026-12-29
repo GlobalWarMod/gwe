@@ -4,8 +4,8 @@ use std::time::Instant;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Sample {
-    start: u64,
-    end: u64,
+    pub(super) start: u64,
+    pub(super) end: u64,
 }
 
 #[derive(Clone, Copy)]
