@@ -215,6 +215,8 @@ pub struct SpawnFile {
     pub header: Option<SpawnHeader>,
     /// Spawn objects in file order.
     pub objects: Vec<SpawnObject>,
+    /// Typed GlobalWar v128 transition records, indexed by spawn id within this file.
+    pub transitions: Vec<Transition>,
     /// Non-fatal inconsistencies found while parsing.
     pub warnings: Vec<String>,
 }
@@ -233,7 +235,7 @@ impl SpawnFile {
                 continue;
             }
             let payload = &data[ch.offset..ch.end()];
-            let obj = parse_packet(payload, ch.id)?;
+            let obj = parse_packet(payload, ch.id, &mut out.transitions)?;
             out.objects.push(obj);
         }
         Ok(out)
@@ -274,7 +276,7 @@ impl SpawnFile {
             return Err(AlifeError::invalid("all.spawn objects", "compressed chunk is not supported"));
         }
         check_table(obj_chunk.id, obj_chunk.size)?;
-        let objects = parse_spawn_graph(&data[obj_chunk.offset..obj_chunk.end()])?;
+        let objects = parse_spawn_graph(&data[obj_chunk.offset..obj_chunk.end()], &mut out.transitions)?;
         check_count(&header, objects.len())?;
         out.header = Some(header);
         out.objects = objects;
@@ -295,6 +297,7 @@ impl SpawnFile {
         let mut tables = 0;
         let mut pos = 0u64;
         let mut header: Option<SpawnHeader> = None;
+        let mut transitions = Vec::new();
         let mut objects: Option<Vec<SpawnObject>> = None;
         while pos + 8 <= file_len {
             tables += 1;
@@ -327,7 +330,7 @@ impl SpawnFile {
             } else if id == ALL_SPAWN_OBJECTS_CHUNK {
                 let mut buf = vec![0u8; size as usize];
                 file.read_exact(&mut buf).map_err(io_err)?;
-                objects = Some(parse_spawn_graph(&buf)?);
+                objects = Some(parse_spawn_graph(&buf, &mut transitions)?);
             }
             pos = data_off + size;
         }
@@ -346,6 +349,7 @@ impl SpawnFile {
         Ok(SpawnFile {
             header: Some(header),
             objects,
+            transitions,
             warnings: Vec::new(),
         })
     }
@@ -408,7 +412,7 @@ impl SpawnFile {
 }
 
 /// Parse the spawn graph chunk (`all.spawn` chunk 1) into objects.
-fn parse_spawn_graph(payload: &[u8]) -> AlifeResult<Vec<SpawnObject>> {
+fn parse_spawn_graph(payload: &[u8], transitions: &mut Vec<Transition>) -> AlifeResult<Vec<SpawnObject>> {
     let subs = read_chunks_bounded(payload, MAX_TABLES)?;
     let vertex_stream = subs
         .iter()
@@ -471,13 +475,96 @@ fn parse_spawn_graph(payload: &[u8]) -> AlifeResult<Vec<SpawnObject>> {
         let mut cur = Cursor::new(chunk_bytes);
         let packet_len = cur.u16()? as usize;
         let packet = cur.read_bytes(packet_len)?;
-        objects.push(parse_packet(packet, spawn_id)?);
+        objects.push(parse_packet(packet, spawn_id, transitions)?);
     }
     Ok(objects)
 }
 
+/// Trigger geometry in object-local coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TriggerShape {
+    /// Centre and radius.
+    Sphere([f32; 3], f32),
+    /// Three basis vectors and translation.
+    Box([[f32; 3]; 4]),
+}
+
+/// Directed GlobalWar transition. Script conditions remain in the spawn ini.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Transition {
+    /// Source object key within the owning file.
+    pub spawn_id: u32,
+    /// Source game graph vertex.
+    pub source: u16,
+    /// Trigger volumes.
+    pub shapes: Vec<TriggerShape>,
+    /// Destination game graph vertex.
+    pub target: u16,
+    /// Destination AI map node.
+    pub node: u32,
+    /// Arrival position.
+    pub position: [f32; 3],
+    /// Arrival angles.
+    pub angles: [f32; 3],
+    /// Destination level.
+    pub level: String,
+    /// Destination marker.
+    pub marker: String,
+}
+
+impl Transition {
+    fn parse(spawn_id: u32, tail: &[u8]) -> AlifeResult<Self> {
+        let mut c = Cursor::new(tail);
+        c.read_bytes(4)?;
+        let client = c.u16()?;
+        c.read_bytes(client as usize + 2)?;
+        let len = c.u16()?.checked_sub(2).ok_or_else(|| AlifeError::invalid("transition", "state length"))?;
+        let mut s = Cursor::new(c.read_bytes(len as usize)?);
+        let source = s.u16()?;
+        s.read_bytes(16)?;
+        s.string_z()?;
+        s.read_bytes(8)?;
+        let count = s.u8()?;
+        if count == 0 { return Err(AlifeError::invalid("transition", "empty trigger")); }
+        let mut shapes = Vec::with_capacity(count as usize);
+        let vector = |s: &mut Cursor<'_>| -> AlifeResult<[f32; 3]> {
+            let v = s.vec3()?;
+            if !v.iter().all(|n| n.is_finite()) { return Err(AlifeError::invalid("transition", "invalid vector")); }
+            Ok(v)
+        };
+        for _ in 0..count {
+            shapes.push(match s.u8()? {
+                0 => {
+                    let center = vector(&mut s)?;
+                    let radius = s.f32()?;
+                    if !radius.is_finite() || radius <= 0.0 { return Err(AlifeError::invalid("transition", "invalid radius")); }
+                    TriggerShape::Sphere(center, radius)
+                }
+                1 => TriggerShape::Box([vector(&mut s)?, vector(&mut s)?, vector(&mut s)?, vector(&mut s)?]),
+                _ => return Err(AlifeError::invalid("transition", "unknown shape")),
+            });
+        }
+        let _restrictor = s.u8()?;
+        Ok(Self {
+            spawn_id, source, shapes, target: s.u16()?, node: s.u32()?,
+            position: vector(&mut s)?, angles: vector(&mut s)?,
+            level: s.string_z()?, marker: s.string_z()?,
+        })
+    }
+
+    /// Check compiled global ids before loading the destination.
+    pub fn validate_graph(&self, graph: &crate::GameGraph) -> AlifeResult<(u8, u8)> {
+        let invalid = |reason: &str| AlifeError::invalid("transition", format!("spawn {}: {reason}", self.spawn_id));
+        let source = graph.vertex(self.source.into()).ok_or_else(|| invalid("source vertex"))?;
+        let target = graph.vertex(self.target.into()).ok_or_else(|| invalid("destination vertex"))?;
+        let level = graph.level_by_name(&self.level).ok_or_else(|| invalid("missing level"))?;
+        if target.level_id != level.id { return Err(invalid("destination level mismatch")); }
+        Ok((source.level_id, level.id))
+    }
+}
+
 /// Parse one spawn packet (`CSE_Abstract::Spawn_Write` common head).
-fn parse_packet(packet: &[u8], spawn_id: u32) -> AlifeResult<SpawnObject> {
+fn parse_packet(packet: &[u8], spawn_id: u32, transitions: &mut Vec<Transition>) -> AlifeResult<SpawnObject> {
     let mut c = Cursor::new(packet);
     let m = c.u16()?;
     if m != M_SPAWN {
@@ -508,6 +595,10 @@ fn parse_packet(packet: &[u8], spawn_id: u32) -> AlifeResult<SpawnObject> {
     } else {
         0
     };
+    if section == "level_changer" && version == 128 {
+        transitions.push(Transition::parse(spawn_id, c.rest()).map_err(|e|
+            AlifeError::invalid("level_changer", format!("object {spawn_id}: {e}")))?);
+    }
     let story = parse_packet_story(&mut c, version);
     Ok(SpawnObject {
         spawn_id,
@@ -654,6 +745,6 @@ mod input_limits {
         let mut graph = vec![0, 0, 0, 0, 4, 0, 0, 0];
         graph.extend(u32::MAX.to_le_bytes());
         graph.extend([1, 0, 0, 0, 0, 0, 0, 0]);
-        assert!(parse_spawn_graph(&graph).is_err());
+        assert!(parse_spawn_graph(&graph, &mut Vec::new()).is_err());
     }
 }
