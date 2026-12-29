@@ -3869,6 +3869,7 @@ impl NetSession {
     fn run_intent_script(&mut self) {
         if self.role != NetRole::Client
             || self.closed
+            || self.awaiting_intent_boundary()
             || self.wave22c.script.is_empty()
             || self.wave22c.script_index >= self.wave22c.script.len()
         {

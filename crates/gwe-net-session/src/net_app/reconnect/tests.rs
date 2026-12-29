@@ -500,6 +500,7 @@ fn resume_rekeys_state_when_the_transport_assigns_a_new_peer_id() {
         token,
         resumed: true,
         previous_peer: PeerId::FIRST_CLIENT,
+        intent_boundary: 30,
     });
     assert_eq!(
         NetMessage::decode_envelope(&token_msg.encode_envelope()).unwrap(),
@@ -1289,7 +1290,7 @@ fn refused_player_spawn_keeps_no_client_record_and_a_retry_joins() {
         0,
         "no capsule reserved for the refused client"
     );
-    assert_eq!(PROTOCOL_VERSION, 6, "protocol bumped to 6 by plan 95 N3 (manifest in configs_hash)");
+    assert_eq!(PROTOCOL_VERSION, 7, "resumed intent boundary");
     carol.shutdown();
     pump_all(&mut host, &mut [&mut carol], |_| true);
 
@@ -1504,7 +1505,7 @@ fn resumed_client_input_continues_after_the_acknowledged_boundary() {
         host.server_players().unwrap().stats().inputs_accepted > accepted_before,
         "the resumed client's continued command numbers are accepted by the host"
     );
-    assert_eq!(PROTOCOL_VERSION, 6, "protocol bumped to 6 by plan 95 N3 (manifest in configs_hash)");
+    assert_eq!(PROTOCOL_VERSION, 7, "resumed intent boundary");
     alice2.shutdown();
     host.shutdown();
 }
@@ -2665,4 +2666,30 @@ fn automatic_return_keeps_fire_sequence_for_scripted_reload_after_replay() {
     assert_eq!(host.authority().peer_intent_boundary(resumed), Some(31));
     assert_eq!(host.authority().stats().reload, 1);
     assert_eq!(host.authority().peer_ammo(resumed), Some(29));
+}
+
+#[test]
+fn restarted_client_resumes_script_at_authoritative_intent_boundary() {
+    let (mut host, identity) = connect_host(Duration::from_secs(5));
+    let addr = loopback_addr(&host);
+    let mut client = NetSession::client(&addr, "Alice", identity.clone()).unwrap();
+    client.enable_session_resume();
+    assert!(wait_client(&mut host, &mut client, |c| c.session_token().is_some()));
+    let token = client.session_token().unwrap();
+    client.send_intent(Intent::fire(30, Tick::new(1), 0, 0.0, 0.0)).unwrap();
+    assert!(pump_host_client(&mut host, &mut client, |h, _| !h.wave22c.pending_intents.is_empty()));
+    host.service_world(None);
+    assert!(drop_into_grace(&mut host, &mut client, 1));
+    drop(client);
+
+    let mut restarted = NetSession::client(&addr, "Alice", identity).unwrap();
+    restarted.resume_with_token(token);
+    restarted.set_intent_script("reload").unwrap();
+    assert!(pump_host_client(&mut host, &mut restarted, |h, _| !h.wave22c.pending_intents.is_empty()));
+    assert!(restarted.resumed_from_peer().is_some());
+    host.service_world(None);
+    let peer = restarted.assigned_peer().unwrap();
+    assert_eq!(host.authority().peer_intent_boundary(peer), Some(31));
+    assert_eq!(host.authority().stats().reload, 1);
+    assert_eq!(host.authority().peer_ammo(peer), Some(29));
 }

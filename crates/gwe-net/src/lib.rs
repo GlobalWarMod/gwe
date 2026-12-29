@@ -145,7 +145,7 @@ mod tests {
         let _ = pair.step(0);
 
         // Sanity: the crate types are re-exported and usable from the root.
-        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(PROTOCOL_VERSION, 7);
         assert_eq!(Channel::ALL.len(), 4);
 
         // Handshake messages survive the wire (the transport itself is lossy, so the session

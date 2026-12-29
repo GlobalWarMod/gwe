@@ -731,6 +731,8 @@ pub struct SessionToken {
     pub resumed: bool,
     /// Previous peer id when `resumed` (`PeerId::SERVER` otherwise).
     pub previous_peer: PeerId,
+    /// Last intent consumed by authority, or zero to start at one. Only sent on resume.
+    pub intent_boundary: u32,
 }
 
 impl SessionToken {
@@ -738,6 +740,9 @@ impl SessionToken {
         w.write_u64_le(self.token);
         w.write_bool(self.resumed);
         w.write_u16_le(self.previous_peer.raw());
+        if self.resumed {
+            w.write_u32_le(self.intent_boundary);
+        }
     }
 
     fn decode(r: &mut NetReader<'_>) -> Result<Self, NetError> {
@@ -751,6 +756,7 @@ impl SessionToken {
             token,
             resumed,
             previous_peer,
+            intent_boundary: if resumed { r.read_u32_le()? } else { 0 },
         })
     }
 }
@@ -1772,6 +1778,7 @@ mod tests {
             token: 0xfeed_face_cafe_beef,
             resumed: false,
             previous_peer: PeerId::SERVER,
+            intent_boundary: 0,
         });
         assert_eq!(fresh.tag(), 17);
         let bytes = fresh.encode_envelope();
@@ -1781,6 +1788,7 @@ mod tests {
             token: 7,
             resumed: true,
             previous_peer: PeerId::new(3),
+            intent_boundary: u32::MAX,
         });
         let bytes = resumed.encode_envelope();
         assert_eq!(NetMessage::decode_envelope(&bytes).unwrap(), resumed);
@@ -1805,6 +1813,7 @@ mod tests {
                 token: 0x99aa_bbcc_ddee_ff00,
                 resumed: true,
                 previous_peer: PeerId::new(0x1234),
+                intent_boundary: 30,
             }),
         ];
         samples.push(NetMessage::ResumeHello(ResumeHello { token: 0 }));

@@ -25,7 +25,8 @@ use std::fmt;
 ///   provider priorities) and the normalized `level.ltx` instead of the raw bytes of
 ///   `level.ltx` + `system.ltx`. The message layout is unchanged; older v5 peers are
 ///   rejected explicitly by the protocol version check.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// * `7` — resumed SessionToken includes the authoritative gameplay intent boundary.
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Highest addressable client peer id.
 pub const MAX_CLIENTS: u16 = 0xFFFE;

@@ -472,6 +472,10 @@ impl NetSession {
         }
     }
 
+    pub(super) fn awaiting_intent_boundary(&self) -> bool {
+        self.reconnect.resume_token.is_some() && self.reconnect.session_token.is_none()
+    }
+
     /// Client: last session token issued/confirmed by the server.
     pub fn session_token(&self) -> Option<u64> {
         self.reconnect.session_token
@@ -833,6 +837,7 @@ impl NetSession {
                 token,
                 resumed: true,
                 previous_peer,
+                intent_boundary: self.authority().peer_intent_boundary(peer).unwrap_or(0),
             }),
         ) {
             log::warn!("net: resume confirmation to peer {} failed: {error}", peer.raw());
@@ -864,6 +869,7 @@ impl NetSession {
                 token,
                 resumed: false,
                 previous_peer: PeerId::SERVER,
+                intent_boundary: 0,
             }),
         ) {
             log::warn!("net: session token to peer {} failed: {error}", peer.raw());
@@ -1096,6 +1102,11 @@ impl NetSession {
         }
         if token.token == 0 {
             return;
+        }
+        // A newly started client cannot infer the host's sequence from its token.
+        // Live automatic return already carries the latest locally sent sequence.
+        if token.resumed && self.wave22c.sent_intent_seq.is_none() {
+            self.wave22c.sent_intent_seq = Some(token.intent_boundary);
         }
         self.reconnect.retries = 0;
         self.reconnect.session_token = Some(token.token);
