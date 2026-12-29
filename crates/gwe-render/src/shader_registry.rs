@@ -42,6 +42,7 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("bullet_fx", false),
     ("cloud_shadow", false),
     ("cloud_sky", false),
+    ("cloud_sky_functions", false),
     ("clouds_common", false),
     ("cutaway", false),
     ("details", true),
@@ -83,6 +84,7 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("ui", false),
     ("water_depth_copy", false),
     ("water_high", true),
+    ("water_sky", false),
     ("water_xray", true),
     ("world", true),
     ("world_gbuffer", false),
@@ -140,7 +142,13 @@ impl ShaderSourceRegistry {
         for (stem, hdr) in BUILTIN_SHADERS {
             // Keep the original override ranks. New sources share the
             // preceding rank, with registration sequence as the tie-break.
-            if !matches!(*stem, "local_volume" | "ray_gather" | "ray_indirect" | "multi_lamps" | "ray_temporal" | "ray_reflections" | "rain_cover" | "models_lense_scope" | "models_scope_glass" | "scope_material" | "terrain_detail") {
+            if !matches!(
+                *stem,
+                "cloud_sky_functions" | "local_volume" | "ray_gather" | "ray_indirect"
+                | "multi_lamps" | "ray_temporal" | "ray_reflections" | "rain_cover"
+                | "models_lense_scope" | "models_scope_glass" | "scope_material"
+                | "terrain_detail" | "water_sky"
+            ) {
                 priority += 1;
             }
             let def = ShaderSourceDef {
@@ -329,6 +337,8 @@ mod tests {
         let priority = |name| reg.registry().get_entry(&canonical_shader_name(name)).unwrap().order.order;
         assert_eq!(priority("rain_cover"), priority("rain"));
         assert_eq!(priority("terrain_detail"), priority("sky_sampling"));
+        assert_eq!(priority("cloud_sky_functions"), priority("cloud_sky"));
+        assert_eq!(priority("water_sky"), priority("water_high"));
         assert_eq!(priority("scene"), 12);
         assert_eq!(priority("world_gbuffer"), 35);
         assert!(names.windows(2).all(|w| w[0] < w[1]), "sorted by key");

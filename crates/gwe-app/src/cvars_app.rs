@@ -58,6 +58,7 @@ pub(super) const VISUAL_SWITCHES: &[(&str, bool, &str)] = &[
     ("r_cloud_relief", true, "Wind-driven cloud relief and translucent shadows from all decks"),
     ("r_cloud_volume", false, "Integrate cumulus depth along the sky ray at high cloud quality"),
     ("r_sky_clear", true, "Replace painted weather clouds with a clear sky outside legacy mode"),
+    ("r_water_clouds", true, "Reflect procedural clouds on X-Ray and high water"),
 ];
 
 pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[

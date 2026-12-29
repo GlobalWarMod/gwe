@@ -821,12 +821,14 @@ const VISUAL_SKY_HORIZON: u32 = 1 << 11;
 const VISUAL_CLOUD_RELIEF: u32 = 1 << 12;
 const VISUAL_CLOUD_VOLUME: u32 = 1 << 13;
 const VISUAL_SKY_CLEAR: u32 = 1 << 14;
+const VISUAL_WATER_CLOUDS: u32 = 1 << 15;
 const DEFAULT_VISUAL_FLAGS: u32 = 1
     | VISUAL_RT_NPC
     | VISUAL_TERRAIN_DETAIL
     | VISUAL_SKY_HORIZON
     | VISUAL_CLOUD_RELIEF
-    | VISUAL_SKY_CLEAR;
+    | VISUAL_SKY_CLEAR
+    | VISUAL_WATER_CLOUDS;
 
 // Only world shaders consume these values. Keep primary views above the
 // cutaway threshold (0.5) and terrain detail within [0, 1]. Quarter steps
@@ -2201,6 +2203,7 @@ impl Renderer {
     /// Bit 11 selects the legacy half-box projection for sky and water.
     /// Bits 12 and 13 select cloud relief and optional volume sampling.
     /// Bit 14 removes painted clouds from the weather sky and water reflections.
+    /// Bit 15 reflects the procedural cloud layers on water.
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
         self.ray_controller.set_target(target_fps, self.frame_index);
         let previous = self.visual_flags;
@@ -8478,8 +8481,8 @@ impl Renderer {
     /// `params` (time, rain density, sky atlas flag, water intensity),
     /// `misc` (sky rotation, wind speed, wind direction xz), `zenith`,
     /// `horizon`, `ground`, `sky_color` (sky gradient / tint) and `wave`
-    /// (amplitude, roughness, foam, absorption scale) + reserved `extra`.
-    /// The first 6 `vec4` are also what the `xray` water shader reads.
+    /// (amplitude, roughness, foam, absorption scale) + `extra` (sky sun
+    /// colour and the procedural cloud reflection switch).
     fn water_uniform_floats(&self) -> [f32; WATER_UNIFORM_FLOATS] {
         let s = self.sky.sanitized();
         let rain = if self.rain.enabled && !self.underground {
@@ -8514,7 +8517,10 @@ impl Renderer {
         out[25] = wp.roughness;
         out[26] = wp.foam;
         out[27] = wp.absorb_scale;
-        // out[28..32] stays reserved (`WaterUniform.extra`).
+        out[28..31].copy_from_slice(&s.sun_color);
+        out[31] = u8::from(
+            self.visual_flags & VISUAL_WATER_CLOUDS != 0 && s.enabled && !self.underground,
+        ) as f32;
         out
     }
 
@@ -16470,6 +16476,52 @@ pub(crate) mod tests {
             .zip(b.chunks_exact(4))
             .filter(|(p, q)| p != q)
             .count()
+    }
+
+    #[test]
+    fn water_clouds_follow_the_sky_and_switch_without_rebuilding_water() {
+        use crate::clouds::{CloudProfileKind, CloudProfiles};
+        let _gpu = gpu_test_lock();
+        let Some((fault, device, mut r)) = fault_test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.views_mut()[0].camera = crate::view::Camera::look_at(
+            Vec3::new(0.0, 3.0, 5.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            60.0,
+        );
+        r.set_sky(SkySettings {
+            zenith_color: [0.02; 3],
+            horizon_color: [0.04; 3],
+            ..SkySettings::default()
+        });
+        r.set_water(true);
+        let profile = CloudProfiles::by_kind(CloudProfileKind::Stratus);
+        let off = DEFAULT_VISUAL_FLAGS & !VISUAL_WATER_CLOUDS;
+        for mode in [WaterMode::Xray, WaterMode::High] {
+            r.set_water_mode(mode).unwrap();
+            r.set_clouds(CloudSettings::default(), profile.clone());
+            let reflected = render_scene_bytes(&mut r, &device, 2);
+            let resources = (fault.texture_calls(), fault.bind_group_calls());
+            r.set_visual_options(off, 60);
+            let plain = render_scene_bytes(&mut r, &device, 2);
+            assert!(changed_pixels(&reflected, &plain) > 50, "{mode:?}");
+            // Above the horizon the direct sky is identical.
+            assert!(reflected[..128 * 8 * 4] == plain[..128 * 8 * 4]);
+            r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
+            assert!(reflected == render_scene_bytes(&mut r, &device, 2));
+            assert_eq!(resources, (fault.texture_calls(), fault.bind_group_calls()));
+
+            for mode in [CloudMode::Off, CloudMode::Legacy] {
+                r.set_clouds(CloudSettings { mode, ..CloudSettings::default() }, profile.clone());
+                let without_decks = render_scene_bytes(&mut r, &device, 2);
+                r.set_visual_options(off, 60);
+                assert!(without_decks == render_scene_bytes(&mut r, &device, 2));
+                r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
+            }
+        }
     }
 
     #[test]
