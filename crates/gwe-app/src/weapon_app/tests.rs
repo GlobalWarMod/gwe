@@ -1142,8 +1142,9 @@ fn paired_contact_never_reuses_a_truncated_or_foreign_shot() {
         tick: 20, shooter: 7, bullet: 42, normal: None, surface: None,
         kind: BulletKind::Miss, point: [1., 2., 3.], target: None,
     };
-    assert_eq!(paired_contact(Some(&impact), 20, 7), Some((42, [1., 2., 3.])));
-    assert_eq!(paired_contact(Some(&impact), 21, 7), None);
-    assert_eq!(paired_contact(Some(&impact), 20, 8), None);
-    assert_eq!(paired_contact(None, 20, 7), None);
+    assert_eq!(paired_contact(Some(&impact), 20, 7, 42), Some((42, [1., 2., 3.])));
+    assert_eq!(paired_contact(Some(&impact), 21, 7, 42), None);
+    assert_eq!(paired_contact(Some(&impact), 20, 8, 42), None);
+    assert_eq!(paired_contact(Some(&impact), 20, 7, 43), None);
+    assert_eq!(paired_contact(None, 20, 7, 42), None);
 }

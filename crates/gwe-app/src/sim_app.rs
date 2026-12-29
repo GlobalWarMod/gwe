@@ -257,15 +257,15 @@ impl SimRuntime {
                             attempted += 1;
                         }
                     }
-                    ShotEvent::BulletImpact { tick, shooter, kind, point, normal, surface, .. } => {
+                    ShotEvent::BulletImpact { tick, shooter, bullet, kind, point, normal, surface, .. } => {
                         self.bullet_impact_drained += 1;
                         // The authoritative stream emits the two facts together. Drop an
                         // orphan (queue overflow) rather than invent a start or a contact.
                         if let (Some(sink), Some(ShotEvent::ShotFired {
-                            tick: fired_tick, shooter: fired_shooter, origin, direction, ..
+                            bullet: fired_id, tick: fired_tick, shooter: fired_shooter, origin, direction, ..
                         })) = (fx.as_deref_mut(), fired) {
                             if *kind != BulletKind::Miss && tick == fired_tick
-                                && shooter == fired_shooter && contacts < NPC_CONTACT_FX_PER_TICK
+                                && bullet == fired_id && shooter == fired_shooter && contacts < NPC_CONTACT_FX_PER_TICK
                             {
                                 contacts += 1;
                                 self.npc_tracers_submitted += u64::from(sink.tracer(*tick, Tracer::new(*origin, *point)));
