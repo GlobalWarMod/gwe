@@ -41,6 +41,14 @@ use super::replication::{HostReplication, KIND_ITEM, KIND_NPC};
 pub const ITEM_KEY_BASE: u64 = 1_000_000;
 /// Minimum interval between accepted shots of one peer (milliseconds).
 pub const FIRE_COOLDOWN_MS: u64 = 250;
+
+pub(super) fn action_time(elapsed_ms: u64) -> u64 {
+    elapsed_ms.saturating_add(FIRE_COOLDOWN_MS)
+}
+
+fn refill(tokens: f32, elapsed_ms: u64) -> f32 {
+    (tokens + elapsed_ms as f32 * INTENT_RATE_PER_SEC / 1000.0).min(INTENT_RATE_BURST)
+}
 /// Reload duration (milliseconds); when it elapses the magazine is refilled to [`MAX_AMMO`].
 pub const RELOAD_TIME_MS: u64 = 2000;
 /// Intent token bucket burst capacity per peer.
@@ -760,7 +768,8 @@ impl ServerAuthority {
                     reload_until_ms,
                     last_fire_ms,
                     last_seq: entry.last_seq,
-                    tokens: entry.tokens,
+                    // Credit idle time before the save, never offline time.
+                    tokens: refill(entry.tokens, base.saturating_sub(entry.last_token_ms)),
                     last_token_ms: now_ms,
                 },
             );
@@ -908,10 +917,9 @@ impl ServerAuthority {
                 }
             }
             actions.last_seq = Some(intent.seq);
-            let elapsed_ms = now_ms.saturating_sub(actions.last_token_ms) as f32;
+            let elapsed_ms = now_ms.saturating_sub(actions.last_token_ms);
             actions.last_token_ms = now_ms;
-            actions.tokens = (actions.tokens + elapsed_ms * INTENT_RATE_PER_SEC / 1000.0)
-                .min(INTENT_RATE_BURST);
+            actions.tokens = refill(actions.tokens, elapsed_ms);
             if actions.tokens < 1.0 {
                 self.stats.note_reject(IntentRejectCode::RateLimited);
                 return Err(IntentRejection::new(
@@ -1973,6 +1981,47 @@ mod tests {
             .handle_intent(peer, Intent::reload(31, Tick::new(31)), 60_000, &rep, None, None)
             .unwrap_err();
         assert_eq!(err.code, IntentRejectCode::RateLimited);
+    }
+
+    #[test]
+    fn restart_preserves_remaining_fire_delay_idle_credit_and_sequence() {
+        use super::super::server_save::{SavedAuthority, SavedItems};
+        let mut auth = ServerAuthority::new();
+        let rep = replication_with(&[]);
+        let peer = PeerId::new(1);
+        auth.peer_joined(peer);
+        let mut players = flat_players();
+        players.add_peer(peer).unwrap();
+        players.set_peer_state(peer, peer_state(peer, [0.0, 0.0, 0.0]));
+        let fire = |auth: &mut ServerAuthority, seq: u32, elapsed| {
+            auth.handle_intent(
+                peer,
+                Intent::fire(seq, Tick::new(u64::from(seq)), 0, 0.0, 0.0),
+                action_time(elapsed),
+                &rep,
+                Some(&players),
+                None,
+            )
+        };
+        fire(&mut auth, 1, 1000).unwrap();
+        let ammo = auth.peers[&peer].ammo;
+        let mut saved = SavedAuthority {
+            now_ms: action_time(1200),
+            peers: auth.save_peer_actions(),
+        };
+        saved.peers[0].tokens = 0.0;
+        let mut restored = ServerAuthority::new();
+        restored.restore_state(
+            saved,
+            SavedItems { items: Vec::new(), inventories: Vec::new() },
+            action_time(0),
+        ).unwrap();
+        assert_eq!(restored.peers[&peer].tokens, 2.0);
+        assert!(fire(&mut restored, 1, 0).is_err());
+        assert_eq!(fire(&mut restored, 2, 49).unwrap_err().code, IntentRejectCode::Cooldown);
+        assert_eq!(restored.peers[&peer].ammo, ammo);
+        fire(&mut restored, 3, 50).unwrap();
+        assert_eq!(restored.peers[&peer].ammo, ammo - 1);
     }
 
     #[test]
