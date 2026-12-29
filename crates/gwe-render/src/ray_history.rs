@@ -27,12 +27,25 @@ impl Lighting {
 
 const ACTORS: usize = 8;
 const JOINTS: usize = 12;
-const RIGID_START: usize = 20 + ACTORS * JOINTS * 8;
-const PARAM_FLOATS: usize = RIGID_START + rt_objects::RIGID_LIMIT * rt_objects::RIGID_FLOATS;
+// RtHistoryParams in ray_temporal.wgsl. Put the largest optional array last
+// so camera-only reprojection needs just the 80-byte header every frame.
+const HEADER: usize = 20;
+const ACTOR_START: usize = HEADER + rt_objects::RIGID_LIMIT * rt_objects::RIGID_FLOATS;
+const JOINT_START: usize = ACTOR_START + ACTORS * 8;
+const JOINT_FLOATS: usize = 16;
+const PARAM_FLOATS: usize = JOINT_START + ACTORS * JOINTS * JOINT_FLOATS;
+
+fn upload_len(joints: usize, rigid: usize) -> usize {
+    if joints > 0 {
+        JOINT_START + joints * JOINT_FLOATS
+    } else {
+        HEADER + rigid * rt_objects::RIGID_FLOATS
+    }
+}
 
 struct Pose {
     id: u64,
-    centers: [Vec3; JOINTS],
+    bones: [Mat4; JOINTS],
 }
 
 #[derive(Default)]
@@ -50,8 +63,13 @@ impl Motion {
         palettes: &[f32],
         stride: usize,
         parts: &[(usize, Mat4)],
-    ) {
+    ) -> usize {
         self.current.clear();
+        data[17] = 0.0;
+        if actors.is_empty() || parts.is_empty() {
+            self.previous.clear();
+            return 0;
+        }
         let mut nearest = [(f32::INFINITY, 0usize); ACTORS];
         for (index, actor) in actors.iter().enumerate() {
             let d = actor.model.w_axis.truncate().distance_squared(eye);
@@ -63,43 +81,65 @@ impl Motion {
             nearest[slot] = (d, index);
         }
         let mut count = 0;
+        let mut bodies = 0;
         for (distance, index) in nearest {
             if !distance.is_finite() {
                 break;
             }
             let actor = &actors[index];
             let old = self.previous.iter().find(|p| p.id == actor.id);
-            let mut centers = [Vec3::NAN; JOINTS];
+            let mut bones = [Mat4::ZERO; JOINTS];
+            let first = count;
+            let mut low = Vec3::splat(f32::INFINITY);
+            let mut high = -low;
             for (j, &(bone, bind)) in parts.iter().take(JOINTS).enumerate() {
                 let offset = (index * stride + bone) * 16;
                 let Some(cols) = palettes.get(offset..offset + 16) else {
                     continue;
                 };
-                let world = actor.model * Mat4::from_cols_slice(cols) * bind;
+                // Centre the transform on the fitted box, keeping the bone's
+                // original axes. The fit itself includes non-uniform scale.
+                let mut world = actor.model * Mat4::from_cols_slice(cols);
+                world.w_axis = world * bind.w_axis;
                 let center = world.w_axis.truncate();
-                if !center.is_finite() {
+                if !world.is_finite() || world.determinant().abs() < 1e-8 {
                     continue;
                 }
-                centers[j] = center;
+                bones[j] = world;
                 let Some(last) = old else {
                     continue;
                 };
-                let delta = last.centers[j] - center;
-                if !delta.is_finite() || delta.length_squared() > 0.75 * 0.75 {
+                let previous = last.bones[j];
+                let origin = previous.w_axis.truncate();
+                if previous == Mat4::ZERO || origin.distance_squared(center) > 0.75 * 0.75 {
                     continue;
                 }
-                let base = 20 + count * 8;
+                // Transform only the local offset in the shader. Using the
+                // centres as origins avoids subtracting two large translations.
+                let mut relative = previous * world.inverse();
+                relative.w_axis = previous.w_axis;
+                let base = JOINT_START + count * JOINT_FLOATS;
                 data[base..base + 3].copy_from_slice(&center.to_array());
-                data[base + 4..base + 7].copy_from_slice(&delta.to_array());
+                data[base + 4..base + 16]
+                    .copy_from_slice(&relative.transpose().to_cols_array()[..12]);
+                low = low.min(center);
+                high = high.max(center);
                 count += 1;
+            }
+            if count > first {
+                let base = ACTOR_START + bodies * 8;
+                data[base..base + 4].copy_from_slice(&low.extend(first as f32).to_array());
+                data[base + 4..base + 8].copy_from_slice(&high.extend(count as f32).to_array());
+                bodies += 1;
             }
             self.current.push(Pose {
                 id: actor.id,
-                centers,
+                bones,
             });
         }
-        data[17] = count as f32;
+        data[17] = bodies as f32;
         std::mem::swap(&mut self.previous, &mut self.current);
+        count
     }
 }
 
@@ -107,6 +147,7 @@ pub(super) struct History {
     motion: Motion,
     pub layout: BindGroupLayout,
     params: Buffer,
+    staging: Box<[f32; PARAM_FLOATS]>,
     groups: [BindGroup; 2],
     previous: Option<(Mat4, Vec3, Vec3, f32, Lighting)>,
     slot: usize,
@@ -185,6 +226,7 @@ impl History {
         Ok(Self {
             layout,
             params,
+            staging: Box::new([0.; PARAM_FLOATS]),
             groups,
             motion: Motion::default(),
             previous: None,
@@ -227,15 +269,19 @@ impl History {
                     // The flashlight cone moves much faster than the camera.
                     && (!lighting.torch || (d.dot(dir) > 0.998 && p.distance_squared(eye) < 0.09))
             });
-        let mut data = [0f32; PARAM_FLOATS];
+        let data = self.staging.as_mut();
+        // Every referenced entry is overwritten. Zero counts hide the tail
+        // left by a larger crowd or a frame with motion enabled.
+        data[..HEADER].fill(0.);
         if prev.is_none() {
             self.motion.previous.clear();
         }
-        self.motion
-            .capture(&mut data, eye, actors, palettes, rig.stride, &rig.parts);
+        let joints = self
+            .motion
+            .capture(data, eye, actors, palettes, rig.stride, &rig.parts);
         if let Some(objects) = objects {
             if rigid_motion {
-                data[18] = objects.capture(&mut data[RIGID_START..], eye) as f32;
+                data[18] = objects.capture(&mut data[HEADER..ACTOR_START], eye) as f32;
             } else {
                 objects.reset_motion();
             }
@@ -245,7 +291,7 @@ impl History {
             data[16] = 1.0;
         }
         self.slot ^= 1;
-        let used = RIGID_START + data[18] as usize * rt_objects::RIGID_FLOATS;
+        let used = upload_len(joints, data[18] as usize);
         device.write_buffer(&self.params, 0, bytemuck::cast_slice(&data[..used]));
     }
 }
@@ -253,6 +299,81 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reproject_joint(slot: &[f32], point: Vec3) -> Vec3 {
+        let offset = (point - Vec3::from_slice(slot)).extend(1.);
+        let row = |i: usize| glam::Vec4::from_slice(&slot[i..]).dot(offset);
+        Vec3::new(row(4), row(8), row(12))
+    }
+
+    #[test]
+    fn upload_covers_only_the_referenced_motion_records() {
+        assert_eq!(upload_len(0, 0) * 4, 80);
+        assert_eq!(upload_len(0, 1) * 4, 80 + 160);
+        assert_eq!(upload_len(0, 8), ACTOR_START);
+        assert_eq!(upload_len(1, 0) * 4, 80 + 8 * 160 + 8 * 32 + 64);
+        assert_eq!(upload_len(96, 8), PARAM_FLOATS);
+    }
+
+    #[test]
+    fn rotation_moves_the_surface_even_when_the_joint_centre_is_fixed() {
+        let mut motion = Motion::default();
+        let mut data = [0.; PARAM_FLOATS];
+        let center = Vec3::new(-200., 4., 128.);
+        let actors = [crate::crowd::Actor {
+            id: 1,
+            mask: 1,
+            model: Mat4::from_translation(center),
+        }];
+        let parts = [(0, Mat4::from_scale(Vec3::new(0.1, 0.3, 0.2)))];
+        let mut frame = |pose: Mat4| {
+            motion.capture(&mut data, center, &actors, &pose.to_cols_array(), 1, &parts)
+        };
+        assert_eq!(frame(Mat4::IDENTITY), 0);
+        assert_eq!(frame(Mat4::ZERO), 0);
+        assert_eq!(frame(Mat4::IDENTITY), 0);
+        assert_eq!(frame(Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2)), 1);
+        let point = center + Vec3::Y * 0.25;
+        let old = reproject_joint(&data[JOINT_START..], point);
+        assert!(old.distance(center + Vec3::X * 0.25) < 1e-5);
+    }
+
+    #[test]
+    fn actor_bounds_address_only_their_own_valid_joint_range() {
+        let actors: Vec<_> = (0..10)
+            .rev()
+            .map(|id| crate::crowd::Actor {
+                id,
+                mask: 1,
+                model: Mat4::from_translation(Vec3::X * id as f32),
+            })
+            .collect();
+        let parts = [(0, Mat4::IDENTITY), (1, Mat4::from_translation(Vec3::Y))];
+        let poses = [Mat4::IDENTITY.to_cols_array(); 20];
+        let mut motion = Motion::default();
+        let mut data = [0.; PARAM_FLOATS];
+        for expected in [0, ACTORS * 2] {
+            let count = motion.capture(
+                &mut data,
+                Vec3::ZERO,
+                &actors,
+                bytemuck::cast_slice(&poses),
+                2,
+                &parts,
+            );
+            assert_eq!(count, expected);
+        }
+        assert_eq!(data[17], ACTORS as f32);
+        for i in 0..ACTORS {
+            let x = i as f32;
+            let base = ACTOR_START + i * 8;
+            assert_eq!(
+                &data[base..base + 8],
+                &[x, 0., 0., 2. * x, x, 1., 0., 2. * x + 2.]
+            );
+        }
+    }
+
     #[test]
     fn motion_matches_actor_ids_and_tracks_bone_animation() {
         let actor = |id, x| crate::crowd::Actor {
@@ -283,10 +404,18 @@ mod tests {
             &parts,
         );
         assert_eq!(data[17], 1.); // A teleported actor has no usable velocity.
-        assert_eq!(&data[20..23], &[1.5, 1., 0.25]);
-        assert_eq!(&data[24..27], &[-0.5, 0., -0.25]);
+        assert_eq!(
+            &data[ACTOR_START..ACTOR_START + 8],
+            &[1.5, 1., 0.25, 0., 1.5, 1., 0.25, 1.]
+        );
+        let point = Vec3::new(1.5, 1., 0.25);
+        assert_eq!(
+            reproject_joint(&data[JOINT_START..], point),
+            Vec3::new(1., 1., 0.)
+        );
         motion.capture(&mut data, Vec3::ZERO, &[], &[], 1, &parts);
         assert!(motion.previous.is_empty());
+        assert_eq!(data[17], 0.);
     }
 
     #[test]
