@@ -1636,7 +1636,8 @@ impl CrowdStep {
     ) -> bool {
         use rayon::prelude::*;
 
-        if !masks.is_empty() || bodies.len() != chars.len() + 1 {
+        let Some(vacancies) = (chars.len() + 1).checked_sub(bodies.len()) else { return false };
+        if !masks.is_empty() || vacancies > 128 {
             return false;
         }
         let _zone = gwe_profiler::zone!("phys/rapier/query_velocity");
@@ -1647,6 +1648,21 @@ impl CrowdStep {
             let _z = gwe_profiler::zone!("phys/rapier/spawn_stage");
             bodies.iter_mut().skip(1).collect()
         };
+        // Travel reserves vacant NPC slots at the end. The player and
+        // arrivals can reuse their body indices in a different order.
+        // Match that bounded tail by full handle before writing any pose.
+        let dense = if vacancies == 0 { chars.len() } else {
+            chars.len().saturating_sub(192) / 64 * 64
+        };
+        let (rows, tail) = rows.split_at_mut(dense);
+        let suffix = &chars[dense..];
+        if suffix.iter().flatten().count() != tail.len() { return false; }
+        let mut indices = Vec::with_capacity(tail.len());
+        for (handle, _) in tail.iter() {
+            let Some(i) = suffix.iter().position(|c| c.as_ref().is_some_and(|c| c.body == *handle))
+                else { return false };
+            indices.push(dense + i);
+        }
         if !rows.par_iter().zip(chars).with_min_len(512).all(|((handle, _), slot)| {
             slot.as_ref().is_some_and(|ch| ch.body == *handle)
         }) {
@@ -1671,6 +1687,14 @@ impl CrowdStep {
                 }
                 *mask = moving;
             });
+        for ((_, body), i) in tail.iter_mut().zip(indices) {
+            let pos = chars[i].as_ref().unwrap().position;
+            let vel = Self::query_velocity(body, pos, inv_dt);
+            if vel != Vector::ZERO {
+                masks[i / 64] |= 1u64 << (i % 64);
+            }
+            Self::write_pose(body, pos, vel);
+        }
         true
     }
 
@@ -2006,7 +2030,7 @@ impl RapierPhysicsWorld {
         let poses = gwe_profiler::zone!("phys/rapier/query_publish");
         let chars = &self.characters;
         let steps = self.steps;
-        // Outside initial registration, topology edits require a full step. Edits
+        // Insertions after initial registration require a full step. Edits
         // precede batch targets, and each modified slot occurs exactly once.
         let entry = |id: &CharacterId| chars[id.0 as usize].as_ref().unwrap();
         let targets = crowd

@@ -787,6 +787,33 @@ fn spawn_velocity_validates_the_whole_layout_before_writing() {
     assert_eq!(world.bodies[first].linvel().y, 7.5);
 }
 
+#[cfg(feature = "parallel")]
+#[test]
+fn travel_velocity_maps_reused_tail_handles_to_character_masks() {
+    let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
+    world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(50., 0.5, 50.))).unwrap();
+    let desc = CharacterControllerDesc::human(Vec3::Y);
+    for _ in 0..544 {
+        world.create_character(&desc).unwrap();
+    }
+    for i in 512..544 {
+        world.remove_character(CharacterId(i)).unwrap();
+    }
+    let player = world.create_character(&desc).unwrap();
+    let incoming = world.create_character(&desc).unwrap();
+    let mut masks = Vec::new();
+    for i in [3, 511, player.0 as usize, incoming.0 as usize] {
+        world.characters[i].as_mut().unwrap().position.y += 0.125;
+    }
+    assert!(CrowdStep::publish_spawn(&mut masks, &world.characters, &mut world.bodies, 60.));
+    assert_eq!(masks.iter().map(|m| m.count_ones()).sum::<u32>(), 4);
+    for i in [3, 511, player.0 as usize, incoming.0 as usize] {
+        let handle = world.characters[i].as_ref().unwrap().body;
+        assert_ne!(masks[i / 64] & (1 << (i % 64)), 0);
+        assert_eq!(world.bodies[handle].linvel().y, 7.5);
+    }
+}
+
 #[test]
 fn first_crowd_registration_preserves_velocity_queries_and_full_rejoin() {
     compare_crowd_with_full_steps(true, true);
