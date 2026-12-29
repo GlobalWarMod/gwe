@@ -817,7 +817,9 @@ const VISUAL_RT_TEMPORAL: u32 = 1 << 7;
 const VISUAL_RT_TEMPORAL_REACTIVE: u32 = 1 << 9;
 const VISUAL_TERRAIN_DETAIL: u32 = 1 << 8;
 const VISUAL_TERRAIN_VARIATION: u32 = 1 << 10;
-const DEFAULT_VISUAL_FLAGS: u32 = 1 | VISUAL_RT_NPC | VISUAL_TERRAIN_DETAIL;
+const VISUAL_SKY_HORIZON: u32 = 1 << 11;
+const DEFAULT_VISUAL_FLAGS: u32 =
+    1 | VISUAL_RT_NPC | VISUAL_TERRAIN_DETAIL | VISUAL_SKY_HORIZON;
 
 // Only world shaders consume these values. Keep primary views above the
 // cutaway threshold (0.5) and terrain detail within [0, 1]. Quarter steps
@@ -2188,6 +2190,7 @@ impl Renderer {
     /// Bit 9 specializes temporal reprojection on the CPU only. The packed
     /// lighting uniform still uses bits 9 and 10 for GI quality.
     /// Bit 10 controls terrain variation in the world uniform only.
+    /// Bit 11 selects the legacy half-box projection for sky and water.
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
         self.ray_controller.set_target(target_fps, self.frame_index);
         let previous = self.visual_flags;
@@ -7163,6 +7166,10 @@ impl Renderer {
 
     // --- wave 20B: weather sky / clouds / water / rain ---------------------
 
+    fn sky_horizon_mode(&self) -> f32 {
+        u8::from(self.visual_flags & VISUAL_SKY_HORIZON != 0) as f32
+    }
+
     /// Binds the weather sky textures (wave 20B): the `sky_texture` cube map
     /// packed as a 3x2 atlas and the `clouds_texture` 2D layer. `None` (the
     /// default) keeps the procedural gradient and disables the cloud layer.
@@ -8479,6 +8486,7 @@ impl Renderer {
         out[15] = s.haze;
         out[16..19].copy_from_slice(&s.ground_color);
         out[20..23].copy_from_slice(&s.sky_color);
+        out[23] = self.sky_horizon_mode();
         out[24] = wp.amplitude;
         out[25] = wp.roughness;
         out[26] = wp.foam;
@@ -10721,6 +10729,7 @@ impl Renderer {
                 );
                 // Lightning flash: brighten the sky / sun / clouds briefly.
                 self.apply_sky_flash(&mut packed);
+                packed[51] = self.sky_horizon_mode();
                 self.device.write_buffer(buf, 0, &f32_bytes(&packed));
             }
         }
@@ -13274,18 +13283,18 @@ pub(crate) mod tests {
         let Some((_, mut r)) = test_renderer() else {
             return;
         };
-        assert_eq!(r.visual_flags, 321);
+        assert_eq!(r.visual_flags, DEFAULT_VISUAL_FLAGS);
         assert!(!r.local_bounce_active(0));
         for bit in [VISUAL_SSGI, VISUAL_RT_GI] {
-            r.set_visual_options(321 | bit, 60);
+            r.set_visual_options(DEFAULT_VISUAL_FLAGS | bit, 60);
             assert!(r.local_bounce_active(0));
             assert!(!r.local_bounce_active(1));
-            r.set_visual_options(321, 60);
+            r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
             assert!(!r.local_bounce_active(0));
         }
         r.set_local_bounce(true);
         r.set_visual_options(VISUAL_RT_TEMPORAL, 120);
-        r.set_visual_options(321, 60);
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
         assert!(r.local_bounce);
         assert!(r.ray_history.is_none());
     }
@@ -16258,6 +16267,42 @@ pub(crate) mod tests {
         }
 
     }
+    #[test]
+    fn weather_sky_horizon_exposes_lower_side_texels_without_moving_the_zenith() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
+        // +Z is the centre tile of the lower row. Only the bottom half
+        // of that face is bright. An ordinary cube hides it below ground.
+        let mut atlas = [8u8, 8, 8, 255].repeat(48 * 32);
+        for y in 24..32 {
+            for x in 16..32 {
+                let i = (y * 48 + x) * 4;
+                atlas[i..i+3].fill(215);
+            }
+        }
+        r.set_sky_textures(SkyTextures {
+            sky: Some(WorldTexture::rgba8(48, 32, atlas)), clouds: None,
+        }).unwrap();
+        r.set_sky(SkySettings { sun_intensity: 0.0, haze: 0.0, ..Default::default() });
+        let eye = Vec3::new(0.0, 100.0, 0.0);
+        r.views_mut()[0].camera = crate::Camera::look_at(eye, eye + Vec3::new(0.0, 0.2, 1.0), 16.);
+        let corrected = render_bytes(&mut r, &device, 2);
+        assert_eq!(r.water_uniform_floats()[23], 1.0);
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS & !VISUAL_SKY_HORIZON, 60);
+        let ordinary = render_bytes(&mut r, &device, 2);
+        assert_eq!(r.water_uniform_floats()[23], 0.0);
+        assert!(mean_lum(&corrected) > mean_lum(&ordinary) + 10.0);
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
+        assert!(render_bytes(&mut r, &device, 2) == corrected);
+        r.views_mut()[0].camera = crate::Camera::look_at(eye, eye + Vec3::new(0.0, 1.0, 0.1), 16.);
+        let roof = render_bytes(&mut r, &device, 2);
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS & !VISUAL_SKY_HORIZON, 60);
+        assert!(render_bytes(&mut r, &device, 2) == roof);
+    }
+
     #[test]
     fn wave20b_sky_textures_change_the_sky_and_clearing_restores_the_gradient() {
         let _gpu = gpu_test_lock();

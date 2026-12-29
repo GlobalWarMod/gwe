@@ -54,6 +54,7 @@ pub(super) const VISUAL_SWITCHES: &[(&str, bool, &str)] = &[
     ("r_terrain_detail", true, "Enhanced terrain detail"),
     ("r_rt_temporal_reactive", false, "Filter moving RT history by subpixel position, depth and color"),
     ("r_terrain_variation", false, "Vary terrain grain across distances and sharpen near ground"),
+    ("r_sky_horizon", true, "Project X-Ray weather cube side faces above the horizon"),
 ];
 
 pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
