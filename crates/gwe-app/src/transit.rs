@@ -16,6 +16,7 @@ pub const RESERVE: usize = 32;
 pub const KEY: &str = "__transit";
 mod politics;
 mod residents;
+pub(crate) use residents::PreparedResidents;
 const LIMIT: usize = 65536;
 
 pub fn configure(cfg: &mut Config) -> Result<(), String> {

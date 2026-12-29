@@ -1,6 +1,12 @@
 use super::*;
 use crate::offline_routes::{Front, Routes};
 
+pub(crate) struct PreparedResidents {
+    level: String,
+    dormant: Dormant,
+    membership: politics::FrozenMembership,
+}
+
 #[derive(Default)]
 pub(super) struct Dormant {
     due: u64,
@@ -148,21 +154,36 @@ impl Traffic {
             .map(|d| d.gone.clone())
             .unwrap_or_default()
     }
-    // Called only after a successful exchange. The archived source remains immutable.
-    pub fn exchanged(&mut self, source: &SimRuntime, destination: &str, store: &mut SaveStore) {
+    // Capture the same tick as the world archive. No live session state is
+    // mutated until installation succeeds, so cancellation can drop this value.
+    pub(crate) fn prepare_residents(source: &SimRuntime) -> PreparedResidents {
+        PreparedResidents {
+            level: source.level.clone(),
+            dormant: Dormant {
+                due: now(source).saturating_add(DWELL_MS),
+                parties: source.sim.resident_parties(source.sim.agent_count()).into(),
+                gone: vec![],
+            },
+            membership: politics::FrozenMembership::capture(source),
+        }
+    }
+
+    pub(crate) fn exchanged_prepared(
+        &mut self,
+        prepared: PreparedResidents,
+        destination: &str,
+        store: &mut SaveStore,
+    ) {
+        let PreparedResidents {
+            level,
+            dormant,
+            membership,
+        } = prepared;
         self.dormant.remove(destination);
-        self.politics.freeze(source);
-        let parties: VecDeque<_> = source.sim.resident_parties(source.sim.agent_count()).into();
-        if !parties.is_empty() {
-            log::info!("NPC dormant {} parties={}", source.level, parties.len());
-            self.dormant.insert(
-                source.level.clone(),
-                Dormant {
-                    due: now(source).saturating_add(DWELL_MS),
-                    parties,
-                    gone: vec![],
-                },
-            );
+        self.politics.freeze(&level, membership);
+        if !dormant.parties.is_empty() {
+            log::info!("NPC dormant {} parties={}", level, dormant.parties.len());
+            self.dormant.insert(level, dormant);
         }
         self.publish(store);
     }
