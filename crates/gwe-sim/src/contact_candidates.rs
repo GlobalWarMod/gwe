@@ -404,30 +404,15 @@ pub(super) fn parallel_grid(
         workers.blocks.resize_with(ranges, Block::default);
     }
     let search = gwe_profiler::zone!("contacts/grid_search");
+    let prepared = solver.next_rectangles.len() == n && workers.fixed.len() == n;
     let mut remaining = if n >= 8192
         && solver.rectangles.len() == n
-        && workers
-            .fixed
-            .try_reserve_exact(n.saturating_sub(workers.fixed.len()))
-            .is_ok()
-        && workers
-            .unchanged
-            .try_reserve_exact(n.saturating_sub(workers.unchanged.len()))
-            .is_ok()
-        && workers
-            .rows
-            .try_reserve_exact(n.saturating_sub(workers.rows.len()))
-            .is_ok()
+        && workers.prepare_rows(n)
     {
         // The large-motion pass already refreshed these exact poses unless
         // patching failed and clear_rows discarded the cache.
-        let prepared = solver.next_rectangles.len() == n && workers.fixed.len() == n;
-        workers.rows.resize(n, Row::EMPTY);
         // Only exact old == proposed on BOTH steps is reusable. The movement
         // epsilon is unsuitable here, as is equality of cell coordinates.
-        let invalid = Vec3::splat(f32::NAN);
-        workers.fixed.resize(n, invalid);
-        workers.unchanged.resize(n, false);
         if !prepared {
             let _z = gwe_profiler::tracy_zone!("contacts/poses");
             for (i, (prev, flag)) in workers.fixed.iter_mut().zip(&mut workers.unchanged).enumerate() {
@@ -573,6 +558,20 @@ pub(super) fn update_pose(previous: &mut Vec3, unchanged: &mut bool, old: Vec3, 
 }
 
 impl Workers {
+    pub(super) fn prepare_rows(&mut self, n: usize) -> bool {
+        if self.fixed.try_reserve_exact(n.saturating_sub(self.fixed.len())).is_err()
+            || self.unchanged.try_reserve_exact(n.saturating_sub(self.unchanged.len())).is_err()
+            || self.rows.try_reserve_exact(n.saturating_sub(self.rows.len())).is_err()
+        {
+            return false;
+        }
+        self.rows.resize(n, Row::EMPTY);
+        let invalid = Vec3::splat(f32::NAN);
+        self.fixed.resize(n, invalid);
+        self.unchanged.resize(n, false);
+        true
+    }
+
     pub(super) fn motion_poses(&mut self, n: usize) -> Option<(&mut [Vec3], &mut [bool])> {
         (self.fixed.len() == n && self.unchanged.len() == n)
             .then_some((&mut self.fixed, &mut self.unchanged))

@@ -356,6 +356,51 @@ impl AgentContacts {
         Self::default()
     }
 
+    // The grid depends only on the immutable spawn centres. Slot identity
+    // initially equals rank. No candidate or correction is accepted here:
+    // the first tick still validates identity, motion and every rectangle.
+    pub(crate) fn with_spawns(
+        positions: &[Vec3],
+        spawn: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let mut contacts = Self::new();
+        if (8192..=grid::MAX_CACHED).contains(&positions.len())
+            && contacts.workers.allows_parallel_motion()
+            && rayon::current_num_threads() >= 2
+        {
+            rayon::in_place_scope(|scope| {
+                scope.spawn(|_| contacts.seed_grid(positions));
+                spawn()
+            })?;
+        } else {
+            spawn()?;
+        }
+        Ok(contacts)
+    }
+
+    fn seed_grid(&mut self, positions: &[Vec3]) {
+        let _zone = gwe_profiler::zone!("contacts/seed_grid");
+        let n = positions.len();
+        if !positions.iter().copied().all(coord_ok) {
+            return;
+        }
+        self.order.extend(0..n as u32);
+        self.rank.extend(0..n as u32);
+        self.valid.resize(n, true);
+        self.in_long.resize(n, false);
+        self.cells.prepare(n);
+        self.rectangles.reserve(n);
+        self.rebuild_grid(|i| positions[i], positions, &mut ContactReport::default(), true);
+        // Keep the worker rows invalid until the first complete query.
+        if self.rectangles.len() == n && self.workers.prepare_rows(n) {
+            self.disp.resize(n, Vec3::ZERO);
+            self.moved.resize(n, false);
+            self.in_pair.resize(n, false);
+            self.allowance.resize(n, 0.);
+            self.budget.resize(n, 0.);
+        }
+    }
+
     /// Resolves the inter-character contacts of one tick.
     ///
     /// `agents` and `positions` are parallel slices: `positions[i]` holds the
@@ -417,7 +462,7 @@ impl AgentContacts {
 
     fn rebuild_grid(
         &mut self,
-        agents: &[ContactAgent],
+        origin: impl Fn(usize) -> Vec3,
         positions: &[Vec3],
         report: &mut ContactReport,
         cache: bool,
@@ -433,12 +478,12 @@ impl AgentContacts {
             if !self.valid[idx] {
                 continue;
             }
-            let a = &agents[idx];
+            let old = origin(idx);
             let pa = positions[idx];
-            let min_x = a.old.x.min(pa.x) - reach;
-            let max_x = a.old.x.max(pa.x) + reach;
-            let min_z = a.old.z.min(pa.z) - reach;
-            let max_z = a.old.z.max(pa.z) + reach;
+            let min_x = old.x.min(pa.x) - reach;
+            let max_x = old.x.max(pa.x) + reach;
+            let min_z = old.z.min(pa.z) - reach;
+            let max_z = old.z.max(pa.z) + reach;
             let (cx0, cx1) = cell_range(min_x, max_x);
             let (cz0, cz1) = cell_range(min_z, max_z);
             // Plan 63/W2: the swept rectangle size is computed with checked
@@ -476,7 +521,7 @@ impl AgentContacts {
             }
         }
         // A single oversized or long move invalidates the entire cache.
-        if self.rectangles.len() != agents.len() {
+        if self.rectangles.len() != self.order.len() {
             self.rectangles.clear();
         }
     }
@@ -570,7 +615,7 @@ impl AgentContacts {
         if !cache || !self.patch_grid(&agents[..n], positions) {
             let _z = gwe_profiler::tracy_zone!("contacts/grid_rebuild");
             self.workers.clear_rows();
-            self.rebuild_grid(&agents[..n], positions, &mut report, cache);
+            self.rebuild_grid(|i| agents[i].old, positions, &mut report, cache);
         }
 
         // Plan 63/W2 + plan 79/C1: bound the exact fallback before mutating
@@ -1640,6 +1685,42 @@ mod tests {
             old,
             proposed,
         }
+    }
+
+    #[test]
+    fn seeded_cells_match_a_fresh_solver_after_edits_and_rebuilds() {
+        let physics = gwe_physics_rapier::RapierPhysicsWorld::new();
+        let spawns: Vec<_> = (0..32_768)
+            .map(|i| Vec3::new((i % 256) as f32 * 1.1, 1., (i / 256) as f32 * 1.1))
+            .collect();
+        let mut seeded = AgentContacts::new();
+        seeded.seed_grid(&spawns);
+        assert_eq!(seeded.rectangles.len(), spawns.len());
+        let mut rows: Vec<_> = spawns.iter().enumerate()
+            .map(|(i, &p)| agent(i, i as u32, p, p + Vec3::X * 0.01))
+            .collect();
+        for change in 0..5 {
+            match change {
+                0 => rows[1].proposed = rows[0].old,
+                1 => rows[257].old.z += 3.,
+                2 => rows.swap(0, 257),
+                3 => rows.truncate(8192),
+                _ => rows.iter_mut().for_each(|a| a.proposed.x += 2.),
+            }
+            let mut actual: Vec<_> = rows.iter().map(|a| a.proposed).collect();
+            let mut expected = actual.clone();
+            let reference = AgentContacts::new().resolve_game(&physics, &rows, &mut expected);
+            assert_eq!(seeded.resolve_game(&physics, &rows, &mut actual), reference);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn invalid_spawn_does_not_publish_a_partial_grid() {
+        let mut seeded = AgentContacts::new();
+        seeded.seed_grid(&[Vec3::ZERO, Vec3::splat(f32::NAN)]);
+        assert!(seeded.rectangles.is_empty());
+        assert!(seeded.used_cells.is_empty());
     }
 
     #[test]

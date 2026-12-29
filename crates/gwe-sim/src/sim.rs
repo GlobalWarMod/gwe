@@ -2404,58 +2404,61 @@ impl WorldSim {
             time_budget_us: config.plan_budget_us,
             chunk: 32,
         });
-        for (i, pos) in spawns.iter().enumerate() {
-            let character = physics
-                .create_character(&npc_controller(*pos))
-                .map_err(|e| format!("create_character {i} failed: {e}"))?;
-            let entity = spawn_npc(&mut world, i as u32, character, *pos);
-            let ws = npc::ws(100.0);
-            brains.push(AgentBrain::new(ws), Tier::Full, Context::new(i as u64));
-            scheme_rt.push(SchemeRuntime::new(
-                Scheme::Walker,
-                initial_section,
-                0,
-                [pos.x, pos.y, pos.z],
-            ));
-            let initial_yaw = ((i as f32) * 2.399_963) % std::f32::consts::TAU;
-            let motion = MotionTrack::spawn(*pos, 0, initial_yaw);
-            agents.push(AgentSim {
-                entity,
-                character,
-                point: *pos,
-                moving: false,
-                stuck_ticks: 0,
-                idle_ticks: 0,
-                rng: 0x9E37_79B9_7F4A_7C15 ^ (i as u64 + 1).wrapping_mul(0x0123_4567_89AB_CDEF),
-                goals_reached: 0,
-                path: Vec::new(),
-                path_cursor: 0,
-                dest_node: None,
-                nav_pending: false,
-                nav_attempts: 0,
-                nav_retry_tick: 0,
-                steer_target: *pos,
-                heading: Vec3::ZERO,
-                squad: None,
-                speed: travel_speed,
-                cur_steps: 0,
-                combat: combat::AgentCombat::new(i),
-                attitude: crate::attitude::AttitudeState::neutral(),
-                id: i as u32,
-                generation: 1,
-                removed: false,
-                nav_queued_tick: u64::MAX,
-                motion,
-                order: OrderIntent::inactive(),
-                pending_order: None,
-                pending_goal: None,
-                nav_ticket: 0,
-                nav_start: NavStartCache::invalid(),
-                nav_search_failures: 0,
-                nav_exec_failures: 0,
-                nav_progress_tick: 0,
-            });
-        }
+        let contacts = agent_contacts::AgentContacts::with_spawns(&spawns, || {
+            for (i, pos) in spawns.iter().enumerate() {
+                let character = physics
+                    .create_character(&npc_controller(*pos))
+                    .map_err(|e| format!("create_character {i} failed: {e}"))?;
+                let entity = spawn_npc(&mut world, i as u32, character, *pos);
+                let ws = npc::ws(100.0);
+                brains.push(AgentBrain::new(ws), Tier::Full, Context::new(i as u64));
+                scheme_rt.push(SchemeRuntime::new(
+                    Scheme::Walker,
+                    initial_section,
+                    0,
+                    [pos.x, pos.y, pos.z],
+                ));
+                let initial_yaw = ((i as f32) * 2.399_963) % std::f32::consts::TAU;
+                let motion = MotionTrack::spawn(*pos, 0, initial_yaw);
+                agents.push(AgentSim {
+                    entity,
+                    character,
+                    point: *pos,
+                    moving: false,
+                    stuck_ticks: 0,
+                    idle_ticks: 0,
+                    rng: 0x9E37_79B9_7F4A_7C15 ^ (i as u64 + 1).wrapping_mul(0x0123_4567_89AB_CDEF),
+                    goals_reached: 0,
+                    path: Vec::new(),
+                    path_cursor: 0,
+                    dest_node: None,
+                    nav_pending: false,
+                    nav_attempts: 0,
+                    nav_retry_tick: 0,
+                    steer_target: *pos,
+                    heading: Vec3::ZERO,
+                    squad: None,
+                    speed: travel_speed,
+                    cur_steps: 0,
+                    combat: combat::AgentCombat::new(i),
+                    attitude: crate::attitude::AttitudeState::neutral(),
+                    id: i as u32,
+                    generation: 1,
+                    removed: false,
+                    nav_queued_tick: u64::MAX,
+                    motion,
+                    order: OrderIntent::inactive(),
+                    pending_order: None,
+                    pending_goal: None,
+                    nav_ticket: 0,
+                    nav_start: NavStartCache::invalid(),
+                    nav_search_failures: 0,
+                    nav_exec_failures: 0,
+                    nav_progress_tick: 0,
+                });
+            }
+            Ok(())
+        })?;
         let placed = agents.len();
         build.spawned = placed;
         build.spawn_ms = ms(t);
@@ -2624,7 +2627,7 @@ impl WorldSim {
                 t30: None,
             },
             phys_tick: PhysicsTick::default(),
-            contacts: agent_contacts::AgentContacts::new(),
+            contacts,
             contact_agents: Vec::new(),
             contact_positions: Vec::new(),
             contact_totals: agent_contacts::ContactTotals::default(),

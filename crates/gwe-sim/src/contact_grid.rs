@@ -69,7 +69,7 @@ impl CellMap {
 // The normal crowd path has a compact rank order and very few agents cross
 // a cell boundary per tick. This grid tracks membership only. Candidate
 // workers separately validate exact stationary poses before reusing geometry.
-const MAX_CACHED: usize = 65_536;
+pub(super) const MAX_CACHED: usize = 65_536;
 pub(super) const MAX_RECT: u64 = 16;
 const MAX_BUCKET: usize = 256;
 
