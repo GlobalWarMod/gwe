@@ -5,7 +5,8 @@
 use super::*;
 use rayon::prelude::*;
 
-const MAX_GROUPS: usize = 64;
+const MAX_GROUPS: usize = 96;
+const _: () = assert!(MAX_GROUPS <= u128::BITS as usize);
 const MAX_VERTICES: usize = super::grid::MAX_CACHED;
 // Bound two full lanes on local copies of shared anchors.
 const MAX_LOCAL_SLOTS: usize = 2 * MAX_VERTICES;
@@ -46,9 +47,16 @@ impl Group {
     const WORKER_EDGES: usize = 1024;
 
     fn remap(&mut self) {
-        const SIZE: usize = Group::WORKER_EDGES * 4;
-        const _: () = assert!(SIZE.is_power_of_two() && SIZE <= 1 << 12);
-        debug_assert!(self.slots.is_empty() && self.pairs.len() <= Self::WORKER_EDGES);
+        if self.pairs.len() <= 256 {
+            self.remap_in::<1024>();
+        } else {
+            self.remap_in::<{ Group::WORKER_EDGES * 4 }>();
+        }
+    }
+
+    fn remap_in<const SIZE: usize>(&mut self) {
+        const { assert!(SIZE.is_power_of_two() && SIZE <= 1 << 12) };
+        debug_assert!(self.slots.is_empty() && self.pairs.len() <= SIZE / 4);
         let mut table = [u32::MAX; SIZE];
         for (i, j) in &mut self.pairs {
             for slot in [i, j] {
@@ -143,6 +151,7 @@ pub(super) struct Components {
     mode: Mode,
     parent: Vec<i32>,
     weight: Vec<u32>,
+    available: Vec<u128>,
     // Touched roots, including roots later merged into another component.
     touched: Vec<u64>,
     lane: Vec<usize>,
@@ -255,10 +264,14 @@ impl Components {
         let assign = gwe_profiler::zone!("contacts/components/assign");
         // Keep more independent groups available for stealing during
         // long wall probes. Each connected component stays on one lane.
+        // Split only crowded batches. Smaller groups reduce the tail of
+        // geometry queries, but each group pays for a remap and scatter.
         let limit = if n <= 32_768 {
-            width.min(24)
+            let base = width.min(24);
+            if self.movable.len() >= 48 * base { base * 2 } else { base }
         } else {
-            width.saturating_mul(3).min(MAX_GROUPS)
+            let base = width.saturating_mul(3).min(MAX_GROUPS * 2 / 3);
+            if self.movable.len() >= 96 * base { base + base / 2 } else { base }
         };
         let mut roots = 0usize;
         self.lane.resize(n, 0);
@@ -286,36 +299,28 @@ impl Components {
         if count < 2 {
             return 0;
         }
-        // Pack the lane as the tie-breaker so the hot loop only needs
-        // a contiguous unsigned minimum, without a second index scan.
-        const SHIFT: u32 = MAX_GROUPS.next_power_of_two().ilog2();
-        const _: () = assert!(MAX_EDGES <= (u32::MAX >> SHIFT) as usize);
-        let mut loads: [u32; MAX_GROUPS] = std::array::from_fn(|lane| lane as u32);
-        for mut i in heads[1..].iter().rev().copied() {
+        // Until the last assignment the lightest group cannot exceed the
+        // final mean. Heavier groups need no further queue entries. Each bit
+        // represents one group, so ties still go to the lowest lane index.
+        let levels = if roots == count { 1 } else { self.movable.len() / count + 1 };
+        self.available.clear();
+        self.available.resize(levels, 0);
+        self.available[0] = u128::MAX >> (128 - count);
+        let mut lightest = 0;
+        for mut i in heads.iter().rev().copied() {
             while i != usize::MAX {
-                let least = loads[..count].iter().copied().min().unwrap();
-                let bucket = (least & ((1 << SHIFT) - 1)) as usize;
-                loads[bucket] += self.weight[i] << SHIFT;
-                i = std::mem::replace(&mut self.lane[i], bucket);
+                while self.available[lightest] == 0 {
+                    lightest += 1;
+                }
+                let lanes = self.available[lightest];
+                let lane = lanes.trailing_zeros() as usize;
+                self.available[lightest] = lanes & (lanes - 1);
+                let next = lightest + self.weight[i] as usize;
+                if next < levels {
+                    self.available[next] |= 1 << lane;
+                }
+                i = std::mem::replace(&mut self.lane[i], lane);
             }
-        }
-        // Each remaining component adds one edge. Fill a level in lane
-        // order before advancing to the next. Previously selected lanes
-        // automatically qualify again, so their initial loads suffice.
-        const _: () = assert!(MAX_GROUPS <= u64::BITS as usize);
-        let mut i = heads[0];
-        let mut level = loads[..count].iter().copied().min().unwrap() >> SHIFT;
-        while i != usize::MAX {
-            let mut pending = 0u64;
-            for (bucket, &load) in loads[..count].iter().enumerate() {
-                pending |= u64::from(load >> SHIFT <= level) << bucket;
-            }
-            while i != usize::MAX && pending != 0 {
-                let bucket = pending.trailing_zeros() as usize;
-                pending &= pending - 1;
-                i = std::mem::replace(&mut self.lane[i], bucket);
-            }
-            level += 1;
         }
         if self.groups.len() < count {
             self.groups.resize_with(count, Group::default);
@@ -698,6 +703,28 @@ mod tests {
     }
 
     #[test]
+    fn dense_lanes_expand_and_shrink_at_the_movable_edge_threshold() {
+        let mut scratch = Components {
+            mode: Mode::Movers,
+            ..Default::default()
+        };
+        let mut moved = vec![false; 50_000];
+        moved[..6144].fill(true);
+        let edges: Vec<_> = (0..6144).map(|i| (i, 8192)).collect();
+        for (n, width, threshold, base, extra) in
+            [(50_000, 24, 6144, 64, 96), (10_000, 4, 192, 4, 8)]
+        {
+            for (len, count) in [(threshold, extra), (threshold - 1, base), (threshold, extra)] {
+                assert_eq!(scratch.partition(&moved[..n], &edges[..len], width), count);
+                for (lane, group) in scratch.groups[..count].iter().enumerate() {
+                    let actual = group.pairs.iter().map(|&(a, _)| group.slots[a as usize]);
+                    assert!(actual.eq((lane..len).step_by(count)));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn large_watch_masks_keep_encounter_order_after_reuse() {
         let mut scratch = Components {
             mode: Mode::Movers,
@@ -731,7 +758,7 @@ mod tests {
         };
         let mut moved = vec![false; 50_000];
         // Force multiple full unit-weight rounds and an incomplete last
-        // round, including the case where lane 63 wins a tie.
+        // round, including ties above lane 63.
         let weights: Vec<usize> = (0..256)
             .map(|i| 1 + (i * 43) % 97)
             .chain(std::iter::repeat_n(1, 237))
@@ -743,7 +770,8 @@ mod tests {
         }).collect();
         for width in [24, 3, 16] {
             let count = scratch.partition(&moved, &edges, width);
-            assert_eq!(count, (width * 3).min(64));
+            let base = (width * 3).min(64);
+            assert_eq!(count, base + base / 2);
             let mut ids: Vec<_> = (0..weights.len()).collect();
             ids.sort_by_key(|&i| std::cmp::Reverse(weights[i].ilog2()));
             let mut loads = vec![0; count];
