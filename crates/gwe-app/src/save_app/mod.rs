@@ -84,6 +84,8 @@ mod gameplay;
 pub(crate) mod identity;
 mod io;
 mod load;
+mod atlas;
+pub(crate) use atlas::startup_level;
 mod meta;
 pub(crate) use meta::MenuScan;
 mod preview;
@@ -515,6 +517,7 @@ pub fn build_save_file(
     }
 
     // ---- Unknown sections preserved from a previous load ------------------
+    atlas::write(&mut file, store.atlas())?;
     for section in store.unknown_sections() {
         if file.section(&section.name).is_some() {
             log::warn!(

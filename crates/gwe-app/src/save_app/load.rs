@@ -531,13 +531,15 @@ fn read_limit(store: &SaveStore) -> Result<usize, String> {
     let budget = crate::startup::mib("GWE_WORLD_RAM_MIB", 3072)?;
     let queued = store.save_io_stats().map_or(0, |stats| stats.pending_bytes as usize);
     let unknown = store.unknown_sections().iter().map(|s| s.bytes.capacity()).sum::<usize>();
-    let resident = store.scene_bytes.saturating_add(queued).saturating_add(unknown);
+    let archived = store.atlas().values().map(|b| b.capacity()).sum::<usize>();
+    let resident = store.scene_bytes.saturating_add(queued).saturating_add(unknown).saturating_add(archived);
     let limit = slot_capacity(budget, resident);
     log::info!("memory: load budget={budget} scene={} queued={queued} unknown={unknown} slot_limit={limit}", store.scene_bytes);
     Ok(limit)
 }
 
 struct PreparedSlot {
+    atlas: super::atlas::Archive,
     file: SaveFile,
     routes: Option<RouteFileCheck>,
     revision: u64,
@@ -561,7 +563,7 @@ fn prepare_slot(
     let mut read = read_slot_version(store, slot, source, limit, cancel)
         .inspect_err(|_| store.clear_previous_version_offer(slot))?;
     cancel.check()?;
-    let file = match read.parsed.take().expect("initial checked read") {
+    let mut file = match read.parsed.take().expect("initial checked read") {
         Ok(file) => {
             if let (Some(detail), Some(source)) = (&read.failed, read.confirmed_source) {
                 let offer = super::meta::PreviousOffer::new(source, read.revision, &read.raw);
@@ -619,6 +621,10 @@ fn prepare_slot(
     }
 
     cancel.check()?;
+    let atlas = super::atlas::take(&mut file, |name, bytes| {
+        cancel.check()?;
+        crate::journey::validate_archive(name, bytes)
+    })?;
     let routes = if read_routes && file.sections().iter().any(|s| s.name == SECTION_WORLD) {
         let level = store.level().ok_or("no mounted level for route validation")?;
         Some(RouteFileCheck::read(store.root(), level, || cancel.cancelled())?)
@@ -629,7 +635,7 @@ fn prepare_slot(
         return Err(format!("load slot '{slot}': revision changed during validation"));
     }
     cancel.check()?;
-    Ok(PreparedSlot { file, routes, revision: read.revision, key: read.key, bytes, started })
+    Ok(PreparedSlot { atlas, file, routes, revision: read.revision, key: read.key, bytes, started })
 }
 
 // Only the owner holds the switch. Closing the window drops it immediately,
@@ -803,7 +809,7 @@ fn apply_slot(
     before_install: impl FnOnce(),
 ) -> Result<LoadSummary, String> {
     let _z = gwe_profiler::zone!("save/load");
-    let PreparedSlot { file, routes, revision, key, bytes, started } = prepared;
+    let PreparedSlot { atlas, file, routes, revision, key, bytes, started } = prepared;
     // ---- section table validation -----------------------------------------
     let mut known: Vec<&Section> = Vec::new();
     let mut unknown: Vec<Section> = Vec::new();
@@ -1363,6 +1369,7 @@ fn apply_slot(
     }
 
     // ---- preserved unknown sections ---------------------------------------
+    *store.atlas_mut() = atlas;
     store.set_unknown_sections(unknown);
 
     // Plan 70 S2: a successful load (including an explicit legacy import)
