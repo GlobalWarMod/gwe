@@ -121,17 +121,22 @@ pub(super) fn append_energy(mesh: &WorldMesh, textures: &[WorldTexture], b: &Mat
     };
     let base = &textures[b.texture as usize];
     for tri in indices.chunks_exact(3) {
-        let mut uv = Vec2::ZERO;
-        let mut atlas = Vec2::ZERO;
-        for &i in tri {
-            let v = &mesh.vertices[i as usize * WORLD_VERTEX_FLOATS..];
-            uv += Vec2::from_slice(&v[3..]);
-            atlas += Vec2::from_slice(&v[8..]);
+        // Three interior barycentric samples (2/3, 1/6, 1/6). Average
+        // reflected energy so unlit texels cannot tint neighbouring light.
+        let coords = [0, 1, 2].map(|i| {
+            let v = &mesh.vertices[tri[i] as usize * WORLD_VERTEX_FLOATS..];
+            (Vec2::from_slice(&v[3..]), Vec2::from_slice(&v[8..]))
+        });
+        let uv_bias = (coords[0].0 + coords[1].0 + coords[2].0) / 6.0;
+        let atlas_bias = (coords[0].1 + coords[1].1 + coords[2].1) / 6.0;
+        let mut reflected = Vec3::ZERO;
+        for (uv, atlas) in coords {
+            let uv = uv_bias + uv * 0.5;
+            let uv = uv - uv.floor();
+            let atlas = if b.lightmap_base_uv { uv } else { atlas_bias + atlas * 0.5 };
+            reflected += rgb(base, uv) * rgb(lm, atlas);
         }
-        uv /= 3.0;
-        uv -= uv.floor();
-        let light = rgb(lm, if b.lightmap_base_uv { uv } else { atlas / 3.0 });
-        let [r, g, b] = (rgb(base, uv) * light * 255.0).round().to_array();
+        let [r, g, b] = (reflected * 85.0).round().to_array();
         out.push(u32::from_le_bytes([r as u8, g as u8, b as u8, 0]));
     }
 }
@@ -441,6 +446,24 @@ impl FloorProbes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_energy_integrates_only_lit_material_colour() {
+        let mut mesh = WorldMesh::default();
+        for u in [0., 0., 1.] {
+            mesh.vertices.extend_from_slice(&[0., 0., 0., u, 0., 0., 1., 0., u, 0.]);
+        }
+        let mut textures = [
+            WorldTexture::rgba8(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]),
+            WorldTexture::rgba8(2, 1, vec![0, 0, 0, 255, 255, 255, 255, 255]),
+        ];
+        let batch = MaterialBatch { texture: 0, lightmap: 1, ..Default::default() };
+        let mut energy = Vec::new();
+        append_energy(&mesh, &textures, &batch, &[0, 1, 2], &mut energy);
+        textures[1] = WorldTexture::rgba8(1, 1, vec![0, 0, 0, 255]);
+        append_energy(&mesh, &textures, &batch, &[0, 1, 2], &mut energy);
+        assert_eq!(energy, [85 << 8, 0]);
+    }
 
     #[test]
     fn floor_probes_compact_sparse_vertices_and_bound_peak_storage() {
