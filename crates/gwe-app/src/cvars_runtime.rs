@@ -101,6 +101,10 @@ const TRACKED_CVARS: &[&str] = &[
     "r_gtao",
     "r_contact_shadows",
     "r_local_bounce",
+    "r_rt_npc_detail",
+    "r_rt_gi_quality",
+    "r_rt_reflection_quality",
+    "r_rt_history_weight",
     "r_rt_target_fps",
     "r_deferred",
     "r_water",
@@ -226,7 +230,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "ui_lua" | "ui_lua_screen" | "ui_lang" | "ui_hud" | "ui_hud_inventory" => {
             ChangeKind::Restart
         }
-        "r_rt_target_fps" => ChangeKind::VisualOptions,
+        "r_rt_npc_detail" | "r_rt_gi_quality" | "r_rt_reflection_quality" | "r_rt_history_weight" | "r_rt_target_fps" => ChangeKind::VisualOptions,
         _ if cvars_app::VISUAL_SWITCHES.iter().any(|v| v.0 == name) => ChangeKind::VisualOptions,
         _ => ChangeKind::Ignored,
     }
@@ -764,6 +768,16 @@ mod tests {
         assert!(reg.set("r_rt_target_fps", "59").is_err());
         assert!(reg.set("r_rt_target_fps", "1001").is_err());
         reg.set_from_cli("r_rt_profile", "2").unwrap();
+        for key in ["r_rt_npc_detail", "r_rt_gi_quality", "r_rt_reflection_quality"] {
+            assert_eq!(classify_change(key), ChangeKind::VisualOptions);
+            assert!(reg.set(key, "3").is_err());
+            reg.set(key, "2").unwrap();
+        }
+        assert!(reg.set("r_rt_history_weight", "1").is_err());
+        reg.set("r_rt_history_weight", "0.4").unwrap();
+        let visual = CvarValues::read(&reg).visual_options;
+        assert_eq!(visual.detail, [2; 3]);
+        assert_eq!(f32::from_bits(visual.history_bits), 0.4);
         reg.set("r_rt_target_fps", "1000").unwrap();
         reg.set("r_local_bounce", "1").unwrap();
         let mut cfg = Config::default();

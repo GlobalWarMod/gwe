@@ -112,6 +112,30 @@ fn reserve<T>(
     Ok(())
 }
 
+// Primitive IDs follow the filtered opaque index stream, including unlit faces.
+pub(super) fn append_energy(mesh: &WorldMesh, textures: &[WorldTexture], b: &MaterialBatch,
+    indices: &[u32], out: &mut Vec<u32>) {
+    let Some(lm) = textures.get(b.lightmap as usize) else {
+        out.resize(out.len() + indices.len() / 3, 0);
+        return;
+    };
+    let base = &textures[b.texture as usize];
+    for tri in indices.chunks_exact(3) {
+        let mut uv = Vec2::ZERO;
+        let mut atlas = Vec2::ZERO;
+        for &i in tri {
+            let v = &mesh.vertices[i as usize * WORLD_VERTEX_FLOATS..];
+            uv += Vec2::from_slice(&v[3..]);
+            atlas += Vec2::from_slice(&v[8..]);
+        }
+        uv /= 3.0;
+        uv -= uv.floor();
+        let light = rgb(lm, if b.lightmap_base_uv { uv } else { atlas / 3.0 });
+        let [r, g, b] = (rgb(base, uv) * light * 255.0).round().to_array();
+        out.push(u32::from_le_bytes([r as u8, g as u8, b as u8, 0]));
+    }
+}
+
 // Sample RGB only, without expanding an entire BC atlas in CPU memory.
 fn rgb(t: &WorldTexture, uv: Vec2) -> Vec3 {
     use WorldTextureFormat::*;
@@ -645,6 +669,10 @@ mod tests {
             },
         ];
         let mut bytes = 0;
+        let mut energy = Vec::new();
+        append_energy(&mesh, &textures, &batches[1], &mesh.indices[3..], &mut energy);
+        append_energy(&mesh, &textures, &batches[0], &mesh.indices[..3], &mut energy);
+        assert_eq!(energy, [0, 255]);
         let complete =
             FloorProbes::try_build(&mesh, &textures, &batches, BUDGET, &mut bytes).unwrap();
         assert_eq!(complete.faces.len(), 2);

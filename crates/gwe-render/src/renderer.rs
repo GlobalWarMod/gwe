@@ -1460,6 +1460,8 @@ pub struct Renderer {
     contact_ao: bool,
     gtao: bool,
     local_bounce: bool,
+    indirect_quality: [u32; 2],
+    history_weight: f32,
     visual_flags: u32,
     floor_probes: bool,
     device: Arc<dyn Device>,
@@ -1548,6 +1550,7 @@ pub struct Renderer {
     crowd_options: crate::CrowdOptions,
     crowd_stats: crate::CrowdStats,
     ray_actors: local_skin::RayActors,
+    ray_npc_detail: u32,
     crowd_actors: Vec<crate::crowd::Actor>,
     crowd_color_distance: f32,
     crowd_indices: Vec<u32>,
@@ -2111,6 +2114,29 @@ impl Renderer {
                         log::warn!("GTAO setup failed, keeping ordinary lighting: {e}");
                     }
                 }
+            }
+        }
+    }
+
+    /// Choose the near distance for articulated NPC ray geometry.
+    pub fn set_ray_npc_detail(&mut self, detail: u32) {
+        let detail = detail.min(2);
+        if self.ray_npc_detail != detail {
+            self.ray_npc_detail = detail;
+            if let Some(history) = &mut self.ray_history {
+                history.reset();
+            }
+        }
+    }
+
+    pub fn set_indirect_options(&mut self, quality: [u32; 2], weight: f32) {
+        let quality = quality.map(|x| x.min(2));
+        let weight = weight.clamp(0.0, 0.9);
+        if self.indirect_quality != quality || self.history_weight != weight {
+            self.indirect_quality = quality;
+            self.history_weight = weight;
+            if let Some(history) = &mut self.ray_history {
+                history.reset();
             }
         }
     }
@@ -4680,6 +4706,7 @@ impl Renderer {
             crowd_hiz_forced: std::env::var("GWE_CROWD_HIZ").as_deref() == Ok("force"),
             crowd_hiz: Default::default(),
             ray_actors: local_skin::RayActors::default(),
+            ray_npc_detail: 1,
             crowd_actors: Vec::new(),
             crowd_color_distance: f32::INFINITY,
             crowd_indices: Vec::new(),
@@ -4726,6 +4753,8 @@ impl Renderer {
             startup_writes: StartupWrites::default(),
             contact_shadows: false,
             local_bounce: false,
+            indirect_quality: [1, 1],
+            history_weight: 0.65,
             visual_flags: DEFAULT_VISUAL_FLAGS,
             floor_probes: false,
             deferred: false,
@@ -5456,7 +5485,10 @@ impl Renderer {
             let positions: Vec<[f32;3]> = mesh.vertices.chunks_exact(WORLD_VERTEX_FLOATS)
                 .map(|v| [v[0], v[1], v[2]]).collect();
             let mut indices = Vec::new();
+            let mut energy = Vec::new();
+            let start_energy = std::time::Instant::now();
             for batch in &drawable {
+                let first = indices.len();
                 if materials[batch.material as usize].blend == WorldBlendMode::Opaque {
                     let start = batch.index_start as usize;
                     let part = &mesh.indices[start..start + batch.index_count as usize];
@@ -5469,9 +5501,12 @@ impl Renderer {
                     } else {
                         indices.extend_from_slice(part);
                     }
+                    floor_probes::append_energy(mesh, textures, &batches[batch.source_batch as usize],
+                        &indices[first..], &mut energy);
                 }
             }
-            self.device.ray_scene(bytemuck::cast_slice(&positions), bytemuck::cast_slice(&indices))
+            log::info!(target: "gwe_render::renderer::floor_probes", "RT static energy {} bytes, indices and lighting {:?}", energy.len() * 4, start_energy.elapsed());
+            self.device.ray_scene(bytemuck::cast_slice(&positions), bytemuck::cast_slice(&indices), bytemuck::cast_slice(&energy))
                 .unwrap_or_else(|e| { eprintln!("RT scene disabled: {e}"); None })
         } else { None };
         self.world = Some(WorldGpu {
@@ -8031,8 +8066,13 @@ impl Renderer {
 
     /// Replace the current level's point lights. An empty slice disables local lighting.
     pub fn set_indoor_lamps(&mut self, lamps: &[[f32; 8]]) {
-        self.indoor_lamps.clear();
         let count = lamps.len().min(crate::weather_visual::MAX_INDOOR_LAMPS);
+        if let Some(history) = &mut self.ray_history {
+            if self.indoor_lamps.as_slice() != &lamps[..count] {
+                history.reset();
+            }
+        }
+        self.indoor_lamps.clear();
         self.indoor_lamps.extend_from_slice(&lamps[..count]);
         self.env_visual_dirty = true;
     }
@@ -9981,6 +10021,12 @@ impl Renderer {
                 self.views[PRIMARY_VIEW_INDEX].camera,
                 t.width as f32 / t.height.max(1) as f32,
                 budget,
+                ray_history::Lighting {
+                    env: self.environment,
+                    torch: self.flashlight,
+                    underground: self.underground,
+                    flash: self.fx_flash_intensity,
+                },
             );
         }
         if let Some(world) = &mut self.world {
@@ -10007,7 +10053,7 @@ impl Renderer {
                     *range as f32 * self.ray_budget);
                 let palettes = self.skinned.as_ref()
                     .map_or(&[][..], |s| s.batch_palettes_staging.as_slice());
-                let boxes = self.ray_actors.animate(palettes, actors);
+                let boxes = self.ray_actors.animate(palettes, actors, self.ray_npc_detail, *range);
                 self.device.update_ray_actors(scene, boxes);
             }
         }
