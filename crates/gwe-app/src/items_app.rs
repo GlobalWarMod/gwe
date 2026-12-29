@@ -581,6 +581,25 @@ impl ItemsApp {
     /// validated into locals before the live state is replaced; an error
     /// leaves the current items untouched.
     pub fn decode_state(&mut self, r: &mut gwe_save::Reader<'_>) -> Result<(), String> {
+        let (world,hidden_spawns,taken)=Self::parse_world(r)?;
+        // Plan 101A/S2: the culler mask is recomputed from the stable spawn
+        // keys and the current static visuals of this level; numeric ids of a
+        // different layout are never reused.
+        let mut hidden_visuals = BTreeSet::new();
+        for spawn_id in &hidden_spawns {
+            if let Some(visuals) = self.visuals_by_spawn.get(spawn_id) {
+                hidden_visuals.extend(visuals.iter().copied());
+            }
+        }
+        self.world = world;
+        self.hidden_spawns = hidden_spawns;
+        self.hidden_visuals = hidden_visuals;
+        self.taken = taken;
+        self.spawn_items = self.world.len();
+        Ok(())
+    }
+
+    pub(crate) fn parse_world(r:&mut gwe_save::Reader<'_>)->Result<(Vec<WorldItem>,BTreeSet<u32>,usize),String>{
         let item_count = r.u32().map_err(|e| format!("items: world: {e}"))? as usize;
         if item_count > MAX_SAVE_WORLD_ITEMS {
             return Err(format!(
@@ -668,21 +687,7 @@ impl ItemsApp {
                 taken_keys.len()
             ));
         }
-        // Plan 101A/S2: the culler mask is recomputed from the stable spawn
-        // keys and the current static visuals of this level; numeric ids of a
-        // different layout are never reused.
-        let mut hidden_visuals = BTreeSet::new();
-        for spawn_id in &hidden_spawns {
-            if let Some(visuals) = self.visuals_by_spawn.get(spawn_id) {
-                hidden_visuals.extend(visuals.iter().copied());
-            }
-        }
-        self.world = world;
-        self.hidden_spawns = hidden_spawns;
-        self.hidden_visuals = hidden_visuals;
-        self.taken = taken;
-        self.spawn_items = self.world.len();
-        Ok(())
+        Ok((world,hidden_spawns,taken))
     }
 }
 
