@@ -578,6 +578,34 @@ impl AgentContacts {
     }
 
     pub(crate) fn prime(&mut self, agents: &[ContactAgent], positions: &[Vec3]) {
+        // The first live tick can append arrivals to the primed roster. Grow
+        // dense scratch on the loading worker, including the second rectangle
+        // buffer which is otherwise untouched by a stationary prime.
+        let n = agents.len().min(positions.len());
+        if (32_768..=grid::MAX_CACHED).contains(&n) {
+            fn reserve<T>(v: &mut Vec<T>, target: usize) {
+                v.reserve_exact(target.saturating_sub(v.len()));
+            }
+            let target = (n + grid::ARRIVAL_SLOTS).min(grid::MAX_CACHED);
+            reserve(&mut self.order, target);
+            reserve(&mut self.rank, target);
+            reserve(&mut self.valid, target);
+            reserve(&mut self.in_long, target);
+            reserve(&mut self.moved, target);
+            reserve(&mut self.disp, target);
+            reserve(&mut self.allowance, target);
+            reserve(&mut self.budget, target);
+            reserve(&mut self.in_pair, target);
+            reserve(&mut self.rectangles, target);
+            reserve(&mut self.stamp, target);
+            if self.next_rectangles.is_empty()
+                && self.next_rectangles.try_reserve_exact(target).is_ok()
+            {
+                self.next_rectangles.resize(target, [0; 4]);
+                std::hint::black_box(&self.next_rectangles);
+                self.next_rectangles.clear();
+            }
+        }
         self.collect_or_prime(agents, positions, true);
         self.reset_dispatch();
     }
