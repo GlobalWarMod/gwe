@@ -153,7 +153,6 @@ pub(super) struct Components {
     movable: Vec<(u32, u32)>,
     // One bit per watch edge, in encounter order.
     moving_masks: Vec<u64>,
-    #[cfg(test)]
     used: usize,
 }
 
@@ -405,10 +404,7 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
 ) -> bool {
     let scratch = &mut solver.components;
     let n = solver.moved.len();
-    #[cfg(test)]
-    {
-        scratch.used = 0;
-    }
+    scratch.used = 0;
     if scratch.mode == Mode::Serial || (scratch.mode == Mode::Auto && n < 8192) {
         return false;
     }
@@ -432,10 +428,7 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
     if count == 0 {
         return false;
     }
-    #[cfg(test)]
-    {
-        scratch.used = count;
-    }
+    scratch.used = count;
     let groups = &mut scratch.groups[..count];
     let split = scratch.mode != Mode::Components;
     drop(components);
@@ -546,6 +539,28 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
     gwe_profiler::plot("contacts/reused_probes", reused as f64);
     gwe_profiler::plot("contacts/max_group_probes", busiest as f64);
     true
+}
+
+impl AgentContacts {
+    pub(crate) fn slow_contacts(&self) -> SlowContacts {
+        let mut data = SlowContacts {
+            grid: self.grid_times,
+            solve: self.solve_times,
+            ..Default::default()
+        };
+        // A serial or empty tick can still have last tick's group scratch.
+        if self.solve_times.is_some() {
+            let groups = &self.components.groups[..self.components.used];
+            if let Some(g) = groups.iter().max_by_key(|g| g.timing.end - g.timing.start) {
+                data.group_start = g.timing.start;
+                data.group_edges = g.pairs.len();
+                data.group_probes = g.report.wall_checks - g.probes.hits;
+                data.groups = groups.len();
+                data.started_later = groups.iter().filter(|h| h.timing.start > g.timing.start).count();
+            }
+        }
+        data
+    }
 }
 
 #[cfg(test)]
