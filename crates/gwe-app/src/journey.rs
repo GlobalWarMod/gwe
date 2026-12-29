@@ -76,6 +76,7 @@ pub struct Scene {
     pub local: Option<Box<Local>>,
 }
 pub struct Local {
+    pub(super) identity: Option<(String, super::save_app::SaveIdentity)>,
     sim: Option<SimRuntime>,
     player: PlayerSystem,
     tracker: Tracker,
@@ -160,6 +161,7 @@ impl Local {
         }
         let cull = CullContext::from_scene(Some(a), r.views(), Some(&items), cfg);
         Ok(Box::new(Self {
+            identity: None,
             sim,
             player,
             tracker,
@@ -375,6 +377,11 @@ impl Journey {
             a.store.atlas_mut().remove(&d.level);
             a.store.atlas_mut().insert(source.to_owned(), snapshot);
             a.store.set_level(Some(&d.level));
+            // The cache belongs to this exact staged scene. Failed, stale
+            // and cancelled generations never publish it.
+            if let Some((root, identity)) = next.identity.take() {
+                a.store.install_travel_identity(&root, identity);
+            }
             a.store.world_installed();
             Ok(())
         });
