@@ -4516,8 +4516,11 @@ fn run_headless(
             if index == 1 {
                 if let Some(rt) = sim.as_ref() {
                     let t = rt.sim.avg_phase_times();
-                    log::info!("travel tick averages at frame 2 batch_ms={:.3} world_ms={:.3} contacts_ms={:.3}",
-                        t.move_batch_ms, t.world_step_ms, rt.sim.avg_phase_detail().contacts_ms);
+                    let detail = rt.sim.avg_phase_detail();
+                    log::info!("travel tick averages at frame 2 batch_ms={:.3} world_ms={:.3} contacts_ms={:.3} collect_ms={:.3} resolve_ms={:.3} apply_ms={:.3} commit_ms={:.3} tick_ms={:.3}",
+                        t.move_batch_ms, t.world_step_ms, detail.contacts_ms,
+                        detail.contacts_collect_ms, detail.contacts_resolve_ms, detail.contacts_apply_ms,
+                        t.commit_ms, detail.tick_ms);
                 }
             }
             travel_samples -= 1;
