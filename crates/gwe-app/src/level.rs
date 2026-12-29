@@ -56,7 +56,7 @@ pub struct LevelAssets {
     /// World-space bounds of the `level` visual table (index ==
     /// visual id).
     pub bounds: LevelBounds,
-    pub(crate) moving_prop: Option<crate::moving_prop::Prop>,
+    pub(crate) moving_prop: Option<crate::moving_prop::Props>,
     /// `(spawn_id, visual id)` of every placeable spawn object that got static
     /// geometry records (statics pass): lets gameplay hide picked-up items by
     /// visual id.
@@ -1680,6 +1680,7 @@ pub struct LoadOptions {
     pub statics: bool,
     pub prop_doors: bool,
     pub probe_box: Option<u32>,
+    pub probe_boxes: bool,
     /// Append the `level.cform` debug overlay (`--draw-colliders`).
     pub draw_colliders: bool,
     /// Convert THM bump maps and specular weights of the materials
@@ -1700,6 +1701,7 @@ impl Default for LoadOptions {
             statics: true,
             prop_doors: false,
             probe_box: None,
+            probe_boxes: false,
             draw_colliders: false,
             pbr: true,
             strict_geometry: false,
@@ -2932,6 +2934,7 @@ fn load_inner(
             statics: opts.statics,
             prop_doors: opts.prop_doors,
             probe_box: opts.probe_box,
+            probe_boxes: opts.probe_boxes,
             draw_colliders: opts.draw_colliders,
             pbr: opts.pbr,
         },
