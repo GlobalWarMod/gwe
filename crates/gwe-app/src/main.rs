@@ -6494,10 +6494,12 @@ fn run_windowed(
                     let mut attempt = FrameAttemptGuard::new(tele_metrics, attempt_no, tick_start);
                     // Real frame delta, clamped so hitches do not jump the clips.
                     let now = Instant::now();
-                    let dt_raw = (now - st.last_frame).as_secs_f32();
+                    let elapsed = (now - st.last_frame).as_secs_f32();
+                    let dt_raw = sim_owner::gameplay_delta(st.threaded, attempt_no, elapsed);
                     let dt = dt_raw.clamp(1.0e-4, 0.25);
-                    let frame_ms = if dt_raw.is_finite() {
-                        (dt_raw * 1000.0).max(0.0)
+                    // Keep the real delay visible in frame telemetry.
+                    let frame_ms = if elapsed.is_finite() {
+                        (elapsed * 1000.0).max(0.0)
                     } else {
                         0.0
                     };
