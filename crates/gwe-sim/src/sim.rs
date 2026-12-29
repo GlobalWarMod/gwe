@@ -2924,6 +2924,11 @@ impl WorldSim {
         self.speed_source
     }
 
+    /// Controller support at the last committed move, without a terrain query.
+    pub fn character_supported(&self, index: usize) -> bool {
+        self.agents.get(index).and_then(|a| self.physics.character_grounded(a.character)) == Some(true)
+    }
+
     /// Physics capsule-center position of agent `index`.
     pub fn character_position(&self, index: usize) -> Option<Vec3> {
         let character = self.agents.get(index)?.character;
