@@ -125,8 +125,8 @@ impl Tracker {
     }
 
     /// Consumed once per sample. The caller still owns gameplay authorization.
-    pub(super) fn select_link(&mut self, level:&str)->Result<(),String>{
-        self.2=Some(self.0.iter().position(|z|z.destination.as_ref().is_some_and(|d|d.level==level))
+    pub(super) fn select_link(&mut self, level: &str) -> Result<(), String> {
+        self.2 = Some(self.0.iter().position(|z| z.destination.as_ref().is_some_and(|d| d.level == level))
             .ok_or_else(||format!("no linked destination {level}"))?);
         Ok(())
     }

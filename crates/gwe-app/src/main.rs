@@ -2111,11 +2111,19 @@ fn parse_args_from<I: Iterator<Item = String>>(
     for spec in &cfg.binds {
         gwe_input::parse_bind_spec(spec).map_err(|error| format!("bad --bind '{spec}': {error}"))?;
     }
-    if cfg.level_transitions && (!cfg.play || cfg.net_host || cfg.net_connect.is_some()
-        || cfg.moving_prop.is_some() || cfg.free_cam || cfg.stress_platform) {
+    if cfg.level_transitions
+        && (!cfg.play
+            || cfg.net_host
+            || cfg.net_connect.is_some()
+            || cfg.moving_prop.is_some()
+            || cfg.free_cam
+            || cfg.stress_platform)
+    {
         return Err("level transitions require offline --play without free camera or moving props".into());
     }
-    if cfg.level_transitions { cfg.npcs = 0; } // Demo actors have no level ownership.
+    if cfg.level_transitions {
+        cfg.npcs = 0;
+    } // Demo actors have no level ownership.
     if !cfg.travel_route.is_empty() && !cfg.headless {
         return Err("--travel-route requires --headless".into());
     }
@@ -3871,13 +3879,13 @@ fn run_headless(
         mut npcs, mut sim_view, mut viewmodel, mut offhand, mut body, mut ui, mut details,
     } = *display;
     let mut neighbors = neighbors::Neighbors::new(cfg, assets.as_deref());
-    let mut items=items;
-    let mut journey=journey::Journey::default();
-    let mut route=cfg.travel_route.iter().peekable();
-    let mut switched_count=0;
-    let mut first_after_travel=None;
-    let travel_world=cfg.level_transitions.then(journey::Mount::new);
-    let mut route_frame=0;
+    let mut items = items;
+    let mut journey = journey::Journey::default();
+    let mut route = cfg.travel_route.iter().peekable();
+    let mut switched_count = 0;
+    let mut first_after_travel = None;
+    let travel_world = cfg.level_transitions.then(journey::Mount::new);
+    let mut route_frame = 0;
     let mut prop = assets.as_ref().and_then(|a| a.moving_prop.clone());
     let mut cull = cull::CullContext::from_scene(
         assets.as_deref(), renderer.views(), items.as_ref(), cfg,
@@ -3911,7 +3919,9 @@ fn run_headless(
     loop {
         let frame_started = Instant::now();
         if cfg.frames > 0 && frames_done >= cfg.frames {
-            if switched_count<cfg.travel_route.len(){return Err(format!("only {switched_count} of {} transitions committed",cfg.travel_route.len()))}
+            if switched_count < cfg.travel_route.len() {
+                return Err(format!("only {switched_count} of {} transitions committed", cfg.travel_route.len()));
+            }
             break;
         }
         let services = gwe_profiler::zone!("frame/services");
@@ -3946,27 +3956,43 @@ fn run_headless(
             lua_ui.pump_net();
         }
         drop(services);
-        if let Some(world)=travel_world.as_ref() {
-            let warm = cvars_app::world_preload_neighbors(&cvars_app::lock(&cvars))==2;
-            if frames_done>=route_frame && !journey.busy() && (!warm || route.peek().is_some_and(|n|neighbors.ready(n)) || frames_done-route_frame>12000) {
-                if let Some(n)=route.next() {
-                    let t=transitions.as_mut().ok_or("missing transition graph")?;
+        if let Some(world) = travel_world.as_ref() {
+            let warm = cvars_app::world_preload_neighbors(&cvars_app::lock(&cvars)) == 2;
+            if frames_done >= route_frame
+                && !journey.busy()
+                && (!warm || route.peek().is_some_and(|n| neighbors.ready(n)) || frames_done - route_frame > 12000)
+            {
+                if let Some(n) = route.next() {
+                    let t = transitions.as_mut().ok_or("missing transition graph")?;
                     t.select_link(n)?;
                 }
             }
-            if let Some(epoch)=journey.poll(&mut neighbors,journey::Active{
-                player:&mut player,sim:&mut sim,items:&mut items,cull:&mut cull,focus:&mut focus,
-                tracker:&mut transitions,renderer:&mut renderer,store:save_store,world:world.0,details:&mut details,
-            }){
-                route_frame=frames_done+30;
-                motion=Default::default();
+            if let Some(epoch) = journey.poll(
+                &mut neighbors,
+                journey::Active {
+                    player: &mut player,
+                    sim: &mut sim,
+                    items: &mut items,
+                    cull: &mut cull,
+                    focus: &mut focus,
+                    tracker: &mut transitions,
+                    renderer: &mut renderer,
+                    store: save_store,
+                    world: world.0,
+                    details: &mut details,
+                },
+            ) {
+                route_frame = frames_done + 30;
+                motion = Default::default();
                 actor_views.begin_epoch(epoch);
-                status.borrow_mut().travel_level=save_store.level().map(str::to_owned);
-                switched_count+=1;
-                first_after_travel=Some(frame_started);
-                let tick=sim.as_ref().map_or(0,|rt|rt.ticks());
+                status.borrow_mut().travel_level = save_store.level().map(str::to_owned);
+                switched_count += 1;
+                first_after_travel = Some(frame_started);
+                let tick = sim.as_ref().map_or(0, |rt| rt.ticks());
                 autosave_timer.reset_world(tick);
-                if let Some(w)=weapon.as_mut(){w.begin_world(tick,sim.as_ref().map_or(0.,|rt|rt.accumulator()))?;}
+                if let Some(w) = weapon.as_mut() {
+                    w.begin_world(tick, sim.as_ref().map_or(0., |rt| rt.accumulator()))?;
+                }
             }
         }
         let _zframe = gwe_profiler::zone!("frame");
@@ -4405,8 +4431,11 @@ fn run_headless(
                 start,
             )?;
         }
-        if let Some(start)=first_after_travel.take(){
-            log::info!("travel first frame submitted_ms={:.3}",start.elapsed().as_secs_f64()*1000.);
+        if let Some(start) = first_after_travel.take() {
+            log::info!(
+                "travel first frame submitted_ms={:.3}",
+                start.elapsed().as_secs_f64() * 1000.
+            );
         }
         frames_done += 1;
         status.borrow_mut().frames_presented = frames_done;
@@ -5337,7 +5366,7 @@ fn run_windowed(
     let window_resumed_for_handler = window_resumed.clone();
     // Level CPU data is handed over to the renderer on window resume, then
     // released.
-    let mut journey=journey::Journey::default();
+    let mut journey = journey::Journey::default();
     let mut neighbors = neighbors::Neighbors::new(&cfg, assets.as_deref());
     let level_slot: Rc<RefCell<Option<Arc<level::LevelAssets>>>> = Rc::new(RefCell::new(assets));
     let level_for_handler = level_slot.clone();
@@ -6734,12 +6763,23 @@ fn run_windowed(
                     // new epoch. A rejected load does not bump the generation
                     // and never re-runs executed commands.
                     if cfg.level_transitions && st.owner.is_none() && st.net.is_none() {
-                        if let Some(epoch)=journey.poll(&mut neighbors,journey::Active{
-                            player:&mut st.player,sim:&mut st.sim,items:&mut st.items,cull:&mut st.cull,focus:&mut st.focus,
-                            tracker:&mut transitions,renderer:&mut st.renderer,store:&mut save_store_for_handler.borrow_mut(),world:st.world,details:&mut st.details,
-                        }){
-                            st.world_generation=epoch;
-                            status.borrow_mut().travel_level=neighbors.source_name();
+                        if let Some(epoch) = journey.poll(
+                            &mut neighbors,
+                            journey::Active {
+                                player: &mut st.player,
+                                sim: &mut st.sim,
+                                items: &mut st.items,
+                                cull: &mut st.cull,
+                                focus: &mut st.focus,
+                                tracker: &mut transitions,
+                                renderer: &mut st.renderer,
+                                store: &mut save_store_for_handler.borrow_mut(),
+                                world: st.world,
+                                details: &mut st.details,
+                            },
+                        ) {
+                            st.world_generation = epoch;
+                            status.borrow_mut().travel_level = neighbors.source_name();
                         }
                     }
                     let ui_epoch = st
@@ -9516,12 +9556,12 @@ mod tests {
     #[test]
     fn travel_is_local_and_routes_require_headless() {
         assert!(parse(&["--level-transitions"]).is_err());
-        assert!(parse(&["--play","--level-transitions","--net-host"]).is_err());
-        assert!(parse(&["--play","--travel-route","labx8"]).is_err());
-        let cfg=parse(&["--play","--headless","--travel-route","labx8,pripyat"]).unwrap();
-        assert_eq!(cfg.travel_route,["labx8","pripyat"]);
+        assert!(parse(&["--play", "--level-transitions", "--net-host"]).is_err());
+        assert!(parse(&["--play", "--travel-route", "labx8"]).is_err());
+        let cfg = parse(&["--play", "--headless", "--travel-route", "labx8,pripyat"]).unwrap();
+        assert_eq!(cfg.travel_route, ["labx8", "pripyat"]);
         assert!(cfg.level_transitions);
-        assert_eq!(cfg.npcs,0);
+        assert_eq!(cfg.npcs, 0);
     }
 
     #[test]
