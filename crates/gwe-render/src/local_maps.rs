@@ -93,8 +93,8 @@ impl Renderer {
         data[37] = u8::from(self.local_bounce) as f32;
         let opt = self.ray_options;
         let flag = |value| if value { 1.0 } else { 0.0 };
-        data[40..44].copy_from_slice(&[flag(opt.gi_dynamic), opt.gi_bounces as f32,
-            flag(opt.motion_vectors), opt.volume as f32]);
+        data[40..44].copy_from_slice(&[flag(opt.gi_dynamic), opt.bounce_limit() as f32,
+            opt.gi_second_strength.clamp(0.0, 2.0), opt.volume as f32]);
         data[44..48].copy_from_slice(&[opt.shadow_radius, flag(opt.shadow_isolation),
             opt.roughness, opt.density]);
         if opt.gi_dynamic && self.bullet_fx.settings().enabled && self.visual_flags & VISUAL_RT_GI != 0 {

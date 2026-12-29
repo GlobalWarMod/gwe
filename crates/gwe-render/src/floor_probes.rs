@@ -129,7 +129,7 @@ impl RayEnergy {
 }
 
 // Matches gi_static_surface in ray_indirect.wgsl. The top bit distinguishes
-// material records from RGB radiance, whose upper byte is always zero.
+// material records from RGB radiance, whose top bit stays clear.
 fn pack_surface(n: Vec3, albedo: Vec3) -> u32 {
     let l1 = n.abs().element_sum();
     if !l1.is_finite() || l1 == 0.0 {
@@ -155,6 +155,42 @@ fn pack_surface(n: Vec3, albedo: Vec3) -> u32 {
     0x8000_0000 | x | (y << 8) | (r << 16) | (g << 21) | (b << 26)
 }
 
+// Use the spare seven bits of each RGB radiance word. The high bit must
+// stay clear so reduced-memory devices can identify a missing material
+// plane. A zero code means there is no authored visibility to sample.
+fn sky_code(hemi: &WorldTexture, uv: Vec2) -> u8 {
+    use WorldTextureFormat::*;
+    let x = ((uv.x * hemi.width as f32) as usize).min(hemi.width as usize - 1);
+    let y = ((uv.y * hemi.height as f32) as usize).min(hemi.height as usize - 1);
+    let texel = (y % 4) * 4 + x % 4;
+    let block = (y / 4) * (hemi.width as usize).div_ceil(4) + x / 4;
+    let sky = match hemi.format {
+        Rgba8 => hemi.data[4 * (y * hemi.width as usize + x) + 3] as f32 / 255.0,
+        Bc1 => 1.0,
+        Bc2 => {
+            let pair = hemi.data[block * 16 + texel / 2];
+            ((pair >> (4 * (texel % 2))) & 15) as f32 / 15.0
+        }
+        Bc3 => {
+            let bytes = &hemi.data[block * 16..][..8];
+            let bits = u64::from_le_bytes(bytes.try_into().unwrap());
+            let a = bytes[0] as f32;
+            let b = bytes[1] as f32;
+            let value = match ((bits >> (16 + texel * 3)) & 7) as u8 {
+                0 => a,
+                1 => b,
+                6 if a <= b => 0.0,
+                7 if a <= b => 255.0,
+                k => a + (b - a) * (k - 1) as f32 / if a > b { 7.0 } else { 5.0 },
+            };
+            value / 255.0
+        }
+        _ => return 0,
+    };
+    let sun = (rgb(hemi, uv).y * 15.0).round() as u8;
+    1 + sun + 16 * (sky * 6.0).round() as u8
+}
+
 // Primitive IDs follow the filtered opaque index stream, including unlit faces.
 pub(super) fn append_energy(
     mesh: &WorldMesh,
@@ -164,6 +200,7 @@ pub(super) fn append_energy(
     out: &mut RayEnergy,
 ) {
     let lm = textures.get(b.lightmap as usize);
+    let hemi = lm.and_then(|_| textures.get(b.hemi as usize));
     let base = &textures[b.texture as usize];
     for tri in indices.chunks_exact(3) {
         let vertices = [0, 1, 2].map(|i| &mesh.vertices[tri[i] as usize * WORLD_VERTEX_FLOATS..]);
@@ -197,9 +234,20 @@ pub(super) fn append_energy(
                 reflected += colour * rgb(lm, atlas);
             }
         }
+        // The visibility page is low-frequency. Use the triangle centroid
+        // instead of three extra block decodes per triangle on level load.
+        let sky = hemi.map_or(0, |page| {
+            let uv = if b.lightmap_base_uv {
+                let center = uv_bias * 2.0;
+                center - center.floor()
+            } else {
+                atlas_bias * 2.0
+            };
+            sky_code(page, uv)
+        });
         let [r, g, b] = (reflected * 85.0).round().to_array();
         out.baked
-            .push(u32::from_le_bytes([r as u8, g as u8, b as u8, 0]));
+            .push(u32::from_le_bytes([r as u8, g as u8, b as u8, sky]));
         out.surfaces.push(pack_surface(normal, albedo / 3.0));
     }
 }
@@ -558,6 +606,36 @@ mod tests {
             energy.into_words(),
             [0, 0, 0xff00, 0x801f_7f7f, 0, 0x83e0_7f7f]
         );
+    }
+
+    #[test]
+    fn rt_sky_metadata_reserves_the_material_bit_and_zero_for_missing_pages() {
+        for (g, a, expected) in [(0, 0, 1), (255, 255, 112), (0, 255, 97), (255, 0, 16)] {
+            let page = WorldTexture::rgba8(1, 1, vec![0, g, 0, a]);
+            assert_eq!(sky_code(&page, Vec2::ONE), expected);
+            assert_eq!(sky_code(&page, Vec2::ZERO) & 128, 0);
+        }
+    }
+
+    #[test]
+    fn rt_sky_decodes_bc_visibility_without_unpacking_the_atlas() {
+        let mut page = WorldTexture::rgba8(4, 4, vec![0; 64]);
+        std::sync::Arc::make_mut(&mut page.data).truncate(16);
+        page.format = WorldTextureFormat::Bc3;
+        std::sync::Arc::make_mut(&mut page.data)[0] = 4;
+        std::sync::Arc::make_mut(&mut page.data)[1] = 20;
+        // Last two samples select the explicit zero/one endpoints.
+        std::sync::Arc::make_mut(&mut page.data)[7] = (6 << 2) | (7 << 5);
+        assert_eq!(sky_code(&page, Vec2::new(0.65, 0.99)), 1);
+        assert_eq!(sky_code(&page, Vec2::ONE), 97);
+        std::sync::Arc::make_mut(&mut page.data)[0] = 255;
+        std::sync::Arc::make_mut(&mut page.data)[1] = 0;
+        std::sync::Arc::make_mut(&mut page.data)[2] = 4;
+        assert_eq!(sky_code(&page, Vec2::ZERO), 49);
+        page.format = WorldTextureFormat::Bc2;
+        std::sync::Arc::make_mut(&mut page.data)[0] = 0xf0;
+        assert_eq!(sky_code(&page, Vec2::ZERO), 1);
+        assert_eq!(sky_code(&page, Vec2::new(0.33, 0.0)), 97);
     }
 
     #[test]
