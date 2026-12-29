@@ -3633,7 +3633,8 @@ impl WorldSim {
 
         // d) nav follow + movement input --------------------------------------------------
         let mut nav_follow_ns = 0u64;
-        if self.nav.is_some() {
+        let fuse = self.nav.is_some() && crowd_parallel(self.agents.len()) && self.parallel_steering();
+        if self.nav.is_some() && !fuse {
             let t = Instant::now();
             {
                 let _z = gwe_profiler::zone!("sim/nav_follow");
@@ -3644,7 +3645,14 @@ impl WorldSim {
         let t = Instant::now();
         {
             let _z = gwe_profiler::zone!("sim/moves");
-            self.build_requests();
+            if fuse {
+                // In the fused path moves_ms includes following. Do not
+                // count the worker spans again as separate wall time.
+                let _z = gwe_profiler::zone!("sim/moves/with_nav");
+                self.build_requests_parallel(Some(&mut counters));
+            } else {
+                self.build_requests();
+            }
         }
         let moves_ns = t.elapsed().as_nanos() as u64;
 
@@ -3972,32 +3980,35 @@ impl WorldSim {
         }
     }
 
-    /// Builds the desired velocity of every agent for `move_characters_batch`.
-    ///
     /// Keep the scalar reference for small combat scenes and incomplete inputs.
-    fn build_requests(&mut self) {
+    fn parallel_steering(&self) -> bool {
         let n = self.agents.len();
-        if self.brains.len() != n
-            || self.pos_buf.len() != n
-            || self.pos_valid.len() != n
-            || (self.combat.enabled
-                && (!self.parallel_combat_moves
-                    || n <= STEER_CHUNK
-                    || rayon::current_num_threads() < 2))
-        {
+        self.brains.len() == n
+            && self.pos_buf.len() == n
+            && self.pos_valid.len() == n
+            && (!self.combat.enabled
+                || (self.parallel_combat_moves
+                    && n > STEER_CHUNK
+                    && rayon::current_num_threads() >= 2))
+    }
+
+    fn build_requests(&mut self) {
+        if !self.parallel_steering() {
             self.build_requests_seq();
             return;
         }
-        self.build_requests_parallel();
+        self.build_requests_parallel(None);
     }
 
-    fn build_requests_parallel(&mut self) {
+    fn build_requests_parallel(&mut self, follow: Option<&mut TickCounters>) {
         let n = self.agents.len();
         let combat = self.combat.enabled;
         // combat_prepare_scan reads the live ECS after scripts/restores.
         // Positions do not change until commit. Kills since the scan
         // update the separate steering mask, never perception's snapshot.
         let world = &self.world;
+        let graph = follow.as_ref().and_then(|_| self.nav.as_ref());
+        let y_offset = self.nav_y_offset;
         let positions = &self.combat.pos;
         let alive = &self.combat.steering_alive;
         let tick = self.tick;
@@ -4015,15 +4026,19 @@ impl WorldSim {
         let requests: &mut [CharacterMoveRequest] = &mut self.requests;
         self.request_entities.resize(n, Entity::PLACEHOLDER);
         let _z = gwe_profiler::zone!("sim/moves/parallel");
-        agents
+        let paths = agents
             .par_chunks_mut(STEER_CHUNK)
             .zip(brains.par_chunks_mut(STEER_CHUNK))
             .zip(requests.par_chunks_mut(STEER_CHUNK))
             .zip(self.request_entities.par_chunks_mut(STEER_CHUNK))
             .enumerate()
-            .for_each(|(c, (((ag_chunk, br_chunk), rq_chunk), ids))| {
+            .map(|(c, (((ag_chunk, br_chunk), rq_chunk), ids))| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/moves");
                 let base = c * STEER_CHUNK;
+                let local = graph.map_or_else(Default::default, |graph| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/nav/follow");
+                    Self::follow_chunk(graph, y_offset, pos, valid, base, ag_chunk)
+                });
                 for k in 0..ag_chunk.len() {
                     let i = base + k;
                     let ag = &mut ag_chunk[k];
@@ -4107,7 +4122,12 @@ impl WorldSim {
                     ids[k] = ag.entity;
                     rq_chunk[k] = CharacterMoveRequest::new(ag.character, velocity);
                 }
-            });
+                local
+            })
+            .reduce(Default::default, Self::join_paths);
+        if let Some(counters) = follow {
+            self.finish_paths(counters, paths);
+        }
     }
 
     /// Sequential steering loop (combat mode reads the ECS; also the defensive fallback).
@@ -6316,6 +6336,94 @@ impl WorldSim {
         }
     }
 
+    // No reads of neighboring agents. Resumed legs receive their tickets
+    // only after every chunk has finished reading the old pending flags.
+    fn follow_chunk(
+        graph: &NavGraph,
+        y_offset: f32,
+        positions: &[CVec3],
+        valid: &[u8],
+        base: usize,
+        agents: &mut [AgentSim],
+    ) -> (u64, Vec<usize>) {
+        let radius_sq = NAV_NODE_RADIUS * NAV_NODE_RADIUS;
+        let mut pending = 0u64;
+        let mut resume = Vec::new();
+        for (offset, agent) in agents.iter_mut().enumerate() {
+            pending += u64::from(agent.nav_pending && !agent.removed);
+            let i = base + offset;
+            if !agent.moving {
+                continue;
+            }
+            if agent.dest_node.is_none() {
+                // Straight-line fallback (no graph destination): steer at the point.
+                agent.steer_target = agent.point;
+                continue;
+            }
+            let pos = if valid[i] != 0 {
+                positions[i]
+            } else {
+                CVEC_ZERO
+            };
+            if agent.path.is_empty() {
+                // Path not solved yet: stand still instead of pushing straight at the goal.
+                let p = Vec3::new(pos.x, pos.y, pos.z);
+                agent.steer_target = p;
+                continue;
+            }
+            let last = agent.path.len() - 1;
+            let mut cursor = agent.path_cursor.min(last);
+            while cursor < last {
+                let node = graph.node_position(agent.path[cursor]);
+                let dx = node[0] - pos.x;
+                let dz = node[2] - pos.z;
+                if dx * dx + dz * dz <= radius_sq
+                    && (node[1] + y_offset - pos.y).abs() <= NAV_ARRIVAL_HEIGHT
+                {
+                    cursor += 1;
+                } else {
+                    break;
+                }
+            }
+            agent.path_cursor = cursor;
+            let node = graph.node_position(agent.path[cursor]);
+            agent.steer_target = Vec3::new(node[0], node[1] + y_offset, node[2]);
+            // Intermediate leg (plan 58, D2): the path ends at a leg node that
+            // is not the order's final goal node. Once the agent reaches it,
+            // continue towards the same original goal.
+            if cursor == last {
+                let dx = node[0] - pos.x;
+                let dz = node[2] - pos.z;
+                let near = dx * dx + dz * dz <= radius_sq
+                    && (node[1] + y_offset - pos.y).abs() <= NAV_ARRIVAL_HEIGHT;
+                if near
+                    && agent.order.active
+                    && !agent.order.paused
+                    && !agent.nav_pending
+                    && agent.dest_node != agent.order.goal_node
+                    && agent.order.goal_node.is_some()
+                {
+                    agent.dest_node = agent.order.goal_node;
+                    agent.path.clear();
+                    agent.path_cursor = 0;
+                    agent.nav_pending = true;
+                    agent.nav_retry_tick = 0;
+                    agent.stuck_ticks = 0;
+                    resume.push(i);
+                }
+            }
+        }
+        (pending, resume)
+    }
+
+    fn join_paths(
+        (na, mut a): (u64, Vec<usize>),
+        (nb, b): (u64, Vec<usize>),
+    ) -> (u64, Vec<usize>) {
+        a.extend(b);
+        (na + nb, a)
+    }
+
     /// Advances the path cursor of every walking agent and picks its steering target.
     /// Count pending requests before advancing each independent cursor. A
     /// continuation must wait until the next tick to enter this count.
@@ -6324,79 +6432,12 @@ impl WorldSim {
             return;
         };
         let y_offset = self.nav_y_offset;
-        let radius_sq = NAV_NODE_RADIUS * NAV_NODE_RADIUS;
         let positions = &self.pos_buf;
         let valid = &self.pos_valid;
         let follow = |base: usize, agents: &mut [AgentSim]| {
-            let mut pending = 0u64;
-            let mut resume = Vec::new();
-            for (offset, agent) in agents.iter_mut().enumerate() {
-                pending += u64::from(agent.nav_pending && !agent.removed);
-                let i = base + offset;
-                if !agent.moving {
-                    continue;
-                }
-                if agent.dest_node.is_none() {
-                    // Straight-line fallback (no graph destination): steer at the point.
-                    agent.steer_target = agent.point;
-                    continue;
-                }
-                let pos = if valid[i] != 0 {
-                    positions[i]
-                } else {
-                    CVEC_ZERO
-                };
-                if agent.path.is_empty() {
-                    // Path not solved yet: stand still instead of pushing straight at the goal.
-                    let p = Vec3::new(pos.x, pos.y, pos.z);
-                    agent.steer_target = p;
-                    continue;
-                }
-                let last = agent.path.len() - 1;
-                let mut cursor = agent.path_cursor.min(last);
-                while cursor < last {
-                    let node = graph.node_position(agent.path[cursor]);
-                    let dx = node[0] - pos.x;
-                    let dz = node[2] - pos.z;
-                    if dx * dx + dz * dz <= radius_sq
-                        && (node[1] + y_offset - pos.y).abs() <= NAV_ARRIVAL_HEIGHT
-                    {
-                        cursor += 1;
-                    } else {
-                        break;
-                    }
-                }
-                agent.path_cursor = cursor;
-                let node = graph.node_position(agent.path[cursor]);
-                agent.steer_target = Vec3::new(node[0], node[1] + y_offset, node[2]);
-                // Intermediate leg (plan 58, D2): the path ends at a leg node that
-                // is not the order's final goal node. Once the agent reaches it,
-                // continue towards the same original goal.
-                if cursor == last {
-                    let dx = node[0] - pos.x;
-                    let dz = node[2] - pos.z;
-                    let near = dx * dx + dz * dz <= radius_sq
-                        && (node[1] + y_offset - pos.y).abs() <= NAV_ARRIVAL_HEIGHT;
-                    if near
-                        && agent.order.active
-                        && !agent.order.paused
-                        && !agent.nav_pending
-                        && agent.dest_node != agent.order.goal_node
-                        && agent.order.goal_node.is_some()
-                    {
-                        agent.dest_node = agent.order.goal_node;
-                        agent.path.clear();
-                        agent.path_cursor = 0;
-                        agent.nav_pending = true;
-                        agent.nav_retry_tick = 0;
-                        agent.stuck_ticks = 0;
-                        resume.push(i);
-                    }
-                }
-            }
-            (pending, resume)
+            Self::follow_chunk(graph, y_offset, positions, valid, base, agents)
         };
-        let (pending, mut resume) = if crowd_parallel(self.agents.len()) {
+        let paths = if crowd_parallel(self.agents.len()) {
             self.agents
                 .par_chunks_mut(CROWD_CHUNK)
                 .enumerate()
@@ -6404,16 +6445,18 @@ impl WorldSim {
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/nav/follow");
                     follow(chunk * CROWD_CHUNK, agents)
                 })
-                .reduce(
-                    || (0, Vec::new()),
-                    |(na, mut a), (nb, b)| {
-                        a.extend(b);
-                        (na + nb, a)
-                    },
-                )
+                .reduce(Default::default, Self::join_paths)
         } else {
             follow(0, &mut self.agents)
         };
+        self.finish_paths(counters, paths);
+    }
+
+    fn finish_paths(
+        &mut self,
+        counters: &mut TickCounters,
+        (pending, mut resume): (u64, Vec<usize>),
+    ) {
         counters.nav_backlog = pending;
         counters.nav_backlog_sum = pending;
         // Only completed intermediate legs need a fresh ticket. Preserve
