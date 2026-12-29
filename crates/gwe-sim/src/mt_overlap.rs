@@ -88,6 +88,10 @@ pub(super) struct SlowTick {
     pub total: u64,
     pub phases: [u64; PHASES.len()],
     pub contacts: crate::agent_contacts::SlowContacts,
+    pub steer: crate::agent_contacts::dispatch::Times,
+    pub fire: crate::agent_contacts::dispatch::Times,
+    pub nav_paths: u64,
+    pub combat_sensors: u64,
     pub world: Option<Overlap>,
 }
 
@@ -101,7 +105,14 @@ impl std::fmt::Display for SlowTick {
             write!(f, " {label}_ms={:.3}", ms(ns))?;
         }
         // Record missing batches explicitly. Zero latency is a valid sample.
-        for (name, batch) in [("grid", c.grid), ("solve", c.solve)] {
+        write!(f, " nav_paths_ms={:.3} combat_sensors_ms={:.3}",
+            ms(self.nav_paths), ms(self.combat_sensors))?;
+        for (name, batch) in [
+            ("grid", c.grid),
+            ("solve", c.solve),
+            ("steer", self.steer),
+            ("fire", self.fire),
+        ] {
             let [first, _, done, longest, join, _, _, solo] = batch.unwrap_or_default();
             write!(f, " {name}={} {name}_start_ms={:.3} {name}_done_ms={:.3} {name}_max_ms={:.3} {name}_join_ms={:.3} {name}_solo_ms={:.3}",
                 u8::from(batch.is_some()), ms(first), ms(done), ms(longest), ms(join), ms(solo))?;
@@ -191,6 +202,7 @@ mod tests {
             let row = || SlowTick {
                 tick,
                 total,
+                steer: Some([0, 0, 0, 0, 250_000, 0, 0, 0]),
                 contacts: crate::agent_contacts::SlowContacts {
                     grid: Some([tick * 1_000_000, 0, 0, 0, 0, 0, 0, 0]),
                     ..Default::default()
@@ -206,6 +218,9 @@ mod tests {
         assert_eq!(history.rows[1].tick, 14);
         let line = history.rows[1].to_string();
         assert!(line.contains("grid=1 grid_start_ms=14.000"));
+        assert!(line.contains("steer=1 steer_start_ms=0.000"));
+        assert!(line.contains("steer_join_ms=0.250"));
+        assert!(line.contains("fire=0 fire_start_ms=0.000"));
         assert!(line.contains("solve=0"));
         history.clear();
         assert!(history.rows.is_empty());

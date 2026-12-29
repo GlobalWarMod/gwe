@@ -2743,13 +2743,20 @@ impl WorldSim {
             let combat = &self.combat;
             let world = &self.world;
             let domain = &self.domain;
+            let count = chunks.len();
+            if self.dispatch_samples.len() < count {
+                self.dispatch_samples.resize(count, Default::default());
+            }
+            let clock = dispatch::Dispatch::begin();
             chunks
                 .par_iter_mut()
                 .zip(self.brains.brains_mut()[..n].par_chunks_mut(CROWD_CHUNK))
                 .zip(slots.par_chunks_mut(CROWD_CHUNK / 64))
                 .zip(hearing.par_chunks_mut(CROWD_CHUNK / 64))
+                .zip(self.dispatch_samples[..count].par_iter_mut())
                 .enumerate()
-                .for_each(|(chunk, (((out, brains), mask), hear))| {
+                .for_each(|(chunk, ((((out, brains), mask), hear), sample))| {
+                    let started = clock.now();
                     mask.fill(0);
                     hear.fill(0);
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/prepare_fire");
@@ -2795,7 +2802,12 @@ impl WorldSim {
                         }
                         out.push(step);
                     }
+                    *sample = clock.end(started);
                 });
+            self.fire_times = clock.finish(
+                self.dispatch_samples[..count].iter().copied(),
+                dispatch::batch_names!("mt/fire_prepare"),
+            );
             self.combat.dense_hearing =
                 hearing.iter().map(|w| w.count_ones() as usize).sum::<usize>() > n / 16;
             self.combat.listener_slots = slots;

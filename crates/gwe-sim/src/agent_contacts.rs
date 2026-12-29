@@ -74,7 +74,7 @@ mod candidates;
 #[path = "contact_components.rs"]
 mod components;
 #[path = "contact_dispatch.rs"]
-mod dispatch;
+pub(crate) mod dispatch;
 #[path = "contact_grid.rs"]
 mod grid;
 use grid::CellMap;
