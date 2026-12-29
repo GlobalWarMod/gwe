@@ -1217,35 +1217,6 @@ impl WorldSim {
 
     // ---- hooks called from the tick phases in `sim.rs` ----------------------
 
-    /// Combat replacement of the synthetic sensor slice: updates only `N_DIST`.
-    pub(crate) fn combat_sensors_distance(&mut self) {
-        let (agents, world) = (&self.agents, &self.world);
-        let sample = |base: usize, brains: &mut [AgentBrain]| {
-            for (k, brain) in brains.iter_mut().enumerate() {
-                let a = &agents[base + k];
-                if !a.combat.alive {
-                    continue;
-                }
-                let Some(position) = world.get::<Position>(a.entity) else {
-                    continue;
-                };
-                let dx = a.point.x - position.0.x;
-                let dz = a.point.z - position.0.z;
-                brain.ws.set_num(npc::N_DIST, (dx * dx + dz * dz).sqrt());
-            }
-        };
-        let n = agents.len().min(self.brains.len());
-        let brains = &mut self.brains.brains_mut()[..n];
-        if crowd_parallel(n) {
-            brains.par_chunks_mut(CROWD_CHUNK).enumerate().for_each(|(chunk, b)| {
-                let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/distance");
-                sample(chunk * CROWD_CHUNK, b);
-            });
-        } else {
-            sample(0, brains);
-        }
-    }
-
     /// Combat velocity override for agent `i` (dead = stand still, healing =
     /// retreat away from the attacker, `ACT_CLOSE_DISTANCE` = walk towards the
     /// target). Returns `current` when no combat steering applies.
@@ -1359,47 +1330,92 @@ impl WorldSim {
         }
     }
 
+    #[inline]
+    fn sync_health_fact(brain: &mut AgentBrain, hp: f32, threshold: f32) {
+        let healing = !brain.dirty && brain.has_plan() && brain.current_action() == Some(npc::ACT_HEAL);
+        if !healing {
+            brain.ws.set_num(npc::N_HP, hp);
+        }
+        if hp < threshold {
+            if !brain.ws.get_fact(npc::F_LOW_HP) {
+                brain.ws.set_fact(npc::F_LOW_HP);
+                brain.ws.set_num(npc::N_HP, hp);
+                if !healing {
+                    brain.goal = None;
+                    brain.mark_dirty();
+                }
+            }
+        } else if !healing && brain.ws.get_fact(npc::F_LOW_HP) {
+            brain.ws.clear_fact(npc::F_LOW_HP);
+        }
+    }
+
     // ---- perception (`sim/combat_sensors`) ----------------------------------
 
-    /// Fills the reused position/alive scan buffers for the current tick.
+    #[cfg(test)]
     pub(super) fn combat_prepare_scan(&mut self) {
-        let _z = gwe_profiler::zone!("combat/prepare_scan");
+        self.gather_perception::<false>();
+    }
+
+    /// Keep a staggered search on the same health and position snapshot.
+    /// No other slot observes these brain writes until the entire scan joins.
+    fn gather_perception<const SYNC_FACTS: bool>(&mut self) {
+        let _z = gwe_profiler::zone!("combat/scan_facts");
+        let threshold = self.combat.heal_threshold;
         let n = self.agents.len();
         let (agents, world) = (&self.agents, &self.world);
-        let gather = |base: usize, pos: &mut [Vec3], alive: &mut [u8]| {
+        let gather = |base: usize, pos: &mut [Vec3], alive: &mut [u8], brains: &mut [AgentBrain]| {
             for (k, (p, live)) in pos.iter_mut().zip(alive).enumerate() {
                 let agent = &agents[base + k];
-                *p = Self::combat_position(world, agent.entity);
+                let position = world.get::<Position>(agent.entity);
+                *p = position.map_or(Vec3::ZERO, |p| Vec3::new(p.0.x, p.0.y, p.0.z));
                 *live = agent.combat.alive as u8;
+                if SYNC_FACTS && agent.combat.alive {
+                    if let Some(brain) = brains.get_mut(k) {
+                        // An absent ECS position clears the scan, but leaves N_DIST
+                        // untouched, exactly as the standalone distance pass did.
+                        if position.is_some() {
+                            let dx = agent.point.x - p.x;
+                            let dz = agent.point.z - p.z;
+                            brain.ws.set_num(npc::N_DIST, (dx * dx + dz * dz).sqrt());
+                        }
+                        let hp = world.get::<Agent>(agent.entity).map_or(0.0, |a| a.hp);
+                        Self::sync_health_fact(brain, hp, threshold);
+                    }
+                }
             }
         };
         let positions = &mut self.combat.pos[..n];
         let alive = &mut self.combat.scan_alive[..n];
+        let brains = self.brains.brains_mut();
+        let parallel = brains.len() >= n && crowd_parallel(n);
         // Packing amortizes over several volleys at 30k/50k. A 10k scan
         // does not recover the extra memory traffic on every tick.
-        if n >= 24_000 && crowd_parallel(n) {
+        if n >= 24_000 && parallel {
             let blocks = &mut self.combat.listener_blocks;
             blocks.resize(n.div_ceil(CROWD_CHUNK) * (CROWD_CHUNK / 8), ListenerBlock::default());
             positions.par_chunks_mut(CROWD_CHUNK).zip(alive.par_chunks_mut(CROWD_CHUNK))
+                .zip(brains.par_chunks_mut(CROWD_CHUNK))
                 .zip(blocks.par_chunks_mut(CROWD_CHUNK / 8))
-                .enumerate().for_each(|(chunk, ((p, live), out))| {
-                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/scan");
-                    gather(chunk * CROWD_CHUNK, p, live);
+                .enumerate().for_each(|(chunk, (((p, live), b), out))| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/scan_facts");
+                    gather(chunk * CROWD_CHUNK, p, live, b);
                     for (dst, row) in out.iter_mut().zip(p.chunks_exact(8)) {
                         *dst = ListenerBlock::pack(row);
                     }
                 });
             blocks.truncate(n / 8);
-        } else if crowd_parallel(n) {
+        } else if parallel {
             self.combat.listener_blocks.clear();
             positions.par_chunks_mut(CROWD_CHUNK).zip(alive.par_chunks_mut(CROWD_CHUNK))
-                .enumerate().for_each(|(chunk, (p, live))| {
-                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/scan");
-                    gather(chunk * CROWD_CHUNK, p, live);
+                .zip(brains.par_chunks_mut(CROWD_CHUNK))
+                .enumerate().for_each(|(chunk, ((p, live), b))| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/scan_facts");
+                    gather(chunk * CROWD_CHUNK, p, live, b);
                 });
         } else {
             self.combat.listener_blocks.clear();
-            gather(0, positions, alive);
+            gather(0, positions, alive, brains);
         }
         self.combat.steering_alive[..n].copy_from_slice(alive);
     }
@@ -1680,50 +1696,10 @@ impl WorldSim {
             return;
         }
         self.combat.los_budget = COMBAT_LOS_BUDGET;
-        self.combat_prepare_scan();
+        self.gather_perception::<true>();
         self.combat.alert_budget = COMBAT_ALERT_BUDGET;
         self.combat.hear_budget = COMBAT_HEAR_BUDGET;
 
-        let facts_zone = gwe_profiler::zone!("combat/facts");
-        // 1) cheap per-tick fact sync: hp, heal trigger (F_LOW_HP).
-        let threshold = self.combat.heal_threshold;
-        let (agents, world, alive) = (&self.agents, &self.world, &self.combat.scan_alive);
-        let refresh = |base: usize, brains: &mut [AgentBrain]| {
-            for (k, brain) in brains.iter_mut().enumerate() {
-                let i = base + k;
-                if alive[i] == 0 {
-                    continue;
-                }
-                let hp = world.get::<Agent>(agents[i].entity).map_or(0.0, |a| a.hp);
-                let healing = !brain.dirty && brain.has_plan() && brain.current_action() == Some(npc::ACT_HEAL);
-                if !healing {
-                    brain.ws.set_num(npc::N_HP, hp);
-                }
-                if hp < threshold {
-                    if !brain.ws.get_fact(npc::F_LOW_HP) {
-                        brain.ws.set_fact(npc::F_LOW_HP);
-                        brain.ws.set_num(npc::N_HP, hp);
-                        if !healing {
-                            brain.goal = None;
-                            brain.mark_dirty();
-                        }
-                    }
-                } else if !healing && brain.ws.get_fact(npc::F_LOW_HP) {
-                    brain.ws.clear_fact(npc::F_LOW_HP);
-                }
-            }
-        };
-        let count = n.min(self.brains.len());
-        let brains = &mut self.brains.brains_mut()[..count];
-        if crowd_parallel(count) {
-            brains.par_chunks_mut(CROWD_CHUNK).enumerate().for_each(|(chunk, b)| {
-                let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/facts");
-                refresh(chunk * CROWD_CHUNK, b);
-            });
-        } else {
-            refresh(0, brains);
-        }
-        drop(facts_zone);
         let sense_zone = gwe_profiler::zone!("combat/search");
         // 2) staggered sensing (plan 58, C2): queue the current target for a
         //    cheap stale-contact validation, or look for a new candidate.
@@ -3907,6 +3883,40 @@ mod tests {
         sim.tick = tick;
         sim.combat.los_budget = COMBAT_LOS_BUDGET;
         sim.combat_prepare_scan();
+    }
+
+    #[test]
+    fn perception_reads_live_ecs_and_preserves_dead_slots_and_scan_only_calls() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(2);
+        for i in 0..2 {
+            place_agent(&mut sim, i, 3., 20., 4.);
+            sim.agents[i].point = Vec3::ZERO;
+            sim.agents[i].combat.alive = i == 0;
+            let entity = sim.agents[i].entity;
+            sim.world.get_mut::<Agent>(entity).unwrap().hp = 1.;
+            let brain = sim.brains.brain_mut(i).unwrap();
+            brain.ws.set_num(npc::N_DIST, 99.);
+            brain.ws.set_num(npc::N_HP, 80.);
+            brain.ws.clear_fact(npc::F_LOW_HP);
+        }
+        sim.combat.heal_threshold = 20.;
+        sim.combat_prepare_scan();
+        assert_eq!(sim.brains.brain(0).unwrap().ws.num(npc::N_DIST), 99.);
+        assert_eq!(sim.brains.brain(0).unwrap().ws.num(npc::N_HP), 80.);
+        sim.gather_perception::<true>();
+        assert_eq!(&sim.combat.scan_alive[..2], &[1, 0]);
+        assert_eq!(sim.combat.pos[0], Vec3::new(3., 20., 4.));
+        let live = sim.brains.brain(0).unwrap();
+        assert_eq!(live.ws.num(npc::N_DIST), 5.);
+        assert_eq!(live.ws.num(npc::N_HP), 1.);
+        assert!(live.ws.get_fact(npc::F_LOW_HP));
+        let dead = sim.brains.brain(1).unwrap();
+        assert_eq!(dead.ws.num(npc::N_DIST), 99.);
+        assert_eq!(dead.ws.num(npc::N_HP), 80.);
+        assert!(!dead.ws.get_fact(npc::F_LOW_HP));
     }
 
     fn test_weapon(range: f32, damage: f32, hit_chance: f32, interval_ticks: u64) -> Weapon {
