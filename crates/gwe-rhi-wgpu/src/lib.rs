@@ -888,8 +888,20 @@ impl WgpuDevice {
 
 impl Device for WgpuDevice {
     fn update_ray_actors(&self, scene: &rhi::BindGroup, models: &[[f32; 16]]) {
+        self.update_ray_geometry(scene, models, (&[], &[]), (&[], &[]));
+    }
+
+    fn ray_triangle_limit(&self) -> usize {
+        let limits = self.device.limits();
+        if limits.max_tlas_instance_count < 4 { return 0; }
+        65536.min(limits.max_blas_primitive_count as usize)
+            .min((limits.max_buffer_size / 36) as usize)
+    }
+
+    fn update_ray_geometry(&self, scene: &rhi::BindGroup, models: &[[f32; 16]],
+        npc: rhi::RayTriangles<'_>, objects: rhi::RayTriangles<'_>) {
         if let Some(state) = scene.backend::<WgpuBindGroup>().and_then(|bg| bg.1.as_ref()) {
-            state.lock().unwrap().update(self, models);
+            state.lock().unwrap().update(self, models, [npc, objects]);
         }
     }
 

@@ -2157,7 +2157,10 @@ impl Renderer {
         self.visual_flags = flags;
         if changed & VISUAL_RT_NPC != 0 && flags & VISUAL_RT_NPC == 0 {
             if let Some((_, scene, _)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) {
-                self.device.update_ray_actors(scene, &[]);
+                let objects = if self.ray_options.dynamic_objects {
+                    self.rt_object_triangles()
+                } else { (&[][..], &[][..]) };
+                self.device.update_ray_geometry(scene, &[], (&[], &[]), objects);
             }
         }
         if changed & VISUAL_RT_TEMPORAL != 0 {
@@ -6542,6 +6545,9 @@ impl Renderer {
         let (mut part, _) = self.make_skin(mesh, texture, used)?;
         part.geometry.mask = bit;
         part.material = material;
+        if self.device.capabilities().rt {
+            self.ray_actors.add_mesh(bit, mesh);
+        }
         self.skin_parts.push(part);
         Ok(())
     }
@@ -10041,21 +10047,27 @@ impl Renderer {
                 self.rebuild_gpu_slots();
             }
         }
-        if self.visual_flags & VISUAL_RT_NPC != 0
-            && self.ray_budget > 0.0
+        if self.ray_budget > 0.0
             && self.ray_lighting.is_some()
             && self.deferred
         {
             if let Some((_, scene, range)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) {
-                let actors = if self.skinned.as_ref().is_some_and(|s| s.batch_instances_count > 0) {
+                let actors = if self.visual_flags & VISUAL_RT_NPC != 0 && self.skinned.as_ref().is_some_and(|s| s.batch_instances_count > 0) {
                     self.crowd_actors.as_slice()
                 } else { &[] };
                 self.ray_actors.select(actors, self.views[PRIMARY_VIEW_INDEX].camera.position,
                     *range as f32 * self.ray_budget);
                 let palettes = self.skinned.as_ref()
                     .map_or(&[][..], |s| s.batch_palettes_staging.as_slice());
-                let boxes = self.ray_actors.animate(palettes, actors, self.ray_npc_detail, *range, self.ray_budget);
-                self.device.update_ray_actors(scene, boxes);
+                let limit = if self.ray_options.npc_geometry { self.device.ray_triangle_limit() } else { 0 };
+                self.ray_actors.skin(palettes, actors, self.ray_options.npc_distance, limit,
+                    self.ray_npc_detail, self.ray_budget);
+                self.ray_actors.animate(palettes, actors, self.ray_npc_detail, *range, self.ray_budget);
+                let objects = if self.ray_options.dynamic_objects {
+                    self.rt_object_triangles()
+                } else { (&[][..], &[][..]) };
+                self.device.update_ray_geometry(scene, &self.ray_actors.boxes,
+                    self.ray_actors.triangles(), objects);
             }
         }
         self.prepare_crowd(&active);
