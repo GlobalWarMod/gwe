@@ -200,6 +200,21 @@ fn trace_water_ray(pos: vec2<f32>, depth: f32, dir: vec3<f32>) -> vec4<f32> {
         let diff = abs(taps - vec4<f32>(z));
         let spread = max(max(diff.x, diff.y), max(diff.z, diff.w));
         let tolerance = 0.04 + 4.0 * z / size.y;
+        if (spread >= tolerance) {
+            return miss;
+        }
+        // Thin foliage and back faces can share the bank's depth. Check
+        // the other three HDR filter taps before blending their colours.
+        for (var k = 0; k < 4; k++) {
+            let tap = base + vec2<i32>(k % 2, k / 2);
+            if (all(tap == pixel)) {
+                continue;
+            }
+            let neighbour = textureLoad(scene_normal, tap, 0).xyz;
+            if (dot(neighbour, neighbour) > 2.0 || dot(neighbour, dir) >= 0.0) {
+                return miss;
+            }
+        }
         let confidence = smoothstep(1.0, 0.06 * size.y + 1.0, edge)
             * smoothstep(0.10, 0.40, hi) * (1.0 - smoothstep(25.0, 40.0, hi))
             * smoothstep(0.0, 0.3, facing)
