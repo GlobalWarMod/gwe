@@ -45,6 +45,9 @@ use gwe_render::{
     FlareSettings, Renderer, Weather, WeatherDay, WeatherVisualSettings, WorldTexture,
 };
 
+#[path = "weather_effect.rs"]
+mod effect;
+pub(crate) use effect::authored_sky;
 #[path = "weather_app_math.rs"]
 pub(crate) mod math;
 #[path = "weather_app_ops.rs"]
@@ -171,6 +174,7 @@ pub struct WeatherRuntimeCvars {
     pub dynamic: WeatherDynamicOpts,
     /// `r_weather` (empty = default procedural sky baseline).
     pub weather_name: String,
+    pub effect: String,
     /// `r_weather_hour` (0..23).
     pub weather_hour: u8,
     /// `r_weather_dynamic_state` (serialized machine state from a save).
@@ -209,6 +213,7 @@ impl WeatherRuntimeCvars {
                 hold_secs: f("r_weather_dynamic_hold", gwe_render::DEFAULT_HOLD_SECS),
                 blend_secs: f("r_weather_dynamic_blend", gwe_render::DEFAULT_BLEND_SECS),
             },
+            effect: registry.get("r_weather_effect").unwrap_or("off").to_owned(),
             weather_name: registry.get("r_weather").unwrap_or("").to_owned(),
             weather_hour: registry.get_i32("r_weather_hour").unwrap_or(12).clamp(0, 23) as u8,
             state: registry.get(DYNAMIC_STATE_CVAR).unwrap_or("").to_owned(),
@@ -231,6 +236,7 @@ pub struct WeatherRuntimeStats {
 /// Per-run weather integration state: dynamic machine, baseline weather day
 /// cache, sampling buffers, texture/flare caches and renderer sync keys.
 pub struct WeatherRuntime {
+    effect: effect::Playback,
     root: String,
     cycle_secs: f32,
     startup_hour: f32,
@@ -302,6 +308,7 @@ impl WeatherRuntime {
         };
         let created_load_gen = LOAD_EVENT_GEN.load(Ordering::Acquire);
         let mut rt = Self {
+            effect: Default::default(),
             root: cfg.root.clone(),
             cycle_secs,
             startup_hour: cfg.weather_hour as f32,
@@ -483,6 +490,14 @@ impl WeatherRuntime {
         generation: u64,
     ) -> bool {
         let _z = gwe_profiler::zone!("weather/frame");
+        if self.cycle_secs > 0.0 {
+            renderer.set_sky_hour(t / self.cycle_secs * 24.0);
+        } else if self.last_opts_rev != opts_rev || self.last_generation != generation {
+            renderer.set_sky_hour(opts.weather_hour as f32);
+        }
+        if self.play_effect(renderer, opts, t, dt, generation) {
+            return true;
+        }
         // Default off: visual off, dynamic off and no hourly cycle — a few
         // boolean checks, no file / cvar / renderer work at all.
         if !self.touched

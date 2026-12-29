@@ -148,6 +148,7 @@ impl WeatherRuntime {
     pub(super) fn restore_default_baseline(&mut self, renderer: &mut Renderer) {
         let sky_enabled = renderer.sky().enabled;
         let rain_enabled = renderer.rain().enabled;
+        renderer.set_authored_sky(false);
         renderer.set_sky(SkySettings {
             enabled: sky_enabled,
             ..SkySettings::default()
@@ -196,6 +197,7 @@ impl WeatherRuntime {
     /// clouds texture reload (string compare per call; GPU upload and DDS
     /// decode only when the texture names change; decoded textures cached).
     pub(super) fn sync_clouds_and_textures(&mut self, renderer: &mut Renderer, profile_dirty: bool) {
+        renderer.set_authored_sky(super::authored_sky(&self.cur_buf));
         if profile_dirty || self.profile_class.is_empty() {
             let settings = renderer.clouds();
             let auto = CloudProfiles::for_weather(&self.cur_buf);
@@ -215,6 +217,10 @@ impl WeatherRuntime {
             }
             assign_str(&mut self.profile_class, &self.cur_buf.name);
         }
+        self.sync_sky_textures(renderer);
+    }
+
+    pub(super) fn sync_sky_textures(&mut self, renderer: &mut Renderer) {
         if !self.texture_key_valid {
             self.texture_key.0.clear();
             self.texture_key.1.clear();
@@ -635,13 +641,20 @@ impl WeatherRuntime {
     pub(super) fn leave_dynamic(&mut self, renderer: &mut Renderer, cvars: &SharedCVars, opts: &WeatherRuntimeCvars, hour: f32) {
         self.sync_state(cvars);
         self.dynamic_active = false;
+        self.restore_weather(renderer, opts);
+        let _ = hour;
+    }
+
+    pub(super) fn restore_weather(&mut self, renderer: &mut Renderer, opts: &WeatherRuntimeCvars) {
         self.prev_transitioning = false;
         self.profile_class.clear();
         self.last_fx_key.0 = f32::NAN;
-        self.texture_key_valid = false;
         self.force_apply = true;
         let clouds_enabled = Self::clouds_enabled(renderer);
         self.ensure_base(&opts.weather_name, clouds_enabled);
+        // ensure_base can seed the key from the startup weather. We still
+        // have the event or dynamic cube resident until the next upload.
+        self.texture_key_valid = false;
         if self.cycle_secs > 0.0 && self.base_day.is_some() {
             let base = renderer.weather_base_env();
             let sky = renderer.sky().enabled;
@@ -679,7 +692,6 @@ impl WeatherRuntime {
             self.restore_default_baseline(renderer);
             log::info!("weather dynamic: off — default sky restored");
         }
-        let _ = hour;
     }
 
     /// Hourly-cycle mode (`--weather-cycle`, dynamic off): the renderer

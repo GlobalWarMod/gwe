@@ -310,8 +310,8 @@ mod tests {
         let clear = reg.lookup("clear").unwrap();
         assert_eq!(clear.kind, CloudProfileKind::Clear);
         assert_eq!(clear.layers.len(), 1);
-        assert_eq!(clear.layers[0].kind, CloudType::Cirrus);
-        assert_eq!(clear.shadow_strength, 0.0);
+        assert_eq!(clear.layers[0].kind, CloudType::Cumulus);
+        assert!((0.1..1.0).contains(&clear.shadow_strength));
         let storm = reg.lookup("STORM").unwrap();
         assert_eq!(storm.kind, CloudProfileKind::Storm);
         assert_eq!(storm.layers.len(), 2);

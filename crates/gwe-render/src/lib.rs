@@ -4,6 +4,7 @@
 
 pub mod environment;
 pub mod bullet_fx;
+pub mod celestial;
 pub mod clouds;
 pub mod clouds_profile;
 pub mod cutaway;

@@ -820,8 +820,15 @@ const VISUAL_TERRAIN_VARIATION: u32 = 1 << 10;
 const VISUAL_SKY_HORIZON: u32 = 1 << 11;
 const VISUAL_CLOUD_RELIEF: u32 = 1 << 12;
 const VISUAL_CLOUD_VOLUME: u32 = 1 << 13;
-const DEFAULT_VISUAL_FLAGS: u32 =
-    1 | VISUAL_RT_NPC | VISUAL_TERRAIN_DETAIL | VISUAL_SKY_HORIZON | VISUAL_CLOUD_RELIEF;
+const VISUAL_SKY_CLEAR: u32 = 1 << 14;
+const VISUAL_WATER_CLOUDS: u32 = 1 << 15;
+const DEFAULT_VISUAL_FLAGS: u32 = 1
+    | VISUAL_RT_NPC
+    | VISUAL_TERRAIN_DETAIL
+    | VISUAL_SKY_HORIZON
+    | VISUAL_CLOUD_RELIEF
+    | VISUAL_SKY_CLEAR
+    | VISUAL_WATER_CLOUDS;
 
 // Only world shaders consume these values. Keep primary views above the
 // cutaway threshold (0.5) and terrain detail within [0, 1]. Quarter steps
@@ -1666,6 +1673,8 @@ pub struct Renderer {
     /// `true` while a weather sky cube atlas is bound (`sky_params.y`); the
     /// sky shader then samples the cube instead of the procedural gradient.
     sky_cube_bound: bool,
+    authored_sky: bool,
+    sky_clock: crate::celestial::SkyClock,
     /// `true` while a weather clouds texture is bound (`sky_params.z`).
     clouds_bound: bool,
     /// Last time a pipeline cache snapshot was taken (`pipeline_cache.bin`
@@ -1686,6 +1695,7 @@ pub struct Renderer {
     /// Effective cloud profile uploaded per frame (empty = no clouds).
     cloud_profile: CloudProfile,
     cloud_brightness: f32,
+    cloud_convection: crate::clouds_profile::CloudConvection,
     /// `true` while the weather `clouds_texture` (`sky_oblaka`) is the bound
     /// cloud texture (`clouds.mode == Legacy`); otherwise the procedural noise
     /// tile is bound instead.
@@ -2195,6 +2205,8 @@ impl Renderer {
     /// Bit 10 controls terrain variation in the world uniform only.
     /// Bit 11 selects the legacy half-box projection for sky and water.
     /// Bits 12 and 13 select cloud relief and optional volume sampling.
+    /// Bit 14 removes painted clouds from the weather sky and water reflections.
+    /// Bit 15 reflects the procedural cloud layers on water.
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
         self.ray_controller.set_target(target_fps, self.frame_index);
         let previous = self.visual_flags;
@@ -4823,6 +4835,8 @@ impl Renderer {
             gbuffer: Vec::new(),
             pool: TransientPool::new(),
         sky_cube_bound: false,
+        authored_sky: false,
+        sky_clock: Default::default(),
         clouds_bound: false,
         last_pipeline_cache_save: std::time::Instant::now(),
         pipeline_cache_writer,
@@ -4833,6 +4847,7 @@ impl Renderer {
         clouds: CloudSettings::default(),
         cloud_profile: CloudProfile::empty(),
         cloud_brightness: 1.0,
+        cloud_convection: Default::default(),
         clouds_legacy: false,
         water_pipeline,
         water_layout,
@@ -6711,6 +6726,7 @@ impl Renderer {
 
     fn prepare_crowd(&mut self, active: &[usize]) {
         self.crowd_stats = Default::default();
+        let light_dir = Vec3::from_array(self.celestial_light(self.environment).0.sun_dir);
         let Some(main) = self.skinned.as_mut() else {
             return;
         };
@@ -6734,7 +6750,7 @@ impl Renderer {
                 compute_shadow_cascades(
                     cam,
                     aspect,
-                    Vec3::from_array(self.environment.sun_dir),
+                    light_dir,
                     self.shadow_settings,
                 )
             } else {
@@ -7177,6 +7193,63 @@ impl Renderer {
         u8::from(self.visual_flags & VISUAL_SKY_HORIZON != 0) as f32
     }
 
+    /// An authored weather event owns the sky and its reflection until it ends.
+    /// Leave the normal procedural fallback in place when its DDS is missing.
+    pub fn set_authored_sky(&mut self, authored: bool) {
+        self.authored_sky = authored;
+    }
+
+    /// Update local time without replacing the selected weather file.
+    pub fn set_sky_hour(&mut self, hour: f32) {
+        let hour = if hour.is_finite() { hour.rem_euclid(24.) } else { 12. };
+        if self.sky_clock.hour != Some(hour) {
+            self.sky_clock.hour = Some(hour);
+            self.env_visual_dirty = true;
+        }
+    }
+
+    /// Night, twilight and weather-event controls applied to all views.
+    pub fn set_sky_controls(&mut self, controls: crate::celestial::SkyControls) {
+        self.sky_clock.controls = controls;
+        self.env_visual_dirty = true;
+    }
+
+    /// While playing an event, pause the renderer's hourly weather override.
+    pub fn set_weather_event(&mut self, glow: Option<f32>) {
+        self.sky_clock.effect = glow;
+        self.env_visual_dirty = true;
+    }
+
+    fn sky_open(&self) -> f32 {
+        crate::celestial::transmission(&self.cloud_profile, self.clouds)
+    }
+
+    fn clear_weather_sky(&self) -> bool {
+        (self.sky_cube_bound || self.sky_clock.hour.is_some()) && !self.authored_sky
+            && !self.clouds_legacy && self.visual_flags & VISUAL_SKY_CLEAR != 0
+    }
+
+    fn celestial_light(&self, env: Environment) -> (Environment, f32) {
+        if self.underground { return (env, 0.); }
+        self.sky_clock.environment(env, self.sky_open(), self.rain.density)
+    }
+
+    // A positive mode selects the gradient. Negative values carry the
+    // transient red glow of the event cube, shared with the water shader.
+    fn sky_background_mode(&self, clear: bool) -> f32 {
+        if clear { 1.0 } else if self.authored_sky && !self.underground {
+            -self.sky_clock.surge_light()
+        } else { 0.0 }
+    }
+
+    fn sky_for_background(&self) -> SkySettings {
+        if self.clear_weather_sky() {
+            self.sky_clock.sky(self.sky.clear_background(), self.sky_open())
+        } else {
+            self.sky
+        }
+    }
+
     /// Binds the weather sky textures (wave 20B): the `sky_texture` cube map
     /// packed as a 3x2 atlas and the `clouds_texture` 2D layer. `None` (the
     /// default) keeps the procedural gradient and disables the cloud layer.
@@ -7259,6 +7332,7 @@ impl Renderer {
     pub fn set_clouds(&mut self, settings: CloudSettings, profile: CloudProfile) {
         self.clouds = settings.sanitized();
         self.cloud_profile = profile;
+        self.env_visual_dirty = true;
         let legacy = self.clouds.enabled && matches!(self.clouds.mode, CloudMode::Legacy);
         if legacy != self.clouds_legacy {
             self.clouds_legacy = legacy;
@@ -7271,6 +7345,11 @@ impl Renderer {
     /// Change procedural cloud radiance without affecting opacity or shadows.
     pub fn set_cloud_brightness(&mut self, scale: f32) {
         self.cloud_brightness = if scale.is_finite() { scale.clamp(0.25, 2.0) } else { 1.0 };
+    }
+
+    /// Update the local air mass without rebuilding the weather profile.
+    pub fn set_cloud_convection(&mut self, value: crate::clouds_profile::CloudConvection) {
+        self.cloud_convection = value;
     }
 
     /// Cloud settings currently applied (sanitized).
@@ -8202,7 +8281,9 @@ impl Renderer {
     }
 
     fn write_env_uniform(&self, env: &Environment) {
-        let mut packed = pack_env_uniform(env, &self.tonemap, &self.weather_visual, self.anim_time);
+        let (lit, baked_dim) = self.celestial_light(*env);
+        let mut packed = pack_env_uniform(&lit, &self.tonemap, &self.weather_visual, self.anim_time);
+        packed[45] = baked_dim;
         // Mask every weather update, including interpolated cycles and flashes.
         if self.underground {
             packed[3..11].fill(0.0);
@@ -8468,10 +8549,10 @@ impl Renderer {
     /// `params` (time, rain density, sky atlas flag, water intensity),
     /// `misc` (sky rotation, wind speed, wind direction xz), `zenith`,
     /// `horizon`, `ground`, `sky_color` (sky gradient / tint) and `wave`
-    /// (amplitude, roughness, foam, absorption scale) + reserved `extra`.
-    /// The first 6 `vec4` are also what the `xray` water shader reads.
+    /// (amplitude, roughness, foam, absorption scale) + `extra` (sky sun
+    /// colour and the procedural cloud reflection switch).
     fn water_uniform_floats(&self) -> [f32; WATER_UNIFORM_FLOATS] {
-        let s = self.sky.sanitized();
+        let s = self.sky_for_background().sanitized();
         let rain = if self.rain.enabled && !self.underground {
             self.rain.density.clamp(0.0, 1.0)
         } else {
@@ -8497,13 +8578,23 @@ impl Renderer {
         out[12..15].copy_from_slice(&s.horizon_color);
         out[15] = s.haze;
         out[16..19].copy_from_slice(&s.ground_color);
+        out[19] = self.sky_background_mode(self.clear_weather_sky());
         out[20..23].copy_from_slice(&s.sky_color);
         out[23] = self.sky_horizon_mode();
+        if let Some(hour) = self.sky_clock.hour.filter(|_| self.clear_weather_sky()) {
+            // No atlas rotation / horizon remap in the gradient path.
+            out[4] = hour + 1.;
+            out[23] = self.sky_clock.palette(1. - self.sky_open(), self.rain.density);
+            out[2] = self.sky_clock.controls.twilight;
+        }
         out[24] = wp.amplitude;
         out[25] = wp.roughness;
         out[26] = wp.foam;
         out[27] = wp.absorb_scale;
-        // out[28..32] stays reserved (`WaterUniform.extra`).
+        out[28..31].copy_from_slice(&s.sun_color);
+        out[31] = u8::from(
+            self.visual_flags & VISUAL_WATER_CLOUDS != 0 && s.enabled && !self.underground,
+        ) as f32;
         out
     }
 
@@ -8513,7 +8604,7 @@ impl Renderer {
     fn prepare_frame_weather(&mut self, frame_index: u64) {
         // `--weather-cycle`: resample the hourly weather before packing the
         // water / rain / FX state so every pass sees the same hour.
-        if self.weather_cycle.is_some() {
+        if self.weather_cycle.is_some() && self.sky_clock.effect.is_none() {
             self.apply_weather_cycle();
         }
         // Weather visual v2 (plan 38 §2): the extended environment uniform
@@ -8635,7 +8726,9 @@ impl Renderer {
                 sky_sun
             };
             let sun_color = self.sky.sun_color;
-            let sun_intensity = self.sky.sun_intensity;
+            let sun_intensity = if self.clear_weather_sky()
+                && self.sky_clock.hour.is_some_and(|h| crate::celestial::night(h) > 0.5)
+            { 0.0 } else { self.sky.sun_intensity };
             let mut staging = std::mem::take(&mut self.fx_gpu.staging);
             let view_count = self.views.len().min(self.fx_gpu.vbs.len());
             for vi in 0..view_count {
@@ -10676,7 +10769,7 @@ impl Renderer {
         };
         let shadow_source = self.shadow_source(view_index);
         if shadow_cascade_count > 0 && shadow_source == view_index {
-            let sun = Vec3::from_array(self.environment.sun_dir);
+            let sun = Vec3::from_array(self.celestial_light(self.environment).0.sun_dir);
             let shadow_cascades =
                 compute_shadow_cascades(&view.camera, aspect, sun, self.shadow_settings);
             let packed = pack_shadow_uniform(&shadow_cascades, &self.shadow_settings);
@@ -10727,20 +10820,34 @@ impl Renderer {
         // --- sky pass: per-view inverse view-projection + camera position --
         // The wave 20B sky uniform also carries the cloud time, the sky /
         // clouds texture flags and the rotation / cloud tint of the weather.
+        let mut sky_sun = None;
         if self.sky.enabled && !self.underground {
             if let Some(buf) = self.sky_gpu.uniforms.get(view_index) {
                 let inv = view_proj.inverse().to_cols_array();
                 let mut packed = pack_sky_uniform_ex(
-                    &self.sky,
+                    &self.sky_for_background(),
                     &self.environment,
                     &inv,
                     view.camera.position.to_array(),
                     self.anim_time,
                     self.sky_cube_bound,
-                    self.clouds_bound && self.clouds_legacy,
+                    self.clouds_bound && self.clouds_legacy && !self.authored_sky,
                 );
                 // Lightning flash: brighten the sky / sun / clouds briefly.
                 self.apply_sky_flash(&mut packed);
+                sky_sun = Some([packed[20], packed[21], packed[22], packed[23]]);
+                let clear = self.clear_weather_sky();
+                packed[39] = self.sky_background_mode(clear);
+                if let Some(hour) = self.sky_clock.hour.filter(|_| clear) {
+                    let controls = self.sky_clock.controls;
+                    // Reuse inactive legacy texture parameters in gradient mode.
+                    packed[19] = hour + 1.;
+                    packed[27] = controls.stars;
+                    packed[44] = controls.moon;
+                    packed[45] = controls.phase;
+                    packed[46] = self.sky_clock.palette(1. - self.sky_open(), self.rain.density);
+                    packed[47] = controls.twilight;
+                }
                 packed[51] = self.sky_horizon_mode();
                 self.device.write_buffer(buf, 0, &f32_bytes(&packed));
             }
@@ -10761,6 +10868,17 @@ impl Renderer {
                 self.visual_flags & VISUAL_CLOUD_RELIEF != 0,
                 self.visual_flags & VISUAL_CLOUD_VOLUME != 0,
             );
+            if let Some(sun) = sky_sun {
+                if self.authored_sky && self.sky_cube_bound {
+                    packed[2] = 0.0;
+                    packed[16] = 0.0;
+                }
+                self.cloud_convection.apply(&mut packed, sun);
+            } else {
+                // A hidden sky must not leave moving cloud shadows or water reflections.
+                packed[2] = 0.0;
+                packed[16] = 0.0;
+            }
             for channel in &mut packed[12..15] {
                 *channel *= self.cloud_brightness;
             }
@@ -16285,6 +16403,46 @@ pub(crate) mod tests {
 
     }
     #[test]
+    fn sunny_auto_clouds_move_across_the_ground_and_respect_the_visible_sun() {
+        use crate::clouds::{CloudProfiles, CloudProfileKind};
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
+        let (mut mesh, tex, batches) = flat_world_quad(0.0, 0, WorldBlendMode::Opaque);
+        for vertex in mesh.vertices.chunks_exact_mut(10) {
+            vertex[0] *= 180.0;
+            vertex[2] *= 180.0;
+        }
+        r.set_world_batches(&mesh, &tex, &batches).unwrap();
+        let mut camera = crate::Camera::look_at(Vec3::new(0.0, 180.0, 4.0), Vec3::ZERO, 86.0);
+        camera.near = 1.0;
+        camera.far = 900.0;
+        r.set_test_scene_mode(TestSceneMode::Off);
+        r.set_environment(Environment::default());
+        r.views_mut()[0].camera = camera;
+        // Noon in weather_default_clear. A zenith light can put the whole
+        // receiver in a clear gap between the small fair-weather clouds.
+        let sky = SkySettings { sun_dir: [-0.672, 0.731, -0.118], ..Default::default() };
+        r.set_sky(sky);
+        let sunny = CloudProfiles::by_kind(CloudProfileKind::Clear);
+        let mut off = sunny.clone();
+        off.shadow_strength = 0.0;
+        r.set_clouds(CloudSettings::default(), off);
+        let lit = render_scene_bytes(&mut r, &device, 2);
+        r.set_clouds(CloudSettings::default(), sunny);
+        let start = render_scene_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&lit, &start) > 40, "sunny ground has no shadow, lit {:?}, shadow {:?}, mean {} -> {}",
+            &lit[..8], &start[..8], mean_lum(&lit), mean_lum(&start));
+        assert!(lit.iter().zip(&start).all(|(a, b)| a >= b));
+        r.set_time(85.0);
+        assert!(changed_pixels(&start, &render_scene_bytes(&mut r, &device, 2)) > 40);
+        r.set_sky(SkySettings { sun_intensity: 0.0, ..sky });
+        assert!(lit == render_scene_bytes(&mut r, &device, 2));
+    }
+
+    #[test]
     fn cloud_volume_switch_brightness_and_freeze_affect_the_rendered_sky() {
         use crate::clouds::{CloudProfileKind, CloudProfiles};
         let _gpu = gpu_test_lock();
@@ -16335,13 +16493,31 @@ pub(crate) mod tests {
         r.set_sky(SkySettings { sun_intensity: 0.0, haze: 0.0, ..Default::default() });
         let eye = Vec3::new(0.0, 100.0, 0.0);
         r.views_mut()[0].camera = crate::Camera::look_at(eye, eye + Vec3::new(0.0, 0.2, 1.0), 16.);
+        // The clear background must not follow the painted patch on +Z.
+        let clear = render_bytes(&mut r, &device, 2);
+        assert_eq!(r.water_uniform_floats()[19], 1.0);
+        let mut settings = r.sky();
+        settings.sky_rotation = std::f32::consts::PI;
+        r.set_sky(settings);
+        assert!(render_bytes(&mut r, &device, 2) == clear);
+        settings.sky_rotation = 0.0;
+        r.set_sky(settings);
+        let cube_flags = DEFAULT_VISUAL_FLAGS & !VISUAL_SKY_CLEAR;
+        r.set_visual_options(cube_flags, 60);
         let corrected = render_bytes(&mut r, &device, 2);
+        assert!(corrected != clear);
+        assert_eq!(r.water_uniform_floats()[19], 0.0);
         assert_eq!(r.water_uniform_floats()[23], 1.0);
-        r.set_visual_options(DEFAULT_VISUAL_FLAGS & !VISUAL_SKY_HORIZON, 60);
+        r.set_visual_options(cube_flags & !VISUAL_SKY_HORIZON, 60);
         let ordinary = render_bytes(&mut r, &device, 2);
         assert_eq!(r.water_uniform_floats()[23], 0.0);
         assert!(mean_lum(&corrected) > mean_lum(&ordinary) + 10.0);
+        r.set_visual_options(cube_flags, 60);
+        assert!(render_bytes(&mut r, &device, 2) == corrected);
+        // Legacy always keeps the original weather cube.
+        r.set_clouds(CloudSettings { mode: CloudMode::Legacy, ..Default::default() }, CloudProfile::empty());
         r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
+        assert_eq!(r.water_uniform_floats()[19], 0.0);
         assert!(render_bytes(&mut r, &device, 2) == corrected);
         r.views_mut()[0].camera = crate::Camera::look_at(eye, eye + Vec3::new(0.0, 1.0, 0.1), 16.);
         let roof = render_bytes(&mut r, &device, 2);
@@ -16458,6 +16634,52 @@ pub(crate) mod tests {
             .zip(b.chunks_exact(4))
             .filter(|(p, q)| p != q)
             .count()
+    }
+
+    #[test]
+    fn water_clouds_follow_the_sky_and_switch_without_rebuilding_water() {
+        use crate::clouds::{CloudProfileKind, CloudProfiles};
+        let _gpu = gpu_test_lock();
+        let Some((fault, device, mut r)) = fault_test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.views_mut()[0].camera = crate::view::Camera::look_at(
+            Vec3::new(0.0, 3.0, 5.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            60.0,
+        );
+        r.set_sky(SkySettings {
+            zenith_color: [0.02; 3],
+            horizon_color: [0.04; 3],
+            ..SkySettings::default()
+        });
+        r.set_water(true);
+        let profile = CloudProfiles::by_kind(CloudProfileKind::Stratus);
+        let off = DEFAULT_VISUAL_FLAGS & !VISUAL_WATER_CLOUDS;
+        for mode in [WaterMode::Xray, WaterMode::High] {
+            r.set_water_mode(mode).unwrap();
+            r.set_clouds(CloudSettings::default(), profile.clone());
+            let reflected = render_scene_bytes(&mut r, &device, 2);
+            let resources = (fault.texture_calls(), fault.bind_group_calls());
+            r.set_visual_options(off, 60);
+            let plain = render_scene_bytes(&mut r, &device, 2);
+            assert!(changed_pixels(&reflected, &plain) > 50, "{mode:?}");
+            // Above the horizon the direct sky is identical.
+            assert!(reflected[..128 * 8 * 4] == plain[..128 * 8 * 4]);
+            r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
+            assert!(reflected == render_scene_bytes(&mut r, &device, 2));
+            assert_eq!(resources, (fault.texture_calls(), fault.bind_group_calls()));
+
+            for mode in [CloudMode::Off, CloudMode::Legacy] {
+                r.set_clouds(CloudSettings { mode, ..CloudSettings::default() }, profile.clone());
+                let without_decks = render_scene_bytes(&mut r, &device, 2);
+                r.set_visual_options(off, 60);
+                assert!(without_decks == render_scene_bytes(&mut r, &device, 2));
+                r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
+            }
+        }
     }
 
     #[test]

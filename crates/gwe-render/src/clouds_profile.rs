@@ -100,8 +100,22 @@ impl CloudProfiles {
             CloudProfileKind::Clear => CloudProfile {
                 name: "clear",
                 kind,
-                layers: vec![cirrus(0.05, 0.35)],
-                shadow_strength: 0.0,
+                // Scattered fair-weather cumulus. A single low deck is
+                // enough to break up direct sunlight over a playable area.
+                layers: vec![CloudLayer {
+                    kind: CloudType::Cumulus,
+                    altitude: 1300.0,
+                    scale: 1720.0,
+                    stretch: 1.18,
+                    speed: 1.0,
+                    coverage: 0.30,
+                    opacity: 0.81,
+                    sharpness: 0.09,
+                    swirl: 0.0,
+                    tint: [1.0, 1.0, 1.0],
+                    channel: 1.0,
+                }],
+                shadow_strength: 0.78,
                 shadow_lo: 0.30,
                 shadow_hi: 0.70,
                 shadow_soft: 0.0,
@@ -524,6 +538,75 @@ pub(crate) fn pack_cloud_view(
         out[o + 8..o + 12].copy_from_slice(&[l.tint[0], l.tint[1], l.tint[2], channel]);
     }
     out
+}
+
+/// Relative humidity is a local air-mass parameter, independent of surface
+/// wetness. Updraft is a multiplier on the solar heating response.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CloudConvection {
+    pub enabled: bool,
+    pub humidity: f32,
+    pub updraft: f32,
+}
+
+impl Default for CloudConvection {
+    fn default() -> Self {
+        Self { enabled: true, humidity: 0.6, updraft: 1.0 }
+    }
+}
+
+impl CloudConvection {
+    pub(crate) fn apply(self, out: &mut [f32; CLOUD_UNIFORM_FLOATS], sun: [f32; 4]) {
+        if out[7] == 0.0 && out[2] > 0.0 {
+            return; // Old one-tap path still uses the three shadow thresholds.
+        }
+        // Reuse the unused shadow thresholds. The +2 marker distinguishes
+        // this from older writers even when the sun is completely dark.
+        for (dst, dir) in out[17..20].iter_mut().zip(sun) {
+            *dst = dir * (2.0 + sun[3]);
+        }
+        if !self.enabled || out[7] == 0.0 {
+            return;
+        }
+
+        let defaults = Self::default();
+        let rh = if self.humidity.is_finite() {
+            self.humidity.clamp(0.05, 1.0)
+        } else {
+            defaults.humidity
+        };
+        let lift = if self.updraft.is_finite() {
+            self.updraft.clamp(0.0, 3.0)
+        } else {
+            defaults.updraft
+        };
+        // Approximate lifting condensation level. Linearise log saturation
+        // pressure around room temperature (0.065/K) and use an 8 K/km
+        // difference between parcel and dew-point lapse rates.
+        let base = (-rh.ln() / (0.065 * 0.008)).clamp(420.0, 2650.0);
+        let solar = smoothstep(0.04, 0.26, sun[1] * sun[3]);
+        let buoyancy = lift * solar;
+        let moisture = smoothstep(0.18, 0.8, rh);
+        let count = out[2] as usize;
+        for deck in out[20..].chunks_exact_mut(12).take(count) {
+            if deck[11] < 2.5 || deck[7] > 0.0 {
+                continue; // Only the two convective tags, never storm swirl.
+            }
+            let upper = deck[11] > 3.5;
+            let depth = (160.0 + 420.0 * buoyancy * moisture)
+                * if upper { 0.5 } else { 1.0 };
+            // Project the same centre plane in the sky, shadows and water.
+            if !upper {
+                deck[0] = base + depth * 0.5;
+            }
+            deck[4] = (deck[4] + (rh - 0.6) * 0.38 + (buoyancy - 1.0) * 0.055)
+                .clamp(0.0, 1.0);
+            deck[5] *= smoothstep(0.10, 0.43, rh) * (0.55 + 0.45 * solar);
+            // Convective layers use negative swirl to carry depth in metres.
+            // Positive values are reserved for cyclone rotation.
+            deck[7] = -depth;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

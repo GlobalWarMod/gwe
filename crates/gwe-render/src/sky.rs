@@ -81,6 +81,29 @@ impl Default for SkySettings {
 }
 
 impl SkySettings {
+    /// Palette for the clear background shared by sky and water. Derive it
+    /// from the interpolated weather, so a change of atlas at an hour boundary
+    /// cannot introduce a jump. The unused cube tint carries the sunward glow.
+    pub(crate) fn clear_background(mut self) -> Self {
+        let [r, g, b] = self.horizon_color;
+        let haze = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        // The night keys can still have a moon (sun intensity 0.1) and the
+        // weather horizon has a constant 0.04 floor even with black fog.
+        let direct = ((self.sun_intensity - 0.1) * 3.0).clamp(0.0, 1.0);
+        let daylight = ((haze - 0.04) * 3.2 + direct * 0.3).clamp(0.0, 1.0);
+        let clear = (direct + (haze - 0.28).max(0.0) * 3.0).min(1.0);
+        let warmth = (self.sun_color[0] - self.sun_color[2] - 0.12).max(0.0);
+        for i in 0..3 {
+            let tint = self.sky_color[i];
+            let night = [0.010, 0.018, 0.042][i] * tint;
+            let diffuse = 0.62 * self.horizon_color[i] * tint;
+            let blue = self.zenith_color[i] * 0.65;
+            self.zenith_color[i] = lerp_f32(night, lerp_f32(diffuse, blue, clear), daylight);
+            self.sky_color[i] = tint * self.sun_color[i] * (0.12 * direct + 1.6 * warmth);
+        }
+        self
+    }
+
     /// Clamps every field into a sane range (non-finite floats fall back to
     /// the default of that field; colours are clamped to `0..=8`).
     pub fn sanitized(self) -> Self {
@@ -729,6 +752,29 @@ far_plane = 9000
 sun_dir = -25.0, 291
 rain_density = 3.0
 ";
+
+    #[test]
+    fn clear_sky_tracks_day_twilight_overcast_and_moonlight() {
+        let mut weather = Weather::parse("weather_default_clear", SAMPLE).unwrap();
+        let day = weather.sky_settings().clear_background();
+        assert!(day.zenith_color[2] > day.zenith_color[0] * 3.0);
+        weather.fog_color = [0.333, 0.341, 0.431];
+        weather.sun_color = [0.729, 0.308, 0.206];
+        let dusk = weather.sky_settings().clear_background();
+        assert!(dusk.sky_color[0] > day.sky_color[0] * 2.0);
+        assert!(dusk.sky_color[0] > dusk.sky_color[2] * 2.0);
+        weather.fog_color = [0.172, 0.176, 0.196];
+        weather.sun_color = [0.0; 3];
+        let storm = weather.sky_settings().clear_background();
+        assert!(storm.zenith_color[2] < storm.zenith_color[0] * 1.25);
+        weather.fog_color = [0.0; 3];
+        weather.sun_color = [0.1; 3];
+        weather.sky_color = [0.3; 3];
+        let night = weather.sky_settings().clear_background();
+        assert!(night.zenith_color[2] < day.zenith_color[2] * 0.05);
+        assert!(night.zenith_color[2] > night.zenith_color[0]);
+        assert!(night.sky_color.iter().all(|v| *v < 1e-5));
+    }
 
     #[test]
     fn default_sky_is_sane_and_packs() {
