@@ -25,7 +25,85 @@ impl Lighting {
     }
 }
 
+const ACTORS: usize = 8;
+const JOINTS: usize = 12;
+const PARAM_FLOATS: usize = 20 + ACTORS * JOINTS * 8;
+
+struct Pose {
+    id: u64,
+    centers: [Vec3; JOINTS],
+}
+
+#[derive(Default)]
+struct Motion {
+    previous: Vec<Pose>,
+    current: Vec<Pose>,
+}
+
+impl Motion {
+    fn capture(
+        &mut self,
+        data: &mut [f32; PARAM_FLOATS],
+        eye: Vec3,
+        actors: &[crate::crowd::Actor],
+        palettes: &[f32],
+        stride: usize,
+        parts: &[(usize, Mat4)],
+    ) {
+        self.current.clear();
+        let mut nearest = [(f32::INFINITY, 0usize); ACTORS];
+        for (index, actor) in actors.iter().enumerate() {
+            let d = actor.model.w_axis.truncate().distance_squared(eye);
+            if actor.mask == 0 || !d.is_finite() || d >= nearest[ACTORS - 1].0 {
+                continue;
+            }
+            let slot = nearest.partition_point(|entry| entry.0 <= d);
+            nearest[slot..].rotate_right(1);
+            nearest[slot] = (d, index);
+        }
+        let mut count = 0;
+        for (distance, index) in nearest {
+            if !distance.is_finite() {
+                break;
+            }
+            let actor = &actors[index];
+            let old = self.previous.iter().find(|p| p.id == actor.id);
+            let mut centers = [Vec3::NAN; JOINTS];
+            for (j, &(bone, bind)) in parts.iter().take(JOINTS).enumerate() {
+                let offset = (index * stride + bone) * 16;
+                let Some(cols) = palettes.get(offset..offset + 16) else {
+                    continue;
+                };
+                let world = actor.model * Mat4::from_cols_slice(cols) * bind;
+                let center = world.w_axis.truncate();
+                if !center.is_finite() {
+                    continue;
+                }
+                centers[j] = center;
+                let Some(last) = old else {
+                    continue;
+                };
+                let delta = last.centers[j] - center;
+                if !delta.is_finite() || delta.length_squared() > 0.75 * 0.75 {
+                    continue;
+                }
+                let base = 20 + count * 8;
+                data[base..base + 3].copy_from_slice(&center.to_array());
+                data[base + 4..base + 7].copy_from_slice(&delta.to_array());
+                count += 1;
+            }
+            self.current.push(Pose {
+                id: actor.id,
+                centers,
+            });
+        }
+        data[17] = count as f32;
+        std::mem::swap(&mut self.previous, &mut self.current);
+    }
+}
+
 pub(super) struct History {
+    motion: Motion,
     pub layout: BindGroupLayout,
     params: Buffer,
     groups: [BindGroup; 2],
@@ -64,7 +142,7 @@ impl History {
         })?;
         let params = d.create_buffer(&BufferDesc::new(
             "RT reprojection",
-            80,
+            (PARAM_FLOATS * 4) as u64,
             BufferUsage::UNIFORM | BufferUsage::COPY_DST,
         ))?;
         let make = || d.create_buffer(&BufferDesc::new("RT history", size, BufferUsage::STORAGE));
@@ -80,7 +158,7 @@ impl History {
                         resource: BindingResource::UniformBuffer {
                             buffer: params.clone(),
                             offset: 0,
-                            size: 80,
+                            size: (PARAM_FLOATS * 4) as u64,
                         },
                     },
                     BindGroupEntry {
@@ -107,6 +185,7 @@ impl History {
             layout,
             params,
             groups,
+            motion: Motion::default(),
             previous: None,
             slot: 0,
         })
@@ -125,6 +204,9 @@ impl History {
         aspect: f32,
         budget: f32,
         lighting: Lighting,
+        actors: &[crate::crowd::Actor],
+        palettes: &[f32],
+        rig: &local_skin::RayActors,
     ) {
         if budget <= 0.0 {
             self.previous = None;
@@ -142,7 +224,12 @@ impl History {
                     // The flashlight cone moves much faster than the camera.
                     && (!lighting.torch || (d.dot(dir) > 0.998 && p.distance_squared(eye) < 0.09))
             });
-        let mut data = [0f32; 20];
+        let mut data = [0f32; PARAM_FLOATS];
+        if prev.is_none() {
+            self.motion.previous.clear();
+        }
+        self.motion
+            .capture(&mut data, eye, actors, palettes, rig.stride, &rig.parts);
         if let Some((matrix, ..)) = prev {
             data[..16].copy_from_slice(&matrix.to_cols_array());
             data[16] = 1.0;
@@ -155,6 +242,42 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn motion_matches_actor_ids_and_tracks_bone_animation() {
+        let actor = |id, x| crate::crowd::Actor {
+            id,
+            mask: 1,
+            model: Mat4::from_translation(Vec3::X * x),
+        };
+        let mut motion = Motion::default();
+        let mut data = [0.; PARAM_FLOATS];
+        let parts = [(0, Mat4::from_translation(Vec3::Y))];
+        let mut poses = [Mat4::IDENTITY.to_cols_array(); 2];
+        motion.capture(
+            &mut data,
+            Vec3::ZERO,
+            &[actor(1, 2.), actor(2, 1.)],
+            bytemuck::cast_slice(&poses),
+            1,
+            &parts,
+        );
+        assert_eq!(data[17], 0.);
+        poses[0] = Mat4::from_translation(Vec3::Z * 0.25).to_cols_array();
+        motion.capture(
+            &mut data,
+            Vec3::ZERO,
+            &[actor(2, 1.5), actor(1, 5.)],
+            bytemuck::cast_slice(&poses),
+            1,
+            &parts,
+        );
+        assert_eq!(data[17], 1.); // A teleported actor has no usable velocity.
+        assert_eq!(&data[20..23], &[1.5, 1., 0.25]);
+        assert_eq!(&data[24..27], &[-0.5, 0., -0.25]);
+        motion.capture(&mut data, Vec3::ZERO, &[], &[], 1, &parts);
+        assert!(motion.previous.is_empty());
+    }
+
     #[test]
     fn abrupt_lighting_changes_invalidate_history_but_gradual_weather_does_not() {
         let start = Lighting::default();
