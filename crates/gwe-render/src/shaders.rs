@@ -810,6 +810,25 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_direct_lighting_skips_shadow_and_material_filters() {
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.extend([("ray_query", "1"), ("rt_rough", "1")]);
+        let ordinary = load_shader("ray_reflections.wgsl", false, &vars);
+        assert!(ordinary.contains("if (quality > 0u) { vis = shadow_visibility("));
+        assert!(ordinary.contains("if (quality > 0u && roughness > 0.0)"));
+
+        vars.push(("rt_hybrid", "1"));
+        let hybrid = load_shader("ray_reflections.wgsl", false, &vars);
+        // Keep gloss attenuation and direct lighting at both budgets. The
+        // expensive filters depend on quality, even at a short ray radius.
+        assert!(hybrid.contains("strength * (1.0 - 0.65 * roughness)"));
+        assert!(hybrid.contains("env.sun_color.rgb * (direct * vis)"));
+        assert!(hybrid.contains("if (quality >= 2u) { vis = shadow_visibility("));
+        assert!(hybrid.contains("if (quality >= 2u && roughness > 0.0)"));
+        assert_eq!(hybrid.matches("shadow_visibility(").count(), 1);
+    }
+
+    #[test]
     fn reflection_strength_and_silhouette_recovery_respect_the_ray_budget() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("ray_query", "1"));
