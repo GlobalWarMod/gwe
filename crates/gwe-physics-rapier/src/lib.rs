@@ -2095,11 +2095,12 @@ struct TerrainProbes {
     // Repeated shifts in dense groups collide in the same slot. Retain
     // two exact results for contact capsules and their support rays.
     capsules: ProbeSlots<bool, 5, 2>,
-    // A movement sweep would evict contact rows if the two shared slots.
-    walk: ProbeSlots<bool, 5>,
-    fans: ProbeSlots<FanHit, 15>,
+    // Keep a second exact key for repeated slides, fan casts and ground
+    // probes. Movement and contact checks evict only their own rows.
+    walk: ProbeSlots<bool, 5, 2>,
+    fans: ProbeSlots<FanHit, 15, 2>,
     rays: ProbeSlots<RaycastResult, 7, 2>,
-    ground: ProbeSlots<Option<(f32, Vector, ColliderHandle, bool)>, 7>,
+    ground: ProbeSlots<Option<(f32, Vector, ColliderHandle, bool)>, 7, 2>,
 }
 
 // Fast movement tests sensors as well. Callers that need only solid
