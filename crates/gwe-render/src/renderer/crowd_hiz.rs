@@ -200,6 +200,12 @@ fn rect(vp: glam::Mat4, size: glam::Vec2, lo: glam::Vec3, hi: glam::Vec3) -> Opt
         .min(size - glam::Vec2::ONE)
         .as_uvec2();
 
+    // Bound the serial texture loads in a single shader lane. Large
+    // foreground actors keep their original draw, including at 4K.
+    let tiles = b / 8 - a / 8 + glam::UVec2::ONE;
+    if tiles.x.saturating_mul(tiles.y) > 256 {
+        return None;
+    }
     Some([a.x / 8, a.y / 8, b.x / 8, b.y / 8, nearest.to_bits()])
 }
 
@@ -207,6 +213,8 @@ fn rect(vp: glam::Mat4, size: glam::Vec2, lo: glam::Vec3, hi: glam::Vec3) -> Opt
 fn crowd_hiz_conservative_rect() {
     use glam::*;
     let size = vec2(65., 35.);
+    assert!(rect(Mat4::IDENTITY, vec2(3840., 2160.),
+        vec3(-0.9, -0.9, 0.1), Vec3::splat(0.9)).is_none());
     assert!(rect(
         Mat4::IDENTITY,
         size,
