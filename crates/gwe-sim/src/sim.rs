@@ -1983,6 +1983,7 @@ pub struct WorldSim {
     /// M2): contacts frame/sub-zones, shots, orders, workload, publish, whole
     /// tick and residual.
     phase_detail: PhaseDetail,
+    slow_ticks: mt_overlap::History,
     /// Contact resolution external frame of the current tick in nanoseconds:
     /// `[total, collect, resolve, apply]`.
     contact_frame_ns: [u64; 4],
@@ -2618,6 +2619,7 @@ impl WorldSim {
             order_chunks: Vec::new(),
             plan_tick: PlanTick::default(),
             phase_detail: PhaseDetail::default(),
+            slow_ticks: mt_overlap::History::from_env(),
             contact_frame_ns: [0; 4],
             unique_planned_ever: 0,
             moved_this_tick: 0,
@@ -2706,6 +2708,7 @@ impl WorldSim {
         self.counters = TickCounters::default();
         self.times = PhaseTimes::default();
         self.phase_detail = PhaseDetail::default();
+        self.slow_ticks.clear();
         self.contact_totals = agent_contacts::ContactTotals::default();
         self.measured_ticks = 0;
         self.combat.reset_times();
@@ -2722,6 +2725,7 @@ impl WorldSim {
     pub(crate) fn reset_profiler_window_after_load(&mut self) {
         self.times = PhaseTimes::default();
         self.phase_detail = PhaseDetail::default();
+        self.slow_ticks.clear();
         self.measured_ticks = 0;
         self.contact_totals = agent_contacts::ContactTotals::default();
         // Only the combat timing accumulators are profiler data; the restored
@@ -3770,24 +3774,30 @@ impl WorldSim {
         // Keep conditional distributions for the same over-budget ticks.
         // The first step includes initial BVH construction, tracked separately.
         let slow = tick != 0 && tick_ns > 1_000_000_000 / u64::from(self.hz.max(1));
-        if let Some(sample) = overlap {
+        if let Some(sample) = &overlap {
             sample.publish(slow);
         }
         if slow && gwe_profiler::enabled() {
             self.contacts.record_slow_dispatch();
-            for (name, value) in [
-                ("mt/slow/tick", tick_ns),
-                ("mt/slow/moves", move_batch_ns),
-                ("mt/slow/contacts", contact_ns[0]),
-                ("mt/slow/world_step", world_step_ns),
-                ("mt/slow/nav", nav_request_ns + nav_paths_ns + nav_follow_ns),
-                ("mt/slow/combat", combat_fire_ns + combat_sensors_ns + shots_ns),
-                ("mt/slow/commit", commit_ns),
-                ("mt/slow/publish", publish_ns),
-                ("mt/slow/residual", tick_ns.saturating_sub(accounted_ns)),
-            ] {
-                gwe_profiler::record_ns(name, value);
-            }
+            self.slow_ticks.record(mt_overlap::SlowTick {
+                tick: self.tick,
+                total: tick_ns,
+                phases: [
+                    move_batch_ns,
+                    contact_ns[0],
+                    world_step_ns,
+                    commit_ns,
+                    nav_request_ns + nav_paths_ns + nav_follow_ns,
+                    combat_fire_ns + combat_sensors_ns + shots_ns,
+                    publish_ns,
+                    tick_ns.saturating_sub(accounted_ns),
+                    planning_ns,
+                    workload_ns,
+                    moves_ns,
+                ],
+                contacts: self.contacts.slow_contacts(),
+                world: overlap,
+            });
         }
         counters
     }

@@ -292,6 +292,19 @@ pub struct ContactScratchStats {
     pub neighbor_histogram: Vec<usize>,
 }
 
+/// Timing counters for the current tick only. A later start can mean
+/// parallel work in progress, not necessarily a parked worker.
+#[derive(Default)]
+pub(crate) struct SlowContacts {
+    pub grid: dispatch::Times,
+    pub solve: dispatch::Times,
+    pub group_start: u64,
+    pub group_edges: usize,
+    pub group_probes: u64,
+    pub groups: usize,
+    pub started_later: usize,
+}
+
 /// Reusable scratch of the contact solver (one per world, no per-tick allocation
 /// once warm).
 #[derive(Default)]
