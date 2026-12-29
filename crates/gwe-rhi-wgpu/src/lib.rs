@@ -514,7 +514,7 @@ impl RhiInstance for WgpuInstance {
         };
         // GPU pass timings need timestamps written from a command encoder
         // (outside render passes). Request them only when the adapter has them.
-        let mut required_features = wgpu::Features::empty();
+        let mut required_features = features & wgpu::Features::INDIRECT_FIRST_INSTANCE;
         let gpu_timestamps = features.contains(wgpu::Features::TIMESTAMP_QUERY)
             && features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         if gpu_timestamps {
@@ -849,6 +849,9 @@ impl Device for WgpuDevice {
         self.info.clone()
     }
 
+    fn indirect_first_instance(&self) -> bool {
+        self.device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+    }
     fn capabilities(&self) -> Capabilities {
         self.caps.clone()
     }
