@@ -475,6 +475,7 @@ struct FanHit {
 struct MoveCtx<'a> {
     broad_phase: &'a BroadPhaseBvh,
     guard_walk: bool,
+    probes: Option<&'a TerrainProbes>,
     terrain: Option<&'a BroadPhaseBvh>,
     mesh: Option<&'a rapier3d::parry::shape::TriMesh>,
     dispatcher: &'a dyn QueryDispatcher,
@@ -792,9 +793,23 @@ impl MoveCtx<'_> {
                 break;
             }
             let dir = remaining / dist;
-            let fan = self.horizontal_limit(
+            let query = || self.horizontal_limit(
                 queries, pos, up, dir, dist, hh, r, o, cos_climb, step_h,
             );
+            let fan = if let Some(probes) = self.probes {
+                // A slide retry may repeat even when the requested velocity
+                // changes. Include the full fan geometry and slope policy.
+                terrain_query(
+                    &probes.fans,
+                    [
+                        pos.x, pos.y, pos.z, up.x, up.y, up.z, dir.x, dir.y, dir.z,
+                        dist, hh, r, o, cos_climb, step_h,
+                    ],
+                    query,
+                )
+            } else {
+                query()
+            };
             if fan.travel > 0.0 {
                 let step = dir * fan.travel;
                 pos += step;
@@ -876,10 +891,16 @@ impl MoveCtx<'_> {
         let unsafe_walk = self.guard_walk && moved_h > 1e-5 && v_up <= 0.
             && (state.grounded || state.vertical_velocity == 0.)
             && (vertical.sliding || !vertical.grounded || {
-                let pose = Pose::from_translation(pos + vertical.shift);
-                let shape = Capsule::new_y(hh.min(0.46), r);
-                let blocked = queries.intersect_shape(pose, &shape).next().is_some();
-                blocked
+                let center = pos + vertical.shift;
+                let half = hh.min(0.46);
+                if let (Some(mesh), Some(probes)) = (self.mesh, self.probes) {
+                    terrain_capsule(mesh, Some(&probes.walk), center, half, r)
+                } else {
+                    let pose = Pose::from_translation(center);
+                    let shape = Capsule::new_y(half, r);
+                    let blocked = queries.intersect_shape(pose, &shape).next().is_some();
+                    blocked
+                }
             });
         // At a grazing obstruction keep the admissible part of a diagonal
         // request. Each retry has exactly one horizontal axis, so it cannot
@@ -1203,9 +1224,20 @@ impl MoveCtx<'_> {
         };
         if self.guard_walk {
             // A steep first face cannot be ignored in favour of a lower floor.
-            let ray = Ray::new(pos, -up);
-            return queries.cast_ray_and_get_normal(&ray, look, true)
-                .map(|(h, hit)| (hit.time_of_impact, hit.normal, h, false));
+            let query = || {
+                let ray = Ray::new(pos, -up);
+                queries.cast_ray_and_get_normal(&ray, look, true)
+                    .map(|(h, hit)| (hit.time_of_impact, hit.normal, h, false))
+            };
+            return if let Some(probes) = self.probes {
+                terrain_query(
+                    &probes.ground,
+                    [pos.x, pos.y, pos.z, up.x, up.y, up.z, look],
+                    query,
+                )
+            } else {
+                query()
+            };
         }
         if let Some((handle, inter)) = cast_ray_skipping(queries, pos, -up, look, accept) {
             return Some((inter.time_of_impact, inter.normal, handle, false));
@@ -2058,7 +2090,44 @@ type ProbeSlots<T, const N: usize> =
 #[derive(Default)]
 struct TerrainProbes {
     capsules: ProbeSlots<bool, 5>,
+    // A movement sweep would evict contact rows if the two shared slots.
+    walk: ProbeSlots<bool, 5>,
+    fans: ProbeSlots<FanHit, 15>,
     rays: ProbeSlots<RaycastResult, 7>,
+    ground: ProbeSlots<Option<(f32, Vector, ColliderHandle, bool)>, 7>,
+}
+
+// Fast movement tests sensors as well. Callers that need only solid
+// geometry must reject sensors before consulting this unfiltered cache.
+fn terrain_capsule(
+    mesh: &rapier3d::parry::shape::TriMesh,
+    slots: Option<&ProbeSlots<bool, 5>>,
+    center: Vector,
+    half_height: f32,
+    radius: f32,
+) -> bool {
+    use rapier3d::parry::query::details::intersection_test_support_map_support_map;
+    use rapier3d::parry::shape::Shape;
+    // Same triangle-first GJK as Parry's composite dispatcher. The
+    // single identity terrain lets us traverse its BVH directly.
+    let query = || {
+        let shape = Capsule::new_y(half_height, radius);
+        let pose = Pose::from_translation(center);
+        let bounds = shape.compute_aabb(&pose);
+        let blocked = mesh.bvh().intersect_aabb(&bounds).any(|id| {
+            intersection_test_support_map_support_map(&pose, &mesh.triangle(id), &shape)
+        });
+        blocked
+    };
+    if let Some(slots) = slots {
+        terrain_query(
+            slots,
+            [center.x, center.y, center.z, half_height, radius],
+            query,
+        )
+    } else {
+        query()
+    }
 }
 
 fn terrain_query<T: Copy, const N: usize>(
@@ -2339,11 +2408,16 @@ impl RapierPhysicsWorld {
         (self.colliders[handle].position() == &Pose::IDENTITY).then_some(handle)
     }
 
+    fn cache_movement(&self) -> bool {
+        self.terrain.is_some() && self.characters.len() >= TERRAIN_PROBE_THRESHOLD
+    }
+
     /// Read-only context for resolving character moves (usable from rayon workers).
     fn move_ctx(&self) -> MoveCtx<'_> {
         MoveCtx {
             broad_phase: &self.broad_phase,
             guard_walk: self.guard_walk,
+            probes: self.cache_movement().then_some(&self.terrain_probes),
             terrain: self.terrain.as_deref(),
             mesh: self.movement_mesh().and_then(|h| self.colliders[h].shape().as_trimesh()),
             dispatcher: self.narrow_phase.query_dispatcher(),
@@ -2489,32 +2563,17 @@ impl RapierPhysicsWorld {
             return false;
         }
         let _zone = gwe_profiler::zone!("phys/capsule_blocked");
-        let shape = Capsule::new_y(half_height, radius);
-        let pose = Pose::from_translation(to_vec(center));
         if let Some(h) = self.movement_mesh() {
             let co = &self.colliders[h];
             if let Some(mesh) = co.shape().as_trimesh() {
-                use rapier3d::parry::query::details::intersection_test_support_map_support_map;
-                use rapier3d::parry::shape::Shape;
-                // Same triangle-first GJK as Parry's composite dispatcher. The
-                // single identity terrain lets us traverse its BVH directly.
-                let query = || {
-                    let bounds = shape.compute_aabb(&pose);
-                    !co.is_sensor() && mesh.bvh().intersect_aabb(&bounds).any(|id| {
-                        intersection_test_support_map_support_map(&pose, &mesh.triangle(id), &shape)
-                    })
-                };
-                return if self.characters.len() >= TERRAIN_PROBE_THRESHOLD {
-                    terrain_query(
-                        &self.terrain_probes.capsules,
-                        [center.x, center.y, center.z, half_height, radius],
-                        query,
-                    )
-                } else {
-                    query()
-                };
+                return !co.is_sensor() && terrain_capsule(
+                    mesh, self.cache_movement().then_some(&self.terrain_probes.capsules),
+                    to_vec(center), half_height, radius,
+                );
             }
         }
+        let shape = Capsule::new_y(half_height, radius);
+        let pose = Pose::from_translation(to_vec(center));
         let world_only = |handle: ColliderHandle, collider: &Collider| {
             !collider.is_sensor() && !self.collider_character.contains_key(&handle)
         };
@@ -3324,6 +3383,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
             let ctx = MoveCtx {
                 broad_phase: &self.broad_phase,
                 guard_walk: self.guard_walk,
+                probes: self.cache_movement().then_some(&self.terrain_probes),
                 terrain: self.terrain.as_deref(),
                 mesh: self.movement_mesh().and_then(|h| self.colliders[h].shape().as_trimesh()),
                 dispatcher: self.narrow_phase.query_dispatcher(),
@@ -3641,6 +3701,76 @@ mod stage4_contacts {
         assert!(world.add_joint(&fixed(a, c)).is_err());
         assert_eq!(world.joint_count(), 0);
         assert!(world.joints.is_empty());
+    }
+
+    #[test]
+    fn terrain_probe_contention_and_bit_changes_fall_back_to_query() {
+        let slots = ProbeSlots::<bool, 1>::default();
+        assert!(terrain_query(&slots, [0.0], || true));
+        assert!(terrain_query(&slots, [0.0], || panic!("exact repeat")));
+        {
+            // The all-zero key hashes to slot zero.
+            let _busy = slots.get().unwrap()[0].lock().unwrap();
+            assert!(!terrain_query(&slots, [0.0], || false));
+        }
+        assert!(terrain_query(&slots, [0.0], || panic!("busy lookup replaced entry")));
+        assert!(!terrain_query(&slots, [-0.0], || false));
+    }
+
+    #[test]
+    fn fast_probes_match_uncached_walk_and_expire_on_topology_change() {
+        let mut world = RapierPhysicsWorld::new();
+        world.guard_npc_walks(true);
+        let mesh = ColliderShape::trimesh(
+            vec![
+                Vec3::new(-4., 0., -4.), Vec3::new(4., 0., -4.),
+                Vec3::new(-4., 0., 4.), Vec3::new(4., 0., 4.),
+                Vec3::new(0., 0., -2.), Vec3::new(0., 0., 2.),
+                Vec3::new(0., 2., -2.), Vec3::new(0., 2., 2.),
+            ],
+            vec![[0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6]],
+        );
+        world.add_body(&BodyDesc::static_body(mesh)).unwrap();
+        let mut desc = CharacterControllerDesc::human(Vec3::new(-1., 0.92, 0.));
+        desc.mode = ControllerMode::Fast;
+        let id = world.create_character(&desc).unwrap();
+        let dt = 1. / 60.;
+        world.step(dt);
+        assert!(world.move_ctx().probes.is_none());
+        world.characters.resize_with(TERRAIN_PROBE_THRESHOLD, || None);
+        let entry = world.character(id).unwrap();
+        let cached = world.move_ctx();
+        let mut reference = world.move_ctx();
+        reference.probes = None;
+        let run = |ctx: &MoveCtx<'_>, state, velocity| {
+            let req = CharacterMoveRequest::new(id, velocity);
+            let result = ctx.compute_move(&entry.setup(), state, to_vec(velocity), dt, false);
+            (applied_outcome(&req, &result, dt), result.support_y.map(f32::to_bits))
+        };
+        for x in [-1., -0.37, -0.35, 0.35, 4.1] {
+            for y in [0.92, 1.02, 2.5] {
+                let state = CharMoveState {
+                    position: Vector::new(x, y, 0.),
+                    vertical_velocity: 0.,
+                    grounded: true,
+                    support_y: Some(0.),
+                };
+                for v in [Vec3::X, -Vec3::X, Vec3::new(2., 0., 3.), Vec3::Y, Vec3::ZERO] {
+                    let expected = run(&reference, state, v);
+                    for _ in 0..2 {
+                        assert_eq!(run(&cached, state, v), expected, "x={x} y={y} v={v:?}");
+                    }
+                }
+            }
+        }
+        assert!(world.terrain_probes.walk.get().is_some());
+        assert!(world.terrain_probes.fans.get().is_some());
+        assert!(world.terrain_probes.ground.get().is_some());
+        world.add_body(&BodyDesc::dynamic(ColliderShape::sphere(0.2))).unwrap();
+        assert!(world.move_ctx().probes.is_none());
+        assert!(world.terrain_probes.walk.get().is_none());
+        assert!(world.terrain_probes.fans.get().is_none());
+        assert!(world.terrain_probes.ground.get().is_none());
     }
 
     #[test]
