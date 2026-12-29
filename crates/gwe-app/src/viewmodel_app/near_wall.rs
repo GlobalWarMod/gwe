@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 const NEAR_DISTANCE: f32 = 0.5;
 const FAR_DISTANCE: f32 = 1.0;
 // Keep ADS from cycling when the camera bobs across the raise threshold.
-const RELEASE_DISTANCE: f32 = FAR_DISTANCE + 0.05;
+const RELEASE_MARGIN: f32 = 0.05;
 // Include long barrels beyond the range where the hip pose starts to rise.
 const PROBE_DISTANCE: f32 = 1.5;
 const WALL_MARGIN: f32 = 0.01;
@@ -42,7 +42,12 @@ impl Ray {
 
     fn distance(self, world: &dyn PhysicsWorld) -> Option<f32> {
         let _zone = gwe_profiler::zone!("viewmodel/near_wall/ray");
-        let mut closest = self.cast(world, self.direction, PROBE_DISTANCE);
+        // A long weapon moves onto the sight line in ADS. A narrow obstacle
+        // there can miss every offset hip ray, including during aim release.
+        let range = self.barrel.map_or(PROBE_DISTANCE, |end| {
+            PROBE_DISTANCE.max(end.dot(self.direction) + RELEASE_MARGIN)
+        });
+        let mut closest = self.cast(world, self.direction, range);
         if let Some(barrel) = self.barrel {
             // Trace the natural hip pose even while raised or aiming. Probing
             // the retracted pose would repeatedly lose and regain contact.
@@ -236,7 +241,7 @@ impl Pose {
             .muzzle
             .map_or(FAR_DISTANCE, |end| FAR_DISTANCE.max(-end.z));
         let threshold = if self.blocks_aim {
-            reach + (RELEASE_DISTANCE - FAR_DISTANCE)
+            reach + RELEASE_MARGIN
         } else {
             reach
         };
@@ -402,6 +407,27 @@ mod tests {
             assert!((depth - 1.08).abs() < 0.001);
             pose.probe(&cam, Source::Local(Some(&world)), dt);
             assert_eq!(pose.distance, Some(depth));
+        }
+    }
+
+    #[test]
+    fn long_barrel_blocks_ads_on_a_narrow_post_beyond_the_default_probe() {
+        let mut world = RapierPhysicsWorld::new();
+        let dt = 1.0 / 60.0;
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(0.02, 0.5, 0.02))
+                    .at(PhysicsVec3::new(0.0, 1.0, -1.72)),
+            )
+            .unwrap();
+        world.step(dt);
+        let mut pose = Pose::new(true, None);
+        pose.set_barrel(Mat4::IDENTITY, Some(Vec3::new(0.15, -0.1, -1.8)));
+        for (retreat, blocked) in [(0.0, true), (0.12, true), (0.16, false)] {
+            let eye = Vec3::Y + Vec3::Z * retreat;
+            let cam = Camera::look_at(eye, eye - Vec3::Z, 75.0);
+            pose.probe(&cam, Source::Local(Some(&world)), dt);
+            assert_eq!(pose.blocks_aim(), blocked);
         }
     }
 
