@@ -22,6 +22,15 @@
 use super::*;
 
 impl ShotManager {
+    /// Linear flight in metres per second. Zero retains hitscan.
+    pub fn set_standalone_speed(&mut self, speed: u32) -> bool {
+        if speed > 5000 || !self.flights.is_empty() { return false; }
+        self.flight_speed = speed;
+        true
+    }
+
+    pub fn standalone_speed(&self) -> u32 { self.flight_speed }
+
     /// Advances running reloads and processes the queued commands in FIFO
     /// order against `physics` (standalone counterpart of the `WorldSim`
     /// shot phase: no agents, no damage, no tick timing counters beyond
@@ -35,6 +44,9 @@ impl ShotManager {
         if !self.active() {
             return;
         }
+        let mut flights = std::mem::take(&mut self.flights);
+        flights.retain_mut(|f| self.advance_standalone(f, physics, tick, exclude_character));
+        self.flights = flights;
         self.advance_reloads(tick);
         if self.commands.is_empty() {
             return;
@@ -72,6 +84,10 @@ impl ShotManager {
     ) {
         let origin = Vec3::from_array(cmd.origin);
         let dir = Vec3::from_array(cmd.direction);
+        if self.flights.len() >= SHOT_BULLET_POOL {
+            self.reject(cmd.shooter, ShotReject::QueueFull, tick);
+            return;
+        }
         let decision = self.resolve_fire(cmd.shooter, origin, dir, tick);
         let FireDecision::Fire {
             bullet_id,
@@ -83,7 +99,25 @@ impl ShotManager {
         else {
             return;
         };
-        let hit = physics.cast_ray_excluding(origin, direction, range, None, exclude);
+        let mut f = world::Flight { bullet_id, shooter: cmd.shooter, seed, origin, direction,
+            damage: 0., range, traveled: 0. };
+        if self.advance_standalone(&mut f, physics, tick, exclude) {
+            self.flights.push(f);
+        }
+    }
+
+    fn advance_standalone(&mut self, f: &mut world::Flight, physics: &dyn PhysicsWorld,
+        tick: u64, exclude: Option<CharacterId>) -> bool {
+        let world::Flight { bullet_id, shooter, seed, origin, direction, range, traveled, .. } = *f;
+        let remaining = range - traveled;
+        let step = if self.flight_speed == 0 { remaining } else {
+            remaining.min(self.flight_speed as f32 / self.hz.max(1) as f32)
+        };
+        let hit = physics.cast_ray_excluding(origin + direction * traveled, direction, step, None, exclude);
+        if !hit.hit && step < remaining {
+            f.traveled += step;
+            return true;
+        }
         let (kind, end) = if hit.hit {
             let kind = if hit.character.is_some() {
                 BulletKind::ActorHit
@@ -103,7 +137,7 @@ impl ShotManager {
         self.push_bullet(BulletRecord {
             id: bullet_id,
             tick,
-            shooter: cmd.shooter,
+            shooter,
             origin: origin.to_array(),
             end: end.to_array(),
             kind,
@@ -115,11 +149,12 @@ impl ShotManager {
             tick,
             normal: hit.hit.then_some(hit.normal.to_array()),
             surface: hit.surface,
-            shooter: cmd.shooter,
+            shooter,
             bullet: bullet_id,
             kind,
             point: end.to_array(),
             target: None,
         });
+        false
     }
 }

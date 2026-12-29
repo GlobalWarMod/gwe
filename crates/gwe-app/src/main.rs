@@ -418,6 +418,7 @@ struct Config {
     /// `--weapon-auto <ticks>`: synthetic firing every N weapon ticks (auto
     /// reload when empty; tests/benches; `0` = off, default).
     weapon_auto: u64,
+    projectile_speed: u32,
     weapon_camera_ray: bool,
 }
 
@@ -561,6 +562,7 @@ impl Default for Config {
             weapon_scope: None,
             weapon_laser: None,
             weapon_auto: 0,
+            projectile_speed: 0,
             weapon_camera_ray: false,
         }
     }
@@ -622,6 +624,7 @@ fn print_help() {
     println!("  --weapon-laser <section>  mount a laser alongside the sight (--laser enables the beam)");
     println!("  --weapon-scope <section>  mount a compatible sight or laser module (--laser) on the HUD weapon (--play --weapon)");
     println!("  --weapon-camera-ray  fire synthetic shots from the headless --camera override");
+    println!("  --projectile-speed N  player projectile speed in m/s (1..5000, default hitscan)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
     println!("  --laser              laser sight (ЛЦУ) on the HUD viewmodel: ray from the camera through the `dot` bone, additive dot glow at the physics hit; requires --viewmodel (off by default, zero cost)");
@@ -1214,6 +1217,11 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--body-shadow" => cfg.body_shadow = true,
             "--free-cam" => cfg.free_cam = true,
+            "--projectile-speed" => {
+                cfg.projectile_speed = next("--projectile-speed")?.parse::<u32>().ok()
+                    .filter(|n| (1..=5000).contains(n))
+                    .ok_or("--projectile-speed expects 1..5000 m/s")?;
+            }
             "--weapon" => {
                 let value = next("--weapon")?;
                 cfg.weapon = Some(
@@ -1999,6 +2007,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
         && (!cfg.headless || !cfg.play || cfg.camera.is_none() || cfg.weapon_auto == 0 || cfg.demo_views)
     {
         return Err("--weapon-camera-ray requires --headless --play --camera --weapon-auto without --demo-views".into());
+    }
+    if cfg.projectile_speed > 0 && cfg.weapon.is_none() {
+        return Err("--projectile-speed requires --weapon".into());
     }
     if cfg.weapon_auto > 0 && cfg.weapon.is_none() {
         return Err("--weapon-auto requires --weapon".to_string());
@@ -8296,6 +8307,9 @@ fn main() {
             cfg.weapon_auto,
         ) {
             Ok(mut w) => {
+                if let Some(weapon) = w.as_mut() {
+                    assert!(weapon.set_projectile_speed(cfg.projectile_speed));
+                }
                 if let (Some(weapon), Some(items)) = (w.as_mut(), items_app.as_ref()) {
                     weapon.bind_inventory(items.shared_inventory());
                 }
