@@ -176,3 +176,96 @@ mod tests {
         Ok(())
     }
 }
+
+// H4 CPU oracle over the independently verified max chain. No production
+// readback. A clipped or uncertain box always remains visible.
+pub(super) struct Oracle {
+    size: glam::Vec2,
+    levels: Vec<(usize, Vec<u8>)>,
+}
+impl Oracle {
+    pub(super) fn new(data: &[u8], mut w: u32, mut h: u32) -> Self {
+        let size = glam::vec2(w as f32, h as f32);
+        let mut levels = vec![(w as usize, data.to_vec())];
+        while w > 1 || h > 1 {
+            let next = cpu_level(&levels.last().unwrap().1, w, h);
+            w = w.div_ceil(2);
+            h = h.div_ceil(2);
+            levels.push((w as usize, next));
+        }
+        Self { size, levels }
+    }
+    pub(super) fn hidden(&self, vp: glam::Mat4, lo: glam::Vec3, hi: glam::Vec3) -> bool {
+        if !lo.cmple(hi).all() {
+            return false;
+        }
+        let mut min = self.size;
+        let mut max = glam::Vec2::ZERO;
+        let mut nearest = 1f32;
+        for x in [lo.x, hi.x] {
+            for y in [lo.y, hi.y] {
+                for z in [lo.z, hi.z] {
+                    let p = vp * glam::vec4(x, y, z, 1.);
+                    if !p.is_finite()
+                        || p.w <= 1e-5
+                        || p.z <= 0.
+                        || p.z >= p.w
+                        || p.x.abs() >= p.w
+                        || p.y.abs() >= p.w
+                    {
+                        return false;
+                    }
+                    nearest = nearest.min(p.z / p.w);
+                    let uv = glam::vec2(p.x, -p.y) * (0.5 / p.w) + glam::Vec2::splat(0.5);
+                    min = min.min(uv * self.size);
+                    max = max.max(uv * self.size);
+                }
+            }
+        }
+        let a = (min.floor() - glam::Vec2::ONE)
+            .max(glam::Vec2::ZERO)
+            .as_uvec2();
+        let b = (max.ceil() + glam::Vec2::ONE)
+            .min(self.size - glam::Vec2::ONE)
+            .as_uvec2();
+        let level = (b - a).max_element().max(1).ilog2() as usize;
+        let (w, bytes) = &self.levels[level];
+        for y in (a.y >> level)..=(b.y >> level) {
+            for x in (a.x >> level)..=(b.x >> level) {
+                let i = 4 * (y as usize * *w + x as usize);
+                let d = f32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+                if !(0.0..=1.0).contains(&d) || nearest <= d + 1e-5 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+#[test]
+fn hiz_probe_actor_guard_and_holes() {
+    use glam::{vec3, Mat4};
+    let mut data = [0.2f32; 9 * 7];
+    let project = |data: &[f32]| {
+        Oracle::new(
+            &data
+                .iter()
+                .copied()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+            9,
+            7,
+        )
+    };
+    let lo = vec3(-0.2, -0.2, 0.5);
+    let hi = vec3(0.2, 0.2, 0.8);
+    let oracle = project(&data);
+    assert!(oracle.hidden(Mat4::IDENTITY, lo, hi));
+    for z in [-0.1, 0., 0.2, 0.200001, f32::NAN] {
+        assert!(!oracle.hidden(Mat4::IDENTITY, vec3(lo.x, lo.y, z), hi));
+    }
+    for hole in [1.0, f32::NAN] {
+        data[31] = hole;
+        assert!(!project(&data).hidden(Mat4::IDENTITY, lo, hi));
+    }
+}
