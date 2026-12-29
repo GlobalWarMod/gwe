@@ -329,6 +329,26 @@ struct World {
     time: Instant,
 }
 
+// Initial registration of a crowd can exceed the normal four-step window.
+// Keep the unscheduled portion in the owner's time cursor, so the next
+// cycle sees it again. Never enlarge a batch or bypass the long-stall clamp.
+// Stop on the first on-time cycle after the first tick, or after one second
+// of simulation even if the machine can't keep up.
+fn startup_slice(elapsed: Duration, tick: u64, hz: u32, starting: &mut bool) -> Duration {
+    if !*starting {
+        return elapsed;
+    }
+    let limit = Duration::from_secs_f64(sim_app::MAX_STEPS_PER_FRAME as f64 / hz as f64);
+    if tick >= u64::from(hz) || elapsed.as_secs_f64() > gwe_core::fixed_clock::MAX_FRAME_DT {
+        *starting = false;
+    } else if elapsed > limit {
+        return limit;
+    } else if tick != 0 {
+        *starting = false;
+    }
+    elapsed
+}
+
 impl World {
     fn frame(
         &self,
@@ -380,6 +400,8 @@ impl World {
         let mut clips = 0.;
         let mut lost = 0u64;
         let began = self.time;
+        let mut starting = self.rt.ticks() == 0;
+        let mut peak_carry = Duration::ZERO;
         loop {
             let due = self.time
                 + Duration::from_secs_f64((1. / self.rt.hz as f64 - self.rt.accumulator()).max(0.));
@@ -397,9 +419,13 @@ impl World {
                 continue;
             }
             let _cycle = gwe_profiler::zone!("mt6/owner");
-            let raw = (now - self.time).as_secs_f32();
-            self.time = now;
-            let batch = self.rt.schedule_frame(raw, false);
+            let elapsed = now - self.time;
+            let slice = startup_slice(elapsed, self.rt.ticks(), self.rt.hz, &mut starting);
+            self.time += slice;
+            let carry = now - self.time;
+            peak_carry = peak_carry.max(carry);
+            gwe_profiler::plot("mt6/startup_carry_ms", carry.as_secs_f64() * 1000.);
+            let batch = self.rt.schedule_frame(slice.as_secs_f32(), false);
             if batch.steps == 0 {
                 continue;
             }
@@ -499,6 +525,10 @@ impl World {
             }
         }
         let elapsed = began.elapsed().as_secs_f64();
+        println!(
+            "mt6 startup: peak_carry_ms={:.3}",
+            peak_carry.as_secs_f64() * 1000.
+        );
         let out = output.lock().unwrap();
         println!("mt6 owner: ticks={steps} elapsed_s={elapsed:.4} hz={:.3} dropped_steps={lost} clipped_ms={:.3} max_late_ms={late_ms:.3} skipped_views={} replaced_views={} dropped_effects={}",steps as f64/elapsed.max(1e-9),clips*1000.,self.views.skipped(),out.replaced,out.dropped);
         Ok(())
@@ -813,6 +843,33 @@ mod tests {
     use super::*;
     use gwe_core::fixed_clock::{FixedClock, PausePolicy};
 
+
+    #[test]
+    fn cold_owner_repays_elapsed_time_without_increasing_batch_size() {
+        let mut clock = FixedClock::new(60, 4);
+        let mut starting = true;
+        let mut cursor = Duration::ZERO;
+        let mut ticks = Vec::new();
+        // One cold step, then four-step batches at 13 ms per tick.
+        for ms in [17, 127, 179, 231, 283, 335] {
+            let now = Duration::from_millis(ms);
+            let d = startup_slice(now - cursor, clock.tick(), 60, &mut starting);
+            cursor += d;
+            let plan = clock.schedule(d.as_secs_f32(), PausePolicy::Run);
+            assert!(plan.steps <= 4);
+            ticks.extend(plan.ticks());
+            assert_eq!(plan.lost_time(), 0.);
+        }
+        assert!(!starting);
+        assert_eq!(cursor, Duration::from_millis(335));
+        assert_eq!(ticks, (1..=20).collect::<Vec<_>>());
+        assert!((clock.remainder() - (0.335 - 20. / 60.)).abs() < 1e-6);
+        for (tick, ms, mut active) in [(20, 125, false), (60, 125, true), (1, 300, true)] {
+            let dt = Duration::from_millis(ms);
+            assert_eq!(startup_slice(dt, tick, 60, &mut active), dt);
+            assert!(!active);
+        }
+    }
 
     #[test]
     fn per_tick_publications_preserve_clock_and_loss() {
