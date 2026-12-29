@@ -76,6 +76,11 @@ impl NetSession {
         let token = self
             .peer_session_token(peer)
             .ok_or("travel requires session token")?;
+        // A quick round trip can resume the same session before the timeout.
+        // Check for a consumed ticket only on departure, never on every tick.
+        self.travel.exports.retain(|e| {
+            e.token != token || e.path.try_exists().unwrap_or(true)
+        });
         if self.travel.exports.iter().any(|e| e.token == token) {
             return Err("inventory transfer pending".into());
         }
@@ -157,4 +162,23 @@ fn travel_receipt_single_use_and_level_bound() {
         vec![("bread".into(), 3)]
     );
     assert!(redeem(&file, peer, vec![]).is_err());
+}
+
+#[test]
+fn travel_inventory_roundtrip_and_refusal_preserve_counts() {
+    let dir = std::env::temp_dir();
+    let mut id = [0; 32];
+    getrandom::fill(&mut id).unwrap();
+    let original = vec![("bread".into(), 2), ("water".into(), 1)];
+    let outbound = publish(&dir, "garbage", id, &original).unwrap();
+    let a = PeerId::new(1);
+    let b = PeerId::new(9);
+    assert!(redeem(&outbound, b, vec![("bread".into(), u32::MAX)]).is_err());
+    let restored = redeem(&outbound, a, vec![]).unwrap();
+    assert_eq!(restored, original);
+    let next = publish(&dir, "garbage", id, &restored).unwrap();
+    let arrived = redeem(&next, b, vec![]).unwrap();
+    let back = publish(&dir, "escape", id, &arrived).unwrap();
+    assert_eq!(redeem(&back, a, vec![]).unwrap(), original);
+    assert!(redeem(&back, a, vec![]).is_err());
 }
