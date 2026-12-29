@@ -4310,8 +4310,30 @@ impl WorldSim {
         // (collect / resolve / apply); `ContactTotals::ms_total` only covers
         // the inner resolver call.
         let frame_t0 = Instant::now();
-        let collect = gwe_profiler::zone!("sim/contacts/collect");
         let n = self.agents.len().min(outcomes.len());
+        let parallel = crowd_parallel(n);
+        // Keep the grid, projection and scatter joins inside the same pool.
+        // Include both handoffs in the owner's wall time, even under contention.
+        if parallel && rayon::current_thread_index().is_none() {
+            agent_contacts::dispatch::in_pool(|| {
+                let _batch = gwe_profiler::tracy_zone!(rayon, "worker/contacts/batch");
+                self.resolve_contact_batch(outcomes, dt, n, true);
+            });
+        } else {
+            self.resolve_contact_batch(outcomes, dt, n, parallel);
+        }
+        self.contact_frame_ns[0] = frame_t0.elapsed().as_nanos() as u64;
+    }
+
+    fn resolve_contact_batch(
+        &mut self,
+        outcomes: &mut [CharacterMoveOutcome],
+        dt: f32,
+        n: usize,
+        parallel: bool,
+    ) {
+        let collect_t0 = Instant::now();
+        let collect = gwe_profiler::zone!("sim/contacts/collect");
         let agents = &self.agents;
         let sample = |i: usize| {
             let agent = &agents[i];
@@ -4331,7 +4353,6 @@ impl WorldSim {
                 proposed: out.position,
             }
         };
-        let parallel = crowd_parallel(n);
         if parallel {
             (0..n)
                 .into_par_iter()
@@ -4357,7 +4378,7 @@ impl WorldSim {
                 .extend(self.contact_agents.iter().map(|a| a.proposed));
         }
         drop(collect);
-        let collect_ns = frame_t0.elapsed().as_nanos() as u64;
+        let collect_ns = collect_t0.elapsed().as_nanos() as u64;
         let t = Instant::now();
         let resolve = gwe_profiler::zone!("sim/contacts/resolve");
         let report = self.contacts.resolve_game(
@@ -4386,12 +4407,7 @@ impl WorldSim {
         );
         drop(apply);
         let apply_ns = apply_t0.elapsed().as_nanos() as u64;
-        self.contact_frame_ns = [
-            frame_t0.elapsed().as_nanos() as u64,
-            collect_ns,
-            resolve_ns,
-            apply_ns,
-        ];
+        self.contact_frame_ns[1..].copy_from_slice(&[collect_ns, resolve_ns, apply_ns]);
         gwe_profiler::plot("contacts/candidates", report.candidates as f64);
         gwe_profiler::plot("contacts/wall_checks", report.wall_checks as f64);
         gwe_profiler::plot("contacts/corrections", report.corrections as f64);
