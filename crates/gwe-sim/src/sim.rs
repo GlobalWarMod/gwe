@@ -3517,6 +3517,52 @@ impl WorldSim {
     }
 
 
+    /// Whole physical ticks between this snapshot and the active calendar.
+    /// The caller aligns the residual fractional tick at the handoff.
+    pub fn offline_ticks_until(&self, target: crate::campaign_clock::CampaignTime) -> Result<u64, String> {
+        if self.hz == 0 || target.day_ms >= 86_400_000 || target.remainder >= self.hz {
+            return Err("invalid offline calendar".into());
+        }
+        let units = |c: crate::campaign_clock::CampaignTime| {
+            (u128::from(c.day) * 86_400_000 + u128::from(c.day_ms)) * u128::from(self.hz)
+                + u128::from(c.remainder)
+        };
+        let current = self.campaign_time().ok_or("invalid simulation clock")?;
+        let debt = units(target).checked_sub(units(current)).ok_or("offline world is ahead of campaign")?;
+        u64::try_from(debt / (1000 * u128::from(self.campaign_scale)))
+            .map_err(|_| "offline tick debt overflow".into())
+    }
+
+    /// Catch up a private, restored world before publication. Long absences
+    /// advance absolute deadlines and strategic time in full. Movement, LOS
+    /// and combat are sampled with ordinary collision-safe fixed steps.
+    /// Never extrapolate a capsule over an untested segment.
+    pub fn advance_offline(&mut self, elapsed_ticks: u64) -> Result<(), String> {
+        if elapsed_ticks == 0 { return Ok(()); }
+        let start = self.tick;
+        let end = start.checked_add(elapsed_ticks).ok_or("offline tick overflow")?;
+        if end > u64::MAX - u64::from(u32::MAX) || self.hz == 0 || self.alife_rate == 0 {
+            return Err("invalid offline clock range".into());
+        }
+        // Keep the work bounded even for large crowds and multi-day saves.
+        let samples = elapsed_ticks.min((8192 / self.agents.len().max(1)).clamp(2, 32) as u64);
+        let rate = self.alife_rate;
+        // Strategic time already paid at the start of tick t. Tick zero
+        // consumes a single tick, then the scheduler pays every full interval.
+        let paid = |t: u64| if t == 0 { 0 } else { 1 + ((t - 1) / rate) * rate };
+        for step in 1..=samples {
+            let at = start + (u128::from(elapsed_ticks) * u128::from(step) / u128::from(samples)) as u64 - 1;
+            let missing = paid(at) - paid(self.tick);
+            self.tick = at;
+            if missing != 0 && self.alife.is_some() {
+                self.step_alife((missing as f64 * f64::from(self.campaign_scale) / f64::from(self.hz)) as f32);
+            }
+            self.tick();
+        }
+        debug_assert_eq!(self.tick, end);
+        Ok(())
+    }
+
     /// Runs one fixed tick and returns its counters (also accumulated in
     /// [`WorldSim::counters`]).
     pub fn tick(&mut self) -> TickCounters {
@@ -8217,6 +8263,30 @@ mod tests {
         let mut config = small_config(MAX_SIM_AGENTS + 1, 4);
         config.root = "Z:/no/such/asset/root".to_owned();
         assert!(WorldSim::new(&config).is_err());
+    }
+
+    #[test]
+    fn offline_travel_clock_state_and_resave() {
+        if !level_available() { return; }
+        let cfg = small_config(24, 16);
+        let mut sim = WorldSim::new(&cfg).unwrap();
+        sim.configure_campaign_clock(5000, 5).unwrap();
+        let before = sim.snapshot();
+        let target = crate::campaign_clock::CampaignTime { day: 0, day_ms: 305000, remainder: 0 };
+        let ticks = sim.offline_ticks_until(target).unwrap();
+        assert_eq!(ticks, 3600);
+        sim.advance_offline(ticks).unwrap();
+        assert_eq!(sim.campaign_time(), Some(target));
+        assert_eq!(sim.measured_ticks, 32);
+        assert_ne!(before, sim.snapshot());
+        let bytes = sim.save_snapshot().unwrap();
+        let mut restored = WorldSim::from_snapshot(&cfg, &bytes).unwrap();
+        assert_eq!(restored.tick, 3600);
+        assert_eq!(restored.offline_ticks_until(target).unwrap(), 0);
+        assert!(restored.advance_offline(u64::MAX).is_err());
+        assert_eq!(restored.tick, 3600);
+        restored.tick();
+        restored.save_snapshot().unwrap();
     }
 
     #[test]
