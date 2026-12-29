@@ -1533,6 +1533,19 @@ const CROWD_STEP_MIN: usize = 8192;
 const LARGE_CROWD_BODIES: usize = 32_768;
 
 #[cfg(feature = "parallel")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ColliderCounts {
+    moved: usize,
+    escapes: usize,
+    valid: bool,
+}
+
+#[cfg(feature = "parallel")]
+impl ColliderCounts {
+    const EMPTY: Self = Self { moved: 0, escapes: 0, valid: true };
+}
+
+#[cfg(feature = "parallel")]
 struct ColliderUpdate {
     handle: ColliderHandle,
     position: Vector,
@@ -1860,11 +1873,15 @@ impl CrowdStep {
         tree: &rapier3d::parry::partitioning::Bvh,
         colliders: &ColliderSet,
         prediction: f32,
-    ) {
+    ) -> ColliderCounts {
         use rapier3d::parry::bounding_volume::BoundingVolume;
         use rayon::prelude::*;
 
         let _filter = gwe_profiler::zone!("phys/rapier/query_filter");
+        // Each worker owns a contiguous range in input order. Count
+        // escapes there while the staged rows are still hot, so the
+        // publisher only has to walk the update list once.
+        staged.resize_with(edits.len() + targets.len(), || None);
         edits
             .par_iter()
             .chain(targets.par_iter())
@@ -1893,7 +1910,27 @@ impl CrowdStep {
                     Some(ColliderUpdate { handle: ch.collider, position: ch.position, escaped })
                 },
             )
-            .collect_into_vec(staged);
+            .zip(staged.par_iter_mut())
+            .fold(
+                || ColliderCounts::EMPTY,
+                |mut counts, (change, slot)| {
+                    if let Some(update) = &change {
+                        counts.moved += 1;
+                        counts.escapes += usize::from(update.escaped == Some(true));
+                        counts.valid &= update.escaped.is_some();
+                    }
+                    *slot = change;
+                    counts
+                },
+            )
+            .reduce(
+                || ColliderCounts::EMPTY,
+                |a, b| ColliderCounts {
+                    moved: a.moved + b.moved,
+                    escapes: a.escapes + b.escapes,
+                    valid: a.valid && b.valid,
+                },
+            )
     }
 
     // On large player steps the BVH branch has its own parallel preparation
@@ -1940,15 +1977,9 @@ impl CrowdStep {
         colliders: &mut ColliderSet,
         modified: &mut Vec<ColliderHandle>,
         required_prefix: usize,
+        counts: ColliderCounts,
     ) -> usize {
-        let mut count = 0;
-        let mut escapes = 0;
-        let mut valid = true;
-        for change in staged.iter().flatten() {
-            count += 1;
-            valid &= change.escaped.is_some();
-            escapes += usize::from(change.escaped == Some(true));
-        }
+        let ColliderCounts { moved: count, escapes, valid } = counts;
         // Keep Rapier 0.36's insertion regime and encounter order. Pad
         // bulk updates with the earliest contained leaves. As before, pass
         // through small batches and invalid bounds without filtering.
@@ -2175,7 +2206,7 @@ impl RapierPhysicsWorld {
                         colliders,
                         QueryFilter::default(),
                     );
-                    CrowdStep::stage_colliders(
+                    let counts = CrowdStep::stage_colliders(
                         &mut crowd.staged,
                         &crowd.edits,
                         &crowd.targets,
@@ -2192,6 +2223,7 @@ impl RapierPhysicsWorld {
                             colliders,
                             modified,
                             if spawning { prefix.len() } else { 0 },
+                            counts,
                         )
                     };
                     if overlap {
