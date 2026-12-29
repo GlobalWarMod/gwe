@@ -161,9 +161,30 @@ fn fit_box(points: &[glam::Vec3]) -> glam::Mat4 {
     let Some(axis) = (farthest(a) - a).try_normalize() else {
         return aligned;
     };
-    let oriented = fit(Quat::from_rotation_arc(Vec3::Y, axis));
-    if oriented.determinant() < 0.99 * aligned.determinant() {
-        oriented
+    // Power iteration avoids tilting a long limb toward opposite corners.
+    // Search roll as well for flat parts such as boots. This runs at mesh load.
+    let mean = points.iter().copied().sum::<Vec3>() / points.len() as f32;
+    let mut principal = axis;
+    for _ in 0..6 {
+        let v = points.iter().fold(Vec3::ZERO, |sum, &p| {
+            let d = p - mean;
+            sum + d * d.dot(principal)
+        });
+        principal = v.try_normalize().unwrap_or(principal);
+    }
+    let mut best = aligned;
+    for direction in [axis, principal] {
+        let base = Quat::from_rotation_arc(Vec3::Y, direction);
+        for i in 0..6 {
+            let candidate =
+                fit(base * Quat::from_rotation_y(i as f32 * std::f32::consts::PI / 12.));
+            if candidate.determinant() < best.determinant() {
+                best = candidate;
+            }
+        }
+    }
+    if best.determinant() < 0.99 * aligned.determinant() {
+        best
     } else {
         aligned
     }
@@ -207,20 +228,32 @@ impl RayActors {
         actors: &[Actor],
         detail: u32,
         range: u32,
+        budget: f32,
     ) -> &[[f32; 16]] {
         use glam::{Mat4, Vec3};
-        let near = [3.0f32, 6.0, 12.0][detail.min(2) as usize];
+        let tier = detail.min(2) as usize;
+        let near = [3.0f32, 6.0, 12.0][tier] * budget;
         // Clip by distance before stabilising slot order. Merely moving the
         // camera past two stationary NPCs should not invalidate the TLAS.
-        self.candidates.truncate(match range {
+        let capacity = match range {
             0..=4 => 32,
             5..=9 => 64,
             _ => 128,
-        });
+        };
+        self.candidates
+            .truncate((capacity as f32 * budget) as usize);
+        // Keep individual bones only for the closest bodies. Reserve two
+        // merged boxes per remaining NPC within the same instance budget.
+        let slots = ([256., 384., 512.][tier] * budget) as usize;
+        let full = slots.saturating_sub(2 * self.candidates.len())
+            / self.parts.len().saturating_sub(2).max(1);
+        let cutoff = self.candidates.get(full).copied();
         self.candidates.sort_unstable_by_key(|&(_, i)| actors[i].id);
         self.boxes.clear();
         for &(d2, i) in &self.candidates {
-            let far = d2 > near * near;
+            let far = d2 > near * near
+                || (self.parts.len() > 2
+                    && cutoff.is_some_and(|(d, j)| (d2, actors[i].id) >= (d, actors[j].id)));
             let mut bounds = [(Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)); 2];
             for &(bone, bind) in &self.parts {
                 let start = (i * self.stride + bone) * 16;
@@ -244,7 +277,7 @@ impl RayActors {
                 *hi = hi.max(center + extent);
             }
             if far {
-                let step = [0.125, 0.08, 0.05][detail.min(2) as usize];
+                let step = [0.125, 0.08, 0.05][tier];
                 for (lo, hi) in bounds {
                     if !lo.is_finite() || !hi.is_finite() {
                         continue;
@@ -291,11 +324,11 @@ fn nearest_actor_uses_original_palette_slot_and_dominant_bone() {
     list.select(&actors, Vec3::ZERO, 9.);
     let mut palette = [Mat4::IDENTITY.to_cols_array(); 4];
     palette[3] = Mat4::from_translation(Vec3::X * 2.).to_cols_array();
-    let boxes = list.animate(palette.as_flattened(), &actors, 1, 9);
+    let boxes = list.animate(palette.as_flattened(), &actors, 1, 9, 1.);
     assert_eq!(boxes.len(), 2);
     assert_eq!(&boxes[1][12..15], &[2., 1., 1.]);
     assert_eq!(&boxes[0][12..15], &[0., 1., 5.]);
-    assert!(list.animate(&[], &actors, 1, 9).is_empty());
+    assert!(list.animate(&[], &actors, 1, 9, 1.).is_empty());
 }
 
 #[test]
@@ -327,17 +360,68 @@ fn distant_bones_merge_and_ignore_idle_jitter() {
     }];
     list.select(&actors, Vec3::ZERO, 9.);
     let mut palette = [Mat4::IDENTITY.to_cols_array(); 3];
-    let far = list.animate(palette.as_flattened(), &actors, 1, 9).to_vec();
+    let far = list
+        .animate(palette.as_flattened(), &actors, 1, 9, 1.)
+        .to_vec();
     assert_eq!(far.len(), 2);
     palette[0][12] = 0.001;
     assert_eq!(
-        list.animate(palette.as_flattened(), &actors, 1, 9),
+        list.animate(palette.as_flattened(), &actors, 1, 9, 1.),
         far.as_slice()
     );
     palette[0][12] = 0.5;
     assert_ne!(
-        list.animate(palette.as_flattened(), &actors, 1, 9),
+        list.animate(palette.as_flattened(), &actors, 1, 9, 1.),
         far.as_slice()
     );
-    assert_eq!(list.animate(palette.as_flattened(), &actors, 2, 9).len(), 3);
+    assert_eq!(
+        list.animate(palette.as_flattened(), &actors, 2, 9, 1.)
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn crowd_budget_prioritizes_nearest_before_id_order() {
+    use glam::{Mat4, Vec3};
+    let mut list = RayActors::default();
+    list.stride = 16;
+    for i in 0..16 {
+        list.parts
+            .push((i, Mat4::from_translation(Vec3::Y * (i % 2) as f32)));
+    }
+    let actors: Vec<_> = (0..128)
+        .map(|id| Actor {
+            model: Mat4::from_translation(Vec3::Z * (128 - id) as f32 * 0.01),
+            mask: 1,
+            id,
+        })
+        .collect();
+    let palette = vec![Mat4::IDENTITY.to_cols_array(); 16 * actors.len()];
+    for (budget, limit, count) in [(1., 512, 128), (0.25, 128, 32)] {
+        list.select(&actors, Vec3::ZERO, 12. * budget);
+        let boxes = list.animate(palette.as_flattened(), &actors, 2, 12, budget);
+        assert!(boxes.len() <= limit && boxes.len() > count * 2);
+        assert!(boxes.iter().rev().take(16).all(|b| b[14] == 0.01));
+        assert_eq!(list.candidates.len(), count);
+    }
+}
+
+#[test]
+fn flat_rotated_part_fits_without_diagonal_inflation() {
+    use glam::{Quat, Vec3};
+    let mut points = Vec::new();
+    for x in [-0.2, 0.2] {
+        for y in [-0.6, 0.6] {
+            for z in [-0.04, 0.04] {
+                points
+                    .push(Quat::from_rotation_y(std::f32::consts::FRAC_PI_4) * Vec3::new(x, y, z));
+            }
+        }
+    }
+    let fit = fit_box(&points);
+    assert!(fit.determinant() < 0.04);
+    for p in points {
+        assert!(fit.inverse().transform_point3(p).abs().max_element() < 0.501);
+    }
 }

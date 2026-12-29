@@ -10041,7 +10041,7 @@ impl Renderer {
                     *range as f32 * self.ray_budget);
                 let palettes = self.skinned.as_ref()
                     .map_or(&[][..], |s| s.batch_palettes_staging.as_slice());
-                let boxes = self.ray_actors.animate(palettes, actors, self.ray_npc_detail, *range);
+                let boxes = self.ray_actors.animate(palettes, actors, self.ray_npc_detail, *range, self.ray_budget);
                 self.device.update_ray_actors(scene, boxes);
             }
         }
