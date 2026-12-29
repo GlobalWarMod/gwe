@@ -810,6 +810,7 @@ mod ray_history;
 
 const VISUAL_SSGI: u32 = 1 << 2;
 const VISUAL_RT_GI: u32 = 1 << 3;
+const VISUAL_RT_REFLECTIONS: u32 = 1 << 4;
 const VISUAL_RT_NPC: u32 = 1 << 6;
 const VISUAL_RT_TEMPORAL: u32 = 1 << 7;
 const DEFAULT_VISUAL_FLAGS: u32 = 1 | VISUAL_RT_NPC | (1 << 8);
@@ -2165,7 +2166,8 @@ impl Renderer {
     /// reflections, extra lamps, NPC proxies, temporal filtering and terrain.
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
         self.ray_controller.set_target(target_fps);
-        let changed = self.visual_flags ^ flags;
+        let previous = self.visual_flags;
+        let changed = previous ^ flags;
         if changed == 0 {
             return;
         }
@@ -2178,7 +2180,7 @@ impl Renderer {
                 self.device.update_ray_geometry(scene, &[], (&[], &[]), objects);
             }
         }
-        if changed & VISUAL_RT_TEMPORAL != 0 || (changed & VISUAL_RT_GI != 0 && self.ray_options.gather_enabled()) {
+        if self.ray_options.variant(flags) != self.ray_options.variant(previous) {
             self.refresh_ray_lighting();
         } else if let Some(history) = &mut self.ray_history {
             history.reset();
@@ -8866,9 +8868,8 @@ impl Renderer {
         if let Some((layout, _)) = rays {
             layouts.push(layout.clone());
             vars.push(("ray_query", "1"));
-            if self.ray_options.geometry_debug > 0 {
-                vars.push(("rt_geometry_debug", "1"));
-            }
+            let features = self.ray_options.variant(self.visual_flags);
+            features.add_defines(&mut vars, self.ray_history.is_some());
             if let Some(history) = &self.ray_history {
                 layouts.push(history.layout.clone());
                 vars.push(("ray_temporal", "1"));
