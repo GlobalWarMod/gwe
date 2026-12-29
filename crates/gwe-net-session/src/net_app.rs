@@ -62,6 +62,7 @@ use std::time::Instant;
 pub mod discovery;
 pub mod intents;
 pub mod players;
+mod travel;
 pub mod reconnect;
 pub mod server_save;
 pub mod replication;
@@ -1061,6 +1062,7 @@ struct PendingClient {
 
 /// Active host/client session driven by the frame loop (`poll` every frame).
 pub struct NetSession {
+    travel: travel::Travel,
     role: NetRole,
     name: String,
     identity: LevelIdentity,
@@ -1177,7 +1179,7 @@ impl NetSession {
     }
 
     fn listen(&mut self, port: u16) -> Result<(), String> {
-        let bind = format!("0.0.0.0:{port}");
+        let bind = if std::env::var("GWE_NET_LOOPBACK_ONLY").as_deref()==Ok("1") { format!("127.0.0.1:{port}") } else { format!("0.0.0.0:{port}") };
         self.transport.start_listening(&bind).map_err(|error| format!("bind {bind}: {error}"))?;
         let now = Instant::now();
         // Authority deadlines have already been rebased against session_ms().
@@ -1215,6 +1217,7 @@ impl NetSession {
                 let mut host_rep = replication::HostReplication::new(rep_config);
                 host_rep.set_max_payload(payload_limit);
                 let mut session = Self {
+                    travel: travel::Travel::default(),
                     role: NetRole::Host,
                     name: name.clone(),
                     identity: cfg.identity,
@@ -1283,6 +1286,7 @@ impl NetSession {
                 let mut host_rep = replication::HostReplication::new(rep_config);
                 host_rep.set_max_payload(payload_limit);
                 let mut session = Self {
+                    travel: travel::Travel::default(),
                     role: NetRole::Client,
                     name: name.clone(),
                     identity: cfg.identity,
@@ -1901,9 +1905,9 @@ impl NetSession {
         }
         let packet = PlayerStatesPacket::new(packet.tick, states);
         let message = NetMessage::PlayerStates(packet);
-        let bytes = message.encode_envelope();
-        let peers: Vec<PeerId> = joined;
-        for peer in peers {
+        if self.travel_target().is_some() { return; }
+        for peer in joined {
+            let bytes = self.travel_bytes(peer,message.encode_envelope());
             if let Err(error) = self.transport.send(peer, Channel::Unreliable, &bytes) {
                 log::debug!(
                     "net: player states to peer {} failed: {error}",
@@ -2152,6 +2156,7 @@ impl NetSession {
                 self.finish_client_snapshot_outcome(outcome, "assembly");
             }
         }
+        self.travel_poll();
         self.expire_pings(now);
         self.host_flush_game_events();
         self.run_intent_script();
@@ -2160,7 +2165,7 @@ impl NetSession {
     }
 
     fn send(&mut self, peer: PeerId, channel: Channel, message: &NetMessage) -> Result<(), String> {
-        let bytes = message.encode_envelope();
+        let bytes = self.travel_bytes(peer, message.encode_envelope());
         self.transport
             .send(peer, channel, &bytes)
             .map_err(|error| format!("send to peer {}: {error}", peer.raw()))
@@ -2219,6 +2224,7 @@ impl NetSession {
                 );
             }
             NetEvent::Disconnected { peer, reason } => {
+                self.travel.epochs.remove(&peer);
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
                     // Wave 23C: hold the player/authority state for a reconnect within grace.
@@ -2270,7 +2276,8 @@ impl NetSession {
     }
 
     fn handle_host_data(&mut self, peer: PeerId, _channel: Channel, payload: Vec<u8>, now: Instant) {
-        let message = match NetMessage::decode_envelope(&payload) {
+        let Some(payload) = self.travel_input(peer, _channel, &payload) else {return};
+        let message = match NetMessage::decode_envelope(payload) {
             Ok(message) => message,
             Err(error) => {
                 log::warn!("net: bad message from peer {}: {error}", peer.raw());
@@ -2574,6 +2581,7 @@ impl NetSession {
                 }
             }
             NetEvent::Disconnected { peer, reason } => {
+                self.travel.epochs.remove(&peer);
                 if peer != PeerId::SERVER {
                     return;
                 }
@@ -2619,8 +2627,9 @@ impl NetSession {
     }
 
     fn handle_client_data(&mut self, _channel: Channel, payload: Vec<u8>, now: Instant) {
+        let Some(payload) = self.travel_input(PeerId::SERVER, _channel, &payload) else {return};
         let wire_len = payload.len();
-        let message = match NetMessage::decode_envelope(&payload) {
+        let message = match NetMessage::decode_envelope(payload) {
             Ok(message) => message,
             Err(error) => {
                 log::warn!("net: bad message from host: {error}");
@@ -2875,7 +2884,7 @@ impl NetSession {
                     let disconnect = NetMessage::Disconnect(Disconnect {
                         reason: "client quit".to_owned(),
                     });
-                    let bytes = disconnect.encode_envelope();
+                    let bytes = self.travel_bytes(PeerId::SERVER,disconnect.encode_envelope());
                     let _ = self
                         .transport
                         .send(PeerId::SERVER, Channel::ReliableOrdered, &bytes);
@@ -2912,10 +2921,11 @@ impl NetSession {
         if self.closed || self.role != NetRole::Host {
             return;
         }
+        if self.travel_target().is_some(){return;}
         let outgoing = self.host_rep.replicate(tick, objects);
         let limit = self.transport.max_payload();
         for message in outgoing {
-            let bytes = message.message.encode_envelope();
+            let bytes = self.travel_bytes(message.peer,message.message.encode_envelope());
             let envelope_bytes = bytes.len();
             let outcome = if envelope_bytes > limit {
                 replication::SendOutcome::Refused {
@@ -4430,6 +4440,36 @@ mod tests {
         let err = old_profile.validate_version().expect_err("profile version");
         assert!(err.contains("profile version 1"), "{err}");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn travel_barrier_requires_matching_maps_and_resets_epoch() {
+        let root = map_root("travel-gate");
+        let map = session_map(&root.to_string_lossy(), &WorldMap::ready("map1")).unwrap();
+        let mut host = NetSession::host_map(0, 4, "Host", map.clone()).unwrap();
+        let mut client = NetSession::client_map(&loopback_addr(&host), "Client", map.clone()).unwrap();
+        assert!(pump(&mut host,&mut client,|h,c|h.joined_count()==1 && c.is_connected()));
+        host.travel_begin("map1",8).unwrap();
+        assert!(pump(&mut host,&mut client,|_,c|c.travel_target()==Some(("map1",8))));
+        let mut wrong=map.clone();
+        wrong.identity.configs_hash ^= 1;
+        client.travel_ready(wrong).unwrap();
+        host.travel_ready(map.clone()).unwrap();
+        assert!(pump(&mut host,&mut client,|h,c|h.travel_target().is_none() && c.travel_target().is_none()));
+        host.travel_begin("map1",9).unwrap();
+        host.travel_ready(map.clone()).unwrap();
+        assert!(!host.travel_committed());
+        assert!(pump(&mut host,&mut client,|_,c|c.travel_target()==Some(("map1",9))));
+        client.travel_ready(map).unwrap();
+        assert!(pump(&mut host,&mut client,|h,c|h.travel_committed() && c.travel_committed()));
+        host.travel_finish(None).unwrap();
+        client.travel_finish(None).unwrap();
+        let peer=host.joined_peers()[0];
+        let wire=host.travel_bytes(peer,vec![1,2]);
+        assert!(client.travel_input(PeerId::SERVER,Channel::Unreliable,&[1,2]).is_none());
+        assert_eq!(client.travel_input(PeerId::SERVER,Channel::Unreliable,&wire),Some(&[1,2][..]));
+        client.shutdown();
+        host.shutdown();
     }
 
     #[test]
