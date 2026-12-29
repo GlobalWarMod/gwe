@@ -202,10 +202,10 @@ impl WeaponFxSink for RendererFx<'_> {
 
 // Standalone hitscan emits adjacent events in one drain. Do not retain
 // muzzle data across drains or borrow another shooter's hit on overflow.
-fn paired_contact(next: Option<&ShotEvent>, tick: u64, shooter: u32) -> Option<(u64, [f32; 3])> {
+fn paired_contact(next: Option<&ShotEvent>, tick: u64, shooter: u32, id: u64) -> Option<(u64, [f32; 3])> {
     match next {
         Some(ShotEvent::BulletImpact { tick: t, shooter: s, bullet, point, .. })
-            if (*t, *s) == (tick, shooter) => Some((*bullet, *point)),
+            if *bullet == id && (*t, *s) == (tick, shooter) => Some((*bullet, *point)),
         _ => None,
     }
 }
@@ -836,6 +836,7 @@ impl WeaponApp {
     ) {
         match self.events[index] {
             ShotEvent::ShotFired {
+                bullet,
                 tick,
                 shooter,
                 origin,
@@ -846,7 +847,7 @@ impl WeaponApp {
             } => {
                 // Standalone hitscan emits the contact immediately after the
                 // shot. Never use another tick's impact if the queue was cut.
-                let pair = paired_contact(self.events.get(index + 1), tick, shooter);
+                let pair = paired_contact(self.events.get(index + 1), tick, shooter, bullet);
                 let contact = pair.map(|(_, point)| point);
                 let muzzle_pos = muzzle::clip_to_cover(
                     physics,
@@ -899,8 +900,8 @@ impl WeaponApp {
                 ..
             } => {
                 let normal = match index.checked_sub(1).and_then(|i| self.events.get(i)) {
-                    Some(ShotEvent::ShotFired { direction, tick: t, shooter: s, .. })
-                        if (*t, *s) == (tick, shooter) => [-direction[0], -direction[1], -direction[2]],
+                    Some(ShotEvent::ShotFired { direction, tick: t, shooter: s, bullet: id, .. })
+                        if *id == bullet && (*t, *s) == (tick, shooter) => [-direction[0], -direction[1], -direction[2]],
                     _ => [0.0, 1.0, 0.0],
                 };
                 let mut impact_ok = false;

@@ -483,6 +483,8 @@ impl Default for BulletRecord {
 pub enum ShotEvent {
     /// A round was fired.
     ShotFired {
+        /// Stable across flight, event batches and intervening shots.
+        bullet: u64,
         tick: u64,
         shooter: u32,
         actor: Option<u32>,
@@ -661,6 +663,7 @@ pub struct ShotSummary {
 pub(crate) enum FireDecision {
     /// The round was consumed: resolve the hitscan along `direction`.
     Fire {
+        bullet_id: u64,
         direction: Vec3,
         seed: u32,
         damage: f32,

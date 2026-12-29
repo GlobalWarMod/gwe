@@ -504,6 +504,7 @@ impl ShotManager {
             return false;
         };
         let fired = self.push_event(ShotEvent::ShotFired {
+            bullet,
             tick,
             shooter,
             actor: Some(shooter),
@@ -712,7 +713,9 @@ impl ShotManager {
         };
         let actor = (actor_raw != NO_ACTOR).then_some(actor_raw);
         self.stats.shots += 1;
+        let bullet_id = self.take_bullet_id().expect("checked before consuming ammunition");
         self.push_event(ShotEvent::ShotFired {
+            bullet: bullet_id,
             tick,
             shooter: shooter_idx,
             actor,
@@ -722,6 +725,7 @@ impl ShotManager {
             ammo,
         });
         FireDecision::Fire {
+            bullet_id,
             direction: jittered,
             seed,
             damage,
