@@ -808,12 +808,32 @@ mod ray_budget;
 #[path = "ray_history.rs"]
 mod ray_history;
 
+const VISUAL_RT_SOFT: u32 = 1 << 1;
 const VISUAL_SSGI: u32 = 1 << 2;
 const VISUAL_RT_GI: u32 = 1 << 3;
 const VISUAL_RT_REFLECTIONS: u32 = 1 << 4;
 const VISUAL_RT_NPC: u32 = 1 << 6;
 const VISUAL_RT_TEMPORAL: u32 = 1 << 7;
-const DEFAULT_VISUAL_FLAGS: u32 = 1 | VISUAL_RT_NPC | (1 << 8);
+const VISUAL_RT_TEMPORAL_REACTIVE: u32 = 1 << 9;
+const VISUAL_TERRAIN_DETAIL: u32 = 1 << 8;
+const VISUAL_TERRAIN_VARIATION: u32 = 1 << 10;
+const VISUAL_SKY_HORIZON: u32 = 1 << 11;
+const DEFAULT_VISUAL_FLAGS: u32 =
+    1 | VISUAL_RT_NPC | VISUAL_TERRAIN_DETAIL | VISUAL_SKY_HORIZON;
+
+// Only world shaders consume these values. Keep primary views above the
+// cutaway threshold (0.5) and terrain detail within [0, 1]. Quarter steps
+// distinguish the optional variation without changing existing encodings.
+fn world_camera_mode(primary: bool, flags: u32) -> f32 {
+    let magnitude = if flags & VISUAL_TERRAIN_DETAIL == 0 {
+        1.5
+    } else if flags & VISUAL_TERRAIN_VARIATION != 0 {
+        0.25
+    } else {
+        0.5
+    };
+    if primary { 0.5 + magnitude } else { 0.5 - magnitude }
+}
 
 
 #[path = "lamp_blockers.rs"]
@@ -2133,6 +2153,7 @@ impl Renderer {
         let detail = detail.min(2);
         if self.ray_npc_detail != detail {
             self.ray_npc_detail = detail;
+            self.ray_controller.reset_guard(self.frame_index);
             if let Some(history) = &mut self.ray_history {
                 history.reset();
             }
@@ -2144,6 +2165,7 @@ impl Renderer {
         let values = [values[0].min(80), values[1].min(40)];
         if values != self.ray_strength {
             self.ray_strength = values;
+            self.ray_controller.reset_guard(self.frame_index);
             if let Some(history) = &mut self.ray_history {
                 history.reset();
             }
@@ -2156,6 +2178,7 @@ impl Renderer {
         if self.indirect_quality != quality || self.history_weight != weight {
             self.indirect_quality = quality;
             self.history_weight = weight;
+            self.ray_controller.reset_guard(self.frame_index);
             if let Some(history) = &mut self.ray_history {
                 history.reset();
             }
@@ -2164,14 +2187,19 @@ impl Renderer {
 
     /// Apply live visual cvars. Bits 0..8 select PCSS, soft RT, SSGI, RT GI,
     /// reflections, extra lamps, NPC proxies, temporal filtering and terrain.
+    /// Bit 9 specializes temporal reprojection on the CPU only. The packed
+    /// lighting uniform still uses bits 9 and 10 for GI quality.
+    /// Bit 10 controls terrain variation in the world uniform only.
+    /// Bit 11 selects the legacy half-box projection for sky and water.
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
-        self.ray_controller.set_target(target_fps);
+        self.ray_controller.set_target(target_fps, self.frame_index);
         let previous = self.visual_flags;
         let changed = previous ^ flags;
         if changed == 0 {
             return;
         }
         self.visual_flags = flags;
+        self.ray_controller.reset_guard(self.frame_index);
         if changed & VISUAL_RT_NPC != 0 && flags & VISUAL_RT_NPC == 0 {
             if let Some((_, scene, _)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) {
                 let objects = if self.ray_options.dynamic_objects {
@@ -7138,6 +7166,10 @@ impl Renderer {
 
     // --- wave 20B: weather sky / clouds / water / rain ---------------------
 
+    fn sky_horizon_mode(&self) -> f32 {
+        u8::from(self.visual_flags & VISUAL_SKY_HORIZON != 0) as f32
+    }
+
     /// Binds the weather sky textures (wave 20B): the `sky_texture` cube map
     /// packed as a 3x2 atlas and the `clouds_texture` 2D layer. `None` (the
     /// default) keeps the procedural gradient and disables the cloud layer.
@@ -8454,6 +8486,7 @@ impl Renderer {
         out[15] = s.haze;
         out[16..19].copy_from_slice(&s.ground_color);
         out[20..23].copy_from_slice(&s.sky_color);
+        out[23] = self.sky_horizon_mode();
         out[24] = wp.amplitude;
         out[25] = wp.roughness;
         out[26] = wp.foam;
@@ -8865,6 +8898,9 @@ impl Renderer {
         if gtao {
             vars.push(("gtao", "1"));
         }
+        if self.ray_options.material_pbr {
+            vars.push(("material_pbr", "1"));
+        }
         let mut layouts = vec![light_layout.clone(), self.shadow_sample_layout.clone()];
         if let Some((layout, _)) = rays {
             layouts.push(layout.clone());
@@ -8946,6 +8982,101 @@ impl Renderer {
         Ok(LightingPipelines { lighting, lighting_bounce, gather })
     }
 
+    fn gb_targets() -> Vec<ColorTargetState> {
+        vec![
+            ColorTargetState {
+                format: GBUFFER_G0_FORMAT,
+                blend: BlendMode::Replace,
+            },
+            ColorTargetState {
+                format: GBUFFER_G1_FORMAT,
+                blend: BlendMode::Replace,
+            },
+            ColorTargetState {
+                format: GBUFFER_G2_FORMAT,
+                blend: BlendMode::Replace,
+            },
+        ]
+    }
+
+    fn build_world_gbuffer(&self) -> Result<Pipeline, RhiError> {
+        let device = &self.device;
+        let vars = if self.ray_options.material_pbr {
+            &[("material_pbr", "1")][..]
+        } else {
+            VARS_NONE
+        };
+        let world_shader = device.create_shader(&ShaderDesc {
+            label: "world_gbuffer.wgsl".to_string(),
+            source: shader_source(device.as_ref(), "world_gbuffer.wgsl", false, vars)?,
+        })?;
+        device.create_pipeline(&PipelineDesc {
+            label: "world-gbuffer-pipeline".to_string(),
+            layout: vec![self.world_layout.clone(), self.world_texture_layout.clone()],
+            vertex: VertexState {
+                shader: world_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: WORLD_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 12,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 2,
+                            offset: 20,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 3,
+                            offset: 32,
+                            format: VertexFormat::Float32x2,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: world_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: Self::gb_targets(),
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })
+    }
+
+    // The world pass and lighting share a signed material channel. Build
+    // both sides before swapping them, keeping the previous pair on error.
+    fn refresh_material_pipelines(&mut self) -> Result<(), RhiError> {
+        let Some(pipes) = &self.gbuffer_pipelines else {
+            return Ok(());
+        };
+        let world = self.build_world_gbuffer()?;
+        let ordinary = self.build_lighting(&pipes.light_layout, false)?;
+        let gtao = self.gtao.then(|| self.build_lighting(&pipes.light_layout, true)).transpose()?;
+        let pipes = self.gbuffer_pipelines.as_mut().unwrap();
+        pipes.world = world;
+        pipes.ordinary = ordinary;
+        pipes.gtao = gtao;
+        Ok(())
+    }
+
     /// Enables or disables the deferred-lite pipeline (`--deferred`).
     ///
     /// `false` (the default) keeps the forward Scene pass untouched. `true`
@@ -8978,10 +9109,6 @@ impl Renderer {
         }
         let device = self.device.clone();
         // --- shaders -------------------------------------------------------
-        let world_shader = device.create_shader(&ShaderDesc {
-            label: "world_gbuffer.wgsl".to_string(),
-            source: shader_source(device.as_ref(), "world_gbuffer.wgsl", false, VARS_NONE)?,
-        })?;
         let scene_shader = device.create_shader(&ShaderDesc {
             label: "scene_gbuffer.wgsl".to_string(),
             source: shader_source(device.as_ref(), "scene_gbuffer.wgsl", false, VARS_NONE)?,
@@ -9035,71 +9162,7 @@ impl Renderer {
             ],
         })?;
         // --- GBuffer MRT targets + lighting pass pipeline --------------------
-        let gb_targets = || {
-            vec![
-                ColorTargetState {
-                    format: GBUFFER_G0_FORMAT,
-                    blend: BlendMode::Replace,
-                },
-                ColorTargetState {
-                    format: GBUFFER_G1_FORMAT,
-                    blend: BlendMode::Replace,
-                },
-                ColorTargetState {
-                    format: GBUFFER_G2_FORMAT,
-                    blend: BlendMode::Replace,
-                },
-            ]
-        };
-        let world_pipeline = device.create_pipeline(&PipelineDesc {
-            label: "world-gbuffer-pipeline".to_string(),
-            layout: vec![self.world_layout.clone(), self.world_texture_layout.clone()],
-            vertex: VertexState {
-                shader: world_shader.clone(),
-                entry_point: "vs_main".to_string(),
-                buffers: vec![VertexBufferLayout {
-                    stride: WORLD_VERTEX_STRIDE,
-                    step_mode: VertexStepMode::Vertex,
-                    attributes: vec![
-                        VertexAttribute {
-                            location: 0,
-                            offset: 0,
-                            format: VertexFormat::Float32x3,
-                        },
-                        VertexAttribute {
-                            location: 1,
-                            offset: 12,
-                            format: VertexFormat::Float32x2,
-                        },
-                        VertexAttribute {
-                            location: 2,
-                            offset: 20,
-                            format: VertexFormat::Float32x3,
-                        },
-                        VertexAttribute {
-                            location: 3,
-                            offset: 32,
-                            format: VertexFormat::Float32x2,
-                        },
-                    ],
-                }],
-            },
-            fragment: Some(FragmentState {
-                shader: world_shader.clone(),
-                entry_point: "fs_main".to_string(),
-                targets: gb_targets(),
-            }),
-            primitive: PrimitiveDesc {
-                topology: rhi::PrimitiveTopology::TriangleList,
-                cull: CullMode::None,
-                front_face: rhi::FrontFace::Ccw,
-            },
-            depth: Some(DepthStencilDesc {
-                format: DEPTH_FORMAT,
-                depth_write: true,
-                depth_compare: CompareFunction::Less,
-            }),
-        })?;
+        let world_pipeline = self.build_world_gbuffer()?;
         let scene_pipeline = device.create_pipeline(&PipelineDesc {
             label: "scene-gbuffer-pipeline".to_string(),
             layout: vec![self.scene_layout.clone()],
@@ -9131,7 +9194,7 @@ impl Renderer {
             fragment: Some(FragmentState {
                 shader: scene_shader.clone(),
                 entry_point: "fs_main".to_string(),
-                targets: gb_targets(),
+                targets: Self::gb_targets(),
             }),
             primitive: PrimitiveDesc {
                 topology: rhi::PrimitiveTopology::TriangleList,
@@ -9188,7 +9251,7 @@ impl Renderer {
             fragment: Some(FragmentState {
                 shader: skin_shader.clone(),
                 entry_point: "fs_main".to_string(),
-                targets: gb_targets(),
+                targets: Self::gb_targets(),
             }),
             primitive: PrimitiveDesc {
                 topology: rhi::PrimitiveTopology::TriangleList,
@@ -9215,7 +9278,7 @@ impl Renderer {
             fragment: Some(FragmentState {
                 shader: skin_batch_shader.clone(),
                 entry_point: "fs_main".to_string(),
-                targets: gb_targets(),
+                targets: Self::gb_targets(),
             }),
             primitive: PrimitiveDesc {
                 topology: rhi::PrimitiveTopology::TriangleList,
@@ -10399,7 +10462,9 @@ impl Renderer {
                 let lighting = self.gpu_marks.last_measured()
                     .find(|&(view, pass, _)| view == "Primary" && pass == "Lighting")
                     .map(|(_, _, ms)| ms);
-                self.ray_controller.observe_lighting(&outcome, &mut self.ray_budget, lighting);
+                self.ray_controller.observe_lighting(
+                    &outcome, &mut self.ray_budget, lighting, self.frame_index,
+                );
             }
             if let Some(stamp) = &mut self.submit_stamp {
                 stamp.2 = outcome.frame_index;
@@ -10664,6 +10729,7 @@ impl Renderer {
                 );
                 // Lightning flash: brighten the sky / sun / clouds briefly.
                 self.apply_sky_flash(&mut packed);
+                packed[51] = self.sky_horizon_mode();
                 self.device.write_buffer(buf, 0, &f32_bytes(&packed));
             }
         }
@@ -11153,12 +11219,7 @@ impl Renderer {
                 }
                 // World-only cam_pos.w gates the shared Primary cut points.
                 let primary = self.views[view_index].id == ViewId::PRIMARY;
-                // Keep the cutaway threshold at 0.5. Values outside [0,1]
-                // bypass the second terrain frequency and micro-normal.
-                let mode: f32 = match (primary, self.visual_flags & 256 != 0) {
-                    (true, true) => 1., (true, false) => 2.,
-                    (false, true) => 0., (false, false) => -1.,
-                };
+                let mode = world_camera_mode(primary, self.visual_flags);
                 data[140..144].copy_from_slice(&mode.to_le_bytes());
                 self.device.write_buffer(uniform, 0, &data);
             }
@@ -12903,6 +12964,77 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn terrain_modes_preserve_primary_cutaway_and_legacy_detail() {
+        let detail = VISUAL_TERRAIN_DETAIL;
+        let variation = VISUAL_TERRAIN_VARIATION;
+        for (flags, primary, auxiliary) in [
+            (0, 2.0, -1.0),
+            (variation, 2.0, -1.0),
+            (detail, 1.0, 0.0),
+            (detail | variation, 0.75, 0.25),
+        ] {
+            assert_eq!(world_camera_mode(true, flags), primary);
+            assert_eq!(world_camera_mode(false, flags), auxiliary);
+        }
+    }
+
+    #[test]
+    fn terrain_variation_only_changes_terrain_in_both_world_passes() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        let mut r = Renderer::new_primary(
+            device.clone(),
+            RendererConfig {
+                width: 128,
+                height: 72,
+                surface_format: None,
+                hdr: true,
+            },
+        )
+        .unwrap();
+        r.views_mut()[0].camera = crate::Camera::look_at(Vec3::new(0., 1., 4.), Vec3::Y, 60.);
+        let (mut mesh, mut textures, mut batches) = test_world();
+        for v in mesh.vertices.chunks_exact_mut(WORLD_VERTEX_FLOATS) {
+            v[3] = v[0];
+            v[4] = v[1];
+        }
+        // Keep the receiver inside the tonemapper's range. A saturated
+        // primary colour clips highlights and conceals changes in grain.
+        textures[0] = solid_texture([105, 95, 85, 255]);
+        textures[1] = textures[0].clone();
+        textures.push(solid_texture([64, 64, 64, 255]));
+        let pattern = [80, 176, 176, 80].into_iter().flat_map(|x| [x, x, x, 255]).collect();
+        textures.push(WorldTexture::rgba8(2, 2, pattern));
+        for batch in &mut batches {
+            batch.lightmap = 2;
+            batch.detail = 3;
+        }
+        // Only the left quad shares its lightmap UV with the base map.
+        batches[0].lightmap_base_uv = true;
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            let base = render_bytes(&mut r, &device, 2);
+            r.set_visual_options(DEFAULT_VISUAL_FLAGS | VISUAL_TERRAIN_VARIATION, 60);
+            let varied = render_bytes(&mut r, &device, 1);
+            assert!(varied == render_bytes(&mut r, &device, 1), "unstable terrain");
+            let mut changed = 0;
+            for (i, (a, b)) in base.chunks_exact(4).zip(varied.chunks_exact(4)).enumerate() {
+                if a != b {
+                    assert!(i % 128 < 64, "ordinary detail material changed");
+                    changed += 1;
+                }
+            }
+            assert!(changed > 32, "terrain variation missing, deferred={deferred}, changed {changed}, luminance {} -> {}",
+                mean_lum(&base), mean_lum(&varied));
+            r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
+            assert!(base == render_bytes(&mut r, &device, 1));
+        }
+    }
+
+    #[test]
     fn rigid_vertex_update_moves_only_the_selected_shadow_caster() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
@@ -13151,18 +13283,18 @@ pub(crate) mod tests {
         let Some((_, mut r)) = test_renderer() else {
             return;
         };
-        assert_eq!(r.visual_flags, 321);
+        assert_eq!(r.visual_flags, DEFAULT_VISUAL_FLAGS);
         assert!(!r.local_bounce_active(0));
         for bit in [VISUAL_SSGI, VISUAL_RT_GI] {
-            r.set_visual_options(321 | bit, 60);
+            r.set_visual_options(DEFAULT_VISUAL_FLAGS | bit, 60);
             assert!(r.local_bounce_active(0));
             assert!(!r.local_bounce_active(1));
-            r.set_visual_options(321, 60);
+            r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
             assert!(!r.local_bounce_active(0));
         }
         r.set_local_bounce(true);
         r.set_visual_options(VISUAL_RT_TEMPORAL, 120);
-        r.set_visual_options(321, 60);
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
         assert!(r.local_bounce);
         assert!(r.ray_history.is_none());
     }
@@ -13187,16 +13319,27 @@ pub(crate) mod tests {
         r.set_contact_shadows(true);
         r.set_flashlight(true);
         let baseline = render_bytes(&mut r, &device, 2);
-        for _ in 0..2 {
-            r.set_visual_options(511, 60);
+        // Repeat the round trip with all optional specializations together.
+        // Individually valid shader variants can still conflict when combined.
+        for extended in [false, true] {
+            let flags = if extended {
+                511 | VISUAL_RT_TEMPORAL_REACTIVE | VISUAL_TERRAIN_VARIATION
+            } else {
+                511
+            };
+            r.set_visual_options(flags, 60);
             assert!(r.ray_history.is_some() && r.ray_lighting.is_some());
             assert!(r.local_bounce_active(PRIMARY_VIEW_INDEX));
             r.set_ray_options(RayOptions {
                 resolution_scale: 0.5, denoiser: true, checkerboard: true,
-                motion_vectors: true, volume: 1, gi_dynamic: true, gi_bounces: 2,
-                geometry_debug: 1,
+                motion_vectors: true, volume: if extended { 3 } else { 1 },
+                gi_dynamic: true, gi_bounces: 2, gi_surface: extended,
+                shadow_filter: extended, reflection_hybrid: extended,
+                material_pbr: extended, budget_guard: extended, geometry_debug: 1,
                 ..Default::default()
             });
+            assert_eq!(r.ray_options.material_pbr, extended);
+            assert!(r.ray_history.is_some(), "unexpected fallback without history");
             assert!(r.ray_lighting.as_ref().unwrap().gather.is_some());
             render_bytes(&mut r, &device, 3);
             r.set_ray_options(RayOptions::default());
@@ -16125,6 +16268,42 @@ pub(crate) mod tests {
 
     }
     #[test]
+    fn weather_sky_horizon_exposes_lower_side_texels_without_moving_the_zenith() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
+        // +Z is the centre tile of the lower row. Only the bottom half
+        // of that face is bright. An ordinary cube hides it below ground.
+        let mut atlas = [8u8, 8, 8, 255].repeat(48 * 32);
+        for y in 24..32 {
+            for x in 16..32 {
+                let i = (y * 48 + x) * 4;
+                atlas[i..i+3].fill(215);
+            }
+        }
+        r.set_sky_textures(SkyTextures {
+            sky: Some(WorldTexture::rgba8(48, 32, atlas)), clouds: None,
+        }).unwrap();
+        r.set_sky(SkySettings { sun_intensity: 0.0, haze: 0.0, ..Default::default() });
+        let eye = Vec3::new(0.0, 100.0, 0.0);
+        r.views_mut()[0].camera = crate::Camera::look_at(eye, eye + Vec3::new(0.0, 0.2, 1.0), 16.);
+        let corrected = render_bytes(&mut r, &device, 2);
+        assert_eq!(r.water_uniform_floats()[23], 1.0);
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS & !VISUAL_SKY_HORIZON, 60);
+        let ordinary = render_bytes(&mut r, &device, 2);
+        assert_eq!(r.water_uniform_floats()[23], 0.0);
+        assert!(mean_lum(&corrected) > mean_lum(&ordinary) + 10.0);
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
+        assert!(render_bytes(&mut r, &device, 2) == corrected);
+        r.views_mut()[0].camera = crate::Camera::look_at(eye, eye + Vec3::new(0.0, 1.0, 0.1), 16.);
+        let roof = render_bytes(&mut r, &device, 2);
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS & !VISUAL_SKY_HORIZON, 60);
+        assert!(render_bytes(&mut r, &device, 2) == roof);
+    }
+
+    #[test]
     fn wave20b_sky_textures_change_the_sky_and_clearing_restores_the_gradient() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
@@ -16634,6 +16813,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn material_pbr_changes_flashlight_response_and_restores_both_raster_variants() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 256, height: 144, surface_format: None, hdr: true,
+        }).unwrap();
+        let (mesh, mut textures, mut batches) = test_world();
+        textures[0] = solid_texture([105, 95, 85, 255]);
+        let center = Vec3::new(-2., 1., 0.);
+        r.views_mut()[0].camera = crate::Camera::look_at(center + Vec3::Z, center, 60.);
+        r.set_underground(true);
+        r.set_flashlight(true);
+        r.set_deferred(true).unwrap();
+        let bytes = r.gbuffer_bytes();
+        let enabled = RayOptions {
+            material_pbr: true,
+            ..Default::default()
+        };
+        for (gtao, gloss, specular) in [(false, 8.0, 0.5), (true, 32.0, 0.8)] {
+            batches[0].gloss = gloss;
+            batches[0].specular = specular;
+            r.set_world_batches(&mesh, &textures, &batches).unwrap();
+            r.set_gtao(gtao);
+            let baseline = render_bytes(&mut r, &device, 2);
+            r.set_ray_options(enabled);
+            let lit = render_bytes(&mut r, &device, 2);
+            let changed = changed_pixels(&baseline, &lit);
+            assert!(changed > 100, "gloss {gloss}, changed {changed}, luminance {} -> {}",
+                mean_lum(&baseline), mean_lum(&lit));
+            assert_eq!(r.gbuffer_bytes(), bytes);
+            r.set_ray_options(RayOptions::default());
+            assert!(render_bytes(&mut r, &device, 2) == baseline);
+        }
+    }
+
+    #[test]
     fn wave24_wet_surfaces_darken_and_match_deferred() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
@@ -16725,6 +16940,57 @@ pub(crate) mod tests {
         r.set_skinned_instances(&[SkinnedInstance {
             model: Mat4::from_translation(position), tint: [1.;4], skin: &[Mat4::IDENTITY],
         }]).unwrap();
+    }
+
+    #[test]
+    fn sun_volume_stops_under_a_roof_and_underground() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        r.set_deferred(true).unwrap();
+        r.views_mut()[0].camera = crate::Camera::look_at(Vec3::new(0., 1., 6.), Vec3::Y, 60.);
+        r.set_environment(Environment {
+            sun_dir: Vec3::Y.to_array(),
+            sun_intensity: 1.0,
+            ..Default::default()
+        });
+        // Vertical wall facing the camera. The roof shields the left half
+        // of the camera frustum from the overhead sun.
+        let (mut mesh, textures, batches) = test_world();
+        let points = [
+            [-6., -3., 0.], [6., -3., 0.], [6., 5., 0.], [-6., 5., 0.],
+            [-7., 5., -2.], [0., 5., -2.], [0., 5., 8.], [-7., 5., 8.],
+        ];
+        for (v, p) in mesh.vertices.chunks_exact_mut(WORLD_VERTEX_FLOATS).zip(points) {
+            v[..3].copy_from_slice(&p);
+        }
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let capture = |r: &mut Renderer, volume, density| {
+            r.set_ray_options(RayOptions { volume, density, ..Default::default() });
+            render_bytes(r, &device, 2)
+        };
+        let no_maps = capture(&mut r, 2, 1.);
+        assert!(no_maps == capture(&mut r, 3, 1.));
+        r.set_shadows(ShadowSettings {
+            enabled: true, resolution: 512, cascades: 2, max_distance: 16.,
+            ..Default::default()
+        });
+        let base = capture(&mut r, 2, 1.);
+        assert!(base == capture(&mut r, 3, 0.));
+        let shafts = capture(&mut r, 3, 1.);
+        let gain = |x: usize| {
+            let i = (36 * 128 + x) * 4;
+            i32::from(shafts[i + 1]) - i32::from(base[i + 1])
+        };
+        assert!(gain(96) > 1 && gain(32) < gain(96) / 2,
+            "sun volume under roof / in opening: {} / {}", gain(32), gain(96));
+        r.set_underground(true);
+        assert!(capture(&mut r, 2, 1.) == capture(&mut r, 3, 1.));
     }
 
     #[test]
