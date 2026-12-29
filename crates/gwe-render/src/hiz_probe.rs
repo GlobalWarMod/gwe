@@ -64,7 +64,8 @@ mod tests {
         }
         eprintln!("H3 GPU {:?}", device.adapter_info());
         for (w, h) in [(1, 1), (1, 17), (33, 1), (65, 37), (127, 65)] {
-            let mut values = vec![0.4f32; w * h];
+            let mut values: Vec<f32> = (0..w*h).map(|i| (i*37%251) as f32/251.).collect();
+            if w*h>32 {values[16]=f32::NAN;}
             values[w * h - 1] = 1.;
             let bytes = bytemuck::cast_slice(&values);
             let tex = device.create_texture_with_data(
@@ -78,11 +79,23 @@ mod tests {
                 bytes,
             )?;
             let pyramid=crate::depth_pyramid::DepthPyramid::build(device.as_ref(),&tex,TextureUsage::COPY_SRC)?;
+            let tiles = crate::depth_pyramid::DepthPyramid::tiles(
+                device.as_ref(), &tex, TextureUsage::COPY_SRC,
+            )?;
+            let mut expected = bytes.to_vec();
+            let (mut width, mut height) = (w as u32, h as u32);
+            for _ in 0..3 {
+                expected = cpu_level(&expected, width, height);
+                width = width.div_ceil(2);
+                height = height.div_ceil(2);
+            }
             for _ in 0..2 {
                 let mut encoder=device.begin_encoder("depth pyramid reuse")?;
+                tiles.record(encoder.as_mut())?;
                 pyramid.record(encoder.as_mut())?;
                 device.submit(vec![encoder.finish()?])?;
                 compare(device.as_ref(), &tex, bytes,&pyramid)?;
+                assert_eq!(device.read_texture(tiles.levels()[0].texture())?.data, expected);
             }
         }
         Ok(())
