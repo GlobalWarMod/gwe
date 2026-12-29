@@ -287,7 +287,11 @@ impl Request {
             return None;
         }
         let projected = ray.at(distance);
-        if projected.distance_squared(point) > 0.15 * 0.15 {
+        // The plane has no edge information. At close range a fixed 15 cm
+        // allowance can carry a foreground hit far past a corner. Limit
+        // travel to 10% of the nearer depth until physics confirms it.
+        let max_shift = (0.1 * distance.min(point.distance(previous.origin))).min(0.15);
+        if projected.distance_squared(point) > max_shift * max_shift {
             return None;
         }
         let hit = LaserHit { point: projected, distance };
@@ -701,6 +705,10 @@ mod tests {
         assert!(point.distance(Vec3::new(0.01, 0.0, -0.3)) < 1e-6);
         assert!(Vec3::from_array(dot.position).distance(point + Vec3::Z * HIT_BIAS_M) < 1e-6);
         assert!(moved.resolve(old, result, &cfg).is_none());
+        // A 6 cm strafe past a 30 cm foreground edge must wait for a fresh hit.
+        let offset = Vec3::X * 0.06;
+        let across_edge = Request::new((offset, offset - Vec3::Z));
+        assert!(across_edge.resolve(request, result, &cfg).is_none());
         let turned = Request::new((Vec3::ZERO, Vec3::X));
         assert!(turned.resolve(request, result, &cfg).is_none());
     }
